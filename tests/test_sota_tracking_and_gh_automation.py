@@ -16,8 +16,23 @@ from typing import Any
 import pytest
 import yaml
 from scripts import build_sota_tracking_manifest as track_mod
+from scripts import run_multi_runtime_convergence as conv_mod
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _run_strict_cli_isolated(
+    argv: list[str],
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> tuple[int, str, str]:
+    """Invoke ``build_sota_tracking_manifest.main`` in-process isolated from host TCP sockets."""
+    monkeypatch.setattr(conv_mod, "inspect_passive_live_ports", lambda *_args, **_kwargs: [])
+    capsys.readouterr()
+    rc = track_mod.main(argv)
+    captured = capsys.readouterr()
+    return rc, captured.out, captured.err
 
 
 def _extract_just_unix_recipe(just_text: str, name: str) -> str:
@@ -35,8 +50,13 @@ def _extract_just_unix_recipe(just_text: str, name: str) -> str:
     raise AssertionError(f"missing [unix] recipe {name!r} in justfile")
 
 
-def test_sota_tracking_manifest_offline_strict_passes(tmp_path: Path) -> None:
+def test_sota_tracking_manifest_offline_strict_passes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """Offline tracking manifest passes strict policy & convergence gates and renders Markdown."""
+    monkeypatch.setattr(conv_mod, "inspect_passive_live_ports", lambda *_args, **_kwargs: [])
     out_json = tmp_path / "sota_tracking.json"
     summary_md = tmp_path / "sota_scorecard.md"
 
@@ -74,10 +94,8 @@ def test_sota_tracking_manifest_offline_strict_passes(tmp_path: Path) -> None:
     assert out_json.is_file()
 
     cli_json = tmp_path / "cli_tracking.json"
-    proc = subprocess.run(  # noqa: S603
+    rc, cli_out, cli_err = _run_strict_cli_isolated(
         [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "build_sota_tracking_manifest.py"),
             "--offline",
             "--strict",
             "--json",
@@ -86,13 +104,11 @@ def test_sota_tracking_manifest_offline_strict_passes(tmp_path: Path) -> None:
             "--summary-md",
             str(summary_md),
         ],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
     )
-    assert proc.returncode == 0, proc.stderr or proc.stdout
-    cli_doc = json.loads(proc.stdout)
+    assert rc == 0, cli_err or cli_out
+    cli_doc = json.loads(cli_out)
     assert cli_doc["ok"] is True
     assert cli_json.is_file()
     md_text = summary_md.read_text(encoding="utf-8")
@@ -119,8 +135,13 @@ def test_sota_tracking_manifest_secret_redaction_firewall() -> None:
             track_mod.assert_no_secret_leaks(sample)
 
 
-def test_sota_tracking_manifest_fails_closed_on_policy_violation(tmp_path: Path) -> None:
+def test_sota_tracking_manifest_fails_closed_on_policy_violation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """Downgrading Codex model or mutating risk.py fails strict tracking manifest check."""
+    monkeypatch.setattr(conv_mod, "inspect_passive_live_ports", lambda *_args, **_kwargs: [])
     for rel_file in (
         *track_mod.CANONICAL_REPO_MANIFESTS,
         "AGENTS.md",
@@ -177,10 +198,8 @@ def test_sota_tracking_manifest_fails_closed_on_policy_violation(tmp_path: Path)
     assert "live_execution_enabled_true:ARCHITECTURE_MANIFEST.json" in violations
     assert "protect_main_ruleset_not_active_or_strict" in violations
 
-    proc = subprocess.run(  # noqa: S603
+    rc, cli_out, cli_err = _run_strict_cli_isolated(
         [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "build_sota_tracking_manifest.py"),
             "--repo-root",
             str(tmp_path),
             "--offline",
@@ -188,12 +207,10 @@ def test_sota_tracking_manifest_fails_closed_on_policy_violation(tmp_path: Path)
             "--output",
             "",
         ],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
     )
-    assert proc.returncode == 1
+    assert rc == 1, cli_err or cli_out
 
 
 def test_multi_model_sota_workflow_sota_defaults_and_security() -> None:
@@ -696,3 +713,833 @@ def test_convergence_systemd_unit_allowlisted_and_refreshes_tracking_manifest() 
     ).read_text(encoding="utf-8")
     assert "scripts/run_multi_runtime_convergence.py" in svc_text
     assert "scripts/build_sota_tracking_manifest.py --strict" in svc_text
+
+
+def test_workflow_unpinned_actions_allows_same_repo_refs_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """Only existing same-repo reusable workflows pass; actions, @sha & traversal fail closed."""
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    action_dir = tmp_path / ".github" / "actions" / "foo"
+    action_dir.mkdir(parents=True)
+    (action_dir / "action.yml").write_text("name: helper\nruns:\n  using: composite\n", "utf-8")
+    (tmp_path / "outside.yml").write_text("name: outside\n", "utf-8")
+
+    pinned_sha = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    shard_wf = wf_dir / "_pytest-shard.yml"
+    shard_wf.write_text(
+        textwrap.dedent(
+            f"""\
+            name: Reusable Shard
+            on:
+              workflow_call:
+            permissions: {{}}
+            jobs:
+              shard:
+                runs-on: ubuntu-latest
+                permissions:
+                  contents: read
+                steps:
+                  - uses: actions/checkout@{pinned_sha}
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Valid same-repo reusable workflow refs (both ./ and $/) pass ONLY at job level;
+    #    non-workflow_call callees, step-level calls, actions, @sha & traversal fail closed.
+    security_wf = wf_dir / "security.yml"
+    security_wf.write_text(
+        textwrap.dedent(
+            f"""\
+            name: Security
+            on:
+              push:
+                branches: [main]
+              pull_request:
+            permissions: {{}}
+            jobs:
+              scan:
+                runs-on: ubuntu-latest
+                steps:
+                  - uses: actions/checkout@{pinned_sha}
+            """
+        ),
+        encoding="utf-8",
+    )
+    assert track_mod._is_valid_same_repo_uses(
+        "./.github/workflows/_pytest-shard.yml", tmp_path, call_site="job"
+    )
+    assert track_mod._is_valid_same_repo_uses(
+        "$/.github/workflows/_pytest-shard.yml", tmp_path, call_site="job"
+    )
+    for bad_ref in (
+        "actions/checkout@v4",
+        "./.github/actions/foo",
+        "$/.github/actions/foo",
+        "./../outside.yml",
+        "$/../outside.yml",
+        "./.github/workflows/../actions/foo",
+        "$/.github/workflows/../actions/foo",
+        "./.github/workflows/missing.yml",
+        "$/.github/workflows/missing.yml",
+        "./.github/workflows/security.yml",
+        "$/.github/workflows/security.yml",
+        "seathatflowsinourveins/noesis/.github/workflows/security.yml",
+        "./.github/workflows/_pytest-shard.yml@main",
+        "$/.github/workflows/_pytest-shard.yml@main",
+        f"./.github/workflows/_pytest-shard.yml@{pinned_sha}",
+        f"$/.github/workflows/_pytest-shard.yml@{pinned_sha}",
+        "./outside.yml",
+        "$/outside.yml",
+    ):
+        assert not track_mod._is_valid_same_repo_uses(bad_ref, tmp_path, call_site="job"), bad_ref
+
+    for step_ref in (
+        "./.github/workflows/_pytest-shard.yml",
+        "$/.github/workflows/_pytest-shard.yml",
+        "seathatflowsinourveins/noesis/.github/workflows/_pytest-shard.yml",
+        f"./.github/workflows/_pytest-shard.yml@{pinned_sha}",
+        f"$/.github/workflows/_pytest-shard.yml@{pinned_sha}",
+    ):
+        assert not track_mod._is_valid_same_repo_uses(step_ref, tmp_path, call_site="step"), (
+            step_ref
+        )
+
+    # Callee trigger variants (YAML 1.2 exact `on` key + strict GitHub event schema).
+    assert yaml.safe_load("on: 1") == {True: 1}
+    assert track_mod._load_yaml12("on: 1") == {"on": 1}
+
+    for fname, body, expected_ok in (
+        ("callee-str.yml", "name: S\non: workflow_call\npermissions: {}\njobs: {}\n", True),
+        (
+            "callee-str-dbl.yml",
+            'name: SD\n"on": workflow_call\npermissions: {}\njobs: {}\n',
+            True,
+        ),
+        (
+            "callee-str-sgl.yml",
+            "name: SS\n'on': workflow_call\npermissions: {}\njobs: {}\n",
+            True,
+        ),
+        (
+            "callee-list.yml",
+            "name: L\non: [push, workflow_call]\npermissions: {}\njobs: {}\n",
+            True,
+        ),
+        (
+            "callee-dict.yml",
+            "name: D\non:\n  workflow_call:\npermissions: {}\njobs: {}\n",
+            True,
+        ),
+        (
+            "callee-dict-empty.yml",
+            "name: DE\non:\n  workflow_call: {}\npermissions: {}\njobs: {}\n",
+            True,
+        ),
+        (
+            "callee-dict-schedule.yml",
+            "name: DS\non:\n  schedule:\n    - cron: '0 0 * * *'\n  workflow_call:\n"
+            "permissions: {}\njobs: {}\n",
+            True,
+        ),
+        ("callee-push.yml", "name: P\non: [push]\npermissions: {}\njobs: {}\n", False),
+        (
+            "callee-pr.yml",
+            "name: PR\non:\n  pull_request: {}\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        ("callee-null.yml", "name: N\non: null\npermissions: {}\njobs: {}\n", False),
+        (
+            "callee-quoted-null.yml",
+            'name: Q\n"on": null\ntrue: workflow_call\npermissions: {}\njobs: {}\n',
+            False,
+        ),
+        (
+            "callee-true-key.yml",
+            "name: TK\ntrue:\n  workflow_call:\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-yes-key.yml",
+            "name: YK\nyes:\n  workflow_call:\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-upper-on.yml",
+            "name: UO\nON:\n  workflow_call:\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-one-key.yml",
+            "name: OK\n1:\n  workflow_call:\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-bool-tag-on.yml",
+            'name: BT\n!!bool "on":\n  workflow_call:\npermissions: {}\njobs: {}\n',
+            False,
+        ),
+        (
+            "callee-list-int.yml",
+            "name: LI\non: [workflow_call, 123]\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-list-bool.yml",
+            "name: LB\non: [workflow_call, true]\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-list-null.yml",
+            "name: LN\non: [workflow_call, null]\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-list-empty-str.yml",
+            'name: LE\non: [workflow_call, ""]\npermissions: {}\njobs: {}\n',
+            False,
+        ),
+        (
+            "callee-dict-call-list.yml",
+            "name: DCL\non:\n  workflow_call: []\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-dict-call-bool.yml",
+            "name: DCB\non:\n  workflow_call: true\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-dict-call-str.yml",
+            'name: DCS\non:\n  workflow_call: "bad"\npermissions: {}\njobs: {}\n',
+            False,
+        ),
+        (
+            "callee-dict-true-key.yml",
+            "name: DTK\non:\n  true: {}\n  workflow_call:\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-dup-on.yml",
+            "name: DUP\non: [push]\non: workflow_call\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-merge-top.yml",
+            "name: MT\n<<: {on: workflow_call}\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-merge-nested.yml",
+            "name: MN\non:\n  <<: {workflow_call: null}\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-anchor-alias.yml",
+            "name: AA\non:\n  workflow_call:\n    inputs:\n      a: &inp\n"
+            "        type: string\n      b: *inp\npermissions: {}\njobs: {}\n",
+            True,
+        ),
+        (
+            "callee-typo-list.yml",
+            "name: TL\non: [workflow_call, workflow_dispach]\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-typo-map.yml",
+            "name: TM\non:\n  workflow_dispach: {}\n  workflow_call: {}\n"
+            "permissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-sched-empty.yml",
+            "name: SE\non:\n  schedule: [{}]\n  workflow_call: {}\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-wc-inputs-int.yml",
+            "name: WI\non:\n  workflow_call:\n    inputs: 123\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-wc-outputs-int.yml",
+            "name: WO\non:\n  workflow_call:\n    outputs: 123\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-wc-secrets-int.yml",
+            "name: WS\non:\n  workflow_call:\n    secrets: 123\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-wc-unknown.yml",
+            "name: WU\non:\n  workflow_call:\n    unknown: {}\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        ("callee-bad-yaml.yml", "name: B\non: [unclosed\n", False),
+    ):
+        (wf_dir / fname).write_text(body, encoding="utf-8")
+        assert (
+            track_mod._is_valid_same_repo_uses(
+                f"./.github/workflows/{fname}", tmp_path, call_site="job"
+            )
+            is expected_ok
+        ), fname
+        assert not track_mod._is_valid_same_repo_uses(
+            f"./.github/workflows/{fname}", tmp_path, call_site="step"
+        ), fname
+        (wf_dir / fname).unlink()
+
+    # 2. End-to-end audit on valid callers passes with 0 workflow_unpinned_actions violations.
+    caller_wf = wf_dir / "caller.yml"
+    caller_wf.write_text(
+        textwrap.dedent(
+            """\
+            name: Caller
+            on: [pull_request]
+            permissions: {}
+            jobs:
+              a:
+                uses: ./.github/workflows/_pytest-shard.yml
+              b:
+                uses: $/.github/workflows/_pytest-shard.yml
+            """
+        ),
+        encoding="utf-8",
+    )
+    _gh, violations = track_mod._audit_github_automation(tmp_path, offline=True)
+    unpinned_viols = [v for v in violations if v.startswith("workflow_unpinned_actions:")]
+    assert unpinned_viols == [], unpinned_viols
+
+    # 3. Unpinned externals, local actions, non-workflow_call callees, step-level reusable
+    #    workflow calls, missing workflows, traversal, and @40-hex local refs (job & step)
+    #    must NEVER fall through to external SHA approval and MUST all fail closed.
+    bad_caller = wf_dir / "bad-caller.yml"
+    bad_caller.write_text(
+        textwrap.dedent(
+            f"""\
+            name: Bad Caller
+            on: [pull_request]
+            permissions: {{}}
+            jobs:
+              ext:
+                runs-on: ubuntu-latest
+                steps:
+                  - uses: actions/checkout@v4
+                  - uses: ./.github/actions/foo
+                  - uses: ./.github/workflows/_pytest-shard.yml
+                  - uses: $/.github/workflows/_pytest-shard.yml
+                  - uses: seathatflowsinourveins/noesis/.github/workflows/_pytest-shard.yml
+                  - uses: ./.github/workflows/_pytest-shard.yml@{pinned_sha}
+                  - uses: $/.github/workflows/_pytest-shard.yml@{pinned_sha}
+              non_reusable_rel:
+                uses: ./.github/workflows/security.yml
+              non_reusable_self:
+                uses: $/.github/workflows/security.yml
+              non_reusable_slug:
+                uses: seathatflowsinourveins/noesis/.github/workflows/security.yml
+              missing:
+                uses: ./.github/workflows/missing.yml
+              trav:
+                uses: ./../outside.yml
+              sha_local:
+                uses: ./.github/workflows/_pytest-shard.yml@{pinned_sha}
+            """
+        ),
+        encoding="utf-8",
+    )
+    _gh2, violations2 = track_mod._audit_github_automation(tmp_path, offline=True)
+    expected_bad_refs = (
+        "actions/checkout@v4",
+        "./.github/actions/foo",
+        "./.github/workflows/_pytest-shard.yml",
+        "$/.github/workflows/_pytest-shard.yml",
+        "seathatflowsinourveins/noesis/.github/workflows/_pytest-shard.yml",
+        f"./.github/workflows/_pytest-shard.yml@{pinned_sha}",
+        f"$/.github/workflows/_pytest-shard.yml@{pinned_sha}",
+        "./.github/workflows/security.yml",
+        "$/.github/workflows/security.yml",
+        "seathatflowsinourveins/noesis/.github/workflows/security.yml",
+        "./.github/workflows/missing.yml",
+        "./../outside.yml",
+    )
+    assert any(
+        v.startswith("workflow_unpinned_actions:bad-caller.yml:")
+        and all(ref in v for ref in expected_bad_refs)
+        for v in violations2
+    ), violations2
+
+    # 4. Unpinned external action inside _pytest-shard.yml itself is still caught.
+    bad_caller.unlink()
+    shard_wf.write_text(
+        shard_wf.read_text(encoding="utf-8").replace(
+            f"actions/checkout@{pinned_sha}", "actions/checkout@v4"
+        ),
+        encoding="utf-8",
+    )
+    _gh3, violations3 = track_mod._audit_github_automation(tmp_path, offline=True)
+    assert any(
+        v.startswith("workflow_unpinned_actions:_pytest-shard.yml:") and "actions/checkout@v4" in v
+        for v in violations3
+    ), violations3
+
+
+def test_strict_cli_rejects_non_workflow_call_job_and_step_reusable_workflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline --strict CLI exits non-zero for job->security.yml and step->_pytest-shard.yml."""
+
+    def _clone_repo(dest: Path) -> bool:
+        dest.mkdir(parents=True, exist_ok=True)
+        try:
+            for entry in REPO_ROOT.iterdir():
+                if entry.name == ".github":
+                    continue
+                (dest / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+            gh_dir = dest / ".github"
+            gh_dir.mkdir()
+            for entry in (REPO_ROOT / ".github").iterdir():
+                if entry.name == "workflows":
+                    shutil.copytree(entry, gh_dir / "workflows")
+                else:
+                    (gh_dir / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+            return True
+        except OSError:
+            shutil.rmtree(dest)
+            for rel_file in (
+                *track_mod.CANONICAL_REPO_MANIFESTS,
+                "AGENTS.md",
+                "CLAUDE.md",
+                ".mcp.json",
+                "opencode.json",
+                "upstream-map.toml",
+                "justfile",
+                "orca.yaml",
+                "src/tier0_sota/risk.py",
+                ".claude/settings.json",
+                ".claude/mcp-lanes/research-plugins.mcp.json",
+                ".codex/config.toml",
+                ".gemini/settings.json",
+                ".pi/mcp.json",
+                ".github/rulesets/protect-main.json",
+            ):
+                dst = dest / rel_file
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel_file, dst)
+            for rel_dir in (".claude/agents", ".codex/agents", ".omp/agents", ".github/workflows"):
+                shutil.copytree(REPO_ROOT / rel_dir, dest / rel_dir)
+            return False
+
+    fixtures: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+        (
+            "job-non-reusable",
+            textwrap.dedent(
+                """\
+                name: Bad Job Call
+                on: [pull_request]
+                permissions: {}
+                jobs:
+                  bad_rel:
+                    uses: ./.github/workflows/security.yml
+                  bad_self:
+                    uses: $/.github/workflows/security.yml
+                  bad_slug:
+                    uses: seathatflowsinourveins/noesis/.github/workflows/security.yml
+                """
+            ),
+            (
+                "./.github/workflows/security.yml",
+                "$/.github/workflows/security.yml",
+                "seathatflowsinourveins/noesis/.github/workflows/security.yml",
+            ),
+        ),
+        (
+            "step-reusable",
+            textwrap.dedent(
+                """\
+                name: Bad Step Call
+                on: [pull_request]
+                permissions: {}
+                jobs:
+                  bad_steps:
+                    runs-on: ubuntu-latest
+                    steps:
+                      - uses: ./.github/workflows/_pytest-shard.yml
+                      - uses: $/.github/workflows/_pytest-shard.yml
+                      - uses: seathatflowsinourveins/noesis/.github/workflows/_pytest-shard.yml
+                """
+            ),
+            (
+                "./.github/workflows/_pytest-shard.yml",
+                "$/.github/workflows/_pytest-shard.yml",
+                "seathatflowsinourveins/noesis/.github/workflows/_pytest-shard.yml",
+            ),
+        ),
+    )
+
+    for case_name, bad_wf_yaml, expected_refs in fixtures:
+        repo_copy = tmp_path / case_name
+        full_baseline = _clone_repo(repo_copy)
+        cli_args = [
+            "--repo-root",
+            str(repo_copy),
+            "--offline",
+            "--strict",
+            "--json",
+            "--output",
+            "",
+        ]
+        if full_baseline:
+            base_rc, base_out, base_err = _run_strict_cli_isolated(
+                cli_args, monkeypatch=monkeypatch, capsys=capsys
+            )
+            assert base_rc == 0, (case_name, base_out, base_err)
+            base_doc = json.loads(base_out)
+            assert base_doc["ok"] is True
+            assert base_doc["sota_policy_violations"] == []
+
+        (repo_copy / ".github" / "workflows" / "bad-fixture.yml").write_text(
+            bad_wf_yaml, encoding="utf-8"
+        )
+        rc, out, err = _run_strict_cli_isolated(cli_args, monkeypatch=monkeypatch, capsys=capsys)
+        assert rc == 1, (case_name, out, err)
+        doc = json.loads(out)
+        assert doc["ok"] is False
+        viols = doc["sota_policy_violations"]
+        if full_baseline:
+            assert len(viols) == 1, (case_name, viols)
+        assert any(
+            v.startswith("workflow_unpinned_actions:bad-fixture.yml:")
+            and all(ref in v for ref in expected_refs)
+            for v in viols
+        ), (case_name, viols)
+
+
+def test_strict_cli_enforces_yaml12_on_key_and_workflow_call_event_schema(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Offline --strict CLI rejects true:/merge/malformed on: callees and accepts valid ones."""
+    repo_copy = tmp_path / "repo"
+    repo_copy.mkdir(parents=True, exist_ok=True)
+    full_baseline = True
+    try:
+        for entry in REPO_ROOT.iterdir():
+            if entry.name == ".github":
+                continue
+            (repo_copy / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+        gh_dir = repo_copy / ".github"
+        gh_dir.mkdir()
+        for entry in (REPO_ROOT / ".github").iterdir():
+            if entry.name == "workflows":
+                shutil.copytree(entry, gh_dir / "workflows")
+            else:
+                (gh_dir / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+    except OSError:
+        full_baseline = False
+        shutil.rmtree(repo_copy)
+        for rel_file in (
+            *track_mod.CANONICAL_REPO_MANIFESTS,
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".mcp.json",
+            "opencode.json",
+            "upstream-map.toml",
+            "justfile",
+            "orca.yaml",
+            "src/tier0_sota/risk.py",
+            ".claude/settings.json",
+            ".claude/mcp-lanes/research-plugins.mcp.json",
+            ".codex/config.toml",
+            ".gemini/settings.json",
+            ".pi/mcp.json",
+            ".github/rulesets/protect-main.json",
+        ):
+            dst = repo_copy / rel_file
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO_ROOT / rel_file, dst)
+        for rel_dir in (".claude/agents", ".codex/agents", ".omp/agents", ".github/workflows"):
+            shutil.copytree(REPO_ROOT / rel_dir, repo_copy / rel_dir)
+
+    wf_dir = repo_copy / ".github" / "workflows"
+    caller_path = wf_dir / "caller-fixture.yml"
+    callee_path = wf_dir / "callee-fixture.yml"
+    caller_path.write_text(
+        textwrap.dedent(
+            """\
+            name: Caller Fixture
+            on: [pull_request]
+            permissions: {}
+            jobs:
+              call_rel:
+                uses: ./.github/workflows/callee-fixture.yml
+              call_self:
+                uses: $/.github/workflows/callee-fixture.yml
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    cli_args = [
+        "--repo-root",
+        str(repo_copy),
+        "--offline",
+        "--strict",
+        "--json",
+        "--output",
+        "",
+    ]
+
+    expected_refs = (
+        "./.github/workflows/callee-fixture.yml",
+        "$/.github/workflows/callee-fixture.yml",
+    )
+
+    # Invalid YAML 1.1 merge-key callees fail both callee YAML load and caller uses validation.
+    invalid_yaml_callees: tuple[tuple[str, str], ...] = (
+        ("merge-top-level", "name: C\n<<: {on: workflow_call}\npermissions: {}\njobs: {}\n"),
+        (
+            "merge-nested-on",
+            "name: C\non:\n  <<: {workflow_call: null}\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "merge-explicit-tag",
+            "name: C\n!!merge <<: {on: workflow_call}\npermissions: {}\njobs: {}\n",
+        ),
+    )
+    for case_name, callee_yaml in invalid_yaml_callees:
+        callee_path.write_text(callee_yaml, encoding="utf-8")
+        rc, out, err = _run_strict_cli_isolated(cli_args, monkeypatch=monkeypatch, capsys=capsys)
+        assert rc == 1, (case_name, out, err)
+        doc = json.loads(out)
+        assert doc["ok"] is False, case_name
+        viols = doc["sota_policy_violations"]
+        if full_baseline:
+            assert len(viols) == 2, (case_name, viols)
+        assert any(v.startswith("invalid_workflow_yaml:callee-fixture.yml:") for v in viols), (
+            case_name,
+            viols,
+        )
+        assert any(
+            v.startswith("workflow_unpinned_actions:caller-fixture.yml:")
+            and all(ref in v for ref in expected_refs)
+            for v in viols
+        ), (case_name, viols)
+
+    # Parseable YAML callees with invalid trigger keys, typos, or malformed schedule/workflow_call.
+    invalid_callees: tuple[tuple[str, str], ...] = (
+        ("literal-true-key", "name: C\ntrue:\n  workflow_call:\npermissions: {}\njobs: {}\n"),
+        ("literal-yes-key", "name: C\nyes:\n  workflow_call:\npermissions: {}\njobs: {}\n"),
+        ("literal-upper-on", "name: C\nON:\n  workflow_call:\npermissions: {}\njobs: {}\n"),
+        ("literal-int-one", "name: C\n1:\n  workflow_call:\npermissions: {}\njobs: {}\n"),
+        ("list-with-int", "name: C\non: [workflow_call, 123]\npermissions: {}\njobs: {}\n"),
+        ("list-with-bool", "name: C\non: [workflow_call, true]\npermissions: {}\njobs: {}\n"),
+        ("list-with-null", "name: C\non: [workflow_call, null]\npermissions: {}\njobs: {}\n"),
+        ("list-with-empty", 'name: C\non: [workflow_call, ""]\npermissions: {}\njobs: {}\n'),
+        (
+            "list-typo-event",
+            "name: C\non: [workflow_call, workflow_dispach]\npermissions: {}\njobs: {}\n",
+        ),
+        ("list-schedule", "name: C\non: [schedule, workflow_call]\npermissions: {}\njobs: {}\n"),
+        ("dict-call-list", "name: C\non:\n  workflow_call: []\npermissions: {}\njobs: {}\n"),
+        ("dict-call-bool", "name: C\non:\n  workflow_call: true\npermissions: {}\njobs: {}\n"),
+        ("dict-call-str", 'name: C\non:\n  workflow_call: "bad"\npermissions: {}\njobs: {}\n'),
+        (
+            "dict-bool-key",
+            "name: C\non:\n  true: {}\n  workflow_call:\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-typo-event",
+            "name: C\non:\n  workflow_dispach: {}\n  workflow_call: {}\n"
+            "permissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-schedule-empty-entry",
+            "name: C\non:\n  schedule: [{}]\n  workflow_call: {}\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-schedule-empty-cron",
+            'name: C\non:\n  schedule:\n    - cron: ""\n  workflow_call: {}\n'
+            "permissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-schedule-int-cron",
+            "name: C\non:\n  schedule:\n    - cron: 123\n  workflow_call: {}\n"
+            "permissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-schedule-bad-key",
+            'name: C\non:\n  schedule:\n    - foo: "* * * * *"\n  workflow_call: {}\n'
+            "permissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-schedule-extra-key",
+            'name: C\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      foo: "bar"\n'
+            "  workflow_call: {}\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-schedule-tz-int",
+            'name: C\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      timezone: 123\n'
+            "  workflow_call: {}\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-schedule-tz-empty",
+            'name: C\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      timezone: ""\n'
+            "  workflow_call: {}\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-schedule-tz-only",
+            'name: C\non:\n  schedule:\n    - timezone: "America/New_York"\n'
+            "  workflow_call: {}\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-wc-inputs-int",
+            "name: C\non:\n  workflow_call:\n    inputs: 123\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-wc-input-missing-type",
+            "name: C\non:\n  workflow_call:\n    inputs:\n      label:\n"
+            "        required: false\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-wc-input-null-spec",
+            "name: C\non:\n  workflow_call:\n    inputs:\n      label:\n"
+            "permissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-wc-input-empty-spec",
+            "name: C\non:\n  workflow_call:\n    inputs:\n      label: {}\n"
+            "permissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-wc-input-bad-type-choice",
+            "name: C\non:\n  workflow_call:\n    inputs:\n      label:\n"
+            "        required: false\n        type: choice\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-wc-outputs-int",
+            "name: C\non:\n  workflow_call:\n    outputs: 123\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-wc-secrets-int",
+            "name: C\non:\n  workflow_call:\n    secrets: 123\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-wc-unknown-key",
+            "name: C\non:\n  workflow_call:\n    unknown: {}\npermissions: {}\njobs: {}\n",
+        ),
+    )
+    for case_name, callee_yaml in invalid_callees:
+        callee_path.write_text(callee_yaml, encoding="utf-8")
+        rc, out, err = _run_strict_cli_isolated(cli_args, monkeypatch=monkeypatch, capsys=capsys)
+        assert rc == 1, (case_name, out, err)
+        doc = json.loads(out)
+        assert doc["ok"] is False, case_name
+        viols = doc["sota_policy_violations"]
+        if full_baseline:
+            assert len(viols) == 1, (case_name, viols)
+        assert any(
+            v.startswith("workflow_unpinned_actions:caller-fixture.yml:")
+            and all(ref in v for ref in expected_refs)
+            for v in viols
+        ), (case_name, viols)
+
+    valid_callees: tuple[tuple[str, str], ...] = (
+        ("plain-on-str", "name: C\non: workflow_call\npermissions: {}\njobs: {}\n"),
+        ("double-quoted-on-str", 'name: C\n"on": workflow_call\npermissions: {}\njobs: {}\n'),
+        ("single-quoted-on-str", "name: C\n'on': workflow_call\npermissions: {}\njobs: {}\n"),
+        ("list-valid", "name: C\non: [push, workflow_call]\npermissions: {}\njobs: {}\n"),
+        ("dict-null", "name: C\non:\n  workflow_call:\npermissions: {}\njobs: {}\n"),
+        ("dict-empty", "name: C\non:\n  workflow_call: {}\npermissions: {}\njobs: {}\n"),
+        (
+            "dict-schedule-and-call",
+            "name: C\non:\n  schedule:\n    - cron: '0 0 * * *'\n  workflow_call:\n"
+            "permissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-schedule-with-timezone",
+            "name: C\non:\n  schedule:\n    - cron: '0 9 * * 1-5'\n"
+            "      timezone: 'America/New_York'\n  workflow_call:\n"
+            "permissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-wc-input-typed-control",
+            "name: C\non:\n  workflow_call:\n    inputs:\n      label:\n"
+            "        required: false\n        type: string\n"
+            "permissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-anchor-alias-and-full-call",
+            "name: C\non:\n  workflow_call:\n    inputs:\n      a: &inp\n"
+            "        description: Shared\n        required: true\n        type: string\n"
+            "        default: ok\n      b: *inp\n    outputs:\n      res:\n"
+            "        description: Out\n        value: ${{ jobs.x.outputs.y }}\n"
+            "    secrets:\n      TOK:\n        required: false\n"
+            "permissions: {}\njobs: {}\n",
+        ),
+    )
+    if full_baseline:
+        for case_name, callee_yaml in valid_callees:
+            callee_path.write_text(callee_yaml, encoding="utf-8")
+            rc, out, err = _run_strict_cli_isolated(
+                cli_args, monkeypatch=monkeypatch, capsys=capsys
+            )
+            assert rc == 0, (case_name, out, err)
+            doc = json.loads(out)
+            assert doc["ok"] is True, (case_name, doc["sota_policy_violations"])
+            assert doc["sota_policy_violations"] == [], (case_name, doc["sota_policy_violations"])
+
+
+def test_strict_cli_fails_closed_when_forbidden_live_ports_active(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Production convergence audit stays 100% fail-closed when forbidden live ports are active."""
+    fake_tcp = tmp_path / "proc_net_tcp"
+    fake_tcp.write_text(
+        "\n".join(
+            [
+                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt",
+                "   0: 0100007F:0FA1 00000000:0000 0A 00000000:00000000 00:00000000 00000000",
+                "   1: 0100007F:1D48 00000000:0000 0A 00000000:00000000 00:00000000 00000000",
+                "   2: 0100007F:225C 00000000:0000 0A 00000000:00000000 00:00000000 00000000",
+                "   3: 0100007F:225E 00000000:0000 0A 00000000:00000000 00:00000000 00000000",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert conv_mod.inspect_passive_live_ports((fake_tcp,)) == [4001, 7496, 8796, 8798]
+
+    orig_run_conv = track_mod.run_convergence_audit
+
+    def _run_conv_with_fake_tcp(
+        *,
+        repo_root: Path = REPO_ROOT,
+        offline: bool = False,
+        output_path: Path | None = None,
+    ) -> dict[str, Any]:
+        return orig_run_conv(
+            repo_root=repo_root,
+            offline=offline,
+            output_path=output_path,
+            proc_net_paths=(fake_tcp,),
+        )
+
+    monkeypatch.setattr(track_mod, "run_convergence_audit", _run_conv_with_fake_tcp)
+    capsys.readouterr()
+    rc = track_mod.main(["--offline", "--strict", "--json", "--output", ""])
+    captured = capsys.readouterr()
+    assert rc == 1, captured.out + captured.err
+    doc = json.loads(captured.out)
+    assert doc["ok"] is False
+    assert (
+        "convergence_audit_failed:['forbidden_live_ports_active:[4001, 7496, 8796, 8798]']"
+        in doc["sota_policy_violations"]
+    )

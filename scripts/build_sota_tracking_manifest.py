@@ -13,6 +13,7 @@ Generates and validates `sota_multi_runtime_tracking_manifest.json`
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -22,13 +23,15 @@ import subprocess
 import sys
 import tomllib
 import uuid
-from collections.abc import Mapping, Sequence
+import zoneinfo
+from collections.abc import Hashable, Mapping, Sequence
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
+from yaml.constructor import ConstructorError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -58,6 +61,329 @@ CANONICAL_REPO_MANIFESTS: tuple[str, ...] = (
 )
 
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
+_WORKFLOW_CALL_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_SCHEDULE_ENTRY_KEYS: frozenset[str] = frozenset({"cron", "timezone"})
+_SCHEDULE_TIMEZONE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*$")
+
+# Exact GitHub Actions workflow trigger events per official GitHub `workflow-v1.0.json`.
+_GITHUB_WORKFLOW_EVENTS: frozenset[str] = frozenset(
+    {
+        "branch_protection_rule",
+        "check_run",
+        "check_suite",
+        "create",
+        "delete",
+        "deployment",
+        "deployment_status",
+        "discussion",
+        "discussion_comment",
+        "fork",
+        "gollum",
+        "image_version",
+        "issue_comment",
+        "issues",
+        "label",
+        "merge_group",
+        "milestone",
+        "page_build",
+        "project",
+        "project_card",
+        "project_column",
+        "public",
+        "pull_request",
+        "pull_request_comment",
+        "pull_request_review",
+        "pull_request_review_comment",
+        "pull_request_target",
+        "push",
+        "registry_package",
+        "release",
+        "repository_dispatch",
+        "schedule",
+        "status",
+        "watch",
+        "workflow_call",
+        "workflow_dispatch",
+        "workflow_run",
+    }
+)
+_WORKFLOW_CALL_TOP_KEYS: frozenset[str] = frozenset({"inputs", "outputs", "secrets"})
+_WORKFLOW_CALL_INPUT_KEYS: frozenset[str] = frozenset(
+    {"description", "default", "required", "type"}
+)
+_WORKFLOW_CALL_INPUT_TYPES: frozenset[str] = frozenset({"boolean", "number", "string"})
+_WORKFLOW_CALL_OUTPUT_KEYS: frozenset[str] = frozenset({"description", "value"})
+_WORKFLOW_CALL_SECRET_KEYS: frozenset[str] = frozenset({"description", "required"})
+_CRON_MONTH_NAMES: dict[str, int] = {
+    "JAN": 1,
+    "FEB": 2,
+    "MAR": 3,
+    "APR": 4,
+    "MAY": 5,
+    "JUN": 6,
+    "JUL": 7,
+    "AUG": 8,
+    "SEP": 9,
+    "OCT": 10,
+    "NOV": 11,
+    "DEC": 12,
+}
+_CRON_DOW_NAMES: dict[str, int] = {
+    "SUN": 0,
+    "MON": 1,
+    "TUE": 2,
+    "WED": 3,
+    "THU": 4,
+    "FRI": 5,
+    "SAT": 6,
+}
+_CRON_FIELD_BOUNDS: tuple[tuple[int, int, dict[str, int]], ...] = (
+    (0, 59, {}),
+    (0, 23, {}),
+    (1, 31, {}),
+    (1, 12, _CRON_MONTH_NAMES),
+    (0, 7, _CRON_DOW_NAMES),
+)
+
+
+def _build_yaml12_implicit_resolvers() -> dict[str | None, list[tuple[str, re.Pattern[str]]]]:
+    """Clone PyYAML SafeLoader resolvers with YAML 1.2 Core Schema booleans only."""
+    resolvers: dict[str | None, list[tuple[str, re.Pattern[str]]]] = {
+        ch: [(tag, pattern) for tag, pattern in entries if tag != "tag:yaml.org,2002:bool"]
+        for ch, entries in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    for ch in ("t", "T", "f", "F"):
+        resolvers.setdefault(ch, []).append(("tag:yaml.org,2002:bool", _YAML12_BOOL_RE))
+    return resolvers
+
+
+class _Yaml12SafeLoader(yaml.SafeLoader):
+    """YAML 1.2 Core Schema SafeLoader: preserves unquoted ``on``, rejects duplicates & merges."""
+
+    yaml_implicit_resolvers = _build_yaml12_implicit_resolvers()
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        if not isinstance(node, yaml.MappingNode):
+            raise ConstructorError(
+                None,
+                None,
+                f"expected a mapping node, but found {node.id}",
+                node.start_mark,
+            )
+        for key_node, _value_node in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge" or (
+                isinstance(key_node, yaml.ScalarNode)
+                and key_node.style is None
+                and key_node.value == "<<"
+            ):
+                raise ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "unsupported YAML 1.1 merge key '<<'",
+                    key_node.start_mark,
+                )
+        mapping: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, Hashable):
+                raise ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unhashable key",
+                    key_node.start_mark,
+                )
+            if key in mapping:
+                raise ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
+def _load_yaml12(text: str) -> Any:
+    """Parse YAML safely under YAML 1.2 Core Schema rules."""
+    return yaml.load(text, Loader=_Yaml12SafeLoader)  # noqa: S506
+
+
+def _is_valid_event_name(name: object) -> bool:
+    """Return True iff ``name`` is an exact GitHub Actions trigger event from workflow-v1.0.json."""
+    return type(name) is str and name in _GITHUB_WORKFLOW_EVENTS
+
+
+def _parse_cron_atom(
+    token: str, min_val: int, max_val: int, names: Mapping[str, int]
+) -> int | None:
+    if not token:
+        return None
+    upper = token.upper()
+    if upper in names:
+        return names[upper]
+    if not token.isascii() or not token.isdigit():
+        return None
+    val = int(token)
+    if min_val <= val <= max_val:
+        return val
+    return None
+
+
+def _is_valid_cron_field(field: str, min_val: int, max_val: int, names: Mapping[str, int]) -> bool:
+    if not field:
+        return False
+    for segment in field.split(","):
+        if not segment:
+            return False
+        base, sep, step_str = segment.partition("/")
+        if sep and (
+            "/" in step_str or not step_str.isascii() or not step_str.isdigit() or int(step_str) < 1
+        ):
+            return False
+        if base == "*":
+            continue
+        if "-" in base:
+            start_s, _, end_s = base.partition("-")
+            if "-" in end_s:
+                return False
+            start_v = _parse_cron_atom(start_s, min_val, max_val, names)
+            end_v = _parse_cron_atom(end_s, min_val, max_val, names)
+            if start_v is None or end_v is None or start_v > end_v:
+                return False
+        elif _parse_cron_atom(base, min_val, max_val, names) is None:
+            return False
+    return True
+
+
+def _is_valid_posix_cron(expr: object) -> bool:
+    """Return True iff ``expr`` is a valid 5-field POSIX cron schedule expression."""
+    if type(expr) is not str or "\n" in expr or "\r" in expr:
+        return False
+    fields = expr.split()
+    if len(fields) != 5:
+        return False
+    return all(
+        _is_valid_cron_field(field, min_val, max_val, names)
+        for field, (min_val, max_val, names) in zip(fields, _CRON_FIELD_BOUNDS, strict=True)
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _available_iana_timezones() -> frozenset[str]:
+    return frozenset(zoneinfo.available_timezones())
+
+
+def _is_valid_schedule_timezone(tz: object) -> bool:
+    """Validate optional ``on.schedule[].timezone`` against IANA tzdb (with syntax fallback)."""
+    if type(tz) is not str or _SCHEDULE_TIMEZONE_RE.fullmatch(tz) is None:
+        return False
+    zones = _available_iana_timezones()
+    return not zones or tz in zones
+
+
+def _is_valid_schedule_trigger(event_cfg: Any) -> bool:
+    """Validate GitHub Actions ``on.schedule`` entry list against ``workflow-v1.0.json``."""
+    if type(event_cfg) is not list or not event_cfg:
+        return False
+    for entry in event_cfg:
+        if type(entry) is not dict:
+            return False
+        if not entry or not all(type(k) is str for k in entry):
+            return False
+        if "cron" not in entry or not set(entry.keys()) <= _SCHEDULE_ENTRY_KEYS:
+            return False
+        if not _is_valid_posix_cron(entry["cron"]):
+            return False
+        if "timezone" in entry and not _is_valid_schedule_timezone(entry["timezone"]):
+            return False
+    return True
+
+
+def _is_valid_workflow_call_id(name: object) -> bool:
+    return type(name) is str and _WORKFLOW_CALL_ID_RE.fullmatch(name) is not None
+
+
+def _is_valid_workflow_call_config(event_cfg: Any) -> bool:
+    """Validate GitHub Actions ``on.workflow_call`` mapping against ``workflow-v1.0.json``."""
+    if event_cfg is None:
+        return True
+    if type(event_cfg) is not dict:
+        return False
+    if not all(type(key) is str and key in _WORKFLOW_CALL_TOP_KEYS for key in event_cfg):
+        return False
+
+    if "inputs" in event_cfg:
+        inputs: Any = event_cfg["inputs"]
+        if inputs is not None:
+            if type(inputs) is not dict:
+                return False
+            for inp_name, inp_spec in inputs.items():
+                if not _is_valid_workflow_call_id(inp_name):
+                    return False
+                if type(inp_spec) is not dict:
+                    return False
+                if not all(type(k) is str and k in _WORKFLOW_CALL_INPUT_KEYS for k in inp_spec):
+                    return False
+                if "description" in inp_spec and type(inp_spec["description"]) is not str:
+                    return False
+                if "required" in inp_spec and type(inp_spec["required"]) is not bool:
+                    return False
+                if (
+                    "type" not in inp_spec
+                    or type(inp_spec["type"]) is not str
+                    or inp_spec["type"] not in _WORKFLOW_CALL_INPUT_TYPES
+                ):
+                    return False
+                if "default" in inp_spec and (
+                    inp_spec["default"] is not None
+                    and type(inp_spec["default"]) not in {str, bool, int, float}
+                ):
+                    return False
+
+    if "outputs" in event_cfg:
+        outputs: Any = event_cfg["outputs"]
+        if outputs is not None:
+            if type(outputs) is not dict:
+                return False
+            for out_name, out_spec in outputs.items():
+                if not _is_valid_workflow_call_id(out_name):
+                    return False
+                if type(out_spec) is not dict:
+                    return False
+                if not all(type(k) is str and k in _WORKFLOW_CALL_OUTPUT_KEYS for k in out_spec):
+                    return False
+                if "description" in out_spec and type(out_spec["description"]) is not str:
+                    return False
+                if (
+                    "value" not in out_spec
+                    or type(out_spec["value"]) is not str
+                    or not out_spec["value"].strip()
+                ):
+                    return False
+
+    if "secrets" in event_cfg:
+        secrets: Any = event_cfg["secrets"]
+        if secrets is not None:
+            if type(secrets) is not dict:
+                return False
+            for sec_name, sec_spec in secrets.items():
+                if not _is_valid_workflow_call_id(sec_name):
+                    return False
+                if sec_spec is None:
+                    continue
+                if type(sec_spec) is not dict:
+                    return False
+                if not all(type(k) is str and k in _WORKFLOW_CALL_SECRET_KEYS for k in sec_spec):
+                    return False
+                if "description" in sec_spec and type(sec_spec["description"]) is not str:
+                    return False
+                if "required" in sec_spec and type(sec_spec["required"]) is not bool:
+                    return False
+
+    return True
+
+
 _SECRET_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("age_secret_key", re.compile(r"AGE-SECRET-KEY-[A-Z0-9]+")),
     ("api_sk_token", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
@@ -308,8 +634,8 @@ def _collect_repo_manifests(repo_root: Path) -> list[RepoManifestRecordV1]:
     return records
 
 
-def _collect_workflow_uses(doc: Mapping[str, Any]) -> list[str]:
-    refs: list[str] = []
+def _collect_workflow_uses(doc: Mapping[str, Any]) -> list[tuple[Literal["job", "step"], str]]:
+    refs: list[tuple[Literal["job", "step"], str]] = []
     jobs = doc.get("jobs")
     if not isinstance(jobs, Mapping):
         return refs
@@ -317,13 +643,96 @@ def _collect_workflow_uses(doc: Mapping[str, Any]) -> list[str]:
         if not isinstance(job, Mapping):
             continue
         if isinstance(job.get("uses"), str):
-            refs.append(job["uses"])
+            refs.append(("job", job["uses"]))
         steps = job.get("steps")
-        if isinstance(steps, Sequence):
+        if isinstance(steps, Sequence) and not isinstance(steps, (str, bytes)):
             for step in steps:
                 if isinstance(step, Mapping) and isinstance(step.get("uses"), str):
-                    refs.append(step["uses"])
+                    refs.append(("step", step["uses"]))
     return refs
+
+
+def _workflow_has_workflow_call_trigger(wf_path: Path) -> bool:
+    """Return True iff ``wf_path`` parses as a YAML 1.2 mapping with valid ``workflow_call``."""
+    try:
+        loaded = _load_yaml12(wf_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return False
+    if type(loaded) is not dict:
+        return False
+    found_on = False
+    triggers: Any = None
+    for key, value in loaded.items():
+        if type(key) is str and key == "on":
+            if found_on:
+                return False
+            found_on = True
+            triggers = value
+    if not found_on:
+        return False
+    if type(triggers) is str:
+        return triggers == "workflow_call"
+    if type(triggers) is list:
+        return (
+            bool(triggers)
+            and all(_is_valid_event_name(item) and item != "schedule" for item in triggers)
+            and "workflow_call" in triggers
+        )
+    if type(triggers) is dict:
+        if not triggers or not all(_is_valid_event_name(key) for key in triggers):
+            return False
+        if "workflow_call" not in triggers:
+            return False
+        for event_name, event_cfg in triggers.items():
+            if event_name == "schedule":
+                if not _is_valid_schedule_trigger(event_cfg):
+                    return False
+            elif event_name == "workflow_call":
+                if not _is_valid_workflow_call_config(event_cfg):
+                    return False
+            elif event_cfg is not None and type(event_cfg) is not dict:
+                return False
+        return True
+    return False
+
+
+def _is_valid_same_repo_uses(
+    ref: str,
+    repo_root: Path,
+    *,
+    call_site: str = "job",
+) -> bool:
+    """Return True iff ``ref`` is a safe, existing job-level same-repo reusable workflow ref.
+
+    GitHub Actions binds both workspace-relative (``./...``) and self-repository (``$/...``)
+    reusable workflow references to the checked-out commit, forbids ``@ref`` suffixes on them,
+    permits them strictly at job level (never inside ``steps:``), and requires the callee
+    workflow to declare the ``workflow_call`` trigger. All ``.github/workflows/*.y*ml`` files
+    are themselves audited for external SHA pinning.
+    """
+    if call_site != "job":
+        return False
+    if not ref.startswith(("./", "$/")) or "@" in ref:
+        return False
+    rel_str = ref[2:]
+    if not rel_str or rel_str.startswith("/") or "\\" in rel_str or "\x00" in rel_str:
+        return False
+    posix_rel = PurePosixPath(rel_str)
+    parts = posix_rel.parts
+    if any(part in {"", ".", ".."} for part in parts):
+        return False
+    if len(parts) != 3 or parts[0] != ".github" or parts[1] != "workflows":
+        return False
+    repo_resolved = repo_root.resolve()
+    workflows_resolved = (repo_resolved / ".github" / "workflows").resolve()
+    if not workflows_resolved.is_relative_to(repo_resolved):
+        return False
+    target = (repo_resolved / Path(*parts)).resolve()
+    if not target.is_relative_to(workflows_resolved) or target.parent != workflows_resolved:
+        return False
+    if target.suffix not in {".yml", ".yaml"} or not target.is_file():
+        return False
+    return _workflow_has_workflow_call_trigger(target)
 
 
 def _normalize_workflow_triggers(raw_on: Any) -> list[str]:
@@ -356,14 +765,17 @@ def _audit_github_automation(
             raw_text = wf_path.read_text(encoding="utf-8")
             workflow_texts[wf_path.name] = raw_text
             try:
-                loaded = yaml.safe_load(raw_text)
+                loaded = _load_yaml12(raw_text)
             except yaml.YAMLError as exc:
                 violations.append(f"invalid_workflow_yaml:{wf_path.name}:{exc}")
                 continue
             if not isinstance(loaded, dict):
                 violations.append(f"non_mapping_workflow:{wf_path.name}")
                 continue
-            raw_on = loaded.pop(True, loaded.get("on"))
+            raw_on = next(
+                (value for key, value in loaded.items() if type(key) is str and key == "on"),
+                None,
+            )
             loaded["on"] = raw_on
             workflow_docs[wf_path.name] = loaded
             triggers = _normalize_workflow_triggers(raw_on)
@@ -372,8 +784,10 @@ def _audit_github_automation(
                 violations.append(f"workflow_permissions_not_empty:{wf_path.name}")
             pinned = 0
             unpinned: list[str] = []
-            for ref in _collect_workflow_uses(loaded):
-                if ref.startswith("./"):
+            for call_site, ref in _collect_workflow_uses(loaded):
+                if ref.startswith(("./", "$/")):
+                    if not _is_valid_same_repo_uses(ref, repo_root, call_site=call_site):
+                        unpinned.append(ref)
                     continue
                 _action, _, rev = ref.partition("@")
                 if _FULL_SHA_RE.fullmatch(rev):

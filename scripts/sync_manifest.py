@@ -935,6 +935,7 @@ _CLI_MCP_PORTAL_PACKAGE_ANCHORS: dict[str, str] = {
     "optuna-dashboard": "docker/compose.sota.yml",
     "pyarrow": "src/tier0_sota/discovery.py",
     "pytest": "justfile",
+    "pytest-split": ".github/workflows/_pytest-shard.yml",
     "pytest-xdist": "justfile",
     "ruff": "justfile",
     "ty": "justfile",
