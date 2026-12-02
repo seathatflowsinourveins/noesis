@@ -12,7 +12,11 @@ import pytest
 
 from tier0_sota.live.performance import (
     PaperPerformanceAggregator,
+    _collect_live_entry_decision_stats,
+    build_live_lane_performance_manifest,
+    build_unified_performance_scoreboard,
     compute_fifo_roundtrip_attribution,
+    normalize_entry_origin,
 )
 
 
@@ -328,3 +332,557 @@ def test_aggregator_computes_fifo_live1_rpm_breakdown_and_mtf_summary(tmp_path: 
     assert mtf["mtf_sync_state"] == "PULLBACK_LONG_DIP"
     assert mtf["symbols_count"] == 1
     assert mtf["top_decisions"][0]["symbol"] == "NVDA"
+
+
+def _create_entry_decisions_table(conn: duckdb.DuckDBPyConnection) -> None:
+    conn.execute(
+        "CREATE TABLE paper_entry_decisions ("
+        "client_order_id VARCHAR PRIMARY KEY, symbol VARCHAR, side VARCHAR, "
+        "origin VARCHAR, entry_authority VARCHAR, adopted_external BOOLEAN, "
+        "decided_at TIMESTAMPTZ, closed_at TIMESTAMPTZ, close_cause VARCHAR)"
+    )
+
+
+def test_normalize_entry_origin_buckets_and_fail_closed_unknown() -> None:
+    """Canonical origin normalization separates scanner, operator, adopted, custom, and UNKNOWN."""
+    assert normalize_entry_origin("SCANNER_AUTO") == "SCANNER_AUTO"
+    assert normalize_entry_origin("OWNER_1SHARE_MICRO_LIVE_FIRST_HINT") == "SCANNER_AUTO"
+    assert normalize_entry_origin("OWNER_CONFIDENCE_SCALED_LIVE_FIRST_HINT") == "SCANNER_AUTO"
+    assert normalize_entry_origin("first_hint") == "SCANNER_AUTO"
+    assert normalize_entry_origin("OPERATOR_CONFIRMED") == "OPERATOR_CONFIRMED"
+    assert normalize_entry_origin("tv_half_auto_long") == "OPERATOR_CONFIRMED"
+    assert normalize_entry_origin("OWNER_ADOPTED") == "OWNER_ADOPTED"
+    assert normalize_entry_origin("ADOPTED_EXTERNAL_POSITION") == "OWNER_ADOPTED"
+    assert normalize_entry_origin(None, adopted_external=True) == "OWNER_ADOPTED"
+    assert normalize_entry_origin(None) == "UNKNOWN"
+    assert normalize_entry_origin("") == "UNKNOWN"
+    assert normalize_entry_origin("   ") == "UNKNOWN"
+    assert normalize_entry_origin("K4_EMERGENCY_FLATTEN") == "K4_EMERGENCY_FLATTEN"
+
+
+def test_results_by_origin_multi_origin_pnl_pf_is_bps_and_edge_cases(tmp_path: Path) -> None:
+    """_collect_live_entry_decision_stats & scoreboard separate origins with exact Decimal stats."""
+    manifests = tmp_path / "manifests"
+    live_manifests = tmp_path / "live" / "manifests"
+    manifests.mkdir(parents=True)
+    live_manifests.mkdir(parents=True)
+    live_duck = live_manifests / "paper_lane_live1.duckdb"
+
+    with duckdb.connect(str(live_duck)) as conn:
+        _create_entry_decisions_table(conn)
+        _create_tca_table(conn)
+        conn.execute("ALTER TABLE paper_tca_fills ADD COLUMN entry_client_order_id VARCHAR")
+        conn.executemany(
+            "INSERT INTO paper_entry_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                # SCANNER_AUTO: 1 win (+10.00) + 1 loss (-4.00) -> PnL +6.00, WR 0.5, PF 2.5
+                (
+                    "cid-scan-1",
+                    "NVDA",
+                    "LONG",
+                    "OWNER_1SHARE_MICRO_LIVE_FIRST_HINT",
+                    "OPERATOR_CONFIRMED",
+                    False,
+                    "2026-11-30T14:00:00Z",
+                    "2026-11-30T14:05:00Z",
+                    "PROTECTIVE_STOP",
+                ),
+                (
+                    "cid-scan-2",
+                    "AMD",
+                    "LONG",
+                    "SCANNER_AUTO",
+                    "AUTONOMOUS",
+                    False,
+                    "2026-11-30T14:10:00Z",
+                    "2026-11-30T14:15:00Z",
+                    "PROTECTIVE_STOP",
+                ),
+                # OPERATOR_CONFIRMED: 1 win (+25.00), 0 losses -> WR 1.0, PF None (zero-loss edge)
+                (
+                    "cid-op-1",
+                    "AAPL",
+                    "LONG",
+                    "OPERATOR_CONFIRMED",
+                    "OPERATOR_CONFIRMED",
+                    False,
+                    "2026-11-30T14:20:00Z",
+                    "2026-11-30T14:25:00Z",
+                    "MANUAL_EXIT",
+                ),
+                # OWNER_ADOPTED: 1 loss (-5.50), 0 wins -> WR 0.0, PF 0.0 (zero-win edge)
+                (
+                    "cid-own-1",
+                    "MSFT",
+                    "LONG",
+                    "ADOPTED_EXTERNAL_POSITION",
+                    "OWNER_ADOPTED",
+                    True,
+                    "2026-11-30T14:30:00Z",
+                    "2026-11-30T14:35:00Z",
+                    "PROTECTIVE_STOP",
+                ),
+                # Custom explicit origin with open decision & zero fills -> fail-closed nulls
+                (
+                    "cid-custom-1",
+                    "META",
+                    "LONG",
+                    "CUSTOM_PLAYBOOK",
+                    "OPERATOR_CONFIRMED",
+                    False,
+                    "2026-11-30T14:40:00Z",
+                    None,
+                    None,
+                ),
+                # Missing/NULL origin -> UNKNOWN bucket, fail-closed
+                (
+                    "cid-null-1",
+                    "TSLA",
+                    "LONG",
+                    None,
+                    None,
+                    False,
+                    "2026-11-30T14:45:00Z",
+                    "2026-11-30T14:50:00Z",
+                    "MANUAL_EXIT",
+                ),
+            ],
+        )
+        tca_sql = (
+            "INSERT INTO paper_tca_fills VALUES "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        conn.executemany(
+            tca_sql,
+            [
+                # SCANNER_AUTO trade 1 (NVDA): buy 2 @ 100, sell 2 @ 105 -> +10.00, IS bps: 2.0, 4.0
+                (
+                    "2026-11-30T14:00:05Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-s1-in",
+                    "NVDA",
+                    "BUY",
+                    2.0,
+                    100.0,
+                    1.0,
+                    1.0,
+                    2.0,
+                    2.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-s1-in",
+                    "cid-scan-1",
+                ),
+                (
+                    "2026-11-30T14:04:55Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-s1-out",
+                    "NVDA",
+                    "SELL",
+                    2.0,
+                    105.0,
+                    2.0,
+                    2.0,
+                    4.0,
+                    4.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-s1-out",
+                    "cid-scan-1",
+                ),
+                # SCANNER_AUTO trade 2 (AMD): buy 2 @ 50, sell 2 @ 48 -> -4.00, IS bps: 6.0, 8.0
+                (
+                    "2026-11-30T14:10:05Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-s2-in",
+                    "AMD",
+                    "BUY",
+                    2.0,
+                    50.0,
+                    3.0,
+                    3.0,
+                    6.0,
+                    6.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-s2-in",
+                    "cid-scan-2",
+                ),
+                (
+                    "2026-11-30T14:14:55Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-s2-out",
+                    "AMD",
+                    "SELL",
+                    2.0,
+                    48.0,
+                    4.0,
+                    4.0,
+                    8.0,
+                    8.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-s2-out",
+                    "cid-scan-2",
+                ),
+                # OPERATOR_CONFIRMED (AAPL): buy 5 @ 200, sell 5 @ 205 -> +25.00, IS bps: 1.5, 2.5
+                (
+                    "2026-11-30T14:20:05Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-o1-in",
+                    "AAPL",
+                    "BUY",
+                    5.0,
+                    200.0,
+                    1.0,
+                    0.5,
+                    1.5,
+                    1.5,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-o1-in",
+                    "cid-op-1",
+                ),
+                (
+                    "2026-11-30T14:24:55Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-o1-out",
+                    "AAPL",
+                    "SELL",
+                    5.0,
+                    205.0,
+                    2.0,
+                    0.5,
+                    2.5,
+                    2.5,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-o1-out",
+                    "cid-op-1",
+                ),
+                # OWNER_ADOPTED (MSFT): buy 1 @ 400 (comm 0.50), sell 1 @ 395 -> -5.50, IS: 3.0, 5.0
+                (
+                    "2026-11-30T14:30:05Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-a1-in",
+                    "MSFT",
+                    "BUY",
+                    1.0,
+                    400.0,
+                    1.5,
+                    1.5,
+                    3.0,
+                    3.0,
+                    0.5,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-a1-in",
+                    "cid-own-1",
+                ),
+                (
+                    "2026-11-30T14:34:55Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-a1-out",
+                    "MSFT",
+                    "SELL",
+                    1.0,
+                    395.0,
+                    2.5,
+                    2.5,
+                    5.0,
+                    5.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-a1-out",
+                    "cid-own-1",
+                ),
+                # UNKNOWN (TSLA): buy 1 @ 300, sell 1 @ 303 -> +3.00, IS bps: 10.0, 12.0
+                (
+                    "2026-11-30T14:45:05Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-u1-in",
+                    "TSLA",
+                    "BUY",
+                    1.0,
+                    300.0,
+                    5.0,
+                    5.0,
+                    10.0,
+                    10.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-u1-in",
+                    "cid-null-1",
+                ),
+                (
+                    "2026-11-30T14:49:55Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-u1-out",
+                    "TSLA",
+                    "SELL",
+                    1.0,
+                    303.0,
+                    6.0,
+                    6.0,
+                    12.0,
+                    12.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-u1-out",
+                    "cid-null-1",
+                ),
+            ],
+        )
+
+    stats = _collect_live_entry_decision_stats(live_duck)
+    assert stats["present"] is True
+    assert stats["total_decisions"] == 6
+    assert stats["open_decisions"] == 1
+    assert stats["closed_decisions"] == 5
+    by_origin = stats["results_by_origin"]
+    assert list(by_origin.keys()) == [
+        "SCANNER_AUTO",
+        "OPERATOR_CONFIRMED",
+        "OWNER_ADOPTED",
+        "CUSTOM_PLAYBOOK",
+        "UNKNOWN",
+    ]
+
+    scan = by_origin["SCANNER_AUTO"]
+    assert scan["decisions_count"] == 2
+    assert scan["trade_count"] == 2
+    assert scan["roundtrips"] == 2
+    assert scan["win_count"] == 1
+    assert scan["loss_count"] == 1
+    assert scan["realized_pnl_usd"] == pytest.approx(6.0)
+    assert scan["win_rate"] == pytest.approx(0.5)
+    assert scan["profit_factor"] == pytest.approx(2.5)
+    assert scan["tca_fills_count"] == 4
+    assert scan["mean_is_bps"] == pytest.approx(5.0)
+    assert scan["raw_origins"] == ["OWNER_1SHARE_MICRO_LIVE_FIRST_HINT", "SCANNER_AUTO"]
+
+    op = by_origin["OPERATOR_CONFIRMED"]
+    assert op["decisions_count"] == 1
+    assert op["trade_count"] == 1
+    assert op["realized_pnl_usd"] == pytest.approx(25.0)
+    assert op["win_rate"] == pytest.approx(1.0)
+    assert op["profit_factor"] is None  # zero-loss edge case: never inf / ZeroDivisionError
+    assert op["mean_is_bps"] == pytest.approx(2.0)
+
+    own = by_origin["OWNER_ADOPTED"]
+    assert own["decisions_count"] == 1
+    assert own["trade_count"] == 1
+    assert own["realized_pnl_usd"] == pytest.approx(-5.5)
+    assert own["win_rate"] == pytest.approx(0.0)
+    assert own["profit_factor"] == pytest.approx(0.0)
+    assert own["mean_is_bps"] == pytest.approx(4.0)
+
+    custom = by_origin["CUSTOM_PLAYBOOK"]
+    assert custom["decisions_count"] == 1
+    assert custom["open_decisions"] == 1
+    assert custom["trade_count"] == 0
+    assert custom["realized_pnl_usd"] == pytest.approx(0.0)
+    assert custom["win_rate"] is None
+    assert custom["profit_factor"] is None
+    assert custom["mean_is_bps"] is None
+
+    unk = by_origin["UNKNOWN"]
+    assert unk["decisions_count"] == 1
+    assert unk["raw_origins"] == ["NULL"]
+    assert unk["realized_pnl_usd"] == pytest.approx(3.0)
+    assert unk["profit_factor"] is None
+    assert unk["mean_is_bps"] == pytest.approx(11.0)
+
+    # Verify live lane performance manifest & scoreboard propagate results_by_origin.
+    live_manifest = build_live_lane_performance_manifest(
+        manifests, live_manifest_dir=live_manifests
+    )
+    assert live_manifest["live_summary"]["results_by_origin"] == by_origin
+    assert live_manifest["entry_decision_lifecycle"]["results_by_origin"] == by_origin
+    assert live_manifest["unified_performance_scoreboard"]["live"]["results_by_origin"] == by_origin
+
+    # Direct scoreboard call without live_perf also resolves from sibling live DuckDB.
+    direct_sb = build_unified_performance_scoreboard(manifests)
+    assert direct_sb["live"]["results_by_origin"] == by_origin
+
+
+def test_results_by_origin_empty_and_missing_duckdb_fail_closed(tmp_path: Path) -> None:
+    """Missing DuckDB or empty tables produce empty results_by_origin without errors."""
+    missing = tmp_path / "live" / "manifests" / "paper_lane_live1.duckdb"
+    stats_missing = _collect_live_entry_decision_stats(missing)
+    assert stats_missing["present"] is False
+    assert stats_missing["results_by_origin"] == {}
+
+    missing.parent.mkdir(parents=True)
+    with duckdb.connect(str(missing)) as conn:
+        _create_entry_decisions_table(conn)
+        _create_tca_table(conn)
+
+    stats_empty = _collect_live_entry_decision_stats(missing)
+    assert stats_empty["present"] is True
+    assert stats_empty["total_decisions"] == 0
+    assert stats_empty["results_by_origin"] == {}
+
+    manifests = tmp_path / "manifests"
+    manifests.mkdir(parents=True)
+    sb = build_unified_performance_scoreboard(manifests)
+    assert sb["live"]["results_by_origin"] == {}
+
+
+def test_results_by_origin_window_attribution_without_entry_client_order_id(tmp_path: Path) -> None:
+    """Standard paper_tca_fills (no entry_client_order_id col) attributes via decision window."""
+    live_duck = tmp_path / "paper_lane_live1.duckdb"
+    with duckdb.connect(str(live_duck)) as conn:
+        _create_entry_decisions_table(conn)
+        _create_tca_table(conn)
+        conn.executemany(
+            "INSERT INTO paper_entry_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "cid-w1",
+                    "NVDA",
+                    "LONG",
+                    "OWNER_1SHARE_MICRO_LIVE_FIRST_HINT",
+                    "OPERATOR_CONFIRMED",
+                    False,
+                    "2026-11-30T14:00:00Z",
+                    "2026-11-30T14:10:00Z",
+                    "PROTECTIVE_STOP",
+                ),
+                (
+                    "cid-w2",
+                    "AAPL",
+                    "LONG",
+                    "ADOPTED_EXTERNAL_POSITION",
+                    "OWNER_ADOPTED",
+                    True,
+                    "2026-11-30T14:00:00Z",
+                    "2026-11-30T14:10:00Z",
+                    "MANUAL_EXIT",
+                ),
+            ],
+        )
+        tca_sql = (
+            "INSERT INTO paper_tca_fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        conn.executemany(
+            tca_sql,
+            [
+                (
+                    "2026-11-30T14:01:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "brk-1",
+                    "NVDA",
+                    "BUY",
+                    1.0,
+                    130.0,
+                    1.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-w1-in",
+                ),
+                (
+                    "2026-11-30T14:09:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "brk-2",
+                    "NVDA",
+                    "SELL",
+                    1.0,
+                    134.0,
+                    2.0,
+                    0.0,
+                    3.0,
+                    3.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-w1-out",
+                ),
+                (
+                    "2026-11-30T14:02:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "brk-3",
+                    "AAPL",
+                    "BUY",
+                    2.0,
+                    200.0,
+                    2.0,
+                    0.0,
+                    4.0,
+                    4.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-w2-in",
+                ),
+                (
+                    "2026-11-30T14:08:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "brk-4",
+                    "AAPL",
+                    "SELL",
+                    2.0,
+                    198.0,
+                    2.0,
+                    0.0,
+                    6.0,
+                    6.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-w2-out",
+                ),
+            ],
+        )
+
+    stats = _collect_live_entry_decision_stats(live_duck)
+    by_origin = stats["results_by_origin"]
+    assert by_origin["SCANNER_AUTO"]["realized_pnl_usd"] == pytest.approx(4.0)
+    assert by_origin["SCANNER_AUTO"]["win_rate"] == pytest.approx(1.0)
+    assert by_origin["SCANNER_AUTO"]["profit_factor"] is None
+    assert by_origin["SCANNER_AUTO"]["mean_is_bps"] == pytest.approx(2.0)
+    assert by_origin["OWNER_ADOPTED"]["realized_pnl_usd"] == pytest.approx(-4.0)
+    assert by_origin["OWNER_ADOPTED"]["win_rate"] == pytest.approx(0.0)
+    assert by_origin["OWNER_ADOPTED"]["profit_factor"] == pytest.approx(0.0)
+    assert by_origin["OWNER_ADOPTED"]["mean_is_bps"] == pytest.approx(5.0)

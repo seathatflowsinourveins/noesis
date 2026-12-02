@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import configparser
+import hashlib
 import json
 import re
 import shlex
 import shutil
 import subprocess
 import threading
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 from uuid import UUID
 
+import polars as pl
 import pytest
 from nautilus_trader import model as nm
 from nautilus_trader.adapters.sandbox import (
@@ -22,7 +26,8 @@ from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.common import Environment
 from nautilus_trader.live import InstrumentProvider, LiveNodeBuilder, NodeState
 
-from tier0_sota.live import node_data
+from tier0_sota import sizing
+from tier0_sota.live import node_data, node_pilot, scanner
 from tier0_sota.live.node_data import RecordedBarClient, RecordedFeed
 from tier0_sota.live.node_pilot import (
     backtest_reference,
@@ -234,3 +239,117 @@ def test_schedule_unit_pair_or_scheduler_committed() -> None:
     ).stdout
     assert "python -m tier0_sota.live.node_pilot" in recipe
     assert not re.search(r"fnox|alpaca|ibkr|runner|supervisor", recipe)
+
+
+def test_prewall_bars_fail_closed_on_postwall_timestamp_and_cutoff(tmp_path: Path) -> None:
+    """Any bar timestamp or cutoff beyond 2026-10-15 must fail closed with ValueError."""
+    base_bars = node_pilot.build_deterministic_prewall_fixture_bars(("NVDA",))
+    postwall_ts = int(datetime.fromisoformat("2026-10-16T09:30:00-04:00").timestamp()) * 10**9
+    postwall_row = pl.DataFrame(
+        [
+            {
+                "symbol": "NVDA",
+                "t_ns": postwall_ts,
+                "o": 140.0,
+                "h": 141.0,
+                "l": 139.5,
+                "c": 140.5,
+                "v": 50_000.0,
+            }
+        ]
+    )
+    poisoned = pl.concat([base_bars, postwall_row])
+    with pytest.raises(ValueError, match="Post-wall bar timestamp refused"):
+        node_pilot.enforce_prewall_bars(poisoned)
+
+    boundary_ts = int(datetime.fromisoformat("2026-10-15T19:59:00-04:00").timestamp()) * 10**9
+    boundary_row = pl.DataFrame(
+        [
+            {
+                "symbol": "NVDA",
+                "t_ns": boundary_ts,
+                "o": 140.0,
+                "h": 140.5,
+                "l": 139.8,
+                "c": 140.2,
+                "v": 10_000.0,
+            }
+        ]
+    )
+    with pytest.raises(ValueError, match="Post-wall bar timestamp refused"):
+        node_pilot.enforce_prewall_bars(boundary_row)
+
+    with pytest.raises(ValueError, match="Post-wall cutoff refused"):
+        node_pilot.enforce_prewall_bars(base_bars, prewall_cutoff_iso="2026-10-16")
+
+    with pytest.raises(ValueError, match="Post-wall trading_date refused"):
+        node_pilot.load_prewall_lake_bars(
+            symbols=("NVDA",), lake_root=tmp_path, trading_date="2026-10-16"
+        )
+
+
+def test_prewall_lake_bar_replay_calls_production_scanner_and_sizer_deterministically(
+    tmp_path: Path,
+) -> None:
+    """Lake-bar replay invokes production scanner + sizing.size_entry with session scale."""
+    # 1. Verify parquet partition loading on a synthetic read-only pre-wall SIP partition.
+    lake_root = tmp_path / "sip-lake"
+    part_dir = lake_root / "2026-10-15"
+    part_dir.mkdir(parents=True)
+    fixture_df = node_pilot.build_deterministic_prewall_fixture_bars(("NVDA", "AAPL"))
+    fixture_df.write_parquet(part_dir / "chunk-000.parquet")
+
+    scanner_calls = 0
+    sizer_calls = 0
+    orig_scan = scanner.compute_first_hint_unusual_volume_movers
+    orig_size = sizing.size_entry
+
+    def spy_scan(*args: Any, **kwargs: Any) -> Any:
+        nonlocal scanner_calls
+        scanner_calls += 1
+        return orig_scan(*args, **kwargs)
+
+    def spy_size(*args: Any, **kwargs: Any) -> Any:
+        nonlocal sizer_calls
+        sizer_calls += 1
+        return orig_size(*args, **kwargs)
+
+    out1 = tmp_path / "run1" / "replay.json"
+    out2 = tmp_path / "run2" / "replay.json"
+    with (
+        patch.object(scanner, "compute_first_hint_unusual_volume_movers", spy_scan),
+        patch.object(sizing, "size_entry", spy_size),
+    ):
+        p1, r1 = node_pilot.write_prewall_replay_receipt(
+            out1, symbols=("NVDA", "AAPL"), lake_root=lake_root, trading_date="2026-10-15"
+        )
+        p2, r2 = node_pilot.write_prewall_replay_receipt(
+            out2, symbols=("NVDA", "AAPL"), lake_root=lake_root, trading_date="2026-10-15"
+        )
+
+    assert scanner_calls == 2
+    assert sizer_calls >= 4  # at least 2 runs x 2 sessions (RTH & PRE_MARKET)
+    assert r1["schema_version"] == node_pilot.SIM_E2E_REPLAY_SCHEMA_VERSION
+    assert r1["prewall_cutoff_date"] == "2026-10-15"
+    assert r1["sandbox_only"] is True
+    assert r1["live_execution_enabled"] is False
+    assert r1["bar_provenance"]["source"] == "sip_parquet_lake"
+    assert r1["bar_provenance"]["zero_postwall_data"] is True
+    assert r1["scanner_candidates_count"] >= 1
+    assert r1["session_scale_verified"] is True
+    assert r1["scan_release_digest_match"] is True
+    lead = r1["sized_candidates"][0]
+    assert lead["sessions"]["RTH"]["shadow_qty"] > 1
+    assert lead["sessions"]["RTH"]["stage_capped_qty"] == 1
+    assert lead["sessions"]["PRE_MARKET"]["session_scale"] == pytest.approx(0.6)
+    assert lead["sessions"]["PRE_MARKET"]["qty"] < lead["sessions"]["RTH"]["qty"]
+    assert lead["sessions"]["RTH"]["replay_matches"] is True
+
+    # Byte-for-byte determinism and sibling .sha256 check.
+    assert r1["replay_sha256"] == r2["replay_sha256"]
+    assert r1["file_sha256"] == r2["file_sha256"]
+    assert p1.read_bytes() == p2.read_bytes()
+    actual_sha = hashlib.sha256(p1.read_bytes()).hexdigest()
+    assert actual_sha == r1["file_sha256"]
+    sha_sidecar = p1.with_name(f"{p1.name}.sha256").read_text(encoding="utf-8").strip()
+    assert sha_sidecar == f"{actual_sha}  {p1.name}"

@@ -34,7 +34,9 @@ from tier0_sota.live.compounding_feedback import atomic_write_text
 from tier0_sota.live.paper_farm import (
     _NY_TZ,
     ALPACA_LANE_PROFILES,
+    CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX,
     IBKR_PAPER_ACCOUNT,
+    MICRO_LIVE_ORIGIN_PREFIX,
     _duckdb_filename,
     daily_fuse_tripped,
     default_manifest_dir,
@@ -3536,36 +3538,323 @@ def _resolve_live_manifest_file(
     return manifest_dir.parent / "live" / "manifests" / filename
 
 
-def _collect_live_entry_decision_stats(live_duck: Path) -> dict[str, Any]:
-    """Read entry decision lifecycle & close_cause breakdown from live DuckDB read-only."""
-    out: dict[str, Any] = {
-        "present": live_duck.is_file(),
-        "total_decisions": 0,
-        "open_decisions": 0,
-        "closed_decisions": 0,
-        "close_causes": {},
-        "entry_authorities": {},
+_CANONICAL_ORIGIN_ORDER: tuple[str, ...] = (
+    "SCANNER_AUTO",
+    "OPERATOR_CONFIRMED",
+    "OWNER_ADOPTED",
+)
+_OWNER_ADOPTED_ORIGINS: frozenset[str] = frozenset(
+    {
+        "OWNER_ADOPTED",
+        "ADOPTED_EXTERNAL_POSITION",
+        "ADOPTED_EXTERNAL",
+        "OWNER_LINEAGE",
     }
-    if not live_duck.is_file():
-        return out
-    with open_bounded_duckdb(live_duck, read_only=True) as conn:
-        tables = {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
-        if "paper_entry_decisions" not in tables:
-            return out
+)
+_SCANNER_AUTO_ORIGINS: frozenset[str] = frozenset(
+    {
+        "SCANNER_AUTO",
+        "AUTO_ENTRY",
+        "FIRST_HINT",
+        "DIRECT_SHORT_ETB",
+        "CONVICTION_LEVERAGED_ENTRY",
+    }
+)
+
+
+def normalize_entry_origin(
+    origin: str | None,
+    *,
+    adopted_external: bool = False,
+) -> str:
+    """Normalize raw entry origins into canonical attribution buckets (fail-closed to UNKNOWN)."""
+    if adopted_external:
+        return "OWNER_ADOPTED"
+    raw = str(origin or "").strip().upper()
+    if not raw:
+        return "UNKNOWN"
+    if raw in _OWNER_ADOPTED_ORIGINS or raw.startswith(("OWNER_ADOPTED_", "ADOPTED_")):
+        return "OWNER_ADOPTED"
+    if raw in _SCANNER_AUTO_ORIGINS or raw.startswith(
+        (
+            "SCANNER_",
+            MICRO_LIVE_ORIGIN_PREFIX,
+            CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX,
+            "INVERSE_HEDGE_",
+            "CONVICTION_INVERSE_HEDGE",
+        )
+    ):
+        return "SCANNER_AUTO"
+    if raw == "OPERATOR_CONFIRMED" or raw.startswith(
+        ("OPERATOR_", "TV_HALF_AUTO", "TV_ALERT", "TV_PRESET", "MANUAL_")
+    ):
+        return "OPERATOR_CONFIRMED"
+    return raw
+
+
+def _parse_ts_utc(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _origin_sort_key(bucket: str) -> tuple[int, str]:
+    if bucket in _CANONICAL_ORIGIN_ORDER:
+        return (0, str(_CANONICAL_ORIGIN_ORDER.index(bucket)))
+    if bucket == "UNKNOWN":
+        return (2, bucket)
+    return (1, bucket)
+
+
+def _compute_origin_attributed_results(
+    decisions: Sequence[Mapping[str, Any]],
+    fills: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Aggregate per-origin decision counts, exact Decimal FIFO PnL, win rate, PF, and IS bps."""
+    buckets: dict[str, dict[str, Any]] = {}
+
+    def _bucket(name: str) -> dict[str, Any]:
+        return buckets.setdefault(
+            name,
+            {
+                "raw_origins": set(),
+                "decisions_count": 0,
+                "open_decisions": 0,
+                "closed_decisions": 0,
+                "roundtrips": 0,
+                "win_count": 0,
+                "loss_count": 0,
+                "_pnl": _DEC_ZERO,
+                "_gross_win": _DEC_ZERO,
+                "_gross_loss": _DEC_ZERO,
+                "_is_bps": [],
+            },
+        )
+
+    by_cid: dict[str, str] = {}
+    by_symbol: dict[str, list[tuple[datetime | None, datetime | None, str, str]]] = {}
+
+    for dec in decisions:
+        raw_origin_val = dec.get("origin")
+        raw_token = str(raw_origin_val or "").strip().upper() or "NULL"
+        adopted = bool(dec.get("adopted_external") is True)
+        bucket_name = normalize_entry_origin(
+            str(raw_origin_val) if raw_origin_val is not None else None,
+            adopted_external=adopted,
+        )
+        rec = _bucket(bucket_name)
+        rec["raw_origins"].add(raw_token)
+        rec["decisions_count"] += 1
+        if dec.get("closed_at") is None:
+            rec["open_decisions"] += 1
+        else:
+            rec["closed_decisions"] += 1
+
+        cid = str(dec.get("client_order_id") or "").strip()
+        if cid:
+            by_cid[cid] = bucket_name
+        sym = str(dec.get("symbol") or "").strip().upper()
+        if sym:
+            side_norm = str(dec.get("side") or "").strip().upper()
+            by_symbol.setdefault(sym, []).append(
+                (
+                    _parse_ts_utc(dec.get("decided_at")),
+                    _parse_ts_utc(dec.get("closed_at")),
+                    side_norm,
+                    bucket_name,
+                )
+            )
+
+    epoch_min = datetime.min.replace(tzinfo=UTC)
+    for sym_rows in by_symbol.values():
+        sym_rows.sort(key=lambda item: item[0] or epoch_min)
+
+    def _explicit_fill_origin(fill: Mapping[str, Any]) -> str | None:
+        direct_origin = fill.get("origin")
+        if isinstance(direct_origin, str) and direct_origin.strip():
+            return normalize_entry_origin(direct_origin)
+        for key in ("entry_client_order_id", "client_order_id", "broker_order_id"):
+            cid_val = str(fill.get(key) or "").strip()
+            if cid_val and cid_val in by_cid:
+                return by_cid[cid_val]
+        return None
+
+    def _window_fill_origin(symbol: str, signed_side: int, fill_ts: datetime | None) -> str:
+        candidates = by_symbol.get(symbol)
+        if not candidates:
+            return "UNKNOWN"
+        want_side = "LONG" if signed_side == 1 else "SHORT"
+        matched_same_side: list[tuple[datetime, str]] = []
+        matched_any_side: list[tuple[datetime, str]] = []
+        for dec_ts, close_ts, dec_side, bucket_name in candidates:
+            if fill_ts is not None:
+                if dec_ts is not None and fill_ts < dec_ts:
+                    continue
+                if close_ts is not None and fill_ts > close_ts:
+                    continue
+            sort_ts = dec_ts or epoch_min
+            matched_any_side.append((sort_ts, bucket_name))
+            if dec_side == want_side or not dec_side:
+                matched_same_side.append((sort_ts, bucket_name))
+        if matched_same_side:
+            matched_same_side.sort(key=lambda item: item[0])
+            return matched_same_side[-1][1]
+        if matched_any_side:
+            matched_any_side.sort(key=lambda item: item[0])
+            return matched_any_side[-1][1]
+        distinct_buckets = {item[3] for item in candidates}
+        if len(distinct_buckets) == 1:
+            return next(iter(distinct_buckets))
+        return "UNKNOWN"
+
+    ordered_fills = sorted(
+        enumerate(fills),
+        key=lambda pair: (str(pair[1].get("ts_utc") or ""), pair[0]),
+    )
+    open_lots: dict[tuple[str, str], deque[list[Any]]] = {}
+
+    for _idx, fill in ordered_fills:
+        symbol = str(fill.get("symbol") or "").strip().upper()
+        side = str(fill.get("side") or "").strip().upper()
+        if not symbol or (side not in _FIFO_BUY_SIDES and side not in _FIFO_SELL_SIDES):
+            continue
+        qty = _to_dec(fill.get("filled_qty"))
+        price = _to_dec(fill.get("fill_price"))
+        if qty <= _DEC_ZERO or price <= _DEC_ZERO:
+            continue
+
+        account = str(fill.get("account") or "").strip().upper()
+        signed_side = 1 if side in _FIFO_BUY_SIDES else -1
+        total_fee = _to_dec(fill.get("commission_usd")) + _to_dec(fill.get("borrow_fee_usd"))
+        fee_per_unit = total_fee / qty
+        fill_ts = _parse_ts_utc(fill.get("ts_utc"))
+        explicit_origin = _explicit_fill_origin(fill)
+
+        dq = open_lots.setdefault((account, symbol), deque())
+        rem_qty = qty
+        matched_pnl_by_origin: dict[str, Decimal] = {}
+
+        while rem_qty > _DEC_ZERO and dq and dq[0][0] != signed_side:
+            lot = dq[0]
+            lot_side = int(lot[0])
+            lot_qty: Decimal = lot[1]
+            lot_price: Decimal = lot[2]
+            lot_fee_per_unit: Decimal = lot[3]
+            lot_origin: str = str(lot[4])
+            slice_qty = rem_qty if rem_qty <= lot_qty else lot_qty
+            gross_slice = (
+                (price - lot_price) * slice_qty
+                if lot_side == 1
+                else (lot_price - price) * slice_qty
+            )
+            fee_slice = (lot_fee_per_unit + fee_per_unit) * slice_qty
+            slice_pnl = gross_slice - fee_slice
+            matched_pnl_by_origin[lot_origin] = (
+                matched_pnl_by_origin.get(lot_origin, _DEC_ZERO) + slice_pnl
+            )
+            rem_qty -= slice_qty
+            if lot_qty - slice_qty <= _DEC_ZERO:
+                dq.popleft()
+            else:
+                lot[1] = lot_qty - slice_qty
+
+        for lot_origin, origin_pnl in matched_pnl_by_origin.items():
+            rec = _bucket(lot_origin)
+            rec["roundtrips"] += 1
+            rec["_pnl"] += origin_pnl
+            if origin_pnl > _DEC_ZERO:
+                rec["win_count"] += 1
+                rec["_gross_win"] += origin_pnl
+            elif origin_pnl < _DEC_ZERO:
+                rec["loss_count"] += 1
+                rec["_gross_loss"] += abs(origin_pnl)
+
+        open_origin: str | None = None
+        if rem_qty > _DEC_ZERO:
+            open_origin = explicit_origin or _window_fill_origin(symbol, signed_side, fill_ts)
+            dq.append([signed_side, rem_qty, price, fee_per_unit, open_origin])
+
+        is_raw = fill.get("implementation_shortfall_bps")
+        if is_raw is None:
+            is_raw = fill.get("is_bps")
+        if is_raw is not None:
+            if explicit_origin is not None:
+                is_origin = explicit_origin
+            elif len(matched_pnl_by_origin) == 1:
+                is_origin = next(iter(matched_pnl_by_origin))
+            elif open_origin is not None:
+                is_origin = open_origin
+            else:
+                is_origin = "UNKNOWN"
+            _bucket(is_origin)["_is_bps"].append(_to_dec(is_raw))
+
+    results: dict[str, dict[str, Any]] = {}
+    for bucket_name in sorted(buckets, key=_origin_sort_key):
+        rec = buckets[bucket_name]
+        rts = int(rec["roundtrips"])
+        wins = int(rec["win_count"])
+        losses = int(rec["loss_count"])
+        gross_win: Decimal = rec["_gross_win"]
+        gross_loss: Decimal = rec["_gross_loss"]
+        is_vals: list[Decimal] = rec["_is_bps"]
+        results[bucket_name] = {
+            "origin": bucket_name,
+            "raw_origins": sorted(rec["raw_origins"]),
+            "decisions_count": int(rec["decisions_count"]),
+            "open_decisions": int(rec["open_decisions"]),
+            "closed_decisions": int(rec["closed_decisions"]),
+            "trade_count": rts,
+            "roundtrips": rts,
+            "win_count": wins,
+            "loss_count": losses,
+            "realized_pnl_usd": round(float(rec["_pnl"]), 2),
+            "win_rate": round(wins / rts, 6) if rts > 0 else None,
+            "profit_factor": (
+                round(float(gross_win / gross_loss), 4) if gross_loss > _DEC_ZERO else None
+            ),
+            "tca_fills_count": len(is_vals),
+            "mean_is_bps": round(float(_mean_decimal(is_vals)), 6) if is_vals else None,
+        }
+    return results
+
+
+def _read_entry_decision_stats_from_conn(
+    conn: duckdb.DuckDBPyConnection,
+    out: dict[str, Any],
+) -> None:
+    tables = {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
+    decision_rows: list[dict[str, Any]] = []
+    if "paper_entry_decisions" in tables:
         cols = {
             row[1] for row in conn.execute("PRAGMA table_info('paper_entry_decisions')").fetchall()
         }
-        cnt_row = conn.execute(
-            "SELECT COUNT(*), "
-            "SUM(CASE WHEN closed_at IS NULL THEN 1 ELSE 0 END), "
-            "SUM(CASE WHEN closed_at IS NOT NULL THEN 1 ELSE 0 END) "
-            "FROM paper_entry_decisions"
-        ).fetchone()
-        if cnt_row:
-            out["total_decisions"] = int(cnt_row[0] or 0)
-            out["open_decisions"] = int(cnt_row[1] or 0)
-            out["closed_decisions"] = int(cnt_row[2] or 0)
-        if "close_cause" in cols:
+        has_closed_at = "closed_at" in cols
+        if has_closed_at:
+            cnt_row = conn.execute(
+                "SELECT COUNT(*), "
+                "SUM(CASE WHEN closed_at IS NULL THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN closed_at IS NOT NULL THEN 1 ELSE 0 END) "
+                "FROM paper_entry_decisions"
+            ).fetchone()
+            if cnt_row:
+                out["total_decisions"] = int(cnt_row[0] or 0)
+                out["open_decisions"] = int(cnt_row[1] or 0)
+                out["closed_decisions"] = int(cnt_row[2] or 0)
+        else:
+            cnt_row = conn.execute("SELECT COUNT(*) FROM paper_entry_decisions").fetchone()
+            if cnt_row:
+                out["total_decisions"] = int(cnt_row[0] or 0)
+                out["open_decisions"] = int(cnt_row[0] or 0)
+        if "close_cause" in cols and has_closed_at:
             causes: dict[str, int] = {}
             for raw_c, n in conn.execute(
                 "SELECT coalesce(close_cause, 'NULL'), COUNT(*) "
@@ -3582,6 +3871,63 @@ def _collect_live_entry_decision_stats(live_duck: Path) -> dict[str, Any]:
             ).fetchall():
                 auths[str(raw_a)] = int(n or 0)
             out["entry_authorities"] = auths
+        if "origin" in cols:
+            raw_origins: dict[str, int] = {}
+            for raw_o, n in conn.execute(
+                "SELECT coalesce(nullif(trim(origin), ''), 'NULL'), COUNT(*) "
+                "FROM paper_entry_decisions GROUP BY 1 ORDER BY 2 DESC, 1 ASC"
+            ).fetchall():
+                raw_origins[str(raw_o)] = int(n or 0)
+            out["raw_origins"] = raw_origins
+
+        dec_cursor = conn.execute("SELECT * FROM paper_entry_decisions")
+        dec_names = [desc[0] for desc in (dec_cursor.description or ())]
+        for row in dec_cursor.fetchall():
+            decision_rows.append(dict(zip(dec_names, row, strict=True)))
+
+    fill_rows: list[dict[str, Any]] = []
+    if "paper_tca_fills" in tables:
+        fill_cursor = conn.execute("SELECT * FROM paper_tca_fills")
+        fill_names = [desc[0] for desc in (fill_cursor.description or ())]
+        for row in fill_cursor.fetchall():
+            fill_rows.append(dict(zip(fill_names, row, strict=True)))
+
+    if decision_rows or fill_rows:
+        out["results_by_origin"] = _compute_origin_attributed_results(decision_rows, fill_rows)
+
+
+def _collect_live_entry_decision_stats(live_duck: Path) -> dict[str, Any]:
+    """Read entry decision lifecycle, close_cause & results_by_origin from live DuckDB read-only."""
+    out: dict[str, Any] = {
+        "present": live_duck.is_file(),
+        "total_decisions": 0,
+        "open_decisions": 0,
+        "closed_decisions": 0,
+        "close_causes": {},
+        "entry_authorities": {},
+        "raw_origins": {},
+        "results_by_origin": {},
+    }
+    if not live_duck.is_file():
+        return out
+    try:
+        with open_bounded_duckdb(live_duck, read_only=True) as conn:
+            _read_entry_decision_stats_from_conn(conn, out)
+        return out
+    except (OSError, duckdb.Error):
+        pass
+    tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".duckdb", delete=False) as tf:
+            tmp = Path(tf.name)
+        shutil.copy2(live_duck, tmp)
+        with open_bounded_duckdb(tmp, read_only=True) as conn:
+            _read_entry_decision_stats_from_conn(conn, out)
+    except (OSError, duckdb.Error):
+        pass
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
     return out
 
 
@@ -3617,6 +3963,15 @@ def build_unified_performance_scoreboard(
     ibkr_doc = _read_json_safe(manifest_dir / "ibkr_du_4002_live_automation_status.json")
 
     lp = dict(live_perf) if isinstance(live_perf, Mapping) else {}
+    if isinstance(lp.get("results_by_origin"), Mapping):
+        live_results_by_origin: dict[str, Any] = dict(lp["results_by_origin"])
+    else:
+        live_duck = _resolve_live_lane_duckdb_path(manifest_dir)
+        live_results_by_origin = (
+            _collect_live_entry_decision_stats(live_duck)["results_by_origin"]
+            if live_duck.is_file()
+            else {}
+        )
     live_sec = {
         "present": bool(lp.get("present") or live_t1),
         "account": "ALPACA_LIVE1",
@@ -3632,6 +3987,7 @@ def build_unified_performance_scoreboard(
         "profit_factor": lp.get("profit_factor"),
         "tca_fills_count": lp.get("tca_fills_count"),
         "mean_is_bps": lp.get("mean_is_bps"),
+        "results_by_origin": live_results_by_origin,
         "unprotected_shares_count": lp.get("unprotected_shares_count"),
         "all_shares_protected": lp.get("all_shares_protected"),
         "broker_ratelimit_limit": lp.get("broker_ratelimit_limit"),
@@ -3867,6 +4223,7 @@ def build_live_lane_performance_manifest(
         "profit_factor": live_fifo.get("profit_factor"),
         "tca_fills_count": live_fifo.get("tca_fills_count"),
         "mean_is_bps": live_fifo.get("mean_is_bps"),
+        "results_by_origin": decision_stats["results_by_origin"],
         "unprotected_shares_count": live_cov.get("unprotected_shares_count"),
         "all_shares_protected": live_cov.get("all_shares_protected"),
         "broker_ratelimit_limit": broker_limit,

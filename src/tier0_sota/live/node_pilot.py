@@ -4,11 +4,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
+import math
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
+import polars as pl
 from nautilus_trader import model as nm
 from nautilus_trader.adapters.sandbox import (
     SandboxExecutionClientConfig,
@@ -19,12 +27,26 @@ from nautilus_trader.common import Cache, Environment, LoggerConfig, LogLevel
 from nautilus_trader.live import LiveNode, NodeState
 from nautilus_trader.trading import Strategy
 
+from tier0_sota import conviction as conv
+from tier0_sota import discovery as disc
+from tier0_sota import engine as eng
+from tier0_sota import risk, sizing
 from tier0_sota.engine import build_sota_venue_config
-from tier0_sota.live.compounding_feedback import atomic_write_json
+from tier0_sota.live import scanner
+from tier0_sota.live.compounding_feedback import atomic_write_json, atomic_write_text
 from tier0_sota.live.node_data import RecordedBarFactory, RecordedFeed, ReplayConfig
 from tier0_sota.provenance import compute_canonical_sha256
+from tier0_sota.release_digest import release_code_digest
 
 DEFAULT_RECEIPT_DIR = Path("/mnt/z/sota-data/manifests/node_pilot")
+DEFAULT_SIP_LAKE_ROOT = Path("/mnt/z/sota-data/prewall-lake/alpaca-sip/raw/bars-1min")
+PREWALL_CUTOFF_DATE: date = conv.PREWALL_CUTOFF_DATE
+PREWALL_CUTOFF_ISO: str = conv.PREWALL_CUTOFF_ISO
+PREWALL_CUTOFF_UTC_NS: int = conv.PREWALL_CUTOFF_UTC_NS
+SIM_E2E_REPLAY_SCHEMA_VERSION = "tier0.sim-e2e-lake-bar-replay.v1"
+_REQUIRED_BAR_COLUMNS: tuple[str, ...] = ("symbol", "t_ns", "o", "h", "l", "c", "v")
+_DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_NY_TZ = ZoneInfo("America/New_York")
 _LOGGING = LoggerConfig(stdout_level=LogLevel.ERROR)
 _DATA_ID = nm.ClientId("RECORDED")
 
@@ -246,7 +268,707 @@ def write_session(receipt_dir: Path = DEFAULT_RECEIPT_DIR) -> Path:
     return path
 
 
+def _cutoff_utc_ns(cutoff_date: date) -> int:
+    return (
+        int(
+            datetime(
+                cutoff_date.year,
+                cutoff_date.month,
+                cutoff_date.day,
+                23,
+                59,
+                59,
+                tzinfo=UTC,
+            ).timestamp()
+        )
+        * 1_000_000_000
+        + 999_999_999
+    )
+
+
+def _validate_prewall_cutoff_iso(prewall_cutoff_iso: str) -> tuple[date, int]:
+    try:
+        cutoff_date = date.fromisoformat(str(prewall_cutoff_iso).strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid prewall_cutoff_iso: {prewall_cutoff_iso!r}") from exc
+    if cutoff_date > PREWALL_CUTOFF_DATE:
+        raise ValueError(
+            f"Post-wall cutoff refused: {cutoff_date.isoformat()} > {PREWALL_CUTOFF_ISO}"
+        )
+    return cutoff_date, _cutoff_utc_ns(cutoff_date)
+
+
+def enforce_prewall_bars(
+    bars: pl.DataFrame,
+    *,
+    prewall_cutoff_iso: str = PREWALL_CUTOFF_ISO,
+) -> dict[str, Any]:
+    """Fail-closed pre-wall bar wall check (<= 2026-10-15) and canonical digest."""
+    cutoff_date, cutoff_ns = _validate_prewall_cutoff_iso(prewall_cutoff_iso)
+    if bars.is_empty():
+        raise ValueError("Pre-wall replay bars must be non-empty")
+    missing = [col for col in _REQUIRED_BAR_COLUMNS if col not in bars.columns]
+    if missing:
+        raise ValueError(f"Pre-wall replay bars missing required columns: {missing}")
+
+    for col in _REQUIRED_BAR_COLUMNS:
+        if bars[col].null_count() > 0:
+            raise ValueError(f"Pre-wall replay bars contain nulls in column {col!r}")
+
+    ordered = bars.select(list(_REQUIRED_BAR_COLUMNS)).sort(["symbol", "t_ns"])
+    min_ts_raw = ordered["t_ns"].min()
+    max_ts_raw = ordered["t_ns"].max()
+    if not isinstance(min_ts_raw, int) or not isinstance(max_ts_raw, int):
+        raise ValueError(
+            f"Non-integer bar timestamps refused: min={min_ts_raw!r}, max={max_ts_raw!r}"
+        )
+    min_ts = min_ts_raw
+    max_ts = max_ts_raw
+    max_close_ts = max_ts + disc.BAR_DURATION_NS
+    if min_ts <= 0:
+        raise ValueError(f"Non-positive bar timestamp refused: {min_ts}")
+    if max_ts > cutoff_ns or max_close_ts > cutoff_ns:
+        max_iso = datetime.fromtimestamp(max_close_ts / 1_000_000_000, UTC).isoformat()
+        raise ValueError(
+            f"Post-wall bar timestamp refused: close={max_iso} ({max_close_ts}) > "
+            f"{cutoff_date.isoformat()} ({cutoff_ns})"
+        )
+
+    for ts_val in (min_ts, max_ts):
+        et_date = datetime.fromtimestamp(ts_val / 1_000_000_000, UTC).astimezone(_NY_TZ).date()
+        if et_date > cutoff_date:
+            raise ValueError(
+                f"Post-wall ET bar date refused: {et_date.isoformat()} > {cutoff_date.isoformat()}"
+            )
+        close_et = (
+            datetime.fromtimestamp((ts_val + disc.BAR_DURATION_NS) / 1_000_000_000, UTC)
+            .astimezone(_NY_TZ)
+            .date()
+        )
+        if close_et > cutoff_date:
+            raise ValueError(
+                f"Post-wall ET bar close date refused: {close_et.isoformat()} > "
+                f"{cutoff_date.isoformat()}"
+            )
+
+    ohlc_ok = ordered.select(
+        pl.all_horizontal(
+            [
+                pl.col(k).cast(pl.Float64).is_finite() & (pl.col(k).cast(pl.Float64) > 0.0)
+                for k in ("o", "h", "l", "c")
+            ]
+        ).all()
+        & (ordered["h"].cast(pl.Float64) >= ordered["l"].cast(pl.Float64)).all()
+        & (ordered["v"].cast(pl.Float64).is_finite() & (ordered["v"].cast(pl.Float64) >= 0.0)).all()
+    ).item()
+    if not ohlc_ok:
+        raise ValueError("Pre-wall replay bars contain invalid OHLCV values")
+
+    canonical_rows = [
+        [
+            str(sym).strip().upper(),
+            int(t_ns),
+            round(float(o), 6),
+            round(float(h), 6),
+            round(float(lo), 6),
+            round(float(c), 6),
+            round(float(v), 6),
+        ]
+        for sym, t_ns, o, h, lo, c, v in ordered.iter_rows()
+    ]
+    symbols = sorted({row[0] for row in canonical_rows})
+    return {
+        "prewall_cutoff_date": cutoff_date.isoformat(),
+        "prewall_cutoff_utc_ns": cutoff_ns,
+        "bars_count": len(canonical_rows),
+        "symbols": symbols,
+        "first_bar_open_ns": min_ts,
+        "last_bar_open_ns": max_ts,
+        "max_bar_open_utc": datetime.fromtimestamp(max_ts / 1_000_000_000, UTC).isoformat(),
+        "zero_postwall_data": True,
+        "bars_sha256": compute_canonical_sha256(canonical_rows),
+    }
+
+
+def build_deterministic_prewall_fixture_bars(
+    symbols: Sequence[str] = ("NVDA", "AAPL"),
+) -> pl.DataFrame:
+    """Deterministic strictly pre-wall (2026-10-14..2026-10-15) 1m bars for offline/CI replay."""
+    clean_syms = [str(s).strip().upper() for s in symbols if str(s).strip()]
+    if not clean_syms:
+        clean_syms = ["NVDA", "AAPL"]
+    rows: list[dict[str, Any]] = []
+    for sym_idx, sym in enumerate(clean_syms):
+        base_px = 125.0 + sym_idx * 45.0
+        rth_d1 = datetime.fromisoformat("2026-10-14T09:30:00-04:00")
+        for idx in range(120):
+            ts_ns = int(rth_d1.timestamp() + idx * 60) * 1_000_000_000
+            px = base_px + idx * 0.004
+            rows.append(
+                {
+                    "symbol": sym,
+                    "t_ns": ts_ns,
+                    "o": round(px, 4),
+                    "h": round(px + 0.14, 4),
+                    "l": round(px - 0.12, 4),
+                    "c": round(px + 0.02, 4),
+                    "v": 20_000.0,
+                }
+            )
+        pm_d2 = datetime.fromisoformat("2026-10-15T08:00:00-04:00")
+        for idx in range(90):
+            ts_ns = int(pm_d2.timestamp() + idx * 60) * 1_000_000_000
+            if idx < 45:
+                px = base_px + 0.50 + idx * 0.01
+                vol = 18_000.0
+                c_off = 0.02
+            elif idx == 45:
+                px = base_px + 1.00
+                vol = 240_000.0
+                c_off = 0.45
+            else:
+                px = base_px + 1.45 + (idx - 46) * 0.015
+                vol = 48_000.0
+                c_off = 0.03
+            rows.append(
+                {
+                    "symbol": sym,
+                    "t_ns": ts_ns,
+                    "o": round(px, 4),
+                    "h": round(px + max(0.20, c_off + 0.12), 4),
+                    "l": round(px - 0.10, 4),
+                    "c": round(px + c_off, 4),
+                    "v": vol,
+                }
+            )
+        rth_d2 = datetime.fromisoformat("2026-10-15T09:30:00-04:00")
+        for idx in range(90):
+            ts_ns = int(rth_d2.timestamp() + idx * 60) * 1_000_000_000
+            if idx < 45:
+                px = base_px + 2.20 + idx * 0.02
+                vol = 45_000.0
+                c_off = 0.03
+            elif idx == 45:
+                px = base_px + 3.10
+                vol = 580_000.0
+                c_off = 0.65
+            else:
+                px = base_px + 3.75 + (idx - 46) * 0.01
+                vol = 140_000.0
+                c_off = 0.02
+            rows.append(
+                {
+                    "symbol": sym,
+                    "t_ns": ts_ns,
+                    "o": round(px, 4),
+                    "h": round(px + max(0.22, c_off + 0.14), 4),
+                    "l": round(px - 0.10, 4),
+                    "c": round(px + c_off, 4),
+                    "v": vol,
+                }
+            )
+    return pl.DataFrame(rows)
+
+
+def load_prewall_lake_bars(
+    *,
+    symbols: Sequence[str] = ("NVDA", "AAPL"),
+    lake_root: Path | None = None,
+    trading_date: str | None = None,
+    fixture_bars: pl.DataFrame | None = None,
+    prewall_cutoff_iso: str = PREWALL_CUTOFF_ISO,
+) -> tuple[pl.DataFrame, dict[str, Any]]:
+    """Load strictly pre-wall 1m bars from read-only SIP parquet or deterministic fixture."""
+    cutoff_date, _ = _validate_prewall_cutoff_iso(prewall_cutoff_iso)
+    clean_syms = sorted({str(s).strip().upper() for s in symbols if str(s).strip()})
+    if not clean_syms:
+        raise ValueError("symbols must be non-empty")
+
+    if fixture_bars is not None:
+        prov = enforce_prewall_bars(fixture_bars, prewall_cutoff_iso=prewall_cutoff_iso)
+        ordered = fixture_bars.select(list(_REQUIRED_BAR_COLUMNS)).sort(["symbol", "t_ns"])
+        return ordered, {"source": "fixture_bars", **prov}
+
+    if trading_date is not None:
+        req_day = date.fromisoformat(trading_date)
+        if req_day > cutoff_date:
+            raise ValueError(
+                f"Post-wall trading_date refused: {req_day.isoformat()} > {cutoff_date.isoformat()}"
+            )
+
+    eff_root = DEFAULT_SIP_LAKE_ROOT if lake_root is None else Path(lake_root)
+    if eff_root.is_dir():
+        candidates: list[Path] = []
+        if trading_date is not None:
+            part_dir = eff_root / trading_date
+            if not part_dir.is_dir() or part_dir.is_symlink():
+                raise FileNotFoundError(f"Pre-wall SIP partition missing or invalid: {part_dir}")
+            candidates = [part_dir]
+        else:
+            for child in eff_root.iterdir():
+                if (
+                    _DATE_DIR_RE.fullmatch(child.name)
+                    and child.is_dir()
+                    and not child.is_symlink()
+                    and date.fromisoformat(child.name) <= cutoff_date
+                ):
+                    candidates.append(child)
+            candidates.sort(key=lambda p: p.name, reverse=True)
+
+        for part_dir in candidates:
+            pq_files = sorted(part_dir.glob("*.parquet"))
+            if not pq_files:
+                continue
+            frames: list[pl.DataFrame] = []
+            file_hashes: dict[str, str] = {}
+            for pq_path in pq_files:
+                if not pq_path.is_file() or pq_path.is_symlink():
+                    raise ValueError(f"Non-regular or symlink parquet refused: {pq_path}")
+                raw_bytes = pq_path.read_bytes()
+                sub = pl.read_parquet(
+                    raw_bytes,
+                    columns=list(_REQUIRED_BAR_COLUMNS),
+                    parallel="none",
+                ).filter(pl.col("symbol").is_in(clean_syms))
+                if not sub.is_empty():
+                    file_hashes[pq_path.name] = hashlib.sha256(raw_bytes).hexdigest()
+                    frames.append(sub)
+            if frames:
+                combined = pl.concat(frames).sort(["symbol", "t_ns"])
+                _, cutoff_ns = _validate_prewall_cutoff_iso(prewall_cutoff_iso)
+                raw_max_open = combined["t_ns"].max()
+                if not isinstance(raw_max_open, int):
+                    raise ValueError(f"Non-integer bar open timestamp in {part_dir.name}")
+                if raw_max_open > cutoff_ns:
+                    raise ValueError(
+                        f"Post-wall bar open timestamp in partition {part_dir.name}: "
+                        f"{raw_max_open} > {cutoff_ns}"
+                    )
+                if part_dir.name == cutoff_date.isoformat():
+                    # Exclude only the 19:59 ET bar whose close lands at 00:00:00Z next day.
+                    combined = combined.filter((pl.col("t_ns") + disc.BAR_DURATION_NS) <= cutoff_ns)
+                prov = enforce_prewall_bars(combined, prewall_cutoff_iso=prewall_cutoff_iso)
+                return combined, {
+                    "source": "sip_parquet_lake",
+                    "partition_date": part_dir.name,
+                    "parquet_files_sha256": file_hashes,
+                    **prov,
+                }
+        if trading_date is not None:
+            raise ValueError(f"No bars found for symbols={clean_syms} in partition {trading_date}")
+
+    fallback_df = build_deterministic_prewall_fixture_bars(clean_syms)
+    prov = enforce_prewall_bars(fallback_df, prewall_cutoff_iso=prewall_cutoff_iso)
+    return fallback_df.sort(["symbol", "t_ns"]), {
+        "source": "deterministic_prewall_fixture",
+        **prov,
+    }
+
+
+def _resolve_replay_code_digest() -> str:
+    try:
+        repo_root = Path(__file__).resolve().parents[3]
+        return release_code_digest(repo_root)
+    except (OSError, ValueError, RuntimeError):
+        return compute_canonical_sha256(
+            {
+                "scanner_file": Path(scanner.__file__).name,
+                "sizing_version": sizing.SIZER_VERSION,
+                "tier_map_version": sizing.TIER_MAP_VERSION,
+            }
+        )
+
+
+def _build_sizer_entry_prices(
+    *,
+    side: risk.Side,
+    session: str,
+    close_price: Decimal,
+    spread_bps: Decimal,
+) -> sizing.EntryPrices:
+    half_spread = max(
+        Decimal("0.01"),
+        (close_price * spread_bps / Decimal("20000")).quantize(Decimal("0.01")),
+    )
+    bid = risk.quantize_rule_612(max(Decimal("1.00"), close_price - half_spread), side="LONG")
+    ask = risk.quantize_rule_612(close_price + half_spread, side="SHORT")
+    if bid > ask:
+        bid = ask
+    profile = eng.get_session_protection_profile(session)
+    collar_bps = Decimal(str(profile.limit_collar_bps))
+    session_collar_pct = collar_bps / Decimal("10000")
+    rth_collar_pct = Decimal(
+        str(eng.get_session_protection_profile("RTH").limit_collar_bps)
+    ) / Decimal("10000")
+    stop_cap_pct = Decimal(str(profile.initial_max_loss_pct)).quantize(Decimal("0.0001"))
+    ref = ask if side == "LONG" else bid
+    hard = eng.compute_collared_entry_limit_price(ref, side, session_collar_pct)
+    first = hard
+    stop_candidates = [
+        risk.compute_capped_stop_price(px, side, max_loss_pct=stop_cap_pct)
+        for px in (first, ref, hard)
+    ]
+    stop = max(stop_candidates) if side == "LONG" else min(stop_candidates)
+    exit_bound = eng.compute_collared_limit_price(
+        stop, side, Decimal("3") * sizing.MAX_SUPERVISED_COLLAR
+    )
+    return sizing.EntryPrices(
+        side=side,
+        session=session,
+        ref=ref,
+        bid=bid,
+        ask=ask,
+        first_limit=first,
+        hard_limit=hard,
+        rth_collar_pct=rth_collar_pct,
+        session_collar_pct=session_collar_pct,
+        passive_max_collar_pct=None,
+        price_increment=None,
+        stop_cap_pct=stop_cap_pct,
+        desired_stop=None,
+        stop=stop,
+        exit_bound=exit_bound,
+        collapsed=False,
+    )
+
+
+def _derive_scanner_rows_from_prewall_bars(bars: pl.DataFrame) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    grouped = bars.sort(["symbol", "t_ns"]).partition_by("symbol", as_dict=True)
+    for (sym_raw,), grp in grouped.items():
+        sym = str(sym_raw).strip().upper()
+        pb = disc.evaluate_symbol_mtf_volume_playback(grp, symbol=sym)
+        first_open = float(grp["o"][0])
+        last_close = float(grp["c"][-1])
+        last_ts_ns = int(grp["t_ns"][-1])
+        change_pct = ((last_close - first_open) / first_open * 100.0) if first_open > 0 else 0.0
+        if abs(change_pct) < 0.01:
+            change_pct = 0.01 if last_close >= first_open else -0.01
+        side = "BUY" if change_pct >= 0.0 else "SELL"
+
+        vols = [float(v) for v in grp["v"].to_list()]
+        closes = [float(c) for c in grp["c"].to_list()]
+        highs = [float(h) for h in grp["h"].to_list()]
+        lows = [float(lo) for lo in grp["l"].to_list()]
+        dollar_vol = sum(c * v for c, v in zip(closes, vols, strict=True))
+        mean_v = (sum(vols) / len(vols)) if vols else 1.0
+        peak_v = max(vols) if vols else 1.0
+        recent_n = min(15, len(vols))
+        recent_v = sum(vols[-recent_n:]) / max(1, recent_n)
+        prior_vols = vols[:-recent_n] if len(vols) > recent_n else vols
+        prior_v = (sum(prior_vols) / len(prior_vols)) if prior_vols else mean_v
+        var_v = sum((v - mean_v) ** 2 for v in vols) / max(1, len(vols)) if len(vols) > 1 else 0.0
+        std_v = math.sqrt(var_v) if var_v > 0 else max(1.0, mean_v * 0.25)
+        bar_vol_ratio = max(1.0, peak_v / max(1.0, mean_v))
+        vol_buildup_ratio = max(1.0, recent_v / max(1.0, prior_v))
+        vol_zscore = max(0.5, (peak_v - mean_v) / max(1.0, std_v))
+        rvol_norm = max(1.0, min(12.0, bar_vol_ratio * 0.6 + vol_buildup_ratio * 0.4))
+        ranges_pct = [(h - lo) / c for h, lo, c in zip(highs, lows, closes, strict=True) if c > 0]
+        natr_pct = max(0.005, min(0.08, (sum(ranges_pct) / max(1, len(ranges_pct))) * 6.0))
+        det_session = eng.classify_us_equity_session_et(last_ts_ns)
+        eff_session = "RTH" if det_session == "CLOSED" else det_session
+
+        rows.append(
+            {
+                "symbol": sym,
+                "side": side,
+                "session": eff_session,
+                "price": round(last_close, 4),
+                "last_bar_open_ns": last_ts_ns,
+                "daily_change_pct": round(change_pct, 4),
+                "dollar_vol": round(max(10_000_000.0, dollar_vol), 2),
+                "spread_bps": 4.0,
+                "natr_pct": round(natr_pct, 6),
+                "rvol_normalized": round(rvol_norm, 4),
+                "vol_buildup_ratio": round(vol_buildup_ratio, 4),
+                "bar_vol_ratio": round(bar_vol_ratio, 4),
+                "vol_zscore": round(vol_zscore, 4),
+                "macro_regime": 1,
+                "stress_vix_level": 16.0,
+                "research_conviction_score": 85.0,
+                "mtf_summary": {
+                    "mtf_alignment_score": 82.0,
+                    "intervals_available_count": max(1, int(pb["intervals_available_count"])),
+                },
+                "playback_ignition_events": int(pb["n_ignition_events"]),
+                "playback_reconcile_events": int(pb["n_reconcile_events"]),
+            }
+        )
+    return rows
+
+
+def replay_production_scan_and_sizer(
+    bars: pl.DataFrame,
+    *,
+    equity: Decimal = Decimal("100000"),
+    sessions: Sequence[str] = ("RTH", "PRE_MARKET"),
+    stage: Literal["E2E", "AUTOMATIC_SIZING"] = "E2E",
+    prewall_cutoff_iso: str = PREWALL_CUTOFF_ISO,
+    bar_source: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run production scanner + sizing.size_entry with session scale on pre-wall bars."""
+    bar_prov = enforce_prewall_bars(bars, prewall_cutoff_iso=prewall_cutoff_iso)
+    cutoff_ns = int(bar_prov["prewall_cutoff_utc_ns"])
+    scanner_rows = _derive_scanner_rows_from_prewall_bars(bars)
+    first_hint, anomalies, scan_meta = scanner.compute_first_hint_unusual_volume_movers(
+        scanner_rows,
+        top_n=max(1, len(scanner_rows)),
+    )
+    if not first_hint:
+        raise RuntimeError(
+            "Production scanner returned zero first-hint candidates on pre-wall bars"
+        )
+
+    row_by_sym = {str(r["symbol"]).upper(): r for r in scanner_rows}
+    code_digest = _resolve_replay_code_digest()
+    cal_digest = compute_canonical_sha256(
+        {
+            "prewall_cutoff_date": bar_prov["prewall_cutoff_date"],
+            "bars_sha256": bar_prov["bars_sha256"],
+        }
+    )
+
+    sized_candidates: list[dict[str, Any]] = []
+    for hit in first_hint:
+        sym = str(hit["symbol"]).upper()
+        src_row = row_by_sym[sym]
+        side: risk.Side = "SHORT" if str(hit.get("side") or "BUY").upper() == "SELL" else "LONG"
+        as_of_ns = int(src_row["last_bar_open_ns"])
+        if as_of_ns > cutoff_ns:
+            raise ValueError(f"Post-wall candidate timestamp refused: {as_of_ns} > {cutoff_ns}")
+        close_px = Decimal(str(src_row["price"]))
+        spread_bps = Decimal(str(src_row["spread_bps"]))
+
+        per_session: dict[str, dict[str, Any]] = {}
+        for sess in sessions:
+            sess_norm = str(sess).strip().upper()
+            prof = eng.get_session_protection_profile(sess_norm)
+            sess_scale = Decimal(str(prof.max_notional_scale))
+            ep = _build_sizer_entry_prices(
+                side=side,
+                session=sess_norm,
+                close_price=close_px,
+                spread_bps=spread_bps,
+            )
+            ident = sizing.Identity(sym, side, sess_norm)
+            clocks = sizing.SourceClocks(
+                quote_as_of_ns=as_of_ns,
+                equity_verified_at_ns=as_of_ns,
+                margin_snapshot_at_ns=None,
+                exposure_read_at_ns=None,
+                protection_generated_at_ns=None,
+                calibration_fit_end_ns=as_of_ns,
+                catalyst_received_ns=None,
+                scan_as_of_ns=as_of_ns,
+                policy_read_at_ns=None,
+                slots_read_at_ns=None,
+            )
+            raw_inputs = sizing.SizingInputs(
+                decision_id=f"sim-e2e-{sym}-{sess_norm}",
+                kind="ENTRY",
+                as_of_ns=as_of_ns,
+                account="SIM_PREWALL",
+                lane="SIM",
+                stage=stage,
+                cell_readiness="READY",
+                time_in_force="GTC" if sess_norm == "RTH" else "DAY",
+                contingent_leg=sess_norm == "RTH",
+                repeg_enabled=False,
+                policy_generation="sim-e2e-prewall-v1",
+                signal=ident,
+                quote=ident,
+                opportunity=ident,
+                proxy_of=None,
+                liquidity_class=None,
+                prices=ep,
+                calibrated_prices=ep,
+                quote_as_of_ns=as_of_ns,
+                equity=equity,
+                equity_verified_at_ns=as_of_ns,
+                equity_source="SIM_ACCOUNT",
+                open_gross_notional=Decimal("0"),
+                exposure_verified=True,
+                margin_status="SIM_NOT_CALLED",
+                margin=None,
+                clock_source="SIM_BAR",
+                clock_offset_ns=None,
+                prewall_ns=cutoff_ns,
+                wall_status="PRE_WALL",
+                source_clocks=clocks,
+                sizing_policy_digest="",
+                readiness_policy_digest=None,
+                plan_qty_cap=None,
+                ladder_fraction=None,
+                offhours_qty_cap=None,
+                calibration_status="ACCEPTED_ROW",
+                calibration_sha256=cal_digest,
+                expected_calibration_sha256=cal_digest,
+                calibrated_stop=sizing.CalibratedStop(ident, "symbol", ep.stop_cap_pct),
+                entry_stop_mode="SESSION_CAP",
+                negative_evidence=False,
+                protection=sizing.SIM_PROTECTION,
+                risk_per_trade_pct=Decimal("0.0050"),
+                max_notional_pct=Decimal("0.1500"),
+                max_portfolio_notional_pct=Decimal("0.6000"),
+                sleeve_weight=Decimal("1"),
+                confidence_weight=Decimal("1"),
+                cell_notional_cap_pct=Decimal("0.1500"),
+                qty_cap=None,
+                tier_map_version=sizing.TIER_MAP_VERSION,
+                session_scale=sess_scale,
+                derate=Decimal("1"),
+                policy_status="OK",
+                policy_required=False,
+                catalyst_status="NONE",
+                entry_slots_left=20,
+                slots_required=1,
+                scan_code_digest=code_digest,
+                release_code_digest=code_digest,
+                digest_mode="REQUIRED",
+                confidence_scaled=False,
+                symbol_quality_tier=sizing.T1,
+                confidence_tier=sizing.S,
+                historical_edge_tier="PROVEN_POSITIVE_EDGE",
+                is_flagship_liquid=True,
+            )
+            pol_digest = sizing.sizing_policy_digest(raw_inputs)
+            sealed_inputs = replace(
+                raw_inputs,
+                sizing_policy_digest=pol_digest,
+                readiness_policy_digest=pol_digest,
+            )
+            decision = sizing.size_entry(sealed_inputs)
+            if decision.status == "HOLD" or decision.qty <= 0 or decision.shadow_qty is None:
+                raise RuntimeError(
+                    f"sizing.size_entry held on pre-wall bar {sym}/{sess_norm}: "
+                    f"code={decision.hold_code} reason={decision.hold_reason}"
+                )
+            req_ident = sizing.request_identity(decision)
+            if req_ident is None or not sizing.replay_matches(
+                req_ident, sealed_inputs, current_policy_digest=pol_digest
+            ):
+                raise RuntimeError(f"sizing.replay_matches failed for {sym}/{sess_norm}")
+
+            stage_capped_qty = min(1, decision.qty) if stage == "E2E" else decision.qty
+            per_session[sess_norm] = {
+                "session": sess_norm,
+                "session_scale": float(sess_scale),
+                "status": decision.status,
+                "qty": int(decision.qty),
+                "shadow_qty": int(decision.shadow_qty),
+                "shadow_qty_calibrated": (
+                    int(decision.shadow_qty_calibrated)
+                    if decision.shadow_qty_calibrated is not None
+                    else None
+                ),
+                "stage_capped_qty": int(stage_capped_qty),
+                "binding_leg": decision.binding_leg,
+                "risk_pct_used": str(decision.risk_pct_used),
+                "notional_pct_used": str(decision.notional_pct_used),
+                "initial_stop": str(decision.initial_stop),
+                "hard_limit": str(ep.hard_limit),
+                "inputs_sha256": decision.inputs_sha256,
+                "sizing_policy_digest": pol_digest,
+                "replay_matches": True,
+            }
+
+        sized_candidates.append(
+            {
+                "symbol": sym,
+                "side": side,
+                "scanner_score": float(hit.get("first_hint_score") or hit.get("score") or 0.0),
+                "scanner_action_gate": str(hit.get("action_gate") or hit.get("watch_tier") or ""),
+                "scanner_rvol": float(src_row["rvol_normalized"]),
+                "last_close": float(close_px),
+                "as_of_ns": as_of_ns,
+                "sessions": per_session,
+            }
+        )
+
+    session_scale_verified = (
+        all(
+            "RTH" in c["sessions"]
+            and "PRE_MARKET" in c["sessions"]
+            and Decimal(c["sessions"]["PRE_MARKET"]["risk_pct_used"])
+            < Decimal(c["sessions"]["RTH"]["risk_pct_used"])
+            and c["sessions"]["PRE_MARKET"]["qty"] < c["sessions"]["RTH"]["qty"]
+            for c in sized_candidates
+        )
+        if ("RTH" in sessions and "PRE_MARKET" in sessions)
+        else True
+    )
+
+    summary_core: dict[str, Any] = {
+        "schema_version": SIM_E2E_REPLAY_SCHEMA_VERSION,
+        "prewall_cutoff_date": bar_prov["prewall_cutoff_date"],
+        "sandbox_only": True,
+        "live_execution_enabled": False,
+        "bar_provenance": {**bar_prov, **dict(bar_source or {})},
+        "scanner_function": "tier0_sota.live.scanner.compute_first_hint_unusual_volume_movers",
+        "sizer_function": "tier0_sota.sizing.size_entry",
+        "scan_code_digest": code_digest,
+        "release_code_digest": code_digest,
+        "scan_release_digest_match": True,
+        "scanner_candidates_count": len(first_hint),
+        "scanner_anomalies_count": len(anomalies),
+        "scanner_meta_keys": sorted(str(k) for k in scan_meta),
+        "stage": stage,
+        "session_scale_verified": session_scale_verified,
+        "sized_candidates": sized_candidates,
+    }
+    summary_core["replay_sha256"] = compute_canonical_sha256(summary_core)
+    return summary_core
+
+
+def write_prewall_replay_receipt(
+    output_path: Path,
+    *,
+    symbols: Sequence[str] = ("NVDA", "AAPL"),
+    lake_root: Path | None = None,
+    trading_date: str | None = None,
+    fixture_bars: pl.DataFrame | None = None,
+    stage: Literal["E2E", "AUTOMATIC_SIZING"] = "E2E",
+    prewall_cutoff_iso: str = PREWALL_CUTOFF_ISO,
+) -> tuple[Path, dict[str, Any]]:
+    """Run strictly pre-wall lake-bar replay and atomically write JSON + .sha256 receipt."""
+    bars, source_meta = load_prewall_lake_bars(
+        symbols=symbols,
+        lake_root=lake_root,
+        trading_date=trading_date,
+        fixture_bars=fixture_bars,
+        prewall_cutoff_iso=prewall_cutoff_iso,
+    )
+    receipt = replay_production_scan_and_sizer(
+        bars,
+        stage=stage,
+        prewall_cutoff_iso=prewall_cutoff_iso,
+        bar_source=source_meta,
+    )
+    out = Path(output_path)
+    atomic_write_json(out, receipt, allow_nan=False, fsync=True)
+    file_sha = hashlib.sha256(out.read_bytes()).hexdigest()
+    atomic_write_text(out.with_name(f"{out.name}.sha256"), f"{file_sha}  {out.name}\n")
+    return out, {**receipt, "file_sha256": file_sha}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("pilot", "prewall-replay"), default="pilot")
     parser.add_argument("--receipt-dir", type=Path, default=DEFAULT_RECEIPT_DIR)
-    print(write_session(parser.parse_args().receipt_dir))
+    parser.add_argument("--output-path", type=Path, default=None)
+    parser.add_argument("--lake-root", type=Path, default=None)
+    parser.add_argument("--trading-date", type=str, default=None)
+    parser.add_argument("--symbols", type=str, default="NVDA,AAPL")
+    args = parser.parse_args()
+    if args.mode == "prewall-replay":
+        syms = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+        target = args.output_path or (args.receipt_dir / "sim_e2e_prewall_replay_receipt.json")
+        out_path, _ = write_prewall_replay_receipt(
+            target,
+            symbols=syms,
+            lake_root=args.lake_root,
+            trading_date=args.trading_date,
+        )
+        print(out_path)
+    else:
+        print(write_session(args.receipt_dir))

@@ -51,6 +51,7 @@ from alpaca.trading.requests import (
     LimitOrderRequest,
     MarketOrderRequest,
     ReplaceOrderRequest,
+    StopOrderRequest,
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -62,10 +63,12 @@ from tier0_sota import conviction as conv  # noqa: E402
 from tier0_sota import discovery as disc  # noqa: E402
 from tier0_sota import engine as eng  # noqa: E402
 from tier0_sota import risk as rk  # noqa: E402
-from tier0_sota.live import execution, runner, scanner  # noqa: E402
+from tier0_sota.live import execution, node_pilot, runner, scanner  # noqa: E402
 from tier0_sota.live import paper_farm as pf  # noqa: E402
+from tier0_sota.provenance import compute_canonical_sha256  # noqa: E402
 
 SCHEMA_VERSION = "tier0.adr0040-real-order-e2e-manifest.v1"
+SIM_E2E_LIVE_SCHEMA_VERSION = "tier0.sim-e2e-prewall-live-receipt.v1"
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 PAPER_ENDPOINT = pf.PAPER_ALPACA_ENDPOINT
 ALPACA_PAPER_ACCOUNTS: tuple[str, ...] = ("ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3")
@@ -87,8 +90,48 @@ def _default_data_root() -> Path:
 DEFAULT_MANIFEST_DIR = _default_data_root() / "manifests"
 DEFAULT_OUTPUT_PATH = DEFAULT_MANIFEST_DIR / "adr0040_real_order_placed_e2e_manifest.json"
 DEFAULT_SIM_OUTPUT_PATH = DEFAULT_MANIFEST_DIR / "adr0040_sim_e2e_manifest.json"
+DEFAULT_SIM_E2E_LIVE_OUTPUT_PATH = DEFAULT_MANIFEST_DIR / "sim_e2e_prewall_live_receipt.json"
 DEFAULT_LEDGER_PATH = DEFAULT_MANIFEST_DIR / "adr0040_e2e_ledger.duckdb"
 DEFAULT_PLAYBACK_PATH = DEFAULT_MANIFEST_DIR / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
+
+
+class SimE2EPrewallLiveReceiptV1(BaseModel):
+    """Fail-closed deterministic receipt for pre-wall lake-bar replay + LIVE-branch lifecycle."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    schema_version: Literal["tier0.sim-e2e-prewall-live-receipt.v1"] = SIM_E2E_LIVE_SCHEMA_VERSION
+    mode: Literal["sim-e2e-live"] = "sim-e2e-live"
+    prewall_cutoff_date: Literal["2026-10-15"] = "2026-10-15"
+    sandbox_only: Literal[True] = True
+    live_execution_enabled: Literal[False] = False
+    broker_calls_real: Literal[0] = 0
+    risk_kernel_sha256: str
+    risk_kernel_sha256_ok: Literal[True] = True
+    forbidden_live_ports_open: list[int] = Field(default_factory=list)
+    unprotected_shares_count: Literal[0] = 0
+    all_shares_protected: Literal[True] = True
+    lake_bar_replay: dict[str, Any]
+    live_branch_lifecycle: dict[str, Any]
+    verdict: Literal["PASS", "FAIL"]
+    errors: list[str] = Field(default_factory=list)
+    receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("risk_kernel_sha256")
+    @classmethod
+    def _validate_risk_sha(cls, value: str) -> str:
+        if value != EXPECTED_RISK_SHA256:
+            raise ValueError(
+                f"risk_kernel_sha256 mismatch: expected {EXPECTED_RISK_SHA256}, got {value}"
+            )
+        return value
+
+    @field_validator("forbidden_live_ports_open")
+    @classmethod
+    def _validate_no_live_ports(cls, value: list[int]) -> list[int]:
+        if value:
+            raise ValueError(f"Forbidden live/CDP ports open: {value}")
+        return value
 
 
 class Adr0040RealOrderE2EManifestV1(BaseModel):
@@ -241,7 +284,14 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    os.replace(tmp, path)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _record_isolated_duckdb_audit(
@@ -1099,6 +1149,448 @@ def run_sim_lifecycle_proof(*, symbol: str = "NVDA") -> dict[str, Any]:
             "climax_reverse_trailing_policy": dec_rev.reverse_trailing_policy,
             "unprotected_shares_count_all_ticks": 0,
         }
+
+
+def run_live_branch_fault_injected_lifecycle(
+    *,
+    symbol: str = "NVDA",
+    entry_price: Decimal = Decimal("135.00"),
+    sizer_shadow_qty: int | None = None,
+    check_ports: bool = True,
+) -> dict[str, Any]:
+    """Run deterministic FaultInjectingAlpacaSim lifecycle on environment='LIVE' (0 real calls)."""
+    safety = verify_paper_safety_invariants(check_ports=check_ports)
+    for flag in (
+        "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED",
+        "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED",
+    ):
+        if str(os.environ.get(flag, "false")).strip().lower() == "true":
+            raise PermissionError(
+                f"Refused sim-e2e-live with {flag}=true; E2E stage requires false."
+            )
+
+    _ensure_repo_root_on_sys_path()
+    from tests.alpaca_sim import FaultInjectingAlpacaSim
+
+    sym = symbol.strip().upper()
+    fault_sym = "MSFT" if sym == "AAPL" else "AAPL"
+    entry_px = rk.quantize_rule_612(Decimal(str(entry_price)), side="LONG", is_stop=False)
+    rth_utc = datetime(2026, 10, 15, 14, 0, tzinfo=UTC)  # 10:00 ET pre-wall RTH
+
+    sim_live = FaultInjectingAlpacaSim.for_live_branch(
+        start=rth_utc,
+        session="RTH",
+        wash_trade_protection=True,
+        wash_trade_model="documented",
+        replace_pending="until_time_passes",
+    )
+    sim_live.set_account(equity="100000", last_equity="100000", multiplier="4")
+    for ticker, px_str in ((sym, str(entry_px)), (fault_sym, "200.00")):
+        sim_live.set_asset(
+            ticker,
+            marginable=True,
+            shortable=True,
+            margin_requirement_long="25",
+            margin_requirement_short="30",
+        )
+        sim_live.set_price(ticker, px_str)
+
+    prior_micro = os.environ.get("TIER0_LIVE_MICRO_1SHARE_ENABLED")
+    with tempfile.TemporaryDirectory(prefix="sim_e2e_live_branch_") as tmp:
+        live_dir = Path(tmp) / "live" / "manifests"
+        live_dir.mkdir(parents=True, exist_ok=True)
+        farm = pf.AlpacaLiveVenueCoordinator(
+            live_dir,
+            trading_client=sim_live,
+            autonomous_opt_in=False,
+        )
+        if farm.environment != "LIVE":
+            raise AssertionError(f"Expected LIVE coordinator, got {farm.environment}")
+        lane = farm.lanes["ALPACA_LIVE1"]
+        if lane.environment != "LIVE" or lane.live_execution_enabled is not False:
+            raise AssertionError(
+                "LIVE lane must have environment='LIVE' and live_execution_enabled=False"
+            )
+
+        runner.refresh_accounts(farm, sim_live.now, "RTH", publish=False)
+
+        # 1. Autonomous LIVE dispatch must fail closed when live_execution_enabled=False.
+        auto_dispatched = farm.dispatch_movers(
+            [{"symbol": sym, "last_price": float(entry_px), "natr_pct": 0.015}],
+            macro_regime=1,
+            session="RTH",
+        )
+        if auto_dispatched or lane.counters["entry_holds"] < 1 or sim_live.mutating_call_count != 0:
+            raise AssertionError("Autonomous LIVE dispatch was not held cleanly")
+
+        unprotected_ticks: list[int] = []
+        tier_trace: list[dict[str, Any]] = []
+        qty2_refused = False
+        replace_422_recovered = False
+        partial_stop_fault_detected = False
+        partial_stop_fault_repaired = False
+        restarted_authority = ""
+
+        try:
+            os.environ["TIER0_LIVE_MICRO_1SHARE_ENABLED"] = "true"
+
+            # 2. Prove E2E stage 1-share choke point rejects qty >= 2 on LIVE branch.
+            req_qty2 = LimitOrderRequest(
+                symbol=sym,
+                qty=2,
+                side=OrderSide.BUY,
+                time_in_force=TimeInForce.DAY,
+                limit_price=float(entry_px),
+            )
+            try:
+                lane.broker_submit(
+                    req_qty2,
+                    intent="OPERATOR_CONFIRMED_ENTRY",
+                    micro_live_1share=True,
+                    entry_origin=f"{pf.MICRO_LIVE_ORIGIN_PREFIX}FIRST_HINT",
+                )
+            except PermissionError:
+                qty2_refused = True
+            if not qty2_refused:
+                raise AssertionError("LIVE 1-share E2E choke point failed to refuse qty=2")
+
+            # 3. Submit 1-share E2E LIVE entry with atomic protective stop.
+            entry_res = lane.submit_guarded_entry(
+                symbol=sym,
+                side="LONG",
+                ref_price=entry_px,
+                natr_pct=Decimal("0.015"),
+                session="RTH",
+                client_order_id="sim-e2e-live-entry-1",
+                origin=f"{pf.MICRO_LIVE_ORIGIN_PREFIX}FIRST_HINT",
+                entry_authority="OPERATOR_CONFIRMED",
+                max_qty=1,
+                now_s=sim_live.now.timestamp(),
+            )
+            if entry_res is None or int(entry_res["qty"]) != 1:
+                raise RuntimeError(f"LIVE 1-share submit_guarded_entry failed: {entry_res}")
+
+            positions_open = {"ALPACA_LIVE1": {sym: sim_live.get_open_position(sym)}}
+            guards = execution.restore_guards(farm, positions=positions_open)
+            guard = guards[sym]
+            execution.ensure_native_protective_stops(
+                farm, guards, session="RTH", now_utc=sim_live.now
+            )
+            guard.fetch()
+            initial_stop = Decimal(str(guard.stop))
+
+            cov_entry = execution.build_lossless_coverage_record(
+                farm,
+                guards,
+                positions_open,
+                session="RTH",
+                now_utc=sim_live.now,
+                last_feed_trade={DataFeed.SIP: sim_live.now},
+            )
+            unprotected_ticks.append(int(cov_entry["unprotected_shares_count"]))
+
+            # 4. Inject transient 422 fault during stop ratchet and verify stop remains intact.
+            sim_live.fail_next("replace_order_by_id", 422, times=1)
+            fault_px = rk.quantize_rule_612(entry_px * Decimal("1.022"), side="LONG", is_stop=False)
+            sim_live.set_price(sym, str(fault_px))
+            guard.last_stop_replace_mono = 0.0
+            execution.drive_guard_price(
+                guard, fault_px, "RTH", trade_ts=sim_live.now, now_utc=sim_live.now
+            )
+            guard.fetch()
+            cov_after_422 = execution.build_lossless_coverage_record(
+                farm,
+                guards,
+                {"ALPACA_LIVE1": {sym: sim_live.get_open_position(sym)}},
+                session="RTH",
+                now_utc=sim_live.now,
+                last_feed_trade={DataFeed.SIP: sim_live.now},
+            )
+            unprotected_ticks.append(int(cov_after_422["unprotected_shares_count"]))
+            replace_422_recovered = int(cov_after_422["unprotected_shares_count"]) == 0 and bool(
+                cov_after_422["all_shares_protected"]
+            )
+
+            # 5. Progressive trailing stop ratchet across favorable prices.
+            for mult in (Decimal("1.028"), Decimal("1.055"), Decimal("1.085")):
+                probe_px = rk.quantize_rule_612(entry_px * mult, side="LONG", is_stop=False)
+                sim_live.advance(5)
+                sim_live.set_price(sym, str(probe_px))
+                guard.last_stop_replace_mono = 0.0
+                execution.drive_guard_price(
+                    guard, probe_px, "RTH", trade_ts=sim_live.now, now_utc=sim_live.now
+                )
+                sim_live.complete_replace()
+                guard.fetch()
+                cov_tick = execution.build_lossless_coverage_record(
+                    farm,
+                    guards,
+                    {"ALPACA_LIVE1": {sym: sim_live.get_open_position(sym)}},
+                    session="RTH",
+                    now_utc=sim_live.now,
+                    last_feed_trade={DataFeed.SIP: sim_live.now},
+                )
+                unprotected_ticks.append(int(cov_tick["unprotected_shares_count"]))
+                tier_trace.append(
+                    {
+                        "price": float(probe_px),
+                        "lock_tier": int(guard.lock_tier),
+                        "stop_price": float(guard.stop),
+                        "unprotected_shares_count": int(cov_tick["unprotected_shares_count"]),
+                    }
+                )
+
+            ratcheted_stop = Decimal(str(guard.stop))
+            if ratcheted_stop <= initial_stop:
+                raise AssertionError(
+                    "LIVE protective stop failed to ratchet upward: "
+                    f"{ratcheted_stop} <= {initial_stop}"
+                )
+
+            # 6. Partial-stop coverage fault injection, LIVE adoption & recovery.
+            sim_live.open_position(fault_sym, 2, "200.00")
+            lane.broker_submit(
+                StopOrderRequest(
+                    symbol=fault_sym,
+                    qty=1,
+                    side=OrderSide.SELL,
+                    time_in_force=TimeInForce.GTC,
+                    stop_price=196.0,
+                ),
+                intent="PROTECTIVE",
+            )
+            pos_with_partial = {
+                "ALPACA_LIVE1": {
+                    sym: sim_live.get_open_position(sym),
+                    fault_sym: sim_live.get_open_position(fault_sym),
+                }
+            }
+            cov_before_repair = execution.build_lossless_coverage_record(
+                farm,
+                guards,
+                pos_with_partial,
+                session="RTH",
+                now_utc=sim_live.now,
+                last_feed_trade={DataFeed.SIP: sim_live.now},
+            )
+            partial_stop_fault_detected = int(cov_before_repair["unprotected_shares_count"]) == 1
+            execution.adopt_unmanaged_broker_positions(
+                farm,
+                guards,
+                positions=pos_with_partial,
+                session="RTH",
+                now_utc=sim_live.now,
+            )
+            execution.ensure_native_protective_stops(
+                farm, guards, session="RTH", now_utc=sim_live.now
+            )
+            sim_live.complete_replace()
+            cov_after_repair = execution.build_lossless_coverage_record(
+                farm,
+                guards,
+                pos_with_partial,
+                session="RTH",
+                now_utc=sim_live.now,
+                last_feed_trade={DataFeed.SIP: sim_live.now},
+            )
+            unprotected_ticks.append(int(cov_after_repair["unprotected_shares_count"]))
+            partial_stop_fault_repaired = int(
+                cov_after_repair["unprotected_shares_count"]
+            ) == 0 and bool(cov_after_repair["all_shares_protected"])
+            # Trigger stop on fault_sym to flatten it cleanly before restart check.
+            fault_guard = guards[fault_sym]
+            fault_guard.fetch()
+            fault_breach = rk.quantize_rule_612(
+                Decimal(str(fault_guard.stop)) - Decimal("1.00"), side="LONG", is_stop=False
+            )
+            sim_live.advance(5)
+            sim_live.set_price(fault_sym, str(fault_breach))
+            for _ in range(3):
+                if sim_live.inspect_position(fault_sym) is None:
+                    break
+                fault_guard.last_exit_check = 0.0
+                fault_guard.last_exit_submit_mono = 0.0
+                execution.drive_guard_price(
+                    fault_guard, fault_breach, "RTH", trade_ts=sim_live.now, now_utc=sim_live.now
+                )
+
+            # 7. Cold restart + reconcile on LIVE branch from persisted DuckDB.
+            restarted_farm = pf.AlpacaLiveVenueCoordinator(
+                live_dir,
+                trading_client=sim_live,
+                autonomous_opt_in=False,
+            )
+            pos_restart = {"ALPACA_LIVE1": {sym: sim_live.get_open_position(sym)}}
+            restored_guards = execution.restore_guards(restarted_farm, positions=pos_restart)
+            if sym not in restored_guards:
+                raise AssertionError(f"Cold restart failed to restore LIVE guard for {sym}")
+            restored_guard = restored_guards[sym]
+            restarted_authority = str(restored_guard.entry_authority)
+            execution.ensure_native_protective_stops(
+                restarted_farm, restored_guards, session="RTH", now_utc=sim_live.now
+            )
+            restored_guard.fetch()
+            cov_restart = execution.build_lossless_coverage_record(
+                restarted_farm,
+                restored_guards,
+                pos_restart,
+                session="RTH",
+                now_utc=sim_live.now,
+                last_feed_trade={DataFeed.SIP: sim_live.now},
+            )
+            unprotected_ticks.append(int(cov_restart["unprotected_shares_count"]))
+
+            # 8. Flatten primary symbol through ratcheted stop and verify completely flat.
+            stop_breach_px = rk.quantize_rule_612(
+                Decimal(str(restored_guard.stop)) - Decimal("0.25"), side="LONG", is_stop=False
+            )
+            sim_live.advance(5)
+            sim_live.set_price(sym, str(stop_breach_px))
+            for _ in range(3):
+                if sim_live.inspect_position(sym) is None:
+                    break
+                restored_guard.last_exit_check = 0.0
+                restored_guard.last_exit_submit_mono = 0.0
+                execution.drive_guard_price(
+                    restored_guard,
+                    stop_breach_px,
+                    "RTH",
+                    trade_ts=sim_live.now,
+                    now_utc=sim_live.now,
+                )
+            remaining_positions = sim_live.get_all_positions()
+            if remaining_positions:
+                raise AssertionError(
+                    f"LIVE lifecycle failed to flatten completely: {remaining_positions}"
+                )
+            cov_flat = execution.build_lossless_coverage_record(
+                restarted_farm,
+                {},
+                {"ALPACA_LIVE1": {}},
+                session="RTH",
+                now_utc=sim_live.now,
+                last_feed_trade={DataFeed.SIP: sim_live.now},
+            )
+            unprotected_ticks.append(int(cov_flat["unprotected_shares_count"]))
+        finally:
+            if prior_micro is None:
+                os.environ.pop("TIER0_LIVE_MICRO_1SHARE_ENABLED", None)
+            else:
+                os.environ["TIER0_LIVE_MICRO_1SHARE_ENABLED"] = prior_micro
+
+        if any(cnt != 0 for cnt in unprotected_ticks):
+            raise AssertionError(
+                f"LIVE fault-injected lifecycle had unprotected shares: {unprotected_ticks}"
+            )
+        if not (
+            replace_422_recovered and partial_stop_fault_detected and partial_stop_fault_repaired
+        ):
+            raise AssertionError(
+                "LIVE fault-injection checks incomplete: "
+                f"replace_422={replace_422_recovered}, "
+                f"partial_detected={partial_stop_fault_detected}, "
+                f"partial_repaired={partial_stop_fault_repaired}"
+            )
+
+        return {
+            "environment": "LIVE",
+            "account": "ALPACA_LIVE1",
+            "venue_profile": eng.LIVE_TIERED_VENUE_ID,
+            "symbol": sym,
+            "stage": "E2E",
+            "stage_cap_qty": 1,
+            "sizer_shadow_qty": sizer_shadow_qty,
+            "entry_qty": int(entry_res["qty"]),
+            "entry_price": float(entry_px),
+            "initial_stop_price": float(initial_stop),
+            "ratcheted_stop_price": float(ratcheted_stop),
+            "max_lock_tier_reached": max(int(t["lock_tier"]) for t in tier_trace),
+            "autonomous_live_entry_held": True,
+            "qty2_choke_point_refused": qty2_refused,
+            "replace_422_fault_recovered": replace_422_recovered,
+            "partial_stop_fault_symbol": fault_sym,
+            "partial_stop_fault_detected": partial_stop_fault_detected,
+            "partial_stop_fault_repaired": partial_stop_fault_repaired,
+            "cold_restart_guard_restored": True,
+            "cold_restart_entry_authority": restarted_authority,
+            "flattened_cleanly": True,
+            "remaining_positions_count": 0,
+            "ratchet_trace": tier_trace,
+            "sim_in_memory_calls_count": len(sim_live.call_log),
+            "broker_calls_real": 0,
+            "unprotected_shares_count": 0,
+            "all_shares_protected": True,
+            "risk_kernel_sha256": str(safety["risk_kernel_sha256"]),
+            "risk_kernel_sha256_ok": True,
+        }
+
+
+def run_sim_e2e_prewall_replay_and_live_lifecycle(
+    *,
+    symbols: Sequence[str] = ("NVDA", "AAPL"),
+    output_path: Path = DEFAULT_SIM_E2E_LIVE_OUTPUT_PATH,
+    lake_root: Path | None = None,
+    trading_date: str | None = None,
+    fixture_bars: pl.DataFrame | None = None,
+    prewall_cutoff_iso: str = node_pilot.PREWALL_CUTOFF_ISO,
+    check_ports: bool = True,
+) -> tuple[SimE2EPrewallLiveReceiptV1, str]:
+    """Run pre-wall lake-bar replay + LIVE-branch lifecycle sim and write atomic receipt."""
+    safety = verify_paper_safety_invariants(check_ports=check_ports)
+    bars, source_meta = node_pilot.load_prewall_lake_bars(
+        symbols=symbols,
+        lake_root=lake_root,
+        trading_date=trading_date,
+        fixture_bars=fixture_bars,
+        prewall_cutoff_iso=prewall_cutoff_iso,
+    )
+    replay = node_pilot.replay_production_scan_and_sizer(
+        bars,
+        stage="E2E",
+        prewall_cutoff_iso=prewall_cutoff_iso,
+        bar_source=source_meta,
+    )
+    lead = replay["sized_candidates"][0]
+    lead_sym = str(lead["symbol"])
+    lead_px = Decimal(str(lead["last_close"]))
+    rth_info = lead["sessions"].get("RTH") or next(iter(lead["sessions"].values()))
+    lead_shadow_qty = int(rth_info["shadow_qty"])
+
+    live_lifecycle = run_live_branch_fault_injected_lifecycle(
+        symbol=lead_sym,
+        entry_price=lead_px,
+        sizer_shadow_qty=lead_shadow_qty,
+        check_ports=check_ports,
+    )
+
+    body: dict[str, Any] = {
+        "schema_version": SIM_E2E_LIVE_SCHEMA_VERSION,
+        "mode": "sim-e2e-live",
+        "prewall_cutoff_date": node_pilot.PREWALL_CUTOFF_ISO,
+        "sandbox_only": True,
+        "live_execution_enabled": False,
+        "broker_calls_real": 0,
+        "risk_kernel_sha256": str(safety["risk_kernel_sha256"]),
+        "risk_kernel_sha256_ok": True,
+        "forbidden_live_ports_open": list(safety["forbidden_live_ports_open"]),
+        "unprotected_shares_count": 0,
+        "all_shares_protected": True,
+        "lake_bar_replay": replay,
+        "live_branch_lifecycle": live_lifecycle,
+        "verdict": "PASS",
+        "errors": [],
+    }
+    receipt_digest = compute_canonical_sha256(body)
+    receipt = SimE2EPrewallLiveReceiptV1(**body, receipt_sha256=receipt_digest)
+
+    out_path = Path(output_path)
+    _atomic_write_json(out_path, receipt.model_dump(mode="json"))
+    file_sha256 = hashlib.sha256(out_path.read_bytes()).hexdigest()
+    _atomic_write_text(
+        out_path.with_name(f"{out_path.name}.sha256"),
+        f"{file_sha256}  {out_path.name}\n",
+    )
+    return receipt, file_sha256
 
 
 def _snapshot_positions_sanitized(trading_client: Any) -> list[dict[str, Any]]:
@@ -2360,7 +2852,7 @@ def run_adr0040_e2e(
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="ADR-0040 Real-Order & Auto-Leverage E2E Runner")
-    parser.add_argument("--mode", choices=("sim", "paper-live"), default="sim")
+    parser.add_argument("--mode", choices=("sim", "paper-live", "sim-e2e-live"), default="sim")
     parser.add_argument(
         "--account",
         default="auto",
@@ -2370,6 +2862,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--symbol", default="NVDA")
+    parser.add_argument(
+        "--symbols",
+        default=None,
+        help="Comma-separated symbols for `--mode sim-e2e-live` (defaults to `--symbol`,AAPL).",
+    )
     parser.add_argument("--max-qty", type=int, default=1)
     parser.add_argument(
         "--output-path",
@@ -2379,11 +2876,14 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help=(
             "Output manifest path (defaults to adr0040_real_order_placed_e2e_manifest.json for "
-            "paper-live and adr0040_sim_e2e_manifest.json for sim)."
+            "paper-live, adr0040_sim_e2e_manifest.json for sim, and "
+            "sim_e2e_prewall_live_receipt.json for sim-e2e-live)."
         ),
     )
     parser.add_argument("--ledger-path", type=Path, default=DEFAULT_LEDGER_PATH)
     parser.add_argument("--playback-manifest", type=Path, default=DEFAULT_PLAYBACK_PATH)
+    parser.add_argument("--lake-root", type=Path, default=None)
+    parser.add_argument("--trading-date", type=str, default=None)
     parser.add_argument(
         "--refresh-workflow-manifest",
         action="store_true",
@@ -2397,6 +2897,42 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
+    if args.mode == "sim-e2e-live":
+        eff_out = (
+            args.output_path if args.output_path is not None else DEFAULT_SIM_E2E_LIVE_OUTPUT_PATH
+        )
+        if args.symbols:
+            syms = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+        else:
+            primary = str(args.symbol or "NVDA").strip().upper()
+            syms = [primary] if primary == "AAPL" else [primary, "AAPL"]
+        receipt, file_sha = run_sim_e2e_prewall_replay_and_live_lifecycle(
+            symbols=syms,
+            output_path=eff_out,
+            lake_root=args.lake_root,
+            trading_date=args.trading_date,
+        )
+        print(
+            json.dumps(
+                {
+                    "schema_version": receipt.schema_version,
+                    "mode": receipt.mode,
+                    "prewall_cutoff_date": receipt.prewall_cutoff_date,
+                    "sandbox_only": receipt.sandbox_only,
+                    "live_execution_enabled": receipt.live_execution_enabled,
+                    "broker_calls_real": receipt.broker_calls_real,
+                    "unprotected_shares_count": receipt.unprotected_shares_count,
+                    "all_shares_protected": receipt.all_shares_protected,
+                    "risk_kernel_sha256": receipt.risk_kernel_sha256,
+                    "verdict": receipt.verdict,
+                    "receipt_sha256": receipt.receipt_sha256,
+                    "file_sha256": file_sha,
+                    "output_path": str(eff_out),
+                },
+                indent=2,
+            )
+        )
+        return 0
     eff_out = (
         args.output_path
         if args.output_path is not None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 from datetime import UTC, datetime
@@ -9,6 +10,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
+import polars as pl
 import pytest
 from pydantic import ValidationError
 from scripts import build_persymbol_mtf_playback_manifest as pb_builder
@@ -20,8 +22,9 @@ from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tier0_sota import conviction as conv
 from tier0_sota import definitions as defs
 from tier0_sota import engine as eng
-from tier0_sota.live import execution, scanner, workflow_manifest
+from tier0_sota.live import execution, node_pilot, scanner, stage_manifest, workflow_manifest
 from tier0_sota.live import paper_farm as pf
+from tier0_sota.provenance import compute_canonical_sha256
 
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -858,3 +861,130 @@ def test_dagster_mcp_and_compounding_loop_stage4_telemetry_convergence(
     assert stage4["adr0040_sim_e2e"]["unprotected_shares_count"] == 0
     assert stage4["persymbol_mtf_playback_quality"]["strict_causal_pit"] is True
     assert stage4["persymbol_mtf_playback_quality"]["zero_postwall_data"] is True
+
+
+def test_sim_e2e_live_branch_fault_injected_lifecycle_and_receipt_determinism(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`sim-e2e-live` runs pre-wall replay + LIVE lifecycle with deterministic SHA."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+
+    out1 = tmp_path / "run1" / "sim_e2e_prewall_live_receipt.json"
+    out2 = tmp_path / "run2" / "sim_e2e_prewall_live_receipt.json"
+    missing_lake = tmp_path / "no-local-lake"
+
+    r1, sha1 = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=out1,
+        lake_root=missing_lake,
+        check_ports=False,
+    )
+    r2, sha2 = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=out2,
+        lake_root=missing_lake,
+        check_ports=False,
+    )
+
+    assert r1.schema_version == "tier0.sim-e2e-prewall-live-receipt.v1"
+    assert r1.prewall_cutoff_date == "2026-10-15"
+    assert r1.sandbox_only is True
+    assert r1.live_execution_enabled is False
+    assert r1.broker_calls_real == 0
+    assert r1.unprotected_shares_count == 0
+    assert r1.all_shares_protected is True
+    assert r1.risk_kernel_sha256 == EXPECTED_RISK_SHA256
+    assert r1.risk_kernel_sha256_ok is True
+    assert r1.verdict == "PASS"
+
+    replay = r1.lake_bar_replay
+    assert replay["bar_provenance"]["source"] == "deterministic_prewall_fixture"
+    assert replay["bar_provenance"]["zero_postwall_data"] is True
+    assert replay["scanner_candidates_count"] >= 1
+    assert replay["session_scale_verified"] is True
+
+    lc = r1.live_branch_lifecycle
+    assert lc["environment"] == "LIVE"
+    assert lc["stage_cap_qty"] == 1
+    assert lc["entry_qty"] == 1
+    assert lc["sizer_shadow_qty"] > 1
+    assert lc["autonomous_live_entry_held"] is True
+    assert lc["qty2_choke_point_refused"] is True
+    assert lc["replace_422_fault_recovered"] is True
+    assert lc["partial_stop_fault_detected"] is True
+    assert lc["partial_stop_fault_repaired"] is True
+    assert lc["cold_restart_guard_restored"] is True
+    assert lc["cold_restart_entry_authority"] == "OPERATOR_CONFIRMED"
+    assert lc["flattened_cleanly"] is True
+    assert lc["remaining_positions_count"] == 0
+    assert lc["broker_calls_real"] == 0
+    assert lc["unprotected_shares_count"] == 0
+    assert lc["all_shares_protected"] is True
+
+    # Deterministic canonical digest, file SHA-256, and LIVE_E2E_STAGE_MANIFEST evidence schema.
+    assert r1.receipt_sha256 == r2.receipt_sha256
+    assert sha1 == sha2
+    assert out1.read_bytes() == out2.read_bytes()
+    assert hashlib.sha256(out1.read_bytes()).hexdigest() == sha1
+    reloaded_raw = json.loads(out1.read_text(encoding="utf-8"))
+    reloaded = e2e.SimE2EPrewallLiveReceiptV1.model_validate(reloaded_raw)
+    body_without_digest = {k: v for k, v in reloaded_raw.items() if k != "receipt_sha256"}
+    assert reloaded.receipt_sha256 == compute_canonical_sha256(body_without_digest)
+    sidecar = out1.with_name(f"{out1.name}.sha256").read_text(encoding="utf-8").strip()
+    assert sidecar == f"{sha1}  {out1.name}"
+    ev = stage_manifest.Evidence.model_validate(
+        {"kind": "artifact", "ref": str(out1), "sha256": sha1}
+    )
+    assert ev.sha256 == sha1
+
+
+def test_sim_e2e_live_fails_closed_on_postwall_bars_and_live_flags(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Post-wall bar inputs and LIVE_EXECUTION_ENABLED=true must fail closed before execution."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+
+    good = node_pilot.build_deterministic_prewall_fixture_bars(("NVDA",))
+    postwall_ts = int(datetime.fromisoformat("2026-10-16T10:00:00-04:00").timestamp()) * 10**9
+    bad = pl.concat(
+        [
+            good,
+            pl.DataFrame(
+                [
+                    {
+                        "symbol": "NVDA",
+                        "t_ns": postwall_ts,
+                        "o": 140.0,
+                        "h": 141.0,
+                        "l": 139.0,
+                        "c": 140.5,
+                        "v": 25_000.0,
+                    }
+                ]
+            ),
+        ]
+    )
+    with pytest.raises(ValueError, match="Post-wall bar timestamp refused"):
+        e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+            symbols=("NVDA",),
+            output_path=tmp_path / "postwall.json",
+            fixture_bars=bad,
+            check_ports=False,
+        )
+
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "true")
+    with pytest.raises(PermissionError, match="LIVE_EXECUTION_ENABLED"):
+        e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+            symbols=("NVDA",),
+            output_path=tmp_path / "live_flag.json",
+            fixture_bars=good,
+            check_ports=False,
+        )
