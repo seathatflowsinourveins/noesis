@@ -24,6 +24,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -31,7 +32,7 @@ import urllib.parse
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 SCHEMA_VERSION = "tier0.nonstop-compounding-loop.v1"
 EXPECTED_RISK_KERNEL_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -464,12 +465,7 @@ def _extract_calibration_summary(doc: Mapping[str, Any] | None) -> dict[str, Any
     )
     per_sym = doc.get("per_symbol_min_trailing_pct")
     calibrated_symbols_count = len(per_sym) if isinstance(per_sym, Mapping) else 0
-    trials = (
-        optuna_doc.get("n_trials")
-        or optuna_doc.get("trials_total")
-        or optuna_doc.get("trials_completed")
-        or doc.get("optuna_trials")
-    )
+    trials = _extract_verified_complete_trial_count(optuna_doc)
     return {
         "present": True,
         "schema_version": doc.get("schema_version"),
@@ -484,9 +480,202 @@ def _extract_calibration_summary(doc: Mapping[str, Any] | None) -> dict[str, Any
         "categories_count": categories_count,
         "calibrated_symbols_count": calibrated_symbols_count,
         "nvda_premarket_present": nvda_present,
-        "trials_completed": int(trials) if isinstance(trials, (int, float)) else None,
+        "trials_completed": trials,
         "mlflow_run_id": mlflow_doc.get("run_id") or doc.get("mlflow_run_id"),
     }
+
+
+def _read_bytes_optional(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes() if path.is_file() else None
+    except OSError:
+        return None
+
+
+def _parse_sqlite_url_path_candidate(raw_url: Any) -> Path | None:
+    tok = str(raw_url or "").strip()
+    if not tok.startswith("sqlite:///"):
+        return None
+    tail = tok[len("sqlite:///") :]
+    if not tail or tail == ":memory:":
+        return None
+    return Path(tail).resolve(strict=False)
+
+
+_GENERIC_STORAGE_KINDS: Final[frozenset[str]] = frozenset(
+    {"rdb", "sqlite", "postgres", "postgresql", "mysql", "in_memory", "memory"}
+)
+
+
+def _stage1_study_identity(
+    optuna_doc: Mapping[str, Any],
+    *,
+    extra_env: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """Return normalized concrete ``(storage_locator, study_name)`` for Stage-1 delta binding.
+
+    Generic storage kinds (e.g. ``"rdb"``, ``"in_memory"``) without a concrete URI/path locator
+    normalize to ``""`` so unrelated snapshots never compare equal and get subtracted.
+    """
+    sqlite_p = _resolve_optuna_sqlite_path(optuna_doc, extra_env=extra_env)
+    if sqlite_p is not None:
+        storage_loc = str(sqlite_p)
+    else:
+        raw_loc = optuna_doc.get("storage_path") or optuna_doc.get("storage_url") or ""
+        storage_loc = _sanitize_storage_locator(raw_loc)
+        if not storage_loc:
+            storage_kind = str(optuna_doc.get("storage") or "").strip().lower()
+            if (
+                storage_kind != "in_memory"
+                and extra_env
+                and str(extra_env.get("TIER0_OPTUNA_STORAGE") or "").strip()
+            ):
+                storage_loc = _sanitize_storage_locator(extra_env.get("TIER0_OPTUNA_STORAGE"))
+        if storage_loc.lower() in _GENERIC_STORAGE_KINDS:
+            storage_loc = ""
+    study_name = str(optuna_doc.get("study_name") or "").strip()
+    return storage_loc, study_name
+
+
+def _snapshot_stage1_sqlite_state(
+    manifest_dir: Path,
+    *,
+    pre_docs: Sequence[Mapping[str, Any] | None],
+    extra_env: Mapping[str, str] | None = None,
+) -> tuple[dict[str, set[int]], set[Path], set[Path]]:
+    """Capture pre-run SQLite COMPLETE IDs, confirmed-readable DB paths, and absent targets."""
+    existing_dbs: set[Path] = set()
+    absent_dbs: set[Path] = set()
+
+    def _register_candidate(cand: Path | None) -> None:
+        if cand is None:
+            return
+        try:
+            if cand.is_file():
+                existing_dbs.add(cand.resolve())
+            elif not cand.exists():
+                absent_dbs.add(cand.resolve(strict=False))
+        except OSError:
+            return
+
+    if extra_env:
+        _register_candidate(_parse_sqlite_url_path_candidate(extra_env.get("TIER0_OPTUNA_STORAGE")))
+    for doc in pre_docs:
+        if not isinstance(doc, Mapping):
+            continue
+        opt = _as_dict(doc.get("optuna"))
+        raw_p = str(opt.get("storage_path") or "").strip()
+        if raw_p:
+            _register_candidate(Path(raw_p))
+        _register_candidate(_parse_sqlite_url_path_candidate(opt.get("storage_url")))
+    if manifest_dir.is_dir():
+        for pattern in ("*.sqlite3", "*.db"):
+            for p in manifest_dir.glob(pattern):
+                if p.is_file():
+                    existing_dbs.add(p.resolve())
+
+    merged: dict[str, set[int]] = {}
+    confirmed_dbs: set[Path] = set()
+    for db_p in sorted(existing_dbs):
+        queried = _try_query_sqlite_complete_trial_ids(db_p)
+        if queried is None:
+            # Query failed (e.g. unreadable/locked/corrupt): NEVER mark db_p as snapshotted.
+            continue
+        confirmed_dbs.add(db_p)
+        for skey, ids in queried.items():
+            merged.setdefault(_sanitize_study_key(skey), set()).update(ids)
+    return merged, confirmed_dbs, absent_dbs
+
+
+def _compute_stage1_verified_delta(
+    *,
+    stage_status: str,
+    pre_bytes: bytes | None,
+    post_bytes: bytes | None,
+    pre_doc: Mapping[str, Any] | None,
+    post_doc: Mapping[str, Any] | None,
+    extra_env: Mapping[str, str] | None = None,
+    pre_sqlite_complete_by_study: Mapping[str, set[int]] | None = None,
+    pre_snapshotted_sqlite_paths: set[Path] | None = None,
+    pre_absent_sqlite_paths: set[Path] | None = None,
+) -> int | None:
+    """Return verified current-run Stage-1 COMPLETE trial delta (bound to study identity)."""
+    if stage_status != "ok":
+        return None
+    post_optuna = _as_dict(post_doc.get("optuna")) if isinstance(post_doc, Mapping) else {}
+    pre_optuna = _as_dict(pre_doc.get("optuna")) if isinstance(pre_doc, Mapping) else {}
+    post_sqlite = _resolve_optuna_sqlite_path(post_optuna, extra_env=extra_env)
+    post_study_name = str(post_optuna.get("study_name") or "").strip() or None
+
+    sqlite_verified_delta: int | None = None
+    if post_sqlite is not None and post_study_name:
+        skey = _sanitize_study_key(f"{post_sqlite}::{post_study_name}")
+        known_pre_study = (
+            pre_sqlite_complete_by_study is not None and skey in pre_sqlite_complete_by_study
+        )
+        known_pre_db = post_sqlite in (pre_snapshotted_sqlite_paths or set()) or post_sqlite in (
+            pre_absent_sqlite_paths or set()
+        )
+        if known_pre_study or known_pre_db:
+            post_map = _try_query_sqlite_complete_trial_ids(post_sqlite, study_name=post_study_name)
+            if post_map is not None:
+                post_ids = post_map.get(skey, set())
+                pre_ids = (pre_sqlite_complete_by_study or {}).get(skey, set())
+                sqlite_verified_delta = len(post_ids - pre_ids)
+
+    if post_bytes is None or post_bytes == pre_bytes:
+        if sqlite_verified_delta is not None:
+            return sqlite_verified_delta
+        # Static / unchanged manifest: never credit snapshot trials. When a local SQLite DB is
+        # present, leave None so SQLite COMPLETE ID dedup computes the exact DB delta.
+        return None if post_sqlite is not None else 0
+
+    explicit_run_delta: int | None = None
+    for key in ("complete_trials_this_run", "trials_completed_this_run"):
+        if key in post_optuna:
+            explicit = _opt_nonneg_int(post_optuna.get(key))
+            if explicit is not None:
+                explicit_run_delta = explicit
+                break
+
+    if sqlite_verified_delta is not None:
+        if explicit_run_delta is not None:
+            return min(explicit_run_delta, sqlite_verified_delta)
+        return sqlite_verified_delta
+
+    if explicit_run_delta is not None:
+        return explicit_run_delta
+
+    if post_sqlite is not None:
+        # Unseen/external SQLite store without pre-run baseline or explicit current-run delta:
+        # defer to SQLite dedup in _compute_compounding_totals (records baseline +0).
+        return None
+
+    post_verified = _extract_verified_complete_trial_count(post_optuna)
+    if post_verified is None:
+        return 0
+
+    prior_complete = _opt_nonneg_int(
+        post_optuna.get("prior_complete_trials")
+        if "prior_complete_trials" in post_optuna
+        else post_optuna.get("baseline_complete_trials")
+    )
+    if prior_complete is not None:
+        return max(0, post_verified - prior_complete)
+
+    pre_id = _stage1_study_identity(pre_optuna, extra_env=extra_env)
+    post_id = _stage1_study_identity(post_optuna, extra_env=extra_env)
+    pre_concrete = bool(pre_id[0] and pre_id[1])
+    post_concrete = bool(post_id[0] and post_id[1])
+    pre_verified = _extract_verified_complete_trial_count(pre_optuna)
+    if pre_doc is not None and pre_verified is not None:
+        if pre_concrete and post_concrete and pre_id == post_id:
+            return max(0, post_verified - pre_verified)
+        # Never subtract cumulative counts without BOTH concrete storage locator AND study name!
+        return 0
+    if pre_doc is not None:
+        return 0
+    return post_verified
 
 
 def _run_stage_1_calibration(
@@ -560,15 +749,104 @@ def _run_stage_1_calibration(
             "duration_secs": round(time.monotonic() - t0, 3),
         }
 
+    stage_started_utc = _utc_now().isoformat()
+    hist_pre_bytes = _read_bytes_optional(hist_path)
+    prewall_pre_bytes = _read_bytes_optional(prewall_path)
+    hist_pre_doc = hist_doc
+    prewall_pre_doc = prewall_doc
+    pre_sqlite_map, pre_snapshotted_dbs, pre_absent_dbs = _snapshot_stage1_sqlite_state(
+        manifest_dir,
+        pre_docs=(hist_pre_doc, prewall_pre_doc),
+        extra_env=extra_env,
+    )
     res = _run_stage_subprocess(cmd, cwd=repo_root, timeout_secs=timeout_secs, extra_env=extra_env)
+    res["started_at_utc"] = stage_started_utc
+    hist_post_bytes = _read_bytes_optional(hist_path)
+    prewall_post_bytes = _read_bytes_optional(prewall_path)
     hist_doc = _read_json_optional(hist_path)
     prewall_doc = _read_json_optional(prewall_path)
     res["historical_calibration"] = _extract_calibration_summary(hist_doc)
     res["prewall_calibration"] = _extract_calibration_summary(prewall_doc)
     res["manifest_present"] = bool(hist_doc is not None or prewall_doc is not None)
-    res["trials_completed"] = res["historical_calibration"].get("trials_completed") or res[
-        "prewall_calibration"
-    ].get("trials_completed")
+    active_post_doc: Mapping[str, Any] | None = None
+    if hist_doc is not None:
+        active_post_doc = hist_doc
+        res["manifest_updated"] = hist_post_bytes is not None and hist_post_bytes != hist_pre_bytes
+        res["trials_completed"] = _compute_stage1_verified_delta(
+            stage_status=str(res.get("status") or ""),
+            pre_bytes=hist_pre_bytes,
+            post_bytes=hist_post_bytes,
+            pre_doc=hist_pre_doc,
+            post_doc=hist_doc,
+            extra_env=extra_env,
+            pre_sqlite_complete_by_study=pre_sqlite_map,
+            pre_snapshotted_sqlite_paths=pre_snapshotted_dbs,
+            pre_absent_sqlite_paths=pre_absent_dbs,
+        )
+    elif prewall_doc is not None:
+        active_post_doc = prewall_doc
+        res["manifest_updated"] = (
+            prewall_post_bytes is not None and prewall_post_bytes != prewall_pre_bytes
+        )
+        res["trials_completed"] = _compute_stage1_verified_delta(
+            stage_status=str(res.get("status") or ""),
+            pre_bytes=prewall_pre_bytes,
+            post_bytes=prewall_post_bytes,
+            pre_doc=prewall_pre_doc,
+            post_doc=prewall_doc,
+            extra_env=extra_env,
+            pre_sqlite_complete_by_study=pre_sqlite_map,
+            pre_snapshotted_sqlite_paths=pre_snapshotted_dbs,
+            pre_absent_sqlite_paths=pre_absent_dbs,
+        )
+    else:
+        res["manifest_updated"] = False
+        res["trials_completed"] = 0 if str(res.get("status") or "") == "ok" else None
+    if active_post_doc is not None:
+        post_optuna = _as_dict(active_post_doc.get("optuna"))
+        post_sqlite = _resolve_optuna_sqlite_path(post_optuna, extra_env=extra_env)
+        post_study_name = str(post_optuna.get("study_name") or "").strip() or None
+        if post_sqlite is not None:
+            res["optuna_storage_path"] = str(post_sqlite)
+            post_s1_map = _try_query_sqlite_complete_trial_ids(
+                post_sqlite, study_name=post_study_name
+            )
+            if post_study_name:
+                skey = _sanitize_study_key(f"{post_sqlite}::{post_study_name}")
+                if post_s1_map is not None:
+                    res["post_run_complete_trials_by_study"] = {
+                        skey: sorted(post_s1_map.get(skey, set()))
+                    }
+                if (
+                    skey in pre_sqlite_map
+                    or post_sqlite in pre_snapshotted_dbs
+                    or post_sqlite in pre_absent_dbs
+                ):
+                    res["pre_run_complete_trials_by_study"] = {
+                        skey: sorted(pre_sqlite_map.get(skey, set()))
+                    }
+                    res["sqlite_baseline_verified"] = True
+                else:
+                    res["sqlite_baseline_verified"] = False
+                    res["unverified_baseline_studies"] = [skey]
+            elif post_sqlite in pre_snapshotted_dbs or post_sqlite in pre_absent_dbs:
+                if post_s1_map is not None:
+                    res["post_run_complete_trials_by_study"] = {
+                        _sanitize_study_key(k): sorted(v) for k, v in post_s1_map.items()
+                    }
+                res["sqlite_baseline_verified"] = True
+                db_prefix = f"{_sanitize_storage_locator(str(post_sqlite))}::"
+                matched_pre = {
+                    k: sorted(v) for k, v in pre_sqlite_map.items() if k.startswith(db_prefix)
+                }
+                if matched_pre:
+                    res["pre_run_complete_trials_by_study"] = matched_pre
+            else:
+                if post_s1_map is not None:
+                    res["post_run_complete_trials_by_study"] = {
+                        _sanitize_study_key(k): sorted(v) for k, v in post_s1_map.items()
+                    }
+                res["sqlite_baseline_verified"] = False
     return res
 
 
@@ -611,7 +889,20 @@ def _run_stage_2_reflection(
             "existing_manifest_present": refl_path.is_file(),
             "duration_secs": 0.0,
         }
+    stage_started_utc = _utc_now().isoformat()
+    pre_refl_bytes = _read_bytes_optional(refl_path)
+    pre_refl_doc = _read_json_optional(refl_path)
+    pre_hist_doc = _read_json_optional(manifest_dir / HISTORICAL_CALIBRATION_FILENAME)
+    pre_prewall_doc = _read_json_optional(manifest_dir / PREWALL_CALIBRATION_FILENAME)
+    pre_s2_sqlite_map, pre_s2_snapshotted_dbs, pre_s2_absent_dbs = _snapshot_stage1_sqlite_state(
+        manifest_dir,
+        pre_docs=(pre_refl_doc, pre_hist_doc, pre_prewall_doc),
+        extra_env=extra_env,
+    )
     res = _run_stage_subprocess(cmd, cwd=repo_root, timeout_secs=timeout_secs, extra_env=extra_env)
+    res["started_at_utc"] = stage_started_utc
+    post_refl_bytes = _read_bytes_optional(refl_path)
+    res["manifest_updated"] = post_refl_bytes is not None and post_refl_bytes != pre_refl_bytes
     refl_doc = _read_json_optional(refl_path)
     if refl_doc is not None:
         optuna_doc = _as_dict(refl_doc.get("optuna"))
@@ -626,6 +917,48 @@ def _run_stage_2_reflection(
         res["xerj_pushed"] = bool(xerj_doc.get("pushed"))
         res["inspect_accuracy"] = inspect_doc.get("accuracy")
         res["dspy_ok"] = bool(dspy_doc.get("ok"))
+        post_s2_sqlite = _resolve_optuna_sqlite_path(optuna_doc, extra_env=extra_env)
+        post_s2_study = str(optuna_doc.get("study_name") or "").strip() or None
+        if post_s2_sqlite is not None:
+            post_s2_map = _try_query_sqlite_complete_trial_ids(
+                post_s2_sqlite, study_name=post_s2_study
+            )
+            if post_s2_study:
+                s2_skey = _sanitize_study_key(f"{post_s2_sqlite}::{post_s2_study}")
+                if post_s2_map is not None:
+                    res["post_run_complete_trials_by_study"] = {
+                        s2_skey: sorted(post_s2_map.get(s2_skey, set()))
+                    }
+                if (
+                    s2_skey in pre_s2_sqlite_map
+                    or post_s2_sqlite in pre_s2_snapshotted_dbs
+                    or post_s2_sqlite in pre_s2_absent_dbs
+                ):
+                    res["pre_run_complete_trials_by_study"] = {
+                        s2_skey: sorted(pre_s2_sqlite_map.get(s2_skey, set()))
+                    }
+                    res["sqlite_baseline_verified"] = True
+                else:
+                    res["sqlite_baseline_verified"] = False
+                    res["unverified_baseline_studies"] = [s2_skey]
+            elif post_s2_sqlite in pre_s2_snapshotted_dbs or post_s2_sqlite in pre_s2_absent_dbs:
+                if post_s2_map is not None:
+                    res["post_run_complete_trials_by_study"] = {
+                        _sanitize_study_key(k): sorted(v) for k, v in post_s2_map.items()
+                    }
+                res["sqlite_baseline_verified"] = True
+                db_prefix = f"{_sanitize_storage_locator(str(post_s2_sqlite))}::"
+                matched_pre = {
+                    k: sorted(v) for k, v in pre_s2_sqlite_map.items() if k.startswith(db_prefix)
+                }
+                if matched_pre:
+                    res["pre_run_complete_trials_by_study"] = matched_pre
+            else:
+                if post_s2_map is not None:
+                    res["post_run_complete_trials_by_study"] = {
+                        _sanitize_study_key(k): sorted(v) for k, v in post_s2_map.items()
+                    }
+                res["sqlite_baseline_verified"] = False
     else:
         res["manifest_present"] = False
     return res
@@ -875,9 +1208,43 @@ def _summarize_adr0040_manifest(doc: Mapping[str, Any] | None) -> dict[str, Any]
     }
 
 
-def _summarize_compounding_feedback(manifest_dir: Path) -> dict[str, Any]:
-    doc = _read_json_optional(manifest_dir / COMPOUNDING_FEEDBACK_FILENAME)
-    if doc is None:
+def _extract_symbol_list(doc: Mapping[str, Any], *keys: str) -> list[str]:
+    """Validate and extract a list of non-empty ticker strings, honoring explicit empty [].
+
+    Rejects strings (preventing char-by-char iteration) and non-sequences (preventing TypeError).
+    When a higher-precedence key is explicitly present (including ``[]`` or a malformed non-None
+    value), never falls back to revive stale legacy keys.
+    """
+    for key in keys:
+        if key not in doc:
+            continue
+        raw = doc.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, (list, tuple)):
+            return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+        return []
+    return []
+
+
+def _count_feedback_lane_overrides(doc: Mapping[str, Any]) -> int:
+    """Count lane overrides, preferring current per-symbol ``symbol_rules`` over legacy keys."""
+    if "symbol_rules" in doc and isinstance(doc.get("symbol_rules"), Mapping):
+        sym_rules = _as_dict(doc.get("symbol_rules"))
+        return sum(
+            len(rule["lane_overrides"])
+            for rule in sym_rules.values()
+            if isinstance(rule, Mapping) and isinstance(rule.get("lane_overrides"), Mapping)
+        )
+    if "lane_overrides" in doc and isinstance(doc.get("lane_overrides"), Mapping):
+        return len(_as_dict(doc.get("lane_overrides")))
+    q_pairs = doc.get("quarantined_lane_pairs")
+    return len(q_pairs) if isinstance(q_pairs, list) else 0
+
+
+def _summarize_compounding_feedback_doc(doc: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Validate and summarize a compounding feedback policy document once for all callers."""
+    if not isinstance(doc, Mapping):
         return {
             "present": False,
             "schema_version": None,
@@ -893,10 +1260,10 @@ def _summarize_compounding_feedback(manifest_dir: Path) -> dict[str, Any]:
             "paper_counterfactual": {},
             "live_counterfactual": {},
         }
-    q_syms = list(doc.get("quarantined_symbols") or ())
-    sd_syms = list(doc.get("stepped_down_symbols") or ())
-    pw_syms = list(doc.get("promoted_winners") or ())
-    lane_ovr = _as_dict(doc.get("lane_overrides"))
+    q_syms = _extract_symbol_list(doc, "quarantined_symbols")
+    sd_syms = _extract_symbol_list(doc, "stepped_down_symbols")
+    pw_syms = _extract_symbol_list(doc, "promoted_symbols", "promoted_winners")
+    lane_ovr_count = _count_feedback_lane_overrides(doc)
     return {
         "present": True,
         "schema_version": doc.get("schema_version"),
@@ -908,10 +1275,15 @@ def _summarize_compounding_feedback(manifest_dir: Path) -> dict[str, Any]:
         "quarantined_symbols": q_syms,
         "stepped_down_symbols": sd_syms,
         "promoted_winners": pw_syms,
-        "lane_overrides_count": len(lane_ovr),
+        "lane_overrides_count": lane_ovr_count,
         "paper_counterfactual": _as_dict(doc.get("paper_counterfactual")),
         "live_counterfactual": _as_dict(doc.get("live_counterfactual")),
     }
+
+
+def _summarize_compounding_feedback(manifest_dir: Path) -> dict[str, Any]:
+    doc = _read_json_optional(manifest_dir / COMPOUNDING_FEEDBACK_FILENAME)
+    return _summarize_compounding_feedback_doc(doc)
 
 
 def _summarize_stage4_manifests(manifest_dir: Path) -> dict[str, Any]:
@@ -1081,14 +1453,14 @@ def _run_stage_4_parity_and_workflow_refresh(
         from tier0_sota.live.compounding_feedback import build_compounding_feedback_policy
 
         feedback_doc = build_compounding_feedback_policy(manifest_dir, write_manifest=True)
+        fb_sum = _summarize_compounding_feedback_doc(feedback_doc)
         steps["compounding_feedback_policy"] = {
             "status": "ok",
-            "observational_postwall_only": bool(
-                feedback_doc.get("observational_postwall_only", True)
-            ),
-            "quarantined_symbols_count": len(feedback_doc.get("quarantined_symbols") or ()),
-            "stepped_down_symbols_count": len(feedback_doc.get("stepped_down_symbols") or ()),
-            "promoted_winners_count": len(feedback_doc.get("promoted_winners") or ()),
+            "observational_postwall_only": bool(fb_sum["observational_postwall_only"]),
+            "quarantined_symbols_count": len(fb_sum["quarantined_symbols"]),
+            "stepped_down_symbols_count": len(fb_sum["stepped_down_symbols"]),
+            "promoted_winners_count": len(fb_sum["promoted_winners"]),
+            "lane_overrides_count": int(fb_sum["lane_overrides_count"]),
         }
     except Exception as exc:  # noqa: BLE001
         steps["compounding_feedback_policy"] = {"status": "failed", "error": type(exc).__name__}
@@ -1259,6 +1631,501 @@ def _run_stage_4_parity_and_workflow_refresh(
     }
 
 
+def _opt_nonneg_int(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return int(val)
+    return None
+
+
+def _parse_iso_utc_opt(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(UTC)
+
+
+def _resolve_optuna_sqlite_path(
+    optuna_doc: Mapping[str, Any],
+    *,
+    extra_env: Mapping[str, str] | None = None,
+) -> Path | None:
+    raw_path = str(optuna_doc.get("storage_path") or "").strip()
+    if raw_path:
+        cand = Path(raw_path)
+        return cand.resolve() if cand.is_file() else None
+    raw_url = str(optuna_doc.get("storage_url") or "").strip()
+    if raw_url:
+        if raw_url.startswith("sqlite:///"):
+            tail = raw_url[len("sqlite:///") :]
+            if tail and tail != ":memory:":
+                cand = Path(tail)
+                return cand.resolve() if cand.is_file() else None
+        return None
+    if (
+        extra_env
+        and str(optuna_doc.get("storage") or "").strip().lower() != "in_memory"
+        and str(optuna_doc.get("study_name") or "").strip()
+    ):
+        env_url = str(extra_env.get("TIER0_OPTUNA_STORAGE") or "").strip()
+        if env_url.startswith("sqlite:///"):
+            tail = env_url[len("sqlite:///") :]
+            if tail and tail != ":memory:":
+                cand = Path(tail)
+                if cand.is_file():
+                    return cand.resolve()
+    return None
+
+
+def _try_query_sqlite_complete_trial_ids(
+    db_path: Path,
+    *,
+    study_name: str | None = None,
+) -> dict[str, set[int]] | None:
+    """Read exact COMPLETE trial IDs per (storage, study_name), returning None on query error."""
+    out: dict[str, set[int]] = {}
+    try:
+        resolved = db_path.resolve()
+        if not resolved.is_file():
+            return None
+        file_size = resolved.stat().st_size
+    except OSError:
+        return None
+    try:
+        con = sqlite3.Connection(f"file:{resolved}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        if study_name:
+            rows = con.execute(
+                "SELECT s.study_name, t.trial_id "
+                "FROM trials t JOIN studies s ON s.study_id = t.study_id "
+                "WHERE UPPER(CAST(t.state AS TEXT)) = 'COMPLETE' AND s.study_name = ?",
+                (study_name,),
+            ).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT s.study_name, t.trial_id "
+                "FROM trials t JOIN studies s ON s.study_id = t.study_id "
+                "WHERE UPPER(CAST(t.state AS TEXT)) = 'COMPLETE'"
+            ).fetchall()
+        for sname, tid in rows:
+            if isinstance(sname, str) and isinstance(tid, int) and not isinstance(tid, bool):
+                key = f"{resolved}::{sname}"
+                out.setdefault(key, set()).add(int(tid))
+    except sqlite3.Error:
+        if file_size == 0:
+            return {}
+        return None
+    finally:
+        con.close()
+    return out
+
+
+def _query_sqlite_complete_trial_ids(
+    db_path: Path,
+    *,
+    study_name: str | None = None,
+) -> dict[str, set[int]]:
+    """Read exact COMPLETE trial IDs per (storage, study_name) from an Optuna SQLite DB."""
+    return _try_query_sqlite_complete_trial_ids(db_path, study_name=study_name) or {}
+
+
+def _sanitize_storage_locator(raw: Any) -> str:
+    """Strip any URL credentials/userinfo/query secrets before persisting to status manifests."""
+    tok = str(raw or "").strip()
+    if not tok or "://" not in tok:
+        return tok
+    try:
+        parts = urllib.parse.urlsplit(tok)
+        if (
+            parts.username is None
+            and parts.password is None
+            and "@" not in parts.netloc
+            and not parts.query
+            and not parts.fragment
+        ):
+            return tok
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parts.port}" if parts.port is not None else host
+        return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except ValueError:
+        scheme, rest = tok.split("://", 1)
+        rest = rest.split("?", 1)[0].split("#", 1)[0]
+        if "/" in rest:
+            authority, path_tail = rest.split("/", 1)
+            path = f"/{path_tail}"
+        else:
+            authority, path = rest, ""
+        if "@" in authority:
+            authority = authority.rsplit("@", 1)[1]
+        return f"{scheme}://{authority}{path}"
+
+
+def _split_study_key(raw_key: str) -> tuple[str, str | None]:
+    """Split ``<storage>::<study_name>`` safely without breaking IPv6 ``[::]`` host literals."""
+    idx = raw_key.rfind("::")
+    if idx < 0:
+        return raw_key, None
+    storage_part = raw_key[:idx]
+    study_part = raw_key[idx + 2 :]
+    if "[" in storage_part and "]" not in storage_part and "]" in study_part:
+        return raw_key, None
+    return storage_part, study_part
+
+
+def _sanitize_study_key(raw_key: str) -> str:
+    storage_part, study_part = _split_study_key(raw_key)
+    clean_storage = _sanitize_storage_locator(storage_part)
+    if study_part is None:
+        return clean_storage
+    return f"{clean_storage}::{study_part}"
+
+
+def _study_identity_key(optuna_doc: Mapping[str, Any], default_key: str) -> str:
+    sqlite_p = _resolve_optuna_sqlite_path(optuna_doc)
+    storage = (
+        str(sqlite_p)
+        if sqlite_p is not None
+        else _sanitize_storage_locator(
+            optuna_doc.get("storage_path") or optuna_doc.get("storage_url") or ""
+        )
+    )
+    sname = str(optuna_doc.get("study_name") or "").strip()
+    if storage or sname:
+        return f"{storage}::{sname}"
+    return default_key
+
+
+def _extract_manifest_trial_count(optuna_doc: Mapping[str, Any], keys: tuple[str, ...]) -> int:
+    for key in keys:
+        if key in optuna_doc:
+            val = _opt_nonneg_int(optuna_doc.get(key))
+            if val is not None:
+                return val
+    return 0
+
+
+def _extract_verified_complete_trial_count(optuna_doc: Mapping[str, Any]) -> int | None:
+    """Extract ONLY verified COMPLETE trial count from manifest optuna block (no FAIL/PRUNED)."""
+    for key in ("complete_trials", "trials_completed"):
+        if key in optuna_doc:
+            val = _opt_nonneg_int(optuna_doc.get(key))
+            if val is not None:
+                return val
+    for states_key in ("trial_states", "state_counts"):
+        states_map = optuna_doc.get(states_key)
+        if isinstance(states_map, Mapping):
+            for k, v in states_map.items():
+                if str(k).strip().upper() == "COMPLETE":
+                    val = _opt_nonneg_int(v)
+                    if val is not None:
+                        return val
+            return 0
+    raw_trials = optuna_doc.get("trials")
+    if isinstance(raw_trials, list):
+        return sum(
+            1
+            for item in raw_trials
+            if isinstance(item, Mapping)
+            and str(item.get("state") or "").strip().upper() == "COMPLETE"
+        )
+    total = _opt_nonneg_int(optuna_doc.get("trials_total"))
+    if total is not None and any(
+        k in optuna_doc for k in ("failed_trials", "pruned_trials", "non_complete_trials")
+    ):
+        failed = _opt_nonneg_int(optuna_doc.get("failed_trials")) or 0
+        pruned = _opt_nonneg_int(optuna_doc.get("pruned_trials")) or 0
+        non_comp = _opt_nonneg_int(optuna_doc.get("non_complete_trials")) or 0
+        return max(0, total - failed - pruned - non_comp)
+    return None
+
+
+def _extract_verified_run_complete_delta(
+    stage_doc: Mapping[str, Any], optuna_doc: Mapping[str, Any]
+) -> int | None:
+    """Return explicit verified COMPLETE trials completed during the current run, if reported.
+
+    Ignores manifest-level ``complete_trials_this_run`` / ``trials_completed_this_run`` when
+    ``stage_doc["manifest_updated"] is False`` so a byte-identical/stale prior manifest never
+    caps genuine current-run SQLite completions.
+    """
+    explicit_stage = _opt_nonneg_int(stage_doc.get("trials_completed"))
+    explicit_manifest: int | None = None
+    if stage_doc.get("manifest_updated") is not False:
+        for key in ("complete_trials_this_run", "trials_completed_this_run"):
+            if key in optuna_doc:
+                val = _opt_nonneg_int(optuna_doc.get(key))
+                if val is not None:
+                    explicit_manifest = val
+                    break
+    if explicit_stage is not None and explicit_manifest is not None:
+        return min(explicit_stage, explicit_manifest)
+    if explicit_stage is not None:
+        return explicit_stage
+    return explicit_manifest
+
+
+def _snapshot_optuna_complete_baselines(
+    manifest_dir: Path,
+    tracking_env: Mapping[str, str] | None = None,
+) -> dict[str, set[int]]:
+    """Capture pre-run COMPLETE trial IDs for all discoverable local Optuna SQLite DBs."""
+    candidates: set[Path] = set()
+    if tracking_env:
+        raw_storage = str(tracking_env.get("TIER0_OPTUNA_STORAGE") or "").strip()
+        if raw_storage.startswith("sqlite:///"):
+            tail = raw_storage[len("sqlite:///") :]
+            if tail and tail != ":memory:":
+                p = Path(tail)
+                if p.is_file():
+                    candidates.add(p.resolve())
+    for fname in (
+        "compounding_self_reflection_manifest.json",
+        HISTORICAL_CALIBRATION_FILENAME,
+        PREWALL_CALIBRATION_FILENAME,
+    ):
+        doc = _read_json_optional(manifest_dir / fname)
+        if isinstance(doc, Mapping):
+            opt_p = _resolve_optuna_sqlite_path(_as_dict(doc.get("optuna")))
+            if opt_p is not None:
+                candidates.add(opt_p)
+    if manifest_dir.is_dir():
+        for pattern in ("*.sqlite3", "*.db"):
+            for p in manifest_dir.glob(pattern):
+                if p.is_file():
+                    candidates.add(p.resolve())
+    merged: dict[str, set[int]] = {}
+    for db_p in sorted(candidates):
+        queried = _try_query_sqlite_complete_trial_ids(db_p)
+        if queried is None:
+            continue
+        for skey, ids in queried.items():
+            merged.setdefault(_sanitize_study_key(skey), set()).update(ids)
+    return merged
+
+
+def _normalize_ledger_identity(raw_path: Any) -> str:
+    tok = str(raw_path or "").strip()
+    if not tok:
+        return ""
+    return os.path.normpath(tok)
+
+
+def _extract_prewall_ledger_k(
+    early_tuning_doc: Mapping[str, Any] | None,
+    refl_doc: Mapping[str, Any] | None,
+    *,
+    prev_ledger_k: int | None = None,
+    prev_ledger_path: str | None = None,
+) -> tuple[int | None, str | None]:
+    """Read committed ``trial_ledger.cumulative_trials_total`` with ledger identity verification.
+
+    Ignores uncommitted/offline projections where ``ledger_appended`` is not literally ``True``,
+    never carries forward an unbound prior ``K`` lacking ``ledger_path``, and applies the monotone
+    floor strictly when both prior and current non-empty bound ``ledger_path`` identities match.
+    """
+    expected_path = _normalize_ledger_identity(prev_ledger_path)
+    verified_prev_k = prev_ledger_k if expected_path else None
+    verified_prev_path = expected_path or None
+    observations: list[tuple[datetime | None, int, str]] = []
+    any_trial_ledger_block = False
+    for doc in (early_tuning_doc, refl_doc):
+        if not isinstance(doc, Mapping):
+            continue
+        if "trial_ledger" not in doc or not isinstance(doc.get("trial_ledger"), Mapping):
+            continue
+        any_trial_ledger_block = True
+        tl_doc = _as_dict(doc.get("trial_ledger"))
+        if tl_doc.get("ledger_appended") is not True:
+            continue
+        val = _opt_nonneg_int(tl_doc.get("cumulative_trials_total"))
+        if val is None:
+            continue
+        lpath = _normalize_ledger_identity(tl_doc.get("ledger_path"))
+        if not lpath:
+            continue
+        if expected_path and lpath != expected_path:
+            continue
+        ts = _parse_iso_utc_opt(doc.get("generated_at_utc"))
+        observations.append((ts, val, lpath))
+
+    if observations:
+        if len(observations) == 1:
+            chosen_path = observations[0][2]
+        else:
+            timestamped = [obs for obs in observations if obs[0] is not None]
+            if timestamped:
+                best = max(
+                    timestamped,
+                    key=lambda obs: (obs[0] or datetime.min.replace(tzinfo=UTC), obs[1]),
+                )
+                chosen_path = best[2]
+            else:
+                # Without timestamps, combine observations only when ledger identity matches.
+                distinct_paths = {obs[2] for obs in observations if obs[2]}
+                if len(distinct_paths) > 1:
+                    return verified_prev_k, verified_prev_path
+                chosen_path = next(iter(distinct_paths))
+        same_path_max = max(obs[1] for obs in observations if obs[2] == chosen_path)
+        if verified_prev_k is not None and verified_prev_path == chosen_path:
+            final_k = max(verified_prev_k, same_path_max)
+        else:
+            final_k = same_path_max
+        return final_k, chosen_path
+
+    if any_trial_ledger_block:
+        return verified_prev_k, verified_prev_path
+
+    # Legacy fallback only when neither manifest carries a nested trial_ledger block AND a
+    # non-empty bound ledger_path identity is verified (never publish an unbound committed K).
+    if isinstance(refl_doc, Mapping) and refl_doc.get("offline") is not True:
+        lpath = _normalize_ledger_identity(refl_doc.get("ledger_path"))
+        if lpath and (not expected_path or lpath == expected_path):
+            for key in ("n_trials_cumulative", "cumulative_trials_total"):
+                val = _opt_nonneg_int(refl_doc.get(key))
+                if val is not None:
+                    if verified_prev_k is not None and verified_prev_path == lpath:
+                        final_k = max(verified_prev_k, val)
+                    else:
+                        final_k = val
+                    return final_k, lpath
+    return verified_prev_k, verified_prev_path
+
+
+def _parse_seen_trial_id_map(raw_map: Any) -> dict[str, set[int]]:
+    out: dict[str, set[int]] = {}
+    if not isinstance(raw_map, Mapping):
+        return out
+    for skey, raw_ids in raw_map.items():
+        if isinstance(raw_ids, (list, set, tuple)):
+            norm_key = _sanitize_study_key(str(skey))
+            out.setdefault(norm_key, set()).update(
+                int(tid) for tid in raw_ids if isinstance(tid, int) and not isinstance(tid, bool)
+            )
+    return out
+
+
+def _credit_stage_sqlite_trials(
+    *,
+    stage_live: bool,
+    stage_doc: Mapping[str, Any],
+    sqlite_path: Path,
+    study_name: str | None,
+    explicit_delta: int | None,
+    prev_seen_by_study: Mapping[str, set[int]],
+    cycle_pre_seen: Mapping[str, set[int]],
+    prev_optuna_val: int | None,
+    next_stage_pre_seen: Mapping[str, set[int]] | None = None,
+    prior_stage_post_seen: Mapping[str, set[int]] | None = None,
+) -> tuple[int, dict[str, set[int]], dict[str, set[int]]]:
+    """Compute per-stage SQLite COMPLETE trial credits over this stage's own observation interval.
+
+    Returns ``(live_complete_count, credited_ids_by_study, observed_ids_by_study)`` without
+    mutating any shared watermark so multi-stage runs targeting the same SQLite study each credit
+    their own ``(pre_ids -> post_ids)`` interval and deduplicate cleanly by trial ID union.
+
+    ``prior_stage_post_seen`` is strictly separate from a verified pre-run baseline: it is only
+    used as a lower bound when allocating a verified ``explicit_delta`` under an unverified
+    pre-run read, never to credit unverified cumulative-only observations.
+    """
+    live_map = {
+        _sanitize_study_key(k): v
+        for k, v in _query_sqlite_complete_trial_ids(sqlite_path, study_name=study_name).items()
+    }
+    live_complete_count = sum(len(ids) for ids in live_map.values())
+    stage_pre_map = _parse_seen_trial_id_map(stage_doc.get("pre_run_complete_trials_by_study"))
+    stage_post_map = _parse_seen_trial_id_map(stage_doc.get("post_run_complete_trials_by_study"))
+    unverified_baseline = stage_doc.get("sqlite_baseline_verified") is False
+    unverified_studies = {
+        _sanitize_study_key(str(k))
+        for k in (stage_doc.get("unverified_baseline_studies") or ())
+        if isinstance(k, str) and k.strip()
+    }
+
+    credited_by_study: dict[str, set[int]] = {}
+    observed_by_study: dict[str, set[int]] = {}
+    remaining_explicit = explicit_delta
+    all_skeys = sorted(set(live_map) | set(stage_post_map))
+    for skey in all_skeys:
+        live_ids = live_map.get(skey, set())
+        had_prev_key = skey in prev_seen_by_study
+        had_stage_pre_key = skey in stage_pre_map
+        had_pre_run_key = had_stage_pre_key or (skey in cycle_pre_seen)
+        had_prior_stage_key = prior_stage_post_seen is not None and skey in prior_stage_post_seen
+        pre_ids = (
+            prev_seen_by_study.get(skey, set())
+            | cycle_pre_seen.get(skey, set())
+            | stage_pre_map.get(skey, set())
+        )
+        prior_post_ids = (
+            prior_stage_post_seen.get(skey, set()) if prior_stage_post_seen is not None else set()
+        )
+        if skey in stage_post_map:
+            post_ids = stage_post_map[skey]
+        elif (
+            next_stage_pre_seen is not None
+            and skey in next_stage_pre_seen
+            and pre_ids <= next_stage_pre_seen[skey] <= live_ids
+        ):
+            post_ids = next_stage_pre_seen[skey]
+        else:
+            post_ids = live_ids
+        observed_by_study[skey] = pre_ids | prior_post_ids | post_ids | live_ids
+        is_unverified = (
+            unverified_baseline
+            or (skey in unverified_studies)
+            or (had_prior_stage_key and not had_stage_pre_key)
+        )
+        if stage_live and explicit_delta != 0:
+            if is_unverified:
+                if remaining_explicit is not None:
+                    lower_bound_ids = pre_ids | prior_post_ids
+                    ordered_candidates = (
+                        sorted(post_ids - lower_bound_ids)
+                        if (had_prev_key or had_pre_run_key or had_prior_stage_key)
+                        else sorted(post_ids)
+                    )
+                    credit = min(len(ordered_candidates), remaining_explicit)
+                    chosen = set(ordered_candidates[:credit])
+                    remaining_explicit -= credit
+                    if chosen:
+                        credited_by_study.setdefault(skey, set()).update(chosen)
+                # Else: stage's own pre-run SQLite read failed/was unverified and it reported no
+                # verified current-run explicit delta; record post_ids as watermark (+0 credit) so
+                # pre-stage external completions are never misattributed to this stage.
+            elif had_prev_key or had_pre_run_key:
+                new_ids = sorted(post_ids - pre_ids)
+                if remaining_explicit is not None:
+                    credit = min(len(new_ids), remaining_explicit)
+                    chosen = set(new_ids[:credit])
+                    remaining_explicit -= credit
+                else:
+                    chosen = set(new_ids)
+                if chosen:
+                    credited_by_study.setdefault(skey, set()).update(chosen)
+            elif remaining_explicit is not None:
+                ordered_post = sorted(post_ids)
+                credit = min(len(ordered_post), remaining_explicit)
+                chosen = set(ordered_post[:credit])
+                remaining_explicit -= credit
+                if chosen:
+                    credited_by_study.setdefault(skey, set()).update(chosen)
+            elif prev_optuna_val is None:
+                new_set = post_ids - pre_ids
+                if new_set:
+                    credited_by_study.setdefault(skey, set()).update(new_set)
+            # Else: newly discovered SQLite store without verified pre-run baseline;
+            # initialize as baseline watermark (+0 now) so the next genuine +1 adds +1.
+    return live_complete_count, credited_by_study, observed_by_study
+
+
 def _compute_compounding_totals(
     *,
     manifest_dir: Path,
@@ -1268,6 +2135,7 @@ def _compute_compounding_totals(
     stage_3: Mapping[str, Any],
     stage_4: Mapping[str, Any] | None = None,
     tracking_meta: Mapping[str, Any] | None = None,
+    pre_run_seen_by_study: Mapping[str, set[int]] | None = None,
 ) -> dict[str, Any]:
     prev_totals = (
         _as_dict(prev_status.get("compounding_totals")) if isinstance(prev_status, Mapping) else {}
@@ -1275,19 +2143,193 @@ def _compute_compounding_totals(
     refl_doc = _read_json_optional(manifest_dir / "compounding_self_reflection_manifest.json")
     hist_doc = _read_json_optional(manifest_dir / HISTORICAL_CALIBRATION_FILENAME)
     prewall_doc = _read_json_optional(manifest_dir / PREWALL_CALIBRATION_FILENAME)
+    early_tuning_doc = _read_json_optional(manifest_dir / "early_mover_tuning_manifest.json")
 
-    optuna_trials = 0
-    if isinstance(refl_doc, dict) and isinstance(refl_doc.get("optuna"), dict):
-        optuna_trials += int(refl_doc["optuna"].get("trials_total") or 0)
+    refl_optuna = _as_dict(refl_doc.get("optuna")) if isinstance(refl_doc, dict) else {}
     primary_cal_doc = hist_doc if hist_doc is not None else prewall_doc
-    if isinstance(primary_cal_doc, dict) and isinstance(primary_cal_doc.get("optuna"), dict):
-        optuna_trials += int(
-            primary_cal_doc["optuna"].get("n_trials")
-            or primary_cal_doc["optuna"].get("trials_total")
-            or primary_cal_doc["optuna"].get("trials_completed")
-            or 0
+    cal_optuna = (
+        _as_dict(primary_cal_doc.get("optuna")) if isinstance(primary_cal_doc, dict) else {}
+    )
+
+    prev_seen_by_study = _parse_seen_trial_id_map(
+        prev_totals.get("optuna_seen_complete_trials_by_study")
+    )
+    seen_by_study: dict[str, set[int]] = {k: set(v) for k, v in prev_seen_by_study.items()}
+    cycle_pre_seen: dict[str, set[int]] = _parse_seen_trial_id_map(pre_run_seen_by_study)
+    stage_2_pre_seen = _parse_seen_trial_id_map(stage_2.get("pre_run_complete_trials_by_study"))
+
+    prev_hw_raw = _as_dict(prev_totals.get("optuna_study_highwater"))
+    study_highwater: dict[str, int] = {}
+    for skey, raw_n in prev_hw_raw.items():
+        parsed_n = _opt_nonneg_int(raw_n)
+        if parsed_n is not None:
+            norm_k = _sanitize_study_key(str(skey))
+            study_highwater[norm_k] = max(study_highwater.get(norm_k, 0), parsed_n)
+
+    prev_optuna_val = _opt_nonneg_int(prev_totals.get("optuna_trials_total"))
+    stage_1_live = stage_1.get("status") == "ok" and stage_1.get("mode") != "dry_run"
+    stage_2_live = stage_2.get("status") == "ok" and stage_2.get("mode") != "dry_run"
+
+    # Stage 1 trial accounting (strict per-stage SQLite COMPLETE interval dedup when DB exists;
+    # preserves explicit 0; honors verified explicit current-run delta on cold heartbeat before
+    # uncredited SQLite history; requires per-study pre-run baseline before crediting rotated IDs).
+    s1_sqlite = _resolve_optuna_sqlite_path(cal_optuna)
+    if (
+        s1_sqlite is None
+        and str(cal_optuna.get("storage") or "").strip().lower() != "in_memory"
+        and stage_1.get("optuna_storage_path")
+    ):
+        s1_sqlite = _resolve_optuna_sqlite_path(
+            {"storage_path": stage_1.get("optuna_storage_path")}
         )
-    optuna_trials = max(optuna_trials, int(prev_totals.get("optuna_trials_total") or 0))
+    s1_study_name = str(cal_optuna.get("study_name") or "").strip() or None
+    explicit_s1 = _extract_verified_run_complete_delta(stage_1, cal_optuna)
+    credited_sqlite_by_study: dict[str, set[int]] = {}
+    s1_non_sqlite_trials = 0
+    if s1_sqlite is not None:
+        cal_trials, s1_credited, s1_observed = _credit_stage_sqlite_trials(
+            stage_live=stage_1_live,
+            stage_doc=stage_1,
+            sqlite_path=s1_sqlite,
+            study_name=s1_study_name,
+            explicit_delta=explicit_s1,
+            prev_seen_by_study=prev_seen_by_study,
+            cycle_pre_seen=cycle_pre_seen,
+            prev_optuna_val=prev_optuna_val,
+            next_stage_pre_seen=stage_2_pre_seen,
+        )
+        for skey, ids in s1_credited.items():
+            credited_sqlite_by_study.setdefault(skey, set()).update(ids)
+        for skey, ids in s1_observed.items():
+            seen_by_study.setdefault(skey, set()).update(ids)
+    else:
+        s1_verified = _extract_verified_complete_trial_count(cal_optuna)
+        cal_trials = (
+            s1_verified
+            if s1_verified is not None
+            else _extract_manifest_trial_count(cal_optuna, ("n_trials", "trials_total"))
+        )
+        if stage_1_live:
+            if stage_1.get("manifest_updated") is False:
+                s1_non_sqlite_trials = 0
+            else:
+                s1_non_sqlite_trials = explicit_s1 if explicit_s1 is not None else 0
+
+    # Stage 2 trial accounting (strict per-stage SQLite COMPLETE interval dedup when DB exists;
+    # honors verified explicit current-run delta on cold heartbeat before uncredited SQLite history;
+    # keeps Stage 1's post-run IDs strictly separate from Stage 2's verified pre-run baseline so
+    # an unverified Stage-2 pre-read only uses Stage 1's post-IDs to bound a verified explicit
+    # delta and credits 0 for cumulative-only manifests; on non-SQLite branches, an unchanged
+    # manifest credits strictly 0).
+    stage_1_post_seen = (
+        _parse_seen_trial_id_map(stage_1.get("post_run_complete_trials_by_study"))
+        if stage_1.get("status") not in {"skipped", "dry_run"} and stage_1.get("mode") != "dry_run"
+        else {}
+    )
+
+    s2_sqlite = _resolve_optuna_sqlite_path(refl_optuna)
+    s2_study_name = str(refl_optuna.get("study_name") or "").strip() or None
+    s2_study_key = _study_identity_key(refl_optuna, "default_stage2_study")
+    prev_s2_study_key = _sanitize_study_key(
+        str(prev_totals.get("stage_2_study_key") or "default_stage2_study")
+    )
+    explicit_s2 = _extract_verified_run_complete_delta(stage_2, refl_optuna)
+    s2_non_sqlite_trials = 0
+
+    if s2_sqlite is not None:
+        refl_study_trials, s2_credited, s2_observed = _credit_stage_sqlite_trials(
+            stage_live=stage_2_live,
+            stage_doc=stage_2,
+            sqlite_path=s2_sqlite,
+            study_name=s2_study_name,
+            explicit_delta=explicit_s2,
+            prev_seen_by_study=prev_seen_by_study,
+            cycle_pre_seen=cycle_pre_seen,
+            prev_optuna_val=prev_optuna_val,
+            prior_stage_post_seen=stage_1_post_seen,
+        )
+        for skey, ids in s2_credited.items():
+            credited_sqlite_by_study.setdefault(skey, set()).update(ids)
+        for skey, ids in s2_observed.items():
+            seen_by_study.setdefault(skey, set()).update(ids)
+    else:
+        s2_verified_complete = _extract_verified_complete_trial_count(refl_optuna)
+        refl_snapshot_fallback = _extract_manifest_trial_count(refl_optuna, ("trials_total",))
+        refl_study_trials = (
+            s2_verified_complete if s2_verified_complete is not None else refl_snapshot_fallback
+        )
+        prev_s2_study = _opt_nonneg_int(prev_totals.get("stage_2_study_trials_total"))
+        if prev_s2_study is not None and prev_s2_study_key not in study_highwater:
+            study_highwater[prev_s2_study_key] = prev_s2_study
+        pre_run_hw_map = _as_dict(stage_2.get("pre_run_study_highwater"))
+        pre_run_s2_hw = _opt_nonneg_int(pre_run_hw_map.get(s2_study_key))
+        if pre_run_s2_hw is None:
+            pre_run_s2_hw = _opt_nonneg_int(
+                refl_optuna.get("prior_complete_trials")
+                if "prior_complete_trials" in refl_optuna
+                else refl_optuna.get("baseline_complete_trials")
+            )
+        if stage_2_live:
+            if stage_2.get("manifest_updated") is False:
+                # Byte-identical / unchanged manifest with no SQLite observation: credit strictly 0.
+                s2_non_sqlite_trials = 0
+            elif explicit_s2 is not None:
+                s2_non_sqlite_trials = explicit_s2
+            elif s2_verified_complete is not None:
+                if pre_run_s2_hw is not None:
+                    baseline_hw = max(study_highwater.get(s2_study_key, 0), pre_run_s2_hw)
+                    s2_non_sqlite_trials = max(0, s2_verified_complete - baseline_hw)
+                elif s2_study_key in study_highwater:
+                    s2_non_sqlite_trials = max(
+                        0, s2_verified_complete - study_highwater[s2_study_key]
+                    )
+                elif prev_optuna_val is None:
+                    s2_non_sqlite_trials = s2_verified_complete
+                else:
+                    # Rotated to an unseen study without pre-run baseline: record baseline now
+                    # (+0) so 1 new completion adds +1 instead of crediting historical trials.
+                    s2_non_sqlite_trials = 0
+            else:
+                # Without a usable storage locator AND without verified COMPLETE counts, never
+                # credit unverified trials_total (which includes FAIL/PRUNED trials).
+                s2_non_sqlite_trials = 0
+        if refl_doc is not None and s2_verified_complete is not None:
+            study_highwater[s2_study_key] = max(
+                study_highwater.get(s2_study_key, 0), s2_verified_complete
+            )
+
+    snapshot_trials = refl_study_trials + cal_trials
+    sqlite_added_trials = sum(len(ids) for ids in credited_sqlite_by_study.values())
+    added_this_cycle = sqlite_added_trials + s1_non_sqlite_trials + s2_non_sqlite_trials
+    if prev_optuna_val is not None:
+        optuna_trials = prev_optuna_val + added_this_cycle
+    elif stage_1_live or stage_2_live:
+        optuna_trials = added_this_cycle
+    else:
+        optuna_trials = snapshot_trials
+
+    early_mover_optuna_trials = (
+        _opt_nonneg_int(early_tuning_doc.get("trials_total"))
+        if isinstance(early_tuning_doc, dict)
+        else None
+    )
+    prev_ledger_path_raw = prev_totals.get("prewall_ledger_path")
+    prev_ledger_path = (
+        _normalize_ledger_identity(prev_ledger_path_raw)
+        if isinstance(prev_ledger_path_raw, str) and prev_ledger_path_raw.strip()
+        else None
+    )
+    prev_ledger_k = (
+        _opt_nonneg_int(prev_totals.get("prewall_ledger_cumulative_k"))
+        if prev_ledger_path
+        else None
+    )
+    prewall_ledger_k, prewall_ledger_path = _extract_prewall_ledger_k(
+        early_tuning_doc,
+        refl_doc,
+        prev_ledger_k=prev_ledger_k,
+        prev_ledger_path=prev_ledger_path,
+    )
 
     mlflow_logged_now = stage_2.get("status") == "ok" and bool(stage_2.get("mlflow_logged"))
     mlflow_doc = _as_dict(refl_doc.get("mlflow")) if isinstance(refl_doc, dict) else {}
@@ -1325,6 +2367,15 @@ def _compute_compounding_totals(
     return {
         "cycles_completed": prev_cycles + 1,
         "optuna_trials_total": optuna_trials,
+        "stage_2_study_key": s2_study_key,
+        "stage_2_study_trials_total": refl_study_trials,
+        "optuna_study_highwater": study_highwater,
+        "optuna_seen_complete_trials_by_study": {
+            k: sorted(v) for k, v in sorted(seen_by_study.items())
+        },
+        "early_mover_optuna_trials_total": early_mover_optuna_trials,
+        "prewall_ledger_cumulative_k": prewall_ledger_k,
+        "prewall_ledger_path": prewall_ledger_path,
         "optuna_storage_configured": bool(track.get("optuna_storage_configured")),
         "mlflow_runs_logged": mlflow_runs,
         "mlflow_tracking_uri_configured": bool(track.get("mlflow_tracking_uri_configured")),
@@ -1378,6 +2429,7 @@ def run_compounding_iteration(
     with CompoundingLoopLock(lock_path):
         prev_status = _read_json_optional(status_path)
         iteration = int(prev_status.get("iteration", 0)) + 1 if isinstance(prev_status, dict) else 1
+        pre_run_seen_by_study = _snapshot_optuna_complete_baselines(manifest_dir, tracking_env)
 
         stage_1 = _run_stage_1_calibration(
             repo_root=repo_root,
@@ -1434,6 +2486,7 @@ def run_compounding_iteration(
             stage_3=stage_3,
             stage_4=stage_4,
             tracking_meta=tracking_meta,
+            pre_run_seen_by_study=pre_run_seen_by_study,
         )
         next_run = (completed + timedelta(seconds=interval_secs)).isoformat()
         heartbeat: dict[str, Any] = {

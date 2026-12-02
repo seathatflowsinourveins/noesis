@@ -489,8 +489,10 @@ def test_historical_edge_bridge_pit_and_decision_manifest_e2e(tmp_path: Path) ->
     )
     assert bad_prov["calibration_loaded"] is False
 
-    # Run ExtremeMoverScanner.scan() end-to-end writing multi_interval_sota_decision_manifest.json.
-    now_utc = datetime(2026, 10, 15, 15, 10, 15, tzinfo=UTC)
+    # Run ExtremeMoverScanner.scan() end-to-end on the first post-wall trading day (2026-10-16)
+    # because bare-date `prewall_cutoff_iso="2026-10-15"` without intraday close timestamps cannot
+    # be consumed intraday on 2026-10-15 itself without same-day lookahead.
+    now_utc = datetime(2026, 10, 16, 15, 10, 15, tzinfo=UTC)
     start_ts = now_utc.replace(second=0, microsecond=0) - timedelta(minutes=80)
     closes_up = [100.0 + i * 0.10 for i in range(80)]
     bars_map: dict[str, list[Any]] = {}
@@ -595,6 +597,38 @@ def test_historical_edge_bridge_pit_and_decision_manifest_e2e(tmp_path: Path) ->
     b_nvda = next(r for r in bundle["top_potential_symbols"] if r["symbol"] == "NVDA")
     assert b_nvda["mtf_summary"]["historical_edge_tier"] == "PROVEN_POSITIVE_EDGE"
     assert b_nvda["historical_context"]["historical_profit_factor"] == pytest.approx(2.15)
+
+    # Confirm PIT fail-closed guard is NOT weakened: on 2026-10-15 intraday (same day as bare-date
+    # prewall_cutoff_iso without intraday bar-close provenance), positive edge tier is stripped.
+    same_day_utc = datetime(2026, 10, 15, 15, 10, 15, tzinfo=UTC)
+    same_day_start = same_day_utc.replace(second=0, microsecond=0) - timedelta(minutes=80)
+    for sym, pc, px in (
+        ("SPY", 580.0, 588.0),
+        ("QQQ", 495.0, 507.0),
+        ("SOXX", 220.0, 231.0),
+        ("RSP", 180.0, 182.0),
+        ("VIXY", 25.0, 23.0),
+        ("TQQQ", 70.0, 76.5),
+        ("NVDA", 125.0, 134.0),
+    ):
+        scale = px / closes_up[-1]
+        bars_map[sym] = _make_1m_series(
+            same_day_start, [c * scale for c in closes_up], vol=80_000.0
+        )
+        snaps[sym] = SimpleNamespace(
+            latest_trade=SimpleNamespace(price=px, size=100, timestamp=same_day_utc),
+            latest_quote=SimpleNamespace(bid_price=px * 0.9995, ask_price=px * 1.0005),
+            minute_bar=bars_map[sym][-1],
+            daily_bar=SimpleNamespace(open=px * 0.96, close=px, volume=15_000_000, vwap=px * 0.985),
+            previous_daily_bar=SimpleNamespace(close=pc, volume=6_000_000),
+        )
+    same_day_doc = scanner.scan(
+        top_k=5,
+        now_utc=same_day_utc,
+        output_path=tmp_path / "whole_market_movers_same_day.json",
+    )
+    by_sym_same_day = {e["symbol"]: e for e in same_day_doc["entries"]}
+    assert by_sym_same_day["NVDA"]["mtf_summary"]["historical_edge_tier"] == "UNMAPPED"
 
 
 def test_first_hint_unusual_volume_movers_filters_parabolic_and_microcaps() -> None:

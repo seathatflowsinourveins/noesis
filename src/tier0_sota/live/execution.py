@@ -7148,11 +7148,12 @@ def evaluate_live_tier3_leg_merit(
     live_ev_path = live_manifest_dir / LIVE_PROMOTION_EVIDENCE_FILENAME
     prior_state = _read_optional_json_object(state_path)
     live_evidence = _read_optional_json_object(live_ev_path)
-    record = live_merit.compute_live_promotion_merit(
-        evidence_dir, now_utc=now, thresholds=thresholds, prior_state=prior_state
-    )
-    next_state = live_merit.next_promotion_state(
-        prior_state, record, live_evidence=live_evidence, now_utc=now, thresholds=thresholds
+    next_state, record = live_merit.evaluate_promotion_state_with_freshness(
+        evidence_dir,
+        prior_state=prior_state,
+        live_evidence=live_evidence,
+        now_utc=now,
+        thresholds=thresholds,
     )
     has_merit = live_merit.live_entry_leg_merit(
         next_state, record, leg, now_utc=now, thresholds=thresholds
@@ -7169,7 +7170,43 @@ def evaluate_live_tier3_leg_merit(
             and next_leg_entry.get("status") == "DEMOTED"
             and live_manifest_dir.is_dir()
         ):
-            _atomic_write_json(state_path, next_state)
+
+            def _write_demotion_locked(
+                current_disk: dict[str, Any] | None,
+            ) -> dict[str, Any] | None:
+                if current_disk is None:
+                    return next_state
+                cur_legs = current_disk.get("legs")
+                cur_leg = cur_legs.get(leg) if isinstance(cur_legs, dict) else None
+                if (
+                    isinstance(cur_leg, dict)
+                    and cur_leg.get("status") == "DEMOTED"
+                    and cur_leg.get("latched") is True
+                ):
+                    return None
+                if current_disk == prior_state:
+                    return next_state
+                cur_live_ev = _read_optional_json_object(live_ev_path)
+                cur_next, _ = live_merit.evaluate_promotion_state_with_freshness(
+                    evidence_dir,
+                    prior_state=current_disk,
+                    live_evidence=cur_live_ev,
+                    now_utc=now,
+                    thresholds=thresholds,
+                )
+                return live_merit.merge_leg_demotion_state(
+                    current_disk,
+                    cur_next,
+                    fallback_demoted_state=next_state,
+                    target_leg=leg,
+                    now_utc=now,
+                )
+
+            persisted = live_merit.persist_promotion_state_locked(
+                state_path, _write_demotion_locked
+            )
+            if persisted is not None:
+                next_state = persisted
     return has_merit, {
         "leg": leg,
         "merit": has_merit,

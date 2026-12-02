@@ -727,6 +727,7 @@ def test_grand_market_ranking_e2e_scanner_to_paper_tickets_and_mcp(
                 "ignition_1r_hit_rate": 0.62,
                 "ignition_stop_survival_rate": 0.85,
                 "reconcile_reversal_hit_rate": 0.71,
+                "max_bar_close_utc": "2026-10-14T20:00:00+00:00",
             },
         },
         {
@@ -757,6 +758,7 @@ def test_grand_market_ranking_e2e_scanner_to_paper_tickets_and_mcp(
                 "historical_edge_tier": "MIXED_POSITIVE_WINRATE",
                 "n_ignition_events": 20,
                 "n_reconcile_events": 8,
+                "max_bar_close_utc": "2026-10-14T20:00:00+00:00",
             },
         },
         {
