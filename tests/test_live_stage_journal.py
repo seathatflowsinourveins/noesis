@@ -412,6 +412,7 @@ def test_adoption_cold_restore_round_trips_every_journal_guard_field(
         "held_flat_at",  # Selects the hand-off of a row held across a flat, never a Guard field.
         "leg_anchor_order_id",  # Broker fill-continuity watermark, never a Guard field.
         "entry_qty",  # Legacy continuity check input, never a Guard field.
+        "leg_entry_price",  # Per-lifecycle broker entry cost watermark for continuity checks.
     }
 
     def journal_fields(guard):
@@ -3148,3 +3149,408 @@ def test_r7_p1_3_invalid_direct_position_nan_never_corroborates_false_flat(
     guards, _ = _warm_pass(farm, {}, tiers._broker_positions(sim))
     assert guards["NVDA"].entry_authority == "OPERATOR_CONFIRMED"
     assert guards["NVDA"].entry_origin == SCANNER
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("guard_kind", ["ordinary", "adopted"])
+def test_r8_p0_1_empty_orders_page_never_liquidates_equal_price_replacement(
+    tmp_path, monkeypatch, side, guard_kind
+):
+    """R8 P0-1: Empty ALL-orders page NEVER liquidates an equal-price replacement share across
+    ordinary/adopted x LONG/SHORT, and empty history without activities holds fail-closed."""
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    if guard_kind == "ordinary":
+        _submit_broker_scanner_parent(sim, lane, side=side, cid="scanner-r8-p0-1")
+        guard = execution.restore_guards(farm, tiers._broker_positions(sim))["NVDA"]
+    else:
+        sim.open_position("NVDA", 1 if side == "LONG" else -1, "100.00")
+        guard = _adopt(sim, farm)
+    assert guard.bound_leg_anchor is not None
+    guard.triggered = True
+    guard.save()
+
+    # Externally cancel resting stop, close position, and reopen 1 owner share at the SAME $100.
+    for st in tiers._resting_stops(sim, "NVDA"):
+        sim.external_cancel(st.id)
+    guard.child = None
+    sim.open_position("NVDA", -1 if side == "LONG" else 1, "100.00")
+    sim.open_position("NVDA", 1 if side == "LONG" else -1, "100.00")
+    sim.reset_call_log()
+
+    breach = guard.stop - Decimal("0.50") if side == "LONG" else guard.stop + Decimal("0.50")
+    sim.set_price("NVDA", str(breach))
+
+    # Case A: get_orders(ALL) returns empty page [] while /account/activities/FILL is healthy.
+    with monkeypatch.context() as mp:
+        mp.setattr(sim, "get_orders", lambda *_a, **_kw: [])
+        for _ in range(5):
+            guard.last_exit_check = 0.0
+            guard.checked = 0.0
+            tiers._tick(guard, breach, "RTH")
+            sim.advance(1)
+    assert not sim.calls("submit_order")
+    assert abs(tiers._position_qty(sim, "NVDA")) == 1
+    assert guard.lifecycle_closed is True
+    assert guard.triggered is False
+
+    # Case B: BOTH get_orders(ALL) AND /account/activities/FILL return empty [] -> hold fail-closed.
+    both_empty_dir = tmp_path / "both_empty"
+    both_empty_dir.mkdir()
+    sim2 = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    farm2, lane2 = tiers._live_farm(both_empty_dir, sim2)
+    sim2.open_position("NVDA", 1 if side == "LONG" else -1, "100.00")
+    guard2 = _adopt(sim2, farm2)
+    guard2.triggered = True
+    guard2.save()
+    for st in tiers._resting_stops(sim2, "NVDA"):
+        sim2.external_cancel(st.id)
+    guard2.child = None
+    sim2.open_position("NVDA", -1 if side == "LONG" else 1, "100.00")
+    sim2.open_position("NVDA", 1 if side == "LONG" else -1, "100.00")
+    sim2.reset_call_log()
+    breach2 = guard2.stop - Decimal("0.50") if side == "LONG" else guard2.stop + Decimal("0.50")
+    sim2.set_price("NVDA", str(breach2))
+    orig_get2 = sim2.get
+
+    def empty_activities_only(path, *args, **kwargs):
+        if "activities/FILL" in str(path):
+            return []
+        return orig_get2(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sim2, "get_orders", lambda *_a, **_kw: [])
+        mp.setattr(sim2, "get", empty_activities_only)
+        for _ in range(5):
+            guard2.last_exit_check = 0.0
+            guard2.checked = 0.0
+            tiers._tick(guard2, breach2, "RTH")
+            sim2.advance(1)
+    assert not sim2.calls("submit_order")
+    assert abs(tiers._position_qty(sim2, "NVDA")) == 1
+    assert guard2.protection_fault_code == "EXIT_BINDING_UNVERIFIED"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r8_p0_2_exhausted_15_id_ladder_never_attaches_old_stop_to_replacement(tmp_path, side):
+    """R8 P0-2: Exhausted 15-ID ladder checks lifecycle ownership BEFORE acting on any ladder
+    branch or attaching old guard stops to a 3-share owner replacement (LONG & SHORT)."""
+    from alpaca.trading.enums import OrderSide, TimeInForce
+    from alpaca.trading.requests import LimitOrderRequest
+
+    t0 = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    sim = tiers._live_sim(session="RTH", start=t0, auto_fill=False)
+    sim.open_position("NVDA", 2 if side == "LONG" else -2, "100.00")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    guard.stop = Decimal("99.99") if side == "LONG" else Decimal("100.01")
+    guard.triggered = True
+    guard.save()
+    for st in tiers._resting_stops(sim, "NVDA"):
+        sim.external_cancel(st.id)
+
+    # Spend all 15 exit IDs (terminal canceled orders).
+    exit_side = OrderSide.SELL if side == "LONG" else OrderSide.BUY
+    far_px = 130.0 if side == "LONG" else 70.0
+    base_id = f"exit-{guard._order_id_stem()}"
+    for idx in range(15):
+        cid = base_id if idx == 0 else f"{base_id}-{idx}"
+        order = sim.submit_order(
+            LimitOrderRequest(
+                symbol="NVDA",
+                qty=1,
+                side=exit_side,
+                time_in_force=TimeInForce.DAY,
+                limit_price=far_px,
+                client_order_id=cid,
+            )
+        )
+        sim.external_cancel(order.id)
+
+    # Replace 2-share position with 3 owner shares BEFORE restore.
+    sim.open_position("NVDA", -2 if side == "LONG" else 2, "100.00")
+    sim.open_position("NVDA", 3 if side == "LONG" else -3, "100.00")
+    sim.reset_call_log()
+
+    # RTH print at old guard stop MUST retire old guard and attach ZERO old stops.
+    sim.set_price("NVDA", "100.00")
+    guard.last_exit_check = 0.0
+    guard.checked = 0.0
+    tiers._tick(guard, Decimal("100.00"), "RTH")
+    assert guard.lifecycle_closed is True
+    assert guard.triggered is False
+    assert not tiers._resting_stops(sim, "NVDA")
+    assert not sim.calls("submit_order")
+
+    # $1 adverse move leaves all 3 replacement shares intact.
+    adverse = Decimal("99.00") if side == "LONG" else Decimal("101.00")
+    sim.set_price("NVDA", str(adverse))
+    assert abs(tiers._position_qty(sim, "NVDA")) == 3
+
+    # Reconcile/warm restore hands the 3 shares to a fresh guard with fresh independent stop.
+    fresh_guards, _ = _warm_pass(farm, {"NVDA": guard}, tiers._broker_positions(sim))
+    assert "NVDA" in fresh_guards
+    assert fresh_guards["NVDA"].lifecycle_id != guard.lifecycle_id
+    assert fresh_guards["NVDA"].triggered is False
+    assert abs(tiers._position_qty(sim, "NVDA")) == 3
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r8_p0_3_adopted_replacement_missing_filled_avg_price_never_restores_trigger(
+    tmp_path, monkeypatch, side
+):
+    """R8 P0-3: Adopted replacement at $101 LONG / $99 SHORT with old order ID and omitted
+    filled_avg_price MUST NOT restore persisted trigger or liquidate replacement share."""
+    from alpaca.trading.enums import QueryOrderStatus
+
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    sim.open_position("NVDA", 1 if side == "LONG" else -1, "100.00")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    guard = _adopt(sim, farm)
+    old_anchor = guard.bound_leg_anchor
+    assert old_anchor is not None
+    guard.triggered = True
+    guard.save()
+    for st in tiers._resting_stops(sim, "NVDA"):
+        sim.external_cancel(st.id)
+
+    # Reopen 1 share at $101 LONG / $99 SHORT.
+    sim.open_position("NVDA", -1 if side == "LONG" else 1, "100.00")
+    new_px = "101.00" if side == "LONG" else "99.00"
+    sim.open_position("NVDA", 1 if side == "LONG" else -1, new_px)
+    sim.reset_call_log()
+
+    # Lagging get_orders(ALL) preserves old order ID and qty=1, but omits filled_avg_price.
+    stale_order = SimpleNamespace(
+        id=old_anchor,
+        client_order_id="owner-old",
+        symbol="NVDA",
+        side="buy" if side == "LONG" else "sell",
+        status="filled",
+        qty="1",
+        filled_qty="1",
+        filled_avg_price=None,
+        filled_at=datetime(2026, 11, 30, 16, 0, tzinfo=UTC),
+    )
+    orig_get_orders = sim.get_orders
+
+    def lagging_missing_price(req=None):
+        if req is not None and getattr(req, "status", None) == QueryOrderStatus.ALL:
+            return [stale_order]
+        return orig_get_orders(req)
+
+    monkeypatch.setattr(sim, "get_orders", lagging_missing_price)
+    readopt: dict[str, str] = {}
+    restored = execution.restore_guards(farm, tiers._broker_positions(sim), readopt=readopt)
+    assert "NVDA" not in restored
+    assert f"{lane.account}:NVDA" in readopt
+
+    # Adopt fresh replacement -> non-triggered; prints at old stop do not liquidate replacement.
+    adopted_fresh = execution.adopt_unmanaged_broker_positions(
+        farm, restored, session="RTH", readopt=readopt
+    )
+    assert len(adopted_fresh) == 1
+    assert adopted_fresh[0].triggered is False
+    assert abs(tiers._position_qty(sim, "NVDA")) == 1
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r8_p0_4_sub_dollar_replacement_not_liquidated_by_coarse_cost_tolerance(
+    tmp_path, monkeypatch, side
+):
+    """R8 P0-4: Sub-dollar replacement ($0.5000 -> $0.5010 LONG / $0.4990 SHORT) MUST NOT be
+    accepted by a coarse $0.005 tolerance on tick or restore."""
+    from alpaca.trading.enums import QueryOrderStatus
+
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    sim.open_position("NVDA", 1 if side == "LONG" else -1, "0.5000")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    guard = _adopt(sim, farm)
+    old_anchor = guard.bound_leg_anchor
+    assert old_anchor is not None
+    guard.triggered = True
+    guard.save()
+    for st in tiers._resting_stops(sim, "NVDA"):
+        sim.external_cancel(st.id)
+
+    # Close and reopen 1 owner share at $0.5010 LONG / $0.4990 SHORT (10 sub-dollar ticks away).
+    sim.open_position("NVDA", -1 if side == "LONG" else 1, "0.5000")
+    repl_px = "0.5010" if side == "LONG" else "0.4990"
+    sim.open_position("NVDA", 1 if side == "LONG" else -1, repl_px)
+    sim.reset_call_log()
+
+    stale_sub_dollar = SimpleNamespace(
+        id=old_anchor,
+        client_order_id="owner-subdollar",
+        symbol="NVDA",
+        side="buy" if side == "LONG" else "sell",
+        status="filled",
+        qty="1",
+        filled_qty="1",
+        filled_avg_price="0.5000",
+        filled_at=datetime(2026, 11, 30, 16, 0, tzinfo=UTC),
+    )
+    orig_get_orders = sim.get_orders
+
+    def lagging_sub_dollar(req=None):
+        if req is not None and getattr(req, "status", None) == QueryOrderStatus.ALL:
+            return [stale_sub_dollar]
+        return orig_get_orders(req)
+
+    monkeypatch.setattr(sim, "get_orders", lagging_sub_dollar)
+    # Restore MUST detect broken cost continuity and hand off to readopt.
+    readopt: dict[str, str] = {}
+    restored = execution.restore_guards(farm, tiers._broker_positions(sim), readopt=readopt)
+    assert "NVDA" not in restored
+    assert f"{lane.account}:NVDA" in readopt
+
+    # Direct ticks on the old in-memory guard MUST also retire without submitting exits.
+    guard.child = None
+    breach = guard.stop - Decimal("0.0100") if side == "LONG" else guard.stop + Decimal("0.0100")
+    sim.set_price("NVDA", str(breach))
+    for _ in range(3):
+        guard.last_exit_check = 0.0
+        guard.checked = 0.0
+        tiers._tick(guard, breach, "RTH")
+        sim.advance(1)
+    assert not sim.calls("submit_order")
+    assert guard.lifecycle_closed is True
+    assert abs(tiers._position_qty(sim, "NVDA")) == 1
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("guard_kind", ["ordinary", "adopted"])
+def test_r8_p1_1_stale_retirement_update_never_clobbers_concurrently_rebound_row(
+    tmp_path, monkeypatch, side, guard_kind
+):
+    """R8 P1-1: Stale guard retirement UPDATE predicates on observed lifecycle_id/leg_anchor
+    so it modifies 0 rows after a concurrent warm restore/adopt rebinds client_order_id."""
+    from alpaca.trading.enums import QueryOrderStatus
+
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    if guard_kind == "ordinary":
+        _submit_broker_scanner_parent(sim, lane, side=side, cid="scanner-r8-p1-1")
+        old_guard = execution.restore_guards(farm, tiers._broker_positions(sim))["NVDA"]
+    else:
+        sim.open_position("NVDA", 1 if side == "LONG" else -1, "100.00")
+        old_guard = _adopt(sim, farm)
+    old_guard.triggered = True
+    old_guard.save()
+    for st in tiers._resting_stops(sim, "NVDA"):
+        sim.external_cancel(st.id)
+    old_guard.child = None
+
+    # Replace with 3 owner shares.
+    sim.open_position("NVDA", -1 if side == "LONG" else 1, "100.00")
+    sim.open_position("NVDA", 3 if side == "LONG" else -3, "100.00")
+
+    rebound_lifecycle: list[str] = []
+    orig_get_orders = sim.get_orders
+    injected = False
+
+    def rebind_during_unlocked_lookup(req=None):
+        nonlocal injected
+        res = orig_get_orders(req)
+        if (
+            not injected
+            and req is not None
+            and getattr(req, "status", None) == QueryOrderStatus.ALL
+        ):
+            injected = True
+            new_guards, _ = _warm_pass(farm, {}, tiers._broker_positions(sim))
+            new_g = new_guards["NVDA"]
+            assert new_g.client_id == old_guard.client_id
+            assert new_g.lifecycle_id != old_guard.lifecycle_id
+            new_g.triggered = True
+            new_g.save()
+            rebound_lifecycle.append(new_g.lifecycle_id)
+        return res
+
+    monkeypatch.setattr(sim, "get_orders", rebind_during_unlocked_lookup)
+    breach = (
+        old_guard.stop - Decimal("0.50") if side == "LONG" else old_guard.stop + Decimal("0.50")
+    )
+    sim.set_price("NVDA", str(breach))
+    old_guard.last_exit_check = 0.0
+    old_guard.checked = 0.0
+    tiers._tick(old_guard, breach, "RTH")
+
+    assert len(rebound_lifecycle) == 1
+    assert old_guard.lifecycle_closed is True
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        row = db.execute(
+            "SELECT exit_triggered, held_flat_at, lifecycle_id FROM paper_entry_decisions "
+            "WHERE client_order_id=?",
+            [old_guard.client_id],
+        ).fetchone()
+    assert row is not None
+    assert row[0] is True
+    assert row[1] is None
+    assert row[2] == rebound_lifecycle[0]
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("bad_field", ["qty", "avg_entry_price", "current_price"])
+def test_r8_p1_2_unparseable_unavailable_position_field_holds_symbol_and_restores_others(
+    tmp_path, side, bad_field
+):
+    """R8 P1-2: Alpaca Position with 'unavailable' in qty, avg_entry_price, or current_price
+    holds only the affected symbol without raising InvalidOperation and restores other symbols."""
+    from alpaca.trading.models import Position
+
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    _submit_broker_scanner_parent(sim, lane, side=side, cid="scanner-nvda")
+    sim.open_position("AAPL", 1 if side == "LONG" else -1, "200.00")
+    adopted_list = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    assert any(g.symbol == "AAPL" for g in adopted_list)
+
+    pos_payload = {
+        "asset_id": "00000000-0000-0000-0000-000000000001",
+        "symbol": "NVDA",
+        "exchange": "NASDAQ",
+        "asset_class": "us_equity",
+        "avg_entry_price": "100.00",
+        "qty": "1" if side == "LONG" else "-1",
+        "side": "long" if side == "LONG" else "short",
+        "market_value": "100.00",
+        "cost_basis": "100.00",
+        "unrealized_pl": "0",
+        "unrealized_plpc": "0",
+        "unrealized_intraday_pl": "0",
+        "unrealized_intraday_plpc": "0",
+        "current_price": "100.00",
+        "lastday_price": "100.00",
+        "change_today": "0",
+    }
+    pos_payload[bad_field] = "unavailable"
+    bad_nvda = Position.model_validate(pos_payload)
+
+    positions = tiers._broker_positions(sim)
+    positions[lane.account]["NVDA"] = bad_nvda
+    restored = execution.restore_guards(farm, positions)
+    assert "NVDA" not in restored
+    assert "AAPL" in restored
+    assert tiers._open_ledger_rows(lane) == 2
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r8_p1_3_single_empty_inventory_retains_unlinked_owner_lineage_adoption(tmp_path, side):
+    """R8 P1-3: Single empty inventory observation NEVER retires an unlinked OWNER_LINEAGE
+    adoption or drops its stop while the broker still holds the share and native stop."""
+    sim, farm, lane = _holding(tmp_path, side=side)
+    g1 = {"NVDA": _adopt(sim, farm)}
+    tiers._cover(farm, g1, "RTH")
+    assert g1["NVDA"].entry_authority == "OWNER_LINEAGE"
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+
+    execution.restore_guards(farm, {lane.account: {}}, existing_guards=g1)
+    assert tiers._open_ledger_rows(lane) == 1
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        state = db.execute(
+            "SELECT closed_at, held_flat_at FROM paper_entry_decisions WHERE client_order_id=?",
+            [g1["NVDA"].client_id],
+        ).fetchone()
+    assert state is not None and state[0] is None and state[1] is not None
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1

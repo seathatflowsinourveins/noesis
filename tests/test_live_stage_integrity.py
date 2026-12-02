@@ -1623,3 +1623,267 @@ def test_r7_p1_5_equal_timestamp_zero_redelivery_never_reopens_lane_with_gap(
     )
     assert res is None
     assert not sim.calls("submit_order")
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r8_p1_4_cold_verifier_rejects_stale_zero_after_mode_0555_failure_and_recovery(
+    tmp_path: Path, monkeypatch, side: Literal["LONG", "SHORT"]
+):
+    """R8 P1-4: Cold verifier rejects both implicit and explicit stale zero while manifest_dir
+    is mode-0555 AND after chmod 0755 recovery without a new audit while AMD is uncovered."""
+    import os
+
+    t1 = datetime(2026, 11, 30, 16, 5, 0, tzinfo=UTC)
+    t2 = t1 + timedelta(seconds=10)
+    sim = tiers._live_sim(session="RTH", start=t1)
+    sim.set_price("NVDA", "100")
+    sim.set_price("AMD", "100")
+    dir_m = tmp_path / "ro_recover"
+    dir_m.mkdir()
+    farm, lane = tiers._live_farm(dir_m, sim)
+    acct_uid = str(sim.get_account().id)
+    lane.broker_account_id = acct_uid
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+
+    cov_zero = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    cov_zero["complete"] = True
+    assert cov_zero["unprotected_shares_count"] == 0
+    (dir_m / "lossless_coverage_manifest.json").write_text(json.dumps(cov_zero))
+
+    # Uncovered AMD share opens; directory becomes mode-0555 so publication & unlink fail.
+    sim.open_position("AMD", 1, "100")
+    sim.advance(10.0)
+    os.chmod(dir_m, 0o500)
+    try:
+        # Fresh cold interpreter state: clear process epoch & build fresh lane.
+        pf._LIVE_COVERAGE_EPOCHS.pop(acct_uid, None)
+        _, cold_ro = tiers._live_farm(dir_m, sim)
+        cold_ro.broker_account_id = acct_uid
+        cold_ro.equity_verified_at = t2.timestamp()
+        assert cold_ro.verify_live_coverage_for_entry(now_s=t2.timestamp()) is not None
+        assert (
+            cold_ro.verify_live_coverage_for_entry(coverage_evidence=cov_zero, now_s=t2.timestamp())
+            is not None
+        )
+    finally:
+        os.chmod(dir_m, 0o700)
+
+    # Write access returns WITHOUT a new audit: cold verifier MUST STILL reject stale disk &
+    # explicit zero because broker independently holds an uncovered AMD share!
+    pf._LIVE_COVERAGE_EPOCHS.pop(acct_uid, None)
+    _, cold_rw = tiers._live_farm(dir_m, sim)
+    cold_rw.broker_account_id = acct_uid
+    cold_rw.equity_verified_at = t2.timestamp()
+    assert (
+        cold_rw.verify_live_coverage_for_entry(now_s=t2.timestamp()) == "UNPROTECTED_SHARES_PRESENT"
+    )
+    assert (
+        cold_rw.verify_live_coverage_for_entry(coverage_evidence=cov_zero, now_s=t2.timestamp())
+        == "UNPROTECTED_SHARES_PRESENT"
+    )
+    res = cold_rw.submit_guarded_entry(
+        symbol="NVDA",
+        side=side,
+        ref_price=Decimal("100"),
+        session="RTH",
+        origin=f"{pf.MICRO_LIVE_ORIGIN_PREFIX}TREND_ALIGNED_{side}",
+        now_s=t2.timestamp(),
+        entry_authority="OPERATOR_CONFIRMED",
+        max_qty=1,
+    )
+    assert res is None
+    assert not sim.calls("submit_order")
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r8_p1_5_unreadable_status_file_carrying_gap_holds_cold_verifier(
+    tmp_path: Path, monkeypatch, side: Literal["LONG", "SHORT"]
+):
+    """R8 P1-5: Unreadable newer paper_farm_execution_status.json carrying a gap returns a
+    fail-closed coverage hold on cold verifier instead of swallowing the read error."""
+    import os
+
+    t1 = datetime(2026, 11, 30, 16, 5, 0, tzinfo=UTC)
+    t2 = t1 + timedelta(seconds=1)
+    sim = tiers._live_sim(session="RTH", start=t1)
+    sim.set_price("NVDA", "100")
+    sim.set_price("AMD", "100")
+    dir_s = tmp_path / "unreadable_status"
+    dir_s.mkdir()
+    farm, lane = tiers._live_farm(dir_s, sim)
+    acct_uid = str(sim.get_account().id)
+    lane.broker_account_id = acct_uid
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+
+    cov_zero = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    cov_zero["complete"] = True
+    (dir_s / "lossless_coverage_manifest.json").write_text(json.dumps(cov_zero))
+
+    # Write a 1-second-newer status document carrying a verified gap and deny read access.
+    cov_gap = dict(cov_zero)
+    cov_gap["audit_generation"] = "gap-gen-p1-5"
+    cov_gap["generated_at_utc"] = t2.isoformat()
+    cov_gap["unprotected_shares_count"] = 1
+    status_path = dir_s / "paper_farm_execution_status.json"
+    status_path.write_text(json.dumps({"lossless_coverage": cov_gap}))
+    os.chmod(status_path, 0o000)
+    try:
+        pf._LIVE_COVERAGE_EPOCHS.pop(acct_uid, None)
+        _, cold = tiers._live_farm(dir_s, sim)
+        cold.broker_account_id = acct_uid
+        cold.equity_verified_at = t2.timestamp()
+        assert (
+            cold.verify_live_coverage_for_entry(now_s=t2.timestamp())
+            == "COVERAGE_STATUS_UNREADABLE"
+        )
+        assert (
+            cold.verify_live_coverage_for_entry(coverage_evidence=cov_zero, now_s=t2.timestamp())
+            == "COVERAGE_STATUS_UNREADABLE"
+        )
+        res = cold.submit_guarded_entry(
+            symbol="NVDA",
+            side=side,
+            ref_price=Decimal("100"),
+            session="RTH",
+            origin=f"{pf.MICRO_LIVE_ORIGIN_PREFIX}TREND_ALIGNED_{side}",
+            now_s=t2.timestamp(),
+            entry_authority="OPERATOR_CONFIRMED",
+            max_qty=1,
+        )
+        assert res is None
+        assert not sim.calls("submit_order")
+    finally:
+        os.chmod(status_path, 0o644)
+
+
+@pytest.mark.parametrize("scaled", [False, True])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r8_p1_6_distinct_equal_timestamp_zero_b_never_reopens_after_gap(
+    tmp_path: Path, monkeypatch, scaled: bool, side: Literal["LONG", "SHORT"]
+):
+    """R8 P1-6: Delivering zero A, then gap=1, then distinct equal-timestamp zero B captured
+    before the gap MUST keep all 4/4 micro/scaled x LONG/SHORT entries blocked."""
+    t1 = datetime(2026, 11, 30, 16, 5, 0, tzinfo=UTC)
+    sim = tiers._live_sim(session="RTH", start=t1)
+    sim.set_price("NVDA", "100")
+    sim.set_price("AMD", "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    acct_uid = str(sim.get_account().id)
+    lane.broker_account_id = acct_uid
+    lane.equity_verified_at = t1.timestamp()
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv(
+        "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true" if scaled else "false"
+    )
+
+    # Capture TWO distinct genuine zero audits at t1 BEFORE the gap.
+    zero_a = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    zero_a["complete"] = True
+    zero_b = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    zero_b["complete"] = True
+    assert zero_a["audit_generation"] != zero_b["audit_generation"]
+
+    # Open uncovered AMD share and build gap=1 at the SAME timestamp t1.
+    sim.open_position("AMD", 1, "100")
+    gap_1 = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    gap_1["complete"] = True
+    assert gap_1["unprotected_shares_count"] == 1
+
+    # Deliver zero A -> gap=1 -> previously undelivered zero B (and also a seq-less zero).
+    lane.record_verified_coverage_audit(zero_a)
+    lane.record_verified_coverage_audit(gap_1)
+    lane.record_verified_coverage_audit(zero_b)
+    zero_no_seq = {k: v for k, v in zero_b.items() if k not in ("audit_seq", "audit_origin_id")}
+    zero_no_seq["audit_generation"] = "distinct-zero-no-seq"
+    lane.record_verified_coverage_audit(zero_no_seq)
+
+    assert lane.verified_coverage_audit is not None
+    assert lane.verified_coverage_audit["unprotected_shares_count"] == 1
+    assert lane.verify_live_coverage_for_entry(now_s=t1.timestamp()) is not None
+    assert (
+        lane.verify_live_coverage_for_entry(coverage_evidence=zero_b, now_s=t1.timestamp())
+        is not None
+    )
+    assert (
+        lane.verify_live_coverage_for_entry(coverage_evidence=zero_no_seq, now_s=t1.timestamp())
+        is not None
+    )
+    origin = (
+        pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX if scaled else pf.MICRO_LIVE_ORIGIN_PREFIX
+    ) + f"TREND_ALIGNED_{side}"
+    res = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side=side,
+        ref_price=Decimal("100"),
+        session="RTH",
+        origin=origin,
+        now_s=t1.timestamp(),
+        entry_authority="OPERATOR_CONFIRMED",
+        max_qty=None if scaled else 1,
+        confidence_risk_pct=Decimal("0.005") if scaled else None,
+        confidence_notional_pct=Decimal("0.18") if scaled else None,
+    )
+    assert res is None
+    assert not sim.calls("submit_order")
+
+    # Authoritative recovery built strictly after gap_1 clears the hold cleanly.
+    sim.open_position("AMD", -1, "100")
+    recovery = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    recovery["complete"] = True
+    lane.record_verified_coverage_audit(recovery)
+    assert lane.verify_live_coverage_for_entry(now_s=t1.timestamp()) is None
+
+
+def test_r8_p2_1_superseded_audit_generation_retention_bounded_with_watermark(tmp_path: Path):
+    """R8 P2-1: Recording 4,097 five-second generations keeps superseded generation ID maps
+    strictly bounded while the monotonic watermark continues rejecting evicted older records."""
+    t0 = datetime(2026, 11, 30, 16, 0, 0, tzinfo=UTC)
+    sim = tiers._live_sim(session="RTH", start=t0)
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    acct_uid = str(sim.get_account().id)
+    lane.broker_account_id = acct_uid
+    pf._LIVE_COVERAGE_EPOCHS.pop(acct_uid, None)
+
+    base = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t0, last_feed_trade={}
+    )
+    base["complete"] = True
+    first_rec = dict(base)
+    first_rec["audit_generation"] = "gen-0"
+    first_rec["generated_at_utc"] = t0.isoformat()
+    first_rec["audit_seq"] = 1
+    lane.record_verified_coverage_audit(first_rec)
+
+    last_dt = t0
+    for idx in range(1, 4097):
+        dt_i = t0 + timedelta(seconds=5 * idx)
+        rec_i = dict(base)
+        rec_i["audit_generation"] = f"gen-{idx}"
+        rec_i["generated_at_utc"] = dt_i.isoformat()
+        rec_i["audit_seq"] = idx + 1
+        lane.record_verified_coverage_audit(rec_i)
+        last_dt = dt_i
+
+    epoch = pf._LIVE_COVERAGE_EPOCHS[acct_uid]
+    assert len(lane._coverage_superseded_generations) <= 64
+    assert len(epoch.superseded_generations) <= 64
+    # Evicted older generation is STILL rejected by monotonic watermark and freshness.
+    lane.record_verified_coverage_audit(first_rec)
+    assert lane._coverage_current_generation == "gen-4096"
+    assert (
+        lane.verify_live_coverage_for_entry(coverage_evidence=first_rec, now_s=last_dt.timestamp())
+        is not None
+    )
+    assert lane.verify_live_coverage_for_entry(now_s=last_dt.timestamp()) is None
