@@ -2674,7 +2674,13 @@ class Guard:
             # wait for the read budget. One read per fill event, paid from the exit reserve as the
             # exit it frees: the rest then triggers at the guard's own stop (owner ruling, #75).
             self.child_fill_event_id = None
+            own_stop = self.stop
             self.fetch()
+            if str(getattr(self.child, "id", "") or "") != self.own_replace_id:
+                # The read ends the wait; it raises the stop to no price but the guard's own.
+                # A stop that holds every share left (the owner sold the others first, unseen by
+                # this guard's share count) sets no exit for the rest, as on main.
+                self.stop = own_stop
         sched_name, schedule = engine.select_pooled_trailing_schedule(self.natr)
         self.trailing_schedule = sched_name
         profile = engine.get_session_protection_profile(session, schedule)
