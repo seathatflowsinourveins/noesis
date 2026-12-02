@@ -200,7 +200,61 @@ else
   record_check "login_shell_toolchain" "false" "missing=${MISSING_TOOLS[*]}"
 fi
 
-# 6. 15/15 baseline loopback portals
+# 6. 15/15 baseline loopback portals (reachability + strict ADR-0034 loopback-only bind across all managed portals)
+PORTAL_NONLOOP_RES="$(python3 - "$SS_OK" "$SS_TCP" <<'PY'
+import sys
+
+ss_ok = sys.argv[1] == "true"
+ss_out = sys.argv[2]
+MANAGED_PORTAL_PORTS = {
+    "1420",
+    "2718",
+    "3000",
+    "3001",
+    "4213",
+    "5000",
+    "6900",
+    "7575",
+    "8000",
+    "8010",
+    "8080",
+    "8090",
+    "8793",
+    "9090",
+    "9093",
+    "9200",
+    "9464",
+    "13133",
+    "20128",
+}
+if not ss_ok:
+    print("false|ss_unavailable")
+    sys.exit(0)
+
+nonloop_hits: list[str] = []
+for raw_line in ss_out.splitlines():
+    parts = raw_line.split()
+    if len(parts) < 4:
+        continue
+    local_addr = parts[3]
+    if ":" not in local_addr:
+        continue
+    host, port = local_addr.rsplit(":", 1)
+    if port not in MANAGED_PORTAL_PORTS:
+        continue
+    norm_host = host.strip()
+    if norm_host.startswith("[") and norm_host.endswith("]"):
+        norm_host = norm_host[1:-1]
+    base_host = norm_host.split("%", 1)[0]
+    if base_host not in {"127.0.0.1", "::1"}:
+        nonloop_hits.append(local_addr)
+
+print(f"{'true' if nonloop_hits else 'false'}|{','.join(nonloop_hits) if nonloop_hits else 'none'}")
+PY
+)"
+PORTAL_NONLOOP="${PORTAL_NONLOOP_RES%%|*}"
+PORTAL_NONLOOP_DETAIL="${PORTAL_NONLOOP_RES#*|}"
+
 PORTALS_UP=0
 PORTALS_DOWN=()
 for spec in "${PORTAL_SPECS[@]}"; do
@@ -213,10 +267,10 @@ for spec in "${PORTAL_SPECS[@]}"; do
     PORTALS_DOWN+=("${pname}(${code})")
   fi
 done
-if [[ "$PORTALS_UP" -eq "${#PORTAL_SPECS[@]}" ]]; then
-  record_check "loopback_portals_15" "true" "healthy=${PORTALS_UP}/${#PORTAL_SPECS[@]}"
+if [[ "$PORTALS_UP" -eq "${#PORTAL_SPECS[@]}" && "$SS_OK" == "true" && "$PORTAL_NONLOOP" == "false" ]]; then
+  record_check "loopback_portals_15" "true" "healthy=${PORTALS_UP}/${#PORTAL_SPECS[@]} non_loopback=false"
 else
-  record_check "loopback_portals_15" "false" "healthy=${PORTALS_UP}/${#PORTAL_SPECS[@]} down=${PORTALS_DOWN[*]}"
+  record_check "loopback_portals_15" "false" "healthy=${PORTALS_UP}/${#PORTAL_SPECS[@]} ss_ok=${SS_OK} non_loopback=${PORTAL_NONLOOP} non_loopback_detail=${PORTAL_NONLOOP_DETAIL} down=${PORTALS_DOWN[*]}"
 fi
 
 # 7. Zero live broker ports (4001/7496/8798/8796) and zero CDP port (9223)
@@ -243,6 +297,9 @@ if [[ "$SS_OK" == "true" ]]; then
     [[ -z "$local_addr" ]] && continue
     case "$local_addr" in
       0.0.0.0:*|\*:*|\[::\]:*)
+        WILDCARD_HITS+=("$local_addr")
+        ;;
+      :::*|\[::ffff:0.0.0.0\]:*|::ffff:0.0.0.0:*)
         WILDCARD_HITS+=("$local_addr")
         ;;
     esac
@@ -319,6 +376,7 @@ if [[ -n "$ORCA_BIN_PATH" && "$ORCA_GNOME_CONFLICT" == "false" ]]; then
   ORCA_WS_RES="$(python3 - "$ORCA_SETUPS_RAW" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$EXPECTED_WORKSPACES_ROOT" "$NOESIS_REPO_ROOT" "$NOESIS_ORCA_HOST_ID" <<'PY'
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -474,10 +532,35 @@ def is_safe_int(val: object, minimum: int) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and minimum <= val <= MAX_SAFE_INT
 
 
+def is_null_default(col_default: object) -> bool:
+    if col_default is None:
+        return True
+    return str(col_default).strip().upper() == "NULL"
+
+
+def _reject_non_finite_const(_token: str) -> object:
+    raise ValueError("non_finite_json_constant")
+
+
+def strict_json_loads(raw_text: str) -> object:
+    parsed = json.loads(raw_text, parse_constant=_reject_non_finite_const)
+    stack: list[object] = [parsed]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                raise ValueError("non_finite_json_number")
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return parsed
+
+
 def read_verified_ws_settings(con: sqlite3.Connection) -> tuple[dict[str, object] | None, str]:
     uv_row = con.execute("PRAGMA user_version").fetchone()
     user_version = uv_row[0] if uv_row else None
-    if not isinstance(user_version, int) or isinstance(user_version, bool) or not (1 <= user_version <= 3):
+    if not isinstance(user_version, int) or isinstance(user_version, bool) or user_version != 3:
         return None, "schema_invalid"
     tables = {
         row[0]
@@ -485,8 +568,7 @@ def read_verified_ws_settings(con: sqlite3.Connection) -> tuple[dict[str, object
         if isinstance(row[0], str)
     }
     required_tables = dict(REQUIRED_TABLES_V1)
-    if user_version >= 2:
-        required_tables.update(REQUIRED_TABLES_V2_EXTRA)
+    required_tables.update(REQUIRED_TABLES_V2_EXTRA)
     for tbl, expected_cols in required_tables.items():
         if tbl not in tables:
             return None, "schema_invalid"
@@ -497,7 +579,7 @@ def read_verified_ws_settings(con: sqlite3.Connection) -> tuple[dict[str, object
                 return None, "schema_invalid"
             col_name = col[1]
             actual_cols[col_name] = (col[2].upper(), int(col[3]), int(col[5]))
-            if col_name not in expected_cols and int(col[3]) == 1 and col[4] is None:
+            if col_name not in expected_cols and int(col[3]) == 1 and is_null_default(col[4]):
                 return None, "schema_invalid"
         for col_name, spec in expected_cols.items():
             if actual_cols.get(col_name) != spec:
@@ -517,6 +599,18 @@ def read_verified_ws_settings(con: sqlite3.Connection) -> tuple[dict[str, object
         meta_rev = int(rev_rows[0][0])
         if not is_safe_int(meta_rev, 0):
             return None, "revision_invalid"
+
+    rev_tables: list[tuple[str, int]] = [
+        ("profile_state_documents", 1),
+        ("profile_state_automation_runs_meta", 0),
+        ("profile_state_automation_runs", 1),
+    ]
+    if "profile_state_document_parts_meta" in tables:
+        rev_tables.append(("profile_state_document_parts_meta", 1))
+    for rev_tbl, min_rev in rev_tables:
+        for (row_rev,) in con.execute(f"SELECT revision FROM {rev_tbl}").fetchall():
+            if not is_safe_int(row_rev, min_rev) or int(row_rev) > meta_rev:
+                return None, "revision_invalid"
 
     rows = con.execute(
         "SELECT payload, domain_version, revision, updated_at, content_hash "
@@ -542,8 +636,8 @@ def read_verified_ws_settings(con: sqlite3.Connection) -> tuple[dict[str, object
     if doc_rev > meta_rev:
         return None, "revision_invalid"
     try:
-        parsed_doc = json.loads(payload)
-    except json.JSONDecodeError:
+        parsed_doc = strict_json_loads(payload)
+    except (json.JSONDecodeError, ValueError):
         return None, "json_invalid"
     if not isinstance(parsed_doc, dict):
         return None, f"invalid_type:{type(parsed_doc).__name__}"
@@ -596,15 +690,24 @@ else
   record_check "orca_worktree_base_path" "false" "orca_binary_missing_or_gnome_conflict"
 fi
 
-# 11. Orca agent permission posture (validates pinned profile-state.db schema/bounds/canonical local-default identity/SHA-256/registered-agent overrides, mandatory read-only settings.get + settings.getAgentLaunch RPC effective per-agent parity when live listener is active, and configured target mode; fails closed on missing/invalid/mismatched config, failed socket inventory, or any non-loopback/wildcard bind) + canonical login-shell PATH order
+# 11. Orca agent permission posture (validates pinned v3 profile-state.db schema/bounds/revision ceiling/finite JSON/canonical local-default identity/SHA-256/registered-agent overrides, profile-bound sOg/knn Unix socket + SO_PEERCRED peer verification, mandatory read-only settings.get + strict typed settings.getAgentLaunch explicit & effective per-agent parity when live listener is active, and configured target mode; fails closed on missing/invalid/mismatched config, failed socket inventory, or any non-loopback/wildcard/managed-portal bind) + canonical login-shell PATH order
 LOGIN_PATH_VAL="$(bash -lc 'printf "%s" "$PATH"' 2>/dev/null || true)"
-ORCA_PERM_PATH_RES="$(python3 - "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$LOGIN_PATH_VAL" "$HOME" "$SS_OK" "$ORCA_LOOPBACK" "$ORCA_NONLOOP" "${#WILDCARD_HITS[@]}" "$ORCA_AGENT_PERMISSION_DEFAULT" <<'PY'
+ORCA_SERVE_UNIT_SHOW=""
+if command -v systemctl >/dev/null 2>&1; then
+  ORCA_SERVE_UNIT_SHOW="$(systemctl --user show -p ActiveState -p MainPID -p Environment orca-serve.service 2>/dev/null || true)"
+fi
+ORCA_PERM_PATH_RES="$(python3 - "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$LOGIN_PATH_VAL" "$HOME" "$SS_OK" "$ORCA_LOOPBACK" "$ORCA_NONLOOP" "${#WILDCARD_HITS[@]}" "$ORCA_AGENT_PERMISSION_DEFAULT" "$SSHD_NONLOOP" "$PORTAL_NONLOOP" "$ORCA_SERVE_UNIT_SHOW" <<'PY'
 import hashlib
 import json
+import math
 import os
+import posixpath
 import re
+import shlex
 import socket
 import sqlite3
+import stat
+import struct
 import sys
 from pathlib import Path
 
@@ -622,11 +725,15 @@ raw_target_arg = (
     if len(sys.argv) > 9
     else os.environ.get("NOESIS_ORCA_AGENT_PERMISSION_DEFAULT", "")
 )
+sshd_nonloop = (sys.argv[10] == "true") if len(sys.argv) > 10 else False
+portal_nonloop = (sys.argv[11] == "true") if len(sys.argv) > 11 else False
+unit_show_raw = sys.argv[12] if len(sys.argv) > 12 else ""
 target_perm = raw_target_arg if raw_target_arg != "" else "full-access"
 
 allowed_modes = {"ask", "auto", "full-access"}
 EXPECTED_PROFILE_ID = "local-default"
 MAX_SAFE_INT = (1 << 53) - 1
+LINUX_SUN_PATH_MAX = 107
 REGISTERED_AGENTS = frozenset({
     "aider", "amp", "ante", "antigravity", "aug", "autohand",
     "claude", "claude-agent-teams", "cline", "codebuddy", "codebuff",
@@ -771,6 +878,55 @@ def evaluate_permission_object(
     return valid, resolved, merged_overrides, default_label, native_label, conflict, inv_overrides
 
 
+def is_null_default(col_default: object) -> bool:
+    if col_default is None:
+        return True
+    return str(col_default).strip().upper() == "NULL"
+
+
+def _reject_non_finite_const(_token: str) -> object:
+    raise ValueError("non_finite_json_constant")
+
+
+def strict_json_loads(raw_text: str) -> object:
+    parsed = json.loads(raw_text, parse_constant=_reject_non_finite_const)
+    stack: list[object] = [parsed]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                raise ValueError("non_finite_json_number")
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return parsed
+
+
+def evaluate_typed_agent_launch(
+    settings_obj: dict[str, object],
+) -> tuple[bool, str, dict[str, str], bool, int]:
+    nested = settings_obj.get("agentPermission")
+    if not isinstance(nested, dict):
+        return False, "", {}, False, 0
+    if "default" not in nested or "overrides" not in nested:
+        return False, "", {}, False, 0
+    raw_default = nested.get("default")
+    if not isinstance(raw_default, str) or raw_default not in allowed_modes:
+        return False, "", {}, False, 0
+    launch_overrides, bad_ovr = parse_overrides_map(nested.get("overrides"))
+    if bad_ovr > 0:
+        return False, raw_default, {}, False, bad_ovr
+    base_valid, base_resolved, base_overrides, _, _, base_conflict, base_inv = (
+        evaluate_permission_object(settings_obj)
+    )
+    if base_conflict or base_resolved != raw_default or base_overrides != launch_overrides:
+        return False, raw_default, {}, True, base_inv
+    if base_inv > 0 or not base_valid:
+        return False, raw_default, {}, False, base_inv
+    return True, raw_default, launch_overrides, False, 0
+
+
 def effective_agent_map(default_mode: str, overrides: dict[str, str]) -> dict[str, str]:
     return {agent: overrides.get(agent, default_mode) for agent in REGISTERED_AGENTS}
 
@@ -778,7 +934,7 @@ def effective_agent_map(default_mode: str, overrides: dict[str, str]) -> dict[st
 def read_verified_settings_db(con: sqlite3.Connection) -> tuple[dict[str, object] | None, str]:
     uv_row = con.execute("PRAGMA user_version").fetchone()
     user_version = uv_row[0] if uv_row else None
-    if not isinstance(user_version, int) or isinstance(user_version, bool) or not (1 <= user_version <= 3):
+    if not isinstance(user_version, int) or isinstance(user_version, bool) or user_version != 3:
         return None, "schema_invalid"
 
     tables = {
@@ -787,8 +943,7 @@ def read_verified_settings_db(con: sqlite3.Connection) -> tuple[dict[str, object
         if isinstance(row[0], str)
     }
     required_tables = dict(REQUIRED_TABLES_V1)
-    if user_version >= 2:
-        required_tables.update(REQUIRED_TABLES_V2_EXTRA)
+    required_tables.update(REQUIRED_TABLES_V2_EXTRA)
 
     for tbl, expected_cols in required_tables.items():
         if tbl not in tables:
@@ -800,7 +955,7 @@ def read_verified_settings_db(con: sqlite3.Connection) -> tuple[dict[str, object
                 return None, "schema_invalid"
             col_name = col[1]
             actual_cols[col_name] = (col[2].upper(), int(col[3]), int(col[5]))
-            if col_name not in expected_cols and int(col[3]) == 1 and col[4] is None:
+            if col_name not in expected_cols and int(col[3]) == 1 and is_null_default(col[4]):
                 return None, "schema_invalid"
         for col_name, spec in expected_cols.items():
             if actual_cols.get(col_name) != spec:
@@ -824,6 +979,18 @@ def read_verified_settings_db(con: sqlite3.Connection) -> tuple[dict[str, object
         meta_rev = int(rev_rows[0][0])
         if not is_safe_int(meta_rev, 0):
             return None, "revision_invalid"
+
+    rev_tables: list[tuple[str, int]] = [
+        ("profile_state_documents", 1),
+        ("profile_state_automation_runs_meta", 0),
+        ("profile_state_automation_runs", 1),
+    ]
+    if "profile_state_document_parts_meta" in tables:
+        rev_tables.append(("profile_state_document_parts_meta", 1))
+    for rev_tbl, min_rev in rev_tables:
+        for (row_rev,) in con.execute(f"SELECT revision FROM {rev_tbl}").fetchall():
+            if not is_safe_int(row_rev, min_rev) or int(row_rev) > meta_rev:
+                return None, "revision_invalid"
 
     rows = con.execute(
         "SELECT payload, domain_version, revision, updated_at, content_hash "
@@ -853,8 +1020,8 @@ def read_verified_settings_db(con: sqlite3.Connection) -> tuple[dict[str, object
         return None, "revision_invalid"
 
     try:
-        settings_doc = json.loads(payload)
-    except json.JSONDecodeError:
+        settings_doc = strict_json_loads(payload)
+    except (json.JSONDecodeError, ValueError):
         return None, "json_invalid"
     if not isinstance(settings_doc, dict):
         return None, f"invalid_type:{type(settings_doc).__name__}"
@@ -862,7 +1029,14 @@ def read_verified_settings_db(con: sqlite3.Connection) -> tuple[dict[str, object
     return settings_doc, "ok"
 
 
-public_bind_safe = ss_ok and orca_loopback and (not orca_nonloop) and (wildcard_count == 0)
+public_bind_safe = (
+    ss_ok
+    and orca_loopback
+    and (not orca_nonloop)
+    and (not sshd_nonloop)
+    and (not portal_nonloop)
+    and (wildcard_count == 0)
+)
 perm_ok = False
 perm_default = "absent"
 native_mode = "absent"
@@ -918,17 +1092,117 @@ if db_path.exists() or db_path.is_symlink():
             perm_ok = False
 
 
+def parse_matching_service_main_pid(raw_show: str, expected_profile: str, canon_profile: str) -> int:
+    if not raw_show.strip():
+        return 0
+    active_state = ""
+    main_pid_raw = ""
+    env_tokens: list[str] = []
+    for line in raw_show.splitlines():
+        if line.startswith("ActiveState="):
+            active_state = line.split("=", 1)[1].strip()
+        elif line.startswith("MainPID="):
+            main_pid_raw = line.split("=", 1)[1].strip()
+        elif line.startswith("Environment="):
+            val = line.split("=", 1)[1]
+            if val:
+                try:
+                    env_tokens.extend(shlex.split(val, posix=True))
+                except ValueError:
+                    return 0
+    if active_state != "active":
+        return 0
+    unit_profile = None
+    for tok in env_tokens:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            if k == "ORCA_USER_DATA_PATH":
+                unit_profile = v
+    if unit_profile is None:
+        return 0
+    if unit_profile != expected_profile and os.path.realpath(unit_profile) != canon_profile:
+        return 0
+    if not re.fullmatch(r"[1-9][0-9]*", main_pid_raw):
+        return -1
+    return int(main_pid_raw)
+
+
+def pid_belongs_to_service(peer_pid: int, service_main_pid: int) -> bool:
+    if service_main_pid < 0:
+        return False
+    if service_main_pid == 0:
+        return True
+    cur = peer_pid
+    for _ in range(16):
+        if cur == service_main_pid:
+            return True
+        if cur <= 1:
+            return False
+        try:
+            stat_txt = Path(f"/proc/{cur}/stat").read_text(encoding="utf-8")
+        except OSError:
+            return False
+        rparen = stat_txt.rfind(")")
+        if rparen == -1:
+            return False
+        rest = stat_txt[rparen + 2 :].split()
+        if len(rest) < 2 or not re.fullmatch(r"[0-9]+", rest[1]):
+            return False
+        nxt = int(rest[1])
+        if nxt == cur:
+            return False
+        cur = nxt
+    return False
+
+
+def derive_pinned_socket_paths(base_profile: str, canon_profile: str, pid: int, runtime_id: str, uid: int) -> set[str]:
+    tag = re.sub(r"[^a-zA-Z0-9_-]", "", runtime_id)[:4] or "rt"
+    sock_name = f"o-{pid}-{tag}.sock"
+    candidates: set[str] = set()
+    for pdir in (base_profile, canon_profile):
+        norm_dir = posixpath.normpath(pdir)
+        direct = posixpath.join(norm_dir, sock_name)
+        if len(direct.encode("utf-8")) <= LINUX_SUN_PATH_MAX:
+            candidates.add(direct)
+        else:
+            digest12 = hashlib.sha256(norm_dir.encode("utf-8")).hexdigest()[:12]
+            candidates.add(posixpath.join(f"/tmp/.orca-daemon-{uid}", digest12, sock_name))
+    return candidates
+
+
+def verify_private_dir(dir_path: str, uid: int) -> bool:
+    try:
+        st = os.lstat(dir_path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == uid and (st.st_mode & 0o77) == 0
+
+
 def call_readonly_rpc(
-    sock_path: str, auth_token: str | None, req_id: str, method: str
+    sock_path: str,
+    rpc_auth_val: str | None,
+    req_id: str,
+    method: str,
+    expected_uid: int,
+    expected_rt_pid: int,
+    expected_main_pid: int,
 ) -> tuple[dict[str, object] | None, str]:
     req_body: dict[str, object] = {"id": req_id, "method": method, "params": {}}
-    if auth_token:
-        req_body["authToken"] = auth_token
+    if rpc_auth_val:
+        req_body["authToken"] = rpc_auth_val
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(5.0)
             sock.connect(sock_path)
-            sock.sendall((json.dumps(req_body) + "\n").encode("utf-8"))
+            peer_cred = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            peer_pid, peer_uid, _peer_gid = struct.unpack("3i", peer_cred)
+            if (
+                peer_uid != expected_uid
+                or peer_pid != expected_rt_pid
+                or not pid_belongs_to_service(peer_pid, expected_main_pid)
+            ):
+                return None, "peer_mismatch"
+            sock.sendall((json.dumps(req_body, allow_nan=False) + "\n").encode("utf-8"))
             buf = b""
             while b"\n" not in buf:
                 chunk = sock.recv(65536)
@@ -940,8 +1214,8 @@ def call_readonly_rpc(
     if not buf:
         return None, "empty_response"
     try:
-        resp = json.loads(buf.decode("utf-8").splitlines()[0])
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        resp = strict_json_loads(buf.decode("utf-8").splitlines()[0])
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return None, "invalid_json"
     if not isinstance(resp, dict):
         return None, "invalid_envelope"
@@ -965,6 +1239,8 @@ def call_readonly_rpc(
 rpc_status = "runtime_metadata_missing" if orca_loopback else "unverified_offline"
 rpc_mode = "unverified"
 rpc_ok = False
+euid = os.geteuid()
+expected_main_pid = parse_matching_service_main_pid(unit_show_raw, profile_str, real_profile)
 rt_path = Path(profile_str) / "orca-runtime.json"
 if rt_path.exists() or rt_path.is_symlink():
     real_rt = os.path.realpath(rt_path)
@@ -979,14 +1255,16 @@ if rt_path.exists() or rt_path.is_symlink():
         rpc_ok = False
     else:
         try:
-            rt_doc = json.loads(Path(real_rt).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            rt_doc = strict_json_loads(Path(real_rt).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
             rt_doc = None
         if not isinstance(rt_doc, dict):
             rpc_status = "invalid_runtime_json"
             rpc_mode = "unavailable"
             rpc_ok = False
         else:
+            rt_pid = rt_doc.get("pid")
+            rt_id = rt_doc.get("runtimeId")
             sock_path = None
             transports = rt_doc.get("transports")
             if isinstance(transports, list):
@@ -1013,17 +1291,58 @@ if rt_path.exists() or rt_path.is_symlink():
                 if isinstance(rt_doc.get("authToken"), str) and rt_doc.get("authToken")
                 else None
             )
-            if not sock_path or not Path(sock_path).exists():
+            endpoint_valid = False
+            norm_sock = ""
+            if not is_safe_int(rt_pid, 1) or not isinstance(rt_id, str) or not rt_id.strip():
+                rpc_status = "invalid_runtime_json"
+                rpc_mode = "unavailable"
+            elif not sock_path:
                 rpc_status = "unreachable"
                 rpc_mode = "unavailable"
-                rpc_ok = False
             else:
+                norm_sock = posixpath.normpath(sock_path)
+                expected_sockets = derive_pinned_socket_paths(
+                    profile_str, real_profile, int(rt_pid), rt_id, euid
+                )
+                fallback_prefix = f"/tmp/.orca-daemon-{euid}/"
+                if norm_sock not in expected_sockets:
+                    rpc_status = "endpoint_mismatch"
+                    rpc_mode = "unavailable"
+                elif norm_sock.startswith(fallback_prefix):
+                    sock_parent = posixpath.dirname(norm_sock)
+                    sock_root = posixpath.dirname(sock_parent)
+                    if not (verify_private_dir(sock_root, euid) and verify_private_dir(sock_parent, euid)):
+                        rpc_status = "endpoint_mismatch"
+                        rpc_mode = "unavailable"
+                    else:
+                        endpoint_valid = True
+                elif os.path.realpath(posixpath.dirname(norm_sock)) != real_profile:
+                    rpc_status = "endpoint_mismatch"
+                    rpc_mode = "unavailable"
+                else:
+                    endpoint_valid = True
+
+            if endpoint_valid:
+                try:
+                    sock_st = os.lstat(norm_sock)
+                except OSError:
+                    sock_st = None
+                if sock_st is None or not stat.S_ISSOCK(sock_st.st_mode) or sock_st.st_uid != euid:
+                    rpc_status = "unreachable" if sock_st is None else "endpoint_mismatch"
+                    rpc_mode = "unavailable"
+                    endpoint_valid = False
+
+            if endpoint_valid:
                 get_settings, get_err = call_readonly_rpc(
-                    sock_path, rpc_auth, "req-1", "settings.get"
+                    norm_sock, rpc_auth, "req-1", "settings.get", euid, int(rt_pid), expected_main_pid
                 )
                 if get_settings is None:
                     rpc_status = get_err
-                    rpc_mode = "unavailable" if get_err in {"unreachable", "empty_response", "rpc_error"} else "invalid"
+                    rpc_mode = (
+                        "unavailable"
+                        if get_err in {"unreachable", "empty_response", "rpc_error", "peer_mismatch"}
+                        else "invalid"
+                    )
                     rpc_ok = False
                 else:
                     (
@@ -1049,22 +1368,30 @@ if rt_path.exists() or rt_path.is_symlink():
                         rpc_ok = False
                     else:
                         launch_settings, launch_err = call_readonly_rpc(
-                            sock_path, rpc_auth, "req-2", "settings.getAgentLaunch"
+                            norm_sock,
+                            rpc_auth,
+                            "req-2",
+                            "settings.getAgentLaunch",
+                            euid,
+                            int(rt_pid),
+                            expected_main_pid,
                         )
                         if launch_settings is None:
                             rpc_status = launch_err
-                            rpc_mode = "unavailable" if launch_err in {"unreachable", "empty_response", "rpc_error"} else "invalid"
+                            rpc_mode = (
+                                "unavailable"
+                                if launch_err in {"unreachable", "empty_response", "rpc_error", "peer_mismatch"}
+                                else "invalid"
+                            )
                             rpc_ok = False
                         else:
                             (
                                 launch_valid,
                                 launch_resolved,
                                 launch_overrides,
-                                _,
-                                _,
                                 launch_conflict,
                                 launch_inv_ovr,
-                            ) = evaluate_permission_object(launch_settings)
+                            ) = evaluate_typed_agent_launch(launch_settings)
                             rpc_mode = launch_resolved if launch_resolved in allowed_modes else "invalid"
                             get_has_overrides = "agentPermissionOverrides" in get_settings or (
                                 isinstance(get_settings.get("agentPermission"), dict)
@@ -1073,8 +1400,11 @@ if rt_path.exists() or rt_path.is_symlink():
                             cross_override_conflict = (
                                 get_has_overrides
                                 and launch_valid
-                                and effective_agent_map(get_resolved, get_overrides)
-                                != effective_agent_map(launch_resolved, launch_overrides)
+                                and (
+                                    get_overrides != launch_overrides
+                                    or effective_agent_map(get_resolved, get_overrides)
+                                    != effective_agent_map(launch_resolved, launch_overrides)
+                                )
                             )
                             if launch_conflict or cross_override_conflict:
                                 rpc_status = "conflict"
@@ -1091,6 +1421,7 @@ if rt_path.exists() or rt_path.is_symlink():
                                     or get_resolved != launch_resolved
                                     or launch_resolved != target_perm
                                     or launch_resolved != db_resolved_mode
+                                    or launch_overrides != db_resolved_overrides
                                     or effective_agent_map(launch_resolved, launch_overrides)
                                     != effective_agent_map(db_resolved_mode, db_resolved_overrides)
                                 ):

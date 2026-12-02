@@ -46,6 +46,50 @@ FORBIDDEN_BROKER_PORTS = (4001, 4002, 7496, 7497, 8796, 8798)
 FORBIDDEN_LIVE_PORTS = (4001, 7496, 8798, 8796)
 
 
+def _pinned_orca_unix_socket(profile_dir: Path, pid: int, runtime_id: str) -> Path:
+    """Derive and prepare the exact pinned Orca v1.4.285 sOg/knn Unix socket path."""
+    import hashlib
+    import posixpath
+
+    tag = re.sub(r"[^a-zA-Z0-9_-]", "", runtime_id)[:4] or "rt"
+    sock_name = f"o-{pid}-{tag}.sock"
+    norm_dir = posixpath.normpath(profile_dir.as_posix())
+    direct = posixpath.join(norm_dir, sock_name)
+    if len(direct.encode("utf-8")) <= 107:
+        sock_path = Path(direct)
+        sock_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        uid = os.geteuid()
+        digest12 = hashlib.sha256(norm_dir.encode("utf-8")).hexdigest()[:12]
+        root_dir = Path(f"/tmp/.orca-daemon-{uid}")  # noqa: S108
+        root_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(root_dir, 0o700)
+        sub_dir = root_dir / digest12
+        sub_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(sub_dir, 0o700)
+        sock_path = sub_dir / sock_name
+    if sock_path.exists() or sock_path.is_symlink():
+        sock_path.unlink()
+    return sock_path
+
+
+def _v14285_agent_launch_view(st: dict[str, object]) -> dict[str, object]:
+    """Faithful pinned orcad-server.js ZCa projection: typed agentPermission ONLY when typed."""
+    nested = st.get("agentPermission")
+    if isinstance(nested, dict):
+        return {"agentPermission": dict(nested)}
+    if isinstance(st.get("agentPermissionDefault"), str):
+        raw_ovr = st.get("agentPermissionOverrides")
+        eff_ovr = dict(raw_ovr) if isinstance(raw_ovr, dict) else {}
+        return {
+            "agentPermission": {
+                "default": st["agentPermissionDefault"],
+                "overrides": eff_ovr,
+            }
+        }
+    return {}
+
+
 def test_caddyfile_and_compose_tailscale_https_loopback_invariants() -> None:
     """Verify Tailscale HTTPS readiness without breaking loopback-only or DuckDB CSRF posture."""
     caddy_text = (REPO_ROOT / "docker" / "Caddyfile").read_text(encoding="utf-8")
@@ -925,14 +969,13 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
             return json.loads(proc.stdout)
 
         stop_evt = threading.Event()
-        with (
-            tempfile.TemporaryDirectory(prefix="orca-doc-basic-", dir="/tmp") as sock_dir,  # noqa: S108
-            sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as srv_sock,
-        ):
-            sock_path = Path(sock_dir) / "o.sock"
+        sock_path = _pinned_orca_unix_socket(
+            fake_home / ".config" / "orca", os.getpid(), "rt-doc-basic"
+        )
+        with sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as srv_sock:
             srv_sock.bind(sock_path.as_posix())
             srv_sock.listen(5)
-            srv_sock.settimeout(0.2)
+            srv_sock.settimeout(0.05)
 
             def _serve_doc() -> None:
                 while not stop_evt.is_set():
@@ -971,25 +1014,10 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
                                 "result": {"settings": cur_s},
                             }
                         elif method == "settings.getAgentLaunch":
-                            eff_def = cur_s.get("agentPermissionDefault") or cur_s.get(
-                                "nativeChatPermissionMode"
-                            )
-                            eff_ovr = (
-                                cur_s.get("agentPermissionOverrides")
-                                if isinstance(cur_s.get("agentPermissionOverrides"), dict)
-                                else {}
-                            )
                             resp = {
                                 "id": req.get("id"),
                                 "ok": True,
-                                "result": {
-                                    "settings": {
-                                        "agentPermission": {
-                                            "default": eff_def,
-                                            "overrides": eff_ovr,
-                                        }
-                                    }
-                                },
+                                "result": {"settings": _v14285_agent_launch_view(cur_s)},
                             }
                         else:
                             resp = {
@@ -1026,6 +1054,8 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
                 t.join(timeout=2.0)
                 if rt_path.exists():
                     rt_path.unlink()
+                if sock_path.exists():
+                    sock_path.unlink()
         assert proc.stdout.strip(), f"Empty doctor output; stderr={proc.stderr}"
         return json.loads(proc.stdout)
 
@@ -1492,6 +1522,7 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
         peer_setups: list[dict[str, object]] | None = None,
         show_env_override: str | None = None,
         show_active_state_override: str | None = None,
+        main_pid_override: int | None = None,
         create_db_on_restart_payload: dict[str, object] | None = None,
         ss_script_override: str | None = None,
         extra_path_prefix: str = "",
@@ -1755,6 +1786,7 @@ case "$cmd" in
       st="$(cat "{serve_state}")"
     fi
     echo "ActiveState=$st"
+    echo "MainPID={main_pid_override if main_pid_override is not None else os.getpid()}"
     if [[ -f "{show_env_file}" ]]; then
       printf 'Environment=%s\\n' "$(cat "{show_env_file}")"
     else
@@ -2042,9 +2074,12 @@ exit 0
         cwd: Path | None = None,
         live_rpc: bool = True,
         rpc_auth_marker: str = "tok-v14285",
+        foreign_sock: bool = False,
+        rt_pid_override: int | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
         rpc_calls: list[dict[str, object]] = []
-        rt_json = sb["home"] / ".config" / "orca" / "orca-runtime.json"
+        profile_p = sb["home"] / ".config" / "orca"
+        rt_json = profile_p / "orca-runtime.json"
         if not live_rpc:
             if rt_json.exists():
                 rt_json.unlink()
@@ -2059,163 +2094,163 @@ exit 0
             return proc, rpc_calls
 
         stop_evt = threading.Event()
-        with (
-            tempfile.TemporaryDirectory(prefix="orca-e2e-sock-", dir="/tmp") as sock_dir,  # noqa: S108
-            sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as srv_sock,
-        ):
-            sock_path = Path(sock_dir) / "o.sock"
-            srv_sock.bind(sock_path.as_posix())
-            srv_sock.listen(5)
-            srv_sock.settimeout(0.2)
+        rt_pid_val = rt_pid_override if rt_pid_override is not None else os.getpid()
+        tmp_foreign_dir: tempfile.TemporaryDirectory[str] | None = None
+        if foreign_sock:
+            tmp_foreign_dir = tempfile.TemporaryDirectory(prefix="orca-foreign-", dir="/tmp")  # noqa: S108
+            sock_path = Path(tmp_foreign_dir.name) / "o.sock"
+        else:
+            sock_path = _pinned_orca_unix_socket(profile_p, rt_pid_val, "rt-e2e-test")
+        try:
+            with sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as srv_sock:
+                srv_sock.bind(sock_path.as_posix())
+                srv_sock.listen(5)
+                srv_sock.settimeout(0.05)
 
-            def _serve_e2e() -> None:
-                db_p = sb["db_path"]
-                while not stop_evt.is_set():
-                    try:
-                        conn, _ = srv_sock.accept()
-                    except TimeoutError:
-                        continue
-                    except OSError:
-                        break
-                    with conn:
-                        data = conn.recv(65536).decode("utf-8").strip()
-                        if not data:
+                def _serve_e2e() -> None:
+                    db_p = sb["db_path"]
+                    while not stop_evt.is_set():
+                        try:
+                            conn, _ = srv_sock.accept()
+                        except TimeoutError:
                             continue
-                        req = json.loads(data)
-                        rpc_calls.append(req)
-                        if req.get("authToken") != rpc_auth_marker:
-                            resp: dict[str, object] = {
-                                "id": req.get("id"),
-                                "ok": False,
-                                "error": {"code": "UNAUTHORIZED"},
-                            }
-                        elif req.get("method") in ("settings.get", "settings.getAgentLaunch"):
-                            con_r = sqlite3.connect(f"{db_p.as_uri()}?mode=ro", uri=True)
-                            try:
-                                cur_s = json.loads(
-                                    con_r.execute(
-                                        "SELECT payload FROM profile_state_documents "
+                        except OSError:
+                            break
+                        with conn:
+                            data = conn.recv(65536).decode("utf-8").strip()
+                            if not data:
+                                continue
+                            req = json.loads(data)
+                            rpc_calls.append(req)
+                            if req.get("authToken") != rpc_auth_marker:
+                                resp: dict[str, object] = {
+                                    "id": req.get("id"),
+                                    "ok": False,
+                                    "error": {"code": "UNAUTHORIZED"},
+                                }
+                            elif req.get("method") in ("settings.get", "settings.getAgentLaunch"):
+                                con_r = sqlite3.connect(f"{db_p.as_uri()}?mode=ro", uri=True)
+                                try:
+                                    cur_s = json.loads(
+                                        con_r.execute(
+                                            "SELECT payload FROM profile_state_documents "
+                                            "WHERE domain='settings'"
+                                        ).fetchone()[0]
+                                    )
+                                finally:
+                                    con_r.close()
+                                if req.get("method") == "settings.get":
+                                    projected = dict(cur_s)
+                                    if isinstance(cur_s.get("agentPermissionDefault"), str):
+                                        projected["nativeChatPermissionMode"] = cur_s[
+                                            "agentPermissionDefault"
+                                        ]
+                                    resp = {
+                                        "id": req.get("id"),
+                                        "ok": True,
+                                        "result": {"settings": projected},
+                                    }
+                                else:
+                                    resp = {
+                                        "id": req.get("id"),
+                                        "ok": True,
+                                        "result": {"settings": _v14285_agent_launch_view(cur_s)},
+                                    }
+                            elif req.get("method") == "settings.mutateAgentLaunch":
+                                choice = req.get("params", {}).get("choice")
+                                con_w = sqlite3.connect(db_p)
+                                try:
+                                    row = con_w.execute(
+                                        "SELECT payload, revision FROM profile_state_documents "
                                         "WHERE domain='settings'"
-                                    ).fetchone()[0]
-                                )
-                            finally:
-                                con_r.close()
-                            eff_def = cur_s.get("agentPermissionDefault") or cur_s.get(
-                                "nativeChatPermissionMode"
-                            )
-                            eff_ovr = (
-                                dict(cur_s["agentPermissionOverrides"])
-                                if isinstance(cur_s.get("agentPermissionOverrides"), dict)
-                                else {}
-                            )
-                            if req.get("method") == "settings.get":
-                                projected = dict(cur_s)
-                                projected["nativeChatPermissionMode"] = eff_def
+                                    ).fetchone()
+                                    cur_s = json.loads(row[0])
+                                    old_rev = int(row[1])
+                                    if not isinstance(cur_s.get("agentPermissionDefault"), str):
+                                        resp = {
+                                            "id": req.get("id"),
+                                            "ok": False,
+                                            "error": {
+                                                "code": "invalid_request",
+                                                "message": (
+                                                    "This host stores permissions "
+                                                    "in launch arguments"
+                                                ),
+                                            },
+                                        }
+                                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                                        continue
+                                    prev_def = cur_s["agentPermissionDefault"]
+                                    raw_e2e_ovr = cur_s.get("agentPermissionOverrides")
+                                    ovr = dict(raw_e2e_ovr) if isinstance(raw_e2e_ovr, dict) else {}
+                                    if choice == "auto" and prev_def != "auto":
+                                        for na in e2e_non_auto_agents:
+                                            if na not in ovr:
+                                                ovr[na] = prev_def
+                                    cur_s["agentPermissionDefault"] = choice
+                                    cur_s["agentPermissionOverrides"] = ovr
+                                    cur_s["nativeChatPermissionMode"] = choice
+                                    new_raw = json.dumps(cur_s, separators=(",", ":"))
+                                    new_digest = hashlib.sha256(new_raw.encode("utf-8")).hexdigest()
+                                    new_rev = old_rev + 1
+                                    con_w.execute(
+                                        "UPDATE profile_state_documents "
+                                        "SET payload=?, revision=?, content_hash=? "
+                                        "WHERE domain='settings'",
+                                        (new_raw, new_rev, new_digest),
+                                    )
+                                    con_w.execute(
+                                        "UPDATE profile_state_meta SET value=? "
+                                        "WHERE key='revision'",
+                                        (str(new_rev),),
+                                    )
+                                    con_w.commit()
+                                finally:
+                                    con_w.close()
                                 resp = {
                                     "id": req.get("id"),
                                     "ok": True,
-                                    "result": {"settings": projected},
+                                    "result": {"settings": _v14285_agent_launch_view(cur_s)},
                                 }
                             else:
                                 resp = {
                                     "id": req.get("id"),
-                                    "ok": True,
-                                    "result": {
-                                        "settings": {
-                                            "agentPermission": {
-                                                "default": eff_def,
-                                                "overrides": eff_ovr,
-                                            }
-                                        }
-                                    },
+                                    "ok": False,
+                                    "error": {"code": "UNKNOWN_METHOD"},
                                 }
-                        elif req.get("method") == "settings.mutateAgentLaunch":
-                            choice = req.get("params", {}).get("choice")
-                            con_w = sqlite3.connect(db_p)
-                            try:
-                                row = con_w.execute(
-                                    "SELECT payload, revision FROM profile_state_documents "
-                                    "WHERE domain='settings'"
-                                ).fetchone()
-                                cur_s = json.loads(row[0])
-                                old_rev = int(row[1])
-                                prev_def = cur_s.get("agentPermissionDefault") or cur_s.get(
-                                    "nativeChatPermissionMode"
-                                )
-                                ovr = (
-                                    dict(cur_s["agentPermissionOverrides"])
-                                    if isinstance(cur_s.get("agentPermissionOverrides"), dict)
-                                    else {}
-                                )
-                                if choice == "auto" and prev_def != "auto":
-                                    for na in e2e_non_auto_agents:
-                                        if na not in ovr and isinstance(prev_def, str):
-                                            ovr[na] = prev_def
-                                cur_s["agentPermissionDefault"] = choice
-                                cur_s["agentPermissionOverrides"] = ovr
-                                cur_s["nativeChatPermissionMode"] = choice
-                                new_raw = json.dumps(cur_s, separators=(",", ":"))
-                                new_digest = hashlib.sha256(new_raw.encode("utf-8")).hexdigest()
-                                new_rev = old_rev + 1
-                                con_w.execute(
-                                    "UPDATE profile_state_documents "
-                                    "SET payload=?, revision=?, content_hash=? "
-                                    "WHERE domain='settings'",
-                                    (new_raw, new_rev, new_digest),
-                                )
-                                con_w.execute(
-                                    "UPDATE profile_state_meta SET value=? WHERE key='revision'",
-                                    (str(new_rev),),
-                                )
-                                con_w.commit()
-                            finally:
-                                con_w.close()
-                            resp = {
-                                "id": req.get("id"),
-                                "ok": True,
-                                "result": {
-                                    "settings": {
-                                        "agentPermission": {
-                                            "default": cur_s["agentPermissionDefault"],
-                                            "overrides": cur_s["agentPermissionOverrides"],
-                                        }
-                                    }
-                                },
-                            }
-                        else:
-                            resp = {
-                                "id": req.get("id"),
-                                "ok": False,
-                                "error": {"code": "UNKNOWN_METHOD"},
-                            }
-                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
 
-            rt_json.write_text(
-                json.dumps(
-                    {
-                        "runtimeId": "rt-e2e-test",
-                        "pid": os.getpid(),
-                        "transports": [{"kind": "unix", "endpoint": sock_path.as_posix()}],
-                        "authToken": rpc_auth_marker,
-                    }
-                ),
-                encoding="utf-8",
-            )
-            t_rpc = threading.Thread(target=_serve_e2e, daemon=True)
-            t_rpc.start()
-            try:
-                proc = subprocess.run(
-                    [bash, str(WSL_SETUP_SH)],
-                    cwd=cwd,
-                    env=sb["env"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                rt_json.write_text(
+                    json.dumps(
+                        {
+                            "runtimeId": "rt-e2e-test",
+                            "pid": rt_pid_val,
+                            "transports": [{"kind": "unix", "endpoint": sock_path.as_posix()}],
+                            "authToken": rpc_auth_marker,
+                        }
+                    ),
+                    encoding="utf-8",
                 )
-            finally:
-                stop_evt.set()
-                srv_sock.close()
-                t_rpc.join(timeout=2.0)
+                t_rpc = threading.Thread(target=_serve_e2e, daemon=True)
+                t_rpc.start()
+                try:
+                    proc = subprocess.run(
+                        [bash, str(WSL_SETUP_SH)],
+                        cwd=cwd,
+                        env=sb["env"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                finally:
+                    stop_evt.set()
+                    srv_sock.close()
+                    t_rpc.join(timeout=2.0)
+        finally:
+            if not foreign_sock and sock_path.exists():
+                sock_path.unlink()
+            if tmp_foreign_dir is not None:
+                tmp_foreign_dir.cleanup()
         return proc, rpc_calls
 
     # --- [P1-1] + [P2-3] + [P2-5]: serve service install activates unit + stale workspaceDir +
@@ -3150,12 +3185,29 @@ exit 0
         assert "REMOTE HOST READY" not in r_first.stdout, first_label
         assert first_calls == [], f"{first_label}: RPC must not be called before DB precheck"
 
-    # --- [R3 P1-9 E2E]: Failed ss, wildcard 0.0.0.0:6771, and non-loopback 100.64.0.10:6768
-    # block setup BEFORE any offline DB mutation or online RPC call ---
+    # --- [R4 P1-3 E2E]: First-start DB with relative workspace AND differing permission MUST fail
+    # closed BEFORE any settings.mutateAgentLaunch RPC call ---
+    c_rel_first = _build_env(
+        tmp_path / "r4-p1-3-relative-ws-first-start",
+        create_db_on_restart_payload={
+            "workspaceDir": "workspaces",
+            "agentPermissionDefault": "ask",
+            "nativeChatPermissionMode": "ask",
+        },
+    )
+    r_rel_first, rel_first_calls = _run_e2e_setup(c_rel_first, cwd=c_rel_first["home"])
+    assert r_rel_first.returncode == 2, f"rc={r_rel_first.returncode} stderr={r_rel_first.stderr}"
+    assert "FAIL-CLOSED" in r_rel_first.stderr
+    assert "REMOTE HOST READY" not in r_rel_first.stdout
+    assert rel_first_calls == [], f"RPC must not run when workspace is relative: {rel_first_calls}"
+
+    # --- [R3 P1-9 + R4 P1-7 E2E]: Failed ss, wildcard 0.0.0.0:6771, non-loopback 100.64.0.10:6768,
+    # and interface-bound XERJ 100.64.0.10:9200 block setup BEFORE offline/online writes ---
     for bind_label, bad_ss_script in (
         ("ss-failed", "exit 1"),
         ("wildcard-6771", "echo 'LISTEN 0 128 0.0.0.0:6771 0.0.0.0:*'\nexit 0"),
         ("nonloop-6768", "echo 'LISTEN 0 128 100.64.0.10:6768 0.0.0.0:*'\nexit 0"),
+        ("nonloop-xerj-9200", "echo 'LISTEN 0 128 100.64.0.10:9200 0.0.0.0:*'\nexit 0"),
     ):
         c_bind = _build_env(
             tmp_path / f"r3-p1-9-{bind_label}",
@@ -3175,6 +3227,53 @@ exit 0
         assert "REMOTE HOST READY" not in r_bind.stdout, bind_label
         assert c_bind["db_path"].read_bytes() == db_bytes_before, f"{bind_label}: DB was mutated!"
         assert bind_calls == [], f"{bind_label}: RPC must not run under unsafe bind"
+
+    # --- [R4 P1-8 E2E]: Foreign Unix socket, wrong rt_doc pid, and wrong service MainPID ALL fail
+    # closed BEFORE any RPC message is sent ---
+    c_foreign = _build_env(tmp_path / "r4-p1-8-foreign-sock")
+    _create_db(
+        c_foreign["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_foreign["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        },
+    )
+    r_foreign, foreign_calls = _run_e2e_setup(c_foreign, foreign_sock=True)
+    assert r_foreign.returncode == 2, r_foreign.stderr
+    assert "FAIL-CLOSED" in r_foreign.stderr
+    assert foreign_calls == [], f"foreign socket must not receive RPCs: {foreign_calls}"
+
+    c_bad_rt_pid = _build_env(tmp_path / "r4-p1-8-wrong-rt-pid")
+    _create_db(
+        c_bad_rt_pid["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_bad_rt_pid["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        },
+    )
+    r_bad_rt_pid, bad_rt_pid_calls = _run_e2e_setup(c_bad_rt_pid, rt_pid_override=os.getpid() + 1)
+    assert r_bad_rt_pid.returncode == 2, r_bad_rt_pid.stderr
+    assert "FAIL-CLOSED" in r_bad_rt_pid.stderr
+    assert bad_rt_pid_calls == [], f"mismatched rt pid must not receive RPCs: {bad_rt_pid_calls}"
+
+    c_bad_main_pid = _build_env(
+        tmp_path / "r4-p1-8-wrong-main-pid",
+        main_pid_override=99999999,
+    )
+    _create_db(
+        c_bad_main_pid["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_bad_main_pid["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        },
+    )
+    r_bad_main_pid, bad_main_calls = _run_e2e_setup(c_bad_main_pid)
+    assert r_bad_main_pid.returncode == 2, r_bad_main_pid.stderr
+    assert "FAIL-CLOSED" in r_bad_main_pid.stderr
+    assert bad_main_calls == [], f"mismatched MainPID must not receive RPCs: {bad_main_calls}"
 
 
 def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path) -> None:
@@ -3196,7 +3295,8 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     # --- 1. Extract the exact production Unix-socket RPC Python snippet from setup script ---
     rpc_marker = (
         'run_as_target python3 - "${ORCA_SERVE_PROFILE}/orca-runtime.json" '
-        '"$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" <<\'PY\'\n'
+        '"$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" '
+        "\"$ORCA_SERVE_MAIN_PID\" <<'PY'\n"
     )
     rpc_start = script_text.index(rpc_marker) + len(rpc_marker)
     rpc_end = script_text.index("\nPY\n", rpc_start)
@@ -3232,7 +3332,13 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         "zcode",
     )
 
-    def _write_rpc_db(target_db: Path, payload_obj: Mapping[str, object], rev: int = 10) -> None:
+    def _write_rpc_db(
+        target_db: Path,
+        payload_obj: Mapping[str, object],
+        rev: int = 10,
+        *,
+        user_version: int = 3,
+    ) -> None:
         target_db.parent.mkdir(parents=True, exist_ok=True)
         if target_db.exists():
             target_db.unlink()
@@ -3240,7 +3346,7 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         dig = hashlib.sha256(raw_p.encode("utf-8")).hexdigest()
         con_r = sqlite3.connect(target_db)
         try:
-            con_r.execute("PRAGMA user_version = 3")
+            con_r.execute(f"PRAGMA user_version = {user_version}")
             con_r.execute(
                 "CREATE TABLE profile_state_meta "
                 "(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"
@@ -3279,7 +3385,9 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         initial_settings: object,
         *,
         db_settings: Mapping[str, object] | None = None,
+        db_user_version: int = 3,
         mutate_fn: object = None,
+        mut_ack_fn: object = None,
         get_fn: object = None,
         launch_fn: object = None,
         target_mode: str = "full-access",
@@ -3291,6 +3399,8 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         false_ok_on: set[str] | None = None,
         bad_id_on: set[str] | None = None,
         persist_db: bool = True,
+        foreign_sock: bool = False,
+        expected_main_pid: int | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]], dict[str, object]]:
         stored: dict[str, object] = (
             dict(initial_settings) if isinstance(initial_settings, dict) else {}
@@ -3306,157 +3416,186 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         seed_obj: Mapping[str, object] = (
             db_settings if db_settings is not None else (stored if stored else {})
         )
-        _write_rpc_db(rpc_db, seed_obj, rev=10)
+        _write_rpc_db(rpc_db, seed_obj, rev=10, user_version=db_user_version)
         rev_box = [10]
 
-        with (
-            tempfile.TemporaryDirectory(prefix="orca-perm-", dir="/tmp") as sock_dir,  # noqa: S108
-            sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as srv_sock,
-        ):
-            sock_path = Path(sock_dir) / "o.sock"
-            srv_sock.bind(sock_path.as_posix())
-            srv_sock.listen(5)
-            srv_sock.settimeout(0.2)
+        rt_id = f"rt-{case_name}"
+        rt_pid_val = os.getpid()
+        main_pid_arg = str(expected_main_pid if expected_main_pid is not None else rt_pid_val)
+        tmp_foreign_dir: tempfile.TemporaryDirectory[str] | None = None
+        if foreign_sock:
+            tmp_foreign_dir = tempfile.TemporaryDirectory(prefix="orca-perm-", dir="/tmp")  # noqa: S108
+            sock_path = Path(tmp_foreign_dir.name) / "o.sock"
+        else:
+            sock_path = _pinned_orca_unix_socket(rpc_profile, rt_pid_val, rt_id)
 
-            def _apply_envelope_faults(method_name: str, resp_obj: dict[str, object]) -> None:
-                if omit_ok_on and method_name in omit_ok_on:
-                    resp_obj.pop("ok", None)
-                if false_ok_on and method_name in false_ok_on:
-                    resp_obj["ok"] = False
-                if bad_id_on and method_name in bad_id_on:
-                    resp_obj["id"] = "wrong-id-999"
+        try:
+            with sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as srv_sock:
+                srv_sock.bind(sock_path.as_posix())
+                srv_sock.listen(5)
+                srv_sock.settimeout(0.05)
 
-            def _effective_launch_view(st: dict[str, object]) -> dict[str, object]:
-                nested = st.get("agentPermission")
-                if isinstance(nested, dict):
-                    return {"agentPermission": dict(nested)}
-                eff_def = st.get("agentPermissionDefault") or st.get("nativeChatPermissionMode")
-                raw_ovr = st.get("agentPermissionOverrides")
-                eff_ovr = dict(raw_ovr) if isinstance(raw_ovr, dict) else {}
-                return {
-                    "agentPermission": {
-                        "default": eff_def,
-                        "overrides": eff_ovr,
-                    }
-                }
+                def _apply_envelope_faults(method_name: str, resp_obj: dict[str, object]) -> None:
+                    if omit_ok_on and method_name in omit_ok_on:
+                        resp_obj.pop("ok", None)
+                    if false_ok_on and method_name in false_ok_on:
+                        resp_obj["ok"] = False
+                    if bad_id_on and method_name in bad_id_on:
+                        resp_obj["id"] = "wrong-id-999"
 
-            def _serve() -> None:
-                while not stop_evt.is_set():
-                    try:
-                        conn, _ = srv_sock.accept()
-                    except TimeoutError:
-                        continue
-                    except OSError:
-                        break
-                    with conn:
-                        raw = conn.recv(65536).decode("utf-8").strip()
-                        if not raw:
+                def _serve() -> None:
+                    while not stop_evt.is_set():
+                        try:
+                            conn, _ = srv_sock.accept()
+                        except TimeoutError:
                             continue
-                        req = json.loads(raw)
-                        calls.append(req)
-                        method = str(req.get("method") or "")
-                        if req.get("authToken") != rpc_auth_marker:
-                            resp: dict[str, object] = {
-                                "id": req.get("id"),
-                                "ok": False,
-                                "error": {"code": "UNAUTHORIZED"},
-                            }
-                        elif rpc_error is not None:
-                            resp = {"id": req.get("id"), "ok": False, "error": rpc_error}
-                        elif method == "settings.get":
-                            if raw_result is not ...:
-                                resp = {"id": req.get("id"), "ok": True, "result": raw_result}
-                            else:
-                                projected = get_fn(stored) if callable(get_fn) else dict(stored)
-                                if flat_result:
-                                    resp = {"id": req.get("id"), "ok": True, "result": projected}
+                        except OSError:
+                            break
+                        with conn:
+                            raw = conn.recv(65536).decode("utf-8").strip()
+                            if not raw:
+                                continue
+                            req = json.loads(raw)
+                            calls.append(req)
+                            method = str(req.get("method") or "")
+                            if req.get("authToken") != rpc_auth_marker:
+                                resp: dict[str, object] = {
+                                    "id": req.get("id"),
+                                    "ok": False,
+                                    "error": {"code": "UNAUTHORIZED"},
+                                }
+                            elif rpc_error is not None:
+                                resp = {"id": req.get("id"), "ok": False, "error": rpc_error}
+                            elif method == "settings.get":
+                                if raw_result is not ...:
+                                    resp = {"id": req.get("id"), "ok": True, "result": raw_result}
                                 else:
-                                    resp = {
-                                        "id": req.get("id"),
-                                        "ok": True,
-                                        "result": {"settings": projected},
-                                    }
-                        elif method == "settings.getAgentLaunch":
-                            launch_view = (
-                                launch_fn(stored)
-                                if callable(launch_fn)
-                                else _effective_launch_view(stored)
-                            )
-                            resp = {
-                                "id": req.get("id"),
-                                "ok": True,
-                                "result": {"settings": launch_view},
-                            }
-                        elif method == "settings.mutateAgentLaunch":
-                            choice = req.get("params", {}).get("choice")
-                            if callable(mutate_fn):
-                                mutate_fn(stored, choice)
+                                    projected = get_fn(stored) if callable(get_fn) else dict(stored)
+                                    if flat_result:
+                                        resp = {
+                                            "id": req.get("id"),
+                                            "ok": True,
+                                            "result": projected,
+                                        }
+                                    else:
+                                        resp = {
+                                            "id": req.get("id"),
+                                            "ok": True,
+                                            "result": {"settings": projected},
+                                        }
+                            elif method == "settings.getAgentLaunch":
+                                launch_view = (
+                                    launch_fn(stored)
+                                    if callable(launch_fn)
+                                    else _v14285_agent_launch_view(stored)
+                                )
+                                resp = {
+                                    "id": req.get("id"),
+                                    "ok": True,
+                                    "result": {"settings": launch_view},
+                                }
+                            elif method == "settings.mutateAgentLaunch":
+                                choice = req.get("params", {}).get("choice")
+                                if callable(mutate_fn):
+                                    mutate_fn(stored, choice)
+                                else:
+                                    # Faithful pinned v1.4.285 orcad-server.js E7m + LJe + m5g/i5g:
+                                    # requires typed agentPermissionDefault, retains existing
+                                    # overrides, pins non-auto configurable agents on -> 'auto',
+                                    # and normalizes nativeChatPermissionMode.
+                                    if not isinstance(stored.get("agentPermissionDefault"), str):
+                                        resp = {
+                                            "id": req.get("id"),
+                                            "ok": False,
+                                            "error": {
+                                                "code": "invalid_request",
+                                                "message": (
+                                                    "This host stores permissions "
+                                                    "in launch arguments"
+                                                ),
+                                            },
+                                        }
+                                        _apply_envelope_faults(method, resp)
+                                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                                        continue
+                                    prev_def = stored["agentPermissionDefault"]
+                                    raw_stored_ovr = stored.get("agentPermissionOverrides")
+                                    ovr = (
+                                        dict(raw_stored_ovr)
+                                        if isinstance(raw_stored_ovr, dict)
+                                        else {}
+                                    )
+                                    if choice == "auto" and prev_def != "auto":
+                                        for na in non_auto_configurable_agents:
+                                            if na not in ovr:
+                                                ovr[na] = prev_def
+                                    stored["agentPermissionDefault"] = choice
+                                    stored["agentPermissionOverrides"] = ovr
+                                    stored["nativeChatPermissionMode"] = choice
+                                if persist_db:
+                                    rev_box[0] += 1
+                                    _write_rpc_db(
+                                        rpc_db,
+                                        stored,
+                                        rev=rev_box[0],
+                                        user_version=db_user_version,
+                                    )
+                                ack_view = (
+                                    mut_ack_fn(stored)
+                                    if callable(mut_ack_fn)
+                                    else _v14285_agent_launch_view(stored)
+                                )
+                                resp = {
+                                    "id": req.get("id"),
+                                    "ok": True,
+                                    "result": {"settings": ack_view},
+                                }
                             else:
-                                # Faithful pinned v1.4.285 orcad-server.js LJe + m5g/i5g:
-                                # retain existing overrides, pin non-auto configurable agents
-                                # on transition to 'auto', and normalize nativeChatPermissionMode.
-                                prev_def = stored.get("agentPermissionDefault") or stored.get(
-                                    "nativeChatPermissionMode"
-                                )
-                                raw_stored_ovr = stored.get("agentPermissionOverrides")
-                                ovr = (
-                                    dict(raw_stored_ovr) if isinstance(raw_stored_ovr, dict) else {}
-                                )
-                                if choice == "auto" and prev_def != "auto":
-                                    for na in non_auto_configurable_agents:
-                                        if na not in ovr and isinstance(prev_def, str):
-                                            ovr[na] = prev_def
-                                stored["agentPermissionDefault"] = choice
-                                stored["agentPermissionOverrides"] = ovr
-                                stored["nativeChatPermissionMode"] = choice
-                            if persist_db:
-                                rev_box[0] += 1
-                                _write_rpc_db(rpc_db, stored, rev=rev_box[0])
-                            resp = {
-                                "id": req.get("id"),
-                                "ok": True,
-                                "result": {"settings": _effective_launch_view(stored)},
-                            }
-                        else:
-                            resp = {
-                                "id": req.get("id"),
-                                "ok": False,
-                                "error": {"code": "UNKNOWN_METHOD"},
-                            }
-                        _apply_envelope_faults(method, resp)
-                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                                resp = {
+                                    "id": req.get("id"),
+                                    "ok": False,
+                                    "error": {"code": "UNKNOWN_METHOD"},
+                                }
+                            _apply_envelope_faults(method, resp)
+                            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
 
-            rt_json.write_text(
-                json.dumps(
-                    {
-                        "runtimeId": f"rt-{case_name}",
-                        "pid": os.getpid(),
-                        "transports": [{"kind": "unix", "endpoint": sock_path.as_posix()}],
-                        "authToken": rpc_auth_marker,
-                    }
-                ),
-                encoding="utf-8",
-            )
-            t = threading.Thread(target=_serve, daemon=True)
-            t.start()
-            try:
-                proc = subprocess.run(
-                    [
-                        sys.executable,
-                        str(rpc_script),
-                        str(rt_json),
-                        target_mode,
-                        str(rpc_db),
-                        str(rpc_profile),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                rt_json.write_text(
+                    json.dumps(
+                        {
+                            "runtimeId": rt_id,
+                            "pid": rt_pid_val,
+                            "transports": [{"kind": "unix", "endpoint": sock_path.as_posix()}],
+                            "authToken": rpc_auth_marker,
+                        }
+                    ),
+                    encoding="utf-8",
                 )
-            finally:
-                stop_evt.set()
-                srv_sock.close()
-                t.join(timeout=2.0)
+                t = threading.Thread(target=_serve, daemon=True)
+                t.start()
+                try:
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(rpc_script),
+                            str(rt_json),
+                            target_mode,
+                            str(rpc_db),
+                            str(rpc_profile),
+                            main_pid_arg,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                finally:
+                    stop_evt.set()
+                    srv_sock.close()
+                    t.join(timeout=2.0)
+        finally:
+            if not foreign_sock and sock_path.exists():
+                sock_path.unlink()
+            if tmp_foreign_dir is not None:
+                tmp_foreign_dir.cleanup()
         return proc, calls, stored
 
     def _v14285_project_get(st: dict[str, object]) -> dict[str, object]:
@@ -3467,18 +3606,35 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
             return out
         return dict(st)
 
-    # 1a. Exact live v1.4.285 settings.get + settings.getAgentLaunch (converged -> 0 mutates).
+    # 1a. Exact live v1.4.285 typed settings.get + settings.getAgentLaunch (converged -> 0 mutates).
     p_live_ok, calls_live_ok, _ = _run_rpc_case(
         "live-v14285-converged",
-        {"nativeChatPermissionMode": "full-access", "nestWorkspaces": True},
+        {
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+            "agentPermissionOverrides": {},
+            "nestWorkspaces": True,
+        },
         rpc_auth_marker="tok-v14285-redaction-probe",
     )
     assert p_live_ok.returncode == 0, p_live_ok.stderr
     assert [c["method"] for c in calls_live_ok] == ["settings.get", "settings.getAgentLaunch"]
     assert "tok-v14285-redaction-probe" not in p_live_ok.stdout + p_live_ok.stderr
 
+    # 1a-legacy. [R4 P2-1] Faithful ZCa/E7m legacy-only runtime (nativeChatPermissionMode only,
+    # no agentPermissionDefault): settings.getAgentLaunch omits agentPermission -> FAIL CLOSED
+    # with ZERO settings.mutateAgentLaunch calls!
+    p_legacy_rt, calls_legacy_rt, _ = _run_rpc_case(
+        "legacy-only-runtime-rejected",
+        {"nativeChatPermissionMode": "ask", "nestWorkspaces": True},
+        target_mode="full-access",
+    )
+    assert p_legacy_rt.returncode == 2, p_legacy_rt.stderr
+    assert "FAIL-CLOSED" in p_legacy_rt.stderr
+    assert [c["method"] for c in calls_legacy_rt] == ["settings.get", "settings.getAgentLaunch"]
+
     # 1b. [P2-1] Faithful pinned orcad-server.js mutation: retains existing Codex override AND
-    # normalizes durable nativeChatPermissionMode, passing full effective per-agent parity.
+    # normalizes durable nativeChatPermissionMode, passing full explicit & effective parity.
     p_live_mut, calls_live_mut, stored_mut = _run_rpc_case(
         "live-v14285-mutate",
         {
@@ -3499,6 +3655,104 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     assert stored_mut["agentPermissionDefault"] == "full-access"
     assert stored_mut["nativeChatPermissionMode"] == "full-access"
     assert stored_mut["agentPermissionOverrides"] == {"codex": "ask"}
+
+    # 1b-p11-explicit. [R4 P1-1] Explicit per-agent override equal to current default MUST NOT
+    # disappear across a global change:
+    # (a) DB has explicit codex=ask while launch RPC omits codex (identical effective map today!)
+    #     -> MUST fail closed BEFORE any mutateAgentLaunch call!
+    p_exp_pre, calls_exp_pre, _ = _run_rpc_case(
+        "r4-p1-1-explicit-equal-default-precheck",
+        {
+            "agentPermissionDefault": "ask",
+            "nativeChatPermissionMode": "ask",
+            "agentPermissionOverrides": {},
+        },
+        db_settings={
+            "agentPermissionDefault": "ask",
+            "nativeChatPermissionMode": "ask",
+            "agentPermissionOverrides": {"codex": "ask"},
+        },
+        target_mode="full-access",
+    )
+    assert p_exp_pre.returncode == 2, p_exp_pre.stderr
+    assert "FAIL-CLOSED" in p_exp_pre.stderr
+    assert [c["method"] for c in calls_exp_pre] == ["settings.get", "settings.getAgentLaunch"]
+
+    # (b) Buggy server that drops explicit codex=ask during ask -> full-access -> MUST fail closed!
+    def _buggy_drop_override(st: dict[str, object], choice: object) -> None:
+        st["agentPermissionDefault"] = choice
+        st["nativeChatPermissionMode"] = choice
+        st["agentPermissionOverrides"] = {}
+
+    p_exp_drop, _, _ = _run_rpc_case(
+        "r4-p1-1-explicit-override-dropped-on-write",
+        {
+            "agentPermissionDefault": "ask",
+            "nativeChatPermissionMode": "ask",
+            "agentPermissionOverrides": {"codex": "ask"},
+        },
+        mutate_fn=_buggy_drop_override,
+        target_mode="full-access",
+    )
+    assert p_exp_drop.returncode == 2, p_exp_drop.stderr
+    assert "FAIL-CLOSED" in p_exp_drop.stderr
+
+    # 1b-p12-missing-overrides. [R4 P1-2] Typed launch response missing 'overrides' (or null)
+    # MUST fail closed on BOTH settings.getAgentLaunch AND settings.mutateAgentLaunch ack!
+    for miss_label, bad_launch_obj in (
+        ("launch-missing-overrides", {"agentPermission": {"default": "full-access"}}),
+        (
+            "launch-null-overrides",
+            {"agentPermission": {"default": "full-access", "overrides": None}},
+        ),
+    ):
+        p_miss_l, calls_miss_l, _ = _run_rpc_case(
+            miss_label,
+            {
+                "agentPermissionDefault": "full-access",
+                "nativeChatPermissionMode": "full-access",
+            },
+            launch_fn=lambda _st, obj=bad_launch_obj: obj,
+        )
+        assert p_miss_l.returncode == 2, (miss_label, p_miss_l.stderr)
+        assert "FAIL-CLOSED" in p_miss_l.stderr
+        assert [c["method"] for c in calls_miss_l] == ["settings.get", "settings.getAgentLaunch"]
+
+    p_miss_ack, _, _ = _run_rpc_case(
+        "mut-ack-missing-overrides",
+        {"agentPermissionDefault": "ask", "nativeChatPermissionMode": "ask"},
+        mut_ack_fn=lambda _st: {"agentPermission": {"default": "full-access"}},
+        target_mode="full-access",
+    )
+    assert p_miss_ack.returncode == 2, p_miss_ack.stderr
+    assert "FAIL-CLOSED" in p_miss_ack.stderr
+
+    # 1b-p16-v2. [R4 P1-6] Online RPC reader MUST reject pre-migration schema v2 (zero RPCs).
+    p_rpc_v2, calls_rpc_v2, _ = _run_rpc_case(
+        "r4-p1-6-online-v2-rejected",
+        {"agentPermissionDefault": "full-access", "nativeChatPermissionMode": "full-access"},
+        db_user_version=2,
+    )
+    assert p_rpc_v2.returncode == 2, p_rpc_v2.stderr
+    assert "FAIL-CLOSED" in p_rpc_v2.stderr
+    assert calls_rpc_v2 == []
+
+    # 1b-p18-peer. [R4 P1-8] Foreign socket & wrong service MainPID fail closed with ZERO RPCs.
+    p_rpc_foreign, calls_rpc_foreign, _ = _run_rpc_case(
+        "r4-p1-8-foreign-sock",
+        {"agentPermissionDefault": "full-access", "nativeChatPermissionMode": "full-access"},
+        foreign_sock=True,
+    )
+    assert p_rpc_foreign.returncode == 2, p_rpc_foreign.stderr
+    assert calls_rpc_foreign == []
+
+    p_rpc_bad_pid, calls_rpc_bad_pid, _ = _run_rpc_case(
+        "r4-p1-8-wrong-mainpid",
+        {"agentPermissionDefault": "full-access", "nativeChatPermissionMode": "full-access"},
+        expected_main_pid=99999999,
+    )
+    assert p_rpc_bad_pid.returncode == 2, p_rpc_bad_pid.stderr
+    assert calls_rpc_bad_pid == []
 
     # 1b-auto. [P1-1] Switching full-access -> auto retains explicit override AND pins all 25
     # non-auto configurable agents (e.g. opencode, omp) to prior default while auto-capable
@@ -3544,16 +3798,16 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     assert "FAIL-CLOSED" in p_div.stderr
     assert [c["method"] for c in calls_div] == ["settings.get", "settings.getAgentLaunch"]
 
-    # 1b-flat: flat settings.get result shape passes cleanly.
+    # 1b-flat: flat settings.get result shape passes cleanly with typed launch projection.
     p_flat, calls_flat, _ = _run_rpc_case(
         "flat-get",
-        {"nativeChatPermissionMode": "full-access"},
+        {"agentPermissionDefault": "full-access", "nativeChatPermissionMode": "full-access"},
         flat_result=True,
     )
     assert p_flat.returncode == 0, p_flat.stderr
     assert [c["method"] for c in calls_flat] == ["settings.get", "settings.getAgentLaunch"]
 
-    # 1c. Legacy agentPermissionDefault shape -> passes cleanly.
+    # 1c. Typed agentPermissionDefault shape -> passes cleanly.
     p_legacy, calls_legacy, _ = _run_rpc_case(
         "legacy-default",
         {"agentPermissionDefault": "full-access"},
@@ -3561,7 +3815,7 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     assert p_legacy.returncode == 0, p_legacy.stderr
     assert [c["method"] for c in calls_legacy] == ["settings.get", "settings.getAgentLaunch"]
 
-    # 1d. Nested agentPermission.default shape -> passes cleanly.
+    # 1d. Nested agentPermission.{default,overrides} shape -> passes cleanly.
     p_nested, calls_nested, _ = _run_rpc_case(
         "nested-default",
         {"agentPermission": {"default": "full-access", "overrides": {}}},
@@ -3577,7 +3831,10 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     assert p_dual.returncode == 0, p_dual.stderr
 
     # 1f. Contradictory top-level keys in RPC response -> FAIL CLOSED before any mutation.
-    valid_db_baseline: dict[str, object] = {"nativeChatPermissionMode": "full-access"}
+    valid_db_baseline: dict[str, object] = {
+        "agentPermissionDefault": "full-access",
+        "nativeChatPermissionMode": "full-access",
+    }
     p_contra, calls_contra, _ = _run_rpc_case(
         "contradictory-top",
         {"agentPermissionDefault": "full-access", "nativeChatPermissionMode": "ask"},
@@ -4383,14 +4640,15 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     assert sym_conv.returncode == 2, sym_conv.stderr
     assert other_db.read_bytes() == sym_before
 
-    # 2k. [R3 P1-9] Failed ss, wildcard 0.0.0.0:6771, and non-loopback 100.64.0.10:6768 block
-    # offline converge_orca_workspace_dir with zero DB mutations.
+    # 2k. [R3 P1-9 + R4 P1-7] Failed ss, wildcard 0.0.0.0:6771, non-loopback 100.64.0.10:6768,
+    # and interface-bound managed portal 100.64.0.10:9200 block offline converge_orca_workspace_dir.
     _seed_v3_db({"workspaceDir": "/mnt/z/workspaces", "nativeChatPermissionMode": "ask"}, rev=12)
     bind_before = db_path.read_bytes()
     for off_label, bad_ss_body in (
         ("ss-fail", "exit 1"),
         ("wildcard-6771", "echo 'LISTEN 0 128 0.0.0.0:6771 0.0.0.0:*'\nexit 0"),
         ("nonloop-6768", "echo 'LISTEN 0 128 100.64.0.10:6768 0.0.0.0:*'\nexit 0"),
+        ("nonloop-xerj-9200", "echo 'LISTEN 0 128 100.64.0.10:9200 0.0.0.0:*'\nexit 0"),
     ):
         fake_db_ss.write_text(f"#!/usr/bin/env bash\n{bad_ss_body}\n", encoding="utf-8")
         fake_db_ss.chmod(0o755)
@@ -4416,6 +4674,218 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         assert db_path.read_bytes() == bind_before
     fake_db_ss.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
     fake_db_ss.chmod(0o755)
+
+    # 2l. [R4 P1-4] Contradictory profile revision across documents, automations, and parts tables
+    # MUST fail closed across precheck, online_precheck, readback, and offline converge.
+    other_ui_raw = json.dumps({"unrelated": True}, separators=(",", ":"))
+    other_ui_hash = hashlib.sha256(other_ui_raw.encode("utf-8")).hexdigest()
+    auto_run_raw = json.dumps({"id": "run-1"}, separators=(",", ":"))
+    auto_run_hash = hashlib.sha256(auto_run_raw.encode("utf-8")).hexdigest()
+    rev_contradiction_cases: tuple[tuple[str, str | None, str, tuple[object, ...]], ...] = (
+        (
+            "unrelated-doc-rev-11",
+            None,
+            "INSERT INTO profile_state_documents VALUES ('ui', ?, 1, 11, 1700000000000, ?)",
+            (other_ui_raw, other_ui_hash),
+        ),
+        (
+            "automation-meta-rev-11",
+            None,
+            "INSERT INTO profile_state_automation_runs_meta "
+            "VALUES ('automationRuns', 'runs', 1, 11, 1700000000000, ?)",
+            (other_ui_hash,),
+        ),
+        (
+            "automation-run-rev-11",
+            None,
+            "INSERT INTO profile_state_automation_runs "
+            "VALUES ('run-1', 0, ?, ?, 11, 1700000000000)",
+            (auto_run_raw, auto_run_hash),
+        ),
+        (
+            "parts-meta-rev-11",
+            "CREATE TABLE profile_state_document_parts_meta ("
+            "domain TEXT PRIMARY KEY NOT NULL, domain_version INTEGER NOT NULL, "
+            "revision INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
+            "content_hash TEXT NOT NULL, legacy_revision INTEGER);"
+            "CREATE TABLE profile_state_document_parts ("
+            "domain TEXT NOT NULL, part_key TEXT NOT NULL, ordinal INTEGER NOT NULL, "
+            "payload TEXT NOT NULL, content_hash TEXT NOT NULL, PRIMARY KEY (domain, part_key));",
+            "INSERT INTO profile_state_document_parts_meta "
+            "VALUES ('worktreeMeta', 1, 11, 1700000000000, ?, NULL)",
+            (other_ui_hash,),
+        ),
+    )
+    for rev_label, ddl_sql, ins_sql, ins_params in rev_contradiction_cases:
+        _seed_v3_db(
+            {
+                "workspaceDir": target_ws,
+                "agentPermissionDefault": "full-access",
+                "nativeChatPermissionMode": "full-access",
+            },
+            rev=10,
+        )
+        con_rev = sqlite3.connect(db_path)
+        try:
+            if ddl_sql is not None:
+                con_rev.executescript(ddl_sql)
+            con_rev.execute(ins_sql, ins_params)
+            con_rev.commit()
+        finally:
+            con_rev.close()
+        rev_before = db_path.read_bytes()
+        for rev_mode in ("precheck", "online_precheck", "readback"):
+            pr = _run_db_check(rev_mode)
+            assert pr.returncode == 2, (rev_label, rev_mode, pr.returncode, pr.stderr)
+        conv_rev = subprocess.run(
+            [
+                bash,
+                str(harness),
+                "converge_orca_workspace_dir",
+                db_path.as_posix(),
+                lock_path.as_posix(),
+                target_ws,
+                "orca-serve.service",
+                "ask",
+                profile_dir.as_posix(),
+            ],
+            env=db_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert conv_rev.returncode == 2, (rev_label, conv_rev.returncode, conv_rev.stderr)
+        assert db_path.read_bytes() == rev_before
+
+    # 2m. [R4 P1-5] Extra NOT NULL DEFAULT NULL column MUST fail closed across all modes.
+    _seed_v3_db(
+        {
+            "workspaceDir": target_ws,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        },
+        rev=10,
+    )
+    con_nn = sqlite3.connect(db_path)
+    try:
+        con_nn.executescript(
+            "CREATE TABLE profile_state_documents_bad ("
+            "domain TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, "
+            "domain_version INTEGER NOT NULL, revision INTEGER NOT NULL, "
+            "updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL, "
+            "req_null TEXT NOT NULL DEFAULT NULL);"
+            "INSERT INTO profile_state_documents_bad "
+            "SELECT domain, payload, domain_version, revision, updated_at, content_hash, 'x' "
+            "FROM profile_state_documents;"
+            "DROP TABLE profile_state_documents;"
+            "ALTER TABLE profile_state_documents_bad RENAME TO profile_state_documents;"
+        )
+        con_nn.commit()
+    finally:
+        con_nn.close()
+    nn_before = db_path.read_bytes()
+    for nn_mode in ("precheck", "online_precheck", "readback"):
+        p_nn = _run_db_check(nn_mode)
+        assert p_nn.returncode == 2, (nn_mode, p_nn.returncode, p_nn.stderr)
+    conv_nn = subprocess.run(
+        [
+            bash,
+            str(harness),
+            "converge_orca_workspace_dir",
+            db_path.as_posix(),
+            lock_path.as_posix(),
+            target_ws,
+            "orca-serve.service",
+            "ask",
+            profile_dir.as_posix(),
+        ],
+        env=db_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert conv_nn.returncode == 2, conv_nn.stderr
+    assert db_path.read_bytes() == nn_before
+
+    # 2n. [R4 P1-6] Pre-migration schema v2 is allowed ONLY on offline precheck/converge, and
+    # REJECTED on online_precheck & readback.
+    _write_rpc_db(
+        db_path,
+        {
+            "workspaceDir": target_ws,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        },
+        rev=10,
+        user_version=2,
+    )
+    assert _run_db_check("precheck").returncode == 0
+    assert _run_db_check("online_precheck").returncode == 2
+    assert _run_db_check("readback").returncode == 2
+
+    # 2o. [R4 P1-9] Non-finite JSON (large-exponent overflow 1e309 and NaN literal) MUST fail
+    # closed with zero DB commits across precheck, online_precheck, readback, and offline converge.
+    for nf_label, nf_raw in (
+        (
+            "large-exponent-inf",
+            json.dumps(
+                {
+                    "workspaceDir": target_ws,
+                    "agentPermissionDefault": "ask",
+                    "nativeChatPermissionMode": "ask",
+                },
+                separators=(",", ":"),
+            )[:-1]
+            + ',"metric":1e309}',
+        ),
+        (
+            "nan-literal",
+            json.dumps(
+                {
+                    "workspaceDir": target_ws,
+                    "agentPermissionDefault": "ask",
+                    "nativeChatPermissionMode": "ask",
+                },
+                separators=(",", ":"),
+            )[:-1]
+            + ',"metric":NaN}',
+        ),
+    ):
+        _seed_v3_db({"workspaceDir": target_ws, "agentPermissionDefault": "ask"}, rev=10)
+        nf_hash = hashlib.sha256(nf_raw.encode("utf-8")).hexdigest()
+        con_nf = sqlite3.connect(db_path)
+        try:
+            con_nf.execute(
+                "UPDATE profile_state_documents SET payload=?, content_hash=? "
+                "WHERE domain='settings'",
+                (nf_raw, nf_hash),
+            )
+            con_nf.commit()
+        finally:
+            con_nf.close()
+        nf_before = db_path.read_bytes()
+        for nf_mode in ("precheck", "online_precheck", "readback"):
+            p_nf = _run_db_check(nf_mode, target_perm="ask")
+            assert p_nf.returncode == 2, (nf_label, nf_mode, p_nf.returncode, p_nf.stderr)
+        conv_nf = subprocess.run(
+            [
+                bash,
+                str(harness),
+                "converge_orca_workspace_dir",
+                db_path.as_posix(),
+                lock_path.as_posix(),
+                target_ws,
+                "orca-serve.service",
+                "full-access",
+                profile_dir.as_posix(),
+            ],
+            env=db_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert conv_nf.returncode == 2, (nf_label, conv_nf.returncode, conv_nf.stderr)
+        assert db_path.read_bytes() == nf_before
 
     # --- 3. noesis_remote_doctor.sh schema/identity/hash/overrides/RPC/target/URI/redaction ---
     doc_home = tmp_path / "doc-home"
@@ -4602,104 +5072,95 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
             home_override / ".config" / "orca" / "profiles" / "local-default" / "profile-state.db"
         )
         stop_d = threading.Event()
-        with (
-            tempfile.TemporaryDirectory(prefix="orca-doc-auto-", dir="/tmp") as auto_sock_dir,  # noqa: S108
-            sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as auto_srv,
-        ):
-            auto_sock = Path(auto_sock_dir) / "o.sock"
-            auto_srv.bind(auto_sock.as_posix())
-            auto_srv.listen(5)
-            auto_srv.settimeout(0.2)
+        auto_sock = _pinned_orca_unix_socket(
+            home_override / ".config" / "orca", os.getpid(), "doc-rt-auto"
+        )
+        try:
+            with sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as auto_srv:
+                auto_srv.bind(auto_sock.as_posix())
+                auto_srv.listen(5)
+                auto_srv.settimeout(0.05)
 
-            def _serve_auto() -> None:
-                while not stop_d.is_set():
-                    try:
-                        conn, _ = auto_srv.accept()
-                    except TimeoutError:
-                        continue
-                    except OSError:
-                        break
-                    with conn:
-                        raw = conn.recv(65536).decode("utf-8").strip()
-                        if not raw:
+                def _serve_auto() -> None:
+                    while not stop_d.is_set():
+                        try:
+                            conn, _ = auto_srv.accept()
+                        except TimeoutError:
                             continue
-                        req = json.loads(raw)
-                        cur_s: dict[str, object] = {}
-                        if db_target.is_file():
-                            con_r = sqlite3.connect(f"{db_target.as_uri()}?mode=ro", uri=True)
-                            try:
-                                row = con_r.execute(
-                                    "SELECT payload FROM profile_state_documents "
-                                    "WHERE domain='settings'"
-                                ).fetchone()
-                                if row and isinstance(row[0], str):
-                                    loaded = json.loads(row[0])
-                                    if isinstance(loaded, dict):
-                                        cur_s = loaded
-                            except (sqlite3.Error, json.JSONDecodeError):
-                                cur_s = {}
-                            finally:
-                                con_r.close()
-                        method = req.get("method")
-                        if method == "settings.get":
-                            resp: dict[str, object] = {
-                                "id": req.get("id"),
-                                "ok": True,
-                                "result": {"settings": cur_s},
-                            }
-                        elif method == "settings.getAgentLaunch":
-                            nested = cur_s.get("agentPermission")
-                            if isinstance(nested, dict):
-                                launch_s: dict[str, object] = {"agentPermission": dict(nested)}
-                            else:
-                                eff_def = cur_s.get("agentPermissionDefault") or cur_s.get(
-                                    "nativeChatPermissionMode"
-                                )
-                                raw_cur_ovr = cur_s.get("agentPermissionOverrides")
-                                eff_ovr = dict(raw_cur_ovr) if isinstance(raw_cur_ovr, dict) else {}
-                                launch_s = {
-                                    "agentPermission": {"default": eff_def, "overrides": eff_ovr}
+                        except OSError:
+                            break
+                        with conn:
+                            raw = conn.recv(65536).decode("utf-8").strip()
+                            if not raw:
+                                continue
+                            req = json.loads(raw)
+                            cur_s: dict[str, object] = {}
+                            if db_target.is_file():
+                                con_r = sqlite3.connect(f"{db_target.as_uri()}?mode=ro", uri=True)
+                                try:
+                                    row = con_r.execute(
+                                        "SELECT payload FROM profile_state_documents "
+                                        "WHERE domain='settings'"
+                                    ).fetchone()
+                                    if row and isinstance(row[0], str):
+                                        loaded = json.loads(row[0])
+                                        if isinstance(loaded, dict):
+                                            cur_s = loaded
+                                except (sqlite3.Error, json.JSONDecodeError):
+                                    cur_s = {}
+                                finally:
+                                    con_r.close()
+                            method = req.get("method")
+                            if method == "settings.get":
+                                resp: dict[str, object] = {
+                                    "id": req.get("id"),
+                                    "ok": True,
+                                    "result": {"settings": cur_s},
                                 }
-                            resp = {
-                                "id": req.get("id"),
-                                "ok": True,
-                                "result": {"settings": launch_s},
-                            }
-                        else:
-                            resp = {
-                                "id": req.get("id"),
-                                "ok": False,
-                                "error": {"code": "UNKNOWN_METHOD"},
-                            }
-                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                            elif method == "settings.getAgentLaunch":
+                                resp = {
+                                    "id": req.get("id"),
+                                    "ok": True,
+                                    "result": {"settings": _v14285_agent_launch_view(cur_s)},
+                                }
+                            else:
+                                resp = {
+                                    "id": req.get("id"),
+                                    "ok": False,
+                                    "error": {"code": "UNKNOWN_METHOD"},
+                                }
+                            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
 
-            rt_file.write_text(
-                json.dumps(
-                    {
-                        "runtimeId": "doc-rt-auto",
-                        "pid": os.getpid(),
-                        "transports": [{"kind": "unix", "endpoint": auto_sock.as_posix()}],
-                        "authToken": "doc-auto-tok",
-                    }
-                ),
-                encoding="utf-8",
-            )
-            t_auto = threading.Thread(target=_serve_auto, daemon=True)
-            t_auto.start()
-            try:
-                proc = subprocess.run(
-                    [bash, str(DOCTOR_SH), "--json"],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                rt_file.write_text(
+                    json.dumps(
+                        {
+                            "runtimeId": "doc-rt-auto",
+                            "pid": os.getpid(),
+                            "transports": [{"kind": "unix", "endpoint": auto_sock.as_posix()}],
+                            "authToken": "doc-auto-tok",
+                        }
+                    ),
+                    encoding="utf-8",
                 )
-            finally:
-                stop_d.set()
-                auto_srv.close()
-                t_auto.join(timeout=2.0)
-                if rt_file.exists():
-                    rt_file.unlink()
+                t_auto = threading.Thread(target=_serve_auto, daemon=True)
+                t_auto.start()
+                try:
+                    proc = subprocess.run(
+                        [bash, str(DOCTOR_SH), "--json"],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                finally:
+                    stop_d.set()
+                    auto_srv.close()
+                    t_auto.join(timeout=2.0)
+                    if rt_file.exists():
+                        rt_file.unlink()
+        finally:
+            if auto_sock.exists():
+                auto_sock.unlink()
         assert proc.stdout.strip(), f"Empty doctor output; stderr={proc.stderr}"
         parsed = json.loads(proc.stdout)
         raw_checks = parsed["checks"]
@@ -4719,23 +5180,36 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         checks, _ = _run_doc(extra_env=extra_env, live_rpc=live_rpc)
         return checks["orca_agent_permission_safe"]
 
-    # 3a/3b/3c: dual-key, nativeChatPermissionMode-only, agentPermissionDefault-only, nested,
-    # and extra unrelated domain PASS.
+    # 3a/3b/3c: typed dual-key, agentPermissionDefault-only, nested agentPermission,
+    # and extra unrelated domain PASS; legacy-only nativeChatPermissionMode FAILS live launch check
+    # because pinned ZCa omits agentPermission in legacy launch-arguments mode (P2-1).
     for ok_settings in (
         {
             "workspaceDir": doc_ws,
             "agentPermissionDefault": "full-access",
             "nativeChatPermissionMode": "full-access",
         },
-        {"workspaceDir": doc_ws, "nativeChatPermissionMode": "full-access"},
         {"workspaceDir": doc_ws, "agentPermissionDefault": "full-access"},
-        {"workspaceDir": doc_ws, "agentPermission": {"default": "full-access"}},
+        {
+            "workspaceDir": doc_ws,
+            "agentPermission": {"default": "full-access", "overrides": {}},
+        },
     ):
         chk = _run_doc_with_settings(ok_settings)
         assert chk["ok"] is True, (ok_settings, chk)
 
+    chk_legacy_doc = _run_doc_with_settings(
+        {"workspaceDir": doc_ws, "nativeChatPermissionMode": "full-access"}
+    )
+    assert chk_legacy_doc["ok"] is False, chk_legacy_doc
+
     _seed_doc_db(
-        {"workspaceDir": doc_ws, "nativeChatPermissionMode": "full-access"}, extra_doc=True
+        {
+            "workspaceDir": doc_ws,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        },
+        extra_doc=True,
     )
     checks_extra, _ = _run_doc()
     assert checks_extra["orca_agent_permission_safe"]["ok"] is True, checks_extra
@@ -4876,6 +5350,101 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         assert chk_d14["orca_agent_permission_safe"]["ok"] is False, (doc_p14_label, chk_d14)
         assert chk_d14["orca_worktree_base_path"]["ok"] is False, (doc_p14_label, chk_d14)
 
+    # [R4 P1-4 + P1-5 + P1-6 + P1-9] Doctor rejects v2 schema, extra NOT NULL DEFAULT NULL,
+    # contradictory revision across unrelated doc/automations/parts, and non-finite 1e309 JSON
+    # on BOTH orca_agent_permission_safe AND orca_worktree_base_path!
+    _seed_doc_db(
+        {
+            "workspaceDir": doc_ws,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        },
+        user_version=2,
+    )
+    chk_v2_doc, _ = _run_doc()
+    assert chk_v2_doc["orca_agent_permission_safe"]["ok"] is False
+    assert chk_v2_doc["orca_worktree_base_path"]["ok"] is False
+
+    _seed_doc_db(
+        {
+            "workspaceDir": doc_ws,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        }
+    )
+    con_dnn = sqlite3.connect(doc_db)
+    try:
+        con_dnn.executescript(
+            "CREATE TABLE profile_state_documents_bad ("
+            "domain TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, "
+            "domain_version INTEGER NOT NULL, revision INTEGER NOT NULL, "
+            "updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL, "
+            "req_null TEXT NOT NULL DEFAULT NULL);"
+            "INSERT INTO profile_state_documents_bad "
+            "SELECT domain, payload, domain_version, revision, updated_at, content_hash, 'x' "
+            "FROM profile_state_documents;"
+            "DROP TABLE profile_state_documents;"
+            "ALTER TABLE profile_state_documents_bad RENAME TO profile_state_documents;"
+        )
+        con_dnn.commit()
+    finally:
+        con_dnn.close()
+    chk_dnn, _ = _run_doc()
+    assert chk_dnn["orca_agent_permission_safe"]["ok"] is False
+    assert chk_dnn["orca_worktree_base_path"]["ok"] is False
+
+    for doc_rev_label, doc_ddl, doc_ins, doc_params in rev_contradiction_cases:
+        _seed_doc_db(
+            {
+                "workspaceDir": doc_ws,
+                "agentPermissionDefault": "full-access",
+                "nativeChatPermissionMode": "full-access",
+            }
+        )
+        con_dr = sqlite3.connect(doc_db)
+        try:
+            if doc_ddl is not None:
+                con_dr.executescript(doc_ddl)
+            con_dr.execute(doc_ins, doc_params)
+            con_dr.commit()
+        finally:
+            con_dr.close()
+        chk_dr, _ = _run_doc()
+        assert chk_dr["orca_agent_permission_safe"]["ok"] is False, (doc_rev_label, chk_dr)
+        assert chk_dr["orca_worktree_base_path"]["ok"] is False, (doc_rev_label, chk_dr)
+
+    _seed_doc_db(
+        {
+            "workspaceDir": doc_ws,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        }
+    )
+    doc_inf_raw = (
+        json.dumps(
+            {
+                "workspaceDir": doc_ws,
+                "agentPermissionDefault": "full-access",
+                "nativeChatPermissionMode": "full-access",
+            },
+            separators=(",", ":"),
+        )[:-1]
+        + ',"big":1e309}'
+    )
+    doc_inf_hash = hashlib.sha256(doc_inf_raw.encode("utf-8")).hexdigest()
+    con_dinf = sqlite3.connect(doc_db)
+    try:
+        con_dinf.execute(
+            "UPDATE profile_state_documents SET payload=?, content_hash=? WHERE domain='settings'",
+            (doc_inf_raw, doc_inf_hash),
+        )
+        con_dinf.commit()
+    finally:
+        con_dinf.close()
+    chk_dinf, _ = _run_doc()
+    assert chk_dinf["orca_agent_permission_safe"]["ok"] is False
+    assert chk_dinf["orca_worktree_base_path"]["ok"] is False
+
     # [R3 P1-5] Doctor rejects symlinked profiles/local-default -> profiles/other-profile!
     sym_doc_home = tmp_path / "doc-sym-profile"
     for rel in (
@@ -4924,25 +5493,73 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     # 3g. Target mode parity (default full-access rejects ask/auto; explicit env target accepts
     # matching ask; invalid target fails closed without echoing raw value).
     chk_ask_default = _run_doc_with_settings(
-        {"workspaceDir": doc_ws, "nativeChatPermissionMode": "ask"}
+        {
+            "workspaceDir": doc_ws,
+            "agentPermissionDefault": "ask",
+            "nativeChatPermissionMode": "ask",
+        }
     )
     assert chk_ask_default["ok"] is False, chk_ask_default
     chk_ask_targeted = _run_doc_with_settings(
-        {"workspaceDir": doc_ws, "nativeChatPermissionMode": "ask"},
+        {
+            "workspaceDir": doc_ws,
+            "agentPermissionDefault": "ask",
+            "nativeChatPermissionMode": "ask",
+        },
         extra_env={"NOESIS_ORCA_AGENT_PERMISSION_DEFAULT": "ask"},
     )
     assert chk_ask_targeted["ok"] is True, chk_ask_targeted
     chk_bad_target = _run_doc_with_settings(
-        {"workspaceDir": doc_ws, "nativeChatPermissionMode": "full-access"},
+        {
+            "workspaceDir": doc_ws,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        },
         extra_env={"NOESIS_ORCA_AGENT_PERMISSION_DEFAULT": "bogus-target-sentinel"},
     )
     assert chk_bad_target["ok"] is False, chk_bad_target
     assert "bogus-target-sentinel" not in str(chk_bad_target["detail"])
 
+    # 3g-p17. [R4 P1-7] Doctor fails BOTH orca_agent_permission_safe AND loopback_portals_15 when
+    # a managed portal (XERJ 9200) is bound to a non-loopback interface (100.64.0.10:9200).
+    doc_ss.write_text(
+        "#!/usr/bin/env bash\n"
+        "cat <<'EOF'\n"
+        "LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\n"
+        "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*\n"
+        "LISTEN 0 128 100.64.0.10:9200 0.0.0.0:*\n"
+        "EOF\n",
+        encoding="utf-8",
+    )
+    doc_ss.chmod(0o755)
+    _seed_doc_db(
+        {
+            "workspaceDir": doc_ws,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        }
+    )
+    chk_xerj_nl, _ = _run_doc()
+    assert chk_xerj_nl["orca_agent_permission_safe"]["ok"] is False, chk_xerj_nl
+    assert chk_xerj_nl["loopback_portals_15"]["ok"] is False, chk_xerj_nl
+    doc_ss.write_text(
+        "#!/usr/bin/env bash\n"
+        "cat <<'EOF'\n"
+        "LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\n"
+        "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*\n"
+        "EOF\n",
+        encoding="utf-8",
+    )
+    doc_ss.chmod(0o755)
+
     # 3g-p12. [R3 P1-2] Missing orca-runtime.json MUST fail closed (never ok=True):
     # listening 127.0.0.1:6768 -> runtime_metadata_missing; offline -> unverified_offline.
     chk_missing_rt = _run_doc_with_settings(
-        {"workspaceDir": doc_ws, "nativeChatPermissionMode": "full-access"},
+        {
+            "workspaceDir": doc_ws,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        },
         live_rpc=False,
     )
     assert chk_missing_rt["ok"] is False, chk_missing_rt
@@ -4955,7 +5572,11 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     )
     doc_ss.chmod(0o755)
     chk_offline_rt = _run_doc_with_settings(
-        {"workspaceDir": doc_ws, "nativeChatPermissionMode": "full-access"},
+        {
+            "workspaceDir": doc_ws,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        },
         live_rpc=False,
     )
     assert chk_offline_rt["ok"] is False, chk_offline_rt
@@ -4971,33 +5592,47 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     )
     doc_ss.chmod(0o755)
 
-    # 3h. [R3 P1-1 + P1-6] Doctor queries read-only settings.get + settings.getAgentLaunch RPC:
-    # checks full effective per-agent parity, explicit ok===true, matching id, zero mutations,
-    # and zero token leaks.
+    # 3h. [R3+R4 P1-1 + P1-2 + P1-6 + P1-8] Doctor queries read-only settings.get +
+    # settings.getAgentLaunch over profile-bound sOg/knn socket: checks explicit & effective
+    # per-agent parity, required typed overrides, ok===true + id, foreign socket rejection,
+    # zero mutations, and zero token leaks.
     _seed_doc_db(
         {
             "workspaceDir": doc_ws,
             "agentPermissionDefault": "full-access",
             "nativeChatPermissionMode": "full-access",
-            "agentPermissionOverrides": {"codex": "ask"},
+            "agentPermissionOverrides": {"codex": "full-access"},
         }
     )
     doc_rpc_matrix: tuple[
-        tuple[str, str, dict[str, str], bool, bool, bool, str | None, bool, list[str]], ...
+        tuple[
+            str,
+            str,
+            dict[str, str] | None,
+            bool,
+            bool,
+            bool,
+            str | None,
+            bool,
+            bool,
+            list[str],
+        ],
+        ...,
     ] = (
         (
             "disagree-default",
             "ask",
-            {"codex": "ask"},
+            {"codex": "full-access"},
             True,
             False,
             False,
             None,
             False,
+            False,
             ["settings.get", "settings.getAgentLaunch"],
         ),
         (
-            "diverge-override",
+            "diverge-explicit-equal-default",
             "full-access",
             {},
             True,
@@ -5005,49 +5640,78 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
             False,
             None,
             False,
+            False,
             ["settings.get", "settings.getAgentLaunch"],
+        ),
+        (
+            "missing-overrides-field",
+            "full-access",
+            None,
+            True,
+            False,
+            False,
+            None,
+            False,
+            False,
+            ["settings.get", "settings.getAgentLaunch"],
+        ),
+        (
+            "foreign-socket-rejected",
+            "full-access",
+            {"codex": "full-access"},
+            True,
+            False,
+            False,
+            None,
+            True,
+            False,
+            [],
         ),
         (
             "omit-ok-get",
             "full-access",
-            {"codex": "ask"},
+            {"codex": "full-access"},
             False,
             False,
             False,
             "settings.get",
+            False,
             False,
             ["settings.get"],
         ),
         (
             "false-ok-launch",
             "full-access",
-            {"codex": "ask"},
+            {"codex": "full-access"},
             True,
             True,
             False,
             "settings.getAgentLaunch",
+            False,
             False,
             ["settings.get", "settings.getAgentLaunch"],
         ),
         (
             "bad-id-launch",
             "full-access",
-            {"codex": "ask"},
+            {"codex": "full-access"},
             True,
             False,
             True,
             "settings.getAgentLaunch",
+            False,
             False,
             ["settings.get", "settings.getAgentLaunch"],
         ),
         (
             "agree-full-effective",
             "full-access",
-            {"codex": "ask"},
+            {"codex": "full-access"},
             True,
             False,
             False,
             None,
+            False,
             True,
             ["settings.get", "settings.getAgentLaunch"],
         ),
@@ -5060,110 +5724,118 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         force_false_ok,
         force_bad_id,
         fault_method,
+        use_foreign_sock,
         expect_ok,
         expected_methods,
     ) in doc_rpc_matrix:
         doc_rpc_calls: list[dict[str, object]] = []
         doc_stop = threading.Event()
         doc_tok = f"doctor-secret-token-{rpc_case_name}"
-        with (
-            tempfile.TemporaryDirectory(prefix="orca-doc-rpc-", dir="/tmp") as doc_sock_dir,  # noqa: S108
-            sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as doc_srv,
-        ):
-            doc_sock_path = Path(doc_sock_dir) / "o.sock"
-            doc_srv.bind(doc_sock_path.as_posix())
-            doc_srv.listen(5)
-            doc_srv.settimeout(0.2)
-
-            def _serve_doc(
-                srv: sock_mod.socket = doc_srv,
-                stop: threading.Event = doc_stop,
-                calls_out: list[dict[str, object]] = doc_rpc_calls,
-                tok: str = doc_tok,
-                mode_val: str = rpc_mode_val,
-                ovr_val: dict[str, str] = rpc_ovr_val,
-                inc_ok: bool = include_ok,
-                f_false_ok: bool = force_false_ok,
-                f_bad_id: bool = force_bad_id,
-                f_method: str | None = fault_method,
-            ) -> None:
-                while not stop.is_set():
-                    try:
-                        conn, _ = srv.accept()
-                    except TimeoutError:
-                        continue
-                    except OSError:
-                        break
-                    with conn:
-                        raw = conn.recv(65536).decode("utf-8").strip()
-                        if not raw:
-                            continue
-                        req = json.loads(raw)
-                        calls_out.append(req)
-                        m_name = str(req.get("method") or "")
-                        if req.get("authToken") != tok:
-                            resp: dict[str, object] = {
-                                "id": req.get("id"),
-                                "ok": False,
-                                "error": {"code": "UNAUTHORIZED"},
-                            }
-                        elif m_name == "settings.get":
-                            resp = {
-                                "id": req.get("id"),
-                                "ok": True,
-                                "result": {
-                                    "settings": {"nativeChatPermissionMode": mode_val},
-                                },
-                            }
-                        elif m_name == "settings.getAgentLaunch":
-                            resp = {
-                                "id": req.get("id"),
-                                "ok": True,
-                                "result": {
-                                    "settings": {
-                                        "agentPermission": {
-                                            "default": mode_val,
-                                            "overrides": ovr_val,
-                                        }
-                                    }
-                                },
-                            }
-                        else:
-                            resp = {
-                                "id": req.get("id"),
-                                "ok": False,
-                                "error": {"code": "UNEXPECTED_METHOD"},
-                            }
-                        if f_method == m_name:
-                            if not inc_ok:
-                                resp.pop("ok", None)
-                            if f_false_ok:
-                                resp["ok"] = False
-                            if f_bad_id:
-                                resp["id"] = "wrong-doc-id"
-                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
-
-            doc_rt.write_text(
-                json.dumps(
-                    {
-                        "runtimeId": f"doc-rt-{rpc_case_name}",
-                        "pid": os.getpid(),
-                        "transports": [{"kind": "unix", "endpoint": doc_sock_path.as_posix()}],
-                        "authToken": doc_tok,
-                    }
-                ),
-                encoding="utf-8",
+        doc_rt_id = f"doc-rt-{rpc_case_name}"
+        tmp_doc_foreign: tempfile.TemporaryDirectory[str] | None = None
+        if use_foreign_sock:
+            tmp_doc_foreign = tempfile.TemporaryDirectory(prefix="orca-doc-rpc-", dir="/tmp")  # noqa: S108
+            doc_sock_path = Path(tmp_doc_foreign.name) / "o.sock"
+        else:
+            doc_sock_path = _pinned_orca_unix_socket(
+                doc_home / ".config" / "orca", os.getpid(), doc_rt_id
             )
-            t_doc = threading.Thread(target=_serve_doc, daemon=True)
-            t_doc.start()
-            try:
-                checks_rpc, proc_rpc = _run_doc(live_rpc=False)
-            finally:
-                doc_stop.set()
-                doc_srv.close()
-                t_doc.join(timeout=2.0)
-                if doc_rt.exists():
-                    doc_rt.unlink()
+        try:
+            with sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as doc_srv:
+                doc_srv.bind(doc_sock_path.as_posix())
+                doc_srv.listen(5)
+                doc_srv.settimeout(0.05)
+
+                def _serve_doc(
+                    srv: sock_mod.socket = doc_srv,
+                    stop: threading.Event = doc_stop,
+                    calls_out: list[dict[str, object]] = doc_rpc_calls,
+                    tok: str = doc_tok,
+                    mode_val: str = rpc_mode_val,
+                    ovr_val: dict[str, str] | None = rpc_ovr_val,
+                    inc_ok: bool = include_ok,
+                    f_false_ok: bool = force_false_ok,
+                    f_bad_id: bool = force_bad_id,
+                    f_method: str | None = fault_method,
+                ) -> None:
+                    while not stop.is_set():
+                        try:
+                            conn, _ = srv.accept()
+                        except TimeoutError:
+                            continue
+                        except OSError:
+                            break
+                        with conn:
+                            raw = conn.recv(65536).decode("utf-8").strip()
+                            if not raw:
+                                continue
+                            req = json.loads(raw)
+                            calls_out.append(req)
+                            m_name = str(req.get("method") or "")
+                            if req.get("authToken") != tok:
+                                resp: dict[str, object] = {
+                                    "id": req.get("id"),
+                                    "ok": False,
+                                    "error": {"code": "UNAUTHORIZED"},
+                                }
+                            elif m_name == "settings.get":
+                                resp = {
+                                    "id": req.get("id"),
+                                    "ok": True,
+                                    "result": {
+                                        "settings": {"nativeChatPermissionMode": mode_val},
+                                    },
+                                }
+                            elif m_name == "settings.getAgentLaunch":
+                                ap_obj: dict[str, object] = {"default": mode_val}
+                                if ovr_val is not None:
+                                    ap_obj["overrides"] = ovr_val
+                                resp = {
+                                    "id": req.get("id"),
+                                    "ok": True,
+                                    "result": {"settings": {"agentPermission": ap_obj}},
+                                }
+                            else:
+                                resp = {
+                                    "id": req.get("id"),
+                                    "ok": False,
+                                    "error": {"code": "UNEXPECTED_METHOD"},
+                                }
+                            if f_method == m_name:
+                                if not inc_ok:
+                                    resp.pop("ok", None)
+                                if f_false_ok:
+                                    resp["ok"] = False
+                                if f_bad_id:
+                                    resp["id"] = "wrong-doc-id"
+                            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+                doc_rt.write_text(
+                    json.dumps(
+                        {
+                            "runtimeId": doc_rt_id,
+                            "pid": os.getpid(),
+                            "transports": [{"kind": "unix", "endpoint": doc_sock_path.as_posix()}],
+                            "authToken": doc_tok,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                t_doc = threading.Thread(target=_serve_doc, daemon=True)
+                t_doc.start()
+                try:
+                    checks_rpc, proc_rpc = _run_doc(live_rpc=False)
+                finally:
+                    doc_stop.set()
+                    doc_srv.close()
+                    t_doc.join(timeout=2.0)
+                    if doc_rt.exists():
+                        doc_rt.unlink()
+        finally:
+            if not use_foreign_sock and doc_sock_path.exists():
+                doc_sock_path.unlink()
+            if tmp_doc_foreign is not None:
+                tmp_doc_foreign.cleanup()
 
         assert [c["method"] for c in doc_rpc_calls] == expected_methods, (
             rpc_case_name,
@@ -5212,7 +5884,12 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         sp_orca.chmod(0o755)
         sp_doc_db = sp_home / ".config" / "orca" / "profiles" / "local-default" / "profile-state.db"
         _seed_doc_db(
-            {"workspaceDir": sp_ws, "nativeChatPermissionMode": "full-access"}, target_db=sp_doc_db
+            {
+                "workspaceDir": sp_ws,
+                "agentPermissionDefault": "full-access",
+                "nativeChatPermissionMode": "full-access",
+            },
+            target_db=sp_doc_db,
         )
         before_tmp_entries = sorted(p.name for p in tmp_path.iterdir())
         sp_checks, _ = _run_doc(home_override=sp_home)

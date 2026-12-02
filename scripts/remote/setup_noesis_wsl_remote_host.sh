@@ -261,6 +261,27 @@ if mode not in {"offline", "online"}:
     sys.exit(2)
 
 FORBIDDEN_PORTS = {"4001", "7496", "8798", "8796", "9223"}
+MANAGED_PORTAL_PORTS = {
+    "1420",
+    "2718",
+    "3000",
+    "3001",
+    "4213",
+    "5000",
+    "6900",
+    "7575",
+    "8000",
+    "8010",
+    "8080",
+    "8090",
+    "8793",
+    "9090",
+    "9093",
+    "9200",
+    "9464",
+    "13133",
+    "20128",
+}
 LOOPBACK_HOSTS = {"127.0.0.1", "::1"}
 WILDCARD_HOSTS = {"0.0.0.0", "*", "::", "0:0:0:0:0:0:0:0", "::ffff:0.0.0.0"}
 
@@ -311,6 +332,12 @@ for raw_line in ss_out.splitlines():
     if port == ssh_port and host not in LOOPBACK_HOSTS:
         print(
             f"FAIL-CLOSED: non-loopback listener detected on SSH port {ssh_port}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if port in MANAGED_PORTAL_PORTS and host not in LOOPBACK_HOSTS:
+        print(
+            f"FAIL-CLOSED: non-loopback listener detected on managed portal port {port} (ADR-0034 loopback-only invariant violated)",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -575,6 +602,7 @@ check_orca_profile_db_state() {
   run_as_target python3 - "$mode" "$db_path" "$profile_dir" "$expected_ws" "$target_perm" <<'PY'
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -585,6 +613,9 @@ mode, db_path, profile_dir, expected_ws, target_perm = sys.argv[1:6]
 ALLOWED_MODES = {"ask", "auto", "full-access"}
 EXPECTED_PROFILE_ID = "local-default"
 MAX_SAFE_INT = (1 << 53) - 1
+if mode not in {"precheck", "online_precheck", "readback"}:
+    print("FAIL-CLOSED: invalid profile DB check mode", file=sys.stderr)
+    sys.exit(2)
 REGISTERED_AGENTS = frozenset({
     "aider", "amp", "ante", "antigravity", "aug", "autohand",
     "claude", "claude-agent-teams", "cline", "codebuddy", "codebuff",
@@ -767,11 +798,62 @@ def validate_permission_settings(
     return next(iter(unique_perms)), merged_overrides, ""
 
 
+def _reject_non_finite_const(_token: str) -> object:
+    raise ValueError("non_finite_json_constant")
+
+
+def strict_json_loads(raw_text: str) -> object:
+    parsed = json.loads(raw_text, parse_constant=_reject_non_finite_const)
+    stack: list[object] = [parsed]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                raise ValueError("non_finite_json_number")
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return parsed
+
+
+def is_null_default(col_default: object) -> bool:
+    if col_default is None:
+        return True
+    return str(col_default).strip().upper() == "NULL"
+
+
+def verify_revision_ceiling(
+    con: sqlite3.Connection, tables: set[str], meta_rev: int
+) -> None:
+    checks: list[tuple[str, int]] = [("profile_state_documents", 1)]
+    if "profile_state_automation_runs_meta" in tables:
+        checks.append(("profile_state_automation_runs_meta", 0))
+    if "profile_state_automation_runs" in tables:
+        checks.append(("profile_state_automation_runs", 1))
+    if "profile_state_document_parts_meta" in tables:
+        checks.append(("profile_state_document_parts_meta", 1))
+    for tbl, min_rev in checks:
+        for (row_rev,) in con.execute(f"SELECT revision FROM {tbl}").fetchall():
+            if not is_safe_int(row_rev, min_rev) or int(row_rev) > meta_rev:
+                fail_closed(
+                    f"profile-state table '{tbl}' contains revision exceeding or invalid for profile revision ({meta_rev}) in {real_db}"
+                )
+
+
 def validate_schema_and_read_settings(con: sqlite3.Connection) -> tuple[dict[str, object], int, int]:
     uv_row = con.execute("PRAGMA user_version").fetchone()
     user_version = uv_row[0] if uv_row else None
-    if not isinstance(user_version, int) or isinstance(user_version, bool) or not (1 <= user_version <= 3):
-        fail_closed(f"unsupported Orca profile-state schema user_version in {real_db} (expected 1..3)")
+    require_v3 = mode in {"online_precheck", "readback"}
+    if (
+        not isinstance(user_version, int)
+        or isinstance(user_version, bool)
+        or (user_version != 3 if require_v3 else not (1 <= user_version <= 3))
+    ):
+        expected_uv = "3" if require_v3 else "1..3"
+        fail_closed(
+            f"unsupported Orca profile-state schema user_version in {real_db} (expected {expected_uv})"
+        )
 
     tables = {
         row[0]
@@ -796,9 +878,9 @@ def validate_schema_and_read_settings(con: sqlite3.Connection) -> tuple[dict[str
             col_default = col[4]
             col_pk = int(col[5])
             actual_cols[col_name] = (col_type, col_notnull, col_pk)
-            if col_name not in expected_cols and col_notnull == 1 and col_default is None:
+            if col_name not in expected_cols and col_notnull == 1 and is_null_default(col_default):
                 fail_closed(
-                    f"profile-state table '{tbl}' has incompatible extra NOT NULL column without default"
+                    f"profile-state table '{tbl}' has incompatible extra NOT NULL column without usable non-null default"
                 )
         for col_name, spec in expected_cols.items():
             if actual_cols.get(col_name) != spec:
@@ -828,6 +910,8 @@ def validate_schema_and_read_settings(con: sqlite3.Connection) -> tuple[dict[str
         meta_rev = int(rev_rows[0][0])
         if not is_safe_int(meta_rev, 0):
             fail_closed(f"profile-state DB {real_db} profile_state_meta revision exceeds safe integer bound")
+
+    verify_revision_ceiling(con, tables, meta_rev)
 
     rows = con.execute(
         "SELECT payload, domain_version, revision, updated_at, content_hash "
@@ -859,9 +943,9 @@ def validate_schema_and_read_settings(con: sqlite3.Connection) -> tuple[dict[str
         )
 
     try:
-        data = json.loads(payload)
-    except json.JSONDecodeError:
-        fail_closed(f"settings document JSON invalid in {real_db}")
+        data = strict_json_loads(payload)
+    except (json.JSONDecodeError, ValueError):
+        fail_closed(f"settings document JSON invalid or non-finite in {real_db}")
     if not isinstance(data, dict):
         fail_closed(f"settings payload in {real_db} is not a JSON object")
 
@@ -899,6 +983,9 @@ if actual_ws != expected_ws:
     fail_closed(
         f"settings.workspaceDir in {real_db} does not match expected '{expected_ws}'"
     )
+if mode == "online_precheck":
+    sys.exit(0 if perm_match else 10)
+
 if target_perm and actual_perm != target_perm:
     actual_label = actual_perm if actual_perm in ALLOWED_MODES else "invalid"
     fail_closed(
@@ -951,6 +1038,7 @@ converge_orca_workspace_dir() {
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import socket
@@ -1238,10 +1326,12 @@ try:
                 col_default = col[4]
                 col_pk = int(col[5])
                 actual_cols[col_name] = (col_type, col_notnull, col_pk)
-                if col_name not in expected_cols and col_notnull == 1 and col_default is None:
+                if col_name not in expected_cols and col_notnull == 1 and (
+                    col_default is None or str(col_default).strip().upper() == "NULL"
+                ):
                     con.rollback()
                     fail_closed(
-                        f"refusing offline write; table '{tbl}' has incompatible extra NOT NULL column without default"
+                        f"refusing offline write; table '{tbl}' has incompatible extra NOT NULL column without usable non-null default"
                     )
             for col_name, spec in expected_cols.items():
                 if actual_cols.get(col_name) != spec:
@@ -1275,6 +1365,21 @@ try:
                 con.rollback()
                 fail_closed(f"refusing offline write; profile_state_meta revision exceeds safe integer bound")
 
+        rev_tables: list[tuple[str, int]] = [("profile_state_documents", 1)]
+        if "profile_state_automation_runs_meta" in tables:
+            rev_tables.append(("profile_state_automation_runs_meta", 0))
+        if "profile_state_automation_runs" in tables:
+            rev_tables.append(("profile_state_automation_runs", 1))
+        if "profile_state_document_parts_meta" in tables:
+            rev_tables.append(("profile_state_document_parts_meta", 1))
+        for rev_tbl, min_rev in rev_tables:
+            for (row_rev,) in con.execute(f"SELECT revision FROM {rev_tbl}").fetchall():
+                if not is_safe_int(row_rev, min_rev) or int(row_rev) > meta_rev:
+                    con.rollback()
+                    fail_closed(
+                        f"refusing offline write; table '{rev_tbl}' contains revision exceeding or invalid for profile revision ({meta_rev})"
+                    )
+
         rows = con.execute(
             "SELECT payload, domain_version, revision, updated_at, content_hash "
             "FROM profile_state_documents WHERE domain='settings'"
@@ -1306,11 +1411,24 @@ try:
                 f"refusing offline write; settings revision ({cur_rev}) exceeds profile revision ({meta_rev})"
             )
 
+        def _reject_non_finite_const(_token: str) -> object:
+            raise ValueError("non_finite_json_constant")
+
         try:
-            settings = json.loads(payload)
-        except json.JSONDecodeError:
+            settings = json.loads(payload, parse_constant=_reject_non_finite_const)
+            stack: list[object] = [settings]
+            while stack:
+                cur_val = stack.pop()
+                if isinstance(cur_val, float):
+                    if not math.isfinite(cur_val):
+                        raise ValueError("non_finite_json_number")
+                elif isinstance(cur_val, dict):
+                    stack.extend(cur_val.values())
+                elif isinstance(cur_val, list):
+                    stack.extend(cur_val)
+        except (json.JSONDecodeError, ValueError):
             con.rollback()
-            fail_closed("refusing offline write; settings payload JSON invalid")
+            fail_closed("refusing offline write; settings payload JSON invalid or non-finite")
         if not isinstance(settings, dict):
             con.rollback()
             fail_closed("refusing offline write; settings payload is not a JSON object")
@@ -1353,16 +1471,14 @@ try:
                 if "overrides" in nested_perm or next_overrides:
                     nested_perm["overrides"] = dict(next_overrides)
 
-        new_payload = json.dumps(settings, separators=(",", ":"))
+        try:
+            new_payload = json.dumps(settings, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError):
+            con.rollback()
+            fail_closed("refusing offline write; serialized settings JSON contains non-finite values")
         new_hash = hashlib.sha256(new_payload.encode("utf-8")).hexdigest()
 
-        max_doc_row = con.execute("SELECT COALESCE(MAX(revision), 0) FROM profile_state_documents").fetchone()
-        raw_max_doc = max_doc_row[0] if max_doc_row else 0
-        if not is_safe_int(raw_max_doc, 0):
-            con.rollback()
-            fail_closed("refusing offline write; max document revision exceeds safe integer bound")
-        max_doc_rev = int(raw_max_doc)
-        new_rev = max(cur_rev, meta_rev, max_doc_rev) + 1
+        new_rev = meta_rev + 1
         now_ms = int(time.time() * 1000)
         if not is_safe_int(new_rev, 1) or not is_safe_int(now_ms, 0):
             con.rollback()
@@ -1742,23 +1858,27 @@ run_as_target systemctl --user daemon-reload
 run_as_target systemctl --user enable "${ORCA_UNIT_NAME}"
 run_as_target systemctl --user restart "${ORCA_UNIT_NAME}"
 
-# Confirm the restarted unit is active and carries the exact pinned ORCA_USER_DATA_PATH assignment.
-UNIT_SHOW_OUT="$(run_as_target systemctl --user show -p ActiveState -p Environment "${ORCA_UNIT_NAME}" 2>/dev/null)" || {
+# Confirm the restarted unit is active, has a positive MainPID, and carries the exact pinned ORCA_USER_DATA_PATH assignment.
+UNIT_SHOW_OUT="$(run_as_target systemctl --user show -p ActiveState -p MainPID -p Environment "${ORCA_UNIT_NAME}" 2>/dev/null)" || {
   echo "FAIL-CLOSED: unable to inspect effective environment of ${ORCA_UNIT_NAME} via systemctl --user show" >&2
   exit 2
 }
-printf '%s\n' "${UNIT_SHOW_OUT}" | python3 -c '
+ORCA_SERVE_MAIN_PID="$(printf '%s\n' "${UNIT_SHOW_OUT}" | python3 -c '
+import re
 import shlex
 import sys
 
 unit_name, expected_profile = sys.argv[1:3]
 raw_show = sys.stdin.read()
 active_state = ""
+main_pid_raw = ""
 env_tokens: list[str] = []
 
 for line in raw_show.splitlines():
     if line.startswith("ActiveState="):
         active_state = line.split("=", 1)[1].strip()
+    elif line.startswith("MainPID="):
+        main_pid_raw = line.split("=", 1)[1].strip()
     elif line.startswith("Environment="):
         val = line.split("=", 1)[1]
         if val:
@@ -1793,7 +1913,15 @@ if effective_profile != expected_profile:
         file=sys.stderr,
     )
     sys.exit(2)
-' "${ORCA_UNIT_NAME}" "${ORCA_SERVE_PROFILE}" || exit 2
+
+if not re.fullmatch(r"[1-9][0-9]*", main_pid_raw):
+    print(
+        f"FAIL-CLOSED: {unit_name} reported invalid or zero MainPID after restart",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+print(main_pid_raw)
+' "${ORCA_UNIT_NAME}" "${ORCA_SERVE_PROFILE}")" || exit 2
 
 # 7b. Wait for orca-serve readiness, apply v1.4.285 transports RPC permission convergence,
 #     and fail closed unless DB + canonical project readbacks strictly match.
@@ -1822,10 +1950,10 @@ fi
 # BEFORE inspecting or mutating live runtime permissions.
 enforce_adr0034_listener_bind_policy "online"
 
-# Validate materialized profile-state.db (including first-start DB creation) BEFORE deciding
-# whether to send any live settings.mutateAgentLaunch RPC.
+# Validate materialized profile-state.db (exact v3 schema, matching absolute workspaceDir, revision ceiling,
+# finite JSON, valid permission state) BEFORE deciding whether to send any live settings.mutateAgentLaunch RPC.
 POST_START_PRECHECK_RC=0
-check_orca_profile_db_state "precheck" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$WORKSPACES_ROOT" "$ORCA_AGENT_PERMISSION_DEFAULT" || POST_START_PRECHECK_RC=$?
+check_orca_profile_db_state "online_precheck" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$WORKSPACES_ROOT" "$ORCA_AGENT_PERMISSION_DEFAULT" || POST_START_PRECHECK_RC=$?
 if [[ "$POST_START_PRECHECK_RC" -ne 0 && "$POST_START_PRECHECK_RC" -ne 10 ]]; then
   exit 2
 fi
@@ -1837,14 +1965,19 @@ if [[ ! -f "${ORCA_SERVE_PROFILE}/orca-runtime.json" || -L "${ORCA_SERVE_PROFILE
 fi
 
 # Converge and verify owner-approved permissions across BOTH settings.get and settings.getAgentLaunch
-# against the validated profile-state.db (exact ok===true envelope, matching id, effective per-agent maps).
-run_as_target python3 - "${ORCA_SERVE_PROFILE}/orca-runtime.json" "$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" <<'PY'
+# against the validated profile-state.db (profile-bound sOg/knn Unix socket + SO_PEERCRED MainPID check,
+# strict typed agentPermission.{default,overrides}, exact ok===true + id, explicit & effective override parity).
+run_as_target python3 - "${ORCA_SERVE_PROFILE}/orca-runtime.json" "$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$ORCA_SERVE_MAIN_PID" <<'PY'
 import hashlib
 import json
+import math
 import os
+import posixpath
 import re
 import socket
 import sqlite3
+import stat
+import struct
 import sys
 from pathlib import Path
 
@@ -1852,10 +1985,12 @@ rt_path = Path(sys.argv[1])
 target_mode = sys.argv[2]
 db_path = sys.argv[3]
 profile_dir = sys.argv[4]
+expected_main_pid_raw = sys.argv[5] if len(sys.argv) > 5 else "0"
 
 ALLOWED_MODES = {"ask", "auto", "full-access"}
 EXPECTED_PROFILE_ID = "local-default"
 MAX_SAFE_INT = (1 << 53) - 1
+LINUX_SUN_PATH_MAX = 107
 HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
 KNOWN_RPC_ERROR_CODES = frozenset({
     "unauthorized",
@@ -1887,7 +2022,7 @@ NON_AUTO_CONFIGURABLE_AGENTS = (
     "opencode", "opencode2", "qoder", "qoder-cn", "rovo", "trae",
     "zcode",
 )
-REQUIRED_TABLES_V1: dict[str, dict[str, tuple[str, int, int]]] = {
+REQUIRED_TABLES_V3: dict[str, dict[str, tuple[str, int, int]]] = {
     "profile_state_meta": {
         "key": ("TEXT", 1, 1),
         "value": ("TEXT", 1, 0),
@@ -1900,8 +2035,6 @@ REQUIRED_TABLES_V1: dict[str, dict[str, tuple[str, int, int]]] = {
         "updated_at": ("INTEGER", 1, 0),
         "content_hash": ("TEXT", 1, 0),
     },
-}
-REQUIRED_TABLES_V2_EXTRA: dict[str, dict[str, tuple[str, int, int]]] = {
     "profile_state_automation_runs_meta": {
         "domain": ("TEXT", 1, 1),
         "presence": ("TEXT", 1, 0),
@@ -1927,6 +2060,11 @@ if target_mode not in ALLOWED_MODES:
     )
     sys.exit(2)
 
+if not re.fullmatch(r"[0-9]+", expected_main_pid_raw):
+    print("FAIL-CLOSED: invalid expected service MainPID argument", file=sys.stderr)
+    sys.exit(2)
+expected_main_pid = int(expected_main_pid_raw)
+
 real_profile = os.path.realpath(profile_dir)
 real_rt = os.path.realpath(rt_path)
 if (
@@ -1941,14 +2079,53 @@ if (
     )
     sys.exit(2)
 
+
+def _reject_non_finite_const(_token: str) -> object:
+    raise ValueError("non_finite_json_constant")
+
+
+def strict_json_loads(raw_text: str) -> object:
+    parsed = json.loads(raw_text, parse_constant=_reject_non_finite_const)
+    stack: list[object] = [parsed]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                raise ValueError("non_finite_json_number")
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return parsed
+
+
+def is_safe_int(val: object, minimum: int) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and minimum <= val <= MAX_SAFE_INT
+
+
+def is_null_default(col_default: object) -> bool:
+    if col_default is None:
+        return True
+    return str(col_default).strip().upper() == "NULL"
+
+
 try:
-    rt = json.loads(Path(real_rt).read_text(encoding="utf-8"))
-except (OSError, json.JSONDecodeError):
-    print(f"FAIL-CLOSED: unreadable orca-runtime.json at {rt_path}", file=sys.stderr)
+    rt = strict_json_loads(Path(real_rt).read_text(encoding="utf-8"))
+except (OSError, json.JSONDecodeError, ValueError):
+    print(f"FAIL-CLOSED: unreadable or invalid orca-runtime.json at {rt_path}", file=sys.stderr)
     sys.exit(2)
 
 if not isinstance(rt, dict):
     print(f"FAIL-CLOSED: orca-runtime.json at {rt_path} is not a JSON object", file=sys.stderr)
+    sys.exit(2)
+
+rt_pid = rt.get("pid")
+rt_id = rt.get("runtimeId")
+if not is_safe_int(rt_pid, 1) or not isinstance(rt_id, str) or not rt_id.strip():
+    print(
+        f"FAIL-CLOSED: orca-runtime.json at {rt_path} missing valid pid or runtimeId",
+        file=sys.stderr,
+    )
     sys.exit(2)
 
 sock_path = None
@@ -1968,9 +2145,77 @@ if not sock_path and isinstance(rt.get("transport"), dict):
     if tr.get("kind") == "unix" and isinstance(tr.get("endpoint"), str) and tr["endpoint"].strip():
         sock_path = tr["endpoint"].strip()
 
-if not sock_path or not Path(sock_path).exists():
+if not sock_path:
     print(
-        f"FAIL-CLOSED: orca-runtime.json at {rt_path} has no reachable unix transport endpoint",
+        f"FAIL-CLOSED: orca-runtime.json at {rt_path} has no unix transport endpoint",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+
+def derive_pinned_socket_paths(base_profile: str, canon_profile: str, pid: int, runtime_id: str, uid: int) -> set[str]:
+    tag = re.sub(r"[^a-zA-Z0-9_-]", "", runtime_id)[:4] or "rt"
+    sock_name = f"o-{pid}-{tag}.sock"
+    candidates: set[str] = set()
+    for pdir in (base_profile, canon_profile):
+        norm_dir = posixpath.normpath(pdir)
+        direct = posixpath.join(norm_dir, sock_name)
+        if len(direct.encode("utf-8")) <= LINUX_SUN_PATH_MAX:
+            candidates.add(direct)
+        else:
+            digest12 = hashlib.sha256(norm_dir.encode("utf-8")).hexdigest()[:12]
+            candidates.add(posixpath.join(f"/tmp/.orca-daemon-{uid}", digest12, sock_name))
+    return candidates
+
+
+def verify_private_dir(dir_path: str, uid: int) -> bool:
+    try:
+        st = os.lstat(dir_path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == uid and (st.st_mode & 0o77) == 0
+
+
+euid = os.geteuid()
+norm_sock = posixpath.normpath(sock_path)
+expected_sockets = derive_pinned_socket_paths(profile_dir, real_profile, int(rt_pid), rt_id, euid)
+if norm_sock not in expected_sockets:
+    print(
+        "FAIL-CLOSED: orca-runtime.json unix endpoint does not match pinned profile-derived socket path",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+fallback_prefix = f"/tmp/.orca-daemon-{euid}/"
+if norm_sock.startswith(fallback_prefix):
+    sock_parent = posixpath.dirname(norm_sock)
+    sock_root = posixpath.dirname(sock_parent)
+    if not (verify_private_dir(sock_root, euid) and verify_private_dir(sock_parent, euid)):
+        print(
+            "FAIL-CLOSED: fallback unix socket parent directory failed private ownership/mode check",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+else:
+    if os.path.realpath(posixpath.dirname(norm_sock)) != real_profile:
+        print(
+            "FAIL-CLOSED: unix socket parent directory does not match canonical profile directory",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+try:
+    sock_st = os.lstat(norm_sock)
+except OSError:
+    print(
+        f"FAIL-CLOSED: pinned profile unix socket is missing or unreachable",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+if not stat.S_ISSOCK(sock_st.st_mode) or sock_st.st_uid != euid:
+    print(
+        "FAIL-CLOSED: pinned profile unix endpoint is not a user-owned Unix domain socket",
         file=sys.stderr,
     )
     sys.exit(2)
@@ -1978,8 +2223,30 @@ if not sock_path or not Path(sock_path).exists():
 auth_token = rt.get("authToken") if isinstance(rt.get("authToken"), str) else None
 
 
-def is_safe_int(val: object, minimum: int) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool) and minimum <= val <= MAX_SAFE_INT
+def pid_belongs_to_service(peer_pid: int, service_main_pid: int) -> bool:
+    if service_main_pid <= 0:
+        return True
+    cur = peer_pid
+    for _ in range(16):
+        if cur == service_main_pid:
+            return True
+        if cur <= 1:
+            return False
+        try:
+            stat_txt = Path(f"/proc/{cur}/stat").read_text(encoding="utf-8")
+        except OSError:
+            return False
+        rparen = stat_txt.rfind(")")
+        if rparen == -1:
+            return False
+        rest = stat_txt[rparen + 2 :].split()
+        if len(rest) < 2 or not re.fullmatch(r"[0-9]+", rest[1]):
+            return False
+        nxt = int(rest[1])
+        if nxt == cur:
+            return False
+        cur = nxt
+    return False
 
 
 def validate_overrides_map(raw_overrides: object, field_name: str, ctx_label: str) -> dict[str, str]:
@@ -2071,6 +2338,29 @@ def extract_perm_and_overrides(settings_obj: dict[str, object], ctx_label: str) 
     return next(iter(unique_vals)), merged_overrides
 
 
+def extract_typed_agent_launch_permissions(
+    settings_obj: dict[str, object], ctx_label: str
+) -> tuple[str, dict[str, str]]:
+    nested = settings_obj.get("agentPermission")
+    if not isinstance(nested, dict):
+        raise RuntimeError(f"missing typed agentPermission object in {ctx_label}")
+    if "default" not in nested:
+        raise RuntimeError(f"agentPermission missing required 'default' key in {ctx_label}")
+    if "overrides" not in nested:
+        raise RuntimeError(f"agentPermission missing required 'overrides' object in {ctx_label}")
+    raw_default = nested.get("default")
+    if not isinstance(raw_default, str) or raw_default not in ALLOWED_MODES:
+        raise RuntimeError(f"invalid agentPermission.default in {ctx_label}")
+    launch_overrides = validate_overrides_map(
+        nested.get("overrides"), "agentPermission.overrides", ctx_label
+    )
+    # Also enforce consistency if any alias permission fields are present on the response object.
+    resolved_mode, merged_overrides = extract_perm_and_overrides(settings_obj, ctx_label)
+    if resolved_mode != raw_default or merged_overrides != launch_overrides:
+        raise RuntimeError(f"contradictory permission fields in {ctx_label}")
+    return raw_default, launch_overrides
+
+
 def effective_agent_map(default_mode: str, overrides: dict[str, str]) -> dict[str, str]:
     return {agent: overrides.get(agent, default_mode) for agent in REGISTERED_AGENTS}
 
@@ -2096,17 +2386,14 @@ def read_verified_db_permissions() -> tuple[str, dict[str, str]]:
         try:
             uv_row = con.execute("PRAGMA user_version").fetchone()
             user_version = uv_row[0] if uv_row else None
-            if not isinstance(user_version, int) or isinstance(user_version, bool) or not (1 <= user_version <= 3):
-                raise RuntimeError("unsupported profile-state schema user_version")
+            if not isinstance(user_version, int) or isinstance(user_version, bool) or user_version != 3:
+                raise RuntimeError("unsupported online profile-state schema user_version (expected 3)")
             tables = {
                 row[0]
                 for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
                 if isinstance(row[0], str)
             }
-            required_tables = dict(REQUIRED_TABLES_V1)
-            if user_version >= 2:
-                required_tables.update(REQUIRED_TABLES_V2_EXTRA)
-            for tbl, expected_cols in required_tables.items():
+            for tbl, expected_cols in REQUIRED_TABLES_V3.items():
                 if tbl not in tables:
                     raise RuntimeError(f"profile-state DB missing required table '{tbl}'")
                 col_rows = con.execute(f"PRAGMA table_info({tbl})").fetchall()
@@ -2116,9 +2403,9 @@ def read_verified_db_permissions() -> tuple[str, dict[str, str]]:
                         raise RuntimeError(f"profile-state table '{tbl}' has malformed column metadata")
                     col_name = col[1]
                     actual_cols[col_name] = (col[2].upper(), int(col[3]), int(col[5]))
-                    if col_name not in expected_cols and int(col[3]) == 1 and col[4] is None:
+                    if col_name not in expected_cols and int(col[3]) == 1 and is_null_default(col[4]):
                         raise RuntimeError(
-                            f"profile-state table '{tbl}' has incompatible extra NOT NULL column without default"
+                            f"profile-state table '{tbl}' has incompatible extra NOT NULL column without usable non-null default"
                         )
                 for col_name, spec in expected_cols.items():
                     if actual_cols.get(col_name) != spec:
@@ -2140,6 +2427,20 @@ def read_verified_db_permissions() -> tuple[str, dict[str, str]]:
                 meta_rev = int(rev_rows[0][0])
                 if not is_safe_int(meta_rev, 0):
                     raise RuntimeError("profile-state DB revision exceeds safe integer bound")
+
+            rev_tables: list[tuple[str, int]] = [
+                ("profile_state_documents", 1),
+                ("profile_state_automation_runs_meta", 0),
+                ("profile_state_automation_runs", 1),
+            ]
+            if "profile_state_document_parts_meta" in tables:
+                rev_tables.append(("profile_state_document_parts_meta", 1))
+            for rev_tbl, min_rev in rev_tables:
+                for (row_rev,) in con.execute(f"SELECT revision FROM {rev_tbl}").fetchall():
+                    if not is_safe_int(row_rev, min_rev) or int(row_rev) > meta_rev:
+                        raise RuntimeError(
+                            f"profile-state table '{rev_tbl}' revision exceeds or violates profile revision"
+                        )
 
             rows = con.execute(
                 "SELECT payload, domain_version, revision, updated_at, content_hash "
@@ -2166,9 +2467,9 @@ def read_verified_db_permissions() -> tuple[str, dict[str, str]]:
         raise RuntimeError(f"profile-state DB read failed ({type(exc).__name__})") from exc
 
     try:
-        doc = json.loads(payload)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError("profile-state DB settings JSON invalid") from exc
+        doc = strict_json_loads(payload)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise RuntimeError("profile-state DB settings JSON invalid or non-finite") from exc
     if not isinstance(doc, dict):
         raise RuntimeError("profile-state DB settings payload is not a JSON object")
     return extract_perm_and_overrides(doc, "profile-state.db")
@@ -2180,8 +2481,12 @@ def rpc(req_id: str, method: str, params: dict) -> dict:
         body["authToken"] = auth_token
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(5.0)
-        sock.connect(sock_path)
-        sock.sendall((json.dumps(body) + "\n").encode("utf-8"))
+        sock.connect(norm_sock)
+        peer_cred = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        peer_pid, peer_uid, _peer_gid = struct.unpack("3i", peer_cred)
+        if peer_uid != euid or peer_pid != int(rt_pid) or not pid_belongs_to_service(peer_pid, expected_main_pid):
+            raise RuntimeError("unix socket peer identity does not match ready orca-serve service")
+        sock.sendall((json.dumps(body, allow_nan=False) + "\n").encode("utf-8"))
         buf = b""
         while b"\n" not in buf:
             chunk = sock.recv(65536)
@@ -2191,8 +2496,8 @@ def rpc(req_id: str, method: str, params: dict) -> dict:
     if not buf:
         raise RuntimeError(f"empty RPC response for {method}")
     try:
-        resp = json.loads(buf.decode("utf-8").splitlines()[0])
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        resp = strict_json_loads(buf.decode("utf-8").splitlines()[0])
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise RuntimeError(f"invalid JSON in RPC response for {method}") from exc
     if not isinstance(resp, dict):
         raise RuntimeError(f"non-object RPC response for {method}")
@@ -2232,7 +2537,7 @@ def read_live_rpc_effective(tag: str) -> tuple[str, dict[str, str]]:
 
     launch_resp = rpc(f"setup-launch-{tag}", "settings.getAgentLaunch", {})
     launch_obj = extract_rpc_settings_obj(launch_resp, "settings.getAgentLaunch")
-    launch_mode, launch_overrides = extract_perm_and_overrides(
+    launch_mode, launch_overrides = extract_typed_agent_launch_permissions(
         launch_obj, "settings.getAgentLaunch RPC response"
     )
 
@@ -2244,8 +2549,10 @@ def read_live_rpc_effective(tag: str) -> tuple[str, dict[str, str]]:
         isinstance(get_obj.get("agentPermission"), dict)
         and "overrides" in get_obj["agentPermission"]
     )
-    if get_has_overrides and effective_agent_map(get_mode, get_overrides) != effective_agent_map(
-        launch_mode, launch_overrides
+    if get_has_overrides and (
+        get_overrides != launch_overrides
+        or effective_agent_map(get_mode, get_overrides)
+        != effective_agent_map(launch_mode, launch_overrides)
     ):
         raise RuntimeError("settings.get and settings.getAgentLaunch per-agent overrides disagree")
     return launch_mode, dict(launch_overrides)
@@ -2254,17 +2561,21 @@ def read_live_rpc_effective(tag: str) -> tuple[str, dict[str, str]]:
 try:
     db_mode, db_overrides = read_verified_db_permissions()
     cur_mode, cur_overrides = read_live_rpc_effective("1")
-    if cur_mode != db_mode or effective_agent_map(cur_mode, cur_overrides) != effective_agent_map(
-        db_mode, db_overrides
+    if (
+        cur_mode != db_mode
+        or cur_overrides != db_overrides
+        or effective_agent_map(cur_mode, cur_overrides) != effective_agent_map(db_mode, db_overrides)
     ):
-        raise RuntimeError("initial live RPC effective per-agent permissions disagree with profile-state.db")
+        raise RuntimeError(
+            "initial live RPC explicit or effective per-agent permissions disagree with profile-state.db"
+        )
 
     if cur_mode != target_mode:
-        expected_overrides = dict(cur_overrides)
-        if target_mode == "auto" and cur_mode != "auto":
+        expected_overrides = dict(db_overrides)
+        if target_mode == "auto" and db_mode != "auto":
             for non_auto_agent in NON_AUTO_CONFIGURABLE_AGENTS:
                 if non_auto_agent not in expected_overrides:
-                    expected_overrides[non_auto_agent] = cur_mode
+                    expected_overrides[non_auto_agent] = db_mode
 
         mut_resp = rpc(
             "setup-mut-1",
@@ -2272,18 +2583,26 @@ try:
             {"type": "permission", "choice": target_mode},
         )
         mut_obj = extract_rpc_settings_obj(mut_resp, "settings.mutateAgentLaunch")
-        mut_mode, mut_overrides = extract_perm_and_overrides(
+        mut_mode, mut_overrides = extract_typed_agent_launch_permissions(
             mut_obj, "settings.mutateAgentLaunch RPC response"
         )
-        if mut_mode != target_mode or effective_agent_map(mut_mode, mut_overrides) != effective_agent_map(
-            target_mode, expected_overrides
+        if (
+            mut_mode != target_mode
+            or mut_overrides != expected_overrides
+            or effective_agent_map(mut_mode, mut_overrides)
+            != effective_agent_map(target_mode, expected_overrides)
         ):
-            raise RuntimeError("settings.mutateAgentLaunch acknowledgement disagrees with expected effective permissions")
+            raise RuntimeError(
+                "settings.mutateAgentLaunch acknowledgement disagrees with expected explicit/effective permissions"
+            )
 
         verified_mode, verified_overrides = read_live_rpc_effective("2")
-        if verified_mode != target_mode or effective_agent_map(
-            verified_mode, verified_overrides
-        ) != effective_agent_map(target_mode, expected_overrides):
+        if (
+            verified_mode != target_mode
+            or verified_overrides != expected_overrides
+            or effective_agent_map(verified_mode, verified_overrides)
+            != effective_agent_map(target_mode, expected_overrides)
+        ):
             verified_label = verified_mode if verified_mode in ALLOWED_MODES else "invalid"
             print(
                 f"FAIL-CLOSED: agentPermissionDefault/nativeChatPermissionMode RPC readback mismatch: got '{verified_label}' (expected '{target_mode}')",
@@ -2292,10 +2611,15 @@ try:
             sys.exit(2)
 
         post_db_mode, post_db_overrides = read_verified_db_permissions()
-        if post_db_mode != target_mode or effective_agent_map(
-            post_db_mode, post_db_overrides
-        ) != effective_agent_map(verified_mode, verified_overrides):
-            raise RuntimeError("post-mutation profile-state.db effective per-agent permissions disagree with live RPC")
+        if (
+            post_db_mode != target_mode
+            or post_db_overrides != expected_overrides
+            or effective_agent_map(post_db_mode, post_db_overrides)
+            != effective_agent_map(verified_mode, verified_overrides)
+        ):
+            raise RuntimeError(
+                "post-mutation profile-state.db explicit or effective per-agent permissions disagree with live RPC"
+            )
 except OSError:
     print("FAIL-CLOSED: failed to reach Orca RPC transport", file=sys.stderr)
     sys.exit(2)
