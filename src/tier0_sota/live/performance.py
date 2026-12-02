@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
 import math
 import os
@@ -10,7 +12,7 @@ import subprocess
 import tempfile
 import threading
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -330,10 +332,22 @@ def _collect_live_1share_performance(manifest_dir: Path) -> dict[str, Any]:
             **empty_fifo,
         }
     duck = _read_duckdb_counts(live_duck)
+    if not duck.get("snapshot_available", True):
+        empty_fifo = compute_fifo_roundtrip_attribution(())
+        return {
+            "present": False,
+            "snapshot_available": False,
+            "unavailable_reason": duck.get("unavailable_reason"),
+            "account": "ALPACA_LIVE1",
+            "tca_fills_count": 0,
+            "mean_is_bps": 0.0,
+            **empty_fifo,
+        }
     fifo = compute_fifo_roundtrip_attribution(duck["tca_fill_details"])
     is_vals: list[Decimal] = duck["tca_is_bps"]
     return {
         "present": True,
+        "snapshot_available": True,
         "account": "ALPACA_LIVE1",
         "tca_fills_count": int(duck["tca_fills_count"]),
         "mean_is_bps": round(float(_mean_decimal(is_vals)), 6),
@@ -433,6 +447,58 @@ def summarize_multi_interval_decision_manifest(manifest_dir: Path) -> dict[str, 
     }
 
 
+def _file_sig(path: Path) -> tuple[bool, int, int]:
+    try:
+        st = path.stat()
+        return (True, int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return (False, -1, -1)
+
+
+@contextlib.contextmanager
+def _open_consistent_duckdb_snapshot(duck_path: Path) -> Generator[duckdb.DuckDBPyConnection]:
+    """Open a consistent read snapshot, replaying any active writer WAL in an isolated temp dir."""
+    wal_path = duck_path.with_name(f"{duck_path.name}.wal")
+    wal_exists, wal_size, _ = _file_sig(wal_path)
+
+    # Fast path ONLY when no non-empty WAL exists and read-only direct open succeeds cleanly.
+    if not (wal_exists and wal_size > 0):
+        try:
+            with open_bounded_duckdb(duck_path, read_only=True) as conn:
+                wal_after_exists, wal_after_size, _ = _file_sig(wal_path)
+                if not (wal_after_exists and wal_after_size > 0):
+                    yield conn
+                    return
+        except (OSError, duckdb.Error):
+            pass
+
+    # Active writer or uncheckpointed WAL: copy .duckdb + .wal into a disposable temp dir with
+    # double-stat consistency verification, and open the disposable copy RW so DuckDB replays WAL
+    # safely without ever acquiring a write lock on the live database file.
+    last_exc: Exception | None = None
+    for _attempt in range(3):
+        with tempfile.TemporaryDirectory(prefix="tier0_duck_snap_") as snap_dir:
+            sig_before = (_file_sig(duck_path), _file_sig(wal_path))
+            if not sig_before[0][0]:
+                raise FileNotFoundError(f"DuckDB file vanished during snapshot: {duck_path}")
+            snap_db = Path(snap_dir) / duck_path.name
+            try:
+                shutil.copy2(duck_path, snap_db)
+                if sig_before[1][0]:
+                    shutil.copy2(wal_path, Path(snap_dir) / wal_path.name)
+                sig_after = (_file_sig(duck_path), _file_sig(wal_path))
+                if sig_after != sig_before:
+                    last_exc = RuntimeError("DUCKDB_MUTATED_DURING_SNAPSHOT")
+                    continue
+                with open_bounded_duckdb(snap_db, read_only=False) as conn:
+                    yield conn
+                    return
+            except (OSError, duckdb.Error) as exc:
+                last_exc = exc
+                continue
+    raise RuntimeError(f"DUCKDB_SNAPSHOT_UNAVAILABLE: {last_exc or 'inconsistent snapshot'}")
+
+
 def _populate_duckdb_counts(
     conn: duckdb.DuckDBPyConnection, out: dict[str, Any], today_et: date
 ) -> None:
@@ -515,6 +581,7 @@ def _populate_duckdb_counts(
                     "ts_utc": str(_col(row, "ts_utc") or ""),
                     "account": str(_col(row, "account", "") or ""),
                     "broker_order_id": str(_col(row, "broker_order_id") or ""),
+                    "execution_id": str(_col(row, "execution_id") or ""),
                     "symbol": str(_col(row, "symbol") or "").strip().upper(),
                     "side": str(_col(row, "side") or "").strip().upper(),
                     "filled_qty": _to_dec(qty_v) if qty_v is not None else Decimal("1"),
@@ -526,12 +593,14 @@ def _populate_duckdb_counts(
                     "is_bps": is_d,
                 }
             )
+        canonical_details = _dedupe_canonical_tca_fills(fill_details)
+        out["tca_fills_count"] = len(canonical_details)
         out["tca_is_bps"] = is_vals
         out["tca_total_net_cost_bps"] = net_vals
         out["tca_borrow_fee_usd"] = borrow_sum
         out["tca_borrow_bps"] = borrow_bps_vals
         out["tca_markout_60s_bps"] = mk60_vals
-        out["tca_fill_details"] = fill_details
+        out["tca_fill_details"] = canonical_details
     if "paper_supervised_stops" in tables:
         sup_row = conn.execute(
             "SELECT COUNT(DISTINCT broker_order_id) FROM paper_supervised_stops "
@@ -561,29 +630,20 @@ def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[s
         "ext_orders_db": 0,
         "ext_protected_db": 0,
         "breaker_latched_db": False,
+        "snapshot_available": False,
+        "unavailable_reason": None,
     }
     if not duck_path.is_file():
         return out
     try:
-        with open_bounded_duckdb(duck_path, read_only=True) as conn:
+        with _open_consistent_duckdb_snapshot(duck_path) as conn:
             _populate_duckdb_counts(conn, out, today_et)
+        out["snapshot_available"] = True
         return out
-    except (OSError, duckdb.Error):
-        pass
-    # Fall back to a temporary snapshot when an active writer holds a Windows file lock.
-    tmp: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".duckdb", delete=False) as tf:
-            tmp = Path(tf.name)
-        shutil.copy2(duck_path, tmp)
-        with open_bounded_duckdb(tmp, read_only=True) as conn:
-            _populate_duckdb_counts(conn, out, today_et)
-    except (OSError, duckdb.Error):
-        pass
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
-    return out
+    except (OSError, RuntimeError, duckdb.Error) as exc:
+        out["snapshot_available"] = False
+        out["unavailable_reason"] = str(exc)
+        return out
 
 
 _IGNITION_CATEGORIES = frozenset(
@@ -3628,23 +3688,144 @@ def _opt_dec(value: Any) -> Decimal | None:
 def _dedupe_canonical_tca_fills(
     fills: Sequence[Mapping[str, Any]],
 ) -> list[Mapping[str, Any]]:
-    """Prefer execution_id-tagged economic slices over order-level summary rows for same order."""
-    orders_with_exec_id: set[tuple[str, str]] = set()
+    """Reconcile summary vs execution_id detail rows per (account, broker_order_id).
+
+    Exclude summary rows (blank execution_id) ONLY when detail rows reconcile in both
+    aggregate quantity and notional value. If detail rows are incomplete relative to an
+    authoritative summary (summary qty > detail qty), keep the summary and exclude the
+    partial detail rows so neither overall nor per-origin views under- or double-count.
+    """
+    details_by_order: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    summaries_by_order: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
     for fill in fills:
         exec_id = str(fill.get("execution_id") or "").strip()
         broker_oid = str(fill.get("broker_order_id") or "").strip()
-        if exec_id and broker_oid:
-            acct = str(fill.get("account") or "").strip().upper()
-            orders_with_exec_id.add((acct, broker_oid))
+        if not broker_oid:
+            continue
+        acct = str(fill.get("account") or "").strip().upper()
+        key = (acct, broker_oid)
+        if exec_id:
+            details_by_order.setdefault(key, []).append(fill)
+        else:
+            summaries_by_order.setdefault(key, []).append(fill)
+
+    def _agg_qty_val(rows: Sequence[Mapping[str, Any]]) -> tuple[Decimal | None, Decimal | None]:
+        tot_q = _DEC_ZERO
+        tot_v = _DEC_ZERO
+        for r in rows:
+            q = _opt_dec(r.get("filled_qty"))
+            p = _opt_dec(r.get("fill_price"))
+            if q is None or p is None or q <= _DEC_ZERO or p <= _DEC_ZERO:
+                return None, None
+            tot_q += q
+            tot_v += q * p
+        return tot_q, tot_v
+
+    # Mode per (acct, broker_order_id) that has BOTH details and summaries:
+    # "details" -> drop summaries; "summaries" -> drop incomplete details; "both" -> keep all.
+    keep_mode: dict[tuple[str, str], str] = {}
+    for key in set(details_by_order) & set(summaries_by_order):
+        d_qty, d_val = _agg_qty_val(details_by_order[key])
+        s_qty, s_val = _agg_qty_val(summaries_by_order[key])
+        if d_qty is not None and d_val is not None and s_qty is not None and s_val is not None:
+            if d_qty == s_qty and abs(d_val - s_val) <= Decimal("0.01"):
+                keep_mode[key] = "details"
+            elif s_qty > d_qty:
+                keep_mode[key] = "summaries"
+            elif d_qty > s_qty:
+                keep_mode[key] = "details"
+            else:
+                keep_mode[key] = "summaries"
+        elif s_qty is not None and s_val is not None:
+            keep_mode[key] = "summaries"
+        elif d_qty is not None and d_val is not None:
+            keep_mode[key] = "details"
+        else:
+            keep_mode[key] = "both"
+
     out: list[Mapping[str, Any]] = []
     for fill in fills:
         exec_id = str(fill.get("execution_id") or "").strip()
         broker_oid = str(fill.get("broker_order_id") or "").strip()
-        acct = str(fill.get("account") or "").strip().upper()
-        if not exec_id and broker_oid and (acct, broker_oid) in orders_with_exec_id:
-            continue
+        if broker_oid:
+            acct = str(fill.get("account") or "").strip().upper()
+            mode = keep_mode.get((acct, broker_oid))
+            if mode == "details" and not exec_id:
+                continue
+            if mode == "summaries" and exec_id:
+                continue
         out.append(fill)
     return out
+
+
+def _is_raw_non_finite(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, Decimal):
+        return not value.is_finite()
+    if isinstance(value, str):
+        tok = value.strip().lower()
+        return tok in {
+            "nan",
+            "+nan",
+            "-nan",
+            "inf",
+            "+inf",
+            "-inf",
+            "infinity",
+            "+infinity",
+            "-infinity",
+        }
+    return False
+
+
+def _order_independent_tie_group_slices(
+    grp_side: int,
+    grp_lots: Sequence[Mapping[str, Any]],
+    closes: Sequence[tuple[Decimal, Decimal, Decimal]],
+) -> tuple[int, int, int]:
+    """Return (matched_slice_count, guaranteed_wins, guaranteed_losses) across FIFO orderings."""
+    if not grp_lots or not closes:
+        return 0, 0, 0
+    if len(grp_lots) > 6:
+        return len(closes), 0, 0
+
+    slice_counts: set[int] = set()
+    win_counts: set[int] = set()
+    loss_counts: set[int] = set()
+    for perm in itertools.permutations(grp_lots):
+        rem_lots = [[lot["qty"], lot["price"], lot["fee_per_unit"]] for lot in perm]
+        lot_idx = 0
+        s_cnt = 0
+        w_cnt = 0
+        l_cnt = 0
+        for c_qty, c_px, c_fee in closes:
+            rem_c = c_qty
+            while rem_c > _DEC_ZERO and lot_idx < len(rem_lots):
+                l_qty, l_px, l_fee = rem_lots[lot_idx]
+                sq = rem_c if rem_c <= l_qty else l_qty
+                gross = (c_px - l_px) * sq if grp_side == 1 else (l_px - c_px) * sq
+                pnl = gross - (l_fee + c_fee) * sq
+                s_cnt += 1
+                if pnl > _DEC_ZERO:
+                    w_cnt += 1
+                elif pnl < _DEC_ZERO:
+                    l_cnt += 1
+                rem_c -= sq
+                if l_qty - sq <= _DEC_ZERO:
+                    lot_idx += 1
+                else:
+                    rem_lots[lot_idx][0] = l_qty - sq
+        slice_counts.add(s_cnt)
+        win_counts.add(w_cnt)
+        loss_counts.add(l_cnt)
+
+    eff_slices = next(iter(slice_counts)) if len(slice_counts) == 1 else min(slice_counts)
+    eff_wins = next(iter(win_counts)) if len(win_counts) == 1 else 0
+    eff_losses = next(iter(loss_counts)) if len(loss_counts) == 1 else 0
+    return eff_slices, eff_wins, eff_losses
 
 
 def _compute_origin_attributed_results(
@@ -3677,6 +3858,9 @@ def _compute_origin_attributed_results(
                 "_is_bps": [],
                 "ambiguous_timestamp_ties_count": 0,
                 "unparseable_timestamp_fills_count": 0,
+                "invalid_economic_fills_count": 0,
+                "excluded_fills_count": 0,
+                "excluded_fill_reasons": {},
             },
         )
 
@@ -3814,21 +3998,37 @@ def _compute_origin_attributed_results(
                 return int(val.strip())
         return None
 
-    # Separate parseable UTC fills from unparseable legacy rows before FIFO sorting.
+    # Separate parseable UTC fills from invalid/non-finite/unparseable rows before FIFO sorting.
     valid_fills: list[tuple[datetime, str, str, tuple[str, ...], Mapping[str, Any]]] = []
-    unparseable_fills: list[Mapping[str, Any]] = []
+    excluded_fills: list[tuple[str, Mapping[str, Any]]] = []
     for fill in canonical_fills:
         symbol = str(fill.get("symbol") or "").strip().upper()
-        side = str(fill.get("side") or "").strip().upper()
-        if not symbol or (side not in _FIFO_BUY_SIDES and side not in _FIFO_SELL_SIDES):
+        if not symbol:
+            excluded_fills.append(("MISSING_SYMBOL", fill))
             continue
-        qty_d = _opt_dec(fill.get("filled_qty"))
-        price_d = _opt_dec(fill.get("fill_price"))
-        if qty_d is None or price_d is None or qty_d <= _DEC_ZERO or price_d <= _DEC_ZERO:
+        side = str(fill.get("side") or "").strip().upper()
+        if side not in _FIFO_BUY_SIDES and side not in _FIFO_SELL_SIDES:
+            excluded_fills.append(("INVALID_SIDE", fill))
+            continue
+        raw_qty = fill.get("filled_qty")
+        if _is_raw_non_finite(raw_qty):
+            excluded_fills.append(("NON_FINITE_QTY", fill))
+            continue
+        qty_d = _opt_dec(raw_qty)
+        if qty_d is None or qty_d <= _DEC_ZERO:
+            excluded_fills.append(("INVALID_QTY", fill))
+            continue
+        raw_price = fill.get("fill_price")
+        if _is_raw_non_finite(raw_price):
+            excluded_fills.append(("NON_FINITE_PRICE", fill))
+            continue
+        price_d = _opt_dec(raw_price)
+        if price_d is None or price_d <= _DEC_ZERO:
+            excluded_fills.append(("INVALID_PRICE", fill))
             continue
         fill_ts = _parse_ts_utc(fill.get("ts_utc"))
         if fill_ts is None:
-            unparseable_fills.append(fill)
+            excluded_fills.append(("UNPARSEABLE_TIMESTAMP", fill))
             continue
         account = str(fill.get("account") or "").strip().upper()
         # Deterministic content-based tie key (does not let opaque IDs govern financial order).
@@ -3843,11 +4043,17 @@ def _compute_origin_attributed_results(
         )
         valid_fills.append((fill_ts, account, symbol, tie_key, fill))
 
-    # Never assign unparseable legacy rows to a current owner; record explicitly under UNKNOWN.
-    for bad_fill in unparseable_fills:
+    # Never drop or misattribute invalid/non-finite/unparseable rows; expose under UNKNOWN.
+    for reason, bad_fill in excluded_fills:
         unk = _bucket("UNKNOWN")
         unk["execution_count"] += 1
-        unk["unparseable_timestamp_fills_count"] += 1
+        unk["excluded_fills_count"] += 1
+        reasons_map: dict[str, int] = unk["excluded_fill_reasons"]
+        reasons_map[reason] = reasons_map.get(reason, 0) + 1
+        if reason == "UNPARSEABLE_TIMESTAMP":
+            unk["unparseable_timestamp_fills_count"] += 1
+        else:
+            unk["invalid_economic_fills_count"] += 1
         is_raw = bad_fill.get("implementation_shortfall_bps")
         if is_raw is None:
             is_raw = bad_fill.get("is_bps")
@@ -3967,17 +4173,44 @@ def _compute_origin_attributed_results(
                 else:
                     head["qty"] = lot_qty - slice_qty
             else:
-                # Ambiguous simultaneous opening group: withhold order-dependent P&L until
-                # the full tied group is closed and only resolve order-independent P&L.
+                # Ambiguous simultaneous opening group: immediately recognize order-independent
+                # P&L and matched slice counts whenever all open lots share uniform cost terms,
+                # otherwise hold until full close and emit exact order-independent P&L & slices.
                 group_qty: Decimal = head["qty"]
                 slice_qty = rem_qty if rem_qty <= group_qty else group_qty
+                grp_side = int(head["side"])
+                grp_lots: list[dict[str, Any]] = head["lots"]
+                distinct_open_terms = {(gl["price"], gl["fee_per_unit"]) for gl in grp_lots}
+                distinct_origins = {str(gl["origin"]) for gl in grp_lots}
+                target_origin = (
+                    next(iter(distinct_origins)) if len(distinct_origins) == 1 else "UNKNOWN"
+                )
                 head["closes"].append((slice_qty, price, fee_per_unit))
                 rem_qty -= slice_qty
                 head["qty"] = group_qty - slice_qty
-                if head["qty"] <= _DEC_ZERO:
+
+                if len(distinct_open_terms) == 1:
+                    open_px, open_fee = next(iter(distinct_open_terms))
+                    gross_slice = (
+                        (price - open_px) * slice_qty
+                        if grp_side == 1
+                        else (open_px - price) * slice_qty
+                    )
+                    slice_pnl = gross_slice - (open_fee + fee_per_unit) * slice_qty
+                    rec = _bucket(target_origin)
+                    rec["matched_slice_count"] += 1
+                    rec["_pnl"] += slice_pnl
+                    if slice_pnl > _DEC_ZERO:
+                        rec["slice_win_count"] += 1
+                    elif slice_pnl < _DEC_ZERO:
+                        rec["slice_loss_count"] += 1
+                    matched_pnl_by_origin[target_origin] = (
+                        matched_pnl_by_origin.get(target_origin, _DEC_ZERO) + slice_pnl
+                    )
+                    if head["qty"] <= _DEC_ZERO:
+                        dq.popleft()
+                elif head["qty"] <= _DEC_ZERO:
                     dq.popleft()
-                    grp_side = int(head["side"])
-                    grp_lots: list[dict[str, Any]] = head["lots"]
                     closes: list[tuple[Decimal, Decimal, Decimal]] = head["closes"]
                     uniform_close = len({(cp, cf) for _cq, cp, cf in closes}) == 1
                     if uniform_close:
@@ -4016,13 +4249,14 @@ def _compute_origin_attributed_results(
                             if grp_side == 1
                             else (total_open_cost - total_close_val)
                         ) - total_fees
-                        distinct_origins = {str(gl["origin"]) for gl in grp_lots}
-                        target_origin = (
-                            next(iter(distinct_origins))
-                            if len(distinct_origins) == 1
-                            else "UNKNOWN"
+                        inv_slices, inv_wins, inv_losses = _order_independent_tie_group_slices(
+                            grp_side, grp_lots, closes
                         )
-                        _bucket(target_origin)["_pnl"] += group_pnl
+                        rec = _bucket(target_origin)
+                        rec["matched_slice_count"] += inv_slices
+                        rec["slice_win_count"] += inv_wins
+                        rec["slice_loss_count"] += inv_losses
+                        rec["_pnl"] += group_pnl
                         matched_pnl_by_origin[target_origin] = (
                             matched_pnl_by_origin.get(target_origin, _DEC_ZERO) + group_pnl
                         )
@@ -4160,6 +4394,119 @@ def _compute_origin_attributed_results(
                         "closes": [],
                     }
                 )
+        elif len(group_sides) > 1 and not dq:
+            # Simultaneous opposite-side fills starting from flat without causal sequence:
+            # matched cash P&L is order-independent, but which origin opened the trade is unknown.
+            buys: list[dict[str, Any]] = []
+            sells: list[dict[str, Any]] = []
+            resolved_origins: set[str] = set()
+            for fill in group:
+                f_side = str(fill.get("side") or "").strip().upper()
+                f_signed = 1 if f_side in _FIFO_BUY_SIDES else -1
+                qty = _to_dec(fill.get("filled_qty"))
+                price = _to_dec(fill.get("fill_price"))
+                comm_d = _opt_dec(fill.get("commission_usd")) or _DEC_ZERO
+                borrow_d = _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO
+                fee_per_unit = (comm_d + borrow_d) / qty
+                explicit_origin, explicit_attempted = _explicit_fill_origin(account, fill)
+                fill_origin = (
+                    (explicit_origin or "UNKNOWN")
+                    if explicit_attempted
+                    else _window_fill_origin(account, symbol, f_signed, fill_ts)
+                )
+                resolved_origins.add(fill_origin)
+                exec_rec = _bucket(fill_origin)
+                exec_rec["execution_count"] += 1
+                exec_rec["ambiguous_timestamp_ties_count"] += 1
+                _record_is_bps(exec_rec, fill)
+                item = {
+                    "qty": qty,
+                    "price": price,
+                    "fee_per_unit": fee_per_unit,
+                    "origin": fill_origin,
+                }
+                if f_signed == 1:
+                    buys.append(item)
+                else:
+                    sells.append(item)
+
+            q_buy = sum((b["qty"] for b in buys), _DEC_ZERO)
+            q_sell = sum((s["qty"] for s in sells), _DEC_ZERO)
+            owner = next(iter(resolved_origins)) if len(resolved_origins) == 1 else "UNKNOWN"
+            if q_buy == q_sell:
+                buy_cost = sum((b["price"] * b["qty"] for b in buys), _DEC_ZERO)
+                sell_val = sum((s["price"] * s["qty"] for s in sells), _DEC_ZERO)
+                tot_fees = sum((b["fee_per_unit"] * b["qty"] for b in buys), _DEC_ZERO) + sum(
+                    (s["fee_per_unit"] * s["qty"] for s in sells), _DEC_ZERO
+                )
+                cash_pnl = sell_val - buy_cost - tot_fees
+                rec = _bucket(owner)
+                rec["matched_slice_count"] += max(1, min(len(buys), len(sells)))
+                rec["_pnl"] += cash_pnl
+                if cash_pnl > _DEC_ZERO:
+                    rec["slice_win_count"] += 1
+                elif cash_pnl < _DEC_ZERO:
+                    rec["slice_loss_count"] += 1
+                _finalize_closed_lifecycles(account, symbol, dq, {owner: cash_pnl})
+            else:
+                larger = buys if q_buy > q_sell else sells
+                smaller = sells if q_buy > q_sell else buys
+                larger_side = 1 if q_buy > q_sell else -1
+                q_matched = min(q_buy, q_sell)
+                q_rem = abs(q_buy - q_sell)
+                larger_terms = {(x["price"], x["fee_per_unit"]) for x in larger}
+                if len(larger_terms) == 1:
+                    l_px, l_fee = next(iter(larger_terms))
+                    s_val = sum((x["price"] * x["qty"] for x in smaller), _DEC_ZERO)
+                    s_fees = sum((x["fee_per_unit"] * x["qty"] for x in smaller), _DEC_ZERO)
+                    l_val = l_px * q_matched
+                    l_fees = l_fee * q_matched
+                    cash_pnl = ((s_val - l_val) if larger_side == 1 else (l_val - s_val)) - (
+                        s_fees + l_fees
+                    )
+                    rec = _bucket(owner)
+                    rec["matched_slice_count"] += max(1, len(smaller))
+                    rec["_pnl"] += cash_pnl
+                    if cash_pnl > _DEC_ZERO:
+                        rec["slice_win_count"] += 1
+                    elif cash_pnl < _DEC_ZERO:
+                        rec["slice_loss_count"] += 1
+                    lc_key = (account, symbol, owner)
+                    active_lifecycle_pnl[lc_key] = (
+                        active_lifecycle_pnl.get(lc_key, _DEC_ZERO) + cash_pnl
+                    )
+                    dq.append(
+                        {
+                            "kind": "lot",
+                            "side": larger_side,
+                            "qty": q_rem,
+                            "price": l_px,
+                            "fee_per_unit": l_fee,
+                            "origin": owner,
+                        }
+                    )
+                else:
+                    # Residual open inventory has multiple prices; carry conservatively.
+                    dq.append(
+                        {
+                            "kind": "tie_group",
+                            "side": larger_side,
+                            "qty": q_rem,
+                            "lots": [
+                                {
+                                    "qty": q_rem,
+                                    "price": sum((x["price"] * x["qty"] for x in larger), _DEC_ZERO)
+                                    / sum((x["qty"] for x in larger), _DEC_ZERO),
+                                    "fee_per_unit": sum(
+                                        (x["fee_per_unit"] * x["qty"] for x in larger), _DEC_ZERO
+                                    )
+                                    / sum((x["qty"] for x in larger), _DEC_ZERO),
+                                    "origin": owner,
+                                }
+                            ],
+                            "closes": [],
+                        }
+                    )
         else:
             for fill in group:
                 _process_single_fill(account, symbol, fill_ts, fill, ambiguous_tie=True)
@@ -4188,6 +4535,7 @@ def _compute_origin_attributed_results(
         is_vals: list[Decimal] = rec["_is_bps"]
         exec_n = int(rec["execution_count"])
         tca_n = len(is_vals)
+        excluded_n = int(rec["excluded_fills_count"])
         results[bucket_name] = {
             "origin": bucket_name,
             "raw_origins": sorted(rec["raw_origins"]),
@@ -4217,6 +4565,10 @@ def _compute_origin_attributed_results(
             "mean_is_bps": round(float(_mean_decimal(is_vals)), 6) if is_vals else None,
             "ambiguous_timestamp_ties_count": int(rec["ambiguous_timestamp_ties_count"]),
             "unparseable_timestamp_fills_count": int(rec["unparseable_timestamp_fills_count"]),
+            "invalid_economic_fills_count": int(rec["invalid_economic_fills_count"]),
+            "excluded_fills_count": excluded_n,
+            "excluded_fill_reasons": dict(sorted(rec["excluded_fill_reasons"].items())),
+            "economics_complete": excluded_n == 0,
         }
     return results
 
@@ -4287,42 +4639,48 @@ def _read_entry_decision_stats_from_conn(
             fill_rows.append(dict(zip(fill_names, row, strict=True)))
 
     if decision_rows or fill_rows:
-        out["results_by_origin"] = _compute_origin_attributed_results(decision_rows, fill_rows)
+        res_by_origin = _compute_origin_attributed_results(decision_rows, fill_rows)
+        out["results_by_origin"] = res_by_origin
+        excluded_total = sum(int(v.get("excluded_fills_count", 0)) for v in res_by_origin.values())
+        merged_reasons: dict[str, int] = {}
+        for v in res_by_origin.values():
+            for r_key, r_cnt in (v.get("excluded_fill_reasons") or {}).items():
+                merged_reasons[str(r_key)] = merged_reasons.get(str(r_key), 0) + int(r_cnt)
+        out["excluded_fills_count"] = excluded_total
+        out["excluded_fill_reasons"] = dict(sorted(merged_reasons.items()))
+        out["economics_complete"] = excluded_total == 0
 
 
 def _collect_live_entry_decision_stats(live_duck: Path) -> dict[str, Any]:
-    """Read entry decision lifecycle, close_cause & results_by_origin from live DuckDB read-only."""
+    """Read entry decision lifecycle, close_cause & results_by_origin from a consistent snapshot."""
     out: dict[str, Any] = {
-        "present": live_duck.is_file(),
+        "present": False,
+        "snapshot_available": False,
+        "unavailable_reason": None,
         "total_decisions": 0,
         "open_decisions": 0,
         "closed_decisions": 0,
         "close_causes": {},
         "entry_authorities": {},
         "raw_origins": {},
+        "excluded_fills_count": 0,
+        "excluded_fill_reasons": {},
+        "economics_complete": True,
         "results_by_origin": {},
     }
     if not live_duck.is_file():
         return out
     try:
-        with open_bounded_duckdb(live_duck, read_only=True) as conn:
+        with _open_consistent_duckdb_snapshot(live_duck) as conn:
             _read_entry_decision_stats_from_conn(conn, out)
+        out["present"] = True
+        out["snapshot_available"] = True
         return out
-    except (OSError, duckdb.Error):
-        pass
-    tmp: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".duckdb", delete=False) as tf:
-            tmp = Path(tf.name)
-        shutil.copy2(live_duck, tmp)
-        with open_bounded_duckdb(tmp, read_only=True) as conn:
-            _read_entry_decision_stats_from_conn(conn, out)
-    except (OSError, duckdb.Error):
-        pass
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
-    return out
+    except (OSError, RuntimeError, duckdb.Error) as exc:
+        out["present"] = False
+        out["snapshot_available"] = False
+        out["unavailable_reason"] = str(exc)
+        return out
 
 
 def _as_mapping(value: Any) -> Mapping[str, Any]:
@@ -4537,22 +4895,76 @@ def build_live_lane_performance_manifest(
         if live_manifest_dir is not None
         else _resolve_live_lane_duckdb_path(m_dir)
     )
-    live_fifo = _collect_live_1share_performance(
-        Path(live_manifest_dir)
-        if live_manifest_dir is not None
-        and (Path(live_manifest_dir) / "paper_lane_live1.duckdb").is_file()
-        else m_dir
-    )
-    if live_manifest_dir is not None and live_duck.is_file():
-        duck_counts = _read_duckdb_counts(live_duck)
-        live_fifo = {
-            "present": True,
-            "account": "ALPACA_LIVE1",
-            "tca_fills_count": int(duck_counts["tca_fills_count"]),
-            "mean_is_bps": round(float(_mean_decimal(duck_counts["tca_is_bps"])), 6),
-            **compute_fifo_roundtrip_attribution(duck_counts["tca_fill_details"]),
+    decision_stats: dict[str, Any] = {
+        "present": False,
+        "snapshot_available": False,
+        "unavailable_reason": None,
+        "total_decisions": 0,
+        "open_decisions": 0,
+        "closed_decisions": 0,
+        "close_causes": {},
+        "entry_authorities": {},
+        "raw_origins": {},
+        "excluded_fills_count": 0,
+        "excluded_fill_reasons": {},
+        "economics_complete": True,
+        "results_by_origin": {},
+    }
+    if live_duck.is_file():
+        today_et = now.astimezone(_NY_TZ).date()
+        duck_counts: dict[str, Any] = {
+            "duckdb_orders": 0,
+            "duckdb_entries": 0,
+            "roundtrips": 0,
+            "wins": 0,
+            "realized_pnl_usd": 0.0,
+            "tca_fills_count": 0,
+            "tca_is_bps": [],
+            "worker_fills": 0,
+            "tca_total_net_cost_bps": [],
+            "tca_borrow_fee_usd": _DEC_ZERO,
+            "tca_borrow_bps": [],
+            "tca_markout_60s_bps": [],
+            "tca_fill_details": [],
+            "ext_orders_db": 0,
+            "ext_protected_db": 0,
+            "breaker_latched_db": False,
         }
-    decision_stats = _collect_live_entry_decision_stats(live_duck)
+        try:
+            with _open_consistent_duckdb_snapshot(live_duck) as conn:
+                _populate_duckdb_counts(conn, duck_counts, today_et)
+                _read_entry_decision_stats_from_conn(conn, decision_stats)
+            decision_stats["present"] = True
+            decision_stats["snapshot_available"] = True
+            live_fifo = {
+                "present": True,
+                "snapshot_available": True,
+                "account": "ALPACA_LIVE1",
+                "tca_fills_count": int(duck_counts["tca_fills_count"]),
+                "mean_is_bps": round(float(_mean_decimal(duck_counts["tca_is_bps"])), 6),
+                **compute_fifo_roundtrip_attribution(duck_counts["tca_fill_details"]),
+            }
+        except (OSError, RuntimeError, duckdb.Error) as exc:
+            decision_stats["present"] = False
+            decision_stats["snapshot_available"] = False
+            decision_stats["unavailable_reason"] = str(exc)
+            live_fifo = {
+                "present": False,
+                "snapshot_available": False,
+                "unavailable_reason": str(exc),
+                "account": "ALPACA_LIVE1",
+                "tca_fills_count": 0,
+                "mean_is_bps": 0.0,
+                **compute_fifo_roundtrip_attribution(()),
+            }
+    else:
+        live_fifo = {
+            "present": False,
+            "account": "ALPACA_LIVE1",
+            "tca_fills_count": 0,
+            "mean_is_bps": 0.0,
+            **compute_fifo_roundtrip_attribution(()),
+        }
 
     acct_map = _as_mapping(live_t1.get("account"))
     equity_usd = _opt_num_float(acct_map.get("equity", live_t1.get("equity")))

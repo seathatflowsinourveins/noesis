@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import json
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -749,6 +750,7 @@ def _derive_scanner_rows_from_prewall_bars(bars: pl.DataFrame) -> list[dict[str,
         natr_pct = max(0.005, min(0.08, (sum(ranges_pct) / max(1, len(ranges_pct))) * 6.0))
         det_session = eng.classify_us_equity_session_et(last_ts_ns)
         eff_session = "RTH" if det_session == "CLOSED" else det_session
+        last_close_ns = last_ts_ns + disc.BAR_DURATION_NS
 
         rows.append(
             {
@@ -757,8 +759,9 @@ def _derive_scanner_rows_from_prewall_bars(bars: pl.DataFrame) -> list[dict[str,
                 "session": eff_session,
                 "price": round(last_close, 4),
                 "last_bar_open_ns": last_ts_ns,
+                "last_bar_close_ns": last_close_ns,
                 "daily_change_pct": round(change_pct, 4),
-                "dollar_vol": round(max(10_000_000.0, dollar_vol), 2),
+                "dollar_vol": round(dollar_vol, 2),
                 "spread_bps": 4.0,
                 "natr_pct": round(natr_pct, 6),
                 "rvol_normalized": round(rvol_norm, 4),
@@ -779,6 +782,86 @@ def _derive_scanner_rows_from_prewall_bars(bars: pl.DataFrame) -> list[dict[str,
     return rows
 
 
+def _parse_iso_utc_ns(raw: Any) -> int | None:
+    if raw is None or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return int(dt.astimezone(UTC).timestamp() * 1_000_000_000)
+
+
+def _resolve_point_in_time_playback_lookup(
+    *,
+    as_of_ns: int,
+    cutoff_ns: int,
+    playback_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+    playback_manifest_path: Path | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Build a strictly point-in-time playback lookup; never read ambient mutable manifests."""
+    ceiling_ns = min(int(as_of_ns), int(cutoff_ns))
+    filtered: dict[str, dict[str, Any]] = {}
+    excluded_future = 0
+    mode = "POINT_IN_TIME_EMPTY"
+
+    def _entry_is_future(entry: Mapping[str, Any]) -> bool:
+        for ts_key in ("generated_at_utc", "as_of_utc", "end_utc", "published_at_utc"):
+            if ts_key in entry and entry[ts_key] is not None:
+                parsed = _parse_iso_utc_ns(entry[ts_key])
+                if parsed is None or parsed > ceiling_ns:
+                    return True
+        return False
+
+    if playback_by_symbol is not None:
+        mode = "POINT_IN_TIME_EXPLICIT"
+        for raw_sym, raw_prof in playback_by_symbol.items():
+            sym = str(raw_sym).strip().upper()
+            if not sym or not isinstance(raw_prof, Mapping):
+                continue
+            if _entry_is_future(raw_prof):
+                excluded_future += 1
+                continue
+            filtered[sym] = dict(raw_prof)
+    elif playback_manifest_path is not None:
+        mode = "POINT_IN_TIME_MANIFEST"
+        p = Path(playback_manifest_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Playback manifest missing: {p}")
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(doc, Mapping):
+            raise ValueError(f"Invalid playback manifest payload: {p}")
+        top_ts_ns = _parse_iso_utc_ns(doc.get("generated_at_utc") or doc.get("as_of_utc"))
+        raw_map = doc.get("symbols") or doc.get("per_symbol") or doc.get("profiles") or {}
+        if isinstance(raw_map, Mapping):
+            if top_ts_ns is None or top_ts_ns > ceiling_ns:
+                excluded_future += len(raw_map)
+            else:
+                for raw_sym, raw_prof in raw_map.items():
+                    sym = str(raw_sym).strip().upper()
+                    if not sym or not isinstance(raw_prof, Mapping):
+                        continue
+                    if _entry_is_future(raw_prof):
+                        excluded_future += 1
+                        continue
+                    filtered[sym] = dict(raw_prof)
+
+    prov = {
+        "mode": mode,
+        "as_of_ns": ceiling_ns,
+        "as_of_utc": datetime.fromtimestamp(ceiling_ns / 1_000_000_000, UTC).isoformat(),
+        "symbols_loaded": sorted(filtered),
+        "future_profiles_excluded_count": excluded_future,
+        "lookup_sha256": compute_canonical_sha256(filtered),
+    }
+    return filtered, prov
+
+
 def replay_production_scan_and_sizer(
     bars: pl.DataFrame,
     *,
@@ -787,13 +870,23 @@ def replay_production_scan_and_sizer(
     stage: Literal["E2E", "AUTOMATIC_SIZING"] = "E2E",
     prewall_cutoff_iso: str = PREWALL_CUTOFF_ISO,
     bar_source: Mapping[str, Any] | None = None,
+    playback_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+    playback_manifest_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run production scanner + sizing.size_entry with session scale on pre-wall bars."""
     bar_prov = enforce_prewall_bars(bars, prewall_cutoff_iso=prewall_cutoff_iso)
     cutoff_ns = int(bar_prov["prewall_cutoff_utc_ns"])
     scanner_rows = _derive_scanner_rows_from_prewall_bars(bars)
+    decision_ceiling_ns = min(int(r["last_bar_close_ns"]) for r in scanner_rows)
+    pb_lookup, pb_prov = _resolve_point_in_time_playback_lookup(
+        as_of_ns=decision_ceiling_ns,
+        cutoff_ns=cutoff_ns,
+        playback_by_symbol=playback_by_symbol,
+        playback_manifest_path=playback_manifest_path,
+    )
     first_hint, anomalies, scan_meta = scanner.compute_first_hint_unusual_volume_movers(
         scanner_rows,
+        playback_by_symbol=pb_lookup,
         top_n=max(1, len(scanner_rows)),
     )
     if not first_hint:
@@ -815,7 +908,7 @@ def replay_production_scan_and_sizer(
         sym = str(hit["symbol"]).upper()
         src_row = row_by_sym[sym]
         side: risk.Side = "SHORT" if str(hit.get("side") or "BUY").upper() == "SELL" else "LONG"
-        as_of_ns = int(src_row["last_bar_open_ns"])
+        as_of_ns = int(src_row["last_bar_close_ns"])
         if as_of_ns > cutoff_ns:
             raise ValueError(f"Post-wall candidate timestamp refused: {as_of_ns} > {cutoff_ns}")
         close_px = Decimal(str(src_row["price"]))
@@ -962,7 +1055,9 @@ def replay_production_scan_and_sizer(
                 "scanner_action_gate": str(hit.get("action_gate") or hit.get("watch_tier") or ""),
                 "scanner_rvol": float(src_row["rvol_normalized"]),
                 "last_close": float(close_px),
+                "last_bar_open_ns": int(src_row["last_bar_open_ns"]),
                 "as_of_ns": as_of_ns,
+                "as_of_utc": datetime.fromtimestamp(as_of_ns / 1_000_000_000, UTC).isoformat(),
                 "sessions": per_session,
             }
         )
@@ -1002,6 +1097,7 @@ def replay_production_scan_and_sizer(
         "lake_replay_certified": lake_replay_certified,
         "sessions_sized": [str(s).strip().upper() for s in sessions],
         "bar_provenance": merged_prov,
+        "playback_lookup_provenance": pb_prov,
         "scanner_function": "tier0_sota.live.scanner.compute_first_hint_unusual_volume_movers",
         "sizer_function": "tier0_sota.sizing.size_entry",
         "scan_code_digest": code_digest,

@@ -1393,3 +1393,267 @@ def test_wave7_p1_2_reopened_protected_position_on_final_coverage_read_fails_ver
     assert lc["flattened_cleanly"] is False
     assert lc["clean_flatten_readback"]["remaining_positions_count"] == 1
     assert lc["clean_flatten_readback"]["open_orders_count"] == 1
+
+
+def test_r4_p1_1_hidden_uncovered_shares_outside_selected_symbols_fail_verdict(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 P1 #1: Uncovered shares outside selected symbols fail intermediate checkpoints."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+
+    def _open_hidden_orcl(sim: Any) -> None:
+        sim.set_asset("ORCL", marginable=True, shortable=True)
+        sim.set_price("ORCL", "160.00")
+        sim.open_position("ORCL", 3, "160.00")
+
+    def _close_hidden_orcl(sim: Any) -> None:
+        assert sim.inspect_position("ORCL") is not None
+        for ord_obj in sim.inspect_orders("open", "ORCL"):
+            sim.cancel_order_by_id(ord_obj.id)
+        sim.close_position("ORCL")
+
+    fail_receipt, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=tmp_path / "hidden_orcl.json",
+        lake_root=tmp_path / "no-lake",
+        check_ports=False,
+        before_replace_fault_hook=_open_hidden_orcl,
+        post_flatten_hook=_close_hidden_orcl,
+        allow_fail_receipt=True,
+    )
+    assert fail_receipt.verdict == "FAIL"
+    assert fail_receipt.non_fault_all_shares_protected is False
+    assert fail_receipt.peak_unprotected_shares_count >= 3
+    cps = {
+        c["step"]: c["measured_uncovered_shares"]
+        for c in fail_receipt.live_branch_lifecycle["coverage_checkpoints"]
+    }
+    assert cps["post_patch_422_fault"] == 3
+    assert cps["rth_ratchet_1"] == 3
+    assert any(err.startswith("NON_FAULT_UNPROTECTED_SHARES:") for err in fail_receipt.errors)
+
+
+def test_r4_p1_2_post_flatten_unreadable_qty_none_fails_verdict(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 P1 #2: Post-flatten position with qty=None fails clean flatten and PASS verdict."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+
+    def _return_unreadable_qty(sim: Any) -> None:
+        sim.get_all_positions = lambda: [SimpleNamespace(symbol="AMD", qty=None)]
+
+    fail_receipt, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=tmp_path / "qty_none.json",
+        lake_root=tmp_path / "no-lake",
+        check_ports=False,
+        post_flatten_hook=_return_unreadable_qty,
+        allow_fail_receipt=True,
+    )
+    assert fail_receipt.verdict == "FAIL"
+    assert "POSITIONS_UNREADABLE_AFTER_FLATTEN" in fail_receipt.errors
+    assert "POSITIONS_SURVIVED_FLATTEN" in fail_receipt.errors
+    clean = fail_receipt.live_branch_lifecycle["clean_flatten_readback"]
+    assert clean["flattened_cleanly"] is False
+    assert clean["unreadable_positions_count"] == 1
+    assert clean["remaining_positions_count"] == 1
+
+
+def test_r4_p1_3_overlapping_imported_calls_never_leak_micro_live_env(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 P1 #3: Overlapping concurrent runs never fail or leak TIER0_LIVE_MICRO_1SHARE_ENABLED."""
+    import os
+    import threading
+
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+
+    a_paused = threading.Event()
+    b_started = threading.Event()
+    a_done = threading.Event()
+    results: dict[str, Any] = {}
+    errs: dict[str, BaseException] = {}
+
+    def _run_a() -> None:
+        try:
+
+            def _hook_a(_sim: Any) -> None:
+                assert "TIER0_LIVE_MICRO_1SHARE_ENABLED" not in os.environ
+                a_paused.set()
+                assert b_started.wait(timeout=15.0)
+
+            rec, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+                symbols=("NVDA", "AAPL"),
+                output_path=tmp_path / "a.json",
+                lake_root=tmp_path / "no-lake",
+                check_ports=False,
+                pre_entry_hook=_hook_a,
+            )
+            results["a"] = rec.verdict
+        except BaseException as exc:  # noqa: BLE001
+            errs["a"] = exc
+        finally:
+            a_done.set()
+
+    def _run_b() -> None:
+        try:
+
+            def _hook_b(_sim: Any) -> None:
+                assert "TIER0_LIVE_MICRO_1SHARE_ENABLED" not in os.environ
+                b_started.set()
+                assert a_done.wait(timeout=15.0)
+
+            rec, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+                symbols=("NVDA", "AAPL"),
+                output_path=tmp_path / "b.json",
+                lake_root=tmp_path / "no-lake",
+                check_ports=False,
+                pre_entry_hook=_hook_b,
+            )
+            results["b"] = rec.verdict
+        except BaseException as exc:  # noqa: BLE001
+            errs["b"] = exc
+
+    t_a = threading.Thread(target=_run_a)
+    t_a.start()
+    assert a_paused.wait(timeout=15.0)
+    t_b = threading.Thread(target=_run_b)
+    t_b.start()
+    t_a.join(timeout=30.0)
+    t_b.join(timeout=30.0)
+
+    assert not errs, f"Overlapping runs raised errors: {errs}"
+    assert results == {"a": "PASS", "b": "PASS"}
+    assert "TIER0_LIVE_MICRO_1SHARE_ENABLED" not in os.environ
+    assert pf.is_live_micro_1share_enabled() is False
+
+
+def test_r4_p1_4_cli_rejects_incompatible_account_and_max_qty_before_sim(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R4 P1 #4: sim-e2e-live refuses --max-qty!=1, --account!=auto, and unsupported flags."""
+    out_zero = tmp_path / "cap0.json"
+    with pytest.raises(SystemExit) as exc0:
+        e2e.main(["--mode", "sim-e2e-live", "--max-qty", "0", "--output", str(out_zero)])
+    assert exc0.value.code != 0
+    assert not out_zero.exists()
+
+    out_live = tmp_path / "live_acct.json"
+    with pytest.raises(SystemExit) as exc1:
+        e2e.main(
+            [
+                "--mode",
+                "sim-e2e-live",
+                "--account",
+                "ALPACA_LIVE1",
+                "--max-qty",
+                "2",
+                "--output",
+                str(out_live),
+            ]
+        )
+    assert exc1.value.code != 0
+    assert not out_live.exists()
+
+    with pytest.raises(ValueError, match="max_qty"):
+        e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+            output_path=tmp_path / "api_cap0.json",
+            lake_root=tmp_path / "no-lake",
+            max_qty=0,
+            check_ports=False,
+        )
+
+
+def test_r4_p1_5_receipt_readback_rejects_nested_contradictions_and_stale_digest(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 P1 #5: Readback rejects nested broker_calls_real=1, qty2=False, cands=0, & stale SHA."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+
+    receipt, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=tmp_path / "p1_5_base.json",
+        lake_root=tmp_path / "no-lake",
+        check_ports=False,
+    )
+    assert receipt.verdict == "PASS"
+
+    def _rehash(doc: dict[str, Any]) -> dict[str, Any]:
+        body = {k: v for k, v in doc.items() if k != "receipt_sha256"}
+        body["receipt_sha256"] = compute_canonical_sha256(body)
+        return body
+
+    # 1. All-zero stale digest on otherwise untouched receipt fails closed.
+    stale = receipt.model_dump(mode="json") | {"receipt_sha256": "0" * 64}
+    with pytest.raises(ValidationError, match="receipt_sha256 mismatch"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(stale)
+
+    # 2. Contradictory nested real broker calls = 1 fails closed even with fresh digest.
+    bad_calls = receipt.model_dump(mode="json")
+    bad_calls["live_branch_lifecycle"]["broker_calls_real"] = 1
+    with pytest.raises(ValidationError, match="broker_calls_real"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(bad_calls))
+
+    # 3. Contradictory qty2_choke_point_refused=False fails closed even with fresh digest.
+    bad_qty2 = receipt.model_dump(mode="json")
+    bad_qty2["live_branch_lifecycle"]["qty2_choke_point_refused"] = False
+    with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(bad_qty2))
+
+    # 4. Contradictory scanner_candidates_count=0 (even with recomputed replay_sha256) fails closed.
+    bad_cands = receipt.model_dump(mode="json")
+    bad_cands["lake_bar_replay"]["scanner_candidates_count"] = 0
+    rp = {k: v for k, v in bad_cands["lake_bar_replay"].items() if k != "replay_sha256"}
+    bad_cands["lake_bar_replay"]["replay_sha256"] = compute_canonical_sha256(rp)
+    with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(bad_cands))
+
+
+def test_r4_p1_9_short_setup_executes_short_entry_stop_ratchet_and_flatten(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 P1 #9: Mirrored SHORT fixture executes SHORT entry, stop above entry, downward ratchet."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+
+    base = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    mirrored = base.with_columns(
+        (300.0 - pl.col("o")).alias("o"),
+        (300.0 - pl.col("l")).alias("h"),
+        (300.0 - pl.col("h")).alias("l"),
+        (300.0 - pl.col("c")).alias("c"),
+    )
+    receipt, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("AMD",),
+        output_path=tmp_path / "short_e2e.json",
+        fixture_bars=mirrored,
+        check_ports=False,
+    )
+    assert receipt.verdict == "PASS"
+    lead = receipt.lake_bar_replay["sized_candidates"][0]
+    lc = receipt.live_branch_lifecycle
+    assert lead["side"] == "SHORT"
+    assert lc["side"] == "SHORT"
+    assert lc["initial_stop_price"] > lc["entry_price"]
+    assert lc["ratcheted_stop_price"] < lc["initial_stop_price"]
+    assert lc["flattened_cleanly"] is True

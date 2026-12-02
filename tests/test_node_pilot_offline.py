@@ -394,3 +394,78 @@ def test_wave7_p2_1_requested_lake_date_refuses_wrong_day_bars(tmp_path: Path) -
             trading_date=wrong_day,
             require_real_lake=True,
         )
+
+
+def test_r4_p1_6_replay_uses_causal_bar_close_clock() -> None:
+    """R4 P1 #6: Offline replay decision clocks use bar CLOSE (t_ns + 60s), never bar OPEN."""
+    from tier0_sota import discovery as disc
+
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    raw_max = bars["t_ns"].max()
+    assert isinstance(raw_max, int)
+    last_open_ns = raw_max
+    expected_close_ns = last_open_ns + disc.BAR_DURATION_NS
+    replay = node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+    cand = replay["sized_candidates"][0]
+    assert cand["last_bar_open_ns"] == last_open_ns
+    assert cand["as_of_ns"] == expected_close_ns
+    assert cand["as_of_ns"] - cand["last_bar_open_ns"] == 60_000_000_000
+    assert replay["playback_lookup_provenance"]["as_of_ns"] == expected_close_ns
+
+
+def test_r4_p1_7_future_playback_profile_in_data_root_cannot_leak_into_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 P1 #7: Future playback profile in TIER0_DATA_ROOT or manifest never alters replay."""
+    import json
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    r1 = node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+
+    manifests = tmp_path / "manifests"
+    manifests.mkdir(parents=True, exist_ok=True)
+    future_manifest = manifests / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
+    future_manifest.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-10-15T23:50:00Z",
+                "symbols": {
+                    "AMD": {
+                        "symbol": "AMD",
+                        "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+                        "mtf_edge_bonus": 4.0,
+                        "ignition_win_rate": 0.85,
+                        "profit_factor": 3.2,
+                        "sample_size": 40,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    r2 = node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+    assert r1["sized_candidates"][0]["scanner_score"] == r2["sized_candidates"][0]["scanner_score"]
+    assert r1["replay_sha256"] == r2["replay_sha256"]
+    assert r2["playback_lookup_provenance"]["mode"] == "POINT_IN_TIME_EMPTY"
+
+    # Passing the future manifest explicitly still excludes future entries past decision clock.
+    r3 = node_pilot.replay_production_scan_and_sizer(
+        bars, stage="E2E", playback_manifest_path=future_manifest
+    )
+    assert r3["sized_candidates"][0]["scanner_score"] == r1["sized_candidates"][0]["scanner_score"]
+    assert r3["playback_lookup_provenance"]["future_profiles_excluded_count"] == 1
+    assert r3["playback_lookup_provenance"]["symbols_loaded"] == []
+
+
+def test_r4_p1_8_illiquid_bars_fail_closed_without_fabricated_10m_floor() -> None:
+    """R4 P1 #8: Illiquid bars supply actual measured dollar turnover, not fabricated $10M."""
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    illiquid = bars.with_columns((pl.col("v") / 10_000.0).alias("v"))
+    rows = node_pilot._derive_scanner_rows_from_prewall_bars(illiquid)
+    assert len(rows) == 1
+    assert rows[0]["dollar_vol"] < 500_000.0
+    with pytest.raises(RuntimeError, match="zero first-hint candidates"):
+        node_pilot.replay_production_scan_and_sizer(illiquid, stage="E2E")

@@ -1668,3 +1668,359 @@ def test_wave7_p1_6_and_p2_2_simultaneous_ties_and_multi_lot_close() -> None:
         multi_lot["lifecycle_count"],
         multi_lot["breakeven_count"],
     ) == (2, 1, 1, 1, 1)
+
+
+def test_r4_p1_10_simultaneous_flat_buy_sell_attributes_known_pnl_to_unknown() -> None:
+    """R4 P1 #10: Simultaneous flat BUY/SELL without sequence keeps known +$10 in UNKNOWN."""
+    from tier0_sota.live.performance import _compute_origin_attributed_results
+
+    ts = "2026-10-15T14:00:00Z"
+    res = _compute_origin_attributed_results(
+        (),
+        [
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("100"),
+                "ts_utc": ts,
+                "broker_order_id": "b-1",
+                "origin": "SCANNER_AUTO",
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "SELL",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("110"),
+                "ts_utc": ts,
+                "broker_order_id": "s-1",
+                "origin": "OWNER_MANUAL",
+            },
+        ],
+    )
+    assert res["UNKNOWN"]["realized_pnl_usd"] == pytest.approx(10.0)
+    assert res["UNKNOWN"]["lifecycle_count"] == 1
+    assert res["SCANNER_AUTO"]["realized_pnl_usd"] == pytest.approx(0.0)
+    assert res["OWNER_MANUAL"]["realized_pnl_usd"] == pytest.approx(0.0)
+
+
+def test_r4_p1_11_simultaneous_same_side_buys_preserve_order_independent_pnl_and_slices() -> None:
+    """R4 P1 #11: Order-independent PnL & slices are recognized on partial and multi-price close."""
+    from tier0_sota.live.performance import _compute_origin_attributed_results
+
+    t0 = "2026-10-15T14:00:00Z"
+    t1 = "2026-10-15T14:01:00Z"
+    t2 = "2026-10-15T14:02:00Z"
+
+    # (a) Two simultaneous 1-share buys at $100 from different origins + 1 sell at $115 -> +$15.
+    partial = _compute_origin_attributed_results(
+        (),
+        [
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("100"),
+                "ts_utc": t0,
+                "broker_order_id": "b-1",
+                "origin": "SCANNER_AUTO",
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("100"),
+                "ts_utc": t0,
+                "broker_order_id": "b-2",
+                "origin": "OWNER_ADOPTED",
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "SELL",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("115"),
+                "ts_utc": t1,
+                "broker_order_id": "s-1",
+                "origin": None,
+            },
+        ],
+    )
+    assert partial["UNKNOWN"]["realized_pnl_usd"] == pytest.approx(15.0)
+    assert partial["UNKNOWN"]["matched_slice_count"] == 1
+    assert partial["UNKNOWN"]["slice_win_count"] == 1
+    assert partial["SCANNER_AUTO"]["realized_pnl_usd"] == pytest.approx(0.0)
+    assert partial["OWNER_ADOPTED"]["realized_pnl_usd"] == pytest.approx(0.0)
+
+    # (b) Two simultaneous buys ($95 & $105) closed at $110 and $120 -> +$30 and 2 winning slices.
+    full_diff = _compute_origin_attributed_results(
+        (),
+        [
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("95"),
+                "ts_utc": t0,
+                "broker_order_id": "b-1",
+                "origin": "SCANNER_AUTO",
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("105"),
+                "ts_utc": t0,
+                "broker_order_id": "b-2",
+                "origin": "OWNER_ADOPTED",
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "SELL",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("110"),
+                "ts_utc": t1,
+                "broker_order_id": "s-1",
+                "origin": None,
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "SELL",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("120"),
+                "ts_utc": t2,
+                "broker_order_id": "s-2",
+                "origin": None,
+            },
+        ],
+    )
+    assert full_diff["UNKNOWN"]["realized_pnl_usd"] == pytest.approx(30.0)
+    assert full_diff["UNKNOWN"]["matched_slice_count"] == 2
+    assert full_diff["UNKNOWN"]["slice_win_count"] == 2
+
+
+def test_r4_p1_12_non_finite_fills_tracked_explicitly_without_attributing_pnl() -> None:
+    """R4 P1 #12: NaN price and Inf qty fills are counted & flagged incomplete under UNKNOWN."""
+    from tier0_sota.live import performance as perf
+
+    with duckdb.connect(":memory:", config={"threads": "1"}) as conn:
+        conn.execute(
+            "CREATE TABLE paper_tca_fills (account VARCHAR, symbol VARCHAR, side VARCHAR, "
+            "filled_qty DOUBLE, fill_price DOUBLE, ts_utc VARCHAR, broker_order_id VARCHAR)"
+        )
+        conn.executemany(
+            "INSERT INTO paper_tca_fills VALUES ('A','NVDA','BUY',?,?,?,?)",
+            [
+                (1.0, 100.0, "2026-10-15T14:00:00Z", "ok-1"),
+                (1.0, float("nan"), "2026-10-15T14:01:00Z", "bad-nan"),
+                (float("inf"), 100.0, "2026-10-15T14:02:00Z", "bad-inf"),
+            ],
+        )
+        out: dict[str, Any] = {}
+        perf._read_entry_decision_stats_from_conn(conn, out)
+        unk = out["results_by_origin"]["UNKNOWN"]
+        assert unk["execution_count"] == 3
+        assert unk["invalid_economic_fills_count"] == 2
+        assert unk["excluded_fills_count"] == 2
+        assert unk["excluded_fill_reasons"] == {"NON_FINITE_PRICE": 1, "NON_FINITE_QTY": 1}
+        assert unk["economics_complete"] is False
+        assert unk["realized_pnl_usd"] == pytest.approx(0.0)
+        assert out["excluded_fills_count"] == 2
+        assert out["economics_complete"] is False
+
+
+def test_r4_p1_13_incomplete_detail_vs_summary_keeps_unified_overall_and_origin_pnl(
+    tmp_path: Path,
+) -> None:
+    """R4 P1 #13: 2-share summary + 1-share detail reconciles to unified +$20 overall & origin."""
+    manifests = tmp_path / "manifests"
+    live_manifests = tmp_path / "live" / "manifests"
+    manifests.mkdir(parents=True)
+    live_manifests.mkdir(parents=True)
+    live_duck = live_manifests / "paper_lane_live1.duckdb"
+
+    with duckdb.connect(str(live_duck), config={"threads": "1"}) as conn:
+        _create_tca_table(conn)
+        tca_sql = (
+            "INSERT INTO paper_tca_fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        conn.executemany(
+            tca_sql,
+            [
+                # 2-share summary (execution_id=NULL)
+                (
+                    "2026-10-15T14:00:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-buy-2",
+                    "NVDA",
+                    "BUY",
+                    2.0,
+                    100.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    None,
+                ),
+                # Incomplete 1-share execution detail for the same order
+                (
+                    "2026-10-15T14:00:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-buy-2",
+                    "NVDA",
+                    "BUY",
+                    1.0,
+                    100.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-partial-1",
+                ),
+                # 2-share sale at $110 -> unified +$20.00, zero open lifecycles
+                (
+                    "2026-10-15T14:05:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-sell-2",
+                    "NVDA",
+                    "SELL",
+                    2.0,
+                    110.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-sell-2",
+                ),
+            ],
+        )
+
+    manifest = build_live_lane_performance_manifest(manifests, live_manifest_dir=live_manifests)
+    assert manifest["live_summary"]["realized_pnl_usd"] == pytest.approx(20.0)
+    unk = manifest["live_summary"]["results_by_origin"]["UNKNOWN"]
+    assert unk["realized_pnl_usd"] == pytest.approx(20.0)
+    assert unk["lifecycle_count"] == 1
+    assert unk["open_lifecycle_count"] == 0
+
+
+def test_r4_p1_14_active_duckdb_writer_with_wal_reads_committed_rows(tmp_path: Path) -> None:
+    """R4 P1 #14: Active writer with uncheckpointed WAL still returns committed attribution."""
+    manifests = tmp_path / "manifests"
+    live_manifests = tmp_path / "live" / "manifests"
+    manifests.mkdir(parents=True)
+    live_manifests.mkdir(parents=True)
+    live_duck = live_manifests / "paper_lane_live1.duckdb"
+
+    writer = duckdb.connect(str(live_duck), config={"threads": "1"})
+    try:
+        _create_entry_decisions_table(writer)
+        _create_tca_table(writer)
+        writer.execute("ALTER TABLE paper_tca_fills ADD COLUMN entry_client_order_id VARCHAR")
+        writer.execute("CHECKPOINT")
+
+        # Commit rows into WAL while keeping writer open.
+        writer.execute(
+            "INSERT INTO paper_entry_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "cid-wal-1",
+                "NVDA",
+                "LONG",
+                "SCANNER_AUTO",
+                "AUTONOMOUS",
+                False,
+                "2026-10-15T13:59:00Z",
+                "2026-10-15T14:05:00Z",
+                "PROTECTIVE_STOP",
+            ),
+        )
+        writer.executemany(
+            "INSERT INTO paper_tca_fills VALUES "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "2026-10-15T14:00:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-w1",
+                    "NVDA",
+                    "BUY",
+                    1.0,
+                    100.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-w1",
+                    "cid-wal-1",
+                ),
+                (
+                    "2026-10-15T14:05:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-w2",
+                    "NVDA",
+                    "SELL",
+                    1.0,
+                    110.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-w2",
+                    "cid-wal-1",
+                ),
+            ],
+        )
+        assert live_duck.with_name(f"{live_duck.name}.wal").is_file()
+
+        stats = _collect_live_entry_decision_stats(live_duck)
+        assert stats["present"] is True
+        assert stats["snapshot_available"] is True
+        assert stats["results_by_origin"]["SCANNER_AUTO"]["realized_pnl_usd"] == pytest.approx(10.0)
+
+        manifest = build_live_lane_performance_manifest(manifests, live_manifest_dir=live_manifests)
+        assert manifest["live_summary"]["realized_pnl_usd"] == pytest.approx(10.0)
+        assert manifest["live_summary"]["results_by_origin"]["SCANNER_AUTO"][
+            "realized_pnl_usd"
+        ] == pytest.approx(10.0)
+    finally:
+        writer.close()
+
+    # Corrupt/unreadable DuckDB must report explicit unavailability, never present=True & empty.
+    corrupt_db = tmp_path / "corrupt.duckdb"
+    corrupt_db.write_bytes(b"not-a-duckdb-file")
+    bad = _collect_live_entry_decision_stats(corrupt_db)
+    assert bad["present"] is False
+    assert bad["snapshot_available"] is False
+    assert bad["unavailable_reason"]
