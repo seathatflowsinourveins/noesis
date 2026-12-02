@@ -1341,6 +1341,9 @@ class Guard:
     # Id of the order the guard's own stop replace last returned: its stop price is the guard's
     # own, whatever share count it holds. In memory only; never journaled.
     own_replace_id: str | None = None
+    # Id of the child a trade-update fill event named, handed over under the supervisor's lock:
+    # the next print reads that child once (Item #75). In memory only; never journaled.
+    child_fill_event_id: str | None = None
     checked: float = 0
     last_exit_check: float = 0
     reverse_flatten: bool = False
@@ -2649,6 +2652,19 @@ class Guard:
             # A status read never takes a slot of the exit reserve (R14).
             and _consume_read_slot(self.lane, time.time())
         ):
+            self.fetch()
+        elif (
+            self.child is not None
+            and str(self.child.id) == self.child_fill_event_id
+            and self.child.status.value in {"new", "accepted"}
+            and self.lane.rate_budget.try_consume(time.time(), is_exit=True)
+        ):
+            # The broker reported a fill of the stop this guard still holds as working. Until it
+            # reads that stop it leaves the trigger to the broker, even below its own stop, and the
+            # stop-coverage pass that would read it can wait for the read budget. One read per fill
+            # event, paid from the exit reserve as the exit it frees: the rest then triggers at the
+            # guard's own stop (owner ruling, Item #75).
+            self.child_fill_event_id = None
             self.fetch()
         sched_name, schedule = engine.select_pooled_trailing_schedule(self.natr)
         self.trailing_schedule = sched_name
@@ -9991,6 +10007,9 @@ def run_execution(
     trade_update_fills = 0
     # Set by a trade-update fill event; the loop below consumes it and reconciles at once.
     reconcile_requested = threading.Event()
+    # Ids of the orders those fill events name, put here by the stream's own thread. Under the
+    # lock, each print path hands them to the guards that track them (hand_out_fill_events).
+    filled_order_ids: queue.SimpleQueue[str] = queue.SimpleQueue()
     halt = threading.Event()
     update_streams: dict[str, Any] = {}
     # Coverage auditor (R12).
@@ -12222,10 +12241,26 @@ def run_execution(
                     raise RuntimeError("Broker did not confirm the requested OTO stop")
             report("ORDER_ACKNOWLEDGED")
 
+    def hand_out_fill_events() -> None:
+        """Give each guard the fill event of the stop it tracks; forget the rest (lock held)."""
+        filled: set[str] = set()
+        while True:
+            try:
+                filled.add(filled_order_ids.get_nowait())
+            except queue.Empty:
+                break
+        if not filled:
+            return
+        for guard in guards.values():
+            child_id = str(getattr(guard.child, "id", "") or "")
+            if child_id in filled:
+                guard.child_fill_event_id = child_id
+
     def process(trade: Any, feed: DataFeed) -> None:
         nonlocal last_fault_log
         with lock:
             try:
+                hand_out_fill_events()
                 sess_now = current_session()
                 if (
                     sess_now != "CLOSED"
@@ -12292,10 +12327,16 @@ def run_execution(
         )
 
     async def on_trade_update(update: Any) -> None:
-        """A fill on the account asks the loop to reconcile at once (adoption, stop cover)."""
+        """A fill on the account asks the loop to reconcile at once (adoption, stop cover).
+
+        The filled order's id goes to the guard that tracks it as its stop, at its next print.
+        """
         nonlocal trade_update_fills
         if _enum_text(getattr(update, "event", "")) in ("fill", "partial_fill"):
             trade_update_fills += 1
+            order_id = str(getattr(getattr(update, "order", None), "id", None) or "")
+            if order_id:
+                filled_order_ids.put(order_id)
             reconcile_requested.set()
 
     def run_stream(label: str, stream: Any) -> None:
@@ -12336,6 +12377,7 @@ def run_execution(
         trading rate budget.
         """
         nonlocal rest_polls
+        hand_out_fill_events()  # the guards this poll drives see no stream print
         get_latest_quote = getattr(data, "get_stock_latest_quote", None)
         get_latest_trade = getattr(data, "get_stock_latest_trade", None)
         if sess == "CLOSED" or (not callable(get_latest_quote) and not callable(get_latest_trade)):
