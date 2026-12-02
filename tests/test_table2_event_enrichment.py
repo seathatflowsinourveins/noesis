@@ -688,13 +688,19 @@ def test_a_prewall_export_is_refused_on_metadata_before_any_row_is_decoded(
 ) -> None:
     import pyarrow.parquet as pq
 
-    made = dict(mode="smoke", data_root=tmp_path, max_symbols=1)
     late = tmp_path / "studies" / "prewall.parquet"
     exporter.export_table2_playback_events(
-        events_parquet=late, cutoff_date="2026-10-15", allow_holdout=True, **made
+        events_parquet=late,
+        mode="smoke",
+        data_root=tmp_path,
+        max_symbols=1,
+        cutoff_date="2026-10-15",
+        allow_holdout=True,
     )
     fit = tmp_path / "studies" / "fit.parquet"
-    exporter.export_table2_playback_events(events_parquet=fit, **made)
+    exporter.export_table2_playback_events(
+        events_parquet=fit, mode="smoke", data_root=tmp_path, max_symbols=1
+    )
     stated = json.loads(exporter.table2_events_sidecar_path(late).read_text())
     assert stated["window"] == "PREWALL" and stated["cutoff_close_utc_ns"] > dq.FIT_NS
 
