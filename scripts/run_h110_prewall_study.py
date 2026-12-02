@@ -36,6 +36,9 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import polars as pl
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 from nautilus_trader.persistence import ParquetDataCatalog
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -808,6 +811,7 @@ def _evaluate_real_l1_overlap_gate(
             and c_mean >= -20.0
         )
         return {
+            "side": "COMBINED",
             "queue_model": a["queue_model"],
             "data_source": "prewall_lake_orb_l1",
             "n_slices_evaluated": int(a["n_slices_evaluated"]) + int(b["n_slices_evaluated"]),
@@ -867,7 +871,10 @@ def _evaluate_leg_six_gates(
     )
     hlz = float(res.hlz_t_hurdle(n_trials_total))
     g1_flag = isinstance(l1_gate_info, Mapping) and l1_gate_info.get("gate_1_passed") is True
-    expected_side: Literal["BUY", "SELL"] | None = None
+    has_constituents = isinstance(l1_gate_info, Mapping) and (
+        "constituent_gate_1_passed" in l1_gate_info
+    )
+    expected_side: Literal["BUY", "SELL", "COMBINED"] | None = None
     require_side = False
     direction_valid = True
     if leg_direction == "LONG":
@@ -876,7 +883,11 @@ def _evaluate_leg_six_gates(
     elif leg_direction == "SHORT":
         expected_side = "SELL"
         require_side = True
-    elif leg_direction not in (None, "COMBINED"):
+    elif leg_direction == "COMBINED" or has_constituents:
+        # Reject single-sided BUY/SELL receipts passed as COMBINED even if both flags are True.
+        expected_side = "COMBINED"
+        require_side = False
+    elif leg_direction is not None:
         direction_valid = False
 
     g1_eval_ok, _ = res._evaluate_l1_gate1(
@@ -884,9 +895,6 @@ def _evaluate_leg_six_gates(
         min_l1_fills=res.MIN_CPCV_SAMPLES,
         expected_side=expected_side,
         require_side=require_side,
-    )
-    has_constituents = isinstance(l1_gate_info, Mapping) and (
-        "constituent_gate_1_passed" in l1_gate_info
     )
     require_constituents = bool(leg_direction == "COMBINED" or has_constituents)
     if require_constituents:
@@ -948,9 +956,10 @@ def _evaluate_leg_six_gates(
 def _assert_catalog_bars_prewall_strict(catalog_dir: Path) -> None:
     """Fail-closed PIT pre-wall check on BOTH ts_event and ts_init across all catalog bar files.
 
-    Normalizes supported integer-ns (Int64/UInt64) and Arrow timestamp (s/ms/us/ns, with or
-    without timezone) columns to UTC integer nanoseconds strictly BEFORE opening
-    ParquetDataCatalog, and rejects unsupported physical timestamp schemas or null timestamps.
+    Compares raw physical integer ticks directly in each source Arrow time unit (`s`/`ms`/`us`/`ns`
+    or native `int64`/`uint64` ns) against the pre-wall cutoff expressed in that unit strictly
+    BEFORE opening ParquetDataCatalog, avoiding any int64 nanosecond conversion overflow (e.g.
+    year-2600 Arrow us/ms/s timestamps) and rejecting null, negative, or unsupported schemas.
     """
     bars_root = catalog_dir / "data" / "bars"
     if not bars_root.is_dir():
@@ -960,51 +969,62 @@ def _assert_catalog_bars_prewall_strict(catalog_dir: Path) -> None:
     if not pq_files:
         raise ValueError(f"No bar Parquet files found in catalog: {catalog_dir}")
 
-    def _to_utc_ns_expr(col_name: str, dtype: pl.DataType, pq_path: Path) -> pl.Expr:
-        if dtype in (pl.Int64, pl.UInt64):
-            return pl.col(col_name)
-        if isinstance(dtype, pl.Datetime):
-            return pl.col(col_name).dt.epoch("ns")
+    wall_ns = int(disc.DISCOVERY_WALL_UTC_NS)
+    unit_scale: dict[str, int] = {
+        "s": 1_000_000_000,
+        "ms": 1_000_000,
+        "us": 1_000,
+        "ns": 1,
+    }
+
+    def _resolve_tick_spec(
+        col_name: str, field_type: pa.DataType, pq_path: Path
+    ) -> tuple[int, bool]:
+        if pa.types.is_int64(field_type) or pa.types.is_uint64(field_type):
+            return 1, False
+        if pa.types.is_timestamp(field_type) and field_type.unit in unit_scale:
+            return unit_scale[str(field_type.unit)], True
         raise ValueError(
-            f"Unsupported physical timestamp schema for {col_name} in {pq_path}: {dtype!r}"
+            f"Unsupported physical timestamp schema for {col_name} in {pq_path}: {field_type!r}"
         )
 
     total_rows = 0
     for pq_path in pq_files:
-        lf = pl.scan_parquet(pq_path)
-        schema = lf.collect_schema()
-        missing = [c for c in ("ts_event", "ts_init") if c not in schema]
+        pf = pq.ParquetFile(pq_path)
+        schema = pf.schema_arrow
+        missing = [c for c in ("ts_event", "ts_init") if c not in schema.names]
         if missing:
             raise ValueError(
                 f"Catalog Parquet {pq_path} missing required timestamp column(s): {missing}"
             )
-        ev_expr = _to_utc_ns_expr("ts_event", schema["ts_event"], pq_path)
-        init_expr = _to_utc_ns_expr("ts_init", schema["ts_init"], pq_path)
-        stats = lf.select(
-            [
-                pl.len().alias("n_rows"),
-                pl.col("ts_event").is_null().sum().alias("ev_nulls"),
-                pl.col("ts_init").is_null().sum().alias("init_nulls"),
-                ev_expr.min().alias("ev_min"),
-                ev_expr.max().alias("ev_max"),
-                init_expr.min().alias("init_min"),
-                init_expr.max().alias("init_max"),
-            ]
-        ).collect()
-        n_rows = int(stats["n_rows"][0])
-        if n_rows == 0:
-            continue
-        total_rows += n_rows
-        if int(stats["ev_nulls"][0]) > 0 or int(stats["init_nulls"][0]) > 0:
-            raise ValueError(f"Null timestamp detected in catalog Parquet: {pq_path}")
-        ev_min = int(stats["ev_min"][0])
-        ev_max = int(stats["ev_max"][0])
-        init_min = int(stats["init_min"][0])
-        init_max = int(stats["init_max"][0])
-        if ev_min < 0 or init_min < 0:
-            raise ValueError(f"Negative timestamp detected in catalog Parquet: {pq_path}")
-        disc.assert_pre_wall_ns(ev_max)
-        disc.assert_pre_wall_ns(init_max)
+        col_specs = {
+            c: _resolve_tick_spec(c, schema.field(c).type, pq_path) for c in ("ts_event", "ts_init")
+        }
+        for batch in pf.iter_batches(columns=["ts_event", "ts_init"]):
+            n_rows = int(batch.num_rows)
+            if n_rows == 0:
+                continue
+            total_rows += n_rows
+            for col_name in ("ts_event", "ts_init"):
+                arr = batch.column(col_name)
+                if arr.null_count > 0:
+                    raise ValueError(f"Null timestamp detected in catalog Parquet: {pq_path}")
+                scale, is_ts = col_specs[col_name]
+                ticks = arr.cast(pa.int64()) if is_ts else arr
+                if ticks.null_count > 0:
+                    raise ValueError(
+                        f"Timestamp conversion produced null in catalog Parquet: {pq_path}"
+                    )
+                mm = pc.call_function("min_max", [ticks]).as_py()
+                if mm is None or mm["min"] is None or mm["max"] is None:
+                    raise ValueError(f"Empty/null timestamp extrema in catalog Parquet: {pq_path}")
+                min_tick = int(mm["min"])
+                max_tick = int(mm["max"])
+                if min_tick < 0:
+                    raise ValueError(f"Negative timestamp detected in catalog Parquet: {pq_path}")
+                wall_ticks = wall_ns // scale
+                if max_tick > wall_ticks:
+                    disc.assert_pre_wall_ns(max_tick * scale)
 
     if total_rows == 0:
         raise ValueError(f"No matching bar Parquet rows found in catalog: {catalog_dir}")

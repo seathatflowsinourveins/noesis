@@ -1422,9 +1422,7 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
         },
         extra_parts=(prov.UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA,),
     )
-    cost_table_sha256 = prov.compute_cost_table_sha256(
-        {"cost_1x_bps_per_side": "4.00", "cost_2x_bps_per_side": "8.00"}
-    )
+    cost_table_sha256 = prov.CANONICAL_COST_TABLE_4BPS_SHA256
     universe_sha256 = prov.compute_canonical_sha256(
         {
             "hypotheses": sorted(hypotheses.keys()),
@@ -1478,10 +1476,12 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
                 "xerj_endpoint_contacted": False,
                 "network_isolated": bool(offline),
             },
-            "thresholds": prov.ManifestV2Thresholds(
-                gate1_min_l1_fills=res.MIN_CPCV_SAMPLES,
-                cpcv_min_samples=res.cpcv_min_samples(),
-                hlz_t_hurdle=round(res.hlz_t_hurdle(max(1, n_trials_cumulative)), 6),
+            "thresholds": prov.ManifestV2Thresholds.model_validate(
+                {
+                    "gate1_min_l1_fills": res.MIN_CPCV_SAMPLES,
+                    "cpcv_min_samples": res.cpcv_min_samples(),
+                    "hlz_t_hurdle": float(res.hlz_t_hurdle(max(1, n_trials_cumulative))),
+                }
             ).model_dump(mode="json"),
             "joint_spa": prov.JointSpaV2(
                 cost_1x=prov.JointSpaBlockV2(),

@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import jsonschema
@@ -116,7 +116,12 @@ def _build_leg_v2(
     f2 = res.falsify_trade_returns(
         returns_2x, n_trials_total=n_trials_total, trial_returns=trial_returns
     )
-    g1_ok, g1_fills = res._evaluate_l1_gate1(l1_rep, min_l1_fills=res.MIN_CPCV_SAMPLES)
+    expected_side_arg: Literal["BUY", "SELL", "COMBINED"] = (
+        "BUY" if direction == "LONG" else ("SELL" if direction == "SHORT" else "COMBINED")
+    )
+    g1_ok, g1_fills = res._evaluate_l1_gate1(
+        l1_rep, min_l1_fills=res.MIN_CPCV_SAMPLES, expected_side=expected_side_arg
+    )
     c1, c2 = f1["gate_checks"], f2["gate_checks"]
     g2 = bool(c1["2_return_positive"] and c2["2_return_positive"])
     g3 = bool(c1["3_cpcv_oos_positive"] and c2["3_cpcv_oos_positive"])
@@ -134,6 +139,12 @@ def _build_leg_v2(
         nw = max(1, int(4 * (max(1, n_obs) / 100.0) ** (2.0 / 9.0)))
         emp_var = res._compute_empirical_trial_sr_variance(trial_returns) or 0.25
         rt_cost = f"{(Decimal(cost_side) * Decimal('2')):.2f}"
+        raw_min_trl = fdoc["min_trl"]
+        min_trl_ratio = (
+            None
+            if raw_min_trl is None or n_obs <= 0
+            else round(float(raw_min_trl) / float(n_obs), 8)
+        )
         return {
             "sharpe": round(sr, 6),
             "sharpe_unit": "PER_TRADE",
@@ -144,8 +155,8 @@ def _build_leg_v2(
             "dsr_trial_variance": round(float(emp_var), 6),
             "dsr_trial_variance_source": "empirical_cross_sectional",
             "sr_trials_std": round(math.sqrt(float(emp_var)), 6),
-            "min_trl": fdoc["min_trl"],
-            "min_trl_unit": "TRADE_OBSERVATIONS",
+            "min_trl_obs_ratio": min_trl_ratio,
+            "min_trl_unit": "FRACTION_OF_N_OBS",
             "pbo": fdoc["pbo"],
             "pbo_method": "cpcv_split_mean_return_rank_ml4t",
             "spa_p_consistent": float(fdoc["spa_p"]),
@@ -171,6 +182,7 @@ def _build_leg_v2(
     l1_block: dict[str, Any] | None = None
     if l1_rep is not None:
         l1_block = {
+            "side": str(l1_rep.get("side", expected_side_arg)).upper(),
             "engine": "hftbacktest",
             "engine_version": "2.4.4",
             "queue_model": str(l1_rep.get("queue_model", "RiskAdverseQueueModel")),
@@ -214,16 +226,16 @@ def _build_leg_v2(
         "by_trigger_timeframe": {"1m": int(returns_1x.size), "5m": int(returns_1x.size // 2)},
         "causality_counts": {
             "bar_close": {
-                "eligible": int(returns_1x.size),
                 "checked": int(returns_1x.size),
+                "unchecked": 0,
                 "violations": 0,
             },
             "finra_t1_lag": {
-                "eligible": int(returns_1x.size),
                 "checked": int(returns_1x.size),
+                "unchecked": 0,
                 "violations": 0,
             },
-            "sec_acceptance": {"eligible": 12, "checked": 12, "violations": 0},
+            "sec_acceptance": {"checked": 12, "unchecked": 0, "violations": 0},
         },
         "gate1_wrapper": {
             "passed": g1_ok,
@@ -244,7 +256,7 @@ def _build_leg_v2(
             "label_horizon_ns": 900_000_000_000,
             "refit_per_fold": False,
             "params_fitted": [],
-            "min_test_samples_observed": 24,
+            "min_test_fold_obs_fraction": 0.375,
             "cpcv_min_samples": 48,
             "cpcv_min_samples_scope": "total_input_trades",
             "observed_splits": int(f1["cpcv_splits"]),
@@ -339,12 +351,45 @@ def _build_full_manifest_v2_payload(
         l1_rep=l1_sell,
         harmful_shift_detected=False,
     )
+    fa = int(l1_buy.get("passive_fills", 0))
+    fb = int(l1_sell.get("passive_fills", 0))
+    sa = int(l1_buy.get("passive_orders_submitted", fa))
+    sb = int(l1_sell.get("passive_orders_submitted", fb))
+    tot_f = fa + fb
+    tot_s = sa + sb
+    mk_a = l1_buy.get("markout_bps")
+    mk_b = l1_sell.get("markout_bps")
+    comb_mk = (
+        round((float(mk_a) * fa + float(mk_b) * fb) / tot_f, 4)
+        if tot_f > 0 and isinstance(mk_a, (int, float)) and isinstance(mk_b, (int, float))
+        else None
+    )
+    l1_comb: dict[str, Any] = {
+        "side": "COMBINED",
+        "queue_model": str(l1_buy.get("queue_model", "RiskAdverseQueueModel")),
+        "exchange_model": str(l1_buy.get("exchange_model", "PartialFillExchange")),
+        "latency_model": str(l1_buy.get("latency_model", "IntpOrderLatency(100000ns/100000ns)")),
+        "passive_order_submitted": bool(
+            l1_buy.get("passive_order_submitted") is True
+            and l1_sell.get("passive_order_submitted") is True
+            and tot_s > 0
+        ),
+        "passive_orders_submitted": tot_s,
+        "passive_fills": tot_f,
+        "fill_rate": round(tot_f / tot_s, 4) if tot_s > 0 else 0.0,
+        "markout_observable": comb_mk is not None,
+        "markout_bps": comb_mk,
+        "mean_markout_bps": comb_mk,
+        "median_markout_bps": comb_mk,
+        "events_replayed": int(l1_buy.get("events_replayed", 0))
+        + int(l1_sell.get("events_replayed", 0)),
+    }
     leg_comb = _build_leg_v2(
         direction="COMBINED",
         returns_1x=comb_1x,
         returns_2x=comb_2x,
         trial_returns=trials_comb,
-        l1_rep=l1_buy,
+        l1_rep=l1_comb,
         harmful_shift_detected=False,
     )
     can_promote = bool(
@@ -363,9 +408,7 @@ def _build_full_manifest_v2_payload(
         "prereg_sha256": "b" * 64,
         "dataset_digest": "c" * 64,
         "catalog_snapshot_sha256": "d" * 64,
-        "cost_table_sha256": prov.compute_cost_table_sha256(
-            {"cost_1x_bps_per_side": "4.00", "cost_2x_bps_per_side": "8.00"}
-        ),
+        "cost_table_sha256": prov.CANONICAL_COST_TABLE_4BPS_SHA256,
         "split_config": {
             "prewall_cutoff": "2026-10-15",
             "cpcv_n_folds": 8,
@@ -410,7 +453,7 @@ def _build_full_manifest_v2_payload(
             "dsr_min": 0.95,
             "pbo_max": 0.50,
             "spa_alpha": 0.05,
-            "hlz_t_hurdle": round(res.hlz_t_hurdle(12), 6),
+            "hlz_t_hurdle": float(res.hlz_t_hurdle(12)),
             "max_stop_loss_pct": "0.0200",
             "max_session_drawdown_pct": "-0.0150",
         },
@@ -1712,16 +1755,22 @@ def test_r3_p1_4_to_p1_10_and_p2_1_manifest_v2_adversarial_matrix() -> None:
     m_tca_bad["legs"]["primary"]["LONG"]["falsification_2x"]["cost_bps_round_trip"] = "16.00"
     _assert_all_four_manifest_interfaces_reject(m_tca_bad, validator)
 
-    # Positive control: calibrated TCA 1x (6.87/13.74) & 2x (13.74/27.48) passes ALL 4 interfaces.
+    # Positive control: calibrated TCA 1x (6.87/13.74) & 2x (13.74/27.48) with matching TCA digest.
     m_tca_ok = copy.deepcopy(valid_fit)
-    m_tca_ok["legs"]["primary"]["LONG"]["falsification_1x"]["cost_bps_per_side"] = "6.87"
-    m_tca_ok["legs"]["primary"]["LONG"]["falsification_1x"]["cost_bps_round_trip"] = "13.74"
-    m_tca_ok["legs"]["primary"]["LONG"]["falsification_2x"]["cost_bps_per_side"] = "13.74"
-    m_tca_ok["legs"]["primary"]["LONG"]["falsification_2x"]["cost_bps_round_trip"] = "27.48"
+    m_tca_ok["cost_table_sha256"] = prov.CANONICAL_COST_TABLE_TCA_SHA256
+    for leg_dir in ("LONG", "SHORT", "COMBINED"):
+        m_tca_ok["legs"]["primary"][leg_dir]["falsification_1x"]["cost_bps_per_side"] = "6.87"
+        m_tca_ok["legs"]["primary"][leg_dir]["falsification_1x"]["cost_bps_round_trip"] = "13.74"
+        m_tca_ok["legs"]["primary"][leg_dir]["falsification_2x"]["cost_bps_per_side"] = "13.74"
+        m_tca_ok["legs"]["primary"][leg_dir]["falsification_2x"]["cost_bps_round_trip"] = "27.48"
     sealed_tca = prov.build_unified_sota_backtest_manifest_v2(m_tca_ok)
     prov.UnifiedSotaBacktestManifestV2.model_validate(sealed_tca)
     validator.validate(sealed_tca)
-    prov.validate_unified_sota_backtest_manifest_v2(sealed_tca, verify_manifest_sha256=True)
+    prov.validate_unified_sota_backtest_manifest_v2(
+        sealed_tca,
+        verify_manifest_sha256=True,
+        expected_cost_table_sha256=prov.CANONICAL_COST_TABLE_TCA_SHA256,
+    )
 
     # P1-1 / P1-4 / P1-7 extra guards: submitted-with-zero-events, promoted n_trials=0, bool CPCV.
     m_sub_zero = copy.deepcopy(valid_fit)
@@ -1745,17 +1794,21 @@ def test_r3_p1_4_to_p1_10_and_p2_1_manifest_v2_adversarial_matrix() -> None:
     with pytest.raises((ValidationError, ValueError)):
         prov.CpcvSpecV2.model_validate(bad_cpcv)
 
-    # P1-9: Zero observed CPCV samples & zero/incomplete causal coverage rejected on ALL 4 APIs.
+    # P1-9: Zero observed CPCV fold fraction & incomplete causal coverage rejected on ALL 4 APIs.
     m = copy.deepcopy(valid_fit)
-    m["legs"]["primary"]["LONG"]["cpcv"]["min_test_samples_observed"] = 0
+    m["legs"]["primary"]["LONG"]["cpcv"]["min_test_fold_obs_fraction"] = 0.0
     _assert_all_four_manifest_interfaces_reject(m, validator)
 
-    for bad_checked in (0, 10):
-        m = copy.deepcopy(valid_fit)
-        m["legs"]["primary"]["LONG"]["causality_counts"]["bar_close"]["checked"] = bad_checked
-        _assert_all_four_manifest_interfaces_reject(m, validator)
+    m_unchecked = copy.deepcopy(valid_fit)
+    m_unchecked["legs"]["primary"]["LONG"]["causality_counts"]["bar_close"]["checked"] = 62
+    m_unchecked["legs"]["primary"]["LONG"]["causality_counts"]["bar_close"]["unchecked"] = 1
+    _assert_all_four_manifest_interfaces_reject(m_unchecked, validator)
 
-    # P1-10: Sole failing leg, hac_t, min_trl, & strict_study_floor rejected on ALL 4 APIs.
+    m_zero_checked = copy.deepcopy(valid_fit)
+    m_zero_checked["legs"]["primary"]["LONG"]["causality_counts"]["bar_close"]["checked"] = 0
+    _assert_all_four_manifest_interfaces_reject(m_zero_checked, validator)
+
+    # P1-10: Sole failing leg, hac_t, min_trl_obs_ratio, & strict_study_floor rejected on ALL 4.
     m_fail_leg = copy.deepcopy(valid_fit)
     m_fail_leg["legs"]["primary"]["SHORT"]["falsification_2x"]["dsr"] = 0.0
     m_fail_leg["legs"]["primary"]["SHORT"]["gates"]["gate4"] = False
@@ -1765,7 +1818,7 @@ def test_r3_p1_4_to_p1_10_and_p2_1_manifest_v2_adversarial_matrix() -> None:
 
     for leg_name in ("LONG", "SHORT", "COMBINED"):
         for cost_k in ("1x", "2x"):
-            for fld, bad_val in (("hac_t", 0.5), ("min_trl", 1000.0)):
+            for fld, bad_val in (("hac_t", 0.5), ("min_trl_obs_ratio", 1000.0 / 64.0)):
                 m = copy.deepcopy(valid_fit)
                 m["legs"]["primary"][leg_name][f"falsification_{cost_k}"][fld] = bad_val
                 _assert_all_four_manifest_interfaces_reject(m, validator)
@@ -1795,3 +1848,280 @@ def test_r3_p1_4_to_p1_10_and_p2_1_manifest_v2_adversarial_matrix() -> None:
     sealed_ext = prov.build_unified_sota_backtest_manifest_v2(m_null_ext)
     validator.validate(sealed_ext)
     prov.validate_unified_sota_backtest_manifest_v2(sealed_ext, verify_manifest_sha256=True)
+
+
+def test_r4_p1_1_and_p1_2_and_p1_9_research_and_h110_fail_closed() -> None:
+    """R4 P1-1, P1-2, P1-9: missing events_replayed, directional reuse, and <16-fill promotion."""
+    long_ret = _strong_returns(211, 64)
+    short_ret = _strong_returns(212, 64)
+    rng = np.random.default_rng(213)
+    trials = [0.004 + 0.0025 * rng.standard_normal(64) for _ in range(8)]
+    trials[0] = long_ret.copy()
+
+    # P1-1: Deleting events_replayed from a valid 16/16 +2 bps BUY receipt MUST fail L1 & H110.
+    no_ev = {
+        "side": "BUY",
+        "passive_order_submitted": True,
+        "passive_fills": 16,
+        "passive_orders_submitted": 16,
+        "fill_rate": 1.0,
+        "markout_observable": True,
+        "markout_bps": 2.0,
+        "gate_1_passed": True,
+    }
+    ok_l1, fills_l1 = res._evaluate_l1_gate1(no_ev, min_l1_fills=16, expected_side="BUY")
+    assert ok_l1 is False
+    assert fills_l1 == 16
+    out_h110 = h110_eval_leg_six_gates(
+        returns_1x=long_ret,
+        returns_2x=long_ret - 0.0004,
+        l1_gate_info=no_ev,
+        n_trials_total=8,
+        trial_returns=trials,
+        leg_direction="LONG",
+    )
+    assert out_h110["gates"]["gate_1_l1_queue_markout"] is False
+    assert out_h110["verdict"] == "DISCARD"
+
+    # P1-2 (H110): Single-sided BUY/SELL receipt with constituent flags MUST fail COMBINED.
+    for bad_side in ("BUY", "SELL"):
+        single_sided_comb = {
+            "side": bad_side,
+            "passive_order_submitted": True,
+            "passive_fills": 32,
+            "passive_orders_submitted": 32,
+            "events_replayed": 130,
+            "fill_rate": 1.0,
+            "markout_observable": True,
+            "markout_bps": 2.0,
+            "constituent_gate_1_passed": {"LONG": True, "SHORT": True},
+            "gate_1_passed": True,
+        }
+        res_comb = h110_eval_leg_six_gates(
+            returns_1x=long_ret,
+            returns_2x=long_ret - 0.0004,
+            l1_gate_info=single_sided_comb,
+            n_trials_total=8,
+            trial_returns=trials,
+            leg_direction="COMBINED",
+        )
+        assert res_comb["gates"]["gate_1_l1_queue_markout"] is False
+        assert res_comb["verdict"] == "DISCARD"
+
+    # P1-2 (early-second study): Side-less receipt reused under LONG & SHORT MUST NOT promote.
+    sideless = {
+        "passive_order_submitted": True,
+        "passive_fills": 20,
+        "passive_orders_submitted": 20,
+        "events_replayed": 65,
+        "fill_rate": 1.0,
+        "markout_observable": True,
+        "markout_bps": 2.0,
+    }
+    rep_sideless = res.evaluate_early_second_six_gate_falsification(
+        long_returns_1x=long_ret,
+        short_returns_1x=short_ret,
+        n_trials_total=8,
+        trial_returns=trials,
+        precomputed_l1_markout_by_leg={"LONG": sideless, "SHORT": sideless},
+        min_l1_fills=16,
+    )
+    assert rep_sideless["promoted"] is False
+    assert rep_sideless["verdict"] == "DISCARD"
+    for leg in ("LONG", "SHORT", "COMBINED"):
+        assert rep_sideless["legs"][leg]["gates"]["1_hftbacktest_l1_markout"] is False
+        assert rep_sideless["legs"][leg]["promoted"] is False
+
+    # P1-9: Diagnostic min_l1_fills=1 with 1 BUY + 1 SELL fill MUST NEVER emit PROMOTE.
+    one_buy = {
+        "side": "BUY",
+        "passive_order_submitted": True,
+        "passive_fills": 1,
+        "passive_orders_submitted": 1,
+        "events_replayed": 20,
+        "fill_rate": 1.0,
+        "markout_observable": True,
+        "markout_bps": 2.0,
+    }
+    one_sell = {**one_buy, "side": "SELL"}
+    rep_one_fill = res.evaluate_early_second_six_gate_falsification(
+        long_returns_1x=long_ret,
+        short_returns_1x=short_ret,
+        n_trials_total=8,
+        trial_returns=trials,
+        precomputed_l1_markout_by_leg={"LONG": one_buy, "SHORT": one_sell},
+        min_l1_fills=1,
+    )
+    assert rep_one_fill["gate1_l1_markout_passed"] is True
+    assert rep_one_fill["promoted"] is False
+    assert rep_one_fill["verdict"] == "DISCARD"
+    for leg in ("LONG", "SHORT", "COMBINED"):
+        assert rep_one_fill["legs"][leg]["promoted"] is False
+        assert rep_one_fill["legs"][leg]["verdict"] != "PROMOTE"
+
+
+def test_r4_p1_3_catalog_precheck_blocks_year_2600_arrow_overflow(tmp_path: Path) -> None:
+    """R4 P1-3: Year-2600 Arrow us/ms/s timestamps on ts_init/ts_event fail before catalog open."""
+    from unittest.mock import patch
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from scripts import run_h110_prewall_study as h110_mod
+    from scripts.run_sim_backtest_tearsheet_suite import populate_nautilus_parquet_catalog
+
+    cat = tmp_path / "cat_2600"
+    populate_nautilus_parquet_catalog(_build_prewall_bars_df("NVDA", 10), cat, clear_existing=True)
+    parq = next((cat / "data" / "bars").glob("*/*.parquet"))
+    base_table = pq.read_table(parq)
+
+    dt_ok = datetime(2026, 8, 19, 13, 30, 0, tzinfo=UTC)
+    dt_2600 = datetime(2600, 1, 1, 0, 0, 0, tzinfo=UTC)
+    n_rows = base_table.num_rows
+
+    for unit in ("us", "ms", "s"):
+        for target_col in ("ts_init", "ts_event"):
+            ev_vals = [dt_ok] * (n_rows - 1) + [dt_2600 if target_col == "ts_event" else dt_ok]
+            init_vals = [dt_ok] * (n_rows - 1) + [dt_2600 if target_col == "ts_init" else dt_ok]
+            batch = base_table.set_column(
+                base_table.schema.get_field_index("ts_event"),
+                "ts_event",
+                pa.array(ev_vals, type=pa.timestamp(unit, tz="UTC")),
+            ).set_column(
+                base_table.schema.get_field_index("ts_init"),
+                "ts_init",
+                pa.array(init_vals, type=pa.timestamp(unit, tz="UTC")),
+            )
+            pq.write_table(batch, parq)
+
+            counts = {"catalog": 0, "signals": 0}
+
+            def _open_cat(*_a: Any, _c: dict[str, int] = counts, **_kw: Any) -> Any:
+                _c["catalog"] += 1
+                raise AssertionError("ParquetDataCatalog MUST NOT open on year-2600 timestamp")
+
+            def _sig(*_a: Any, _c: dict[str, int] = counts, **_kw: Any) -> Any:
+                _c["signals"] += 1
+                raise AssertionError("Signals MUST NOT run on year-2600 timestamp")
+
+            with (
+                patch.object(h110_mod, "ParquetDataCatalog", side_effect=_open_cat),
+                patch.object(h110_mod, "build_causal_multi_session_signals", side_effect=_sig),
+                pytest.raises(disc.PreWallViolationError),
+            ):
+                h110_mod._run_catalog_payoff_asymmetry_ab(cat, tearsheet_path=None, dry_run=False)
+            assert counts == {"catalog": 0, "signals": 0}
+
+
+def test_r4_all_manifest_p1_findings_and_seven_between_boundary_cases() -> None:
+    """R4 P1-2, P1-4(a..g), P1-5, P1-6, P1-7, P1-8: exact RRRR parity across all 4 interfaces."""
+    schema = prov.load_unified_sota_backtest_manifest_v2_schema()
+    jsonschema.Draft202012Validator.check_schema(schema)
+    validator = jsonschema.Draft202012Validator(schema)
+
+    valid_fit = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(window="FIT", synthetic=False)
+    )
+    valid_holdout = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(
+            window="HOLDOUT",
+            synthetic=False,
+            parent_manifest_sha256=valid_fit["manifest_sha256"],
+        )
+    )
+    # Positive controls (FIT, HOLDOUT, exact 16-fill) MUST give AAAA.
+    for ctrl in (valid_fit, valid_holdout):
+        prov.build_unified_sota_backtest_manifest_v2(ctrl)
+        prov.UnifiedSotaBacktestManifestV2.model_validate(ctrl)
+        validator.validate(ctrl)
+        prov.validate_unified_sota_backtest_manifest_v2(ctrl, verify_manifest_sha256=True)
+
+    # P1-2 (Manifest v2): Substituting LONG's BUY L1 receipt into SHORT MUST give RRRR.
+    m_sub_l1 = copy.deepcopy(valid_fit)
+    m_sub_l1["legs"]["primary"]["SHORT"]["l1"] = copy.deepcopy(
+        valid_fit["legs"]["primary"]["LONG"]["l1"]
+    )
+    _assert_all_four_manifest_interfaces_reject(m_sub_l1, validator)
+
+    # P1-4(a): Narrowing FIT end by 2 ns while max_input is narrowed by 1 ns -> RRRR.
+    m_4a_fit = copy.deepcopy(valid_fit)
+    m_4a_fit["fit_end_ns"] = _FIT_END_NS - 2
+    m_4a_fit["universe_selected_at_ns"] = _FIT_END_NS - 1
+    m_4a_fit["max_input_ts_ns"] = _FIT_END_NS - 1
+    _assert_all_four_manifest_interfaces_reject(m_4a_fit, validator)
+
+    # P1-4(a): Narrowing HOLDOUT end by 1 ns while retaining old maxima -> RRRR.
+    m_4a_ho = copy.deepcopy(valid_holdout)
+    m_4a_ho["holdout_end_ns"] = _WALL_NS - 1
+    _assert_all_four_manifest_interfaces_reject(m_4a_ho, validator)
+
+    # P1-4(a): Reversed pre-wall HOLDOUT date range -> RRRR.
+    m_4a_rev = copy.deepcopy(valid_fit)
+    m_4a_rev["split_config"]["holdout_window"] = "2026-10-15..2026-10-02"
+    _assert_all_four_manifest_interfaces_reject(m_4a_rev, validator)
+
+    # P1-4(b): Requiring 21 fills while receipts/wrapper stay at 20/16 -> RRRR.
+    m_4b = copy.deepcopy(valid_fit)
+    m_4b["thresholds"]["gate1_min_l1_fills"] = 21
+    _assert_all_four_manifest_interfaces_reject(m_4b, validator)
+
+    # P1-4(c): Tightening study SPA alpha to 0.02 with joint 2x upper p=0.03 -> RRRR.
+    m_4c = copy.deepcopy(valid_fit)
+    m_4c["thresholds"]["spa_alpha"] = 0.02
+    m_4c["joint_spa"]["2x"]["spa_p_upper"] = 0.03
+    _assert_all_four_manifest_interfaces_reject(m_4c, validator)
+
+    # P1-4(d): K=13 retaining K=12 hurdles -> RRRR.
+    m_4d = copy.deepcopy(valid_fit)
+    m_4d["n_trials_cumulative"] = 13
+    _assert_all_four_manifest_interfaces_reject(m_4d, validator)
+
+    # P1-4(e): 1x 5/10 bps with 2x 8/16 bps -> RRRR.
+    m_4e = copy.deepcopy(valid_fit)
+    m_4e["legs"]["primary"]["LONG"]["falsification_1x"]["cost_bps_per_side"] = "5.00"
+    m_4e["legs"]["primary"]["LONG"]["falsification_1x"]["cost_bps_round_trip"] = "10.00"
+    _assert_all_four_manifest_interfaces_reject(m_4e, validator)
+
+    # P1-4(f): 62 of 63 eligible bar closes checked (unchecked=1, violations=0) -> RRRR.
+    m_4f = copy.deepcopy(valid_fit)
+    m_4f["legs"]["primary"]["LONG"]["causality_counts"]["bar_close"] = {
+        "checked": 62,
+        "unchecked": 1,
+        "violations": 0,
+    }
+    _assert_all_four_manifest_interfaces_reject(m_4f, validator)
+
+    # P1-4(g): SHORT 63 observations with MinTRL=64 (ratio 64/63 > 1.0) at 1x or 2x -> RRRR.
+    for cost_k in ("1x", "2x"):
+        m_4g = copy.deepcopy(valid_fit)
+        m_4g["legs"]["primary"]["SHORT"][f"falsification_{cost_k}"]["n_obs"] = 63
+        m_4g["legs"]["primary"]["SHORT"][f"falsification_{cost_k}"]["min_trl_obs_ratio"] = 64 / 63
+        _assert_all_four_manifest_interfaces_reject(m_4g, validator)
+
+    # P1-5: Promoted FIT with max_input_ts_ns and max_label_end_ns before fit_start_ns -> RRRR.
+    m_5 = copy.deepcopy(valid_fit)
+    m_5["max_input_ts_ns"] = _FIT_START_NS - 1
+    m_5["max_label_end_ns"] = _FIT_START_NS - 1
+    _assert_all_four_manifest_interfaces_reject(m_5, validator)
+
+    # P1-6: Trusted 6.87/13.74 TCA cost_table_sha256 with understated 4/8 & 8/16 costs -> RRRR.
+    m_6 = copy.deepcopy(valid_fit)
+    m_6["cost_table_sha256"] = prov.CANONICAL_COST_TABLE_TCA_SHA256
+    _assert_all_four_manifest_interfaces_reject(m_6, validator)
+
+    # P1-7: Impossible 8/3 CPCV evidence (57 splits, 22 OOS paths, fold fraction 65/64) -> RRRR.
+    for fld, bad_val in (
+        ("observed_splits", 57),
+        ("observed_oos_paths", 22),
+        ("min_test_fold_obs_fraction", 65.0 / 64.0),
+    ):
+        m_7 = copy.deepcopy(valid_fit)
+        m_7["legs"]["primary"]["LONG"]["cpcv"][fld] = bad_val
+        _assert_all_four_manifest_interfaces_reject(m_7, validator)
+
+    # P1-8: Zero epsilon relaxation on Gate 6 canonical HLZ comparison at 1x and 2x -> RRRR.
+    canonical_k12 = float(res.hlz_t_hurdle(12))
+    below_half_millionth = canonical_k12 - 5e-7
+    for cost_k in ("1x", "2x"):
+        m_8 = copy.deepcopy(valid_fit)
+        m_8["legs"]["primary"]["SHORT"][f"falsification_{cost_k}"]["hac_t"] = below_half_millionth
+        _assert_all_four_manifest_interfaces_reject(m_8, validator)

@@ -1868,7 +1868,7 @@ def _evaluate_l1_gate1(
     l1: Mapping[str, Any] | None,
     *,
     min_l1_fills: int = MIN_CPCV_SAMPLES,
-    expected_side: Literal["BUY", "SELL"] | None = None,
+    expected_side: Literal["BUY", "SELL", "COMBINED"] | None = None,
     require_side: bool = False,
 ) -> tuple[bool, int]:
     """Fail-closed Gate 1 check: affirmative submission, valid counts & observable markout."""
@@ -1909,7 +1909,8 @@ def _evaluate_l1_gate1(
 
     if "side" in l1:
         raw_side = l1["side"]
-        if not isinstance(raw_side, str) or raw_side.upper() not in ("BUY", "SELL"):
+        allowed_sides = ("COMBINED",) if expected_side == "COMBINED" else ("BUY", "SELL")
+        if not isinstance(raw_side, str) or raw_side.upper() not in allowed_sides:
             return False, fills
         if expected_side is not None and raw_side.upper() != expected_side:
             return False, fills
@@ -1936,10 +1937,11 @@ def _evaluate_l1_gate1(
         if not _is_strict_int(raw_part) or int(raw_part) < 0 or int(raw_part) > fills:
             return False, fills
 
-    if "events_replayed" in l1:
-        raw_ev = l1["events_replayed"]
-        if not _is_strict_int(raw_ev) or int(raw_ev) < 1:
-            return False, fills
+    if "events_replayed" not in l1:
+        return False, fills
+    raw_ev = l1["events_replayed"]
+    if not _is_strict_int(raw_ev) or int(raw_ev) < 1:
+        return False, fills
 
     if "fill_rate" in l1:
         raw_fr = l1["fill_rate"]
@@ -2251,12 +2253,21 @@ def evaluate_early_second_six_gate_falsification(
         l1_short = _missing_dir_l1("SELL", "missing_l1_evidence")
 
     g1_long, fills_long = _evaluate_l1_gate1(
-        l1_long, min_l1_fills=min_l1_fills, expected_side="BUY"
+        l1_long, min_l1_fills=min_l1_fills, expected_side="BUY", require_side=True
     )
     g1_short, fills_short = _evaluate_l1_gate1(
-        l1_short, min_l1_fills=min_l1_fills, expected_side="SELL"
+        l1_short, min_l1_fills=min_l1_fills, expected_side="SELL", require_side=True
     )
     g1_combined = bool(g1_long and g1_short)
+    # Canonical v2 promotion requires >= MIN_CPCV_SAMPLES (16) validated passive fills per side,
+    # even when the caller supplies a lower diagnostic `min_l1_fills` threshold.
+    g1_prom_long = bool(g1_long and fills_long >= MIN_CPCV_SAMPLES)
+    g1_prom_short = bool(g1_short and fills_short >= MIN_CPCV_SAMPLES)
+    g1_prom_by_leg = {
+        "LONG": g1_prom_long,
+        "SHORT": g1_prom_short,
+        "COMBINED": bool(g1_prom_long and g1_prom_short),
+    }
     g1_by_leg = {"LONG": bool(g1_long), "SHORT": bool(g1_short), "COMBINED": g1_combined}
     fills_by_leg = {
         "LONG": fills_long,
@@ -2324,7 +2335,7 @@ def evaluate_early_second_six_gate_falsification(
                 c1["6_hac_t_stat_significant"] and c2["6_hac_t_stat_significant"]
             ),
         }
-        leg_prom = all(leg_gates.values())
+        leg_prom = bool(all(leg_gates.values()) and g1_prom_by_leg[leg_name])
         leg_fail_verdict = str(f2["verdict"]) if str(f2["verdict"]) != "PROMOTE" else "DISCARD"
         legs_out[leg_name] = {
             "n_trades_1x": int(f1["n_trades"]),
@@ -2337,7 +2348,11 @@ def evaluate_early_second_six_gate_falsification(
             "falsification_2x": f2,
         }
 
-    promoted = bool(g1 and all(legs_out[k]["promoted"] for k in ("LONG", "SHORT", "COMBINED")))
+    promoted = bool(
+        g1
+        and g1_prom_by_leg["COMBINED"]
+        and all(legs_out[k]["promoted"] for k in ("LONG", "SHORT", "COMBINED"))
+    )
     rep: dict[str, Any] = {
         "n_trials_total": n_trials_total,
         "hlz_t_hurdle": round(hlz_t, 4),

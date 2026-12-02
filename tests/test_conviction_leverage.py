@@ -436,6 +436,7 @@ def test_research_levered_conviction_falsification_bridge_and_classifier(
         precomputed_l1_markout={
             "passive_order_submitted": True,
             "passive_fills": res_mod.MIN_CPCV_SAMPLES,
+            "events_replayed": 64,
             "markout_bps": 1.25,
         },
     )
