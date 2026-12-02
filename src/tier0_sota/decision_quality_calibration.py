@@ -1438,7 +1438,9 @@ def build(
     )
     if not events or len({e.event_id for e in events}) != len(events):
         raise ValueError("expected unique, nonempty decisions")
-    late = holdout_outcome_reads(events)  # the manifests below refuse anything but 0
+    late = holdout_outcome_reads(events)
+    if late != 0:  # the manifests below can state nothing but 0
+        raise ValueError(f"{late} decisions carry an outcome clock after the FIT cutoff")
     groups: dict[tuple[str, Kind, Direction, Session, str], list[Event]] = defaultdict(list)
     preset_groups: dict[tuple[str, Direction, Session, str, str], list[Event]] = defaultdict(list)
     cells: dict[tuple[Kind, Direction, Session, Tier], list[Event]] = defaultdict(list)

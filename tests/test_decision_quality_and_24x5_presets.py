@@ -632,10 +632,7 @@ def test_a_managed_exit_needs_a_clock_inside_its_label_window_before_any_outcome
     assert len(read_joined(*_write_pair(tmp_path / "at-open", rows, at_open))[0]) == 16
 
     # The counter itself, on decisions built past validation.
-    unchecked = [
-        dq.Event.model_construct(**(dq.Event.model_validate(r).model_dump() | {"exit_ns": late}))
-        for r in good
-    ]
+    unchecked = [dq.Event.model_validate(r).model_copy(update={"exit_ns": late}) for r in good]
     assert dq.holdout_outcome_reads(unchecked) == 16
     assert dq.holdout_outcome_reads([dq.Event.model_validate(r) for r in good]) == 0
 
