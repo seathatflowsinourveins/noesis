@@ -9281,16 +9281,26 @@ def restore_guards(
                     # adopted row (including unlinked OWNER_LINEAGE aliases); never retire a row
                     # or drop its stop on a single missing inventory observation.
                     if lane.environment == "LIVE":
+                        is_sourced_or_non_synth = (
+                            not is_synthetic_adopted or attribution_source_client_id is not None
+                        )
                         lane_open_orders = open_orders(acct)
-                        if lane_open_orders is None or not _broker_confirms_flat_closure(
-                            lane.trading_client,
-                            sym,
-                            side,
-                            held_flat_already=held_flat_at is not None,
-                            fill_history=symbol_fill_history(acct, sym),
-                            has_working_exit_stop=_has_working_exit_stop(
-                                lane_open_orders, sym, side
-                            ),
+                        has_stop = (
+                            _has_working_exit_stop(lane_open_orders, sym, side)
+                            if lane_open_orders is not None
+                            else True
+                        )
+                        if (
+                            lane_open_orders is None
+                            or (is_sourced_or_non_synth and has_stop)
+                            or not _broker_confirms_flat_closure(
+                                lane.trading_client,
+                                sym,
+                                side,
+                                held_flat_already=held_flat_at is not None,
+                                fill_history=symbol_fill_history(acct, sym),
+                                has_working_exit_stop=has_stop,
+                            )
                         ):
                             if held_flat_at is None:
                                 _mark_held_flat(lane, cid)
