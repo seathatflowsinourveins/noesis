@@ -4560,6 +4560,330 @@ def test_owner_stop_left_holding_every_share_is_tightened_once_to_the_guard_stop
     assert Decimal(str(resting.stop_price)) == journal_stop and Decimal(str(resting.qty)) == 40
 
 
+# A guard holds the stop it tracks as working until it reads it, and while a print is through
+# that stop's price it leaves the trigger to the broker, also below its own stop. The coverage
+# pass reads the stop, but its reads wait while the lane's pacer is down to its exit reserve. A
+# trade-update fill event naming the stop ends the wait instead: the guard reads that stop once,
+# paid from the exit reserve. No fill event, no read. Prices are a LONG's; a SHORT mirrors them.
+
+
+def _spend_to_the_exit_reserve(lane: pf.AlpacaPaperLane) -> int:
+    """Fill the lane's pacer up to its exit reserve; return the slots used at that point.
+
+    A read is then refused (the coverage pass is deferred); an exit still goes. The stamps are
+    the real clock's, as the pacer's own.
+    """
+    budget = lane.rate_budget
+    budget._timestamps.clear()
+    full = budget.max_rpm - budget.exit_reserve_rpm
+    budget._timestamps.extend([time.time()] * full)
+    assert not budget.try_consume(time.time(), is_exit=False)
+    return full
+
+
+def _budgeted_pass(
+    farm: pf.PaperFarmCoordinator, guards: dict[str, execution.Guard], session: str = "RTH"
+) -> list[str]:
+    """The supervisor's stop-coverage pass: one budgeted pair of reads per lane, then coverage."""
+    snapshots, tags = execution._read_broker_snapshots(farm, time.time())
+    return tags + execution.ensure_native_protective_stops(
+        farm, guards, session=session, now_utc=datetime.now(UTC), snapshots=snapshots
+    )
+
+
+def _fill_event(guard: execution.Guard, order: Any) -> None:
+    """The supervisor hands the trade-update fill event of ``order`` to the guard tracking it."""
+    assert str(guard.child.id) == str(order.id)
+    guard.child_fill_event_id = str(order.id)
+
+
+def _scale_out_adopted(
+    directory: Path, side: str
+) -> tuple[FaultInjectingAlpacaSim, pf.AlpacaLiveVenueCoordinator, execution.Guard, Any, Any]:
+    """Round 1's scale-out, adopted in regular hours: an owner stop for 50 at 99.90 and an
+    owner limit for 50. The guard is the one adoption returns (it tracks no stop yet); the price
+    is then 100.05, clear of the owner's stop."""
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 100 if side == "LONG" else -100, "100")
+    owner = sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), qty=50))
+    limit = sim.submit_order(_owner_limit(side, 50))
+    farm, _lane = _live_farm(directory, sim)
+    (adopted,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    assert adopted.child is None
+    sim.set_price("NVDA", _mirrored("100.05", side))
+    return sim, farm, adopted, owner, limit
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("rebuild", ["cold_restart", "warm_reconcile"])
+def test_owner_stop_fill_event_ends_the_deferral_with_the_reads_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuild: str, side: str
+) -> None:
+    # Sequence (a) with the lane's pacer down to its exit reserve, so every coverage pass is
+    # deferred. The guard tracks the owner's stop for 50, restored from the journal or rebuilt
+    # warm from the guard adoption returned. A gap fills that stop and its fill event reaches the
+    # guard. Prints 1 s apart fall through the guard's own stop, with a pass every 2 s. The rest
+    # triggers on the first print through the guard's own stop, 98.40, and the exit ladder
+    # cancels the owner's limit and sells the 50 (Item #85). Up to the trigger the guard read the
+    # filled stop once, from the exit reserve. No replace is ever sent.
+    clock = _PrintClock(monkeypatch)
+    sim, farm, adopted, owner, limit = _scale_out_adopted(tmp_path, side)
+    lane = farm.lanes[_LIVE_ACCOUNT]
+    own_stop = _journal_stop(lane)
+    if rebuild == "cold_restart":
+        guard = execution.restore_guards(farm, _broker_positions(sim))["NVDA"]
+    else:
+        guard = _rebuilt_as_the_supervisor(sim, farm, adopted, "warm_reconcile")
+    assert str(guard.child.id) == str(owner.id) and guard.stop == own_stop
+    guards = {"NVDA": guard}
+    full = _spend_to_the_exit_reserve(lane)
+    sim.reset_call_log()
+    clock.print_at(sim, _mirrored("99.85", side), 1.0, guard)  # the gap fills the owner's stop
+    assert sim.inspect_order(owner.id).status is OrderStatus.FILLED
+    assert _budgeted_pass(farm, guards) == [f"{_LIVE_ACCOUNT}:*:READ_DEFERRED"]
+    _fill_event(guard, owner)
+    triggered_at = None
+    up_to_trigger: tuple[list[str], int] = ([], 0)
+    for n, raw in enumerate(("99.85", "99.00", "98.40", "98.00", "97.50"), start=1):
+        clock.print_at(sim, _mirrored(raw, side), 1.0, guard)
+        if not guard.triggered:
+            reads = sorted(call.name for call in sim.calls(kind="read"))
+            up_to_trigger = (reads, len(lane.rate_budget._timestamps) - full)
+            assert not sim.calls("cancel_order_by_id") and not sim.calls("submit_order")
+        elif triggered_at is None:
+            triggered_at = raw
+            assert guard.trigger_cause == "STOP_BREACH" and guard.stop == own_stop
+        if n % 2 == 0:
+            assert _budgeted_pass(farm, guards) == [f"{_LIVE_ACCOUNT}:*:READ_DEFERRED"]
+    assert triggered_at == "98.40"
+    assert up_to_trigger == (["get_open_position", "get_order_by_id"], 1)
+    assert sim.inspect_order(limit.id).status is OrderStatus.CANCELED
+    (exit_order,) = sim.calls("submit_order")
+    assert Decimal(str(exit_order.payload["qty"])) == 50 and _position_qty(sim, "NVDA") == 0
+    assert not sim.calls("replace_order_by_id")
+    assert not sim.calls("close_position") and not sim.calls("close_all_positions")
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_own_replace_fill_event_after_a_warm_rebuild_triggers_on_the_next_print(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str
+) -> None:
+    # Round 3's confirmed window, rebuilt warm: the guard's own replace of the owner's stop is
+    # confirmed at 100.10, and the rebuilt guard keeps that replace's id. Prints 1 s apart: 100.05
+    # fills the successor and its fill event reaches the guard; the coverage pass comes 2 s after
+    # the fill print. The rest triggers on the next print, 100.04, at the successor's price (the
+    # guard's own, as on main); one exit for 50; no replace looser than the order it moves.
+    clock, sim, farm, guard = _rebuilt_in_the_own_replace_window(
+        tmp_path, monkeypatch, side, "confirmed", "warm_reconcile"
+    )
+    own = guard.child
+    own_stop = _mirrored("100.10", side)
+    assert str(own.id) == guard.own_replace_id and Decimal(str(own.stop_price)) == own_stop
+    clock.print_at(sim, _mirrored("100.05", side), 1.0, guard)
+    assert _position_qty(sim, "NVDA") == (50 if side == "LONG" else -50)
+    _fill_event(guard, own)
+    clock.print_at(sim, _mirrored("100.04", side), 1.0, guard)
+    assert guard.triggered and guard.stop == own_stop
+    clock.advance(sim, 1.0)
+    _budgeted_pass(farm, {"NVDA": guard})
+    clock.print_at(sim, _mirrored("100.03", side), 0.0, guard)
+    clock.print_at(sim, _mirrored("100.02", side), 1.0, guard)
+    (exit_order,) = sim.calls("submit_order")
+    assert Decimal(str(exit_order.payload["qty"])) == 50 and _position_qty(sim, "NVDA") == 0
+    _assert_no_looser_replace(sim, side)
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize(
+    "row", ["stop_limit_not_marketable", "off_hours", "own_replace_before_its_fill"]
+)
+def test_stop_working_through_the_print_costs_no_read_however_long(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: str, side: str
+) -> None:
+    # The stop the guard tracks keeps working while the print stays through its price, and it
+    # does not fill: an owner stop-limit for 50 that the gap triggered but whose limit is not
+    # marketable (C2); the owner's stop for 50 outside regular hours, where it does not trigger;
+    # K2's successor before the broker fills it. No fill event, so no read: with the pacer down
+    # to its exit reserve and a coverage pass every 2 s, the guard has read nothing from the
+    # broker and spent nothing from the exit reserve after 5 prints, and still none after 20.
+    long = side == "LONG"
+    clock = _PrintClock(monkeypatch)
+    session = "RTH"
+    if row == "own_replace_before_its_fill":
+        sim, farm, guard = _own_replace_layout(tmp_path, side, "owner_part")
+        for raw in ("100.10", "100.20", "100.30", "100.30", "100.30", "100.30"):
+            clock.print_at(sim, _mirrored(raw, side), 1.5, guard)
+        assert guard.stop == _mirrored("100.10", side) == Decimal(str(guard.child.stop_price))
+        sim.auto_fill = False  # the broker has not filled it yet
+        through = _mirrored("100.05", side)
+    else:
+        if row == "stop_limit_not_marketable":
+            sim = _live_sim(session="RTH")
+            sim.set_price("NVDA", "100")
+            sim.open_position("NVDA", 100 if long else -100, "100")
+            sim.submit_order(
+                StopLimitOrderRequest(
+                    symbol="NVDA",
+                    qty=50,
+                    side=OrderSide.SELL if long else OrderSide.BUY,
+                    time_in_force=TimeInForce.GTC,
+                    stop_price=float(_mirrored("99.90", side)),
+                    limit_price=float(_mirrored("99.80", side)),
+                )
+            )
+            sim.submit_order(_owner_limit(side, 50))
+            farm, _lane = _live_farm(tmp_path, sim)
+            execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+            sim.set_price("NVDA", _mirrored("100.05", side))
+        else:
+            sim, farm, _adopted, _owner, _limit = _scale_out_adopted(tmp_path, side)
+        guard = execution.restore_guards(farm, _broker_positions(sim))["NVDA"]
+        if row == "off_hours":
+            session = "AFTER_HOURS"
+            sim.set_session("AFTER_HOURS")
+            through = _mirrored("99.80", side)
+        else:
+            through = _mirrored("99.70", side)  # triggers the stop; its limit is not marketable
+    tracked = guard.child
+    lane = farm.lanes[_LIVE_ACCOUNT]
+    held = _position_qty(sim, "NVDA")
+    full = _spend_to_the_exit_reserve(lane)
+    sim.reset_call_log()
+    spent: list[tuple[int, int]] = []
+    for n in range(1, 21):
+        clock.advance(sim, 1.0)
+        sim.set_price("NVDA", through)
+        _tick(guard, through, session)
+        if n % 2 == 0:
+            assert _budgeted_pass(farm, {"NVDA": guard}, session) == [
+                f"{_LIVE_ACCOUNT}:*:READ_DEFERRED"
+            ]
+        if n in (5, 20):
+            spent.append((len(sim.calls(kind="read")), len(lane.rate_budget._timestamps) - full))
+    assert spent == [(0, 0), (0, 0)]
+    working = sim.inspect_order(tracked.id)
+    assert working.status in (OrderStatus.NEW, OrderStatus.ACCEPTED)
+    assert Decimal(str(working.stop_price)) == Decimal(str(tracked.stop_price))
+    assert (
+        (through < Decimal(str(working.stop_price)))
+        if long
+        else (through > Decimal(str(working.stop_price)))
+    )
+    assert _position_qty(sim, "NVDA") == held
+    assert not sim.calls(kind="mutating")
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("prints", ["stream", "rest_poll"])
+def test_supervisor_hands_the_fill_event_to_the_guard_with_the_reads_spent(
+    tmp_path: Path, prints: str, side: str
+) -> None:
+    # Sequence (a) in the supervisor itself, restarted onto the journal of the adoption, with the
+    # lane's pacer down to its exit reserve: the stop-coverage pass that the fill forces is
+    # deferred. The trade-update stream reports the fill of the owner's stop with its order id.
+    # The next print reads that stop once, whether it comes from the stream (in the same step,
+    # before the loop's next tick) or from the REST poll (inside the tick): the rest triggers on
+    # the first print through the guard's own stop, 98.40, and the exit ladder cancels the
+    # owner's limit (Item #85). No replace is ever sent.
+    root = tmp_path / prints
+    manifest_dir = root / "live" / "manifests"
+    manifest_dir.mkdir(parents=True)
+    sim, farm, _adopted, owner, limit = _scale_out_adopted(manifest_dir, side)
+    own_stop = _journal_stop(farm.lanes[_LIVE_ACCOUNT])
+    rest = _LatestTrades()
+    seen: dict[str, Any] = {"triggered_at": None, "driven": None}
+
+    def note(ctx: SimpleNamespace) -> None:
+        # The state after the last print: the stream's in this step, the REST poll's last tick.
+        guard = ctx.guards["NVDA"]
+        if not guard.triggered:
+            seen["reads_up_to_trigger"] = sorted(call.name for call in sim.calls(kind="read"))
+        elif seen["triggered_at"] is None:
+            seen["triggered_at"] = seen["driven"]
+            seen["stop_at_trigger"] = guard.stop
+
+    def trade(ctx: SimpleNamespace, raw: str) -> None:
+        price = _mirrored(raw, side)
+        sim.set_price("NVDA", price)
+        ctx.guards["NVDA"].last_exit_check = 0.0  # each print may take the exit ladder's step
+        seen["driven"] = raw
+        if prints == "stream":
+            ctx.sip.deliver("NVDA", price)
+            note(ctx)
+        else:
+            rest.latest["NVDA"] = SimpleNamespace(price=float(price), timestamp=datetime.now(UTC))
+
+    def fill_event(ctx: SimpleNamespace) -> None:
+        update = SimpleNamespace(event="fill", order=SimpleNamespace(id=owner.id, symbol="NVDA"))
+        asyncio.run(ctx.drive.trade_updates.handler(update))
+
+    def gap(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        assert str(guard.child.id) == str(owner.id) and guard.stop == own_stop
+        _spend_to_the_exit_reserve(ctx.farm.lanes[_LIVE_ACCOUNT])
+        sim.reset_call_log()
+        trade(ctx, "99.85")  # fills the owner's stop
+        if prints == "stream":
+            fill_event(ctx)
+            for raw in ("99.00", "98.40"):
+                trade(ctx, raw)
+
+    script: dict[int, Callable[[SimpleNamespace], Any]]
+    if prints == "stream":
+        script = {
+            1: gap,
+            2: lambda ctx: trade(ctx, "98.00"),
+            3: lambda ctx: trade(ctx, "97.50"),
+        }
+    else:
+
+        def after_tick(raw: str | None) -> Callable[[SimpleNamespace], Any]:
+            def step(ctx: SimpleNamespace) -> None:
+                note(ctx)
+                if raw is not None:
+                    trade(ctx, raw)
+
+            return step
+
+        def event_then(ctx: SimpleNamespace) -> None:
+            note(ctx)
+            fill_event(ctx)
+            trade(ctx, "99.00")
+
+        script = {
+            1: gap,
+            2: event_then,
+            3: after_tick("98.40"),
+            4: after_tick("98.00"),
+            5: after_tick("97.50"),
+            6: after_tick(None),
+        }
+    run = _run_p3_supervisor(
+        root,
+        sim,
+        session="RTH",
+        ticks=len(script) + 1,
+        script=script,
+        data_client=rest,
+        trade_updates=True,
+        cadence=3600.0,
+        constants=(
+            {"GUARD_PRICE_REST_FALLBACK_SECS": 0.0, "GUARD_REST_POLL_SECS": 0.0}
+            if prints == "rest_poll"
+            else None
+        ),
+    )
+    guard = run.ctx.guards["NVDA"]
+    assert seen["triggered_at"] == "98.40" and seen["stop_at_trigger"] == own_stop
+    assert guard.trigger_cause == "STOP_BREACH"
+    assert seen["reads_up_to_trigger"] == ["get_open_position", "get_order_by_id"]
+    assert run.farm.lanes[_LIVE_ACCOUNT].counters.get("reads_deferred_total", 0) > 0
+    assert sim.inspect_order(limit.id).status is OrderStatus.CANCELED
+    assert not sim.calls("replace_order_by_id")
+    assert not sim.calls("close_position") and not sim.calls("close_all_positions")
+
+
 def test_adoption_isolation_and_native_stop_upgrade(tmp_path: Path) -> None:
     # 1. Eligibility and isolation. Only US equities with a whole share and a tradable asset
     #    are adopted; the rest is reported. A refused stop costs no other position its guard.
