@@ -6884,17 +6884,29 @@ def test_supervisor_r8_p1_6_confirmed_partial_fill_latches_breach_before_http_50
         sim.set_price("NVDA", px("94.00"))
         sim.fill_partial(stop.id, 20)
         if ordering == "print_first":
+            # R9 P1-7: deliver the SOLE breached print (94/106) BEFORE the partial_fill update,
+            # followed strictly by clear-side recovery prints at 100 (first position read = 500).
             tick("94.00")
-        _emit_r7_trade_update(
-            ctx, "partial_fill", sim.inspect_order(stop.id), position_qty=80 * sign
-        )
-        sim.fail_next("get_open_position", 500, times=1)
-        tick("94.00")
-        out["triggered_after_500"] = guard.triggered
-        # Recovery prints rebound to 100 (clear of 98.50/101.50).
-        sim.auto_fill = True
-        for _ in range(6):
+            _emit_r7_trade_update(
+                ctx, "partial_fill", sim.inspect_order(stop.id), position_qty=80 * sign
+            )
+            sim.fail_next("get_open_position", 500, times=1)
+            sim.auto_fill = True
             tick("100.00")
+            out["triggered_after_500"] = guard.triggered
+            for _ in range(6):
+                tick("100.00")
+        else:
+            _emit_r7_trade_update(
+                ctx, "partial_fill", sim.inspect_order(stop.id), position_qty=80 * sign
+            )
+            sim.fail_next("get_open_position", 500, times=1)
+            tick("94.00")
+            out["triggered_after_500"] = guard.triggered
+            # Recovery prints rebound to 100 (clear of 98.50/101.50).
+            sim.auto_fill = True
+            for _ in range(6):
+                tick("100.00")
         out["stop_end"] = sim.inspect_order(stop.id).status.value
         out["limit_end"] = sim.inspect_order(limit.id).status.value
         out["pos_end"] = _position_qty(sim, "NVDA")
@@ -7017,6 +7029,602 @@ def test_supervisor_r8_p1_7_pooled_managed_restore_keeps_journal_stop_over_parti
 
 def _enum_text_safe(raw: Any) -> str:
     return str(getattr(raw, "value", raw) or "").strip().lower()
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("ordering", ["event_first", "print_first"])
+def test_supervisor_r9_p1_1_warm_timer_rebuild_stale_open_orders_keeps_journal_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    ordering: str,
+) -> None:
+    # R9 P1-1: after C fills and 4 stale A reads occur, the broker-read window reopens and a
+    # second simulated holding triggers a real warm timer rebuild where position truth reports
+    # ±50 while get_orders() still includes stale A ("new", qty=50 at 99.90/100.10). Warm restore
+    # must merge pending fill evidence BEFORE accepting A's price, keeping the journal stop
+    # (98.50/101.50) and leaving the limit open on 99.88/100.12 until real breach (94/106).
+    sign = 1 if side == "LONG" else -1
+
+    def px(raw: str) -> Decimal:
+        return _mirrored(raw, side)
+
+    manifest_dir = tmp_path / "live" / "manifests"
+    manifest_dir.mkdir(parents=True)
+    sim, farm, _adopted, order_a, limit = _scale_out_adopted(manifest_dir, side)
+    own_stop = _journal_stop(farm.lanes[_LIVE_ACCOUNT])
+    out: dict[str, Any] = {}
+    state: dict[str, Any] = {"stale_order_reads": 4, "stale_book": False}
+
+    def tick(ctx: SimpleNamespace, raw: str) -> None:
+        target = px(raw)
+        sim.set_price("NVDA", target)
+        ctx.guards["NVDA"].last_exit_check = 0.0
+        ctx.sip.deliver("NVDA", target)
+
+    def start(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        assert str(guard.child.id) == str(order_a.id)
+        assert guard.stop == own_stop
+        _spend_to_the_exit_reserve(guard.lane)
+        stale_a = sim.inspect_order(order_a.id)
+        order_b = sim.replace_order_by_id(
+            order_a.id, ReplaceOrderRequest(stop_price=float(px("99.92")))
+        )
+        sim.complete_replace(order_a.id)
+        order_c = sim.replace_order_by_id(
+            order_b.id, ReplaceOrderRequest(stop_price=float(px("99.95")))
+        )
+        sim.complete_replace(order_b.id)
+        real_get_order = sim.get_order_by_id
+        real_get_orders = sim.get_orders
+
+        def lag_order(oid: Any, *args: Any, **kwargs: Any) -> Any:
+            if str(oid) == str(order_a.id) and state["stale_order_reads"] > 0:
+                state["stale_order_reads"] -= 1
+                return stale_a
+            return real_get_order(oid, *args, **kwargs)
+
+        def lag_orders(*args: Any, **kwargs: Any) -> Any:
+            orders = list(real_get_orders(*args, **kwargs))
+            if state["stale_book"] and not any(str(o.id) == str(order_a.id) for o in orders):
+                orders.append(stale_a)
+            return orders
+
+        monkeypatch.setattr(sim, "get_order_by_id", lag_order)
+        monkeypatch.setattr(sim, "get_orders", lag_orders)
+        sim.reset_call_log()
+        sim.set_price("NVDA", px("99.85"))
+        if ordering == "print_first":
+            tick(ctx, "99.85")
+        _emit_r7_trade_update(ctx, "fill", sim.inspect_order(order_c.id), position_qty=50 * sign)
+        for _ in range(4):
+            tick(ctx, "99.85")
+        assert state["stale_order_reads"] == 0
+        # Reopen ordinary read budget and open a second symbol (AAPL) to force a warm timer
+        # rebuild while get_orders() still reports stale A ("new", qty=50 at 99.90/100.10).
+        guard.lane.rate_budget._timestamps.clear()
+        sim.set_price("AAPL", "100.00")
+        sim.open_position("AAPL", 10 * sign, "100.00")
+        sim.set_price("NVDA", px("100.05"))
+        state["stale_book"] = True
+
+    def after_rebuild(ctx: SimpleNamespace) -> None:
+        # Restore truthful reads after the timer warm rebuild completed.
+        state["stale_book"] = False
+        guard = ctx.guards["NVDA"]
+        out["aapl_adopted"] = "AAPL" in ctx.guards
+        out["stop_after_rebuild"] = guard.stop
+        # Clear-side print at 99.88/100.12 (clear of 98.50/101.50) must NOT liquidate!
+        sim.reset_call_log()
+        tick(ctx, "99.88")
+        tick(ctx, "99.88")
+        out["stop_after_clear"] = guard.stop
+        out["triggered_after_clear"] = guard.triggered
+        out["limit_after_clear"] = sim.inspect_order(limit.id).status.value
+        out["pos_after_clear"] = _position_qty(sim, "NVDA")
+        out["clear_mutations"] = len(sim.calls(kind="mutating"))
+
+    def breach_exit(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        for _ in range(7):
+            tick(ctx, "94.00")
+        out["triggered_end"] = guard.triggered
+        out["limit_end"] = sim.inspect_order(limit.id).status.value
+        out["pos_end"] = _position_qty(sim, "NVDA")
+        out["exits"] = [
+            Decimal(str(c.payload["qty"]))
+            for c in sim.calls("submit_order")
+            if c.payload.get("symbol") == "NVDA"
+        ]
+
+    _run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=5,
+        cadence=0,
+        trade_updates=True,
+        script={1: start, 3: after_rebuild, 4: breach_exit},
+    )
+    assert out["aapl_adopted"] is True
+    assert out["stop_after_rebuild"] == own_stop
+    assert out["stop_after_clear"] == own_stop
+    assert out["triggered_after_clear"] is False
+    assert out["limit_after_clear"] == "new"
+    assert out["pos_after_clear"] == 50 * sign
+    assert out["clear_mutations"] == 0
+    assert out["triggered_end"] is True
+    assert out["limit_end"] == "canceled"
+    assert out["pos_end"] == 0 and out["exits"] == [Decimal("50")]
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("ordering", ["event_first", "print_first"])
+def test_supervisor_r9_p1_2_last_read_rest_promotion_cancels_limit_on_first_breach(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    ordering: str,
+) -> None:
+    # R9 P1-2: withhold A -> B, return stale A 3 times, reach C on read 4 with C cached "new"
+    # twice. On the VERY FIRST 94/106 breach callback, after broker_cancel(C) gets HTTP 422 and
+    # fetch() confirms C is terminal, _run_exit_ladder must continue immediately to cancel the
+    # 50-share scale-out limit in that same first-breach callback.
+    sign = 1 if side == "LONG" else -1
+
+    def px(raw: str) -> Decimal:
+        return _mirrored(raw, side)
+
+    manifest_dir = tmp_path / "live" / "manifests"
+    manifest_dir.mkdir(parents=True)
+    sim, _farm, _adopted, order_a, limit = _scale_out_adopted(manifest_dir, side)
+    out: dict[str, Any] = {}
+
+    def drive(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        assert str(guard.child.id) == str(order_a.id)
+        _spend_to_the_exit_reserve(guard.lane)
+        stale_a = sim.inspect_order(order_a.id)
+        order_b = sim.replace_order_by_id(
+            order_a.id, ReplaceOrderRequest(stop_price=float(px("99.92")))
+        )
+        sim.complete_replace(order_a.id)
+        order_c = sim.replace_order_by_id(
+            order_b.id, ReplaceOrderRequest(stop_price=float(px("99.95")))
+        )
+        sim.complete_replace(order_b.id)
+        stale_c = sim.inspect_order(order_c.id)
+        real_get = sim.get_order_by_id
+        stale_a_left = [3]
+        stale_c_left = [2]
+
+        def flaky_get(oid: Any, *args: Any, **kwargs: Any) -> Any:
+            if str(oid) == str(order_a.id) and stale_a_left[0] > 0:
+                stale_a_left[0] -= 1
+                return stale_a
+            if str(oid) == str(order_c.id) and stale_c_left[0] > 0:
+                stale_c_left[0] -= 1
+                return stale_c
+            return real_get(oid, *args, **kwargs)
+
+        monkeypatch.setattr(sim, "get_order_by_id", flaky_get)
+        sim.reset_call_log()
+
+        def tick(raw: str) -> None:
+            target = px(raw)
+            sim.set_price("NVDA", target)
+            guard.last_exit_check = 0.0
+            ctx.sip.deliver("NVDA", target)
+
+        sim.set_price("NVDA", px("99.85"))
+        if ordering == "print_first":
+            tick("99.85")
+        _emit_r7_trade_update(ctx, "fill", sim.inspect_order(order_c.id), position_qty=50 * sign)
+        for _ in range(4):
+            tick("99.85")
+        assert guard.child_fill_event_confirmed_chain is True
+        # FIRST breach print must both latch AND cancel the scale-out limit in this same callback!
+        tick("94.00")
+        out["breach_1_triggered"] = guard.triggered
+        out["breach_1_limit"] = sim.inspect_order(limit.id).status.value
+        for _ in range(6):
+            tick("94.00")
+        out["pos_end"] = _position_qty(sim, "NVDA")
+        out["exits"] = [Decimal(str(c.payload["qty"])) for c in sim.calls("submit_order")]
+
+    _run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=2,
+        cadence=3600.0,
+        trade_updates=True,
+        script={1: drive},
+    )
+    assert out["breach_1_triggered"] is True
+    assert out["breach_1_limit"] == "canceled"
+    assert out["pos_end"] == 0 and out["exits"] == [Decimal("50")]
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("ordering", ["event_first", "print_first"])
+def test_supervisor_r9_p1_3_partial_then_terminal_enriched_zero_replay_stays_flat_zero_reads(
+    tmp_path: Path,
+    side: str,
+    ordering: str,
+) -> None:
+    # R9 P1-3: fill 20/100 reporting position_qty=±80, then fill remaining 80/100 delivering the
+    # terminal execution UUID WITHOUT position_qty, followed by replay of the SAME terminal UUID
+    # enriched with position_qty=0 before the next callback. The guard must NOT retain 80, must
+    # stay triggered=False, and must spend 0 reserve slots and 0 REST reads across breach prints.
+    sign = 1 if side == "LONG" else -1
+
+    def px(raw: str) -> Decimal:
+        return _mirrored(raw, side)
+
+    manifest_dir = tmp_path / "live" / "manifests"
+    manifest_dir.mkdir(parents=True)
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 100 * sign, "100")
+    stop = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=100))
+    farm, _lane = _live_farm(manifest_dir, sim)
+    execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    sim.set_price("NVDA", px("100.05"))
+    out: dict[str, Any] = {}
+
+    def drive(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        lane = guard.lane
+        assert str(guard.child.id) == str(stop.id)
+        initial_used = _spend_to_the_exit_reserve(lane)
+        sim.reset_call_log()
+
+        def tick(raw: str) -> None:
+            target = px(raw)
+            sim.set_price("NVDA", target)
+            guard.last_exit_check = 0.0
+            ctx.sip.deliver("NVDA", target)
+
+        sim.auto_fill = False
+        sim.set_price("NVDA", px("99.85"))
+        sim.fill_partial(stop.id, 20)
+        partial_snap = sim.inspect_order(stop.id)
+        sim.fill(stop.id)
+        terminal_snap = sim.inspect_order(stop.id)
+        assert _position_qty(sim, "NVDA") == 0
+        if ordering == "print_first":
+            tick("99.85")
+        exec_partial = str(uuid4())
+        exec_terminal = str(uuid4())
+        _emit_r7_trade_update(
+            ctx, "partial_fill", partial_snap, position_qty=80 * sign, execution_id=exec_partial
+        )
+        _emit_r7_trade_update(
+            ctx, "fill", terminal_snap, position_qty=None, execution_id=exec_terminal
+        )
+        _emit_r7_trade_update(
+            ctx, "fill", terminal_snap, position_qty=0, execution_id=exec_terminal
+        )
+        for _ in range(7):
+            tick("94.00")
+        out["triggered"] = guard.triggered
+        out["slots"] = len(lane.rate_budget._timestamps) - initial_used
+        out["reads"] = len(sim.calls(kind="read"))
+        out["mutations"] = len(sim.calls(kind="mutating"))
+        out["pos_end"] = _position_qty(sim, "NVDA")
+
+    _run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=2,
+        cadence=3600.0,
+        trade_updates=True,
+        script={1: drive},
+    )
+    assert out["triggered"] is False
+    assert out["slots"] == 0
+    assert out["reads"] == 0
+    assert out["mutations"] == 0
+    assert out["pos_end"] == 0
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("ordering", ["event_first", "print_first"])
+@pytest.mark.parametrize("book_also_lags_once", [False, True])
+def test_supervisor_r9_p1_4_stale_c_on_first_breach_after_cap_still_reconciles_and_exits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    ordering: str,
+    book_also_lags_once: bool,
+) -> None:
+    # R9 P1-4: after 8 distinct historical 1-share fills exhaust the 6-read clear-side cap and an
+    # unlinked C fill arrives (A -> B dropped), the first breach follows A -> B -> C with one
+    # stale "new" C response (with either a fresh or also once-lagging open-order book). The guard
+    # must inspect the open book for reached successor C and carry/promote C so it cancels the
+    # limit and flattens ±50 cleanly.
+    sign = 1 if side == "LONG" else -1
+
+    def px(raw: str) -> Decimal:
+        return _mirrored(raw, side)
+
+    manifest_dir = tmp_path / "live" / "manifests"
+    manifest_dir.mkdir(parents=True)
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 2 * sign, "100")
+    hist = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=1))
+    sim.fill(hist.id)
+    old_snapshot = sim.inspect_order(hist.id)
+    sim.open_position("NVDA", -sign, "100")
+
+    sim.open_position("NVDA", 100 * sign, "100")
+    order_a = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=50))
+    limit = sim.submit_order(_owner_limit(side, 50))
+    farm, _lane = _live_farm(manifest_dir, sim)
+    execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    sim.set_price("NVDA", px("100.05"))
+    out: dict[str, Any] = {}
+
+    def drive(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        assert str(guard.child.id) == str(order_a.id)
+        _spend_to_the_exit_reserve(guard.lane)
+        sim.reset_call_log()
+
+        def tick(raw: str) -> None:
+            target = px(raw)
+            sim.set_price("NVDA", target)
+            guard.last_exit_check = 0.0
+            ctx.sip.deliver("NVDA", target)
+
+        for idx in range(8):
+            fake_old = old_snapshot.model_copy(update={"id": uuid4()})
+            _emit_r7_trade_update(
+                ctx, "fill", fake_old, position_qty=sign, execution_id=f"r9-p14-{idx}"
+            )
+            tick("100.00")
+
+        order_b = sim.replace_order_by_id(
+            order_a.id, ReplaceOrderRequest(stop_price=float(px("99.92")))
+        )
+        sim.complete_replace(order_a.id)
+        order_c = sim.replace_order_by_id(
+            order_b.id, ReplaceOrderRequest(stop_price=float(px("99.95")))
+        )
+        sim.complete_replace(order_b.id)
+        stale_c = sim.inspect_order(order_c.id)
+        real_get = sim.get_order_by_id
+        real_orders = sim.get_orders
+        stale_c_left = [1]
+        stale_book_left = [1 if book_also_lags_once else 0]
+
+        def lag_c(oid: Any, *args: Any, **kwargs: Any) -> Any:
+            if str(oid) == str(order_c.id) and stale_c_left[0] > 0:
+                stale_c_left[0] -= 1
+                return stale_c
+            return real_get(oid, *args, **kwargs)
+
+        def lag_book(*args: Any, **kwargs: Any) -> Any:
+            orders = list(real_orders(*args, **kwargs))
+            if stale_book_left[0] > 0:
+                stale_book_left[0] -= 1
+                if not any(str(o.id) == str(order_c.id) for o in orders):
+                    orders.append(stale_c)
+            return orders
+
+        monkeypatch.setattr(sim, "get_order_by_id", lag_c)
+        monkeypatch.setattr(sim, "get_orders", lag_book)
+        sim.reset_call_log()
+        sim.set_price("NVDA", px("99.85"))
+        if ordering == "print_first":
+            tick("99.85")
+        _emit_r7_trade_update(ctx, "fill", sim.inspect_order(order_c.id), position_qty=50 * sign)
+        tick("99.85")
+        for _ in range(8):
+            tick("94.00")
+        out["triggered"] = guard.triggered
+        out["limit_end"] = sim.inspect_order(limit.id).status.value
+        out["pos_end"] = _position_qty(sim, "NVDA")
+        out["exits"] = [Decimal(str(c.payload["qty"])) for c in sim.calls("submit_order")]
+
+    _run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=2,
+        cadence=3600.0,
+        trade_updates=True,
+        script={1: drive},
+    )
+    assert out["triggered"] is True
+    assert out["limit_end"] == "canceled"
+    assert out["pos_end"] == 0 and out["exits"] == [Decimal("50")]
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("ordering", ["event_first", "print_first"])
+def test_supervisor_r9_p1_5_two_breach_http_500s_do_not_exhaust_breach_probe(
+    tmp_path: Path,
+    side: str,
+    ordering: str,
+) -> None:
+    # R9 P1-5: after 8 distinct historical fills exhaust the 6-read clear-side cap and unlinked C
+    # fills, failing the first TWO breach-time get_open_position calls with HTTP 500 must NOT
+    # exhaust the breach probe; healthy REST on subsequent breached prints must reconcile, cancel
+    # the limit, and flatten ±50 cleanly.
+    sign = 1 if side == "LONG" else -1
+
+    def px(raw: str) -> Decimal:
+        return _mirrored(raw, side)
+
+    manifest_dir = tmp_path / "live" / "manifests"
+    manifest_dir.mkdir(parents=True)
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 2 * sign, "100")
+    hist = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=1))
+    sim.fill(hist.id)
+    old_snapshot = sim.inspect_order(hist.id)
+    sim.open_position("NVDA", -sign, "100")
+
+    sim.open_position("NVDA", 100 * sign, "100")
+    order_a = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=50))
+    limit = sim.submit_order(_owner_limit(side, 50))
+    farm, _lane = _live_farm(manifest_dir, sim)
+    execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    sim.set_price("NVDA", px("100.05"))
+    out: dict[str, Any] = {}
+
+    def drive(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        assert str(guard.child.id) == str(order_a.id)
+        _spend_to_the_exit_reserve(guard.lane)
+        sim.reset_call_log()
+
+        def tick(raw: str) -> None:
+            target = px(raw)
+            sim.set_price("NVDA", target)
+            guard.last_exit_check = 0.0
+            ctx.sip.deliver("NVDA", target)
+
+        for idx in range(8):
+            fake_old = old_snapshot.model_copy(update={"id": uuid4()})
+            _emit_r7_trade_update(
+                ctx, "fill", fake_old, position_qty=sign, execution_id=f"r9-p15-{idx}"
+            )
+            tick("100.00")
+
+        order_b = sim.replace_order_by_id(
+            order_a.id, ReplaceOrderRequest(stop_price=float(px("99.92")))
+        )
+        sim.complete_replace(order_a.id)
+        order_c = sim.replace_order_by_id(
+            order_b.id, ReplaceOrderRequest(stop_price=float(px("99.95")))
+        )
+        sim.complete_replace(order_b.id)
+        sim.reset_call_log()
+        sim.set_price("NVDA", px("99.85"))
+        if ordering == "print_first":
+            tick("99.85")
+        _emit_r7_trade_update(ctx, "fill", sim.inspect_order(order_c.id), position_qty=50 * sign)
+        tick("99.85")
+        sim.fail_next("get_open_position", 500, times=2)
+        for _ in range(8):
+            tick("94.00")
+        out["triggered"] = guard.triggered
+        out["limit_end"] = sim.inspect_order(limit.id).status.value
+        out["pos_end"] = _position_qty(sim, "NVDA")
+        out["exits"] = [Decimal(str(c.payload["qty"])) for c in sim.calls("submit_order")]
+
+    _run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=2,
+        cadence=3600.0,
+        trade_updates=True,
+        script={1: drive},
+    )
+    assert out["triggered"] is True
+    assert out["limit_end"] == "canceled"
+    assert out["pos_end"] == 0 and out["exits"] == [Decimal("50")]
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("ordering", ["event_first", "print_first"])
+def test_supervisor_r9_p1_6_historical_fills_at_breach_preserve_final_exit_slots(
+    tmp_path: Path,
+    side: str,
+    ordering: str,
+) -> None:
+    # R9 P1-6: starting with 6/100 exit-reserve slots remaining, delivering 8 distinct historical
+    # 1-share fills at 100 followed by 8 MORE distinct historical fills AT breached price 94/106
+    # while the tracked 50-share stop still works must consume 0 of the final 6 slots, leaving
+    # full capacity for the subsequent real tracked stop fill to cancel the limit and flatten ±50.
+    sign = 1 if side == "LONG" else -1
+
+    def px(raw: str) -> Decimal:
+        return _mirrored(raw, side)
+
+    manifest_dir = tmp_path / "live" / "manifests"
+    manifest_dir.mkdir(parents=True)
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 2 * sign, "100")
+    hist = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=1))
+    sim.fill(hist.id)
+    old_snapshot = sim.inspect_order(hist.id)
+    sim.open_position("NVDA", -sign, "100")
+
+    sim.open_position("NVDA", 100 * sign, "100")
+    real_stop = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=50))
+    limit = sim.submit_order(_owner_limit(side, 50))
+    farm, _lane = _live_farm(manifest_dir, sim)
+    execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    sim.set_price("NVDA", px("100.05"))
+    out: dict[str, Any] = {}
+
+    def drive(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        lane = guard.lane
+        assert str(guard.child.id) == str(real_stop.id)
+        _spend_to_the_exit_reserve(lane)
+        for _ in range(94):
+            assert lane.rate_budget.try_consume(time.time(), is_exit=True)
+        used_before_hist = len(lane.rate_budget._timestamps)
+        sim.reset_call_log()
+
+        def tick(raw: str) -> None:
+            target = px(raw)
+            sim.set_price("NVDA", target)
+            guard.last_exit_check = 0.0
+            ctx.sip.deliver("NVDA", target)
+
+        for idx in range(8):
+            fake_old = old_snapshot.model_copy(update={"id": uuid4()})
+            _emit_r7_trade_update(
+                ctx, "fill", fake_old, position_qty=sign, execution_id=f"r9-p16-clear-{idx}"
+            )
+            tick("100.00")
+        # Pause auto_fill so the tracked stop stays working while historical fills arrive at 94/106.
+        sim.auto_fill = False
+        for idx in range(8):
+            fake_old = old_snapshot.model_copy(update={"id": uuid4()})
+            _emit_r7_trade_update(
+                ctx, "fill", fake_old, position_qty=sign, execution_id=f"r9-p16-breach-{idx}"
+            )
+            tick("94.00")
+        out["hist_slots_spent"] = len(lane.rate_budget._timestamps) - used_before_hist
+        # Now the real tracked 50-share stop fills and breaches.
+        sim.auto_fill = True
+        sim.fill(real_stop.id)
+        if ordering == "print_first":
+            tick("94.00")
+        _emit_r7_trade_update(ctx, "fill", sim.inspect_order(real_stop.id), position_qty=50 * sign)
+        for _ in range(8):
+            tick("94.00")
+        out["triggered"] = guard.triggered
+        out["limit_end"] = sim.inspect_order(limit.id).status.value
+        out["pos_end"] = _position_qty(sim, "NVDA")
+        out["exits"] = [Decimal(str(c.payload["qty"])) for c in sim.calls("submit_order")]
+
+    _run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=2,
+        cadence=3600.0,
+        trade_updates=True,
+        script={1: drive},
+    )
+    assert out["hist_slots_spent"] == 0
+    assert out["triggered"] is True
+    assert out["limit_end"] == "canceled"
+    assert out["pos_end"] == 0 and out["exits"] == [Decimal("50")]
 
 
 def test_adoption_isolation_and_native_stop_upgrade(tmp_path: Path) -> None:

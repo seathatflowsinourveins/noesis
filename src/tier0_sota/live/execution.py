@@ -1329,7 +1329,9 @@ _FILL_EVENT_MAX_RETRIES = 4
 _FALLBACK_FILL_UNCONFIRMED_MAX_RETRIES = 2
 _FALLBACK_FILL_MAX_UNRESOLVED_READS_PER_GUARD = 6
 _SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS = 10
+_BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS = 6
 _BREACH_UNRESOLVED_FILL_MAX_CHECKS = 2
+_BREACH_RECONCILE_CANDIDATE_LIMIT = 64
 _FALLBACK_FILL_SEEN_KEYS_LIMIT = 256
 _PENDING_UNLINKED_FILL_CACHE_LIMIT = 512
 _ORDER_REPLACEMENT_CACHE_LIMIT = 2048
@@ -1425,7 +1427,15 @@ class Guard:
     child_fill_event_confirmed_chain: bool = True
     fallback_fill_unresolved_reads: int = 0
     breach_reconcile_unlinked_child_id: str | None = None
+    breach_reconcile_verified_child_id: str | None = None
+    breach_reconcile_checked_child_id: str | None = None
     breach_reconcile_attempts: int = 0
+    breach_reconcile_candidate_sources: dict[
+        str, tuple[str, bool, Decimal | None, Decimal | None]
+    ] = field(default_factory=dict)
+    deferred_breach_child_id: str | None = None
+    deferred_breach_ts: datetime | None = None
+    deferred_breach_price: Decimal | None = None
     seen_fallback_fill_keys: dict[tuple[str, ...], None] = field(default_factory=dict)
     observed_position_qty: Decimal | None = None
     position_grew_since_fetch: bool = False
@@ -2592,6 +2602,81 @@ class Guard:
         if not keep_breach_check:
             self.breach_reconcile_unlinked_child_id = None
             self.breach_reconcile_attempts = 0
+            self.deferred_breach_child_id = None
+            self.deferred_breach_ts = None
+            self.deferred_breach_price = None
+
+    def _record_breach_candidate_source(
+        self,
+        *,
+        order_id: str,
+        replaces: str,
+        terminal: bool,
+        post_qty: Decimal | None,
+        post_remaining: Decimal | None,
+    ) -> None:
+        if not order_id:
+            return
+        prev = self.breach_reconcile_candidate_sources.pop(order_id, None)
+        if prev is not None:
+            prev_rep, prev_term, prev_qty, prev_rem = prev
+            replaces = replaces or prev_rep
+            if prev_term and not terminal:
+                terminal = True
+                post_qty = prev_qty if prev_qty is not None else post_qty
+                post_remaining = Decimal("0")
+            elif prev_term and terminal:
+                post_qty = prev_qty if prev_qty is not None else post_qty
+                post_remaining = Decimal("0")
+            elif terminal:
+                post_remaining = Decimal("0")
+            else:
+                if post_remaining is None:
+                    post_remaining = prev_rem
+                elif prev_rem is not None:
+                    post_remaining = min(prev_rem, post_remaining)
+                if post_qty is None:
+                    post_qty = prev_qty
+        self.breach_reconcile_candidate_sources[order_id] = (
+            replaces,
+            terminal,
+            post_qty,
+            Decimal("0") if terminal else post_remaining,
+        )
+        while len(self.breach_reconcile_candidate_sources) > _BREACH_RECONCILE_CANDIDATE_LIMIT:
+            self.breach_reconcile_candidate_sources.pop(
+                next(iter(self.breach_reconcile_candidate_sources))
+            )
+
+    def _promote_breach_candidate_if_matched(self, cur_child_id: str) -> bool:
+        """Promote a REST-reached successor to confirmed fill if it matches a recorded candidate."""
+        if not cur_child_id:
+            return False
+        matched_oid = ""
+        matched_meta: tuple[str, bool, Decimal | None, Decimal | None] | None = None
+        if cur_child_id in self.breach_reconcile_candidate_sources:
+            matched_oid = cur_child_id
+            matched_meta = self.breach_reconcile_candidate_sources[cur_child_id]
+        else:
+            for cand_oid, meta in self.breach_reconcile_candidate_sources.items():
+                if meta[0] and meta[0] == cur_child_id:
+                    matched_oid = cand_oid
+                    matched_meta = meta
+                    break
+        if matched_meta is None:
+            return False
+        replaces_id, terminal, post_qty, post_remaining = matched_meta
+        self._record_child_fill_event(
+            child_id=cur_child_id,
+            terminal=terminal,
+            confirmed_chain=True,
+            post_qty=post_qty,
+            post_remaining=post_remaining,
+            source_order_id=matched_oid,
+            replaces_order_id=replaces_id,
+            chain_depth=0 if matched_oid == cur_child_id else 1,
+        )
+        return True
 
     def _fill_event_max_attempts(self) -> int:
         if self.child_fill_event_confirmed_chain or self.child_fill_event_position_dropped:
@@ -2698,12 +2783,14 @@ class Guard:
                     self.child_fill_event_filled_qty = order_filled_qty
                 return
             if terminal:
+                # R9 P1-3: Advancing to a new terminal execution must clear the prior partial
+                # execution's position_qty when the terminal update omits it, so a subsequent
+                # enriched replay of that terminal execution UUID populates the terminal value
+                # (including confirmed 0) instead of being shadowed by the earlier partial fill.
                 self.child_fill_event_terminal = True
                 self.child_fill_event_post_remaining = Decimal("0")
-                if post_qty is not None:
-                    self.child_fill_event_post_qty = post_qty
-                if execution_id:
-                    self.child_fill_event_execution_id = execution_id
+                self.child_fill_event_post_qty = post_qty
+                self.child_fill_event_execution_id = execution_id or None
                 if event_ts is not None:
                     self.child_fill_event_ts = event_ts
                 if order_filled_qty is not None:
@@ -2749,10 +2836,11 @@ class Guard:
             ):
                 self.child_fill_event_post_remaining = post_remaining
                 progressed = True
-            if post_qty is not None and (progressed or self.child_fill_event_post_qty is None):
+            if progressed:
                 self.child_fill_event_post_qty = post_qty
-            if execution_id and progressed:
-                self.child_fill_event_execution_id = execution_id
+                self.child_fill_event_execution_id = execution_id or None
+            elif post_qty is not None and self.child_fill_event_post_qty is None:
+                self.child_fill_event_post_qty = post_qty
             if event_ts is not None and (
                 self.child_fill_event_ts is None or event_ts > self.child_fill_event_ts
             ):
@@ -3023,20 +3111,35 @@ class Guard:
             if self.observed_position_qty is not None
             else pre_recorded
         )
+        retained_breach = bool(
+            self.deferred_breach_child_id is not None
+            and self.child is not None
+            and str(getattr(self.child, "id", "") or "") == self.deferred_breach_child_id
+        )
         if (
             not self.triggered
-            and breached_pre
+            and (breached_pre or retained_breach)
             and self._confirmed_uncovered_fill_pending(pre_effective_whole)
         ):
-            # R8 P1-6: Latch a breached guard from confirmed fill position/remaining evidence
-            # BEFORE any fallible broker refresh so a transient HTTP 500 on the sole breached
-            # print cannot lose the trigger before subsequent recovery prints arrive.
+            # R8 P1-6 / R9 P1-7: Latch a breached (or deferred-breach) guard from confirmed fill
+            # position/remaining evidence BEFORE any fallible broker refresh so a transient HTTP
+            # 500 on the sole breached print or first recovery read cannot lose the trigger.
+            latch_px = (
+                price
+                if breached_pre
+                else (
+                    self.deferred_breach_price if self.deferred_breach_price is not None else price
+                )
+            )
             self.triggered = True
             self.trigger_cause = (
                 "FAST_SELL_GAIN_PROTECT"
-                if self.fast_sell_armed and self.is_exit_in_profit(price)
+                if self.fast_sell_armed and self.is_exit_in_profit(latch_px)
                 else "STOP_BREACH"
             )
+            self.deferred_breach_child_id = None
+            self.deferred_breach_ts = None
+            self.deferred_breach_price = None
             self.save()
         if (
             self.parent.status.value not in TERMINAL
@@ -3108,6 +3211,11 @@ class Guard:
                 if child_resolved:
                     self._clear_child_fill_event()
                 else:
+                    if cur_child_id and cur_child_id != prev_child_id:
+                        if self.deferred_breach_child_id == prev_child_id:
+                            self.deferred_breach_child_id = cur_child_id
+                        if self.breach_reconcile_unlinked_child_id == prev_child_id:
+                            self.breach_reconcile_unlinked_child_id = cur_child_id
                     if (
                         self.child_fill_event_id == prev_child_id
                         and cur_child_id
@@ -3441,116 +3549,158 @@ class Guard:
             and breached
             and self._has_breach_unresolved_fill_check()
             and self.breach_reconcile_attempts < _BREACH_UNRESOLVED_FILL_MAX_CHECKS
-            and self.lane.rate_budget.try_consume(time.time(), is_exit=True)
+            and time.monotonic() - self.last_exit_check >= 1
         ):
-            # R8 P1-1 / P1-4: An unresolved or clear-side-capped unlinked fill arrived for this
-            # child. Reconcile current position and open working orders (bounded) before deferring
-            # a breached price to the cached ancestor.
-            self.breach_reconcile_attempts += 1
-            own_stop = self.stop
-            prev_child_id = str(getattr(self.child, "id", "") or "")
-            prev_filled_qty = Decimal(self.parent.filled_qty or "0")
-            self.fetch()
-            if str(getattr(self.child, "id", "") or "") != self.own_replace_id:
-                self.stop = own_stop
-            cur_child_id = str(getattr(self.child, "id", "") or "")
-            cur_filled_qty = Decimal(self.parent.filled_qty or "0")
-            cur_status = _enum_text(getattr(self.child, "status", "")) if self.child else ""
-            if (
-                self.child is not None
-                and cur_status in {"new", "accepted"}
-                and cur_child_id == prev_child_id
-            ):
-                open_orders, complete_book = _read_open_order_book(self.lane.trading_client)
-                if open_orders is not None and complete_book:
-                    exit_side_str = "sell" if long else "buy"
-                    still_open = any(
-                        str(getattr(order, "id", "") or "") == cur_child_id
-                        for order in _exit_side_orders(open_orders, self.symbol, exit_side_str)
+            now_breach_s = time.time()
+            breach_speculative = (
+                not (self.child_fill_event_id is not None and self.child_fill_event_confirmed_chain)
+                and not self.child_fill_event_position_dropped
+            )
+            breach_headroom_ok = not breach_speculative or _rate_budget_has_capacity(
+                self.lane.rate_budget,
+                now_breach_s,
+                is_exit=True,
+                slots=_BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS + 1,
+            )
+            if breach_headroom_ok and self.lane.rate_budget.try_consume(now_breach_s, is_exit=True):
+                # R8 P1-1 / P1-4 / R9 P1-4..P1-6: Reconcile current position and complete open
+                # working orders before deferring a breached price to a cached ancestor. Transport
+                # errors (HTTP 500 / OSError) never exhaust breach-check attempts; they pace and
+                # retry until a truthful read completes.
+                own_stop = self.stop
+                prev_child_id = str(getattr(self.child, "id", "") or "")
+                prev_filled_qty = Decimal(self.parent.filled_qty or "0")
+                try:
+                    self.fetch()
+                except (APIError, OSError) as exc:
+                    self.last_exit_check = time.monotonic()
+                    status_code = getattr(exc, "status_code", None)
+                    self._note_protection_fault(
+                        f"BREACH_RECONCILE_ERROR_{status_code or 'IO'}", exc
                     )
-                    if not still_open:
-                        self.child = _find_open_broker_stop(
-                            self.lane.trading_client,
-                            self.symbol,
-                            exit_side_str,
-                            open_orders=open_orders,
+                    return
+                if str(getattr(self.child, "id", "") or "") != self.own_replace_id:
+                    self.stop = own_stop
+                cur_child_id = str(getattr(self.child, "id", "") or "")
+                cur_filled_qty = Decimal(self.parent.filled_qty or "0")
+                cur_status = _enum_text(getattr(self.child, "status", "")) if self.child else ""
+                self.breach_reconcile_checked_child_id = cur_child_id or prev_child_id
+                self.breach_reconcile_attempts += 1
+                if cur_filled_qty < prev_filled_qty:
+                    self.child_fill_event_position_dropped = True
+                if self.child is not None and cur_status in {"new", "accepted"}:
+                    # R9 P1-4: Inspect the complete open-order book for the current child
+                    # (including any traversed successor C reached via A -> B -> C) before
+                    # deferring to a cached "new" snapshot.
+                    open_orders, complete_book = _read_open_order_book(self.lane.trading_client)
+                    if open_orders is not None and complete_book:
+                        exit_side_str = "sell" if long else "buy"
+                        still_open = any(
+                            str(getattr(order, "id", "") or "") == cur_child_id
+                            for order in _exit_side_orders(open_orders, self.symbol, exit_side_str)
                         )
-                        cur_child_id = str(getattr(self.child, "id", "") or "")
-                        cur_status = (
-                            _enum_text(getattr(self.child, "status", "")) if self.child else ""
-                        )
-                    elif cur_filled_qty >= prev_filled_qty:
-                        self.breach_reconcile_unlinked_child_id = None
-            if cur_filled_qty < 1 and self._synthetic_parent:
-                self._clear_child_fill_event()
-                self._end_lifecycle_when_flat()
-                return
-            child_resolved = (
-                self.child is None or cur_filled_qty < 1 or cur_status not in {"new", "accepted"}
-            )
-            if child_resolved:
-                self._clear_child_fill_event()
-            elif (
-                self.child_fill_event_id == prev_child_id
-                and cur_child_id
-                and cur_child_id != prev_child_id
-            ):
-                self.child_fill_event_id = cur_child_id
-                if cur_child_id in {
-                    self.child_fill_event_source_id,
-                    self.child_fill_event_replaces,
-                }:
-                    self.child_fill_event_confirmed_chain = True
-                    self.child_fill_event_chain_depth = 0
-                elif self.child_fill_event_chain_depth > 0:
-                    self.child_fill_event_chain_depth -= 1
-            filled = Decimal(self.parent.filled_qty or "0")
-            whole_recorded = filled.to_integral_value(rounding=ROUND_FLOOR)
-            effective_whole = (
-                max(
-                    whole_recorded,
-                    self.observed_position_qty.to_integral_value(rounding=ROUND_FLOOR),
+                        if not still_open:
+                            self.child = _find_open_broker_stop(
+                                self.lane.trading_client,
+                                self.symbol,
+                                exit_side_str,
+                                open_orders=open_orders,
+                            )
+                            cur_child_id = str(getattr(self.child, "id", "") or "")
+                            cur_status = (
+                                _enum_text(getattr(self.child, "status", "")) if self.child else ""
+                            )
+                        elif cur_filled_qty >= prev_filled_qty and cur_child_id == prev_child_id:
+                            self.breach_reconcile_verified_child_id = cur_child_id
+                            self.breach_reconcile_unlinked_child_id = None
+                if cur_filled_qty < 1 and self._synthetic_parent:
+                    self._clear_child_fill_event()
+                    self._end_lifecycle_when_flat()
+                    return
+                child_resolved = (
+                    self.child is None
+                    or cur_filled_qty < 1
+                    or cur_status not in {"new", "accepted"}
                 )
-                if self.observed_position_qty is not None
-                else whole_recorded
-            )
-            child_stop_px = (
-                runner._positive_decimal(getattr(self.child, "stop_price", None))
-                if self.child is not None
-                else None
-            )
-            native = (
-                session == "RTH"
-                and self.child is not None
-                and child_stop_px is not None
-                and self.child.status.value in {"new", "accepted"}
-            )
-            partial_stop_limit = (
-                self.child is not None
-                and _order_type_text(self.child) == "stop_limit"
-                and effective_whole >= 1
-                and not _stop_covers_position(self.child, effective_whole)
-            )
-            confirmed_uncovered_fill_pending = self._confirmed_uncovered_fill_pending(
-                effective_whole
-            )
-            broker_stop_covers_price = bool(
-                native
-                and child_stop_px is not None
-                and not partial_stop_limit
-                and not confirmed_uncovered_fill_pending
-                and (
-                    child_stop_px >= self.stop and price <= child_stop_px
-                    if long
-                    else child_stop_px <= self.stop and price >= child_stop_px
+                if child_resolved:
+                    self._clear_child_fill_event()
+                else:
+                    if cur_child_id and cur_child_id != prev_child_id:
+                        if self.breach_reconcile_unlinked_child_id == prev_child_id:
+                            self.breach_reconcile_unlinked_child_id = cur_child_id
+                        if self.deferred_breach_child_id == prev_child_id:
+                            self.deferred_breach_child_id = cur_child_id
+                        if self.child_fill_event_id == prev_child_id:
+                            self.child_fill_event_id = cur_child_id
+                            if cur_child_id in {
+                                self.child_fill_event_source_id,
+                                self.child_fill_event_replaces,
+                            }:
+                                self.child_fill_event_confirmed_chain = True
+                                self.child_fill_event_chain_depth = 0
+                            elif self.child_fill_event_chain_depth > 0:
+                                self.child_fill_event_chain_depth -= 1
+                        else:
+                            self._promote_breach_candidate_if_matched(cur_child_id)
+                filled = Decimal(self.parent.filled_qty or "0")
+                whole_recorded = filled.to_integral_value(rounding=ROUND_FLOOR)
+                effective_whole = (
+                    max(
+                        whole_recorded,
+                        self.observed_position_qty.to_integral_value(rounding=ROUND_FLOOR),
+                    )
+                    if self.observed_position_qty is not None
+                    else whole_recorded
                 )
-            )
+                child_stop_px = (
+                    runner._positive_decimal(getattr(self.child, "stop_price", None))
+                    if self.child is not None
+                    else None
+                )
+                native = (
+                    session == "RTH"
+                    and self.child is not None
+                    and child_stop_px is not None
+                    and self.child.status.value in {"new", "accepted"}
+                )
+                partial_stop_limit = (
+                    self.child is not None
+                    and _order_type_text(self.child) == "stop_limit"
+                    and effective_whole >= 1
+                    and not _stop_covers_position(self.child, effective_whole)
+                )
+                confirmed_uncovered_fill_pending = self._confirmed_uncovered_fill_pending(
+                    effective_whole
+                )
+                broker_stop_covers_price = bool(
+                    native
+                    and child_stop_px is not None
+                    and not partial_stop_limit
+                    and not confirmed_uncovered_fill_pending
+                    and (
+                        child_stop_px >= self.stop and price <= child_stop_px
+                        if long
+                        else child_stop_px <= self.stop and price >= child_stop_px
+                    )
+                )
         if (
             not force_exit
             and not self.adverse_below_entry_cut
             and not adverse_cut_fired
             and broker_stop_covers_price
         ):
+            if (
+                breached
+                and self._synthetic_parent
+                and self.child is not None
+                and not _is_harness_stop(self.child)
+            ):
+                # R9 P1-7: Retain the breached print while deferring to a cached native owner stop
+                # so a subsequent confirmed partial/terminal fill update arriving after this print
+                # resolves the breach even if prints rebound before the fill event is processed.
+                self.deferred_breach_child_id = str(getattr(self.child, "id", "") or "") or None
+                self.deferred_breach_ts = self.last_trade_ts or now_utc
+                self.deferred_breach_price = price
             if fast_sell_gain_protect and self.trigger_cause != "FAST_SELL_GAIN_PROTECT":
                 self.trigger_cause = "FAST_SELL_GAIN_PROTECT"
                 self.save()
@@ -3711,6 +3861,13 @@ class Guard:
                             exc,
                         )
                         self.fetch()
+                        if (self.parent is None or self.parent.status.value in TERMINAL) and (
+                            self.child is None or self.child.status.value in TERMINAL
+                        ):
+                            # R9 P1-2: Refresh confirmed the tracked child/parent are already
+                            # terminal (e.g. promoted successor C was already filled); continue
+                            # immediately into reserved-share release in this same breach callback.
+                            break
                 return
         if Decimal(self.parent.filled_qty or "0") == 0:
             if self._synthetic_parent:
@@ -4679,7 +4836,11 @@ def _ensure_guard_stop_coverage(
             ):
                 guard.child = found
                 # An owner's stop for part of the shares sets no exit for all of them.
-                if guard._may_take_stop_price(found, whole):
+                if (
+                    guard._may_take_stop_price(found, whole)
+                    and not guard._fill_event_needs_reconcile()
+                    and not guard._has_breach_unresolved_fill_check()
+                ):
                     _retain_linked_stop(guard)
 
     if len(own) > 1:
@@ -8348,6 +8509,9 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.own_replace_id = guard.own_replace_id or prev.own_replace_id
     guard.fallback_fill_unresolved_reads = int(prev.fallback_fill_unresolved_reads)
     guard.seen_fallback_fill_keys = dict(prev.seen_fallback_fill_keys)
+    guard.breach_reconcile_verified_child_id = prev.breach_reconcile_verified_child_id
+    guard.breach_reconcile_checked_child_id = prev.breach_reconcile_checked_child_id
+    guard.breach_reconcile_candidate_sources = dict(prev.breach_reconcile_candidate_sources)
     if (
         guard.child is not None
         and prev.breach_reconcile_unlinked_child_id is not None
@@ -8356,6 +8520,15 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     ):
         guard.breach_reconcile_unlinked_child_id = prev.breach_reconcile_unlinked_child_id
         guard.breach_reconcile_attempts = int(prev.breach_reconcile_attempts)
+    if (
+        guard.child is not None
+        and prev.deferred_breach_child_id is not None
+        and str(getattr(guard.child, "id", "") or "") == prev.deferred_breach_child_id
+        and _enum_text(getattr(guard.child, "status", "")) in {"new", "accepted"}
+    ):
+        guard.deferred_breach_child_id = prev.deferred_breach_child_id
+        guard.deferred_breach_ts = prev.deferred_breach_ts
+        guard.deferred_breach_price = prev.deferred_breach_price
     if (
         guard.child is not None
         and prev.child_fill_event_id is not None
@@ -8590,24 +8763,29 @@ def restore_guards(
                 guard._apply_reconcile_state_payload(reconcile_state)
                 if sym in guards:
                     raise PermissionError("Overlapping managed paper orders")
+                # R9 P1-1: Merge warm runtime pending-fill/unresolved-successor identity BEFORE
+                # deciding whether a stop in the open-order list may tighten the guard's stop.
+                guard = _merge_guard_runtime_state(guard, prev_map.get(sym))
                 # Raise only to a stop clear of a price the broker states: one at or through
                 # the market would breach on the next off-hours print and exit the position.
                 # Only a stop for every whole share: one for part must not set the exit of all.
                 stated_px = runner._positive_decimal(getattr(pos, "current_price", None))
                 child_px = (
-                    runner._positive_decimal(getattr(child, "stop_price", None))
-                    if child is not None
+                    runner._positive_decimal(getattr(guard.child, "stop_price", None))
+                    if guard.child is not None
                     else None
                 )
                 if (
-                    child is not None
+                    guard.child is not None
                     and child_px is not None
                     and stated_px is not None
                     and not runner._at_or_through(stated_px, child_px, long=side == "LONG")
-                    and _stop_covers_position(child, whole_qty)
+                    and _stop_covers_position(guard.child, whole_qty)
+                    and not guard._fill_event_needs_reconcile()
+                    and not guard._has_breach_unresolved_fill_check()
                 ):
                     _retain_linked_stop(guard)
-                guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
+                guards[sym] = guard
                 continue
             try:
                 parent = lane.trading_client.get_order_by_client_id(cid)
@@ -8729,16 +8907,31 @@ def restore_guards(
                     guard.own_replace_id = guard.own_replace_id or prev_guard.own_replace_id
                 guard.child = pooled_child
                 guard.fractional_remainder = abs_qty_pos - whole_pos
+                pooled_child_id = (
+                    str(getattr(pooled_child, "id", "") or "") if pooled_child is not None else ""
+                )
+                prev_pending_pooled_fill = bool(
+                    prev_guard is not None
+                    and prev_guard.client_id == cid
+                    and prev_guard.side == side
+                    and pooled_child_id
+                    and (
+                        prev_guard.child_fill_event_id == pooled_child_id
+                        or prev_guard.breach_reconcile_unlinked_child_id == pooled_child_id
+                    )
+                )
                 if pooled_child is not None and _enum_text(getattr(pooled_child, "status", "")) in {
                     "new",
                     "accepted",
                 }:
                     pooled_px = runner._positive_decimal(getattr(pooled_child, "stop_price", None))
-                    # R8 P1-7: Apply ownership and whole-quantity coverage checks before adopting
-                    # an owner stop's price on pooled managed restore so a partial owner stop never
-                    # overwrites the journal stop for the remaining shares (Item #75).
-                    if pooled_px is not None and guard._may_take_stop_price(
-                        pooled_child, whole_pos
+                    # R8 P1-7 / R9 P1-1: Apply ownership, whole-quantity coverage, and pending-fill
+                    # checks before adopting an owner stop's price on pooled managed restore so a
+                    # partial or stale-filled owner stop never overwrites the journal stop.
+                    if (
+                        pooled_px is not None
+                        and not prev_pending_pooled_fill
+                        and guard._may_take_stop_price(pooled_child, whole_pos)
                     ):
                         better = max if side == "LONG" else min
                         guard.stop = better(guard.stop, pooled_px)
@@ -13151,6 +13344,13 @@ def run_execution(
                             )
                         continue
                     guard._record_seen_fallback_fill_key(fb_key)
+                    guard._record_breach_candidate_source(
+                        order_id=ev.order_id,
+                        replaces=ev.replaces,
+                        terminal=ev.event == "fill",
+                        post_qty=ev_pos_abs,
+                        post_remaining=post_remaining,
+                    )
                     can_probe_clear = (
                         guard.fallback_fill_unresolved_reads
                         < _FALLBACK_FILL_MAX_UNRESOLVED_READS_PER_GUARD
@@ -13162,11 +13362,16 @@ def run_execution(
                         )
                     )
                     if not can_probe_clear:
-                        # R8 P1-4 / P1-5: Speculative clear-side cap or headroom floor reached.
-                        # Spend zero clear-side reserve slots, while arming a bounded breach-time
-                        # check of current position and open orders for this child.
-                        guard.breach_reconcile_unlinked_child_id = child_id
-                        guard.breach_reconcile_attempts = 0
+                        # R8 P1-4 / P1-5 / R9 P1-4 / P1-6: Speculative clear-side cap or headroom
+                        # floor reached. Spend zero clear-side reserve slots. Arm a bounded
+                        # breach-time check only if this working child has not already been
+                        # verified alive at breach (or material replacement-chain evidence arrived),
+                        # and NEVER reset breach_reconcile_attempts for the same child_id.
+                        already_verified = guard.breach_reconcile_verified_child_id == child_id
+                        if not already_verified or bool(ev.replaces):
+                            if child_id != guard.breach_reconcile_checked_child_id:
+                                guard.breach_reconcile_attempts = 0
+                            guard.breach_reconcile_unlinked_child_id = child_id
                         continue
                     guard._record_child_fill_event(
                         child_id=child_id,
