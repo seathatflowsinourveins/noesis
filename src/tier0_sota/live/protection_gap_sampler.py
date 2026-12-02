@@ -18,13 +18,15 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Final, Literal
+from zoneinfo import ZoneInfo
 
 import duckdb
 
+from tier0_sota.engine import classify_us_equity_session_et
 from tier0_sota.live.merit import LEG_ENTRY_ORIGINS
 from tier0_sota.live.stage_manifest import Evidence, is_valid_sha256_hex
 
@@ -33,6 +35,7 @@ __all__ = [
     "DEFAULT_EXPECTED_ENVIRONMENT",
     "DEFAULT_INTERVAL_SEC",
     "DEFAULT_MAX_GAP_SECS",
+    "DEFAULT_MAX_GUARD_PRICE_AGE_SECS",
     "DEFAULT_MAX_STALE_SECS",
     "DUCKDB_COPY_ONLY_SAFETY",
     "FORBIDDEN_EXIT_FAULT_CODES",
@@ -51,6 +54,7 @@ __all__ = [
     "load_origin_attribution_from_duckdb",
     "main",
     "run_observation_window",
+    "verify_protection_observation_receipt",
     "write_receipt_atomic",
 ]
 
@@ -145,8 +149,11 @@ DEFAULT_INTERVAL_SEC: Final[float] = 2.5
 MAX_ALLOWED_INTERVAL_SEC: Final[float] = 5.0
 DEFAULT_MAX_STALE_SECS: Final[float] = 10.0
 DEFAULT_MAX_GAP_SECS: Final[float] = 60.0
+DEFAULT_MAX_GUARD_PRICE_AGE_SECS: Final[float] = 5.0
 DEFAULT_FUTURE_SKEW_TOLERANCE_SECS: Final[float] = 5.0
+DEFAULT_SESSION_BOUNDARY_SKEW_SECS: Final[float] = 2.0
 DEFAULT_WINDOW_DURATION_SEC: Final[float] = 900.0
+_NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 
 FORBIDDEN_EXIT_FAULT_CODES: Final[frozenset[str]] = frozenset(
     {
@@ -215,7 +222,19 @@ _SCANNER_ORIGIN_PREFIXES: Final[tuple[str, ...]] = (
 )
 
 OriginClass = Literal["SCANNER", "OWNER_LINEAGE", "OPERATOR_CONFIRMED", "UNKNOWN_ORIGIN"]
-CheckStatus = Literal["PASS", "FAIL", "NOT_APPLICABLE"]
+CheckStatus = Literal["PASS", "FAIL", "UNVERIFIED", "NOT_EXERCISED", "NOT_APPLICABLE"]
+CollectionStatus = Literal["COLLECTED", "COLLECTED_WITH_ERRORS", "COLLECTION_FAILED"]
+CertificationVerdict = Literal["PASS", "FAIL", "UNVERIFIED", "NOT_EXERCISED"]
+HandoverVerdict = Literal["PASS", "FAIL", "UNVERIFIED", "NOT_EXERCISED", "INCOMPLETE_NO_OVERNIGHT"]
+ExitLifecycleState = Literal[
+    "waiting_rate_slot",
+    "requested",
+    "broker_accepted",
+    "venue_executable",
+    "filled",
+    "rejected",
+    "unknown",
+]
 
 
 @dataclass(frozen=True)
@@ -236,8 +255,10 @@ class SamplerConfig:
     max_samples: int | None = None
     max_stale_secs: float | None = None
     max_gap_secs: float = DEFAULT_MAX_GAP_SECS
+    max_guard_price_age_secs: float = DEFAULT_MAX_GUARD_PRICE_AGE_SECS
     future_skew_tolerance_secs: float = DEFAULT_FUTURE_SKEW_TOLERANCE_SECS
     require_overnight_window: bool = False
+    durable_event_sequence_verified: bool = False
 
     def resolved_max_stale_secs(self) -> float:
         if self.max_stale_secs is not None:
@@ -295,6 +316,67 @@ def _parse_nonneg_decimal(raw: Any) -> Decimal | None:
     if not val.is_finite() or val < Decimal("0"):
         return None
     return val
+
+
+def _parse_signed_decimal(raw: Any) -> Decimal | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = Decimal(str(raw))
+    except (InvalidOperation, ValueError):
+        return None
+    if not val.is_finite():
+        return None
+    return val
+
+
+def _parse_nonneg_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if val < 0.0 or val != val:
+        return None
+    return val
+
+
+def _expected_ny_sessions_at(
+    dt_utc: datetime,
+    *,
+    boundary_skew_secs: float = DEFAULT_SESSION_BOUNDARY_SKEW_SECS,
+) -> tuple[str, set[str]]:
+    """Return (exact_ny_session, allowed_ny_sessions_with_boundary_skew) via engine calendar."""
+    exact = str(classify_us_equity_session_et(int(dt_utc.timestamp() * 1_000_000_000)))
+    allowed: set[str] = {exact}
+    if boundary_skew_secs > 0.0:
+        for delta in (-boundary_skew_secs, boundary_skew_secs):
+            shifted = dt_utc + timedelta(seconds=delta)
+            allowed.add(
+                str(classify_us_equity_session_et(int(shifted.timestamp() * 1_000_000_000)))
+            )
+    return exact, allowed
+
+
+def _classify_wire_exit_lifecycle_state(raw_status: Any) -> ExitLifecycleState:
+    """Classify broker wire-order status into explicit C7 exit lifecycle states."""
+    text = str(raw_status or "").strip().lower()
+    if not text:
+        return "unknown"
+    if text in {"waiting_rate_slot", "rate_limited", "deferred_rate_budget"}:
+        return "waiting_rate_slot"
+    if text in {"rejected", "refused", "canceled", "cancelled", "expired", "failed", "stopped"}:
+        return "rejected"
+    if text in {"filled", "partially_filled"}:
+        return "filled"
+    if text in {"venue_executable", "working", "live", "active"}:
+        return "venue_executable"
+    if text in {"accepted", "new", "pending_replace", "replaced"}:
+        return "broker_accepted"
+    if text in {"pending_new", "requested", "submitted", "held"}:
+        return "requested"
+    return "unknown"
 
 
 def _normalize_reason(raw: Any) -> str | None:
@@ -436,28 +518,57 @@ def _read_json_snapshot(
     }
 
 
-def _duckdb_snapshot_tables(
+def _duckdb_snapshot_tables_with_meta(
     db_path: Path,
     *,
     attempts: int = 3,
-) -> tuple[dict[str, list[dict[str, Any]]] | None, str | None, bool, str | None]:
+) -> dict[str, Any]:
     """Read DuckDB tables via isolated temp copy (.duckdb + sibling .wal) outside lane folder.
 
-    Returns ``(tables_or_none, db_sha256_or_none, wal_copied, error_or_none)``. Mid-write copy
-    open errors are caught and returned fail-closed rather than crashing or blocking.
+    Carries main .duckdb SHA-256, sibling .wal SHA-256, combined generation fingerprint, and
+    before/after acquisition stat consistency. Mid-write copy open errors are returned
+    fail-closed without crashing or blocking.
     """
     if not db_path.is_file():
-        return None, None, False, f"DuckDB file not found: {db_path}"
+        return {
+            "tables": None,
+            "db_sha256": None,
+            "wal_sha256": None,
+            "combined_fingerprint": None,
+            "wal_copied": False,
+            "source_mutated_during_copy": False,
+            "error": f"DuckDB file not found: {db_path}",
+        }
     wal_path = Path(f"{db_path}.wal")
     last_err: str | None = None
-    last_sha: str | None = None
+    last_db_sha: str | None = None
+    last_wal_sha: str | None = None
+    last_combined: str | None = None
     last_wal_copied = False
+    last_mutated = False
+
+    def _stat_pair(p: Path) -> tuple[int, int] | None:
+        try:
+            st = p.stat()
+        except OSError:
+            return None
+        return int(st.st_mtime_ns), int(st.st_size)
+
     for _ in range(max(1, attempts)):
         try:
+            db_stat_before = _stat_pair(db_path)
+            wal_stat_before = _stat_pair(wal_path)
             raw_bytes = db_path.read_bytes()
-            last_sha = hashlib.sha256(raw_bytes).hexdigest()
+            last_db_sha = hashlib.sha256(raw_bytes).hexdigest()
             wal_bytes = wal_path.read_bytes() if wal_path.is_file() else None
             last_wal_copied = wal_bytes is not None
+            last_wal_sha = hashlib.sha256(wal_bytes).hexdigest() if wal_bytes is not None else None
+            db_stat_after = _stat_pair(db_path)
+            wal_stat_after = _stat_pair(wal_path)
+            last_mutated = (db_stat_before != db_stat_after) or (wal_stat_before != wal_stat_after)
+            last_combined = hashlib.sha256(
+                f"db:{last_db_sha}|wal:{last_wal_sha or 'NONE'}".encode()
+            ).hexdigest()
         except OSError as exc:
             last_err = f"OSError reading {db_path}: {exc}"
             continue
@@ -502,18 +613,39 @@ def _duckdb_snapshot_tables(
                         tables[table_name] = [
                             dict(zip(cols, row, strict=True)) for row in cur.fetchall()
                         ]
-                    return tables, last_sha, last_wal_copied, None
+                    return {
+                        "tables": tables,
+                        "db_sha256": last_db_sha,
+                        "wal_sha256": last_wal_sha,
+                        "combined_fingerprint": last_combined,
+                        "wal_copied": last_wal_copied,
+                        "source_mutated_during_copy": last_mutated,
+                        "error": None,
+                    }
                 finally:
                     if conn is not None:
                         conn.close()
         except (duckdb.Error, OSError, RuntimeError) as exc:
             last_err = f"{type(exc).__name__}: {exc}"
-    return (
-        None,
-        last_sha,
-        last_wal_copied,
-        last_err or f"Failed to read DuckDB snapshot: {db_path}",
-    )
+    return {
+        "tables": None,
+        "db_sha256": last_db_sha,
+        "wal_sha256": last_wal_sha,
+        "combined_fingerprint": last_combined,
+        "wal_copied": last_wal_copied,
+        "source_mutated_during_copy": last_mutated,
+        "error": last_err or f"Failed to read DuckDB snapshot: {db_path}",
+    }
+
+
+def _duckdb_snapshot_tables(
+    db_path: Path,
+    *,
+    attempts: int = 3,
+) -> tuple[dict[str, list[dict[str, Any]]] | None, str | None, str | None]:
+    """Read DuckDB tables via isolated temp copy (.duckdb + .wal); returns (tables, sha, err)."""
+    meta = _duckdb_snapshot_tables_with_meta(db_path, attempts=attempts)
+    return meta["tables"], meta["combined_fingerprint"], meta["error"]
 
 
 def _load_duckdb_snapshot_bundle(
@@ -533,13 +665,21 @@ def _load_duckdb_snapshot_bundle(
     caveats: list[str] = []
 
     for db_path in db_paths:
-        tables, sha256_hex, wal_copied, err = _duckdb_snapshot_tables(db_path)
+        meta = _duckdb_snapshot_tables_with_meta(db_path)
+        tables = meta["tables"]
+        wal_copied = bool(meta["wal_copied"])
+        err = meta["error"]
         source_entry: dict[str, Any] = {
             "path": str(db_path),
             "ok": tables is not None,
+            "status": "OK" if tables is not None else "UNVERIFIED",
             "opened_via_temp_copy": True,
             "wal_copied": wal_copied,
-            "sha256": sha256_hex,
+            "sha256": meta["db_sha256"],
+            "db_sha256": meta["db_sha256"],
+            "wal_sha256": meta["wal_sha256"],
+            "combined_fingerprint": meta["combined_fingerprint"],
+            "source_mutated_during_copy": bool(meta["source_mutated_during_copy"]),
             "error": err,
             "copy_caveat": None,
             "decisions_rows": 0,
@@ -549,12 +689,20 @@ def _load_duckdb_snapshot_bundle(
         if tables is None:
             caveat_msg = (
                 f"Isolated temp-copy snapshot of {db_path.name} (wal_copied={wal_copied}) "
-                f"failed to open fail-closed (possible mid-write copy race): {err}"
+                f"failed to open fail-closed (UNVERIFIED; possible mid-write copy race): {err}"
             )
             source_entry["copy_caveat"] = caveat_msg
             caveats.append(caveat_msg)
             sources.append(source_entry)
             continue
+        if meta["source_mutated_during_copy"]:
+            caveat_msg = (
+                f"Source {db_path.name} or sibling .wal changed during snapshot copy; "
+                f"combined_fingerprint={meta['combined_fingerprint']} marked UNVERIFIED."
+            )
+            source_entry["status"] = "UNVERIFIED"
+            source_entry["copy_caveat"] = caveat_msg
+            caveats.append(caveat_msg)
         cached_tables.append((db_path, tables))
         decisions = tables.get("paper_entry_decisions") or []
         source_entry["decisions_rows"] = len(decisions)
@@ -598,34 +746,73 @@ def load_origin_attribution_from_duckdb(
     return by_cid, by_symbol, sources
 
 
+def _resolve_duckdb_table_pairs(
+    sources: Sequence[Path | tuple[Path, dict[str, list[dict[str, Any]]]]],
+) -> list[tuple[Path, dict[str, list[dict[str, Any]]]]]:
+    """Normalize either Path sequence or pre-copied (Path, tables) pairs via copy-only reader."""
+    resolved: list[tuple[Path, dict[str, list[dict[str, Any]]]]] = []
+    for item in sources:
+        if isinstance(item, Path):
+            tables, _, _ = _duckdb_snapshot_tables(item)
+            if tables:
+                resolved.append((item, tables))
+        else:
+            resolved.append(item)
+    return resolved
+
+
+def _extract_lifecycle_ids(row: Mapping[str, Any]) -> set[str]:
+    """Extract normalized lifecycle/client/broker order IDs present on a stop or wire row."""
+    ids: set[str] = set()
+    for field in (
+        "client_order_id",
+        "guard_client_order_id",
+        "parent_client_order_id",
+        "exit_order_id",
+        "broker_order_id",
+        "lifecycle_id",
+    ):
+        val = str(row.get(field) or "").strip()
+        if val:
+            ids.add(val)
+    return ids
+
+
 def _extract_duckdb_trigger_latency_events(
-    cached_tables: Sequence[tuple[Path, dict[str, list[dict[str, Any]]]]],
+    sources: Sequence[Path | tuple[Path, dict[str, list[dict[str, Any]]]]],
     *,
     window_start_utc: datetime | None,
     window_end_utc: datetime | None,
 ) -> list[dict[str, Any]]:
-    """Surface trigger-to-accepted exit evidence from paper_supervised_stops + paper_wire_orders."""
+    """Surface trigger-to-exit evidence with strict account + lifecycle/order-ID binding.
+
+    NEVER pairs a rejected/canceled wire order or another lane's order as an accepted exit,
+    and computes numeric latency only when both actual timestamps exist on a valid match.
+    """
     events: list[dict[str, Any]] = []
-    for db_path, tables in cached_tables:
+    for db_path, tables in _resolve_duckdb_table_pairs(sources):
         stops = tables.get("paper_supervised_stops") or []
         wire = tables.get("paper_wire_orders") or []
-        wire_exits_by_sym: dict[str, list[tuple[datetime, dict[str, Any]]]] = {}
+        wire_exits_by_acct_sym: dict[tuple[str, str], list[tuple[datetime, dict[str, Any]]]] = {}
         for row in wire:
             order_type = str(row.get("order_type") or "")
             if not order_type.startswith(("STOP_LIMIT_SUPERVISED_EXIT", "STOP_MARKET_FAST_EXIT")):
                 continue
             ts = _parse_iso_utc(row.get("ts_utc"))
+            acct = str(row.get("account") or "").strip().upper()
             sym = str(row.get("symbol") or "").strip().upper()
-            if ts is None or not sym:
+            if ts is None or not sym or not acct:
                 continue
-            wire_exits_by_sym.setdefault(sym, []).append((ts, row))
-        for items in wire_exits_by_sym.values():
+            wire_exits_by_acct_sym.setdefault((acct, sym), []).append((ts, row))
+        for items in wire_exits_by_acct_sym.values():
             items.sort(key=lambda pair: pair[0])
 
         for stop in stops:
             if str(stop.get("status") or "").strip().upper() != "TRIGGERED":
                 continue
             trig_ts = _parse_iso_utc(stop.get("ts_utc"))
+            stop_acct_raw = str(stop.get("account") or "").strip()
+            stop_acct = stop_acct_raw.upper()
             sym = str(stop.get("symbol") or "").strip().upper()
             if trig_ts is None or not sym:
                 continue
@@ -633,21 +820,58 @@ def _extract_duckdb_trigger_latency_events(
                 continue
             if window_end_utc is not None and trig_ts > window_end_utc:
                 continue
+
+            stop_ids = _extract_lifecycle_ids(stop)
             matched_exit: dict[str, Any] | None = None
+            matched_state: ExitLifecycleState = "unknown"
             latency_secs: float | None = None
-            for exit_ts, exit_row in wire_exits_by_sym.get(sym, ()):
-                delta = (exit_ts - trig_ts).total_seconds()
-                if -2.0 <= delta <= 120.0:
+            match_reason = "no_matching_same_account_wire_order"
+            rejected_candidates: list[dict[str, Any]] = []
+
+            if stop_acct:
+                for exit_ts, exit_row in wire_exits_by_acct_sym.get((stop_acct, sym), ()):
+                    delta = (exit_ts - trig_ts).total_seconds()
+                    if not (-2.0 <= delta <= 120.0):
+                        continue
+                    wire_ids = _extract_lifecycle_ids(exit_row)
+                    if stop_ids and wire_ids and not (stop_ids & wire_ids):
+                        continue
+                    state = _classify_wire_exit_lifecycle_state(exit_row.get("status"))
+                    if state == "rejected":
+                        rejected_candidates.append(
+                            {
+                                "broker_order_id": str(exit_row.get("broker_order_id") or ""),
+                                "status": str(exit_row.get("status") or ""),
+                                "ts_utc": exit_ts.isoformat(),
+                                "limit_price": exit_row.get("limit_price"),
+                            }
+                        )
+                        continue
                     matched_exit = exit_row
-                    latency_secs = round(max(0.0, delta), 3)
+                    matched_state = state
+                    if state in {"broker_accepted", "venue_executable", "filled"}:
+                        accepted_ts = _parse_iso_utc(exit_row.get("accepted_at_utc")) or exit_ts
+                        latency_secs = round(max(0.0, (accepted_ts - trig_ts).total_seconds()), 3)
+                        match_reason = "matched_same_account_accepted_exit"
+                    else:
+                        match_reason = f"matched_same_account_non_accepted_{state}"
                     break
+            else:
+                match_reason = "stop_missing_account_cannot_bind"
+
+            if matched_exit is None and rejected_candidates:
+                matched_state = "rejected"
+                match_reason = "only_rejected_same_account_wire_orders"
+
             events.append(
                 {
                     "source": f"duckdb:{db_path.name}",
-                    "account": str(stop.get("account") or ""),
+                    "account": stop_acct_raw,
                     "symbol": sym,
                     "session": str(stop.get("session") or ""),
                     "triggered_at_utc": trig_ts.isoformat(),
+                    "exit_lifecycle_state": matched_state,
+                    "match_reason": match_reason,
                     "exit_order_id": (
                         str(matched_exit.get("broker_order_id") or "")
                         if matched_exit is not None
@@ -661,6 +885,10 @@ def _extract_duckdb_trigger_latency_events(
                         if matched_exit is not None
                         else None
                     ),
+                    "rung_limit_price": (
+                        matched_exit.get("limit_price") if matched_exit is not None else None
+                    ),
+                    "rejected_same_account_orders": rejected_candidates,
                     "trigger_to_accepted_secs": latency_secs,
                     "timestamp_semantics": "ladder_invocation_time_not_venue_acceptance",
                 }
@@ -669,14 +897,14 @@ def _extract_duckdb_trigger_latency_events(
 
 
 def _extract_duckdb_wire_exit_orders(
-    cached_tables: Sequence[tuple[Path, dict[str, list[dict[str, Any]]]]],
+    sources: Sequence[Path | tuple[Path, dict[str, list[dict[str, Any]]]]],
     *,
     window_start_utc: datetime | None,
     window_end_utc: datetime | None,
 ) -> list[dict[str, Any]]:
     """Read copied paper_wire_orders exit rows in the observation window (copy-only, C7)."""
     rows_out: list[dict[str, Any]] = []
-    for db_path, tables in cached_tables:
+    for db_path, tables in _resolve_duckdb_table_pairs(sources):
         for row in tables.get("paper_wire_orders") or ():
             order_type = str(row.get("order_type") or "")
             if not order_type.startswith(("STOP_LIMIT_SUPERVISED_EXIT", "STOP_MARKET_FAST_EXIT")):
@@ -695,6 +923,7 @@ def _extract_duckdb_wire_exit_orders(
                     "ts_utc": ts.isoformat(),
                     "account": str(row.get("account") or ""),
                     "broker_order_id": str(row.get("broker_order_id") or ""),
+                    "client_order_id": str(row.get("client_order_id") or ""),
                     "symbol": str(row.get("symbol") or "").strip().upper(),
                     "side": str(row.get("side") or ""),
                     "qty": row.get("qty"),
@@ -702,6 +931,7 @@ def _extract_duckdb_wire_exit_orders(
                     "limit_price": row.get("limit_price"),
                     "session": str(row.get("session") or ""),
                     "status": str(row.get("status") or ""),
+                    "exit_lifecycle_state": _classify_wire_exit_lifecycle_state(row.get("status")),
                     "timestamp_semantics": "ladder_invocation_time_not_venue_acceptance",
                     "wire_columns_note": (
                         "paper_wire_orders omits time_in_force, extended_hours, cancels, "
@@ -732,6 +962,13 @@ def _compact_coverage_doc(doc: Mapping[str, Any]) -> dict[str, Any]:
         "complete": doc.get("complete"),
         "accounts_not_read": doc.get("accounts_not_read"),
         "orders_unreadable_accounts": doc.get("orders_unreadable_accounts"),
+        "orders_truncated": doc.get("orders_truncated"),
+        "order_book_truncated": doc.get("order_book_truncated"),
+        "exhaustive_order_book": doc.get("exhaustive_order_book"),
+        "exhaustive_order_book_certified": doc.get("exhaustive_order_book_certified"),
+        "completeness_flags": doc.get("completeness_flags"),
+        "warnings": doc.get("warnings"),
+        "tags": doc.get("tags"),
         "all_shares_protected": doc.get("all_shares_protected"),
         "position_shares_total": doc.get("position_shares_total"),
         "natively_protected_shares": doc.get("natively_protected_shares"),
@@ -770,6 +1007,13 @@ def _compact_status_doc(doc: Mapping[str, Any]) -> dict[str, Any]:
                     "exit_triggered": pos.get("exit_triggered"),
                     "exit_repeg_count": pos.get("exit_repeg_count"),
                     "last_exit_repeg_reason": pos.get("last_exit_repeg_reason"),
+                    "exit_order_id": pos.get("exit_order_id"),
+                    "exit_cancel_requested": pos.get("exit_cancel_requested"),
+                    "exit_predecessor_terminal": pos.get("exit_predecessor_terminal"),
+                    "exit_successor_accepted": pos.get("exit_successor_accepted"),
+                    "exit_order_tif": pos.get("exit_order_tif"),
+                    "exit_rung_final": pos.get("exit_rung_final"),
+                    "exit_residual_qty": pos.get("exit_residual_qty"),
                     "protection_fault_code": pos.get("protection_fault_code"),
                     "protection_fault_count": pos.get("protection_fault_count"),
                     "active_session": pos.get("active_session"),
@@ -814,6 +1058,11 @@ def _compact_status_doc(doc: Mapping[str, Any]) -> dict[str, Any]:
         "generated_at_utc": doc.get("generated_at_utc"),
         "status": doc.get("status"),
         "event_type": doc.get("event_type"),
+        "pid": doc.get("pid"),
+        "process_id": doc.get("process_id"),
+        "process_epoch": doc.get("process_epoch"),
+        "started_at_utc": doc.get("started_at_utc"),
+        "boot_id": doc.get("boot_id"),
         "active_session": doc.get("active_session"),
         "paper_only": doc.get("paper_only"),
         "live_execution_enabled": doc.get("live_execution_enabled"),
@@ -1039,9 +1288,11 @@ def evaluate_samples(
     interval_sec: float = DEFAULT_INTERVAL_SEC,
     max_stale_secs: float | None = None,
     max_gap_secs: float = DEFAULT_MAX_GAP_SECS,
+    max_guard_price_age_secs: float = DEFAULT_MAX_GUARD_PRICE_AGE_SECS,
     future_skew_tolerance_secs: float = DEFAULT_FUTURE_SKEW_TOLERANCE_SECS,
     expected_environment: Literal["LIVE", "PAPER"] = DEFAULT_EXPECTED_ENVIRONMENT,
     require_overnight_window: bool = False,
+    durable_event_sequence_verified: bool = False,
     origin_map: Mapping[str, Mapping[str, Any]] | None = None,
     pre_handover_eligibility: Mapping[str, Mapping[str, Any]] | None = None,
     decisions_db_paths: Sequence[Path] = (),
@@ -1057,6 +1308,7 @@ def evaluate_samples(
         else max(DEFAULT_MAX_STALE_SECS, 2.0 * float(interval_sec))
     )
     resolved_max_gap = float(max_gap_secs)
+    resolved_max_guard_price_age = float(max_guard_price_age_secs)
     unknown_poll_gap_threshold = max(MAX_ALLOWED_INTERVAL_SEC, float(interval_sec) * 1.25)
     expected_paper_only = expected_environment == "PAPER"
 
@@ -1086,6 +1338,8 @@ def evaluate_samples(
             "live_duckdb_opened_during_sampling": False,
             "duckdb_copy_only_enforced": DUCKDB_COPY_ONLY_SAFETY,
             "duckdb_snapshot_caveats": duckdb_snapshot_caveats,
+            "collection_status": "COLLECTION_FAILED",
+            "certification_verdict": "FAIL",
             "sufficiency_status": SUFFICIENCY_STATUS,
             "sufficiency_caveat": SUFFICIENCY_CAVEAT,
             "stage_manifest_protection_gate_passed": False,
@@ -1120,6 +1374,7 @@ def evaluate_samples(
             "overnight_handover_observed": False,
             "empty_book": True,
             "overnight_supervision_state": "NO_OVERNIGHT_SAMPLES",
+            "observed_zero_unprotected_at_all_polls": False,
             "continuous_zero_unprotected_held": False,
             "continuous_invariant_breach_observed": False,
             "retrospective_scanner_gap_le_60s": False,
@@ -1143,6 +1398,8 @@ def evaluate_samples(
                 "max_generated_age_secs": None,
                 "max_unadvanced_generated_secs": 0.0,
                 "max_unadvanced_mtime_secs": 0.0,
+                "max_inter_sample_gap_secs": 0.0,
+                "observed_elapsed_intervals_secs": [],
                 "frozen_detected": True,
             },
             "origin_sources": {
@@ -1155,6 +1412,8 @@ def evaluate_samples(
             "verdict": "FAIL",
             "handover_2000_verdict": "FAIL",
             "failed_checks": sorted(empty_checks.keys()),
+            "unverified_checks": [],
+            "not_exercised_checks": [],
             "out_jsonl_path": str(out_jsonl_path) if out_jsonl_path is not None else None,
             "out_jsonl_sha256": None,
         }
@@ -1176,7 +1435,12 @@ def evaluate_samples(
     sessions_ordered: list[str] = []
     seen_sessions: set[str] = set()
     after_hours_to_overnight_seen = False
+    handover_ny_date_iso: str | None = None
     prev_session: str | None = None
+    prev_session_calendar_ok = False
+    prev_session_ny_date: str | None = None
+    valid_coverage_samples = 0
+    coverage_read_errors_count = 0
 
     # File identity & observed live schema accumulators (verified first per SPEC.md Section 8)
     file_identity_violations: list[dict[str, Any]] = []
@@ -1213,10 +1477,15 @@ def evaluate_samples(
     max_generated_age_secs: float | None = None
     max_unadvanced_gen_secs = 0.0
     max_unadvanced_mtime_secs = 0.0
+    observed_elapsed_intervals_secs: list[float] = []
+    max_inter_sample_gap_secs = 0.0
     frozen_detected = False
+    producer_order_book_certified_samples = 0
+    orders_truncated_detected = False
 
     # C1 accumulators (per (account, symbol) in OVERNIGHT)
     overnight_sample_count = 0
+    overnight_ny_dates_observed: set[str] = set()
     c1_symbols: dict[str, dict[str, Any]] = {}
     c1_fractional_only_rows: list[dict[str, Any]] = []
 
@@ -1258,12 +1527,21 @@ def evaluate_samples(
     # C6 accumulators
     c6_violations: list[dict[str, Any]] = []
     c6_entry_hold_events: list[dict[str, Any]] = []
+    c6_cov_entry_hold_events: list[dict[str, Any]] = []
+    c6_status_entry_hold_events: list[dict[str, Any]] = []
     c6_all_protection_faults: list[dict[str, Any]] = []
     stale_symbol_open_since: dict[str, float] = {}
     stale_symbol_max_secs: dict[str, float] = {}
     final_data_stale_symbols: list[str] = []
     final_entry_hold_held = False
     final_entry_hold_detail: dict[str, Any] | None = None
+    prev_status_gen_dt: datetime | None = None
+    status_distinct_generated_at: set[str] = set()
+    max_status_age_secs: float | None = None
+    status_timestamp_missing_count = 0
+    observed_process_epochs: list[str] = []
+    max_guard_price_age_observed: float | None = None
+    guard_price_age_violations: list[dict[str, Any]] = []
 
     # C7 & C8 accumulators
     c7_forbidden_faults: list[dict[str, Any]] = []
@@ -1271,10 +1549,12 @@ def evaluate_samples(
     c7_rising_refusal_violations: list[dict[str, Any]] = []
     c7_exhausted_position_checks: list[dict[str, Any]] = []
     c7_triggered_since: dict[str, tuple[float, str | None]] = {}
+    c7_triggered_positions_observed: dict[str, dict[str, Any]] = {}
     c7_trigger_to_accepted: list[dict[str, Any]] = []
     c7_last_account_counters: dict[str, dict[str, int]] = {}
     c8_repeg_events: list[dict[str, Any]] = []
-    c8_repeg_count_by_sym: dict[str, int] = {}
+    c8_stale_unchanged_repeg_markers: list[dict[str, Any]] = []
+    c8_guard_repeg_state: dict[str, tuple[str, int]] = {}
     c8_ah_exit_open_keys: set[str] = set()
     c8_position_followups: dict[str, dict[str, Any]] = {}
     c8_violations: list[dict[str, Any]] = []
@@ -1329,6 +1609,67 @@ def evaluate_samples(
                 ):
                     if st_dp.get(dp_k) is not None:
                         data_plane_telemetry[dp_k] = st_dp.get(dp_k)
+            # C6-a / F15: independent status.generated_at_utc freshness & process epoch checks
+            st_gen_dt = _parse_iso_utc(status_doc.get("generated_at_utc"))
+            if st_gen_dt is None:
+                status_timestamp_missing_count += 1
+            else:
+                status_distinct_generated_at.add(st_gen_dt.isoformat())
+                if dt_now is not None:
+                    st_age_secs = (dt_now - st_gen_dt).total_seconds()
+                    if max_status_age_secs is None or st_age_secs > max_status_age_secs:
+                        max_status_age_secs = round(st_age_secs, 3)
+                    if st_age_secs > resolved_max_stale:
+                        c6_violations.append(
+                            {
+                                "sample_index": idx,
+                                "code": "STATUS_TIMESTAMP_STALE",
+                                "detail": (
+                                    f"status.generated_at_utc age {st_age_secs:.2f}s > "
+                                    f"max_stale_secs {resolved_max_stale:.2f}s"
+                                ),
+                            }
+                        )
+                    if st_age_secs < -float(future_skew_tolerance_secs):
+                        c6_violations.append(
+                            {
+                                "sample_index": idx,
+                                "code": "STATUS_TIMESTAMP_FUTURE_SKEW",
+                                "detail": (
+                                    f"status.generated_at_utc is {-st_age_secs:.2f}s in future"
+                                ),
+                            }
+                        )
+                if prev_status_gen_dt is not None and st_gen_dt < prev_status_gen_dt:
+                    c6_violations.append(
+                        {
+                            "sample_index": idx,
+                            "code": "STATUS_TIMESTAMP_REGRESSED",
+                            "detail": (
+                                f"status.generated_at_utc moved backwards from "
+                                f"{prev_status_gen_dt.isoformat()} to {st_gen_dt.isoformat()}"
+                            ),
+                        }
+                    )
+                prev_status_gen_dt = st_gen_dt
+            epoch_parts = [
+                f"{ek}={status_doc.get(ek)}"
+                for ek in ("process_epoch", "boot_id", "started_at_utc", "pid", "process_id")
+                if status_doc.get(ek) not in (None, "")
+            ]
+            if epoch_parts:
+                epoch_token = "|".join(epoch_parts)
+                if not observed_process_epochs:
+                    observed_process_epochs.append(epoch_token)
+                elif observed_process_epochs[-1] != epoch_token:
+                    observed_process_epochs.append(epoch_token)
+                    c6_violations.append(
+                        {
+                            "sample_index": idx,
+                            "code": "STATUS_PROCESS_EPOCH_CHANGED",
+                            "detail": (f"status process epoch changed to {epoch_token} mid-window"),
+                        }
+                    )
         elif status_ok is False:
             status_read_errors.append(
                 {
@@ -1340,6 +1681,7 @@ def evaluate_samples(
 
         # --- C2: Readability, schema, completeness, freshness ---
         if not cov_ok or cov is None:
+            coverage_read_errors_count += 1
             _add_unique(c2_reasons, "COVERAGE_READ_ERROR")
             c2_failures.append(
                 {
@@ -1349,6 +1691,10 @@ def evaluate_samples(
                 }
             )
             if prev_sample_t is not None:
+                err_delta = round(max(0.0, t_now - prev_sample_t), 3)
+                observed_elapsed_intervals_secs.append(err_delta)
+                if err_delta > max_inter_sample_gap_secs:
+                    max_inter_sample_gap_secs = err_delta
                 unknown_intervals.append(
                     {
                         "status": "unknown",
@@ -1357,7 +1703,7 @@ def evaluate_samples(
                         "to_sample_index": idx,
                         "from_utc": prev_sample_utc,
                         "to_utc": sampled_at_str,
-                        "duration_secs": round(max(0.0, t_now - prev_sample_t), 3),
+                        "duration_secs": err_delta,
                     }
                 )
                 for ep in active_gaps.values():
@@ -1366,11 +1712,14 @@ def evaluate_samples(
             prev_sample_utc = sampled_at_str
             prev_sample_complete_ok = False
             prev_sample_gen_iso = None
+            prev_session_calendar_ok = False
             # Still collect any status faults without closing active gaps!
             all_pf, forb_pf = _collect_forbidden_exit_faults(idx, sampled_at_str, None, status_doc)
             c6_all_protection_faults.extend(all_pf)
             c7_forbidden_faults.extend(forb_pf)
             continue
+
+        valid_coverage_samples += 1
 
         # --- File Identity Verification First (SPEC.md Section 8) ---
         raw_cov_keys = sample.get("coverage_observed_keys")
@@ -1640,7 +1989,44 @@ def evaluate_samples(
                 }
             )
 
+        # C2-b / F13: preserve producer truncation & exhaustive order-book flags fail-closed
+        truncation_signals: list[str] = []
+        if cov.get("orders_truncated") is True:
+            truncation_signals.append("orders_truncated=True")
+        if cov.get("order_book_truncated") is True:
+            truncation_signals.append("order_book_truncated=True")
+        if cov.get("exhaustive_order_book") is False:
+            truncation_signals.append("exhaustive_order_book=False")
+        if cov.get("exhaustive_order_book_certified") is False:
+            truncation_signals.append("exhaustive_order_book_certified=False")
+        for flag_field in ("completeness_flags", "warnings", "tags"):
+            raw_flags = cov.get(flag_field)
+            if isinstance(raw_flags, list):
+                for flg in raw_flags:
+                    if "ORDERS_TRUNCATED" in str(flg).upper():
+                        truncation_signals.append(f"{flag_field}:{flg}")
+            elif isinstance(raw_flags, Mapping):
+                for fk, fv in raw_flags.items():
+                    if "TRUNCATED" in str(fk).upper() and fv:
+                        truncation_signals.append(f"{flag_field}.{fk}={fv!r}")
+        if truncation_signals:
+            orders_truncated_detected = True
+            _add_unique(c2_reasons, "ORDERS_TRUNCATED")
+            c2_failures.append(
+                {
+                    "sample_index": idx,
+                    "code": "ORDERS_TRUNCATED",
+                    "detail": f"Producer order-book truncation signaled: {truncation_signals}",
+                }
+            )
+        elif cov.get("exhaustive_order_book_certified") is True or (
+            cov.get("orders_truncated") is False and cov.get("exhaustive_order_book") is True
+        ):
+            producer_order_book_certified_samples += 1
+
         session = str(cov.get("session") or "").strip().upper()
+        session_calendar_ok = False
+        curr_ny_date_iso: str | None = None
         if not session:
             _add_unique(c2_reasons, "COVERAGE_SCHEMA_INVALID")
             c2_failures.append(
@@ -1651,12 +2037,44 @@ def evaluate_samples(
                 }
             )
         else:
+            if gen_dt is not None:
+                ny_dt = gen_dt.astimezone(_NY_TZ)
+                curr_ny_date_iso = ny_dt.date().isoformat()
+                exact_ny_sess, allowed_ny_sessions = _expected_ny_sessions_at(gen_dt)
+                if session in allowed_ny_sessions:
+                    session_calendar_ok = True
+                else:
+                    _add_unique(c2_reasons, "SESSION_CALENDAR_MISMATCH")
+                    c2_failures.append(
+                        {
+                            "sample_index": idx,
+                            "code": "SESSION_CALENDAR_MISMATCH",
+                            "detail": (
+                                f"session={session!r} disagrees with NY calendar "
+                                f"expected={exact_ny_sess!r} at {gen_dt.isoformat()} "
+                                f"({ny_dt.isoformat()})"
+                            ),
+                        }
+                    )
             if session not in seen_sessions:
                 seen_sessions.add(session)
                 sessions_ordered.append(session)
-            if prev_session == "AFTER_HOURS" and session == "OVERNIGHT":
+            if session == "OVERNIGHT" and curr_ny_date_iso is not None:
+                overnight_ny_dates_observed.add(curr_ny_date_iso)
+            # H2000: count ONLY an actual, calendar-valid AFTER_HOURS -> OVERNIGHT transition
+            if (
+                prev_session == "AFTER_HOURS"
+                and session == "OVERNIGHT"
+                and prev_session_calendar_ok
+                and session_calendar_ok
+                and curr_ny_date_iso is not None
+                and prev_session_ny_date == curr_ny_date_iso
+            ):
                 after_hours_to_overnight_seen = True
+                handover_ny_date_iso = curr_ny_date_iso
             prev_session = session
+            prev_session_calendar_ok = session_calendar_ok
+            prev_session_ny_date = curr_ny_date_iso
 
         pos_total = _parse_nonneg_int(cov.get("position_shares_total"))
         native_total = _parse_nonneg_int(cov.get("natively_protected_shares"))
@@ -1671,16 +2089,31 @@ def evaluate_samples(
                 orders_unreadable is None
                 or (isinstance(orders_unreadable, list) and len(orders_unreadable) == 0)
             )
+            and not truncation_signals
             and gen_dt is not None
         )
         curr_gen_iso = gen_dt.isoformat() if gen_dt is not None else None
         if prev_sample_t is not None:
             interval_delta = round(max(0.0, t_now - prev_sample_t), 3)
+            observed_elapsed_intervals_secs.append(interval_delta)
+            if interval_delta > max_inter_sample_gap_secs:
+                max_inter_sample_gap_secs = interval_delta
             unknown_reason: str | None = None
             if not prev_sample_complete_ok or not curr_complete_ok:
                 unknown_reason = "INCOMPLETE_OR_UNREADABLE_SAMPLE"
             elif interval_delta > unknown_poll_gap_threshold:
                 unknown_reason = "UNSAMPLED_POLL_GAP"
+                _add_unique(c2_reasons, "IRREGULAR_POLL_GAP")
+                c2_failures.append(
+                    {
+                        "sample_index": idx,
+                        "code": "IRREGULAR_POLL_GAP",
+                        "detail": (
+                            f"Inter-sample gap {interval_delta:.2f}s > "
+                            f"allowed threshold {unknown_poll_gap_threshold:.2f}s"
+                        ),
+                    }
+                )
             elif (
                 curr_gen_iso is not None
                 and prev_sample_gen_iso is not None
@@ -1886,8 +2319,91 @@ def evaluate_samples(
             if row_resting == 0 and whole >= 1:
                 ever_had_refused_or_missing_stop.add(pos_key)
 
-            # Row-level R13 fractional check & C1-a/C4-a fractional-only separation
+            # Row-level R13 / F14 exact Decimal reconciliation (signed position_qty vs whole + frac)
             row_frac = _parse_nonneg_decimal(raw_row.get("fractional_unprotected_qty"))
+            if row_frac is None and raw_row.get("fractional_unprotected_qty") is not None:
+                r13_violations.append(
+                    {
+                        "sample_index": idx,
+                        "symbol": sym,
+                        "account": acct,
+                        "code": "FRACTIONAL_QTY_INVALID",
+                        "detail": (
+                            f"{pos_key} invalid fractional_unprotected_qty="
+                            f"{raw_row.get('fractional_unprotected_qty')!r}"
+                        ),
+                    }
+                )
+            signed_pos_qty = _parse_signed_decimal(raw_row.get("position_qty"))
+            if signed_pos_qty is not None:
+                abs_pos_qty = abs(signed_pos_qty)
+                computed_whole = int(abs_pos_qty)
+                computed_frac = abs_pos_qty - Decimal(computed_whole)
+                if computed_whole != whole:
+                    r13_violations.append(
+                        {
+                            "sample_index": idx,
+                            "symbol": sym,
+                            "account": acct,
+                            "code": "POSITION_QTY_WHOLE_SHARES_MISMATCH",
+                            "detail": (
+                                f"{pos_key} position_qty={signed_pos_qty} implies "
+                                f"whole_shares={computed_whole}, reported whole_shares={whole}"
+                            ),
+                        }
+                    )
+                reported_frac = row_frac if row_frac is not None else Decimal("0")
+                if computed_frac != reported_frac:
+                    r13_violations.append(
+                        {
+                            "sample_index": idx,
+                            "symbol": sym,
+                            "account": acct,
+                            "code": "POSITION_QTY_FRACTIONAL_MISMATCH",
+                            "detail": (
+                                f"{pos_key} position_qty={signed_pos_qty} has exact remainder "
+                                f"{computed_frac} != reported fractional_unprotected_qty="
+                                f"{reported_frac}"
+                            ),
+                        }
+                    )
+                if computed_frac != Decimal("0") and (row_frac is None or row_frac == Decimal("0")):
+                    c4_fractional_remainder_rows_count += 1
+                    r13_violations.append(
+                        {
+                            "sample_index": idx,
+                            "symbol": sym,
+                            "account": acct,
+                            "code": "NONZERO_FRACTIONAL_UNPROTECTED_QTY",
+                            "detail": (
+                                f"{pos_key} undeclared fractional remainder {computed_frac} "
+                                f"from position_qty={signed_pos_qty}"
+                            ),
+                        }
+                    )
+            elif raw_row.get("position_qty") is not None:
+                r13_violations.append(
+                    {
+                        "sample_index": idx,
+                        "symbol": sym,
+                        "account": acct,
+                        "code": "POSITION_QTY_INVALID",
+                        "detail": f"{pos_key} invalid position_qty={raw_row.get('position_qty')!r}",
+                    }
+                )
+            if session != "CLOSED" and (row_native + row_synth > whole):
+                c4_violations.append(
+                    {
+                        "sample_index": idx,
+                        "account": acct,
+                        "symbol": sym,
+                        "code": "SHARE_PROTECTION_DOUBLE_CREDIT",
+                        "detail": (
+                            f"{pos_key} natively_protected_shares({row_native}) + "
+                            f"synthetically_supervised_shares({row_synth}) > whole_shares({whole})"
+                        ),
+                    }
+                )
             if row_frac is not None and row_frac != Decimal("0"):
                 c4_fractional_remainder_rows_count += 1
                 r13_violations.append(
@@ -1911,6 +2427,41 @@ def evaluate_samples(
                         }
                     )
 
+            # C6-a / F16 & C4: independent guard price age check (cannot hide behind 30s stale list)
+            row_price_age = _parse_nonneg_float(raw_row.get("guard_price_age_secs"))
+            if session != "CLOSED" and row_price_age is not None:
+                if (
+                    max_guard_price_age_observed is None
+                    or row_price_age > max_guard_price_age_observed
+                ):
+                    max_guard_price_age_observed = round(row_price_age, 3)
+                if row_price_age > resolved_max_guard_price_age:
+                    age_viol = {
+                        "sample_index": idx,
+                        "account": acct,
+                        "symbol": sym,
+                        "session": session,
+                        "guard_price_age_secs": row_price_age,
+                        "max_guard_price_age_secs": resolved_max_guard_price_age,
+                        "code": "GUARD_PRICE_AGE_EXCEEDED",
+                        "detail": (
+                            f"{pos_key} guard_price_age_secs={row_price_age:.2f}s > "
+                            f"max_guard_price_age_secs={resolved_max_guard_price_age:.2f}s"
+                        ),
+                    }
+                    guard_price_age_violations.append(age_viol)
+                    c6_violations.append(age_viol)
+                    if session == "OVERNIGHT" and whole >= 1:
+                        c4_violations.append(
+                            {
+                                "sample_index": idx,
+                                "account": acct,
+                                "symbol": sym,
+                                "code": "GUARD_PRICE_STALE_FOR_SYNTHETIC_COVER",
+                                "detail": age_viol["detail"],
+                            }
+                        )
+
             # C8: track after-hours exits open prior to handover
             if session == "AFTER_HOURS" and row_exit_in_flight:
                 c8_ah_exit_open_keys.add(pos_key)
@@ -1918,6 +2469,21 @@ def evaluate_samples(
             # C7: observe trigger -> exit_in_flight transitions from status + coverage
             spos = status_pos_by_sym.get(sym)
             exit_triggered = bool(spos and spos.get("exit_triggered") is True)
+            if exit_triggered:
+                if pos_key not in c7_triggered_positions_observed:
+                    c7_triggered_positions_observed[pos_key] = {
+                        "account": acct or str((spos or {}).get("account") or ""),
+                        "symbol": sym,
+                        "client_order_id": row_cid
+                        or str((spos or {}).get("client_order_id") or "")
+                        or None,
+                        "first_triggered_sample_index": idx,
+                        "first_triggered_utc": sampled_at_str,
+                        "session": session,
+                        "exit_in_flight_observed": row_exit_in_flight,
+                    }
+                elif row_exit_in_flight:
+                    c7_triggered_positions_observed[pos_key]["exit_in_flight_observed"] = True
             if exit_triggered and pos_key not in c7_triggered_since:
                 c7_triggered_since[pos_key] = (t_now, sampled_at_str)
             if row_exit_in_flight and pos_key in c7_triggered_since:
@@ -1930,6 +2496,7 @@ def evaluate_samples(
                         "session": session,
                         "triggered_at_utc": trig_utc,
                         "accepted_at_utc": sampled_at_str,
+                        "exit_lifecycle_state": "requested",
                         "trigger_to_accepted_secs": round(max(0.0, t_now - trig_t), 3),
                     }
                 )
@@ -1982,17 +2549,19 @@ def evaluate_samples(
                     else:
                         c4_overnight_synthetic_keys.add(pos_key)
                         c4_whole_share_synthetic_rows_count += 1
-                        # C4-guard: reconcile position_qty against active_positions[].qty
+                        # C4-guard: reconcile signed position_qty against active_positions[].qty
                         if spos is not None and spos.get("qty") is not None:
-                            guard_qty = _parse_nonneg_decimal(spos.get("qty"))
-                            broker_pos_qty = _parse_nonneg_decimal(raw_row.get("position_qty"))
+                            guard_qty = _parse_signed_decimal(spos.get("qty"))
+                            broker_pos_qty = _parse_signed_decimal(raw_row.get("position_qty"))
                             expected_qty = (
-                                broker_pos_qty if broker_pos_qty is not None else Decimal(whole)
+                                abs(broker_pos_qty)
+                                if broker_pos_qty is not None
+                                else Decimal(whole)
                             )
                             if (
                                 guard_qty is None
-                                or guard_qty <= Decimal("0")
-                                or guard_qty != expected_qty
+                                or abs(guard_qty) <= Decimal("0")
+                                or abs(guard_qty) != expected_qty
                             ):
                                 mismatch = {
                                     "sample_index": idx,
@@ -2106,6 +2675,7 @@ def evaluate_samples(
                         "guard_client_order_id": row_cid,
                         "origin_info": origin_info,
                         "opened_t": t_now,
+                        "last_positive_t": t_now,
                         "last_clean_complete_t": last_clean_complete_t.get(pos_key),
                         "opened_at_utc": sampled_at_str,
                         "opened_generated_at_utc": curr_gen_iso,
@@ -2136,6 +2706,7 @@ def evaluate_samples(
                     )
                 else:
                     ep = active_gaps[pos_key]
+                    ep["last_positive_t"] = t_now
                     if curr_complete_ok and curr_gen_iso is not None:
                         ep["distinct_complete_gens"].add(curr_gen_iso)
                     if not curr_complete_ok:
@@ -2184,6 +2755,7 @@ def evaluate_samples(
                     "guard_client_order_id": None,
                     "origin_info": agg_origin,
                     "opened_t": t_now,
+                    "last_positive_t": t_now,
                     "last_clean_complete_t": last_clean_complete_t.get(agg_key),
                     "opened_at_utc": sampled_at_str,
                     "opened_generated_at_utc": curr_gen_iso,
@@ -2212,6 +2784,7 @@ def evaluate_samples(
                     }
                 )
             else:
+                active_gaps[agg_key]["last_positive_t"] = t_now
                 if curr_complete_ok and curr_gen_iso is not None:
                     active_gaps[agg_key]["distinct_complete_gens"].add(curr_gen_iso)
                 if delta_unprot > active_gaps[agg_key]["max_unprotected_shares"]:
@@ -2221,6 +2794,9 @@ def evaluate_samples(
         for closing_key in sorted(set(active_gaps) - rows_in_gap_now):
             ep = active_gaps.pop(closing_key)
             duration = round(max(0.0, t_now - ep["opened_t"]), 3)
+            min_duration = round(
+                max(0.0, float(ep.get("last_positive_t", ep["opened_t"])) - ep["opened_t"]), 3
+            )
             prior_clean = ep.get("last_clean_complete_t")
             upper_bound = (
                 round(max(0.0, t_now - prior_clean), 3) if prior_clean is not None else None
@@ -2251,6 +2827,11 @@ def evaluate_samples(
                 "opened_session": ep["opened_session"],
                 "closed_session": session,
                 "duration_secs": duration,
+                "duration_bounds_secs": {
+                    "min_secs": min_duration,
+                    "observed_secs": duration,
+                    "max_secs": upper_bound,
+                },
                 "distinct_complete_sample_upper_bound_secs": upper_bound,
                 "distinct_complete_samples_in_gap": len(ep.get("distinct_complete_gens") or ()),
                 "spanned_unknown_interval": spanned_unknown,
@@ -2390,6 +2971,26 @@ def evaluate_samples(
             or any_exit_in_flight
             or cov.get("all_shares_protected") is False
         )
+        if cov_hold is not None and cov_hold.get("held") is True:
+            c6_cov_entry_hold_events.append(
+                {
+                    "sample_index": idx,
+                    "sampled_at_utc": sampled_at_str,
+                    "session": session,
+                    "cause": _normalize_reason(cov_hold.get("cause")),
+                    "positions": list(cov_hold.get("positions") or []),
+                }
+            )
+        if st_hold is not None and st_hold.get("held") is True:
+            c6_status_entry_hold_events.append(
+                {
+                    "sample_index": idx,
+                    "sampled_at_utc": sampled_at_str,
+                    "session": session,
+                    "cause": _normalize_reason(st_hold.get("cause")),
+                    "positions": list(st_hold.get("positions") or []),
+                }
+            )
         if effective_hold is not None:
             held_flag = effective_hold.get("held") is True
             hold_cause = _normalize_reason(effective_hold.get("cause"))
@@ -2517,58 +3118,182 @@ def evaluate_samples(
                     if dur > stale_symbol_max_secs.get(cleared_sym, 0.0):
                         stale_symbol_max_secs[cleared_sym] = dur
 
-            # --- C8: Cross-session re-peg telemetry & position follow-up ---
+            # --- C8: Cross-session re-peg telemetry (same guard generation + strict increase) ---
             active_positions = status_doc.get("active_positions")
             if isinstance(active_positions, list):
                 for spos in active_positions:
                     if not isinstance(spos, Mapping):
                         continue
+                    sp_acct = str(spos.get("account") or "").strip()
                     sp_sym = str(spos.get("symbol") or "").strip().upper()
+                    sp_key = f"{sp_acct}:{sp_sym}" if sp_acct else sp_sym
                     sp_src = _normalize_reason(spos.get("last_price_source"))
                     if sp_sym and sp_src:
                         srcs = active_position_price_sources.setdefault(sp_sym, [])
                         if sp_src not in srcs:
                             srcs.append(sp_src)
+                    # Also check guard price_age_secs from status.active_positions (F16)
+                    sp_price_age = _parse_nonneg_float(spos.get("price_age_secs"))
+                    if session != "CLOSED" and sp_price_age is not None:
+                        if (
+                            max_guard_price_age_observed is None
+                            or sp_price_age > max_guard_price_age_observed
+                        ):
+                            max_guard_price_age_observed = round(sp_price_age, 3)
+                        if sp_price_age > resolved_max_guard_price_age:
+                            sp_age_viol = {
+                                "sample_index": idx,
+                                "account": sp_acct,
+                                "symbol": sp_sym,
+                                "session": session,
+                                "guard_price_age_secs": sp_price_age,
+                                "max_guard_price_age_secs": resolved_max_guard_price_age,
+                                "code": "GUARD_PRICE_AGE_EXCEEDED",
+                                "detail": (
+                                    f"status.active_positions {sp_key} price_age_secs="
+                                    f"{sp_price_age:.2f}s > {resolved_max_guard_price_age:.2f}s"
+                                ),
+                            }
+                            guard_price_age_violations.append(sp_age_viol)
+                            c6_violations.append(sp_age_viol)
+                    # Track triggered guards from status even if symbol absent from coverage table
+                    if (
+                        spos.get("exit_triggered") is True
+                        and sp_sym
+                        and sp_key not in c7_triggered_positions_observed
+                    ):
+                        c7_triggered_positions_observed[sp_key] = {
+                            "account": sp_acct,
+                            "symbol": sp_sym,
+                            "client_order_id": str(spos.get("client_order_id") or "") or None,
+                            "first_triggered_sample_index": idx,
+                            "first_triggered_utc": sampled_at_str,
+                            "session": session,
+                            "exit_in_flight_observed": False,
+                        }
                     repeg_count = _parse_nonneg_int(spos.get("exit_repeg_count")) or 0
-                    prev_repeg_count = c8_repeg_count_by_sym.get(sp_sym)
-                    repeg_rose = prev_repeg_count is not None and repeg_count > prev_repeg_count
-                    if sp_sym:
-                        c8_repeg_count_by_sym[sp_sym] = max(prev_repeg_count or 0, repeg_count)
+                    guard_gen = str(
+                        spos.get("client_order_id")
+                        or spos.get("broker_order_id")
+                        or spos.get("guard_client_order_id")
+                        or sp_key
+                    ).strip()
+                    prev_gen_entry = c8_guard_repeg_state.get(sp_key)
+                    same_guard_generation = (
+                        prev_gen_entry is not None and prev_gen_entry[0] == guard_gen
+                    )
+                    repeg_rose = bool(same_guard_generation and repeg_count > prev_gen_entry[1])
+                    if sp_key:
+                        if same_guard_generation:
+                            c8_guard_repeg_state[sp_key] = (
+                                guard_gen,
+                                max(prev_gen_entry[1], repeg_count),
+                            )
+                        else:
+                            c8_guard_repeg_state[sp_key] = (guard_gen, repeg_count)
                     repeg_reason = _normalize_reason(spos.get("last_exit_repeg_reason"))
                     if repeg_reason and repeg_reason.startswith("CROSS_SESSION_"):
+                        cancel_req = spos.get("exit_cancel_requested")
+                        pred_term = spos.get("exit_predecessor_terminal")
+                        succ_acc = spos.get("exit_successor_accepted")
+                        if succ_acc is True and pred_term is True:
+                            repeg_outcome = "accepted_successor"
+                        elif pred_term is True:
+                            repeg_outcome = "terminal_predecessor_only"
+                        elif cancel_req is True:
+                            repeg_outcome = "pending_cancel"
+                        elif spos.get("exit_rung_final") is True:
+                            repeg_outcome = "unchanged_final_rung"
+                        else:
+                            repeg_outcome = "cancel_request_marker_only"
                         ev = {
                             "sample_index": idx,
                             "sampled_at_utc": sampled_at_str,
                             "session": session,
-                            "account": str(spos.get("account") or ""),
+                            "account": sp_acct,
                             "symbol": sp_sym,
+                            "guard_generation": guard_gen,
+                            "same_guard_generation": same_guard_generation,
                             "repeg_reason": repeg_reason,
                             "exit_repeg_count": repeg_count,
+                            "previous_repeg_count": (
+                                prev_gen_entry[1]
+                                if same_guard_generation and prev_gen_entry is not None
+                                else None
+                            ),
                             "repeg_count_rose": repeg_rose,
                             "matches_ah_to_overnight": repeg_reason
                             == CROSS_SESSION_AH_TO_ON_REASON,
-                            "proves_final_cancel_or_successor_acceptance": False,
+                            "cancel_requested": bool(cancel_req)
+                            if cancel_req is not None
+                            else True,
+                            "predecessor_terminal": bool(pred_term)
+                            if pred_term is not None
+                            else False,
+                            "successor_accepted": bool(succ_acc) if succ_acc is not None else False,
+                            "repeg_outcome": repeg_outcome,
+                            "proves_final_cancel_or_successor_acceptance": bool(
+                                pred_term is True and succ_acc is True
+                            ),
                         }
-                        if not any(
-                            prev_ev["symbol"] == ev["symbol"]
-                            and prev_ev["repeg_reason"] == ev["repeg_reason"]
-                            and prev_ev["exit_repeg_count"] == ev["exit_repeg_count"]
-                            for prev_ev in c8_repeg_events
+                        if repeg_rose:
+                            if not any(
+                                prev_ev["symbol"] == ev["symbol"]
+                                and prev_ev["guard_generation"] == ev["guard_generation"]
+                                and prev_ev["repeg_reason"] == ev["repeg_reason"]
+                                and prev_ev["exit_repeg_count"] == ev["exit_repeg_count"]
+                                for prev_ev in c8_repeg_events
+                            ):
+                                c8_repeg_events.append(ev)
+                        elif not any(
+                            m["symbol"] == ev["symbol"]
+                            and m["guard_generation"] == ev["guard_generation"]
+                            and m["exit_repeg_count"] == ev["exit_repeg_count"]
+                            for m in c8_stale_unchanged_repeg_markers
                         ):
-                            c8_repeg_events.append(ev)
+                            c8_stale_unchanged_repeg_markers.append(ev)
 
         # C8: follow positions that had an open AFTER_HOURS exit into OVERNIGHT (expired order case)
         if session == "OVERNIGHT" and c8_ah_exit_open_keys:
             for ah_key in sorted(c8_ah_exit_open_keys):
                 cur_row = current_row_state.get(ah_key)
+                ah_sym = ah_key.split(":")[-1]
+                ah_spos = status_pos_by_sym.get(ah_sym)
+                still_held = cur_row is not None and cur_row["whole_shares"] > 0
+                cur_in_flight = bool(cur_row and cur_row["exit_in_flight"])
+                cur_triggered = bool(cur_row and cur_row["exit_triggered"])
+                residual_qty = (
+                    _parse_nonneg_decimal(ah_spos.get("exit_residual_qty"))
+                    if ah_spos is not None
+                    else None
+                )
+                if not still_held:
+                    followup_outcome = "flat_position"
+                elif residual_qty is not None and residual_qty > Decimal("0"):
+                    followup_outcome = "partial_residual"
+                elif ah_spos is not None and ah_spos.get("exit_rung_final") is True:
+                    followup_outcome = "unchanged_final_rung"
+                elif (
+                    ah_spos is not None
+                    and ah_spos.get("exit_cancel_requested") is True
+                    and ah_spos.get("exit_predecessor_terminal") is not True
+                ):
+                    followup_outcome = "pending_cancel"
+                elif not cur_in_flight:
+                    followup_outcome = "expired_day_exit"
+                elif ah_spos is not None and ah_spos.get("exit_successor_accepted") is True:
+                    followup_outcome = "accepted_successor"
+                else:
+                    followup_outcome = "active_overnight_exit_unverified_lineage"
                 c8_position_followups[ah_key] = {
                     "position_key": ah_key,
                     "last_observed_sample_index": idx,
                     "last_observed_utc": sampled_at_str,
-                    "still_held_in_overnight": cur_row is not None and cur_row["whole_shares"] > 0,
+                    "still_held_in_overnight": still_held,
                     "whole_shares": cur_row["whole_shares"] if cur_row is not None else 0,
-                    "exit_in_flight": bool(cur_row and cur_row["exit_in_flight"]),
-                    "exit_triggered": bool(cur_row and cur_row["exit_triggered"]),
+                    "exit_in_flight": cur_in_flight,
+                    "exit_triggered": cur_triggered,
+                    "followup_outcome": followup_outcome,
                 }
 
         prev_row_state = current_row_state
@@ -2577,6 +3302,9 @@ def evaluate_samples(
     for open_key in sorted(active_gaps):
         ep = active_gaps[open_key]
         duration = round(max(0.0, last_t - ep["opened_t"]), 3)
+        min_duration = round(
+            max(0.0, float(ep.get("last_positive_t", ep["opened_t"])) - ep["opened_t"]), 3
+        )
         prior_clean = ep.get("last_clean_complete_t")
         upper_bound = round(max(0.0, last_t - prior_clean), 3) if prior_clean is not None else None
         origin_info = ep["origin_info"]
@@ -2605,6 +3333,11 @@ def evaluate_samples(
                 "opened_session": ep["opened_session"],
                 "closed_session": prev_session,
                 "duration_secs": duration,
+                "duration_bounds_secs": {
+                    "min_secs": min_duration,
+                    "observed_secs": duration,
+                    "max_secs": upper_bound,
+                },
                 "distinct_complete_sample_upper_bound_secs": upper_bound,
                 "distinct_complete_samples_in_gap": len(ep.get("distinct_complete_gens") or ()),
                 "spanned_unknown_interval": True,
@@ -2615,7 +3348,7 @@ def evaluate_samples(
             }
         )
 
-    # --- Finalize C2 freshness across whole window ---
+    # --- Finalize C2 freshness, NY calendar, irregular gaps & order-book completeness ---
     if sample_count >= 2:
         if len(distinct_generated_at) <= 1:
             frozen_detected = True
@@ -2653,18 +3386,125 @@ def evaluate_samples(
             }
         )
 
-    c2_status: CheckStatus = "FAIL" if c2_reasons else "PASS"
+    exhaustive_order_book_certified = bool(
+        valid_coverage_samples > 0
+        and producer_order_book_certified_samples == valid_coverage_samples
+        and not orders_truncated_detected
+        and not c2_reasons
+    )
+    if c2_reasons:
+        c2_status: CheckStatus = "FAIL"
+    elif not exhaustive_order_book_certified:
+        _add_unique(c2_reasons, "ORDER_BOOK_EXHAUSTIVENESS_UNVERIFIED")
+        c2_status = "UNVERIFIED"
+    else:
+        c2_status = "PASS"
 
-    # --- Finalize C1 ---
+    # --- Finalize C1-a pre-handover 19:45-20:00 ET evidence (bound to date/account/symbol) ---
+    expected_handover_dates: set[str] = set()
+    if handover_ny_date_iso is not None:
+        expected_handover_dates.add(handover_ny_date_iso)
+    elif overnight_ny_dates_observed:
+        expected_handover_dates.update(overnight_ny_dates_observed)
+
+    pre_handover_records: dict[str, dict[str, Any]] = {}
+    if pre_handover_eligibility:
+        for raw_key, raw_rec in sorted(pre_handover_eligibility.items()):
+            if not isinstance(raw_rec, Mapping):
+                continue
+            read_ts = _parse_iso_utc(raw_rec.get("read_at_utc") or raw_rec.get("checked_at_utc"))
+            read_ny_dt = read_ts.astimezone(_NY_TZ) if read_ts is not None else None
+            read_ny_date = read_ny_dt.date().isoformat() if read_ny_dt is not None else None
+            in_1945_2000_et = False
+            if read_ny_dt is not None:
+                hm_secs = read_ny_dt.hour * 3600 + read_ny_dt.minute * 60 + read_ny_dt.second
+                in_1945_2000_et = (19 * 3600 + 45 * 60) <= hm_secs < (20 * 3600)
+            date_matches = not expected_handover_dates or (
+                read_ny_date is not None and read_ny_date in expected_handover_dates
+            )
+            rec_acct = str(raw_rec.get("account") or "").strip()
+            rec_sym = str(raw_rec.get("symbol") or "").strip().upper()
+            if not rec_acct and ":" in str(raw_key):
+                rec_acct, _, key_sym = str(raw_key).partition(":")
+                rec_acct = rec_acct.strip()
+                if not rec_sym:
+                    rec_sym = key_sym.strip().upper()
+            elif not rec_sym:
+                rec_sym = str(raw_key).strip().upper()
+            tradable_ok = raw_rec.get("tradable") is True
+            overnight_ok = raw_rec.get("overnight_tradable") is True
+            not_halted_ok = raw_rec.get("overnight_halted") is False
+            verified_ok = bool(
+                read_ts is not None
+                and in_1945_2000_et
+                and date_matches
+                and tradable_ok
+                and overnight_ok
+                and not_halted_ok
+            )
+            pre_handover_records[str(raw_key)] = {
+                "account": rec_acct or None,
+                "symbol": rec_sym or None,
+                "read_at_utc": read_ts.isoformat() if read_ts is not None else None,
+                "read_at_ny_date": read_ny_date,
+                "in_1945_2000_et": in_1945_2000_et,
+                "date_matches_handover": date_matches,
+                "tradable": raw_rec.get("tradable"),
+                "overnight_tradable": raw_rec.get("overnight_tradable"),
+                "overnight_halted": raw_rec.get("overnight_halted"),
+                "verified": verified_ok,
+            }
+
+    def _pre_handover_matches_position(pos_key: str, rec: Mapping[str, Any]) -> bool:
+        target_acct = str(rec.get("account") or "").strip()
+        target_sym = str(rec.get("symbol") or "").strip().upper()
+        for key_candidate in (pos_key, target_sym):
+            pre_entry = pre_handover_records.get(key_candidate)
+            if not isinstance(pre_entry, Mapping) or pre_entry.get("verified") is not True:
+                continue
+            pre_acct = str(pre_entry.get("account") or "").strip()
+            pre_sym = str(pre_entry.get("symbol") or "").strip().upper()
+            if pre_sym and pre_sym != target_sym:
+                continue
+            if target_acct and pre_acct and pre_acct != target_acct:
+                continue
+            if target_acct and not pre_acct and key_candidate != pos_key:
+                # Require explicit account binding when position carries an account.
+                continue
+            return True
+        return False
+
+    all_held_pre_verified = bool(c1_symbols) and all(
+        _pre_handover_matches_position(pos_key, rec) for pos_key, rec in c1_symbols.items()
+    )
+    if not pre_handover_records:
+        pre_handover_status = "UNVERIFIED_NOT_INFERRED_FROM_OVERNIGHT_ROWS"
+    elif c1_symbols and all_held_pre_verified:
+        pre_handover_status = "VERIFIED_SEPARATE_PRE_HANDOVER_READ"
+    elif c1_symbols and not all_held_pre_verified:
+        pre_handover_status = "INCOMPLETE_OR_FAILED_PRE_HANDOVER_READ"
+    elif all(item["verified"] for item in pre_handover_records.values()):
+        pre_handover_status = "VERIFIED_SEPARATE_PRE_HANDOVER_READ"
+    else:
+        pre_handover_status = "FAILED_PRE_HANDOVER_ELIGIBILITY"
+
+    # --- Finalize C1 & H2000 (actual AFTER_HOURS -> OVERNIGHT transition required) ---
     c1_reasons: list[str] = []
     c1_symbol_reports: dict[str, dict[str, Any]] = {}
+    empty_book = (
+        len(c4_overnight_held_keys) == 0
+        if overnight_sample_count > 0
+        else max_position_shares_total == 0
+    )
     if overnight_sample_count == 0:
         if require_overnight_window:
             c1_status: CheckStatus = "FAIL"
             c1_reasons.append("NO_OVERNIGHT_SAMPLES_OBSERVED")
         else:
-            c1_status = "NOT_APPLICABLE"
+            c1_status = "NOT_EXERCISED" if empty_book else "NOT_APPLICABLE"
     else:
+        if require_overnight_window and not after_hours_to_overnight_seen:
+            _add_unique(c1_reasons, "MISSING_AFTER_HOURS_TO_OVERNIGHT_TRANSITION")
         for pos_key, rec in sorted(c1_symbols.items()):
             cleared = rec["first_clear_t"] is not None
             clear_secs = round(
@@ -2712,46 +3552,20 @@ def evaluate_samples(
                 "first_clear_utc": rec["first_clear_utc"],
                 "final_reason": rec["final_reason"],
                 "final_mode": rec["final_mode"],
+                "pre_handover_1945_2000_verified": _pre_handover_matches_position(pos_key, rec),
             }
-        c1_status = "FAIL" if c1_reasons else "PASS"
-
-    # --- Finalize C1-a pre-handover 19:45-20:00 ET evidence (not inferred from overnight rows) ---
-    pre_handover_records: dict[str, dict[str, Any]] = {}
-    if pre_handover_eligibility:
-        for raw_key, raw_rec in sorted(pre_handover_eligibility.items()):
-            if not isinstance(raw_rec, Mapping):
-                continue
-            read_ts = _parse_iso_utc(raw_rec.get("read_at_utc") or raw_rec.get("checked_at_utc"))
-            tradable_ok = raw_rec.get("tradable") is True
-            overnight_ok = raw_rec.get("overnight_tradable") is True
-            not_halted_ok = raw_rec.get("overnight_halted") is False
-            verified_ok = read_ts is not None and tradable_ok and overnight_ok and not_halted_ok
-            pre_handover_records[str(raw_key)] = {
-                "read_at_utc": read_ts.isoformat() if read_ts is not None else None,
-                "tradable": raw_rec.get("tradable"),
-                "overnight_tradable": raw_rec.get("overnight_tradable"),
-                "overnight_halted": raw_rec.get("overnight_halted"),
-                "verified": verified_ok,
-            }
-        all_held_pre_verified = all(
-            (
-                pre_handover_records.get(pos_key, {}).get("verified") is True
-                or pre_handover_records.get(rec["symbol"], {}).get("verified") is True
-            )
-            for pos_key, rec in c1_symbols.items()
-        )
-        if not pre_handover_records:
-            pre_handover_status = "UNVERIFIED_NOT_INFERRED_FROM_OVERNIGHT_ROWS"
-        elif c1_symbols and not all_held_pre_verified:
-            pre_handover_status = "INCOMPLETE_OR_FAILED_PRE_HANDOVER_READ"
-        elif all(item["verified"] for item in pre_handover_records.values()):
-            pre_handover_status = "VERIFIED_SEPARATE_PRE_HANDOVER_READ"
+        if c1_reasons:
+            c1_status = "FAIL"
+        elif empty_book:
+            c1_status = "NOT_EXERCISED"
+            _add_unique(c1_reasons, "NOT_EXERCISED_EMPTY_BOOK")
+        elif not all_held_pre_verified:
+            c1_status = "UNVERIFIED"
+            _add_unique(c1_reasons, "PRE_HANDOVER_ELIGIBILITY_UNVERIFIED")
         else:
-            pre_handover_status = "FAILED_PRE_HANDOVER_ELIGIBILITY"
-    else:
-        pre_handover_status = "UNVERIFIED_NOT_INFERRED_FROM_OVERNIGHT_ROWS"
+            c1_status = "PASS"
 
-    # --- Finalize C3 & C3-a ---
+    # --- Finalize C3 & C3-a (continuous invariant vs retrospective <=60s + inter-poll unknowns) ---
     max_gap_secs_overall = max((ep["duration_secs"] for ep in closed_gaps), default=0.0)
     scanner_gaps = [ep for ep in closed_gaps if ep["origin_class"] == "SCANNER"]
     unknown_origin_gaps = [ep for ep in closed_gaps if ep["origin_class"] == "UNKNOWN_ORIGIN"]
@@ -2769,6 +3583,22 @@ def evaluate_samples(
         if ep["still_open"] and ep["origin_class"] in {"SCANNER", "UNKNOWN_ORIGIN"}
     ]
 
+    total_unknown_interval_secs = round(
+        sum(float(item["duration_secs"]) for item in unknown_intervals), 3
+    )
+    continuous_invariant_breach_observed = len(positive_unprotected_samples) > 0
+    observed_zero_unprotected_at_all_polls = bool(
+        not continuous_invariant_breach_observed
+        and c2_status != "FAIL"
+        and len(unknown_intervals) == 0
+    )
+    continuous_zero_unprotected_held = bool(
+        observed_zero_unprotected_at_all_polls and durable_event_sequence_verified
+    )
+    retrospective_scanner_gap_le_60s = bool(
+        not scanner_exceeding and not unknown_exceeding and not unclosed_scanner_or_unknown
+    )
+
     c3_reasons: list[str] = []
     if scanner_exceeding:
         _add_unique(c3_reasons, "SCANNER_GAP_EXCEEDS_60S")
@@ -2776,7 +3606,15 @@ def evaluate_samples(
         _add_unique(c3_reasons, "UNKNOWN_ORIGIN_GAP_EXCEEDS_60S")
     if unclosed_scanner_or_unknown:
         _add_unique(c3_reasons, "UNCLOSED_GAP_AT_WINDOW_END")
-    c3_status: CheckStatus = "FAIL" if c3_reasons else "PASS"
+    if continuous_invariant_breach_observed:
+        _add_unique(c3_reasons, "CONTINUOUS_ZERO_UNPROTECTED_BREACHED")
+    if c3_reasons:
+        c3_status: CheckStatus = "FAIL"
+    elif unknown_intervals or not durable_event_sequence_verified:
+        _add_unique(c3_reasons, "POLLING_CANNOT_CERTIFY_INTER_POLL_CONTINUITY")
+        c3_status = "UNVERIFIED"
+    else:
+        c3_status = "PASS"
     c3_non_w1_reasons_observed = sorted(
         {
             reason
@@ -2785,17 +3623,6 @@ def evaluate_samples(
             if reason and reason not in _W1_EXPECTED_REASONS
         }
     )
-
-    total_unknown_interval_secs = round(
-        sum(float(item["duration_secs"]) for item in unknown_intervals), 3
-    )
-    continuous_invariant_breach_observed = len(positive_unprotected_samples) > 0
-    continuous_zero_unprotected_held = (
-        not continuous_invariant_breach_observed
-        and c2_status == "PASS"
-        and len(unknown_intervals) == 0
-    )
-    retrospective_scanner_gap_le_60s = c3_status == "PASS"
 
     # --- Finalize R13 & C4 / C4-a / C4-guard / Empty-Book Distinction ---
     r13_reasons: list[str] = []
@@ -2808,11 +3635,6 @@ def evaluate_samples(
         _add_unique(c4_reasons, viol["code"])
     for rcode in r13_reasons:
         _add_unique(c4_reasons, rcode)
-    empty_book = (
-        len(c4_overnight_held_keys) == 0
-        if overnight_sample_count > 0
-        else max_position_shares_total == 0
-    )
     if overnight_sample_count > 0:
         unachieved = sorted(c4_overnight_held_keys - c4_overnight_synthetic_keys)
         if unachieved:
@@ -2825,14 +3647,17 @@ def evaluate_samples(
                     ),
                 }
             )
-        c4_status: CheckStatus = "FAIL" if c4_reasons else "PASS"
-        if c4_status == "FAIL":
+        if c4_reasons:
+            c4_status: CheckStatus = "FAIL"
             overnight_supervision_state = "FAILED_VIOLATION"
         elif empty_book:
+            c4_status = "NOT_EXERCISED"
+            _add_unique(c4_reasons, "NOT_EXERCISED_EMPTY_BOOK")
             overnight_supervision_state = "NOT_EXERCISED_EMPTY_BOOK"
         else:
+            c4_status = "PASS"
             overnight_supervision_state = "VERIFIED_SYNTHETIC_WHOLE_SHARES"
-    elif r13_status == "FAIL":
+    elif r13_status == "FAIL" or c4_reasons:
         c4_status = "FAIL"
         overnight_supervision_state = "FAILED_VIOLATION"
     elif require_overnight_window:
@@ -2840,14 +3665,20 @@ def evaluate_samples(
         c4_status = "FAIL"
         overnight_supervision_state = "NO_OVERNIGHT_SAMPLES"
     else:
-        c4_status = "NOT_APPLICABLE"
+        c4_status = "NOT_EXERCISED" if empty_book else "NOT_APPLICABLE"
         overnight_supervision_state = "NO_OVERNIGHT_SAMPLES"
 
-    # --- Finalize C5 ---
+    # --- Finalize C5 (polling alone cannot assert absence of mutations between polls) ---
     c5_reasons: list[str] = []
     for viol in c5_violations:
         _add_unique(c5_reasons, viol["code"])
-    c5_status: CheckStatus = "FAIL" if c5_reasons else "PASS"
+    if c5_reasons:
+        c5_status: CheckStatus = "FAIL"
+    elif not durable_event_sequence_verified:
+        _add_unique(c5_reasons, "POLLING_NON_EXHAUSTIVE")
+        c5_status = "UNVERIFIED"
+    else:
+        c5_status = "PASS"
     c5_stop_counter_deltas: dict[str, dict[str, int]] = {}
     for acct_k, last_map in sorted(c5_last_stop_counters.items()):
         first_map = c5_first_stop_counters.get(acct_k, {})
@@ -2855,7 +3686,7 @@ def evaluate_samples(
             k: int(last_map[k]) - int(first_map.get(k, last_map[k])) for k in sorted(last_map)
         }
 
-    # --- Finalize C6 ---
+    # --- Finalize C6 (status freshness, process epoch, guard price age, entry paths) ---
     if final_entry_hold_held:
         c6_violations.append(
             {
@@ -2891,9 +3722,15 @@ def evaluate_samples(
     c6_reasons: list[str] = []
     for viol in c6_violations:
         _add_unique(c6_reasons, viol["code"])
-    c6_status: CheckStatus = "FAIL" if c6_reasons else "PASS"
+    if c6_reasons:
+        c6_status: CheckStatus = "FAIL"
+    elif status_samples_count > 0 and status_timestamp_missing_count == status_samples_count:
+        _add_unique(c6_reasons, "STATUS_TIMESTAMP_MISSING_UNVERIFIED")
+        c6_status = "UNVERIFIED"
+    else:
+        c6_status = "PASS"
 
-    # --- Finalize C7 ---
+    # --- Finalize C7 (account+lifecycle matching, unmatched triggers & failed copies) ---
     duckdb_trigger_events = (
         _extract_duckdb_trigger_latency_events(
             cached_duckdb_tables,
@@ -2919,14 +3756,66 @@ def evaluate_samples(
         if str(pf.get("code") or "").startswith("EXIT_")
         and str(pf.get("code") or "") not in FORBIDDEN_EXIT_FAULT_CODES
     ]
+    c7_rejected_wire_exits = [
+        ev for ev in duckdb_trigger_events if ev.get("exit_lifecycle_state") == "rejected"
+    ]
+    accepted_wire_keys: set[tuple[str, str]] = {
+        (str(w.get("account") or "").strip().upper(), str(w.get("symbol") or "").strip().upper())
+        for w in wire_exit_orders_observed
+        if w.get("exit_lifecycle_state") in {"broker_accepted", "venue_executable", "filled"}
+    }
+    c7_unmatched_triggered_exits: list[dict[str, Any]] = []
+    for trig_key, trig_info in sorted(c7_triggered_positions_observed.items()):
+        t_acct = str(trig_info.get("account") or "").strip().upper()
+        t_sym = str(trig_info.get("symbol") or "").strip().upper()
+        has_accepted_wire = (t_acct, t_sym) in accepted_wire_keys
+        if not has_accepted_wire:
+            c7_unmatched_triggered_exits.append(
+                {
+                    "position_key": trig_key,
+                    "account": trig_info.get("account"),
+                    "symbol": t_sym,
+                    "client_order_id": trig_info.get("client_order_id"),
+                    "first_triggered_utc": trig_info.get("first_triggered_utc"),
+                    "exit_in_flight_observed": trig_info.get("exit_in_flight_observed"),
+                    "exit_lifecycle_state": "unknown",
+                    "reason": "MISSING_EXIT_EVIDENCE",
+                }
+            )
+    for ev in duckdb_trigger_events:
+        if ev.get("exit_lifecycle_state") in {"unknown", "waiting_rate_slot", "requested"}:
+            c7_unmatched_triggered_exits.append(
+                {
+                    "position_key": f"{ev.get('account')}:{ev.get('symbol')}",
+                    "account": ev.get("account"),
+                    "symbol": ev.get("symbol"),
+                    "triggered_at_utc": ev.get("triggered_at_utc"),
+                    "exit_lifecycle_state": ev.get("exit_lifecycle_state"),
+                    "reason": ev.get("match_reason") or "MISSING_EXIT_EVIDENCE",
+                }
+            )
+
     c7_reasons: list[str] = []
     for ff in c7_forbidden_faults:
         _add_unique(c7_reasons, ff["code"])
     for rv in c7_rising_refusal_violations:
         _add_unique(c7_reasons, rv["code"])
+    if c7_rejected_wire_exits:
+        _add_unique(c7_reasons, "EXIT_WIRE_ORDER_REJECTED")
+    c7_unverified_reasons: list[str] = []
+    if c7_unmatched_triggered_exits:
+        _add_unique(c7_unverified_reasons, "MISSING_EXIT_EVIDENCE")
     if duckdb_snapshot_caveats:
-        _add_unique(c7_reasons, "DUCKDB_SNAPSHOT_COPY_UNREADABLE")
-    c7_status: CheckStatus = "FAIL" if c7_reasons else "PASS"
+        _add_unique(c7_unverified_reasons, "DUCKDB_SNAPSHOT_COPY_UNVERIFIED")
+    if c7_reasons:
+        c7_status: CheckStatus = "FAIL"
+        for ur in c7_unverified_reasons:
+            _add_unique(c7_reasons, ur)
+    elif c7_unverified_reasons:
+        c7_status = "UNVERIFIED"
+        c7_reasons.extend(c7_unverified_reasons)
+    else:
+        c7_status = "PASS"
 
     # --- Finalize C8 ---
     c8_reasons: list[str] = []
@@ -2952,6 +3841,8 @@ def evaluate_samples(
             "reasons": c1_reasons,
             "details": {
                 "overnight_samples_count": overnight_sample_count,
+                "after_hours_to_overnight_transition_observed": after_hours_to_overnight_seen,
+                "handover_ny_date": handover_ny_date_iso,
                 "held_symbols_count": len(c1_symbol_reports),
                 "symbols": c1_symbol_reports,
                 "pre_handover_1945_2000_status": pre_handover_status,
@@ -2976,10 +3867,13 @@ def evaluate_samples(
                 "max_generated_age_secs": max_generated_age_secs,
                 "max_unadvanced_generated_secs": max_unadvanced_gen_secs,
                 "max_unadvanced_mtime_secs": max_unadvanced_mtime_secs,
+                "max_inter_sample_gap_secs": max_inter_sample_gap_secs,
+                "observed_elapsed_intervals_secs": observed_elapsed_intervals_secs,
                 "coverage_audit_faults_max": coverage_audit_faults_max,
                 "ledger_broker_delta_observed": ledger_broker_delta_observed,
                 "frozen_detected": frozen_detected,
-                "exhaustive_order_book_certified": False,
+                "orders_truncated_detected": orders_truncated_detected,
+                "exhaustive_order_book_certified": exhaustive_order_book_certified,
                 "audit_cadence_caveat": REFUTATION_CAVEATS["audit_cadence"],
                 "order_book_caveat": REFUTATION_CAVEATS["C2-b"],
                 "failures": c2_failures,
@@ -2993,8 +3887,10 @@ def evaluate_samples(
                 "max_gap_secs_overall": max_gap_secs_overall,
                 "max_scanner_gap_secs": max_scanner_gap_secs,
                 "max_unknown_origin_gap_secs": max_unknown_origin_gap_secs,
+                "observed_zero_unprotected_at_all_polls": observed_zero_unprotected_at_all_polls,
                 "continuous_zero_unprotected_held": continuous_zero_unprotected_held,
                 "continuous_invariant_breach_observed": continuous_invariant_breach_observed,
+                "durable_event_sequence_verified": durable_event_sequence_verified,
                 "retrospective_scanner_gap_le_60s": retrospective_scanner_gap_le_60s,
                 "peak_unprotected_shares": peak_unprotected_shares,
                 "positive_unprotected_samples_count": len(positive_unprotected_samples),
@@ -3040,13 +3936,15 @@ def evaluate_samples(
             "reasons": c5_reasons,
             "details": {
                 "status_samples_count": status_samples_count,
+                "durable_event_sequence_verified": durable_event_sequence_verified,
                 "actions_observed_count": len(c5_actions_observed),
                 "actions_observed": c5_actions_observed,
                 "stop_counter_deltas": c5_stop_counter_deltas,
                 "order_file_coverage_caveat": (
                     "No order file records stop cancels, replaces, or attaches directly "
                     "(paper_wire_orders is not called by the stop reconciler); "
-                    "stop_coverage.last_actions holds only the latest ~2s reconcile pass."
+                    "stop_coverage.last_actions holds only the latest ~2s reconcile pass; "
+                    "polling alone cannot certify absence of stop mutations between polls."
                 ),
                 "violations": c5_violations,
             },
@@ -3057,8 +3955,20 @@ def evaluate_samples(
             "details": {
                 "status_samples_count": status_samples_count,
                 "status_read_errors": status_read_errors,
+                "status_distinct_generated_at_count": len(status_distinct_generated_at),
+                "max_status_age_secs": max_status_age_secs,
+                "status_timestamp_missing_count": status_timestamp_missing_count,
+                "observed_process_epochs": observed_process_epochs,
+                "max_guard_price_age_secs_allowed": resolved_max_guard_price_age,
+                "max_guard_price_age_observed": max_guard_price_age_observed,
+                "guard_price_age_violations": guard_price_age_violations,
                 "entry_hold_events_count": len(c6_entry_hold_events),
                 "entry_hold_events": c6_entry_hold_events,
+                "entry_path_outcomes": {
+                    "coverage_audit_hold_events_count": len(c6_cov_entry_hold_events),
+                    "supervisor_entry_hold_events_count": len(c6_status_entry_hold_events),
+                    "direct_operator_tier2_path": ("UNVERIFIED_NOT_GATED_BY_SUPERVISOR_ENTRY_HOLD"),
+                },
                 "entry_holds_observed": entry_holds_observed,
                 "active_positions_count_observed": active_positions_count_observed,
                 "final_entry_hold_held": final_entry_hold_held,
@@ -3080,6 +3990,8 @@ def evaluate_samples(
                 "rising_exit_refusal_violations": c7_rising_refusal_violations,
                 "exhausted_position_checks": c7_exhausted_position_checks,
                 "other_exit_faults_observed": c7_other_exit_faults,
+                "rejected_wire_exits": c7_rejected_wire_exits,
+                "unmatched_triggered_exits": c7_unmatched_triggered_exits,
                 "wire_exit_orders_observed": wire_exit_orders_observed,
                 "duckdb_snapshot_caveats": duckdb_snapshot_caveats,
                 "account_exit_counters": c7_last_account_counters,
@@ -3093,12 +4005,17 @@ def evaluate_samples(
             "details": {
                 "after_hours_open_exit_positions": sorted(c8_ah_exit_open_keys),
                 "cross_session_repeg_observed": any(
-                    ev["matches_ah_to_overnight"] for ev in c8_repeg_events
+                    ev["matches_ah_to_overnight"]
+                    and ev.get("same_guard_generation") is True
+                    and ev.get("repeg_count_rose") is True
+                    for ev in c8_repeg_events
                 ),
                 "cross_session_repeg_count_rose": any(
-                    ev.get("repeg_count_rose") is True for ev in c8_repeg_events
+                    ev.get("same_guard_generation") is True and ev.get("repeg_count_rose") is True
+                    for ev in c8_repeg_events
                 ),
                 "cross_session_repeg_events": c8_repeg_events,
+                "stale_unchanged_repeg_markers": c8_stale_unchanged_repeg_markers,
                 "position_followups": list(c8_position_followups.values()),
                 "caveat": REFUTATION_CAVEATS["C8-a"],
                 "violations": c8_violations,
@@ -3113,14 +4030,46 @@ def evaluate_samples(
         },
     }
 
+    # --- Separate Collection Status vs Fail-Closed Certification & Handover Verdicts ---
+    if valid_coverage_samples == 0:
+        collection_status: CollectionStatus = "COLLECTION_FAILED"
+    elif coverage_read_errors_count > 0 or status_read_errors:
+        collection_status = "COLLECTED_WITH_ERRORS"
+    else:
+        collection_status = "COLLECTED"
+
     failed_checks = sorted(cid for cid, entry in checks.items() if entry["status"] == "FAIL")
-    overall_verdict: Literal["PASS", "FAIL"] = (
-        "FAIL" if (failed_checks or file_identity_violations) else "PASS"
+    unverified_checks = sorted(
+        cid for cid, entry in checks.items() if entry["status"] == "UNVERIFIED"
     )
-    if failed_checks or file_identity_violations:
-        handover_verdict: Literal["PASS", "FAIL", "INCOMPLETE_NO_OVERNIGHT"] = "FAIL"
-    elif overnight_sample_count == 0:
+    not_exercised_checks = sorted(
+        cid for cid, entry in checks.items() if entry["status"] == "NOT_EXERCISED"
+    )
+
+    # True handover observed ONLY when an actual, calendar-valid AFTER_HOURS -> OVERNIGHT
+    # transition happened in the window (NEVER on an overnight-only window!).
+    overnight_handover_observed = bool(after_hours_to_overnight_seen)
+
+    if failed_checks or file_identity_violations or continuous_invariant_breach_observed:
+        certification_verdict: CertificationVerdict = "FAIL"
+    elif not_exercised_checks or empty_book:
+        certification_verdict = "NOT_EXERCISED"
+    elif (
+        unverified_checks or not continuous_zero_unprotected_held or not overnight_handover_observed
+    ):
+        certification_verdict = "UNVERIFIED"
+    else:
+        certification_verdict = "PASS"
+
+    overall_verdict: CertificationVerdict = certification_verdict
+    if certification_verdict == "FAIL":
+        handover_verdict: HandoverVerdict = "FAIL"
+    elif overnight_sample_count == 0 or not overnight_handover_observed:
         handover_verdict = "INCOMPLETE_NO_OVERNIGHT"
+    elif certification_verdict == "NOT_EXERCISED":
+        handover_verdict = "NOT_EXERCISED"
+    elif certification_verdict == "UNVERIFIED":
+        handover_verdict = "UNVERIFIED"
     else:
         handover_verdict = "PASS"
 
@@ -3141,6 +4090,8 @@ def evaluate_samples(
         "live_duckdb_opened_during_sampling": False,
         "duckdb_copy_only_enforced": DUCKDB_COPY_ONLY_SAFETY,
         "duckdb_snapshot_caveats": duckdb_snapshot_caveats,
+        "collection_status": collection_status,
+        "certification_verdict": certification_verdict,
         "sufficiency_status": SUFFICIENCY_STATUS,
         "sufficiency_caveat": SUFFICIENCY_CAVEAT,
         "stage_manifest_protection_gate_passed": False,
@@ -3188,11 +4139,10 @@ def evaluate_samples(
         "max_stale_secs": resolved_max_stale,
         "max_gap_bound_secs": resolved_max_gap,
         "sessions_observed": sessions_ordered,
-        "overnight_handover_observed": bool(
-            after_hours_to_overnight_seen or overnight_sample_count > 0
-        ),
+        "overnight_handover_observed": overnight_handover_observed,
         "empty_book": empty_book,
         "overnight_supervision_state": overnight_supervision_state,
+        "observed_zero_unprotected_at_all_polls": observed_zero_unprotected_at_all_polls,
         "continuous_zero_unprotected_held": continuous_zero_unprotected_held,
         "continuous_invariant_breach_observed": continuous_invariant_breach_observed,
         "retrospective_scanner_gap_le_60s": retrospective_scanner_gap_le_60s,
@@ -3216,6 +4166,8 @@ def evaluate_samples(
             "max_generated_age_secs": max_generated_age_secs,
             "max_unadvanced_generated_secs": max_unadvanced_gen_secs,
             "max_unadvanced_mtime_secs": max_unadvanced_mtime_secs,
+            "max_inter_sample_gap_secs": max_inter_sample_gap_secs,
+            "observed_elapsed_intervals_secs": observed_elapsed_intervals_secs,
             "frozen_detected": frozen_detected,
         },
         "origin_sources": {
@@ -3228,11 +4180,164 @@ def evaluate_samples(
         "verdict": overall_verdict,
         "handover_2000_verdict": handover_verdict,
         "failed_checks": failed_checks,
+        "unverified_checks": unverified_checks,
+        "not_exercised_checks": not_exercised_checks,
         "out_jsonl_path": str(out_jsonl_path) if out_jsonl_path is not None else None,
         "out_jsonl_sha256": out_jsonl_sha256,
     }
     receipt["receipt_sha256"] = canonical_receipt_sha256(receipt)
     return receipt, transition_records
+
+
+def verify_protection_observation_receipt(
+    receipt_or_path: Path | Mapping[str, Any],
+    *,
+    expected_environment: Literal["LIVE", "PAPER"] = DEFAULT_EXPECTED_ENVIRONMENT,
+    expected_file_sha256: str | None = None,
+    max_interval_sec: float = MAX_ALLOWED_INTERVAL_SEC,
+    require_handover_2000: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed stage-consumer verifier for a protection observation receipt.
+
+    Verifies file identity (optional file SHA-256), canonical ``receipt_sha256`` self-consistency,
+    schema, environment scope, sampling interval, generation continuity, handover transition,
+    continuous zero-unprotected invariant, non-empty book, stage protection gate flag,
+    and that every required gate (C1-C8 & R13) is empirically ``PASS``. Rejects any receipt with
+    ``FAIL``, ``UNVERIFIED``, ``NOT_EXERCISED``, ``NOT_APPLICABLE``, a continuous breach, or
+    ``stage_manifest_protection_gate_passed=False``.
+    """
+    reasons: list[str] = []
+    file_sha256: str | None = None
+
+    def _reject(code: str) -> None:
+        if code not in reasons:
+            reasons.append(code)
+
+    if isinstance(receipt_or_path, Path):
+        try:
+            raw_bytes = receipt_or_path.read_bytes()
+            file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return {
+                "accepted": False,
+                "reasons": ["RECEIPT_UNREADABLE"],
+                "error": f"{type(exc).__name__}: {exc}",
+                "file_sha256": file_sha256,
+                "receipt_sha256_valid": False,
+                "collection_status": None,
+                "certification_verdict": None,
+                "handover_2000_verdict": None,
+            }
+        if not isinstance(parsed, Mapping):
+            return {
+                "accepted": False,
+                "reasons": ["RECEIPT_NOT_JSON_OBJECT"],
+                "file_sha256": file_sha256,
+                "receipt_sha256_valid": False,
+                "collection_status": None,
+                "certification_verdict": None,
+                "handover_2000_verdict": None,
+            }
+        receipt: Mapping[str, Any] = parsed
+    else:
+        receipt = receipt_or_path
+
+    if expected_file_sha256 is not None and (
+        file_sha256 is None or file_sha256 != expected_file_sha256
+    ):
+        _reject("FILE_SHA256_MISMATCH")
+
+    declared_sha = receipt.get("receipt_sha256")
+    computed_sha = canonical_receipt_sha256(receipt)
+    receipt_sha256_valid = bool(
+        isinstance(declared_sha, str)
+        and is_valid_sha256_hex(declared_sha)
+        and declared_sha == computed_sha
+    )
+    if not receipt_sha256_valid:
+        _reject("RECEIPT_SHA256_MISMATCH")
+
+    if receipt.get("schema_version") != OBSERVATION_RECEIPT_SCHEMA:
+        _reject("RECEIPT_SCHEMA_INVALID")
+
+    if receipt.get("read_only") is not True or receipt.get("broker_calls") != 0:
+        _reject("RECEIPT_NON_READ_ONLY_OR_BROKER_CALLS")
+
+    if receipt.get("collection_status") != "COLLECTED":
+        _reject("COLLECTION_NOT_CLEAN")
+
+    fi = receipt.get("file_identity")
+    if not isinstance(fi, Mapping) or fi.get("ok") is not True:
+        _reject("FILE_IDENTITY_NOT_OK")
+    else:
+        if fi.get("expected_environment") != expected_environment:
+            _reject("ENVIRONMENT_SCOPE_MISMATCH")
+        obs_envs = fi.get("observed_environments")
+        if not isinstance(obs_envs, list) or obs_envs != [expected_environment]:
+            _reject("OBSERVED_ENVIRONMENT_MISMATCH")
+
+    interval_val = _parse_nonneg_float(receipt.get("interval_sec"))
+    if interval_val is None or not (0.0 < interval_val <= float(max_interval_sec)):
+        _reject("INTERVAL_OUT_OF_RANGE")
+
+    sample_count = _parse_nonneg_int(receipt.get("sample_count")) or 0
+    if sample_count < 2:
+        _reject("INSUFFICIENT_SAMPLES")
+
+    fresh = receipt.get("freshness")
+    if not isinstance(fresh, Mapping):
+        _reject("FRESHNESS_MISSING")
+    else:
+        if fresh.get("frozen_detected") is not False:
+            _reject("COVERAGE_FROZEN_DETECTED")
+        if (_parse_nonneg_int(fresh.get("distinct_generated_at_count")) or 0) < 2:
+            _reject("GENERATION_CONTINUITY_NOT_PROVEN")
+
+    if (_parse_nonneg_int(receipt.get("unknown_interval_count")) or 0) > 0:
+        _reject("UNKNOWN_INTERVALS_PRESENT")
+
+    if require_handover_2000 and receipt.get("overnight_handover_observed") is not True:
+        _reject("OVERNIGHT_HANDOVER_NOT_OBSERVED")
+
+    if receipt.get("empty_book") is not False:
+        _reject("EMPTY_BOOK_NOT_EXERCISED")
+
+    if (
+        receipt.get("continuous_zero_unprotected_held") is not True
+        or receipt.get("continuous_invariant_breach_observed") is not False
+        or (_parse_nonneg_int(receipt.get("peak_unprotected_shares")) or 0) > 0
+    ):
+        _reject("CONTINUOUS_ZERO_UNPROTECTED_NOT_HELD")
+
+    if receipt.get("stage_manifest_protection_gate_passed") is not True:
+        _reject("STAGE_MANIFEST_PROTECTION_GATE_NOT_PASSED")
+
+    checks = receipt.get("checks")
+    required_gates = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "R13")
+    if not isinstance(checks, Mapping):
+        _reject("CHECKS_MISSING")
+    else:
+        for cid in required_gates:
+            entry = checks.get(cid)
+            status = entry.get("status") if isinstance(entry, Mapping) else None
+            if status != "PASS":
+                _reject(f"GATE_{cid}_{status or 'MISSING'}")
+
+    if receipt.get("certification_verdict") != "PASS":
+        _reject(f"CERTIFICATION_VERDICT_{receipt.get('certification_verdict')}")
+    if require_handover_2000 and receipt.get("handover_2000_verdict") != "PASS":
+        _reject(f"HANDOVER_2000_VERDICT_{receipt.get('handover_2000_verdict')}")
+
+    return {
+        "accepted": len(reasons) == 0,
+        "reasons": reasons,
+        "file_sha256": file_sha256,
+        "receipt_sha256_valid": receipt_sha256_valid,
+        "collection_status": receipt.get("collection_status"),
+        "certification_verdict": receipt.get("certification_verdict"),
+        "handover_2000_verdict": receipt.get("handover_2000_verdict"),
+    }
 
 
 def evaluate_jsonl_trace(
@@ -3241,9 +4346,11 @@ def evaluate_jsonl_trace(
     interval_sec: float = DEFAULT_INTERVAL_SEC,
     max_stale_secs: float | None = None,
     max_gap_secs: float = DEFAULT_MAX_GAP_SECS,
+    max_guard_price_age_secs: float = DEFAULT_MAX_GUARD_PRICE_AGE_SECS,
     future_skew_tolerance_secs: float = DEFAULT_FUTURE_SKEW_TOLERANCE_SECS,
     expected_environment: Literal["LIVE", "PAPER"] = DEFAULT_EXPECTED_ENVIRONMENT,
     require_overnight_window: bool = False,
+    durable_event_sequence_verified: bool = False,
     origin_map: Mapping[str, Mapping[str, Any]] | None = None,
     pre_handover_eligibility: Mapping[str, Mapping[str, Any]] | None = None,
     decisions_db_paths: Sequence[Path] = (),
@@ -3266,9 +4373,11 @@ def evaluate_jsonl_trace(
         interval_sec=interval_sec,
         max_stale_secs=max_stale_secs,
         max_gap_secs=max_gap_secs,
+        max_guard_price_age_secs=max_guard_price_age_secs,
         future_skew_tolerance_secs=future_skew_tolerance_secs,
         expected_environment=expected_environment,
         require_overnight_window=require_overnight_window,
+        durable_event_sequence_verified=durable_event_sequence_verified,
         origin_map=origin_map,
         pre_handover_eligibility=pre_handover_eligibility,
         decisions_db_paths=decisions_db_paths,
@@ -3544,9 +4653,11 @@ def run_observation_window(
         interval_sec=config.interval_sec,
         max_stale_secs=config.resolved_max_stale_secs(),
         max_gap_secs=config.max_gap_secs,
+        max_guard_price_age_secs=config.max_guard_price_age_secs,
         future_skew_tolerance_secs=config.future_skew_tolerance_secs,
         expected_environment=config.expected_environment,
         require_overnight_window=config.require_overnight_window,
+        durable_event_sequence_verified=config.durable_event_sequence_verified,
         origin_map=config.origin_map,
         pre_handover_eligibility=config.pre_handover_eligibility,
         decisions_db_paths=posthoc_db_paths,
@@ -3606,6 +4717,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_GAP_SECS,
         help=(
             f"Maximum allowed protection gap duration in seconds (default: {DEFAULT_MAX_GAP_SECS})."
+        ),
+    )
+    parser.add_argument(
+        "--max-guard-price-age-secs",
+        type=float,
+        default=DEFAULT_MAX_GUARD_PRICE_AGE_SECS,
+        help=(
+            "Maximum allowed guard mark price age in seconds "
+            "(checked independently of 30s data_stale_symbols; "
+            f"default: {DEFAULT_MAX_GUARD_PRICE_AGE_SECS})."
         ),
     )
     parser.add_argument(
@@ -3688,7 +4809,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--require-overnight-window",
         action="store_true",
-        help="Fail closed C1/C4 if no OVERNIGHT session samples are observed in the window.",
+        help="Fail closed C1/C4 if no OVERNIGHT handover transition is observed in the window.",
+    )
+    parser.add_argument(
+        "--allow-unverified-exit-zero",
+        action="store_true",
+        default=False,
+        help=(
+            "Collection-only mode: allow exit code 0 when collection_status=COLLECTED and "
+            "certification_verdict is UNVERIFIED/NOT_EXERCISED (never exits 0 on FAIL). "
+            "Default False: certification mode returns exit 0 ONLY when certification_verdict=PASS."
+        ),
     )
     return parser
 
@@ -3706,6 +4837,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             interval_sec=args.interval_sec,
             max_stale_secs=args.max_stale_secs,
             max_gap_secs=args.max_gap_secs,
+            max_guard_price_age_secs=args.max_guard_price_age_secs,
             expected_environment=args.expected_environment,
             require_overnight_window=args.require_overnight_window,
             origin_map=origin_map,
@@ -3747,6 +4879,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_samples=args.max_samples,
                 max_stale_secs=args.max_stale_secs,
                 max_gap_secs=args.max_gap_secs,
+                max_guard_price_age_secs=args.max_guard_price_age_secs,
                 require_overnight_window=args.require_overnight_window,
             )
             receipt = run_observation_window(config, stop_event=stop_event)
@@ -3760,6 +4893,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "live_duckdb_opened_during_sampling": receipt["live_duckdb_opened_during_sampling"],
         "duckdb_copy_only_enforced": receipt["duckdb_copy_only_enforced"],
         "duckdb_snapshot_caveats": receipt["duckdb_snapshot_caveats"],
+        "collection_status": receipt["collection_status"],
+        "certification_verdict": receipt["certification_verdict"],
         "sufficiency_status": receipt["sufficiency_status"],
         "stage_manifest_protection_gate_passed": receipt["stage_manifest_protection_gate_passed"],
         "file_identity_ok": receipt["file_identity"]["ok"],
@@ -3767,6 +4902,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "handover_2000_verdict": receipt["handover_2000_verdict"],
         "empty_book": receipt["empty_book"],
         "overnight_supervision_state": receipt["overnight_supervision_state"],
+        "observed_zero_unprotected_at_all_polls": receipt["observed_zero_unprotected_at_all_polls"],
         "continuous_zero_unprotected_held": receipt["continuous_zero_unprotected_held"],
         "retrospective_scanner_gap_le_60s": receipt["retrospective_scanner_gap_le_60s"],
         "peak_unprotected_shares": receipt["peak_unprotected_shares"],
@@ -3776,12 +4912,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         "max_gap_secs_overall": receipt["max_gap_secs_overall"],
         "max_scanner_gap_secs": receipt["max_scanner_gap_secs"],
         "failed_checks": receipt["failed_checks"],
+        "unverified_checks": receipt["unverified_checks"],
+        "not_exercised_checks": receipt["not_exercised_checks"],
         "receipt_sha256": receipt["receipt_sha256"],
         "receipt_path": str(args.receipt_path) if args.receipt_path is not None else None,
         "out_jsonl_path": receipt.get("out_jsonl_path"),
     }
     sys.stdout.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-    return 0 if receipt["verdict"] == "PASS" else 1
+    if receipt["certification_verdict"] == "PASS" and (
+        not args.require_overnight_window or receipt["handover_2000_verdict"] == "PASS"
+    ):
+        return 0
+    if (
+        args.allow_unverified_exit_zero
+        and receipt["collection_status"] == "COLLECTED"
+        and receipt["certification_verdict"] in {"UNVERIFIED", "NOT_EXERCISED"}
+    ):
+        return 0
+    return 1
 
 
 if __name__ == "__main__":  # pragma: no cover
