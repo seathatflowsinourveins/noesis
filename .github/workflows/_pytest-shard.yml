@@ -15,7 +15,6 @@ on:
         description: "Total number of pytest shards"
         required: true
         type: number
-        default: 4
 
 permissions: {}
 
