@@ -1378,3 +1378,248 @@ def test_r6_p2_1_inverse_entry_cost_check_applies_to_micro_and_confidence_scaled
     )
     assert res is None
     assert not sim.calls("submit_order")
+
+
+# ---------------------------------------------------------------------------
+# Round-7 regression suite (P1-4, P1-5) — full LONG & SHORT parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r7_p1_4_cold_readers_reject_revoked_superseded_and_readonly_disk_evidence(
+    tmp_path: Path, monkeypatch, side: Literal["LONG", "SHORT"]
+):
+    """P1-4: Cold/fresh lanes reject (a) explicitly supplied revoked zero (incl. micro reverse),
+    (b) older zero when a 1s-newer gap exists on disk, and (c) prior zero on a read-only
+    directory where both coverage and status writes are denied."""
+    t1 = datetime(2026, 11, 30, 16, 5, 0, tzinfo=UTC)
+    t2 = t1 + timedelta(seconds=1)
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true")
+
+    # (a) Revoked zero on status file -> cold lane rejects BOTH implicit & explicit + micro reverse.
+    dir_a = tmp_path / "revoked"
+    dir_a.mkdir()
+    sim_a = tiers._live_sim(session="RTH", start=t1)
+    sim_a.set_price("NVDA", "100")
+    sim_a.set_price("AMD", "100")
+    farm_a1, lane_a1 = tiers._live_farm(dir_a, sim_a)
+    lane_a1.broker_account_id = str(sim_a.get_account().id)
+    cov_zero_a = execution.build_lossless_coverage_record(
+        farm_a1, {}, tiers._broker_positions(sim_a), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    cov_zero_a["complete"] = True
+    (dir_a / "lossless_coverage_manifest.json").write_text(json.dumps(cov_zero_a))
+    # Publish status revocation while old disk manifest stays present and AMD opens uncovered.
+    sim_a.set_time(t2)
+    sim_a.open_position("AMD", 1, "100")
+    (dir_a / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "lossless_coverage": {
+                    "complete": False,
+                    "all_shares_protected": False,
+                    "unprotected_shares_count": None,
+                    "generated_at_utc": t2.isoformat(),
+                    "revoked_audit_generation": cov_zero_a["audit_generation"],
+                    "broker_account_ids": cov_zero_a["broker_account_ids"],
+                }
+            }
+        )
+    )
+    # Build a cold coordinator/lane on dir_a (clear process epoch cache to test disk path).
+    pf._LIVE_COVERAGE_EPOCHS.pop(str(sim_a.get_account().id), None)
+    cold_farm_a, cold_lane_a = tiers._live_farm(dir_a, sim_a)
+    cold_lane_a.broker_account_id = str(sim_a.get_account().id)
+    cold_lane_a.equity_verified_at = t2.timestamp()
+    assert cold_lane_a.verify_live_coverage_for_entry(now_s=t2.timestamp()) is not None
+    assert (
+        cold_lane_a.verify_live_coverage_for_entry(
+            coverage_evidence=cov_zero_a, now_s=t2.timestamp()
+        )
+        is not None
+    )
+    doc, _, _ = tiers._scan_with_one_mover("RTH", side)
+    (dir_a / tiers._SCAN_MANIFEST).write_text(json.dumps(doc))
+    (dir_a / tiers._TCA_MANIFEST).write_text(json.dumps(tiers._MEASURED_TCA_RECEIPT))
+    stamp_a = t2.isoformat()
+    rev_a = execution.PendingReverseCandidate(
+        source_symbol="NVDA",
+        source_side="SHORT" if side == "LONG" else "LONG",
+        source_client_id="prior",
+        reverse_symbol="NVDA",
+        reverse_side=side,
+        reverse_origin=pf.MICRO_LIVE_ORIGIN_PREFIX
+        + ("DIRECT_LONG_REVERSAL" if side == "LONG" else "DIRECT_SHORT_ETB"),
+        fallback_inverse_symbol="NVDS",
+        session="RTH",
+        natr_pct=Decimal("0.015"),
+        spread_bps=Decimal("2"),
+        trigger_px=Decimal("100"),
+        armed_at_utc=stamp_a,
+        enqueued_at_utc=stamp_a,
+        preferred_account=cold_lane_a.account,
+        paper_only=False,
+        entry_authority="OPERATOR_CONFIRMED",
+    )
+    data_a = SimpleNamespace(
+        get_stock_latest_quote=lambda _: {
+            "NVDA": SimpleNamespace(bid_price=99.98, ask_price=100.02, timestamp=t2)
+        }
+    )
+    ok_rev, reason_rev = execution.admit_pending_reverse_on_tick(
+        farm=cold_farm_a,
+        manifest_dir=dir_a,
+        data=data_a,
+        trade=SimpleNamespace(symbol="NVDA", price=100.0, size=100, timestamp=t2),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses={"NVDA": rev_a},
+        reentry_cooldowns={},
+        now_utc=t2,
+        unprotected_shares_count=None,
+    )
+    assert (ok_rev, reason_rev) == (False, "UNPROTECTED_SHARES_PRESENT")
+    assert not sim_a.calls("submit_order")
+
+    # (b) Cold direct micro & scaled entry with explicit older zero while 1s-newer gap is on disk.
+    dir_b = tmp_path / "newer_gap_disk"
+    dir_b.mkdir()
+    sim_b = tiers._live_sim(session="RTH", start=t1)
+    sim_b.set_price("NVDA", "100")
+    sim_b.set_price("AMD", "100")
+    farm_b1, lane_b1 = tiers._live_farm(dir_b, sim_b)
+    lane_b1.broker_account_id = str(sim_b.get_account().id)
+    cov_zero_b = execution.build_lossless_coverage_record(
+        farm_b1, {}, tiers._broker_positions(sim_b), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    cov_zero_b["complete"] = True
+    sim_b.set_time(t2)
+    sim_b.open_position("AMD", 1, "100")
+    cov_gap_b = execution.build_lossless_coverage_record(
+        farm_b1, {}, tiers._broker_positions(sim_b), session="RTH", now_utc=t2, last_feed_trade={}
+    )
+    cov_gap_b["complete"] = True
+    assert cov_gap_b["unprotected_shares_count"] == 1
+    (dir_b / "lossless_coverage_manifest.json").write_text(json.dumps(cov_gap_b))
+    pf._LIVE_COVERAGE_EPOCHS.pop(str(sim_b.get_account().id), None)
+    _cold_farm_b, cold_lane_b = tiers._live_farm(dir_b, sim_b)
+    cold_lane_b.broker_account_id = str(sim_b.get_account().id)
+    cold_lane_b.equity_verified_at = t2.timestamp()
+    for scaled in (False, True):
+        origin_b = (
+            pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX if scaled else pf.MICRO_LIVE_ORIGIN_PREFIX
+        ) + f"TREND_ALIGNED_{side}"
+        res_b = cold_lane_b.submit_guarded_entry(
+            symbol="NVDA",
+            side=side,
+            ref_price=Decimal("100"),
+            session="RTH",
+            origin=origin_b,
+            now_s=t2.timestamp(),
+            entry_authority="OPERATOR_CONFIRMED",
+            max_qty=None if scaled else 1,
+            confidence_risk_pct=Decimal("0.005") if scaled else None,
+            confidence_notional_pct=Decimal("0.18") if scaled else None,
+            coverage_evidence=cov_zero_b,
+        )
+        assert res_b is None
+    assert not sim_b.calls("submit_order")
+
+    # (c) Actual read-only directory denying BOTH coverage and status writes -> cold reader holds!
+    dir_c = tmp_path / "readonly_dir"
+    dir_c.mkdir()
+    sim_c = tiers._live_sim(session="RTH", start=t1)
+    sim_c.set_price("NVDA", "100")
+    farm_c1, lane_c1 = tiers._live_farm(dir_c, sim_c)
+    lane_c1.broker_account_id = str(sim_c.get_account().id)
+    cov_zero_c = execution.build_lossless_coverage_record(
+        farm_c1, {}, tiers._broker_positions(sim_c), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    cov_zero_c["complete"] = True
+    (dir_c / "lossless_coverage_manifest.json").write_text(json.dumps(cov_zero_c))
+    dir_c.chmod(0o555)
+    try:
+        # Simulate both same-process invalidation AND cross-process cold verification.
+        lane_c1.record_verified_coverage_audit(
+            None,
+            invalid_reason="COVERAGE_AUDIT_EXCEPTION:MANIFEST_REVOCATION_FAILED",
+            now_utc=t2,
+            revoked_generation=cov_zero_c["audit_generation"],
+        )
+        _cold_farm_c, cold_lane_c = tiers._live_farm(dir_c, sim_c)
+        cold_lane_c.broker_account_id = str(sim_c.get_account().id)
+        cold_lane_c.equity_verified_at = t2.timestamp()
+        assert cold_lane_c.verify_live_coverage_for_entry(now_s=t2.timestamp()) is not None
+        # Even after clearing process epoch state (fresh process), read-only dir holds!
+        pf._LIVE_COVERAGE_EPOCHS.pop(str(sim_c.get_account().id), None)
+        _cold_farm_c2, cold_lane_c2 = tiers._live_farm(dir_c, sim_c)
+        cold_lane_c2.broker_account_id = str(sim_c.get_account().id)
+        cold_lane_c2.equity_verified_at = t2.timestamp()
+        assert cold_lane_c2.verify_live_coverage_for_entry(now_s=t2.timestamp()) is not None
+    finally:
+        dir_c.chmod(0o755)
+
+
+@pytest.mark.parametrize("scaled", [False, True], ids=["micro", "scaled"])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r7_p1_5_equal_timestamp_zero_redelivery_never_reopens_lane_with_gap(
+    tmp_path: Path, monkeypatch, scaled: bool, side: Literal["LONG", "SHORT"]
+):
+    """P1-5: Recording zero G1, then gap=1 G2 at the SAME timestamp, then redelivering G1
+    rejects G1 on ingestion and keeps direct micro/scaled entries blocked."""
+    t1 = datetime(2026, 11, 30, 16, 5, 0, tzinfo=UTC)
+    sim = tiers._live_sim(session="RTH", start=t1)
+    sim.set_price("NVDA", "100")
+    sim.set_price("AMD", "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    lane.broker_account_id = str(sim.get_account().id)
+    lane.equity_verified_at = t1.timestamp()
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv(
+        "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true" if scaled else "false"
+    )
+    cov_zero = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    cov_zero["complete"] = True
+    assert cov_zero["unprotected_shares_count"] == 0
+    lane.record_verified_coverage_audit(cov_zero)
+
+    # Same timestamp: open uncovered AMD and record gap=1.
+    sim.open_position("AMD", 1, "100")
+    cov_gap = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    cov_gap["complete"] = True
+    assert cov_gap["unprotected_shares_count"] == 1
+    assert cov_gap["audit_generation"] != cov_zero["audit_generation"]
+    lane.record_verified_coverage_audit(cov_gap)
+
+    # Redeliver original equal-timestamp zero -> MUST NOT overwrite gap or reopen lane!
+    lane.record_verified_coverage_audit(cov_zero)
+    assert lane.verified_coverage_audit is not None
+    assert lane.verified_coverage_audit["unprotected_shares_count"] == 1
+    assert lane.verify_live_coverage_for_entry(now_s=t1.timestamp()) is not None
+    assert (
+        lane.verify_live_coverage_for_entry(coverage_evidence=cov_zero, now_s=t1.timestamp())
+        is not None
+    )
+    origin = (
+        pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX if scaled else pf.MICRO_LIVE_ORIGIN_PREFIX
+    ) + f"TREND_ALIGNED_{side}"
+    res = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side=side,
+        ref_price=Decimal("100"),
+        session="RTH",
+        origin=origin,
+        now_s=t1.timestamp(),
+        entry_authority="OPERATOR_CONFIRMED",
+        max_qty=None if scaled else 1,
+        confidence_risk_pct=Decimal("0.005") if scaled else None,
+        confidence_notional_pct=Decimal("0.18") if scaled else None,
+    )
+    assert res is None
+    assert not sim.calls("submit_order")
