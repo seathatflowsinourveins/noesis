@@ -942,13 +942,44 @@ def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
     assert "|| true" not in dog
 
 
-def _uses_values(doc: dict[str, Any]) -> list[str]:
-    refs: list[str] = []
+def _uses_values(doc: dict[str, Any]) -> list[tuple[str, str]]:
+    refs: list[tuple[str, str]] = []
     for job in doc["jobs"].values():
         if "uses" in job:
-            refs.append(str(job["uses"]))
-        refs.extend(str(step["uses"]) for step in job.get("steps", []) if "uses" in step)
+            refs.append(("job", str(job["uses"])))
+        refs.extend(("step", str(step["uses"])) for step in job.get("steps", []) if "uses" in step)
     return refs
+
+
+def _uses_line_call_sites(raw_text: str) -> dict[int, str]:
+    """Map 1-based line numbers of YAML ``uses:`` keys to ``'job'`` or ``'step'``."""
+    root = yaml.compose(raw_text)
+    if not isinstance(root, yaml.MappingNode):
+        return {}
+    jobs_node: yaml.Node | None = None
+    for key_node, val_node in root.value:
+        if isinstance(key_node, yaml.ScalarNode) and key_node.value == "jobs":
+            jobs_node = val_node
+            break
+    if not isinstance(jobs_node, yaml.MappingNode):
+        return {}
+    line_sites: dict[int, str] = {}
+    for _job_key, job_node in jobs_node.value:
+        if not isinstance(job_node, yaml.MappingNode):
+            continue
+        for field_key, field_val in job_node.value:
+            if not isinstance(field_key, yaml.ScalarNode):
+                continue
+            if field_key.value == "uses":
+                line_sites[field_key.start_mark.line + 1] = "job"
+            elif field_key.value == "steps" and isinstance(field_val, yaml.SequenceNode):
+                for step_node in field_val.value:
+                    if not isinstance(step_node, yaml.MappingNode):
+                        continue
+                    for step_key, _step_val in step_node.value:
+                        if isinstance(step_key, yaml.ScalarNode) and step_key.value == "uses":
+                            line_sites[step_key.start_mark.line + 1] = "step"
+    return line_sites
 
 
 def test_every_action_is_pinned_to_a_full_commit_sha() -> None:
@@ -957,9 +988,13 @@ def test_every_action_is_pinned_to_a_full_commit_sha() -> None:
     # Every `uses` value as GitHub reads it, whatever the YAML style of the line.
     checked = 0
     for file_name, doc in _load_workflows().items():
-        for ref in _uses_values(doc):
+        for call_site, ref in _uses_values(doc):
             if ref.startswith(("./", "$/")):
-                assert _is_valid_same_repo_uses(ref, REPO_ROOT), (file_name, ref)
+                assert _is_valid_same_repo_uses(ref, REPO_ROOT, call_site=call_site), (
+                    file_name,
+                    call_site,
+                    ref,
+                )
                 continue
             assert not ref.startswith("docker://"), (file_name, ref)
             _action, _, version = ref.partition("@")
@@ -968,17 +1003,123 @@ def test_every_action_is_pinned_to_a_full_commit_sha() -> None:
     assert checked > 0
     # Every line that holds a `uses:` key is a block-style line with the release tag as a comment.
     for path in sorted(WORKFLOWS_DIR.glob("*.y*ml")):
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        raw_text = path.read_text(encoding="utf-8")
+        line_call_sites = _uses_line_call_sites(raw_text)
+        for lineno, line in enumerate(raw_text.splitlines(), 1):
             if not USES_KEY.search(line.split("#", 1)[0]):
                 continue
             match = USES_LINE.match(line)
             assert match is not None, f"{path.name}:{lineno}: put `uses:` on its own line"
             if match["ref"].startswith(("./", "$/")):
-                assert _is_valid_same_repo_uses(match["ref"], REPO_ROOT), (
-                    f"{path.name}:{lineno}: invalid same-repo uses ref {match['ref']!r}"
+                call_site = line_call_sites.get(lineno, "unknown")
+                assert _is_valid_same_repo_uses(match["ref"], REPO_ROOT, call_site=call_site), (
+                    f"{path.name}:{lineno}: invalid same-repo uses ref "
+                    f"{match['ref']!r} at {call_site!r}"
                 )
                 continue
             assert match["comment"], f"{path.name}:{lineno}: add the release tag as a comment"
+
+
+def test_same_repo_uses_requires_job_call_site_and_workflow_call_trigger(tmp_path: Path) -> None:
+    from scripts.build_sota_tracking_manifest import _is_valid_same_repo_uses
+
+    pinned_sha = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+
+    # Real repo: job-level reusable workflow passes; non-workflow_call & step-level refs fail.
+    assert _is_valid_same_repo_uses(
+        "./.github/workflows/_pytest-shard.yml", REPO_ROOT, call_site="job"
+    )
+    assert _is_valid_same_repo_uses(
+        "$/.github/workflows/_pytest-shard.yml", REPO_ROOT, call_site="job"
+    )
+    for bad_job_ref in (
+        "./.github/workflows/security.yml",
+        "$/.github/workflows/security.yml",
+        "seathatflowsinourveins/noesis/.github/workflows/security.yml",
+    ):
+        assert not _is_valid_same_repo_uses(bad_job_ref, REPO_ROOT, call_site="job"), bad_job_ref
+
+    for bad_step_ref in (
+        "./.github/workflows/_pytest-shard.yml",
+        "$/.github/workflows/_pytest-shard.yml",
+        "seathatflowsinourveins/noesis/.github/workflows/_pytest-shard.yml",
+        f"./.github/workflows/_pytest-shard.yml@{pinned_sha}",
+        f"$/.github/workflows/_pytest-shard.yml@{pinned_sha}",
+    ):
+        assert not _is_valid_same_repo_uses(bad_step_ref, REPO_ROOT, call_site="step"), bad_step_ref
+
+    assert not _is_valid_same_repo_uses(
+        "./.github/workflows/_pytest-shard.yml", REPO_ROOT, call_site="unknown"
+    )
+
+    # Callee trigger forms: str, list, and dict declaring workflow_call pass ONLY at job level.
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    valid_triggers = {
+        "str-bare.yml": "name: T\non: workflow_call\njobs: {}\n",
+        "str-quoted.yml": 'name: T\n"on": workflow_call\njobs: {}\n',
+        "list-form.yml": "name: T\non: [push, workflow_call]\njobs: {}\n",
+        "dict-null.yml": "name: T\non:\n  workflow_call:\njobs: {}\n",
+    }
+    for name, body in valid_triggers.items():
+        (wf_dir / name).write_text(body, encoding="utf-8")
+        assert _is_valid_same_repo_uses(f"./.github/workflows/{name}", tmp_path, call_site="job"), (
+            name
+        )
+        assert _is_valid_same_repo_uses(f"$/.github/workflows/{name}", tmp_path, call_site="job"), (
+            name
+        )
+        assert not _is_valid_same_repo_uses(
+            f"./.github/workflows/{name}", tmp_path, call_site="step"
+        ), name
+        assert not _is_valid_same_repo_uses(
+            f"$/.github/workflows/{name}", tmp_path, call_site="step"
+        ), name
+
+    invalid_triggers = {
+        "list-push.yml": "name: T\non: [push]\njobs: {}\n",
+        "dict-pr.yml": "name: T\non:\n  pull_request: {}\njobs: {}\n",
+        "on-null.yml": "name: T\non: null\njobs: {}\n",
+        "quoted-on-null-true-fallback.yml": (
+            'name: T\n"on": null\ntrue: workflow_call\njobs: {}\n'
+        ),
+        "int-one-not-bool-true.yml": "name: T\n1: workflow_call\njobs: {}\n",
+        "list-non-str.yml": "name: T\non: [123, null, {workflow_call: null}]\njobs: {}\n",
+        "malformed.yml": "name: T\non: [unclosed\n",
+        "non-mapping.yml": "- workflow_call\n",
+    }
+    for name, body in invalid_triggers.items():
+        (wf_dir / name).write_text(body, encoding="utf-8")
+        assert not _is_valid_same_repo_uses(
+            f"./.github/workflows/{name}", tmp_path, call_site="job"
+        ), name
+        assert not _is_valid_same_repo_uses(
+            f"$/.github/workflows/{name}", tmp_path, call_site="job"
+        ), name
+
+    # Verify _uses_values and _uses_line_call_sites preserve job vs step context accurately.
+    sample_yaml = textwrap.dedent(
+        """\
+        name: Sample
+        on: [pull_request]
+        jobs:
+          caller:
+            uses: ./.github/workflows/_pytest-shard.yml
+          runner:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+              - name: Bad Step
+                uses: ./.github/workflows/_pytest-shard.yml
+        """
+    )
+    sample_doc = yaml.safe_load(sample_yaml)
+    assert _uses_values(sample_doc) == [
+        ("job", "./.github/workflows/_pytest-shard.yml"),
+        ("step", "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"),
+        ("step", "./.github/workflows/_pytest-shard.yml"),
+    ]
+    assert _uses_line_call_sites(sample_yaml) == {5: "job", 9: "step", 11: "step"}
 
 
 def test_workflow_token_permissions_are_least_privilege() -> None:

@@ -711,9 +711,33 @@ def test_workflow_unpinned_actions_allows_same_repo_refs_and_fails_closed(
         encoding="utf-8",
     )
 
-    # 1. Valid same-repo reusable workflow refs (both ./ and $/) pass; all other local refs fail.
-    assert track_mod._is_valid_same_repo_uses("./.github/workflows/_pytest-shard.yml", tmp_path)
-    assert track_mod._is_valid_same_repo_uses("$/.github/workflows/_pytest-shard.yml", tmp_path)
+    # 1. Valid same-repo reusable workflow refs (both ./ and $/) pass ONLY at job level;
+    #    non-workflow_call callees, step-level calls, actions, @sha & traversal fail closed.
+    security_wf = wf_dir / "security.yml"
+    security_wf.write_text(
+        textwrap.dedent(
+            f"""\
+            name: Security
+            on:
+              push:
+                branches: [main]
+              pull_request:
+            permissions: {{}}
+            jobs:
+              scan:
+                runs-on: ubuntu-latest
+                steps:
+                  - uses: actions/checkout@{pinned_sha}
+            """
+        ),
+        encoding="utf-8",
+    )
+    assert track_mod._is_valid_same_repo_uses(
+        "./.github/workflows/_pytest-shard.yml", tmp_path, call_site="job"
+    )
+    assert track_mod._is_valid_same_repo_uses(
+        "$/.github/workflows/_pytest-shard.yml", tmp_path, call_site="job"
+    )
     for bad_ref in (
         "actions/checkout@v4",
         "./.github/actions/foo",
@@ -724,6 +748,9 @@ def test_workflow_unpinned_actions_allows_same_repo_refs_and_fails_closed(
         "$/.github/workflows/../actions/foo",
         "./.github/workflows/missing.yml",
         "$/.github/workflows/missing.yml",
+        "./.github/workflows/security.yml",
+        "$/.github/workflows/security.yml",
+        "seathatflowsinourveins/noesis/.github/workflows/security.yml",
         "./.github/workflows/_pytest-shard.yml@main",
         "$/.github/workflows/_pytest-shard.yml@main",
         f"./.github/workflows/_pytest-shard.yml@{pinned_sha}",
@@ -731,7 +758,57 @@ def test_workflow_unpinned_actions_allows_same_repo_refs_and_fails_closed(
         "./outside.yml",
         "$/outside.yml",
     ):
-        assert not track_mod._is_valid_same_repo_uses(bad_ref, tmp_path), bad_ref
+        assert not track_mod._is_valid_same_repo_uses(bad_ref, tmp_path, call_site="job"), bad_ref
+
+    for step_ref in (
+        "./.github/workflows/_pytest-shard.yml",
+        "$/.github/workflows/_pytest-shard.yml",
+        "seathatflowsinourveins/noesis/.github/workflows/_pytest-shard.yml",
+        f"./.github/workflows/_pytest-shard.yml@{pinned_sha}",
+        f"$/.github/workflows/_pytest-shard.yml@{pinned_sha}",
+    ):
+        assert not track_mod._is_valid_same_repo_uses(step_ref, tmp_path, call_site="step"), (
+            step_ref
+        )
+
+    # Callee trigger variants (str, list, dict with null value -> PASS; others -> REJECTED).
+    for fname, body, expected_ok in (
+        ("callee-str.yml", "name: S\non: workflow_call\npermissions: {}\njobs: {}\n", True),
+        (
+            "callee-list.yml",
+            "name: L\non: [push, workflow_call]\npermissions: {}\njobs: {}\n",
+            True,
+        ),
+        (
+            "callee-dict.yml",
+            "name: D\non:\n  workflow_call:\npermissions: {}\njobs: {}\n",
+            True,
+        ),
+        ("callee-push.yml", "name: P\non: [push]\npermissions: {}\njobs: {}\n", False),
+        (
+            "callee-pr.yml",
+            "name: PR\non:\n  pull_request: {}\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        ("callee-null.yml", "name: N\non: null\npermissions: {}\njobs: {}\n", False),
+        (
+            "callee-quoted-null.yml",
+            'name: Q\n"on": null\ntrue: workflow_call\npermissions: {}\njobs: {}\n',
+            False,
+        ),
+        ("callee-bad-yaml.yml", "name: B\non: [unclosed\n", False),
+    ):
+        (wf_dir / fname).write_text(body, encoding="utf-8")
+        assert (
+            track_mod._is_valid_same_repo_uses(
+                f"./.github/workflows/{fname}", tmp_path, call_site="job"
+            )
+            is expected_ok
+        ), fname
+        assert not track_mod._is_valid_same_repo_uses(
+            f"./.github/workflows/{fname}", tmp_path, call_site="step"
+        ), fname
+        (wf_dir / fname).unlink()
 
     # 2. End-to-end audit on valid callers passes with 0 workflow_unpinned_actions violations.
     caller_wf = wf_dir / "caller.yml"
@@ -754,7 +831,8 @@ def test_workflow_unpinned_actions_allows_same_repo_refs_and_fails_closed(
     unpinned_viols = [v for v in violations if v.startswith("workflow_unpinned_actions:")]
     assert unpinned_viols == [], unpinned_viols
 
-    # 3. Unpinned externals, local actions, missing workflows, traversal, and @40-hex local refs
+    # 3. Unpinned externals, local actions, non-workflow_call callees, step-level reusable
+    #    workflow calls, missing workflows, traversal, and @40-hex local refs (job & step)
     #    must NEVER fall through to external SHA approval and MUST all fail closed.
     bad_caller = wf_dir / "bad-caller.yml"
     bad_caller.write_text(
@@ -769,6 +847,17 @@ def test_workflow_unpinned_actions_allows_same_repo_refs_and_fails_closed(
                 steps:
                   - uses: actions/checkout@v4
                   - uses: ./.github/actions/foo
+                  - uses: ./.github/workflows/_pytest-shard.yml
+                  - uses: $/.github/workflows/_pytest-shard.yml
+                  - uses: seathatflowsinourveins/noesis/.github/workflows/_pytest-shard.yml
+                  - uses: ./.github/workflows/_pytest-shard.yml@{pinned_sha}
+                  - uses: $/.github/workflows/_pytest-shard.yml@{pinned_sha}
+              non_reusable_rel:
+                uses: ./.github/workflows/security.yml
+              non_reusable_self:
+                uses: $/.github/workflows/security.yml
+              non_reusable_slug:
+                uses: seathatflowsinourveins/noesis/.github/workflows/security.yml
               missing:
                 uses: ./.github/workflows/missing.yml
               trav:
@@ -783,9 +872,16 @@ def test_workflow_unpinned_actions_allows_same_repo_refs_and_fails_closed(
     expected_bad_refs = (
         "actions/checkout@v4",
         "./.github/actions/foo",
+        "./.github/workflows/_pytest-shard.yml",
+        "$/.github/workflows/_pytest-shard.yml",
+        "seathatflowsinourveins/noesis/.github/workflows/_pytest-shard.yml",
+        f"./.github/workflows/_pytest-shard.yml@{pinned_sha}",
+        f"$/.github/workflows/_pytest-shard.yml@{pinned_sha}",
+        "./.github/workflows/security.yml",
+        "$/.github/workflows/security.yml",
+        "seathatflowsinourveins/noesis/.github/workflows/security.yml",
         "./.github/workflows/missing.yml",
         "./../outside.yml",
-        f"./.github/workflows/_pytest-shard.yml@{pinned_sha}",
     )
     assert any(
         v.startswith("workflow_unpinned_actions:bad-caller.yml:")
@@ -806,3 +902,155 @@ def test_workflow_unpinned_actions_allows_same_repo_refs_and_fails_closed(
         v.startswith("workflow_unpinned_actions:_pytest-shard.yml:") and "actions/checkout@v4" in v
         for v in violations3
     ), violations3
+
+
+def test_strict_cli_rejects_non_workflow_call_job_and_step_reusable_workflow(
+    tmp_path: Path,
+) -> None:
+    """Offline --strict CLI exits non-zero for job->security.yml and step->_pytest-shard.yml."""
+
+    def _clone_repo(dest: Path) -> bool:
+        dest.mkdir(parents=True, exist_ok=True)
+        try:
+            for entry in REPO_ROOT.iterdir():
+                if entry.name == ".github":
+                    continue
+                (dest / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+            gh_dir = dest / ".github"
+            gh_dir.mkdir()
+            for entry in (REPO_ROOT / ".github").iterdir():
+                if entry.name == "workflows":
+                    shutil.copytree(entry, gh_dir / "workflows")
+                else:
+                    (gh_dir / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+            return True
+        except OSError:
+            shutil.rmtree(dest)
+            for rel_file in (
+                *track_mod.CANONICAL_REPO_MANIFESTS,
+                "AGENTS.md",
+                "CLAUDE.md",
+                ".mcp.json",
+                "opencode.json",
+                "upstream-map.toml",
+                "justfile",
+                "orca.yaml",
+                "src/tier0_sota/risk.py",
+                ".claude/settings.json",
+                ".claude/mcp-lanes/research-plugins.mcp.json",
+                ".codex/config.toml",
+                ".gemini/settings.json",
+                ".pi/mcp.json",
+                ".github/rulesets/protect-main.json",
+            ):
+                dst = dest / rel_file
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel_file, dst)
+            for rel_dir in (".claude/agents", ".codex/agents", ".omp/agents", ".github/workflows"):
+                shutil.copytree(REPO_ROOT / rel_dir, dest / rel_dir)
+            return False
+
+    fixtures: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+        (
+            "job-non-reusable",
+            textwrap.dedent(
+                """\
+                name: Bad Job Call
+                on: [pull_request]
+                permissions: {}
+                jobs:
+                  bad_rel:
+                    uses: ./.github/workflows/security.yml
+                  bad_self:
+                    uses: $/.github/workflows/security.yml
+                  bad_slug:
+                    uses: seathatflowsinourveins/noesis/.github/workflows/security.yml
+                """
+            ),
+            (
+                "./.github/workflows/security.yml",
+                "$/.github/workflows/security.yml",
+                "seathatflowsinourveins/noesis/.github/workflows/security.yml",
+            ),
+        ),
+        (
+            "step-reusable",
+            textwrap.dedent(
+                """\
+                name: Bad Step Call
+                on: [pull_request]
+                permissions: {}
+                jobs:
+                  bad_steps:
+                    runs-on: ubuntu-latest
+                    steps:
+                      - uses: ./.github/workflows/_pytest-shard.yml
+                      - uses: $/.github/workflows/_pytest-shard.yml
+                      - uses: seathatflowsinourveins/noesis/.github/workflows/_pytest-shard.yml
+                """
+            ),
+            (
+                "./.github/workflows/_pytest-shard.yml",
+                "$/.github/workflows/_pytest-shard.yml",
+                "seathatflowsinourveins/noesis/.github/workflows/_pytest-shard.yml",
+            ),
+        ),
+    )
+
+    for case_name, bad_wf_yaml, expected_refs in fixtures:
+        repo_copy = tmp_path / case_name
+        full_baseline = _clone_repo(repo_copy)
+        if full_baseline:
+            base = subprocess.run(  # noqa: S603
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "build_sota_tracking_manifest.py"),
+                    "--repo-root",
+                    str(repo_copy),
+                    "--offline",
+                    "--strict",
+                    "--json",
+                    "--output",
+                    "",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert base.returncode == 0, (case_name, base.stdout, base.stderr)
+            base_doc = json.loads(base.stdout)
+            assert base_doc["ok"] is True
+            assert base_doc["sota_policy_violations"] == []
+
+        (repo_copy / ".github" / "workflows" / "bad-fixture.yml").write_text(
+            bad_wf_yaml, encoding="utf-8"
+        )
+        proc = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "build_sota_tracking_manifest.py"),
+                "--repo-root",
+                str(repo_copy),
+                "--offline",
+                "--strict",
+                "--json",
+                "--output",
+                "",
+            ],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1, (case_name, proc.stdout, proc.stderr)
+        doc = json.loads(proc.stdout)
+        assert doc["ok"] is False
+        viols = doc["sota_policy_violations"]
+        if full_baseline:
+            assert len(viols) == 1, (case_name, viols)
+        assert any(
+            v.startswith("workflow_unpinned_actions:bad-fixture.yml:")
+            and all(ref in v for ref in expected_refs)
+            for v in viols
+        ), (case_name, viols)

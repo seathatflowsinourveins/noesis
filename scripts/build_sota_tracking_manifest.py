@@ -308,8 +308,8 @@ def _collect_repo_manifests(repo_root: Path) -> list[RepoManifestRecordV1]:
     return records
 
 
-def _collect_workflow_uses(doc: Mapping[str, Any]) -> list[str]:
-    refs: list[str] = []
+def _collect_workflow_uses(doc: Mapping[str, Any]) -> list[tuple[Literal["job", "step"], str]]:
+    refs: list[tuple[Literal["job", "step"], str]] = []
     jobs = doc.get("jobs")
     if not isinstance(jobs, Mapping):
         return refs
@@ -317,22 +317,56 @@ def _collect_workflow_uses(doc: Mapping[str, Any]) -> list[str]:
         if not isinstance(job, Mapping):
             continue
         if isinstance(job.get("uses"), str):
-            refs.append(job["uses"])
+            refs.append(("job", job["uses"]))
         steps = job.get("steps")
-        if isinstance(steps, Sequence):
+        if isinstance(steps, Sequence) and not isinstance(steps, (str, bytes)):
             for step in steps:
                 if isinstance(step, Mapping) and isinstance(step.get("uses"), str):
-                    refs.append(step["uses"])
+                    refs.append(("step", step["uses"]))
     return refs
 
 
-def _is_valid_same_repo_uses(ref: str, repo_root: Path) -> bool:
-    """Return True iff ``ref`` is a safe, existing same-repo reusable workflow file ref.
+def _workflow_has_workflow_call_trigger(wf_path: Path) -> bool:
+    """Return True iff ``wf_path`` parses as a YAML mapping declaring ``workflow_call``."""
+    try:
+        loaded = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return False
+    if not isinstance(loaded, Mapping):
+        return False
+    if "on" in loaded:
+        triggers = loaded["on"]
+    else:
+        triggers = None
+        for key, value in loaded.items():
+            if key is True:
+                triggers = value
+                break
+    if isinstance(triggers, str):
+        return triggers == "workflow_call"
+    if isinstance(triggers, list):
+        return any(isinstance(item, str) and item == "workflow_call" for item in triggers)
+    if isinstance(triggers, dict):
+        return "workflow_call" in triggers
+    return False
+
+
+def _is_valid_same_repo_uses(
+    ref: str,
+    repo_root: Path,
+    *,
+    call_site: str = "job",
+) -> bool:
+    """Return True iff ``ref`` is a safe, existing job-level same-repo reusable workflow ref.
 
     GitHub Actions binds both workspace-relative (``./...``) and self-repository (``$/...``)
-    reusable workflow references to the checked-out commit and forbids ``@ref`` suffixes on them.
-    All ``.github/workflows/*.y*ml`` files are themselves audited for external SHA pinning.
+    reusable workflow references to the checked-out commit, forbids ``@ref`` suffixes on them,
+    permits them strictly at job level (never inside ``steps:``), and requires the callee
+    workflow to declare the ``workflow_call`` trigger. All ``.github/workflows/*.y*ml`` files
+    are themselves audited for external SHA pinning.
     """
+    if call_site != "job":
+        return False
     if not ref.startswith(("./", "$/")) or "@" in ref:
         return False
     rel_str = ref[2:]
@@ -345,10 +379,15 @@ def _is_valid_same_repo_uses(ref: str, repo_root: Path) -> bool:
     if len(parts) != 3 or parts[0] != ".github" or parts[1] != "workflows":
         return False
     repo_resolved = repo_root.resolve()
-    target = (repo_resolved / Path(*parts)).resolve()
-    if not target.is_relative_to(repo_resolved):
+    workflows_resolved = (repo_resolved / ".github" / "workflows").resolve()
+    if not workflows_resolved.is_relative_to(repo_resolved):
         return False
-    return target.suffix in {".yml", ".yaml"} and target.is_file()
+    target = (repo_resolved / Path(*parts)).resolve()
+    if not target.is_relative_to(workflows_resolved) or target.parent != workflows_resolved:
+        return False
+    if target.suffix not in {".yml", ".yaml"} or not target.is_file():
+        return False
+    return _workflow_has_workflow_call_trigger(target)
 
 
 def _normalize_workflow_triggers(raw_on: Any) -> list[str]:
@@ -397,9 +436,9 @@ def _audit_github_automation(
                 violations.append(f"workflow_permissions_not_empty:{wf_path.name}")
             pinned = 0
             unpinned: list[str] = []
-            for ref in _collect_workflow_uses(loaded):
+            for call_site, ref in _collect_workflow_uses(loaded):
                 if ref.startswith(("./", "$/")):
-                    if not _is_valid_same_repo_uses(ref, repo_root):
+                    if not _is_valid_same_repo_uses(ref, repo_root, call_site=call_site):
                         unpinned.append(ref)
                     continue
                 _action, _, rev = ref.partition("@")
