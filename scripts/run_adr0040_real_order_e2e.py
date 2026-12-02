@@ -95,6 +95,43 @@ DEFAULT_SIM_E2E_LIVE_OUTPUT_PATH = DEFAULT_MANIFEST_DIR / "sim_e2e_prewall_live_
 DEFAULT_LEDGER_PATH = DEFAULT_MANIFEST_DIR / "adr0040_e2e_ledger.duckdb"
 DEFAULT_PLAYBACK_PATH = DEFAULT_MANIFEST_DIR / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
 
+_REQUIRED_COVERAGE_CHECKPOINT_ORDER: tuple[str, ...] = (
+    "pre_entry_audit",
+    "post_entry",
+    "post_patch_422_fault",
+    "intentional_partial_stop_fault",
+    "post_partial_stop_repair",
+    "post_cold_restart",
+    "post_flatten",
+)
+_ACTIVE_PREDECESSOR_STATUSES: frozenset[str] = frozenset({"new", "accepted", "partially_filled"})
+
+
+def _is_replace_422_checkpoint_recovered(patch_cp: Any) -> bool:
+    """Shared predicate for PATCH 422 delivery, predecessor survival, and successor handoff."""
+    if not isinstance(patch_cp, Mapping):
+        return False
+    pred_rem_raw = patch_cp.get("predecessor_remaining_qty_after_fault")
+    try:
+        pred_rem_ok = pred_rem_raw is not None and float(pred_rem_raw) > 0.0
+    except (TypeError, ValueError):
+        pred_rem_ok = False
+    pred_status = str(patch_cp.get("predecessor_status_after_fault") or "").strip().lower()
+    pred_final = str(patch_cp.get("predecessor_final_status") or "").strip().lower()
+    return (
+        patch_cp.get("fault_observed") is True
+        and patch_cp.get("matching_patch_422_count") == 1
+        and patch_cp.get("prior_order_id_matched") is True
+        and patch_cp.get("attempted_verb") == "PATCH"
+        and patch_cp.get("rejected_status") == 422
+        and patch_cp.get("predecessor_intact_after_fault") is True
+        and pred_status in _ACTIVE_PREDECESSOR_STATUSES
+        and pred_rem_ok
+        and patch_cp.get("subsequent_admitted_ok") is True
+        and pred_final == "replaced"
+        and patch_cp.get("reconciliation_result") == "PREDECESSOR_INTACT_THEN_REPLACED"
+    )
+
 
 class SimE2EPrewallLiveReceiptV1(BaseModel):
     """Fail-closed deterministic receipt for pre-wall lake-bar replay + LIVE-branch lifecycle."""
@@ -148,6 +185,19 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
         if not isinstance(checkpoints, list) or not checkpoints:
             raise ValueError("live_branch_lifecycle.coverage_checkpoints must be non-empty")
 
+        step_index: dict[str, int] = {}
+        cp_by_step: dict[str, Mapping[str, Any]] = {}
+        for idx, cp in enumerate(checkpoints):
+            if not isinstance(cp, Mapping):
+                raise ValueError("coverage_checkpoints entries must be mappings")
+            step_name = str(cp.get("step") or "").strip()
+            if not step_name:
+                raise ValueError("coverage_checkpoints entry missing step name")
+            if step_name in step_index:
+                raise ValueError(f"Duplicate coverage checkpoint step: {step_name}")
+            step_index[step_name] = idx
+            cp_by_step[step_name] = cp
+
         measured_peak = max(int(c["measured_uncovered_shares"]) for c in checkpoints)
         measured_final = int(checkpoints[-1]["measured_uncovered_shares"])
         derived_all = all(
@@ -197,27 +247,75 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
         if bool(replay.get("lake_replay_certified")) is not self.lake_replay_certified:
             raise ValueError("lake_replay_certified disagrees with lake_bar_replay")
 
+        patch_cp = lc.get("replace_422_checkpoint")
+        if lc.get(
+            "replace_422_fault_recovered"
+        ) is True and not _is_replace_422_checkpoint_recovered(patch_cp):
+            raise ValueError(
+                "replace_422_fault_recovered=True disagrees with replace_422_checkpoint fields"
+            )
+
         if self.verdict == "PASS":
-            patch_cp = lc.get("replace_422_checkpoint")
+            prev_idx = -1
+            for req_step in _REQUIRED_COVERAGE_CHECKPOINT_ORDER:
+                if req_step not in step_index:
+                    raise ValueError(
+                        f"PASS verdict missing required coverage checkpoint: {req_step}"
+                    )
+                if step_index[req_step] <= prev_idx:
+                    raise ValueError(f"PASS verdict coverage checkpoint out of order: {req_step}")
+                prev_idx = step_index[req_step]
+            if str(checkpoints[-1].get("step") or "").strip() != "post_flatten":
+                raise ValueError("PASS verdict final coverage checkpoint must be post_flatten")
+
+            fault_step = str(lc.get("expected_fault_window_step") or "").strip()
+            repair_step = str(lc.get("recovery_checkpoint_step") or "").strip()
+            if fault_step != "intentional_partial_stop_fault":
+                raise ValueError(
+                    "PASS verdict requires "
+                    "expected_fault_window_step=intentional_partial_stop_fault"
+                )
+            if repair_step != "post_partial_stop_repair":
+                raise ValueError(
+                    "PASS verdict requires recovery_checkpoint_step=post_partial_stop_repair"
+                )
+            fault_cp = cp_by_step[fault_step]
+            repair_cp = cp_by_step[repair_step]
+            fault_window_ok = (
+                bool(fault_cp.get("is_intentional_fault_window")) is True
+                and int(fault_cp.get("expected_uncovered_shares", -1)) == 1
+                and int(fault_cp.get("measured_uncovered_shares", -1)) == 1
+                and bool(fault_cp.get("all_shares_protected")) is False
+                and bool(fault_cp.get("complete")) is True
+            )
+            repair_window_ok = (
+                bool(repair_cp.get("is_intentional_fault_window")) is False
+                and int(repair_cp.get("expected_uncovered_shares", -1)) == 0
+                and int(repair_cp.get("measured_uncovered_shares", -1)) == 0
+                and bool(repair_cp.get("all_shares_protected")) is True
+                and bool(repair_cp.get("complete")) is True
+            )
+
             pre_entry_cov = lc.get("pre_entry_coverage_audit")
             clean_flat = lc.get("clean_flatten_readback")
             required_true = (
                 not self.errors,
                 self.final_unprotected_shares_count == 0,
+                self.peak_unprotected_shares_count == 1,
+                self.all_shares_protected is False,
                 self.final_all_shares_protected is True,
                 self.non_fault_all_shares_protected is True,
+                fault_window_ok,
+                repair_window_ok,
                 isinstance(pre_entry_cov, Mapping) and pre_entry_cov.get("verified") is True,
-                isinstance(patch_cp, Mapping)
-                and patch_cp.get("fault_observed") is True
-                and patch_cp.get("prior_order_id_matched") is True
-                and patch_cp.get("attempted_verb") == "PATCH"
-                and patch_cp.get("rejected_status") == 422
-                and patch_cp.get("subsequent_admitted_ok") is True,
+                _is_replace_422_checkpoint_recovered(patch_cp),
                 lc.get("replace_422_fault_recovered") is True,
                 lc.get("partial_stop_fault_detected") is True,
                 lc.get("partial_stop_fault_repaired") is True,
                 lc.get("flattened_cleanly") is True,
                 isinstance(clean_flat, Mapping)
+                and clean_flat.get("flattened_cleanly") is True
+                and clean_flat.get("open_orders_saturated", False) is False
                 and clean_flat.get("remaining_positions_count") == 0
                 and clean_flat.get("open_orders_count") == 0
                 and clean_flat.get("open_nested_legs_count") == 0
@@ -1267,7 +1365,9 @@ def _call_build_lossless_coverage_record(
     }
     if orders_by_account is not None:
         sig = inspect.signature(execution.build_lossless_coverage_record)
-        if "orders_by_account" in sig.parameters:
+        if "open_orders" in sig.parameters:
+            kwargs["open_orders"] = orders_by_account
+        elif "orders_by_account" in sig.parameters:
             kwargs["orders_by_account"] = orders_by_account
     return execution.build_lossless_coverage_record(farm, guards, positions_map, **kwargs)
 
@@ -1300,7 +1400,13 @@ def _run_verified_pre_entry_coverage_audit(
         _fail("COVERAGE_POSITIONS_UNREADABLE")
 
     try:
-        raw_orders = client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, nested=True))
+        raw_orders = client.get_orders(
+            GetOrdersRequest(
+                status=QueryOrderStatus.OPEN,
+                nested=True,
+                limit=max_orders_page,
+            )
+        )
     except Exception as exc:  # noqa: BLE001
         _fail(f"COVERAGE_ORDERS_UNREADABLE ({type(exc).__name__})")
         raise  # pragma: no cover
@@ -1328,8 +1434,21 @@ def _run_verified_pre_entry_coverage_audit(
     acct_positions: dict[str, Any] = {}
     for pos in raw_positions:
         sym = str(getattr(pos, "symbol", "") or "").strip().upper()
-        if sym:
-            acct_positions[sym] = pos
+        if not sym:
+            _fail("COVERAGE_POSITIONS_UNREADABLE")
+        raw_qty = getattr(pos, "qty", None)
+        if raw_qty in (None, ""):
+            _fail("COVERAGE_POSITIONS_UNREADABLE")
+        try:
+            qty_d = Decimal(str(raw_qty))
+        except Exception:  # noqa: BLE001
+            _fail("COVERAGE_POSITIONS_UNREADABLE")
+            raise  # pragma: no cover
+        if not qty_d.is_finite():
+            _fail("COVERAGE_POSITIONS_UNREADABLE")
+        if sym in acct_positions:
+            _fail("COVERAGE_POSITIONS_UNREADABLE")
+        acct_positions[sym] = pos
     positions_map = {lane.account: acct_positions}
     orders_map = {lane.account: raw_orders}
 
@@ -1414,24 +1533,29 @@ def _order_remaining_qty(order: Any) -> Decimal:
     return max(Decimal("0"), qty_d - filled_d)
 
 
-def _verify_clean_flat_readback(
-    trading_client: Any,
+def _evaluate_clean_flat_snapshot(
+    raw_positions: Sequence[Any],
+    raw_open_orders: Sequence[Any],
     *,
     tested_symbols: Sequence[str],
+    max_orders_page: int = _MAX_OPEN_ORDERS_PAGE_LIMIT,
 ) -> dict[str, Any]:
-    """Verify fresh positions AND open orders (with nested legs) are completely clean."""
+    """Evaluate a captured positions + nested open orders snapshot for clean flatness."""
     tested_set = {str(s).strip().upper() for s in tested_symbols if str(s).strip()}
-    raw_positions = trading_client.get_all_positions()
-    raw_open_orders = trading_client.get_orders(
-        GetOrdersRequest(status=QueryOrderStatus.OPEN, nested=True)
-    )
+    open_orders_saturated = len(raw_open_orders) >= max_orders_page
 
     surviving_positions: list[dict[str, Any]] = []
     for pos in raw_positions:
         sym = str(getattr(pos, "symbol", "") or "").strip().upper()
-        qty_d = abs(Decimal(str(getattr(pos, "qty", "0") or "0")))
-        if qty_d > 0:
-            surviving_positions.append({"symbol": sym, "qty": float(qty_d)})
+        raw_qty = getattr(pos, "qty", "0")
+        try:
+            qty_d = abs(Decimal(str(raw_qty if raw_qty not in (None, "") else "0")))
+            if not qty_d.is_finite():
+                qty_d = Decimal("1")
+        except Exception:  # noqa: BLE001
+            qty_d = Decimal("1")
+        if qty_d > 0 or not sym:
+            surviving_positions.append({"symbol": sym or "<UNIDENTIFIED>", "qty": float(qty_d)})
 
     surviving_orders: list[dict[str, Any]] = []
     unexpected_orders: list[dict[str, Any]] = []
@@ -1482,7 +1606,8 @@ def _verify_clean_flat_readback(
             unexpected_orders.append(rec)
 
     flattened_cleanly = (
-        len(surviving_positions) == 0
+        not open_orders_saturated
+        and len(surviving_positions) == 0
         and len(surviving_orders) == 0
         and open_nested_legs_count == 0
         and remaining_exec_qty == Decimal("0")
@@ -1491,6 +1616,7 @@ def _verify_clean_flat_readback(
     )
     return {
         "flattened_cleanly": flattened_cleanly,
+        "open_orders_saturated": open_orders_saturated,
         "remaining_positions_count": len(surviving_positions),
         "surviving_positions": surviving_positions,
         "open_orders_count": len(surviving_orders),
@@ -1500,6 +1626,29 @@ def _verify_clean_flat_readback(
         "unexpected_open_orders_count": len(unexpected_orders),
         "surviving_open_orders": surviving_orders,
     }
+
+
+def _verify_clean_flat_readback(
+    trading_client: Any,
+    *,
+    tested_symbols: Sequence[str],
+    max_orders_page: int = _MAX_OPEN_ORDERS_PAGE_LIMIT,
+) -> dict[str, Any]:
+    """Verify fresh positions AND open orders (with nested legs) are completely clean."""
+    raw_positions = trading_client.get_all_positions()
+    raw_open_orders = trading_client.get_orders(
+        GetOrdersRequest(
+            status=QueryOrderStatus.OPEN,
+            nested=True,
+            limit=max_orders_page,
+        )
+    )
+    return _evaluate_clean_flat_snapshot(
+        raw_positions,
+        raw_open_orders,
+        tested_symbols=tested_symbols,
+        max_orders_page=max_orders_page,
+    )
 
 
 def _record_coverage_checkpoint(
@@ -1786,18 +1935,6 @@ def run_live_branch_fault_injected_lifecycle(
             )
             patch_fault_observed = len(matching_patch_422) == 1
             subsequent_admitted_ok = bool(admitted_patch_after_422) and successor_linked
-            replace_422_recovered = (
-                patch_fault_observed
-                and pred_intact
-                and subsequent_admitted_ok
-                and int(cov_after_422["unprotected_shares_count"]) == 0
-                and bool(cov_after_422["all_shares_protected"])
-            )
-            if not patch_fault_observed:
-                errors.append("REPLACE_422_FAULT_NOT_OBSERVED")
-            elif not replace_422_recovered:
-                errors.append("REPLACE_422_FAULT_RECOVERY_INCOMPLETE")
-
             replace_422_checkpoint = {
                 "fault_observed": patch_fault_observed,
                 "matching_patch_422_count": len(matching_patch_422),
@@ -1812,10 +1949,26 @@ def run_live_branch_fault_injected_lifecycle(
                 "predecessor_final_status": pred_final_status,
                 "reconciliation_result": (
                     "PREDECESSOR_INTACT_THEN_REPLACED"
-                    if replace_422_recovered
+                    if (
+                        patch_fault_observed
+                        and pred_intact
+                        and subsequent_admitted_ok
+                        and pred_final_status == "replaced"
+                        and int(cov_after_422["unprotected_shares_count"]) == 0
+                        and bool(cov_after_422["all_shares_protected"])
+                    )
                     else "UNEXERCISED_OR_FAILED"
                 ),
             }
+            replace_422_recovered = (
+                _is_replace_422_checkpoint_recovered(replace_422_checkpoint)
+                and int(cov_after_422["unprotected_shares_count"]) == 0
+                and bool(cov_after_422["all_shares_protected"])
+            )
+            if not patch_fault_observed:
+                errors.append("REPLACE_422_FAULT_NOT_OBSERVED")
+            elif not replace_422_recovered:
+                errors.append("REPLACE_422_FAULT_RECOVERY_INCOMPLETE")
 
             ratcheted_stop = Decimal(str(guard.stop))
             if ratcheted_stop <= initial_stop:
@@ -1944,21 +2097,48 @@ def run_live_branch_fault_injected_lifecycle(
                 post_flatten_hook(sim_live)
 
             clean_flat = _verify_clean_flat_readback(sim_live, tested_symbols=(sym, fault_sym))
+
+            final_raw_positions = sim_live.get_all_positions()
+            final_raw_orders = sim_live.get_orders(
+                GetOrdersRequest(
+                    status=QueryOrderStatus.OPEN,
+                    nested=True,
+                    limit=_MAX_OPEN_ORDERS_PAGE_LIMIT,
+                )
+            )
+            final_clean_flat = _evaluate_clean_flat_snapshot(
+                final_raw_positions,
+                final_raw_orders,
+                tested_symbols=(sym, fault_sym),
+                max_orders_page=_MAX_OPEN_ORDERS_PAGE_LIMIT,
+            )
+            if not final_clean_flat["flattened_cleanly"]:
+                clean_flat = final_clean_flat
+
             if not clean_flat["flattened_cleanly"]:
                 if clean_flat["remaining_positions_count"] > 0:
                     errors.append("POSITIONS_SURVIVED_FLATTEN")
-                if clean_flat["open_orders_count"] > 0 or clean_flat["open_nested_legs_count"] > 0:
+                if (
+                    clean_flat["open_orders_count"] > 0
+                    or clean_flat["open_nested_legs_count"] > 0
+                    or clean_flat.get("open_orders_saturated", False)
+                ):
                     errors.append("OPEN_ORDERS_SURVIVED_FLATTEN")
 
             final_positions_map = {
                 "ALPACA_LIVE1": {
                     str(getattr(p, "symbol", "") or "").strip().upper(): p
-                    for p in sim_live.get_all_positions()
+                    for p in final_raw_positions
                     if str(getattr(p, "symbol", "") or "").strip()
                 }
             }
             cov_flat = _call_build_lossless_coverage_record(
-                restarted_farm, {}, final_positions_map, session="RTH", now_utc=sim_live.now
+                restarted_farm,
+                {},
+                final_positions_map,
+                session="RTH",
+                now_utc=sim_live.now,
+                orders_by_account={"ALPACA_LIVE1": final_raw_orders},
             )
             _record_coverage_checkpoint(
                 coverage_checkpoints,

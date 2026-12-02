@@ -3694,7 +3694,9 @@ def _compute_origin_attributed_results(
 
     # Strictly account-scoped indexes: (account, client_order_id) and (account, symbol).
     by_cid: dict[tuple[str, str], str | None] = {}
-    by_symbol: dict[tuple[str, str], list[tuple[datetime | None, datetime | None, str, str]]] = {}
+    by_symbol: dict[
+        tuple[str, str], list[tuple[datetime | None, datetime | None, bool, str, str]]
+    ] = {}
 
     for dec in decisions:
         raw_origin_val = dec.get("origin")
@@ -3707,7 +3709,9 @@ def _compute_origin_attributed_results(
         rec = _bucket(bucket_name)
         rec["raw_origins"].add(raw_token)
         rec["decisions_count"] += 1
-        if dec.get("closed_at") is None:
+        raw_closed = dec.get("closed_at")
+        has_raw_closed = raw_closed is not None and str(raw_closed).strip() != ""
+        if not has_raw_closed:
             rec["open_decisions"] += 1
         else:
             rec["closed_decisions"] += 1
@@ -3728,11 +3732,20 @@ def _compute_origin_attributed_results(
 
         sym = str(dec.get("symbol") or "").strip().upper()
         if sym:
-            side_norm = str(dec.get("side") or "").strip().upper()
+            raw_side = str(dec.get("side") or "").strip().upper()
+            if raw_side in {"LONG", "BUY"}:
+                side_norm = "LONG"
+            elif raw_side in {"SHORT", "SELL", "SELL_SHORT"}:
+                side_norm = "SHORT"
+            else:
+                side_norm = ""
+            parsed_closed = _parse_ts_utc(raw_closed)
+            close_bound_invalid = has_raw_closed and parsed_closed is None
             by_symbol.setdefault((dec_acct, sym), []).append(
                 (
                     _parse_ts_utc(dec.get("decided_at")),
-                    _parse_ts_utc(dec.get("closed_at")),
+                    parsed_closed,
+                    close_bound_invalid,
                     side_norm,
                     bucket_name,
                 )
@@ -3772,20 +3785,37 @@ def _compute_origin_attributed_results(
             return "UNKNOWN"
         want_side = "LONG" if signed_side == 1 else "SHORT"
         matched_buckets: set[str] = set()
-        for dec_ts, close_ts, dec_side, bucket_name in candidates:
+        for dec_ts, close_ts, close_invalid, dec_side, bucket_name in candidates:
             if dec_ts is None or fill_ts < dec_ts:
                 continue
+            if close_invalid:
+                # Non-null malformed closed_at cannot be treated as open; fail closed on overlap.
+                return "UNKNOWN"
             if close_ts is not None and fill_ts > close_ts:
                 continue
-            if dec_side and dec_side != want_side:
+            if dec_side not in {"LONG", "SHORT"}:
+                # Missing/unparseable decision side cannot claim fills; fail closed on overlap.
+                return "UNKNOWN"
+            if dec_side != want_side:
                 continue
             matched_buckets.add(bucket_name)
         if len(matched_buckets) == 1:
             return next(iter(matched_buckets))
         return "UNKNOWN"
 
+    def _proven_causal_seq(fill: Mapping[str, Any]) -> int | None:
+        for key in ("sequence_id", "event_seq", "seq_no", "fill_seq"):
+            val = fill.get(key)
+            if val is None or isinstance(val, bool):
+                continue
+            if isinstance(val, int):
+                return val
+            if isinstance(val, str) and val.strip().lstrip("-").isdigit():
+                return int(val.strip())
+        return None
+
     # Separate parseable UTC fills from unparseable legacy rows before FIFO sorting.
-    valid_fills: list[tuple[datetime, tuple[str, ...], Mapping[str, Any]]] = []
+    valid_fills: list[tuple[datetime, str, str, tuple[str, ...], Mapping[str, Any]]] = []
     unparseable_fills: list[Mapping[str, Any]] = []
     for fill in canonical_fills:
         symbol = str(fill.get("symbol") or "").strip().upper()
@@ -3801,16 +3831,17 @@ def _compute_origin_attributed_results(
             unparseable_fills.append(fill)
             continue
         account = str(fill.get("account") or "").strip().upper()
+        # Deterministic content-based tie key (does not let opaque IDs govern financial order).
         tie_key = (
-            account,
-            symbol,
-            str(fill.get("execution_id") or "").strip(),
-            str(fill.get("broker_order_id") or "").strip(),
             side,
             str(qty_d.normalize()),
             str(price_d.normalize()),
+            str(fill.get("origin") or "").strip().upper(),
+            str(fill.get("entry_client_order_id") or "").strip(),
+            str(fill.get("execution_id") or "").strip(),
+            str(fill.get("broker_order_id") or "").strip(),
         )
-        valid_fills.append((fill_ts, tie_key, fill))
+        valid_fills.append((fill_ts, account, symbol, tie_key, fill))
 
     # Never assign unparseable legacy rows to a current owner; record explicitly under UNKNOWN.
     for bad_fill in unparseable_fills:
@@ -3824,76 +3855,54 @@ def _compute_origin_attributed_results(
         if is_dec is not None:
             unk["_is_bps"].append(is_dec)
 
-    # Sort strictly by normalized UTC instant, then deterministic source tie key (permutation-safe).
-    valid_fills.sort(key=lambda item: (item[0], item[1]))
+    # Sort strictly by normalized UTC instant, then account/symbol and deterministic tie key.
+    valid_fills.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
 
-    # Detect exact-timestamp ties on the same (account, symbol) across multiple fills.
-    ts_groups: dict[tuple[str, str, datetime], list[str]] = {}
-    for fill_ts, _tie_key, fill in valid_fills:
-        acct = str(fill.get("account") or "").strip().upper()
-        sym = str(fill.get("symbol") or "").strip().upper()
-        side = str(fill.get("side") or "").strip().upper()
-        ts_groups.setdefault((acct, sym, fill_ts), []).append(side)
-    ambiguous_ts_keys: set[tuple[str, str, datetime]] = {
-        key for key, sides in ts_groups.items() if len(sides) > 1
-    }
+    # Group fills sharing the exact same (account, symbol, fill_ts) in chronological order.
+    grouped_fills: list[tuple[datetime, str, str, list[Mapping[str, Any]]]] = []
+    for fill_ts, account, symbol, _tie_key, fill in valid_fills:
+        if (
+            grouped_fills
+            and grouped_fills[-1][0] == fill_ts
+            and grouped_fills[-1][1] == account
+            and grouped_fills[-1][2] == symbol
+        ):
+            grouped_fills[-1][3].append(fill)
+        else:
+            grouped_fills.append((fill_ts, account, symbol, [fill]))
 
-    open_lots: dict[tuple[str, str], deque[list[Any]]] = {}
+    open_lots: dict[tuple[str, str], deque[dict[str, Any]]] = {}
     active_lifecycle_pnl: dict[tuple[str, str, str], Decimal] = {}
 
-    for fill_ts, _tie_key, fill in valid_fills:
-        symbol = str(fill.get("symbol") or "").strip().upper()
-        side = str(fill.get("side") or "").strip().upper()
-        qty = _to_dec(fill.get("filled_qty"))
-        price = _to_dec(fill.get("fill_price"))
-        account = str(fill.get("account") or "").strip().upper()
-        signed_side = 1 if side in _FIFO_BUY_SIDES else -1
-        comm_d = _opt_dec(fill.get("commission_usd")) or _DEC_ZERO
-        borrow_d = _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO
-        fee_per_unit = (comm_d + borrow_d) / qty
-        explicit_origin, explicit_attempted = _explicit_fill_origin(account, fill)
-
-        dq = open_lots.setdefault((account, symbol), deque())
-        rem_qty = qty
-        matched_pnl_by_origin: dict[str, Decimal] = {}
-
-        while rem_qty > _DEC_ZERO and dq and dq[0][0] != signed_side:
-            lot = dq[0]
-            lot_side = int(lot[0])
-            lot_qty: Decimal = lot[1]
-            lot_price: Decimal = lot[2]
-            lot_fee_per_unit: Decimal = lot[3]
-            lot_origin: str = str(lot[4])
-            slice_qty = rem_qty if rem_qty <= lot_qty else lot_qty
-            gross_slice = (
-                (price - lot_price) * slice_qty
-                if lot_side == 1
-                else (lot_price - price) * slice_qty
-            )
-            fee_slice = (lot_fee_per_unit + fee_per_unit) * slice_qty
-            slice_pnl = gross_slice - fee_slice
-            matched_pnl_by_origin[lot_origin] = (
-                matched_pnl_by_origin.get(lot_origin, _DEC_ZERO) + slice_pnl
-            )
-            rem_qty -= slice_qty
-            if lot_qty - slice_qty <= _DEC_ZERO:
-                dq.popleft()
+    def _origin_still_open(dq: deque[dict[str, Any]], origin: str) -> bool:
+        for entry in dq:
+            if entry["kind"] == "lot":
+                if str(entry["origin"]) == origin:
+                    return True
             else:
-                lot[1] = lot_qty - slice_qty
+                if any(str(lot["origin"]) == origin for lot in entry["lots"]):
+                    return True
+        return False
 
+    def _record_is_bps(rec: dict[str, Any], fill: Mapping[str, Any]) -> None:
+        is_raw = fill.get("implementation_shortfall_bps")
+        if is_raw is None:
+            is_raw = fill.get("is_bps")
+        is_dec = _opt_dec(is_raw)
+        if is_dec is not None:
+            rec["_is_bps"].append(is_dec)
+
+    def _finalize_closed_lifecycles(
+        account: str,
+        symbol: str,
+        dq: deque[dict[str, Any]],
+        matched_pnl_by_origin: Mapping[str, Decimal],
+    ) -> None:
         for lot_origin, origin_pnl in matched_pnl_by_origin.items():
             rec = _bucket(lot_origin)
-            rec["matched_slice_count"] += 1
-            rec["_pnl"] += origin_pnl
-            if origin_pnl > _DEC_ZERO:
-                rec["slice_win_count"] += 1
-            elif origin_pnl < _DEC_ZERO:
-                rec["slice_loss_count"] += 1
-
             lc_key = (account, symbol, lot_origin)
             active_lifecycle_pnl[lc_key] = active_lifecycle_pnl.get(lc_key, _DEC_ZERO) + origin_pnl
-            still_open = any(str(existing[4]) == lot_origin for existing in dq)
-            if not still_open:
+            if not _origin_still_open(dq, lot_origin):
                 lc_pnl = active_lifecycle_pnl.pop(lc_key)
                 rec["lifecycle_count"] += 1
                 if lc_pnl > _DEC_ZERO:
@@ -3905,13 +3914,137 @@ def _compute_origin_attributed_results(
                 else:
                     rec["breakeven_count"] += 1
 
+    def _process_single_fill(
+        account: str,
+        symbol: str,
+        fill_ts: datetime,
+        fill: Mapping[str, Any],
+        *,
+        ambiguous_tie: bool,
+    ) -> None:
+        side = str(fill.get("side") or "").strip().upper()
+        qty = _to_dec(fill.get("filled_qty"))
+        price = _to_dec(fill.get("fill_price"))
+        signed_side = 1 if side in _FIFO_BUY_SIDES else -1
+        comm_d = _opt_dec(fill.get("commission_usd")) or _DEC_ZERO
+        borrow_d = _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO
+        fee_per_unit = (comm_d + borrow_d) / qty
+        explicit_origin, explicit_attempted = _explicit_fill_origin(account, fill)
+
+        dq = open_lots.setdefault((account, symbol), deque())
+        rem_qty = qty
+        matched_pnl_by_origin: dict[str, Decimal] = {}
+
+        while rem_qty > _DEC_ZERO and dq and int(dq[0]["side"]) != signed_side:
+            head = dq[0]
+            if head["kind"] == "lot":
+                lot_side = int(head["side"])
+                lot_qty: Decimal = head["qty"]
+                lot_price: Decimal = head["price"]
+                lot_fee_per_unit: Decimal = head["fee_per_unit"]
+                lot_origin: str = str(head["origin"])
+                slice_qty = rem_qty if rem_qty <= lot_qty else lot_qty
+                gross_slice = (
+                    (price - lot_price) * slice_qty
+                    if lot_side == 1
+                    else (lot_price - price) * slice_qty
+                )
+                fee_slice = (lot_fee_per_unit + fee_per_unit) * slice_qty
+                slice_pnl = gross_slice - fee_slice
+                rec = _bucket(lot_origin)
+                rec["matched_slice_count"] += 1
+                rec["_pnl"] += slice_pnl
+                if slice_pnl > _DEC_ZERO:
+                    rec["slice_win_count"] += 1
+                elif slice_pnl < _DEC_ZERO:
+                    rec["slice_loss_count"] += 1
+                matched_pnl_by_origin[lot_origin] = (
+                    matched_pnl_by_origin.get(lot_origin, _DEC_ZERO) + slice_pnl
+                )
+                rem_qty -= slice_qty
+                if lot_qty - slice_qty <= _DEC_ZERO:
+                    dq.popleft()
+                else:
+                    head["qty"] = lot_qty - slice_qty
+            else:
+                # Ambiguous simultaneous opening group: withhold order-dependent P&L until
+                # the full tied group is closed and only resolve order-independent P&L.
+                group_qty: Decimal = head["qty"]
+                slice_qty = rem_qty if rem_qty <= group_qty else group_qty
+                head["closes"].append((slice_qty, price, fee_per_unit))
+                rem_qty -= slice_qty
+                head["qty"] = group_qty - slice_qty
+                if head["qty"] <= _DEC_ZERO:
+                    dq.popleft()
+                    grp_side = int(head["side"])
+                    grp_lots: list[dict[str, Any]] = head["lots"]
+                    closes: list[tuple[Decimal, Decimal, Decimal]] = head["closes"]
+                    uniform_close = len({(cp, cf) for _cq, cp, cf in closes}) == 1
+                    if uniform_close:
+                        close_px, close_fee = closes[0][1], closes[0][2]
+                        for glot in grp_lots:
+                            g_qty: Decimal = glot["qty"]
+                            g_px: Decimal = glot["price"]
+                            g_fee: Decimal = glot["fee_per_unit"]
+                            g_origin: str = str(glot["origin"])
+                            g_gross = (
+                                (close_px - g_px) * g_qty
+                                if grp_side == 1
+                                else (g_px - close_px) * g_qty
+                            )
+                            g_pnl = g_gross - (g_fee + close_fee) * g_qty
+                            rec = _bucket(g_origin)
+                            rec["matched_slice_count"] += 1
+                            rec["_pnl"] += g_pnl
+                            if g_pnl > _DEC_ZERO:
+                                rec["slice_win_count"] += 1
+                            elif g_pnl < _DEC_ZERO:
+                                rec["slice_loss_count"] += 1
+                            matched_pnl_by_origin[g_origin] = (
+                                matched_pnl_by_origin.get(g_origin, _DEC_ZERO) + g_pnl
+                            )
+                    else:
+                        total_open_cost = sum(
+                            (gl["price"] * gl["qty"] for gl in grp_lots), _DEC_ZERO
+                        )
+                        total_close_val = sum((cp * cq for cq, cp, _cf in closes), _DEC_ZERO)
+                        total_fees = sum(
+                            (gl["fee_per_unit"] * gl["qty"] for gl in grp_lots), _DEC_ZERO
+                        ) + sum((cf * cq for cq, _cp, cf in closes), _DEC_ZERO)
+                        group_pnl = (
+                            (total_close_val - total_open_cost)
+                            if grp_side == 1
+                            else (total_open_cost - total_close_val)
+                        ) - total_fees
+                        distinct_origins = {str(gl["origin"]) for gl in grp_lots}
+                        target_origin = (
+                            next(iter(distinct_origins))
+                            if len(distinct_origins) == 1
+                            else "UNKNOWN"
+                        )
+                        _bucket(target_origin)["_pnl"] += group_pnl
+                        matched_pnl_by_origin[target_origin] = (
+                            matched_pnl_by_origin.get(target_origin, _DEC_ZERO) + group_pnl
+                        )
+
+        _finalize_closed_lifecycles(account, symbol, dq, matched_pnl_by_origin)
+
         open_origin: str | None = None
         if rem_qty > _DEC_ZERO:
             if explicit_attempted:
                 open_origin = explicit_origin or "UNKNOWN"
             else:
                 open_origin = _window_fill_origin(account, symbol, signed_side, fill_ts)
-            dq.append([signed_side, rem_qty, price, fee_per_unit, open_origin])
+            dq.append(
+                {
+                    "kind": "lot",
+                    "side": signed_side,
+                    "qty": rem_qty,
+                    "price": price,
+                    "fee_per_unit": fee_per_unit,
+                    "origin": open_origin,
+                }
+            )
 
         if explicit_origin is not None:
             exec_origin = explicit_origin
@@ -3924,21 +4057,122 @@ def _compute_origin_attributed_results(
 
         exec_rec = _bucket(exec_origin)
         exec_rec["execution_count"] += 1
-        if (account, symbol, fill_ts) in ambiguous_ts_keys:
+        if ambiguous_tie:
             exec_rec["ambiguous_timestamp_ties_count"] += 1
+        _record_is_bps(exec_rec, fill)
 
-        is_raw = fill.get("implementation_shortfall_bps")
-        if is_raw is None:
-            is_raw = fill.get("is_bps")
-        is_dec = _opt_dec(is_raw)
-        if is_dec is not None:
-            exec_rec["_is_bps"].append(is_dec)
+    for fill_ts, account, symbol, group in grouped_fills:
+        if len(group) == 1:
+            _process_single_fill(account, symbol, fill_ts, group[0], ambiguous_tie=False)
+            continue
+
+        # Check for a proven unique causal sequence across all fills in this timestamp group.
+        seqs = [_proven_causal_seq(f) for f in group]
+        if all(s is not None for s in seqs) and len(set(seqs)) == len(group):
+            ordered = [
+                f
+                for _s, f in sorted(
+                    zip(seqs, group, strict=True), key=lambda pair: int(pair[0] or 0)
+                )
+            ]
+            for fill in ordered:
+                _process_single_fill(account, symbol, fill_ts, fill, ambiguous_tie=False)
+            continue
+
+        # No proven causal sequence for simultaneous fills at the exact same instant.
+        dq = open_lots.setdefault((account, symbol), deque())
+        group_sides = {
+            1 if str(f.get("side") or "").strip().upper() in _FIFO_BUY_SIDES else -1 for f in group
+        }
+        all_same_opening_side = len(group_sides) == 1 and (
+            not dq or int(dq[0]["side"]) == next(iter(group_sides))
+        )
+        if all_same_opening_side:
+            signed_side = next(iter(group_sides))
+            prepared_lots: list[dict[str, Any]] = []
+            for fill in group:
+                qty = _to_dec(fill.get("filled_qty"))
+                price = _to_dec(fill.get("fill_price"))
+                comm_d = _opt_dec(fill.get("commission_usd")) or _DEC_ZERO
+                borrow_d = _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO
+                fee_per_unit = (comm_d + borrow_d) / qty
+                explicit_origin, explicit_attempted = _explicit_fill_origin(account, fill)
+                open_origin = (
+                    (explicit_origin or "UNKNOWN")
+                    if explicit_attempted
+                    else _window_fill_origin(account, symbol, signed_side, fill_ts)
+                )
+                prepared_lots.append(
+                    {
+                        "qty": qty,
+                        "price": price,
+                        "fee_per_unit": fee_per_unit,
+                        "origin": open_origin,
+                        "fill": fill,
+                    }
+                )
+                exec_rec = _bucket(open_origin)
+                exec_rec["execution_count"] += 1
+                exec_rec["ambiguous_timestamp_ties_count"] += 1
+                _record_is_bps(exec_rec, fill)
+
+            distinct_terms = {
+                (lot["origin"], lot["price"], lot["fee_per_unit"]) for lot in prepared_lots
+            }
+            if len(distinct_terms) == 1:
+                for lot in prepared_lots:
+                    dq.append(
+                        {
+                            "kind": "lot",
+                            "side": signed_side,
+                            "qty": lot["qty"],
+                            "price": lot["price"],
+                            "fee_per_unit": lot["fee_per_unit"],
+                            "origin": lot["origin"],
+                        }
+                    )
+            else:
+                # Order-sensitive simultaneous opening lots: store as an unordered tie group
+                # so opaque order IDs can never decide realized P&L attribution.
+                canonical_lots = sorted(
+                    (
+                        {
+                            "qty": lot["qty"],
+                            "price": lot["price"],
+                            "fee_per_unit": lot["fee_per_unit"],
+                            "origin": lot["origin"],
+                        }
+                        for lot in prepared_lots
+                    ),
+                    key=lambda item: (
+                        str(item["origin"]),
+                        item["price"],
+                        item["fee_per_unit"],
+                        item["qty"],
+                    ),
+                )
+                dq.append(
+                    {
+                        "kind": "tie_group",
+                        "side": signed_side,
+                        "qty": sum((lot["qty"] for lot in canonical_lots), _DEC_ZERO),
+                        "lots": canonical_lots,
+                        "closes": [],
+                    }
+                )
+        else:
+            for fill in group:
+                _process_single_fill(account, symbol, fill_ts, fill, ambiguous_tie=True)
 
     # Count open lifecycles (non-flat open inventory) per origin.
     open_lc_keys: set[tuple[str, str, str]] = set()
     for (acct, sym), dq in open_lots.items():
-        for lot in dq:
-            open_lc_keys.add((acct, sym, str(lot[4])))
+        for entry in dq:
+            if entry["kind"] == "lot":
+                open_lc_keys.add((acct, sym, str(entry["origin"])))
+            else:
+                for lot in entry["lots"]:
+                    open_lc_keys.add((acct, sym, str(lot["origin"])))
     for _acct, _sym, lot_origin in open_lc_keys:
         _bucket(lot_origin)["open_lifecycle_count"] += 1
 

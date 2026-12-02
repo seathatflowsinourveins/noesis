@@ -1467,3 +1467,204 @@ def test_p2_2_closed_lifecycle_vs_matched_slices_and_tca_coverage(tmp_path: Path
     assert res["tca_missing_reference_count"] == 1
     assert res["tca_coverage_ratio"] == pytest.approx(round(2 / 3, 6))
     assert res["mean_is_bps"] == pytest.approx(3.0)
+
+
+def test_wave7_p1_5_invalid_close_bound_and_missing_decision_side_fail_closed() -> None:
+    """Wave-7 P1-5: Malformed non-null closed_at and missing decision side stay UNKNOWN."""
+    from tier0_sota.live import paper_farm as pf
+    from tier0_sota.live import performance as perf
+
+    # (a) Malformed non-null closed_at in legacy VARCHAR table cannot be treated as still-open.
+    with duckdb.connect(":memory:", config={"threads": "1"}) as conn:
+        conn.execute(
+            "CREATE TABLE paper_entry_decisions (account VARCHAR, client_order_id VARCHAR, "
+            "symbol VARCHAR, side VARCHAR, decided_at VARCHAR, closed_at VARCHAR, origin VARCHAR)"
+        )
+        conn.execute(
+            "INSERT INTO paper_entry_decisions VALUES (?,?,?,?,?,?,?)",
+            (
+                "A",
+                "old-1",
+                "NVDA",
+                "LONG",
+                "2026-10-15T13:00:00Z",
+                "invalid-legacy",
+                "SCANNER_AUTO",
+            ),
+        )
+        conn.execute(
+            "CREATE TABLE paper_tca_fills (account VARCHAR, symbol VARCHAR, side VARCHAR, "
+            "filled_qty DECIMAL(12,4), fill_price DECIMAL(12,2), ts_utc VARCHAR, "
+            "broker_order_id VARCHAR, origin VARCHAR)"
+        )
+        conn.executemany(
+            "INSERT INTO paper_tca_fills VALUES ('A','NVDA',?,?,?,?,?,?)",
+            [
+                ("BUY", 1, 100, "2026-10-15T14:00:00Z", "a", None),
+                ("SELL", 1, 110, "2026-10-15T14:02:00Z", "b", None),
+            ],
+        )
+        out_invalid: dict[str, Any] = {}
+        perf._read_entry_decision_stats_from_conn(conn, out_invalid)
+        res_invalid = out_invalid["results_by_origin"]
+        assert res_invalid["UNKNOWN"]["realized_pnl_usd"] == pytest.approx(10.0)
+        assert res_invalid["SCANNER_AUTO"]["realized_pnl_usd"] == pytest.approx(0.0)
+
+    # (b) Native paper_entry_decisions row with NULL side cannot claim fills.
+    with duckdb.connect(":memory:", config={"threads": "1"}) as conn:
+        pf._ensure_entry_decisions_table(conn)
+        conn.execute(
+            "INSERT INTO paper_entry_decisions "
+            "(client_order_id,symbol,side,decided_at,closed_at,origin) VALUES (?,?,?,?,?,?)",
+            ("old-2", "NVDA", None, "2026-10-15T13:00:00Z", None, "SCANNER_AUTO"),
+        )
+        conn.execute(
+            "CREATE TABLE paper_tca_fills (account VARCHAR, symbol VARCHAR, side VARCHAR, "
+            "filled_qty DECIMAL(12,4), fill_price DECIMAL(12,2), ts_utc VARCHAR, "
+            "broker_order_id VARCHAR, origin VARCHAR)"
+        )
+        conn.executemany(
+            "INSERT INTO paper_tca_fills VALUES ('A','NVDA',?,?,?,?,?,?)",
+            [
+                ("BUY", 1, 100, "2026-10-15T14:00:00Z", "a", None),
+                ("SELL", 1, 110, "2026-10-15T14:02:00Z", "b", None),
+            ],
+        )
+        out_noside: dict[str, Any] = {}
+        perf._read_entry_decision_stats_from_conn(conn, out_noside)
+        res_noside = out_noside["results_by_origin"]
+        assert res_noside["UNKNOWN"]["realized_pnl_usd"] == pytest.approx(10.0)
+        assert res_noside["SCANNER_AUTO"]["realized_pnl_usd"] == pytest.approx(0.0)
+
+
+def test_wave7_p1_6_and_p2_2_simultaneous_ties_and_multi_lot_close() -> None:
+    """Wave-7 P1-6 & P2-2: Opaque IDs never decide PnL; 1 close vs 2 lots counts 2 slices."""
+    from tier0_sota.live.performance import _compute_origin_attributed_results
+
+    start = "2026-10-15T14:00:00Z"
+    middle = "2026-10-15T14:01:00Z"
+    end = "2026-10-15T14:02:00Z"
+
+    # P1-6a: Partial close of tied simultaneous entries withholds order-dependent named P&L.
+    def _eval_tied(id_one: str, id_two: str) -> dict[str, float]:
+        res = _compute_origin_attributed_results(
+            (),
+            [
+                {
+                    "account": "A",
+                    "symbol": "NVDA",
+                    "side": "BUY",
+                    "filled_qty": Decimal("1"),
+                    "fill_price": Decimal("100"),
+                    "ts_utc": start,
+                    "broker_order_id": id_one,
+                    "origin": "SCANNER_AUTO",
+                },
+                {
+                    "account": "A",
+                    "symbol": "NVDA",
+                    "side": "BUY",
+                    "filled_qty": Decimal("1"),
+                    "fill_price": Decimal("200"),
+                    "ts_utc": start,
+                    "broker_order_id": id_two,
+                    "origin": "OWNER_ADOPTED",
+                },
+                {
+                    "account": "A",
+                    "symbol": "NVDA",
+                    "side": "SELL",
+                    "filled_qty": Decimal("1"),
+                    "fill_price": Decimal("150"),
+                    "ts_utc": end,
+                    "broker_order_id": "sell-1",
+                    "origin": None,
+                },
+            ],
+        )
+        return {k: v["realized_pnl_usd"] for k, v in res.items() if v["realized_pnl_usd"]}
+
+    assert _eval_tied("001", "002") == _eval_tied("002", "001") == {}
+
+    # P1-6b: Uniform full close of tied entries resolves exact order-independent per-origin P&L.
+    full_close = _compute_origin_attributed_results(
+        (),
+        [
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("100"),
+                "ts_utc": start,
+                "broker_order_id": "zzz",
+                "origin": "SCANNER_AUTO",
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("200"),
+                "ts_utc": start,
+                "broker_order_id": "aaa",
+                "origin": "OWNER_ADOPTED",
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "SELL",
+                "filled_qty": Decimal("2"),
+                "fill_price": Decimal("150"),
+                "ts_utc": end,
+                "broker_order_id": "sell-all",
+                "origin": None,
+            },
+        ],
+    )
+    assert full_close["SCANNER_AUTO"]["realized_pnl_usd"] == pytest.approx(50.0)
+    assert full_close["OWNER_ADOPTED"]["realized_pnl_usd"] == pytest.approx(-50.0)
+
+    # P2-2: One closing fill matching two distinct FIFO lots counts both slices (1 win, 1 loss).
+    multi_lot = _compute_origin_attributed_results(
+        (),
+        [
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("100"),
+                "ts_utc": start,
+                "broker_order_id": "first",
+                "origin": "SCANNER_AUTO",
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("200"),
+                "ts_utc": middle,
+                "broker_order_id": "second",
+                "origin": "SCANNER_AUTO",
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "SELL",
+                "filled_qty": Decimal("2"),
+                "fill_price": Decimal("150"),
+                "ts_utc": end,
+                "broker_order_id": "close",
+                "origin": None,
+            },
+        ],
+    )["SCANNER_AUTO"]
+    assert (
+        multi_lot["matched_slice_count"],
+        multi_lot["slice_win_count"],
+        multi_lot["slice_loss_count"],
+        multi_lot["lifecycle_count"],
+        multi_lot["breakeven_count"],
+    ) == (2, 1, 1, 1, 1)

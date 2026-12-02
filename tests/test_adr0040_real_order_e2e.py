@@ -13,7 +13,7 @@ from typing import Any, Literal, cast
 import polars as pl
 import pytest
 from alpaca.trading.enums import OrderSide, TimeInForce
-from alpaca.trading.requests import LimitOrderRequest
+from alpaca.trading.requests import LimitOrderRequest, StopOrderRequest
 from pydantic import ValidationError
 from scripts import build_persymbol_mtf_playback_manifest as pb_builder
 from scripts import nautilus_mcp_server as mcp_server
@@ -1234,3 +1234,162 @@ def test_p1_4_pre_entry_coverage_audit_blocks_missing_truncated_or_gap(
     assert audit_doc["broker_account_ids"]["ALPACA_LIVE1"]
     assert audit_doc["inputs_hash"]
     assert audit_doc["audit_generation"]
+
+
+def test_wave7_receipt_readback_rejects_predecessor_loss_and_omitted_fault_window(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave-7 P1-1 & P1-3: Re-hashed forged PASS receipts fail closed on readback validation."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+
+    receipt, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=tmp_path / "baseline.json",
+        lake_root=tmp_path / "no-lake",
+        check_ports=False,
+    )
+    assert receipt.verdict == "PASS"
+
+    def _rehash(doc: dict[str, Any]) -> dict[str, Any]:
+        body = {k: v for k, v in doc.items() if k != "receipt_sha256"}
+        body["receipt_sha256"] = e2e.compute_canonical_sha256(body)
+        return body
+
+    # 1. P1-1: Predecessor loss after 422 fault must never certify PASS even with fresh SHA-256.
+    raw_pred_loss = receipt.model_dump(mode="json")
+    raw_pred_loss["live_branch_lifecycle"]["replace_422_checkpoint"][
+        "predecessor_intact_after_fault"
+    ] = False
+    with pytest.raises(ValidationError, match="replace_422_fault_recovered"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(raw_pred_loss))
+
+    # 2. P1-3: Stripping coverage_checkpoints down to post_flatten must fail PASS certification.
+    raw_omitted_fault = receipt.model_dump(mode="json")
+    lc = raw_omitted_fault["live_branch_lifecycle"]
+    lc["coverage_checkpoints"] = [lc["coverage_checkpoints"][-1]]
+    for part in (raw_omitted_fault, lc):
+        part["peak_unprotected_shares_count"] = 0
+        part["all_shares_protected"] = True
+    with pytest.raises(ValidationError, match="missing required coverage checkpoint"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(raw_omitted_fault))
+
+
+def test_wave7_p1_4_full_open_order_snapshot_and_unidentified_position_fail_closed(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave-7 P1-4: Audit reads >50 resting orders via limit=500 and fails on blank-symbol rows."""
+    sim = FaultInjectingAlpacaSim.for_live_branch(
+        start=datetime(2026, 10, 15, 14, 0, tzinfo=UTC),
+    )
+    sim.set_asset("AMD", marginable=True, shortable=True)
+    sim.set_price("AMD", "100.00")
+    farm = pf.AlpacaLiveVenueCoordinator(
+        tmp_path / "live_audit",
+        trading_client=sim,
+        autonomous_opt_in=False,
+    )
+    lane = farm.lanes["ALPACA_LIVE1"]
+
+    for idx in range(51):
+        sim.submit_order(
+            LimitOrderRequest(
+                symbol="AMD",
+                qty=1,
+                side=OrderSide.BUY,
+                time_in_force=TimeInForce.GTC,
+                limit_price=1.00,
+                client_order_id=f"wave7-resting-{idx}",
+            )
+        )
+    assert len(sim.inspect_orders("open", "AMD")) == 51
+
+    before_get_orders = sum(1 for c in sim.call_log if c.name == "get_orders")
+    record = e2e._run_verified_pre_entry_coverage_audit(
+        farm,
+        lane,
+        {},
+        session="RTH",
+        now_utc=sim.now,
+    )
+    after_get_orders = sum(1 for c in sim.call_log if c.name == "get_orders")
+    assert record["verified"] is True
+    assert record["open_orders_read"] == 51
+    # Captured orders passed via open_orders=... to build_lossless_coverage_record (no extra read).
+    assert after_get_orders - before_get_orders == 1
+
+    # Unidentified position row (blank symbol, non-zero qty) must fail closed.
+    monkeypatch.setattr(
+        sim,
+        "get_all_positions",
+        lambda: [SimpleNamespace(symbol="", qty="3")],
+    )
+    with pytest.raises(PermissionError, match="COVERAGE_POSITIONS_UNREADABLE"):
+        e2e._run_verified_pre_entry_coverage_audit(
+            farm,
+            lane,
+            {},
+            session="RTH",
+            now_utc=sim.now,
+        )
+
+
+def test_wave7_p1_2_reopened_protected_position_on_final_coverage_read_fails_verdict(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave-7 P1-2: Position reopened after first flat read invalidates clean flatten and PASS."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+
+    observed: dict[int, list[tuple[str, str]]] = {}
+
+    def _reopen_on_second_read(sim: Any) -> None:
+        original = sim.get_all_positions
+        calls = 0
+
+        def _wrapped(*args: Any, **kwargs: Any) -> list[Any]:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                sim.set_asset("AMD", marginable=True, shortable=True)
+                sim.open_position("AMD", 1, "100.00")
+                sim.submit_order(
+                    StopOrderRequest(
+                        symbol="AMD",
+                        qty=1,
+                        side=OrderSide.SELL,
+                        stop_price=90.0,
+                        time_in_force=TimeInForce.GTC,
+                        client_order_id="wave7-reopened-stop",
+                    )
+                )
+            positions = original(*args, **kwargs)
+            observed[calls] = [(str(p.symbol), str(p.qty)) for p in positions]
+            return positions
+
+        sim.get_all_positions = _wrapped
+
+    fail_receipt, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=tmp_path / "reopen_fail.json",
+        lake_root=tmp_path / "no-lake",
+        check_ports=False,
+        post_flatten_hook=_reopen_on_second_read,
+        allow_fail_receipt=True,
+    )
+    assert observed[1] == []
+    assert any(sym == "AMD" and float(qty) == 1.0 for sym, qty in observed[2])
+    assert fail_receipt.verdict == "FAIL"
+    assert "POSITIONS_SURVIVED_FLATTEN" in fail_receipt.errors
+    assert "OPEN_ORDERS_SURVIVED_FLATTEN" in fail_receipt.errors
+    lc = fail_receipt.live_branch_lifecycle
+    assert lc["flattened_cleanly"] is False
+    assert lc["clean_flatten_readback"]["remaining_positions_count"] == 1
+    assert lc["clean_flatten_readback"]["open_orders_count"] == 1

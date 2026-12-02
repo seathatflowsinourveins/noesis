@@ -562,6 +562,43 @@ def load_prewall_lake_bars(
                         f"Post-wall bar open timestamp in partition {part_dir.name}: "
                         f"{raw_max_open} > {cutoff_ns}"
                     )
+                part_day = date.fromisoformat(part_dir.name)
+                if trading_date is not None and part_dir.name != trading_date:
+                    raise ValueError(
+                        f"Requested trading_date {trading_date} disagrees with "
+                        f"partition {part_dir.name}"
+                    )
+                sym_spans = (
+                    combined.group_by("symbol")
+                    .agg(
+                        pl.col("t_ns").min().alias("min_t_ns"),
+                        pl.col("t_ns").max().alias("max_t_ns"),
+                    )
+                    .sort("symbol")
+                )
+                for span in sym_spans.iter_rows(named=True):
+                    min_t = span["min_t_ns"]
+                    max_t = span["max_t_ns"]
+                    if not isinstance(min_t, int) or not isinstance(max_t, int):
+                        raise ValueError(
+                            f"Non-integer bar open timestamp for {span['symbol']} "
+                            f"in {part_dir.name}"
+                        )
+                    min_et_day = (
+                        datetime.fromtimestamp(min_t / 1_000_000_000, tz=UTC)
+                        .astimezone(_NY_TZ)
+                        .date()
+                    )
+                    max_et_day = (
+                        datetime.fromtimestamp(max_t / 1_000_000_000, tz=UTC)
+                        .astimezone(_NY_TZ)
+                        .date()
+                    )
+                    if min_et_day != part_day or max_et_day != part_day:
+                        raise ValueError(
+                            f"SIP partition date mismatch for {span['symbol']} in {part_dir.name}: "
+                            f"observed ET dates {min_et_day.isoformat()}..{max_et_day.isoformat()}"
+                        )
                 if part_dir.name == cutoff_date.isoformat():
                     # Exclude only the 19:59 ET bar whose close lands at 00:00:00Z next day.
                     combined = combined.filter((pl.col("t_ns") + disc.BAR_DURATION_NS) <= cutoff_ns)

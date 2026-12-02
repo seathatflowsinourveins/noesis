@@ -296,7 +296,10 @@ def test_prewall_lake_bar_replay_calls_production_scanner_and_sizer_deterministi
     lake_root = tmp_path / "sip-lake"
     part_dir = lake_root / "2026-10-15"
     part_dir.mkdir(parents=True)
-    fixture_df = node_pilot.build_deterministic_prewall_fixture_bars(("NVDA", "AAPL"))
+    d2_start_ns = int(datetime.fromisoformat("2026-10-15T00:00:00-04:00").timestamp()) * 10**9
+    fixture_df = node_pilot.build_deterministic_prewall_fixture_bars(("NVDA", "AAPL")).filter(
+        pl.col("t_ns") >= d2_start_ns
+    )
     fixture_df.write_parquet(part_dir / "chunk-000.parquet")
 
     scanner_calls = 0
@@ -373,3 +376,21 @@ def test_prewall_lake_bar_replay_calls_production_scanner_and_sizer_deterministi
     assert actual_sha == r1["file_sha256"]
     sha_sidecar = p1.with_name(f"{p1.name}.sha256").read_text(encoding="utf-8").strip()
     assert sha_sidecar == f"{actual_sha}  {p1.name}"
+
+
+def test_wave7_p2_1_requested_lake_date_refuses_wrong_day_bars(tmp_path: Path) -> None:
+    """Wave-7 P2-1: Partition bars whose ET dates disagree with directory date fail closed."""
+    lake = tmp_path / "lake"
+    wrong_day = "2026-01-05"
+    partition = lake / wrong_day
+    partition.mkdir(parents=True)
+    node_pilot.build_deterministic_prewall_fixture_bars(("NVDA", "AAPL")).write_parquet(
+        partition / "part.parquet"
+    )
+    with pytest.raises(ValueError, match="SIP partition date mismatch"):
+        node_pilot.load_prewall_lake_bars(
+            symbols=("NVDA", "AAPL"),
+            lake_root=lake,
+            trading_date=wrong_day,
+            require_real_lake=True,
+        )
