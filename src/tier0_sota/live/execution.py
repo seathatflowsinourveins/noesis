@@ -10701,7 +10701,9 @@ def run_execution(
             lanes=farm.lanes,
         )
         if is_live:
-            transition_sig += (tuple(sorted(entry_holds.items())),)
+            # Which symbols are held, not why: a hold set or cleared at a print is on disk at
+            # once, and a reason that changes rides the next write (at most a heartbeat later).
+            transition_sig += (tuple(sorted(entry_holds)),)
         should_flush, event_type = should_flush_execution_report(
             transition_sig=transition_sig,
             previous_transition_sig=previous_transition_sig,

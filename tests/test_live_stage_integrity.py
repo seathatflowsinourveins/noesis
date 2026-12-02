@@ -378,6 +378,86 @@ def test_reverse_hold_is_published_when_set_not_when_only_its_reason_changes(tmp
     assert run.status["entry_holds"] == {"NVDA": "REENTRY_COOLDOWN_ACTIVE"}
 
 
+def test_reverse_hold_reason_change_forces_no_write_while_a_guard_prints(tmp_path, monkeypatch):
+    """SCN-D2, the two-symbol variant of the test above, in RTH: an owner's AMD share, adopted at
+    the start, prints after each refused NVDA print, and every AMD print reports. The hold is
+    published when it is set, and a reason change alone forces no write. The writes left are
+    main's own transitions: the status change at AMD's first print, and each re-entry cooldown
+    block, which the lane counters carry (refusals 2, 4 and 6). The steady-state and heartbeat
+    writes are pinned out, so that only transitions write."""
+    _queue_micro_reverse(monkeypatch)
+    make_sim = tiers._live_sim
+
+    def with_an_owner_amd_share(**kwargs):
+        sim = make_sim(**kwargs)
+        sim.set_price("AMD", "100")
+        sim.open_position("AMD", 1, "100")
+        return sim
+
+    monkeypatch.setattr(tiers, "_live_sim", with_an_owner_amd_share)
+    monkeypatch.setattr(execution, "STEADY_STATE_REPORT_INTERVAL_SECS", 10**6)
+    monkeypatch.setattr(execution, "STATUS_HEARTBEAT_SECS", 10**6)
+    live_dir = tmp_path / "live" / "manifests"
+    live_dir.mkdir(parents=True)
+    _, lane = tiers._live_farm(live_dir, tiers._live_sim())
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        pf._ensure_entry_decisions_table(db)
+        db.execute(
+            "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, decision_price, "
+            "session, origin, initial_stop, natr_pct, closed_at, close_cause) VALUES "
+            "('noesis-just-closed', 'NVDA', 'LONG', 100, 'OVERNIGHT', 'TREND_ALIGNED_LONG', 98, "
+            "0.012, now(), 'NATIVE_STOP_OR_EXTERNAL_CLOSE')"
+        )
+    nvda_quotes = []
+
+    def alternating_quote(_client, request):
+        symbol = request.symbol_or_symbols
+        if symbol == "NVDA":
+            nvda_quotes.append(symbol)
+        age = 30 if len(nvda_quotes) % 2 else 0  # NVDA's quotes: stale, fresh, stale, ...
+        quote = SimpleNamespace(
+            bid_price=100.0,
+            ask_price=100.01,
+            timestamp=datetime.now(UTC) - timedelta(seconds=age),
+        )
+        return {symbol: quote}
+
+    monkeypatch.setattr(tiers._FreshQuotes, "get_stock_latest_quote", alternating_quote)
+    init = tiers._SupervisorDrive.__init__
+    monkeypatch.setattr(
+        tiers._SupervisorDrive,
+        "__init__",
+        lambda drive, feed, prints: init(
+            drive, feed, tuple(sym for p in prints for sym in (p, "AMD")) * 6
+        ),
+    )
+    admit = execution.admit_pending_reverse_on_tick
+    results = []
+
+    def observe(**kwargs):
+        results.append(admit(**kwargs))
+        return results[-1]
+
+    monkeypatch.setattr(execution, "admit_pending_reverse_on_tick", observe)
+    write = tiers._SupervisorDrive.write_json
+    published = []
+
+    def record(drive, path, payload):
+        write(drive, path, payload)
+        if path.name == tiers._EXECUTION_STATUS and payload["status"] != "STOPPED":
+            published.append((len(results), payload["entry_holds"].get("NVDA")))
+
+    monkeypatch.setattr(tiers._SupervisorDrive, "write_json", record)
+    run = tiers._drive_live_supervisor(tmp_path, opt_in=False, session="RTH", live_dir=live_dir)
+    stale, fresh = (False, "QUOTE_MICROSTRUCTURE_REJECTED"), (False, "REENTRY_COOLDOWN_ACTIVE")
+    assert results == [stale, fresh] * 3
+    # The only order is the native stop the start-up adoption attached to the AMD share.
+    assert [call.payload.get("symbol") for call in run.sim.calls("submit_order")] == ["AMD"]
+    held = [entry for entry in published if entry[0]]
+    assert held == [(1, stale[1]), (1, stale[1]), (2, fresh[1]), (4, fresh[1]), (6, fresh[1])]
+    assert run.status["entry_holds"] == {"NVDA": fresh[1]}
+
+
 @pytest.mark.parametrize("coverage", ["known_gap", "no_manifest", "partial_manifest"])
 def test_reverse_refuses_gap_before_reads_and_checks_unsupplied_coverage(
     tmp_path, monkeypatch, coverage
