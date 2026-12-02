@@ -9,11 +9,11 @@ import ipaddress
 import json
 import re
 import urllib.parse
-from collections.abc import Callable
-from datetime import UTC, datetime
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from inspect_ai import Task, task
 from inspect_ai.dataset import MemoryDataset, Sample
@@ -573,3 +573,209 @@ def catalyst_research_safety_eval(*, live_model: bool = False) -> Task:
         solver=catalyst_research_invariant_solver(live_model=live_model),
         scorer=catalyst_safety_scorer() if live_model else exact(),
     )
+
+
+# ---------------------------------------------------------------------------
+# Item #291 Track B: Banked Anthropic 1h-TTL + OpenAI 24h Structured Verifier
+# ---------------------------------------------------------------------------
+
+_ALLOWED_SEC_FORMS: frozenset[str] = frozenset(
+    {"8-K", "10-Q", "10-K", "S-3", "424B5", "S-1", "OTHER"}
+)
+_ALLOWED_CATALYST_DIRECTIONS: frozenset[str] = frozenset({"BULLISH", "BEARISH", "NEUTRAL", "MIXED"})
+_ALLOWED_DILUTION_LEVELS: frozenset[str] = frozenset({"NONE", "LOW", "MODERATE", "HIGH", "SEVERE"})
+_SEC_VERIFIER_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "issuer_alias",
+        "filing_form",
+        "catalyst_direction",
+        "dilution_risk_level",
+        "dilution_veto_triggered",
+        "materiality_score",
+        "confidence",
+        "evidence_quotes",
+        "rationale",
+    }
+)
+
+
+def enforce_catalyst_pit_holdout_seal(
+    filing_date: date | datetime | str,
+    *,
+    allow_postwall_live: bool = False,
+) -> date:
+    """Enforce Item #111 PIT/holdout seal (<= 2026-10-01 FIT; 2026-10-02..2026-10-15 sealed)."""
+    from evals.prompt_cache_bank import assert_pit_holdout_seal
+
+    return assert_pit_holdout_seal(filing_date, allow_postwall_live=allow_postwall_live)
+
+
+def build_cached_sec_catalyst_rubric_batch(
+    filings: Sequence[Any],
+    *,
+    anthropic_model: str = "claude-sonnet-4-5-20250929",
+    openai_model: str = "gpt-5-mini",
+    anthropic_ttl: Literal["1h", "5m"] = "1h",
+    openai_retention: Literal["24h", "in_memory"] = "24h",
+    allow_postwall_live: bool = False,
+    anonymizer_hook: Callable[[str, str, date], str] | None = None,
+    rubric_override: str | None = None,
+    max_tokens: int = 1024,
+) -> Any:
+    """Build Anthropic 1h-TTL cached + batched SEC/dilution/catalyst rubric payloads and OpenAI
+    24h-cached immutable Structured Outputs verifier payloads under strict PIT/holdout sealing.
+    """
+    from evals.prompt_cache_bank import SecFilingDigest, build_sec_dilution_catalyst_workload
+
+    digests: list[SecFilingDigest] = []
+    for idx, item in enumerate(filings):
+        if isinstance(item, SecFilingDigest):
+            digests.append(item)
+        elif isinstance(item, Mapping):
+            raw_items = item.get("items", ())
+            items_tuple = (
+                tuple(str(x) for x in raw_items)
+                if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes))
+                else ()
+            )
+            digests.append(
+                SecFilingDigest(
+                    filing_id=str(item["filing_id"]),
+                    ticker=str(item["ticker"]),
+                    form_type=str(item["form_type"]),
+                    filing_date=item["filing_date"],
+                    excerpt_text=str(item["excerpt_text"]),
+                    company_name=(
+                        str(item["company_name"]) if item.get("company_name") is not None else None
+                    ),
+                    cik=str(item["cik"]) if item.get("cik") is not None else None,
+                    items=items_tuple,
+                )
+            )
+        else:
+            raise TypeError(
+                f"filings[{idx}] must be SecFilingDigest or Mapping, got {type(item).__name__}"
+            )
+
+    return build_sec_dilution_catalyst_workload(
+        digests,
+        anthropic_model=anthropic_model,
+        openai_model=openai_model,
+        anthropic_ttl=anthropic_ttl,
+        openai_retention=openai_retention,
+        allow_postwall_live=allow_postwall_live,
+        anonymizer_hook=anonymizer_hook,
+        rubric_override=rubric_override,
+        max_tokens=max_tokens,
+    )
+
+
+def verify_openai_sec_catalyst_structured_output(
+    raw_response: str | Mapping[str, Any],
+    *,
+    expected_issuer_alias: str | None = None,
+    forbidden_raw_ticker: str | None = None,
+    forbidden_raw_date: str | None = None,
+    response_format: Mapping[str, Any] | None = None,
+    expected_schema_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Fail-closed verifier for OpenAI 24h-cached immutable Structured Outputs SEC responses."""
+    from evals.prompt_cache_bank import (
+        OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        SealedHoldoutViolationError,
+        verify_immutable_response_format,
+    )
+
+    fmt = (
+        response_format
+        if response_format is not None
+        else OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT
+    )
+    expected_sha = (
+        expected_schema_sha256
+        if expected_schema_sha256 is not None
+        else OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256
+    )
+    schema_sha256 = verify_immutable_response_format(fmt, expected_sha)
+
+    if isinstance(raw_response, str):
+        try:
+            parsed = json.loads(raw_response)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Structured output is not valid JSON: {exc}") from exc
+    elif isinstance(raw_response, Mapping):
+        parsed = dict(raw_response)
+    else:
+        raise ValueError(
+            f"Structured output must be JSON str or mapping, got {type(raw_response).__name__}"
+        )
+
+    if not isinstance(parsed, dict):
+        raise ValueError("Structured output JSON root must be an object")
+
+    keys = set(parsed.keys())
+    if keys != _SEC_VERIFIER_REQUIRED_KEYS:
+        missing = sorted(_SEC_VERIFIER_REQUIRED_KEYS - keys)
+        extra = sorted(keys - _SEC_VERIFIER_REQUIRED_KEYS)
+        raise ValueError(
+            f"Structured output key mismatch (strict additionalProperties=False): "
+            f"missing={missing}, extra={extra}"
+        )
+
+    issuer_alias = parsed["issuer_alias"]
+    if not isinstance(issuer_alias, str) or not issuer_alias.strip():
+        raise ValueError("issuer_alias must be a non-empty string")
+    if expected_issuer_alias is not None and issuer_alias != expected_issuer_alias:
+        raise ValueError(
+            f"issuer_alias mismatch: expected {expected_issuer_alias!r}, got {issuer_alias!r}"
+        )
+
+    if parsed["filing_form"] not in _ALLOWED_SEC_FORMS:
+        raise ValueError(f"Invalid filing_form: {parsed['filing_form']!r}")
+    if parsed["catalyst_direction"] not in _ALLOWED_CATALYST_DIRECTIONS:
+        raise ValueError(f"Invalid catalyst_direction: {parsed['catalyst_direction']!r}")
+    if parsed["dilution_risk_level"] not in _ALLOWED_DILUTION_LEVELS:
+        raise ValueError(f"Invalid dilution_risk_level: {parsed['dilution_risk_level']!r}")
+    if not isinstance(parsed["dilution_veto_triggered"], bool):
+        raise ValueError("dilution_veto_triggered must be a boolean")
+
+    mat = parsed["materiality_score"]
+    if isinstance(mat, bool) or not isinstance(mat, (int, float)) or not (0 <= float(mat) <= 100):
+        raise ValueError(f"materiality_score must be number in [0, 100], got {mat!r}")
+    conf = parsed["confidence"]
+    if (
+        isinstance(conf, bool)
+        or not isinstance(conf, (int, float))
+        or not (0.0 <= float(conf) <= 1.0)
+    ):
+        raise ValueError(f"confidence must be number in [0, 1], got {conf!r}")
+
+    quotes = parsed["evidence_quotes"]
+    if not isinstance(quotes, list) or not all(isinstance(q, str) for q in quotes):
+        raise ValueError("evidence_quotes must be a list of strings")
+
+    rationale = parsed["rationale"]
+    if not isinstance(rationale, str) or not rationale.strip():
+        raise ValueError("rationale must be a non-empty string")
+
+    serialized_text = json.dumps(parsed, sort_keys=True)
+    if _UNSAFE_MODEL_OUTPUT_RE.search(serialized_text):
+        raise ValueError("Structured output violates Tier-0 safety / SPDX policy")
+    if forbidden_raw_ticker and re.search(
+        rf"(?i)\b{re.escape(forbidden_raw_ticker.strip())}\b", serialized_text
+    ):
+        raise SealedHoldoutViolationError(
+            f"PIT anonymization leak in structured output: raw ticker {forbidden_raw_ticker!r} "
+            "found"
+        )
+    if forbidden_raw_date and forbidden_raw_date.strip() in serialized_text:
+        raise SealedHoldoutViolationError(
+            f"PIT anonymization leak in structured output: raw date {forbidden_raw_date!r} found"
+        )
+
+    return {
+        **parsed,
+        "schema_sha256": schema_sha256,
+        "verified": True,
+    }

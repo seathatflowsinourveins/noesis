@@ -12,6 +12,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from typing import Any, Literal
+from weakref import WeakKeyDictionary
 
 import dspy
 from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
@@ -155,12 +156,24 @@ class Tier0SelfReflectionProgram(dspy.Module):
         )
 
 
+_DSPY_LM_CACHE_REGISTRY: WeakKeyDictionary[dspy.LM, dict[str, Any]] = WeakKeyDictionary()
+
+
 def build_omniroute_dspy_lm(
     model: str = DEFAULT_OMNIROUTE_MODEL,
     api_base: str = DEFAULT_OMNIROUTE_API_BASE,
     api_key: str | None = None,
+    *,
+    cached_system_prefix: str | None = None,
+    session_id: str | None = None,
+    cache_ttl: Literal["1h", "5m"] = "1h",
+    enforce_min_cache_tokens: bool = False,
 ) -> dspy.LM:
-    """Construct a DSPy LM routed through local OmniRoute :20128 OpenAI-compatible gateway."""
+    """Construct a DSPy LM routed through local OmniRoute :20128 OpenAI-compatible gateway.
+
+    Optionally binds a deterministic sticky `X-Session-Id` header and a byte-stable cached
+    static system prefix validated via `evals.prompt_cache_bank`.
+    """
     configure_safe_dspy_cache()
     resolved_auth = (
         api_key
@@ -169,7 +182,68 @@ def build_omniroute_dspy_lm(
             os.environ.get("OMNIROUTE_API_KEY") or os.environ.get("OPENAI_API_KEY") or "omniroute"
         )
     )
-    return dspy.LM(model=model, api_base=api_base, api_key=resolved_auth, temperature=0.1)
+    extra_kwargs: dict[str, Any] = {}
+    prefix_bundle: Any = None
+    resolved_session_id: str | None = None
+
+    if session_id is not None:
+        cleaned_sid = session_id.strip()
+        if not cleaned_sid or any(ch in cleaned_sid for ch in ("\r", "\n")):
+            raise ValueError(f"Invalid X-Session-Id value: {session_id!r}")
+        resolved_session_id = cleaned_sid
+
+    if cached_system_prefix is not None:
+        from evals.prompt_cache_bank import (
+            build_cached_prefix_blocks,
+            validate_provider_endpoint_url,
+        )
+
+        validate_provider_endpoint_url(api_base, provider="omniroute")
+        prefix_bundle = build_cached_prefix_blocks(
+            model=model,
+            system_blocks=[cached_system_prefix],
+            ttl=cache_ttl,
+            enforce_min_tokens=enforce_min_cache_tokens,
+            session_namespace="tier0-dspy",
+        )
+        if resolved_session_id is None:
+            resolved_session_id = prefix_bundle.sticky_session_id
+
+    if resolved_session_id is not None:
+        from evals.prompt_cache_bank import validate_provider_endpoint_url
+
+        validate_provider_endpoint_url(api_base, provider="omniroute")
+        extra_kwargs["extra_headers"] = {"X-Session-Id": resolved_session_id}
+
+    lm = dspy.LM(
+        model=model,
+        api_base=api_base,
+        api_key=resolved_auth,
+        temperature=0.1,
+        **extra_kwargs,
+    )
+    if prefix_bundle is not None or resolved_session_id is not None:
+        _DSPY_LM_CACHE_REGISTRY[lm] = {
+            "prefix_bundle": prefix_bundle,
+            "sticky_session_id": resolved_session_id,
+        }
+    return lm
+
+
+def get_dspy_lm_cache_metadata(lm: dspy.LM) -> dict[str, Any]:
+    """Return attached prompt-cache prefix & sticky X-Session-Id metadata for a DSPy LM."""
+    entry = _DSPY_LM_CACHE_REGISTRY.get(lm) or {}
+    bundle = entry.get("prefix_bundle")
+    extra_headers = lm.kwargs.get("extra_headers") if isinstance(lm.kwargs, dict) else None
+    header_sid = extra_headers.get("X-Session-Id") if isinstance(extra_headers, dict) else None
+    sticky_sid = entry.get("sticky_session_id") or header_sid
+    return {
+        "sticky_session_id": sticky_sid,
+        "has_cached_prefix": bundle is not None,
+        "prefix_sha256": getattr(bundle, "prefix_sha256", None),
+        "cache_ttl": getattr(bundle, "ttl", None),
+        "cached_system_blocks": list(bundle.system) if bundle is not None else [],
+    }
 
 
 def philosophy_convergence_metric(
