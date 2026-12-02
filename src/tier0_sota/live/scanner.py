@@ -3181,6 +3181,7 @@ _PLAYBACK_STAT_KEYS: Final[frozenset[str]] = frozenset(
         "generated_at_utc",
         "as_of_utc",
         "manifest_generated_at_utc",
+        "playback_generated_at_utc",
         "prewall_cutoff_iso",
         "prewall_cutoff_date",
     }
@@ -3213,8 +3214,7 @@ _INDEPENDENT_FLAT_PLAYBACK_CLOSE_KEYS: Final[tuple[str, ...]] = (
 )
 _INDEPENDENT_FLAT_PLAYBACK_PUB_KEYS: Final[tuple[str, ...]] = (
     "manifest_generated_at_utc",
-    "generated_at_utc",
-    "as_of_utc",
+    "playback_generated_at_utc",
 )
 
 
@@ -3231,9 +3231,11 @@ def _has_independent_flat_playback_provenance_as_of(
 ) -> bool:
     """Return True iff flat playback carries independent cutoff-validated close & pub timestamps.
 
-    A candidate row's own market-data ``max_bar_close_utc`` MUST NEVER validate flat playback
-    fields; flat playback requires an explicit playback-manifest close timestamp AND publication
-    timestamp, both strictly parseable UTC timestamps <= ``as_of_dt`` (and close <= pre-wall).
+    Neither a candidate row's own market-data ``max_bar_close_utc`` nor generic candidate-level
+    ``generated_at_utc`` / ``as_of_utc`` timestamps may ever validate flat playback fields; flat
+    playback requires an explicit playback-provenanced close timestamp AND playback-provenanced
+    publication timestamp (``manifest_generated_at_utc`` / ``playback_generated_at_utc``), both
+    strictly parseable UTC timestamps <= ``as_of_dt`` (and close <= pre-wall).
     """
     if decision_ts_invalid or not isinstance(mapping, Mapping) or as_of_dt is None:
         return False
@@ -3628,6 +3630,7 @@ def _is_playback_profile_available_as_of(
         "generated_at_utc",
         "as_of_utc",
         "manifest_generated_at_utc",
+        "playback_generated_at_utc",
     ):
         raw_val = profile.get(key)
         if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
@@ -3753,15 +3756,34 @@ def _load_persymbol_mtf_playback_lookup(
             prof["manifest_max_observed_bar_close_utc"] = manifest_close_dt.isoformat()
             if not str(prof.get("max_observed_bar_close_utc") or "").strip():
                 prof["max_observed_bar_close_utc"] = manifest_close_dt.isoformat()
-        if manifest_pub_dt is not None:
-            prof["manifest_generated_at_utc"] = manifest_pub_dt.isoformat()
+        prof_pub_dt: datetime | None = manifest_pub_dt
+        bad_pub_ts = False
+        for pub_key in (
+            "manifest_generated_at_utc",
+            "playback_generated_at_utc",
+            "generated_at_utc",
+            "as_of_utc",
+        ):
+            raw_pub = prof.get(pub_key)
+            if raw_pub is None or (isinstance(raw_pub, str) and not raw_pub.strip()):
+                continue
+            parsed_pub = _parse_utc_iso_opt(raw_pub)
+            if parsed_pub is None:
+                bad_pub_ts = True
+                break
+            if prof_pub_dt is None or parsed_pub > prof_pub_dt:
+                prof_pub_dt = parsed_pub
+        if bad_pub_ts:
+            continue
+        if prof_pub_dt is not None:
+            prof["manifest_generated_at_utc"] = prof_pub_dt.isoformat()
             raw_prof_gen = prof.get("generated_at_utc")
             if raw_prof_gen is None or (isinstance(raw_prof_gen, str) and not raw_prof_gen.strip()):
-                prof["generated_at_utc"] = manifest_pub_dt.isoformat()
+                prof["generated_at_utc"] = prof_pub_dt.isoformat()
             else:
                 parsed_prof_gen = _parse_utc_iso_opt(raw_prof_gen)
-                if parsed_prof_gen is not None and manifest_pub_dt > parsed_prof_gen:
-                    prof["generated_at_utc"] = manifest_pub_dt.isoformat()
+                if parsed_prof_gen is not None and prof_pub_dt > parsed_prof_gen:
+                    prof["generated_at_utc"] = prof_pub_dt.isoformat()
         if as_of_dt is not None and not _is_playback_profile_available_as_of(
             prof, as_of_dt, manifest_close_dt=manifest_close_dt
         ):
@@ -9365,9 +9387,10 @@ def build_live_lane_preset_bundle(
         flat_playback_provenance_ok = _has_independent_flat_playback_provenance_as_of(
             row, bundle_as_of_dt, decision_ts_invalid=bundle_ts_invalid
         )
-        # Never treat a candidate row's own earlier bar close as provenance for flat copied
-        # playback stats or enrichment fields; preserve raw flat playback inputs during pre-wall
-        # replay ONLY when they carry independent cutoff-validated close & publication timestamps.
+        # Never treat a candidate row's own earlier bar close or generic generated_at_utc/as_of_utc
+        # as provenance for flat playback stats or enrichment fields; preserve raw flat playback
+        # inputs during pre-wall replay ONLY when they carry independent cutoff-validated close &
+        # playback-provenanced publication timestamps.
         if playback_cutoff_rejected or (prewall_replay_bundle and not flat_playback_provenance_ok):
             row_pb_filtered = _strip_rejected_playback_fields(row_pb_filtered)
         if bundle_ts_invalid or hist_rejected:

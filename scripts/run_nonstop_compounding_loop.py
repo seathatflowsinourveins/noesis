@@ -2023,12 +2023,17 @@ def _credit_stage_sqlite_trials(
     cycle_pre_seen: Mapping[str, set[int]],
     prev_optuna_val: int | None,
     next_stage_pre_seen: Mapping[str, set[int]] | None = None,
+    prior_stage_post_seen: Mapping[str, set[int]] | None = None,
 ) -> tuple[int, dict[str, set[int]], dict[str, set[int]]]:
     """Compute per-stage SQLite COMPLETE trial credits over this stage's own observation interval.
 
     Returns ``(live_complete_count, credited_ids_by_study, observed_ids_by_study)`` without
     mutating any shared watermark so multi-stage runs targeting the same SQLite study each credit
     their own ``(pre_ids -> post_ids)`` interval and deduplicate cleanly by trial ID union.
+
+    ``prior_stage_post_seen`` is strictly separate from a verified pre-run baseline: it is only
+    used as a lower bound when allocating a verified ``explicit_delta`` under an unverified
+    pre-run read, never to credit unverified cumulative-only observations.
     """
     live_map = {
         _sanitize_study_key(k): v
@@ -2051,11 +2056,16 @@ def _credit_stage_sqlite_trials(
     for skey in all_skeys:
         live_ids = live_map.get(skey, set())
         had_prev_key = skey in prev_seen_by_study
-        had_pre_run_key = (skey in stage_pre_map) or (skey in cycle_pre_seen)
+        had_stage_pre_key = skey in stage_pre_map
+        had_pre_run_key = had_stage_pre_key or (skey in cycle_pre_seen)
+        had_prior_stage_key = prior_stage_post_seen is not None and skey in prior_stage_post_seen
         pre_ids = (
             prev_seen_by_study.get(skey, set())
             | cycle_pre_seen.get(skey, set())
             | stage_pre_map.get(skey, set())
+        )
+        prior_post_ids = (
+            prior_stage_post_seen.get(skey, set()) if prior_stage_post_seen is not None else set()
         )
         if skey in stage_post_map:
             post_ids = stage_post_map[skey]
@@ -2067,10 +2077,30 @@ def _credit_stage_sqlite_trials(
             post_ids = next_stage_pre_seen[skey]
         else:
             post_ids = live_ids
-        observed_by_study[skey] = pre_ids | post_ids | live_ids
-        is_unverified = unverified_baseline or (skey in unverified_studies)
+        observed_by_study[skey] = pre_ids | prior_post_ids | post_ids | live_ids
+        is_unverified = (
+            unverified_baseline
+            or (skey in unverified_studies)
+            or (had_prior_stage_key and not had_stage_pre_key)
+        )
         if stage_live and explicit_delta != 0:
-            if had_prev_key or had_pre_run_key:
+            if is_unverified:
+                if remaining_explicit is not None:
+                    lower_bound_ids = pre_ids | prior_post_ids
+                    ordered_candidates = (
+                        sorted(post_ids - lower_bound_ids)
+                        if (had_prev_key or had_pre_run_key or had_prior_stage_key)
+                        else sorted(post_ids)
+                    )
+                    credit = min(len(ordered_candidates), remaining_explicit)
+                    chosen = set(ordered_candidates[:credit])
+                    remaining_explicit -= credit
+                    if chosen:
+                        credited_by_study.setdefault(skey, set()).update(chosen)
+                # Else: stage's own pre-run SQLite read failed/was unverified and it reported no
+                # verified current-run explicit delta; record post_ids as watermark (+0 credit) so
+                # pre-stage external completions are never misattributed to this stage.
+            elif had_prev_key or had_pre_run_key:
                 new_ids = sorted(post_ids - pre_ids)
                 if remaining_explicit is not None:
                     credit = min(len(new_ids), remaining_explicit)
@@ -2087,11 +2117,11 @@ def _credit_stage_sqlite_trials(
                 remaining_explicit -= credit
                 if chosen:
                     credited_by_study.setdefault(skey, set()).update(chosen)
-            elif prev_optuna_val is None and not is_unverified:
+            elif prev_optuna_val is None:
                 new_set = post_ids - pre_ids
                 if new_set:
                     credited_by_study.setdefault(skey, set()).update(new_set)
-            # Else: newly discovered/unreadable SQLite store without verified pre-run baseline;
+            # Else: newly discovered SQLite store without verified pre-run baseline;
             # initialize as baseline watermark (+0 now) so the next genuine +1 adds +1.
     return live_complete_count, credited_by_study, observed_by_study
 
@@ -2187,18 +2217,15 @@ def _compute_compounding_totals(
 
     # Stage 2 trial accounting (strict per-stage SQLite COMPLETE interval dedup when DB exists;
     # honors verified explicit current-run delta on cold heartbeat before uncredited SQLite history;
-    # when Stage 2's own pre-run baseline lacks a concrete study key, falls back to Stage 1's
-    # verified post-run observed IDs on that same study as Stage 2's lower bound; on non-SQLite
-    # branches, a byte-identical/unchanged manifest credits strictly 0).
+    # keeps Stage 1's post-run IDs strictly separate from Stage 2's verified pre-run baseline so
+    # an unverified Stage-2 pre-read only uses Stage 1's post-IDs to bound a verified explicit
+    # delta and credits 0 for cumulative-only manifests; on non-SQLite branches, an unchanged
+    # manifest credits strictly 0).
     stage_1_post_seen = (
         _parse_seen_trial_id_map(stage_1.get("post_run_complete_trials_by_study"))
         if stage_1.get("status") not in {"skipped", "dry_run"} and stage_1.get("mode") != "dry_run"
         else {}
     )
-    stage_2_cycle_pre_seen: dict[str, set[int]] = {k: set(v) for k, v in cycle_pre_seen.items()}
-    for skey, s1_post_ids in stage_1_post_seen.items():
-        if skey not in stage_2_pre_seen:
-            stage_2_cycle_pre_seen[skey] = stage_2_cycle_pre_seen.get(skey, set()) | s1_post_ids
 
     s2_sqlite = _resolve_optuna_sqlite_path(refl_optuna)
     s2_study_name = str(refl_optuna.get("study_name") or "").strip() or None
@@ -2217,8 +2244,9 @@ def _compute_compounding_totals(
             study_name=s2_study_name,
             explicit_delta=explicit_s2,
             prev_seen_by_study=prev_seen_by_study,
-            cycle_pre_seen=stage_2_cycle_pre_seen,
+            cycle_pre_seen=cycle_pre_seen,
             prev_optuna_val=prev_optuna_val,
+            prior_stage_post_seen=stage_1_post_seen,
         )
         for skey, ids in s2_credited.items():
             credited_sqlite_by_study.setdefault(skey, set()).update(ids)

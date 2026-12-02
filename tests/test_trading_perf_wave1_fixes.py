@@ -5703,3 +5703,369 @@ def test_r8_p2_3_unchanged_non_sqlite_stage2_manifest_credits_zero_and_keeps_p2_
     )
     assert t_ovr["optuna_trials_total"] == 14
     assert t_ovr["optuna_seen_complete_trials_by_study"][s1_skey] == [1, 2, 3, 4, 5]
+
+
+# ================================================================================================
+# Round 9 FINAL Regression Tests — Both P2 Codex R8 Findings
+# ================================================================================================
+
+
+def test_r9_p2_1_candidate_generic_timestamps_never_validate_flat_playback_provenance(
+    tmp_path: Path,
+) -> None:
+    """[R9 P2-1] Candidate generated_at_utc/as_of_utc never stand in for playback publication ts."""
+    replay_1435 = "2026-10-15T14:35:00+00:00"
+    cand_1434 = "2026-10-15T14:34:00+00:00"
+
+    # Playback manifest with verified 14:31 close and NO playback publication timestamp.
+    dir_no_pub = tmp_path / "pb_1431_no_pub"
+    dir_no_pub.mkdir()
+    profile_no_pub = {
+        "symbol": "CBRS",
+        "intervals_available_count": 5,
+        "early_extreme_volume_events": 595,
+        "climax_reverse_events": 365,
+        "early_extreme_volume_win_1r": 0.68,
+        "climax_reverse_win_1r": 0.55,
+        "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+        "max_bar_close_utc": "2026-10-15T14:31:00+00:00",
+    }
+    manifest_no_pub = {
+        "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
+        "prewall_cutoff_iso": "2026-10-15",
+        "strict_causal_pit": True,
+        "zero_postwall_data": True,
+        "max_observed_bar_close_utc": "2026-10-15T14:31:00+00:00",
+        "per_symbol_profiles": {"CBRS": profile_no_pub},
+    }
+    (dir_no_pub / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).write_text(
+        json.dumps(manifest_no_pub), encoding="utf-8"
+    )
+
+    loaded_no_pub = scanner._load_persymbol_mtf_playback_lookup(dir_no_pub, as_of_utc=replay_1435)[
+        "CBRS"
+    ]
+    assert "manifest_generated_at_utc" not in loaded_no_pub
+    assert "generated_at_utc" not in loaded_no_pub
+    assert "as_of_utc" not in loaded_no_pub
+
+    four_cached_keys = {
+        "playback_event_count",
+        "opportunity_confidence",
+        "scarcity_penalized",
+        "auto_leverage_max_multiplier",
+    }
+    raw_flat_no_pub = {k: v for k, v in loaded_no_pub.items() if k not in four_cached_keys}
+
+    base_cand = {
+        "symbol": "CBRS",
+        "last_price": 117.0,
+        "daily_change_pct": -3.0,
+        "session_move_pct": -3.0,
+        "tod_rvol": 5.0,
+        "rvol_normalized": 5.0,
+        "dollar_vol": 200_000_000.0,
+        "spread_bps": 4.0,
+        "side": "SELL",
+        "session": "RTH",
+        "extreme_mover_eligible": True,
+        "max_bar_close_utc": "2026-10-15T14:31:00+00:00",
+        "mtf_summary": {
+            "mtf_alignment_score": 20.0,
+            "mtf_sync_state": "STRONG_SHORT",
+            "intervals_aligned_long": 1,
+            "intervals_aligned_short": 4,
+            "intervals_available_count": 5,
+        },
+    }
+
+    # Baseline (no candidate ts) AND candidate-only generic generated_at_utc / as_of_utc MUST ALL
+    # stay 0 / 0.523613 / scarcity=True / 1.0x!
+    for label, extra_cand_ts in (
+        ("baseline_no_cand_ts", {}),
+        ("cand_generated_at_utc", {"generated_at_utc": cand_1434}),
+        ("cand_as_of_utc", {"as_of_utc": cand_1434}),
+        ("cand_both_generic_ts", {"generated_at_utc": cand_1434, "as_of_utc": cand_1434}),
+    ):
+        flat_entry = {**base_cand, **raw_flat_no_pub, **extra_cand_ts}
+        out_row = scanner.build_live_lane_preset_bundle(
+            {
+                "generated_at_utc": replay_1435,
+                "session": "RTH",
+                "macro_regime": {"regime": -1},
+                "entries": [flat_entry],
+            },
+            playback_manifest_dir=tmp_path / "empty_dir",
+        )["top_potential_symbols"][0]
+        assert out_row["playback_event_count"] == 0, (label, out_row)
+        assert out_row["opportunity_confidence"] == pytest.approx(0.523613, abs=1e-6), (
+            label,
+            out_row,
+        )
+        assert out_row["scarcity_penalized"] is True, (label, out_row)
+        assert out_row["auto_leverage_max_multiplier"] == pytest.approx(1.0), (label, out_row)
+
+    # Control (a): Genuine flat 14:31 profile with playback-provenanced manifest_generated_at_utc
+    # (even when candidate ALSO carries its own generated_at_utc=14:34) -> 960 / 0.620645 / 2.0x.
+    dir_with_prof_pub = tmp_path / "pb_1431_prof_pub"
+    dir_with_prof_pub.mkdir()
+    manifest_prof_pub = {
+        **manifest_no_pub,
+        "per_symbol_profiles": {
+            "CBRS": {**profile_no_pub, "generated_at_utc": "2026-10-15T14:31:00+00:00"}
+        },
+    }
+    (dir_with_prof_pub / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).write_text(
+        json.dumps(manifest_prof_pub), encoding="utf-8"
+    )
+    loaded_prof_pub = scanner._load_persymbol_mtf_playback_lookup(
+        dir_with_prof_pub, as_of_utc=replay_1435
+    )["CBRS"]
+    assert loaded_prof_pub["manifest_generated_at_utc"] == "2026-10-15T14:31:00+00:00"
+    raw_flat_prof_pub = {k: v for k, v in loaded_prof_pub.items() if k not in four_cached_keys}
+    valid_flat_row = scanner.build_live_lane_preset_bundle(
+        {
+            "generated_at_utc": replay_1435,
+            "session": "RTH",
+            "macro_regime": {"regime": -1},
+            "entries": [{**base_cand, **raw_flat_prof_pub, "generated_at_utc": cand_1434}],
+        },
+        playback_manifest_dir=tmp_path / "empty_dir",
+    )["top_potential_symbols"][0]
+    assert valid_flat_row["playback_event_count"] == 960
+    assert valid_flat_row["opportunity_confidence"] == pytest.approx(0.620645, abs=1e-6)
+    assert valid_flat_row["scarcity_penalized"] is False
+    assert valid_flat_row["auto_leverage_max_multiplier"] == pytest.approx(2.0)
+
+    # Control (b): Genuine nested 14:31 profile with its own publication timestamp (<= 14:35)
+    # stays 960 / 0.620645 / scarcity=False / 2.0x.
+    nested_row = scanner.build_live_lane_preset_bundle(
+        {
+            "generated_at_utc": replay_1435,
+            "session": "RTH",
+            "macro_regime": {"regime": -1},
+            "entries": [{**base_cand, "generated_at_utc": cand_1434}],
+        },
+        playback_manifest_dir=dir_with_prof_pub,
+    )["top_potential_symbols"][0]
+    assert nested_row["playback_event_count"] == 960
+    assert nested_row["opportunity_confidence"] == pytest.approx(0.620645, abs=1e-6)
+    assert nested_row["scarcity_penalized"] is False
+    assert nested_row["auto_leverage_max_multiplier"] == pytest.approx(2.0)
+
+    # Control (c): Late 15:01 manifest_generated_at_utc merged with candidate's earlier 14:34
+    # generated_at_utc MUST still be rejected -> 0 / 0.523613 / scarcity=True / 1.0x.
+    late_flat_row = scanner.build_live_lane_preset_bundle(
+        {
+            "generated_at_utc": replay_1435,
+            "session": "RTH",
+            "macro_regime": {"regime": -1},
+            "entries": [
+                {
+                    **base_cand,
+                    **raw_flat_prof_pub,
+                    "manifest_generated_at_utc": "2026-10-15T15:01:00+00:00",
+                    "generated_at_utc": cand_1434,
+                }
+            ],
+        },
+        playback_manifest_dir=tmp_path / "empty_dir",
+    )["top_potential_symbols"][0]
+    assert late_flat_row["playback_event_count"] == 0
+    assert late_flat_row["opportunity_confidence"] == pytest.approx(0.523613, abs=1e-6)
+    assert late_flat_row["scarcity_penalized"] is True
+    assert late_flat_row["auto_leverage_max_multiplier"] == pytest.approx(1.0)
+
+
+def test_r9_p2_2_unverified_stage2_preread_never_credits_pre_stage2_external_completions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R9 P2-2] Failed Stage-2 pre-read + cumulative-only manifest credits 0 (10->11, not 12)."""
+    import optuna
+
+    mod = _load_nonstop_loop_module()
+    m_dir = tmp_path / "manifests"
+    m_dir.mkdir()
+    ext_dir = tmp_path / "external_db"
+    ext_dir.mkdir()
+    db_path = ext_dir / "ext_interstage.sqlite3"
+    study = optuna.create_study(study_name="ext_inter_s", storage=f"sqlite:///{db_path}")
+    # Pre-seed IDs 1, 2.
+    study.tell(study.ask(), 1.0)
+    study.tell(study.ask(), 2.0)
+
+    skey = f"{db_path.resolve()}::ext_inter_s"
+    hist_p = m_dir / mod.HISTORICAL_CALIBRATION_FILENAME
+    refl_p = m_dir / "compounding_self_reflection_manifest.json"
+    refl_script = tmp_path / "scripts" / "run_compounding_reflection.py"
+    refl_script.parent.mkdir(parents=True, exist_ok=True)
+    refl_script.write_text("# stub\n", encoding="utf-8")
+
+    # First-use external SQLite study with NO prior reflection manifest.
+    hist_p.write_text(
+        json.dumps({"optuna": {"study_name": "ext_inter_s", "storage_path": str(db_path)}}),
+        encoding="utf-8",
+    )
+    assert not refl_p.exists()
+
+    pre_cycle = mod._snapshot_optuna_complete_baselines(m_dir)
+    assert sorted(pre_cycle[skey]) == [1, 2]
+
+    # Stage 1 completes ID 3 ([1, 2] -> [1, 2, 3], +1).
+    def _stage1_add_id3(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        st = optuna.load_study(study_name="ext_inter_s", storage=f"sqlite:///{db_path}")
+        st.tell(st.ask(), 3.0)
+        hist_p.write_text(
+            json.dumps(
+                {
+                    "optuna": {
+                        "study_name": "ext_inter_s",
+                        "storage_path": str(db_path),
+                        "complete_trials_this_run": 1,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {"status": "ok", "returncode": 0, "duration_secs": 0.1}
+
+    monkeypatch.setattr(mod, "_run_stage_subprocess", _stage1_add_id3)
+    s1_res = mod._run_stage_1_calibration(
+        repo_root=tmp_path,
+        manifest_dir=m_dir,
+        trials=1,
+        skip_calibration=False,
+        dry_run=False,
+        timeout_secs=30,
+    )
+    assert s1_res["trials_completed"] == 1
+    assert s1_res["pre_run_complete_trials_by_study"][skey] == [1, 2]
+    assert s1_res["post_run_complete_trials_by_study"][skey] == [1, 2, 3]
+
+    # Independent external writer completes ID 4 BEFORE Stage 2 starts!
+    ext_st = optuna.load_study(study_name="ext_inter_s", storage=f"sqlite:///{db_path}")
+    ext_st.tell(ext_st.ask(), 4.0)
+
+    # (a) Stage 2's own pre-run SQLite read FAILS (unreadable DB before Stage 2 starts),
+    #     DB becomes readable before post-run read ([1, 2, 3, 4]), and Stage 2 writes a
+    #     cumulative-only manifest (ZERO explicit current-run delta).
+    def _stage2_restore_and_write_cumulative_only(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        os.chmod(db_path, 0o644)
+        refl_p.write_text(
+            json.dumps(
+                {
+                    "optuna": {
+                        "study_name": "ext_inter_s",
+                        "storage_path": str(db_path),
+                        "trials_total": 4,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {"status": "ok", "returncode": 0, "duration_secs": 0.1}
+
+    monkeypatch.setattr(mod, "_run_stage_subprocess", _stage2_restore_and_write_cumulative_only)
+    os.chmod(db_path, 0o000)
+    try:
+        s2_unverified = mod._run_stage_2_reflection(
+            repo_root=tmp_path,
+            manifest_dir=m_dir,
+            skip_reflection=False,
+            dry_run=False,
+            timeout_secs=30,
+        )
+    finally:
+        os.chmod(db_path, 0o644)
+
+    assert s2_unverified["sqlite_baseline_verified"] is False
+    assert skey in (s2_unverified.get("unverified_baseline_studies") or [])
+    assert "pre_run_complete_trials_by_study" not in s2_unverified
+    assert s2_unverified["post_run_complete_trials_by_study"][skey] == [1, 2, 3, 4]
+
+    prev_status = {
+        "compounding_totals": {
+            "optuna_trials_total": 10,
+            "optuna_seen_complete_trials_by_study": {skey: [1, 2]},
+        }
+    }
+    totals_unverified = mod._compute_compounding_totals(
+        manifest_dir=m_dir,
+        prev_status=prev_status,
+        stage_1=s1_res,
+        stage_2=s2_unverified,
+        stage_3={"manifests": {}},
+        pre_run_seen_by_study=pre_cycle,
+    )
+    assert totals_unverified["optuna_trials_total"] == 11  # 10 + |{3}| == 11, NEVER 12!
+    assert totals_unverified["optuna_seen_complete_trials_by_study"][skey] == [1, 2, 3, 4]
+
+    # (b) Even if sqlite_baseline_verified flag is omitted (pre_run missing after Stage 1),
+    #     cumulative-only Stage 2 MUST STILL credit 0 -> 10 -> 11, watermark [1, 2, 3, 4].
+    s2_omitted_flag = {
+        k: v
+        for k, v in s2_unverified.items()
+        if k not in {"sqlite_baseline_verified", "unverified_baseline_studies"}
+    }
+    totals_omitted = mod._compute_compounding_totals(
+        manifest_dir=m_dir,
+        prev_status=prev_status,
+        stage_1=s1_res,
+        stage_2=s2_omitted_flag,
+        stage_3={"manifests": {}},
+        pre_run_seen_by_study=pre_cycle,
+    )
+    assert totals_omitted["optuna_trials_total"] == 11
+    assert totals_omitted["optuna_seen_complete_trials_by_study"][skey] == [1, 2, 3, 4]
+
+    # (c) Control: Same scenario with Stage-2 pre-read SUCCEEDING -> ID 4 is already in Stage 2's
+    #     pre-run snapshot [1, 2, 3, 4] -> 0 credit -> 10 -> 11, watermark [1, 2, 3, 4].
+    refl_p.unlink()
+    s2_verified = mod._run_stage_2_reflection(
+        repo_root=tmp_path,
+        manifest_dir=m_dir,
+        skip_reflection=False,
+        dry_run=False,
+        timeout_secs=30,
+    )
+    assert s2_verified["sqlite_baseline_verified"] is True
+    assert s2_verified["pre_run_complete_trials_by_study"][skey] == [1, 2, 3, 4]
+    assert s2_verified["post_run_complete_trials_by_study"][skey] == [1, 2, 3, 4]
+
+    totals_verified = mod._compute_compounding_totals(
+        manifest_dir=m_dir,
+        prev_status=prev_status,
+        stage_1=s1_res,
+        stage_2=s2_verified,
+        stage_3={"manifests": {}},
+        pre_run_seen_by_study=pre_cycle,
+    )
+    assert totals_verified["optuna_trials_total"] == 11
+    assert totals_verified["optuna_seen_complete_trials_by_study"][skey] == [1, 2, 3, 4]
+
+    # (d) R7 P2-2 contrast control: When Stage-2 pre-read is unverified BUT Stage 2 reports a
+    #     verified explicit current-run delta (+1), Stage 1's post-IDs [1, 2, 3] bound the
+    #     allocation to ID 4 -> 10 -> 12, watermark [1, 2, 3, 4].
+    refl_p.write_text(
+        json.dumps(
+            {
+                "optuna": {
+                    "study_name": "ext_inter_s",
+                    "storage_path": str(db_path),
+                    "trials_total": 4,
+                    "complete_trials_this_run": 1,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    totals_explicit = mod._compute_compounding_totals(
+        manifest_dir=m_dir,
+        prev_status=prev_status,
+        stage_1=s1_res,
+        stage_2=s2_unverified,
+        stage_3={"manifests": {}},
+        pre_run_seen_by_study=pre_cycle,
+    )
+    assert totals_explicit["optuna_trials_total"] == 12
+    assert totals_explicit["optuna_seen_complete_trials_by_study"][skey] == [1, 2, 3, 4]
