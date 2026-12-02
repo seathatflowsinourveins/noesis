@@ -24,7 +24,7 @@ import tomllib
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 import yaml
@@ -326,6 +326,32 @@ def _collect_workflow_uses(doc: Mapping[str, Any]) -> list[str]:
     return refs
 
 
+def _is_valid_same_repo_uses(ref: str, repo_root: Path) -> bool:
+    """Return True iff ``ref`` is a safe, existing same-repo workflow or composite action ref.
+
+    GitHub Actions binds both workspace-relative (``./...``) and self-repository (``$/...``)
+    references to the checked-out commit and forbids ``@ref`` suffixes on them.
+    """
+    if not ref.startswith(("./", "$/")) or "@" in ref:
+        return False
+    rel_str = ref[2:]
+    if not rel_str or rel_str.startswith("/") or "\\" in rel_str or "\x00" in rel_str:
+        return False
+    posix_rel = PurePosixPath(rel_str)
+    parts = posix_rel.parts
+    if any(part in {"", ".", ".."} for part in parts):
+        return False
+    if len(parts) < 3 or parts[0] != ".github" or parts[1] not in {"workflows", "actions"}:
+        return False
+    repo_resolved = repo_root.resolve()
+    target = (repo_resolved / Path(*parts)).resolve()
+    if not target.is_relative_to(repo_resolved):
+        return False
+    if parts[1] == "workflows":
+        return len(parts) == 3 and target.suffix in {".yml", ".yaml"} and target.is_file()
+    return target.exists()
+
+
 def _normalize_workflow_triggers(raw_on: Any) -> list[str]:
     if isinstance(raw_on, str):
         return [raw_on]
@@ -373,7 +399,7 @@ def _audit_github_automation(
             pinned = 0
             unpinned: list[str] = []
             for ref in _collect_workflow_uses(loaded):
-                if ref.startswith("./"):
+                if _is_valid_same_repo_uses(ref, repo_root):
                     continue
                 _action, _, rev = ref.partition("@")
                 if _FULL_SHA_RE.fullmatch(rev):

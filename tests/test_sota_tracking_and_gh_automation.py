@@ -677,3 +677,120 @@ def test_convergence_systemd_unit_allowlisted_and_refreshes_tracking_manifest() 
     ).read_text(encoding="utf-8")
     assert "scripts/run_multi_runtime_convergence.py" in svc_text
     assert "scripts/build_sota_tracking_manifest.py --strict" in svc_text
+
+
+def test_workflow_unpinned_actions_allows_same_repo_refs_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """Same-repo reusable workflows/actions pass; unpinned externals & path traversal fail."""
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    action_dir = tmp_path / ".github" / "actions" / "local-helper"
+    action_dir.mkdir(parents=True)
+    (action_dir / "action.yml").write_text("name: helper\nruns:\n  using: composite\n", "utf-8")
+    (tmp_path / "outside.yml").write_text("name: outside\n", "utf-8")
+
+    pinned_sha = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    shard_wf = wf_dir / "_pytest-shard.yml"
+    shard_wf.write_text(
+        textwrap.dedent(
+            f"""\
+            name: Reusable Shard
+            on:
+              workflow_call:
+            permissions: {{}}
+            jobs:
+              shard:
+                runs-on: ubuntu-latest
+                permissions:
+                  contents: read
+                steps:
+                  - uses: actions/checkout@{pinned_sha}
+                  - uses: ./.github/actions/local-helper
+                  - uses: $/.github/actions/local-helper
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Valid same-repo reusable workflow refs (both ./ and $/) pass; invalid refs fail closed.
+    assert track_mod._is_valid_same_repo_uses("./.github/workflows/_pytest-shard.yml", tmp_path)
+    assert track_mod._is_valid_same_repo_uses("$/.github/workflows/_pytest-shard.yml", tmp_path)
+    assert track_mod._is_valid_same_repo_uses("./.github/actions/local-helper", tmp_path)
+    assert track_mod._is_valid_same_repo_uses("$/.github/actions/local-helper", tmp_path)
+    for bad_ref in (
+        "actions/checkout@v4",
+        "./../outside.yml",
+        "$/../outside.yml",
+        "./.github/workflows/../actions/local-helper",
+        "$/.github/workflows/../actions/local-helper",
+        "./.github/workflows/missing.yml",
+        "$/.github/workflows/missing.yml",
+        "./.github/workflows/_pytest-shard.yml@main",
+        "$/.github/workflows/_pytest-shard.yml@main",
+        "./outside.yml",
+        "$/outside.yml",
+    ):
+        assert not track_mod._is_valid_same_repo_uses(bad_ref, tmp_path), bad_ref
+
+    # 2. End-to-end audit on valid callers passes with 0 workflow_unpinned_actions violations.
+    caller_wf = wf_dir / "caller.yml"
+    caller_wf.write_text(
+        textwrap.dedent(
+            """\
+            name: Caller
+            on: [pull_request]
+            permissions: {}
+            jobs:
+              a:
+                uses: ./.github/workflows/_pytest-shard.yml
+              b:
+                uses: $/.github/workflows/_pytest-shard.yml
+            """
+        ),
+        encoding="utf-8",
+    )
+    _gh, violations = track_mod._audit_github_automation(tmp_path, offline=True)
+    unpinned_viols = [v for v in violations if v.startswith("workflow_unpinned_actions:")]
+    assert unpinned_viols == [], unpinned_viols
+
+    # 3. External unpinned action and traversal in caller both fail closed.
+    bad_caller = wf_dir / "bad-caller.yml"
+    bad_caller.write_text(
+        textwrap.dedent(
+            """\
+            name: Bad Caller
+            on: [pull_request]
+            permissions: {}
+            jobs:
+              ext:
+                runs-on: ubuntu-latest
+                steps:
+                  - uses: actions/checkout@v4
+              trav:
+                uses: ./../outside.yml
+            """
+        ),
+        encoding="utf-8",
+    )
+    _gh2, violations2 = track_mod._audit_github_automation(tmp_path, offline=True)
+    assert any(
+        v.startswith("workflow_unpinned_actions:bad-caller.yml:")
+        and "actions/checkout@v4" in v
+        and "./../outside.yml" in v
+        for v in violations2
+    ), violations2
+
+    # 4. Unpinned external action inside _pytest-shard.yml itself is still caught.
+    bad_caller.unlink()
+    shard_wf.write_text(
+        shard_wf.read_text(encoding="utf-8").replace(
+            f"actions/checkout@{pinned_sha}", "actions/checkout@v4"
+        ),
+        encoding="utf-8",
+    )
+    _gh3, violations3 = track_mod._audit_github_automation(tmp_path, offline=True)
+    assert any(
+        v.startswith("workflow_unpinned_actions:_pytest-shard.yml:") and "actions/checkout@v4" in v
+        for v in violations3
+    ), violations3
