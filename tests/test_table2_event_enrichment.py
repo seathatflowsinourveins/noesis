@@ -321,16 +321,15 @@ def test_leverage_ceilings_and_calibration_never_exceed_them() -> None:
                         )
                         multiple = Decimal(fit.calibrated_multiple)
                         assert 0 <= multiple <= ceiling == Decimal(fit.ceiling)
-                        if mean is None or mean <= 0:
-                            assert multiple == 0
-                        elif triggered < dq.MIN_EVENTS or not promoted:
-                            assert multiple <= Decimal("0.50")
+                        # Earned only when promoted, with enough triggers and a positive mean.
+                        eligible = promoted and triggered >= dq.MIN_EVENTS and (mean or 0) > 0
+                        assert (multiple > 0) == eligible == (fit.basis == "SIX_GATE_PROMOTED")
     with pytest.raises(ValueError, match="above its ceiling"):
         dq.Leverage(
             ceiling="0.50",
             credibility_weight=0.5,
             calibrated_multiple="0.51",
-            basis="UNPROVEN_SCARCE_DERATE",
+            basis="SIX_GATE_PROMOTED",
         )
     assert (str(dq.K_PRIOR), dq.MIN_EVENTS, dq.DISARM_BELOW) == ("15", 8, 65.0)
     assert (dq.CLIMAX_BVR_MIN, dq.CLIMAX_WICK_MIN, dq.CLIMAX_EXTENSION_NATR_MIN) == (3.5, 0.35, 2.0)

@@ -638,3 +638,51 @@ def test_a_managed_exit_needs_a_clock_inside_its_label_window_before_any_outcome
     ]
     assert dq.holdout_outcome_reads(unchecked) == 16
     assert dq.holdout_outcome_reads([dq.Event.model_validate(r) for r in good]) == 0
+
+
+def test_only_a_fully_eligible_cell_earns_leverage_and_a_non_finite_mean_is_refused() -> None:
+    def earned(mean: float, *, triggered: int = 16, promoted: bool = False) -> dq.Leverage:
+        return dq.calibrate_leverage(
+            tier=dq.T3, session="RTH", triggered=triggered, mean_bps_2x=mean, promoted=promoted
+        )
+
+    # The reviewer's probe: 16 triggers, not promoted. NaN and +Inf each earned 0.2581x.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        for promoted in (False, True):
+            with pytest.raises(ValueError, match="finite"):
+                earned(bad, promoted=promoted)
+    unproven = earned(172.52)
+    assert (unproven.calibrated_multiple, unproven.basis) == ("0.0000", "NOT_SIX_GATE_PROMOTED")
+    few = earned(172.52, triggered=dq.MIN_EVENTS - 1, promoted=True)
+    assert (few.calibrated_multiple, few.basis) == ("0.0000", "SCARCE_EVENTS")
+    losing = earned(-1.0, promoted=True)
+    assert (losing.calibrated_multiple, losing.basis) == (
+        "0.0000",
+        "NO_POSITIVE_EDGE_AFTER_2X_COST",
+    )
+    full = earned(172.52, promoted=True)
+    assert (full.calibrated_multiple, full.basis) == ("0.2581", "SIX_GATE_PROMOTED")
+    # No basis other than full promotion may carry a multiple.
+    for basis in ("NOT_SIX_GATE_PROMOTED", "SCARCE_EVENTS", "NO_POSITIVE_EDGE_AFTER_2X_COST"):
+        with pytest.raises(ValidationError, match="without six-gate promotion"):
+            dq.Leverage.model_validate(
+                dict(ceiling="0.50", credibility_weight=0.5, calibrated_multiple="0.0001")
+                | dict(basis=basis)
+            )
+
+    # One-sided evidence, the reviewer's second probe: sixteen LONG decisions alone have a
+    # positive mean after 2x cost and too few paths to be judged. The cell earns nothing.
+    rows = [
+        r | {"exit_price": r["entry_price"] * 1.02}
+        for r in synthetic_events(16)
+        if r["direction"] == "LONG" and r["session"] == "RTH"
+    ]
+    score, _ = dq.build(rows, source="TABLE2")
+    cells = [c for c in score.cohorts if c.triggered]
+    assert cells and sum(c.triggered for c in cells) == 16
+    for cell in cells:
+        assert {f.verdict for f in cell.falsification} == {"DISCARD_INSUFFICIENT_PATHS"}
+        mean = cell.falsification[1].mean_bps
+        assert mean is not None and mean > 0 and not cell.falsification[1].promoted
+        assert cell.leverage.calibrated_multiple == "0.0000"
+        assert cell.leverage.basis == "NOT_SIX_GATE_PROMOTED"

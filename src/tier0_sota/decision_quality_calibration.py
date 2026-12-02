@@ -760,14 +760,19 @@ class Slice(Strict):
 
 
 class Leverage(Strict):
-    """Notional multiple a tier cell has earned on FIT evidence. Never above `ceiling`."""
+    """Notional multiple a tier cell has earned on FIT evidence. Never above `ceiling`.
+
+    A cell earns a multiple only on full eligibility: promoted through all six gates at both
+    costs, with at least `MIN_EVENTS` triggers and a positive mean after 2x cost. Every other
+    cell earns 0 and `basis` names the first condition it failed.
+    """
 
     ceiling: Exact
     credibility_weight: FiniteFloat = Field(ge=0, le=1)
     calibrated_multiple: Exact
     basis: Literal[
         "SIX_GATE_PROMOTED",
-        "UNPROVEN_SCARCE_DERATE",
+        "NOT_SIX_GATE_PROMOTED",
         "SCARCE_EVENTS",
         "NO_POSITIVE_EDGE_AFTER_2X_COST",
     ]
@@ -776,24 +781,28 @@ class Leverage(Strict):
     def bounded(self) -> Leverage:
         if Decimal(self.calibrated_multiple) > Decimal(self.ceiling):
             raise ValueError("calibrated leverage above its ceiling")
+        if Decimal(self.calibrated_multiple) != 0 and self.basis != "SIX_GATE_PROMOTED":
+            raise ValueError("leverage earned without six-gate promotion")
         return self
 
 
 def calibrate_leverage(
     *, tier: Tier, session: Session, triggered: int, mean_bps_2x: float | None, promoted: bool
 ) -> Leverage:
-    """Empirical-Bayes credibility n / (n + 15) of the tier ceiling, gated by FIT evidence."""
+    """Empirical-Bayes credibility n / (n + 15) of the tier ceiling, on full eligibility only."""
+    if mean_bps_2x is not None and not isfinite(mean_bps_2x):
+        raise ValueError("leverage needs a finite mean return, or none")
     ceiling = leverage_ceiling(tier=tier, session=session)
     weight = Decimal(triggered) / (Decimal(triggered) + K_PRIOR)
-    scarce = min(ceiling, SMALL_CAP_LEVERAGE_CAP)
+    multiple = Decimal("0")
     if mean_bps_2x is None or mean_bps_2x <= 0:
-        basis, multiple = "NO_POSITIVE_EDGE_AFTER_2X_COST", Decimal("0")
+        basis = "NO_POSITIVE_EDGE_AFTER_2X_COST"
     elif triggered < MIN_EVENTS:
-        basis, multiple = "SCARCE_EVENTS", scarce * weight
-    elif promoted:
-        basis, multiple = "SIX_GATE_PROMOTED", ceiling * weight
+        basis = "SCARCE_EVENTS"
+    elif not promoted:
+        basis = "NOT_SIX_GATE_PROMOTED"
     else:
-        basis, multiple = "UNPROVEN_SCARCE_DERATE", scarce * weight
+        basis, multiple = "SIX_GATE_PROMOTED", ceiling * weight
     return Leverage(
         ceiling=_decimal_str(ceiling),
         credibility_weight=float(weight),

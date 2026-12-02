@@ -384,12 +384,12 @@
     },
     "Leverage": {
       "additionalProperties": false,
-      "description": "Notional multiple a tier cell has earned on FIT evidence. Never above `ceiling`.",
+      "description": "Notional multiple a tier cell has earned on FIT evidence. Never above `ceiling`.\n\nA cell earns a multiple only on full eligibility: promoted through all six gates at both\ncosts, with at least `MIN_EVENTS` triggers and a positive mean after 2x cost. Every other\ncell earns 0 and `basis` names the first condition it failed.",
       "properties": {
         "basis": {
           "enum": [
             "SIX_GATE_PROMOTED",
-            "UNPROVEN_SCARCE_DERATE",
+            "NOT_SIX_GATE_PROMOTED",
             "SCARCE_EVENTS",
             "NO_POSITIVE_EDGE_AFTER_2X_COST"
           ],
