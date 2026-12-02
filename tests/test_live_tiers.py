@@ -4991,7 +4991,7 @@ def test_fill_event_of_a_stop_outside_the_ruling_buys_no_read(
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 @pytest.mark.parametrize("pacer", ["free", "spent"])
 def test_supervisor_paper_oto_stop_out_with_its_fill_event_stays_the_broker_s(
-    tmp_path: Path, pacer: str, side: str
+    tmp_path: Path, pacer: str, side: Literal["LONG", "SHORT"]
 ) -> None:
     # A paper lane's harness OTO entry, journaled and filled before the supervisor starts, which
     # restores its guard. A gap through the stop leg sells the whole position, the trade-update
