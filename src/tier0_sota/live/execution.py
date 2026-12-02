@@ -3183,6 +3183,7 @@ class Guard:
             parent_order_id=parent_oid,
             broker_entry_px=pos_entry_px,
             expected_entry_px=self.bound_entry_price,
+            allow_empty_fill_hist_when_matched=True,
         )
         if broken:
             self._retire_stale_live_exit_binding(
@@ -8028,6 +8029,7 @@ def _broker_fill_continuity_broken(
     parent_order_id: str | None = None,
     broker_entry_px: Decimal | None = None,
     expected_entry_px: Decimal | None = None,
+    allow_empty_fill_hist_when_matched: bool = False,
 ) -> tuple[bool, str | None]:
     """Return ``(continuity_broken, cur_leg_anchor)`` for a LIVE restored/active guard.
 
@@ -8055,12 +8057,25 @@ def _broker_fill_continuity_broken(
     cost_tol = Decimal("0.005")
     if not fill_hist:
         # Unreadable or lagging empty order list: fail-closed whenever prior exit state could
-        # trigger, size changed, or cost basis contradicts prior entry economics.
+        # trigger, size changed, or cost basis contradicts prior entry economics. For an active
+        # in-memory guard executing its own exit on a lagging empty order list, permit the exit
+        # only when both bound quantity and cost basis still match the live broker position.
         cost_changed = (
             broker_entry_px is not None
             and expected_entry_px is not None
             and abs(broker_entry_px - expected_entry_px) > cost_tol
         )
+        if (
+            allow_empty_fill_hist_when_matched
+            and expected_leg_anchor is None
+            and fill_hist is not None
+            and expected_qty is not None
+            and expected_entry_px is not None
+            and broker_entry_px is not None
+            and abs_qty <= expected_qty
+            and not cost_changed
+        ):
+            return False, None
         return bool(triggered or stop_through or qty_changed or cost_changed), None
     # P0-2: Lagging fill history reconstructing a different signed position (e.g. +1 vs +3
     # or -1 vs -3) must NEVER validate a matching anchor from an earlier lifecycle.

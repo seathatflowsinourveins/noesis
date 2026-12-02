@@ -2727,6 +2727,11 @@ def test_r6_p1_4_post_io_transaction_never_commits_superseded_owner_source(
         authority="OWNER_LINEAGE",
         decided_at="2026-11-20",
     )
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        db.execute(
+            "UPDATE paper_entry_decisions SET adopted_external=false "
+            "WHERE client_order_id='src-owner-older'"
+        )
     orig_lookup = sim.get_order_by_client_id
     inserted = False
     ledger_free_during_io = []
@@ -2744,6 +2749,11 @@ def test_r6_p1_4_post_io_transaction_never_commits_superseded_owner_source(
                 authority="OPERATOR_CONFIRMED",
                 decided_at="2026-11-25",
             )
+            with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+                db.execute(
+                    "UPDATE paper_entry_decisions SET adopted_external=false "
+                    "WHERE client_order_id='src-scanner-newer'"
+                )
         return orig_lookup(cid)
 
     monkeypatch.setattr(sim, "get_order_by_client_id", insert_newer_scanner_mid_io)
