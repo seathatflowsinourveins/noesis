@@ -2657,13 +2657,22 @@ class Guard:
             self.child is not None
             and str(self.child.id) == self.child_fill_event_id
             and self.child.status.value in {"new", "accepted"}
+            # Only the ruling's event: the stop of an adopted position that is not the
+            # harness's and holds part of the shares this guard records. A fill of any other
+            # stop is left to the broker and the coverage pass, as before this read.
+            and self._synthetic_parent
+            and not _is_harness_stop(self.child)
+            and not _stop_covers_position(
+                self.child,
+                Decimal(self.parent.filled_qty or "0").to_integral_value(rounding=ROUND_FLOOR),
+            )
             and self.lane.rate_budget.try_consume(time.time(), is_exit=True)
         ):
-            # The broker reported a fill of the stop this guard still holds as working. Until it
-            # reads that stop it leaves the trigger to the broker, even below its own stop, and the
-            # stop-coverage pass that would read it can wait for the read budget. One read per fill
-            # event, paid from the exit reserve as the exit it frees: the rest then triggers at the
-            # guard's own stop (owner ruling, Item #75).
+            # The broker reported a fill of an owner's stop for part of the shares, which this
+            # guard still holds as working. Until it reads that stop it leaves the trigger to the
+            # broker, even below its own stop, and the stop-coverage pass that would read it can
+            # wait for the read budget. One read per fill event, paid from the exit reserve as the
+            # exit it frees: the rest then triggers at the guard's own stop (owner ruling, #75).
             self.child_fill_event_id = None
             self.fetch()
         sched_name, schedule = engine.select_pooled_trailing_schedule(self.natr)
