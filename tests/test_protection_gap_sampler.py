@@ -15,6 +15,7 @@ from tier0_sota.live.protection_gap_sampler import (
     CROSS_SESSION_AH_TO_ON_REASON,
     OBSERVATION_RECEIPT_SCHEMA,
     SAMPLE_RECORD_SCHEMA,
+    SUFFICIENCY_STATUS,
     SamplerConfig,
     build_stage_manifest_evidence,
     canonical_receipt_sha256,
@@ -406,9 +407,27 @@ def test_happy_path_after_hours_to_overnight_handover_passes_deterministically(
     assert receipt1["schema_version"] == OBSERVATION_RECEIPT_SCHEMA
     assert receipt1["read_only"] is True
     assert receipt1["broker_calls"] == 0
+    assert receipt1["sufficiency_status"] == SUFFICIENCY_STATUS
+    assert "necessary" in receipt1["sufficiency_caveat"].lower()
+    assert "not sufficient" in receipt1["sufficiency_caveat"].lower()
     assert receipt1["verdict"] == "PASS"
     assert receipt1["handover_2000_verdict"] == "PASS"
     assert receipt1["failed_checks"] == []
+    assert receipt1["empty_book"] is False
+    assert receipt1["overnight_supervision_state"] == "VERIFIED_SYNTHETIC_WHOLE_SHARES"
+    # C3-a: brief 15s handover gap passes retrospective <=60s but breaches continuous 0 invariant
+    assert receipt1["retrospective_scanner_gap_le_60s"] is True
+    assert receipt1["continuous_zero_unprotected_held"] is False
+    assert receipt1["continuous_invariant_breach_observed"] is True
+    assert receipt1["peak_unprotected_shares"] == 1
+    assert receipt1["positive_unprotected_samples_count"] == 6
+    assert receipt1["unknown_interval_count"] == 0
+    # C1-a & C2-b honest labeling
+    assert (
+        receipt1["checks"]["C1"]["details"]["pre_handover_1945_2000_status"]
+        == "UNVERIFIED_NOT_INFERRED_FROM_OVERNIGHT_ROWS"
+    )
+    assert receipt1["checks"]["C2"]["details"]["exhaustive_order_book_certified"] is False
     assert receipt1["sessions_observed"] == ["AFTER_HOURS", "OVERNIGHT"]
     assert receipt1["overnight_handover_observed"] is True
     assert receipt1["max_gap_secs_overall"] == pytest.approx(15.0)
@@ -977,3 +996,212 @@ def test_sampler_config_rejects_interval_above_5s_and_origin_classifier() -> Non
         == "OPERATOR_CONFIRMED"
     )
     assert classify_origin_attribution()["origin_class"] == "UNKNOWN_ORIGIN"
+
+
+def test_c3a_brief_positive_unprotected_breach_and_unsampled_unknown_intervals() -> None:
+    scanner_map = {"NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}}
+
+    # Part A: Brief 5.0s positive unprotected_shares_count=2 (<= 60s retrospective pass,
+    # MUST still breach continuous_zero_unprotected_held and preserve every positive sample).
+    brief_samples: list[dict[str, Any]] = []
+    for idx, t in enumerate((0.0, 2.5, 5.0, 7.5, 10.0)):
+        ts = _BASE_TS + timedelta(seconds=t)
+        in_gap = t in (2.5, 5.0)
+        row = _make_row(
+            whole_shares=2,
+            resting_stop_shares=2,
+            natively_protected_shares=0,
+            synthetically_supervised_shares=0 if in_gap else 2,
+            unprotected_shares_count=2 if in_gap else 0,
+            mode="UNPROTECTED:DATA_STALE" if in_gap else "SYNTHETIC_TICK_SUPERVISED",
+            unprotected_reason="DATA_STALE" if in_gap else None,
+        )
+        hold = {
+            "held": in_gap,
+            "cause": "PROTECTION_GAP" if in_gap else None,
+            "since_utc": (_BASE_TS + timedelta(seconds=2.5)).isoformat() if in_gap else None,
+            "positions": ["ALPACA_LIVE1:NVDA"] if in_gap else [],
+            "holds_total": 1 if t >= 2.5 else 0,
+        }
+        brief_samples.append(
+            _make_sample(
+                idx,
+                offset_secs=t,
+                coverage=_make_coverage(
+                    generated_at=ts,
+                    session="OVERNIGHT",
+                    rows=[row],
+                    entry_hold=hold,
+                    entry_hold_positions=hold["positions"],
+                ),
+                status=_make_status(
+                    generated_at=ts,
+                    session="OVERNIGHT",
+                    entry_hold=hold,
+                    active_positions=[{"account": "ALPACA_LIVE1", "symbol": "NVDA", "qty": 2.0}],
+                ),
+            )
+        )
+    r_brief, _ = evaluate_samples(brief_samples, interval_sec=2.5, origin_map=scanner_map)
+    assert r_brief["sufficiency_status"] == SUFFICIENCY_STATUS
+    assert r_brief["retrospective_scanner_gap_le_60s"] is True
+    assert r_brief["checks"]["C3"]["status"] == "PASS"
+    assert r_brief["continuous_zero_unprotected_held"] is False
+    assert r_brief["continuous_invariant_breach_observed"] is True
+    assert r_brief["peak_unprotected_shares"] == 2
+    assert r_brief["positive_unprotected_samples_count"] == 2
+    assert [s["sample_index"] for s in r_brief["positive_unprotected_samples"]] == [1, 2]
+    assert r_brief["gap_episodes"][0]["duration_secs"] == pytest.approx(5.0)
+    assert r_brief["gap_episodes"][0]["distinct_complete_sample_upper_bound_secs"] == (
+        pytest.approx(7.5)
+    )
+    assert r_brief["gap_episodes"][0]["interval_status"] == "bounded_by_complete_samples"
+    assert r_brief["checks"]["C4"]["details"]["guard_parent_fill_reconciled"] is True
+
+    # Part B: Unsampled 8.0s (> 5s) gap between polls even with all sampled counts == 0
+    # MUST be marked unknown and prevent continuous_zero_unprotected_held from claiming True.
+    unsampled_samples = [
+        _make_sample(
+            idx,
+            offset_secs=t,
+            coverage=_make_coverage(
+                generated_at=_BASE_TS + timedelta(seconds=t),
+                session="OVERNIGHT",
+                rows=[_make_row()],
+            ),
+        )
+        for idx, t in enumerate((0.0, 2.5, 10.5, 13.0))
+    ]
+    r_unk, _ = evaluate_samples(
+        unsampled_samples,
+        interval_sec=2.5,
+        max_stale_secs=15.0,
+        origin_map=scanner_map,
+    )
+    assert r_unk["unknown_interval_count"] == 1
+    assert r_unk["unknown_intervals"][0]["status"] == "unknown"
+    assert r_unk["unknown_intervals"][0]["reason"] == "UNSAMPLED_POLL_GAP"
+    assert r_unk["unknown_intervals"][0]["duration_secs"] == pytest.approx(8.0)
+    assert r_unk["continuous_zero_unprotected_held"] is False
+    assert r_unk["continuous_invariant_breach_observed"] is False
+
+
+def test_fable_item218_caveats_empty_book_c4_guard_and_c1a_pre_handover() -> None:
+    # 1. Empty OVERNIGHT book is explicitly distinguished as NOT_EXERCISED_EMPTY_BOOK
+    empty_samples = [
+        _make_sample(
+            i,
+            offset_secs=i * 2.5,
+            coverage=_make_coverage(
+                generated_at=_BASE_TS + timedelta(seconds=i * 2.5),
+                session="OVERNIGHT",
+                rows=[],
+            ),
+        )
+        for i in range(3)
+    ]
+    r_empty, _ = evaluate_samples(empty_samples)
+    assert r_empty["verdict"] == "PASS"
+    assert r_empty["empty_book"] is True
+    assert r_empty["overnight_supervision_state"] == "NOT_EXERCISED_EMPTY_BOOK"
+    assert r_empty["checks"]["C4"]["details"]["empty_book"] is True
+    assert r_empty["continuous_zero_unprotected_held"] is True
+
+    # 2. C4-guard: synthetically credited whole shares with unfilled guard parent (qty=0) FAILS C4
+    unfilled_samples = [
+        _make_sample(
+            i,
+            offset_secs=i * 2.5,
+            coverage=_make_coverage(
+                generated_at=_BASE_TS + timedelta(seconds=i * 2.5),
+                session="OVERNIGHT",
+                rows=[_make_row(whole_shares=2, synthetically_supervised_shares=2)],
+            ),
+            status=_make_status(
+                generated_at=_BASE_TS + timedelta(seconds=i * 2.5),
+                session="OVERNIGHT",
+                active_positions=[{"account": "ALPACA_LIVE1", "symbol": "NVDA", "qty": 0.0}],
+            ),
+        )
+        for i in range(3)
+    ]
+    r_unfilled, _ = evaluate_samples(unfilled_samples)
+    assert r_unfilled["verdict"] == "FAIL"
+    assert r_unfilled["checks"]["C4"]["status"] == "FAIL"
+    assert "C4_GUARD_QTY_MISMATCH_OR_UNFILLED_PARENT" in r_unfilled["checks"]["C4"]["reasons"]
+    assert len(r_unfilled["checks"]["C4"]["details"]["guard_qty_mismatches"]) == 3
+
+    # 3. C1-a: separate timestamped 19:45-20:00 pre-handover evidence vs unverified fractional-only
+    pre_read = {
+        "ALPACA_LIVE1:NVDA": {
+            "read_at_utc": "2026-12-03T00:50:00+00:00",
+            "tradable": True,
+            "overnight_tradable": True,
+            "overnight_halted": False,
+        }
+    }
+    r_pre, _ = evaluate_samples(
+        _build_happy_handover_samples(gap_duration_secs=5.0),
+        origin_map={"NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}},
+        pre_handover_eligibility=pre_read,
+    )
+    assert (
+        r_pre["checks"]["C1"]["details"]["pre_handover_1945_2000_status"]
+        == "VERIFIED_SEPARATE_PRE_HANDOVER_READ"
+    )
+
+    # Fractional-only overnight row with null reason is flagged unverified & fails R13/C4
+    frac_only = [
+        _make_sample(
+            i,
+            offset_secs=i * 2.5,
+            coverage=_make_coverage(
+                generated_at=_BASE_TS + timedelta(seconds=i * 2.5),
+                session="OVERNIGHT",
+                fractional_unprotected_qty="0.5",
+                rows=[
+                    _make_row(
+                        whole_shares=0,
+                        resting_stop_shares=0,
+                        natively_protected_shares=0,
+                        synthetically_supervised_shares=0,
+                        unprotected_shares_count=0,
+                        fractional_unprotected_qty="0.5",
+                        mode="UNPROTECTED:FRACTIONAL_ONLY",
+                        unprotected_reason=None,
+                    )
+                ],
+            ),
+        )
+        for i in range(2)
+    ]
+    r_frac_only, _ = evaluate_samples(frac_only)
+    assert r_frac_only["verdict"] == "FAIL"
+    assert len(r_frac_only["checks"]["C1"]["details"]["fractional_only_rows_unverified"]) == 2
+    assert r_frac_only["checks"]["R13"]["status"] == "FAIL"
+
+    # 4. C3-lineage + C8-a + empty-sample sufficiency status
+    r_empty_0, _ = evaluate_samples([])
+    assert r_empty_0["sufficiency_status"] == SUFFICIENCY_STATUS
+    assert "C2-b" in r_empty_0["refutation_caveats"]
+    assert "C8-a" in r_empty_0["refutation_caveats"]
+    assert "S1-zero" in r_empty_0["refutation_caveats"]
+
+    # Adopted external gap episode surfaces C3-lineage caveat
+    adopted_samples = _build_happy_handover_samples(
+        gap_duration_secs=5.0, cid="adopted-alpaca_live1-nvda-123"
+    )
+    r_adopted, _ = evaluate_samples(
+        adopted_samples,
+        origin_map={
+            "NVDA": {
+                "origin": "OWNER_ADOPTED",
+                "entry_authority": "OWNER_LINEAGE",
+                "adopted_external": True,
+            }
+        },
+    )
+    assert (
+        r_adopted["gap_episodes"][0]["c3_lineage_caveat"]
+        == "ADOPTED_EXTERNAL_MAY_MASK_RESTARTED_SCANNER_PARENT"
+    )
