@@ -1597,7 +1597,7 @@ def test_pair_source_lookup_error_lets_the_rows_ahead_of_the_source_take_effect(
     sim.clear_faults()  # the error lasts for the failing pass only
     monkeypatch.setattr(sim, "get_order_by_client_id", lookup)
     with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
-        (amd_closed,) = db.execute(
+        amd_row = db.execute(
             "SELECT closed_at IS NOT NULL FROM paper_entry_decisions WHERE client_order_id=?",
             [amd.client_id],
         ).fetchone()
@@ -1612,7 +1612,7 @@ def test_pair_source_lookup_error_lets_the_rows_ahead_of_the_source_take_effect(
         sim.advance(1)
     assert (_exit_orders(sim, sent), tiers._position_qty(sim, "AMD")) == ([], 5)
     assert fresh.client_id != amd.client_id and not fresh.triggered
-    assert amd_closed
+    assert amd_row == (True,)  # closed on the failing pass
     if times == 1:
         assert raised is None and guards["NVDA"].client_id == nvda
     else:
