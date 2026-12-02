@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -19,14 +20,23 @@ import tempfile
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Annotated, Any, Final, Literal
 
 import duckdb
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
 
 try:
     import fcntl
@@ -43,10 +53,18 @@ CATALOG_SNAPSHOT_SCHEMA: Final[str] = "tier0.nautilus_catalog_snapshot.v1"
 DUCKLAKE_SNAPSHOT_SCHEMA: Final[str] = "tier0.ducklake_snapshot_ledger.v1"
 CATALYST_PROVENANCE_SCHEMA: Final[str] = "tier0.catalyst_schedule_provenance.v1"
 FINOS_CATALYST_SCHEDULE_SCHEMA: Final[str] = "tier0.finos-catalyst-schedule.v1"
+UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA: Final[str] = "tier0.unified-sota-backtest-manifest.v2"
+UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA_PATH: Final[Path] = (
+    REPO_ROOT / "schemas" / "unified_sota_backtest_manifest.v2.schema.json"
+)
+PREWALL_WALL_UTC_NS: Final[int] = 1_792_108_799_999_999_999
 CANONICAL_DOSSIERS_DIRNAME: Final[str] = "dossiers"
 DEFAULT_TRIAL_LEDGER_FILENAME: Final[str] = "prewall_trial_ledger.jsonl"
 
 _SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SHA1_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_DECIMAL_STR_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 _DEFAULT_ENGINE_PACKAGES: Final[tuple[str, ...]] = (
     "nautilus_trader",
     "hftbacktest",
@@ -1061,3 +1079,791 @@ def export_finos_catalyst_schedule(
     )
     _write_json_atomic(Path(output_path), payload)
     return payload
+
+
+def _require_decimal_str(value: Any, *, field_name: str) -> str:
+    if not isinstance(value, str) or not _DECIMAL_STR_RE.fullmatch(value):
+        raise ValueError(f"{field_name} must be a canonical exact Decimal string, got {value!r}")
+    try:
+        dec = Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError(f"{field_name} is not a valid Decimal string: {value!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"{field_name} must be a finite Decimal string, got {value!r}")
+    return value
+
+
+def _require_finite_float(
+    value: Any,
+    *,
+    field_name: str,
+    allow_none: bool = False,
+    ge: float | None = None,
+    gt: float | None = None,
+    le: float | None = None,
+) -> float | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{field_name} must be a finite number, got None")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a finite number (not bool), got {value!r}")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    if ge is not None and val < ge:
+        raise ValueError(f"{field_name} must be >= {ge}, got {val}")
+    if gt is not None and val <= gt:
+        raise ValueError(f"{field_name} must be > {gt}, got {val}")
+    if le is not None and val > le:
+        raise ValueError(f"{field_name} must be <= {le}, got {val}")
+    return val
+
+
+def _require_finite_float_strict(
+    value: Any,
+    *,
+    field_name: str,
+    ge: float | None = None,
+    gt: float | None = None,
+    le: float | None = None,
+) -> float:
+    res = _require_finite_float(
+        value,
+        field_name=field_name,
+        allow_none=False,
+        ge=ge,
+        gt=gt,
+        le=le,
+    )
+    if res is None:  # pragma: no cover - defensive narrowing
+        raise ValueError(f"{field_name} must be a finite number")
+    return res
+
+
+def _require_sha256_hex(value: Any, *, field_name: str, allow_none: bool = False) -> str | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{field_name} must be a 64-hex SHA-256 string, got None")
+    if not isinstance(value, str) or not _SHA256_HEX_RE.fullmatch(value):
+        raise ValueError(f"{field_name} must be lowercase 64-hex SHA-256, got {value!r}")
+    return value
+
+
+def _require_sha256_hex_strict(value: Any, *, field_name: str) -> str:
+    res = _require_sha256_hex(value, field_name=field_name, allow_none=False)
+    if res is None:  # pragma: no cover - defensive narrowing
+        raise ValueError(f"{field_name} must be a 64-hex SHA-256 string")
+    return res
+
+
+def _require_sha1_hex(value: Any, *, field_name: str) -> str:
+    if not isinstance(value, str) or not _SHA1_HEX_RE.fullmatch(value):
+        raise ValueError(f"{field_name} must be lowercase 40-hex git SHA, got {value!r}")
+    return value
+
+
+NonNegInt = Annotated[StrictInt, Field(ge=0)]
+PosInt = Annotated[StrictInt, Field(ge=1)]
+
+
+class OfflineAttestationV2(BaseModel):
+    """Offline/network-isolation attestation for pre-wall backtest manifest v2."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mlflow_endpoint_contacted: StrictBool
+    xerj_endpoint_contacted: StrictBool
+    network_isolated: StrictBool
+
+    @model_validator(mode="after")
+    def _validate_isolation(self) -> OfflineAttestationV2:
+        if self.network_isolated and (
+            self.mlflow_endpoint_contacted or self.xerj_endpoint_contacted
+        ):
+            raise ValueError(
+                "network_isolated=True forbids mlflow_endpoint_contacted or xerj_endpoint_contacted"
+            )
+        return self
+
+
+class ManifestV2Thresholds(BaseModel):
+    """Canonical 6-gate statistical & exact Decimal risk thresholds."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    gate1_min_l1_fills: PosInt = 16
+    gate1_markout_floor_bps: float = -20.0
+    cpcv_min_samples: Annotated[StrictInt, Field(ge=16)] = 48
+    cpcv_min_oos_paths: Annotated[StrictInt, Field(ge=16)] = 16
+    dsr_min: float = 0.95
+    pbo_max: float = 0.50
+    spa_alpha: float = 0.05
+    hlz_t_hurdle: float = 3.0
+    max_stop_loss_pct: str = "0.0200"
+    max_session_drawdown_pct: str = "-0.0150"
+
+    @field_validator("gate1_markout_floor_bps", mode="before")
+    @classmethod
+    def _val_markout_floor(cls, v: Any) -> float:
+        return _require_finite_float_strict(v, field_name="gate1_markout_floor_bps")
+
+    @field_validator("dsr_min", "pbo_max", mode="before")
+    @classmethod
+    def _val_unit_prob(cls, v: Any) -> float:
+        return _require_finite_float_strict(v, field_name="probability_threshold", ge=0.0, le=1.0)
+
+    @field_validator("spa_alpha", mode="before")
+    @classmethod
+    def _val_spa_alpha(cls, v: Any) -> float:
+        return _require_finite_float_strict(v, field_name="spa_alpha", gt=0.0, le=1.0)
+
+    @field_validator("hlz_t_hurdle", mode="before")
+    @classmethod
+    def _val_hlz(cls, v: Any) -> float:
+        return _require_finite_float_strict(v, field_name="hlz_t_hurdle", gt=0.0)
+
+    @field_validator("max_stop_loss_pct", "max_session_drawdown_pct", mode="before")
+    @classmethod
+    def _val_dec_str(cls, v: Any) -> str:
+        return _require_decimal_str(v, field_name="threshold_decimal")
+
+
+class JointSpaBlockV2(BaseModel):
+    """Study-level Gate 5 Hansen Joint Multi-Model SPA via arch stationary-bootstrap kernel LRV.
+
+    Explicitly distinct from Gate 6 Newey-West HAC (`hac_lags`).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    spa_n_models: NonNegInt = 0
+    cell_ids: list[str] = Field(default_factory=list)
+    spa_panel_unit: Literal["ET_TRADE_DATE"] = "ET_TRADE_DATE"
+    spa_n_dates: NonNegInt = 0
+    spa_p_lower: float | None = None
+    spa_p_consistent: float | None = None
+    spa_p_upper: float | None = None
+    spa_variance_estimator: Literal["arch_kernel_lrv_stationary_bootstrap"] = (
+        "arch_kernel_lrv_stationary_bootstrap"
+    )
+    spa_bootstrap: Literal["stationary"] = "stationary"
+    spa_block_size: Literal[2] = 2
+    spa_reps: Literal[300] = 300
+    spa_seed: Literal[42] = 42
+    spa_studentize: Literal[True] = True
+    spa_nested: Literal[False] = False
+
+    @field_validator("spa_p_lower", "spa_p_consistent", "spa_p_upper", mode="before")
+    @classmethod
+    def _val_pvals(cls, v: Any) -> float | None:
+        return _require_finite_float(v, field_name="spa_p", allow_none=True, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate_models_match(self) -> JointSpaBlockV2:
+        if any(not isinstance(cid, str) or not cid for cid in self.cell_ids):
+            raise ValueError("joint_spa.cell_ids must contain non-empty strings")
+        if len(self.cell_ids) != self.spa_n_models:
+            raise ValueError(
+                f"joint_spa.spa_n_models ({self.spa_n_models}) must equal "
+                f"len(cell_ids) ({len(self.cell_ids)})"
+            )
+        return self
+
+
+class JointSpaV2(BaseModel):
+    """Study-level Joint Multi-Model SPA across 1x and 2x transaction cost regimes."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    cost_1x: JointSpaBlockV2 = Field(alias="1x")
+    cost_2x: JointSpaBlockV2 = Field(alias="2x")
+
+
+class CausalityCounterV2(BaseModel):
+    """PIT causality verification counter ({eligible, checked, violations})."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    eligible: NonNegInt
+    checked: NonNegInt
+    violations: NonNegInt
+
+
+class CausalityCountsV2(BaseModel):
+    """Required PIT causality counters across bar close, FINRA T-1, and SEC acceptance."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    bar_close: CausalityCounterV2
+    finra_t1_lag: CausalityCounterV2
+    sec_acceptance: CausalityCounterV2
+
+    @property
+    def total_violations(self) -> int:
+        return (
+            int(self.bar_close.violations)
+            + int(self.finra_t1_lag.violations)
+            + int(self.sec_acceptance.violations)
+        )
+
+
+class Gate1WrapperV2(BaseModel):
+    """Fail-closed Gate 1 wrapper summary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    passed: StrictBool
+    passive_fills: NonNegInt
+    min_l1_fills: PosInt = 16
+    markout_floor_bps: float = -20.0
+    fail_closed_reason: str | None = None
+
+    @field_validator("markout_floor_bps", mode="before")
+    @classmethod
+    def _val_floor(cls, v: Any) -> float:
+        return _require_finite_float_strict(v, field_name="markout_floor_bps")
+
+
+class L1QueueMarkoutV2(BaseModel):
+    """Rust hftbacktest L1 queue-markout execution receipt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    engine: str = Field(min_length=1)
+    engine_version: str = Field(min_length=1)
+    queue_model: str = Field(min_length=1)
+    exchange_model: str = Field(min_length=1)
+    latency_model: str = Field(min_length=1)
+    passive_order_submitted: StrictBool
+    passive_fills: NonNegInt
+    fill_rate: float
+    markout_bps: float | None
+    mean_markout_bps: float | None
+    median_markout_bps: float | None
+    coverage_ratio: float
+    events_replayed: NonNegInt
+
+    @field_validator("fill_rate", "coverage_ratio", mode="before")
+    @classmethod
+    def _val_ratio(cls, v: Any) -> float:
+        return _require_finite_float_strict(v, field_name="ratio", ge=0.0, le=1.0)
+
+    @field_validator("markout_bps", "mean_markout_bps", "median_markout_bps", mode="before")
+    @classmethod
+    def _val_markout(cls, v: Any) -> float | None:
+        return _require_finite_float(v, field_name="markout_bps", allow_none=True)
+
+
+class CpcvSpecV2(BaseModel):
+    """Canonical skfolio 8/3 CPCV (21 OOS paths, 48-sample total_input_trades floor) metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    n_groups: Literal[8] = 8
+    n_test_groups: Literal[3] = 3
+    n_oos_paths: Literal[21] = 21
+    purge_observations: Literal[2] = 2
+    embargo_observations: Literal[2] = 2
+    purge_min_ns: NonNegInt
+    embargo_min_ns: NonNegInt
+    label_horizon_ns: NonNegInt
+    refit_per_fold: StrictBool
+    params_fitted: list[str]
+    min_test_samples_observed: NonNegInt
+    cpcv_min_samples: Literal[48] = 48
+    cpcv_min_samples_scope: Literal["total_input_trades"] = "total_input_trades"
+    observed_splits: NonNegInt
+    observed_oos_paths: NonNegInt
+
+
+class FalsificationCostBlockV2(BaseModel):
+    """Per-leg 1x/2x falsification stats distinguishing Gate-5 arch SPA from Gate-6 HAC."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sharpe: float
+    sharpe_unit: Literal["PER_TRADE"] = "PER_TRADE"
+    n_obs: NonNegInt
+    skew: float | None
+    kurtosis: float | None
+    dsr: float
+    dsr_trial_variance: float
+    dsr_trial_variance_source: str = Field(min_length=1)
+    sr_trials_std: float
+    min_trl: float | None
+    min_trl_unit: Literal["TRADE_OBSERVATIONS"] = "TRADE_OBSERVATIONS"
+    pbo: float | None
+    pbo_method: Literal["cpcv_split_mean_return_rank_ml4t"] = "cpcv_split_mean_return_rank_ml4t"
+    spa_p_consistent: float
+    spa_p_upper: float
+    spa_variance_estimator: Literal["arch_kernel_lrv_stationary_bootstrap"] = (
+        "arch_kernel_lrv_stationary_bootstrap"
+    )
+    spa_bootstrap: Literal["stationary"] = "stationary"
+    spa_block_size: Literal[2] = 2
+    spa_reps: Literal[300] = 300
+    spa_seed: Literal[42] = 42
+    hac_t: float
+    hac_lags: PosInt
+    hlz_t_hurdle: float
+    cost_bps_per_side: str
+    cost_bps_round_trip: str
+    cost_table_source: str = Field(min_length=1)
+    borrow_cost_bps: None = None
+    locate_model: Literal["UNMODELED"] = "UNMODELED"
+    fill_assumption: str = Field(min_length=1)
+    halt_handling: str = Field(min_length=1)
+    gap_through_stop_handling: str = Field(min_length=1)
+
+    @field_validator("sharpe", "hac_t", mode="before")
+    @classmethod
+    def _val_finite(cls, v: Any) -> float:
+        return _require_finite_float_strict(v, field_name="stat_value")
+
+    @field_validator("skew", "kurtosis", mode="before")
+    @classmethod
+    def _val_moment(cls, v: Any) -> float | None:
+        return _require_finite_float(v, field_name="moment", allow_none=True)
+
+    @field_validator("dsr", "spa_p_consistent", "spa_p_upper", mode="before")
+    @classmethod
+    def _val_prob(cls, v: Any) -> float:
+        return _require_finite_float_strict(v, field_name="probability", ge=0.0, le=1.0)
+
+    @field_validator("pbo", mode="before")
+    @classmethod
+    def _val_pbo(cls, v: Any) -> float | None:
+        return _require_finite_float(v, field_name="pbo", allow_none=True, ge=0.0, le=1.0)
+
+    @field_validator("dsr_trial_variance", "hlz_t_hurdle", mode="before")
+    @classmethod
+    def _val_pos_float(cls, v: Any) -> float:
+        return _require_finite_float_strict(v, field_name="positive_float", gt=0.0)
+
+    @field_validator("sr_trials_std", mode="before")
+    @classmethod
+    def _val_nonneg_float(cls, v: Any) -> float:
+        return _require_finite_float_strict(v, field_name="sr_trials_std", ge=0.0)
+
+    @field_validator("min_trl", mode="before")
+    @classmethod
+    def _val_min_trl(cls, v: Any) -> float | None:
+        return _require_finite_float(v, field_name="min_trl", allow_none=True, ge=0.0)
+
+    @field_validator("cost_bps_per_side", "cost_bps_round_trip", mode="before")
+    @classmethod
+    def _val_cost_dec(cls, v: Any) -> str:
+        return _require_decimal_str(v, field_name="cost_bps")
+
+    @model_validator(mode="after")
+    def _validate_costs(self) -> FalsificationCostBlockV2:
+        per_side = Decimal(self.cost_bps_per_side)
+        round_trip = Decimal(self.cost_bps_round_trip)
+        if per_side < Decimal("0") or round_trip < per_side:
+            raise ValueError(
+                f"Invalid cost_bps bounds: per_side={per_side}, round_trip={round_trip}"
+            )
+        return self
+
+
+class SixGateBooleansV2(BaseModel):
+    """Fail-closed 6-gate boolean vector."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    gate1: StrictBool
+    gate2: StrictBool
+    gate3: StrictBool
+    gate4: StrictBool
+    gate5: StrictBool
+    gate6: StrictBool
+    all_passed: StrictBool
+
+    @model_validator(mode="after")
+    def _validate_conjunction(self) -> SixGateBooleansV2:
+        expected = bool(
+            self.gate1 and self.gate2 and self.gate3 and self.gate4 and self.gate5 and self.gate6
+        )
+        if self.all_passed is not expected:
+            raise ValueError(
+                f"gates.all_passed ({self.all_passed}) must equal logical AND of gate1..gate6 "
+                f"({expected})"
+            )
+        return self
+
+
+class DecimalRiskInvariantsV2(BaseModel):
+    """Exact Decimal-string risk invariants matching immutable src/tier0_sota/risk.py."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    stop_distance_unit: Literal["USD_PER_SHARE"] = "USD_PER_SHARE"
+    stop_frac: str
+    max_session_drawdown_pct: str
+    protective_exit_rate_reserve_pct: str = "0.1000"
+
+    @field_validator(
+        "stop_frac",
+        "max_session_drawdown_pct",
+        "protective_exit_rate_reserve_pct",
+        mode="before",
+    )
+    @classmethod
+    def _val_dec(cls, v: Any) -> str:
+        return _require_decimal_str(v, field_name="risk_invariant_decimal")
+
+    @model_validator(mode="after")
+    def _validate_risk_bounds(self) -> DecimalRiskInvariantsV2:
+        sf = Decimal(self.stop_frac)
+        dd = Decimal(self.max_session_drawdown_pct)
+        res = Decimal(self.protective_exit_rate_reserve_pct)
+        if not (Decimal("0") < sf <= Decimal("0.02")):
+            raise ValueError(f"stop_frac must satisfy 0 < stop_frac <= 0.02, got {sf}")
+        if dd > Decimal("0"):
+            raise ValueError(f"max_session_drawdown_pct must be <= 0, got {dd}")
+        if res < Decimal("0.10"):
+            raise ValueError(f"protective_exit_rate_reserve_pct must be >= 0.10, got {res}")
+        return self
+
+
+class StressRegimesV2(BaseModel):
+    """Macro stress regime block (UNAVAILABLE_NO_FIT_VINTAGE allowed until FIT vintage exists)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["AVAILABLE", "UNAVAILABLE_NO_FIT_VINTAGE"]
+    vixcls_vintage: str | None = None
+    baml_hy_oas_vintage: str | None = None
+    regimes: dict[str, Any] = Field(default_factory=dict)
+
+
+class EmpiricalBayesCalibrationV2(BaseModel):
+    """Empirical-Bayes scarcity shrinkage calibration metadata (ADR-0041)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    k_prior: PosInt = 15
+    min_events: PosInt = 8
+    thin_history_max_scale: str = "0.50"
+    applied: StrictBool = True
+
+    @field_validator("thin_history_max_scale", mode="before")
+    @classmethod
+    def _val_scale(cls, v: Any) -> str:
+        val = _require_decimal_str(v, field_name="thin_history_max_scale")
+        dec = Decimal(val)
+        if not (Decimal("0") < dec <= Decimal("1")):
+            raise ValueError(f"thin_history_max_scale must be in (0, 1], got {dec}")
+        return val
+
+
+class MapieShadowBlockV2(BaseModel):
+    """Conformal prediction shift-monitoring block (mapie 1.6.0 SHADOW_ONLY)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    engine: Literal["mapie"] = "mapie"
+    version: str = Field(default="1.6.0", min_length=1)
+    mode: Literal["SHADOW_ONLY"] = "SHADOW_ONLY"
+    harmful_shift_detected: StrictBool
+    coverage_target: float | None = None
+    empirical_coverage: float | None = None
+
+    @field_validator("coverage_target", "empirical_coverage", mode="before")
+    @classmethod
+    def _val_cov(cls, v: Any) -> float | None:
+        return _require_finite_float(v, field_name="coverage", allow_none=True, ge=0.0, le=1.0)
+
+
+class LegEvaluationV2(BaseModel):
+    """Single directional leg entry (LONG, SHORT, or COMBINED) inside legs.<kind>.<direction>."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    definition_id: str = Field(min_length=1)
+    source_sha256: str
+    params_sha256: str
+    truth_definition_id: str | None = None
+    timeframes: list[str] = Field(min_length=1)
+    bar_source: str = Field(min_length=1)
+    all_triggers_scored: StrictBool
+    by_trigger_timeframe: dict[str, NonNegInt]
+    causality_counts: CausalityCountsV2
+    gate1_wrapper: Gate1WrapperV2
+    l1: L1QueueMarkoutV2 | None
+    cpcv: CpcvSpecV2
+    falsification_1x: FalsificationCostBlockV2
+    falsification_2x: FalsificationCostBlockV2
+    gates: SixGateBooleansV2
+    risk_invariants: DecimalRiskInvariantsV2
+    early_entry_control: dict[str, Any] | None = None
+    stress_regimes: StressRegimesV2
+    eb_calibration: EmpiricalBayesCalibrationV2
+    shadow: MapieShadowBlockV2
+    promotion_eligible: StrictBool
+
+    @field_validator("source_sha256", "params_sha256", mode="before")
+    @classmethod
+    def _val_hashes(cls, v: Any) -> str:
+        return _require_sha256_hex_strict(v, field_name="leg_sha256")
+
+    @model_validator(mode="after")
+    def _validate_leg_invariants(self) -> LegEvaluationV2:
+        if any(not isinstance(tf, str) or not tf for tf in self.timeframes):
+            raise ValueError("timeframes must contain non-empty strings")
+        l1_valid = bool(
+            self.l1 is not None
+            and self.l1.passive_order_submitted is True
+            and self.l1.passive_fills > 0
+            and self.l1.passive_fills >= self.gate1_wrapper.min_l1_fills
+            and self.l1.markout_bps is not None
+            and math.isfinite(self.l1.markout_bps)
+            and self.l1.markout_bps >= self.gate1_wrapper.markout_floor_bps
+        )
+        if self.l1 is None and self.gate1_wrapper.passive_fills != 0:
+            raise ValueError("gate1_wrapper.passive_fills must be 0 when l1 is None")
+        if self.l1 is not None and self.gate1_wrapper.passive_fills != self.l1.passive_fills:
+            raise ValueError("gate1_wrapper.passive_fills must match l1.passive_fills")
+        if not l1_valid and (self.gate1_wrapper.passed or self.gates.gate1):
+            raise ValueError(
+                "Fail-closed Gate 1 violation: absent or invalid L1 cannot pass Gate 1"
+            )
+        if self.gates.gate1 is not self.gate1_wrapper.passed:
+            raise ValueError("gates.gate1 must match gate1_wrapper.passed")
+        if self.shadow.harmful_shift_detected and self.promotion_eligible:
+            raise ValueError(
+                "Fail-closed shadow invariant: harmful_shift_detected=True blocks promotion"
+            )
+        if self.causality_counts.total_violations > 0 and self.promotion_eligible:
+            raise ValueError("Fail-closed PIT invariant: causality violations > 0 blocks promotion")
+        if not self.gates.all_passed and self.promotion_eligible:
+            raise ValueError("Fail-closed 6-gate invariant: all_passed=False blocks promotion")
+        return self
+
+
+class LegKindMatrixV2(BaseModel):
+    """Per-kind directional matrix requiring independent LONG, SHORT, and COMBINED legs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    LONG: LegEvaluationV2
+    SHORT: LegEvaluationV2
+    COMBINED: LegEvaluationV2
+
+
+class UnifiedSotaBacktestManifestV2(BaseModel):
+    """Canonical `tier0.unified-sota-backtest-manifest.v2` fail-closed manifest contract."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["tier0.unified-sota-backtest-manifest.v2"] = (
+        UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA
+    )
+    # All 9 BacktestRunManifestV1 provenance field names reused verbatim (zero aliases):
+    study_id: str = Field(min_length=1)
+    git_commit: str
+    risk_kernel_sha256: str
+    prereg_sha256: str | None = None
+    dataset_digest: str = Field(min_length=16)
+    catalog_snapshot_sha256: str | None = None
+    cost_table_sha256: str
+    split_config: SplitConfigV1
+    n_trials_cumulative: NonNegInt
+
+    # Required top-level PIT & provenance fields:
+    window: Literal["FIT", "HOLDOUT"]
+    synthetic: StrictBool
+    promotion_eligible: StrictBool
+    run_seq: PosInt
+    generated_at_ns: PosInt
+    producer_id: str = Field(min_length=1)
+    universe_sha256: str
+    universe_selected_at_ns: PosInt
+    parent_manifest_sha256: str | None = None
+    fit_start_ns: NonNegInt
+    fit_end_ns: NonNegInt
+    holdout_start_ns: NonNegInt
+    holdout_end_ns: NonNegInt
+    wall_ns: PosInt
+    max_input_ts_ns: NonNegInt
+    max_label_end_ns: NonNegInt
+    mtf_asof_lag_ns: NonNegInt
+    holdout_rows_accessed: NonNegInt
+    post_wall_rows_accessed: Literal[0] = 0
+    live_execution_enabled: Literal[False] = False
+    offline_attestation: OfflineAttestationV2
+    thresholds: ManifestV2Thresholds
+    joint_spa: JointSpaV2
+    legs: dict[str, LegKindMatrixV2]
+    manifest_sha256: str
+
+    # Optional Dagster control-plane companion sections (backward-compatible with live/performance):
+    generated_at_utc: str | None = None
+    prewall_cutoff_iso: str | None = None
+    zero_custom_html_js: StrictBool | None = None
+    zero_crypto: StrictBool | None = None
+    paper_only: StrictBool | None = None
+    risk_kernel_sha256_match: StrictBool | None = None
+    conviction_leverage_dossier: dict[str, Any] | None = None
+    nautilus_v2: dict[str, Any] | None = None
+    quantconnect_lean: dict[str, Any] | None = None
+    tradingview_official_v4: dict[str, Any] | None = None
+    upstream_control_planes: dict[str, Any] | None = None
+
+    @field_validator("git_commit", mode="before")
+    @classmethod
+    def _val_git_commit(cls, v: Any) -> str:
+        return _require_sha1_hex(v, field_name="git_commit")
+
+    @field_validator(
+        "risk_kernel_sha256",
+        "cost_table_sha256",
+        "universe_sha256",
+        "manifest_sha256",
+        mode="before",
+    )
+    @classmethod
+    def _val_required_sha256(cls, v: Any) -> str:
+        return _require_sha256_hex_strict(v, field_name="required_sha256")
+
+    @field_validator(
+        "prereg_sha256",
+        "catalog_snapshot_sha256",
+        "parent_manifest_sha256",
+        mode="before",
+    )
+    @classmethod
+    def _val_optional_sha256(cls, v: Any) -> str | None:
+        return _require_sha256_hex(v, field_name="optional_sha256", allow_none=True)
+
+    @model_validator(mode="after")
+    def _validate_manifest_invariants(self) -> UnifiedSotaBacktestManifestV2:
+        if self.wall_ns > PREWALL_WALL_UTC_NS:
+            raise ValueError(
+                f"wall_ns ({self.wall_ns}) exceeds pre-wall cutoff ({PREWALL_WALL_UTC_NS})"
+            )
+        if not (
+            self.fit_start_ns
+            <= self.fit_end_ns
+            <= self.holdout_start_ns
+            <= self.holdout_end_ns
+            <= self.wall_ns
+        ):
+            raise ValueError(
+                "Invalid integer-ns bounds ordering: expected "
+                "fit_start_ns <= fit_end_ns <= holdout_start_ns <= holdout_end_ns <= wall_ns"
+            )
+        if self.universe_selected_at_ns > self.wall_ns:
+            raise ValueError("universe_selected_at_ns exceeds wall_ns")
+        if self.max_input_ts_ns > self.wall_ns or self.max_label_end_ns > self.wall_ns:
+            raise ValueError("max_input_ts_ns and max_label_end_ns must be <= wall_ns")
+
+        if self.window == "FIT":
+            if self.holdout_rows_accessed != 0:
+                raise ValueError(
+                    f"FIT window forbids holdout access (holdout_rows_accessed="
+                    f"{self.holdout_rows_accessed})"
+                )
+            if self.max_input_ts_ns > self.fit_end_ns or self.max_label_end_ns > self.fit_end_ns:
+                raise ValueError(
+                    "FIT window requires max_input_ts_ns <= fit_end_ns and "
+                    "max_label_end_ns <= fit_end_ns"
+                )
+        elif self.parent_manifest_sha256 is None:
+            raise ValueError("HOLDOUT window requires non-null parent_manifest_sha256")
+
+        if not self.synthetic and self.prereg_sha256 is None:
+            raise ValueError("Admitted non-synthetic runs require non-null prereg_sha256")
+        if self.synthetic and self.promotion_eligible:
+            raise ValueError("Synthetic runs cannot be promotion_eligible")
+
+        any_harmful_shift = False
+        any_causality_violation = False
+        any_kind_fully_promoted = False
+        for matrix in self.legs.values():
+            leg_entries = (matrix.LONG, matrix.SHORT, matrix.COMBINED)
+            if any(leg.shadow.harmful_shift_detected for leg in leg_entries):
+                any_harmful_shift = True
+            if any(leg.causality_counts.total_violations > 0 for leg in leg_entries):
+                any_causality_violation = True
+            if all(leg.promotion_eligible for leg in leg_entries):
+                any_kind_fully_promoted = True
+
+        if any_harmful_shift and self.promotion_eligible:
+            raise ValueError(
+                "Fail-closed shadow invariant: harmful_shift_detected=True in any leg blocks "
+                "manifest promotion_eligible"
+            )
+        if any_causality_violation and self.promotion_eligible:
+            raise ValueError(
+                "Fail-closed PIT invariant: causality violation in any leg blocks "
+                "manifest promotion_eligible"
+            )
+        if self.promotion_eligible:
+            if self.risk_kernel_sha256 != EXPECTED_RISK_SHA256:
+                raise ValueError("promotion_eligible=True requires immutable risk_kernel_sha256")
+            if self.prereg_sha256 is None:
+                raise ValueError("promotion_eligible=True requires non-null prereg_sha256")
+            if not self.legs or not any_kind_fully_promoted:
+                raise ValueError(
+                    "promotion_eligible=True requires at least one leg kind with LONG, SHORT, "
+                    "and COMBINED all promotion_eligible=True"
+                )
+        return self
+
+
+def load_unified_sota_backtest_manifest_v2_schema() -> dict[str, Any]:
+    """Load the canonical `schemas/unified_sota_backtest_manifest.v2.schema.json` document."""
+    return dict(json.loads(UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA_PATH.read_text("utf-8")))
+
+
+def compute_unified_manifest_v2_sha256(payload: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 over a v2 manifest payload with `manifest_sha256` omitted."""
+    body = {str(k): v for k, v in payload.items() if str(k) != "manifest_sha256"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def validate_unified_sota_backtest_manifest_v2(
+    payload: Mapping[str, Any],
+    *,
+    verify_manifest_sha256: bool = True,
+) -> UnifiedSotaBacktestManifestV2:
+    """Validate a `tier0.unified-sota-backtest-manifest.v2` mapping fail-closed."""
+    model = UnifiedSotaBacktestManifestV2.model_validate(payload)
+    if verify_manifest_sha256:
+        dumped = model.model_dump(mode="json", by_alias=True)
+        expected_sha = compute_unified_manifest_v2_sha256(dumped)
+        if model.manifest_sha256 != expected_sha:
+            raise ValueError(
+                f"manifest_sha256 mismatch: expected {expected_sha}, got {model.manifest_sha256}"
+            )
+    return model
+
+
+def build_unified_sota_backtest_manifest_v2(
+    payload: Mapping[str, Any],
+    *,
+    output_path: Path | None = None,
+    sort_keys: bool = False,
+) -> dict[str, Any]:
+    """Build, seal (`manifest_sha256`), fail-closed validate, and optionally write a v2 manifest."""
+    working = dict(payload)
+    working.setdefault("schema_version", UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA)
+    working["manifest_sha256"] = "0" * 64
+    prelim = UnifiedSotaBacktestManifestV2.model_validate(working)
+    dumped = prelim.model_dump(mode="json", by_alias=True)
+    dumped["manifest_sha256"] = compute_unified_manifest_v2_sha256(dumped)
+    validate_unified_sota_backtest_manifest_v2(dumped, verify_manifest_sha256=True)
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(out.suffix + ".tmp")
+        tmp.write_text(
+            json.dumps(dumped, indent=2, sort_keys=sort_keys, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, out)
+    return dumped

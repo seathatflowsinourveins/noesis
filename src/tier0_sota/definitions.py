@@ -1326,7 +1326,9 @@ def _dossier_verdict(dossier: dict[str, Any]) -> str | None:
 )
 def unified_sota_backtest_manifest() -> dict[str, object]:
     """Emit unified upstream-native pre-wall backtest manifest across Nautilus, QC LEAN & TV."""
-    from tier0_sota.discovery import DISCOVERY_WALL_ISO
+    from tier0_sota import provenance as prov
+    from tier0_sota import research as res
+    from tier0_sota.discovery import DISCOVERY_WALL_ISO, DISCOVERY_WALL_UTC_NS
     from tier0_sota.live.merit import CONVICTION_DOSSIER_FILE
 
     data_root = _resolve_data_root()
@@ -1379,16 +1381,106 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
     risk_match = bool(isinstance(risk_rep, dict) and risk_rep.get("sha256_match") is True)
 
     mlflow_uri = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
-    payload: dict[str, Any] = _sanitize_no_home_leaks(
+    offline = os.environ.get("TIER0_DAGSTER_OFFLINE", "0").strip() == "1"
+    now_utc = datetime.now(UTC)
+    generated_at_ns = int(now_utc.timestamp() * 1_000_000_000)
+    fit_start_ns = int(datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC).timestamp()) * 1_000_000_000
+    fit_end_ns = (
+        int(datetime(2026, 10, 1, 23, 59, 59, tzinfo=UTC).timestamp()) * 1_000_000_000 + 999_999_999
+    )
+    holdout_start_ns = int(datetime(2026, 10, 2, 0, 0, 0, tzinfo=UTC).timestamp()) * 1_000_000_000
+    holdout_end_ns = int(DISCOVERY_WALL_UTC_NS)
+    git_commit, _ = prov.detect_git_provenance()
+    n_trials_cumulative = prov.read_trial_ledger_cumulative_k(
+        manifests_dir / prov.DEFAULT_TRIAL_LEDGER_FILENAME,
+        floor_k=0,
+    )
+    study_id_raw = sim_cov.get("compounding_run_id")
+    study_id = (
+        str(study_id_raw).strip()
+        if isinstance(study_id_raw, str) and study_id_raw.strip()
+        else "dagster_unified_sota_backtest"
+    )
+    dataset_digest = prov.compute_dataset_digest(
+        metadata={
+            "study_id": study_id,
+            "hypotheses": list(hypotheses.keys()),
+            "sim_cov_present": bool(sim_cov),
+            "tv_v4_present": bool(tv_v4),
+            "conviction_present": bool(conviction),
+            "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
+        },
+        extra_parts=(prov.UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA,),
+    )
+    cost_table_sha256 = prov.compute_cost_table_sha256(
+        {"cost_1x_bps_per_side": "4.00", "cost_2x_bps_per_side": "8.00"}
+    )
+    universe_sha256 = prov.compute_canonical_sha256(
         {
-            "schema_version": "tier0.unified-sota-backtest-manifest.v1",
-            "generated_at_utc": datetime.now(UTC).isoformat(),
+            "hypotheses": sorted(hypotheses.keys()),
+            "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
+        }
+    )
+    raw_payload: dict[str, Any] = _sanitize_no_home_leaks(
+        {
+            "schema_version": prov.UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA,
+            "study_id": study_id,
+            "git_commit": git_commit,
+            "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+            "prereg_sha256": None,
+            "dataset_digest": dataset_digest,
+            "catalog_snapshot_sha256": None,
+            "cost_table_sha256": cost_table_sha256,
+            "split_config": prov.SplitConfigV1(
+                prewall_cutoff=DISCOVERY_WALL_ISO,
+                cpcv_n_folds=res.CPCV_N_FOLDS,
+                cpcv_n_test_folds=res.CPCV_N_TEST_FOLDS,
+                cpcv_oos_paths=21,
+                cpcv_min_samples=res.cpcv_min_samples(),
+                tuning_window="2024-01-01..2026-10-01",
+                holdout_window="2026-10-02..2026-10-15",
+            ).model_dump(mode="json"),
+            "n_trials_cumulative": int(n_trials_cumulative),
+            "window": "FIT",
+            "synthetic": True,
+            "promotion_eligible": False,
+            "run_seq": 1,
+            "generated_at_ns": generated_at_ns,
+            "producer_id": "dagster:tier0_sota.definitions.unified_sota_backtest_manifest",
+            "universe_sha256": universe_sha256,
+            "universe_selected_at_ns": fit_end_ns,
+            "parent_manifest_sha256": None,
+            "fit_start_ns": fit_start_ns,
+            "fit_end_ns": fit_end_ns,
+            "holdout_start_ns": holdout_start_ns,
+            "holdout_end_ns": holdout_end_ns,
+            "wall_ns": holdout_end_ns,
+            "max_input_ts_ns": fit_end_ns,
+            "max_label_end_ns": fit_end_ns,
+            "mtf_asof_lag_ns": 60_000_000_000,
+            "holdout_rows_accessed": 0,
+            "post_wall_rows_accessed": 0,
+            "live_execution_enabled": False,
+            "offline_attestation": {
+                "mlflow_endpoint_contacted": False,
+                "xerj_endpoint_contacted": False,
+                "network_isolated": bool(offline),
+            },
+            "thresholds": prov.ManifestV2Thresholds(
+                gate1_min_l1_fills=res.MIN_CPCV_SAMPLES,
+                cpcv_min_samples=res.cpcv_min_samples(),
+                hlz_t_hurdle=round(res.hlz_t_hurdle(max(1, n_trials_cumulative)), 6),
+            ).model_dump(mode="json"),
+            "joint_spa": prov.JointSpaV2(
+                cost_1x=prov.JointSpaBlockV2(),
+                cost_2x=prov.JointSpaBlockV2(),
+            ).model_dump(mode="json", by_alias=True),
+            "legs": {},
+            "generated_at_utc": now_utc.isoformat(),
             "zero_custom_html_js": True,
             "zero_crypto": True,
             "paper_only": True,
-            "live_execution_enabled": False,
             "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
-            "risk_kernel_sha256": EXPECTED_RISK_SHA256,
             "risk_kernel_sha256_match": risk_match,
             "conviction_leverage_dossier": {
                 "present": bool(conviction),
@@ -1432,12 +1524,16 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
     )
 
     out_path = manifests_dir / "unified_sota_backtest_manifest.json"
-    _write_json_atomic(out_path, payload, sort_keys=False)  # retain numeric hypothesis order
+    # Validate fail-closed & seal manifest_sha256 atomically before emission; retain numeric order.
+    payload = prov.build_unified_sota_backtest_manifest_v2(
+        raw_payload,
+        output_path=out_path,
+        sort_keys=False,
+    )
 
     mlflow_logged = False
     mlflow_run_id: str | None = None
     mlflow_error: str | None = None
-    offline = os.environ.get("TIER0_DAGSTER_OFFLINE", "0").strip() == "1"
     if not offline:
         try:
             import mlflow
@@ -1448,13 +1544,14 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
                 mlflow_run_id = str(active_run.info.run_id)
                 mlflow.set_tags(
                     {
-                        "schema_version": "tier0.unified-sota-backtest-manifest.v1",
+                        "schema_version": prov.UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA,
                         "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
                         "zero_crypto": "true",
                         "zero_custom_html_js": "true",
                         "paper_only": "true",
                         "live_execution_enabled": "false",
                         "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+                        "manifest_sha256": str(payload["manifest_sha256"]),
                     }
                 )
                 emp_bt = (payload.get("nautilus_v2") or {}).get("empirical_backtest") or {}
@@ -1485,6 +1582,7 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
 
     return {
         "schema_version": payload["schema_version"],
+        "manifest_sha256": payload["manifest_sha256"],
         "manifest_path": str(out_path),
         "generated_at_utc": payload["generated_at_utc"],
         "risk_kernel_sha256_match": payload["risk_kernel_sha256_match"],

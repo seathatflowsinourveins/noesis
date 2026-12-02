@@ -1,0 +1,949 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://noesis.tier0-sota.local/schemas/unified_sota_backtest_manifest.v2.schema.json",
+  "title": "Tier-0 Unified SOTA Backtest Manifest v2",
+  "description": "Canonical versioned pre-wall (<= 2026-10-15) unified backtest manifest schema aligned with COMPOUNDING-LAB Item #162 and FABLE 5a30db1f. Reuses all 9 BacktestRunManifestV1 provenance names verbatim and enforces fail-closed PIT, Gate-1 L1, 8/3 CPCV (21 paths, 48-sample floor), 6-gate both-leg statistical falsification, joint multi-model SPA (arch stationary-bootstrap kernel LRV distinct from Gate-6 Newey-West HAC), exact Decimal risk/cost strings, and mapie SHADOW_ONLY shift gating.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "study_id",
+    "git_commit",
+    "risk_kernel_sha256",
+    "prereg_sha256",
+    "dataset_digest",
+    "catalog_snapshot_sha256",
+    "cost_table_sha256",
+    "split_config",
+    "n_trials_cumulative",
+    "window",
+    "synthetic",
+    "promotion_eligible",
+    "run_seq",
+    "generated_at_ns",
+    "producer_id",
+    "universe_sha256",
+    "universe_selected_at_ns",
+    "parent_manifest_sha256",
+    "fit_start_ns",
+    "fit_end_ns",
+    "holdout_start_ns",
+    "holdout_end_ns",
+    "wall_ns",
+    "max_input_ts_ns",
+    "max_label_end_ns",
+    "mtf_asof_lag_ns",
+    "holdout_rows_accessed",
+    "post_wall_rows_accessed",
+    "live_execution_enabled",
+    "offline_attestation",
+    "thresholds",
+    "joint_spa",
+    "legs",
+    "manifest_sha256"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "tier0.unified-sota-backtest-manifest.v2"
+    },
+    "study_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "git_commit": {
+      "$ref": "#/$defs/sha1_hex"
+    },
+    "risk_kernel_sha256": {
+      "$ref": "#/$defs/sha256_hex"
+    },
+    "prereg_sha256": {
+      "oneOf": [
+        { "$ref": "#/$defs/sha256_hex" },
+        { "type": "null" }
+      ]
+    },
+    "dataset_digest": {
+      "type": "string",
+      "minLength": 16
+    },
+    "catalog_snapshot_sha256": {
+      "oneOf": [
+        { "$ref": "#/$defs/sha256_hex" },
+        { "type": "null" }
+      ]
+    },
+    "cost_table_sha256": {
+      "$ref": "#/$defs/sha256_hex"
+    },
+    "split_config": {
+      "$ref": "#/$defs/split_config"
+    },
+    "n_trials_cumulative": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "window": {
+      "type": "string",
+      "enum": ["FIT", "HOLDOUT"]
+    },
+    "synthetic": {
+      "type": "boolean"
+    },
+    "promotion_eligible": {
+      "type": "boolean"
+    },
+    "run_seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "generated_at_ns": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "producer_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "universe_sha256": {
+      "$ref": "#/$defs/sha256_hex"
+    },
+    "universe_selected_at_ns": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1792108799999999999
+    },
+    "parent_manifest_sha256": {
+      "oneOf": [
+        { "$ref": "#/$defs/sha256_hex" },
+        { "type": "null" }
+      ]
+    },
+    "fit_start_ns": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1792108799999999999
+    },
+    "fit_end_ns": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1792108799999999999
+    },
+    "holdout_start_ns": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1792108799999999999
+    },
+    "holdout_end_ns": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1792108799999999999
+    },
+    "wall_ns": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1792108799999999999
+    },
+    "max_input_ts_ns": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1792108799999999999
+    },
+    "max_label_end_ns": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1792108799999999999
+    },
+    "mtf_asof_lag_ns": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "holdout_rows_accessed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "post_wall_rows_accessed": {
+      "const": 0
+    },
+    "live_execution_enabled": {
+      "const": false
+    },
+    "offline_attestation": {
+      "$ref": "#/$defs/offline_attestation"
+    },
+    "thresholds": {
+      "$ref": "#/$defs/thresholds"
+    },
+    "joint_spa": {
+      "$ref": "#/$defs/joint_spa"
+    },
+    "legs": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/leg_kind_matrix"
+      }
+    },
+    "manifest_sha256": {
+      "$ref": "#/$defs/sha256_hex"
+    },
+    "generated_at_utc": {
+      "type": ["string", "null"]
+    },
+    "prewall_cutoff_iso": {
+      "type": ["string", "null"]
+    },
+    "zero_custom_html_js": {
+      "type": ["boolean", "null"]
+    },
+    "zero_crypto": {
+      "type": ["boolean", "null"]
+    },
+    "paper_only": {
+      "type": ["boolean", "null"]
+    },
+    "risk_kernel_sha256_match": {
+      "type": ["boolean", "null"]
+    },
+    "conviction_leverage_dossier": {
+      "type": ["object", "null"]
+    },
+    "nautilus_v2": {
+      "type": ["object", "null"]
+    },
+    "quantconnect_lean": {
+      "type": ["object", "null"]
+    },
+    "tradingview_official_v4": {
+      "type": ["object", "null"]
+    },
+    "upstream_control_planes": {
+      "type": ["object", "null"]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "window": { "const": "FIT" } },
+        "required": ["window"]
+      },
+      "then": {
+        "properties": {
+          "holdout_rows_accessed": { "const": 0 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "window": { "const": "HOLDOUT" } },
+        "required": ["window"]
+      },
+      "then": {
+        "properties": {
+          "parent_manifest_sha256": { "$ref": "#/$defs/sha256_hex" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "synthetic": { "const": false } },
+        "required": ["synthetic"]
+      },
+      "then": {
+        "properties": {
+          "prereg_sha256": { "$ref": "#/$defs/sha256_hex" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "synthetic": { "const": true } },
+        "required": ["synthetic"]
+      },
+      "then": {
+        "properties": {
+          "promotion_eligible": { "const": false }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "promotion_eligible": { "const": true } },
+        "required": ["promotion_eligible"]
+      },
+      "then": {
+        "properties": {
+          "synthetic": { "const": false },
+          "prereg_sha256": { "$ref": "#/$defs/sha256_hex" },
+          "risk_kernel_sha256": {
+            "const": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+          },
+          "legs": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "LONG": {
+                  "properties": {
+                    "shadow": {
+                      "properties": { "harmful_shift_detected": { "const": false } }
+                    }
+                  }
+                },
+                "SHORT": {
+                  "properties": {
+                    "shadow": {
+                      "properties": { "harmful_shift_detected": { "const": false } }
+                    }
+                  }
+                },
+                "COMBINED": {
+                  "properties": {
+                    "shadow": {
+                      "properties": { "harmful_shift_detected": { "const": false } }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "sha1_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "sha256_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "decimal_str": {
+      "type": "string",
+      "pattern": "^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$"
+    },
+    "split_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "prewall_cutoff",
+        "cpcv_n_folds",
+        "cpcv_n_test_folds",
+        "cpcv_oos_paths",
+        "cpcv_min_samples"
+      ],
+      "properties": {
+        "prewall_cutoff": { "type": "string", "minLength": 10 },
+        "cpcv_n_folds": { "type": "integer", "minimum": 2 },
+        "cpcv_n_test_folds": { "type": "integer", "minimum": 1 },
+        "cpcv_oos_paths": { "type": "integer", "minimum": 1 },
+        "cpcv_min_samples": { "type": "integer", "minimum": 1 },
+        "tuning_window": { "type": ["string", "null"] },
+        "holdout_window": { "type": ["string", "null"] },
+        "purge_gap_trading_days": { "type": ["integer", "null"] }
+      }
+    },
+    "offline_attestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mlflow_endpoint_contacted",
+        "xerj_endpoint_contacted",
+        "network_isolated"
+      ],
+      "properties": {
+        "mlflow_endpoint_contacted": { "type": "boolean" },
+        "xerj_endpoint_contacted": { "type": "boolean" },
+        "network_isolated": { "type": "boolean" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "network_isolated": { "const": true } },
+            "required": ["network_isolated"]
+          },
+          "then": {
+            "properties": {
+              "mlflow_endpoint_contacted": { "const": false },
+              "xerj_endpoint_contacted": { "const": false }
+            }
+          }
+        }
+      ]
+    },
+    "thresholds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "gate1_min_l1_fills",
+        "gate1_markout_floor_bps",
+        "cpcv_min_samples",
+        "cpcv_min_oos_paths",
+        "dsr_min",
+        "pbo_max",
+        "spa_alpha",
+        "hlz_t_hurdle",
+        "max_stop_loss_pct",
+        "max_session_drawdown_pct"
+      ],
+      "properties": {
+        "gate1_min_l1_fills": { "type": "integer", "minimum": 1 },
+        "gate1_markout_floor_bps": { "type": "number" },
+        "cpcv_min_samples": { "type": "integer", "minimum": 16 },
+        "cpcv_min_oos_paths": { "type": "integer", "minimum": 16 },
+        "dsr_min": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "pbo_max": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "spa_alpha": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
+        "hlz_t_hurdle": { "type": "number", "exclusiveMinimum": 0.0 },
+        "max_stop_loss_pct": { "$ref": "#/$defs/decimal_str" },
+        "max_session_drawdown_pct": { "$ref": "#/$defs/decimal_str" }
+      }
+    },
+    "joint_spa_block": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Study-level Gate 5 Hansen Joint Multi-Model SPA using arch stationary-bootstrap kernel LRV (distinct from Gate 6 Newey-West HAC).",
+      "required": [
+        "spa_n_models",
+        "cell_ids",
+        "spa_panel_unit",
+        "spa_n_dates",
+        "spa_p_lower",
+        "spa_p_consistent",
+        "spa_p_upper",
+        "spa_variance_estimator",
+        "spa_bootstrap",
+        "spa_block_size",
+        "spa_reps",
+        "spa_seed",
+        "spa_studentize",
+        "spa_nested"
+      ],
+      "properties": {
+        "spa_n_models": { "type": "integer", "minimum": 0 },
+        "cell_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "spa_panel_unit": { "const": "ET_TRADE_DATE" },
+        "spa_n_dates": { "type": "integer", "minimum": 0 },
+        "spa_p_lower": {
+          "type": ["number", "null"],
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "spa_p_consistent": {
+          "type": ["number", "null"],
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "spa_p_upper": {
+          "type": ["number", "null"],
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "spa_variance_estimator": {
+          "const": "arch_kernel_lrv_stationary_bootstrap"
+        },
+        "spa_bootstrap": { "const": "stationary" },
+        "spa_block_size": { "const": 2 },
+        "spa_reps": { "const": 300 },
+        "spa_seed": { "const": 42 },
+        "spa_studentize": { "const": true },
+        "spa_nested": { "const": false }
+      }
+    },
+    "joint_spa": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["1x", "2x"],
+      "properties": {
+        "1x": { "$ref": "#/$defs/joint_spa_block" },
+        "2x": { "$ref": "#/$defs/joint_spa_block" }
+      }
+    },
+    "causality_counter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["eligible", "checked", "violations"],
+      "properties": {
+        "eligible": { "type": "integer", "minimum": 0 },
+        "checked": { "type": "integer", "minimum": 0 },
+        "violations": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "causality_counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bar_close", "finra_t1_lag", "sec_acceptance"],
+      "properties": {
+        "bar_close": { "$ref": "#/$defs/causality_counter" },
+        "finra_t1_lag": { "$ref": "#/$defs/causality_counter" },
+        "sec_acceptance": { "$ref": "#/$defs/causality_counter" }
+      }
+    },
+    "gate1_wrapper": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "passed",
+        "passive_fills",
+        "min_l1_fills",
+        "markout_floor_bps",
+        "fail_closed_reason"
+      ],
+      "properties": {
+        "passed": { "type": "boolean" },
+        "passive_fills": { "type": "integer", "minimum": 0 },
+        "min_l1_fills": { "type": "integer", "minimum": 1 },
+        "markout_floor_bps": { "type": "number" },
+        "fail_closed_reason": { "type": ["string", "null"] }
+      }
+    },
+    "l1_receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "engine",
+        "engine_version",
+        "queue_model",
+        "exchange_model",
+        "latency_model",
+        "passive_order_submitted",
+        "passive_fills",
+        "fill_rate",
+        "markout_bps",
+        "mean_markout_bps",
+        "median_markout_bps",
+        "coverage_ratio",
+        "events_replayed"
+      ],
+      "properties": {
+        "engine": { "type": "string", "minLength": 1 },
+        "engine_version": { "type": "string", "minLength": 1 },
+        "queue_model": { "type": "string", "minLength": 1 },
+        "exchange_model": { "type": "string", "minLength": 1 },
+        "latency_model": { "type": "string", "minLength": 1 },
+        "passive_order_submitted": { "type": "boolean" },
+        "passive_fills": { "type": "integer", "minimum": 0 },
+        "fill_rate": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "markout_bps": { "type": ["number", "null"] },
+        "mean_markout_bps": { "type": ["number", "null"] },
+        "median_markout_bps": { "type": ["number", "null"] },
+        "coverage_ratio": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "events_replayed": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "cpcv_block": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "n_groups",
+        "n_test_groups",
+        "n_oos_paths",
+        "purge_observations",
+        "embargo_observations",
+        "purge_min_ns",
+        "embargo_min_ns",
+        "label_horizon_ns",
+        "refit_per_fold",
+        "params_fitted",
+        "min_test_samples_observed",
+        "cpcv_min_samples",
+        "cpcv_min_samples_scope",
+        "observed_splits",
+        "observed_oos_paths"
+      ],
+      "properties": {
+        "n_groups": { "const": 8 },
+        "n_test_groups": { "const": 3 },
+        "n_oos_paths": { "const": 21 },
+        "purge_observations": { "const": 2 },
+        "embargo_observations": { "const": 2 },
+        "purge_min_ns": { "type": "integer", "minimum": 0 },
+        "embargo_min_ns": { "type": "integer", "minimum": 0 },
+        "label_horizon_ns": { "type": "integer", "minimum": 0 },
+        "refit_per_fold": { "type": "boolean" },
+        "params_fitted": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "min_test_samples_observed": { "type": "integer", "minimum": 0 },
+        "cpcv_min_samples": { "const": 48 },
+        "cpcv_min_samples_scope": { "const": "total_input_trades" },
+        "observed_splits": { "type": "integer", "minimum": 0 },
+        "observed_oos_paths": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "falsification_cost_block": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Per-leg 1x or 2x falsification block. Gate 5 uses arch stationary-bootstrap kernel LRV; Gate 6 uses statsmodels Newey-West HAC with explicit hac_lags.",
+      "required": [
+        "sharpe",
+        "sharpe_unit",
+        "n_obs",
+        "skew",
+        "kurtosis",
+        "dsr",
+        "dsr_trial_variance",
+        "dsr_trial_variance_source",
+        "sr_trials_std",
+        "min_trl",
+        "min_trl_unit",
+        "pbo",
+        "pbo_method",
+        "spa_p_consistent",
+        "spa_p_upper",
+        "spa_variance_estimator",
+        "spa_bootstrap",
+        "spa_block_size",
+        "spa_reps",
+        "spa_seed",
+        "hac_t",
+        "hac_lags",
+        "hlz_t_hurdle",
+        "cost_bps_per_side",
+        "cost_bps_round_trip",
+        "cost_table_source",
+        "borrow_cost_bps",
+        "locate_model",
+        "fill_assumption",
+        "halt_handling",
+        "gap_through_stop_handling"
+      ],
+      "properties": {
+        "sharpe": { "type": "number" },
+        "sharpe_unit": { "const": "PER_TRADE" },
+        "n_obs": { "type": "integer", "minimum": 0 },
+        "skew": { "type": ["number", "null"] },
+        "kurtosis": { "type": ["number", "null"] },
+        "dsr": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "dsr_trial_variance": { "type": "number", "exclusiveMinimum": 0.0 },
+        "dsr_trial_variance_source": { "type": "string", "minLength": 1 },
+        "sr_trials_std": { "type": "number", "minimum": 0.0 },
+        "min_trl": { "type": ["number", "null"], "minimum": 0.0 },
+        "min_trl_unit": { "const": "TRADE_OBSERVATIONS" },
+        "pbo": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+        "pbo_method": { "const": "cpcv_split_mean_return_rank_ml4t" },
+        "spa_p_consistent": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "spa_p_upper": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "spa_variance_estimator": {
+          "const": "arch_kernel_lrv_stationary_bootstrap"
+        },
+        "spa_bootstrap": { "const": "stationary" },
+        "spa_block_size": { "const": 2 },
+        "spa_reps": { "const": 300 },
+        "spa_seed": { "const": 42 },
+        "hac_t": { "type": "number" },
+        "hac_lags": { "type": "integer", "minimum": 1 },
+        "hlz_t_hurdle": { "type": "number", "exclusiveMinimum": 0.0 },
+        "cost_bps_per_side": { "$ref": "#/$defs/decimal_str" },
+        "cost_bps_round_trip": { "$ref": "#/$defs/decimal_str" },
+        "cost_table_source": { "type": "string", "minLength": 1 },
+        "borrow_cost_bps": { "const": null },
+        "locate_model": { "const": "UNMODELED" },
+        "fill_assumption": { "type": "string", "minLength": 1 },
+        "halt_handling": { "type": "string", "minLength": 1 },
+        "gap_through_stop_handling": { "type": "string", "minLength": 1 }
+      }
+    },
+    "six_gate_booleans": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["gate1", "gate2", "gate3", "gate4", "gate5", "gate6", "all_passed"],
+      "properties": {
+        "gate1": { "type": "boolean" },
+        "gate2": { "type": "boolean" },
+        "gate3": { "type": "boolean" },
+        "gate4": { "type": "boolean" },
+        "gate5": { "type": "boolean" },
+        "gate6": { "type": "boolean" },
+        "all_passed": { "type": "boolean" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "gate1": { "const": false } },
+            "required": ["gate1"]
+          },
+          "then": {
+            "properties": { "all_passed": { "const": false } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "all_passed": { "const": true } },
+            "required": ["all_passed"]
+          },
+          "then": {
+            "properties": {
+              "gate1": { "const": true },
+              "gate2": { "const": true },
+              "gate3": { "const": true },
+              "gate4": { "const": true },
+              "gate5": { "const": true },
+              "gate6": { "const": true }
+            }
+          }
+        }
+      ]
+    },
+    "risk_invariants": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stop_distance_unit",
+        "stop_frac",
+        "max_session_drawdown_pct",
+        "protective_exit_rate_reserve_pct"
+      ],
+      "properties": {
+        "stop_distance_unit": { "const": "USD_PER_SHARE" },
+        "stop_frac": { "$ref": "#/$defs/decimal_str" },
+        "max_session_drawdown_pct": { "$ref": "#/$defs/decimal_str" },
+        "protective_exit_rate_reserve_pct": { "$ref": "#/$defs/decimal_str" }
+      }
+    },
+    "stress_regimes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "vixcls_vintage", "baml_hy_oas_vintage", "regimes"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["AVAILABLE", "UNAVAILABLE_NO_FIT_VINTAGE"]
+        },
+        "vixcls_vintage": { "type": ["string", "null"] },
+        "baml_hy_oas_vintage": { "type": ["string", "null"] },
+        "regimes": { "type": "object" }
+      }
+    },
+    "eb_calibration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["k_prior", "min_events", "thin_history_max_scale", "applied"],
+      "properties": {
+        "k_prior": { "type": "integer", "minimum": 1 },
+        "min_events": { "type": "integer", "minimum": 1 },
+        "thin_history_max_scale": { "$ref": "#/$defs/decimal_str" },
+        "applied": { "type": "boolean" }
+      }
+    },
+    "mapie_shadow_block": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "engine",
+        "version",
+        "mode",
+        "harmful_shift_detected",
+        "coverage_target",
+        "empirical_coverage"
+      ],
+      "properties": {
+        "engine": { "const": "mapie" },
+        "version": { "type": "string", "minLength": 1 },
+        "mode": { "const": "SHADOW_ONLY" },
+        "harmful_shift_detected": { "type": "boolean" },
+        "coverage_target": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+        "empirical_coverage": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 }
+      }
+    },
+    "leg_evaluation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "definition_id",
+        "source_sha256",
+        "params_sha256",
+        "truth_definition_id",
+        "timeframes",
+        "bar_source",
+        "all_triggers_scored",
+        "by_trigger_timeframe",
+        "causality_counts",
+        "gate1_wrapper",
+        "l1",
+        "cpcv",
+        "falsification_1x",
+        "falsification_2x",
+        "gates",
+        "risk_invariants",
+        "early_entry_control",
+        "stress_regimes",
+        "eb_calibration",
+        "shadow",
+        "promotion_eligible"
+      ],
+      "properties": {
+        "definition_id": { "type": "string", "minLength": 1 },
+        "source_sha256": { "$ref": "#/$defs/sha256_hex" },
+        "params_sha256": { "$ref": "#/$defs/sha256_hex" },
+        "truth_definition_id": { "type": ["string", "null"] },
+        "timeframes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "bar_source": { "type": "string", "minLength": 1 },
+        "all_triggers_scored": { "type": "boolean" },
+        "by_trigger_timeframe": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        },
+        "causality_counts": { "$ref": "#/$defs/causality_counts" },
+        "gate1_wrapper": { "$ref": "#/$defs/gate1_wrapper" },
+        "l1": {
+          "oneOf": [
+            { "$ref": "#/$defs/l1_receipt" },
+            { "type": "null" }
+          ]
+        },
+        "cpcv": { "$ref": "#/$defs/cpcv_block" },
+        "falsification_1x": { "$ref": "#/$defs/falsification_cost_block" },
+        "falsification_2x": { "$ref": "#/$defs/falsification_cost_block" },
+        "gates": { "$ref": "#/$defs/six_gate_booleans" },
+        "risk_invariants": { "$ref": "#/$defs/risk_invariants" },
+        "early_entry_control": { "type": ["object", "null"] },
+        "stress_regimes": { "$ref": "#/$defs/stress_regimes" },
+        "eb_calibration": { "$ref": "#/$defs/eb_calibration" },
+        "shadow": { "$ref": "#/$defs/mapie_shadow_block" },
+        "promotion_eligible": { "type": "boolean" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "l1": { "type": "null" } },
+            "required": ["l1"]
+          },
+          "then": {
+            "properties": {
+              "gate1_wrapper": { "properties": { "passed": { "const": false } } },
+              "gates": {
+                "properties": {
+                  "gate1": { "const": false },
+                  "all_passed": { "const": false }
+                }
+              },
+              "promotion_eligible": { "const": false }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_wrapper": { "properties": { "passed": { "const": false } } }
+            }
+          },
+          "then": {
+            "properties": {
+              "gates": {
+                "properties": {
+                  "gate1": { "const": false },
+                  "all_passed": { "const": false }
+                }
+              },
+              "promotion_eligible": { "const": false }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gates": { "properties": { "all_passed": { "const": false } } }
+            }
+          },
+          "then": {
+            "properties": { "promotion_eligible": { "const": false } }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "l1": {
+                "type": "object",
+                "anyOf": [
+                  {
+                    "properties": { "passive_fills": { "maximum": 0 } },
+                    "required": ["passive_fills"]
+                  },
+                  {
+                    "properties": { "passive_order_submitted": { "const": false } },
+                    "required": ["passive_order_submitted"]
+                  },
+                  {
+                    "properties": { "markout_bps": { "type": "null" } },
+                    "required": ["markout_bps"]
+                  }
+                ]
+              }
+            },
+            "required": ["l1"]
+          },
+          "then": {
+            "properties": {
+              "gate1_wrapper": { "properties": { "passed": { "const": false } } },
+              "gates": {
+                "properties": {
+                  "gate1": { "const": false },
+                  "all_passed": { "const": false }
+                }
+              },
+              "promotion_eligible": { "const": false }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "causality_counts": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "bar_close": { "properties": { "violations": { "minimum": 1 } } }
+                    }
+                  },
+                  {
+                    "properties": {
+                      "finra_t1_lag": { "properties": { "violations": { "minimum": 1 } } }
+                    }
+                  },
+                  {
+                    "properties": {
+                      "sec_acceptance": { "properties": { "violations": { "minimum": 1 } } }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": { "promotion_eligible": { "const": false } }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "shadow": { "properties": { "harmful_shift_detected": { "const": true } } }
+            }
+          },
+          "then": {
+            "properties": { "promotion_eligible": { "const": false } }
+          }
+        }
+      ]
+    },
+    "leg_kind_matrix": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["LONG", "SHORT", "COMBINED"],
+      "properties": {
+        "LONG": { "$ref": "#/$defs/leg_evaluation" },
+        "SHORT": { "$ref": "#/$defs/leg_evaluation" },
+        "COMBINED": { "$ref": "#/$defs/leg_evaluation" }
+      }
+    }
+  }
+}

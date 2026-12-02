@@ -1,0 +1,869 @@
+"""PR 2 tests: Gate-1 fail-closed L1 enforcement, H110 gate-key alignment, and Manifest v2."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import jsonschema
+import numpy as np
+import polars as pl
+import pytest
+from pydantic import ValidationError
+from scripts.run_h110_prewall_study import _evaluate_leg_six_gates as h110_eval_leg_six_gates
+
+from tier0_sota import conviction as conv
+from tier0_sota import discovery as disc
+from tier0_sota import engine as eng
+from tier0_sota import provenance as prov
+from tier0_sota import research as res
+
+_ET_TZ = ZoneInfo("America/New_York")
+_FIT_START_NS = int(datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC).timestamp()) * 1_000_000_000
+_FIT_END_NS = (
+    int(datetime(2026, 10, 1, 23, 59, 59, tzinfo=UTC).timestamp()) * 1_000_000_000 + 999_999_999
+)
+_HOLDOUT_START_NS = int(datetime(2026, 10, 2, 0, 0, 0, tzinfo=UTC).timestamp()) * 1_000_000_000
+_WALL_NS = int(disc.DISCOVERY_WALL_UTC_NS)
+
+
+def _et_ns(day: str, hhmmss: str) -> int:
+    dt = datetime.fromisoformat(f"{day}T{hhmmss}").replace(tzinfo=_ET_TZ)
+    return int(dt.astimezone(UTC).timestamp() * 1_000_000_000)
+
+
+def _build_prewall_l1_frames(
+    *,
+    day: str = "2026-08-19",
+    side: str = "BUY",
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Build deterministic pre-wall L1 quote/trade frames yielding >= 16 Rust hftbacktest fills."""
+    base_ns = _et_ns(day, "09:30:00")
+    q_rows: list[dict[str, Any]] = []
+    t_rows: list[dict[str, Any]] = []
+    for i in range(420):
+        tns = base_ns + i * 100_000_000
+        if side == "BUY":
+            bp = 116.00 + (i // 40) * 0.01
+            ap = bp + 0.02
+        else:
+            bp = 120.00 - (i // 40) * 0.01
+            ap = bp + 0.02
+        q_rows.append({"t_ns": tns, "bp": bp, "bs": 500.0, "ap": ap, "as": 500.0})
+    for i in range(210):
+        tns = base_ns + (i * 2 + 1) * 100_000_000
+        if side == "BUY":
+            bp = 116.00 + ((i * 2) // 40) * 0.01
+            tpx = bp
+        else:
+            bp = 120.00 - ((i * 2) // 40) * 0.01
+            tpx = bp + 0.02
+        t_rows.append({"t_ns": tns, "p": tpx, "s": 1000.0})
+    return pl.DataFrame(q_rows), pl.DataFrame(t_rows)
+
+
+def _build_prewall_bars_df(symbol: str = "NVDA", n_bars: int = 40) -> pl.DataFrame:
+    t0 = _et_ns("2026-08-19", "09:35:00")
+    rows: list[dict[str, Any]] = []
+    px = 100.0
+    for i in range(n_bars):
+        t_ns = t0 + i * disc.BAR_DURATION_NS
+        step = 0.20 if i < n_bars // 2 else 0.10
+        o_px = px
+        c_px = px + step
+        rows.append(
+            {
+                "symbol": symbol,
+                "t_ns": t_ns,
+                "o": o_px,
+                "h": max(o_px, c_px) + 0.08,
+                "l": min(o_px, c_px) - 0.08,
+                "c": c_px,
+                "v": 50_000.0,
+            }
+        )
+        px = c_px
+    return pl.DataFrame(rows)
+
+
+def _strong_returns(seed: int, n: int = 64) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    return 0.012 + 0.0025 * rng.standard_normal(n)
+
+
+def _build_leg_v2(
+    *,
+    direction: str,
+    returns_1x: np.ndarray,
+    returns_2x: np.ndarray,
+    trial_returns: list[np.ndarray],
+    l1_rep: dict[str, Any] | None,
+    harmful_shift_detected: bool = False,
+    n_trials_total: int = 12,
+    cost_1x_per_side: str = "4.00",
+    cost_2x_per_side: str = "8.00",
+) -> dict[str, Any]:
+    f1 = res.falsify_trade_returns(
+        returns_1x, n_trials_total=n_trials_total, trial_returns=trial_returns
+    )
+    f2 = res.falsify_trade_returns(
+        returns_2x, n_trials_total=n_trials_total, trial_returns=trial_returns
+    )
+    g1_ok, g1_fills = res._evaluate_l1_gate1(l1_rep, min_l1_fills=res.MIN_CPCV_SAMPLES)
+    c1, c2 = f1["gate_checks"], f2["gate_checks"]
+    g2 = bool(c1["2_return_positive"] and c2["2_return_positive"])
+    g3 = bool(c1["3_cpcv_oos_positive"] and c2["3_cpcv_oos_positive"])
+    g4 = bool(c1["4_dsr_pbo_credible"] and c2["4_dsr_pbo_credible"])
+    g5 = bool(c1["5_hansen_spa_significant"] and c2["5_hansen_spa_significant"])
+    g6 = bool(c1["6_hac_t_stat_significant"] and c2["6_hac_t_stat_significant"])
+    all_passed = bool(g1_ok and g2 and g3 and g4 and g5 and g6)
+
+    def _fals_block(arr: np.ndarray, fdoc: dict[str, Any], cost_side: str) -> dict[str, Any]:
+        from scipy.stats import kurtosis, skew
+
+        n_obs = int(arr.size)
+        sd = float(np.std(arr, ddof=1)) if n_obs > 1 else 0.0
+        sr = float(np.mean(arr) / sd) if sd > 1e-12 else 0.0
+        nw = max(1, int(4 * (max(1, n_obs) / 100.0) ** (2.0 / 9.0)))
+        emp_var = res._compute_empirical_trial_sr_variance(trial_returns) or 0.25
+        rt_cost = f"{(Decimal(cost_side) * Decimal('2')):.2f}"
+        return {
+            "sharpe": round(sr, 6),
+            "sharpe_unit": "PER_TRADE",
+            "n_obs": n_obs,
+            "skew": round(float(skew(arr)), 6) if n_obs > 2 else None,
+            "kurtosis": round(float(kurtosis(arr)), 6) if n_obs > 3 else None,
+            "dsr": float(fdoc["dsr"]),
+            "dsr_trial_variance": round(float(emp_var), 6),
+            "dsr_trial_variance_source": "empirical_cross_sectional",
+            "sr_trials_std": round(math.sqrt(float(emp_var)), 6),
+            "min_trl": fdoc["min_trl"],
+            "min_trl_unit": "TRADE_OBSERVATIONS",
+            "pbo": fdoc["pbo"],
+            "pbo_method": "cpcv_split_mean_return_rank_ml4t",
+            "spa_p_consistent": float(fdoc["spa_p"]),
+            "spa_p_upper": float(fdoc["spa_p_upper"]),
+            "spa_variance_estimator": "arch_kernel_lrv_stationary_bootstrap",
+            "spa_bootstrap": "stationary",
+            "spa_block_size": 2,
+            "spa_reps": 300,
+            "spa_seed": 42,
+            "hac_t": float(fdoc["hac_t_raw"]),
+            "hac_lags": nw,
+            "hlz_t_hurdle": float(fdoc["hlz_t_hurdle_raw"]),
+            "cost_bps_per_side": cost_side,
+            "cost_bps_round_trip": rt_cost,
+            "cost_table_source": "alpaca_sip_prewall_cost_table_v2",
+            "borrow_cost_bps": None,
+            "locate_model": "UNMODELED",
+            "fill_assumption": "nautilus_v2_collared_limit_oto_plus_hftbacktest_l1_queue",
+            "halt_handling": "luld_freeze_cancel_open_entries",
+            "gap_through_stop_handling": "adverse_open_fill_with_2pct_decimal_cap",
+        }
+
+    l1_block: dict[str, Any] | None = None
+    if l1_rep is not None:
+        l1_block = {
+            "engine": "hftbacktest",
+            "engine_version": "2.4.4",
+            "queue_model": str(l1_rep.get("queue_model", "RiskAdverseQueueModel")),
+            "exchange_model": str(l1_rep.get("exchange_model", "PartialFillExchange")),
+            "latency_model": str(
+                l1_rep.get("latency_model", "IntpOrderLatency(100000ns/100000ns)")
+            ),
+            "passive_order_submitted": bool(l1_rep.get("passive_order_submitted", False)),
+            "passive_fills": int(l1_rep.get("passive_fills", 0)),
+            "fill_rate": float(l1_rep.get("fill_rate", 0.0)),
+            "markout_bps": (
+                float(l1_rep["markout_bps"])
+                if isinstance(l1_rep.get("markout_bps"), (int, float))
+                and math.isfinite(float(l1_rep["markout_bps"]))
+                else None
+            ),
+            "mean_markout_bps": (
+                float(l1_rep["mean_markout_bps"])
+                if isinstance(l1_rep.get("mean_markout_bps"), (int, float))
+                and math.isfinite(float(l1_rep["mean_markout_bps"]))
+                else None
+            ),
+            "median_markout_bps": (
+                float(l1_rep["median_markout_bps"])
+                if isinstance(l1_rep.get("median_markout_bps"), (int, float))
+                and math.isfinite(float(l1_rep["median_markout_bps"]))
+                else None
+            ),
+            "coverage_ratio": 1.0,
+            "events_replayed": int(l1_rep.get("events_replayed", 0)),
+        }
+
+    return {
+        "definition_id": f"h110_mtf_parity_{direction.lower()}_v2",
+        "source_sha256": prov.compute_canonical_sha256({"src": direction, "v": 2}),
+        "params_sha256": prov.compute_canonical_sha256({"params": direction, "v": 2}),
+        "truth_definition_id": "nautilus_v2_backtest_engine_parity",
+        "timeframes": ["1m", "5m", "15m", "1h", "1D"],
+        "bar_source": "alpaca_sip_prewall_1m",
+        "all_triggers_scored": True,
+        "by_trigger_timeframe": {"1m": int(returns_1x.size), "5m": int(returns_1x.size // 2)},
+        "causality_counts": {
+            "bar_close": {
+                "eligible": int(returns_1x.size),
+                "checked": int(returns_1x.size),
+                "violations": 0,
+            },
+            "finra_t1_lag": {
+                "eligible": int(returns_1x.size),
+                "checked": int(returns_1x.size),
+                "violations": 0,
+            },
+            "sec_acceptance": {"eligible": 12, "checked": 12, "violations": 0},
+        },
+        "gate1_wrapper": {
+            "passed": g1_ok,
+            "passive_fills": g1_fills,
+            "min_l1_fills": res.MIN_CPCV_SAMPLES,
+            "markout_floor_bps": -20.0,
+            "fail_closed_reason": None if g1_ok else "invalid_or_absent_l1",
+        },
+        "l1": l1_block,
+        "cpcv": {
+            "n_groups": 8,
+            "n_test_groups": 3,
+            "n_oos_paths": 21,
+            "purge_observations": 2,
+            "embargo_observations": 2,
+            "purge_min_ns": 120_000_000_000,
+            "embargo_min_ns": 120_000_000_000,
+            "label_horizon_ns": 900_000_000_000,
+            "refit_per_fold": False,
+            "params_fitted": [],
+            "min_test_samples_observed": 24,
+            "cpcv_min_samples": 48,
+            "cpcv_min_samples_scope": "total_input_trades",
+            "observed_splits": int(f1["cpcv_splits"]),
+            "observed_oos_paths": int(f1["cpcv_oos_paths"]),
+        },
+        "falsification_1x": _fals_block(returns_1x, f1, cost_1x_per_side),
+        "falsification_2x": _fals_block(returns_2x, f2, cost_2x_per_side),
+        "gates": {
+            "gate1": g1_ok,
+            "gate2": g2,
+            "gate3": g3,
+            "gate4": g4,
+            "gate5": g5,
+            "gate6": g6,
+            "all_passed": all_passed,
+        },
+        "risk_invariants": {
+            "stop_distance_unit": "USD_PER_SHARE",
+            "stop_frac": "0.0200",
+            "max_session_drawdown_pct": "-0.0150",
+            "protective_exit_rate_reserve_pct": "0.1000",
+        },
+        "early_entry_control": None,
+        "stress_regimes": {
+            "status": "UNAVAILABLE_NO_FIT_VINTAGE",
+            "vixcls_vintage": None,
+            "baml_hy_oas_vintage": None,
+            "regimes": {},
+        },
+        "eb_calibration": {
+            "k_prior": 15,
+            "min_events": 8,
+            "thin_history_max_scale": "0.50",
+            "applied": True,
+        },
+        "shadow": {
+            "engine": "mapie",
+            "version": "1.6.0",
+            "mode": "SHADOW_ONLY",
+            "harmful_shift_detected": harmful_shift_detected,
+            "coverage_target": 0.90,
+            "empirical_coverage": 0.91 if not harmful_shift_detected else 0.72,
+        },
+        "promotion_eligible": bool(all_passed and not harmful_shift_detected),
+    }
+
+
+def _build_full_manifest_v2_payload(
+    *,
+    window: str = "FIT",
+    synthetic: bool = False,
+    parent_manifest_sha256: str | None = None,
+    l1_buy: dict[str, Any] | None = None,
+    l1_sell: dict[str, Any] | None = None,
+    harmful_shift: bool = False,
+) -> dict[str, Any]:
+    long_1x = _strong_returns(101, 64)
+    short_1x = _strong_returns(202, 64)
+    comb_1x = np.concatenate([long_1x, short_1x])
+    long_2x = long_1x - 0.0004
+    short_2x = short_1x - 0.0004
+    comb_2x = comb_1x - 0.0004
+    rng = np.random.default_rng(303)
+    trials = [0.005 + 0.0025 * rng.standard_normal(64) for _ in range(8)]
+    trials[0] = long_1x.copy()
+    trials_comb = [np.concatenate([t, t]) for t in trials]
+
+    if l1_buy is None:
+        qb, tb = _build_prewall_l1_frames(side="BUY")
+        l1_buy = res.evaluate_hftbacktest_multi_order_markout(
+            quotes_df=qb, trades_df=tb, symbol="NVDA", side="BUY"
+        )
+    if l1_sell is None:
+        qs, ts = _build_prewall_l1_frames(side="SELL")
+        l1_sell = res.evaluate_hftbacktest_multi_order_markout(
+            quotes_df=qs, trades_df=ts, symbol="NVDA", side="SELL"
+        )
+
+    leg_long = _build_leg_v2(
+        direction="LONG",
+        returns_1x=long_1x,
+        returns_2x=long_2x,
+        trial_returns=trials,
+        l1_rep=l1_buy,
+        harmful_shift_detected=harmful_shift,
+    )
+    leg_short = _build_leg_v2(
+        direction="SHORT",
+        returns_1x=short_1x,
+        returns_2x=short_2x,
+        trial_returns=trials,
+        l1_rep=l1_sell,
+        harmful_shift_detected=False,
+    )
+    leg_comb = _build_leg_v2(
+        direction="COMBINED",
+        returns_1x=comb_1x,
+        returns_2x=comb_2x,
+        trial_returns=trials_comb,
+        l1_rep=l1_buy,
+        harmful_shift_detected=False,
+    )
+    can_promote = bool(
+        not synthetic
+        and not harmful_shift
+        and leg_long["promotion_eligible"]
+        and leg_short["promotion_eligible"]
+        and leg_comb["promotion_eligible"]
+    )
+    max_ts = _FIT_END_NS if window == "FIT" else _WALL_NS
+    return {
+        "schema_version": prov.UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA,
+        "study_id": "prewall_pr2_manifest_v2_verification",
+        "git_commit": "a" * 40,
+        "risk_kernel_sha256": prov.EXPECTED_RISK_SHA256,
+        "prereg_sha256": "b" * 64,
+        "dataset_digest": "c" * 64,
+        "catalog_snapshot_sha256": "d" * 64,
+        "cost_table_sha256": prov.compute_cost_table_sha256(
+            {"cost_1x_bps_per_side": "4.00", "cost_2x_bps_per_side": "8.00"}
+        ),
+        "split_config": {
+            "prewall_cutoff": "2026-10-15",
+            "cpcv_n_folds": 8,
+            "cpcv_n_test_folds": 3,
+            "cpcv_oos_paths": 21,
+            "cpcv_min_samples": 48,
+            "tuning_window": "2024-01-01..2026-10-01",
+            "holdout_window": "2026-10-02..2026-10-15",
+            "purge_gap_trading_days": 2,
+        },
+        "n_trials_cumulative": 12,
+        "window": window,
+        "synthetic": synthetic,
+        "promotion_eligible": can_promote,
+        "run_seq": 1 if window == "FIT" else 2,
+        "generated_at_ns": _WALL_NS,
+        "producer_id": "test:gate1_and_manifest_v2",
+        "universe_sha256": "e" * 64,
+        "universe_selected_at_ns": _FIT_END_NS,
+        "parent_manifest_sha256": parent_manifest_sha256,
+        "fit_start_ns": _FIT_START_NS,
+        "fit_end_ns": _FIT_END_NS,
+        "holdout_start_ns": _HOLDOUT_START_NS,
+        "holdout_end_ns": _WALL_NS,
+        "wall_ns": _WALL_NS,
+        "max_input_ts_ns": max_ts,
+        "max_label_end_ns": max_ts,
+        "mtf_asof_lag_ns": 60_000_000_000,
+        "holdout_rows_accessed": 0 if window == "FIT" else 128,
+        "post_wall_rows_accessed": 0,
+        "live_execution_enabled": False,
+        "offline_attestation": {
+            "mlflow_endpoint_contacted": False,
+            "xerj_endpoint_contacted": False,
+            "network_isolated": True,
+        },
+        "thresholds": {
+            "gate1_min_l1_fills": 16,
+            "gate1_markout_floor_bps": -20.0,
+            "cpcv_min_samples": 48,
+            "cpcv_min_oos_paths": 16,
+            "dsr_min": 0.95,
+            "pbo_max": 0.50,
+            "spa_alpha": 0.05,
+            "hlz_t_hurdle": round(res.hlz_t_hurdle(12), 6),
+            "max_stop_loss_pct": "0.0200",
+            "max_session_drawdown_pct": "-0.0150",
+        },
+        "joint_spa": {
+            "1x": {
+                "spa_n_models": 3,
+                "cell_ids": ["primary:LONG", "primary:SHORT", "primary:COMBINED"],
+                "spa_panel_unit": "ET_TRADE_DATE",
+                "spa_n_dates": 64,
+                "spa_p_lower": 0.0033,
+                "spa_p_consistent": 0.0067,
+                "spa_p_upper": 0.0100,
+                "spa_variance_estimator": "arch_kernel_lrv_stationary_bootstrap",
+                "spa_bootstrap": "stationary",
+                "spa_block_size": 2,
+                "spa_reps": 300,
+                "spa_seed": 42,
+                "spa_studentize": True,
+                "spa_nested": False,
+            },
+            "2x": {
+                "spa_n_models": 3,
+                "cell_ids": ["primary:LONG", "primary:SHORT", "primary:COMBINED"],
+                "spa_panel_unit": "ET_TRADE_DATE",
+                "spa_n_dates": 64,
+                "spa_p_lower": 0.0067,
+                "spa_p_consistent": 0.0100,
+                "spa_p_upper": 0.0133,
+                "spa_variance_estimator": "arch_kernel_lrv_stationary_bootstrap",
+                "spa_bootstrap": "stationary",
+                "spa_block_size": 2,
+                "spa_reps": 300,
+                "spa_seed": 42,
+                "spa_studentize": True,
+                "spa_nested": False,
+            },
+        },
+        "legs": {
+            "primary": {
+                "LONG": leg_long,
+                "SHORT": leg_short,
+                "COMBINED": leg_comb,
+            }
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_l1",
+    [
+        None,
+        {},
+        {"passive_fills": 20},
+        {"markout_bps": 5.0},
+        {"passive_order_submitted": True},
+        {"passive_order_submitted": True, "passive_fills": 0, "markout_bps": 5.0},
+        {"passive_order_submitted": True, "passive_filled": 0, "markout_bps": 5.0},
+        {"passive_order_submitted": True, "passive_fills": -5, "markout_bps": 5.0},
+        {"passive_order_submitted": True, "passive_fills": True, "markout_bps": 5.0},
+        {"passive_order_submitted": True, "passive_filled": True, "markout_bps": 5.0},
+        {"passive_order_submitted": True, "passive_fills": 1.5, "markout_bps": 5.0},
+        {"passive_order_submitted": True, "passive_fills": 20.0, "markout_bps": 5.0},
+        {"passive_order_submitted": True, "passive_fills": "20", "markout_bps": 5.0},
+        {"passive_order_submitted": False, "passive_fills": 20, "markout_bps": 5.0},
+        {"passive_order_submitted": True, "passive_fills": 20, "markout_bps": float("nan")},
+        {"passive_order_submitted": True, "passive_fills": 20, "markout_bps": float("inf")},
+        {"passive_order_submitted": True, "passive_fills": 20, "markout_bps": float("-inf")},
+        {"passive_order_submitted": True, "passive_fills": 20, "mean_markout_bps": float("nan")},
+        {"passive_order_submitted": True, "passive_fills": 20, "markout_bps": None},
+        {"passive_order_submitted": True, "passive_fills": 20, "markout_bps": True},
+        {
+            "passive_order_submitted": True,
+            "passive_fills": 20,
+            "markout_bps": 5.0,
+            "error": "partial_l1_evidence",
+        },
+    ],
+)
+def test_gate1_fail_closed_across_all_callers_and_both_legs(bad_l1: Any) -> None:
+    """Invalid/absent L1 MUST fail Gate 1 closed and block promotion on LONG, SHORT & COMBINED."""
+    # Direct helper check (even at min_l1_fills=1, booleans/floats/zero/NaN MUST fail!)
+    ok_16, _ = res._evaluate_l1_gate1(bad_l1, min_l1_fills=16)
+    ok_1, _ = res._evaluate_l1_gate1(bad_l1, min_l1_fills=1)
+    assert ok_16 is False
+    assert ok_1 is False
+
+    long_r = _strong_returns(11, 64)
+    short_r = _strong_returns(22, 64)
+    bt = SimpleNamespace(trade_returns=long_r.tolist(), total_return_pct=8.5)
+
+    # 1) evaluate_six_gate_falsification (COMBINED / single leg)
+    rep_single = res.evaluate_six_gate_falsification(
+        bars_df=pl.DataFrame(),
+        signals_by_ts=None,
+        n_trials_total=10,
+        pbo=0.10,
+        min_l1_fills=1,
+        precomputed_bt_1x=bt,
+        precomputed_bt_2x=bt,
+        precomputed_l1_markout=bad_l1,
+    )
+    assert rep_single["gates"]["1_hftbacktest_l1_markout"] is False
+    assert rep_single["promoted"] is False
+    assert rep_single["verdict"] == "DISCARD"
+
+    # 2) evaluate_early_second_six_gate_falsification (LONG, SHORT, COMBINED)
+    rep_es = res.evaluate_early_second_six_gate_falsification(
+        long_returns_1x=long_r,
+        short_returns_1x=short_r,
+        n_trials_total=10,
+        pbo=0.10,
+        min_l1_fills=1,
+        precomputed_l1_markout=bad_l1,
+    )
+    assert rep_es["gate1_l1_markout_passed"] is False
+    assert rep_es["promoted"] is False
+    assert rep_es["verdict"] == "DISCARD"
+    for leg in ("LONG", "SHORT", "COMBINED"):
+        assert rep_es["legs"][leg]["gates"]["1_hftbacktest_l1_markout"] is False
+        assert rep_es["legs"][leg]["promoted"] is False
+        assert rep_es["legs"][leg]["verdict"] != "PROMOTE"
+
+    # 3) evaluate_levered_conviction_falsification
+    prewall_ns = conv.PREWALL_CUTOFF_UTC_NS - 3_600_000_000_000
+    sig = conv.ConvictionSignalInput.model_validate(
+        {
+            "symbol": "NVDA",
+            "exchange": "NASDAQ",
+            "as_of_ns": prewall_ns,
+            "sec_accepted_ns": prewall_ns - 600_000_000_000,
+            "prewall_cutoff_date": "2026-10-15",
+            "enforce_prewall": True,
+            "research_conviction_score": Decimal("88.00"),
+            "thesis_horizon": "LONG_TERM_COMPOUNDER",
+            "side": "LONG",
+            "realized_vol_annual": Decimal("0.35"),
+            "target_vol_annual": Decimal("0.30"),
+            "macro_regime": 1,
+            "crash_detected": False,
+            "etb_available": True,
+            "session": "RTH",
+            "natr_pct": Decimal("0.015"),
+            "entry_price": Decimal("125.00"),
+            "equity_usd": Decimal("100000"),
+            "hold_days_estimate": 5,
+        }
+    )
+    resolution = conv.resolve_two_stage_auto_leverage(sig)
+    rep_lev = res.evaluate_levered_conviction_falsification(
+        unlevered_trade_returns=long_r.tolist(),
+        resolution=resolution,
+        n_trials_total=10,
+        pbo=0.10,
+        min_l1_fills=1,
+        precomputed_l1_markout=bad_l1,
+    )
+    assert rep_lev["gate1_l1_markout_passed"] is False
+    assert rep_lev["promoted_1x_and_2x"] is False
+
+
+def test_real_hftbacktest_l1_passes_gate1_both_legs_and_cpcv_48_floor() -> None:
+    """Real Rust hftbacktest 2.4.4 L1 receipts pass Gate 1 cleanly on BUY/LONG and SELL/SHORT."""
+    qb, tb = _build_prewall_l1_frames(side="BUY")
+    qs, ts = _build_prewall_l1_frames(side="SELL")
+
+    l1_buy = res.evaluate_hftbacktest_multi_order_markout(
+        quotes_df=qb, trades_df=tb, symbol="NVDA", side="BUY"
+    )
+    l1_sell = res.evaluate_hftbacktest_multi_order_markout(
+        quotes_df=qs, trades_df=ts, symbol="NVDA", side="SELL"
+    )
+    g1_buy, fills_buy = res._evaluate_l1_gate1(l1_buy, min_l1_fills=16)
+    g1_sell, fills_sell = res._evaluate_l1_gate1(l1_sell, min_l1_fills=16)
+    assert g1_buy is True and fills_buy >= 16
+    assert g1_sell is True and fills_sell >= 16
+
+    # Single-order Rust hftbacktest receipt now emits integer passive_fills and passes at min=1.
+    single_l1 = res.evaluate_hftbacktest_queue_markout(qb, tb, symbol="NVDA", side="BUY")
+    assert isinstance(single_l1["passive_fills"], int)
+    assert not isinstance(single_l1["passive_fills"], bool)
+    g1_s1, f_s1 = res._evaluate_l1_gate1(single_l1, min_l1_fills=1)
+    assert g1_s1 is (single_l1["passive_fills"] == 1)
+    assert f_s1 == single_l1["passive_fills"]
+
+    # 8/3 CPCV (21 OOS paths, cpcv_min_samples=48) + both-leg 6-gate promotion with real L1.
+    assert res.cpcv_min_samples() == 48
+    long_r = _strong_returns(77, 64)
+    short_r = _strong_returns(88, 64)
+    rng = np.random.default_rng(99)
+    trials = [0.004 + 0.0025 * rng.standard_normal(64) for _ in range(8)]
+    trials[0] = long_r.copy()
+
+    rep_pass = res.evaluate_early_second_six_gate_falsification(
+        long_returns_1x=long_r,
+        short_returns_1x=short_r,
+        n_trials_total=8,
+        trial_returns=trials,
+        precomputed_l1_markout=l1_buy,
+        min_l1_fills=16,
+    )
+    assert rep_pass["gate1_l1_markout_passed"] is True
+    assert rep_pass["promoted"] is True
+    for leg in ("LONG", "SHORT", "COMBINED"):
+        assert rep_pass["legs"][leg]["promoted"] is True
+        assert rep_pass["legs"][leg]["verdict"] == "PROMOTE"
+        assert rep_pass["legs"][leg]["falsification_1x"]["cpcv_oos_paths"] == 21
+        assert rep_pass["legs"][leg]["falsification_1x"]["cpcv_min_samples"] == 48
+
+
+def test_h110_gate_key_alignment_parses_canonical_research_gate_checks() -> None:
+    """H110 _evaluate_leg_six_gates accurately parses canonical research.py gate_checks keys."""
+    long_r = _strong_returns(41, 64)
+    short_r = _strong_returns(42, 64)
+    rng = np.random.default_rng(43)
+    trials = [0.004 + 0.0025 * rng.standard_normal(64) for _ in range(8)]
+    trials[0] = long_r.copy()
+
+    qb, tb = _build_prewall_l1_frames(side="BUY")
+    l1_buy = res.evaluate_hftbacktest_multi_order_markout(
+        quotes_df=qb, trades_df=tb, symbol="NVDA", side="BUY"
+    )
+    l1_pass = {**l1_buy, "gate_1_passed": True}
+
+    for leg_rets in (long_r, short_r):
+        rep = h110_eval_leg_six_gates(
+            returns_1x=leg_rets,
+            returns_2x=leg_rets - 0.0004,
+            l1_gate_info=l1_pass,
+            n_trials_total=8,
+            trial_returns=trials,
+        )
+        assert rep["gates"] == {
+            "gate_1_l1_queue_markout": True,
+            "gate_2_net_positive_1x_and_2x": True,
+            "gate_3_cpcv_oos_positive": True,
+            "gate_4_dsr_mintrl_pbo": True,
+            "gate_5_hansen_spa": True,
+            "gate_6_hac_t_hlz_hurdle": True,
+        }
+        assert rep["gates_passed_count"] == 6
+        assert rep["promoted"] is True
+        assert rep["verdict"] == "PROMOTE"
+
+    # Bad L1 fills (even if caller falsely sets gate_1_passed=True) MUST fail Gate 1 closed.
+    rep_bad_l1 = h110_eval_leg_six_gates(
+        returns_1x=long_r,
+        returns_2x=long_r - 0.0004,
+        l1_gate_info={"gate_1_passed": True, "passive_fills": 0, "markout_bps": 5.0},
+        n_trials_total=8,
+        trial_returns=trials,
+    )
+    assert rep_bad_l1["gates"]["gate_1_l1_queue_markout"] is False
+    assert rep_bad_l1["promoted"] is False
+    assert rep_bad_l1["verdict"] == "DISCARD"
+
+
+def test_manifest_v2_schema_roundtrip_with_nautilus_hftbacktest_and_cpcv(tmp_path: Path) -> None:
+    """FIT & HOLDOUT v2 manifests pass both Pydantic v2 and jsonschema Draft202012Validator."""
+    schema = prov.load_unified_sota_backtest_manifest_v2_schema()
+    jsonschema.Draft202012Validator.check_schema(schema)
+    validator = jsonschema.Draft202012Validator(schema)
+
+    # Exercise real NautilusTrader v2 BacktestEngine on pre-wall synthetic bars.
+    bars = _build_prewall_bars_df("NVDA", n_bars=40)
+    t_close_0 = int(bars["t_ns"][2]) + disc.BAR_DURATION_NS
+    bt = eng.run_nautilus_signal_backtest(
+        bars,
+        {t_close_0: 1},
+        cost_bps_per_side=Decimal("4.0"),
+        venue_profile="ALPACA_PAPER_1000",
+        auto_reverse=False,
+        auto_reentry=False,
+    )
+    assert bt.fills_total >= 1
+
+    # 1) Build and seal admitted FIT manifest (real hftbacktest + 8/3 CPCV + 6-gate both legs).
+    fit_path = tmp_path / "fit_manifest_v2.json"
+    fit_doc = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(window="FIT", synthetic=False),
+        output_path=fit_path,
+    )
+    assert fit_path.is_file()
+    loaded_fit = json.loads(fit_path.read_text(encoding="utf-8"))
+    assert loaded_fit == fit_doc
+    validator.validate(loaded_fit)
+    model_fit = prov.validate_unified_sota_backtest_manifest_v2(loaded_fit)
+    assert model_fit.schema_version == "tier0.unified-sota-backtest-manifest.v2"
+    assert model_fit.promotion_eligible is True
+    assert model_fit.holdout_rows_accessed == 0
+    assert model_fit.post_wall_rows_accessed == 0
+    assert model_fit.live_execution_enabled is False
+    # Verify Gate-5 arch SPA vs Gate-6 Newey-West HAC explicit separation.
+    long_leg = model_fit.legs["primary"].LONG
+    assert long_leg.falsification_1x.spa_variance_estimator == (
+        "arch_kernel_lrv_stationary_bootstrap"
+    )
+    assert long_leg.falsification_1x.hac_lags >= 1
+    assert long_leg.falsification_1x.borrow_cost_bps is None
+    assert long_leg.falsification_1x.locate_model == "UNMODELED"
+    assert long_leg.risk_invariants.stop_distance_unit == "USD_PER_SHARE"
+    assert Decimal(long_leg.risk_invariants.stop_frac) == Decimal("0.0200")
+    assert long_leg.stress_regimes.status == "UNAVAILABLE_NO_FIT_VINTAGE"
+    assert long_leg.shadow.engine == "mapie"
+    assert long_leg.shadow.mode == "SHADOW_ONLY"
+
+    # 2) Build and validate HOLDOUT manifest chained to FIT parent_manifest_sha256.
+    holdout_doc = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(
+            window="HOLDOUT",
+            synthetic=False,
+            parent_manifest_sha256=fit_doc["manifest_sha256"],
+        )
+    )
+    validator.validate(holdout_doc)
+    model_ho = prov.validate_unified_sota_backtest_manifest_v2(holdout_doc)
+    assert model_ho.parent_manifest_sha256 == fit_doc["manifest_sha256"]
+
+    # 3) Synthetic FIT manifest with promotion_eligible=False also validates cleanly.
+    synth_doc = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(window="FIT", synthetic=True)
+    )
+    validator.validate(synth_doc)
+    assert synth_doc["promotion_eligible"] is False
+
+
+def test_manifest_v2_fail_closed_rejections_pydantic_and_jsonschema() -> None:
+    """Pydantic v2 and jsonschema both fail closed on PIT, Gate-1, shift, and safety violations."""
+    schema = prov.load_unified_sota_backtest_manifest_v2_schema()
+    validator = jsonschema.Draft202012Validator(schema)
+    valid_fit = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(window="FIT", synthetic=False)
+    )
+    validator.validate(valid_fit)
+
+    def _assert_both_reject(mutated: dict[str, Any]) -> None:
+        with pytest.raises((ValidationError, ValueError)):
+            prov.validate_unified_sota_backtest_manifest_v2(mutated, verify_manifest_sha256=False)
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate(mutated)
+
+    # 1) Missing required field
+    m_missing = copy.deepcopy(valid_fit)
+    del m_missing["universe_sha256"]
+    _assert_both_reject(m_missing)
+
+    # 2) FIT window with holdout_rows_accessed > 0
+    m_holdout_leak = copy.deepcopy(valid_fit)
+    m_holdout_leak["holdout_rows_accessed"] = 1
+    _assert_both_reject(m_holdout_leak)
+
+    # 3) HOLDOUT window with null parent_manifest_sha256
+    m_ho_no_parent = copy.deepcopy(valid_fit)
+    m_ho_no_parent["window"] = "HOLDOUT"
+    m_ho_no_parent["parent_manifest_sha256"] = None
+    _assert_both_reject(m_ho_no_parent)
+
+    # 4) post_wall_rows_accessed > 0
+    m_postwall = copy.deepcopy(valid_fit)
+    m_postwall["post_wall_rows_accessed"] = 1
+    _assert_both_reject(m_postwall)
+
+    # 5) live_execution_enabled = True
+    m_live = copy.deepcopy(valid_fit)
+    m_live["live_execution_enabled"] = True
+    _assert_both_reject(m_live)
+
+    # 6) harmful_shift_detected = True with promotion_eligible = True
+    m_shift = copy.deepcopy(valid_fit)
+    m_shift["legs"]["primary"]["LONG"]["shadow"]["harmful_shift_detected"] = True
+    m_shift["legs"]["primary"]["LONG"]["promotion_eligible"] = True
+    m_shift["promotion_eligible"] = True
+    _assert_both_reject(m_shift)
+
+    # 6b) harmful_shift_detected=True on one leg with leg=False but top-level promotion=True
+    m_shift_top = copy.deepcopy(valid_fit)
+    m_shift_top["legs"]["primary"]["LONG"]["shadow"]["harmful_shift_detected"] = True
+    m_shift_top["legs"]["primary"]["LONG"]["promotion_eligible"] = False
+    m_shift_top["promotion_eligible"] = True
+    _assert_both_reject(m_shift_top)
+
+    # 7) Absent l1 = None with gate1 = True
+    m_no_l1 = copy.deepcopy(valid_fit)
+    m_no_l1["legs"]["primary"]["SHORT"]["l1"] = None
+    m_no_l1["legs"]["primary"]["SHORT"]["gate1_wrapper"]["passed"] = True
+    m_no_l1["legs"]["primary"]["SHORT"]["gates"]["gate1"] = True
+    _assert_both_reject(m_no_l1)
+
+    # 8) Zero L1 passive_fills with gate1 = True
+    m_zero_l1 = copy.deepcopy(valid_fit)
+    m_zero_l1["legs"]["primary"]["LONG"]["l1"]["passive_fills"] = 0
+    m_zero_l1["legs"]["primary"]["LONG"]["gate1_wrapper"]["passive_fills"] = 0
+    m_zero_l1["legs"]["primary"]["LONG"]["gate1_wrapper"]["passed"] = True
+    m_zero_l1["legs"]["primary"]["LONG"]["gates"]["gate1"] = True
+    _assert_both_reject(m_zero_l1)
+
+    # 9) Non-synthetic run missing prereg_sha256
+    m_no_prereg = copy.deepcopy(valid_fit)
+    m_no_prereg["prereg_sha256"] = None
+    _assert_both_reject(m_no_prereg)
+
+    # 10) network_isolated=True with mlflow_endpoint_contacted=True
+    m_net = copy.deepcopy(valid_fit)
+    m_net["offline_attestation"]["mlflow_endpoint_contacted"] = True
+    _assert_both_reject(m_net)
+
+    # 11) wall_ns past pre-wall cutoff (2026-10-15)
+    m_wall = copy.deepcopy(valid_fit)
+    m_wall["wall_ns"] = _WALL_NS + 1
+    _assert_both_reject(m_wall)
+
+    # 12) Float instead of exact Decimal string for stop_frac
+    m_float_risk = copy.deepcopy(valid_fit)
+    m_float_risk["legs"]["primary"]["LONG"]["risk_invariants"]["stop_frac"] = 0.02
+    _assert_both_reject(m_float_risk)
+
+    # 13) Wrong Gate-5 SPA estimator (must be arch_kernel_lrv_stationary_bootstrap)
+    m_bad_spa = copy.deepcopy(valid_fit)
+    m_bad_spa["joint_spa"]["1x"]["spa_variance_estimator"] = "newey_west_hac"
+    _assert_both_reject(m_bad_spa)
+
+    # 14) Tampered manifest_sha256 rejected by validate_unified_sota_backtest_manifest_v2
+    m_tampered = copy.deepcopy(valid_fit)
+    m_tampered["manifest_sha256"] = "f" * 64
+    with pytest.raises(ValueError, match="manifest_sha256 mismatch"):
+        prov.validate_unified_sota_backtest_manifest_v2(m_tampered, verify_manifest_sha256=True)
+
+    # 15) Risk cap > 2% (Decimal("0.0500")) rejected by Pydantic exact Decimal invariant
+    m_cap = copy.deepcopy(valid_fit)
+    m_cap["legs"]["primary"]["LONG"]["risk_invariants"]["stop_frac"] = "0.0500"
+    with pytest.raises((ValidationError, ValueError)):
+        prov.validate_unified_sota_backtest_manifest_v2(m_cap, verify_manifest_sha256=False)
+
+
+def test_dagster_unified_sota_backtest_manifest_asset_validates_against_v2_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dagster unified_sota_backtest_manifest emits a sealed, v2-schema-valid JSON manifest."""
+    from tier0_sota.definitions import unified_sota_backtest_manifest
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("TIER0_DAGSTER_OFFLINE", "1")
+    out = unified_sota_backtest_manifest()
+    assert isinstance(out, dict)
+    assert out["schema_version"] == prov.UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA
+
+    manifest_path = tmp_path / "manifests" / "unified_sota_backtest_manifest.json"
+    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    schema = prov.load_unified_sota_backtest_manifest_v2_schema()
+    jsonschema.Draft202012Validator(schema).validate(doc)
+    validated = prov.validate_unified_sota_backtest_manifest_v2(doc, verify_manifest_sha256=True)
+    assert validated.window == "FIT"
+    assert validated.holdout_rows_accessed == 0
+    assert validated.post_wall_rows_accessed == 0
+    assert validated.live_execution_enabled is False
+    assert validated.offline_attestation.network_isolated is True

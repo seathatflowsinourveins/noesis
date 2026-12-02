@@ -826,31 +826,29 @@ def _evaluate_leg_six_gates(
         returns_2x, n_trials_total=n_trials_total, trial_returns=trial_returns
     )
     hlz = float(res.hlz_t_hurdle(n_trials_total))
-    g1_ok = bool(l1_gate_info.get("gate_1_passed", False))
+    g1_flag = l1_gate_info.get("gate_1_passed") is True
+    if "passive_fills" in l1_gate_info or "passive_filled" in l1_gate_info:
+        g1_eval_ok, _ = res._evaluate_l1_gate1(l1_gate_info)
+        g1_ok = bool(g1_flag and g1_eval_ok)
+    else:
+        g1_ok = bool(g1_flag)
     f1_gc = f1.get("gate_checks") or {}
     f2_gc = f2.get("gate_checks") or {}
-    g2_ok = bool(
-        f1_gc.get("min_trades_ok", False)
-        and f2_gc.get("min_trades_ok", False)
-        and f1_gc.get("mean_pos", False)
-        and f2_gc.get("mean_pos", False)
-    )
+    g2_ok = bool(f1_gc.get("2_return_positive") is True and f2_gc.get("2_return_positive") is True)
     g3_ok = bool(
-        f1_gc.get("cpcv_paths_ok", False)
-        and f1_gc.get("cpcv_pos", False)
-        and f2_gc.get("cpcv_paths_ok", False)
-        and f2_gc.get("cpcv_pos", False)
+        f1_gc.get("3_cpcv_oos_positive") is True and f2_gc.get("3_cpcv_oos_positive") is True
     )
     g4_ok = bool(
-        f1_gc.get("dsr_ok", False)
-        and f1_gc.get("mintrl_ok", False)
-        and f1_gc.get("pbo_ok", False)
-        and f2_gc.get("dsr_ok", False)
-        and f2_gc.get("mintrl_ok", False)
-        and f2_gc.get("pbo_ok", False)
+        f1_gc.get("4_dsr_pbo_credible") is True and f2_gc.get("4_dsr_pbo_credible") is True
     )
-    g5_ok = bool(f1_gc.get("spa_ok", False) and f2_gc.get("spa_ok", False))
-    g6_ok = bool(f1_gc.get("hac_ok", False) and f2_gc.get("hac_ok", False))
+    g5_ok = bool(
+        f1_gc.get("5_hansen_spa_significant") is True
+        and f2_gc.get("5_hansen_spa_significant") is True
+    )
+    g6_ok = bool(
+        f1_gc.get("6_hac_t_stat_significant") is True
+        and f2_gc.get("6_hac_t_stat_significant") is True
+    )
     gates = {
         "gate_1_l1_queue_markout": g1_ok,
         "gate_2_net_positive_1x_and_2x": g2_ok,
@@ -1401,7 +1399,7 @@ def run_h110_study(
         catalog_dir=None if dry_run else resolved_catalog,
         split_config=prov.SplitConfigV1(
             prewall_cutoff=PREWALL_CUTOFF_ISO,
-            cpcv_min_samples=res.MIN_CPCV_SAMPLES,
+            cpcv_min_samples=res.cpcv_min_samples(),
             tuning_window=f"{tuning_start}..{tuning_end}",
             holdout_window=f"{holdout_start}..{holdout_end}",
         ),

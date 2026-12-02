@@ -352,6 +352,7 @@ def evaluate_hftbacktest_queue_markout(
     if entry_ts_ns is not None and not (t0 <= entry_ts_ns < t_end):
         return out | {
             "passive_filled": False,
+            "passive_fills": 0,
             "passive_order_submitted": False,
             "partially_filled": False,
             "exec_qty": 0.0,
@@ -411,6 +412,7 @@ def evaluate_hftbacktest_queue_markout(
         return out | {
             "passive_order_submitted": sub_ok,
             "passive_filled": filled,
+            "passive_fills": 1 if filled else 0,
             "partially_filled": partial_filled,
             "exec_qty": round(exec_qty, 4),
             "fill_ratio": fill_ratio,
@@ -1826,27 +1828,54 @@ def run_starred_frontier_landscape_benchmark(
 def _evaluate_l1_gate1(
     l1: Mapping[str, Any] | None, *, min_l1_fills: int = MIN_CPCV_SAMPLES
 ) -> tuple[bool, int]:
-    """Fail-closed Gate 1 check: when L1 evidence is supplied, require >= min_l1_fills & markout."""
-    if l1 is None:
-        return True, 0
-    if l1.get("passive_fills") is not None:
-        fills = int(l1["passive_fills"])
-    elif isinstance(l1.get("passive_filled"), bool):
-        fills = 1 if l1["passive_filled"] else 0
-    elif l1.get("passive_filled") is not None:
-        fills = int(l1["passive_filled"])
+    """Fail-closed Gate 1 check: require valid L1 receipt, integer fills & finite markout."""
+    if not isinstance(l1, Mapping) or not l1:
+        return False, 0
+    if l1.get("error"):
+        return False, 0
+    if isinstance(min_l1_fills, bool) or not isinstance(min_l1_fills, int) or min_l1_fills < 1:
+        return False, 0
+    req_fills = min_l1_fills
+
+    if "passive_fills" in l1:
+        raw_fills = l1["passive_fills"]
+    elif "passive_filled" in l1:
+        raw_fills = l1["passive_filled"]
     else:
-        fills = 0
-    submitted = bool(l1.get("passive_order_submitted", fills > 0))
-    raw_mk = l1.get("markout_bps", l1.get("mean_markout_bps"))
-    try:
-        markout = float(raw_mk) if raw_mk is not None else float("nan")
-    except (TypeError, ValueError):
-        markout = float("nan")
-    req_fills = max(1, int(min_l1_fills))
-    return bool(
-        submitted and fills >= req_fills and math.isfinite(markout) and markout >= -20.0
-    ), fills
+        return False, 0
+
+    if not isinstance(raw_fills, int) or isinstance(raw_fills, bool) or raw_fills <= 0:
+        return False, 0
+    fills = raw_fills
+
+    if "passive_order_submitted" in l1:
+        submitted = l1["passive_order_submitted"] is True
+    else:
+        submitted = fills > 0
+    if not submitted:
+        return False, fills
+
+    has_mk = "markout_bps" in l1
+    has_mean_mk = "mean_markout_bps" in l1
+    if not has_mk and not has_mean_mk:
+        return False, fills
+
+    markouts: list[float] = []
+    for mk_key in ("markout_bps", "mean_markout_bps"):
+        if mk_key not in l1:
+            continue
+        raw_mk = l1[mk_key]
+        if isinstance(raw_mk, bool) or not isinstance(raw_mk, (int, float, Decimal)):
+            return False, fills
+        val = float(raw_mk)
+        if not math.isfinite(val):
+            return False, fills
+        markouts.append(val)
+
+    if not markouts:
+        return False, fills
+    primary_markout = markouts[0]
+    return bool(fills >= req_fills and primary_markout >= -20.0), fills
 
 
 def evaluate_six_gate_falsification(
@@ -2080,12 +2109,13 @@ def evaluate_early_second_six_gate_falsification(
             ),
         }
         leg_prom = all(leg_gates.values())
+        leg_fail_verdict = str(f2["verdict"]) if str(f2["verdict"]) != "PROMOTE" else "DISCARD"
         legs_out[leg_name] = {
             "n_trades_1x": int(f1["n_trades"]),
             "n_trades_2x": int(f2["n_trades"]),
             "gates": leg_gates,
             "promoted": leg_prom,
-            "verdict": "PROMOTE" if leg_prom else str(f2["verdict"]),
+            "verdict": "PROMOTE" if leg_prom else leg_fail_verdict,
             "falsification_1x": f1,
             "falsification_2x": f2,
         }
