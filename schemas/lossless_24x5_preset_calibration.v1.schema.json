@@ -217,7 +217,7 @@
     },
     "SituationPreset": {
       "additionalProperties": false,
-      "description": "Exit parameters of one market situation, pooled over the symbols of a quality tier.",
+      "description": "Exit parameters of one market situation, pooled over the symbols of a quality tier.\n\nShadow only. The outcomes behind it are 1-minute-bar labels booked adverse first inside\na bar; they support no ranking of sessions.",
       "properties": {
         "calibration_metadata": {
           "anyOf": [

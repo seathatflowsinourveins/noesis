@@ -778,6 +778,10 @@ class Cohort(Strict):
     `leverage` is the cell's ceiling and what the cell has earned. A leveraged or inverse
     ETF inside the cell is still capped at 1.00x by `leverage_ceiling(symbol=...)`;
     `leveraged_etf_samples` says how much of the cell's evidence comes from such symbols.
+
+    Shadow only. Outcome labels come from 1-minute bars, which cannot order a stop and a
+    favorable level touched in the same minute; they are booked adverse first. The cells
+    support no ranking of sessions.
     """
 
     kind: Kind
@@ -1003,7 +1007,11 @@ def _check_metadata(meta: CalibrationMetadata, session: Session, natr: Decimal) 
 
 
 class SituationPreset(Strict):
-    """Exit parameters of one market situation, pooled over the symbols of a quality tier."""
+    """Exit parameters of one market situation, pooled over the symbols of a quality tier.
+
+    Shadow only. The outcomes behind it are 1-minute-bar labels booked adverse first inside
+    a bar; they support no ranking of sessions.
+    """
 
     quality_tier: Tier = _doc("ADR-0039 liquidity and quality tier of the pooled symbols.")
     direction: Direction = _doc("LONG or SHORT leg.")

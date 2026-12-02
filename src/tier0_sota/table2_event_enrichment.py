@@ -13,6 +13,14 @@ the signal bar, up to the event's own `label_end_ns`. No broker or scanner state
 R is the exporter's: `entry_price * stop_frac`. The managed path starts from the engine's
 session stop, which is never looser than the exporter's `stop_frac`, and is reported in
 that same R.
+
+Same-bar booking. One-minute bars cannot order a stop and a favorable level touched in the
+same minute. Outcomes are labelled adverse first, the exporter's own convention. Every event
+is also replayed favorable first, as a sensitivity only: `same_bar_rule_dependent` marks the
+events with any outcome column that differs between the two (often only the excursion of
+the stop bar), `exit_depends_on_booking` those whose managed exit differs, and
+`label_hit_depends_on_booking` those whose +1R label does. Nothing is calibrated or chosen
+from the favorable-first replay, and these labels support no ranking of sessions.
 """
 
 from __future__ import annotations
@@ -81,14 +89,26 @@ ENRICHMENT_SCHEMA: dict[str, Any] = {
     "extension_natr": pl.Float64, "climax_idx": pl.Int64, "brk_idx": pl.Int64,
     "entry_idx": pl.Int64, "delayed_entry_ns": pl.Int64, "delayed_entry_price": pl.Float64,
     "managed_stop_frac": pl.Float64, "exit_price": pl.Float64, "exit_ns": pl.Int64,
-    "exit_cause": pl.String, "replay_mfe_r": pl.Float64, "mae_r": pl.Float64,
+    "exit_cause": pl.String, "replay_mfe_r": pl.Float64, "replay_hit_1r": pl.Boolean,
+    "mae_r": pl.Float64,
     "realized_r": pl.Float64, "lead_bars": pl.Int64, "stop_first": pl.Boolean,
     "gain_protect_triggered": pl.Boolean, "gain_protect_saved_bps": pl.Float64,
     "adverse_cut_saved_bps": pl.Float64, "fast_sell": pl.Boolean, "adverse_flip": pl.Boolean,
     "trail_required_pct": pl.String, "ema_vwap_break_bars": pl.Int64,
     "adverse_cut_r": pl.String, "fast_sell_trigger_r": pl.String, "gain_arm_r": pl.String,
-    "gain_lock_r": pl.String, "enrichment_code_commit": pl.String,
+    "gain_lock_r": pl.String, "same_bar_booking": pl.String,
+    "same_bar_rule_dependent": pl.Boolean, "exit_depends_on_booking": pl.Boolean,
+    "label_hit_depends_on_booking": pl.Boolean,
+    "enrichment_code_commit": pl.String,
 }  # fmt: skip
+Booking = Literal["ADVERSE_FIRST", "FAVORABLE_FIRST"]
+# Outcome columns that can change with the same-bar booking. Winner-noise columns are left
+# out: they feed presets only, and presets are never built from the opposite booking.
+BOOKING_SENSITIVE = (
+    "exit_price", "exit_ns", "exit_cause", "replay_mfe_r", "replay_hit_1r", "mae_r",
+    "realized_r", "lead_bars", "stop_first", "gain_protect_triggered",
+    "gain_protect_saved_bps", "adverse_cut_saved_bps", "fast_sell", "adverse_flip",
+)  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -183,13 +203,19 @@ def replay_exit(
     spread_bps: Decimal,
     arrays: Mapping[str, np.ndarray],
     end_excl: int,
+    favorable_first: bool = False,
 ) -> dict[str, Any] | None:
     """Replay the engine's lossless trailing schedule over the bars after the signal bar.
 
     `entry` and `stop_frac` are the exporter's: entry at the signal bar's close, 1R equal to
-    `entry * stop_frac`. Inside a bar the adverse extreme is read before the favorable one,
-    and a stop raised by a bar takes effect on the next bar. Bars at or after `end_excl`
-    are never read.
+    `entry * stop_frac`. Bars at or after `end_excl` are never read.
+
+    A 1-minute bar does not say whether its high or its low printed first. The booking that
+    labels outcomes is adverse first: inside a bar the stop is tested before the favorable
+    extreme counts, as in the exporter's own labels, and a stop raised by a bar takes effect
+    on the next bar. `favorable_first=True` is the opposite booking, a sensitivity only: the
+    favorable extreme counts first, raises the stop at once, and the adverse extreme is then
+    tested against the raised stop. An open beyond the stop exits at the open either way.
     """
     o, h, low, c = (arrays[k] for k in ("o", "h", "l", "c"))
     t_ns, t_close = arrays["t_ns"], arrays["t_close_ns"]
@@ -230,7 +256,8 @@ def replay_exit(
     label_stop = entry * (1.0 - sign * stop_frac)
     base_exit, mfe_r, peak_idx, first_1r, stopped = float(c[last]), 0.0, signal_idx, -1, False
     for j in range(first, end_excl):
-        if beyond(adverse(j), label_stop):
+        hit_stop = beyond(adverse(j), label_stop)
+        if hit_stop and not favorable_first:
             base_exit, stopped = label_stop, True
             break
         fav_r = sign * (favorable(j) - entry) / risk
@@ -238,36 +265,49 @@ def replay_exit(
             mfe_r, peak_idx = fav_r, j
         if first_1r < 0 and fav_r >= 1.0:
             first_1r = j
+        if hit_stop:
+            base_exit, stopped = label_stop, True
+            break
 
     # Managed path.
     stop_d, stop, tier, fav = hard_d, hard, 0, entry
     armed_ever, adverse_run, mae = False, 0, 0.0
     out_px, out_ns = float(c[last]), int(t_close[last])
     cause: Cause = "LABEL_END"
+
+    def trail(extreme: float, current: Decimal) -> tuple[Decimal, int]:
+        raised, reached, _ = compute_progressive_trailing_stop(
+            entry_price=entry_d,
+            side=side,
+            favorable_extreme=Decimal(str(extreme)),
+            current_stop=current,
+            profile=prof,
+            cost_bps_per_side=TCA_CALIBRATED_COST_BPS_1X,
+            natr_pct=natr_d,
+            initial_stop=hard_d,
+            non_noise_min_trail_pct=nn_d,
+        )
+        return raised, reached
+
     for j in range(first, end_excl):
         stop_cause: Cause = "TRAIL_STOP" if tier >= 1 else "HARD_STOP"
         if beyond(float(o[j]), stop):
             out_px, out_ns, cause = float(o[j]), int(t_ns[j]), stop_cause
             mae = max(mae, sign * (entry - out_px))
             break
+        improved = sign * (favorable(j) - fav) > 0.0
+        if improved and favorable_first:
+            fav = favorable(j)
+            stop_d, tier = trail(fav, stop_d)
+            stop, stop_cause = float(stop_d), "TRAIL_STOP" if tier >= 1 else "HARD_STOP"
         if beyond(adverse(j), stop):
             out_px, out_ns, cause = stop, int(t_close[j]), stop_cause
             mae = max(mae, sign * (entry - stop))
             break
         mae = max(mae, sign * (entry - adverse(j)))
-        if sign * (favorable(j) - fav) > 0.0:
+        if improved and not favorable_first:
             fav = favorable(j)
-            stop_d, tier, _ = compute_progressive_trailing_stop(
-                entry_price=entry_d,
-                side=side,
-                favorable_extreme=Decimal(str(fav)),
-                current_stop=stop_d,
-                profile=prof,
-                cost_bps_per_side=TCA_CALIBRATED_COST_BPS_1X,
-                natr_pct=natr_d,
-                initial_stop=hard_d,
-                non_noise_min_trail_pct=nn_d,
-            )
+            stop_d, tier = trail(fav, stop_d)
             stop = float(stop_d)
         armed_ever = armed_ever or tier >= 1
         close = float(c[j])
@@ -290,6 +330,7 @@ def replay_exit(
         exit_ns=out_ns,
         exit_cause=cause,
         replay_mfe_r=mfe_r,
+        replay_hit_1r=first_1r >= 0,
         mae_r=mae / risk,
         realized_r=sign * (out_px - entry) / risk,
         lead_bars=int(peak_idx - signal_idx),
@@ -463,6 +504,24 @@ def enrich_symbol_day(
 ) -> list[dict[str, Any]]:
     """One output row per input event of one symbol and trade date, in input order.
 
+    Outcomes are booked adverse first; see `enrich_symbol_day_both_bookings`.
+    """
+    return enrich_symbol_day_both_bookings(events, bars_1m, ctx=ctx, code_commit=code_commit)[0]
+
+
+def enrich_symbol_day_both_bookings(
+    events: Sequence[Mapping[str, Any]],
+    bars_1m: pl.DataFrame,
+    *,
+    ctx: PitContext,
+    code_commit: str = "",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The enriched rows of one symbol-day, booked adverse first and favorable first.
+
+    The first list labels outcomes. The second is the sensitivity: same events, same
+    decision-time columns, outcome columns from the opposite same-bar booking. Both carry
+    `same_bar_booking` and the two dependence flags.
+
     `events` are exporter rows. Only their identity, direction, kind, session, clocks,
     `entry_price`, `stop_frac` and `dvol_20d_pit` are read; no outcome column is.
     """
@@ -480,43 +539,61 @@ def enrich_symbol_day(
     )  # fmt: skip
     t_close, t_open = arrays["t_close_ns"], arrays["t_ns"]
     out: list[dict[str, Any]] = []
+    opposite: list[dict[str, Any]] = []
+
+    def skip(event_id: str, status: Status) -> None:
+        out.append(unenriched(event_id, status, code_commit))
+        opposite.append(unenriched(event_id, status, code_commit))
+
     for e in events:
         event_id, side = str(e["event_id"]), e["direction"]
         signal_ns, label_end = fit_ns(e["signal_bar_close_ns"]), fit_ns(e["label_end_ns"])
         entry, stop_frac = float(e["entry_price"]), float(e["stop_frac"])
         k = int(np.searchsorted(t_close, signal_ns, "left"))
         if e["session"] not in TRADABLE_SESSIONS:
-            out.append(unenriched(event_id, "SESSION_CLOSED", code_commit))
+            skip(event_id, "SESSION_CLOSED")
             continue
         if k >= len(t_close) or int(t_close[k]) != signal_ns:
-            out.append(unenriched(event_id, "NO_SIGNAL_BAR", code_commit))
+            skip(event_id, "NO_SIGNAL_BAR")
             continue
         if abs(float(arrays["c"][k]) - entry) > 1e-9 * max(1.0, abs(entry)):
-            out.append(unenriched(event_id, "ENTRY_PRICE_MISMATCH", code_commit))
+            skip(event_id, "ENTRY_PRICE_MISMATCH")
             continue
         end_excl = int(np.searchsorted(t_close, label_end, "right"))
         delayed_ns = signal_ns + CONTROL_DELAY_BARS * MINUTE
         delayed = int(np.searchsorted(t_open, delayed_ns, "left"))
         if delayed >= end_excl - 1:
-            out.append(unenriched(event_id, "NO_DELAYED_CONTROL_BAR", code_commit))
+            skip(event_id, "NO_DELAYED_CONTROL_BAR")
             continue
         dvol = e.get("dvol_20d_pit")
         tier = quality_tier(symbol=ctx.symbol, price=entry, dvol_20d_pit=dvol)
-        fields = replay_exit(
-            symbol=ctx.symbol,
-            side=side,
-            signal_idx=k,
-            entry=entry,
-            stop_frac=stop_frac,
-            session=e["session"],
-            natr_daily=ctx.natr_daily_pit,
-            spread_bps=TIER_SPREAD_LIMIT_BPS[tier],
-            arrays=arrays,
-            end_excl=end_excl,
-        )
-        if fields is None:
-            out.append(unenriched(event_id, "NO_DELAYED_CONTROL_BAR", code_commit))
+        booked = [
+            replay_exit(
+                symbol=ctx.symbol,
+                side=side,
+                signal_idx=k,
+                entry=entry,
+                stop_frac=stop_frac,
+                session=e["session"],
+                natr_daily=ctx.natr_daily_pit,
+                spread_bps=TIER_SPREAD_LIMIT_BPS[tier],
+                arrays=arrays,
+                end_excl=end_excl,
+                favorable_first=favorable_first,
+            )
+            for favorable_first in (False, True)
+        ]
+        fields, other = booked
+        if fields is None or other is None:
+            skip(event_id, "NO_DELAYED_CONTROL_BAR")
             continue
+        flags = dict(
+            same_bar_rule_dependent=any(fields[key] != other[key] for key in BOOKING_SENSITIVE),
+            exit_depends_on_booking=any(
+                fields[key] != other[key] for key in ("exit_price", "exit_ns", "exit_cause")
+            ),
+            label_hit_depends_on_booking=fields["replay_hit_1r"] != other["replay_hit_1r"],
+        )
         row = rows.row(k, named=True)
         reversal = e["event_kind"] == "REVERSAL"
         measures: dict[str, Any] = dict(bar_vol_ratio=float(row["bar_vol_ratio"]))
@@ -540,7 +617,7 @@ def enrich_symbol_day(
             trf_ratio=ctx.trf_ratio,
             climax=reversal,
         )
-        out.append(
+        common = (
             unenriched(event_id, "OK", code_commit)
             | dict(
                 feature_asof_ns=signal_ns,
@@ -561,17 +638,21 @@ def enrich_symbol_day(
                 delayed_entry_price=float(arrays["o"][delayed]),
             )
             | measures
-            | fields
+            | flags
         )
-    return out
+        out.append(common | fields | dict(same_bar_booking="ADVERSE_FIRST"))
+        opposite.append(common | other | dict(same_bar_booking="FAVORABLE_FIRST"))
+    return out, opposite
 
 
 __all__ = [
+    "BOOKING_SENSITIVE",
     "ENRICHMENT_SCHEMA",
     "PitContext",
     "decision_frame",
     "decisive_score",
     "enrich_symbol_day",
+    "enrich_symbol_day_both_bookings",
     "locate_climax_bar",
     "quality_tier",
     "replay_exit",

@@ -269,6 +269,56 @@ def synthetic_events(samples: int = 48) -> list[dict[str, Any]]:
     return rows
 
 
+SAME_BAR_CAVEAT = (
+    "Outcome labels come from 1-minute bars, which cannot order a stop and a favorable level "
+    "touched in the same minute. They are booked adverse first. These rows are shadow-only "
+    "and support no ranking of sessions."
+)
+
+
+def same_bar_booking(enrichment: Path | None) -> str:
+    """The booking an enrichment file was built under; adverse first when it does not say."""
+    if enrichment is None:
+        return "ADVERSE_FIRST"
+    with duckdb.connect(":memory:", config={"threads": "1"}) as db:
+        names = db.execute(
+            "SELECT DISTINCT same_bar_booking FROM read_parquet(?)"
+            " WHERE same_bar_booking IS NOT NULL",
+            [str(enrichment.resolve(strict=True))],
+        ).fetchall()
+    if len(names) > 1 or (names and names[0][0] not in ("ADVERSE_FIRST", "FAVORABLE_FIRST")):
+        raise ValueError("enrichment mixes or misnames its same-bar booking")
+    return str(names[0][0]) if names else "ADVERSE_FIRST"
+
+
+def sensitivity_evidence(
+    score: Scorecard, receipt: dict[str, Any] | None, skipped: dict[str, int]
+) -> dict[str, Any]:
+    """Headline cells under the opposite booking. No preset, leverage or prior is carried."""
+    keep = ("kind", "direction", "session", "quality_tier", "samples", "symbols", "triggered")
+    numbers = ("candidate_mean_bps_2x", "metrics", "falsification")
+    return dict(
+        schema_version="tier0.prewall-early-entry-booking-sensitivity.v1",
+        generated_utc=datetime.now(UTC).isoformat(timespec="seconds"),
+        same_bar_booking="FAVORABLE_FIRST",
+        sensitivity_only=True,
+        note=(
+            "Opposite same-bar booking: the favorable extreme of a bar counts before its "
+            "adverse extreme. A sensitivity to the labelling rule, nothing else. Nothing is "
+            "calibrated or chosen from these numbers. Hit-rate fields still use the "
+            "exporter's adverse-first labels, which this run cannot rebook."
+        ),
+        caveat=SAME_BAR_CAVEAT,
+        source=score.source,
+        window=score.window,
+        n_trials_total=score.n_trials_total,
+        receipt=receipt,
+        decisions=sum(s.samples for s in score.slices),
+        rows_left_out_by_reason=skipped,
+        cohorts=[c.model_dump(mode="json", include={*keep, *numbers}) for c in score.cohorts],
+    )
+
+
 def evidence(
     score: Scorecard,
     presets: Presets,
@@ -278,6 +328,8 @@ def evidence(
     """Per-tier cells and situation presets; the per-symbol detail stays in the manifests."""
     calibrated = [p for p in presets.presets if p.status == "CALIBRATED_SHADOW"]
     return dict(
+        same_bar_booking="ADVERSE_FIRST",
+        caveat=SAME_BAR_CAVEAT,
         schema_version="tier0.prewall-early-entry-evidence.v1",
         generated_utc=datetime.now(UTC).isoformat(timespec="seconds"),
         source=score.source,
@@ -334,8 +386,11 @@ def main() -> int:
     ):
         parser.error("use a dedicated directory under /tmp, outside scanner roots")
     if args.synthetic_smoke:
-        rows, skipped = synthetic_events(), {}
+        rows, skipped, booking = synthetic_events(), {}, "ADVERSE_FIRST"
     else:
+        booking = same_bar_booking(args.enrichment_parquet)
+        if booking != "ADVERSE_FIRST" and args.evidence_json is None:
+            parser.error("a favorable-first sensitivity run needs --evidence-json; nothing else")
         rows, skipped = read_joined(args.events_parquet, args.enrichment_parquet)
     manifests = build(
         rows,
@@ -343,6 +398,14 @@ def main() -> int:
         n_trials_total=args.n_trials_total,
     )
     dest.mkdir(mode=0o700, parents=True, exist_ok=True)
+    receipt = json.loads(args.receipt_json.read_text()) if args.receipt_json else None
+    if booking != "ADVERSE_FIRST":
+        # Sensitivity only: no scorecard or preset manifest is published from this booking.
+        summary = sensitivity_evidence(manifests[0], receipt, skipped)
+        args.evidence_json.write_text(json.dumps(summary, indent=1, sort_keys=True) + "\n")
+        print(f"sensitivity evidence ({booking}): {args.evidence_json}; no manifest published")
+        print(f"rows used={len(rows)} left out={json.dumps(skipped, sort_keys=True)}")
+        return 0
     for name, manifest in zip(
         ("decision_quality_scorecard.json", "lossless_24x5_preset_calibration.json"),
         manifests,
@@ -354,7 +417,6 @@ def main() -> int:
             raise ValueError("manifest readback does not match source")
         print(f"{name}: schema errors=0 SHA-256={digest}")
     if args.evidence_json is not None:
-        receipt = json.loads(args.receipt_json.read_text()) if args.receipt_json else None
         summary = evidence(manifests[0], manifests[1], receipt, skipped)
         args.evidence_json.write_text(json.dumps(summary, indent=1, sort_keys=True) + "\n")
         print(f"evidence: {args.evidence_json}")

@@ -2,7 +2,7 @@
   "$defs": {
     "Cohort": {
       "additionalProperties": false,
-      "description": "Every decision of one kind, direction, session and quality tier, pooled over symbols.\n\n`leverage` is the cell's ceiling and what the cell has earned. A leveraged or inverse\nETF inside the cell is still capped at 1.00x by `leverage_ceiling(symbol=...)`;\n`leveraged_etf_samples` says how much of the cell's evidence comes from such symbols.",
+      "description": "Every decision of one kind, direction, session and quality tier, pooled over symbols.\n\n`leverage` is the cell's ceiling and what the cell has earned. A leveraged or inverse\nETF inside the cell is still capped at 1.00x by `leverage_ceiling(symbol=...)`;\n`leveraged_etf_samples` says how much of the cell's evidence comes from such symbols.\n\nShadow only. Outcome labels come from 1-minute bars, which cannot order a stop and a\nfavorable level touched in the same minute; they are booked adverse first. The cells\nsupport no ranking of sessions.",
       "properties": {
         "candidate_mean_bps_2x": {
           "anyOf": [

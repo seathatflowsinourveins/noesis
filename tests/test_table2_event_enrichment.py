@@ -339,7 +339,13 @@ def test_leverage_ceilings_and_calibration_never_exceed_them() -> None:
 Prices = list[tuple[float, float, float, float]]
 
 
-def _exit(prices: Prices, side: dq.Direction = "LONG", session: str = "RTH") -> dict[str, Any]:
+def _exit(
+    prices: Prices,
+    side: dq.Direction = "LONG",
+    session: str = "RTH",
+    *,
+    favorable_first: bool = False,
+) -> dict[str, Any]:
     """Replay a hand-written path. Bar 0 is the signal bar; the entry is its close."""
     o, h, low, c = (np.asarray(col, dtype=float) for col in zip(*prices, strict=True))
     t_ns = np.asarray([_open_ns(DAY, 330 + i) for i in range(len(prices))], dtype=np.int64)
@@ -355,6 +361,7 @@ def _exit(prices: Prices, side: dq.Direction = "LONG", session: str = "RTH") -> 
         spread_bps=Decimal("8"),
         arrays=arrays,
         end_excl=len(prices),
+        favorable_first=favorable_first,
     )
     assert out is not None
     return out
@@ -476,11 +483,17 @@ def _write_lake(root: Path, symbols: dict[str, tuple[bool, float]], sessions: li
     table = root / script.SHORT_VOLUME
     table.parent.mkdir(parents=True)
     days = [*sessions, date(2026, 10, 2)]  # a FINRA day after the FIT end, never returned
+    # The busy day's own volume is absurd on purpose: a decision that read it, instead of the
+    # prior session's, would get a share above 1 and so no share at all.
     pl.DataFrame(
         [
-            dict(day=day.isoformat(), symbol=sym, total_volume=100_000.0)
+            dict(
+                day=day.isoformat(),
+                symbol=sym,
+                total_volume=9e9 if day >= sessions[-1] else 100_000.0,
+            )
             for day in days
-            for sym in symbols
+            for sym in [*symbols, "OTHER"]
         ]
     ).write_parquet(table)
 
@@ -515,8 +528,21 @@ def test_enrichment_of_a_real_exporter_run_reads_nothing_after_fit(tmp_path: Pat
     late = events.with_columns(pl.lit(date(2026, 10, 2)).alias("trade_date"))
     with pytest.raises(ValueError, match="at or before the FIT end"):
         script.build_enrichment(lake, late, code_commit="x")
+    # The FINRA file holds rows on both sides of the cutoff; the scan returns none after it,
+    # none for a symbol outside the set, and the receipt records the predicate it used.
+    with pytest.raises(ValueError, match="never read"):
+        lake.off_exchange_volume(sessions[0], date(2026, 10, 2), ["UPPER"])
+    finra = script.Lake(tmp_path)
+    seen = finra.off_exchange_volume(sessions[0], last, ["UPPER", "DOWNR"])
+    assert seen["day"].max() == last.isoformat() and set(seen["symbol"]) == {"UPPER", "DOWNR"}
+    assert seen.height == 2 * len(sessions)
+    noted = finra.receipt[str(tmp_path / script.SHORT_VOLUME)]
+    assert noted["filter_inside_scan"] is True and noted["largest_day_returned"] == "2026-09-30"
+    assert f"day BETWEEN '{sessions[0]}' AND '2026-09-30'" in noted["scan_filter"]
+    cut = finra.off_exchange_volume(sessions[0], sessions[3], ["UPPER"])
+    assert cut["day"].max() == sessions[3].isoformat() and cut.height == 4
 
-    frame, stats = script.build_enrichment(lake, events, code_commit="x")
+    frame, opposite, stats = script.build_enrichment(lake, events, code_commit="x")
     assert frame["event_id"].to_list() == sorted(events["event_id"].to_list())
     assert frame.columns == list(en.ENRICHMENT_SCHEMA)
     assert stats["event_days"] == events["trade_date"].n_unique()
@@ -526,11 +552,28 @@ def test_enrichment_of_a_real_exporter_run_reads_nothing_after_fit(tmp_path: Pat
     assert {status[e] for e in early} <= {"THIN_HISTORY"}
     done = frame.filter(pl.col("enrichment_status") == "OK")
     assert set(done["quality_tier"]) == {dq.T3}  # no liquidity table: thin history, Tier 3
-    assert frame["trf_ratio"].drop_nulls().is_between(0, 1).all()
+    # Dark-pool share: the prior session's FINRA volume, usable from the next session on.
+    assert done["trf_ratio"].null_count() == 0 and done["trf_ratio"].is_between(0, 1).all()
+    assert set(done["trf_session"]) == {sessions[-2].isoformat()}
+    assert set(done["trf_available_ns"]) == {_open_ns(last, 0)}
     bars_seen = lake.receipt[str(tmp_path / script.BARS)]
     assert bars_seen["max_timestamp_read"] == "2026-09-30T20:00:00-04:00"
     assert bars_seen["files_read"] == len(sessions)
     assert lake.receipt[str(tmp_path / script.SHORT_VOLUME)]["max_timestamp_read"] == "2026-09-30"
+    # The sensitivity file: same events and decision columns, the opposite same-bar booking.
+    assert opposite["event_id"].to_list() == frame["event_id"].to_list()
+    assert set(done["same_bar_booking"]) == {"ADVERSE_FIRST"}
+    assert set(opposite["same_bar_booking"].drop_nulls()) == {"FAVORABLE_FIRST"}
+    assert opposite.select(DECISION).equals(frame.select(DECISION))
+    shares = script.same_bar_dependence(events, frame)
+    assert {(r["session"], r["direction"]) for r in shares} == set(
+        events.filter(pl.col("trade_date") == last).select("session", "direction").iter_rows()
+    )
+    assert sum(r["events"] for r in shares) == done.height
+    assert sum(r["rule_dependent"] for r in shares) == int(done["same_bar_rule_dependent"].sum())
+    for r in shares:
+        assert 0 <= r["label_hit_dependent"] <= r["rule_dependent"] <= r["events"]
+        assert 0 <= r["exit_dependent"] <= r["rule_dependent"]
     check = script.crosscheck(events, frame)
     assert check["ignition_replay_mfe_r_max_abs_diff"] < 1e-9
     assert check["reversal_hit_agreement"] == 1.0
@@ -539,7 +582,7 @@ def test_enrichment_of_a_real_exporter_run_reads_nothing_after_fit(tmp_path: Pat
     # A symbol with too little history is kept, marked and left out by the consumer.
     short_lake = tmp_path / "short"
     _write_lake(short_lake, symbols, sessions[-5:])
-    few, _ = script.build_enrichment(script.Lake(short_lake), events, code_commit="x")
+    few, _, _ = script.build_enrichment(script.Lake(short_lake), events, code_commit="x")
     assert {"THIN_HISTORY"} <= set(few["enrichment_status"]) <= {"THIN_HISTORY", "NO_BARS"}
     assert few.drop("event_id", "enrichment_status", "enrichment_code_commit").null_count().row(
         0
@@ -547,8 +590,24 @@ def test_enrichment_of_a_real_exporter_run_reads_nothing_after_fit(tmp_path: Pat
 
     added = tmp_path / "enrichment.parquet"
     frame.write_parquet(added)
-    from scripts.build_decision_quality_and_24x5_preset_manifest import read_joined
+    from scripts.build_decision_quality_and_24x5_preset_manifest import (
+        read_joined,
+        same_bar_booking,
+        sensitivity_evidence,
+    )
 
+    assert same_bar_booking(added) == "ADVERSE_FIRST" and same_bar_booking(None) == "ADVERSE_FIRST"
+    other = tmp_path / "sensitivity.parquet"
+    opposite.write_parquet(other)
+    assert same_bar_booking(other) == "FAVORABLE_FIRST"
+    pl.concat([frame, opposite]).write_parquet(tmp_path / "mixed.parquet")
+    with pytest.raises(ValueError, match="mixes or misnames"):
+        same_bar_booking(tmp_path / "mixed.parquet")
+    rebooked, _ = dq.build(read_joined(out, other)[0], source="TABLE2", n_trials_total=4)
+    summary = sensitivity_evidence(rebooked, None, {})
+    assert summary["sensitivity_only"] is True and summary["same_bar_booking"] == "FAVORABLE_FIRST"
+    assert "presets" not in summary and "situations" not in summary
+    assert not any({"leverage", "prior_hit_rate"} & set(cell) for cell in summary["cohorts"])
     rows, skipped = read_joined(out, added)
     assert len(rows) == len(busy) and sum(skipped.values()) == len(early)
     assert set(skipped) <= {"THIN_HISTORY"}
@@ -572,3 +631,53 @@ def test_enrichment_of_a_real_exporter_run_reads_nothing_after_fit(tmp_path: Pat
         assert not any(f.gates.hftbacktest_l1_markout or f.promoted for f in cell.falsification)
     assert presets.promotion_eligible is False
     json.dumps(score.model_dump(mode="json"), allow_nan=False)
+
+
+def test_same_bar_booking_is_adverse_first_and_the_opposite_is_only_a_sensitivity(
+    cases: dict[str, Case],
+) -> None:
+    # One bar touches both the 2% stop (98) and +1R (102): the order inside it is unknowable.
+    both = [FLAT, (100.0, 102.5, 97.5, 100.0), FLAT]
+    booked = _exit(both)
+    assert booked["exit_cause"] == "HARD_STOP" and booked["stop_first"] is True
+    assert booked["replay_hit_1r"] is False and booked["realized_r"] == pytest.approx(
+        -1.0, abs=0.02
+    )
+    rebooked = _exit(both, favorable_first=True)
+    assert rebooked["replay_hit_1r"] is True and rebooked["stop_first"] is False
+    assert rebooked["exit_cause"] == "TRAIL_STOP" and rebooked["realized_r"] > 0
+    short, short_rebooked = (
+        _exit(_mirror(both), side="SHORT", favorable_first=flag) for flag in (False, True)
+    )
+    assert (short["replay_hit_1r"], short_rebooked["replay_hit_1r"]) == (False, True)
+    assert short["exit_cause"] == "HARD_STOP" and short_rebooked["realized_r"] > 0
+    # A stop bar whose high is above entry moves only the excursion under the other booking;
+    # a path with no bar that touches both an adverse and a favorable level does not move.
+    moved = {"loser": {"replay_mfe_r", "lead_bars"}, "cut": set()}
+    for name, expected in moved.items():
+        first, second = _exit(PATHS[name]), _exit(PATHS[name], favorable_first=True)
+        assert {k for k in en.BOOKING_SENSITIVE if first[k] != second[k]} == expected, name
+
+    # On whole symbol-days the three flags say exactly what differs between the two files.
+    for frame, ctx, events, added in cases.values():
+        primary, opposite = en.enrich_symbol_day_both_bookings(events, frame, ctx=ctx)
+        assert [
+            {k: v for k, v in row.items() if k != "enrichment_code_commit"} for row in primary
+        ] == [{k: v for k, v in row.items() if k != "enrichment_code_commit"} for row in added]
+        for a, b in zip(primary, opposite, strict=True):
+            assert (a["same_bar_booking"], b["same_bar_booking"]) == (
+                "ADVERSE_FIRST",
+                "FAVORABLE_FIRST",
+            )
+            assert {k: a[k] for k in DECISION} == {k: b[k] for k in DECISION}
+            differs = any(a[k] != b[k] for k in en.BOOKING_SENSITIVE)
+            assert a["same_bar_rule_dependent"] is b["same_bar_rule_dependent"] is differs
+            exit_differs = any(a[k] != b[k] for k in ("exit_price", "exit_ns", "exit_cause"))
+            assert a["exit_depends_on_booking"] is b["exit_depends_on_booking"] is exit_differs
+            hit_differs = a["replay_hit_1r"] != b["replay_hit_1r"]
+            assert (
+                a["label_hit_depends_on_booking"]
+                is b["label_hit_depends_on_booking"]
+                is hit_differs
+            )
+            assert not hit_differs or differs

@@ -8,8 +8,14 @@ row per input event, and a receipt naming every dataset read and the latest time
 from it. No event is created, dropped or re-timed, and no exporter column is rewritten.
 
 Only day partitions dated at or before the latest event date are opened, and that date must
-be at or before the FIT end (2026-10-01). Run from the repository root with
-`PYTHONPATH=src:.`. Neither the scanner, a manifest directory nor a broker is contacted.
+be at or before the FIT end (2026-10-01). The FINRA short-volume table is one file that also
+holds later days: it is read only through a scan whose day bound is a predicate inside the
+scan, never unfiltered, and the receipt records that predicate and the largest day returned.
+
+Outcomes are booked adverse first inside a bar. A second file, the favorable-first
+sensitivity, holds the same events under the opposite booking; nothing is calibrated from it.
+Run from the repository root with `PYTHONPATH=src:.`. Neither the scanner, a manifest
+directory nor a broker is contacted.
 """
 
 from __future__ import annotations
@@ -35,7 +41,7 @@ from tier0_sota.table2_event_enrichment import (
     MIN_PRIOR_SESSIONS,
     NATR_SESSIONS,
     PitContext,
-    enrich_symbol_day,
+    enrich_symbol_day_both_bookings,
     unenriched,
 )
 
@@ -98,18 +104,30 @@ class Lake:
             self._note(BARS, rows=frame.height, stamp=stamp, files=len(files))
         return frame
 
-    def off_exchange_volume(self, first: date, last: date) -> pl.DataFrame:
-        """FINRA daily facility-reported (TRF/ADF) share volume per symbol and trade day."""
+    def off_exchange_volume(self, first: date, last: date, symbols: list[str]) -> pl.DataFrame:
+        """FINRA daily facility-reported (TRF/ADF) share volume per symbol and trade day.
+
+        The table is a single file that also holds days after the FIT end. The day bound and
+        the symbol set are predicates inside the scan, so no later row is returned. The file
+        is never read, sliced or sampled unfiltered.
+        """
         if last > FIT_DAY:
             raise ValueError("FINRA day after the FIT end is never read")
+        lo, hi = first.isoformat(), last.isoformat()
         frame = (
             pl.scan_parquet(self.root / SHORT_VOLUME)
-            .filter(pl.col("day").is_between(pl.lit(first.isoformat()), pl.lit(last.isoformat())))
+            .filter(pl.col("day").is_between(pl.lit(lo), pl.lit(hi)))
+            .filter(pl.col("symbol").is_in(symbols))
             .select("day", "symbol", pl.col("total_volume").alias("trf_volume"))
             .collect()
         )
-        if frame.height:
-            self._note(SHORT_VOLUME, rows=frame.height, stamp=str(frame["day"].max()), files=1)
+        stamp = str(frame["day"].max()) if frame.height else ""
+        self._note(SHORT_VOLUME, rows=frame.height, stamp=stamp, files=1)
+        self.receipt[str(self.root / SHORT_VOLUME)] |= dict(
+            scan_filter=f"day BETWEEN '{lo}' AND '{hi}' AND symbol IN (<{len(symbols)} symbols>)",
+            filter_inside_scan=True,
+            largest_day_returned=stamp,
+        )
         return frame
 
 
@@ -157,8 +175,12 @@ def _pit_table(history: pl.DataFrame) -> pl.DataFrame:
 
 def build_enrichment(
     lake: Lake, events: pl.DataFrame, *, code_commit: str
-) -> tuple[pl.DataFrame, dict[str, Any]]:
-    """Enrich every event of a Table-2 export. The result has exactly the input's event ids."""
+) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, Any]]:
+    """Enrich every event of a Table-2 export, booked adverse first and favorable first.
+
+    Both results have exactly the input's event ids. The first labels outcomes; the second
+    is the same-bar booking sensitivity and is used for nothing else.
+    """
     if events.height == 0 or events["event_id"].n_unique() != events.height:
         raise ValueError("expected unique, nonempty events")
     first, last = events["trade_date"].min(), events["trade_date"].max()
@@ -173,10 +195,11 @@ def build_enrichment(
     start = next((i for i, d in enumerate(days) if d >= first), len(days))
     days = days[max(0, start - HISTORY_SESSIONS - 1) :]
     calendar = disc.get_xnys_calendar()
-    trf = lake.off_exchange_volume(days[0], last) if days else pl.DataFrame()
+    trf = lake.off_exchange_volume(days[0], last, symbols) if days else pl.DataFrame()
     history = pl.DataFrame()
     previous: dict[str, pl.DataFrame] = {}
     rows: list[dict[str, Any]] = []
+    opposite: list[dict[str, Any]] = []
     stats = dict(days_read=0, event_days=0, symbol_days=0)
     for day in days:
         bars = lake.bars(day, symbols)
@@ -209,7 +232,8 @@ def build_enrichment(
                 found = group.to_dicts()
                 if symbol not in parts or known is None:
                     status = "NO_BARS" if symbol not in parts else "THIN_HISTORY"
-                    rows.extend(unenriched(e["event_id"], status, code_commit) for e in found)
+                    for booked in (rows, opposite):
+                        booked.extend(unenriched(e["event_id"], status, code_commit) for e in found)
                     continue
                 ratio = known.get("trf_ratio")
                 seen = ratio is not None and 0.0 <= ratio <= 1.0
@@ -217,35 +241,61 @@ def build_enrichment(
                 if symbol in previous:
                     frame = pl.concat([previous[symbol], frame])
                 stats["symbol_days"] += 1
-                rows.extend(
-                    enrich_symbol_day(
-                        found,
-                        frame,
-                        ctx=PitContext(
-                            symbol=symbol,
-                            trade_date=day,
-                            prior_close=float(known["prior_close"]),
-                            mean_20d_vol=float(known["mean_20d_vol"]),
-                            natr_daily_pit=float(known["natr_daily_pit"]),
-                            prior_sessions=int(known["prior_sessions"]),
-                            trf_ratio=float(ratio) if seen else None,
-                            trf_session=prior.isoformat() if seen else None,
-                            # FINRA posts a session's file that evening; T+1 pre-market open.
-                            trf_available_ns=_ns(day, 4) if seen else None,
-                        ),
-                        code_commit=code_commit,
-                    )
+                first_booking, second_booking = enrich_symbol_day_both_bookings(
+                    found,
+                    frame,
+                    ctx=PitContext(
+                        symbol=symbol,
+                        trade_date=day,
+                        prior_close=float(known["prior_close"]),
+                        mean_20d_vol=float(known["mean_20d_vol"]),
+                        natr_daily_pit=float(known["natr_daily_pit"]),
+                        prior_sessions=int(known["prior_sessions"]),
+                        trf_ratio=float(ratio) if seen else None,
+                        trf_session=prior.isoformat() if seen else None,
+                        # FINRA posts a session's file that evening; T+1 pre-market open.
+                        trf_available_ns=_ns(day, 4) if seen else None,
+                    ),
+                    code_commit=code_commit,
                 )
+                rows.extend(first_booking)
+                opposite.extend(second_booking)
         history = pl.concat([history, _daily(bars, day)]) if history.height else _daily(bars, day)
         floor = sorted(history["day"].unique().to_list())[-HISTORY_SESSIONS:][0]
         history = history.filter(pl.col("day") >= floor)
         previous = parts
     for left in by_day.values():  # event dates with no bar partition at all
-        rows.extend(unenriched(e, "NO_BARS", code_commit) for e in left["event_id"].to_list())
-    frame = pl.DataFrame(rows, schema=ENRICHMENT_SCHEMA).sort("event_id")
-    if frame["event_id"].to_list() != sorted(events["event_id"].to_list()):
-        raise RuntimeError("enrichment must return exactly the input event ids")
-    return frame, stats
+        for booked in (rows, opposite):
+            booked.extend(unenriched(e, "NO_BARS", code_commit) for e in left["event_id"].to_list())
+    expected = sorted(events["event_id"].to_list())
+    frames = []
+    for booked in (rows, opposite):
+        frame = pl.DataFrame(booked, schema=ENRICHMENT_SCHEMA).sort("event_id")
+        if frame["event_id"].to_list() != expected:
+            raise RuntimeError("enrichment must return exactly the input event ids")
+        frames.append(frame)
+    return frames[0], frames[1], stats
+
+
+def same_bar_dependence(events: pl.DataFrame, enrichment: pl.DataFrame) -> list[dict[str, Any]]:
+    """Per session and direction: enriched events whose outcomes depend on the booking rule."""
+    c = pl.col
+    return (
+        events.select("event_id", "session", "direction")
+        .join(enrichment.filter(c("enrichment_status") == "OK"), on="event_id", how="inner")
+        .group_by("session", "direction")
+        .agg(
+            pl.len().alias("events"),
+            c("same_bar_rule_dependent").sum().alias("rule_dependent"),
+            c("same_bar_rule_dependent").mean().alias("rule_dependent_share"),
+            c("exit_depends_on_booking").sum().alias("exit_dependent"),
+            c("exit_depends_on_booking").mean().alias("exit_dependent_share"),
+            c("label_hit_depends_on_booking").sum().alias("label_hit_dependent"),
+            c("label_hit_depends_on_booking").mean().alias("label_hit_dependent_share"),
+        )
+        .sort("session", "direction")
+        .to_dicts()
+    )
 
 
 def crosscheck(events: pl.DataFrame, enrichment: pl.DataFrame) -> dict[str, Any]:
@@ -297,10 +347,12 @@ def main() -> int:
         parser.error("the Table-2 export is not a FIT export")
     commit, dirty = detect_git_provenance(REPO)
     lake = Lake(args.data_root.resolve())
-    frame, stats = build_enrichment(lake, events, code_commit=commit)
+    frame, opposite, stats = build_enrichment(lake, events, code_commit=commit)
     dest.mkdir(mode=0o700, parents=True, exist_ok=True)
     out = dest / "table2_event_enrichment.parquet"
     frame.write_parquet(out, compression="zstd", statistics=True)
+    sensitivity = dest / "table2_event_enrichment.favorable_first_sensitivity.parquet"
+    opposite.write_parquet(sensitivity, compression="zstd", statistics=True)
     receipt = dict(
         schema_version="tier0.table2-event-enrichment-receipt.v1",
         source_under_test=str(source),
@@ -332,6 +384,17 @@ def main() -> int:
         enrichment_parquet=str(out),
         enrichment_parquet_sha256=_sha256(out),
         enrichment_rows=frame.height,
+        same_bar_booking="ADVERSE_FIRST",
+        same_bar_booking_rule=(
+            "Inside one 1-minute bar the adverse extreme is booked before the favorable one: "
+            "a bar that touches both the stop and a favorable level counts as stopped. This "
+            "is the exporter's own label convention. The opposite booking is a sensitivity "
+            "only; nothing is calibrated from it and no ranking of sessions follows from "
+            "these labels."
+        ),
+        same_bar_dependence_by_session_direction=same_bar_dependence(events, frame),
+        favorable_first_sensitivity_parquet=str(sensitivity),
+        favorable_first_sensitivity_parquet_sha256=_sha256(sensitivity),
         added_columns=[name for name in ENRICHMENT_SCHEMA if name != "event_id"],
         datasets=lake.receipt,
         broker_calls=0,
