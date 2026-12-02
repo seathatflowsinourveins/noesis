@@ -12,8 +12,8 @@ set -euo pipefail
 #   7. 0 live broker ports (4001/7496/8798/8796) and 0 CDP port (9223)
 #   8. 0 wildcard 0.0.0.0 / [::] TCP listeners
 #   9. Orca headless browser readiness (browser.headless.v1, degradations null/empty, /opt/Orca/orca-ide, 20-browser-provider.conf)
-#  10. Orca Disk-Z worktreeBasePath + workspaceDir (/mnt/z/workspaces, read-only profile-state.db?mode=ro)
-#  11. Orca safe agent permissions (no full-access) + canonical login-shell PATH order (mise/shims -> .local/bin -> .local/npm-global/bin)
+#  10. Orca native Linux ext4 worktreeBasePath + workspaceDir ($HOME/orca/workspaces, read-only profile-state.db?mode=ro; legacy /mnt/z/workspaces drainable)
+#  11. Orca agent permission posture (accepts owner-approved full-access/auto/ask; fails closed on missing config or unsafe public bind) + canonical login-shell PATH order (mise/shims -> .local/bin -> .local/npm-global/bin)
 #
 # Strictly read-only: mutates nothing, prints zero secrets or private keys.
 
@@ -211,12 +211,14 @@ else
   record_check "zero_wildcard_tcp_exposures" "false" "wildcard_listeners=${WILDCARD_HITS[*]}"
 fi
 
-ORCA_PROFILE_DB="${HOME}/.config/orca/profiles/local-default/profile-state.db"
+ORCA_SERVE_PROFILE="${HOME}/.config/orca"
+ORCA_PROFILE_DB="${ORCA_SERVE_PROFILE}/profiles/local-default/profile-state.db"
 ORCA_BROWSER_DROPIN="${HOME}/.config/systemd/user/orca-serve.service.d/20-browser-provider.conf"
+EXPECTED_WORKSPACES_ROOT="${NOESIS_WORKSPACES_ROOT:-${HOME}/orca/workspaces}"
 
 # 9. Orca headless browser readiness (browser.headless.v1, degradations null/empty, /opt/Orca/orca-ide, 20-browser-provider.conf)
 if [[ -n "$ORCA_BIN_PATH" && "$ORCA_GNOME_CONFLICT" == "false" ]]; then
-  ORCA_STATUS_RAW="$("$ORCA_BIN_PATH" status --json 2>/dev/null || true)"
+  ORCA_STATUS_RAW="$(ORCA_USER_DATA_PATH="${ORCA_SERVE_PROFILE}" "$ORCA_BIN_PATH" status --json 2>/dev/null || true)"
   ORCA_BROWSER_RES="$(python3 - "$ORCA_STATUS_RAW" "$ORCA_BROWSER_DROPIN" <<'PY'
 import json
 import os
@@ -255,17 +257,16 @@ else
   record_check "orca_headless_browser_ready" "false" "orca_binary_missing_or_gnome_conflict"
 fi
 
-# 10. Orca Disk-Z worktreeBasePath + workspaceDir (/mnt/z/workspaces, read-only profile-state.db?mode=ro)
+# 10. Orca native Linux ext4 worktreeBasePath + workspaceDir ($HOME/orca/workspaces, read-only profile-state.db?mode=ro)
 if [[ -n "$ORCA_BIN_PATH" && "$ORCA_GNOME_CONFLICT" == "false" ]]; then
-  ORCA_SETUPS_RAW="$("$ORCA_BIN_PATH" project setups --json 2>/dev/null || true)"
-  ORCA_WS_RES="$(python3 - "$ORCA_SETUPS_RAW" "$ORCA_PROFILE_DB" <<'PY'
+  ORCA_SETUPS_RAW="$(ORCA_USER_DATA_PATH="${ORCA_SERVE_PROFILE}" "$ORCA_BIN_PATH" project setups --json 2>/dev/null || true)"
+  ORCA_WS_RES="$(python3 - "$ORCA_SETUPS_RAW" "$ORCA_PROFILE_DB" "$EXPECTED_WORKSPACES_ROOT" <<'PY'
 import json
 import sqlite3
 import sys
 from pathlib import Path
 
-raw, db_path = sys.argv[1], Path(sys.argv[2])
-expected_ws = "/mnt/z/workspaces"
+raw, db_path, expected_ws = sys.argv[1], Path(sys.argv[2]), sys.argv[3].rstrip("/")
 noesis_ws = "missing"
 setups_ok = False
 try:
@@ -273,14 +274,14 @@ try:
     setups = (doc.get("result") or {}).get("setups") or []
     for item in setups:
         if item.get("path") == "/mnt/z/noesis" or item.get("displayName") == "noesis":
-            noesis_ws = str(item.get("worktreeBasePath") or "")
+            noesis_ws = str(item.get("worktreeBasePath") or "").rstrip("/")
             setups_ok = (noesis_ws == expected_ws)
             break
 except json.JSONDecodeError:
     noesis_ws = "json_invalid"
 
 db_ws = "absent"
-db_ok = True
+db_ok = False
 if db_path.is_file():
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -289,7 +290,7 @@ if db_path.is_file():
                 "SELECT payload FROM profile_state_documents WHERE domain='settings'"
             ).fetchone()
             settings = json.loads(row[0]) if row and row[0] else {}
-            db_ws = str(settings.get("workspaceDir") or "")
+            db_ws = str(settings.get("workspaceDir") or "").rstrip("/")
             db_ok = (db_ws == expected_ws)
         finally:
             con.close()
@@ -298,7 +299,7 @@ if db_path.is_file():
         db_ok = False
 
 ok = setups_ok and db_ok
-print(f"{'true' if ok else 'false'}|worktreeBasePath={noesis_ws} workspaceDir={db_ws}")
+print(f"{'true' if ok else 'false'}|expected={expected_ws} worktreeBasePath={noesis_ws} workspaceDir={db_ws}")
 PY
 )"
   record_check "orca_worktree_base_path" "${ORCA_WS_RES%%|*}" "${ORCA_WS_RES#*|}"
@@ -306,19 +307,26 @@ else
   record_check "orca_worktree_base_path" "false" "orca_binary_missing_or_gnome_conflict"
 fi
 
-# 11. Orca safe agent permissions (no full-access) + canonical login-shell PATH order
+# 11. Orca agent permission posture (accepts owner-approved full-access/auto/ask; fails closed on missing config or unsafe public bind) + canonical login-shell PATH order
 LOGIN_PATH_VAL="$(bash -lc 'printf "%s" "$PATH"' 2>/dev/null || true)"
-ORCA_PERM_PATH_RES="$(python3 - "$ORCA_PROFILE_DB" "$LOGIN_PATH_VAL" "$HOME" <<'PY'
+ORCA_PERM_PATH_RES="$(python3 - "$ORCA_PROFILE_DB" "$LOGIN_PATH_VAL" "$HOME" "$ORCA_NONLOOP" "${#WILDCARD_HITS[@]}" <<'PY'
 import json
 import sqlite3
 import sys
 from pathlib import Path
 
-db_path, login_path, home_dir = Path(sys.argv[1]), sys.argv[2], sys.argv[3].rstrip("/")
-perm_ok = True
+db_path = Path(sys.argv[1])
+login_path = sys.argv[2]
+home_dir = sys.argv[3].rstrip("/")
+orca_nonloop = sys.argv[4] == "true"
+wildcard_count = int(sys.argv[5])
+
+allowed_modes = {"ask", "auto", "full-access"}
+public_bind_safe = (not orca_nonloop) and (wildcard_count == 0)
+perm_ok = False
 perm_default = "absent"
 native_mode = "absent"
-full_overrides = 0
+invalid_overrides = 0
 if db_path.is_file():
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -326,17 +334,27 @@ if db_path.is_file():
             row = con.execute(
                 "SELECT payload FROM profile_state_documents WHERE domain='settings'"
             ).fetchone()
-            settings = json.loads(row[0]) if row and row[0] else {}
-            perm_default = str(settings.get("agentPermissionDefault") or "")
-            native_mode = str(settings.get("nativeChatPermissionMode") or "")
-            overrides = settings.get("agentPermissionOverrides") or {}
-            if isinstance(overrides, dict):
-                full_overrides = sum(1 for v in overrides.values() if v == "full-access")
-            perm_ok = (
-                perm_default != "full-access"
-                and native_mode != "full-access"
-                and full_overrides == 0
-            )
+            if row and row[0]:
+                settings = json.loads(row[0])
+                perm_default = str(settings.get("agentPermissionDefault") or "").strip() or "missing"
+                native_mode = str(settings.get("nativeChatPermissionMode") or "").strip()
+                overrides = settings.get("agentPermissionOverrides") or {}
+                if isinstance(overrides, dict):
+                    invalid_overrides = sum(
+                        1
+                        for v in overrides.values()
+                        if not isinstance(v, str) or v not in allowed_modes
+                    )
+                else:
+                    invalid_overrides = 1
+                native_ok = (native_mode == "") or (native_mode in allowed_modes)
+                perm_ok = (
+                    perm_default in allowed_modes
+                    and native_ok
+                    and invalid_overrides == 0
+                )
+            else:
+                perm_default = "missing"
         finally:
             con.close()
     except (sqlite3.Error, json.JSONDecodeError) as exc:
@@ -356,11 +374,12 @@ def _idx(target: str) -> int:
 
 i_mise, i_local, i_npm = _idx(mise_dir), _idx(local_bin), _idx(npm_bin)
 path_order_ok = (i_mise >= 0 and i_local >= 0 and i_npm >= 0 and i_mise < i_local < i_npm)
-ok = perm_ok and path_order_ok
+ok = perm_ok and public_bind_safe and path_order_ok
 print(
     f"{'true' if ok else 'false'}|"
-    f"agentPermissionDefault={perm_default} nativeChatPermissionMode={native_mode} "
-    f"full_access_overrides={full_overrides} path_order_ok={path_order_ok}"
+    f"agentPermissionDefault={perm_default} nativeChatPermissionMode={native_mode or 'unset'} "
+    f"invalid_overrides={invalid_overrides} public_bind_safe={public_bind_safe} "
+    f"path_order_ok={path_order_ok}"
 )
 PY
 )"

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -16,10 +18,10 @@ WSL_SETUP_SH = REMOTE_DIR / "setup_noesis_wsl_remote_host.sh"
 WIN_SERVE_PS1 = REMOTE_DIR / "setup_noesis_windows_tailscale_serve.ps1"
 DOCTOR_SH = REMOTE_DIR / "noesis_remote_doctor.sh"
 
-EXPECTED_ORCA_VERSION = "1.4.281"
-EXPECTED_ORCA_SHA256 = "5076e46d55d4221e55d2b3eec307be37c1f55a645b6535bb4b2fef378a759620"
+EXPECTED_ORCA_VERSION = "1.4.285"
+EXPECTED_ORCA_SHA256 = "30dc50246643550d3a9c1790df678f22116a651d341eb75da44569c8e73a8326"
 EXPECTED_ORCA_DESKTOP_DEB_SHA256 = (
-    "5155625ba9320909b43092e764c5e0b7fd6d2f175b55d1b458590e5bd116742d"
+    "27552e3a2852c7663b7b174713e36a8a60d29d225e5b2b253b4c3aad394dcc4b"
 )
 EXPECTED_TCP_PORTS = (2222, 6768)
 EXPECTED_HTTPS_PORTS = (
@@ -98,16 +100,25 @@ def test_wsl_remote_host_setup_script_contracts_and_pin() -> None:
     assert "orca-ide_${ORCA_VERSION}_amd64.deb" in text
     assert "/opt/Orca/orca-ide" in text
     assert "xvfb" in text
+    assert "05-orca-profile.conf" in text
+    assert 'ORCA_SERVE_PROFILE="${TARGET_HOME}/.config/orca"' in text
+    assert "Environment=ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" in text
     assert "20-browser-provider.conf" in text
     assert "Environment=DISPLAY=" in text
-    assert "/mnt/z/workspaces" in text
+    assert "${TARGET_HOME}/orca/workspaces" in text
     assert "--worktree-base-path" in text
-    assert 'ORCA_AGENT_PERMISSION_DEFAULT="auto"' in text
+    assert (
+        'ORCA_AGENT_PERMISSION_DEFAULT="${NOESIS_ORCA_AGENT_PERMISSION_DEFAULT:-full-access}"'
+        in text
+    )
     assert "full-access" in text
+    assert "--mobile --relay" in text
     assert ".local/share/mise/shims" in text
     assert ".local/npm-global/bin" in text
     assert "sha256sum -c" in text
     assert "/usr/bin/orca" in text, "Must explicitly refuse Linux GNOME /usr/bin/orca"
+    assert "/mnt/z/noesis/.venv" not in text
+    assert ".ts.net" not in text
 
     for directive in (
         "ListenAddress 127.0.0.1",
@@ -156,11 +167,32 @@ def test_wsl_remote_host_setup_script_contracts_and_pin() -> None:
         assert "[DRY-RUN-OK]" in dry.stdout
         assert EXPECTED_ORCA_SHA256 in dry.stdout
         assert EXPECTED_ORCA_DESKTOP_DEB_SHA256 in dry.stdout
+        assert "05-orca-profile.conf" in dry.stdout
         assert "20-browser-provider.conf" in dry.stdout
-        assert "/mnt/z/workspaces" in dry.stdout
-        assert "agentPermissionDefault=auto" in dry.stdout
+        assert "/orca/workspaces" in dry.stdout
+        assert "agentPermissionDefault=full-access" in dry.stdout
         assert "mise/shims" in dry.stdout
         assert "127.0.0.1" in dry.stdout
+        assert "--mobile --relay" in dry.stdout
+        pairing = re.search(
+            r"^\s*pairing\s+= ORCA_USER_DATA_PATH=(\S+) \S+/\.local/bin/orca-ide pair "
+            r"--address \S+:6768 ",
+            dry.stdout,
+            re.MULTILINE,
+        )
+        assert pairing is not None, dry.stdout
+        assert pairing.group(1).endswith("/.config/orca")
+
+        # Fail closed on unsupported permission mode.
+        bad_perm = subprocess.run(
+            [bash, str(WSL_SETUP_SH), "--dry-run"],
+            env=dict(os.environ, NOESIS_ORCA_AGENT_PERMISSION_DEFAULT="yolo-invalid"),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_perm.returncode == 2
+        assert "FAIL-CLOSED" in bad_perm.stderr
 
 
 def test_windows_tailscale_serve_ps1_contracts_and_broker_firewall() -> None:
@@ -231,9 +263,14 @@ def test_noesis_remote_doctor_readonly_checks_and_zero_hardcoded_home() -> None:
         "full-access",
         "20-browser-provider.conf",
         "/opt/Orca/orca-ide",
-        "/mnt/z/workspaces",
+        "/orca/workspaces",
+        "ORCA_USER_DATA_PATH",
+        "public_bind_safe",
     ):
         assert token in text, f"Doctor script missing required invariant token: {token}"
+    assert "0.0.0.0:*|\\*:*|\\[::\\]:*)" in text
+    assert "6771" not in text, "Doctor must not allow-list the retired WSLg client port"
+    assert ".ts.net" not in text
 
     # Ensure doctor never performs mutating systemctl/apt/tailscale writes.
     assert "apt-get" not in text
@@ -262,6 +299,202 @@ def test_noesis_remote_doctor_readonly_checks_and_zero_hardcoded_home() -> None:
                 check=False,
             )
             assert sc.returncode == 0, f"shellcheck failed:\n{sc.stdout}\n{sc.stderr}"
+
+
+def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Path) -> None:
+    """Doctor accepts full-access + ext4 worktrees and fails closed on missing/public."""
+    if os.name == "nt":
+        return
+    bash = shutil.which("bash")
+    assert bash is not None
+
+    fake_home = tmp_path / "home"
+    for rel in (
+        ".local/share/mise/shims",
+        ".local/bin",
+        ".local/npm-global/bin",
+        ".local/opt/orca-server/bin",
+        ".config/orca/profiles/local-default",
+        "orca/workspaces",
+    ):
+        (fake_home / rel).mkdir(parents=True, exist_ok=True)
+
+    # Ensure login shell (`bash -lc`) resolves canonical PATH order inside the synthetic HOME.
+    profile_path = (
+        "$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.local/npm-global/bin:$PATH"
+    )
+    (fake_home / ".profile").write_text(
+        f'export PATH="{profile_path}"\n',
+        encoding="utf-8",
+    )
+    (fake_home / ".bash_profile").write_text(
+        'source "$HOME/.profile"\n',
+        encoding="utf-8",
+    )
+
+    ws_root = (fake_home / "orca" / "workspaces").as_posix()
+    setups_payload = json.dumps(
+        {"ok": True, "result": {"setups": [{"path": "/mnt/z/noesis", "worktreeBasePath": ws_root}]}}
+    )
+    status_payload = json.dumps(
+        {
+            "ok": True,
+            "result": {"runtime": {"state": "ready", "capabilities": ["browser.headless.v1"]}},
+        }
+    )
+    fake_orca = fake_home / ".local" / "opt" / "orca-server" / "bin" / "orca-ide"
+    fake_orca.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "project" && "$2" == "setups" ]]; then\n'
+        f"  printf '%s\\n' '{setups_payload}'\n"
+        "  exit 0\n"
+        "fi\n"
+        f"printf '%s\\n' '{status_payload}'\n",
+        encoding="utf-8",
+    )
+    fake_orca.chmod(0o755)
+
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_ss = fake_bin / "ss"
+
+    def _write_ss(lines: str) -> None:
+        fake_ss.write_text(f"#!/usr/bin/env bash\ncat <<'EOF'\n{lines}\nEOF\n", encoding="utf-8")
+        fake_ss.chmod(0o755)
+
+    db_path = fake_home / ".config" / "orca" / "profiles" / "local-default" / "profile-state.db"
+
+    def _write_profile_db(settings: dict[str, object] | None) -> None:
+        if db_path.exists():
+            db_path.unlink()
+        if settings is None:
+            return
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(
+                "CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)"
+            )
+            con.execute(
+                "INSERT INTO profile_state_documents (domain, payload) VALUES ('settings', ?)",
+                (json.dumps(settings),),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def _run_doctor() -> dict[str, object]:
+        env = dict(
+            os.environ,
+            HOME=fake_home.as_posix(),
+            PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+        )
+        env.pop("NOESIS_WORKSPACES_ROOT", None)
+        proc = subprocess.run(
+            [bash, str(DOCTOR_SH), "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.stdout.strip(), f"Empty doctor output; stderr={proc.stderr}"
+        return json.loads(proc.stdout)
+
+    # 1. Owner-approved full-access + loopback bind + native ext4 workspaces -> PASSES cleanly.
+    _write_ss("LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:6768 0.0.0.0:*")
+    _write_profile_db(
+        {
+            "workspaceDir": ws_root,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+            "agentPermissionOverrides": {"codex": "full-access"},
+        }
+    )
+    doc_ok = _run_doctor()
+    checks_ok = doc_ok["checks"]
+    assert isinstance(checks_ok, dict)
+    assert checks_ok["orca_agent_permission_safe"]["ok"] is True, checks_ok
+    assert "agentPermissionDefault=full-access" in checks_ok["orca_agent_permission_safe"]["detail"]
+    assert checks_ok["orca_worktree_base_path"]["ok"] is True, checks_ok
+
+    # 2. Missing profile-state.db -> FAILS CLOSED.
+    _write_profile_db(None)
+    doc_missing_db = _run_doctor()
+    checks_missing_db = doc_missing_db["checks"]
+    assert isinstance(checks_missing_db, dict)
+    assert checks_missing_db["orca_agent_permission_safe"]["ok"] is False
+
+    # 3. Missing agentPermissionDefault key -> FAILS CLOSED.
+    _write_profile_db({"workspaceDir": ws_root})
+    doc_missing_key = _run_doctor()
+    checks_missing_key = doc_missing_key["checks"]
+    assert isinstance(checks_missing_key, dict)
+    assert checks_missing_key["orca_agent_permission_safe"]["ok"] is False
+
+    # 4. Unsafe wildcard/public bind (0.0.0.0:6771) -> FAILS CLOSED on both wildcard & permission.
+    _write_ss(
+        "LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\n"
+        "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*\n"
+        "LISTEN 0 128 0.0.0.0:6771 0.0.0.0:*"
+    )
+    _write_profile_db(
+        {
+            "workspaceDir": ws_root,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        }
+    )
+    doc_public = _run_doctor()
+    checks_public = doc_public["checks"]
+    assert isinstance(checks_public, dict)
+    assert checks_public["zero_wildcard_tcp_exposures"]["ok"] is False
+    assert checks_public["orca_agent_permission_safe"]["ok"] is False
+
+
+def test_item57_adr_runbook_and_manifest_convergence() -> None:
+    """ADR-0033/0034, runbook, orca.yaml, and LLM manifest converge on Item #57 invariants."""
+    adr33 = (REPO_ROOT / "docs" / "adr" / "ADR-0033.md").read_text(encoding="utf-8")
+    for token in ("15.86x", "180.57 ms", "2,863.83 ms", "$HOME/orca/workspaces", "1.4.285"):
+        assert token in adr33, f"ADR-0033 missing {token!r}"
+    assert ".ts.net" not in adr33
+
+    adr34 = (REPO_ROOT / "docs" / "adr" / "ADR-0034.md").read_text(encoding="utf-8")
+    for token in (
+        EXPECTED_ORCA_VERSION,
+        EXPECTED_ORCA_SHA256,
+        EXPECTED_ORCA_DESKTOP_DEB_SHA256,
+        "agentPermissionDefault=full-access",
+        "--mobile --relay",
+        "0.0.0.0:6771",
+        "ADOPT_NATIVE_OMP",
+        "mac-sota-ecosystem#24",
+    ):
+        assert token in adr34, f"ADR-0034 missing {token!r}"
+    assert ".ts.net" not in adr34
+
+    runbook = (REPO_ROOT / "docs" / "AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
+    for token in (
+        EXPECTED_ORCA_VERSION,
+        "--mobile --relay",
+        "agentPermissionDefault=full-access",
+        "$HOME/orca/workspaces",
+        "ADOPT_NATIVE_OMP",
+        "mac-sota-ecosystem#24",
+    ):
+        assert token in runbook, f"AGENT_HARNESS_RUNBOOK missing {token!r}"
+    assert ".ts.net" not in runbook
+
+    manifest = json.loads((REPO_ROOT / "LLM_HARNESS_MANIFEST.json").read_text(encoding="utf-8"))
+    practice = manifest["orca_practice"]
+    assert practice["wsl_workspaces_dir"] == "~/orca/workspaces"
+    assert practice["agent_permission_default"] == "full-access"
+    assert practice["wsl_orca_serve_profile"] == "~/.config/orca"
+    assert practice["wsl_orca_gui_retired"] is True
+    assert practice["wsl_orca_gui_network_pairings"] == 0
+    assert "--mobile --relay" in practice["wsl_orca_phone_relay_command"]
+    assert manifest["upstream_native_hooks"]["orca"]["version"] == EXPECTED_ORCA_VERSION
+    assert manifest["cross_session_messaging"]["tier1_cross_runtime"]["version"] == (
+        EXPECTED_ORCA_VERSION
+    )
 
 
 def _parse_dockerfile_instructions(text: str) -> list[tuple[str, str]]:

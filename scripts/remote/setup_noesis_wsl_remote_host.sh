@@ -3,25 +3,28 @@ set -euo pipefail
 
 # Idempotent Noesis WSL2 dual-machine remote host bootstrap (ADR-0034).
 # Installs loopback-only OpenSSH (127.0.0.1:2222), enables systemd lingering,
-# verifies & installs SHA-256-pinned stablyai/orca v1.4.281 Linux server binary
+# verifies & installs SHA-256-pinned stablyai/orca v1.4.285 Linux server binary
 # into $HOME/.local/opt/orca-server (ext4 on Disk-Z VHDX) plus the SHA-256-pinned
-# orca-ide_1.4.281_amd64.deb Electron browser provider (/opt/Orca/orca-ide) and xvfb,
-# configures user-systemd `orca-ide serve` on 127.0.0.1:6768 with cgroup v2 memory
-# limits (16G), 20-browser-provider.conf (DISPLAY=:0), Disk-Z /mnt/z/workspaces
-# worktreeBasePath, safe agentPermissionDefault=auto, and canonical PATH order
+# orca-ide_1.4.285_amd64.deb Electron browser provider (/opt/Orca/orca-ide) and xvfb,
+# configures user-systemd `orca-ide serve` on 127.0.0.1:6768 with pinned
+# ORCA_USER_DATA_PATH ($HOME/.config/orca via 05-orca-profile.conf), cgroup v2 memory
+# limits (16G), 20-browser-provider.conf (DISPLAY=:0), native Linux ext4
+# $HOME/orca/workspaces worktreeBasePath (ADR-0033; legacy /mnt/z/workspaces
+# drainable), owner-approved agentPermissionDefault=full-access WSL unattended-worker
+# posture, and canonical PATH order
 # ($HOME/.local/share/mise/shims -> $HOME/.local/bin -> $HOME/.local/npm-global/bin).
 #
 # Never binds 0.0.0.0, never opens live broker ports (4001/7496/8798/8796/9223),
 # never modifies /mnt/z/noesis, and never prints secrets or private keys.
 
-ORCA_VERSION="1.4.281"
+ORCA_VERSION="1.4.285"
 ORCA_ASSET="orca-server-linux-x64.tar.gz"
 ORCA_URL="https://github.com/stablyai/orca/releases/download/v${ORCA_VERSION}/${ORCA_ASSET}"
-ORCA_SHA256="5076e46d55d4221e55d2b3eec307be37c1f55a645b6535bb4b2fef378a759620"
+ORCA_SHA256="30dc50246643550d3a9c1790df678f22116a651d341eb75da44569c8e73a8326"
 
 ORCA_DESKTOP_DEB="orca-ide_${ORCA_VERSION}_amd64.deb"
 ORCA_DESKTOP_URL="https://github.com/stablyai/orca/releases/download/v${ORCA_VERSION}/${ORCA_DESKTOP_DEB}"
-ORCA_DESKTOP_SHA256="5155625ba9320909b43092e764c5e0b7fd6d2f175b55d1b458590e5bd116742d"
+ORCA_DESKTOP_SHA256="27552e3a2852c7663b7b174713e36a8a60d29d225e5b2b253b4c3aad394dcc4b"
 ORCA_DESKTOP_BIN="/opt/Orca/orca-ide"
 
 SSH_PORT="2222"
@@ -29,8 +32,7 @@ ORCA_SERVE_PORT="6768"
 ORCA_TERMINAL_MEMORY_MAX_VALUE="${ORCA_TERMINAL_MEMORY_MAX:-16G}"
 ORCA_TERMINAL_MEMORY_SWAP_MAX_VALUE="${ORCA_TERMINAL_MEMORY_SWAP_MAX:-0}"
 ORCA_DISPLAY_VALUE="${ORCA_DISPLAY:-:0}"
-WORKSPACES_ROOT="${NOESIS_WORKSPACES_ROOT:-/mnt/z/workspaces}"
-ORCA_AGENT_PERMISSION_DEFAULT="auto"
+ORCA_AGENT_PERMISSION_DEFAULT="${NOESIS_ORCA_AGENT_PERMISSION_DEFAULT:-full-access}"
 TAILSCALE_HOST="${TIER0_TAILSCALE_HOST:-noesis.tailnet.example}"
 FORBIDDEN_PORTS=(4001 7496 8798 8796 9223)
 
@@ -42,9 +44,11 @@ usage() {
 Usage: scripts/remote/setup_noesis_wsl_remote_host.sh [--dry-run] [--pubkey-file <path>] [--tailscale-host <fqdn>]
 
 Idempotently configures Noesis WSL2 for Tailscale-proxied SSH (127.0.0.1:2222)
-and headless Linux Orca Server (127.0.0.1:6768, stablyai/orca v1.4.281) with
-pinned Electron browser provider (orca-ide_1.4.281_amd64.deb + xvfb + DISPLAY=:0),
-Disk-Z /mnt/z/workspaces worktreeBasePath, and agentPermissionDefault=auto.
+and headless Linux Orca Server (127.0.0.1:6768, stablyai/orca v1.4.285) with
+pinned ORCA_USER_DATA_PATH ($HOME/.config/orca), pinned Electron browser provider
+(orca-ide_1.4.285_amd64.deb + xvfb + DISPLAY=:0), native Linux ext4
+$HOME/orca/workspaces worktreeBasePath (ADR-0033), and owner-approved
+agentPermissionDefault=full-access WSL unattended-worker posture (ADR-0034).
 EOF
 }
 
@@ -101,6 +105,14 @@ if [[ ! "$TAILSCALE_HOST" =~ ^[A-Za-z0-9.-]+$ ]]; then
   exit 2
 fi
 
+case "$ORCA_AGENT_PERMISSION_DEFAULT" in
+  ask|auto|full-access) ;;
+  *)
+    echo "FAIL-CLOSED: unsupported agentPermissionDefault '${ORCA_AGENT_PERMISSION_DEFAULT}'" >&2
+    exit 2
+    ;;
+esac
+
 # 1. Fail-closed check: zero forbidden live broker or CDP ports listening.
 if command -v ss >/dev/null 2>&1; then
   SS_OUT="$(ss -lntH 2>/dev/null || true)"
@@ -115,6 +127,12 @@ fi
 ORCA_INSTALL_DIR="${TARGET_HOME}/.local/opt/orca-server"
 ORCA_BIN="${ORCA_INSTALL_DIR}/bin/orca-ide"
 ORCA_SYMLINK="${TARGET_HOME}/.local/bin/orca-ide"
+# Pin ORCA_USER_DATA_PATH explicitly so headless orca-serve never inherits a stray
+# profile from an interactive shell; remote & phone clients pair strictly with orca-serve.
+ORCA_SERVE_PROFILE="${TARGET_HOME}/.config/orca"
+ORCA_PAIR_CMD="ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE} ${ORCA_SYMLINK} pair"
+# Native Linux ext4 worktreeBasePath on Disk-Z VHDX (ADR-0033; 15.86x faster git status vs /mnt/z 9p).
+WORKSPACES_ROOT="${NOESIS_WORKSPACES_ROOT:-${TARGET_HOME}/orca/workspaces}"
 CANONICAL_PATH_PREFIX="${TARGET_HOME}/.local/share/mise/shims:${TARGET_HOME}/.local/bin:${TARGET_HOME}/.local/npm-global/bin"
 SSH_DROPIN="/etc/ssh/sshd_config.d/99-noesis-tailnet.conf"
 SSH_DIR="${TARGET_HOME}/.ssh"
@@ -149,12 +167,15 @@ if [[ "$DRY_RUN" == "true" ]]; then
   orca_install_dir     = ${ORCA_INSTALL_DIR} (ext4 on Disk-Z VHDX)
   orca_desktop_deb     = ${ORCA_DESKTOP_DEB} -> ${ORCA_DESKTOP_BIN} (+ xvfb)
   orca_desktop_sha256  = ${ORCA_DESKTOP_SHA256}
+  orca_profile         = ${ORCA_SERVE_PROFILE} (ORCA_USER_DATA_PATH pinned via 05-orca-profile.conf)
   orca_serve           = --port ${ORCA_SERVE_PORT} --bind 127.0.0.1 --pairing-address ${TAILSCALE_HOST}:${ORCA_SERVE_PORT} --refuse-public
   cgroup_v2_limits     = ORCA_TERMINAL_MEMORY_MAX=${ORCA_TERMINAL_MEMORY_MAX_VALUE} ORCA_TERMINAL_MEMORY_SWAP_MAX=${ORCA_TERMINAL_MEMORY_SWAP_MAX_VALUE}
   browser_dropin       = 20-browser-provider.conf (Environment=DISPLAY=${ORCA_DISPLAY_VALUE})
-  workspaces_root      = ${WORKSPACES_ROOT} (worktreeBasePath=/mnt/z/workspaces)
-  agent_permission     = agentPermissionDefault=${ORCA_AGENT_PERMISSION_DEFAULT} (refuse full-access)
+  workspaces_root      = ${WORKSPACES_ROOT} (native ext4 worktreeBasePath; legacy /mnt/z/workspaces drainable)
+  agent_permission     = agentPermissionDefault=${ORCA_AGENT_PERMISSION_DEFAULT} (owner-approved WSL unattended-worker posture)
   canonical_path       = ${CANONICAL_PATH_PREFIX} (${ORCA_SYMLINK} ahead of /usr/bin/orca-ide)
+  pairing              = ${ORCA_PAIR_CMD} --address ${TAILSCALE_HOST}:${ORCA_SERVE_PORT} (orca-serve only; WSLg client retired)
+  phone_relay          = ${ORCA_PAIR_CMD} --mobile --relay (loopback Cloud Relay; never omit --relay)
 [DRY-RUN-OK]
 EOF
   exit 0
@@ -231,7 +252,7 @@ if [[ -n "$PUBKEY_FILE" ]]; then
   fi
 fi
 
-# 6. Verify/install SHA-256-pinned stablyai/orca v1.4.281 Linux server binary on ext4.
+# 6. Verify/install SHA-256-pinned stablyai/orca v1.4.285 Linux server binary on ext4.
 NEED_ORCA_INSTALL=true
 if [[ -x "$ORCA_BIN" ]]; then
   INSTALLED_VER="$("$ORCA_BIN" --version 2>/dev/null || true)"
@@ -258,7 +279,7 @@ if [[ "$NEED_ORCA_INSTALL" == "true" ]]; then
   mv "${ORCA_INSTALL_DIR}.new" "${ORCA_INSTALL_DIR}"
 fi
 
-# 6b. Verify/install SHA-256-pinned orca-ide_1.4.281_amd64.deb Electron browser provider.
+# 6b. Verify/install SHA-256-pinned orca-ide_1.4.285_amd64.deb Electron browser provider.
 NEED_DESKTOP_DEB=true
 if [[ -x "$ORCA_DESKTOP_BIN" ]]; then
   INSTALLED_DEB_VER="$(dpkg-query -W -f='${Version}' orca-ide 2>/dev/null || true)"
@@ -294,9 +315,9 @@ fi
 run_as_target mkdir -p "${TARGET_HOME}/.local/bin"
 run_as_target ln -sfn "$ORCA_BIN" "$ORCA_SYMLINK"
 
-# 7. Install user-systemd `orca-ide serve` with canonical PATH, cgroup v2 cap & headless browser DISPLAY.
+# 7. Install user-systemd `orca-ide serve` with pinned ORCA_USER_DATA_PATH, canonical PATH, cgroup v2 cap & headless browser DISPLAY.
 echo "[STEP] Configuring user-systemd orca-ide serve on 127.0.0.1:${ORCA_SERVE_PORT}..."
-run_as_target env "PATH=${CANONICAL_PATH_PREFIX}:${PATH}" "$ORCA_BIN" serve service install \
+run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "PATH=${CANONICAL_PATH_PREFIX}:${PATH}" "$ORCA_BIN" serve service install \
   --command "$ORCA_BIN" \
   --port "$ORCA_SERVE_PORT" \
   --bind 127.0.0.1 \
@@ -315,6 +336,11 @@ ORCA_UNIT_NAME="${ORCA_UNIT_NAME:-orca-serve.service}"
 
 DROPIN_DIR="${USER_SYSTEMD_DIR}/${ORCA_UNIT_NAME}.d"
 run_as_target mkdir -p "$DROPIN_DIR"
+cat <<EOF | run_as_target tee "${DROPIN_DIR}/05-orca-profile.conf" >/dev/null
+[Service]
+Environment=ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}
+EOF
+
 cat <<EOF | run_as_target tee "${DROPIN_DIR}/10-cgroup-memory.conf" >/dev/null
 [Service]
 Environment=ORCA_TERMINAL_MEMORY_MAX=${ORCA_TERMINAL_MEMORY_MAX_VALUE}
@@ -329,24 +355,22 @@ EOF
 run_as_target systemctl --user daemon-reload
 run_as_target systemctl --user enable --now "${ORCA_UNIT_NAME}"
 
-# 7b. Ensure Disk-Z /mnt/z/workspaces, sync per-project worktreeBasePath, and enforce auto permissions.
-if [[ -d "/mnt/z" ]]; then
-  run_as_target mkdir -p "${WORKSPACES_ROOT}"
-fi
+# 7b. Ensure native Linux ext4 workspaces root, sync per-project worktreeBasePath, and converge agentPermissionDefault.
+run_as_target mkdir -p "${WORKSPACES_ROOT}"
 
 # Wait briefly for orca-serve readiness before applying live CLI / RPC convergence.
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-  if run_as_target "$ORCA_BIN" status --json >/dev/null 2>&1; then
+  if run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" status --json >/dev/null 2>&1; then
     break
   fi
   sleep 1
 done
 
-SETUPS_JSON="$(run_as_target "$ORCA_BIN" project setups --json 2>/dev/null || true)"
+SETUPS_JSON="$(run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --json 2>/dev/null || true)"
 if [[ -n "$SETUPS_JSON" ]]; then
   while IFS= read -r setup_id; do
     [[ -z "$setup_id" ]] && continue
-    run_as_target "$ORCA_BIN" project setup-update \
+    run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setup-update \
       --setup "$setup_id" \
       --worktree-base-path "${WORKSPACES_ROOT}" \
       --json >/dev/null 2>&1 || true
@@ -367,8 +391,8 @@ PY
 )
 fi
 
-# Enforce safe agentPermissionDefault=auto (never full-access) via official Orca Unix-socket RPC.
-run_as_target python3 - "${TARGET_HOME}/.config/orca/orca-runtime.json" "$ORCA_AGENT_PERMISSION_DEFAULT" <<'PY' || true
+# Converge owner-approved agentPermissionDefault (full-access default for WSL unattended workers; ADR-0034).
+run_as_target python3 - "${ORCA_SERVE_PROFILE}/orca-runtime.json" "$ORCA_AGENT_PERMISSION_DEFAULT" <<'PY' || true
 import json
 import socket
 import sys
@@ -404,19 +428,20 @@ def rpc(method: str, params: dict) -> dict:
 
 cur = rpc("settings.get", {})
 cur_mode = (cur.get("result") or {}).get("nativeChatPermissionMode")
-if cur_mode == "full-access":
-    rpc("settings.mutateAgentLaunch", {"type": "permission", "choice": "ask"})
+if cur_mode != target_mode:
     rpc("settings.mutateAgentLaunch", {"type": "permission", "choice": target_mode})
 PY
 
-# 8. Print SSH host-key fingerprint and pairing command (zero private key material).
+# 8. Print SSH host-key fingerprint and pairing commands (zero private key material).
 echo ""
 echo "=== NOESIS WSL2 REMOTE HOST READY (ADR-0034) ==="
 if [[ -f /etc/ssh/ssh_host_ed25519_key.pub ]]; then
   echo "SSH Ed25519 Host Key Fingerprint (verify on Mac before trusting):"
   ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 fi
-echo "Orca Server Unit   : ${ORCA_UNIT_NAME} (127.0.0.1:${ORCA_SERVE_PORT}, ORCA_TERMINAL_MEMORY_MAX=${ORCA_TERMINAL_MEMORY_MAX_VALUE}, DISPLAY=${ORCA_DISPLAY_VALUE})"
+echo "Orca Server Unit   : ${ORCA_UNIT_NAME} (127.0.0.1:${ORCA_SERVE_PORT}, ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}, ORCA_TERMINAL_MEMORY_MAX=${ORCA_TERMINAL_MEMORY_MAX_VALUE}, DISPLAY=${ORCA_DISPLAY_VALUE})"
 echo "Orca Workspaces    : ${WORKSPACES_ROOT} (agentPermissionDefault=${ORCA_AGENT_PERMISSION_DEFAULT})"
 echo "Next Step (Windows): Run scripts/remote/setup_noesis_windows_tailscale_serve.ps1 in Admin pwsh"
-echo "Next Step (Pairing): ${ORCA_SYMLINK} pair --address ${TAILSCALE_HOST}:${ORCA_SERVE_PORT}"
+echo "Next Step (Mac/Win): ${ORCA_PAIR_CMD} --address ${TAILSCALE_HOST}:${ORCA_SERVE_PORT}"
+echo "Next Step (Phone)  : ${ORCA_PAIR_CMD} --mobile --relay"
+echo "Note: Always pass --relay for Phone Cloud Relay; WSLg orca-wsl-gui (~/.config/orca-wsl-gui) is retired."
