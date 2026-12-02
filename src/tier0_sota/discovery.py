@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import math
 import os
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self, TypedDict
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -62,6 +63,65 @@ WARMUP_BARS: int = 40
 FEATURE_COLS: list[str] = ["roc", "rsi", "natr", "vol_ratio"]
 REGIME_BENCHMARK_SYMBOLS: tuple[str, ...] = ("SPY", "QQQ", "SOXX", "RSP", "VIX")
 _NY_TZ = ZoneInfo("America/New_York")
+FIT_END_DATE: date = date(2026, 10, 1)
+FIT_END_ISO: str = FIT_END_DATE.isoformat()
+FIT_END_CLOSE_UTC_NS: int = (
+    int(datetime(2026, 10, 1, 20, 0, 0, tzinfo=_NY_TZ).timestamp()) * 1_000_000_000
+)
+
+
+class PlaybackEventRecord(TypedDict):
+    """Typed causal playback event emitted inside `evaluate_symbol_mtf_volume_playback`."""
+
+    event_id: str
+    symbol: str
+    event_kind: Literal["IGNITION", "REVERSAL"]
+    direction: Literal["LONG", "SHORT"]
+    session: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "CLOSED"]
+    trade_date: date
+    signal_bar_close_ns: int
+    label_end_ns: int
+    entry_price: float
+    stop_frac: float
+    hit_1r: bool | None
+    hit_2r: bool | None
+    survived: bool | None
+    mfe_r: float | None
+    reversal_hit: bool | None
+    label_truncated_at_wall: bool
+
+
+def et_session_end_close_ns(day: date | str) -> int:
+    """Return UTC ns for `day 20:00:00 America/New_York` (right-inclusive ET close cutoff)."""
+    d = parse_iso_date(day)
+    dt_et = datetime(d.year, d.month, d.day, 20, 0, 0, tzinfo=_NY_TZ)
+    return int(dt_et.timestamp()) * 1_000_000_000
+
+
+def compute_playback_event_id(
+    symbol: str,
+    event_kind: Literal["IGNITION", "REVERSAL"],
+    direction: Literal["LONG", "SHORT"],
+    signal_bar_close_ns: int,
+) -> str:
+    """Deterministic SHA-256 hex digest of `symbol:event_kind:direction:signal_bar_close_ns`."""
+    raw = f"{symbol}:{event_kind}:{direction}:{signal_bar_close_ns}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _coerce_playback_session(
+    raw_session: str,
+) -> Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "CLOSED"]:
+    """Validate playback session token while explicitly preserving `CLOSED` without remapping."""
+    if raw_session == "PRE_MARKET":
+        return "PRE_MARKET"
+    if raw_session == "RTH":
+        return "RTH"
+    if raw_session == "AFTER_HOURS":
+        return "AFTER_HOURS"
+    if raw_session == "CLOSED":
+        return "CLOSED"
+    raise ValueError(f"Unsupported playback session token: {raw_session!r}")
 
 
 @lru_cache(maxsize=1)
@@ -4165,6 +4225,7 @@ def _normalize_mtf_playback_bars(
     prewall_cutoff_date: str,
     fail_closed_postwall: bool,
     observational_only: bool = False,
+    max_close_ns: int | None = None,
 ) -> tuple[pl.DataFrame, date]:
     """Normalize 1m bars schema and enforce strict causal pre-wall t_close_ns boundary."""
     if not fail_closed_postwall and not observational_only:
@@ -4220,14 +4281,8 @@ def _normalize_mtf_playback_bars(
         ohlcv_exprs.append(c(src).cast(pl.Float64).alias(short_k))
 
     extra_cols = [c("mean_20d_vol").cast(pl.Float64)] if "mean_20d_vol" in df.columns else []
-    norm = (
-        df.select(pl.lit(sym).alias("symbol"), ts_expr, *ohlcv_exprs, *extra_cols)
-        .sort("t_ns")
-        .unique(subset=["t_ns"], keep="last", maintain_order=True)
-        .with_columns((c("t_ns") + pl.lit(BAR_DURATION_NS, dtype=pl.Int64)).alias("t_close_ns"))
-    )
-
-    fin = pl.all_horizontal(c(k).is_finite() for k in ("o", "h", "l", "c", "v"))
+    norm = df.select(pl.lit(sym).alias("symbol"), ts_expr, *ohlcv_exprs, *extra_cols)
+    fin = pl.all_horizontal(c(k).is_finite().fill_null(False) for k in ("o", "h", "l", "c", "v"))
     bad = norm.filter(
         ~fin
         | (c("o") <= 0.0)
@@ -4239,6 +4294,13 @@ def _normalize_mtf_playback_bars(
     ).height
     if bad > 0:
         raise ValueError(f"bars_1m contains {bad} non-finite or invalid OHLCV rows")
+    if norm["t_ns"].null_count():
+        raise ValueError("bars_1m contains null timestamps")
+    norm = (
+        norm.sort("t_ns", maintain_order=True)
+        .unique(subset=["t_ns"], keep="last", maintain_order=True)
+        .with_columns((c("t_ns") + pl.lit(BAR_DURATION_NS, dtype=pl.Int64)).alias("t_close_ns"))
+    )
 
     cutoff_d = (
         assert_pre_wall_date(prewall_cutoff_date)
@@ -4255,7 +4317,11 @@ def _normalize_mtf_playback_bars(
         + 999_999_999
     )
     if fail_closed_postwall:
-        hard_wall = min(cutoff_ns, DISCOVERY_WALL_UTC_NS)
+        hard_wall = (
+            min(int(max_close_ns), DISCOVERY_WALL_UTC_NS)
+            if max_close_ns is not None
+            else min(cutoff_ns, DISCOVERY_WALL_UTC_NS)
+        )
         max_close = norm.select(c("t_close_ns").max()).item()
         if isinstance(max_close, int) and max_close > hard_wall:
             raise PreWallViolationError(
@@ -4267,9 +4333,15 @@ def _normalize_mtf_playback_bars(
         .dt.replace_time_zone("UTC")
         .dt.convert_time_zone("America/New_York")
     )
+    ts_close_ny_expr = (
+        pl.from_epoch("t_close_ns", time_unit="ns")
+        .dt.replace_time_zone("UTC")
+        .dt.convert_time_zone("America/New_York")
+    )
     norm = norm.with_columns(
         ts_ny_expr.alias("ts_ny"),
         ts_ny_expr.dt.date().alias("ny_day"),
+        ts_close_ny_expr.dt.date().alias("ny_close_day"),
         (
             ts_ny_expr.dt.hour().cast(pl.Int32) * 60 + ts_ny_expr.dt.minute().cast(pl.Int32) + 1
         ).alias("close_m"),
@@ -4559,6 +4631,8 @@ def _simulate_causal_forward_mfe(
     for j in range(start_idx + 1, end_idx_excl):
         hj = float(highs[j])
         lj = float(lows[j])
+        if not math.isfinite(hj) or not math.isfinite(lj):
+            raise ValueError("Non-finite high/low in playback forward window")
         if (side_sign > 0 and lj <= stop_px) or (side_sign < 0 and hj >= stop_px):
             survived = False
             break
@@ -5163,6 +5237,33 @@ def detect_early_second_breaking_points(
     return all_signals
 
 
+def _assert_forward_window_sealed(
+    *,
+    sig_close_ns: int,
+    label_end_ns: int,
+    label_end_day: date,
+    close_cutoff_ns: int,
+    cutoff_date: date,
+) -> None:
+    """Fail closed if a forward simulator call could observe any bar beyond the sealed window."""
+    if sig_close_ns > close_cutoff_ns:
+        raise PreWallViolationError(
+            f"Signal bar close {sig_close_ns} exceeds sealed close cutoff {close_cutoff_ns}"
+        )
+    if label_end_ns > close_cutoff_ns or label_end_ns > DISCOVERY_WALL_UTC_NS:
+        raise PreWallViolationError(
+            f"Forward label_end_ns {label_end_ns} exceeds sealed close cutoff {close_cutoff_ns}"
+        )
+    if label_end_ns <= sig_close_ns:
+        raise PreWallViolationError(
+            f"Forward label_end_ns {label_end_ns} must be strictly after signal {sig_close_ns}"
+        )
+    if label_end_day > cutoff_date:
+        raise PreWallViolationError(
+            f"Forward label_end_day {label_end_day} exceeds sealed cutoff date {cutoff_date}"
+        )
+
+
 def evaluate_symbol_mtf_volume_playback(
     bars_1m: pl.DataFrame,
     *,
@@ -5181,6 +5282,10 @@ def evaluate_symbol_mtf_volume_playback(
     trades_df: pl.DataFrame | None = None,
     emit_early_second_signals: bool = False,
     prior_20d_high: float | None = None,
+    return_events: bool = False,
+    fit_end_date: str = FIT_END_ISO,
+    allow_holdout_events: bool = False,
+    on_canonical_bars: Callable[[pl.DataFrame], None] | None = None,
 ) -> dict[str, Any]:
     """Evaluate causal Polars MTF (1m/5m/15m/1h/1D) ignition & climax-reconcile playback."""
     from tier0_sota.conviction import (
@@ -5189,13 +5294,43 @@ def evaluate_symbol_mtf_volume_playback(
         PLAYBACK_PRIOR_STOP_SURVIVAL,
     )
 
+    eff_close_cutoff_ns: int | None = None
+    eff_event_cutoff_d: date | None = None
+    if return_events:
+        if observational_only or not fail_closed_postwall:
+            raise PreWallViolationError(
+                "return_events=True refuses observational_only=True or fail_closed_postwall=False"
+            )
+        cutoff_d_req = assert_pre_wall_date(prewall_cutoff_date)
+        fit_d = assert_pre_wall_date(fit_end_date)
+        if not allow_holdout_events:
+            if fit_d > FIT_END_DATE:
+                raise PreWallViolationError(
+                    f"FIT event export refuses fit_end_date={fit_d} > {FIT_END_ISO}"
+                )
+            eff_event_cutoff_d = min(cutoff_d_req, fit_d)
+            eff_close_cutoff_ns = min(
+                et_session_end_close_ns(eff_event_cutoff_d),
+                FIT_END_CLOSE_UTC_NS,
+                DISCOVERY_WALL_UTC_NS,
+            )
+        else:
+            eff_event_cutoff_d = cutoff_d_req
+            eff_close_cutoff_ns = min(
+                et_session_end_close_ns(eff_event_cutoff_d),
+                DISCOVERY_WALL_UTC_NS,
+            )
+
     norm, cutoff_d = _normalize_mtf_playback_bars(
         bars_1m,
         symbol=symbol,
         prewall_cutoff_date=prewall_cutoff_date,
         fail_closed_postwall=fail_closed_postwall,
         observational_only=observational_only,
+        max_close_ns=eff_close_cutoff_ns,
     )
+    if on_canonical_bars is not None:
+        on_canonical_bars(norm)
     mtf_df, intervals_available_count, intervals_available_session_median = (
         _attach_causal_mtf_intervals(norm)
     )
@@ -5223,6 +5358,21 @@ def evaluate_symbol_mtf_volume_playback(
     for idx, d_val in enumerate(day_list):
         day_end_idx[d_val] = idx + 1
 
+    sym_u = str(symbol).strip().upper()
+    t_close_arr: np.ndarray | None = None
+    close_day_list: list[date] = []
+    close_day_end_idx: dict[date, int] = {}
+    window_end_excl = n
+    events: list[PlaybackEventRecord] = []
+    if return_events:
+        if eff_close_cutoff_ns is None or eff_event_cutoff_d is None:
+            raise RuntimeError("Event export cutoff bounds must be initialized")
+        t_close_arr = feat["t_close_ns"].to_numpy().astype(np.int64)
+        close_day_list = feat["ny_close_day"].to_list()
+        for idx, cd_val in enumerate(close_day_list):
+            close_day_end_idx[cd_val] = idx + 1
+        window_end_excl = int(np.searchsorted(t_close_arr, eff_close_cutoff_ns, side="right"))
+
     ign_mfes: list[float] = []
     ign_survivals: list[bool] = []
     pm_ign_count = 0
@@ -5236,6 +5386,8 @@ def evaluate_symbol_mtf_volume_playback(
     for i in range(n):
         d_i = day_list[i]
         d_end = day_end_idx[d_i]
+        if return_events:
+            d_end = min(d_end, close_day_end_idx[close_day_list[i]], window_end_excl)
         if i + 1 >= d_end:
             continue
 
@@ -5263,6 +5415,18 @@ def evaluate_symbol_mtf_volume_playback(
         )
         if (pm_ign or early_rth_ign) and (i - last_ign_idx >= 5):
             side_sign = 1 if mfos[i] >= 0.0 else -1
+            if return_events:
+                if t_close_arr is None or eff_close_cutoff_ns is None or eff_event_cutoff_d is None:
+                    raise RuntimeError("Event export state uninitialized before ignition simulator")
+                ign_sig_close_ns = int(t_close_arr[i])
+                ign_lbl_end_ns = int(t_close_arr[d_end - 1])
+                _assert_forward_window_sealed(
+                    sig_close_ns=ign_sig_close_ns,
+                    label_end_ns=ign_lbl_end_ns,
+                    label_end_day=close_day_list[d_end - 1],
+                    close_cutoff_ns=eff_close_cutoff_ns,
+                    cutoff_date=eff_event_cutoff_d,
+                )
             mfe_r, survived = _simulate_causal_forward_mfe(
                 start_idx=i,
                 end_idx_excl=d_end,
@@ -5274,6 +5438,32 @@ def evaluate_symbol_mtf_volume_playback(
             )
             ign_mfes.append(mfe_r)
             ign_survivals.append(survived)
+            if return_events and t_close_arr is not None:
+                ign_dir: Literal["LONG", "SHORT"] = "LONG" if side_sign > 0 else "SHORT"
+                ign_day = close_day_list[i]
+                ign_sig_close_ns = int(t_close_arr[i])
+                events.append(
+                    {
+                        "event_id": compute_playback_event_id(
+                            sym_u, "IGNITION", ign_dir, ign_sig_close_ns
+                        ),
+                        "symbol": sym_u,
+                        "event_kind": "IGNITION",
+                        "direction": ign_dir,
+                        "session": _coerce_playback_session(sess_i),
+                        "trade_date": ign_day,
+                        "signal_bar_close_ns": ign_sig_close_ns,
+                        "label_end_ns": int(t_close_arr[d_end - 1]),
+                        "entry_price": float(closes[i]),
+                        "stop_frac": float(stop_pct_i),
+                        "hit_1r": bool(mfe_r >= 1.0),
+                        "hit_2r": bool(mfe_r >= 2.0),
+                        "survived": bool(survived),
+                        "mfe_r": float(mfe_r),
+                        "reversal_hit": None,
+                        "label_truncated_at_wall": bool(ign_day == MAX_PREWALL_DATE),
+                    }
+                )
             if pm_ign:
                 pm_ign_count += 1
             else:
@@ -5323,7 +5513,26 @@ def evaluate_symbol_mtf_volume_playback(
                             brk_idx = k
                             break
                     if brk_idx is not None:
-                        brk_stop_pct = 0.0150 if str(sess_list[brk_idx]) == "PRE_MARKET" else 0.0200
+                        brk_sess = str(sess_list[brk_idx])
+                        brk_stop_pct = 0.0150 if brk_sess == "PRE_MARKET" else 0.0200
+                        if return_events:
+                            if (
+                                t_close_arr is None
+                                or eff_close_cutoff_ns is None
+                                or eff_event_cutoff_d is None
+                            ):
+                                raise RuntimeError(
+                                    "Event export state uninitialized before reversal simulator"
+                                )
+                            rec_sig_close_ns = int(t_close_arr[brk_idx])
+                            rec_lbl_end_ns = int(t_close_arr[d_end - 1])
+                            _assert_forward_window_sealed(
+                                sig_close_ns=rec_sig_close_ns,
+                                label_end_ns=rec_lbl_end_ns,
+                                label_end_day=close_day_list[d_end - 1],
+                                close_cutoff_ns=eff_close_cutoff_ns,
+                                cutoff_date=eff_event_cutoff_d,
+                            )
                         rec_mfe, _ = _simulate_causal_forward_mfe(
                             start_idx=brk_idx,
                             end_idx_excl=d_end,
@@ -5333,8 +5542,35 @@ def evaluate_symbol_mtf_volume_playback(
                             highs=highs,
                             lows=lows,
                         )
+                        rec_hit = rec_mfe >= 1.0
                         rec_mfes.append(rec_mfe)
-                        rec_hits.append(rec_mfe >= 1.0)
+                        rec_hits.append(rec_hit)
+                        if return_events and t_close_arr is not None:
+                            rec_dir: Literal["LONG", "SHORT"] = "LONG" if rev_sign > 0 else "SHORT"
+                            rec_day = close_day_list[brk_idx]
+                            rec_sig_close_ns = int(t_close_arr[brk_idx])
+                            events.append(
+                                {
+                                    "event_id": compute_playback_event_id(
+                                        sym_u, "REVERSAL", rec_dir, rec_sig_close_ns
+                                    ),
+                                    "symbol": sym_u,
+                                    "event_kind": "REVERSAL",
+                                    "direction": rec_dir,
+                                    "session": _coerce_playback_session(brk_sess),
+                                    "trade_date": rec_day,
+                                    "signal_bar_close_ns": rec_sig_close_ns,
+                                    "label_end_ns": int(t_close_arr[d_end - 1]),
+                                    "entry_price": float(closes[brk_idx]),
+                                    "stop_frac": float(brk_stop_pct),
+                                    "hit_1r": None,
+                                    "hit_2r": None,
+                                    "survived": None,
+                                    "mfe_r": None,
+                                    "reversal_hit": bool(rec_hit),
+                                    "label_truncated_at_wall": bool(rec_day == MAX_PREWALL_DATE),
+                                }
+                            )
                         last_rec_idx = brk_idx
 
     n_ign = len(ign_mfes)
@@ -5448,6 +5684,8 @@ def evaluate_symbol_mtf_volume_playback(
         res["breaking_point_stages"] = [s.breaking_point_stage for s in es_sigs]
         res["trigger_interval"] = es_sigs[0].trigger_interval if es_sigs else None
         res["rule612_boundary_crossed"] = any(s.rule612_boundary_crossed for s in es_sigs)
+    if return_events:
+        res["events"] = events
     return res
 
 
@@ -5943,12 +6181,16 @@ __all__ = [
     "EXTREME_MOVER_BASKET_SYMBOLS",
     "EXTREME_MOVER_CATEGORIES",
     "FEATURE_COLS",
+    "FIT_END_CLOSE_UTC_NS",
+    "FIT_END_DATE",
+    "FIT_END_ISO",
     "H111_FEATURE_COLS",
     "INVERSE_HEDGE_SYMBOLS",
     "MAX_PREWALL_DATE",
     "MarketRegimeActor",
     "MarketRegimeActorConfig",
     "POTENTIAL_CATEGORIES",
+    "PlaybackEventRecord",
     "PreWallViolationError",
     "REGIME_BENCHMARK_SYMBOLS",
     "RTH_OPEN_AUCTION_CLOSE_M",
@@ -5969,10 +6211,12 @@ __all__ = [
     "compute_causal_market_regime",
     "compute_causal_session_rvol_frame",
     "compute_causal_technical_alignment",
+    "compute_playback_event_id",
     "compute_shapiq_interactions",
     "detect_early_second_breaking_points",
     "detect_skchange_regime_anomalies",
     "df_to_equity_and_bars",
+    "et_session_end_close_ns",
     "evaluate_causal_decisive_reversal_state",
     "evaluate_causal_mtf_mega_trend",
     "evaluate_early_mover_detection",
