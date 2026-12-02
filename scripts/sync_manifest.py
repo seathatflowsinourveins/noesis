@@ -2712,17 +2712,27 @@ def build_llm_harness_manifest(
         "orca_practice": {
             "config_file": "orca.yaml",
             "workspaces_dir": "Z:\\workspaces",
-            "wsl_workspaces_dir": "/mnt/z/workspaces",
+            "wsl_workspaces_dir": "~/workspaces",
+            "wsl_legacy_workspaces_dir": "/mnt/z/workspaces",
             "wsl_ext4_vhdx_path": "Z:\\WSL\\Noesis-SOTA\\ext4.vhdx",
             "wsl_orca_serve_endpoint": "127.0.0.1:6768",
+            "wsl_orca_serve_profile": "~/.config/orca",
             "windows_orca_desktop_port": 6770,
+            "windows_orca_desktop_paired_to": "127.0.0.1:6768",
             "wsl_orca_gui_profile": "~/.config/orca-wsl-gui",
-            "wsl_orca_gui_launch_command": "just open-orca-wsl",
+            "wsl_orca_gui_retired": True,
+            "wsl_orca_gui_network_pairings": 0,
+            "wsl_orca_remote_pairing_command": (
+                'ORCA_USER_DATA_PATH="$HOME/.config/orca" orca-ide pair '
+                "--address <TAILSCALE_HOST>:6768"
+            ),
+            "wsl_orca_phone_relay_command": (
+                'ORCA_USER_DATA_PATH="$HOME/.config/orca" orca-ide pair --mobile --relay'
+            ),
             "browser_capability": "browser.headless.v1",
-            "agent_permission_default": "auto",
+            "agent_permission_default": "full-access",
             "worktree_base_path_command": (
-                "orca project setup-update --setup <setup-id> --worktree-base-path "
-                "/mnt/z/workspaces"
+                "orca project setup-update --setup <setup-id> --worktree-base-path $HOME/workspaces"
             ),
             "setup_agent_startup_policy": orca_cfg["setup_agent_startup_policy"],
             "setup_script": orca_cfg["setup_script"],
@@ -2756,7 +2766,7 @@ def build_llm_harness_manifest(
             "superpowers_disabled": True,
             "clean_legacy_hooks_script": "scripts/grand_reset/clean_legacy_hooks.sh",
             "orca": {
-                "version": "1.4.281",
+                "version": "1.4.285",
                 "hook_root": "~/.orca/agent-hooks",
                 "claude_hooks_count": 16,
                 "codex_hooks_count": 9,
@@ -2808,7 +2818,7 @@ def build_llm_harness_manifest(
         "cross_session_messaging": {
             "tier1_cross_runtime": {
                 "runtime": "orca",
-                "version": "1.4.281",
+                "version": "1.4.285",
                 "endpoint": "127.0.0.1:6768",
                 "cli": "orca orchestration",
                 "primitives": [
@@ -2876,7 +2886,7 @@ def build_llm_harness_manifest(
                 "orca_orchestration": "127.0.0.1:6768",
                 "claude_main_lead": "/mnt/z/noesis (main)",
             },
-            "worktree_base_path": "/mnt/z/workspaces",
+            "worktree_base_path": "~/workspaces",
             "lanes": {
                 "sim-backtest": {
                     "command": ".claude/commands/lane-sim.md",
@@ -3006,8 +3016,9 @@ def build_llm_harness_manifest(
                     "orchestrator_executor": "gemini-4-hydrogen (high)",
                 },
                 "orca": {
-                    "version": "1.4.281",
-                    "wsl_gui_profile": "~/.config/orca-wsl-gui",
+                    "version": "1.4.285",
+                    "wsl_serve_profile": "~/.config/orca",
+                    "wsl_gui_retired": True,
                 },
             },
         },

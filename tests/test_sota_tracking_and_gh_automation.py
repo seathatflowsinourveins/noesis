@@ -527,10 +527,25 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     fake_home.mkdir()
     env = {"HOME": str(fake_home), "PATH": f"{bin_dir}:{os.environ['PATH']}"}
 
-    # Dry-run succeeds with stub orca-ide binary and isolated profile.
+    # Retired WSLg GUI fails closed by default (both normal and --dry-run) for all profiles.
+    for extra_args in ([], ["--dry-run"]):
+        retired = subprocess.run(
+            [bash_exe, str(open_script), *extra_args],
+            env={**env, "ORCA_WSL_GUI_BIN": str(stub_orca_ide), "DISPLAY": ":0"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert retired.returncode == 1
+        assert "retired and masked" in retired.stderr
+        assert "127.0.0.1:6768" in retired.stderr
+        assert "ORCA_ALLOW_RETIRED_WSLG_GUI=1" in retired.stderr
+
+    # Explicit break-glass dry-run succeeds with stub orca-ide binary and isolated profile.
+    break_glass = {**env, "ORCA_ALLOW_RETIRED_WSLG_GUI": "1"}
     dry_ok = subprocess.run(
         [bash_exe, str(open_script), "--dry-run"],
-        env={**env, "ORCA_WSL_GUI_BIN": str(stub_orca_ide)},
+        env={**break_glass, "ORCA_WSL_GUI_BIN": str(stub_orca_ide)},
         capture_output=True,
         text=True,
         check=False,
@@ -538,14 +553,14 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     assert dry_ok.returncode == 0, dry_ok.stderr
     assert "OPEN_ORCA_WSL_DRY_RUN_OK=1" in dry_ok.stdout
 
-    # A regular launch delegates the isolated profile to the desktop and returns its exit status.
+    # Under explicit break-glass, regular launch delegates the isolated profile to the desktop.
     stub_orca_ide.write_text(
         '#!/usr/bin/env bash\nprintf "%s\\n" "$ORCA_USER_DATA_PATH" "$@"\nexit 7\n',
         encoding="utf-8",
     )
     gui = subprocess.run(  # noqa: S603
         [bash_exe, str(open_script)],
-        env={**env, "ORCA_WSL_GUI_BIN": str(stub_orca_ide), "DISPLAY": ":0"},
+        env={**break_glass, "ORCA_WSL_GUI_BIN": str(stub_orca_ide), "DISPLAY": ":0"},
         capture_output=True,
         text=True,
         check=False,
@@ -556,7 +571,7 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
 
     scaled = subprocess.run(
         [bash_exe, str(open_script), "--scale", "1.75"],
-        env={**env, "ORCA_WSL_GUI_BIN": str(stub_orca_ide), "DISPLAY": ":0"},
+        env={**break_glass, "ORCA_WSL_GUI_BIN": str(stub_orca_ide), "DISPLAY": ":0"},
         capture_output=True,
         text=True,
         check=False,
@@ -571,7 +586,7 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     for boundary in ("0.5", "4.0"):
         preview = subprocess.run(
             [bash_exe, str(open_script), "--dry-run", "--scale", boundary],
-            env={**env, "ORCA_WSL_GUI_BIN": str(stub_orca_ide)},
+            env={**break_glass, "ORCA_WSL_GUI_BIN": str(stub_orca_ide)},
             capture_output=True,
             text=True,
             check=False,
@@ -579,7 +594,11 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
         assert (
             preview.returncode == 0 and f"--force-device-scale-factor={boundary}" in preview.stdout
         )
-    wayland_env = {**env, "ORCA_WSL_GUI_BIN": str(stub_orca_ide), "WAYLAND_DISPLAY": "wayland-0"}
+    wayland_env = {
+        **break_glass,
+        "ORCA_WSL_GUI_BIN": str(stub_orca_ide),
+        "WAYLAND_DISPLAY": "wayland-0",
+    }
     for args, expected in (([], 7), (["--scale", "1.75"], 1)):
         launch = subprocess.run(
             [bash_exe, str(open_script), *args], env=wayland_env, capture_output=True, text=True
@@ -599,18 +618,18 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     ):
         invalid = subprocess.run(
             [bash_exe, str(open_script), "--dry-run", "--scale", *args],
-            env=env,
+            env=break_glass,
             capture_output=True,
             text=True,
             check=False,
         )
         assert invalid.returncode == 2 and "--scale" in invalid.stderr
 
-    # Sharing ~/.config/orca fails closed.
+    # Sharing ~/.config/orca fails closed even with break-glass set.
     bad_prof = subprocess.run(
         [bash_exe, str(open_script), "--dry-run"],
         env={
-            **env,
+            **break_glass,
             "ORCA_WSL_GUI_BIN": str(stub_orca_ide),
             "ORCA_WSL_GUI_PROFILE": str(fake_home / ".config" / "orca"),
         },
@@ -621,10 +640,10 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     assert bad_prof.returncode != 0
     assert "refusing shared headless orca-serve profile" in bad_prof.stderr
 
-    # GNOME /usr/bin/orca fails closed.
+    # GNOME /usr/bin/orca fails closed under break-glass.
     bad_bin = subprocess.run(
         [bash_exe, str(open_script), "--dry-run"],
-        env={**env, "ORCA_WSL_GUI_BIN": "/usr/bin/orca"},
+        env={**break_glass, "ORCA_WSL_GUI_BIN": "/usr/bin/orca"},
         capture_output=True,
         text=True,
         check=False,
@@ -632,10 +651,10 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     assert bad_bin.returncode != 0
     assert "refusing Linux GNOME screen reader" in bad_bin.stderr
 
-    # Missing/non-executable GUI binary fails closed even in --dry-run.
+    # Missing/non-executable GUI binary fails closed even in --dry-run under break-glass.
     missing_bin = subprocess.run(
         [bash_exe, str(open_script), "--dry-run"],
-        env={**env, "ORCA_WSL_GUI_BIN": str(tmp_path / "does-not-exist")},
+        env={**break_glass, "ORCA_WSL_GUI_BIN": str(tmp_path / "does-not-exist")},
         capture_output=True,
         text=True,
         check=False,

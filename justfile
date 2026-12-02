@@ -3963,7 +3963,7 @@ open-agy-wsl:
 open-agy-wsl:
     "$HOME/.local/opt/antigravity/antigravity" "$PWD"
 
-# Launch isolated WSLg Orca IDE Desktop client (~/.config/orca-wsl-gui) paired to WSL2 headless orca-serve (127.0.0.1:6768)
+# Retired per ADR-0034 (fails closed by default — use native Windows Orca paired to headless WSL orca-serve at 127.0.0.1:6768)
 [positional-arguments]
 [script("pwsh", "-NoProfile", "-File")]
 [extension(".ps1")]
@@ -3972,7 +3972,7 @@ open-orca-wsl *args:
     wsl.exe -d Noesis-SOTA --cd $PWD.Path --exec bash -lc 'exec just open-orca-wsl "$@"' bash @args
     exit $LASTEXITCODE
 
-# Launch isolated WSLg Orca IDE Desktop client (~/.config/orca-wsl-gui) paired to WSL2 headless orca-serve (127.0.0.1:6768)
+# Retired per ADR-0034 (fails closed by default — use native Windows Orca paired to headless WSL orca-serve at 127.0.0.1:6768)
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
 [unix]
@@ -4002,6 +4002,12 @@ open-orca-wsl *args:
     serve_profile="$HOME/.config/orca"
     if [[ "$(realpath -m "$gui_profile")" == "$(realpath -m "$serve_profile")" ]]; then
       echo "open-orca-wsl FAIL: refusing shared headless orca-serve profile '$gui_profile'; must stay isolated from $serve_profile" >&2
+      exit 1
+    fi
+    if [[ "${ORCA_ALLOW_RETIRED_WSLG_GUI:-0}" != "1" ]]; then
+      echo "open-orca-wsl FAIL: WSLg orca-wsl-gui ($gui_profile, orca-wsl-gui.service) is retired and masked (ADR-0034; 0.0.0.0:6771 closed)." >&2
+      echo "Use native Windows Orca (v1.4.285) paired to headless WSL orca-serve at 127.0.0.1:6768." >&2
+      echo "For emergency non-serve recovery only, re-run with ORCA_ALLOW_RETIRED_WSLG_GUI=1." >&2
       exit 1
     fi
     orca_gui_bin="${ORCA_WSL_GUI_BIN:-/opt/Orca/orca-ide}"

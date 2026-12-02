@@ -560,9 +560,9 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
             canonical_model="multi-runtime",
             allowed_models=["multi-runtime"],
             reasoning_effort="xhigh",
-            service_tier="wsl-serve-6768-plus-isolated-gui",
+            service_tier="wsl-serve-6768-plus-windows-desktop",
             framework="orca",
-            framework_version="1.4.281",
+            framework_version="1.4.285",
         ),
     }
 
