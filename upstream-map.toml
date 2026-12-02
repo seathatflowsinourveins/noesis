@@ -387,6 +387,13 @@ secondary_upstreams = ["hashlib"]
 feature = "Packaged ADR-0045 stage manifest contract (LiveE2EStageManifest, StageContract, STAGES) and fail-closed ADR-0046 scan_code_digest provenance resolver built on release_digest.release_code_digest"
 why = "Packages the strict Pydantic v2 stage contract and release/scan SHA-256 resolver inside src/ for both editable checkouts and frozen live releases"
 
+[files."src/tier0_sota/live/protection_gap_sampler.py"]
+how = "integrate"
+upstream = "duckdb"
+secondary_upstreams = ["pydantic", "hashlib"]
+feature = "Standalone read-only T2 <=5s lossless_coverage_manifest.json gap-history sampler and fail-closed C1-C8/R13 20:00 ET handover verifier emitting append-only JSONL traces and atomic SHA-256 observation receipts (0 broker calls)"
+why = "Reads lane manifests and private temporary read-only DuckDB snapshots without write-locking the supervisor and validates artifact evidence against Pydantic v2 stage_manifest.Evidence"
+
 [files."src/tier0_sota/live/workflow_manifest.py"]
 how = "integrate"
 upstream = "pydantic"
