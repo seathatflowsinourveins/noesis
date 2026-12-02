@@ -1241,7 +1241,141 @@ def test_tier1_f5_mcp_stage_semi_auto_preset_forces_qty1_and_unconfirmed(tmp_pat
     assert res["semi_auto_confirmed"] is False
     assert res["paper_only"] is True
     assert res["live_execution_enabled"] is False
+    assert res["protective_order_mechanism"] == "SUPERVISED_STOP_COLLARED_DAY_LIMIT"
+    assert res["broker_entry_order"]["time_in_force"] == "DAY"
+    assert res["broker_entry_order"]["extended_hours"] is True
     assert staged_file.is_file()
+
+
+def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path: Path) -> None:
+    """Persist & reload minimal and v1 presets across 4 sessions and verify real sim requests."""
+    from tests.alpaca_sim import FaultInjectingAlpacaSim
+
+    from tier0_sota.live import paper_farm as pf
+
+    wl = _write_json(tmp_path / "watchlist.json", {"entries": [{"symbol": "SOXL"}]})
+    post_cutover_ts = datetime(2026, 12, 7, 2, 5, 0, tzinfo=UTC)  # Dec 6 21:05 ET
+
+    for sess in ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"):
+        is_ext = sess != "RTH"
+        prof = engine.SESSION_PROTECTION_24X5[sess]
+        collar_bps = float(prof.limit_collar_pct * Decimal("10000"))
+
+        minimal_staged = tmp_path / f"minimal_{sess.lower()}.json"
+        v1_staged = tmp_path / f"v1_{sess.lower()}" / "staged_tv_presets.json"
+
+        sim_min = FaultInjectingAlpacaSim(paper=True)
+        sim_v1 = FaultInjectingAlpacaSim(paper=True)
+
+        min_res = mcp_mod.stage_semi_auto_order_preset(
+            payload={
+                "symbol": "SOXL",
+                "side": "BUY",
+                "session": sess,
+                "trigger_price": 40.00,
+                "natr_pct": 0.015,
+                "ts_utc_ms": int(post_cutover_ts.timestamp() * 1000),
+            },
+            staged_path=str(minimal_staged),
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+        )
+        v1_res = mcp_mod.stage_semi_auto_order_preset(
+            payload=_sample_tv_alert(
+                symbol="SOXL",
+                side="BUY",
+                session=sess,
+                order_type=prof.order_mode,
+                trigger_price="40.00",
+                stop_price="39.60",
+                limit_collar_bps=int(collar_bps),
+                ts_utc=post_cutover_ts,
+            ),
+            staged_path=str(v1_staged),
+            watchlist_path=str(wl),
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            live_intake=False,
+        )
+        assert min_res["ok"] is True and v1_res["ok"] is True
+        # Zero dispatch from staging
+        assert sim_min.calls("submit_order") == []
+        assert sim_v1.calls("submit_order") == []
+
+        for label, disk_path, sim in (
+            ("minimal", minimal_staged, sim_min),
+            ("v1", v1_staged, sim_v1),
+        ):
+            reloaded = json.loads(disk_path.read_text(encoding="utf-8"))["presets"][0]
+            assert reloaded["qty"] == 1
+            assert reloaded["semi_auto_confirmed"] is False
+            assert reloaded["session"] == sess
+            assert reloaded["order_type"] == prof.order_mode
+            assert reloaded["limit_collar_bps"] == pytest.approx(collar_bps)
+
+            if sess == "OVERNIGHT":
+                sim.set_asset("SOXL", attributes=("overnight_tradable",))
+            sim.set_session(sess)
+            lane = pf.AlpacaPaperLane(
+                "ALPACA_PA1", tmp_path / f"lane_{label}_{sess}", sim, pf.CrossLaneSymbolLock()
+            )
+            ref_d = Decimal(str(reloaded["trigger_price"]))
+            entry = lane.submit_guarded_entry(
+                symbol=reloaded["symbol"],
+                side="LONG",
+                ref_price=ref_d,
+                session=sess,
+                max_qty=reloaded["qty"],
+                overnight_tradable=(sess == "OVERNIGHT"),
+                natr_pct=Decimal("0.015"),
+                client_order_id=f"noesis-{label}-{sess.lower()}-entry",
+            )
+            assert entry is not None
+            entry_calls = sim.calls("submit_order")
+            assert len(entry_calls) == 1
+            req_payload = entry_calls[0].payload
+            assert req_payload["type"] == "limit"
+            assert Decimal(str(req_payload["qty"])) == Decimal("1")
+            assert "trail_price" not in req_payload and "trail_percent" not in req_payload
+
+            if is_ext:
+                assert req_payload["time_in_force"] == "day"
+                assert req_payload["extended_hours"] is True
+                assert req_payload.get("order_class") in (None, "simple")
+                assert "stop_loss" not in req_payload and "stop_price" not in req_payload
+                assert entry["protective_stop_mode"] == "COLLARED_STOP_LIMIT_SUPERVISED"
+                stop_d = Decimal(str(entry["stop_price"]))
+                expected_exit_lim = engine.compute_collared_limit_price(
+                    stop_d, "LONG", prof.limit_collar_pct
+                )
+                assert entry["stop_limit_price"] == pytest.approx(float(expected_exit_lim))
+                assert Decimal(str(entry["stop_limit_price"])) < stop_d
+
+                # Fill the entry on the simulator and trigger supervised stop breach.
+                sim.set_price(reloaded["symbol"], Decimal(str(entry["limit_price"])))
+                exit_res = lane.trigger_supervised_stop(
+                    entry["broker_order_id"],
+                    trigger_px=stop_d,
+                    natr_pct=Decimal("0.015"),
+                )
+                assert exit_res is not None
+                exit_calls = sim.calls("submit_order")
+                assert len(exit_calls) == 2
+                exit_payload = exit_calls[1].payload
+                assert exit_payload["type"] == "limit"
+                assert exit_payload["side"] == "sell"
+                assert exit_payload["time_in_force"] == "day"
+                assert exit_payload["extended_hours"] is True
+                assert Decimal(str(exit_payload["limit_price"])) == expected_exit_lim
+                assert "stop_price" not in exit_payload
+                assert "trail_price" not in exit_payload and "trail_percent" not in exit_payload
+            else:
+                assert req_payload["time_in_force"] == "gtc"
+                assert req_payload["extended_hours"] is False
+                assert req_payload["order_class"] == "oto"
+                assert "stop_loss" in req_payload
+                assert entry["protective_stop_mode"] == "NATIVE_OTO_STOP"
+                assert entry["stop_limit_price"] is None
 
 
 def test_tier1_f5_bridge_ingest_stdin_cli_persists_json_duckdb_and_parquet(tmp_path: Path) -> None:
@@ -2915,6 +3049,97 @@ def test_tier3_f5_f7_tv_stage_to_duckdb_refuses_live_intake_and_keeps_qty1_uncon
     ) as con:
         rows = con.execute("SELECT qty, semi_auto_confirmed FROM tv_staged_presets").fetchall()
         assert rows == [(1, False)]
+
+
+def test_tier3_f5_f7_four_session_adversarial_staging_and_post_dec6_source_policy(
+    tmp_path: Path,
+) -> None:
+    """Adversarial E2E parity across minimal/v1 staging, post-Dec 6 source policy & RTH trailing."""
+    from tests.alpaca_sim import FaultInjectingAlpacaSim
+
+    wl = _write_json(tmp_path / "movers.json", {"entries": [{"symbol": "SOXL"}]})
+    staged_dir = tmp_path / "tv_sota_pack"
+
+    # 1. Fail-closed rejections across minimal and v1 inputs
+    for bad_min in (
+        {"symbol": "SOXL", "side": "BUY", "session": "PRE_MARKET", "limit_collar_bps": 0},
+        {"symbol": "SOXL", "side": "BUY", "session": "AFTER_HOURS", "limit_collar_bps": 0},
+        {"symbol": "SOXL", "side": "BUY", "session": "OVERNIGHT", "limit_collar_bps": 0},
+        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "order_type": "STOP_LIMIT"},
+        {
+            "symbol": "SOXL",
+            "side": "BUY",
+            "session": "OVERNIGHT",
+            "extended_hours": False,
+            "time_in_force": "ioc",
+        },
+        {"symbol": "SOXL", "side": "BUY", "session": "OVERNIGHT", "qty": 0.5},
+        {"symbol": "SOXL", "side": "BUY", "session": "OVERNIGHT", "qty": 2},
+        {"symbol": "SOXL", "side": "SELL", "session": "OVERNIGHT"},
+    ):
+        rej = mcp_mod.stage_semi_auto_order_preset(
+            payload=bad_min,
+            staged_path=str(staged_dir / "should_not_exist.json"),
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+        )
+        assert rej["ok"] is False and rej["semi_auto_confirmed"] is False
+    assert not (staged_dir / "should_not_exist.json").exists()
+
+    # 2. Post-Dec 6 21:05 ET OVERNIGHT v1 stages to JSON + DuckDB with SIP/BOATS source policy
+    post_dec6 = datetime(2026, 12, 7, 2, 5, 0, tzinfo=UTC)  # Dec 6 21:05 ET
+    staged_v1 = staged_dir / "staged_tv_presets.json"
+    ok_ovn = mcp_mod.stage_semi_auto_order_preset(
+        payload=_sample_tv_alert(session="OVERNIGHT", ts_utc=post_dec6),
+        staged_path=str(staged_v1),
+        watchlist_path=str(wl),
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        live_intake=False,
+    )
+    assert ok_ovn["ok"] is True
+    assert ok_ovn["protective_order_mechanism"] == "SUPERVISED_STOP_COLLARED_DAY_LIMIT"
+    assert ok_ovn["broker_entry_order"]["extended_hours"] is True
+    assert ok_ovn["broker_entry_order"]["time_in_force"] == "DAY"
+    assert ok_ovn["market_data_source_policy"]["scheduled_primary_feed"] == "alpaca_sip"
+    assert ok_ovn["market_data_source_policy"]["fallback_feed"] == "alpaca_boats"
+    assert ok_ovn["market_data_source_policy"]["post_cutover_sip_23x5_active"] is True
+
+    with duckdb.connect(str(staged_dir / "tv_half_auto_audit.duckdb"), read_only=True) as con:
+        rows = con.execute(
+            "SELECT symbol, session, order_type, limit_collar_bps, qty, semi_auto_confirmed "
+            "FROM tv_staged_presets"
+        ).fetchall()
+        assert rows == [("SOXL", "OVERNIGHT", "STOP_LIMIT", 50.0, 1, False)]
+
+    # 3. Optional native RTH trailing helper works on simulator while zero trail_price fails
+    with pytest.raises(ValueError, match="strictly positive"):
+        bridge.build_validated_alpaca_rth_trailing_stop_request(
+            symbol="SOXL",
+            qty=1,
+            side="LONG",
+            trail_price=0,
+            ref_price="40.00",
+            client_order_id="noesis-zero-trail",
+        )
+
+    sim = FaultInjectingAlpacaSim(paper=True)
+    sim.set_session("RTH")
+    sim.open_position("SOXL", 1, "40.00")
+    req = bridge.build_validated_alpaca_rth_trailing_stop_request(
+        symbol="SOXL",
+        qty=1,
+        side="LONG",
+        trail_price="0.40",
+        ref_price="40.00",
+        time_in_force="DAY",
+        client_order_id="noesis-rth-trail-ok",
+    )
+    order = sim.submit_order(req)
+    assert str(getattr(order.type, "value", order.type)) == "trailing_stop"
+    assert order.extended_hours is False
+    assert str(getattr(order.time_in_force, "value", order.time_in_force)) == "day"
+    assert Decimal(str(order.trail_price)) == Decimal("0.4")
 
 
 def test_tier3_f6_f7_merit_two_key_promotion_gates_live_autonomous_entry(

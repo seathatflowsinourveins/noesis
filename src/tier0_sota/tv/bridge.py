@@ -13,7 +13,7 @@ import sys
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal, cast, get_args
@@ -126,6 +126,14 @@ _SESSION_EXEC_MECHANISM: dict[str, str] = {
     "PRE_MARKET": "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT",
     "AFTER_HOURS": "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT",
     "OVERNIGHT": "SYNTHETIC_BOATS_COLLARED_LIMIT",
+}
+_VALID_SESSIONS_24X5: frozenset[str] = frozenset({"PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"})
+_ELIGIBLE_ALPACA_TIF: frozenset[str] = frozenset({"DAY", "GTC"})
+_SESSION_PROTECTIVE_MECHANISM: dict[str, str] = {
+    "RTH": "GTC_NATIVE_STOP_RATCHET",
+    "PRE_MARKET": "SUPERVISED_STOP_COLLARED_DAY_LIMIT",
+    "AFTER_HOURS": "SUPERVISED_STOP_COLLARED_DAY_LIMIT",
+    "OVERNIGHT": "SUPERVISED_STOP_COLLARED_DAY_LIMIT",
 }
 _IntakeSource = Literal["tradingview_pine_v6", "alpaca_sip", "alpaca_boats"]
 _Source = Literal[
@@ -662,6 +670,458 @@ def _resolve_default_paper_venue_profile(venue: str) -> str:
     return resolve_alpaca_paper_venue_profile()[0]
 
 
+def _parse_strict_finite_decimal(value: Any, name: str) -> Decimal:
+    """Parse a finite non-boolean numeric value into Decimal fail-closed."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid {name}: {value!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return dec
+
+
+def validate_native_trailing_stop_params(
+    *,
+    trail_price: Any = None,
+    trail_percent: Any = None,
+    ref_price: Any = None,
+    session: str = "RTH",
+) -> tuple[Decimal | None, Decimal | None]:
+    """Enforce RTH-only, exclusive, finite positive trail within Tier-0 strategy cap."""
+    sess = str(session or "").strip().upper()
+    if sess != "RTH":
+        raise ValueError(
+            f"Native trailing stop is unsupported in off-hours session {sess!r}; RTH only"
+        )
+    has_price = trail_price is not None
+    has_pct = trail_percent is not None
+    if has_price == has_pct:
+        raise ValueError("Specify exactly one of trail_price or trail_percent")
+    if has_pct:
+        pct_d = _parse_strict_finite_decimal(trail_percent, "trail_percent")
+        max_pct = _risk.MAX_STOP_LOSS_PCT * Decimal("100")
+        if pct_d <= Decimal("0") or pct_d > max_pct:
+            raise ValueError(f"trail_percent {pct_d} must be in (0, {max_pct}]")
+        return None, pct_d
+    price_d = _parse_strict_finite_decimal(trail_price, "trail_price")
+    if price_d <= Decimal("0"):
+        raise ValueError(f"trail_price must be strictly positive, got {price_d}")
+    if ref_price is None:
+        raise ValueError("ref_price is required to enforce strategy cap for trail_price")
+    ref_d = _parse_strict_finite_decimal(ref_price, "ref_price")
+    if ref_d <= Decimal("0"):
+        raise ValueError(f"ref_price must be strictly positive, got {ref_d}")
+    max_price = ref_d * _risk.MAX_STOP_LOSS_PCT
+    if price_d > max_price:
+        raise ValueError(
+            f"trail_price {price_d} exceeds strategy cap {max_price} "
+            f"({_risk.MAX_STOP_LOSS_PCT * Decimal('100')}% of {ref_d})"
+        )
+    return price_d, None
+
+
+def build_validated_alpaca_rth_trailing_stop_request(
+    *,
+    symbol: str,
+    qty: int,
+    side: str,
+    client_order_id: str,
+    trail_price: Any = None,
+    trail_percent: Any = None,
+    ref_price: Any = None,
+    time_in_force: str = "DAY",
+    session: str = "RTH",
+    extended_hours: bool = False,
+) -> Any:
+    """Build a fail-closed RTH TrailingStopOrderRequest enforcing positive trail & cap."""
+    from alpaca.trading.enums import OrderSide, TimeInForce
+    from alpaca.trading.requests import TrailingStopOrderRequest
+
+    sym = TvAlertV1._clean_symbol(symbol)
+    if isinstance(qty, bool) or type(qty) is not int or qty < 1:
+        raise ValueError(f"Trailing stop requires positive whole-share integer qty, got {qty!r}")
+    side_u = str(side or "").strip().upper()
+    if side_u in {"BUY", "LONG"}:
+        exit_side = OrderSide.SELL
+    elif side_u in {"SELL", "SHORT"}:
+        exit_side = OrderSide.BUY
+    else:
+        raise ValueError(f"Unsupported side: {side!r}")
+    if not isinstance(extended_hours, bool) or extended_hours is not False:
+        raise ValueError(
+            f"Native TrailingStopOrderRequest requires extended_hours=False, got {extended_hours!r}"
+        )
+    tif_u = str(time_in_force or "").strip().upper()
+    if tif_u not in _ELIGIBLE_ALPACA_TIF:
+        raise ValueError(
+            "Native TrailingStopOrderRequest requires time_in_force in DAY/GTC, "
+            f"got {time_in_force!r}"
+        )
+    cid = str(client_order_id or "").strip()
+    if not cid:
+        raise ValueError("client_order_id must be non-empty")
+
+    price_d, pct_d = validate_native_trailing_stop_params(
+        trail_price=trail_price,
+        trail_percent=trail_percent,
+        ref_price=ref_price,
+        session=session,
+    )
+    tif_enum = TimeInForce.DAY if tif_u == "DAY" else TimeInForce.GTC
+    if pct_d is not None:
+        q_pct = pct_d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        max_pct = _risk.MAX_STOP_LOSS_PCT * Decimal("100")
+        if q_pct <= Decimal("0") or q_pct > max_pct:
+            raise ValueError(f"Quantized trail_percent {q_pct} outside (0, {max_pct}]")
+        return TrailingStopOrderRequest(
+            symbol=sym,
+            qty=qty,
+            side=exit_side,
+            trail_percent=float(q_pct),
+            time_in_force=tif_enum,
+            extended_hours=False,
+            client_order_id=cid,
+        )
+    if price_d is None:
+        raise ValueError("Specify exactly one of trail_price or trail_percent")
+    ref_d = _parse_strict_finite_decimal(ref_price, "ref_price")
+    tick = _risk.tick_size_for(ref_d)
+    q_price = price_d.quantize(tick, rounding=ROUND_HALF_UP)
+    max_price = ref_d * _risk.MAX_STOP_LOSS_PCT
+    if q_price <= Decimal("0") or q_price > max_price:
+        raise ValueError(f"Quantized trail_price {q_price} outside (0, {max_price}]")
+    return TrailingStopOrderRequest(
+        symbol=sym,
+        qty=qty,
+        side=exit_side,
+        trail_price=float(q_price),
+        time_in_force=tif_enum,
+        extended_hours=False,
+        client_order_id=cid,
+    )
+
+
+def validate_session_preset_contract(
+    *,
+    session: Any,
+    side: Any,
+    venue: Any,
+    qty: Any,
+    natr_pct: Any,
+    order_type: Any = None,
+    limit_collar_bps: Any = None,
+    trailing_schedule: Any = None,
+    wire_fields: Mapping[str, Any] | None = None,
+    ref_price: Decimal | None = None,
+    semi_auto_confirmed: Any = None,
+    live_execution_enabled: Any = None,
+    paper_only: Any = None,
+) -> dict[str, Any]:
+    """Unified fail-closed session contract for both minimal and TradingView v1 presets."""
+    if isinstance(qty, bool) or type(qty) is not int or qty != 1:
+        raise ValueError(f"Semi-auto preset requires whole-share qty == 1, got {qty!r}")
+    if semi_auto_confirmed is not None and semi_auto_confirmed is not False:
+        raise ValueError(
+            f"Semi-auto preset requires semi_auto_confirmed=False, got {semi_auto_confirmed!r}"
+        )
+    if live_execution_enabled is not None and live_execution_enabled is not False:
+        raise ValueError(
+            "Semi-auto preset requires live_execution_enabled=False, "
+            f"got {live_execution_enabled!r}"
+        )
+    if paper_only is not None and paper_only is not True:
+        raise ValueError(f"Semi-auto preset requires paper_only=True, got {paper_only!r}")
+
+    sd_raw = str(side or "").strip().upper()
+    if sd_raw not in {"BUY", "SELL", "LONG", "SHORT"}:
+        raise ValueError(f"Unsupported side {side!r}")
+    out_side: Literal["BUY", "SELL"] = "BUY" if sd_raw in {"BUY", "LONG"} else "SELL"
+    route_side: _risk.Side = "LONG" if out_side == "BUY" else "SHORT"
+
+    sess = str(session or "").strip().upper()
+    if sess not in _VALID_SESSIONS_24X5:
+        raise ValueError(f"Unsupported or closed session {session!r}")
+
+    vu = str(venue or "").strip().upper()
+    if vu not in {"IBKR", "ALPACA"}:
+        raise ValueError(f"TV preset venue must be IBKR or ALPACA, got {venue!r}")
+
+    if vu == "ALPACA" and route_side == "SHORT" and sess == "OVERNIGHT":
+        raise ValueError(
+            "ALPACA overnight SHORT unsupported: "
+            "ALPACA_OVERNIGHT_SHORT_UNSUPPORTED_ROUTE_IBKR_OR_INVERSE"
+        )
+
+    natr_d = _parse_strict_finite_decimal(natr_pct, "natr_pct")
+    if natr_d <= Decimal("0") or natr_d > Decimal("1"):
+        raise ValueError(f"Invalid natr_pct: {natr_d!r} (expected in (0, 1])")
+
+    expected_sched, profiles = _eng.select_pooled_trailing_schedule(natr_d)
+    prof = _eng.get_session_protection_profile(sess, profiles)
+
+    if trailing_schedule is not None:
+        if not isinstance(trailing_schedule, str):
+            raise ValueError(f"Invalid trailing_schedule: {trailing_schedule!r}")
+        req_sched = trailing_schedule.strip()
+        if req_sched not in _eng.POOLED_TRAILING_SCHEDULES:
+            raise ValueError(f"Unsupported trailing_schedule: {req_sched!r}")
+        if req_sched != expected_sched:
+            raise ValueError(
+                f"trailing_schedule {req_sched!r} mismatches NATR (expected {expected_sched!r})"
+            )
+    else:
+        req_sched = expected_sched
+
+    if order_type is not None:
+        if not isinstance(order_type, str):
+            raise ValueError(f"Invalid order_type: {order_type!r}")
+        eff_order_type = order_type.strip().upper()
+    else:
+        eff_order_type = prof.order_mode
+
+    if sess != "RTH" and eff_order_type != "STOP_LIMIT":
+        raise ValueError(f"Off-hours session {sess} requires STOP_LIMIT, got {eff_order_type!r}")
+    if eff_order_type != prof.order_mode:
+        raise ValueError(
+            f"Order type {eff_order_type!r} disagrees with native session profile "
+            f"{prof.order_mode!r} for {sess}"
+        )
+
+    expected_collar_bps = prof.limit_collar_pct * Decimal("10000")
+    if limit_collar_bps is None:
+        collar_d = expected_collar_bps
+    else:
+        collar_d = _parse_strict_finite_decimal(limit_collar_bps, "limit_collar_bps")
+        if not (Decimal("0") <= collar_d <= Decimal("100")):
+            raise ValueError(f"limit_collar_bps must be between 0 and 100, got {collar_d}")
+        if sess != "RTH" and collar_d <= Decimal("0"):
+            raise ValueError(
+                f"Off-hours session {sess} requires STOP_LIMIT with limit_collar_bps > 0, "
+                f"got {collar_d}"
+            )
+        if collar_d != expected_collar_bps:
+            raise ValueError(
+                f"limit_collar_bps {collar_d} disagrees with native session profile "
+                f"{expected_collar_bps} for {sess}"
+            )
+
+    if wire_fields is not None:
+        is_ext = sess != "RTH"
+        if "extended_hours" in wire_fields and wire_fields["extended_hours"] is not None:
+            ext_val = wire_fields["extended_hours"]
+            if not isinstance(ext_val, bool):
+                raise ValueError(f"extended_hours must be boolean, got {ext_val!r}")
+            if ext_val is not is_ext:
+                raise ValueError(
+                    f"Contradictory extended_hours={ext_val!r} for session {sess} "
+                    f"(expected {is_ext!r})"
+                )
+        if "outside_rth" in wire_fields and wire_fields["outside_rth"] is not None:
+            out_rth = wire_fields["outside_rth"]
+            if not isinstance(out_rth, bool):
+                raise ValueError(f"outside_rth must be boolean, got {out_rth!r}")
+            if out_rth is not is_ext:
+                raise ValueError(
+                    f"Contradictory outside_rth={out_rth!r} for session {sess} "
+                    f"(expected {is_ext!r})"
+                )
+        tif_vals: set[str] = set()
+        for tif_key in ("time_in_force", "tif"):
+            if tif_key in wire_fields and wire_fields[tif_key] is not None:
+                raw_tif = wire_fields[tif_key]
+                if not isinstance(raw_tif, str) or not raw_tif.strip():
+                    raise ValueError(f"{tif_key} must be a non-empty string, got {raw_tif!r}")
+                tif_u = raw_tif.strip().upper()
+                if tif_u not in _ELIGIBLE_ALPACA_TIF:
+                    raise ValueError(
+                        f"Contradictory {tif_key}={raw_tif!r} for {sess}; "
+                        "only DAY or GTC is eligible"
+                    )
+                tif_vals.add(tif_u)
+        if len(tif_vals) > 1:
+            raise ValueError(f"Conflicting time_in_force and tif fields: {sorted(tif_vals)}")
+        if "order_class" in wire_fields and wire_fields["order_class"] is not None:
+            raw_cls = wire_fields["order_class"]
+            if not isinstance(raw_cls, str) or not raw_cls.strip():
+                raise ValueError(f"order_class must be a non-empty string, got {raw_cls!r}")
+            cls_u = raw_cls.strip().upper()
+            if is_ext and cls_u != "SIMPLE":
+                raise ValueError(
+                    f"Off-hours session {sess} requires SIMPLE order_class, got {raw_cls!r}"
+                )
+            if not is_ext and cls_u not in {"OTO", "SIMPLE"}:
+                raise ValueError(f"RTH session requires OTO or SIMPLE order_class, got {raw_cls!r}")
+        if "notional" in wire_fields and wire_fields["notional"] is not None:
+            raise ValueError("notional sizing is unsupported; semi-auto staging requires qty == 1")
+        if "type" in wire_fields and wire_fields["type"] is not None:
+            raw_type = wire_fields["type"]
+            if not isinstance(raw_type, str) or not raw_type.strip():
+                raise ValueError(f"order wire type must be a non-empty string, got {raw_type!r}")
+            type_u = raw_type.strip().upper()
+            if is_ext and type_u != "LIMIT":
+                raise ValueError(
+                    f"Off-hours session {sess} only permits LIMIT broker orders, got {raw_type!r}"
+                )
+        has_tp = "trail_price" in wire_fields and wire_fields["trail_price"] is not None
+        has_tpct = "trail_percent" in wire_fields and wire_fields["trail_percent"] is not None
+        if has_tp or has_tpct:
+            validate_native_trailing_stop_params(
+                trail_price=wire_fields.get("trail_price"),
+                trail_percent=wire_fields.get("trail_percent"),
+                ref_price=ref_price,
+                session=sess,
+            )
+
+    return {
+        "session": sess,
+        "out_side": out_side,
+        "route_side": route_side,
+        "venue": vu,
+        "natr_pct": natr_d,
+        "trailing_schedule": req_sched,
+        "profile": prof,
+        "order_type": eff_order_type,
+        "limit_collar_bps": float(collar_d),
+    }
+
+
+def build_session_broker_metadata(
+    session: str,
+    *,
+    venue: str = "ALPACA",
+    ts_utc_ms: int | None = None,
+    data_source: str | None = None,
+) -> dict[str, Any]:
+    """Build accurate broker entry, protective order, and active market-data source metadata."""
+    sess = str(session or "").strip().upper()
+    if sess not in _VALID_SESSIONS_24X5:
+        raise ValueError(f"Unsupported or closed session {session!r}")
+    vu = str(venue or "ALPACA").strip().upper()
+    is_ext = sess != "RTH"
+
+    ref_ns = (
+        int(ts_utc_ms) * 1_000_000
+        if isinstance(ts_utc_ms, int) and not isinstance(ts_utc_ms, bool) and ts_utc_ms >= 0
+        else time.time_ns()
+    )
+    dt_et = datetime.fromtimestamp(ref_ns / 1_000_000_000, tz=UTC).astimezone(_NY_TZ)
+    post_cutover = dt_et.date() >= _eng.SIP_23X5_CUTOVER_DATE
+
+    if sess != "OVERNIGHT":
+        scheduled_primary = "alpaca_sip"
+        fallback_feed: str | None = None
+        policy_mode = "SIP_PRIMARY"
+    elif not post_cutover:
+        scheduled_primary = "alpaca_boats"
+        fallback_feed = None
+        policy_mode = "PRE_CUTOVER_BOATS_PRIMARY"
+    elif _eng.is_sip_dark_boats_overnight_window_et(ref_ns):
+        scheduled_primary = "alpaca_boats"
+        fallback_feed = None
+        policy_mode = "POST_CUTOVER_2000_2100_ET_BOATS_PRIMARY"
+    else:
+        scheduled_primary = "alpaca_sip"
+        fallback_feed = "alpaca_boats"
+        policy_mode = "POST_CUTOVER_SIP_23X5_PRIMARY_WITH_BOATS_FALLBACK"
+
+    declared = (
+        str(data_source).strip() if isinstance(data_source, str) and data_source.strip() else None
+    )
+    active_source = (
+        declared
+        if declared in {"alpaca_sip", "alpaca_boats", "alpaca_sip_boats_overnight"}
+        else scheduled_primary
+    )
+    protective_mech = _SESSION_PROTECTIVE_MECHANISM[sess]
+
+    broker_entry_order: dict[str, Any] = {
+        "order_type": "LIMIT",
+        "order_class": "SIMPLE" if is_ext else "OTO",
+        "time_in_force": "DAY" if is_ext else "GTC",
+        "eligible_time_in_force": ["DAY", "GTC"],
+        "extended_hours": is_ext,
+        "qty": 1,
+        "attached_stop_loss": not is_ext,
+        "alpaca_request_class": "LimitOrderRequest",
+    }
+    broker_protective_order: dict[str, Any] = (
+        {
+            "mechanism": protective_mech,
+            "local_protection_label": "STOP_LIMIT",
+            "order_type": "LIMIT",
+            "time_in_force": "DAY",
+            "extended_hours": True,
+            "alpaca_request_class": "LimitOrderRequest",
+            "attached_on_entry_class": None,
+            "native_trailing_on_normal_path": False,
+            "optional_native_trailing_request_class": None,
+        }
+        if is_ext
+        else {
+            "mechanism": protective_mech,
+            "local_protection_label": "STOP_MARKET",
+            "order_type": "STOP",
+            "time_in_force": "GTC",
+            "extended_hours": False,
+            "alpaca_request_class": "StopOrderRequest",
+            "attached_on_entry_class": "OTO",
+            "native_trailing_on_normal_path": False,
+            "optional_native_trailing_request_class": "TrailingStopOrderRequest",
+        }
+    )
+    market_data_source_policy: dict[str, Any] = {
+        "session": sess,
+        "venue": vu,
+        "scheduled_primary_feed": scheduled_primary,
+        "fallback_feed": fallback_feed,
+        "active_market_data_source": active_source,
+        "declared_data_source": declared,
+        "policy_mode": policy_mode,
+        "sip_23x5_cutover_date": _eng.SIP_23X5_CUTOVER_DATE.isoformat(),
+        "post_cutover_sip_23x5_active": post_cutover,
+        "sip_dark_window_et": "20:00-21:00" if sess == "OVERNIGHT" else None,
+        "legacy_execution_mechanism_label": _SESSION_EXEC_MECHANISM[sess],
+    }
+    return {
+        "broker_entry_order": broker_entry_order,
+        "protective_order_mechanism": protective_mech,
+        "broker_protective_order": broker_protective_order,
+        "market_data_source_policy": market_data_source_policy,
+    }
+
+
+def enrich_session_order_presets_with_broker_metadata(
+    session_presets: Mapping[str, Mapping[str, Any]],
+    *,
+    venue: str = "ALPACA",
+    ts_utc_ms: int | None = None,
+    data_source: str | None = None,
+    active_session: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Attach distinct broker entry/protection/source metadata to each session preset entry."""
+    active_u = str(active_session or "").strip().upper() or None
+    enriched: dict[str, dict[str, Any]] = {}
+    for sess_key, raw_entry in session_presets.items():
+        sess_u = str(sess_key).strip().upper()
+        entry_copy = dict(raw_entry)
+        if sess_u in _VALID_SESSIONS_24X5:
+            sess_ds = data_source if (active_u is None or sess_u == active_u) else None
+            meta = build_session_broker_metadata(
+                sess_u,
+                venue=venue,
+                ts_utc_ms=ts_utc_ms,
+                data_source=sess_ds,
+            )
+            entry_copy.update(meta)
+        enriched[sess_key] = entry_copy
+    return enriched
+
+
 def _build_staged_session_order_presets(
     *,
     symbol: str,
@@ -673,6 +1133,10 @@ def _build_staged_session_order_presets(
     min_trailing_pct: float | None = None,
     archetype: str = "EARLY_EP_MOMENTUM_BURST",
     pair_symbol: str | None = None,
+    venue: str = "ALPACA",
+    ts_utc_ms: int | None = None,
+    data_source: str | None = None,
+    active_session: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Build 4-session 24/5 lossless trailing order presets via upstream paper_farm SSOT."""
     from tier0_sota.live.paper_farm import build_symbol_24x5_session_presets
@@ -687,7 +1151,7 @@ def _build_staged_session_order_presets(
     alp_rpm = (
         1000 if alp_vp == "ALPACA_PAPER_1000" else (200 if alp_vp == "ALPACA_PAPER_200" else None)
     )
-    return build_symbol_24x5_session_presets(
+    raw_presets = build_symbol_24x5_session_presets(
         symbol=symbol,
         side=side,
         ref_price=ref_price,
@@ -698,6 +1162,13 @@ def _build_staged_session_order_presets(
         alpaca_venue_profile=alp_vp,
         alpaca_max_rpm=alp_rpm,
         inverse_hedge_symbol=pair_symbol,
+    )
+    return enrich_session_order_presets_with_broker_metadata(
+        raw_presets,
+        venue=venue,
+        ts_utc_ms=ts_utc_ms,
+        data_source=data_source,
+        active_session=active_session,
     )
 
 
@@ -1022,13 +1493,21 @@ def validate_tv_alert_payload(
         raise ValueError(
             f"Alert venue_profile {m.venue_profile!r} disagrees with routed venue {vu!r}"
         )
-    if vu == "ALPACA" and route_side == "SHORT" and m.session == "OVERNIGHT":
-        raise ValueError(
-            "ALPACA overnight SHORT unsupported: "
-            "ALPACA_OVERNIGHT_SHORT_UNSUPPORTED_ROUTE_IBKR_OR_INVERSE"
-        )
-    if m.session != "RTH" and (m.order_type != "STOP_LIMIT" or m.limit_collar_bps <= 0.0):
-        raise ValueError(f"Off-hours session {m.session} requires STOP_LIMIT with collar > 0")
+
+    contract = validate_session_preset_contract(
+        session=m.session,
+        side=m.side,
+        venue=vu,
+        qty=m.qty,
+        natr_pct=m.natr_pct,
+        order_type=m.order_type,
+        limit_collar_bps=m.limit_collar_bps,
+        trailing_schedule=m.trailing_schedule,
+        wire_fields=payload,
+        ref_price=m.trigger_price,
+        semi_auto_confirmed=m.semi_auto_confirmed,
+    )
+    prof = contract["profile"]
 
     q_stop = _risk.quantize_rule_612(m.stop_price, side=route_side, is_stop=True)
     if m.side == "BUY" and q_stop >= m.trigger_price:
@@ -1042,19 +1521,6 @@ def validate_tv_alert_payload(
     stop_dist_pct = abs(m.trigger_price - q_stop) / m.trigger_price
     if stop_dist_pct > _risk.MAX_STOP_LOSS_PCT:
         raise ValueError(f"Stop distance {stop_dist_pct} exceeds {_risk.MAX_STOP_LOSS_PCT}")
-
-    expected_sched, profiles = _eng.select_pooled_trailing_schedule(m.natr_pct)
-    prof = _eng.get_session_protection_profile(m.session, profiles)
-    if (
-        m.order_type != prof.order_mode
-        or Decimal(str(m.limit_collar_bps)) != prof.limit_collar_pct * 10_000
-    ):
-        raise ValueError("Order type or limit collar disagrees with native session profile")
-    if m.trailing_schedule != expected_sched:
-        raise ValueError(
-            f"trailing_schedule {m.trailing_schedule!r} mismatches NATR "
-            f"(expected {expected_sched!r})"
-        )
 
     wl_entry = _lookup_watchlist_entry(watchlist_manifest, m.symbol)
     if m.side == "SELL":
@@ -1079,6 +1545,10 @@ def validate_tv_alert_payload(
         min_trailing_pct=m.min_trailing_pct,
         archetype=m.setup_archetype or "EARLY_EP_MOMENTUM_BURST",
         pair_symbol=m.pair_symbol,
+        venue=vu,
+        ts_utc_ms=m.ts_utc_ms,
+        data_source=m.data_source,
+        active_session=m.session,
     )
     active_sp = session_presets[m.session]
     eff_min_trail = round(float(active_sp["min_trailing_pct"]), 6)

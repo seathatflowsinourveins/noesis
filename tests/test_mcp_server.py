@@ -492,7 +492,17 @@ def test_mcp_stage_preset_24x5_session_parity_and_watchlist_tv_sync(tmp_path: Pa
     assert sop["RTH"]["order_mode"] == "STOP_MARKET"
     assert sop["RTH"]["alpaca_order_request"] == "TrailingStopOrderRequest"
     assert sop["RTH"]["nautilus_order_type"] == "TrailingStopMarketOrder"
+    assert sop["RTH"]["protective_order_mechanism"] == "GTC_NATIVE_STOP_RATCHET"
+    assert sop["RTH"]["broker_entry_order"]["order_class"] == "OTO"
+    assert sop["RTH"]["broker_entry_order"]["time_in_force"] == "GTC"
+    assert sop["RTH"]["broker_entry_order"]["extended_hours"] is False
+    assert sop["RTH"]["broker_protective_order"]["native_trailing_on_normal_path"] is False
+    assert sop["RTH"]["broker_protective_order"]["alpaca_request_class"] == "StopOrderRequest"
     assert sop["PRE_MARKET"]["order_mode"] == "STOP_LIMIT"
+    assert sop["PRE_MARKET"]["protective_order_mechanism"] == "SUPERVISED_STOP_COLLARED_DAY_LIMIT"
+    assert sop["PRE_MARKET"]["broker_entry_order"]["order_class"] == "SIMPLE"
+    assert sop["PRE_MARKET"]["broker_entry_order"]["time_in_force"] == "DAY"
+    assert sop["PRE_MARKET"]["broker_entry_order"]["extended_hours"] is True
     assert sop["PRE_MARKET"]["collar_bps"] == 35.0
     assert sop["PRE_MARKET"]["alpaca_entry_modify_rpm_budget"] == 900
     assert sop["PRE_MARKET"]["alpaca_exit_reserve_rpm"] == 100
@@ -930,3 +940,441 @@ def test_mcp_wave3_dual_lists_mega_trend_and_1000rpm_gain_protect(
     escaped = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot(limit=5)
     assert escaped["ok"] is False
     assert "workflow_manifest" in escaped["refused"]
+
+
+def _make_v1_session_payload(
+    *,
+    session: str,
+    side: str = "BUY",
+    venue: str = "ALPACA",
+    venue_profile: str = "ALPACA_PAPER_1000",
+    ts_utc: datetime | None = None,
+    data_source: str = "tradingview_pine_v6",
+    **overrides: Any,
+) -> dict[str, Any]:
+    from tier0_sota import engine as eng
+
+    prof = eng.get_session_protection_profile(session)
+    ref_px = Decimal("100.00")
+    stop_px = Decimal("99.00") if side == "BUY" else Decimal("101.00")
+    stamp = ts_utc or datetime(2026, 12, 2, 15, 0, 0, tzinfo=UTC)
+    payload: dict[str, Any] = {
+        "schema_version": "tier0.tv-alert.v1",
+        "strategy_id": "SignalExecutionStrategy",
+        "data_source": data_source,
+        "symbol": "SOXL",
+        "ts_utc_ms": int(stamp.timestamp() * 1000),
+        "bar_confirmed": True,
+        "venue": venue,
+        "venue_profile": venue_profile,
+        "side": side,
+        "session": session,
+        "order_type": prof.order_mode,
+        "trigger_price": float(ref_px),
+        "stop_price": float(stop_px),
+        "limit_collar_bps": float(prof.limit_collar_pct * Decimal("10000")),
+        "natr_pct": 0.020,
+        "trailing_schedule": "baseline",
+        "auto_reverse": True,
+        "auto_reentry": True,
+        "reentry_cooldown_secs": 60,
+        "qty": 1,
+        "semi_auto_confirmed": False,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_mcp_stage_preset_4session_minimal_and_v1_parity_and_broker_transparency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Minimal and v1 presets enforce identical 4-session contracts with zero dispatch."""
+    from alpaca.trading.client import TradingClient
+
+    from tier0_sota import engine as eng
+    from tier0_sota.live.paper_farm import AlpacaPaperLane
+    from tier0_sota.tv import bridge as tv_bridge
+
+    dispatches: list[Any] = []
+    monkeypatch.setattr(
+        TradingClient,
+        "submit_order",
+        lambda self, *a, **kw: dispatches.append(("submit_order", a, kw)),
+    )
+    monkeypatch.setattr(
+        AlpacaPaperLane,
+        "broker_submit",
+        lambda self, *a, **kw: dispatches.append(("broker_submit", a, kw)),
+    )
+
+    wl_path = tmp_path / "watchlist.json"
+    wl_path.write_text(json.dumps({"entries": [{"symbol": "SOXL"}]}), encoding="utf-8")
+
+    # Pre-Dec 6, Dec 6 20:30 ET dark window, and post-Dec 6 21:05 ET SIP 23/5 handoff
+    pre_cutover_ovn = datetime(2026, 12, 3, 3, 5, 0, tzinfo=UTC)  # Dec 2 22:05 ET
+    dark_window_ovn = datetime(2026, 12, 7, 1, 30, 0, tzinfo=UTC)  # Dec 6 20:30 ET
+    post_cutover_ovn = datetime(2026, 12, 7, 2, 5, 0, tzinfo=UTC)  # Dec 6 21:05 ET
+
+    for sess in ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"):
+        is_ext = sess != "RTH"
+        prof = mcp_srv.SESSION_PROTECTION_24X5[sess]
+        expected_collar = float(prof.limit_collar_pct * Decimal("10000"))
+
+        min_path = tmp_path / f"min_{sess.lower()}.json"
+        min_res = mcp_srv.stage_semi_auto_order_preset(
+            payload={
+                "symbol": "SOXL",
+                "side": "BUY",
+                "session": sess,
+                "trigger_price": 100.00,
+                "natr_pct": 0.020,
+                "ts_utc_ms": int(post_cutover_ovn.timestamp() * 1000),
+            },
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(min_path),
+        )
+        v1_path = tmp_path / f"v1_{sess.lower()}.json"
+        v1_res = mcp_srv.stage_semi_auto_order_preset(
+            payload=_make_v1_session_payload(session=sess, ts_utc=post_cutover_ovn),
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(v1_path),
+            watchlist_path=str(wl_path),
+            live_intake=False,
+        )
+
+        for mode_label, res, disk_path in (
+            ("minimal", min_res, min_path),
+            ("v1", v1_res, v1_path),
+        ):
+            assert res["ok"] is True, f"{mode_label} {sess}: {res}"
+            assert res["qty"] == 1
+            assert res["semi_auto_confirmed"] is False
+            assert res["live_execution_enabled"] is False
+            assert res["paper_only"] is True
+            assert res["order_type"] == prof.order_mode
+            assert res["limit_collar_bps"] == pytest.approx(expected_collar)
+
+            reloaded_doc = json.loads(disk_path.read_text(encoding="utf-8"))
+            assert reloaded_doc["semi_auto_confirmed"] is False
+            assert len(reloaded_doc["presets"]) == 1
+            rec = reloaded_doc["presets"][0]
+            assert rec["session"] == sess
+            assert rec["qty"] == 1
+            assert rec["semi_auto_confirmed"] is False
+
+            # Check distinct broker metadata on BOTH returned response and persisted session preset.
+            sp = rec["session_order_presets"][sess]
+            for holder in (res, sp):
+                entry_meta = holder["broker_entry_order"]
+                prot_meta = holder["broker_protective_order"]
+                src_meta = holder["market_data_source_policy"]
+                if is_ext:
+                    assert entry_meta["order_type"] == "LIMIT"
+                    assert entry_meta["order_class"] == "SIMPLE"
+                    assert entry_meta["time_in_force"] == "DAY"
+                    assert entry_meta["extended_hours"] is True
+                    assert entry_meta["attached_stop_loss"] is False
+                    assert (
+                        holder["protective_order_mechanism"] == "SUPERVISED_STOP_COLLARED_DAY_LIMIT"
+                    )
+                    assert prot_meta["alpaca_request_class"] == "LimitOrderRequest"
+                    assert prot_meta["extended_hours"] is True
+                    assert prot_meta["native_trailing_on_normal_path"] is False
+                    assert prot_meta["optional_native_trailing_request_class"] is None
+                else:
+                    assert entry_meta["order_type"] == "LIMIT"
+                    assert entry_meta["order_class"] == "OTO"
+                    assert entry_meta["time_in_force"] == "GTC"
+                    assert entry_meta["extended_hours"] is False
+                    assert entry_meta["attached_stop_loss"] is True
+                    assert holder["protective_order_mechanism"] == "GTC_NATIVE_STOP_RATCHET"
+                    assert prot_meta["alpaca_request_class"] == "StopOrderRequest"
+                    assert prot_meta["time_in_force"] == "GTC"
+                    assert prot_meta["native_trailing_on_normal_path"] is False
+                    assert prot_meta["optional_native_trailing_request_class"] == (
+                        "TrailingStopOrderRequest"
+                    )
+                if sess == "OVERNIGHT":
+                    assert src_meta["scheduled_primary_feed"] == "alpaca_sip"
+                    assert src_meta["fallback_feed"] == "alpaca_boats"
+                    assert src_meta["post_cutover_sip_23x5_active"] is True
+                    assert src_meta["policy_mode"] == (
+                        "POST_CUTOVER_SIP_23X5_PRIMARY_WITH_BOATS_FALLBACK"
+                    )
+                else:
+                    assert src_meta["scheduled_primary_feed"] == "alpaca_sip"
+                    assert src_meta["policy_mode"] == "SIP_PRIMARY"
+
+            # Verify quantized collar on the protective side in session_order_presets.
+            stop_d = Decimal(str(sp["initial_stop_price"]))
+            if is_ext:
+                expected_lim = eng.compute_collared_limit_price(
+                    stop_d, "LONG", prof.limit_collar_pct
+                )
+                assert sp["stop_limit_price"] == pytest.approx(float(expected_lim))
+                assert sp["stop_limit_price"] < sp["initial_stop_price"]
+            else:
+                assert sp["stop_limit_price"] is None
+
+            if mode_label == "v1":
+                tv_bridge.TvAlertV1.model_validate(rec)
+
+    # Verify OVERNIGHT source policy distinguishes pre-cutover, dark window, and 21:00+ ET.
+    pre_meta = tv_bridge.build_session_broker_metadata(
+        "OVERNIGHT", ts_utc_ms=int(pre_cutover_ovn.timestamp() * 1000)
+    )["market_data_source_policy"]
+    assert pre_meta["scheduled_primary_feed"] == "alpaca_boats"
+    assert pre_meta["policy_mode"] == "PRE_CUTOVER_BOATS_PRIMARY"
+    assert pre_meta["post_cutover_sip_23x5_active"] is False
+
+    dark_meta = tv_bridge.build_session_broker_metadata(
+        "OVERNIGHT", ts_utc_ms=int(dark_window_ovn.timestamp() * 1000)
+    )["market_data_source_policy"]
+    assert dark_meta["scheduled_primary_feed"] == "alpaca_boats"
+    assert dark_meta["policy_mode"] == "POST_CUTOVER_2000_2100_ET_BOATS_PRIMARY"
+    assert dark_meta["post_cutover_sip_23x5_active"] is True
+
+    post_meta = tv_bridge.build_session_broker_metadata(
+        "OVERNIGHT", ts_utc_ms=int(post_cutover_ovn.timestamp() * 1000)
+    )["market_data_source_policy"]
+    assert post_meta["scheduled_primary_feed"] == "alpaca_sip"
+    assert post_meta["fallback_feed"] == "alpaca_boats"
+    assert post_meta["policy_mode"] == "POST_CUTOVER_SIP_23X5_PRIMARY_WITH_BOATS_FALLBACK"
+
+    assert dispatches == [], f"Staging must never dispatch broker orders, got {dispatches!r}"
+
+
+def test_mcp_stage_preset_fail_closed_adversarial_matrix(tmp_path: Path) -> None:
+    """Reject bad collars, invalid RTH mode, contradictory wire fields, bad qty & OVN short."""
+    wl_path = tmp_path / "watchlist.json"
+    wl_path.write_text(json.dumps({"entries": [{"symbol": "SOXL"}]}), encoding="utf-8")
+
+    # 1. Zero, negative, non-finite, and mismatched collars rejected on all 3 off-hours sessions.
+    for ext_sess in ("PRE_MARKET", "AFTER_HOURS", "OVERNIGHT"):
+        for bad_collar in (0, 0.0, -5.0, float("nan"), float("inf"), 10.0, True):
+            min_out = tmp_path / f"reject_min_{ext_sess}_{bad_collar}.json"
+            r_min = mcp_srv.stage_semi_auto_order_preset(
+                payload={
+                    "symbol": "SOXL",
+                    "side": "BUY",
+                    "session": ext_sess,
+                    "limit_collar_bps": bad_collar,
+                },
+                venue="ALPACA",
+                venue_profile="ALPACA_PAPER_1000",
+                staged_path=str(min_out),
+            )
+            assert r_min["ok"] is False and r_min["semi_auto_confirmed"] is False
+            assert not min_out.exists()
+
+            v1_out = tmp_path / f"reject_v1_{ext_sess}_{bad_collar}.json"
+            r_v1 = mcp_srv.stage_semi_auto_order_preset(
+                payload=_make_v1_session_payload(session=ext_sess, limit_collar_bps=bad_collar),
+                venue="ALPACA",
+                venue_profile="ALPACA_PAPER_1000",
+                staged_path=str(v1_out),
+                watchlist_path=str(wl_path),
+            )
+            assert r_v1["ok"] is False and r_v1["semi_auto_confirmed"] is False
+            assert not v1_out.exists()
+
+    # 2. Invalid RTH STOP_LIMIT override and off-hours STOP_MARKET override rejected on BOTH forms.
+    for bad_mode_payload in (
+        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "order_type": "STOP_LIMIT"},
+        _make_v1_session_payload(session="RTH", order_type="STOP_LIMIT"),
+        {"symbol": "SOXL", "side": "BUY", "session": "PRE_MARKET", "order_type": "STOP_MARKET"},
+        _make_v1_session_payload(session="AFTER_HOURS", order_type="STOP_MARKET"),
+    ):
+        res = mcp_srv.stage_semi_auto_order_preset(
+            payload=bad_mode_payload,
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            watchlist_path=str(wl_path),
+        )
+        assert res["ok"] is False and res["semi_auto_confirmed"] is False
+
+    # 3. Contradictory wire fields rejected on BOTH minimal and v1 inputs.
+    wire_cases: list[tuple[str, dict[str, Any]]] = [
+        ("OVERNIGHT", {"extended_hours": False, "time_in_force": "ioc"}),
+        ("OVERNIGHT", {"extended_hours": False}),
+        ("PRE_MARKET", {"extended_hours": False}),
+        ("AFTER_HOURS", {"extended_hours": False}),
+        ("RTH", {"extended_hours": True}),
+        ("OVERNIGHT", {"time_in_force": "ioc"}),
+        ("PRE_MARKET", {"time_in_force": "fok"}),
+        ("AFTER_HOURS", {"tif": "opg"}),
+        ("RTH", {"time_in_force": "cls"}),
+        ("OVERNIGHT", {"order_class": "oto"}),
+        ("PRE_MARKET", {"order_class": "bracket"}),
+        ("OVERNIGHT", {"notional": 100.0}),
+        ("OVERNIGHT", {"trail_price": 0.50}),
+        ("AFTER_HOURS", {"trail_percent": 1.0}),
+        ("RTH", {"trail_price": 0}),
+        ("RTH", {"trail_price": -0.25}),
+        ("RTH", {"trail_price": float("nan")}),
+        ("RTH", {"trail_percent": 0.0}),
+        ("RTH", {"trail_percent": 2.5}),
+        ("RTH", {"trail_price": 0.50, "trail_percent": 0.5}),
+        ("OVERNIGHT", {"outside_rth": False}),
+        ("OVERNIGHT", {"type": "market"}),
+        ("OVERNIGHT", {"semi_auto_confirmed": True}),
+        ("OVERNIGHT", {"live_execution_enabled": True}),
+    ]
+    for sess, bad_wire in wire_cases:
+        r_min = mcp_srv.stage_semi_auto_order_preset(
+            payload={"symbol": "SOXL", "side": "BUY", "session": sess, **bad_wire},
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+        )
+        assert r_min["ok"] is False, f"Expected minimal reject for {sess} {bad_wire}"
+        r_v1 = mcp_srv.stage_semi_auto_order_preset(
+            payload=_make_v1_session_payload(session=sess, **bad_wire),
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            watchlist_path=str(wl_path),
+        )
+        assert r_v1["ok"] is False, f"Expected v1 reject for {sess} {bad_wire}"
+
+    # 4. Fractional, 2-share, zero, negative, and boolean qty rejected via payload AND kwarg.
+    for bad_qty in (0.5, 1.0, 2, 0, -1, True, "0.5"):
+        r_min_p = mcp_srv.stage_semi_auto_order_preset(
+            payload={"symbol": "SOXL", "side": "BUY", "session": "OVERNIGHT", "qty": bad_qty},
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+        )
+        assert r_min_p["ok"] is False
+        r_min_k = mcp_srv.stage_semi_auto_order_preset(
+            payload={"symbol": "SOXL", "side": "BUY", "session": "OVERNIGHT", "qty": 1},
+            qty=bad_qty,  # type: ignore[arg-type]
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+        )
+        assert r_min_k["ok"] is False
+        r_v1_p = mcp_srv.stage_semi_auto_order_preset(
+            payload=_make_v1_session_payload(session="OVERNIGHT", qty=bad_qty),
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            watchlist_path=str(wl_path),
+        )
+        assert r_v1_p["ok"] is False
+
+    # 5. ALPACA overnight opening-short policy rejected on BOTH minimal and v1 (IBKR allowed).
+    for side_tok in ("SELL", "SHORT"):
+        r_alp_min = mcp_srv.stage_semi_auto_order_preset(
+            payload={"symbol": "SOXL", "side": side_tok, "session": "OVERNIGHT"},
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+        )
+        assert r_alp_min["ok"] is False
+        assert "ALPACA_OVERNIGHT_SHORT_UNSUPPORTED" in r_alp_min["error"]
+    r_alp_v1 = mcp_srv.stage_semi_auto_order_preset(
+        payload=_make_v1_session_payload(session="OVERNIGHT", side="SELL"),
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        watchlist_path=str(wl_path),
+    )
+    assert r_alp_v1["ok"] is False
+    assert "ALPACA_OVERNIGHT_SHORT_UNSUPPORTED" in r_alp_v1["error"]
+
+    r_ibkr_min = mcp_srv.stage_semi_auto_order_preset(
+        payload={"symbol": "SOXL", "side": "SELL", "session": "OVERNIGHT"},
+        venue="IBKR",
+        venue_profile="IBKR_PAPER_4002",
+    )
+    assert r_ibkr_min["ok"] is True and r_ibkr_min["side"] == "SELL"
+
+
+def test_native_rth_trailing_stop_helper_blocks_alpaca_zero_trail_price_gap() -> None:
+    """Native RTH trailing stop helpers enforce finite positive trail and <= 2% strategy cap."""
+    from alpaca.trading.enums import OrderSide, TimeInForce
+    from alpaca.trading.requests import TrailingStopOrderRequest
+
+    from tier0_sota.live.paper_farm import build_alpaca_rth_trailing_stop_request
+    from tier0_sota.tv.bridge import build_validated_alpaca_rth_trailing_stop_request
+
+    # Confirm pinned alpaca-py SDK gap: raw TrailingStopOrderRequest allows trail_price=0.
+    raw_sdk_zero = TrailingStopOrderRequest(
+        symbol="SOXL",
+        qty=1,
+        side=OrderSide.SELL,
+        trail_price=0.0,
+        time_in_force=TimeInForce.DAY,
+        extended_hours=False,
+    )
+    assert raw_sdk_zero.trail_price == 0.0
+
+    # Validated helper fails closed on zero, negative, non-finite, over-cap, both, neither, ext.
+    bad_cases: list[dict[str, Any]] = [
+        {"trail_price": 0, "ref_price": "100.00"},
+        {"trail_price": 0.0, "ref_price": "100.00"},
+        {"trail_price": -0.50, "ref_price": "100.00"},
+        {"trail_price": float("nan"), "ref_price": "100.00"},
+        {"trail_price": float("inf"), "ref_price": "100.00"},
+        {"trail_price": 2.01, "ref_price": "100.00"},
+        {"trail_price": 1.00},  # missing ref_price for cap check
+        {"trail_percent": 0},
+        {"trail_percent": -0.5},
+        {"trail_percent": float("nan")},
+        {"trail_percent": 2.01},
+        {"trail_price": 0.50, "trail_percent": 0.5, "ref_price": "100.00"},
+        {},
+        {"trail_percent": 1.0, "session": "OVERNIGHT"},
+        {"trail_percent": 1.0, "session": "PRE_MARKET"},
+        {"trail_percent": 1.0, "extended_hours": True},
+        {"trail_percent": 1.0, "time_in_force": "IOC"},
+        {"trail_percent": 1.0, "qty": 0.5},
+    ]
+    for bad_kw in bad_cases:
+        call_kw: dict[str, Any] = {
+            "symbol": "SOXL",
+            "qty": 1,
+            "side": "LONG",
+            "client_order_id": "noesis-rth-trail-test",
+            **bad_kw,
+        }
+        with pytest.raises(ValueError):
+            build_validated_alpaca_rth_trailing_stop_request(**call_kw)
+
+    # paper_farm optional helper also rejects zero/negative/non-finite/over-cap trail_percent.
+    for bad_pct in (0, -0.25, float("nan"), float("inf"), 2.01):
+        with pytest.raises(ValueError):
+            build_alpaca_rth_trailing_stop_request(
+                symbol="SOXL",
+                qty=1,
+                side="LONG",
+                trail_percent=bad_pct,
+                client_order_id="noesis-rth-trail-pf",
+            )
+
+    # Valid RTH trail_price and trail_percent succeed cleanly.
+    ok_px = build_validated_alpaca_rth_trailing_stop_request(
+        symbol="SOXL",
+        qty=1,
+        side="LONG",
+        trail_price="1.50",
+        ref_price="100.00",
+        time_in_force="DAY",
+        client_order_id="noesis-rth-trail-px",
+    )
+    assert isinstance(ok_px, TrailingStopOrderRequest)
+    assert ok_px.trail_price == pytest.approx(1.50)
+    assert ok_px.trail_percent is None
+    assert ok_px.extended_hours is False
+    assert ok_px.time_in_force == TimeInForce.DAY
+
+    ok_pct = build_validated_alpaca_rth_trailing_stop_request(
+        symbol="SOXL",
+        qty=1,
+        side="SHORT",
+        trail_percent="1.25",
+        time_in_force="GTC",
+        client_order_id="noesis-rth-trail-pct",
+    )
+    assert isinstance(ok_pct, TrailingStopOrderRequest)
+    assert ok_pct.side == OrderSide.BUY
+    assert ok_pct.trail_percent == pytest.approx(1.25)
+    assert ok_pct.trail_price is None
+    assert ok_pct.extended_hours is False
+    assert ok_pct.time_in_force == TimeInForce.GTC
