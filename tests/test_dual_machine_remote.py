@@ -8,6 +8,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -1338,92 +1339,96 @@ exit 0
             "agentPermissionDefault": "ask",
         },
     )
-    sock_path = Path(c3["home"]) / ".config" / "orca" / "o-test.sock"
     rt_json = Path(c3["home"]) / ".config" / "orca" / "orca-runtime.json"
     rpc_calls: list[dict[str, object]] = []
     stop_evt = threading.Event()
-    srv_sock = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
-    srv_sock.bind(sock_path.as_posix())
-    srv_sock.listen(5)
-    srv_sock.settimeout(0.2)
+    with (
+        tempfile.TemporaryDirectory(prefix="orca-sock-", dir="/tmp") as sock_dir,  # noqa: S108
+        sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as srv_sock,
+    ):
+        sock_path = Path(sock_dir) / "o.sock"
+        srv_sock.bind(sock_path.as_posix())
+        srv_sock.listen(5)
+        srv_sock.settimeout(0.2)
 
-    def _serve_rpc() -> None:
-        db_p = Path(c3["db_path"])
-        while not stop_evt.is_set():
-            try:
-                conn, _ = srv_sock.accept()
-            except TimeoutError:
-                continue
-            except OSError:
-                break
-            with conn:
-                data = conn.recv(65536).decode("utf-8").strip()
-                if not data:
+        def _serve_rpc() -> None:
+            db_p = Path(c3["db_path"])
+            while not stop_evt.is_set():
+                try:
+                    conn, _ = srv_sock.accept()
+                except TimeoutError:
                     continue
-                req = json.loads(data)
-                rpc_calls.append(req)
-                if req.get("authToken") != "tok-v14285":
-                    resp = {"id": req.get("id"), "error": "unauthorized"}
-                elif req.get("method") == "settings.get":
-                    con_r = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
-                    try:
-                        cur_s = json.loads(
-                            con_r.execute(
-                                "SELECT payload FROM profile_state_documents "
-                                "WHERE domain='settings'"
-                            ).fetchone()[0]
-                        )
-                    finally:
-                        con_r.close()
-                    resp = {"id": req.get("id"), "result": {"settings": cur_s}}
-                elif req.get("method") == "settings.mutateAgentLaunch":
-                    choice = req.get("params", {}).get("choice")
-                    con_w = sqlite3.connect(db_p)
-                    try:
-                        cur_s = json.loads(
+                except OSError:
+                    break
+                with conn:
+                    data = conn.recv(65536).decode("utf-8").strip()
+                    if not data:
+                        continue
+                    req = json.loads(data)
+                    rpc_calls.append(req)
+                    if req.get("authToken") != "tok-v14285":
+                        resp = {"id": req.get("id"), "error": "unauthorized"}
+                    elif req.get("method") == "settings.get":
+                        con_r = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
+                        try:
+                            cur_s = json.loads(
+                                con_r.execute(
+                                    "SELECT payload FROM profile_state_documents "
+                                    "WHERE domain='settings'"
+                                ).fetchone()[0]
+                            )
+                        finally:
+                            con_r.close()
+                        resp = {"id": req.get("id"), "result": {"settings": cur_s}}
+                    elif req.get("method") == "settings.mutateAgentLaunch":
+                        choice = req.get("params", {}).get("choice")
+                        con_w = sqlite3.connect(db_p)
+                        try:
+                            cur_s = json.loads(
+                                con_w.execute(
+                                    "SELECT payload FROM profile_state_documents "
+                                    "WHERE domain='settings'"
+                                ).fetchone()[0]
+                            )
+                            cur_s["agentPermissionDefault"] = choice
                             con_w.execute(
-                                "SELECT payload FROM profile_state_documents "
-                                "WHERE domain='settings'"
-                            ).fetchone()[0]
-                        )
-                        cur_s["agentPermissionDefault"] = choice
-                        con_w.execute(
-                            "UPDATE profile_state_documents SET payload=? WHERE domain='settings'",
-                            (json.dumps(cur_s, separators=(",", ":")),),
-                        )
-                        con_w.commit()
-                    finally:
-                        con_w.close()
-                    resp = {"id": req.get("id"), "result": {"settings": cur_s}}
-                else:
-                    resp = {"id": req.get("id"), "error": "unknown_method"}
-                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                                "UPDATE profile_state_documents SET payload=? "
+                                "WHERE domain='settings'",
+                                (json.dumps(cur_s, separators=(",", ":")),),
+                            )
+                            con_w.commit()
+                        finally:
+                            con_w.close()
+                        resp = {"id": req.get("id"), "result": {"settings": cur_s}}
+                    else:
+                        resp = {"id": req.get("id"), "error": "unknown_method"}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
 
-    rt_json.write_text(
-        json.dumps(
-            {
-                "runtimeId": "rt-test",
-                "pid": os.getpid(),
-                "transports": [{"kind": "unix", "endpoint": sock_path.as_posix()}],
-                "authToken": "tok-v14285",
-            }
-        ),
-        encoding="utf-8",
-    )
-    t_rpc = threading.Thread(target=_serve_rpc, daemon=True)
-    t_rpc.start()
-    try:
-        r3 = subprocess.run(
-            [bash, str(WSL_SETUP_SH)],
-            env=c3["env"],
-            capture_output=True,
-            text=True,
-            check=False,
+        rt_json.write_text(
+            json.dumps(
+                {
+                    "runtimeId": "rt-test",
+                    "pid": os.getpid(),
+                    "transports": [{"kind": "unix", "endpoint": sock_path.as_posix()}],
+                    "authToken": "tok-v14285",
+                }
+            ),
+            encoding="utf-8",
         )
-    finally:
-        stop_evt.set()
-        srv_sock.close()
-        t_rpc.join(timeout=2.0)
+        t_rpc = threading.Thread(target=_serve_rpc, daemon=True)
+        t_rpc.start()
+        try:
+            r3 = subprocess.run(
+                [bash, str(WSL_SETUP_SH)],
+                env=c3["env"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        finally:
+            stop_evt.set()
+            srv_sock.close()
+            t_rpc.join(timeout=2.0)
 
     assert r3.returncode == 0, f"stderr={r3.stderr}\nstdout={r3.stdout}"
     assert "NOESIS WSL2 REMOTE HOST READY" in r3.stdout
