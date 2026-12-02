@@ -13,6 +13,7 @@ import pytest
 
 from tier0_sota.live.protection_gap_sampler import (
     CROSS_SESSION_AH_TO_ON_REASON,
+    DUCKDB_COPY_ONLY_SAFETY,
     OBSERVATION_RECEIPT_SCHEMA,
     SAMPLE_RECORD_SCHEMA,
     SUFFICIENCY_STATUS,
@@ -22,6 +23,7 @@ from tier0_sota.live.protection_gap_sampler import (
     classify_origin_attribution,
     evaluate_jsonl_trace,
     evaluate_samples,
+    load_origin_attribution_from_duckdb,
     main,
     run_observation_window,
     write_receipt_atomic,
@@ -83,6 +85,8 @@ def _make_coverage(
     *,
     generated_at: datetime,
     session: str = "OVERNIGHT",
+    environment: str = "LIVE",
+    paper_only: bool = False,
     rows: list[dict[str, Any]] | None = None,
     complete: bool = True,
     accounts_not_read: list[str] | None = None,
@@ -130,8 +134,8 @@ def _make_coverage(
         "schema_version": "tier0.lossless-coverage.v1",
         "generator": "tier0_sota.live.execution.build_lossless_coverage_record",
         "generated_at_utc": generated_at.isoformat(),
-        "environment": "LIVE",
-        "paper_only": False,
+        "environment": environment,
+        "paper_only": paper_only,
         "live_execution_enabled": False,
         "session": session,
         "inputs_hash": "a" * 64,
@@ -166,6 +170,7 @@ def _make_status(
     *,
     generated_at: datetime,
     session: str = "OVERNIGHT",
+    paper_only: bool = False,
     entry_hold: dict[str, Any] | None = None,
     protection_faults: dict[str, Any] | None = None,
     data_stale_symbols: list[str] | None = None,
@@ -183,6 +188,8 @@ def _make_status(
         "status": "ENTRY_HELD" if hold_obj.get("held") else "SUPERVISING",
         "event_type": "HEARTBEAT",
         "active_session": session,
+        "paper_only": paper_only,
+        "live_execution_enabled": False,
         "entry_fault": bool(hold_obj.get("held")),
         "entry_hold": hold_obj,
         "protection_faults": dict(protection_faults or {}),
@@ -452,8 +459,12 @@ def test_happy_path_after_hours_to_overnight_handover_passes_deterministically(
     ev = build_stage_manifest_evidence(receipt_path)
     assert ev.kind == "artifact"
     assert ev.sha256 == file_sha
-    # Validate directly inside a LiveE2EStageManifest model
+    # Checked-out LIVE_E2E_STAGE_MANIFEST.json keeps protection.passed == False
     manifest_doc = json.loads(Path("LIVE_E2E_STAGE_MANIFEST.json").read_text(encoding="utf-8"))
+    assert manifest_doc["exit_checklist"][3]["passed"] is False
+    assert receipt1["stage_manifest_protection_gate_passed"] is False
+    assert receipt1["checks"]["C4"]["details"]["proves_exit_capability"] is False
+    # Validate Evidence pointer schema compatibility in-memory without mutating disk manifest
     manifest_doc["exit_checklist"][3]["passed"] = True
     manifest_doc["exit_checklist"][3]["evidence"] = [ev.model_dump()]
     validated = LiveE2EStageManifest.model_validate(manifest_doc)
@@ -565,7 +576,7 @@ def test_incomplete_audit_and_accounts_not_read_and_corrupt_sample_fail_closed()
 
 def test_c3_scanner_gap_bound_60s_pass_vs_over_60s_fail_and_unknown_origin_fail_closed() -> None:
     scanner_map = {"NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}}
-    owner_map = {"NVDA": {"origin": "OWNER_ADOPTED", "entry_authority": "OWNER_LINEAGE"}}
+    owner_map = {"NVDA": {"origin": "OWNER_MANUAL_ENTRY", "entry_authority": "OWNER_LINEAGE"}}
 
     # Exactly 60.0s scanner gap -> PASS
     r_exact, _ = evaluate_samples(
@@ -592,7 +603,23 @@ def test_c3_scanner_gap_bound_60s_pass_vs_over_60s_fail_and_unknown_origin_fail_
     assert "UNKNOWN_ORIGIN_GAP_EXCEEDS_60S" in r_unknown["checks"]["C3"]["reasons"]
     assert r_unknown["max_unknown_origin_gap_secs"] == pytest.approx(62.5)
 
-    # 62.5s verified OWNER_LINEAGE gap: flagged in overall_gaps_exceeding_bound, C3 scanner is 0.0
+    # 62.5s adopted- / OWNER_ADOPTED gap MUST be treated as UNKNOWN_ORIGIN (C3-lineage) -> FAIL C3!
+    r_adopted_over, _ = evaluate_samples(
+        _build_happy_handover_samples(gap_duration_secs=62.5, cid="adopted-alpaca_live1-nvda-999"),
+        origin_map={
+            "NVDA": {
+                "origin": "ADOPTED_EXTERNAL_POSITION",
+                "entry_authority": "OWNER_ADOPTED",
+                "adopted_external": True,
+            }
+        },
+    )
+    assert r_adopted_over["verdict"] == "FAIL"
+    assert r_adopted_over["checks"]["C3"]["status"] == "FAIL"
+    assert "UNKNOWN_ORIGIN_GAP_EXCEEDS_60S" in r_adopted_over["checks"]["C3"]["reasons"]
+    assert r_adopted_over["gap_episodes"][0]["origin_class"] == "UNKNOWN_ORIGIN"
+
+    # 62.5s verified non-adopted OWNER_LINEAGE gap: flagged overall, C3 scanner is 0.0
     r_owner, _ = evaluate_samples(
         _build_happy_handover_samples(gap_duration_secs=62.5),
         origin_map=owner_map,
@@ -1204,4 +1231,261 @@ def test_fable_item218_caveats_empty_book_c4_guard_and_c1a_pre_handover() -> Non
     assert (
         r_adopted["gap_episodes"][0]["c3_lineage_caveat"]
         == "ADOPTED_EXTERNAL_MAY_MASK_RESTARTED_SCANNER_PARENT"
+    )
+    assert r_adopted["gap_episodes"][0]["origin_class"] == "UNKNOWN_ORIGIN"
+
+
+def test_duckdb_copy_only_never_opens_original_path_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live_dir = tmp_path / "live_manifests"
+    live_dir.mkdir(parents=True)
+    db_path = _create_decisions_duckdb(
+        live_dir / "paper_lane_live1.duckdb",
+        [
+            (
+                "noesis-scanner-nvda-001",
+                "NVDA",
+                "LONG",
+                "TREND_ALIGNED_LONG",
+                "AUTONOMOUS",
+                False,
+                None,
+            )
+        ],
+        wire_orders=[
+            (
+                (_BASE_TS + timedelta(seconds=10.0)).isoformat(),
+                "ALPACA_LIVE1",
+                "ord-exit-copy-1",
+                "NVDA",
+                "STOP_LIMIT_SUPERVISED_EXIT",
+                "accepted",
+            )
+        ],
+    )
+    sha_before = hashlib.sha256(db_path.read_bytes()).hexdigest()
+
+    connected_paths: list[Path] = []
+    real_connect = duckdb.connect
+
+    def _spy_connect(database: Any = ":memory:", *args: Any, **kwargs: Any) -> Any:
+        if isinstance(database, (str, Path)) and str(database) != ":memory:":
+            connected_paths.append(Path(database).resolve())
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(duckdb, "connect", _spy_connect)
+
+    by_cid, _, sources = load_origin_attribution_from_duckdb((db_path,))
+    assert by_cid["noesis-scanner-nvda-001"]["origin_class"] == "SCANNER"
+    assert sources[0]["opened_via_temp_copy"] is True
+
+    receipt, _ = evaluate_samples(
+        _build_happy_handover_samples(gap_duration_secs=5.0),
+        decisions_db_paths=(db_path,),
+    )
+    assert receipt["duckdb_copy_only_enforced"] is DUCKDB_COPY_ONLY_SAFETY is True
+    assert receipt["origin_sources"]["duckdb_copy_only_enforced"] is True
+    assert len(receipt["checks"]["C7"]["details"]["wire_exit_orders_observed"]) == 1
+    assert receipt["checks"]["C7"]["details"]["wire_exit_orders_observed"][0][
+        "opened_via_temp_copy"
+    ]
+
+    assert len(connected_paths) >= 2
+    for opened in connected_paths:
+        assert opened != db_path.resolve(), f"Opened live DuckDB in place: {opened}"
+        assert opened.parent != db_path.parent.resolve(), (
+            f"Opened DuckDB inside live manifest directory: {opened}"
+        )
+    assert hashlib.sha256(db_path.read_bytes()).hexdigest() == sha_before
+
+
+def test_file_identity_verification_live_vs_paper_fails_closed() -> None:
+    # Paper manifest evaluated against default expected_environment="LIVE" -> FAIL CLOSED
+    paper_samples = [
+        _make_sample(
+            i,
+            offset_secs=i * 2.5,
+            coverage=_make_coverage(
+                generated_at=_BASE_TS + timedelta(seconds=i * 2.5),
+                session="OVERNIGHT",
+                environment="PAPER",
+                paper_only=True,
+                rows=[],
+            ),
+            status=_make_status(
+                generated_at=_BASE_TS + timedelta(seconds=i * 2.5),
+                session="OVERNIGHT",
+                paper_only=True,
+            ),
+        )
+        for i in range(3)
+    ]
+    r_mismatch, _ = evaluate_samples(paper_samples, expected_environment="LIVE")
+    assert r_mismatch["verdict"] == "FAIL"
+    assert r_mismatch["file_identity"]["ok"] is False
+    assert "FILE_IDENTITY_MISMATCH" in r_mismatch["checks"]["C2"]["reasons"]
+    assert "FILE_IDENTITY_ENVIRONMENT_MISMATCH" in r_mismatch["checks"]["C4"]["reasons"]
+
+    # Same paper manifest evaluated explicitly with expected_environment="PAPER" -> PASS
+    r_paper_ok, _ = evaluate_samples(paper_samples, expected_environment="PAPER")
+    assert r_paper_ok["verdict"] == "PASS"
+    assert r_paper_ok["file_identity"]["ok"] is True
+    assert r_paper_ok["file_identity"]["expected_environment"] == "PAPER"
+
+    # LIVE coverage with status paper_only=True -> FAIL CLOSED
+    mixed_samples = [
+        _make_sample(
+            i,
+            offset_secs=i * 2.5,
+            coverage=_make_coverage(
+                generated_at=_BASE_TS + timedelta(seconds=i * 2.5),
+                session="OVERNIGHT",
+                environment="LIVE",
+                paper_only=False,
+                rows=[],
+            ),
+            status=_make_status(
+                generated_at=_BASE_TS + timedelta(seconds=i * 2.5),
+                session="OVERNIGHT",
+                paper_only=True,
+            ),
+        )
+        for i in range(3)
+    ]
+    r_mixed, _ = evaluate_samples(mixed_samples, expected_environment="LIVE")
+    assert r_mixed["verdict"] == "FAIL"
+    assert r_mixed["file_identity"]["ok"] is False
+    assert any(
+        v["code"] == "STATUS_FILE_IDENTITY_PAPER_ONLY_MISMATCH"
+        for v in r_mixed["file_identity"]["violations"]
+    )
+
+
+def test_verified_section8_c2_over_5s_c7_rising_refusal_and_exhausted_flat_c8_followup() -> None:
+    # 1. C2: healthy unchanged manifest spanning 7.5s (>5s, <=10s max_stale) with duplicate polls
+    # MUST NOT false-fail C2, and must deduplicate distinct generated_at_utc counts cleanly.
+    c2_samples = [
+        _make_sample(
+            0,
+            offset_secs=0.0,
+            coverage=_make_coverage(generated_at=_BASE_TS, session="OVERNIGHT", rows=[]),
+            mtime_ns=1_700_000_000_000_000_000,
+        ),
+        _make_sample(
+            1,
+            offset_secs=2.5,
+            coverage=_make_coverage(generated_at=_BASE_TS, session="OVERNIGHT", rows=[]),
+            mtime_ns=1_700_000_000_000_000_000,
+        ),
+        _make_sample(
+            2,
+            offset_secs=5.0,
+            coverage=_make_coverage(generated_at=_BASE_TS, session="OVERNIGHT", rows=[]),
+            mtime_ns=1_700_000_000_000_000_000,
+        ),
+        _make_sample(
+            3,
+            offset_secs=7.5,
+            coverage=_make_coverage(
+                generated_at=_BASE_TS + timedelta(seconds=7.0), session="OVERNIGHT", rows=[]
+            ),
+            mtime_ns=1_700_000_007_000_000_000,
+        ),
+    ]
+    r_c2, _ = evaluate_samples(c2_samples, interval_sec=2.5, max_stale_secs=10.0)
+    assert r_c2["checks"]["C2"]["status"] == "PASS"
+    assert r_c2["checks"]["C2"]["details"]["distinct_generated_at_count"] == 2
+    assert r_c2["checks"]["C2"]["details"]["duplicate_generated_at_polls_skipped"] == 2
+    assert r_c2["unknown_interval_count"] == 0
+
+    # 2. C3: NO_GUARD is separated into non_w1_gap_reasons_observed
+    no_guard_samples = [
+        _make_sample(
+            0,
+            offset_secs=0.0,
+            coverage=_make_coverage(
+                generated_at=_BASE_TS,
+                session="OVERNIGHT",
+                rows=[
+                    _make_row(
+                        synthetically_supervised_shares=0,
+                        unprotected_shares_count=1,
+                        mode="UNPROTECTED:NO_GUARD",
+                        unprotected_reason="NO_GUARD",
+                        guard_client_order_id=None,
+                    )
+                ],
+            ),
+        ),
+        _make_sample(
+            1,
+            offset_secs=5.0,
+            coverage=_make_coverage(
+                generated_at=_BASE_TS + timedelta(seconds=5.0),
+                session="OVERNIGHT",
+                rows=[_make_row()],
+            ),
+        ),
+    ]
+    r_ng, _ = evaluate_samples(no_guard_samples)
+    assert "NO_GUARD" in r_ng["checks"]["C3"]["details"]["non_w1_gap_reasons_observed"]
+
+    # 3. C7: rising consecutive under EXIT_REFUSED_HTTP_422 FAILS C7 even without EXHAUSTED;
+    # and EXIT_LADDER_EXHAUSTED on a flat book records position_flat_when_exhausted=True.
+    s_ref = _build_happy_handover_samples(gap_duration_secs=5.0)
+    s_ref[2]["status"]["protection_faults"] = {
+        "NVDA": {"code": "EXIT_REFUSED_HTTP_422", "consecutive": 1, "alert": False}
+    }
+    s_ref[3]["status"]["protection_faults"] = {
+        "NVDA": {"code": "EXIT_REFUSED_HTTP_422", "consecutive": 3, "alert": True}
+    }
+    r_ref, _ = evaluate_samples(
+        s_ref,
+        origin_map={"NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}},
+    )
+    assert r_ref["checks"]["C7"]["status"] == "FAIL"
+    assert "EXIT_REFUSED_CONSECUTIVE_RISING" in r_ref["checks"]["C7"]["reasons"]
+
+    s_exh = _build_happy_handover_samples(gap_duration_secs=5.0)
+    s_exh[-1]["coverage"]["share_protection_table"] = []
+    s_exh[-1]["coverage"]["position_shares_total"] = 0
+    s_exh[-1]["coverage"]["synthetically_supervised_shares"] = 0
+    s_exh[-1]["status"]["protection_faults"] = {
+        "NVDA": {"code": "EXIT_LADDER_EXHAUSTED", "consecutive": 1, "alert": True}
+    }
+    r_exh, _ = evaluate_samples(
+        s_exh,
+        origin_map={"NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}},
+    )
+    assert r_exh["checks"]["C7"]["status"] == "FAIL"
+    exh_checks = r_exh["checks"]["C7"]["details"]["exhausted_position_checks"]
+    assert len(exh_checks) == 1
+    assert exh_checks[0]["position_flat_when_exhausted"] is True
+
+    # 4. C8: tracks exit_repeg_count rise AND follows position when AH order expires without reason
+    s_c8 = _build_happy_handover_samples(gap_duration_secs=5.0)
+    s_c8[1]["coverage"]["share_protection_table"][0]["exit_in_flight"] = True
+    s_c8[1]["status"]["active_positions"] = [
+        {"account": "ALPACA_LIVE1", "symbol": "NVDA", "qty": 1.0, "exit_repeg_count": 0}
+    ]
+    s_c8[4]["status"]["active_positions"] = [
+        {
+            "account": "ALPACA_LIVE1",
+            "symbol": "NVDA",
+            "qty": 1.0,
+            "exit_triggered": True,
+            "exit_repeg_count": 1,
+            "last_exit_repeg_reason": CROSS_SESSION_AH_TO_ON_REASON,
+        }
+    ]
+    r_c8, _ = evaluate_samples(
+        s_c8,
+        origin_map={"NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}},
+    )
+    assert r_c8["verdict"] == "PASS"
+    assert r_c8["checks"]["C8"]["details"]["cross_session_repeg_count_rose"] is True
+    assert len(r_c8["checks"]["C8"]["details"]["position_followups"]) == 1
+    assert r_c8["checks"]["C8"]["details"]["position_followups"][0]["position_key"] == (
+        "ALPACA_LIVE1:NVDA"
     )
