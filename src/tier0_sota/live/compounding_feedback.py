@@ -1475,6 +1475,31 @@ def _corrupt_policy_gate(
     }
 
 
+_CORRUPT_PERSISTED_POLICY_SENTINEL: Mapping[str, Any] = {
+    "schema_version": "__CORRUPT_PERSISTED_POLICY__",
+    "symbol_rules": None,
+}
+
+
+def _load_compounding_feedback_policy_status(
+    manifest_dir: Path | None,
+) -> tuple[Literal["ABSENT", "VALID", "CORRUPT"], dict[str, Any] | None]:
+    """Distinguish genuinely absent policy files from present-but-corrupt/unreadable files."""
+    if manifest_dir is None:
+        return "ABSENT", None
+    policy = load_compounding_feedback_policy(manifest_dir)
+    if policy is not None:
+        return "VALID", policy
+    path = Path(manifest_dir) / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return "ABSENT", None
+    except OSError:
+        return "CORRUPT", None
+    return "CORRUPT", None
+
+
 def evaluate_symbol_feedback_gate(
     manifest_dir: Path | None,
     symbol: str,
@@ -1485,23 +1510,14 @@ def evaluate_symbol_feedback_gate(
     _allow_legacy_status_only: bool = False,
 ) -> dict[str, Any]:
     """Evaluate per-symbol (and optional per-lane / per-side) feedback gate fail-safe."""
-    policy: Mapping[str, Any] | None = (
-        policy_override
-        if policy_override is not None
-        else load_compounding_feedback_policy(manifest_dir)
-    )
+    if policy_override is not None:
+        policy: Mapping[str, Any] | None = policy_override
+        policy_state: Literal["ABSENT", "VALID", "CORRUPT"] = "VALID"
+    else:
+        policy_state, policy = _load_compounding_feedback_policy_status(manifest_dir)
     if policy is None:
-        if policy_override is None and manifest_dir is not None:
-            path = Path(manifest_dir) / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
-            try:
-                os.lstat(path)
-                path_present = True
-            except FileNotFoundError:
-                path_present = False
-            except OSError:
-                return _corrupt_policy_gate()
-            if path_present:
-                return _corrupt_policy_gate()
+        if policy_state == "CORRUPT":
+            return _corrupt_policy_gate()
         return {
             "allowed": True,
             "status": "NEUTRAL",
@@ -1702,7 +1718,16 @@ def evaluate_symbol_feedback_gate(
                 )
             norm_side_overrides[norm_k] = norm_v
 
-    # 1. Restrictive lane quarantine always denies first.
+    # 0. Global rule integrity MUST be validated before any lane/side quarantine return so a
+    #    corrupt global policy (negative multiplier, or non-QUARANTINED status with zero budget)
+    #    ALWAYS surfaces as POLICY_CORRUPT_FAIL_CLOSED rather than being masked by lane quarantine.
+    if parsed_mult < 0.0 or (parsed_mult == 0.0 and status != "QUARANTINED"):
+        return _corrupt_policy_gate(
+            disarm_reason=f"FEEDBACK_NOTIONAL_ZERO:{sym}",
+            reasons=base_reasons,
+        )
+
+    # 1. Restrictive lane quarantine always denies first (once global rule integrity is verified).
     lane_ov = ""
     acct = ""
     if lane_account:
@@ -1719,27 +1744,15 @@ def evaluate_symbol_feedback_gate(
                 "policy_present": True,
             }
 
-    # 2. Explicit global nonpositive budget (<= 0.0) ALWAYS hard-denies across BOTH sides and
-    #    lanes before any permissive override can run (PR #216 parity) with canonical denial status.
+    # 2. Explicit global zero budget on a QUARANTINED rule hard-denies across BOTH sides and lanes
+    #    before any permissive override can run (PR #216 parity).
     if parsed_mult <= 0.0:
-        if status == "QUARANTINED" and parsed_mult == 0.0:
-            return {
-                "allowed": False,
-                "status": "QUARANTINED",
-                "notional_multiplier": Decimal("0"),
-                "auto_leverage_allowed": False,
-                "disarm_reason": str(
-                    rule.get("disarm_reason") or f"FEEDBACK_SYMBOL_QUARANTINED:{sym}"
-                ),
-                "reasons": base_reasons,
-                "policy_present": True,
-            }
         return {
             "allowed": False,
-            "status": "POLICY_CORRUPT_FAIL_CLOSED",
+            "status": "QUARANTINED",
             "notional_multiplier": Decimal("0"),
             "auto_leverage_allowed": False,
-            "disarm_reason": f"FEEDBACK_NOTIONAL_ZERO:{sym}",
+            "disarm_reason": str(rule.get("disarm_reason") or f"FEEDBACK_SYMBOL_QUARANTINED:{sym}"),
             "reasons": base_reasons,
             "policy_present": True,
         }
@@ -1919,12 +1932,22 @@ def simulate_paper_counterfactual_policy(
         as_of_ts = parsed_now
     else:
         as_of_ts = datetime.now(UTC)
-    policy: Mapping[str, Any] | None = (
-        policy_override if policy_override is not None else load_compounding_feedback_policy(m_dir)
-    )
-    if policy is None:
-        policy = build_compounding_feedback_policy(m_dir, write_manifest=False, now_utc=as_of_ts)
-    allow_legacy_override = policy_override is not None
+    if policy_override is not None:
+        policy: Mapping[str, Any] = policy_override
+        allow_legacy_override = True
+    else:
+        policy_state, loaded_policy = _load_compounding_feedback_policy_status(m_dir)
+        if policy_state == "VALID" and loaded_policy is not None:
+            policy = loaded_policy
+        elif policy_state == "CORRUPT":
+            # Never rebuild a permissive default policy when a persisted file exists and is
+            # corrupt/unreadable: fail closed consistently with evaluate_symbol_feedback_gate.
+            policy = _CORRUPT_PERSISTED_POLICY_SENTINEL
+        else:
+            policy = build_compounding_feedback_policy(
+                m_dir, write_manifest=False, now_utc=as_of_ts
+            )
+        allow_legacy_override = False
 
     (
         lane_sym_records,

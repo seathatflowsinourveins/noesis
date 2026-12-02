@@ -492,6 +492,81 @@ def _read_bytes_optional(path: Path) -> bytes | None:
         return None
 
 
+def _parse_sqlite_url_path_candidate(raw_url: Any) -> Path | None:
+    tok = str(raw_url or "").strip()
+    if not tok.startswith("sqlite:///"):
+        return None
+    tail = tok[len("sqlite:///") :]
+    if not tail or tail == ":memory:":
+        return None
+    return Path(tail).resolve(strict=False)
+
+
+def _stage1_study_identity(
+    optuna_doc: Mapping[str, Any],
+    *,
+    extra_env: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """Return normalized ``(storage_locator, study_name)`` identity for Stage-1 delta binding."""
+    sqlite_p = _resolve_optuna_sqlite_path(optuna_doc, extra_env=extra_env)
+    if sqlite_p is not None:
+        storage_loc = str(sqlite_p)
+    else:
+        raw_loc = optuna_doc.get("storage_path") or optuna_doc.get("storage_url") or ""
+        storage_loc = _sanitize_storage_locator(raw_loc)
+        if not storage_loc:
+            storage_kind = str(optuna_doc.get("storage") or "").strip().lower()
+            if storage_kind == "in_memory":
+                storage_loc = "in_memory"
+            elif extra_env and str(extra_env.get("TIER0_OPTUNA_STORAGE") or "").strip():
+                storage_loc = _sanitize_storage_locator(extra_env.get("TIER0_OPTUNA_STORAGE"))
+            else:
+                storage_loc = storage_kind
+    study_name = str(optuna_doc.get("study_name") or "").strip()
+    return storage_loc, study_name
+
+
+def _snapshot_stage1_sqlite_state(
+    manifest_dir: Path,
+    *,
+    pre_docs: Sequence[Mapping[str, Any] | None],
+    extra_env: Mapping[str, str] | None = None,
+) -> tuple[dict[str, set[int]], set[Path], set[Path]]:
+    """Capture pre-run SQLite COMPLETE trial IDs, snapshotted DB paths, and absent DB targets."""
+    existing_dbs: set[Path] = set()
+    absent_dbs: set[Path] = set()
+
+    def _register_candidate(cand: Path | None) -> None:
+        if cand is None:
+            return
+        if cand.is_file():
+            existing_dbs.add(cand.resolve())
+        else:
+            absent_dbs.add(cand.resolve(strict=False))
+
+    if extra_env:
+        _register_candidate(_parse_sqlite_url_path_candidate(extra_env.get("TIER0_OPTUNA_STORAGE")))
+    for doc in pre_docs:
+        if not isinstance(doc, Mapping):
+            continue
+        opt = _as_dict(doc.get("optuna"))
+        raw_p = str(opt.get("storage_path") or "").strip()
+        if raw_p:
+            _register_candidate(Path(raw_p))
+        _register_candidate(_parse_sqlite_url_path_candidate(opt.get("storage_url")))
+    if manifest_dir.is_dir():
+        for pattern in ("*.sqlite3", "*.db"):
+            for p in manifest_dir.glob(pattern):
+                if p.is_file():
+                    existing_dbs.add(p.resolve())
+
+    merged: dict[str, set[int]] = {}
+    for db_p in sorted(existing_dbs):
+        for skey, ids in _query_sqlite_complete_trial_ids(db_p).items():
+            merged.setdefault(_sanitize_study_key(skey), set()).update(ids)
+    return merged, existing_dbs, absent_dbs
+
+
 def _compute_stage1_verified_delta(
     *,
     stage_status: str,
@@ -499,28 +574,84 @@ def _compute_stage1_verified_delta(
     post_bytes: bytes | None,
     pre_doc: Mapping[str, Any] | None,
     post_doc: Mapping[str, Any] | None,
+    extra_env: Mapping[str, str] | None = None,
+    pre_sqlite_complete_by_study: Mapping[str, set[int]] | None = None,
+    pre_snapshotted_sqlite_paths: set[Path] | None = None,
+    pre_absent_sqlite_paths: set[Path] | None = None,
 ) -> int | None:
-    """Return verified current-run Stage-1 COMPLETE trial delta (never a static snapshot)."""
+    """Return verified current-run Stage-1 COMPLETE trial delta (bound to study identity)."""
     if stage_status != "ok":
         return None
     post_optuna = _as_dict(post_doc.get("optuna")) if isinstance(post_doc, Mapping) else {}
-    has_sqlite = _resolve_optuna_sqlite_path(post_optuna) is not None
+    pre_optuna = _as_dict(pre_doc.get("optuna")) if isinstance(pre_doc, Mapping) else {}
+    post_sqlite = _resolve_optuna_sqlite_path(post_optuna, extra_env=extra_env)
+    post_study_name = str(post_optuna.get("study_name") or "").strip() or None
+
+    sqlite_verified_delta: int | None = None
+    if post_sqlite is not None and post_study_name:
+        skey = _sanitize_study_key(f"{post_sqlite}::{post_study_name}")
+        known_pre_study = (
+            pre_sqlite_complete_by_study is not None and skey in pre_sqlite_complete_by_study
+        )
+        known_pre_db = post_sqlite in (pre_snapshotted_sqlite_paths or set()) or post_sqlite in (
+            pre_absent_sqlite_paths or set()
+        )
+        if known_pre_study or known_pre_db:
+            post_map = _query_sqlite_complete_trial_ids(post_sqlite, study_name=post_study_name)
+            post_ids = post_map.get(skey, set())
+            pre_ids = (pre_sqlite_complete_by_study or {}).get(skey, set())
+            sqlite_verified_delta = len(post_ids - pre_ids)
+
     if post_bytes is None or post_bytes == pre_bytes:
+        if sqlite_verified_delta is not None:
+            return sqlite_verified_delta
         # Static / unchanged manifest: never credit snapshot trials. When a local SQLite DB is
         # present, leave None so SQLite COMPLETE ID dedup computes the exact DB delta.
-        return None if has_sqlite else 0
+        return None if post_sqlite is not None else 0
+
+    explicit_run_delta: int | None = None
     for key in ("complete_trials_this_run", "trials_completed_this_run"):
         if key in post_optuna:
             explicit = _opt_nonneg_int(post_optuna.get(key))
             if explicit is not None:
-                return explicit
+                explicit_run_delta = explicit
+                break
+
+    if sqlite_verified_delta is not None:
+        if explicit_run_delta is not None:
+            return min(explicit_run_delta, sqlite_verified_delta)
+        return sqlite_verified_delta
+
+    if explicit_run_delta is not None:
+        return explicit_run_delta
+
+    if post_sqlite is not None:
+        # Unseen/external SQLite store without pre-run baseline or explicit current-run delta:
+        # defer to SQLite dedup in _compute_compounding_totals (records baseline +0).
+        return None
+
     post_verified = _extract_verified_complete_trial_count(post_optuna)
     if post_verified is None:
         return 0
-    pre_optuna = _as_dict(pre_doc.get("optuna")) if isinstance(pre_doc, Mapping) else {}
+
+    prior_complete = _opt_nonneg_int(
+        post_optuna.get("prior_complete_trials")
+        if "prior_complete_trials" in post_optuna
+        else post_optuna.get("baseline_complete_trials")
+    )
+    if prior_complete is not None:
+        return max(0, post_verified - prior_complete)
+
+    pre_id = _stage1_study_identity(pre_optuna, extra_env=extra_env)
+    post_id = _stage1_study_identity(post_optuna, extra_env=extra_env)
     pre_verified = _extract_verified_complete_trial_count(pre_optuna)
-    if pre_verified is not None:
-        return max(0, post_verified - pre_verified)
+    if pre_doc is not None and pre_verified is not None:
+        if pre_id == post_id:
+            return max(0, post_verified - pre_verified)
+        # Never subtract cumulative counts across different (storage_locator, study_name) studies!
+        return 0
+    if pre_doc is not None and any(pre_id) and pre_id != post_id:
+        return 0
     return post_verified
 
 
@@ -600,6 +731,11 @@ def _run_stage_1_calibration(
     prewall_pre_bytes = _read_bytes_optional(prewall_path)
     hist_pre_doc = hist_doc
     prewall_pre_doc = prewall_doc
+    pre_sqlite_map, pre_snapshotted_dbs, pre_absent_dbs = _snapshot_stage1_sqlite_state(
+        manifest_dir,
+        pre_docs=(hist_pre_doc, prewall_pre_doc),
+        extra_env=extra_env,
+    )
     res = _run_stage_subprocess(cmd, cwd=repo_root, timeout_secs=timeout_secs, extra_env=extra_env)
     res["started_at_utc"] = stage_started_utc
     hist_post_bytes = _read_bytes_optional(hist_path)
@@ -609,24 +745,51 @@ def _run_stage_1_calibration(
     res["historical_calibration"] = _extract_calibration_summary(hist_doc)
     res["prewall_calibration"] = _extract_calibration_summary(prewall_doc)
     res["manifest_present"] = bool(hist_doc is not None or prewall_doc is not None)
+    active_post_doc: Mapping[str, Any] | None = None
     if hist_doc is not None:
+        active_post_doc = hist_doc
         res["trials_completed"] = _compute_stage1_verified_delta(
             stage_status=str(res.get("status") or ""),
             pre_bytes=hist_pre_bytes,
             post_bytes=hist_post_bytes,
             pre_doc=hist_pre_doc,
             post_doc=hist_doc,
+            extra_env=extra_env,
+            pre_sqlite_complete_by_study=pre_sqlite_map,
+            pre_snapshotted_sqlite_paths=pre_snapshotted_dbs,
+            pre_absent_sqlite_paths=pre_absent_dbs,
         )
     elif prewall_doc is not None:
+        active_post_doc = prewall_doc
         res["trials_completed"] = _compute_stage1_verified_delta(
             stage_status=str(res.get("status") or ""),
             pre_bytes=prewall_pre_bytes,
             post_bytes=prewall_post_bytes,
             pre_doc=prewall_pre_doc,
             post_doc=prewall_doc,
+            extra_env=extra_env,
+            pre_sqlite_complete_by_study=pre_sqlite_map,
+            pre_snapshotted_sqlite_paths=pre_snapshotted_dbs,
+            pre_absent_sqlite_paths=pre_absent_dbs,
         )
     else:
         res["trials_completed"] = 0 if str(res.get("status") or "") == "ok" else None
+    if active_post_doc is not None:
+        post_optuna = _as_dict(active_post_doc.get("optuna"))
+        post_sqlite = _resolve_optuna_sqlite_path(post_optuna, extra_env=extra_env)
+        post_study_name = str(post_optuna.get("study_name") or "").strip() or None
+        if post_sqlite is not None:
+            res["optuna_storage_path"] = str(post_sqlite)
+            if post_study_name:
+                skey = _sanitize_study_key(f"{post_sqlite}::{post_study_name}")
+                if (
+                    skey in pre_sqlite_map
+                    or post_sqlite in pre_snapshotted_dbs
+                    or post_sqlite in pre_absent_dbs
+                ):
+                    res["pre_run_complete_trials_by_study"] = {
+                        skey: sorted(pre_sqlite_map.get(skey, set()))
+                    }
     return res
 
 
@@ -1376,19 +1539,35 @@ def _parse_iso_utc_opt(raw: Any) -> datetime | None:
     return dt.astimezone(UTC)
 
 
-def _resolve_optuna_sqlite_path(optuna_doc: Mapping[str, Any]) -> Path | None:
+def _resolve_optuna_sqlite_path(
+    optuna_doc: Mapping[str, Any],
+    *,
+    extra_env: Mapping[str, str] | None = None,
+) -> Path | None:
     raw_path = str(optuna_doc.get("storage_path") or "").strip()
     if raw_path:
         cand = Path(raw_path)
-        if cand.is_file():
-            return cand.resolve()
+        return cand.resolve() if cand.is_file() else None
     raw_url = str(optuna_doc.get("storage_url") or "").strip()
-    if raw_url.startswith("sqlite:///"):
-        tail = raw_url[len("sqlite:///") :]
-        if tail and tail != ":memory:":
-            cand = Path(tail)
-            if cand.is_file():
-                return cand.resolve()
+    if raw_url:
+        if raw_url.startswith("sqlite:///"):
+            tail = raw_url[len("sqlite:///") :]
+            if tail and tail != ":memory:":
+                cand = Path(tail)
+                return cand.resolve() if cand.is_file() else None
+        return None
+    if (
+        extra_env
+        and str(optuna_doc.get("storage") or "").strip().lower() != "in_memory"
+        and str(optuna_doc.get("study_name") or "").strip()
+    ):
+        env_url = str(extra_env.get("TIER0_OPTUNA_STORAGE") or "").strip()
+        if env_url.startswith("sqlite:///"):
+            tail = env_url[len("sqlite:///") :]
+            if tail and tail != ":memory:":
+                cand = Path(tail)
+                if cand.is_file():
+                    return cand.resolve()
     return None
 
 
@@ -1658,13 +1837,16 @@ def _extract_prewall_ledger_k(
     if any_trial_ledger_block:
         return prev_ledger_k, prev_ledger_path
 
-    # Legacy fallback only when neither manifest carries a nested trial_ledger block.
+    # Legacy fallback only when neither manifest carries a nested trial_ledger block AND a
+    # non-empty bound ledger_path identity is verified (never publish an unbound committed K).
     if isinstance(refl_doc, Mapping) and refl_doc.get("offline") is not True:
-        for key in ("n_trials_cumulative", "cumulative_trials_total"):
-            val = _opt_nonneg_int(refl_doc.get(key))
-            if val is not None:
-                final_k = max(prev_ledger_k, val) if prev_ledger_k is not None else val
-                return final_k, prev_ledger_path
+        lpath = _normalize_ledger_identity(refl_doc.get("ledger_path"))
+        if lpath and (not expected_path or lpath == expected_path):
+            for key in ("n_trials_cumulative", "cumulative_trials_total"):
+                val = _opt_nonneg_int(refl_doc.get(key))
+                if val is not None:
+                    final_k = max(prev_ledger_k, val) if prev_ledger_k is not None else val
+                    return final_k, lpath
     return prev_ledger_k, prev_ledger_path
 
 
@@ -1730,9 +1912,17 @@ def _compute_compounding_totals(
     stage_2_live = stage_2.get("status") == "ok" and stage_2.get("mode") != "dry_run"
 
     # Stage 1 trial accounting (strict SQLite COMPLETE dedup when DB exists; preserves explicit 0;
-    # requires per-study pre-run baseline before crediting rotated/unseen SQLite IDs; never credits
-    # unchanged or unverified mixed-state Stage-1 snapshots).
+    # honors verified explicit current-run delta on cold heartbeat before uncredited SQLite history;
+    # requires per-study pre-run baseline before crediting rotated/unseen SQLite IDs).
     s1_sqlite = _resolve_optuna_sqlite_path(cal_optuna)
+    if (
+        s1_sqlite is None
+        and str(cal_optuna.get("storage") or "").strip().lower() != "in_memory"
+        and stage_1.get("optuna_storage_path")
+    ):
+        s1_sqlite = _resolve_optuna_sqlite_path(
+            {"storage_path": stage_1.get("optuna_storage_path")}
+        )
     s1_study_name = str(cal_optuna.get("study_name") or "").strip() or None
     explicit_s1 = _extract_verified_run_complete_delta(stage_1, cal_optuna)
     s1_ran_trials = 0
@@ -1744,15 +1934,20 @@ def _compute_compounding_totals(
             ).items()
         }
         cal_trials = sum(len(ids) for ids in s1_complete_map.values())
+        remaining_explicit_s1 = explicit_s1
         for skey, ids in s1_complete_map.items():
             had_prev_key = skey in seen_by_study
             had_pre_run_key = skey in pre_run_seen
             prev_ids = seen_by_study.get(skey, set()) | pre_run_seen.get(skey, set())
             if stage_1_live and explicit_s1 != 0:
-                if had_prev_key or had_pre_run_key or prev_optuna_val is None:
+                if had_prev_key or had_pre_run_key:
                     s1_ran_trials += len(ids - prev_ids)
-                elif explicit_s1 is not None:
-                    s1_ran_trials += min(len(ids), explicit_s1)
+                elif remaining_explicit_s1 is not None:
+                    credit = min(len(ids), remaining_explicit_s1)
+                    s1_ran_trials += credit
+                    remaining_explicit_s1 -= credit
+                elif prev_optuna_val is None:
+                    s1_ran_trials += len(ids - prev_ids)
             seen_by_study[skey] = prev_ids | ids
         if stage_1_live and explicit_s1 == 0:
             s1_ran_trials = 0
@@ -1767,9 +1962,9 @@ def _compute_compounding_totals(
             s1_ran_trials = explicit_s1 if explicit_s1 is not None else 0
 
     # Stage 2 trial accounting (strict SQLite COMPLETE dedup by (storage, study_name, trial_id)
-    # when DB exists; without a usable storage locator, ONLY counts verified COMPLETE trials;
-    # on study rotation requires a per-study pre-run baseline before crediting IDs so unseen/rotated
-    # stores record baseline (+0) rather than crediting historical IDs).
+    # when DB exists; honors verified explicit current-run delta on cold heartbeat before uncredited
+    # SQLite history; without a usable storage locator, ONLY counts verified COMPLETE trials;
+    # on study rotation requires a per-study pre-run baseline before crediting IDs).
     s2_sqlite = _resolve_optuna_sqlite_path(refl_optuna)
     s2_study_name = str(refl_optuna.get("study_name") or "").strip() or None
     s2_study_key = _study_identity_key(refl_optuna, "default_stage2_study")
@@ -1787,15 +1982,20 @@ def _compute_compounding_totals(
             ).items()
         }
         refl_study_trials = sum(len(ids) for ids in s2_complete_map.values())
+        remaining_explicit_s2 = explicit_s2
         for skey, ids in s2_complete_map.items():
             had_prev_key = skey in seen_by_study
             had_pre_run_key = skey in pre_run_seen
             prev_ids = seen_by_study.get(skey, set()) | pre_run_seen.get(skey, set())
             if stage_2_live and explicit_s2 != 0:
-                if had_prev_key or had_pre_run_key or prev_optuna_val is None:
+                if had_prev_key or had_pre_run_key:
                     s2_ran_trials += len(ids - prev_ids)
-                elif explicit_s2 is not None:
-                    s2_ran_trials += min(len(ids), explicit_s2)
+                elif remaining_explicit_s2 is not None:
+                    credit = min(len(ids), remaining_explicit_s2)
+                    s2_ran_trials += credit
+                    remaining_explicit_s2 -= credit
+                elif prev_optuna_val is None:
+                    s2_ran_trials += len(ids - prev_ids)
                 # Else: rotated to an unseen study without a per-study pre-run baseline; record
                 # ids as baseline (+0 now) so the next 1 new completion adds exactly +1.
             seen_by_study[skey] = prev_ids | ids

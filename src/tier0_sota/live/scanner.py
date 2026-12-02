@@ -3196,6 +3196,37 @@ def _strip_rejected_playback_fields(mapping: Mapping[str, Any]) -> dict[str, Any
     return out
 
 
+def _has_playback_or_positive_edge_fields(mapping: Mapping[str, Any]) -> bool:
+    """Return True when mapping carries playback stats or a positive historical edge tier."""
+    if any(k in mapping and mapping.get(k) is not None for k in _PLAYBACK_STAT_KEYS):
+        return True
+    raw_tier = mapping.get("historical_edge_tier")
+    return isinstance(raw_tier, str) and raw_tier.strip() not in {
+        "",
+        "UNMAPPED",
+        "NEGATIVE_PREWALL_EDGE",
+    }
+
+
+def _is_playback_mapping_rejected_as_of(
+    mapping: Mapping[str, Any] | None,
+    as_of_dt: datetime | None,
+    *,
+    decision_ts_invalid: bool = False,
+    require_provenance: bool = False,
+) -> bool:
+    """Return True when a mapping carries playback/historical data rejected by UTC cutoff."""
+    if not isinstance(mapping, Mapping):
+        return False
+    if not _has_playback_or_positive_edge_fields(mapping):
+        return False
+    if decision_ts_invalid:
+        return True
+    return as_of_dt is not None and not _is_playback_profile_available_as_of(
+        mapping, as_of_dt, require_provenance=require_provenance
+    )
+
+
 def _filter_playback_mapping_as_of(
     mapping: Mapping[str, Any] | None,
     as_of_dt: datetime | None,
@@ -3207,10 +3238,7 @@ def _filter_playback_mapping_as_of(
     """Filter playback fields from any candidate representation against UTC causal cutoff."""
     if not isinstance(mapping, Mapping):
         return {}
-    has_playback_fields = any(
-        k in mapping and mapping.get(k) is not None for k in _PLAYBACK_STAT_KEYS
-    )
-    if not has_playback_fields:
+    if not _has_playback_or_positive_edge_fields(mapping):
         return dict(mapping) if keep_non_playback else {}
     if decision_ts_invalid:
         return _strip_rejected_playback_fields(mapping) if keep_non_playback else {}
@@ -3219,6 +3247,59 @@ def _filter_playback_mapping_as_of(
     ):
         return _strip_rejected_playback_fields(mapping) if keep_non_playback else {}
     return dict(mapping)
+
+
+def _resolve_cutoff_validated_historical_tier(
+    *,
+    row: Mapping[str, Any],
+    row_for_playback: Mapping[str, Any],
+    raw_hist_ctx: Mapping[str, Any] | None,
+    hist_ctx: Mapping[str, Any],
+    raw_pb_ctx: Mapping[str, Any] | None,
+    pb_ctx: Mapping[str, Any],
+    mtf_sum: Mapping[str, Any],
+    as_of_dt: datetime | None,
+    decision_ts_invalid: bool = False,
+) -> str:
+    """Resolve historical edge tier strictly from cutoff-validated playback/historical data.
+
+    Never lets a copied ``mtf_summary.historical_edge_tier`` (or flat positive tier) survive after
+    source history was rejected by the UTC decision cutoff, while always preserving the
+    ``NEGATIVE_PREWALL_EDGE`` safety disarm.
+    """
+    hist_rejected = _is_playback_mapping_rejected_as_of(
+        raw_hist_ctx, as_of_dt, decision_ts_invalid=decision_ts_invalid
+    )
+    pb_rejected = _is_playback_mapping_rejected_as_of(
+        raw_pb_ctx, as_of_dt, decision_ts_invalid=decision_ts_invalid, require_provenance=True
+    )
+    row_rejected = _is_playback_mapping_rejected_as_of(
+        row, as_of_dt, decision_ts_invalid=decision_ts_invalid
+    )
+    source_history_rejected = decision_ts_invalid or hist_rejected or pb_rejected or row_rejected
+
+    raw_neg_tier = next(
+        (
+            "NEGATIVE_PREWALL_EDGE"
+            for src in (row, raw_hist_ctx, raw_pb_ctx, mtf_sum)
+            if isinstance(src, Mapping)
+            and str(src.get("historical_edge_tier") or "").strip() == "NEGATIVE_PREWALL_EDGE"
+        ),
+        "",
+    )
+    validated_tier = str(
+        pb_ctx.get("historical_edge_tier")
+        or hist_ctx.get("historical_edge_tier")
+        or ("" if source_history_rejected else (row_for_playback.get("historical_edge_tier") or ""))
+    ).strip()
+    if not validated_tier and not source_history_rejected:
+        mtf_tier = str(mtf_sum.get("historical_edge_tier") or "").strip()
+        if mtf_tier and (
+            mtf_tier == "NEGATIVE_PREWALL_EDGE"
+            or (as_of_dt is None or as_of_dt.date().isoformat() > PREWALL_PIT_WALL_DATE)
+        ):
+            validated_tier = mtf_tier
+    return validated_tier or raw_neg_tier or "UNMAPPED"
 
 
 def _compute_scarcity_and_playback_stats(
@@ -3520,33 +3601,29 @@ def _load_persymbol_mtf_playback_lookup(
         return {}
     if doc.get("zero_postwall_data") is False:
         return {}
+    manifest_close_dt: datetime | None = None
     for key in ("max_observed_bar_close_utc", "last_included_close_utc"):
         raw_obs = doc.get(key)
         if raw_obs is None or (isinstance(raw_obs, str) and not raw_obs.strip()):
             continue
-        if not _is_within_prewall_utc_cutoff(raw_obs):
+        parsed_obs = _parse_utc_iso_opt(raw_obs)
+        if parsed_obs is None or parsed_obs.date().isoformat() > PREWALL_PIT_WALL_DATE:
             return {}
+        if manifest_close_dt is None or parsed_obs > manifest_close_dt:
+            manifest_close_dt = parsed_obs
 
     as_of_dt: datetime | None = None
     if as_of_utc is not None:
         as_of_dt = _parse_utc_iso_opt(as_of_utc)
         if as_of_dt is None:
             return {}
-    manifest_close_dt: datetime | None = None
-    if as_of_dt is not None:
-        for key in ("max_observed_bar_close_utc", "last_included_close_utc", "generated_at_utc"):
-            raw_val = doc.get(key)
-            if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
-                continue
-            parsed = _parse_utc_iso_opt(raw_val)
-            if parsed is None or parsed > as_of_dt:
+        if manifest_close_dt is not None and manifest_close_dt > as_of_dt:
+            return {}
+        raw_gen = doc.get("generated_at_utc")
+        if raw_gen is not None and (not isinstance(raw_gen, str) or raw_gen.strip()):
+            parsed_gen = _parse_utc_iso_opt(raw_gen)
+            if parsed_gen is None or parsed_gen > as_of_dt:
                 return {}
-            if key in {"max_observed_bar_close_utc", "last_included_close_utc"}:
-                manifest_close_dt = (
-                    parsed
-                    if manifest_close_dt is None or parsed > manifest_close_dt
-                    else manifest_close_dt
-                )
 
     raw_profiles = doc.get("per_symbol_profiles")
     if not isinstance(raw_profiles, Mapping):
@@ -3572,6 +3649,11 @@ def _load_persymbol_mtf_playback_lookup(
         prof = dict(raw_prof)
         prof.setdefault("prewall_cutoff_iso", wall_raw)
         prof.setdefault("prewall_cutoff_date", wall_raw)
+        if (
+            manifest_close_dt is not None
+            and not str(prof.get("max_observed_bar_close_utc") or "").strip()
+        ):
+            prof["max_observed_bar_close_utc"] = manifest_close_dt.isoformat()
         if as_of_dt is not None and not _is_playback_profile_available_as_of(
             prof, as_of_dt, manifest_close_dt=manifest_close_dt
         ):
@@ -7296,8 +7378,18 @@ class ExtremeMoverScanner:
                 daily_change_pct=_safe_finite(enriched.get("daily_change_pct")),
                 prev_close=prev_closes.get(sym),
             )
-            pb_ctx = dict(playback_by_sym.get(sym) or {})
-            hist_ctx = pb_ctx | dict(hist_edge_by_sym.get(sym) or {})
+            pb_ctx = _filter_playback_mapping_as_of(
+                playback_by_sym.get(sym),
+                now,
+                keep_non_playback=False,
+                require_provenance=True,
+            )
+            hist_edge_ctx = _filter_playback_mapping_as_of(
+                hist_edge_by_sym.get(sym),
+                now,
+                keep_non_playback=True,
+            )
+            hist_ctx = pb_ctx | hist_edge_ctx
             mtf_summary_entry = dict(mtf_sum)
             mtf_summary_entry["mtf_sync_state"] = str(market_indicator_mtf_sync["mtf_sync_state"])
             mtf_summary_entry["historical_edge_tier"] = str(
@@ -8426,6 +8518,7 @@ def build_grand_market_ranking(
             if isinstance((raw_hc := row.get("historical_context")), Mapping)
             else dict((historical_edge_by_symbol or {}).get(sym) or {})
         )
+        raw_pb_ctx = (playback_by_symbol or {}).get(sym)
         hist_ctx = _filter_playback_mapping_as_of(
             raw_hist_ctx,
             as_of_dt,
@@ -8433,7 +8526,7 @@ def build_grand_market_ranking(
             keep_non_playback=True,
         )
         pb_ctx = _filter_playback_mapping_as_of(
-            (playback_by_symbol or {}).get(sym),
+            raw_pb_ctx,
             as_of_dt,
             decision_ts_invalid=decision_ts_invalid,
             keep_non_playback=False,
@@ -8446,12 +8539,19 @@ def build_grand_market_ranking(
             keep_non_playback=True,
         )
         mtf_sum = dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
-        hist_tier = str(
-            row_for_playback.get("historical_edge_tier")
-            or mtf_sum.get("historical_edge_tier")
-            or hist_ctx.get("historical_edge_tier")
-            or "UNMAPPED"
-        ).strip()
+        hist_tier = _resolve_cutoff_validated_historical_tier(
+            row=row,
+            row_for_playback=row_for_playback,
+            raw_hist_ctx=raw_hist_ctx,
+            hist_ctx=hist_ctx,
+            raw_pb_ctx=raw_pb_ctx,
+            pb_ctx=pb_ctx,
+            mtf_sum=mtf_sum,
+            as_of_dt=as_of_dt,
+            decision_ts_invalid=decision_ts_invalid,
+        )
+        if mtf_sum:
+            mtf_sum["historical_edge_tier"] = hist_tier
 
         raw_side = str(row.get("side") or "").strip().upper()
         base_side = (
@@ -8495,6 +8595,7 @@ def build_grand_market_ranking(
             "symbol": sym,
             "historical_context": hist_ctx,
             "historical_edge_tier": hist_tier,
+            "mtf_summary": mtf_sum,
         }
         dec = evaluate_decisive_moment_and_quality(
             dec_row,
@@ -9056,20 +9157,53 @@ def build_live_lane_preset_bundle(
                 be_plus_fee_bps_by_session=bundle_be_bps_map,
             )
 
-        pb_row_ctx = dict(playback_lookup.get(sym) or {})
+        bundle_as_of_dt = _parse_utc_iso_opt(bundle_as_of) if bundle_as_of is not None else None
+        bundle_ts_invalid = bundle_as_of is not None and bundle_as_of_dt is None
+        pb_row_ctx = _filter_playback_mapping_as_of(
+            playback_lookup.get(sym),
+            bundle_as_of_dt,
+            decision_ts_invalid=bundle_ts_invalid,
+            keep_non_playback=False,
+            require_provenance=True,
+        )
         raw_hist_ctx = (
             dict(row["historical_context"])
             if isinstance(row.get("historical_context"), Mapping)
             else {}
         )
-        merged_hist_ctx = pb_row_ctx | raw_hist_ctx
+        filtered_hist_ctx = _filter_playback_mapping_as_of(
+            raw_hist_ctx,
+            bundle_as_of_dt,
+            decision_ts_invalid=bundle_ts_invalid,
+            keep_non_playback=True,
+        )
+        merged_hist_ctx = pb_row_ctx | filtered_hist_ctx
         raw_mtf_sum = (
             dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
         )
+        row_pb_filtered = _filter_playback_mapping_as_of(
+            row,
+            bundle_as_of_dt,
+            decision_ts_invalid=bundle_ts_invalid,
+            keep_non_playback=True,
+        )
+        validated_bundle_tier = _resolve_cutoff_validated_historical_tier(
+            row=row,
+            row_for_playback=row_pb_filtered,
+            raw_hist_ctx=raw_hist_ctx,
+            hist_ctx=filtered_hist_ctx,
+            raw_pb_ctx=playback_lookup.get(sym),
+            pb_ctx=pb_row_ctx,
+            mtf_sum=raw_mtf_sum,
+            as_of_dt=bundle_as_of_dt,
+            decision_ts_invalid=bundle_ts_invalid,
+        )
+        if raw_mtf_sum:
+            raw_mtf_sum["historical_edge_tier"] = validated_bundle_tier
         opp_fields = _compute_first_hint_opportunity_enrichment(
             sym=sym,
             side="BUY" if routed_side == "LONG" else "SELL",
-            row=row,
+            row=row_pb_filtered,
             hist_ctx=merged_hist_ctx,
             hist_edge_entry=pb_row_ctx,
             mtf_sum=raw_mtf_sum,
@@ -9082,11 +9216,7 @@ def build_live_lane_preset_bundle(
             ),
             vol_buildup=_safe_finite(row.get("vol_buildup_ratio")),
             mtf_score=_safe_finite(raw_mtf_sum.get("mtf_alignment_score")),
-            hist_tier=str(
-                raw_mtf_sum.get("historical_edge_tier")
-                or merged_hist_ctx.get("historical_edge_tier")
-                or "UNMAPPED"
-            ),
+            hist_tier=validated_bundle_tier,
             sync_state=str(
                 raw_mtf_sum.get("mtf_sync_state") or mtf_sync_doc.get("mtf_sync_state") or "UNKNOWN"
             ),

@@ -6,7 +6,7 @@ import hashlib
 import importlib.util
 import json
 import sys
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -261,10 +261,13 @@ def test_prewall_ab_benchmark_determinism_and_compounding_reflection_scoreboard(
     assert ab1["sota_closed_loop_v2"]["n_trades"] > 0
 
     # Seed realistic bleeding paper_farm_live_performance_manifest so feedback policy is exercised
+    fresh_ts = datetime.now(UTC).isoformat()
     (tmp_path / "paper_farm_live_performance_manifest.json").write_text(
         json.dumps(
             {
                 "schema_version": "tier0.paper-farm-live-performance.v1",
+                "as_of_utc": fresh_ts,
+                "generated_at_utc": fresh_ts,
                 "paper_only": True,
                 "live_execution_enabled": False,
                 "summary": {
