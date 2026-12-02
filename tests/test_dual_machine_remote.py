@@ -802,7 +802,14 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
     status_payload = json.dumps(
         {
             "ok": True,
-            "result": {"runtime": {"state": "ready", "capabilities": ["browser.headless.v1"]}},
+            "result": {
+                "runtime": {
+                    "state": "ready",
+                    "reachable": True,
+                    "capabilities": ["browser.headless.v1"],
+                },
+                "graph": {"state": "ready"},
+            },
         }
     )
     fake_orca = fake_home / ".local" / "opt" / "orca-server" / "bin" / "orca-ide"
@@ -1258,7 +1265,9 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
     if os.name == "nt":
         return
     import hashlib
+    import io
     import socket as sock_mod
+    import tarfile
     import threading
     from typing import TypedDict
 
@@ -1272,6 +1281,7 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
         dpkg_log: Path
         installer_path_log: Path
         setup_updates_log: Path
+        repo_add_log: Path
         setups_file: Path
         peer_setups_file: Path
         orca_calls_log: Path
@@ -1337,6 +1347,11 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
         pgrep_script_override: str | None = None,
         setup_update_rc: int = 0,
         setup_update_noop: bool = False,
+        repo_add_rc: int = 0,
+        repo_add_ok: bool = True,
+        tarball_roots: tuple[str, ...] | None = None,
+        status_script_override: str | None = None,
+        project_setups_script_override: str | None = None,
         custom_setups: list[dict[str, object]] | None = None,
         peer_setups: list[dict[str, object]] | None = None,
         show_env_override: str | None = None,
@@ -1371,6 +1386,7 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
         dpkg_log = state_dir / "dpkg.log"
         installer_path_log = state_dir / "installer-path.log"
         setup_updates_log = state_dir / "setup-updates.log"
+        repo_add_log = state_dir / "repo-add.log"
         orca_calls_log = state_dir / "orca-calls.log"
         pgrep_args_log = state_dir / "pgrep-args.log"
         setups_file = state_dir / "setups.json"
@@ -1612,6 +1628,19 @@ exit 0
         (fake_bin / "systemctl").chmod(0o755)
 
         # Stub orca-ide modeling `serve service install` activating orca-serve.service + lock!
+        status_case_body = (
+            status_script_override
+            if status_script_override is not None
+            else (
+                'echo \'{"ok":true,"result":{"runtime":{"state":"ready","reachable":true},'
+                '"graph":{"state":"ready"}}}\'\n    exit 0'
+            )
+        )
+        project_setups_case_body = (
+            project_setups_script_override
+            if project_setups_script_override is not None
+            else 'cat "$target_setups_file"\n      exit 0'
+        )
         orca_bin = home / ".local" / "opt" / "orca-server" / "bin" / "orca-ide"
         orca_script = f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -1653,13 +1682,53 @@ case "${{1:-}}" in
     fi
     ;;
   status)
-    echo '{{"ok":true,"result":{{"runtime":{{"state":"ready"}}}}}}'
-    exit 0
+    {status_case_body}
+    ;;
+  repo)
+    if [[ "${{2:-}}" == "add" ]]; then
+      echo "$*" >> "{repo_add_log}"
+      if [[ "{repo_add_rc}" -ne 0 ]]; then
+        exit {repo_add_rc}
+      fi
+      if [[ "{str(repo_add_ok).lower()}" != "true" ]]; then
+        echo '{{"ok":false,"error":"repo_add_rejected"}}'
+        exit 0
+      fi
+      rpath=""
+      rkind="git"
+      shift 2
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --environment) shift 2 ;;
+          --path) rpath="$2"; shift 2 ;;
+          --kind) rkind="$2"; shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      python3 - "$target_setups_file" "$rpath" "$rkind" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+rpath, rkind = sys.argv[2], sys.argv[3]
+doc = json.loads(p.read_text(encoding="utf-8"))
+new_setup = {{
+    "id": "local-noesis-added",
+    "hostId": "local",
+    "kind": rkind or "git",
+    "displayName": "noesis",
+    "path": rpath,
+    "worktreeBasePath": "",
+}}
+doc["result"]["setups"].append(new_setup)
+p.write_text(json.dumps(doc), encoding="utf-8")
+print(json.dumps({{"ok": True, "result": {{"setup": new_setup}}}}))
+PY
+      exit 0
+    fi
     ;;
   project)
     if [[ "${{2:-}}" == "setups" ]]; then
-      cat "$target_setups_file"
-      exit 0
+      {project_setups_case_body}
     elif [[ "${{2:-}}" == "setup-update" ]]; then
       echo "$*" >> "{setup_updates_log}"
       if [[ "{setup_update_rc}" -ne 0 ]]; then
@@ -1715,6 +1784,49 @@ exit 0
         orca_bin.write_text(orca_script, encoding="utf-8")
         orca_bin.chmod(0o755)
 
+        if tarball_roots is not None:
+            tarball_path = state_dir / "orca-server-linux-x64.tar.gz"
+            installed_script = orca_script.replace(
+                f'echo "{server_ver}"', f'echo "{EXPECTED_ORCA_VERSION}"', 1
+            ).encode("utf-8")
+            with tarfile.open(tarball_path, "w:gz") as tf:
+                for root_spec in tarball_roots:
+                    if root_spec.endswith(":no-bin"):
+                        root_name = root_spec.removesuffix(":no-bin")
+                        dir_info = tarfile.TarInfo(name=f"{root_name}/")
+                        dir_info.type = tarfile.DIRTYPE
+                        dir_info.mode = 0o755
+                        tf.addfile(dir_info)
+                        continue
+                    bin_info = tarfile.TarInfo(name=f"{root_spec}/bin/orca-ide")
+                    bin_info.size = len(installed_script)
+                    bin_info.mode = 0o755
+                    tf.addfile(bin_info, io.BytesIO(installed_script))
+            (fake_bin / "curl").write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'echo "$*" >> "{curl_log}"\n'
+                'out=""\n'
+                "while [[ $# -gt 0 ]]; do\n"
+                '  if [[ "$1" == "-o" ]]; then out="$2"; shift 2; else shift; fi\n'
+                "done\n"
+                f'cp "{tarball_path}" "$out"\n',
+                encoding="utf-8",
+            )
+            (fake_bin / "curl").chmod(0o755)
+            (fake_bin / "sha256sum").write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'line="$(cat)"\n'
+                f'if [[ "$line" != "{EXPECTED_ORCA_SHA256}  "* ]]; then\n'
+                '  echo "unexpected sha256sum input: $line" >&2\n'
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (fake_bin / "sha256sum").chmod(0o755)
+
         run_path = f"{extra_path_prefix}{fake_bin}:{os.environ.get('PATH', '')}"
         env = dict(
             os.environ,
@@ -1742,6 +1854,7 @@ exit 0
             "dpkg_log": dpkg_log,
             "installer_path_log": installer_path_log,
             "setup_updates_log": setup_updates_log,
+            "repo_add_log": repo_add_log,
             "setups_file": setups_file,
             "peer_setups_file": peer_setups_file,
             "orca_calls_log": orca_calls_log,
@@ -2472,6 +2585,354 @@ exit 0
         # Stub curl logs the download invocation and exits 99 -> proves guard allowed download!
         assert rp1.returncode == 99, f"{label}: rc={rp1.returncode} stderr={rp1.stderr}"
         assert cp1["curl_log"].exists(), f"{label}: curl should have been invoked on pgrep exit 1"
+
+    # --- [Item #57 Cutover Bug #1]: Versioned tarball root installs cleanly; ambiguous/missing
+    # tarballs fail closed without clobbering the existing installation ---
+    c_tar_ok = _build_env(
+        tmp_path / "item57-bug1-versioned-tarball",
+        server_ver="1.4.281",
+        tarball_roots=(f"orca-server-{EXPECTED_ORCA_VERSION}-linux-x64",),
+    )
+    _create_db(
+        c_tar_ok["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_tar_ok["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+        },
+    )
+    r_tar_ok = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=c_tar_ok["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_tar_ok.returncode == 0, f"stderr={r_tar_ok.stderr}\nstdout={r_tar_ok.stdout}"
+    assert "NOESIS WSL2 REMOTE HOST READY" in r_tar_ok.stdout
+    assert c_tar_ok["curl_log"].exists(), "expected tarball download to run"
+    installed_bin = c_tar_ok["home"] / ".local" / "opt" / "orca-server" / "bin" / "orca-ide"
+    installed_symlink = c_tar_ok["home"] / ".local" / "bin" / "orca-ide"
+    assert installed_bin.is_file() and os.access(installed_bin, os.X_OK)
+    assert installed_symlink.is_symlink()
+    assert installed_symlink.resolve() == installed_bin.resolve()
+
+    for amb_label, amb_roots in (
+        (
+            "two-glob-dirs",
+            ("orca-server-1.4.284-linux-x64", "orca-server-1.4.286-linux-x64"),
+        ),
+        (
+            "versioned-plus-extra-dir",
+            (f"orca-server-{EXPECTED_ORCA_VERSION}-linux-x64", "orca-server-1.4.286-linux-x64"),
+        ),
+    ):
+        c_tar_amb = _build_env(
+            tmp_path / f"item57-bug1-ambiguous-{amb_label}",
+            server_ver="1.4.281",
+            tarball_roots=amb_roots,
+        )
+        sentinel_file = c_tar_amb["home"] / ".local" / "opt" / "orca-server" / "sentinel.txt"
+        sentinel_file.write_text("keep-existing", encoding="utf-8")
+        r_tar_amb = subprocess.run(
+            [bash, str(WSL_SETUP_SH)],
+            env=c_tar_amb["env"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_tar_amb.returncode == 2, (
+            f"{amb_label}: rc={r_tar_amb.returncode} {r_tar_amb.stderr}"
+        )
+        assert "FAIL-CLOSED" in r_tar_amb.stderr
+        assert "ambiguous" in r_tar_amb.stderr
+        assert "REMOTE HOST READY" not in r_tar_amb.stdout
+        assert sentinel_file.read_text(encoding="utf-8") == "keep-existing"
+
+    c_tar_missing = _build_env(
+        tmp_path / "item57-bug1-missing-binary",
+        server_ver="1.4.281",
+        tarball_roots=(f"orca-server-{EXPECTED_ORCA_VERSION}-linux-x64:no-bin",),
+    )
+    missing_sentinel = c_tar_missing["home"] / ".local" / "opt" / "orca-server" / "sentinel.txt"
+    missing_sentinel.write_text("keep-existing", encoding="utf-8")
+    r_tar_missing = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=c_tar_missing["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_tar_missing.returncode == 1, f"rc={r_tar_missing.returncode} {r_tar_missing.stderr}"
+    assert "FAIL-CLOSED: expected Orca binary missing after extraction" in r_tar_missing.stderr
+    assert "REMOTE HOST READY" not in r_tar_missing.stdout
+    assert missing_sentinel.read_text(encoding="utf-8") == "keep-existing"
+
+    # --- [Item #57 Cutover Bug #2]: Post-start readiness wait retries until BOTH status
+    # (runtime.state=ready, reachable=true, graph.state=ready) AND project setups ok=true ---
+    ready_dir = tmp_path / "item57-bug2-readiness-retry"
+    status_counter_file = ready_dir / "status-attempt.count"
+    c_ready = _build_env(
+        ready_dir,
+        status_script_override=(
+            f'n=0; if [[ -f "{status_counter_file}" ]]; then n="$(cat "{status_counter_file}")"; '
+            f'fi; n=$((n + 1)); printf "%s" "$n" > "{status_counter_file}"; '
+            'if [[ "$n" -eq 1 ]]; then '
+            'echo \'{"ok":true,"result":{"runtime":{"state":"starting","reachable":false},'
+            '"graph":{"state":"starting"}}}\'; '
+            "exit 0; "
+            "fi; "
+            'echo \'{"ok":true,"result":{"runtime":{"state":"ready","reachable":true},'
+            '"graph":{"state":"ready"}}}\'; '
+            "exit 0"
+        ),
+        project_setups_script_override=(
+            f'n=0; if [[ -f "{status_counter_file}" ]]; then n="$(cat "{status_counter_file}")"; '
+            "fi; "
+            'if [[ "$n" -lt 2 ]]; then exit 1; fi; '
+            'cat "$target_setups_file"; exit 0'
+        ),
+        extra_env={"NOESIS_ORCA_READY_WAIT_SECS": "5"},
+    )
+    _create_db(
+        c_ready["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_ready["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+        },
+    )
+    r_ready = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=c_ready["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_ready.returncode == 0, f"stderr={r_ready.stderr}\nstdout={r_ready.stdout}"
+    assert "NOESIS WSL2 REMOTE HOST READY" in r_ready.stdout
+    assert int(status_counter_file.read_text(encoding="utf-8").strip()) == 2
+    ready_setups_after = json.loads(c_ready["setups_file"].read_text(encoding="utf-8"))["result"][
+        "setups"
+    ]
+    ready_by_id = {item["id"]: item["worktreeBasePath"] for item in ready_setups_after}
+    assert ready_by_id["local-noesis"] == os.path.realpath(c_ready["ws_dir"])
+
+    # Also verify Gate 2 independently: status reports ready on attempt 1, but project setups
+    # exits 1 on attempt 1 and succeeds on attempt 2 -> setup retries cleanly.
+    ready2_dir = tmp_path / "item57-bug2-setups-gate-retry"
+    setups_counter_file = ready2_dir / "setups-attempt.count"
+    c_ready2 = _build_env(
+        ready2_dir,
+        status_script_override=(
+            'echo \'{"ok":true,"result":{"runtime":{"state":"ready","reachable":true},'
+            '"graph":{"state":"ready"}}}\'; exit 0'
+        ),
+        project_setups_script_override=(
+            f'm=0; if [[ -f "{setups_counter_file}" ]]; then m="$(cat "{setups_counter_file}")"; '
+            f'fi; m=$((m + 1)); printf "%s" "$m" > "{setups_counter_file}"; '
+            'if [[ "$m" -eq 1 ]]; then exit 1; fi; '
+            'cat "$target_setups_file"; exit 0'
+        ),
+        extra_env={"NOESIS_ORCA_READY_WAIT_SECS": "5"},
+    )
+    _create_db(
+        c_ready2["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_ready2["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+        },
+    )
+    r_ready2 = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=c_ready2["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_ready2.returncode == 0, f"stderr={r_ready2.stderr}\nstdout={r_ready2.stdout}"
+    assert "NOESIS WSL2 REMOTE HOST READY" in r_ready2.stdout
+    assert int(setups_counter_file.read_text(encoding="utf-8").strip()) >= 2
+
+    # Persistent starting/unreachable status must fail closed (exit 2) after timeout.
+    c_ready_stuck = _build_env(
+        tmp_path / "item57-bug2-readiness-stuck",
+        status_script_override=(
+            'echo \'{"ok":true,"result":{"runtime":{"state":"starting","reachable":false},'
+            '"graph":{"state":"starting"}}}\'; exit 0'
+        ),
+        extra_env={"NOESIS_ORCA_READY_WAIT_SECS": "2"},
+    )
+    _create_db(
+        c_ready_stuck["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_ready_stuck["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+        },
+    )
+    r_ready_stuck = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=c_ready_stuck["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_ready_stuck.returncode == 2
+    assert "FAIL-CLOSED" in r_ready_stuck.stderr
+    assert "REMOTE HOST READY" not in r_ready_stuck.stdout
+
+    # [Codex R1 P1]: Incomplete status shapes must NEVER pass readiness even when
+    # `project setups` returns healthy ok=true; each must exhaust retries and fail closed (exit 2).
+    incomplete_status_cases: tuple[tuple[str, dict[str, object]], ...] = (
+        ("ok-only", {"ok": True}),
+        ("empty-result", {"ok": True, "result": {}}),
+        (
+            "missing-reachable",
+            {"ok": True, "result": {"runtime": {"state": "ready"}, "graph": {"state": "ready"}}},
+        ),
+        (
+            "missing-runtime-state",
+            {"ok": True, "result": {"runtime": {"reachable": True}, "graph": {"state": "ready"}}},
+        ),
+        (
+            "missing-graph",
+            {"ok": True, "result": {"runtime": {"state": "ready", "reachable": True}}},
+        ),
+    )
+    for inc_label, inc_payload in incomplete_status_cases:
+        inc_json = json.dumps(inc_payload, separators=(",", ":"))
+        c_inc = _build_env(
+            tmp_path / f"item57-bug2-incomplete-{inc_label}",
+            status_script_override=f"echo '{inc_json}'; exit 0",
+            extra_env={"NOESIS_ORCA_READY_WAIT_SECS": "2"},
+        )
+        _create_db(
+            c_inc["db_path"],
+            {
+                "workspaceDir": os.path.realpath(c_inc["ws_dir"]),
+                "agentPermissionDefault": "full-access",
+            },
+        )
+        r_inc = subprocess.run(
+            [bash, str(WSL_SETUP_SH)],
+            env=c_inc["env"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_inc.returncode == 2, f"{inc_label}: rc={r_inc.returncode} stderr={r_inc.stderr}"
+        assert "FAIL-CLOSED" in r_inc.stderr, inc_label
+        assert "REMOTE HOST READY" not in r_inc.stdout, inc_label
+        inc_status_calls = [
+            row
+            for row in c_inc["orca_calls_log"].read_text(encoding="utf-8").splitlines()
+            if row.startswith("status|")
+        ]
+        assert len(inc_status_calls) == 2, (inc_label, inc_status_calls)
+
+    # --- [Item #57 Cutover Bug #3]: Idempotent canonical local repo registration before setup
+    # sync with strict --environment local & peer isolation ---
+    case_repo_add = tmp_path / "item57-bug3-repo-add-local-only"
+    repo_add_target = (case_repo_add / "repo-noesis").as_posix()
+    repo_add_home = (case_repo_add / "home").as_posix()
+    c_repo_add = _build_env(
+        case_repo_add,
+        custom_setups=[
+            {
+                "id": "home-only",
+                "hostId": "local",
+                "kind": "folder",
+                "displayName": "home",
+                "path": repo_add_home,
+                "worktreeBasePath": "/mnt/z/home-workspaces",
+            }
+        ],
+        peer_setups=[
+            {
+                "id": "local-noesis",
+                "hostId": "local",
+                "kind": "git",
+                "path": repo_add_target,
+                "worktreeBasePath": "/mnt/z/peer-untouched",
+            }
+        ],
+        extra_env={
+            "ORCA_ENVIRONMENT": "test-peer",
+            "ORCA_PAIRING_CODE": "orca://pair?token=test-peer-token",
+        },
+    )
+    _create_db(
+        c_repo_add["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_repo_add["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+        },
+    )
+    peer_before_repo_add = c_repo_add["peer_setups_file"].read_bytes()
+    r_repo_add = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=c_repo_add["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_repo_add.returncode == 0, f"stderr={r_repo_add.stderr}\nstdout={r_repo_add.stdout}"
+    assert "NOESIS WSL2 REMOTE HOST READY" in r_repo_add.stdout
+    assert c_repo_add["repo_add_log"].exists(), "expected orca repo add to be invoked"
+    repo_add_cmd = c_repo_add["repo_add_log"].read_text(encoding="utf-8")
+    assert f"repo add --environment local --path {repo_add_target} --kind git --json" in (
+        repo_add_cmd
+    ), repo_add_cmd
+    assert c_repo_add["peer_setups_file"].read_bytes() == peer_before_repo_add
+    local_after_add = json.loads(c_repo_add["setups_file"].read_text(encoding="utf-8"))["result"][
+        "setups"
+    ]
+    after_add_by_id = {item["id"]: item["worktreeBasePath"] for item in local_after_add}
+    assert after_add_by_id["local-noesis-added"] == os.path.realpath(c_repo_add["ws_dir"])
+    assert after_add_by_id["home-only"] == "/mnt/z/home-workspaces"
+    repo_add_calls = c_repo_add["orca_calls_log"].read_text(encoding="utf-8").splitlines()
+    assert any(row.startswith("repo|add|local||") for row in repo_add_calls), repo_add_calls
+    for call_row in repo_add_calls:
+        cmd1, cmd2, env_flag, env_var, pair_var = call_row.split("|")
+        assert env_var == "", f"ORCA_ENVIRONMENT leaked into {call_row}"
+        assert pair_var == "", f"ORCA_PAIRING_CODE leaked into {call_row}"
+        if (
+            cmd1 == "status"
+            or (cmd1 == "repo" and cmd2 == "add")
+            or (cmd1 == "project" and cmd2 in ("setups", "setup-update"))
+        ):
+            assert env_flag == "local", f"expected --environment local on {call_row}"
+
+    # Fail-closed when orca repo add returns ok=false.
+    case_repo_add_fail = tmp_path / "item57-bug3-repo-add-fail"
+    c_repo_add_fail = _build_env(
+        case_repo_add_fail,
+        repo_add_ok=False,
+        custom_setups=[
+            {
+                "id": "home-only",
+                "hostId": "local",
+                "kind": "folder",
+                "path": (case_repo_add_fail / "home").as_posix(),
+                "worktreeBasePath": "/mnt/z/home-workspaces",
+            }
+        ],
+    )
+    _create_db(
+        c_repo_add_fail["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_repo_add_fail["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+        },
+    )
+    r_repo_add_fail = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=c_repo_add_fail["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_repo_add_fail.returncode == 2
+    assert "FAIL-CLOSED" in r_repo_add_fail.stderr
+    assert "REMOTE HOST READY" not in r_repo_add_fail.stdout
 
 
 def test_item57_adr_runbook_and_manifest_convergence() -> None:
