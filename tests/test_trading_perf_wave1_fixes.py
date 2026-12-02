@@ -1588,7 +1588,10 @@ def test_p2_6_p2_7_p2_8_nonstop_loop_sqlite_dedup_ledger_and_typed_validation(
         manifest_dir=tmp_path,
         prev_status={"compounding_totals": t2},
         stage_1={"status": "ok", "trials_completed": 0},
-        stage_2={"status": "ok", "pre_run_complete_trials_by_study": {}},
+        stage_2={
+            "status": "ok",
+            "pre_run_complete_trials_by_study": {f"{db2.resolve()}::refl_b": []},
+        },
         stage_3={"manifests": {}},
     )
     assert t3["optuna_trials_total"] == 7
@@ -1761,7 +1764,7 @@ def test_r3_p1_1_strict_rule_field_validation_and_zero_budget_denial_status(
         assert z_gate["allowed"] is False
         assert z_gate["notional_multiplier"] == Decimal("0")
         assert z_gate["auto_leverage_allowed"] is False
-        assert z_gate["status"] == "QUARANTINED"
+        assert z_gate["status"] == "POLICY_CORRUPT_FAIL_CLOSED"
         assert z_gate["status"] != "NEUTRAL"
         assert z_gate["disarm_reason"] == "FEEDBACK_NOTIONAL_ZERO:PLAIN_ZERO"
 
@@ -2611,3 +2614,690 @@ def test_r3_p2_6_p2_7_p2_b_all_loop_accounting_leaks_and_uri_credential_redactio
         stage_3={"manifests": {}},
     )
     assert t_led3["prewall_ledger_cumulative_k"] == 3800
+
+
+# ================================================================================================
+# Round 4 FINAL Regression Tests — All 5 P1 + 4 P2 Codex R3 Findings
+# ================================================================================================
+
+
+def test_r4_p1_a_sibling_leg_protection_fault_latch_never_erased(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R4 P1-A] Queued LONG fault writer MUST NOT erase SHORT's committed DEMOTED latch."""
+    from tests import test_live_merit as merit_fixtures
+
+    from tier0_sota.live import execution
+
+    now = merit_fixtures.NOW
+    small = merit_fixtures.SMALL
+    plan = merit_fixtures._base_plan(before=now)
+    plan["dossier"] = merit_fixtures._dossier(long_pass=True, short_pass=True)
+    shared_dir = merit_fixtures._write_plan(tmp_path / "both_earned", plan, now=now)
+    live_dir = tmp_path / "both_earned" / "live" / "manifests"
+    state_path = live_dir / execution.LIVE_PROMOTION_STATE_FILENAME
+    live_ev_path = live_dir / execution.LIVE_PROMOTION_EVIDENCE_FILENAME
+
+    # 1. Promote BOTH LONG and SHORT cleanly.
+    clean_ev = {
+        **merit_fixtures.QUIET,
+        "as_of_utc": now.isoformat(),
+        "generated_at_utc": now.isoformat(),
+    }
+    live_ev_path.write_text(json.dumps(clean_ev), encoding="utf-8")
+    init_state = merit.initial_promotion_state(now_utc=now - timedelta(days=2))
+    state_path.write_text(json.dumps(init_state), encoding="utf-8")
+    promoted_res = runner.run_live_tier3_status(
+        live_dir, shared_dir=shared_dir, refresh_state=True, now_utc=now, thresholds=small
+    )
+    assert promoted_res["legs"]["LONG"]["status"] == "PROMOTED"
+    assert promoted_res["legs"]["SHORT"]["status"] == "PROMOTED"
+
+    # 2. LONG writer observes a LONG open protection fault while both legs are PROMOTED.
+    #    Before LONG acquires the shared lock in persist_promotion_state_locked, SHORT observes
+    #    a SHORT protection fault (while LONG's transient fault cleared on disk) and commits
+    #    SHORT: (DEMOTED, latched=True). LONG then resumes and executes under the lock.
+    long_fault_ev = {
+        "fuse_sessions": [],
+        "legs": {
+            "LONG": {"open_protection_faults": 1, "round_trips": []},
+            "SHORT": {"open_protection_faults": 0, "round_trips": []},
+        },
+        "as_of_utc": now.isoformat(),
+        "generated_at_utc": now.isoformat(),
+    }
+    short_fault_only_ev = {
+        "fuse_sessions": [],
+        "legs": {
+            "LONG": {"open_protection_faults": 0, "round_trips": []},
+            "SHORT": {"open_protection_faults": 1, "round_trips": []},
+        },
+        "as_of_utc": now.isoformat(),
+        "generated_at_utc": now.isoformat(),
+    }
+    live_ev_path.write_text(json.dumps(long_fault_ev), encoding="utf-8")
+
+    orig_persist = merit.persist_promotion_state_locked
+    interleaved = {"done": False}
+
+    def _interleave_short_commit(path: Path, compute_next: Any, **kwargs: Any) -> Any:
+        if not interleaved["done"]:
+            interleaved["done"] = True
+            # SHORT writer commits DEMOTED, latched=True BEFORE LONG acquires lock!
+            live_ev_path.write_text(json.dumps(short_fault_only_ev), encoding="utf-8")
+            short_ok, short_det = execution.evaluate_live_tier3_leg_merit(
+                shared_dir, live_dir, "SHORT", now_utc=now, thresholds=small, persist_demotion=True
+            )
+            assert short_ok is False
+            assert short_det["state"]["legs"]["SHORT"]["status"] == "DEMOTED"
+            assert short_det["state"]["legs"]["SHORT"]["latched"] is True
+        return orig_persist(path, compute_next, **kwargs)
+
+    monkeypatch.setattr(merit, "persist_promotion_state_locked", _interleave_short_commit)
+    long_ok, _ = execution.evaluate_live_tier3_leg_merit(
+        shared_dir, live_dir, "LONG", now_utc=now, thresholds=small, persist_demotion=True
+    )
+    assert long_ok is False
+    assert interleaved["done"] is True
+
+    final_disk = json.loads(state_path.read_text(encoding="utf-8"))
+    assert final_disk["legs"]["LONG"]["status"] == "DEMOTED"
+    assert final_disk["legs"]["LONG"]["latched"] is True
+    assert final_disk["legs"]["LONG"]["live_entry_eligible"] is False
+    assert final_disk["legs"]["SHORT"]["status"] == "DEMOTED"
+    assert final_disk["legs"]["SHORT"]["latched"] is True
+    assert final_disk["legs"]["SHORT"]["live_entry_eligible"] is False
+
+
+def test_r4_p1_b_all_three_merit_paths_agree_on_stale_as_of_with_fresh_generated_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R4 P1-B] Runner refresh, read-only, and execution evaluator all reject stale as_of_utc."""
+    from tests import test_live_merit as merit_fixtures
+
+    from tier0_sota.live import execution
+
+    monkeypatch.delenv("LIVE_EXECUTION_ENABLED", raising=False)
+    now = merit_fixtures.NOW
+    small = merit_fixtures.SMALL
+    plan = merit_fixtures._base_plan(before=now)
+    plan["dossier"] = merit_fixtures._dossier(long_pass=True, short_pass=False)
+    shared_dir = merit_fixtures._write_plan(tmp_path / "stale_parity", plan, now=now)
+    live_dir = tmp_path / "stale_parity" / "live" / "manifests"
+    state_path = live_dir / execution.LIVE_PROMOTION_STATE_FILENAME
+    live_ev_path = live_dir / execution.LIVE_PROMOTION_EVIDENCE_FILENAME
+
+    state_path.write_text(
+        json.dumps(merit.initial_promotion_state(now_utc=now - timedelta(days=2))),
+        encoding="utf-8",
+    )
+    stale_ev = {
+        **merit_fixtures.QUIET,
+        "as_of_utc": (now - timedelta(days=365)).isoformat(),
+        "generated_at_utc": now.isoformat(),
+    }
+    live_ev_path.write_text(json.dumps(stale_ev), encoding="utf-8")
+
+    # Path 1: runner refresh
+    refreshed = runner.run_live_tier3_status(
+        live_dir, shared_dir=shared_dir, refresh_state=True, now_utc=now, thresholds=small
+    )
+    assert refreshed["legs"]["LONG"]["status"] == "PAPER"
+    assert refreshed["legs"]["LONG"]["key_a_merit"] is False
+    assert refreshed["legs"]["LONG"]["key_b_opt_in"] is False
+    assert "LIVE_EVIDENCE_STALE" in refreshed["legs"]["LONG"]["hold_reasons"]
+
+    # Path 2: runner read-only status
+    readonly = runner.run_live_tier3_status(
+        live_dir, shared_dir=shared_dir, refresh_state=False, now_utc=now, thresholds=small
+    )
+    assert readonly["legs"]["LONG"]["status"] == "PAPER"
+    assert readonly["legs"]["LONG"]["key_a_merit"] is False
+    assert readonly["legs"]["LONG"]["key_b_opt_in"] is False
+    assert "LIVE_EVIDENCE_STALE" in readonly["legs"]["LONG"]["hold_reasons"]
+
+    # Path 3: execution evaluator (Key A gate)
+    exec_key_a, exec_detail = execution.evaluate_live_tier3_leg_merit(
+        shared_dir, live_dir, "LONG", now_utc=now, thresholds=small
+    )
+    assert exec_key_a is False
+    assert exec_detail["state"]["legs"]["LONG"]["status"] == "PAPER"
+    assert exec_detail["state"]["legs"]["LONG"]["live_entry_eligible"] is False
+    assert "LIVE_EVIDENCE_STALE" in exec_detail["state"]["legs"]["LONG"]["hold_reasons"]
+
+
+def test_r4_p1_c_neutral_zero_null_symbol_rules_and_revoked_parent_dir_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """[R4 P1-C] NEUTRAL+0, symbol_rules:null, and chmod 000 parent dir all fail closed."""
+    from tier0_sota.live import compounding_feedback as cf
+
+    # 1. NEUTRAL + explicit 0 -> POLICY_CORRUPT_FAIL_CLOSED (valid QUARANTINED + 0 -> QUARANTINED).
+    dir1 = tmp_path / "neutral_zero"
+    dir1.mkdir()
+    (dir1 / cf.COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).write_text(
+        json.dumps(
+            {
+                "schema_version": cf.COMPOUNDING_FEEDBACK_SCHEMA,
+                "symbol_rules": {
+                    "NEUT0": {
+                        "symbol": "NEUT0",
+                        "status": "NEUTRAL",
+                        "notional_multiplier": 0,
+                        "auto_leverage_allowed": True,
+                        "reasons": [],
+                    },
+                    "VALID_Q": {
+                        "symbol": "VALID_Q",
+                        "status": "QUARANTINED",
+                        "notional_multiplier": 0.0,
+                        "auto_leverage_allowed": False,
+                        "reasons": ["BLEED"],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    g_neut = cf.evaluate_symbol_feedback_gate(dir1, "NEUT0")
+    assert g_neut["allowed"] is False
+    assert g_neut["status"] == "POLICY_CORRUPT_FAIL_CLOSED"
+    assert g_neut["disarm_reason"] == "FEEDBACK_NOTIONAL_ZERO:NEUT0"
+
+    g_q = cf.evaluate_symbol_feedback_gate(dir1, "VALID_Q")
+    assert g_q["allowed"] is False
+    assert g_q["status"] == "QUARANTINED"
+
+    # 2. Explicit `"symbol_rules": null` (persisted JSON AND in-memory override) MUST fail closed.
+    dir2 = tmp_path / "null_rules"
+    dir2.mkdir()
+    (dir2 / cf.COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).write_text(
+        json.dumps(
+            {
+                "schema_version": cf.COMPOUNDING_FEEDBACK_SCHEMA,
+                "symbol_rules": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    g_null_disk = cf.evaluate_symbol_feedback_gate(dir2, "NVDA")
+    assert g_null_disk["allowed"] is False
+    assert g_null_disk["status"] == "POLICY_CORRUPT_FAIL_CLOSED"
+
+    g_null_ovr = cf.evaluate_symbol_feedback_gate(
+        None,
+        "NVDA",
+        policy_override={"schema_version": cf.COMPOUNDING_FEEDBACK_SCHEMA, "symbol_rules": None},
+    )
+    assert g_null_ovr["allowed"] is False
+    assert g_null_ovr["status"] == "POLICY_CORRUPT_FAIL_CLOSED"
+
+    # 3. Revoking parent directory search permission (chmod 0o000) MUST return fail-closed dict
+    #    without raising PermissionError.
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        dir3 = tmp_path / "locked_parent"
+        dir3.mkdir()
+        (dir3 / cf.COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).write_text(
+            json.dumps(
+                {
+                    "schema_version": cf.COMPOUNDING_FEEDBACK_SCHEMA,
+                    "symbol_rules": {
+                        "NVDA": {
+                            "symbol": "NVDA",
+                            "status": "NEUTRAL",
+                            "notional_multiplier": 1.0,
+                            "auto_leverage_allowed": True,
+                            "reasons": [],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Prime cache first so we also test post-cache parent-dir revocation.
+        assert cf.evaluate_symbol_feedback_gate(dir3, "NVDA")["allowed"] is True
+        try:
+            os.chmod(dir3, 0o000)
+            g_locked = cf.evaluate_symbol_feedback_gate(dir3, "NVDA")
+            assert g_locked["allowed"] is False
+            assert g_locked["status"] == "POLICY_CORRUPT_FAIL_CLOSED"
+            assert g_locked["disarm_reason"] == "FEEDBACK_POLICY_CORRUPT_OR_SCHEMA_MISMATCH"
+        finally:
+            os.chmod(dir3, 0o700)
+
+
+def test_r4_p1_d_unprovenanced_prewall_profile_and_full_derived_field_stripping() -> None:
+    """[R4 P1-D] Unprovenanced replay profile -> 0 events; cutoff strips ALL derived fields."""
+    replay_ts = "2026-10-15T14:35:00+00:00"
+    base_cand = {
+        "symbol": "CBRS",
+        "last_price": 117.0,
+        "daily_change_pct": -3.0,
+        "tod_rvol": 5.0,
+        "dollar_vol": 200_000_000.0,
+        "spread_bps": 4.0,
+        "side": "SELL",
+        "extreme_mover_eligible": True,
+    }
+
+    # Baseline with zero history at replay_ts.
+    baseline_doc = scanner.build_grand_market_ranking(
+        [dict(base_cand)],
+        macro_regime=1,
+        active_session="RTH",
+        generated_at_utc=replay_ts,
+    )
+    baseline_row = (baseline_doc["top_candidates"] + baseline_doc["disarmed_candidates"])[0]
+    baseline_score = baseline_row["grand_rank_score"]
+    assert baseline_row["playback_scarcity"]["playback_events_n"] == 0
+
+    # 1. Unprovenanced profile (NO max_bar_close_utc, NO prewall_cutoff_iso) with 960 events
+    #    MUST contribute 0 events across all 3 representations during pre-wall replay!
+    unprovenanced = {
+        "early_extreme_volume_events": 595,
+        "climax_reverse_events": 365,
+        "early_extreme_volume_win_1r": 0.92,
+        "climax_reverse_win_1r": 0.91,
+        "mtf_intervals_available": 5,
+    }
+    for label, cand, pb_arg in (
+        ("playback_by_symbol", dict(base_cand), {"CBRS": dict(unprovenanced)}),
+        ("historical_context", {**base_cand, "historical_context": dict(unprovenanced)}, None),
+        ("flat_candidate", {**base_cand, **unprovenanced}, None),
+    ):
+        ranked = scanner.build_grand_market_ranking(
+            [cand],
+            playback_by_symbol=pb_arg,
+            macro_regime=1,
+            active_session="RTH",
+            generated_at_utc=replay_ts,
+        )
+        row = (ranked["top_candidates"] + ranked["disarmed_candidates"])[0]
+        assert row["playback_scarcity"]["playback_events_n"] == 0, (label, row)
+        assert row["grand_rank_score"] == pytest.approx(baseline_score), (label, row)
+
+    # 2. Late-timestamp historical_context carrying high derived playback stats MUST strip EVERY
+    #    derived field so grand_rank_score matches the zero-history baseline (~35.35, NOT 95.27)!
+    inflated_late_hist = {
+        "early_extreme_volume_events": 595,
+        "climax_reverse_events": 365,
+        "shrunk_hit_1r_rate": 0.99,
+        "shrunk_rule612_survival_rate": 0.99,
+        "shrunk_reconcile_hit_rate": 0.99,
+        "playback_confidence": 0.99,
+        "scarcity_tier": "RICH",
+        "mtf_intervals_available": 5,
+        "intervals_available_count": 5,
+        "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+        "prewall_cutoff_iso": "2026-10-15",
+        "max_bar_close_utc": "2026-10-15T23:58:00+00:00",
+    }
+    late_doc = scanner.build_grand_market_ranking(
+        [{**base_cand, "historical_context": dict(inflated_late_hist)}],
+        macro_regime=1,
+        active_session="RTH",
+        generated_at_utc=replay_ts,
+    )
+    late_row = (late_doc["top_candidates"] + late_doc["disarmed_candidates"])[0]
+    assert late_row["playback_scarcity"]["playback_events_n"] == 0
+    assert late_row["playback_scarcity"]["scarcity_tier"] == "ULTRA_SCARCE"
+    assert late_row["playback_scarcity"]["mtf_intervals_available"] == 0
+    assert late_row["playback_scarcity"]["playback_confidence"] == pytest.approx(
+        baseline_row["playback_scarcity"]["playback_confidence"]
+    )
+    assert late_row["grand_rank_score"] == pytest.approx(baseline_score)
+
+
+def test_r4_p1_e_default_policy_and_simulator_reject_timestamp_free_summary(
+    tmp_path: Path,
+) -> None:
+    """[R4 P1-E] Default calls (no now_utc) MUST reject timestamp-free summary (0 UNDATED)."""
+    from tier0_sota.live import compounding_feedback as cf
+
+    manifests_dir = tmp_path / "manifests"
+    manifests_dir.mkdir()
+    (manifests_dir / "paper_farm_live_performance_manifest.json").write_text(
+        json.dumps(
+            {
+                "per_lane": {
+                    "ALPACA_PA1": {
+                        "per_symbol_roundtrip_pnl": {
+                            "UNDATED": {
+                                "roundtrips": 3,
+                                "win_count": 3,
+                                "loss_count": 0,
+                                "realized_pnl_usd": 300.0,
+                                "gross_win_usd": 300.0,
+                                "gross_loss_usd": 0.0,
+                            }
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pol_default = cf.build_compounding_feedback_policy(manifests_dir, write_manifest=False)
+    assert "UNDATED" not in pol_default["symbol_rules"]
+    assert "UNDATED" not in pol_default["promoted_symbols"]
+    assert pol_default["paper_counterfactual"]["baseline_roundtrips"] == 0
+
+    sim_default = cf.simulate_paper_counterfactual_policy(manifests_dir)
+    assert sim_default["paper"]["baseline_roundtrips"] == 0
+    assert sim_default["paper"]["baseline_pnl_usd"] == 0.0
+
+
+def test_r4_p2_1_rotated_db_empty_baseline_and_static_stage1_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R4 P2-1] Empty pre_run_seen={} MUST NOT credit rotated DB history; static Stage-1 -> +0."""
+    import optuna
+
+    mod = _load_nonstop_loop_module()
+
+    # 1. Rotated/previously unseen DB outside manifest_dir with 8 old + 1 new = 9 COMPLETE trials,
+    #    called with empty pre_run_seen_by_study={} -> MUST stay 10 (NOT 19!), then next +1 -> 11.
+    ext_dir = tmp_path / "external_store"
+    ext_dir.mkdir()
+    rot_db = ext_dir / "rotated.sqlite3"
+    s_rot = optuna.create_study(study_name="rot_ext", storage=f"sqlite:///{rot_db}")
+    for v in range(9):
+        s_rot.tell(s_rot.ask(), float(v))
+
+    m_dir = tmp_path / "manifests"
+    m_dir.mkdir()
+    (m_dir / "compounding_self_reflection_manifest.json").write_text(
+        json.dumps(
+            {
+                "optuna": {
+                    "study_name": "rot_ext",
+                    "storage_path": str(rot_db),
+                    "trials_total": 9,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    t_rot = mod._compute_compounding_totals(
+        manifest_dir=m_dir,
+        prev_status={"compounding_totals": {"optuna_trials_total": 10}},
+        stage_1={"status": "skipped"},
+        stage_2={"status": "ok"},
+        stage_3={"manifests": {}},
+        pre_run_seen_by_study={},
+    )
+    assert t_rot["optuna_trials_total"] == 10  # MUST NOT jump 10 -> 19!
+
+    # Now add 1 genuinely new completion after baseline was recorded -> 10 -> 11.
+    s_rot.tell(s_rot.ask(), 99.0)
+    t_rot_next = mod._compute_compounding_totals(
+        manifest_dir=m_dir,
+        prev_status={"compounding_totals": t_rot},
+        stage_1={"status": "skipped"},
+        stage_2={"status": "ok"},
+        stage_3={"manifests": {}},
+        pre_run_seen_by_study={},
+    )
+    assert t_rot_next["optuna_trials_total"] == 11
+
+    # 2. Unchanged mixed-state Stage-1 manifest MUST credit 0 (10 -> 10, NOT 13!).
+    s1_dir = tmp_path / "stage1_static"
+    s1_dir.mkdir()
+    (s1_dir / mod.HISTORICAL_CALIBRATION_FILENAME).write_text(
+        json.dumps({"optuna": {"n_trials": 3, "trials_total": 3}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        mod,
+        "_run_stage_subprocess",
+        lambda *_a, **_kw: {"status": "ok", "returncode": 0, "duration_secs": 0.1},
+    )
+    s1_res = mod._run_stage_1_calibration(
+        repo_root=tmp_path,
+        manifest_dir=s1_dir,
+        trials=3,
+        skip_calibration=False,
+        dry_run=False,
+        timeout_secs=30,
+    )
+    assert s1_res["trials_completed"] == 0
+    t_s1 = mod._compute_compounding_totals(
+        manifest_dir=s1_dir,
+        prev_status={"compounding_totals": {"optuna_trials_total": 10}},
+        stage_1=s1_res,
+        stage_2={"status": "skipped"},
+        stage_3={"manifests": {}},
+    )
+    assert t_s1["optuna_trials_total"] == 10
+
+
+def test_r4_p2_2_committed_ledger_k_requires_path_identity_and_monotonic_floor(
+    tmp_path: Path,
+) -> None:
+    """[R4 P2-2] Reject missing ledger_path (K stays None/0); stale lower K=65 keeps floor K=72."""
+    mod = _load_nonstop_loop_module()
+
+    # 1. Initial observation with empty ledger_path and cumulative_trials_total=300 -> rejected.
+    dir_empty = tmp_path / "empty_lpath"
+    dir_empty.mkdir()
+    (dir_empty / "compounding_self_reflection_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-12-01T10:00:00+00:00",
+                "trial_ledger": {
+                    "ledger_path": "",
+                    "cumulative_trials_total": 300,
+                    "ledger_appended": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    t_empty = mod._compute_compounding_totals(
+        manifest_dir=dir_empty,
+        prev_status=None,
+        stage_1={"status": "skipped"},
+        stage_2={"status": "skipped"},
+        stage_3={"manifests": {}},
+    )
+    assert t_empty["prewall_ledger_cumulative_k"] is None
+    assert t_empty["prewall_ledger_path"] is None
+
+    # 2. Established path at K=72 receiving stale observation 65 on same path -> stays 72!
+    dir_mono = tmp_path / "mono_k"
+    dir_mono.mkdir()
+    (dir_mono / "compounding_self_reflection_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-12-01T10:00:00+00:00",
+                "trial_ledger": {
+                    "ledger_path": "/z/prewall_trial_ledger.jsonl",
+                    "cumulative_trials_total": 72,
+                    "ledger_appended": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    t_k72 = mod._compute_compounding_totals(
+        manifest_dir=dir_mono,
+        prev_status=None,
+        stage_1={"status": "skipped"},
+        stage_2={"status": "skipped"},
+        stage_3={"manifests": {}},
+    )
+    assert t_k72["prewall_ledger_cumulative_k"] == 72
+
+    (dir_mono / "compounding_self_reflection_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-12-01T11:00:00+00:00",
+                "trial_ledger": {
+                    "ledger_path": "/z/prewall_trial_ledger.jsonl",
+                    "cumulative_trials_total": 65,
+                    "ledger_appended": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    t_stale65 = mod._compute_compounding_totals(
+        manifest_dir=dir_mono,
+        prev_status={"compounding_totals": t_k72},
+        stage_1={"status": "skipped"},
+        stage_2={"status": "skipped"},
+        stage_3={"manifests": {}},
+    )
+    assert t_stale65["prewall_ledger_cumulative_k"] == 72
+
+
+def test_r4_p2_3_legacy_in_memory_simulator_stepped_down_vs_strict_persisted_json(
+    tmp_path: Path,
+) -> None:
+    """[R4 P2-3] Persisted incomplete JSON fails closed; in-memory simulator STEPPED_DOWN works."""
+    import duckdb
+
+    from tier0_sota.live import compounding_feedback as cf
+
+    manifests_dir = tmp_path / "manifests"
+    manifests_dir.mkdir()
+    db_path = manifests_dir / "paper_lane_pa1.duckdb"
+    con = duckdb.connect(str(db_path))
+    con.execute(
+        """
+        CREATE TABLE paper_tca_fills (
+            ts_utc VARCHAR, account VARCHAR, lane_id VARCHAR, symbol VARCHAR, side VARCHAR,
+            filled_qty DOUBLE, fill_price DOUBLE, ref_mid_price DOUBLE,
+            execution_bps DOUBLE, commission_usd DOUBLE, borrow_fee_usd DOUBLE,
+            session VARCHAR, origin VARCHAR, markout_60s_bps DOUBLE, execution_id VARCHAR
+        )
+        """
+    )
+    con.executemany(
+        "INSERT INTO paper_tca_fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                "2026-11-20T14:00:00+00:00",
+                "ALPACA_PA1",
+                "L1",
+                "NVDA",
+                "BUY",
+                10.0,
+                100.0,
+                100.0,
+                0.0,
+                0.0,
+                0.0,
+                "RTH",
+                "X",
+                None,
+                "sd-b",
+            ),
+            (
+                "2026-11-20T14:05:00+00:00",
+                "ALPACA_PA1",
+                "L1",
+                "NVDA",
+                "SELL",
+                10.0,
+                110.0,
+                110.0,
+                0.0,
+                0.0,
+                0.0,
+                "RTH",
+                "X",
+                None,
+                "sd-s",
+            ),
+        ],
+    )
+    con.close()
+
+    # 1. Persisted status-only JSON rule (missing notional_multiplier) MUST fail closed!
+    (manifests_dir / cf.COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).write_text(
+        json.dumps(
+            {
+                "schema_version": cf.COMPOUNDING_FEEDBACK_SCHEMA,
+                "symbol_rules": {"NVDA": {"status": "STEPPED_DOWN"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    persisted_gate = cf.evaluate_symbol_feedback_gate(manifests_dir, "NVDA")
+    assert persisted_gate["allowed"] is False
+    assert persisted_gate["status"] == "POLICY_CORRUPT_FAIL_CLOSED"
+
+    # 2. Legacy in-memory simulator status-only STEPPED_DOWN override counts stepped-down pair!
+    sim = cf.simulate_paper_counterfactual_policy(
+        manifests_dir,
+        policy_override={"symbol_rules": {"NVDA": {"status": "STEPPED_DOWN"}}},
+        now_utc=datetime(2026, 11, 25, 16, 0, tzinfo=UTC),
+    )
+    assert sim["paper"]["blocked_lane_pairs_count"] == 0
+    assert sim["paper"]["stepped_down_lane_pairs_count"] == 1
+    assert sim["paper"]["baseline_pnl_usd"] == pytest.approx(100.0)
+    assert sim["paper"]["filtered_pnl_usd"] == pytest.approx(35.0)
+
+
+def test_r4_p2_4_ipv6_storage_locator_round_trip_across_two_heartbeats(tmp_path: Path) -> None:
+    """[R4 P2-4] Credential-bearing IPv6 Optuna URL survives 2 heartbeats without ValueError."""
+    mod = _load_nonstop_loop_module()
+
+    ipv6_url = "postgresql://alice:secret@[2001:db8::1]:5432/optuna?sslmode=require"
+    (tmp_path / "compounding_self_reflection_manifest.json").write_text(
+        json.dumps(
+            {
+                "optuna": {
+                    "study_name": "s1",
+                    "storage_url": ipv6_url,
+                    "complete_trials": 4,
+                    "trials_total": 5,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tick1 = mod._compute_compounding_totals(
+        manifest_dir=tmp_path,
+        prev_status=None,
+        stage_1={"status": "skipped"},
+        stage_2={"status": "ok"},
+        stage_3={"manifests": {}},
+    )
+    ser1 = json.dumps(tick1)
+    assert "alice" not in ser1
+    assert "secret" not in ser1
+    assert "sslmode=require" not in ser1
+    assert tick1["stage_2_study_key"] == "postgresql://[2001:db8::1]:5432/optuna::s1"
+    assert tick1["optuna_trials_total"] == 4
+
+    # Second consecutive heartbeat tick with +2 new COMPLETE trials: MUST NOT raise ValueError!
+    (tmp_path / "compounding_self_reflection_manifest.json").write_text(
+        json.dumps(
+            {
+                "optuna": {
+                    "study_name": "s1",
+                    "storage_url": ipv6_url,
+                    "complete_trials": 6,
+                    "trials_total": 7,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    tick2 = mod._compute_compounding_totals(
+        manifest_dir=tmp_path,
+        prev_status={"compounding_totals": tick1},
+        stage_1={"status": "skipped"},
+        stage_2={"status": "ok"},
+        stage_3={"manifests": {}},
+    )
+    ser2 = json.dumps(tick2)
+    assert "alice" not in ser2
+    assert "secret" not in ser2
+    assert "sslmode=require" not in ser2
+    assert tick2["stage_2_study_key"] == "postgresql://[2001:db8::1]:5432/optuna::s1"
+    assert tick2["optuna_trials_total"] == 6

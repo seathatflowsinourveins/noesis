@@ -3152,21 +3152,48 @@ _PLAYBACK_STAT_KEYS: Final[frozenset[str]] = frozenset(
         "ignition_events",
         "n_reconcile_events",
         "climax_reverse_events",
+        "reconcile_events_n",
         "playback_events_n",
         "playback_event_count",
         "ignition_1r_hit_rate",
         "early_extreme_volume_win_1r",
+        "hit_1r_rate",
+        "shrunk_hit_1r_rate",
         "ignition_stop_survival_rate",
+        "stop_survival_rate",
+        "shrunk_rule612_survival_rate",
         "reconcile_reversal_hit_rate",
         "climax_reverse_win_1r",
+        "reconcile_rate",
+        "shrunk_reconcile_hit_rate",
         "historical_win_rate",
+        "playback_confidence",
+        "playback_credibility",
+        "scarcity_tier",
+        "mtf_intervals_available",
+        "intervals_available_count",
+        "mtf_coverage_ratio",
+        "calibrated_min_trailing_pct",
         "max_bar_close_utc",
         "last_included_close_utc",
         "max_observed_bar_close_utc",
+        "generated_at_utc",
         "prewall_cutoff_iso",
         "prewall_cutoff_date",
     }
 )
+
+
+def _strip_rejected_playback_fields(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip every derived playback field on cutoff rejection while preserving safety disarms."""
+    out: dict[str, Any] = {}
+    for k, v in mapping.items():
+        if k in _PLAYBACK_STAT_KEYS:
+            continue
+        if k == "historical_edge_tier" and str(v or "").strip() != "NEGATIVE_PREWALL_EDGE":
+            continue
+        out[k] = v
+    return out
 
 
 def _filter_playback_mapping_as_of(
@@ -3175,6 +3202,7 @@ def _filter_playback_mapping_as_of(
     *,
     decision_ts_invalid: bool = False,
     keep_non_playback: bool = False,
+    require_provenance: bool = False,
 ) -> dict[str, Any]:
     """Filter playback fields from any candidate representation against UTC causal cutoff."""
     if not isinstance(mapping, Mapping):
@@ -3185,17 +3213,11 @@ def _filter_playback_mapping_as_of(
     if not has_playback_fields:
         return dict(mapping) if keep_non_playback else {}
     if decision_ts_invalid:
-        return (
-            {k: v for k, v in mapping.items() if k not in _PLAYBACK_STAT_KEYS}
-            if keep_non_playback
-            else {}
-        )
-    if as_of_dt is not None and not _is_playback_profile_available_as_of(mapping, as_of_dt):
-        return (
-            {k: v for k, v in mapping.items() if k not in _PLAYBACK_STAT_KEYS}
-            if keep_non_playback
-            else {}
-        )
+        return _strip_rejected_playback_fields(mapping) if keep_non_playback else {}
+    if as_of_dt is not None and not _is_playback_profile_available_as_of(
+        mapping, as_of_dt, require_provenance=require_provenance
+    ):
+        return _strip_rejected_playback_fields(mapping) if keep_non_playback else {}
     return dict(mapping)
 
 
@@ -3218,7 +3240,11 @@ def _compute_scarcity_and_playback_stats(
         hist_ctx, as_of_dt, decision_ts_invalid=decision_ts_invalid, keep_non_playback=True
     )
     eff_pb = _filter_playback_mapping_as_of(
-        playback_ctx, as_of_dt, decision_ts_invalid=decision_ts_invalid, keep_non_playback=False
+        playback_ctx,
+        as_of_dt,
+        decision_ts_invalid=decision_ts_invalid,
+        keep_non_playback=False,
+        require_provenance=True,
     )
     pb = dict(eff_hist) | dict(eff_pb)
     n_ign = _first_int(pb, "n_ignition_events", "early_extreme_volume_events", "ignition_events")
@@ -3307,7 +3333,9 @@ def _compute_scarcity_and_playback_stats(
     if shrunk_rec is None:
         shrunk_rec = w_rec * rec_val + (1.0 - w_rec) * 0.50
 
-    explicit_tier = str(pb.get("scarcity_tier") or row.get("scarcity_tier") or "").strip().upper()
+    explicit_tier = (
+        str(pb.get("scarcity_tier") or eff_row.get("scarcity_tier") or "").strip().upper()
+    )
     if explicit_tier in {"RICH", "MID", "SCARCE", "ULTRA_SCARCE"}:
         scarcity_tier = explicit_tier
     elif pb_events_n < 3 or iv_val < 2:
@@ -3418,6 +3446,7 @@ def _is_playback_profile_available_as_of(
     as_of_dt: datetime,
     *,
     manifest_close_dt: datetime | None = None,
+    require_provenance: bool = False,
 ) -> bool:
     """Verify causal availability of a playback profile at ``as_of_dt`` (no lookahead)."""
     has_explicit_close = manifest_close_dt is not None
@@ -3442,12 +3471,18 @@ def _is_playback_profile_available_as_of(
     ).strip()
     if wall_raw and not (_ISO_DATE_RE.match(wall_raw) and wall_raw <= PREWALL_PIT_WALL_DATE):
         return False
-    return not (
+    # During pre-wall replay (<= PREWALL_PIT_WALL_DATE), require explicit tz-aware UTC bar-close
+    # provenance <= as_of_dt so unprovenanced profiles can NEVER leak future intraday events.
+    if as_of_dt.date().isoformat() <= PREWALL_PIT_WALL_DATE and not has_explicit_close:
+        return False
+    if (
         wall_raw
         and _ISO_DATE_RE.match(wall_raw)
         and as_of_dt.date().isoformat() <= wall_raw
         and not has_explicit_close
-    )
+    ):
+        return False
+    return not (require_provenance and not has_explicit_close and not wall_raw)
 
 
 def _load_persymbol_mtf_playback_lookup(
@@ -8402,6 +8437,7 @@ def build_grand_market_ranking(
             as_of_dt,
             decision_ts_invalid=decision_ts_invalid,
             keep_non_playback=False,
+            require_provenance=True,
         )
         row_for_playback = _filter_playback_mapping_as_of(
             row,
@@ -8411,7 +8447,7 @@ def build_grand_market_ranking(
         )
         mtf_sum = dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
         hist_tier = str(
-            row.get("historical_edge_tier")
+            row_for_playback.get("historical_edge_tier")
             or mtf_sum.get("historical_edge_tier")
             or hist_ctx.get("historical_edge_tier")
             or "UNMAPPED"
@@ -8455,7 +8491,7 @@ def build_grand_market_ranking(
                 side=eff_side,
             )
 
-        dec_row = row | {
+        dec_row = row_for_playback | {
             "symbol": sym,
             "historical_context": hist_ctx,
             "historical_edge_tier": hist_tier,

@@ -465,18 +465,7 @@ def _extract_calibration_summary(doc: Mapping[str, Any] | None) -> dict[str, Any
     )
     per_sym = doc.get("per_symbol_min_trailing_pct")
     calibrated_symbols_count = len(per_sym) if isinstance(per_sym, Mapping) else 0
-    trials: int | None = None
-    for candidate in (
-        optuna_doc.get("complete_trials"),
-        optuna_doc.get("trials_completed"),
-        optuna_doc.get("n_trials"),
-        optuna_doc.get("trials_total"),
-        doc.get("optuna_trials"),
-    ):
-        parsed = _opt_nonneg_int(candidate)
-        if parsed is not None:
-            trials = parsed
-            break
+    trials = _extract_verified_complete_trial_count(optuna_doc)
     return {
         "present": True,
         "schema_version": doc.get("schema_version"),
@@ -494,6 +483,45 @@ def _extract_calibration_summary(doc: Mapping[str, Any] | None) -> dict[str, Any
         "trials_completed": trials,
         "mlflow_run_id": mlflow_doc.get("run_id") or doc.get("mlflow_run_id"),
     }
+
+
+def _read_bytes_optional(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes() if path.is_file() else None
+    except OSError:
+        return None
+
+
+def _compute_stage1_verified_delta(
+    *,
+    stage_status: str,
+    pre_bytes: bytes | None,
+    post_bytes: bytes | None,
+    pre_doc: Mapping[str, Any] | None,
+    post_doc: Mapping[str, Any] | None,
+) -> int | None:
+    """Return verified current-run Stage-1 COMPLETE trial delta (never a static snapshot)."""
+    if stage_status != "ok":
+        return None
+    post_optuna = _as_dict(post_doc.get("optuna")) if isinstance(post_doc, Mapping) else {}
+    has_sqlite = _resolve_optuna_sqlite_path(post_optuna) is not None
+    if post_bytes is None or post_bytes == pre_bytes:
+        # Static / unchanged manifest: never credit snapshot trials. When a local SQLite DB is
+        # present, leave None so SQLite COMPLETE ID dedup computes the exact DB delta.
+        return None if has_sqlite else 0
+    for key in ("complete_trials_this_run", "trials_completed_this_run"):
+        if key in post_optuna:
+            explicit = _opt_nonneg_int(post_optuna.get(key))
+            if explicit is not None:
+                return explicit
+    post_verified = _extract_verified_complete_trial_count(post_optuna)
+    if post_verified is None:
+        return 0
+    pre_optuna = _as_dict(pre_doc.get("optuna")) if isinstance(pre_doc, Mapping) else {}
+    pre_verified = _extract_verified_complete_trial_count(pre_optuna)
+    if pre_verified is not None:
+        return max(0, post_verified - pre_verified)
+    return post_verified
 
 
 def _run_stage_1_calibration(
@@ -568,16 +596,37 @@ def _run_stage_1_calibration(
         }
 
     stage_started_utc = _utc_now().isoformat()
+    hist_pre_bytes = _read_bytes_optional(hist_path)
+    prewall_pre_bytes = _read_bytes_optional(prewall_path)
+    hist_pre_doc = hist_doc
+    prewall_pre_doc = prewall_doc
     res = _run_stage_subprocess(cmd, cwd=repo_root, timeout_secs=timeout_secs, extra_env=extra_env)
     res["started_at_utc"] = stage_started_utc
+    hist_post_bytes = _read_bytes_optional(hist_path)
+    prewall_post_bytes = _read_bytes_optional(prewall_path)
     hist_doc = _read_json_optional(hist_path)
     prewall_doc = _read_json_optional(prewall_path)
     res["historical_calibration"] = _extract_calibration_summary(hist_doc)
     res["prewall_calibration"] = _extract_calibration_summary(prewall_doc)
     res["manifest_present"] = bool(hist_doc is not None or prewall_doc is not None)
-    hist_tc = res["historical_calibration"].get("trials_completed")
-    prewall_tc = res["prewall_calibration"].get("trials_completed")
-    res["trials_completed"] = hist_tc if hist_tc is not None else prewall_tc
+    if hist_doc is not None:
+        res["trials_completed"] = _compute_stage1_verified_delta(
+            stage_status=str(res.get("status") or ""),
+            pre_bytes=hist_pre_bytes,
+            post_bytes=hist_post_bytes,
+            pre_doc=hist_pre_doc,
+            post_doc=hist_doc,
+        )
+    elif prewall_doc is not None:
+        res["trials_completed"] = _compute_stage1_verified_delta(
+            stage_status=str(res.get("status") or ""),
+            pre_bytes=prewall_pre_bytes,
+            post_bytes=prewall_post_bytes,
+            pre_doc=prewall_pre_doc,
+            post_doc=prewall_doc,
+        )
+    else:
+        res["trials_completed"] = 0 if str(res.get("status") or "") == "ok" else None
     return res
 
 
@@ -1385,27 +1434,52 @@ def _sanitize_storage_locator(raw: Any) -> str:
     tok = str(raw or "").strip()
     if not tok or "://" not in tok:
         return tok
-    parts = urllib.parse.urlsplit(tok)
-    if (
-        parts.username is None
-        and parts.password is None
-        and "@" not in parts.netloc
-        and not parts.query
-        and not parts.fragment
-    ):
-        return tok
-    host = parts.hostname or ""
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    netloc = f"{host}:{parts.port}" if parts.port is not None else host
-    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    try:
+        parts = urllib.parse.urlsplit(tok)
+        if (
+            parts.username is None
+            and parts.password is None
+            and "@" not in parts.netloc
+            and not parts.query
+            and not parts.fragment
+        ):
+            return tok
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parts.port}" if parts.port is not None else host
+        return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except ValueError:
+        scheme, rest = tok.split("://", 1)
+        rest = rest.split("?", 1)[0].split("#", 1)[0]
+        if "/" in rest:
+            authority, path_tail = rest.split("/", 1)
+            path = f"/{path_tail}"
+        else:
+            authority, path = rest, ""
+        if "@" in authority:
+            authority = authority.rsplit("@", 1)[1]
+        return f"{scheme}://{authority}{path}"
+
+
+def _split_study_key(raw_key: str) -> tuple[str, str | None]:
+    """Split ``<storage>::<study_name>`` safely without breaking IPv6 ``[::]`` host literals."""
+    idx = raw_key.rfind("::")
+    if idx < 0:
+        return raw_key, None
+    storage_part = raw_key[:idx]
+    study_part = raw_key[idx + 2 :]
+    if "[" in storage_part and "]" not in storage_part and "]" in study_part:
+        return raw_key, None
+    return storage_part, study_part
 
 
 def _sanitize_study_key(raw_key: str) -> str:
-    if "::" in raw_key:
-        storage_part, study_part = raw_key.split("::", 1)
-        return f"{_sanitize_storage_locator(storage_part)}::{study_part}"
-    return _sanitize_storage_locator(raw_key)
+    storage_part, study_part = _split_study_key(raw_key)
+    clean_storage = _sanitize_storage_locator(storage_part)
+    if study_part is None:
+        return clean_storage
+    return f"{clean_storage}::{study_part}"
 
 
 def _study_identity_key(optuna_doc: Mapping[str, Any], default_key: str) -> str:
@@ -1553,6 +1627,8 @@ def _extract_prewall_ledger_k(
         if val is None:
             continue
         lpath = _normalize_ledger_identity(tl_doc.get("ledger_path"))
+        if not lpath:
+            continue
         if expected_path and lpath != expected_path:
             continue
         ts = _parse_iso_utc_opt(doc.get("generated_at_utc"))
@@ -1560,19 +1636,24 @@ def _extract_prewall_ledger_k(
 
     if observations:
         if len(observations) == 1:
-            return observations[0][1], (observations[0][2] or prev_ledger_path)
-        timestamped = [obs for obs in observations if obs[0] is not None]
-        if timestamped:
-            best = max(
-                timestamped, key=lambda obs: (obs[0] or datetime.min.replace(tzinfo=UTC), obs[1])
-            )
-            return best[1], (best[2] or prev_ledger_path)
-        # Without timestamps, only combine observations that share the exact same ledger identity.
-        distinct_paths = {obs[2] for obs in observations if obs[2]}
-        if len(distinct_paths) > 1:
-            return prev_ledger_k, prev_ledger_path
-        best = max(observations, key=lambda obs: obs[1])
-        return best[1], (best[2] or prev_ledger_path)
+            chosen_path = observations[0][2]
+        else:
+            timestamped = [obs for obs in observations if obs[0] is not None]
+            if timestamped:
+                best = max(
+                    timestamped,
+                    key=lambda obs: (obs[0] or datetime.min.replace(tzinfo=UTC), obs[1]),
+                )
+                chosen_path = best[2]
+            else:
+                # Without timestamps, combine observations only when ledger identity matches.
+                distinct_paths = {obs[2] for obs in observations if obs[2]}
+                if len(distinct_paths) > 1:
+                    return prev_ledger_k, prev_ledger_path
+                chosen_path = next(iter(distinct_paths))
+        same_path_max = max(obs[1] for obs in observations if obs[2] == chosen_path)
+        final_k = max(prev_ledger_k, same_path_max) if prev_ledger_k is not None else same_path_max
+        return final_k, chosen_path
 
     if any_trial_ledger_block:
         return prev_ledger_k, prev_ledger_path
@@ -1582,7 +1663,8 @@ def _extract_prewall_ledger_k(
         for key in ("n_trials_cumulative", "cumulative_trials_total"):
             val = _opt_nonneg_int(refl_doc.get(key))
             if val is not None:
-                return val, prev_ledger_path
+                final_k = max(prev_ledger_k, val) if prev_ledger_k is not None else val
+                return final_k, prev_ledger_path
     return prev_ledger_k, prev_ledger_path
 
 
@@ -1627,11 +1709,9 @@ def _compute_compounding_totals(
     seen_by_study = _parse_seen_trial_id_map(
         prev_totals.get("optuna_seen_complete_trials_by_study")
     )
-    pre_run_seen_provided = pre_run_seen_by_study is not None
     pre_run_seen: dict[str, set[int]] = _parse_seen_trial_id_map(pre_run_seen_by_study)
     for stg in (stage_1, stage_2):
         if "pre_run_complete_trials_by_study" in stg:
-            pre_run_seen_provided = True
             for k, v in _parse_seen_trial_id_map(
                 stg.get("pre_run_complete_trials_by_study")
             ).items():
@@ -1650,7 +1730,8 @@ def _compute_compounding_totals(
     stage_2_live = stage_2.get("status") == "ok" and stage_2.get("mode") != "dry_run"
 
     # Stage 1 trial accounting (strict SQLite COMPLETE dedup when DB exists; preserves explicit 0;
-    # always records baseline IDs even when skipped so unchanged studies never double-count).
+    # requires per-study pre-run baseline before crediting rotated/unseen SQLite IDs; never credits
+    # unchanged or unverified mixed-state Stage-1 snapshots).
     s1_sqlite = _resolve_optuna_sqlite_path(cal_optuna)
     s1_study_name = str(cal_optuna.get("study_name") or "").strip() or None
     explicit_s1 = _extract_verified_run_complete_delta(stage_1, cal_optuna)
@@ -1665,9 +1746,10 @@ def _compute_compounding_totals(
         cal_trials = sum(len(ids) for ids in s1_complete_map.values())
         for skey, ids in s1_complete_map.items():
             had_prev_key = skey in seen_by_study
+            had_pre_run_key = skey in pre_run_seen
             prev_ids = seen_by_study.get(skey, set()) | pre_run_seen.get(skey, set())
             if stage_1_live and explicit_s1 != 0:
-                if had_prev_key or pre_run_seen_provided or prev_optuna_val is None:
+                if had_prev_key or had_pre_run_key or prev_optuna_val is None:
                     s1_ran_trials += len(ids - prev_ids)
                 elif explicit_s1 is not None:
                     s1_ran_trials += min(len(ids), explicit_s1)
@@ -1686,8 +1768,8 @@ def _compute_compounding_totals(
 
     # Stage 2 trial accounting (strict SQLite COMPLETE dedup by (storage, study_name, trial_id)
     # when DB exists; without a usable storage locator, ONLY counts verified COMPLETE trials;
-    # on study rotation records pre-run baseline so 1 new completion adds +1; on skipped init
-    # records baseline IDs so subsequent unchanged runs add +0).
+    # on study rotation requires a per-study pre-run baseline before crediting IDs so unseen/rotated
+    # stores record baseline (+0) rather than crediting historical IDs).
     s2_sqlite = _resolve_optuna_sqlite_path(refl_optuna)
     s2_study_name = str(refl_optuna.get("study_name") or "").strip() or None
     s2_study_key = _study_identity_key(refl_optuna, "default_stage2_study")
@@ -1707,14 +1789,15 @@ def _compute_compounding_totals(
         refl_study_trials = sum(len(ids) for ids in s2_complete_map.values())
         for skey, ids in s2_complete_map.items():
             had_prev_key = skey in seen_by_study
+            had_pre_run_key = skey in pre_run_seen
             prev_ids = seen_by_study.get(skey, set()) | pre_run_seen.get(skey, set())
             if stage_2_live and explicit_s2 != 0:
-                if had_prev_key or pre_run_seen_provided or prev_optuna_val is None:
+                if had_prev_key or had_pre_run_key or prev_optuna_val is None:
                     s2_ran_trials += len(ids - prev_ids)
                 elif explicit_s2 is not None:
                     s2_ran_trials += min(len(ids), explicit_s2)
-                # Else: rotated to an unseen study without a pre-run baseline; record ids as
-                # baseline (+0 now) so the next 1 new completion adds exactly +1.
+                # Else: rotated to an unseen study without a per-study pre-run baseline; record
+                # ids as baseline (+0 now) so the next 1 new completion adds exactly +1.
             seen_by_study[skey] = prev_ids | ids
         if stage_2_live and explicit_s2 == 0:
             s2_ran_trials = 0

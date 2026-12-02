@@ -2174,41 +2174,15 @@ def _validate_live_evidence_freshness(
     max_age_hours: int,
     future_skew_tolerance: timedelta,
 ) -> tuple[bool, str | None]:
-    """Require valid, fresh UTC timestamps on live_promotion_live_evidence.json.
+    """Delegate live-evidence freshness validation to canonical ``tier0_sota.live.merit`` helper."""
+    from tier0_sota.live import merit
 
-    Authoritative observation keys (``as_of_utc``, ``observed_at_utc``, ``evidence_as_of_utc``,
-    ``observed_at``) are validated before metadata keys (``generated_at_utc``, ``updated_at``),
-    and EVERY present timestamp key must be valid, timezone-aware, not future-skewed, and within
-    ``max_age_hours`` so a fresh ``generated_at_utc`` can NEVER rescue a stale observation.
-    """
-    if live_ev is None:
-        return False, "LIVE_EVIDENCE_MISSING"
-    present_keys = [key for key in _LIVE_EVIDENCE_TS_KEYS if key in live_ev]
-    if not present_keys:
-        return False, "LIVE_EVIDENCE_TIMESTAMP_MISSING"
-    valid_count = 0
-    max_age = timedelta(hours=max(1, int(max_age_hours)))
-    for key in present_keys:
-        raw_ts = live_ev.get(key)
-        if raw_ts is None:
-            return False, "LIVE_EVIDENCE_TIMESTAMP_INVALID"
-        if not isinstance(raw_ts, str) or not raw_ts.strip():
-            return False, "LIVE_EVIDENCE_TIMESTAMP_INVALID"
-        try:
-            parsed = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
-        except ValueError:
-            return False, "LIVE_EVIDENCE_TIMESTAMP_INVALID"
-        if parsed.tzinfo is None or parsed.utcoffset() is None:
-            return False, "LIVE_EVIDENCE_TIMESTAMP_INVALID"
-        obs_utc = parsed.astimezone(UTC)
-        if obs_utc - now_utc > future_skew_tolerance:
-            return False, "LIVE_EVIDENCE_TIMESTAMP_FUTURE"
-        if (now_utc - obs_utc) > max_age:
-            return False, "LIVE_EVIDENCE_STALE"
-        valid_count += 1
-    if valid_count == 0:
-        return False, "LIVE_EVIDENCE_TIMESTAMP_MISSING"
-    return True, None
+    return merit.validate_live_evidence_freshness(
+        live_ev,
+        now_utc=now_utc,
+        max_age_hours=max_age_hours,
+        future_skew_tolerance=future_skew_tolerance,
+    )
 
 
 def _evaluate_tier3_state_with_freshness(
@@ -2219,72 +2193,19 @@ def _evaluate_tier3_state_with_freshness(
     now_utc: datetime,
     limits: Any,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Evaluate Tier-3 promotion state with identical live-evidence freshness gating."""
+    """Evaluate Tier-3 state via canonical ``merit.evaluate_promotion_state_with_freshness``."""
     from tier0_sota.live import execution, merit
 
     live_ev = execution._read_optional_json_object(
         live_dir / execution.LIVE_PROMOTION_EVIDENCE_FILENAME
     )
-    fresh_ok, freshness_reason = _validate_live_evidence_freshness(
-        live_ev,
-        now_utc=now_utc,
-        max_age_hours=limits.evidence_max_age_hours,
-        future_skew_tolerance=merit._FUTURE_SKEW_TOLERANCE,
-    )
-    fresh_record = merit.compute_live_promotion_merit(
+    return merit.evaluate_promotion_state_with_freshness(
         shared_dir,
-        now_utc=now_utc,
-        thresholds=limits,
         prior_state=prior_state,
-    )
-    if fresh_ok:
-        next_state = merit.next_promotion_state(
-            prior_state,
-            fresh_record,
-            live_evidence=live_ev,
-            now_utc=now_utc,
-            thresholds=limits,
-        )
-        return next_state, fresh_record
-
-    # Stale/unattributed live evidence must NEVER authorize PAPER->PROMOTED or capital-step
-    # advancement, while still allowing active decay faults on already-PROMOTED legs to trigger
-    # immediate demotion.
-    next_state = merit.next_promotion_state(
-        prior_state,
-        fresh_record,
-        live_evidence=None,
+        live_evidence=live_ev,
         now_utc=now_utc,
         thresholds=limits,
     )
-    if live_ev is not None and freshness_reason is not None:
-        candidate_with_ev = merit.next_promotion_state(
-            prior_state,
-            fresh_record,
-            live_evidence=live_ev,
-            now_utc=now_utc,
-            thresholds=limits,
-        )
-        prior_legs_map = prior_state.get("legs") if isinstance(prior_state, Mapping) else None
-        for leg in merit.LEGS:
-            prior_leg_entry = (
-                prior_legs_map.get(leg) if isinstance(prior_legs_map, Mapping) else None
-            )
-            cand_leg = candidate_with_ev["legs"][leg]
-            if (
-                isinstance(prior_leg_entry, Mapping)
-                and prior_leg_entry.get("status") == "PROMOTED"
-                and cand_leg.get("status") == "DEMOTED"
-            ):
-                next_state["legs"][leg] = cand_leg
-            else:
-                holds = list(next_state["legs"][leg].get("hold_reasons") or [])
-                holds = [freshness_reason if h == "LIVE_EVIDENCE_MISSING" else h for h in holds]
-                if freshness_reason not in holds:
-                    holds.append(freshness_reason)
-                next_state["legs"][leg]["hold_reasons"] = list(dict.fromkeys(holds))
-                next_state["legs"][leg]["live_entry_eligible"] = False
-    return next_state, fresh_record
 
 
 def _preserve_maintenance_demotion_latches(

@@ -49,6 +49,7 @@ Evidence read from ``evidence_dir`` (the paper manifest directory):
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import math
@@ -81,13 +82,16 @@ __all__ = [
     "CapitalStep",
     "LivePromotionThresholds",
     "compute_live_promotion_merit",
+    "evaluate_promotion_state_with_freshness",
     "exclusive_file_lock",
     "initial_promotion_state",
     "leg_has_merit",
     "leg_of_entry",
     "live_entry_leg_merit",
+    "merge_leg_demotion_state",
     "next_promotion_state",
     "persist_promotion_state_locked",
+    "validate_live_evidence_freshness",
 ]
 
 LIVE_PROMOTION_MERIT_SCHEMA: Final = "tier0.live-promotion-merit.v1"
@@ -2574,6 +2578,230 @@ def exclusive_file_lock(
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
         with contextlib.suppress(OSError):
             os.close(fd)
+
+
+_LIVE_EVIDENCE_OBSERVATION_TS_KEYS: Final[tuple[str, ...]] = (
+    "as_of_utc",
+    "observed_at_utc",
+    "evidence_as_of_utc",
+    "observed_at",
+)
+_LIVE_EVIDENCE_METADATA_TS_KEYS: Final[tuple[str, ...]] = (
+    "generated_at_utc",
+    "updated_at",
+)
+_LIVE_EVIDENCE_TS_KEYS: Final[tuple[str, ...]] = (
+    *_LIVE_EVIDENCE_OBSERVATION_TS_KEYS,
+    *_LIVE_EVIDENCE_METADATA_TS_KEYS,
+)
+
+
+def validate_live_evidence_freshness(
+    live_ev: Mapping[str, Any] | None,
+    *,
+    now_utc: datetime,
+    max_age_hours: int,
+    future_skew_tolerance: timedelta = _FUTURE_SKEW_TOLERANCE,
+) -> tuple[bool, str | None]:
+    """Require valid, fresh UTC timestamps on ``live_promotion_live_evidence.json``.
+
+    Authoritative observation keys (``as_of_utc``, ``observed_at_utc``, ``evidence_as_of_utc``,
+    ``observed_at``) are validated before metadata keys (``generated_at_utc``, ``updated_at``),
+    and EVERY present timestamp key must be valid, timezone-aware, not future-skewed, and within
+    ``max_age_hours`` so a fresh ``generated_at_utc`` can NEVER rescue a stale observation.
+    """
+    now = _aware_utc(now_utc)
+    if now is None:
+        raise ValueError("now_utc must be a timezone-aware datetime")
+    if live_ev is None:
+        return False, "LIVE_EVIDENCE_MISSING"
+    present_keys = [key for key in _LIVE_EVIDENCE_TS_KEYS if key in live_ev]
+    if not present_keys:
+        return False, "LIVE_EVIDENCE_TIMESTAMP_MISSING"
+    valid_count = 0
+    max_age = timedelta(hours=max(1, int(max_age_hours)))
+    for key in present_keys:
+        raw_ts = live_ev.get(key)
+        if raw_ts is None or not isinstance(raw_ts, str) or not raw_ts.strip():
+            return False, "LIVE_EVIDENCE_TIMESTAMP_INVALID"
+        try:
+            parsed = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return False, "LIVE_EVIDENCE_TIMESTAMP_INVALID"
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return False, "LIVE_EVIDENCE_TIMESTAMP_INVALID"
+        obs_utc = parsed.astimezone(UTC)
+        if obs_utc - now > future_skew_tolerance:
+            return False, "LIVE_EVIDENCE_TIMESTAMP_FUTURE"
+        if (now - obs_utc) > max_age:
+            return False, "LIVE_EVIDENCE_STALE"
+        valid_count += 1
+    if valid_count == 0:
+        return False, "LIVE_EVIDENCE_TIMESTAMP_MISSING"
+    return True, None
+
+
+def evaluate_promotion_state_with_freshness(
+    evidence_dir: Path,
+    *,
+    prior_state: Mapping[str, Any] | None,
+    live_evidence: Mapping[str, Any] | None,
+    now_utc: datetime,
+    thresholds: LivePromotionThresholds | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Canonical Tier-3 promotion-state + merit evaluation with live-evidence freshness gating.
+
+    Shared across operator refresh, read-only status, and live execution so stale or unattributed
+    ``live_promotion_live_evidence.json`` NEVER grants ``PROMOTED`` or Key A while active decay
+    faults on already-``PROMOTED`` legs still demote immediately.
+    """
+    now = _aware_utc(now_utc)
+    if now is None:
+        raise ValueError("now_utc must be a timezone-aware datetime")
+    limits = _configured(thresholds)
+    if limits is None:
+        raise TypeError("thresholds must be a LivePromotionThresholds or None")
+
+    fresh_ok, freshness_reason = validate_live_evidence_freshness(
+        live_evidence,
+        now_utc=now,
+        max_age_hours=limits.evidence_max_age_hours,
+        future_skew_tolerance=_FUTURE_SKEW_TOLERANCE,
+    )
+    record = compute_live_promotion_merit(
+        evidence_dir,
+        now_utc=now,
+        thresholds=limits,
+        prior_state=prior_state,
+    )
+    if fresh_ok:
+        next_state = next_promotion_state(
+            prior_state,
+            record,
+            live_evidence=live_evidence,
+            now_utc=now,
+            thresholds=limits,
+        )
+        return next_state, record
+
+    next_state = next_promotion_state(
+        prior_state,
+        record,
+        live_evidence=None,
+        now_utc=now,
+        thresholds=limits,
+    )
+    if live_evidence is not None and freshness_reason is not None:
+        candidate_with_ev = next_promotion_state(
+            prior_state,
+            record,
+            live_evidence=live_evidence,
+            now_utc=now,
+            thresholds=limits,
+        )
+        prior_legs_map = prior_state.get("legs") if isinstance(prior_state, Mapping) else None
+        for leg in LEGS:
+            prior_leg_entry = (
+                prior_legs_map.get(leg) if isinstance(prior_legs_map, Mapping) else None
+            )
+            cand_leg = candidate_with_ev["legs"][leg]
+            if (
+                isinstance(prior_leg_entry, Mapping)
+                and prior_leg_entry.get("status") == "PROMOTED"
+                and cand_leg.get("status") == "DEMOTED"
+            ):
+                next_state["legs"][leg] = cand_leg
+            else:
+                holds = list(next_state["legs"][leg].get("hold_reasons") or [])
+                holds = [freshness_reason if h == "LIVE_EVIDENCE_MISSING" else h for h in holds]
+                if freshness_reason not in holds:
+                    holds.append(freshness_reason)
+                next_state["legs"][leg]["hold_reasons"] = list(dict.fromkeys(holds))
+                next_state["legs"][leg]["live_entry_eligible"] = False
+    return next_state, record
+
+
+def merge_leg_demotion_state(
+    current_disk: Mapping[str, Any] | None,
+    reevaluated_state: Mapping[str, Any],
+    *,
+    fallback_demoted_state: Mapping[str, Any],
+    target_leg: str,
+    now_utc: datetime,
+) -> dict[str, Any]:
+    """Apply a target leg's demotion onto ``current_disk`` without erasing sibling leg latches.
+
+    Intended to execute strictly inside ``persist_promotion_state_locked`` so concurrent writers
+    on ``LONG`` and ``SHORT`` never overwrite each other's committed ``DEMOTED, latched=True``.
+    """
+    now = _aware_utc(now_utc)
+    if now is None:
+        raise ValueError("now_utc must be a timezone-aware datetime")
+
+    merged = copy.deepcopy(dict(reevaluated_state))
+    merged_legs = merged.setdefault("legs", {})
+    if not isinstance(merged_legs, dict):
+        merged_legs = {}
+        merged["legs"] = merged_legs
+
+    reeval_target = (
+        reevaluated_state.get("legs", {}).get(target_leg)
+        if isinstance(reevaluated_state.get("legs"), Mapping)
+        else None
+    )
+    fallback_target = (
+        fallback_demoted_state.get("legs", {}).get(target_leg)
+        if isinstance(fallback_demoted_state.get("legs"), Mapping)
+        else None
+    )
+    if (
+        isinstance(reeval_target, Mapping)
+        and reeval_target.get("status") == "DEMOTED"
+        and reeval_target.get("latched") is True
+    ):
+        merged_legs[target_leg] = copy.deepcopy(dict(reeval_target))
+    elif isinstance(fallback_target, Mapping):
+        merged_legs[target_leg] = copy.deepcopy(dict(fallback_target))
+
+    disk_legs = current_disk.get("legs") if isinstance(current_disk, Mapping) else None
+    for other_leg in LEGS:
+        if other_leg == target_leg:
+            continue
+        disk_other = disk_legs.get(other_leg) if isinstance(disk_legs, Mapping) else None
+        reeval_other = merged_legs.get(other_leg)
+        if isinstance(disk_other, Mapping):
+            disk_status = str(disk_other.get("status") or "").strip().upper()
+            disk_latched = disk_other.get("latched") is True
+            if disk_status == "DEMOTED" or disk_latched:
+                if (
+                    disk_status == "DEMOTED"
+                    and disk_latched
+                    and disk_other.get("live_entry_eligible") is False
+                ):
+                    merged_legs[other_leg] = copy.deepcopy(dict(disk_other))
+                else:
+                    preserved = copy.deepcopy(dict(disk_other))
+                    preserved["status"] = "DEMOTED"
+                    preserved["latched"] = True
+                    preserved["live_entry_eligible"] = False
+                    if _parse_utc(preserved.get("demoted_at")) is None:
+                        preserved["demoted_at"] = _iso(now)
+                    if not isinstance(preserved.get("demotion_reasons"), list) or not preserved.get(
+                        "demotion_reasons"
+                    ):
+                        preserved["demotion_reasons"] = ["DEMOTION_LATCHED"]
+                    preserved["capital_step"] = CAPITAL_LADDER[0].model_dump(mode="json")
+                    merged_legs[other_leg] = preserved
+                continue
+        if (
+            isinstance(reeval_other, Mapping)
+            and reeval_other.get("status") == "DEMOTED"
+            and reeval_other.get("latched") is True
+        ):
+            merged_legs[other_leg] = copy.deepcopy(dict(reeval_other))
+        elif isinstance(disk_other, Mapping):
+            merged_legs[other_leg] = copy.deepcopy(dict(disk_other))
+    return merged
 
 
 def persist_promotion_state_locked(

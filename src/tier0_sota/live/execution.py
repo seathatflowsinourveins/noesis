@@ -7148,11 +7148,12 @@ def evaluate_live_tier3_leg_merit(
     live_ev_path = live_manifest_dir / LIVE_PROMOTION_EVIDENCE_FILENAME
     prior_state = _read_optional_json_object(state_path)
     live_evidence = _read_optional_json_object(live_ev_path)
-    record = live_merit.compute_live_promotion_merit(
-        evidence_dir, now_utc=now, thresholds=thresholds, prior_state=prior_state
-    )
-    next_state = live_merit.next_promotion_state(
-        prior_state, record, live_evidence=live_evidence, now_utc=now, thresholds=thresholds
+    next_state, record = live_merit.evaluate_promotion_state_with_freshness(
+        evidence_dir,
+        prior_state=prior_state,
+        live_evidence=live_evidence,
+        now_utc=now,
+        thresholds=thresholds,
     )
     has_merit = live_merit.live_entry_leg_merit(
         next_state, record, leg, now_utc=now, thresholds=thresholds
@@ -7185,20 +7186,21 @@ def evaluate_live_tier3_leg_merit(
                     return None
                 if current_disk == prior_state:
                     return next_state
-                cur_record = live_merit.compute_live_promotion_merit(
-                    evidence_dir, now_utc=now, thresholds=thresholds, prior_state=current_disk
-                )
                 cur_live_ev = _read_optional_json_object(live_ev_path)
-                cur_next = live_merit.next_promotion_state(
-                    current_disk,
-                    cur_record,
+                cur_next, _ = live_merit.evaluate_promotion_state_with_freshness(
+                    evidence_dir,
+                    prior_state=current_disk,
                     live_evidence=cur_live_ev,
                     now_utc=now,
                     thresholds=thresholds,
                 )
-                if cur_next.get("legs", {}).get(leg, {}).get("status") == "DEMOTED":
-                    return cur_next
-                return next_state
+                return live_merit.merge_leg_demotion_state(
+                    current_disk,
+                    cur_next,
+                    fallback_demoted_state=next_state,
+                    target_leg=leg,
+                    now_utc=now,
+                )
 
             persisted = live_merit.persist_promotion_state_locked(
                 state_path, _write_demotion_locked

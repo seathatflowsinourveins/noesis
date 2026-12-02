@@ -383,13 +383,33 @@ def _parse_utc_ts(raw: Any) -> datetime | None:
     return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
+def _parse_aware_utc_ts(raw: Any) -> datetime | None:
+    """Parse strictly tz-aware ISO-8601 text or datetime into UTC; naive values return None."""
+    if isinstance(raw, datetime):
+        if raw.tzinfo is None or raw.utcoffset() is None:
+            return None
+        return raw.astimezone(UTC)
+    if not isinstance(raw, str):
+        return None
+    tok = raw.strip()
+    if not tok:
+        return None
+    try:
+        dt = datetime.fromisoformat(tok.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(UTC)
+
+
 def _doc_is_as_of_eligible(
     doc: Mapping[str, Any],
     as_of_ts: datetime,
     *,
     require_ts: bool,
 ) -> bool:
-    """Verify a summary/fallback document has valid timestamps not exceeding ``as_of_ts``."""
+    """Verify a summary/fallback document has valid tz-aware UTC timestamps <= ``as_of_ts``."""
     found_any = False
     for key in _PERF_DOC_TS_KEYS:
         if key not in doc:
@@ -400,7 +420,7 @@ def _doc_is_as_of_eligible(
                 return False
             continue
         found_any = True
-        parsed = _parse_utc_ts(raw_val)
+        parsed = _parse_aware_utc_ts(raw_val)
         if parsed is None or parsed > as_of_ts:
             return False
     return found_any if require_ts else True
@@ -689,7 +709,7 @@ def _collect_attribution_inputs(
     *,
     live_manifest_dir: Path | None = None,
     as_of_ts: datetime | None = None,
-    require_perf_doc_ts: bool = False,
+    require_perf_doc_ts: bool = True,
 ) -> tuple[
     dict[tuple[str, str], dict[str, Any]],
     dict[str, dict[str, Any]],
@@ -912,6 +932,8 @@ def _build_side_scoped_counterfactual_records(
 def _compute_counterfactual_from_records(
     records: Sequence[tuple[str, str, str | None, dict[str, Any]]],
     policy: Mapping[str, Any],
+    *,
+    allow_legacy_status_only: bool = True,
 ) -> CounterfactualImpactV1:
     b_pnl = Decimal("0")
     f_pnl = Decimal("0")
@@ -947,7 +969,12 @@ def _compute_counterfactual_from_records(
         b_gl += gl
 
         gate = evaluate_symbol_feedback_gate(
-            None, sym, lane_account=acct, side=side, policy_override=policy
+            None,
+            sym,
+            lane_account=acct,
+            side=side,
+            policy_override=policy,
+            _allow_legacy_status_only=allow_legacy_status_only,
         )
         if not gate["allowed"]:
             blocked_pairs.add((acct, sym))
@@ -1013,9 +1040,7 @@ def build_compounding_feedback_policy(
         paper_fills_by_sym,
         live_fills_by_sym,
         all_fills_by_sym,
-    ) = _collect_attribution_inputs(
-        m_dir, as_of_ts=as_of_ts, require_perf_doc_ts=now_utc is not None
-    )
+    ) = _collect_attribution_inputs(m_dir, as_of_ts=as_of_ts, require_perf_doc_ts=True)
 
     all_symbols = sorted(
         {sym for _, sym in lane_sym_records} | set(live_sym_records) | set(all_fills_by_sym)
@@ -1386,7 +1411,11 @@ def load_compounding_feedback_policy(manifest_dir: Path | None) -> dict[str, Any
     if manifest_dir is None:
         return None
     path = Path(manifest_dir) / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
-    resolved = path.resolve()
+    try:
+        resolved = path.resolve()
+    except OSError:
+        _POLICY_MTIME_CACHE.pop(Path(os.path.abspath(path)), None)
+        return None
     cached = _POLICY_MTIME_CACHE.get(resolved)
     st: os.stat_result | None = None
     # A policy this process has already loaded can only be absent for the instant its writer
@@ -1424,8 +1453,7 @@ def load_compounding_feedback_policy(manifest_dir: Path | None) -> dict[str, Any
     if raw.get("schema_version") != COMPOUNDING_FEEDBACK_SCHEMA:
         _POLICY_MTIME_CACHE.pop(resolved, None)
         return None
-    raw_rules = raw.get("symbol_rules")
-    if raw_rules is not None and not isinstance(raw_rules, Mapping):
+    if "symbol_rules" in raw and not isinstance(raw.get("symbol_rules"), Mapping):
         _POLICY_MTIME_CACHE.pop(resolved, None)
         return None
     _POLICY_MTIME_CACHE[resolved] = (sig, raw)
@@ -1454,6 +1482,7 @@ def evaluate_symbol_feedback_gate(
     lane_account: str | None = None,
     side: str | None = None,
     policy_override: Mapping[str, Any] | None = None,
+    _allow_legacy_status_only: bool = False,
 ) -> dict[str, Any]:
     """Evaluate per-symbol (and optional per-lane / per-side) feedback gate fail-safe."""
     policy: Mapping[str, Any] | None = (
@@ -1462,15 +1491,17 @@ def evaluate_symbol_feedback_gate(
         else load_compounding_feedback_policy(manifest_dir)
     )
     if policy is None:
-        if (
-            policy_override is None
-            and manifest_dir is not None
-            and (
-                (path := Path(manifest_dir) / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).exists()
-                or path.is_symlink()
-            )
-        ):
-            return _corrupt_policy_gate()
+        if policy_override is None and manifest_dir is not None:
+            path = Path(manifest_dir) / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
+            try:
+                os.lstat(path)
+                path_present = True
+            except FileNotFoundError:
+                path_present = False
+            except OSError:
+                return _corrupt_policy_gate()
+            if path_present:
+                return _corrupt_policy_gate()
         return {
             "allowed": True,
             "status": "NEUTRAL",
@@ -1487,8 +1518,7 @@ def evaluate_symbol_feedback_gate(
         return _corrupt_policy_gate()
 
     sym = str(symbol or "").strip().upper()
-    rules = policy.get("symbol_rules")
-    if rules is None:
+    if "symbol_rules" not in policy:
         return {
             "allowed": True,
             "status": "NEUTRAL",
@@ -1498,6 +1528,7 @@ def evaluate_symbol_feedback_gate(
             "reasons": [],
             "policy_present": True,
         }
+    rules = policy.get("symbol_rules")
     if not isinstance(rules, Mapping):
         return _corrupt_policy_gate(
             disarm_reason="FEEDBACK_POLICY_CORRUPT_OR_SCHEMA_MISMATCH",
@@ -1532,19 +1563,6 @@ def evaluate_symbol_feedback_gate(
     else:
         base_reasons = []
 
-    if "notional_multiplier" not in rule:
-        return _corrupt_policy_gate(
-            disarm_reason=f"FEEDBACK_INVALID_NOTIONAL_MULTIPLIER:{sym}",
-            reasons=[*base_reasons, "MISSING_NOTIONAL_MULTIPLIER"],
-        )
-    raw_mult = rule["notional_multiplier"]
-    parsed_mult = _safe_opt_float(raw_mult)
-    if raw_mult is None or isinstance(raw_mult, bool) or parsed_mult is None or parsed_mult > 1.0:
-        return _corrupt_policy_gate(
-            disarm_reason=f"FEEDBACK_INVALID_NOTIONAL_MULTIPLIER:{sym}",
-            reasons=[*base_reasons, "INVALID_NOTIONAL_MULTIPLIER"],
-        )
-
     if "status" in rule:
         raw_status = rule["status"]
         if isinstance(raw_status, str):
@@ -1561,6 +1579,33 @@ def evaluate_symbol_feedback_gate(
             )
     else:
         status = "NEUTRAL"
+
+    if "notional_multiplier" not in rule:
+        if _allow_legacy_status_only and policy_override is not None:
+            if status == "STEPPED_DOWN":
+                parsed_mult: float | None = 0.35
+            elif status == "QUARANTINED":
+                parsed_mult = 0.0
+            else:
+                parsed_mult = 1.0
+        else:
+            return _corrupt_policy_gate(
+                disarm_reason=f"FEEDBACK_INVALID_NOTIONAL_MULTIPLIER:{sym}",
+                reasons=[*base_reasons, "MISSING_NOTIONAL_MULTIPLIER"],
+            )
+    else:
+        raw_mult = rule["notional_multiplier"]
+        parsed_mult = _safe_opt_float(raw_mult)
+        if (
+            raw_mult is None
+            or isinstance(raw_mult, bool)
+            or parsed_mult is None
+            or parsed_mult > 1.0
+        ):
+            return _corrupt_policy_gate(
+                disarm_reason=f"FEEDBACK_INVALID_NOTIONAL_MULTIPLIER:{sym}",
+                reasons=[*base_reasons, "INVALID_NOTIONAL_MULTIPLIER"],
+            )
 
     if "quarantine_scope" in rule:
         raw_scope = rule["quarantine_scope"]
@@ -1691,7 +1736,7 @@ def evaluate_symbol_feedback_gate(
             }
         return {
             "allowed": False,
-            "status": "QUARANTINED" if parsed_mult == 0.0 else "POLICY_CORRUPT_FAIL_CLOSED",
+            "status": "POLICY_CORRUPT_FAIL_CLOSED",
             "notional_multiplier": Decimal("0"),
             "auto_leverage_allowed": False,
             "disarm_reason": f"FEEDBACK_NOTIONAL_ZERO:{sym}",
@@ -1879,6 +1924,7 @@ def simulate_paper_counterfactual_policy(
     )
     if policy is None:
         policy = build_compounding_feedback_policy(m_dir, write_manifest=False, now_utc=as_of_ts)
+    allow_legacy_override = policy_override is not None
 
     (
         lane_sym_records,
@@ -1890,7 +1936,7 @@ def simulate_paper_counterfactual_policy(
         m_dir,
         live_manifest_dir=live_manifest_dir,
         as_of_ts=as_of_ts,
-        require_perf_doc_ts=now_utc is not None,
+        require_perf_doc_ts=True,
     )
     paper_recs, live_recs = _build_side_scoped_counterfactual_records(
         lane_sym_records,
@@ -1899,8 +1945,12 @@ def simulate_paper_counterfactual_policy(
         live_fills_by_sym,
         as_of_ts=as_of_ts,
     )
-    paper_cf = _compute_counterfactual_from_records(paper_recs, policy)
-    live_cf = _compute_counterfactual_from_records(live_recs, policy)
+    paper_cf = _compute_counterfactual_from_records(
+        paper_recs, policy, allow_legacy_status_only=allow_legacy_override
+    )
+    live_cf = _compute_counterfactual_from_records(
+        live_recs, policy, allow_legacy_status_only=allow_legacy_override
+    )
     return {
         "paper": paper_cf.model_dump(mode="json"),
         "live_1share": live_cf.model_dump(mode="json"),
