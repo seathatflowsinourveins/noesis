@@ -1053,13 +1053,24 @@ def test_same_repo_uses_requires_job_call_site_and_workflow_call_trigger(tmp_pat
     )
 
     # Callee trigger forms: str, list, and dict declaring workflow_call pass ONLY at job level.
+    from scripts.build_sota_tracking_manifest import _load_yaml12
+
+    # Ensure global PyYAML SafeLoader implicit resolvers are never mutated by _Yaml12SafeLoader.
+    assert yaml.safe_load("on: 1") == {True: 1}
+    assert _load_yaml12("on: 1") == {"on": 1}
+
     wf_dir = tmp_path / ".github" / "workflows"
     wf_dir.mkdir(parents=True)
     valid_triggers = {
         "str-bare.yml": "name: T\non: workflow_call\njobs: {}\n",
         "str-quoted.yml": 'name: T\n"on": workflow_call\njobs: {}\n',
+        "str-single-quoted.yml": "name: T\n'on': workflow_call\njobs: {}\n",
         "list-form.yml": "name: T\non: [push, workflow_call]\njobs: {}\n",
         "dict-null.yml": "name: T\non:\n  workflow_call:\njobs: {}\n",
+        "dict-empty.yml": "name: T\non:\n  workflow_call: {}\njobs: {}\n",
+        "dict-schedule-and-call.yml": (
+            "name: T\non:\n  schedule:\n    - cron: '0 0 * * *'\n  workflow_call:\njobs: {}\n"
+        ),
     }
     for name, body in valid_triggers.items():
         (wf_dir / name).write_text(body, encoding="utf-8")
@@ -1083,8 +1094,41 @@ def test_same_repo_uses_requires_job_call_site_and_workflow_call_trigger(tmp_pat
         "quoted-on-null-true-fallback.yml": (
             'name: T\n"on": null\ntrue: workflow_call\njobs: {}\n'
         ),
+        "true-key-map.yml": "name: T\ntrue:\n  workflow_call:\njobs: {}\n",
+        "title-true-key-map.yml": "name: T\nTrue:\n  workflow_call:\njobs: {}\n",
+        "upper-true-key-map.yml": "name: T\nTRUE:\n  workflow_call:\njobs: {}\n",
+        "yes-key-map.yml": "name: T\nyes:\n  workflow_call:\njobs: {}\n",
+        "title-yes-key-map.yml": "name: T\nYes:\n  workflow_call:\njobs: {}\n",
+        "y-key-map.yml": "name: T\ny:\n  workflow_call:\njobs: {}\n",
+        "upper-on-key-map.yml": "name: T\nON:\n  workflow_call:\njobs: {}\n",
+        "bool-tag-on-key.yml": 'name: T\n!!bool "on":\n  workflow_call:\njobs: {}\n',
         "int-one-not-bool-true.yml": "name: T\n1: workflow_call\njobs: {}\n",
+        "int-one-map.yml": "name: T\n1:\n  workflow_call:\njobs: {}\n",
+        "dup-on-keys.yml": "name: T\non: [push]\non: workflow_call\njobs: {}\n",
+        "dup-quoted-on-keys.yml": 'name: T\n"on": null\non: workflow_call\njobs: {}\n',
         "list-non-str.yml": "name: T\non: [123, null, {workflow_call: null}]\njobs: {}\n",
+        "list-with-int.yml": "name: T\non: [workflow_call, 123]\njobs: {}\n",
+        "list-with-bool.yml": "name: T\non: [workflow_call, true]\njobs: {}\n",
+        "list-with-null.yml": "name: T\non: [workflow_call, null]\njobs: {}\n",
+        "list-with-empty-str.yml": 'name: T\non: [workflow_call, ""]\njobs: {}\n',
+        "list-with-upper.yml": "name: T\non: [workflow_call, Push]\njobs: {}\n",
+        "dict-call-list.yml": "name: T\non:\n  workflow_call: []\njobs: {}\n",
+        "dict-call-bool.yml": "name: T\non:\n  workflow_call: true\njobs: {}\n",
+        "dict-call-str.yml": 'name: T\non:\n  workflow_call: "bad"\njobs: {}\n',
+        "dict-call-int.yml": "name: T\non:\n  workflow_call: 123\njobs: {}\n",
+        "dict-bool-key.yml": "name: T\non:\n  true: {}\n  workflow_call:\njobs: {}\n",
+        "dict-int-key.yml": "name: T\non:\n  1: {}\n  workflow_call:\njobs: {}\n",
+        "dict-null-key.yml": "name: T\non:\n  null: {}\n  workflow_call:\njobs: {}\n",
+        "dict-empty-key.yml": 'name: T\non:\n  "": {}\n  workflow_call:\njobs: {}\n',
+        "dict-other-event-list.yml": "name: T\non:\n  push: []\n  workflow_call:\njobs: {}\n",
+        "dict-schedule-empty.yml": "name: T\non:\n  schedule: []\n  workflow_call:\njobs: {}\n",
+        "dict-schedule-dict.yml": "name: T\non:\n  schedule: {}\n  workflow_call:\njobs: {}\n",
+        "dict-schedule-str-item.yml": (
+            'name: T\non:\n  schedule:\n    - "0 0 * * *"\n  workflow_call:\njobs: {}\n'
+        ),
+        "dict-dup-call-key.yml": (
+            "name: T\non:\n  workflow_call: []\n  workflow_call: {}\njobs: {}\n"
+        ),
         "malformed.yml": "name: T\non: [unclosed\n",
         "non-mapping.yml": "- workflow_call\n",
     }

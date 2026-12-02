@@ -22,13 +22,14 @@ import subprocess
 import sys
 import tomllib
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
+from yaml.constructor import ConstructorError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -58,6 +59,66 @@ CANONICAL_REPO_MANIFESTS: tuple[str, ...] = (
 )
 
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
+_WORKFLOW_EVENT_NAME_RE = re.compile(r"[a-z][a-z0-9_]*")
+
+
+def _build_yaml12_implicit_resolvers() -> dict[str | None, list[tuple[str, re.Pattern[str]]]]:
+    """Clone PyYAML SafeLoader resolvers with YAML 1.2 Core Schema booleans only."""
+    resolvers: dict[str | None, list[tuple[str, re.Pattern[str]]]] = {
+        ch: [(tag, pattern) for tag, pattern in entries if tag != "tag:yaml.org,2002:bool"]
+        for ch, entries in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    for ch in ("t", "T", "f", "F"):
+        resolvers.setdefault(ch, []).append(("tag:yaml.org,2002:bool", _YAML12_BOOL_RE))
+    return resolvers
+
+
+class _Yaml12SafeLoader(yaml.SafeLoader):
+    """YAML 1.2 Core Schema SafeLoader: preserves unquoted ``on`` as ``str``, rejects duplicates."""
+
+    yaml_implicit_resolvers = _build_yaml12_implicit_resolvers()
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        if not isinstance(node, yaml.MappingNode):
+            raise ConstructorError(
+                None,
+                None,
+                f"expected a mapping node, but found {node.id}",
+                node.start_mark,
+            )
+        self.flatten_mapping(node)
+        mapping: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, Hashable):
+                raise ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unhashable key",
+                    key_node.start_mark,
+                )
+            if key in mapping:
+                raise ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
+def _load_yaml12(text: str) -> Any:
+    """Parse YAML safely under YAML 1.2 Core Schema rules."""
+    return yaml.load(text, Loader=_Yaml12SafeLoader)  # noqa: S506
+
+
+def _is_valid_event_name(name: object) -> bool:
+    """Return True iff ``name`` is an exact lowercase GitHub Actions event identifier."""
+    return type(name) is str and _WORKFLOW_EVENT_NAME_RE.fullmatch(name) is not None
+
+
 _SECRET_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("age_secret_key", re.compile(r"AGE-SECRET-KEY-[A-Z0-9]+")),
     ("api_sk_token", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
@@ -327,27 +388,47 @@ def _collect_workflow_uses(doc: Mapping[str, Any]) -> list[tuple[Literal["job", 
 
 
 def _workflow_has_workflow_call_trigger(wf_path: Path) -> bool:
-    """Return True iff ``wf_path`` parses as a YAML mapping declaring ``workflow_call``."""
+    """Return True iff ``wf_path`` parses as a YAML 1.2 mapping with valid ``workflow_call``."""
     try:
-        loaded = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        loaded = _load_yaml12(wf_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return False
-    if not isinstance(loaded, Mapping):
+    if type(loaded) is not dict:
         return False
-    if "on" in loaded:
-        triggers = loaded["on"]
-    else:
-        triggers = None
-        for key, value in loaded.items():
-            if key is True:
-                triggers = value
-                break
-    if isinstance(triggers, str):
+    found_on = False
+    triggers: Any = None
+    for key, value in loaded.items():
+        if type(key) is str and key == "on":
+            if found_on:
+                return False
+            found_on = True
+            triggers = value
+    if not found_on:
+        return False
+    if type(triggers) is str:
         return triggers == "workflow_call"
-    if isinstance(triggers, list):
-        return any(isinstance(item, str) and item == "workflow_call" for item in triggers)
-    if isinstance(triggers, dict):
-        return "workflow_call" in triggers
+    if type(triggers) is list:
+        return (
+            bool(triggers)
+            and all(_is_valid_event_name(item) for item in triggers)
+            and "workflow_call" in triggers
+        )
+    if type(triggers) is dict:
+        if not triggers or not all(_is_valid_event_name(key) for key in triggers):
+            return False
+        if "workflow_call" not in triggers:
+            return False
+        for event_name, event_cfg in triggers.items():
+            if event_name == "schedule":
+                if not (
+                    type(event_cfg) is list
+                    and bool(event_cfg)
+                    and all(type(entry) is dict for entry in event_cfg)
+                ):
+                    return False
+            elif event_cfg is not None and type(event_cfg) is not dict:
+                return False
+        return True
     return False
 
 
@@ -420,14 +501,17 @@ def _audit_github_automation(
             raw_text = wf_path.read_text(encoding="utf-8")
             workflow_texts[wf_path.name] = raw_text
             try:
-                loaded = yaml.safe_load(raw_text)
+                loaded = _load_yaml12(raw_text)
             except yaml.YAMLError as exc:
                 violations.append(f"invalid_workflow_yaml:{wf_path.name}:{exc}")
                 continue
             if not isinstance(loaded, dict):
                 violations.append(f"non_mapping_workflow:{wf_path.name}")
                 continue
-            raw_on = loaded.pop(True, loaded.get("on"))
+            raw_on = next(
+                (value for key, value in loaded.items() if type(key) is str and key == "on"),
+                None,
+            )
             loaded["on"] = raw_on
             workflow_docs[wf_path.name] = loaded
             triggers = _normalize_workflow_triggers(raw_on)

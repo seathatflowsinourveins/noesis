@@ -771,9 +771,22 @@ def test_workflow_unpinned_actions_allows_same_repo_refs_and_fails_closed(
             step_ref
         )
 
-    # Callee trigger variants (str, list, dict with null value -> PASS; others -> REJECTED).
+    # Callee trigger variants (YAML 1.2 exact `on` key + strict GitHub event schema).
+    assert yaml.safe_load("on: 1") == {True: 1}
+    assert track_mod._load_yaml12("on: 1") == {"on": 1}
+
     for fname, body, expected_ok in (
         ("callee-str.yml", "name: S\non: workflow_call\npermissions: {}\njobs: {}\n", True),
+        (
+            "callee-str-dbl.yml",
+            'name: SD\n"on": workflow_call\npermissions: {}\njobs: {}\n',
+            True,
+        ),
+        (
+            "callee-str-sgl.yml",
+            "name: SS\n'on': workflow_call\npermissions: {}\njobs: {}\n",
+            True,
+        ),
         (
             "callee-list.yml",
             "name: L\non: [push, workflow_call]\npermissions: {}\njobs: {}\n",
@@ -782,6 +795,17 @@ def test_workflow_unpinned_actions_allows_same_repo_refs_and_fails_closed(
         (
             "callee-dict.yml",
             "name: D\non:\n  workflow_call:\npermissions: {}\njobs: {}\n",
+            True,
+        ),
+        (
+            "callee-dict-empty.yml",
+            "name: DE\non:\n  workflow_call: {}\npermissions: {}\njobs: {}\n",
+            True,
+        ),
+        (
+            "callee-dict-schedule.yml",
+            "name: DS\non:\n  schedule:\n    - cron: '0 0 * * *'\n  workflow_call:\n"
+            "permissions: {}\njobs: {}\n",
             True,
         ),
         ("callee-push.yml", "name: P\non: [push]\npermissions: {}\njobs: {}\n", False),
@@ -794,6 +818,76 @@ def test_workflow_unpinned_actions_allows_same_repo_refs_and_fails_closed(
         (
             "callee-quoted-null.yml",
             'name: Q\n"on": null\ntrue: workflow_call\npermissions: {}\njobs: {}\n',
+            False,
+        ),
+        (
+            "callee-true-key.yml",
+            "name: TK\ntrue:\n  workflow_call:\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-yes-key.yml",
+            "name: YK\nyes:\n  workflow_call:\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-upper-on.yml",
+            "name: UO\nON:\n  workflow_call:\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-one-key.yml",
+            "name: OK\n1:\n  workflow_call:\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-bool-tag-on.yml",
+            'name: BT\n!!bool "on":\n  workflow_call:\npermissions: {}\njobs: {}\n',
+            False,
+        ),
+        (
+            "callee-list-int.yml",
+            "name: LI\non: [workflow_call, 123]\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-list-bool.yml",
+            "name: LB\non: [workflow_call, true]\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-list-null.yml",
+            "name: LN\non: [workflow_call, null]\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-list-empty-str.yml",
+            'name: LE\non: [workflow_call, ""]\npermissions: {}\njobs: {}\n',
+            False,
+        ),
+        (
+            "callee-dict-call-list.yml",
+            "name: DCL\non:\n  workflow_call: []\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-dict-call-bool.yml",
+            "name: DCB\non:\n  workflow_call: true\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-dict-call-str.yml",
+            'name: DCS\non:\n  workflow_call: "bad"\npermissions: {}\njobs: {}\n',
+            False,
+        ),
+        (
+            "callee-dict-true-key.yml",
+            "name: DTK\non:\n  true: {}\n  workflow_call:\npermissions: {}\njobs: {}\n",
+            False,
+        ),
+        (
+            "callee-dup-on.yml",
+            "name: DUP\non: [push]\non: workflow_call\npermissions: {}\njobs: {}\n",
             False,
         ),
         ("callee-bad-yaml.yml", "name: B\non: [unclosed\n", False),
@@ -1054,3 +1148,146 @@ def test_strict_cli_rejects_non_workflow_call_job_and_step_reusable_workflow(
             and all(ref in v for ref in expected_refs)
             for v in viols
         ), (case_name, viols)
+
+
+def test_strict_cli_enforces_yaml12_on_key_and_workflow_call_event_schema(
+    tmp_path: Path,
+) -> None:
+    """Offline --strict CLI rejects literal true:/malformed on: callees and accepts valid ones."""
+    repo_copy = tmp_path / "repo"
+    repo_copy.mkdir(parents=True, exist_ok=True)
+    full_baseline = True
+    try:
+        for entry in REPO_ROOT.iterdir():
+            if entry.name == ".github":
+                continue
+            (repo_copy / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+        gh_dir = repo_copy / ".github"
+        gh_dir.mkdir()
+        for entry in (REPO_ROOT / ".github").iterdir():
+            if entry.name == "workflows":
+                shutil.copytree(entry, gh_dir / "workflows")
+            else:
+                (gh_dir / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+    except OSError:
+        full_baseline = False
+        shutil.rmtree(repo_copy)
+        for rel_file in (
+            *track_mod.CANONICAL_REPO_MANIFESTS,
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".mcp.json",
+            "opencode.json",
+            "upstream-map.toml",
+            "justfile",
+            "orca.yaml",
+            "src/tier0_sota/risk.py",
+            ".claude/settings.json",
+            ".claude/mcp-lanes/research-plugins.mcp.json",
+            ".codex/config.toml",
+            ".gemini/settings.json",
+            ".pi/mcp.json",
+            ".github/rulesets/protect-main.json",
+        ):
+            dst = repo_copy / rel_file
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO_ROOT / rel_file, dst)
+        for rel_dir in (".claude/agents", ".codex/agents", ".omp/agents", ".github/workflows"):
+            shutil.copytree(REPO_ROOT / rel_dir, repo_copy / rel_dir)
+
+    wf_dir = repo_copy / ".github" / "workflows"
+    caller_path = wf_dir / "caller-fixture.yml"
+    callee_path = wf_dir / "callee-fixture.yml"
+    caller_path.write_text(
+        textwrap.dedent(
+            """\
+            name: Caller Fixture
+            on: [pull_request]
+            permissions: {}
+            jobs:
+              call_rel:
+                uses: ./.github/workflows/callee-fixture.yml
+              call_self:
+                uses: $/.github/workflows/callee-fixture.yml
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    def _run_strict() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "build_sota_tracking_manifest.py"),
+                "--repo-root",
+                str(repo_copy),
+                "--offline",
+                "--strict",
+                "--json",
+                "--output",
+                "",
+            ],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    expected_refs = (
+        "./.github/workflows/callee-fixture.yml",
+        "$/.github/workflows/callee-fixture.yml",
+    )
+
+    invalid_callees: tuple[tuple[str, str], ...] = (
+        ("literal-true-key", "name: C\ntrue:\n  workflow_call:\npermissions: {}\njobs: {}\n"),
+        ("literal-yes-key", "name: C\nyes:\n  workflow_call:\npermissions: {}\njobs: {}\n"),
+        ("literal-upper-on", "name: C\nON:\n  workflow_call:\npermissions: {}\njobs: {}\n"),
+        ("literal-int-one", "name: C\n1:\n  workflow_call:\npermissions: {}\njobs: {}\n"),
+        ("list-with-int", "name: C\non: [workflow_call, 123]\npermissions: {}\njobs: {}\n"),
+        ("list-with-bool", "name: C\non: [workflow_call, true]\npermissions: {}\njobs: {}\n"),
+        ("list-with-null", "name: C\non: [workflow_call, null]\npermissions: {}\njobs: {}\n"),
+        ("list-with-empty", 'name: C\non: [workflow_call, ""]\npermissions: {}\njobs: {}\n'),
+        ("dict-call-list", "name: C\non:\n  workflow_call: []\npermissions: {}\njobs: {}\n"),
+        ("dict-call-bool", "name: C\non:\n  workflow_call: true\npermissions: {}\njobs: {}\n"),
+        ("dict-call-str", 'name: C\non:\n  workflow_call: "bad"\npermissions: {}\njobs: {}\n'),
+        (
+            "dict-bool-key",
+            "name: C\non:\n  true: {}\n  workflow_call:\npermissions: {}\njobs: {}\n",
+        ),
+    )
+    for case_name, callee_yaml in invalid_callees:
+        callee_path.write_text(callee_yaml, encoding="utf-8")
+        proc = _run_strict()
+        assert proc.returncode == 1, (case_name, proc.stdout, proc.stderr)
+        doc = json.loads(proc.stdout)
+        assert doc["ok"] is False, case_name
+        viols = doc["sota_policy_violations"]
+        if full_baseline:
+            assert len(viols) == 1, (case_name, viols)
+        assert any(
+            v.startswith("workflow_unpinned_actions:caller-fixture.yml:")
+            and all(ref in v for ref in expected_refs)
+            for v in viols
+        ), (case_name, viols)
+
+    valid_callees: tuple[tuple[str, str], ...] = (
+        ("plain-on-str", "name: C\non: workflow_call\npermissions: {}\njobs: {}\n"),
+        ("double-quoted-on-str", 'name: C\n"on": workflow_call\npermissions: {}\njobs: {}\n'),
+        ("single-quoted-on-str", "name: C\n'on': workflow_call\npermissions: {}\njobs: {}\n"),
+        ("list-valid", "name: C\non: [push, workflow_call]\npermissions: {}\njobs: {}\n"),
+        ("dict-null", "name: C\non:\n  workflow_call:\npermissions: {}\njobs: {}\n"),
+        ("dict-empty", "name: C\non:\n  workflow_call: {}\npermissions: {}\njobs: {}\n"),
+        (
+            "dict-schedule-and-call",
+            "name: C\non:\n  schedule:\n    - cron: '0 0 * * *'\n  workflow_call:\n"
+            "permissions: {}\njobs: {}\n",
+        ),
+    )
+    if full_baseline:
+        for case_name, callee_yaml in valid_callees:
+            callee_path.write_text(callee_yaml, encoding="utf-8")
+            proc = _run_strict()
+            assert proc.returncode == 0, (case_name, proc.stdout, proc.stderr)
+            doc = json.loads(proc.stdout)
+            assert doc["ok"] is True, (case_name, doc["sota_policy_violations"])
+            assert doc["sota_policy_violations"] == [], (case_name, doc["sota_policy_violations"])
