@@ -711,3 +711,29 @@ def test_a_known_loss_never_counts_as_a_preset_winner() -> None:
     won = fitted([r | {"reversal_hit": True, "hit_1r": None} for r in turns])
     assert won.calibration_metadata is not None and won.calibration_metadata.winners == 16
 
+
+def test_the_l1_gate_replays_exactly_the_triggered_decisions() -> None:
+    base = [r for r in synthetic_events(16) if r["direction"] == "LONG" and r["session"] == "RTH"]
+    # A seventeenth decision in the same slice whose one-minute vote disagrees: no trigger.
+    idle = base[0] | {"event_id": "LONG:RTH:idle", "mtf_1m": "SHORT"}
+    rows = [*base, idle]
+    events = [dq.Event.model_validate(r) for r in rows]
+    assert [bool(dq.qualifies(e)) for e in events] == [True] * 16 + [False]
+    feeds = {}
+    for e in events:
+        t = e.signal_bar_close_ns
+        quotes = pl.DataFrame(
+            {"t_ns": [t - 1_000_000, t + 10_000_000, e.label_end_ns]}
+            | {"bp": [99.99] * 3, "ap": [100.01] * 3, "bs": [1.0] * 3, "as": [1.0] * 3}
+        )
+        trades = pl.DataFrame({"t_ns": [t + 20_000_000], "p": [99.99], "s": [20.0]})
+        feeds[e.event_id] = (quotes, trades)
+    for supplied in (feeds, {k: v for k, v in feeds.items() if k != idle["event_id"]}):
+        (part,) = dq.build(rows, source="TABLE2", l1_feeds=supplied)[0].slices
+        assert (part.samples, part.triggered) == (17, 16)
+        assert part.l1 is not None and part.l1.orders_evaluated == part.l1.passive_fills == 16
+        assert all(f.gates.hftbacktest_l1_markout for f in part.falsification)
+    # A triggered decision without its feed still closes the gate.
+    short = {k: v for k, v in feeds.items() if k != base[3]["event_id"]}
+    (part,) = dq.build(rows, source="TABLE2", l1_feeds=short)[0].slices
+    assert part.l1 is None and not any(f.gates.hftbacktest_l1_markout for f in part.falsification)

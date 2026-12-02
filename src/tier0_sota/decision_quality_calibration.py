@@ -1467,8 +1467,9 @@ def build(
     slices = []
     for key, part in sorted(groups.items()):
         sym, kind, direction, session, liq = key
-        l1 = replay_l1(part, l1_feeds) if l1_feeds is not None else None
         taken = _triggered(part)
+        # Gate 1 judges the triggered decisions, so only those are replayed against L1.
+        l1 = replay_l1(taken, l1_feeds) if l1_feeds is not None else None
         slices.append(
             Slice(
                 symbol=sym,
