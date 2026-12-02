@@ -113,6 +113,13 @@ case "$ORCA_AGENT_PERMISSION_DEFAULT" in
     ;;
 esac
 
+if [[ "$DRY_RUN" != "true" ]]; then
+  if [[ -z "$TAILSCALE_HOST" || "$TAILSCALE_HOST" == "noesis.tailnet.example" || "$TAILSCALE_HOST" == *.example ]]; then
+    echo "FAIL-CLOSED: refusing live install with placeholder tailscale host '${TAILSCALE_HOST:-unset}'; pass --tailscale-host <fqdn> or set TIER0_TAILSCALE_HOST" >&2
+    exit 2
+  fi
+fi
+
 # 1. Fail-closed check: zero forbidden live broker or CDP ports listening.
 if command -v ss >/dev/null 2>&1; then
   SS_OUT="$(ss -lntH 2>/dev/null || true)"
@@ -130,13 +137,79 @@ ORCA_SYMLINK="${TARGET_HOME}/.local/bin/orca-ide"
 # Pin ORCA_USER_DATA_PATH explicitly so headless orca-serve never inherits a stray
 # profile from an interactive shell; remote & phone clients pair strictly with orca-serve.
 ORCA_SERVE_PROFILE="${TARGET_HOME}/.config/orca"
+ORCA_PROFILE_DB="${ORCA_SERVE_PROFILE}/profiles/local-default/profile-state.db"
+ORCA_LOCK_FILE="${ORCA_SERVE_PROFILE}/orcad.lock"
 ORCA_PAIR_CMD="ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE} ${ORCA_SYMLINK} pair"
-# Native Linux ext4 worktreeBasePath on Disk-Z VHDX (ADR-0033; 15.86x faster git status vs /mnt/z 9p).
+# Native Linux ext4 worktreeBasePath + settings.workspaceDir on Disk-Z VHDX (ADR-0033; 15.86x faster git status vs /mnt/z 9p).
 WORKSPACES_ROOT="${NOESIS_WORKSPACES_ROOT:-${TIER0_WORKSPACES_DIR:-${TARGET_HOME}/workspaces}}"
 CANONICAL_PATH_PREFIX="${TARGET_HOME}/.local/share/mise/shims:${TARGET_HOME}/.local/bin:${TARGET_HOME}/.local/npm-global/bin"
 SSH_DROPIN="/etc/ssh/sshd_config.d/99-noesis-tailnet.conf"
 SSH_DIR="${TARGET_HOME}/.ssh"
 AUTH_KEYS="${SSH_DIR}/authorized_keys"
+
+build_sanitized_serve_path() {
+  local raw_path="$1"
+  local -a out=()
+  local seg=""
+  local existing=""
+  local seen=0
+
+  add_unique_seg() {
+    local candidate="${1%/}"
+    [[ -z "$candidate" ]] && return 0
+    seen=0
+    for existing in "${out[@]}"; do
+      if [[ "$existing" == "$candidate" ]]; then
+        seen=1
+        break
+      fi
+    done
+    if [[ "$seen" -eq 0 ]]; then
+      out+=("$candidate")
+    fi
+  }
+
+  add_clean_caller_seg() {
+    local candidate="${1%/}"
+    [[ -z "$candidate" ]] && return 0
+    case "$candidate" in
+      /tmp|/tmp/*|/var/tmp|/var/tmp/*|*stub-bin*|*fake-bin*|*pytest*)
+        return 0
+        ;;
+    esac
+    add_unique_seg "$candidate"
+  }
+
+  add_unique_seg "${TARGET_HOME}/.local/share/mise/shims"
+  add_unique_seg "${TARGET_HOME}/.local/bin"
+  add_unique_seg "${TARGET_HOME}/.local/npm-global/bin"
+  if [[ -d "${TARGET_HOME}/noesis/.venv/bin" ]]; then
+    add_unique_seg "${TARGET_HOME}/noesis/.venv/bin"
+  fi
+
+  local IFS=":"
+  local -a caller_parts=()
+  read -r -a caller_parts <<<"$raw_path"
+  for seg in "${caller_parts[@]}"; do
+    add_clean_caller_seg "$seg"
+  done
+
+  for seg in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+    add_unique_seg "$seg"
+  done
+
+  local joined=""
+  for seg in "${out[@]}"; do
+    if [[ -n "$joined" ]]; then
+      joined="${joined}:${seg}"
+    else
+      joined="$seg"
+    fi
+  done
+  printf '%s' "$joined"
+}
+
+SANITIZED_SERVE_PATH="$(build_sanitized_serve_path "${PATH:-}")"
 
 run_root() {
   if [[ "$(id -u)" -eq 0 ]]; then
@@ -152,6 +225,156 @@ run_as_target() {
   else
     sudo -u "$TARGET_USER" -H "$@"
   fi
+}
+
+is_user_service_active() {
+  local unit_name="$1"
+  command -v systemctl >/dev/null 2>&1 || return 1
+  run_as_target systemctl --user is-active --quiet "$unit_name" 2>/dev/null
+}
+
+is_process_matching() {
+  local pattern="$1"
+  command -v pgrep >/dev/null 2>&1 || return 1
+  pgrep -f "$pattern" 2>/dev/null | awk -v self="$$" '$1 != self { found=1 } END { exit !found }'
+}
+
+converge_orca_workspace_dir() {
+  local db_path="$1"
+  local lock_path="$2"
+  local target_ws="$3"
+  local unit_name="$4"
+
+  if [[ ! -f "$db_path" ]]; then
+    return 0
+  fi
+
+  local current_ws=""
+  current_ws="$(run_as_target python3 - "$db_path" <<'PY'
+import json
+import sqlite3
+import sys
+
+db_path = sys.argv[1]
+try:
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        row = con.execute(
+            "SELECT payload FROM profile_state_documents WHERE domain='settings'"
+        ).fetchone()
+        if row and row[0]:
+            data = json.loads(row[0])
+            print(str(data.get("workspaceDir") or "").rstrip("/"))
+    finally:
+        con.close()
+except (sqlite3.Error, json.JSONDecodeError):
+    sys.exit(3)
+PY
+  )" || {
+    echo "FAIL-CLOSED: unable to read settings.workspaceDir from ${db_path}" >&2
+    exit 2
+  }
+
+  local expected_ws="${target_ws%/}"
+  if [[ "$current_ws" == "$expected_ws" ]]; then
+    return 0
+  fi
+
+  if [[ -e "$lock_path" ]] || is_user_service_active "$unit_name"; then
+    echo "FAIL-CLOSED: cannot update settings.workspaceDir in ${db_path} while ${lock_path} is held or ${unit_name} is active; stop ${unit_name} first and re-run" >&2
+    exit 2
+  fi
+
+  run_as_target python3 - "$db_path" "$expected_ws" <<'PY'
+import hashlib
+import json
+import sqlite3
+import sys
+import time
+
+db_path, target_ws = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(db_path)
+try:
+    con.execute("BEGIN IMMEDIATE")
+    cols = {
+        row[1]
+        for row in con.execute("PRAGMA table_info(profile_state_documents)").fetchall()
+    }
+    has_meta = (
+        con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='profile_state_meta'"
+        ).fetchone()
+        is not None
+    )
+    full_schema = {"domain", "payload", "domain_version", "revision", "updated_at", "content_hash"}.issubset(cols)
+
+    if full_schema:
+        row = con.execute(
+            "SELECT payload, domain_version, revision FROM profile_state_documents WHERE domain='settings'"
+        ).fetchone()
+    else:
+        row = con.execute(
+            "SELECT payload FROM profile_state_documents WHERE domain='settings'"
+        ).fetchone()
+
+    if not row or not row[0]:
+        raise SystemExit("settings document absent in profile_state_documents")
+
+    settings = json.loads(row[0])
+    if not isinstance(settings, dict):
+        raise SystemExit("settings payload is not a JSON object")
+
+    old_ws = str(settings.get("workspaceDir") or "").rstrip("/")
+    if old_ws and old_ws != target_ws:
+        history = settings.get("workspaceDirHistory")
+        if not isinstance(history, list):
+            history = []
+        nest = bool(settings.get("nestWorkspaces", True))
+        if not any(
+            isinstance(item, dict)
+            and str(item.get("path") or "").rstrip("/") == old_ws
+            and bool(item.get("nestWorkspaces", True)) == nest
+            for item in history
+        ):
+            history.append({"path": old_ws, "nestWorkspaces": nest})
+        settings["workspaceDirHistory"] = history
+
+    settings["workspaceDir"] = target_ws
+    new_payload = json.dumps(settings, separators=(",", ":"))
+    new_hash = hashlib.sha256(new_payload.encode("utf-8")).hexdigest()
+
+    if full_schema:
+        cur_rev = int(row[2] or 0)
+        meta_rev = 0
+        if has_meta:
+            m_row = con.execute(
+                "SELECT value FROM profile_state_meta WHERE key='revision'"
+            ).fetchone()
+            if m_row and m_row[0] is not None:
+                meta_rev = int(m_row[0])
+        new_rev = max(cur_rev, meta_rev) + 1
+        now_ms = int(time.time() * 1000)
+        con.execute(
+            "UPDATE profile_state_documents "
+            "SET payload = ?, revision = ?, updated_at = ?, content_hash = ? "
+            "WHERE domain = 'settings'",
+            (new_payload, new_rev, now_ms, new_hash),
+        )
+        if has_meta:
+            con.execute(
+                "INSERT INTO profile_state_meta (key, value) VALUES ('revision', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(new_rev),),
+            )
+    else:
+        con.execute(
+            "UPDATE profile_state_documents SET payload = ? WHERE domain = 'settings'",
+            (new_payload,),
+        )
+    con.commit()
+finally:
+    con.close()
+PY
 }
 
 if [[ "$DRY_RUN" == "true" ]]; then
@@ -171,9 +394,11 @@ if [[ "$DRY_RUN" == "true" ]]; then
   orca_serve           = --port ${ORCA_SERVE_PORT} --bind 127.0.0.1 --pairing-address ${TAILSCALE_HOST}:${ORCA_SERVE_PORT} --refuse-public
   cgroup_v2_limits     = ORCA_TERMINAL_MEMORY_MAX=${ORCA_TERMINAL_MEMORY_MAX_VALUE} ORCA_TERMINAL_MEMORY_SWAP_MAX=${ORCA_TERMINAL_MEMORY_SWAP_MAX_VALUE}
   browser_dropin       = 20-browser-provider.conf (Environment=DISPLAY=${ORCA_DISPLAY_VALUE})
-  workspaces_root      = ${WORKSPACES_ROOT} (native ext4 worktreeBasePath; legacy /mnt/z/workspaces drainable)
+  workspaces_root      = ${WORKSPACES_ROOT} (native ext4 worktreeBasePath + settings.workspaceDir; legacy /mnt/z/workspaces drainable)
+  orca_profile_db      = ${ORCA_PROFILE_DB} (updates settings.workspaceDir only when ${ORCA_LOCK_FILE} is absent)
   agent_permission     = agentPermissionDefault=${ORCA_AGENT_PERMISSION_DEFAULT} (owner-approved WSL unattended-worker posture)
   canonical_path       = ${CANONICAL_PATH_PREFIX} (${ORCA_SYMLINK} ahead of /usr/bin/orca-ide)
+  serve_path           = ${SANITIZED_SERVE_PATH} (sanitized; zero /tmp or stub-bin segments)
   pairing              = ${ORCA_PAIR_CMD} --address ${TAILSCALE_HOST}:${ORCA_SERVE_PORT} (orca-serve only; WSLg client retired)
   phone_relay          = ${ORCA_PAIR_CMD} --mobile --relay (loopback Cloud Relay; never omit --relay)
 [DRY-RUN-OK]
@@ -262,6 +487,13 @@ if [[ -x "$ORCA_BIN" ]]; then
 fi
 
 if [[ "$NEED_ORCA_INSTALL" == "true" ]]; then
+  if is_user_service_active "orca-serve.service" \
+    || is_process_matching "${ORCA_INSTALL_DIR}/" \
+    || is_process_matching "orcad/orcad-server\\.js" \
+    || is_process_matching "orcad/daemon-entry\\.js"; then
+    echo "FAIL-CLOSED: refusing to replace ${ORCA_INSTALL_DIR} while orca-serve.service or orca-server/orcad is running; mask & stop orca-serve.service ('systemctl --user mask --runtime orca-serve.service && systemctl --user stop orca-serve.service') and drain any lingering orca-daemon scopes first" >&2
+    exit 2
+  fi
   echo "[STEP] Downloading and SHA-256 verifying ${ORCA_ASSET} (v${ORCA_VERSION})..."
   ORCA_TMP_DIR="$(mktemp -d)"
   curl -fsSL -o "${ORCA_TMP_DIR}/${ORCA_ASSET}" "$ORCA_URL"
@@ -289,6 +521,10 @@ if [[ -x "$ORCA_DESKTOP_BIN" ]]; then
 fi
 
 if [[ "$NEED_DESKTOP_DEB" == "true" ]]; then
+  if is_user_service_active "orca-wsl-gui.service" || is_process_matching "${ORCA_DESKTOP_BIN}"; then
+    echo "FAIL-CLOSED: refusing to install ${ORCA_DESKTOP_DEB} while orca-wsl-gui.service or ${ORCA_DESKTOP_BIN} is running; stop & mask orca-wsl-gui.service ('systemctl --user stop orca-wsl-gui.service && systemctl --user mask orca-wsl-gui.service') and stop orca-serve.service first (keeping /opt/Orca at v${ORCA_VERSION} for headless browser support)" >&2
+    exit 2
+  fi
   echo "[STEP] Downloading and SHA-256 verifying ${ORCA_DESKTOP_DEB} (v${ORCA_VERSION})..."
   if [[ -z "$ORCA_TMP_DIR" ]]; then
     ORCA_TMP_DIR="$(mktemp -d)"
@@ -315,9 +551,9 @@ fi
 run_as_target mkdir -p "${TARGET_HOME}/.local/bin"
 run_as_target ln -sfn "$ORCA_BIN" "$ORCA_SYMLINK"
 
-# 7. Install user-systemd `orca-ide serve` with pinned ORCA_USER_DATA_PATH, canonical PATH, cgroup v2 cap & headless browser DISPLAY.
+# 7. Install user-systemd `orca-ide serve` with pinned ORCA_USER_DATA_PATH, sanitized PATH, cgroup v2 cap & headless browser DISPLAY.
 echo "[STEP] Configuring user-systemd orca-ide serve on 127.0.0.1:${ORCA_SERVE_PORT}..."
-run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "PATH=${CANONICAL_PATH_PREFIX}:${PATH}" "$ORCA_BIN" serve service install \
+run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "PATH=${SANITIZED_SERVE_PATH}" "$ORCA_BIN" serve service install \
   --command "$ORCA_BIN" \
   --port "$ORCA_SERVE_PORT" \
   --bind 127.0.0.1 \
@@ -326,12 +562,16 @@ run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "PATH=${CANONICAL_
 
 USER_SYSTEMD_DIR="${TARGET_HOME}/.config/systemd/user"
 ORCA_UNIT_NAME=""
-for candidate in "${USER_SYSTEMD_DIR}"/*orca*.service; do
-  if [[ -f "$candidate" ]]; then
-    ORCA_UNIT_NAME="$(basename "$candidate")"
-    break
-  fi
-done
+if [[ -f "${USER_SYSTEMD_DIR}/orca-serve.service" ]]; then
+  ORCA_UNIT_NAME="orca-serve.service"
+else
+  for candidate in "${USER_SYSTEMD_DIR}"/*orca-serve*.service "${USER_SYSTEMD_DIR}"/*orca*.service; do
+    if [[ -f "$candidate" && ! -L "$candidate" ]]; then
+      ORCA_UNIT_NAME="$(basename "$candidate")"
+      break
+    fi
+  done
+fi
 ORCA_UNIT_NAME="${ORCA_UNIT_NAME:-orca-serve.service}"
 
 DROPIN_DIR="${USER_SYSTEMD_DIR}/${ORCA_UNIT_NAME}.d"
@@ -352,12 +592,14 @@ cat <<EOF | run_as_target tee "${DROPIN_DIR}/20-browser-provider.conf" >/dev/nul
 Environment=DISPLAY=${ORCA_DISPLAY_VALUE}
 EOF
 
+# Converge global settings.workspaceDir before starting orca-serve (never mutating a live DB while orcad.lock is held).
+run_as_target mkdir -p "${WORKSPACES_ROOT}"
+converge_orca_workspace_dir "$ORCA_PROFILE_DB" "$ORCA_LOCK_FILE" "$WORKSPACES_ROOT" "$ORCA_UNIT_NAME"
+
 run_as_target systemctl --user daemon-reload
 run_as_target systemctl --user enable --now "${ORCA_UNIT_NAME}"
 
-# 7b. Ensure native Linux ext4 workspaces root, sync per-project worktreeBasePath, and converge agentPermissionDefault.
-run_as_target mkdir -p "${WORKSPACES_ROOT}"
-
+# 7b. Verify global settings.workspaceDir, sync per-project worktreeBasePath, and converge agentPermissionDefault.
 # Wait briefly for orca-serve readiness before applying live CLI / RPC convergence.
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   if run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" status --json >/dev/null 2>&1; then
@@ -365,6 +607,36 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
   fi
   sleep 1
 done
+
+if [[ -f "$ORCA_PROFILE_DB" ]]; then
+  ACTUAL_DB_WS="$(run_as_target python3 - "$ORCA_PROFILE_DB" <<'PY'
+import json
+import sqlite3
+import sys
+
+try:
+    con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+    try:
+        row = con.execute(
+            "SELECT payload FROM profile_state_documents WHERE domain='settings'"
+        ).fetchone()
+        if row and row[0]:
+            data = json.loads(row[0])
+            print(str(data.get("workspaceDir") or "").rstrip("/"))
+    finally:
+        con.close()
+except (sqlite3.Error, json.JSONDecodeError):
+    sys.exit(3)
+PY
+  )" || {
+    echo "FAIL-CLOSED: unable to verify settings.workspaceDir in ${ORCA_PROFILE_DB}" >&2
+    exit 2
+  }
+  if [[ "$ACTUAL_DB_WS" != "${WORKSPACES_ROOT%/}" ]]; then
+    echo "FAIL-CLOSED: settings.workspaceDir in ${ORCA_PROFILE_DB} is '${ACTUAL_DB_WS:-unset}' (expected '${WORKSPACES_ROOT%/}'); stop ${ORCA_UNIT_NAME} and re-run setup_noesis_wsl_remote_host.sh so settings.workspaceDir can be updated without mutating a live DB" >&2
+    exit 2
+  fi
+fi
 
 SETUPS_JSON="$(run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --json 2>/dev/null || true)"
 if [[ -n "$SETUPS_JSON" ]]; then
@@ -427,7 +699,9 @@ def rpc(method: str, params: dict) -> dict:
 
 
 cur = rpc("settings.get", {})
-cur_mode = (cur.get("result") or {}).get("nativeChatPermissionMode")
+res = cur.get("result") or {}
+settings_obj = res.get("settings") if isinstance(res.get("settings"), dict) else res
+cur_mode = settings_obj.get("nativeChatPermissionMode")
 if cur_mode != target_mode:
     rpc("settings.mutateAgentLaunch", {"type": "permission", "choice": target_mode})
 PY

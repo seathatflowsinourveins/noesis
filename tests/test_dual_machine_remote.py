@@ -176,6 +176,9 @@ def test_wsl_remote_host_setup_script_contracts_and_pin() -> None:
         assert "mise/shims" in dry.stdout
         assert "127.0.0.1" in dry.stdout
         assert "--mobile --relay" in dry.stdout
+        assert "settings.workspaceDir" in dry.stdout
+        assert "orca_profile_db" in dry.stdout
+        assert "serve_path" in dry.stdout
         pairing = re.search(
             r"^\s*pairing\s+= ORCA_USER_DATA_PATH=(\S+) \S+/\.local/bin/orca-ide pair "
             r"--address \S+:6768 ",
@@ -184,6 +187,54 @@ def test_wsl_remote_host_setup_script_contracts_and_pin() -> None:
         )
         assert pairing is not None, dry.stdout
         assert pairing.group(1).endswith("/.config/orca")
+
+        # Live mode (non-dry-run) must fail closed on unset/placeholder Tailscale host.
+        live_env = dict(os.environ)
+        live_env.pop("TIER0_TAILSCALE_HOST", None)
+        placeholder_live = subprocess.run(
+            [bash, str(WSL_SETUP_SH)],
+            env=live_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert placeholder_live.returncode == 2
+        assert "FAIL-CLOSED" in placeholder_live.stderr
+        assert "placeholder tailscale host" in placeholder_live.stderr
+
+        # Sanitized PATH in --dry-run must strip /tmp/* and *stub-bin* segments.
+        fake_home = Path("/opt/noesis-synthetic-home")
+        dirty_path = (
+            "/tmp/mac24-r2-test/stub-bin:/var/tmp/ephemeral:/opt/custom-stub-bin:"  # noqa: S108
+            f"{os.environ.get('PATH', '')}"
+        )
+        sanitized_dry = subprocess.run(
+            [bash, str(WSL_SETUP_SH), "--dry-run"],
+            env=dict(
+                os.environ,
+                PATH=dirty_path,
+                NOESIS_REMOTE_HOME=fake_home.as_posix(),
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sanitized_dry.returncode == 0, sanitized_dry.stderr
+        serve_path_match = re.search(
+            r"^\s*serve_path\s+= (\S+)", sanitized_dry.stdout, re.MULTILINE
+        )
+        assert serve_path_match is not None, sanitized_dry.stdout
+        serve_segments = serve_path_match.group(1).split(":")
+        assert not any(
+            seg.startswith(("/tmp", "/var/tmp")) or "stub-bin" in seg  # noqa: S108
+            for seg in serve_segments
+        ), serve_segments
+        assert serve_segments[:3] == [
+            f"{fake_home.as_posix()}/.local/share/mise/shims",
+            f"{fake_home.as_posix()}/.local/bin",
+            f"{fake_home.as_posix()}/.local/npm-global/bin",
+        ]
+        assert "/usr/bin" in serve_segments and "/bin" in serve_segments
 
         # Fail closed on unsupported permission mode.
         bad_perm = subprocess.run(
@@ -195,6 +246,192 @@ def test_wsl_remote_host_setup_script_contracts_and_pin() -> None:
         )
         assert bad_perm.returncode == 2
         assert "FAIL-CLOSED" in bad_perm.stderr
+
+
+def test_wsl_setup_converges_settings_workspace_dir_and_guards_running_orca(
+    tmp_path: Path,
+) -> None:
+    """Verify B1 settings.workspaceDir DB convergence (lock-safe) & B2 live-process guards."""
+    if os.name == "nt":
+        return
+    import hashlib
+
+    bash = shutil.which("bash")
+    assert bash is not None
+
+    script_text = WSL_SETUP_SH.read_text(encoding="utf-8")
+    # Confirm live binary replacement guards exist in both Step 6 and Step 6b.
+    assert 'is_user_service_active "orca-serve.service"' in script_text
+    assert 'is_user_service_active "orca-wsl-gui.service"' in script_text
+    assert 'is_process_matching "${ORCA_DESKTOP_BIN}"' in script_text
+    assert "systemctl --user mask --runtime orca-serve.service" in script_text
+    assert "systemctl --user mask orca-wsl-gui.service" in script_text
+    assert 'converge_orca_workspace_dir "$ORCA_PROFILE_DB" "$ORCA_LOCK_FILE"' in script_text
+
+    # Extract function definitions (build_sanitized_serve_path .. converge_orca_workspace_dir).
+    start_idx = script_text.index("build_sanitized_serve_path() {")
+    end_idx = script_text.index('if [[ "$DRY_RUN" == "true" ]]; then')
+    helpers = script_text[start_idx:end_idx]
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".config" / "orca" / "profiles" / "local-default").mkdir(parents=True)
+    (fake_home / "noesis" / ".venv" / "bin").mkdir(parents=True)
+    db_path = fake_home / ".config" / "orca" / "profiles" / "local-default" / "profile-state.db"
+    lock_path = fake_home / ".config" / "orca" / "orcad.lock"
+    target_ws = (fake_home / "workspaces").as_posix()
+    old_ws = (fake_home / "legacy-workspaces").as_posix()
+
+    init_payload = json.dumps(
+        {"workspaceDir": old_ws, "nestWorkspaces": True, "agentPermissionDefault": "full-access"},
+        separators=(",", ":"),
+    )
+    init_hash = hashlib.sha256(init_payload.encode("utf-8")).hexdigest()
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute("CREATE TABLE profile_state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        con.execute(
+            "CREATE TABLE profile_state_documents ("
+            "domain TEXT PRIMARY KEY, payload TEXT NOT NULL, domain_version INTEGER NOT NULL, "
+            "revision INTEGER NOT NULL, updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL)"
+        )
+        con.execute("INSERT INTO profile_state_meta (key, value) VALUES ('revision', '10')")
+        con.execute(
+            "INSERT INTO profile_state_documents "
+            "(domain, payload, domain_version, revision, updated_at, content_hash) "
+            "VALUES ('settings', ?, 1, 8, 1700000000000, ?)",
+            (init_payload, init_hash),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_systemctl = fake_bin / "systemctl"
+    fake_systemctl.write_text("#!/usr/bin/env bash\nexit 3\n", encoding="utf-8")
+    fake_systemctl.chmod(0o755)
+
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'TARGET_USER="$(id -un)"\n'
+        f'TARGET_HOME="{fake_home.as_posix()}"\n' + helpers + '\n"$@"\n',
+        encoding="utf-8",
+    )
+    harness.chmod(0o755)
+    env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+
+    # 1. Refuses to mutate profile-state.db while orcad.lock is held.
+    lock_path.write_text('{"pid": 999999}', encoding="utf-8")
+    blocked = subprocess.run(
+        [
+            bash,
+            str(harness),
+            "converge_orca_workspace_dir",
+            db_path.as_posix(),
+            lock_path.as_posix(),
+            target_ws,
+            "orca-serve.service",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert blocked.returncode == 2
+    assert "FAIL-CLOSED" in blocked.stderr
+    assert "orcad.lock" in blocked.stderr
+
+    # 2. Without orcad.lock, converges workspaceDir + history + SHA-256 content_hash + revision.
+    lock_path.unlink()
+    updated = subprocess.run(
+        [
+            bash,
+            str(harness),
+            "converge_orca_workspace_dir",
+            db_path.as_posix(),
+            lock_path.as_posix(),
+            target_ws,
+            "orca-serve.service",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert updated.returncode == 0, updated.stderr
+
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        row = con.execute(
+            "SELECT payload, revision, content_hash FROM profile_state_documents "
+            "WHERE domain='settings'"
+        ).fetchone()
+        meta_rev = con.execute(
+            "SELECT value FROM profile_state_meta WHERE key='revision'"
+        ).fetchone()
+    finally:
+        con.close()
+    assert row is not None and meta_rev is not None
+    new_payload, new_rev, new_hash = row
+    parsed = json.loads(new_payload)
+    assert parsed["workspaceDir"] == target_ws
+    assert parsed["agentPermissionDefault"] == "full-access"
+    assert {"path": old_ws, "nestWorkspaces": True} in parsed["workspaceDirHistory"]
+    assert new_hash == hashlib.sha256(new_payload.encode("utf-8")).hexdigest()
+    assert new_rev == 11
+    assert meta_rev[0] == "11"
+
+    # 3. Idempotent no-op when workspaceDir already matches (even if orcad.lock is held).
+    lock_path.write_text('{"pid": 999999}', encoding="utf-8")
+    noop = subprocess.run(
+        [
+            bash,
+            str(harness),
+            "converge_orca_workspace_dir",
+            db_path.as_posix(),
+            lock_path.as_posix(),
+            target_ws,
+            "orca-serve.service",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert noop.returncode == 0, noop.stderr
+
+    # 4. build_sanitized_serve_path includes native ext4 venv if present and strips /tmp + stub-bin.
+    path_res = subprocess.run(
+        [
+            bash,
+            str(harness),
+            "build_sanitized_serve_path",
+            "/tmp/evil/stub-bin:/var/tmp/drop-me:/opt/stub-bin:/usr/bin:/bin",  # noqa: S108
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert path_res.returncode == 0, path_res.stderr
+    segs = path_res.stdout.strip().split(":")
+    assert f"{fake_home.as_posix()}/noesis/.venv/bin" in segs
+    assert "/tmp/evil/stub-bin" not in segs  # noqa: S108
+    assert "/var/tmp/drop-me" not in segs  # noqa: S108
+    assert "/opt/stub-bin" not in segs
+
+    # 5. Live service guard detects active systemd unit cleanly.
+    fake_systemctl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    active_res = subprocess.run(
+        [bash, str(harness), "is_user_service_active", "orca-serve.service"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert active_res.returncode == 0
 
 
 def test_windows_tailscale_serve_ps1_contracts_and_broker_firewall() -> None:
@@ -389,6 +626,7 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
         env = dict(
             os.environ,
             HOME=fake_home.as_posix(),
+            MISE_TRUSTED_CONFIG_PATHS=REPO_ROOT.as_posix(),
             PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
         )
         env.pop("NOESIS_WORKSPACES_ROOT", None)
@@ -472,6 +710,12 @@ def test_item57_adr_runbook_and_manifest_convergence() -> None:
         "0.0.0.0:6771",
         "ADOPT_NATIVE_OMP",
         "mac-sota-ecosystem#24",
+        "bot-home.ts:99-114",
+        "orcad-host-key-v1",
+        "electron-safe-storage-v1",
+        "mask --runtime orca-serve.service",
+        "mask orca-wsl-gui.service",
+        "ORCA_ALLOW_RETIRED_WSLG_GUI=1",
     ):
         assert token in adr34, f"ADR-0034 missing {token!r}"
     assert "orca/workspaces" not in adr34
@@ -485,6 +729,12 @@ def test_item57_adr_runbook_and_manifest_convergence() -> None:
         "$HOME/workspaces",
         "ADOPT_NATIVE_OMP",
         "mac-sota-ecosystem#24",
+        "bot-home.ts:99-114",
+        "orcad-host-key-v1",
+        "electron-safe-storage-v1",
+        "mask --runtime orca-serve.service",
+        "mask orca-wsl-gui.service",
+        "ORCA_ALLOW_RETIRED_WSLG_GUI=1",
     ):
         assert token in runbook, f"AGENT_HARNESS_RUNBOOK missing {token!r}"
     assert "orca/workspaces" not in runbook
