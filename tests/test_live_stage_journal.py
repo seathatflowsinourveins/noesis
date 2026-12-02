@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from alpaca.data.enums import DataFeed
-from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.trading.enums import AssetClass, OrderSide, TimeInForce
 from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest
 from tests import test_live_tiers as tiers
 
@@ -87,15 +87,17 @@ def _adopt(sim, farm, session="RTH"):
     return guards["NVDA"]
 
 
-def _warm_pass(farm, guards, positions):
-    """One running-supervisor rebuild: restore, hand-off and adoption, then stop coverage."""
+def _warm_pass(farm, guards, positions, skipped=None):
+    """One running-supervisor rebuild: restore, hand-off and adoption, then stop coverage.
+
+    ``skipped`` receives adoption's skips, as the supervisor's own map does."""
     bound = []
     adopted = execution._restore_and_adopt(
         farm,
         positions,
         guards,
         bind=bound.append,
-        skipped={},
+        skipped={} if skipped is None else skipped,
         session="RTH",
         movers_by_symbol=None,
         calibration_trails=None,
@@ -1149,30 +1151,144 @@ def test_warm_restore_keeps_a_hand_opened_adoptions_stored_state(tmp_path, side)
         ).fetchone() == (_mirror(side, "99"), True)
 
 
-@pytest.mark.parametrize("decline", ["fractional_only", "not_tradable"])
+def _report_as_global_equity(monkeypatch, sim):
+    """The broker classes the NVDA position as a global equity, not a US one (adoption declines
+    it). The simulator states every position as ``us_equity``, so its position reads are
+    rewritten: the supervisor's start, adoption and coverage all read them."""
+    read = sim.get_all_positions
+
+    def positions():
+        return [
+            position.model_copy(update={"asset_class": AssetClass.GLOBAL_EQUITY})
+            if position.symbol == "NVDA"
+            else position
+            for position in read()
+        ]
+
+    monkeypatch.setattr(sim, "get_all_positions", positions)
+
+
+_DECLINE_REASONS = {"not_tradable": "ASSET_NOT_TRADABLE", "not_us_equity": "NOT_US_EQUITY"}
+
+
+@pytest.mark.parametrize("marked", [True, False], ids=["marked", "unmarked"])
+@pytest.mark.parametrize("decline", ["fractional_only", "not_tradable", "not_us_equity"])
 @pytest.mark.parametrize("row", ["flagged_scanner", "sourced_alias"])
-def test_held_position_adoption_declines_keeps_a_restored_guard(tmp_path, row, decline):
-    """A position adoption declines is not handed to it, even under a row held across a flat:
-    the row is restored from its stored state, as main restores an adoption row. An unguarded
-    position is the worse outcome."""
+def test_position_adoption_declines_under_a_hold_eligible_row(
+    tmp_path, monkeypatch, row, decline, marked
+):
+    """Step G. An unmarked row never left a flat behind: restore rebuilds it from its stored state
+    whether or not adoption would take the position, as main rebuilds its alias. A marked row's
+    stored state may be an ended lifecycle's, and main closed its alias at that flat: restore
+    leaves the position to adoption, which declines it and records the skip. No guard, and the
+    mark stays, as main leaves the position. A fractional-only position under a marked row is
+    still rebuilt from the row: that guard has no whole share to sell."""
     sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
     sim.set_price("NVDA", "100")
     sim.open_position("NVDA", "0.5" if decline == "fractional_only" else 1, "100")
     if decline == "not_tradable":
         sim.set_asset("NVDA", tradable=False)
+    elif decline == "not_us_equity":
+        _report_as_global_equity(monkeypatch, sim)
     farm, lane = tiers._live_farm(tmp_path, sim)
     cid = "scanner-parent" if row == "flagged_scanner" else "adopted-prior"
-    _open_row(lane, cid, source=None if row == "flagged_scanner" else "scanner-parent", held=True)
+    _open_row(lane, cid, source=None if row == "flagged_scanner" else "scanner-parent", held=marked)
     positions = tiers._broker_positions(sim)
-    readopt = {}
+    readopt, skipped = {}, {}
     guards = execution.restore_guards(farm, positions, existing_guards={}, readopt=readopt)
     adopted = execution.adopt_unmanaged_broker_positions(
-        farm, guards, positions=positions, session="RTH", readopt=readopt
+        farm, guards, positions=positions, session="RTH", readopt=readopt, skipped=skipped
     )
-    assert (readopt, adopted, sorted(guards)) == ({}, [], ["NVDA"])
+    assert adopted == []
+    if marked and decline in _DECLINE_REASONS:
+        key = f"{lane.account}:NVDA"
+        assert (readopt, guards) == ({key: cid}, {})
+        assert skipped == {key: {"reason": _DECLINE_REASONS[decline], "qty": "1", "side": "LONG"}}
+        assert _open_marks(lane) == {cid: True}
+        return
+    assert (readopt, sorted(guards), skipped) == ({}, ["NVDA"], {})
     guard = guards["NVDA"]
     assert (guard.client_id, guard.triggered, guard.stop, guard.initial) == (cid, False, 99, 98)
     assert (guard.entry_origin, guard.entry_authority) == (SCANNER, "OPERATOR_CONFIRMED")
+
+
+@pytest.mark.parametrize("final", ["warm", "start"])
+@pytest.mark.parametrize("decline", ["not_tradable", "not_us_equity", "fractional"])
+@pytest.mark.parametrize("state", ["trigger", "stop"])
+@pytest.mark.parametrize("kind", ["scanner", "alias"])
+def test_held_row_whose_rebuy_adoption_declines_sends_no_order(
+    tmp_path, monkeypatch, kind, state, decline, final
+):
+    """id-e3. A row is held across a real flat and marked; its lifecycle saved a trigger, or a stop
+    the re-buy price is through. The owner then buys back a position adoption declines. Main
+    closed its alias at the flat and leaves that position unguarded, restarted or not: no order.
+    The branch sends none either, warm and at the supervisor's own start. Not tradable or not a US
+    equity: no guard, adoption records the skip on every pass, and the row stays open with its
+    mark and stored state. Fractional only: the guard rebuilt from the row has no whole share to
+    sell; it ends the lifecycle and closes the row, which leaves main's end state."""
+    live_dir = tmp_path / "live"
+    live_dir.mkdir()
+    sim, farm, lane = _holding(live_dir)
+    if kind == "scanner":
+        _scanner_row(lane)
+        guard = _adopt(sim, farm)  # binds and flags the 404 scanner row
+    else:
+        guard = _repaired_pair(sim, farm, lane)  # an older release's alias and its 404 source
+    cid = guard.client_id
+    if state == "trigger":
+        guard.triggered = True
+    else:
+        guard.stop = Decimal("100.5")
+    guard.save()
+
+    def held_row():
+        with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+            return db.execute(
+                "SELECT closed_at IS NULL, held_flat_at IS NOT NULL, exit_triggered, active_stop "
+                "FROM paper_entry_decisions WHERE client_order_id=?",
+                [cid],
+            ).fetchone()
+
+    # A real flat, read while the order list is unreadable: the row is held open and marked.
+    sim.close_all_positions(cancel_orders=True)
+    read = execution._read_open_orders
+    monkeypatch.setattr(execution, "_read_open_orders", lambda _broker: None)
+    guards, _ = _warm_pass(farm, {"NVDA": guard}, tiers._broker_positions(sim))
+    monkeypatch.setattr(execution, "_read_open_orders", read)
+    stored = held_row()
+    assert guards == {} and stored[:3] == (True, True, state == "trigger")
+    # The owner buys back a position adoption declines.
+    owner_qty = Decimal("0.5") if decline == "fractional" else Decimal(5)
+    if decline == "not_tradable":
+        sim.set_asset("NVDA", tradable=False)
+    elif decline == "not_us_equity":
+        _report_as_global_equity(monkeypatch, sim)
+    sim.open_position("NVDA", owner_qty, "100")
+    sent = len(sim.calls("submit_order"))
+    key, skips = f"{lane.account}:NVDA", []
+    if final == "warm":
+        for _ in range(3):
+            skipped = {}
+            guards, adopted = _warm_pass(farm, guards, tiers._broker_positions(sim), skipped)
+            assert adopted == []
+            skips.append(skipped.get(key, {}).get("reason"))
+            for running in guards.values():
+                for _ in range(2):
+                    tiers._tick(running, "100", "RTH")
+                    sim.advance(1)
+    else:
+        run = _supervisor_start(monkeypatch, live_dir, sim, prints=3)
+        status = json.loads((live_dir / tiers._EXECUTION_STATUS).read_text(encoding="utf-8"))
+        skips.append(status["stop_coverage"]["adoption_skipped"].get(key, {}).get("reason"))
+        guards = {sym: g for sym, g in run.guards.items() if not g.lifecycle_closed}
+    assert len(sim.calls("submit_order")) == sent  # neither an exit nor a stop
+    assert tiers._position_qty(sim, "NVDA") == owner_qty
+    assert "NVDA" not in guards
+    if decline == "fractional":
+        assert held_row()[0] is False
+    else:
+        assert held_row() == stored
+        assert skips == [_DECLINE_REASONS[decline]] * len(skips)
 
 
 def _restore_order(monkeypatch, first):

@@ -7411,7 +7411,7 @@ def adopt_unmanaged_broker_positions(
     ``skipped`` receives ``"<account>:<symbol>" -> {"reason", "qty", "side"}`` for every
     position that is not eligible (not a US equity, no whole share, asset not tradable).
     ``readopt`` maps ``"<account>:<symbol>"`` to the client id that ``restore_guards`` left to
-    adoption in the same pass; that row is bound.
+    adoption in the same pass; that row is bound unless the position is not eligible.
     """
     now = now_utc or datetime.now(UTC)
     active_session = session or engine.classify_us_equity_session_et(
@@ -7936,9 +7936,10 @@ def restore_guards(
     """Rebuild the guards of the open journal rows the broker positions still hold.
 
     ``readopt`` receives ``"<account>:<symbol>" -> client id`` of each live row this pass leaves
-    to adoption: a row held open across a flat (``held_flat_at`` set) whose position is present
-    again, on a cold start as on a running supervisor. A second open row for a symbol raises
-    ``PermissionError`` whether either row is built or left to adoption.
+    to adoption: a row held open across a flat (``held_flat_at`` set) whose position, with at
+    least one whole share, is present again, on a cold start as on a running supervisor.
+    Adoption binds that row, or declines the position and records the skip. A second open row
+    for a symbol raises ``PermissionError`` whether either row is built or left to adoption.
     """
     guards: dict[str, Guard] = {}
     handed: set[str] = set()  # symbols whose row is left to adoption in this pass
@@ -8033,16 +8034,19 @@ def restore_guards(
                     lane.environment == "LIVE"
                     and held_flat_at is not None
                     and (not is_synthetic_adopted or attribution_source_client_id is not None)
-                    and _adoption_ineligible_reason(pos, lane.trading_client, abs_qty) is None
+                    and abs_qty.to_integral_value(rounding=ROUND_FLOOR) >= 1
                 ):
                     # The flat hold above kept this row open across a flat and marked it: its
                     # stored stop and trigger may be those of a lifecycle that ended while the
-                    # order list was unreadable or a stop was still listed. Adoption binds the row
-                    # in this pass, on a cold start as on a running supervisor, builds the guard
-                    # from the position and clears the mark. An unmarked row never left a flat
-                    # behind, so it keeps its stored state, as main keeps its alias's. A position
-                    # adoption declines is restored from the row, stale state included, as on
-                    # main: an unguarded position is the worse outcome.
+                    # order list was unreadable or a stop was still listed. The position goes to
+                    # adoption in this pass, on a cold start as on a running supervisor. Adoption
+                    # binds the row, builds the guard from the position and clears the mark, or
+                    # it declines the position (not tradable, not a US equity) and records the
+                    # skip: no guard, the mark kept, as main leaves that position after closing
+                    # its alias at the flat. A fractional-only position is rebuilt from the row
+                    # below; that guard has no whole share to sell and ends the lifecycle. An
+                    # unmarked row never left a flat behind, so it keeps its stored state, as
+                    # main keeps its alias's.
                     if sym in guards or sym in handed:
                         raise PermissionError("Overlapping managed paper orders")
                     handed.add(sym)
