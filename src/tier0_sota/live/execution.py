@@ -8306,15 +8306,18 @@ def _broker_confirms_flat_closure(
     *,
     held_flat_already: bool,
     fill_history: list[Any] | None = None,
+    has_working_exit_stop: bool = False,
 ) -> bool:
     """Return True iff broker truth independently corroborates that ``symbol`` is closed flat.
 
     A single transient wrong flat snapshot (even with readable empty open orders) never
     retires scanner identity (P1-1). Closure requires either:
     1. Independent broker confirmation that the position is 404 AND fill history shows a
-       closing fill taking the symbol flat (net == 0), OR
-    2. A corroborated later flat observation (``held_flat_already=True``) with broker
-       ``get_open_position`` confirming 404 (not open on ``side``).
+       closing fill taking the symbol flat (net == 0) — which also settles genuinely closed
+       positions that left a raced orphaned stop behind — OR
+    2. Independent broker confirmation of a side flip on direct position lookup, OR
+    3. A corroborated later flat observation (``held_flat_already=True``) with broker
+       ``get_open_position`` confirming 404 and no working exit stop resting.
     """
     sym = symbol.strip().upper()
     get_pos = getattr(broker, "get_open_position", None)
@@ -8341,6 +8344,8 @@ def _broker_confirms_flat_closure(
         _, running_qty, _, closed_to_flat = _analyze_symbol_fill_history(hist, side)
         if closed_to_flat and running_qty == Decimal("0") and (broker_404 or not callable(get_pos)):
             return True
+    if has_working_exit_stop:
+        return False
     return bool(held_flat_already and broker_404)
 
 
@@ -9277,16 +9282,15 @@ def restore_guards(
                     # or drop its stop on a single missing inventory observation.
                     if lane.environment == "LIVE":
                         lane_open_orders = open_orders(acct)
-                        if (
-                            lane_open_orders is None
-                            or _has_working_exit_stop(lane_open_orders, sym, side)
-                            or not _broker_confirms_flat_closure(
-                                lane.trading_client,
-                                sym,
-                                side,
-                                held_flat_already=held_flat_at is not None,
-                                fill_history=symbol_fill_history(acct, sym),
-                            )
+                        if lane_open_orders is None or not _broker_confirms_flat_closure(
+                            lane.trading_client,
+                            sym,
+                            side,
+                            held_flat_already=held_flat_at is not None,
+                            fill_history=symbol_fill_history(acct, sym),
+                            has_working_exit_stop=_has_working_exit_stop(
+                                lane_open_orders, sym, side
+                            ),
                         ):
                             if held_flat_at is None:
                                 _mark_held_flat(lane, cid)
