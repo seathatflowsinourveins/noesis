@@ -1,5 +1,7 @@
 import ast
 import json
+import subprocess
+import sys
 from copy import copy
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -368,11 +370,13 @@ def test_adoption_cold_restore_round_trips_every_journal_guard_field(
     decide = execution._live_restore_decisions
     columns = []
 
-    def record_columns(db, query, rows, *args):
-        columns.extend(
-            col[0].lower().replace(" ", "") for col in db.execute(query + " LIMIT 0").description
-        )
-        return decide(db, query, rows, *args)
+    def record_columns(*args):
+        # Restore has closed the ledger by now (its pair lookups ask the broker).
+        query = args[1]
+        with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+            description = db.execute(query + " LIMIT 0").description
+        columns.extend(col[0].lower().replace(" ", "") for col in description)
+        return decide(*args)
 
     monkeypatch.setattr(execution, "_live_restore_decisions", record_columns)
     restored = execution.restore_guards(farm, tiers._broker_positions(sim))["NVDA"]
@@ -1499,22 +1503,65 @@ def test_alias_pairs_only_with_a_source_the_broker_never_saw(tmp_path, case, pha
     )
 
 
-def test_pair_repair_asks_the_broker_once_per_candidate_pair(tmp_path):
-    """The repair reads the broker only when a symbol and side has more than one open row: one
-    order lookup per candidate pair and restore pass."""
+def _ledger_free(path):
+    """Another process can open the ledger for writing: no connection of this one holds it."""
+    probe = "import duckdb, sys; duckdb.connect(sys.argv[1]).close()"
+    opened = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(path)],
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    return opened.returncode == 0
+
+
+@pytest.mark.parametrize("source", ["unknown", "known"])
+def test_pair_repair_asks_the_broker_once_per_pass_with_the_ledger_closed(
+    tmp_path, monkeypatch, source
+):
+    """The repair reads the broker only when a symbol and side has more than one open row, and
+    only once restore has closed the lane ledger, as main's restore makes its parent lookups: a
+    slow lookup blocks no other process that opens the ledger. A source the broker never saw
+    (404) pairs with the alias. A source the broker knows is a second lifecycle: restore's parent
+    path reuses the order the repair read, and the overlap raises, as on main. Either way the
+    pair costs one lookup per pass, as main's parent lookup of the source row does."""
     sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
     sim.set_price("NVDA", "100")
-    sim.open_position("NVDA", 1, "100")
     farm, lane = tiers._live_farm(tmp_path, sim)
+    if source == "known":
+        sim.submit_order(
+            MarketOrderRequest(
+                symbol="NVDA",
+                qty=1,
+                side=OrderSide.BUY,
+                time_in_force=TimeInForce.DAY,
+                client_order_id="src",
+            )
+        )
+    else:
+        sim.open_position("NVDA", 1, "100")
     _owner_alias(lane, "2026-11-25")
     positions = tiers._broker_positions(sim)
     execution.restore_guards(farm, positions)
     assert sim.calls("get_order_by_client_id") == []
     _source_row(lane, "2026-11-20")
+    lookup = sim.get_order_by_client_id
+    ledger_free = []
+
+    def lookup_seen_by_another_process(client_id):
+        ledger_free.append(_ledger_free(lane.duckdb_path))
+        return lookup(client_id)
+
+    monkeypatch.setattr(sim, "get_order_by_client_id", lookup_seen_by_another_process)
     for passes in (1, 2):
-        execution.restore_guards(farm, positions)
+        if source == "known":
+            with pytest.raises(PermissionError, match="Overlapping managed paper orders"):
+                execution.restore_guards(farm, positions)
+        else:
+            assert execution.restore_guards(farm, positions)["NVDA"].client_id == "adopted-alias"
         lookups = sim.calls("get_order_by_client_id")
         assert len(lookups) == passes and all("src" in str(c.payload) for c in lookups)
+    assert ledger_free == [True, True]
 
 
 @pytest.mark.parametrize(

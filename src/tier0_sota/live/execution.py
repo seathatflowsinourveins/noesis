@@ -7306,35 +7306,23 @@ def _restore_adoption_row(row: tuple, alias: str | None, position: Any) -> tuple
     return (*row[:-1], True)  # Close all paired rows on a confirmed flat or side flip.
 
 
-def _order_unknown_to_broker(broker: Any, client_id: str) -> bool:
-    """True when the broker answers 404 for ``client_id``; any other refusal propagates."""
+def _broker_order_or_none(broker: Any, client_id: str) -> Any:
+    """The broker's order for ``client_id``, or ``None`` when it answers 404; any other refusal
+    propagates."""
     try:
-        broker.get_order_by_client_id(client_id)
+        return broker.get_order_by_client_id(client_id)
     except APIError as exc:
         if exc.status_code == 404:
-            return True
+            return None
         raise
-    return False
 
 
-def _live_restore_decisions(
-    db: duckdb.DuckDBPyConnection,
-    query: str,
-    rows: list[tuple],
-    positions: Mapping[str, Any],
-    broker: Any,
-) -> list[tuple]:
-    """Repair the synthetic alias older releases could journal after a parent lookup 404.
-
-    An alias pairs with a same-side source only in that shape: the broker answers 404 for the
-    source's order. That costs one order lookup per candidate pair, and only when a symbol and
-    side has more than one open row. A source whose order the broker knows, filled or working, is
-    a second lifecycle: both rows go to restore, whose overlap check raises, as on main. A closed
-    legacy alias with no recorded source keeps the later position's owner attribution.
-    """
+def _live_alias_pairs(db: duckdb.DuckDBPyConnection, rows: list[tuple]) -> list[tuple]:
+    """The ledger's candidate pairs of a legacy alias and a same-side source; none unless a
+    symbol and side has more than one open row."""
     if len({(symbol, side) for _, symbol, side, *_ in rows}) == len(rows):
-        return rows
-    pairs = db.execute(
+        return []
+    return db.execute(
         "SELECT a.client_order_id, s.client_order_id, s.symbol, s.side, s.origin, "
         "s.entry_authority, a.origin, a.entry_authority, EXISTS ("
         "SELECT 1 FROM paper_entry_decisions c WHERE c.symbol=s.symbol AND c.side=s.side "
@@ -7350,36 +7338,73 @@ def _live_restore_decisions(
         "ORDER BY a.decided_at DESC, a.client_order_id",
         [_ENTRY_REJECT_CAUSE_PREFIX],
     ).fetchall()
-    aliases = {}
-    for alias, source, symbol, side, origin, auth, old_origin, old_auth, spent in pairs:
-        if not _order_unknown_to_broker(broker, source):
-            continue
-        aliases.setdefault((symbol, side), alias)
-        if spent:
+
+
+def _live_restore_decisions(
+    lane: AlpacaPaperLane,
+    query: str,
+    rows: list[tuple],
+    pairs: list[tuple],
+    positions: Mapping[str, Any],
+    source_orders: dict[str, Any],
+) -> list[tuple]:
+    """Repair the synthetic alias older releases could journal after a parent lookup 404.
+
+    An alias pairs with a same-side source only in that shape: the broker answers 404 for the
+    source's order. Restore has closed the ledger before this runs, as main's restore has before
+    its parent lookups, so no lookup holds a ledger connection; each source of ``pairs`` is
+    looked up once per pass. A source whose order the broker knows, filled or working, is a
+    second lifecycle: both rows go to restore, whose overlap check raises, as on main, and the
+    order goes into ``source_orders`` for restore's parent lookup to reuse, so that the pair
+    costs main's one lookup per pass. A repair reopens the ledger to write it, then rereads the
+    rows and the pairs; a pair whose source this pass did not look up stays unpaired until the
+    next pass. A closed legacy alias with no recorded source keeps the later position's owner
+    attribution.
+    """
+    looked_up: dict[str, Any] = {}
+    for _, source, *_ in pairs:
+        if source not in looked_up:
+            looked_up[source] = _broker_order_or_none(lane.trading_client, source)
+    source_orders.update(
+        (source, order) for source, order in looked_up.items() if order is not None
+    )
+    repairs = []
+    for alias, source, _, _, origin, auth, old_origin, old_auth, spent in pairs:
+        if looked_up[source] is not None or spent:
             continue
         authority = _journal_guard_authority(auth, origin, source)
         if (old_origin, old_auth) != (origin, authority):
-            db.execute(
-                "UPDATE paper_entry_decisions SET "
-                "prior_origin=CASE WHEN attribution_source_client_id IS NULL THEN origin "
-                "ELSE prior_origin END, prior_entry_authority=CASE "
-                "WHEN attribution_source_client_id IS NULL THEN entry_authority "
-                "ELSE prior_entry_authority END, "
-                "attribution_source_client_id=?, origin=?, entry_authority=? "
-                "WHERE client_order_id=?",
-                [source, origin, authority, alias],
-            )
-            LOG.warning(
-                "Reattributed adoption %s from source %s: origin %s -> %s, authority %s -> %s",
-                alias,
-                source,
-                old_origin,
-                origin,
-                old_auth,
-                authority,
-            )
+            repairs.append((alias, source, origin, authority, old_origin, old_auth))
+    if repairs:
+        with open_bounded_duckdb(lane.duckdb_path) as db:
+            for alias, source, origin, authority, old_origin, old_auth in repairs:
+                db.execute(
+                    "UPDATE paper_entry_decisions SET "
+                    "prior_origin=CASE WHEN attribution_source_client_id IS NULL THEN origin "
+                    "ELSE prior_origin END, prior_entry_authority=CASE "
+                    "WHEN attribution_source_client_id IS NULL THEN entry_authority "
+                    "ELSE prior_entry_authority END, "
+                    "attribution_source_client_id=?, origin=?, entry_authority=? "
+                    "WHERE client_order_id=?",
+                    [source, origin, authority, alias],
+                )
+                LOG.warning(
+                    "Reattributed adoption %s from source %s: origin %s -> %s, authority %s -> %s",
+                    alias,
+                    source,
+                    old_origin,
+                    origin,
+                    old_auth,
+                    authority,
+                )
+            rows = db.execute(query).fetchall()
+            pairs = _live_alias_pairs(db, rows)
+    aliases: dict[tuple[str, str], str] = {}
+    for alias, source, symbol, side, *_ in pairs:
+        if source in looked_up and looked_up[source] is None:
+            aliases.setdefault((symbol, side), alias)
     restored = []
-    for row in db.execute(query).fetchall():
+    for row in rows:
         decision = _restore_adoption_row(row, aliases.get((row[1], row[2])), positions.get(row[1]))
         if decision is not None:
             restored.append(decision)
@@ -7966,11 +7991,10 @@ def restore_guards(
                 "FROM paper_entry_decisions WHERE closed_at IS NULL"
             )
             rows = db.execute(query).fetchall()
+            pairs: list[tuple] = []
             closed_alias_sources: set[str] = set()
             if lane.environment == "LIVE":
-                rows = _live_restore_decisions(
-                    db, query, rows, positions.get(acct, {}), lane.trading_client
-                )
+                pairs = _live_alias_pairs(db, rows)
                 closed_alias_sources = {
                     str(source)
                     for (source,) in db.execute(
@@ -7978,6 +8002,13 @@ def restore_guards(
                         "WHERE closed_at IS NOT NULL AND attribution_source_client_id IS NOT NULL"
                     ).fetchall()
                 }
+        # The ledger is closed: the pair repair's broker lookups hold no connection to it, as
+        # main's parent lookups below hold none. A source order it reads is reused below.
+        source_orders: dict[str, Any] = {}
+        if lane.environment == "LIVE":
+            rows = _live_restore_decisions(
+                lane, query, rows, pairs, positions.get(acct, {}), source_orders
+            )
         for (
             cid,
             sym,
@@ -8118,7 +8149,11 @@ def restore_guards(
                 guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
                 continue
             try:
-                parent = lane.trading_client.get_order_by_client_id(cid)
+                parent = (
+                    source_orders.pop(cid)  # the pair repair read it in this pass
+                    if cid in source_orders
+                    else lane.trading_client.get_order_by_client_id(cid)
+                )
             except APIError as exc:
                 if exc.status_code != 404:
                     raise
