@@ -146,7 +146,7 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
         wf_jobs = workflows[file_name]["jobs"]
         job = wf_jobs[job_id]
         if (file_name, job_id) == ("ci.yml", "sota-quality-and-safety-gate"):
-            assert job.get("if") == "${{ !cancelled() }}"
+            assert job.get("if") == "${{ always() }}"
             assert set(job.get("needs", [])) == {
                 "change-scope",
                 "fast-quality-gate",
@@ -423,7 +423,7 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
         "dependency-groups"
     ]
     assert "pytest-xdist>=3.8.0" in groups["dev"]
-    assert any(dep.startswith("pytest-split>=") for dep in groups["dev"])
+    assert "pytest-split==0.11.0" in groups["dev"]
     thread_vars = {
         "OPENBLAS_NUM_THREADS",
         "OMP_NUM_THREADS",
@@ -952,13 +952,14 @@ def _uses_values(doc: dict[str, Any]) -> list[str]:
 
 
 def test_every_action_is_pinned_to_a_full_commit_sha() -> None:
+    from scripts.build_sota_tracking_manifest import _is_valid_same_repo_uses
+
     # Every `uses` value as GitHub reads it, whatever the YAML style of the line.
     checked = 0
     for file_name, doc in _load_workflows().items():
         for ref in _uses_values(doc):
             if ref.startswith(("./", "$/")):
-                rel = ref.removeprefix("$/").removeprefix("./")
-                assert (REPO_ROOT / rel).exists(), (file_name, ref)
+                assert _is_valid_same_repo_uses(ref, REPO_ROOT), (file_name, ref)
                 continue
             assert not ref.startswith("docker://"), (file_name, ref)
             _action, _, version = ref.partition("@")
@@ -973,6 +974,9 @@ def test_every_action_is_pinned_to_a_full_commit_sha() -> None:
             match = USES_LINE.match(line)
             assert match is not None, f"{path.name}:{lineno}: put `uses:` on its own line"
             if match["ref"].startswith(("./", "$/")):
+                assert _is_valid_same_repo_uses(match["ref"], REPO_ROOT), (
+                    f"{path.name}:{lineno}: invalid same-repo uses ref {match['ref']!r}"
+                )
                 continue
             assert match["comment"], f"{path.name}:{lineno}: add the release tag as a comment"
 
