@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
+import pyarrow.parquet as pq
 
 import tier0_sota
 from tier0_sota import discovery as disc
@@ -55,10 +56,97 @@ INPUT_COLUMNS = (
     "event_id", "symbol", "event_kind", "direction", "session", "trade_date",
     "signal_bar_close_ns", "label_end_ns", "entry_price", "stop_frac", "dvol_20d_pit",
 )  # fmt: skip
+# The exporter columns that place a row in time. They are checked before any other is read.
+CLOCK_COLUMNS = (
+    "window", "trade_date", "signal_bar_close_ns", "label_end_ns", "wall_date", "fit_end_date",
+)  # fmt: skip
+# The exporter's own outcomes. Read last, and only for the after-the-fact cross-check.
+OUTCOME_COLUMNS = ("event_id", "mfe_r", "reversal_hit")
 
 
 def _ns(day: date, hour: int) -> int:
     return int(datetime(day.year, day.month, day.day, hour, tzinfo=NY).timestamp()) * 10**9
+
+
+def _refuse_unless_fit(stated: Any) -> None:
+    """A sidecar or footer seal must say FIT with a cutoff at or before the FIT end."""
+    close = stated.get("cutoff_close_utc_ns") if isinstance(stated, dict) else None
+    if (
+        not isinstance(stated, dict)
+        or stated.get("window") != "FIT"
+        or not isinstance(close, int)
+        or isinstance(close, bool)
+        or close > FIT_NS
+        or date.fromisoformat(str(stated.get("cutoff_date"))) > FIT_DAY
+    ):
+        raise ValueError("the Table-2 export is not a FIT export")
+
+
+def _refuse_late_footer_clocks(footer: pq.FileMetaData) -> None:
+    """The footer's own row-group statistics must end every clock inside FIT. No row is read."""
+    limits = {"trade_date": FIT_DAY, "signal_bar_close_ns": FIT_NS, "label_end_ns": FIT_NS}
+    names = footer.schema.names
+    if not set(limits) <= set(names):
+        raise ValueError("the Table-2 export has no clock columns")
+    for index in range(footer.num_row_groups):
+        group = footer.row_group(index)
+        for name, limit in limits.items():
+            found = group.column(names.index(name)).statistics
+            if found is None or not found.has_min_max:
+                raise ValueError("the Table-2 export does not state its clock statistics")
+            if found.max > limit:
+                raise ValueError("the Table-2 export states a clock after the FIT cutoff")
+
+
+def rows_outside_fit(clocks: pl.DataFrame) -> int:
+    """Rows of a clock-only projection that do not sit inside FIT. A null clock is outside."""
+    c = pl.col
+    inside = (
+        (c("window") == "FIT")
+        & (c("trade_date") <= FIT_DAY)
+        & (c("signal_bar_close_ns") < c("label_end_ns"))
+        & (c("label_end_ns") <= FIT_NS)
+        & (c("wall_date") == date.fromisoformat(WALL))
+        & (c("fit_end_date") == FIT_DAY)
+    )
+    return clocks.height - int(clocks.select(inside.fill_null(False).sum()).item())
+
+
+def read_fit_export(
+    path: Path,
+) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, Any], dict[str, int]]:
+    """Inputs, the exporter's outcomes, the verified sidecar and the clock count of a FIT export.
+
+    All of it happens under the exporter's shared generation lock, in this order. The sidecar
+    and the Parquet footer must both say FIT, and the footer's clock statistics must end
+    inside FIT, before a row is decoded: the exporter's verifier accepts a PREWALL export and
+    decodes every column of it, so it runs only after that. Then every row clock is checked
+    on a clock-only projection, the input columns are read, and the outcome columns last.
+    """
+    from scripts import build_persymbol_mtf_playback_manifest as exporter
+
+    resolved = path.resolve()
+    with exporter._table2_export_lock(resolved, exclusive=False):
+        sidecar = exporter.table2_events_sidecar_path(resolved)
+        _refuse_unless_fit(json.loads(sidecar.read_text(encoding="utf-8")))
+        footer = pq.read_metadata(resolved)
+        _refuse_unless_fit(
+            json.loads((footer.metadata or {}).get(exporter._TABLE2_SEAL_KEY, b"null"))
+        )
+        _refuse_late_footer_clocks(footer)
+        with exporter.open_verified_table2_export(resolved) as (verified, payload):
+            _refuse_unless_fit(payload)
+            if payload.get("fit_end_date") != FIT_DAY.isoformat():
+                raise ValueError("the Table-2 export is not a FIT export")
+            clocks = pl.read_parquet(verified, columns=list(CLOCK_COLUMNS))
+            checked = dict(rows_checked=clocks.height, rows_outside_fit=rows_outside_fit(clocks))
+            if checked["rows_outside_fit"]:
+                raise ValueError(
+                    f"{checked['rows_outside_fit']} Table-2 rows carry a clock outside FIT"
+                )
+            inputs = pl.read_parquet(verified, columns=list(INPUT_COLUMNS))
+            outcomes = pl.read_parquet(verified, columns=list(OUTCOME_COLUMNS))
+    return inputs, outcomes, payload, checked
 
 
 class Lake:
@@ -298,11 +386,16 @@ def same_bar_dependence(events: pl.DataFrame, enrichment: pl.DataFrame) -> list[
     )
 
 
-def crosscheck(events: pl.DataFrame, enrichment: pl.DataFrame) -> dict[str, Any]:
+def crosscheck(
+    events: pl.DataFrame, outcomes: pl.DataFrame, enrichment: pl.DataFrame
+) -> dict[str, Any]:
     """Compare the replay's label path with the exporter's own outcomes. Read after the fact."""
     c = pl.col
-    joined = events.join(enrichment, on="event_id", how="inner").filter(
-        c("enrichment_status") == "OK"
+    joined = (
+        events.select("event_id", "event_kind", "direction")
+        .join(outcomes, on="event_id", how="inner")
+        .join(enrichment, on="event_id", how="inner")
+        .filter(c("enrichment_status") == "OK")
     )
     ignition = joined.filter(c("event_kind") == "IGNITION")
     reversal = joined.filter(c("event_kind") == "REVERSAL")
@@ -326,8 +419,6 @@ def _sha256(path: Path) -> str:
 
 
 def main() -> int:
-    from scripts.build_persymbol_mtf_playback_manifest import read_verified_table2_export
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--events-parquet", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
@@ -342,9 +433,10 @@ def main() -> int:
     scratch = Path("/tmp").resolve()  # noqa: S108 - explicit scratch boundary
     if dest == scratch or not dest.is_relative_to(scratch):
         parser.error("use a dedicated directory under /tmp")
-    events, sidecar = read_verified_table2_export(args.events_parquet)
-    if sidecar["window"] != "FIT" or sidecar["fit_end_date"] != FIT_DAY.isoformat():
-        parser.error("the Table-2 export is not a FIT export")
+    try:
+        events, outcomes, sidecar, clock_check = read_fit_export(args.events_parquet)
+    except ValueError as refused:
+        parser.error(str(refused))
     commit, dirty = detect_git_provenance(REPO)
     lake = Lake(args.data_root.resolve())
     frame, opposite, stats = build_enrichment(lake, events, code_commit=commit)
@@ -366,6 +458,9 @@ def main() -> int:
         events_first_trade_date=str(events["trade_date"].min()),
         events_last_trade_date=str(events["trade_date"].max()),
         events_latest_label_end_ns=int(events.select(pl.col("label_end_ns").max()).item()),
+        # Counted on a clock-only projection before any other column was read. The reader
+        # refuses the whole export on one row outside FIT.
+        events_clock_check=clock_check,
         # What the exporter says it read; it refuses any bar closing after its cutoff.
         exporter_sidecar={
             key: sidecar.get(key)
@@ -399,7 +494,7 @@ def main() -> int:
         datasets=lake.receipt,
         broker_calls=0,
         **stats,
-        **crosscheck(events, frame),
+        **crosscheck(events, outcomes, frame),
     )
     (dest / "table2_event_enrichment.receipt.json").write_text(
         json.dumps(receipt, indent=2, sort_keys=True, default=str) + "\n"

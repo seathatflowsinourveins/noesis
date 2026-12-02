@@ -574,7 +574,7 @@ def test_enrichment_of_a_real_exporter_run_reads_nothing_after_fit(tmp_path: Pat
     for r in shares:
         assert 0 <= r["label_hit_dependent"] <= r["rule_dependent"] <= r["events"]
         assert 0 <= r["exit_dependent"] <= r["rule_dependent"]
-    check = script.crosscheck(events, frame)
+    check = script.crosscheck(events, events.select(script.OUTCOME_COLUMNS), frame)
     assert check["ignition_replay_mfe_r_max_abs_diff"] < 1e-9
     assert check["reversal_hit_agreement"] == 1.0
     assert check["reversal_climax_bar_located"] > 0
@@ -681,3 +681,85 @@ def test_same_bar_booking_is_adverse_first_and_the_opposite_is_only_a_sensitivit
                 is hit_differs
             )
             assert not hit_differs or differs
+
+
+def test_a_prewall_export_is_refused_on_metadata_before_any_row_is_decoded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pyarrow.parquet as pq
+
+    made = dict(mode="smoke", data_root=tmp_path, max_symbols=1)
+    late = tmp_path / "studies" / "prewall.parquet"
+    exporter.export_table2_playback_events(
+        events_parquet=late, cutoff_date="2026-10-15", allow_holdout=True, **made
+    )
+    fit = tmp_path / "studies" / "fit.parquet"
+    exporter.export_table2_playback_events(events_parquet=fit, **made)
+    stated = json.loads(exporter.table2_events_sidecar_path(late).read_text())
+    assert stated["window"] == "PREWALL" and stated["cutoff_close_utc_ns"] > dq.FIT_NS
+
+    # Every way a row of the export can be decoded, and what each call projected.
+    decoded: list[tuple[str, tuple[str, ...]]] = []
+
+    def spy(owner: Any, name: str) -> None:
+        real = getattr(owner, name)
+
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            decoded.append((name, tuple(kwargs.get("columns") or ())))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, wrapped)
+
+    spy(pq.ParquetFile, "iter_batches")
+    spy(pq.ParquetFile, "read")
+    spy(pq.ParquetFile, "read_row_group")
+    spy(pq, "read_table")
+    spy(pl, "read_parquet")
+    spy(pl, "scan_parquet")
+
+    # The command line refuses the PREWALL export with exit 2 and decodes nothing on the way.
+    monkeypatch.setattr(pl, "thread_pool_size", lambda: 1)
+    argv = ["enrich", "--data-root", str(tmp_path), "--output-dir", "/tmp/noesis-never-made"]  # noqa: S108
+    monkeypatch.setattr("sys.argv", [*argv, "--events-parquet", str(late)])
+    with pytest.raises(SystemExit) as stop:
+        script.main()
+    assert stop.value.code == 2 and decoded == []
+    with pytest.raises(ValueError, match="not a FIT export"):
+        script.read_fit_export(late)
+    assert decoded == []
+
+    # A FIT export: the exporter's own verification, then clocks, then inputs, outcomes last.
+    events, outcomes, sidecar, checked = script.read_fit_export(fit)
+    assert sidecar["window"] == "FIT" and events.height == outcomes.height > 0
+    assert checked == dict(rows_checked=events.height, rows_outside_fit=0)
+    assert events.columns == list(script.INPUT_COLUMNS)
+    assert outcomes.columns == list(script.OUTCOME_COLUMNS)
+    assert [name for name, _ in decoded] == ["iter_batches"] + ["read_parquet"] * 3
+    assert [columns for _, columns in decoded[1:]] == [
+        script.CLOCK_COLUMNS, script.INPUT_COLUMNS, script.OUTCOME_COLUMNS,
+    ]  # fmt: skip
+    outcome_names = {"mfe_r", "reversal_hit", "hit_1r", "mae_r"}
+    assert not outcome_names & {*script.CLOCK_COLUMNS, *script.INPUT_COLUMNS}
+
+    # A file that says FIT but holds a later clock. Its footer statistics refuse it before a
+    # row is decoded; with the statistics stripped it is refused for not stating them.
+    table = pq.read_table(fit)
+    position = table.schema.get_field_index("label_end_ns")
+    moved = pl.from_arrow(table["label_end_ns"]).to_numpy().copy()
+    moved[-1] = dq.FIT_NS + dq.MINUTE
+    tampered = table.set_column(position, table.schema.field(position), [moved])
+    for statistics, reason in ((True, "after the FIT cutoff"), (False, "clock statistics")):
+        forged = tmp_path / "studies" / f"forged-{statistics}.parquet"
+        pq.write_table(tampered, forged, write_statistics=statistics)
+        exporter.table2_events_sidecar_path(forged).write_text(json.dumps(sidecar))
+        decoded.clear()
+        with pytest.raises(ValueError, match=reason):
+            script.read_fit_export(forged)
+        assert decoded == []
+    # The row count itself, on a clock-only frame: one late label end, then null clocks.
+    clocks = pl.read_parquet(fit, columns=list(script.CLOCK_COLUMNS))
+    assert script.rows_outside_fit(clocks) == 0
+    late_row = clocks.with_columns(pl.lit(dq.FIT_NS + 1).alias("label_end_ns")).head(1)
+    assert script.rows_outside_fit(pl.concat([clocks, late_row])) == 1
+    no_date = clocks.with_columns(pl.lit(None, dtype=pl.Date).alias("trade_date"))
+    assert script.rows_outside_fit(no_date) == clocks.height
