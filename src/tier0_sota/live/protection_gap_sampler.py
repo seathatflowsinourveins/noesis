@@ -279,6 +279,63 @@ def _resolve_db_and_wal_paths(db_path: Path) -> tuple[Path, Path, str | None]:
     return physical_db, physical_wal, None
 
 
+def _group_duckdb_paths_by_inode(
+    db_paths: Sequence[Path],
+) -> list[tuple[Path, Path, Path | None, str | None]]:
+    """Group supplied DuckDB paths by underlying inode and reconcile sibling WALs (R3-03).
+
+    Returns one ``(selected_db_path, physical_db, reconciled_wal_path, sidecar_error)`` tuple per
+    distinct database inode, strictly independent of argument order across hard links and symlinks.
+    Ambiguous or conflicting sibling WAL sidecars fail closed with ``AMBIGUOUS_DUCKDB_WAL_SIDECAR``.
+    """
+    groups: list[list[tuple[Path, Path, Path, str | None]]] = []
+    for raw_p in db_paths:
+        phys_db, phys_wal, err = _resolve_db_and_wal_paths(raw_p)
+        matched_group: list[tuple[Path, Path, Path, str | None]] | None = None
+        for grp in groups:
+            if _paths_collide(phys_db, grp[0][1]):
+                matched_group = grp
+                break
+        if matched_group is not None:
+            matched_group.append((raw_p, phys_db, phys_wal, err))
+        else:
+            groups.append([(raw_p, phys_db, phys_wal, err)])
+
+    reconciled: list[tuple[Path, Path, Path | None, str | None]] = []
+    for grp in groups:
+        rep_raw, rep_phys, rep_wal, _ = grp[0]
+        # 1. Surface any per-alias symlink detached/dual WAL ambiguity first.
+        alias_errors = [item[3] for item in grp if item[3] is not None]
+        if alias_errors:
+            reconciled.append((rep_raw, rep_phys, rep_wal, alias_errors[0]))
+            continue
+        # 2. Collect all distinct existing sibling WAL files across every alias in this inode group.
+        distinct_wals: list[tuple[Path, Path, Path]] = []  # (wal_path, owner_raw, owner_phys)
+        for raw_p, phys_db, phys_wal, _ in grp:
+            for cand_wal in (phys_wal, Path(f"{raw_p.expanduser()}.wal")):
+                if not cand_wal.is_file():
+                    continue
+                if not any(_paths_collide(cand_wal, prev_w[0]) for prev_w in distinct_wals):
+                    distinct_wals.append((cand_wal, raw_p, phys_db))
+        if len(distinct_wals) > 1:
+            wal_list = ", ".join(str(item[0]) for item in distinct_wals)
+            reconciled.append(
+                (
+                    rep_raw,
+                    rep_phys,
+                    distinct_wals[0][0],
+                    f"AMBIGUOUS_DUCKDB_WAL_SIDECAR: distinct WAL files across aliased DB paths: "
+                    f"{wal_list}",
+                )
+            )
+        elif len(distinct_wals) == 1:
+            chosen_wal, owner_raw, owner_phys = distinct_wals[0]
+            reconciled.append((owner_raw, owner_phys, chosen_wal, None))
+        else:
+            reconciled.append((rep_raw, rep_phys, None, None))
+    return reconciled
+
+
 def _assert_no_input_output_path_collision(
     *,
     input_paths: Sequence[tuple[str, Path | None]],
@@ -654,6 +711,8 @@ def _duckdb_snapshot_tables_with_meta(
     db_path: Path,
     *,
     attempts: int = 3,
+    wal_path_override: Path | None = None,
+    wal_error_override: str | None = None,
 ) -> dict[str, Any]:
     """Read DuckDB tables via isolated temp copy (.duckdb + sibling .wal) outside lane folder.
 
@@ -661,7 +720,10 @@ def _duckdb_snapshot_tables_with_meta(
     before/after acquisition stat consistency. Mid-write copy open errors are returned
     fail-closed without crashing or blocking.
     """
-    physical_db, wal_path, sidecar_err = _resolve_db_and_wal_paths(db_path)
+    physical_db, resolved_wal, sidecar_err = _resolve_db_and_wal_paths(db_path)
+    if wal_error_override is not None:
+        sidecar_err = wal_error_override
+    wal_path = wal_path_override if wal_path_override is not None else resolved_wal
     if sidecar_err is not None:
         return {
             "tables": None,
@@ -879,15 +941,14 @@ def _load_duckdb_snapshot_bundle(
     sources: list[dict[str, Any]] = []
     cached_tables: list[tuple[Path, dict[str, list[dict[str, Any]]]]] = []
     caveats: list[str] = []
-    seen_physical_dbs: list[Path] = []
 
-    for db_path in db_paths:
-        # F15: Deduplicate identical DB paths (including symlinks and hardlinks) before reading.
-        phys_db, _, _ = _resolve_db_and_wal_paths(db_path)
-        if any(_same_physical_path(phys_db, prev_db) for prev_db in seen_physical_dbs):
-            continue
-        seen_physical_dbs.append(phys_db)
-        meta = _duckdb_snapshot_tables_with_meta(db_path)
+    # F15 / R3-03: Group supplied DB paths by inode and reconcile sibling WALs order-independently.
+    for db_path, _phys_db, reconciled_wal, sidecar_err in _group_duckdb_paths_by_inode(db_paths):
+        meta = _duckdb_snapshot_tables_with_meta(
+            db_path,
+            wal_path_override=reconciled_wal,
+            wal_error_override=sidecar_err,
+        )
         tables = meta["tables"]
         wal_copied = bool(meta["wal_copied"])
         err = meta["error"]
@@ -972,21 +1033,28 @@ def _resolve_duckdb_table_pairs(
     sources: Sequence[Path | tuple[Path, dict[str, list[dict[str, Any]]]]],
 ) -> list[tuple[Path, dict[str, list[dict[str, Any]]]]]:
     """Normalize either Path sequence or pre-copied (Path, tables) pairs via copy-only reader,
-    deduplicating identical physical DB paths so a single DB is never read or merged twice."""
+    grouping by inode and reconciling sibling WALs so argument order never hides a WAL."""
     resolved: list[tuple[Path, dict[str, list[dict[str, Any]]]]] = []
+    raw_paths = [item for item in sources if isinstance(item, Path)]
+    pre_pairs = [item for item in sources if not isinstance(item, Path)]
     seen_physical_dbs: list[Path] = []
-    for item in sources:
-        item_path = item if isinstance(item, Path) else item[0]
+    for item_path, tables in pre_pairs:
         phys_db, _, _ = _resolve_db_and_wal_paths(item_path)
         if any(_same_physical_path(phys_db, prev_db) for prev_db in seen_physical_dbs):
             continue
         seen_physical_dbs.append(phys_db)
-        if isinstance(item, Path):
-            tables, _, _ = _duckdb_snapshot_tables(item)
-            if tables:
-                resolved.append((item, tables))
-        else:
-            resolved.append(item)
+        resolved.append((item_path, tables))
+    for db_path, phys_db, reconciled_wal, sidecar_err in _group_duckdb_paths_by_inode(raw_paths):
+        if any(_same_physical_path(phys_db, prev_db) for prev_db in seen_physical_dbs):
+            continue
+        seen_physical_dbs.append(phys_db)
+        meta = _duckdb_snapshot_tables_with_meta(
+            db_path,
+            wal_path_override=reconciled_wal,
+            wal_error_override=sidecar_err,
+        )
+        if meta["tables"]:
+            resolved.append((db_path, meta["tables"]))
     return resolved
 
 
@@ -1384,6 +1452,8 @@ def _extract_duckdb_trigger_latency_events(
     *,
     window_start_utc: datetime | None,
     window_end_utc: datetime | None,
+    consumed_order_keys: set[tuple[str, ...]] | None = None,
+    reconcile_meta_out: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Surface trigger-to-exit evidence with strict account + positive lifecycle/order-ID binding.
 
@@ -1392,7 +1462,9 @@ def _extract_duckdb_trigger_latency_events(
     observation-window bounds, and 1-to-1 consumption by logical broker order identity.
     """
     events: list[dict[str, Any]] = []
-    consumed_order_keys: set[tuple[str, ...]] = set()
+    shared_consumed_keys: set[tuple[str, ...]] = (
+        consumed_order_keys if consumed_order_keys is not None else set()
+    )
     for db_path, tables in _resolve_duckdb_table_pairs(sources):
         stops = tables.get("paper_supervised_stops") or []
         wire = tables.get("paper_wire_orders") or []
@@ -1433,6 +1505,7 @@ def _extract_duckdb_trigger_latency_events(
 
             stop_ids = _extract_lifecycle_ids(stop)
             stop_exit_oid = _strict_nonempty_str(stop.get("exit_order_id"))
+            stop_cid = _strict_nonempty_str(stop.get("client_order_id"))
             (
                 _m_idx,
                 matched_exit,
@@ -1454,8 +1527,21 @@ def _extract_duckdb_trigger_latency_events(
                 wire_orders=wire_exits,
                 consumed_wire_indices=consumed_wire,
                 trigger_exit_order_id=stop_exit_oid,
-                consumed_order_keys=consumed_order_keys,
+                consumed_order_keys=shared_consumed_keys,
             )
+
+            if reconcile_meta_out is not None:
+                reconcile_meta_out.append(
+                    {
+                        "account": stop_acct_raw.upper(),
+                        "symbol": sym,
+                        "triggered_dt": trig_ts,
+                        "stop_ids": set(stop_ids),
+                        "stop_exit_oid": stop_exit_oid,
+                        "stop_client_order_id": stop_cid,
+                        "exit_lifecycle_state": matched_state,
+                    }
+                )
 
             events.append(
                 {
@@ -1794,14 +1880,16 @@ def _resolve_row_origin(
 def _sample_time_axis(
     sample: Mapping[str, Any], idx: int
 ) -> tuple[float, datetime | None, bool, bool]:
-    """Return (time_secs, wall_utc_dt, mono_present, mono_valid).
+    """Return (time_secs, sampler_wall_utc_dt, mono_present, mono_valid).
 
+    R3-02: Never substitute producer ``coverage.generated_at_utc`` for the independent sampler
+    wall clock ``sampled_at_utc``; missing or invalid ``sampled_at_utc`` returns ``None``.
     Rejects bool, NaN, and Inf monotonic values instead of silently passing them through.
     """
     sampled_dt = _parse_iso_utc(sample.get("sampled_at_utc"))
     cov = sample.get("coverage")
     gen_dt = _parse_iso_utc(cov.get("generated_at_utc")) if isinstance(cov, Mapping) else None
-    effective_dt = sampled_dt or gen_dt
+    fallback_dt = sampled_dt or gen_dt
     has_mono = "sampled_at_mono_secs" in sample and sample.get("sampled_at_mono_secs") is not None
     raw_mono = sample.get("sampled_at_mono_secs")
     if has_mono:
@@ -1810,12 +1898,22 @@ def _sample_time_axis(
             and not isinstance(raw_mono, bool)
             and math.isfinite(float(raw_mono))
         ):
-            return float(raw_mono), effective_dt, True, True
-        fallback_t = effective_dt.timestamp() if effective_dt is not None else float(idx)
-        return fallback_t, effective_dt, True, False
-    if effective_dt is not None:
-        return effective_dt.timestamp(), effective_dt, False, True
+            return float(raw_mono), sampled_dt, True, True
+        fallback_t = fallback_dt.timestamp() if fallback_dt is not None else float(idx)
+        return fallback_t, sampled_dt, True, False
+    if fallback_dt is not None:
+        return fallback_dt.timestamp(), sampled_dt, False, True
     return float(idx), None, False, False
+
+
+def _row_orders_readable_valid(row: Mapping[str, Any]) -> bool:
+    """Shared strict-boolean orders_readable predicate for both streaming and replay (R3-07).
+
+    Allows absent/None (frozen optional schema) or literal ``True``; rejects ``False`` and any
+    non-boolean value (e.g. ``"unreadable"`` or integers).
+    """
+    val = row.get("orders_readable")
+    return val is None or val is True
 
 
 def _is_coverage_complete_for_clearance(cov: Mapping[str, Any]) -> bool:
@@ -1873,7 +1971,7 @@ def _is_coverage_complete_for_clearance(cov: Mapping[str, Any]) -> bool:
         sym = str(row.get("symbol") or "").strip().upper()
         if not sym:
             return False
-        if row.get("orders_readable") is False:
+        if not _row_orders_readable_valid(row):
             return False
         w = _parse_nonneg_int(row.get("whole_shares"))
         rn = _parse_nonneg_int(row.get("natively_protected_shares"))
@@ -2394,7 +2492,21 @@ def evaluate_samples(
                     ),
                 }
             )
-        elif first_valid_mono_t is None and dt_now is not None:
+        if dt_now is None:
+            # R3-02: Require actual sampler wall clock sampled_at_utc on every poll.
+            curr_clock_integrity_ok = False
+            _add_unique(c2_reasons, "SAMPLER_WALL_CLOCK_MISSING_OR_INVALID")
+            c2_failures.append(
+                {
+                    "sample_index": idx,
+                    "code": "SAMPLER_WALL_CLOCK_MISSING_OR_INVALID",
+                    "detail": (
+                        f"Missing or invalid sampler wall clock sampled_at_utc="
+                        f"{sample.get('sampled_at_utc')!r}"
+                    ),
+                }
+            )
+        elif mono_present and mono_valid and first_valid_mono_t is None:
             first_valid_mono_t = t_now
             first_valid_wall_dt = dt_now
 
@@ -2409,10 +2521,17 @@ def evaluate_samples(
         )
 
         curr_st_gen_dt: datetime | None = None
+        curr_st_session: str | None = None
         curr_status_stale = False
         curr_sample_stop_counters: dict[str, dict[str, int]] = {}
         if status_ok is True and status_doc is not None:
             status_samples_count += 1
+            curr_st_session = (
+                str(status_doc.get("active_session") or status_doc.get("session") or "")
+                .strip()
+                .upper()
+                or None
+            )
             raw_st_keys = sample.get("status_observed_keys")
             if isinstance(raw_st_keys, list) and raw_st_keys:
                 observed_status_keys.update(str(k) for k in raw_st_keys)
@@ -2509,7 +2628,25 @@ def evaluate_samples(
             if raw_sa not in (None, ""):
                 sa_str = _strict_nonempty_str(raw_sa)
                 sa_dt = _parse_iso_utc(sa_str) if sa_str is not None else None
-                if sa_dt is not None:
+                # R3-05: Bound process start against status generation & sampler observation clocks
+                # so future start timestamps (e.g. 2030 in a 2026 window) cannot certify continuity.
+                sa_future_vs_status = (
+                    sa_dt is not None
+                    and st_gen_dt is not None
+                    and (sa_dt - st_gen_dt).total_seconds() > float(future_skew_tolerance_secs)
+                )
+                sa_future_vs_sampler = (
+                    sa_dt is not None
+                    and dt_now is not None
+                    and (sa_dt - dt_now).total_seconds() > float(future_skew_tolerance_secs)
+                )
+                sa_unbounded = sa_dt is not None and st_gen_dt is None and dt_now is None
+                if (
+                    sa_dt is not None
+                    and not sa_future_vs_status
+                    and not sa_future_vs_sampler
+                    and not sa_unbounded
+                ):
                     strong_epoch_parts.append(f"started_at_utc={sa_dt.isoformat()}")
                 else:
                     poll_identity_invalid = True
@@ -2567,6 +2704,7 @@ def evaluate_samples(
                         }
                     )
         elif status_ok is False:
+            status_process_epoch_missing_count += 1
             status_read_errors.append(
                 {
                     "sample_index": idx,
@@ -2574,6 +2712,10 @@ def evaluate_samples(
                     "error": sample.get("status_error"),
                 }
             )
+        else:
+            # R3-08: Missing/omitted intermediate status (status_read_ok=None or status=None)
+            # breaks per-poll continuity coverage and must count toward missing epoch polls.
+            status_process_epoch_missing_count += 1
 
         # --- C2: Readability, schema, completeness, freshness ---
         if not cov_ok or cov is None:
@@ -3514,9 +3656,7 @@ def evaluate_samples(
             row_native_sum += row_native
             row_synth_sum += row_synth
             row_orders_readable = raw_row.get("orders_readable")
-            if row_orders_readable is False or (
-                row_orders_readable is not None and not isinstance(row_orders_readable, bool)
-            ):
+            if not _row_orders_readable_valid(raw_row):
                 sample_row_integrity_ok = False
                 _add_unique(c2_reasons, "ORDERS_UNREADABLE")
                 c2_failures.append(
@@ -4951,8 +5091,27 @@ def evaluate_samples(
                             repeg_outcome = "unchanged_final_rung"
                         else:
                             repeg_outcome = "cancel_request_marker_only"
+                        # R3-06: Bind C8 handover re-peg credit strictly to the status producer's
+                        # OWN timestamp and session on the OVERNIGHT side of the observed handover.
+                        st_exact_ny_sess: str | None = None
+                        st_ny_date_iso: str | None = None
+                        if curr_st_gen_dt is not None:
+                            st_ny_dt = curr_st_gen_dt.astimezone(_NY_TZ)
+                            st_ny_date_iso = st_ny_dt.date().isoformat()
+                            st_exact_ny_sess, _ = _expected_ny_sessions_at(curr_st_gen_dt)
+                        spos_sess = str(spos.get("active_session") or "").strip().upper() or None
+                        status_on_overnight_side = bool(
+                            curr_st_gen_dt is not None
+                            and st_exact_ny_sess == "OVERNIGHT"
+                            and handover_ny_date_iso is not None
+                            and st_ny_date_iso == handover_ny_date_iso
+                            and curr_st_session == "OVERNIGHT"
+                            and (spos_sess is None or spos_sess == "OVERNIGHT")
+                        )
                         at_or_after_ah_to_on = bool(
-                            session == "OVERNIGHT" and after_hours_to_overnight_seen
+                            session == "OVERNIGHT"
+                            and after_hours_to_overnight_seen
+                            and status_on_overnight_side
                         )
                         ah_to_on_bound = bool(
                             repeg_reason == CROSS_SESSION_AH_TO_ON_REASON and at_or_after_ah_to_on
@@ -5375,13 +5534,14 @@ def evaluate_samples(
     # P1 #11: ANY poll missing status.generated_at_utc marks C6 UNVERIFIED across the window.
     if status_timestamp_missing_count > 0:
         _add_unique(c6_unverified_reasons, "STATUS_TIMESTAMP_MISSING_UNVERIFIED")
-    # P1 #13 / F12: Require a validated restart-discriminating generation (strict string
-    # process_epoch or valid ISO UTC started_at_utc) on EVERY poll; never certify unknown,
-    # invalid, partial, host boot_id only, or PID-only process continuity as PASS.
+    # P1 #13 / F12 / R3-08: Require a validated restart-discriminating generation (strict string
+    # process_epoch or bounded ISO UTC started_at_utc) AND a readable status payload on EVERY poll;
+    # never certify missing intermediate status, unknown, invalid, partial, boot_id, or PID-only.
     if len(observed_process_epochs) > 1 or len(strong_process_epochs_observed) > 1:
         process_continuity = "changed_mid_window"
     elif (
-        status_samples_count > 0
+        status_samples_count == sample_count
+        and status_samples_count > 0
         and len(strong_process_epochs_observed) == 1
         and status_process_epoch_missing_count == 0
         and status_invalid_process_identity_count == 0
@@ -5390,9 +5550,13 @@ def evaluate_samples(
     elif status_invalid_process_identity_count > 0:
         process_continuity = "invalid_process_identity"
         _add_unique(c6_unverified_reasons, "PROCESS_IDENTITY_INVALID")
-    elif strong_process_epochs_observed and status_process_epoch_missing_count > 0:
+    elif strong_process_epochs_observed and (
+        status_process_epoch_missing_count > 0 or status_samples_count < sample_count
+    ):
         process_continuity = "partial_epoch_coverage"
         _add_unique(c6_unverified_reasons, "PROCESS_EPOCH_PARTIAL_COVERAGE")
+        if status_samples_count < sample_count:
+            _add_unique(c6_unverified_reasons, "STATUS_SAMPLES_INCOMPLETE_UNVERIFIED")
     elif status_boot_id_only_count > 0:
         process_continuity = "host_boot_id_only_unverified"
         _add_unique(c6_unverified_reasons, "PROCESS_CONTINUITY_BOOT_ID_ONLY_UNVERIFIED")
@@ -5402,6 +5566,8 @@ def evaluate_samples(
     elif status_samples_count > 0:
         process_continuity = "unknown"
         _add_unique(c6_unverified_reasons, "PROCESS_CONTINUITY_UNVERIFIED")
+        if status_samples_count < sample_count:
+            _add_unique(c6_unverified_reasons, "STATUS_SAMPLES_INCOMPLETE_UNVERIFIED")
     else:
         process_continuity = "unknown"
         _add_unique(c6_unverified_reasons, "STATUS_SAMPLES_MISSING_UNVERIFIED")
@@ -5633,11 +5799,18 @@ def evaluate_samples(
         c5_status = "PASS"
 
     # --- Finalize C7 (unified positive-ID/causal/window-bound matcher across all generations) ---
+    # R3-04: Share ONE logical wire-order consumption set across ledger and status triggers, and
+    # only reconcile a status trigger with an already-evaluated ledger trigger when both directly
+    # observe the SAME physical event (same account/symbol, causal poll window, shared trigger ID).
+    shared_c7_consumed_order_keys: set[tuple[str, ...]] = set()
+    ledger_reconcile_meta: list[dict[str, Any]] = []
     duckdb_trigger_events = (
         _extract_duckdb_trigger_latency_events(
             cached_duckdb_tables,
             window_start_utc=window_start_dt,
             window_end_utc=window_end_dt,
+            consumed_order_keys=shared_c7_consumed_order_keys,
+            reconcile_meta_out=ledger_reconcile_meta,
         )
         if cached_duckdb_tables
         else []
@@ -5664,7 +5837,7 @@ def evaluate_samples(
     c7_rejected_earlier_lifecycle_wires: list[dict[str, Any]] = []
     c7_unmatched_triggered_exits: list[dict[str, Any]] = []
     consumed_status_wire_indices: set[int] = set()
-    consumed_status_order_keys: set[tuple[str, ...]] = set()
+    reconciled_ledger_indices: set[int] = set()
     for trig_key, trig_info in sorted(c7_triggered_positions_observed.items()):
         t_acct = str(trig_info.get("account") or "").strip().upper()
         t_sym = str(trig_info.get("symbol") or "").strip().upper()
@@ -5672,6 +5845,44 @@ def evaluate_samples(
         t_pre_dt = trig_info.get("last_pre_trigger_dt")
         trig_ids = _extract_lifecycle_ids(trig_info)
         trig_exit_oid = _strict_nonempty_str(trig_info.get("exit_order_id"))
+        trig_cid = _strict_nonempty_str(trig_info.get("client_order_id"))
+
+        # Check 1-to-1 reconciliation with an already-evaluated ledger trigger of the SAME event.
+        reconciled_same_event = False
+        if isinstance(t_first_dt, datetime) and trig_ids:
+            for l_idx, lmeta in enumerate(ledger_reconcile_meta):
+                if l_idx in reconciled_ledger_indices:
+                    continue
+                if lmeta["account"] != t_acct or lmeta["symbol"] != t_sym:
+                    continue
+                l_dt = lmeta["triggered_dt"]
+                if isinstance(t_pre_dt, datetime):
+                    in_causal_window = t_pre_dt < l_dt <= t_first_dt
+                else:
+                    in_causal_window = (
+                        (t_first_dt - timedelta(seconds=float(interval_sec))) <= l_dt <= t_first_dt
+                    )
+                if not in_causal_window:
+                    continue
+                if not (trig_ids & lmeta["stop_ids"]):
+                    continue
+                if (
+                    trig_exit_oid is not None
+                    and lmeta["stop_exit_oid"] is not None
+                    and trig_exit_oid != lmeta["stop_exit_oid"]
+                ):
+                    continue
+                if (
+                    trig_cid is not None
+                    and lmeta["stop_client_order_id"] is not None
+                    and trig_cid != lmeta["stop_client_order_id"]
+                ):
+                    continue
+                reconciled_ledger_indices.add(l_idx)
+                reconciled_same_event = True
+                break
+        if reconciled_same_event:
+            continue
 
         (
             _matched_idx,
@@ -5694,7 +5905,7 @@ def evaluate_samples(
             wire_orders=wire_exit_orders_observed,
             consumed_wire_indices=consumed_status_wire_indices,
             trigger_exit_order_id=trig_exit_oid,
-            consumed_order_keys=consumed_status_order_keys,
+            consumed_order_keys=shared_c7_consumed_order_keys,
         )
         for d_item in discarded_wires:
             c7_rejected_earlier_lifecycle_wires.append({"position_key": trig_key, **d_item})
@@ -6289,7 +6500,9 @@ def verify_protection_observation_receipt(
         _reject("INSUFFICIENT_SAMPLES")
 
     max_gap_val: float | None = None
+    distinct_gen: int | None = None
     obs_intervals_sum: float | None = None
+    fresh_obs_intervals: list[float] | None = None
     fresh = receipt.get("freshness")
     if not isinstance(fresh, Mapping):
         _reject("FRESHNESS_MISSING")
@@ -6317,6 +6530,7 @@ def verify_protection_observation_receipt(
                         break
                     parsed_obs_iv.append(pv)
                 if len(parsed_obs_iv) == sample_count - 1:
+                    fresh_obs_intervals = parsed_obs_iv
                     obs_intervals_sum = sum(parsed_obs_iv)
 
     # P1 #1 / F01: Strict finite typed fields and contradiction checks across flags, counts, lists
@@ -6402,20 +6616,85 @@ def verify_protection_observation_receipt(
                 c1_handover_date = (
                     raw_hdate.strip() if isinstance(raw_hdate, str) and raw_hdate.strip() else None
                 )
-                if require_handover_2000 and (
-                    details.get("after_hours_to_overnight_transition_observed") is not True
-                    or (_parse_nonneg_int(details.get("overnight_samples_count")) or 0) < 1
-                    or not c1_handover_date
+                c1_held_cnt = _parse_nonneg_int(details.get("held_symbols_count"))
+                c1_syms = details.get("symbols")
+                c1_frac_unv = details.get("fractional_only_rows_unverified")
+                c1_syms_valid = (
+                    isinstance(c1_syms, Mapping)
+                    and c1_held_cnt is not None
+                    and c1_held_cnt >= 1
+                    and len(c1_syms) == c1_held_cnt
+                    and all(
+                        isinstance(srec, Mapping)
+                        and srec.get("verdict") == "PASS"
+                        and isinstance(srec.get("reasons"), list)
+                        and len(srec["reasons"]) == 0
+                        and srec.get("pre_handover_1945_2000_verified") is True
+                        and srec.get("cleared_in_overnight") is True
+                        and srec.get("final_cleared") is True
+                        for srec in c1_syms.values()
+                    )
+                )
+                c1_pre_ok = (
+                    details.get("pre_handover_1945_2000_status")
+                    == "VERIFIED_SEPARATE_PRE_HANDOVER_READ"
+                )
+                c1_frac_ok = c1_frac_unv is None or (
+                    isinstance(c1_frac_unv, list) and len(c1_frac_unv) == 0
+                )
+                if (
+                    not c1_syms_valid
+                    or not c1_pre_ok
+                    or not c1_frac_ok
+                    or (
+                        require_handover_2000
+                        and (
+                            details.get("after_hours_to_overnight_transition_observed") is not True
+                            or (_parse_nonneg_int(details.get("overnight_samples_count")) or 0) < 1
+                            or not c1_handover_date
+                        )
+                    )
                 ):
                     _reject("GATE_C1_HANDOVER_DETAILS_CONTRADICTORY")
             elif cid == "C2":
                 c2_fails = details.get("failures")
+                c2_max_gap = _parse_nonneg_float(details.get("max_inter_sample_gap_secs"))
+                c2_sc = _parse_nonneg_int(details.get("sample_count"))
+                c2_dist_gen = _parse_nonneg_int(details.get("distinct_generated_at_count"))
+                c2_audit_faults = _parse_nonneg_int(details.get("coverage_audit_faults_max"))
+                c2_raw_iv = details.get("observed_elapsed_intervals_secs")
+                c2_iv_ok = True
+                if c2_raw_iv is not None and sample_count is not None:
+                    if not isinstance(c2_raw_iv, list) or len(c2_raw_iv) != (sample_count - 1):
+                        c2_iv_ok = False
+                    else:
+                        for iv_idx, iv_item in enumerate(c2_raw_iv):
+                            pv = _parse_nonneg_float(iv_item)
+                            if pv is None or pv > effective_max_interval:
+                                c2_iv_ok = False
+                                break
+                            if (
+                                fresh_obs_intervals is not None
+                                and abs(pv - fresh_obs_intervals[iv_idx]) > 1e-6
+                            ):
+                                c2_iv_ok = False
+                                break
                 if (
                     details.get("orders_truncated_detected") is not False
                     or details.get("exhaustive_order_book_certified") is not True
                     or details.get("frozen_detected") is not False
                     or not isinstance(c2_fails, list)
                     or len(c2_fails) > 0
+                    or c2_max_gap is None
+                    or c2_max_gap > effective_max_interval
+                    or (max_gap_val is not None and abs(c2_max_gap - max_gap_val) > 1e-6)
+                    or c2_sc != sample_count
+                    or c2_dist_gen is None
+                    or c2_dist_gen < 2
+                    or (distinct_gen is not None and c2_dist_gen != distinct_gen)
+                    or not c2_iv_ok
+                    or c2_audit_faults != 0
+                    or details.get("ledger_broker_delta_observed") is True
                 ):
                     _reject("GATE_C2_DETAILS_CONTRADICTORY")
             elif cid == "C3":
@@ -6476,9 +6755,40 @@ def verify_protection_observation_receipt(
                 fresh_unv6 = details.get("guard_freshness_unverified")
                 st_ts_miss = _parse_nonneg_int(details.get("status_timestamp_missing_count"))
                 pf_cnt = _parse_nonneg_int(details.get("protection_faults_count"))
+                strong_eps = details.get("strong_process_epochs_observed")
+                obs_eps = details.get("observed_process_epochs")
+                ep_miss = _parse_nonneg_int(details.get("process_epoch_missing_polls"))
+                pid_only = _parse_nonneg_int(details.get("process_pid_only_polls"))
+                boot_only = details.get("process_boot_id_only_polls")
+                inv_id = details.get("process_invalid_identity_polls")
+                st_cnt = _parse_nonneg_int(details.get("status_samples_count"))
+                st_dist = _parse_nonneg_int(details.get("status_distinct_generated_at_count"))
+                final_stale = details.get("final_data_stale_symbols")
+                hold_conf = details.get("entry_hold_conflicts")
                 if (
                     details.get("final_entry_hold_held") is not False
                     or details.get("process_continuity") != "single_epoch_observed"
+                    or not isinstance(strong_eps, list)
+                    or len(strong_eps) != 1
+                    or _strict_nonempty_str(strong_eps[0]) is None
+                    or not isinstance(obs_eps, list)
+                    or len(obs_eps) != 1
+                    or _strict_nonempty_str(obs_eps[0]) is None
+                    or ep_miss != 0
+                    or pid_only != 0
+                    or (boot_only is not None and _parse_nonneg_int(boot_only) != 0)
+                    or (inv_id is not None and _parse_nonneg_int(inv_id) != 0)
+                    or st_cnt is None
+                    or st_cnt < 2
+                    or (sample_count is not None and st_cnt != sample_count)
+                    or st_dist is None
+                    or st_dist < 2
+                    or not isinstance(final_stale, list)
+                    or len(final_stale) > 0
+                    or (
+                        hold_conf is not None
+                        and (not isinstance(hold_conf, list) or len(hold_conf) > 0)
+                    )
                     or st_ts_miss != 0
                     or pf_cnt != 0
                     or not isinstance(viols, list)
@@ -6589,19 +6899,20 @@ def verify_protection_observation_receipt(
             elif win_end_dt < exp_end_dt or win_start_dt > exp_end_dt:
                 _reject("EXPECTED_WINDOW_END_NOT_COVERED")
 
+        # F02 / R3-09: Enforce future-window rejection unconditionally (even when
+        # max_receipt_age_secs=None disables the staleness ceiling).
+        ref_dt = _coerce_utc(as_of_utc) if as_of_utc is not None else datetime.now(UTC)
+        if ref_dt is None:
+            _reject("AS_OF_UTC_INVALID")
+        elif (win_end_dt - ref_dt).total_seconds() > DEFAULT_FUTURE_SKEW_TOLERANCE_SECS:
+            _reject("RECEIPT_FUTURE_OBSERVATION_WINDOW")
+
         if max_receipt_age_secs is not None:
             age_limit = _parse_nonneg_float(max_receipt_age_secs)
             if age_limit is None or age_limit <= 0.0:
                 _reject("MAX_RECEIPT_AGE_INVALID")
-            else:
-                ref_dt = _coerce_utc(as_of_utc) if as_of_utc is not None else datetime.now(UTC)
-                if ref_dt is None:
-                    _reject("AS_OF_UTC_INVALID")
-                else:
-                    if (ref_dt - win_end_dt).total_seconds() > age_limit:
-                        _reject("RECEIPT_STALE_OBSERVATION_WINDOW")
-                    if (win_end_dt - ref_dt).total_seconds() > DEFAULT_FUTURE_SKEW_TOLERANCE_SECS:
-                        _reject("RECEIPT_FUTURE_OBSERVATION_WINDOW")
+            elif ref_dt is not None and (ref_dt - win_end_dt).total_seconds() > age_limit:
+                _reject("RECEIPT_STALE_OBSERVATION_WINDOW")
 
     return {
         "accepted": len(reasons) == 0,

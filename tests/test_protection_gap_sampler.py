@@ -4611,3 +4611,415 @@ def test_codex_r2_f17_stage_consumer_handles_malformed_handover_ny_date_without_
     res = verify_protection_observation_receipt(bad, as_of_utc="2026-12-03T01:05:00+00:00")
     assert res["accepted"] is False
     assert "HANDOVER_NY_DATE_INVALID" in res["reasons"]
+
+
+# =============================================================================
+# SENTINEL-REVIEW Opposite-Family Codex R3 Regression Suite (R3-01..R3-09)
+# =============================================================================
+
+
+def test_codex_r3_01_stage_verifier_rejects_contradictory_c1_c2_c6_gate_evidence() -> None:
+    import copy
+
+    base = _build_certified_positive_receipt()
+    as_of = "2026-12-03T01:05:00+00:00"
+    assert verify_protection_observation_receipt(base, as_of_utc=as_of)["accepted"] is True
+
+    def _mutate(fn: Any) -> dict[str, Any]:
+        doc = copy.deepcopy(base)
+        fn(doc)
+        doc["receipt_sha256"] = canonical_receipt_sha256(doc)
+        return doc
+
+    cases: list[tuple[str, Any, str]] = [
+        (
+            "c1_held_symbol_verdict_fail",
+            lambda d: d["checks"]["C1"]["details"]["symbols"]["ALPACA_LIVE1:NVDA"].__setitem__(
+                "verdict", "FAIL"
+            ),
+            "GATE_C1_HANDOVER_DETAILS_CONTRADICTORY",
+        ),
+        (
+            "c2_max_gap_30s_vs_freshness_5s",
+            lambda d: d["checks"]["C2"]["details"].__setitem__("max_inter_sample_gap_secs", 30.0),
+            "GATE_C2_DETAILS_CONTRADICTORY",
+        ),
+        (
+            "c6_empty_strong_epochs_list",
+            lambda d: d["checks"]["C6"]["details"].__setitem__(
+                "strong_process_epochs_observed", []
+            ),
+            "GATE_C6_DETAILS_CONTRADICTORY",
+        ),
+        (
+            "c6_nonempty_final_data_stale_symbols",
+            lambda d: d["checks"]["C6"]["details"].__setitem__(
+                "final_data_stale_symbols", ["NVDA"]
+            ),
+            "GATE_C6_DETAILS_CONTRADICTORY",
+        ),
+    ]
+    for label, fn, expected_code in cases:
+        res = verify_protection_observation_receipt(_mutate(fn), as_of_utc=as_of)
+        assert res["accepted"] is False, f"{label} must be rejected: {res}"
+        assert expected_code in res["reasons"], f"{label}: expected {expected_code} in {res}"
+
+
+def test_codex_r3_02_missing_sampler_wall_clock_cannot_certify_handover() -> None:
+    scanner = {"NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}}
+    pre_elig = {
+        "ALPACA_LIVE1:NVDA": {
+            "account": "ALPACA_LIVE1",
+            "symbol": "NVDA",
+            "read_at_utc": "2026-12-03T00:50:00+00:00",
+            "tradable": True,
+            "overnight_tradable": True,
+            "overnight_halted": False,
+        }
+    }
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    for s in samples:
+        s.pop("sampled_at_utc", None)
+
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    assert receipt["overnight_handover_observed"] is False
+    assert receipt["checks"]["C1"]["status"] == "FAIL"
+    assert "MISSING_AFTER_HOURS_TO_OVERNIGHT_TRANSITION" in receipt["checks"]["C1"]["reasons"]
+    assert receipt["checks"]["C2"]["status"] == "FAIL"
+    assert "SAMPLER_WALL_CLOCK_MISSING_OR_INVALID" in receipt["checks"]["C2"]["reasons"]
+    assert receipt["certification_verdict"] == "FAIL"
+    assert receipt["window_start_utc"] is None
+    assert receipt["window_end_utc"] is None
+
+    certified = dict(receipt)
+    certified["stage_manifest_protection_gate_passed"] = True
+    certified["receipt_sha256"] = canonical_receipt_sha256(certified)
+    res = verify_protection_observation_receipt(certified, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is False
+
+
+def test_codex_r3_03_hardlink_db_argument_order_reconciles_wal_and_flags_ambiguous_sidecars(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    real_db = tmp_path / "lane.duckdb"
+    hard_link = tmp_path / "lane_hardlink.duckdb"
+    trig_ts = (_BASE_TS + timedelta(seconds=12)).isoformat()
+    conn = duckdb.connect(str(real_db))
+    try:
+        conn.execute(
+            "CREATE TABLE paper_entry_decisions ("
+            "client_order_id VARCHAR PRIMARY KEY, symbol VARCHAR, side VARCHAR, "
+            "origin VARCHAR, entry_authority VARCHAR, adopted_external BOOLEAN, "
+            "closed_at TIMESTAMPTZ, decided_at TIMESTAMPTZ DEFAULT current_timestamp)"
+        )
+        conn.execute(
+            "CREATE TABLE paper_supervised_stops ("
+            "ts_utc VARCHAR, account VARCHAR, symbol VARCHAR, session VARCHAR, "
+            "status VARCHAR, broker_order_id VARCHAR)"
+        )
+        conn.execute(
+            "CREATE TABLE paper_wire_orders ("
+            "ts_utc VARCHAR, account VARCHAR, broker_order_id VARCHAR, symbol VARCHAR, "
+            "order_type VARCHAR, status VARCHAR, client_order_id VARCHAR)"
+        )
+        conn.execute("CHECKPOINT")
+        # Commit an unmatched TRIGGERED stop into real_db.wal while writer stays open.
+        conn.execute(
+            "INSERT INTO paper_supervised_stops VALUES (?, ?, ?, ?, ?, ?)",
+            [trig_ts, "ALPACA_LIVE1", "NVDA", "OVERNIGHT", "TRIGGERED", "stop-hl-77"],
+        )
+        os.link(real_db, hard_link)
+        assert Path(f"{real_db}.wal").is_file()
+        assert not Path(f"{hard_link}.wal").exists()
+
+        samples = _build_zero_gap_handover_timeline(
+            exhaustive_order_book=True, process_epoch="epoch-live-1"
+        )
+        # Both (real_db, hard_link) AND reversed (hard_link, real_db) MUST copy real_db.wal!
+        for pair in ((real_db, hard_link), (hard_link, real_db)):
+            receipt, _ = evaluate_samples(samples, interval_sec=5.0, decisions_db_paths=pair)
+            assert receipt["checks"]["C7"]["status"] == "UNVERIFIED", repr(pair)
+            assert len(receipt["checks"]["C7"]["details"]["unmatched_triggered_exits"]) == 1
+            assert any(src["wal_copied"] is True for src in receipt["origin_sources"]["duckdb"])
+
+        # Adding a distinct sibling WAL next to hard_link MUST fail closed as ambiguous!
+        Path(f"{hard_link}.wal").write_bytes(b"ROGUE-SECOND-WAL")
+        r_ambig, _ = evaluate_samples(
+            samples, interval_sec=5.0, decisions_db_paths=(hard_link, real_db)
+        )
+        assert r_ambig["checks"]["C7"]["status"] == "UNVERIFIED"
+        assert any("AMBIGUOUS_DUCKDB_WAL_SIDECAR" in c for c in r_ambig["duckdb_snapshot_caveats"])
+    finally:
+        conn.close()
+
+
+def test_codex_r3_04_single_wire_cannot_clear_two_distinct_ledger_and_status_triggers(
+    tmp_path: Path,
+) -> None:
+    scanner = {"NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}}
+    pre_elig = {
+        "ALPACA_LIVE1:NVDA": {
+            "account": "ALPACA_LIVE1",
+            "symbol": "NVDA",
+            "read_at_utc": "2026-12-03T00:50:00+00:00",
+            "tradable": True,
+            "overnight_tradable": True,
+            "overnight_halted": False,
+        }
+    }
+    # Distinct triggers: previous guard triggered in ledger at +2s (broker_order_id="old-stop-1");
+    # next guard reports exit_triggered=False at +5s and True at +10s (client_order_id="new-guard").
+    # A single wire at +12s carries BOTH broker_order_id="old-stop-1" and client_order_id.
+    db_distinct = _create_decisions_duckdb(
+        tmp_path / "r3_04_distinct.duckdb",
+        [],
+        supervised_stops=[
+            (
+                (_BASE_TS + timedelta(seconds=2)).isoformat(),
+                "ALPACA_LIVE1",
+                "NVDA",
+                "AFTER_HOURS",
+                "TRIGGERED",
+                "old-stop-1",
+            )
+        ],
+        wire_orders=[
+            (
+                (_BASE_TS + timedelta(seconds=12)).isoformat(),
+                "ALPACA_LIVE1",
+                "old-stop-1",
+                "NVDA",
+                "STOP_LIMIT_SUPERVISED_EXIT_R0",
+                "ACCEPTED",
+                "new-guard-2",
+            )
+        ],
+    )
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    for idx, s in enumerate(samples):
+        s["status"]["active_positions"][0]["client_order_id"] = "new-guard-2"
+        s["status"]["active_positions"][0]["exit_triggered"] = idx >= 2
+    r_distinct, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+        decisions_db_paths=(db_distinct,),
+    )
+    assert r_distinct["checks"]["C7"]["status"] == "UNVERIFIED"
+    assert len(r_distinct["checks"]["C7"]["details"]["unmatched_triggered_exits"]) == 1
+    assert r_distinct["certification_verdict"] != "PASS"
+
+    # Positive control: SAME physical trigger observed by BOTH ledger (+9s, in (5s, 10s]) and
+    # status (+10s after False at +5s) sharing the same guard ID reconciles 1-to-1 with ONE wire!
+    db_same = _create_decisions_duckdb(
+        tmp_path / "r3_04_same_event.duckdb",
+        [],
+        supervised_stops=[
+            (
+                (_BASE_TS + timedelta(seconds=9)).isoformat(),
+                "ALPACA_LIVE1",
+                "NVDA",
+                "AFTER_HOURS",
+                "TRIGGERED",
+                "noesis-scanner-nvda-001",
+            )
+        ],
+        wire_orders=[
+            (
+                (_BASE_TS + timedelta(seconds=11)).isoformat(),
+                "ALPACA_LIVE1",
+                "exit-same-1",
+                "NVDA",
+                "STOP_LIMIT_SUPERVISED_EXIT_R0",
+                "ACCEPTED",
+                "noesis-scanner-nvda-001",
+            )
+        ],
+    )
+    samples_same = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    for idx, s in enumerate(samples_same):
+        s["status"]["active_positions"][0]["exit_triggered"] = idx >= 2
+    r_same, _ = evaluate_samples(
+        samples_same,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+        decisions_db_paths=(db_same,),
+    )
+    assert r_same["checks"]["C7"]["status"] == "PASS"
+    assert r_same["checks"]["C7"]["details"]["unmatched_triggered_exits"] == []
+    assert r_same["certification_verdict"] == "PASS"
+
+
+def test_codex_r3_05_future_started_at_utc_cannot_certify_c6_continuity() -> None:
+    scanner = {"NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}}
+    pre_elig = {
+        "ALPACA_LIVE1:NVDA": {
+            "account": "ALPACA_LIVE1",
+            "symbol": "NVDA",
+            "read_at_utc": "2026-12-03T00:50:00+00:00",
+            "tradable": True,
+            "overnight_tradable": True,
+            "overnight_halted": False,
+        }
+    }
+    samples = _build_zero_gap_handover_timeline(exhaustive_order_book=True)
+    for s in samples:
+        s["status"].pop("process_epoch", None)
+        s["status"]["started_at_utc"] = "2030-01-01T00:00:00+00:00"
+
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    assert receipt["checks"]["C6"]["status"] == "UNVERIFIED"
+    assert receipt["checks"]["C6"]["details"]["process_continuity"] == "invalid_process_identity"
+    assert "PROCESS_IDENTITY_INVALID" in receipt["checks"]["C6"]["reasons"]
+    assert receipt["certification_verdict"] != "PASS"
+
+
+def test_codex_r3_06_c8_rejects_repeg_from_pre_boundary_status_producer() -> None:
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    for idx, s in enumerate(samples):
+        pos: dict[str, Any] = {
+            "account": "ALPACA_LIVE1",
+            "symbol": "NVDA",
+            "side": "LONG",
+            "qty": 1.0,
+            "client_order_id": "gen-nvda-1",
+            "exit_repeg_count": 7 if idx < 2 else 8,
+        }
+        if idx == 2:
+            # Coverage is 20:00:00 ET OVERNIGHT, but status producer is still 19:59:59 AFTER_HOURS!
+            s["status"]["generated_at_utc"] = datetime(
+                2026, 12, 3, 0, 59, 59, tzinfo=UTC
+            ).isoformat()
+            s["status"]["active_session"] = "AFTER_HOURS"
+            pos["last_exit_repeg_reason"] = CROSS_SESSION_AH_TO_ON_REASON
+        s["status"]["active_positions"] = [pos]
+
+    receipt, _ = evaluate_samples(samples, interval_sec=5.0)
+    assert receipt["checks"]["C8"]["details"]["cross_session_repeg_observed"] is False
+    assert receipt["checks"]["C8"]["details"]["cross_session_repeg_events"] == []
+
+
+def test_codex_r3_07_stream_and_replay_share_strict_boolean_orders_readable_predicate(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    cov_path = tmp_path / "cov.json"
+    out_jsonl = tmp_path / "stream.jsonl"
+    receipt_path = tmp_path / "receipt.json"
+    sim_clock = [0.0]
+
+    def _write_tick(step_idx: int) -> None:
+        ts = _BASE_TS + timedelta(seconds=step_idx * 5.0)
+        sess = "AFTER_HOURS" if step_idx == 0 else "OVERNIGHT"
+        if step_idx == 0:
+            row = _make_row(
+                natively_protected_shares=0,
+                synthetically_supervised_shares=0,
+                unprotected_shares_count=1,
+                mode="UNPROTECTED",
+                unprotected_reason="DATA_STALE",
+            )
+            cov_doc = _make_coverage(generated_at=ts, session=sess, rows=[row])
+        else:
+            row = _make_row()
+            cov_doc = _make_coverage(generated_at=ts, session=sess, rows=[row])
+            cov_doc["share_protection_table"][0]["orders_readable"] = "unreadable"
+            cov_doc["complete"] = True
+        cov_path.write_text(json.dumps(cov_doc), encoding="utf-8")
+        mtime_ns = int(1_700_000_000_000_000_000 + step_idx * 5_000_000_000)
+        os.utime(cov_path, ns=(mtime_ns, mtime_ns))
+
+    step_counter = [0]
+    _write_tick(0)
+
+    def _fake_wait(secs: float) -> None:
+        sim_clock[0] += secs
+        step_counter[0] += 1
+        _write_tick(step_counter[0])
+
+    receipt = run_observation_window(
+        SamplerConfig(
+            coverage_path=cov_path,
+            out_jsonl=out_jsonl,
+            receipt_path=receipt_path,
+            interval_sec=5.0,
+            max_samples=3,
+        ),
+        clock_utc=lambda: _BASE_TS + timedelta(seconds=sim_clock[0]),
+        clock_mono=lambda: 100.0 + sim_clock[0],
+        wait_fn=_fake_wait,
+    )
+    stream_lines = [json.loads(ln) for ln in out_jsonl.read_text(encoding="utf-8").splitlines()]
+    stream_transitions = [
+        r["transition"] for r in stream_lines if r.get("record_type") == "gap_transition"
+    ]
+    assert stream_transitions == ["OPEN"]
+
+    replay_receipt, replay_transitions = evaluate_jsonl_trace(out_jsonl, interval_sec=5.0)
+    assert [t["transition"] for t in replay_transitions] == ["OPEN"]
+    assert replay_receipt["receipt_sha256"] == receipt["receipt_sha256"]
+
+
+def test_codex_r3_08_c6_rejects_single_epoch_when_intermediate_status_is_missing() -> None:
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    samples[2]["status"] = None
+    samples[2]["status_read_ok"] = None
+
+    receipt, _ = evaluate_samples(samples, interval_sec=5.0)
+    c6 = receipt["checks"]["C6"]
+    assert c6["status"] == "UNVERIFIED"
+    assert c6["details"]["process_continuity"] == "partial_epoch_coverage"
+    assert c6["details"]["process_epoch_missing_polls"] == 1
+    assert "PROCESS_EPOCH_PARTIAL_COVERAGE" in c6["reasons"]
+    assert "STATUS_SAMPLES_INCOMPLETE_UNVERIFIED" in c6["reasons"]
+
+
+def test_codex_r3_09_future_date_rejected_even_when_max_receipt_age_secs_is_none() -> None:
+    future_base = _build_certified_positive_receipt(
+        base_ts=datetime(2030, 12, 3, 0, 59, 50, tzinfo=UTC),
+        pre_read_utc="2030-12-03T00:50:00+00:00",
+    )
+    res_default = verify_protection_observation_receipt(future_base, max_receipt_age_secs=None)
+    assert res_default["accepted"] is False
+    assert "RECEIPT_FUTURE_OBSERVATION_WINDOW" in res_default["reasons"]
+
+    res_explicit = verify_protection_observation_receipt(
+        future_base,
+        as_of_utc="2026-12-03T01:05:00+00:00",
+        max_receipt_age_secs=None,
+    )
+    assert res_explicit["accepted"] is False
+    assert "RECEIPT_FUTURE_OBSERVATION_WINDOW" in res_explicit["reasons"]
