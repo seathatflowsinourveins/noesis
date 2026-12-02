@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -253,20 +253,49 @@ def _paths_collide(a: Path, b: Path) -> bool:
     return False
 
 
+def _resolve_db_and_wal_paths(db_path: Path) -> tuple[Path, Path, str | None]:
+    """Resolve physical DuckDB target and its sibling .wal, rejecting ambiguous sidecars (F05)."""
+    expanded = db_path.expanduser()
+    physical_db = expanded.resolve(strict=False)
+    physical_wal = Path(f"{physical_db}.wal")
+    alias_wal = Path(f"{expanded}.wal")
+    if _normalize_collision_path(alias_wal) != _normalize_collision_path(physical_wal):
+        alias_exists = alias_wal.is_file()
+        physical_exists = physical_wal.is_file()
+        if alias_exists and physical_exists and not _paths_collide(alias_wal, physical_wal):
+            return (
+                physical_db,
+                physical_wal,
+                f"AMBIGUOUS_DUCKDB_WAL_SIDECAR: distinct WAL files at both {alias_wal} and "
+                f"{physical_wal}",
+            )
+        if alias_exists and not physical_exists:
+            return (
+                physical_db,
+                physical_wal,
+                f"AMBIGUOUS_DUCKDB_WAL_SIDECAR: detached WAL {alias_wal} beside symlink "
+                f"{db_path} -> {physical_db}",
+            )
+    return physical_db, physical_wal, None
+
+
 def _assert_no_input_output_path_collision(
     *,
     input_paths: Sequence[tuple[str, Path | None]],
     output_paths: Sequence[tuple[str, Path | None]],
     decisions_db_paths: Sequence[Path] = (),
 ) -> None:
-    """Reject any output path colliding with monitored input paths, ledgers, or WALs."""
+    """Reject any output path colliding with monitored input paths, ledgers, or physical WALs."""
     protected: list[tuple[str, Path]] = []
     for label, p in input_paths:
         if p is not None:
             protected.append((label, p))
     for db_p in decisions_db_paths:
+        physical_db, physical_wal, _ = _resolve_db_and_wal_paths(db_p)
         protected.append(("decisions_db", db_p))
         protected.append(("decisions_db_wal", Path(f"{db_p}.wal")))
+        protected.append(("decisions_db_physical", physical_db))
+        protected.append(("decisions_db_physical_wal", physical_wal))
 
     outputs: list[tuple[str, Path]] = [(label, p) for label, p in output_paths if p is not None]
     for out_label, out_p in outputs:
@@ -283,6 +312,24 @@ def _assert_no_input_output_path_collision(
                     f"Output path {label_a}={path_a} collides with output "
                     f"{label_b}={path_b}; refusing to overwrite output artifact"
                 )
+
+
+def _validate_positive_finite_float(name: str, raw: Any) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"{name} must be a finite positive number, got {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0, got {raw!r}")
+    return val
+
+
+def _validate_nonneg_finite_float(name: str, raw: Any) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"{name} must be a finite non-negative number, got {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {raw!r}")
+    return val
 
 
 @dataclass(frozen=True)
@@ -349,14 +396,10 @@ class SamplerConfig:
         ):
             raise ValueError(f"max_samples must be >= 1, got {self.max_samples}")
         max_stale = self.resolved_max_stale_secs()
-        if not math.isfinite(max_stale) or max_stale <= 0.0:
-            raise ValueError(f"max_stale_secs must be finite and > 0, got {max_stale}")
-        if (
-            isinstance(self.max_gap_secs, bool)
-            or not math.isfinite(float(self.max_gap_secs))
-            or float(self.max_gap_secs) <= 0.0
-        ):
-            raise ValueError(f"max_gap_secs must be finite and > 0, got {self.max_gap_secs}")
+        _validate_positive_finite_float("max_stale_secs", max_stale)
+        _validate_positive_finite_float("max_gap_secs", self.max_gap_secs)
+        _validate_positive_finite_float("max_guard_price_age_secs", self.max_guard_price_age_secs)
+        _validate_nonneg_finite_float("future_skew_tolerance_secs", self.future_skew_tolerance_secs)
         _assert_no_input_output_path_collision(
             input_paths=[
                 ("coverage_path", self.coverage_path),
@@ -618,7 +661,18 @@ def _duckdb_snapshot_tables_with_meta(
     before/after acquisition stat consistency. Mid-write copy open errors are returned
     fail-closed without crashing or blocking.
     """
-    if not db_path.is_file():
+    physical_db, wal_path, sidecar_err = _resolve_db_and_wal_paths(db_path)
+    if sidecar_err is not None:
+        return {
+            "tables": None,
+            "db_sha256": None,
+            "wal_sha256": None,
+            "combined_fingerprint": None,
+            "wal_copied": False,
+            "source_mutated_during_copy": False,
+            "error": sidecar_err,
+        }
+    if not physical_db.is_file():
         return {
             "tables": None,
             "db_sha256": None,
@@ -628,7 +682,6 @@ def _duckdb_snapshot_tables_with_meta(
             "source_mutated_during_copy": False,
             "error": f"DuckDB file not found: {db_path}",
         }
-    wal_path = Path(f"{db_path}.wal")
     last_err: str | None = None
     last_db_sha: str | None = None
     last_wal_sha: str | None = None
@@ -645,28 +698,28 @@ def _duckdb_snapshot_tables_with_meta(
 
     for _ in range(max(1, attempts)):
         try:
-            db_stat_before = _stat_pair(db_path)
+            db_stat_before = _stat_pair(physical_db)
             wal_stat_before = _stat_pair(wal_path)
-            raw_bytes = db_path.read_bytes()
+            raw_bytes = physical_db.read_bytes()
             last_db_sha = hashlib.sha256(raw_bytes).hexdigest()
             wal_bytes = wal_path.read_bytes() if wal_path.is_file() else None
             last_wal_copied = wal_bytes is not None
             last_wal_sha = hashlib.sha256(wal_bytes).hexdigest() if wal_bytes is not None else None
-            db_stat_after = _stat_pair(db_path)
+            db_stat_after = _stat_pair(physical_db)
             wal_stat_after = _stat_pair(wal_path)
             last_mutated = (db_stat_before != db_stat_after) or (wal_stat_before != wal_stat_after)
             last_combined = hashlib.sha256(
                 f"db:{last_db_sha}|wal:{last_wal_sha or 'NONE'}".encode()
             ).hexdigest()
         except OSError as exc:
-            last_err = f"OSError reading {db_path}: {exc}"
+            last_err = f"OSError reading {physical_db}: {exc}"
             continue
         try:
             with tempfile.TemporaryDirectory(prefix="tier0-gap-sampler-") as tmp_dir:
                 snap = Path(tmp_dir) / "snapshot.duckdb"
                 if (
-                    snap.resolve() == db_path.resolve()
-                    or snap.parent.resolve() == db_path.parent.resolve()
+                    snap.resolve() == physical_db.resolve()
+                    or snap.parent.resolve() == physical_db.parent.resolve()
                 ):
                     raise RuntimeError(
                         "Copy-only DuckDB safety guard: refusing to open source DuckDB in place"
@@ -771,6 +824,46 @@ def _duckdb_snapshot_tables(
     return meta["tables"], meta["combined_fingerprint"], meta["error"]
 
 
+def _strict_nonempty_str(value: Any) -> str | None:
+    """Return stripped non-empty string strictly rejecting bool/int/non-string values."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _wire_order_logical_key(row: Mapping[str, Any]) -> tuple[str, ...]:
+    """Stable logical identity key for a broker exit wire order (prevents duplicate consumption)."""
+    acct = str(row.get("account") or "").strip().upper()
+    sym = str(row.get("symbol") or "").strip().upper()
+    broker_oid = _strict_nonempty_str(row.get("broker_order_id"))
+    exit_oid = _strict_nonempty_str(row.get("exit_order_id"))
+    if broker_oid:
+        return ("broker", acct, sym, broker_oid)
+    if exit_oid:
+        return ("exit", acct, sym, exit_oid)
+    return (
+        "wire",
+        acct,
+        sym,
+        str(row.get("ts_utc") or "").strip(),
+        str(row.get("client_order_id") or "").strip(),
+        str(row.get("lifecycle_id") or "").strip(),
+        str(row.get("status") or "").strip().upper(),
+    )
+
+
+def _same_physical_path(path_a: Path, path_b: Path) -> bool:
+    if path_a == path_b:
+        return True
+    try:
+        if path_a.exists() and path_b.exists():
+            return os.path.samefile(path_a, path_b)
+    except OSError:
+        return False
+    return False
+
+
 def _load_duckdb_snapshot_bundle(
     db_paths: Sequence[Path],
 ) -> tuple[
@@ -780,14 +873,20 @@ def _load_duckdb_snapshot_bundle(
     list[tuple[Path, dict[str, list[dict[str, Any]]]]],
     list[str],
 ]:
-    """Read each opted-in DuckDB once via isolated temp copy (.duckdb + .wal) fail-closed."""
+    """Read each distinct opted-in DuckDB once via isolated temp copy (.duckdb+.wal) fail-closed."""
     by_cid: dict[str, dict[str, Any]] = {}
     by_symbol_candidates: dict[str, list[tuple[int, str, dict[str, Any]]]] = {}
     sources: list[dict[str, Any]] = []
     cached_tables: list[tuple[Path, dict[str, list[dict[str, Any]]]]] = []
     caveats: list[str] = []
+    seen_physical_dbs: list[Path] = []
 
     for db_path in db_paths:
+        # F15: Deduplicate identical DB paths (including symlinks and hardlinks) before reading.
+        phys_db, _, _ = _resolve_db_and_wal_paths(db_path)
+        if any(_same_physical_path(phys_db, prev_db) for prev_db in seen_physical_dbs):
+            continue
+        seen_physical_dbs.append(phys_db)
         meta = _duckdb_snapshot_tables_with_meta(db_path)
         tables = meta["tables"]
         wal_copied = bool(meta["wal_copied"])
@@ -872,9 +971,16 @@ def load_origin_attribution_from_duckdb(
 def _resolve_duckdb_table_pairs(
     sources: Sequence[Path | tuple[Path, dict[str, list[dict[str, Any]]]]],
 ) -> list[tuple[Path, dict[str, list[dict[str, Any]]]]]:
-    """Normalize either Path sequence or pre-copied (Path, tables) pairs via copy-only reader."""
+    """Normalize either Path sequence or pre-copied (Path, tables) pairs via copy-only reader,
+    deduplicating identical physical DB paths so a single DB is never read or merged twice."""
     resolved: list[tuple[Path, dict[str, list[dict[str, Any]]]]] = []
+    seen_physical_dbs: list[Path] = []
     for item in sources:
+        item_path = item if isinstance(item, Path) else item[0]
+        phys_db, _, _ = _resolve_db_and_wal_paths(item_path)
+        if any(_same_physical_path(phys_db, prev_db) for prev_db in seen_physical_dbs):
+            continue
+        seen_physical_dbs.append(phys_db)
         if isinstance(item, Path):
             tables, _, _ = _duckdb_snapshot_tables(item)
             if tables:
@@ -895,7 +1001,7 @@ def _extract_lifecycle_ids(row: Mapping[str, Any]) -> set[str]:
         "broker_order_id",
         "lifecycle_id",
     ):
-        val = str(row.get(field) or "").strip()
+        val = _strict_nonempty_str(row.get(field))
         if val:
             ids.add(val)
     return ids
@@ -914,6 +1020,8 @@ def _match_wire_order_for_trigger(
     window_end_utc: datetime | None,
     wire_orders: Sequence[Mapping[str, Any]],
     consumed_wire_indices: set[int],
+    trigger_exit_order_id: str | None = None,
+    consumed_order_keys: set[tuple[str, ...]] | None = None,
 ) -> tuple[
     int | None,
     Mapping[str, Any] | None,
@@ -923,14 +1031,16 @@ def _match_wire_order_for_trigger(
     list[dict[str, Any]],
     list[dict[str, Any]],
 ]:
-    """Common C7 wire matcher requiring positive identity link, accepted state, causal order,
-    and both observation-window bounds.
+    """Common C7 wire matcher requiring positive identity link, role-preserving explicit exit ID
+    agreement, accepted state, strict causal order on BOTH invocation and accepted_at_utc,
+    observation-window bounds, and 1-to-1 consumption by logical broker order identity.
 
     Returns ``(matched_idx, matched_row, lifecycle_state, latency_secs, match_reason,
     rejected_candidates, discarded_wire_diagnostics)``.
     """
     t_acct = account.strip().upper()
     t_sym = symbol.strip().upper()
+    t_exit_oid = _strict_nonempty_str(trigger_exit_order_id)
     rejected_candidates: list[dict[str, Any]] = []
     discarded: list[dict[str, Any]] = []
     if not t_acct or not t_sym:
@@ -938,6 +1048,9 @@ def _match_wire_order_for_trigger(
 
     for w_idx, w in enumerate(wire_orders):
         if w_idx in consumed_wire_indices:
+            continue
+        logical_key = _wire_order_logical_key(w)
+        if consumed_order_keys is not None and logical_key in consumed_order_keys:
             continue
         w_acct = str(w.get("account") or "").strip().upper()
         w_sym = str(w.get("symbol") or "").strip().upper()
@@ -970,7 +1083,7 @@ def _match_wire_order_for_trigger(
             )
             continue
 
-        # Causal timestamp ordering check
+        # Causal timestamp ordering check on wire invocation ts_utc
         if exact_trigger:
             if trigger_dt is None:
                 continue
@@ -1034,12 +1147,25 @@ def _match_wire_order_for_trigger(
                 )
                 continue
 
+        # F14: Preserve explicit exit order ID role; a matching parent client_order_id MUST NEVER
+        # override a conflicting explicit exit_order_id / broker_order_id on the wire row.
+        wire_exit_oids: set[str] = set()
+        for ef in ("exit_order_id", "broker_order_id"):
+            ev = _strict_nonempty_str(w.get(ef))
+            if ev:
+                wire_exit_oids.add(ev)
+        explicit_exit_id_conflict = bool(
+            t_exit_oid is not None and wire_exit_oids and wire_exit_oids != {t_exit_oid}
+        )
+
         w_ids = _extract_lifecycle_ids(w)
         state = _classify_wire_exit_lifecycle_state(w.get("status"))
         if state == "rejected":
             # Fail-closed: surface same-account rejected wire in causal window unless explicitly
-            # tied to a different known lifecycle ID.
-            if not (trigger_ids and w_ids and not (trigger_ids & w_ids)):
+            # tied to a different known lifecycle or exit order ID.
+            if not explicit_exit_id_conflict and not (
+                trigger_ids and w_ids and not (trigger_ids & w_ids)
+            ):
                 rejected_candidates.append(
                     {
                         "broker_order_id": str(w.get("broker_order_id") or ""),
@@ -1048,6 +1174,20 @@ def _match_wire_order_for_trigger(
                         "limit_price": w.get("limit_price"),
                     }
                 )
+            continue
+
+        if explicit_exit_id_conflict:
+            discarded.append(
+                {
+                    "account": t_acct,
+                    "symbol": t_sym,
+                    "broker_order_id": w.get("broker_order_id"),
+                    "wire_ts_utc": w.get("ts_utc"),
+                    "trigger_exit_order_id": t_exit_oid,
+                    "wire_exit_order_ids": sorted(wire_exit_oids),
+                    "reason": "WIRE_ORDER_EXIT_ID_MISMATCH",
+                }
+            )
             continue
 
         # P1 #14: Positive shared lifecycle/exit ID link is MANDATORY to credit an exit wire!
@@ -1070,7 +1210,59 @@ def _match_wire_order_for_trigger(
             continue
 
         if state in {"broker_accepted", "venue_executable", "filled"}:
-            accepted_ts = _parse_iso_utc(w.get("accepted_at_utc")) or w_ts
+            # F13: Strictly validate explicit accepted_at_utc against ISO format, invocation time,
+            # observation-window bounds, AND trigger bounds for BOTH exact and polled triggers!
+            raw_acc = w.get("accepted_at_utc")
+            if raw_acc not in (None, ""):
+                if not isinstance(raw_acc, str):
+                    discarded.append(
+                        {
+                            "account": t_acct,
+                            "symbol": t_sym,
+                            "broker_order_id": w.get("broker_order_id"),
+                            "accepted_at_utc": raw_acc,
+                            "reason": "WIRE_ORDER_ACCEPTED_AT_INVALID",
+                        }
+                    )
+                    continue
+                accepted_ts = _parse_iso_utc(raw_acc)
+                if accepted_ts is None:
+                    discarded.append(
+                        {
+                            "account": t_acct,
+                            "symbol": t_sym,
+                            "broker_order_id": w.get("broker_order_id"),
+                            "accepted_at_utc": raw_acc,
+                            "reason": "WIRE_ORDER_ACCEPTED_AT_INVALID",
+                        }
+                    )
+                    continue
+            else:
+                accepted_ts = w_ts
+
+            if accepted_ts < w_ts:
+                discarded.append(
+                    {
+                        "account": t_acct,
+                        "symbol": t_sym,
+                        "broker_order_id": w.get("broker_order_id"),
+                        "wire_ts_utc": w_ts.isoformat(),
+                        "accepted_at_utc": accepted_ts.isoformat(),
+                        "reason": "WIRE_ORDER_ACCEPTED_BEFORE_SUBMISSION",
+                    }
+                )
+                continue
+            if window_start_utc is not None and accepted_ts < window_start_utc:
+                discarded.append(
+                    {
+                        "account": t_acct,
+                        "symbol": t_sym,
+                        "broker_order_id": w.get("broker_order_id"),
+                        "accepted_at_utc": accepted_ts.isoformat(),
+                        "reason": "WIRE_ORDER_ACCEPTED_BEFORE_OBSERVATION_WINDOW",
+                    }
+                )
+                continue
             if window_end_utc is not None and accepted_ts > window_end_utc:
                 discarded.append(
                     {
@@ -1082,22 +1274,67 @@ def _match_wire_order_for_trigger(
                     }
                 )
                 continue
+
             if exact_trigger and trigger_dt is not None:
-                if accepted_ts < trigger_dt:
+                acc_delta = (accepted_ts - trigger_dt).total_seconds()
+                if acc_delta < 0.0:
                     discarded.append(
                         {
                             "account": t_acct,
                             "symbol": t_sym,
                             "broker_order_id": w.get("broker_order_id"),
                             "accepted_at_utc": accepted_ts.isoformat(),
-                            "reason": "WIRE_ORDER_PREDATES_TRIGGER",
+                            "reason": "WIRE_ORDER_ACCEPTED_PREDATES_TRIGGER",
                         }
                     )
                     continue
-                latency_secs: float | None = round((accepted_ts - trigger_dt).total_seconds(), 3)
+                if acc_delta > 120.0:
+                    discarded.append(
+                        {
+                            "account": t_acct,
+                            "symbol": t_sym,
+                            "broker_order_id": w.get("broker_order_id"),
+                            "accepted_at_utc": accepted_ts.isoformat(),
+                            "reason": "WIRE_ORDER_ACCEPTED_OUTSIDE_TRIGGER_WINDOW",
+                        }
+                    )
+                    continue
+                latency_secs: float | None = round(acc_delta, 3)
             else:
+                acc_predates_pre = (
+                    isinstance(last_pre_trigger_dt, datetime) and accepted_ts <= last_pre_trigger_dt
+                )
+                if isinstance(trigger_dt, datetime):
+                    if isinstance(last_pre_trigger_dt, datetime):
+                        acc_predates_win = accepted_ts < (
+                            trigger_dt - timedelta(seconds=float(interval_sec))
+                        )
+                    else:
+                        acc_predates_win = accepted_ts < trigger_dt
+                    acc_after_horizon = (accepted_ts - trigger_dt).total_seconds() > 120.0
+                else:
+                    acc_predates_win = False
+                    acc_after_horizon = False
+                if acc_predates_pre or acc_predates_win or acc_after_horizon:
+                    discarded.append(
+                        {
+                            "account": t_acct,
+                            "symbol": t_sym,
+                            "broker_order_id": w.get("broker_order_id"),
+                            "accepted_at_utc": accepted_ts.isoformat(),
+                            "reason": (
+                                "WIRE_ORDER_ACCEPTED_PREDATES_TRIGGER"
+                                if (acc_predates_pre or acc_predates_win)
+                                else "WIRE_ORDER_ACCEPTED_OUTSIDE_TRIGGER_WINDOW"
+                            ),
+                        }
+                    )
+                    continue
                 latency_secs = None
+
             consumed_wire_indices.add(w_idx)
+            if consumed_order_keys is not None:
+                consumed_order_keys.add(logical_key)
             return (
                 w_idx,
                 w,
@@ -1150,14 +1387,17 @@ def _extract_duckdb_trigger_latency_events(
 ) -> list[dict[str, Any]]:
     """Surface trigger-to-exit evidence with strict account + positive lifecycle/order-ID binding.
 
-    Uses the unified C7 wire matcher requiring a positive identity link, accepted state,
-    causal timestamp order (>= trigger), and both observation-window bounds.
+    Uses the unified C7 wire matcher requiring a positive identity link, role-preserving explicit
+    exit order ID agreement, accepted state, causal timestamp order (>= trigger), both
+    observation-window bounds, and 1-to-1 consumption by logical broker order identity.
     """
     events: list[dict[str, Any]] = []
+    consumed_order_keys: set[tuple[str, ...]] = set()
     for db_path, tables in _resolve_duckdb_table_pairs(sources):
         stops = tables.get("paper_supervised_stops") or []
         wire = tables.get("paper_wire_orders") or []
         wire_exits: list[dict[str, Any]] = []
+        seen_wire_keys: set[tuple[str, ...]] = set()
         for row in wire:
             order_type = str(row.get("order_type") or "")
             if not order_type.startswith(("STOP_LIMIT_SUPERVISED_EXIT", "STOP_MARKET_FAST_EXIT")):
@@ -1167,7 +1407,12 @@ def _extract_duckdb_trigger_latency_events(
             sym = str(row.get("symbol") or "").strip().upper()
             if ts is None or not sym or not acct:
                 continue
-            wire_exits.append(dict(row))
+            row_copy = dict(row)
+            lkey = _wire_order_logical_key(row_copy)
+            if lkey in seen_wire_keys:
+                continue
+            seen_wire_keys.add(lkey)
+            wire_exits.append(row_copy)
         wire_exits.sort(
             key=lambda r: (str(r.get("ts_utc") or ""), str(r.get("broker_order_id") or ""))
         )
@@ -1187,6 +1432,7 @@ def _extract_duckdb_trigger_latency_events(
                 continue
 
             stop_ids = _extract_lifecycle_ids(stop)
+            stop_exit_oid = _strict_nonempty_str(stop.get("exit_order_id"))
             (
                 _m_idx,
                 matched_exit,
@@ -1207,6 +1453,8 @@ def _extract_duckdb_trigger_latency_events(
                 window_end_utc=window_end_utc,
                 wire_orders=wire_exits,
                 consumed_wire_indices=consumed_wire,
+                trigger_exit_order_id=stop_exit_oid,
+                consumed_order_keys=consumed_order_keys,
             )
 
             events.append(
@@ -1251,8 +1499,10 @@ def _extract_duckdb_wire_exit_orders(
     window_start_utc: datetime | None,
     window_end_utc: datetime | None,
 ) -> list[dict[str, Any]]:
-    """Read copied paper_wire_orders exit rows in the observation window (copy-only, C7)."""
+    """Read copied paper_wire_orders exit rows in the observation window (copy-only, C7),
+    deduplicated by logical broker order identity across sources."""
     rows_out: list[dict[str, Any]] = []
+    seen_logical_keys: set[tuple[str, ...]] = set()
     for db_path, tables in _resolve_duckdb_table_pairs(sources):
         for row in tables.get("paper_wire_orders") or ():
             order_type = str(row.get("order_type") or "")
@@ -1265,33 +1515,36 @@ def _extract_duckdb_wire_exit_orders(
                 continue
             if window_end_utc is not None and ts > window_end_utc:
                 continue
-            rows_out.append(
-                {
-                    "source": f"duckdb:{db_path.name}",
-                    "opened_via_temp_copy": True,
-                    "ts_utc": ts.isoformat(),
-                    "account": str(row.get("account") or ""),
-                    "broker_order_id": str(row.get("broker_order_id") or ""),
-                    "client_order_id": str(row.get("client_order_id") or ""),
-                    "parent_client_order_id": str(row.get("parent_client_order_id") or ""),
-                    "exit_order_id": str(row.get("exit_order_id") or ""),
-                    "lifecycle_id": str(row.get("lifecycle_id") or ""),
-                    "accepted_at_utc": row.get("accepted_at_utc"),
-                    "symbol": str(row.get("symbol") or "").strip().upper(),
-                    "side": str(row.get("side") or ""),
-                    "qty": row.get("qty"),
-                    "order_type": order_type,
-                    "limit_price": row.get("limit_price"),
-                    "session": str(row.get("session") or ""),
-                    "status": str(row.get("status") or ""),
-                    "exit_lifecycle_state": _classify_wire_exit_lifecycle_state(row.get("status")),
-                    "timestamp_semantics": "ladder_invocation_time_not_venue_acceptance",
-                    "wire_columns_note": (
-                        "paper_wire_orders omits time_in_force, extended_hours, cancels, "
-                        "refused submits, and later order-status updates (SPEC.md C7)."
-                    ),
-                }
-            )
+            out_item = {
+                "source": f"duckdb:{db_path.name}",
+                "opened_via_temp_copy": True,
+                "ts_utc": ts.isoformat(),
+                "account": str(row.get("account") or ""),
+                "broker_order_id": str(row.get("broker_order_id") or ""),
+                "client_order_id": str(row.get("client_order_id") or ""),
+                "parent_client_order_id": str(row.get("parent_client_order_id") or ""),
+                "exit_order_id": str(row.get("exit_order_id") or ""),
+                "lifecycle_id": str(row.get("lifecycle_id") or ""),
+                "accepted_at_utc": row.get("accepted_at_utc"),
+                "symbol": str(row.get("symbol") or "").strip().upper(),
+                "side": str(row.get("side") or ""),
+                "qty": row.get("qty"),
+                "order_type": order_type,
+                "limit_price": row.get("limit_price"),
+                "session": str(row.get("session") or ""),
+                "status": str(row.get("status") or ""),
+                "exit_lifecycle_state": _classify_wire_exit_lifecycle_state(row.get("status")),
+                "timestamp_semantics": "ladder_invocation_time_not_venue_acceptance",
+                "wire_columns_note": (
+                    "paper_wire_orders omits time_in_force, extended_hours, cancels, "
+                    "refused submits, and later order-status updates (SPEC.md C7)."
+                ),
+            }
+            lkey = _wire_order_logical_key(out_item)
+            if lkey in seen_logical_keys:
+                continue
+            seen_logical_keys.add(lkey)
+            rows_out.append(out_item)
     rows_out.sort(key=lambda item: (item["ts_utc"], item["symbol"], item["broker_order_id"]))
     return rows_out
 
@@ -1566,7 +1819,7 @@ def _sample_time_axis(
 
 
 def _is_coverage_complete_for_clearance(cov: Mapping[str, Any]) -> bool:
-    """Shared completeness check for gap-clearance in both live streaming and offline replay."""
+    """Shared completeness and per-row integrity check for gap-clearance (stream + replay)."""
     if cov.get("complete") is not True:
         return False
     if cov.get("schema_version") != COVERAGE_MANIFEST_SCHEMA:
@@ -1580,6 +1833,12 @@ def _is_coverage_complete_for_clearance(cov: Mapping[str, Any]) -> bool:
     if orders_unreadable is not None and (
         not isinstance(orders_unreadable, list) or len(orders_unreadable) > 0
     ):
+        return False
+    pos_total = _parse_nonneg_int(cov.get("position_shares_total"))
+    native_total = _parse_nonneg_int(cov.get("natively_protected_shares"))
+    synth_total = _parse_nonneg_int(cov.get("synthetically_supervised_shares"))
+    unprot_total = _parse_nonneg_int(cov.get("unprotected_shares_count"))
+    if pos_total is None or native_total is None or synth_total is None or unprot_total is None:
         return False
     raw_table = cov.get("share_protection_table")
     if not isinstance(raw_table, list):
@@ -1603,12 +1862,50 @@ def _is_coverage_complete_for_clearance(cov: Mapping[str, Any]) -> bool:
                 return False
         else:
             return False
-    return True
+    session = str(cov.get("session") or "").strip().upper()
+    row_whole_sum = 0
+    row_native_sum = 0
+    row_synth_sum = 0
+    row_unprot_sum = 0
+    for row in raw_table:
+        if not isinstance(row, Mapping):
+            return False
+        sym = str(row.get("symbol") or "").strip().upper()
+        if not sym:
+            return False
+        if row.get("orders_readable") is False:
+            return False
+        w = _parse_nonneg_int(row.get("whole_shares"))
+        rn = _parse_nonneg_int(row.get("natively_protected_shares"))
+        rs = _parse_nonneg_int(row.get("synthetically_supervised_shares"))
+        ru = _parse_nonneg_int(row.get("unprotected_shares_count"))
+        rr_raw = row.get("resting_stop_shares")
+        rr = _parse_nonneg_int(rr_raw) if rr_raw is not None else 0
+        if w is None or rn is None or rs is None or ru is None or rr is None:
+            return False
+        if _parse_signed_decimal(row.get("position_qty")) is None:
+            return False
+        if session != "CLOSED" and (rn + rs + ru != w):
+            return False
+        row_whole_sum += w
+        row_native_sum += rn
+        row_synth_sum += rs
+        row_unprot_sum += ru
+    return not (
+        row_whole_sum != pos_total
+        or row_native_sum != native_total
+        or row_synth_sum != synth_total
+        or row_unprot_sum != unprot_total
+    )
 
 
 def _row_is_in_gap(row: Mapping[str, Any], session: str) -> tuple[bool, str | None, int]:
     """Determine whether a share_protection_table row is currently in a protection gap."""
-    unprot = _parse_nonneg_int(row.get("unprotected_shares_count")) or 0
+    unprot_parsed = _parse_nonneg_int(row.get("unprotected_shares_count"))
+    unprot = unprot_parsed if unprot_parsed is not None else 0
+    whole_parsed = _parse_nonneg_int(row.get("whole_shares"))
+    native_parsed = _parse_nonneg_int(row.get("natively_protected_shares"))
+    synth_parsed = _parse_nonneg_int(row.get("synthetically_supervised_shares"))
     reason = _normalize_reason(row.get("unprotected_reason"))
     mode = str(row.get("mode") or "").strip()
     if session == "CLOSED":
@@ -1618,11 +1915,26 @@ def _row_is_in_gap(row: Mapping[str, Any], session: str) -> tuple[bool, str | No
         return False, reason, unprot
     mode_unprot = mode.startswith("UNPROTECTED:") and mode != "UNPROTECTED:MARKET_CLOSED"
     reason_gap = reason is not None and reason != "MARKET_CLOSED"
-    in_gap = unprot > 0 or reason_gap or mode_unprot
+    unaccounted_held = 0
+    if (
+        whole_parsed is not None
+        and native_parsed is not None
+        and synth_parsed is not None
+        and whole_parsed > (native_parsed + synth_parsed)
+    ):
+        unaccounted_held = whole_parsed - (native_parsed + synth_parsed)
+    effective_unprot = max(unprot, unaccounted_held)
+    in_gap = (
+        effective_unprot > 0 or reason_gap or mode_unprot or row.get("orders_readable") is False
+    )
     effective_reason = reason
     if effective_reason is None and mode_unprot:
         effective_reason = mode.removeprefix("UNPROTECTED:") or "UNPROTECTED"
-    return in_gap, effective_reason, unprot
+    elif effective_reason is None and row.get("orders_readable") is False:
+        effective_reason = "ORDERS_UNREADABLE"
+    elif effective_reason is None and unaccounted_held > 0:
+        effective_reason = "UNACCOUNTED_HELD_SHARES"
+    return in_gap, effective_reason, effective_unprot
 
 
 def _collect_forbidden_exit_faults(
@@ -1713,6 +2025,7 @@ def evaluate_samples(
     pre_handover_eligibility: Mapping[str, Mapping[str, Any]] | None = None,
     decisions_db_paths: Sequence[Path] = (),
     out_jsonl_path: Path | None = None,
+    recorded_gap_transitions: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Pure fail-closed evaluator for C1-C8 & R13 over a sequence of sample records.
 
@@ -1729,25 +2042,27 @@ def evaluate_samples(
             f"got {type(durable_event_sequence_verified).__name__}: "
             f"{durable_event_sequence_verified!r}"
         )
-    if (
-        isinstance(interval_sec, bool)
-        or not math.isfinite(float(interval_sec))
-        or not (0.0 < float(interval_sec) <= MAX_ALLOWED_INTERVAL_SEC)
-    ):
+    resolved_interval = _validate_positive_finite_float("interval_sec", interval_sec)
+    if resolved_interval > MAX_ALLOWED_INTERVAL_SEC:
         raise ValueError(
             f"interval_sec must be finite in (0, {MAX_ALLOWED_INTERVAL_SEC}], got {interval_sec!r}"
         )
     resolved_max_stale = (
-        float(max_stale_secs)
+        _validate_positive_finite_float("max_stale_secs", max_stale_secs)
         if max_stale_secs is not None
-        else max(DEFAULT_MAX_STALE_SECS, 2.0 * float(interval_sec))
+        else max(DEFAULT_MAX_STALE_SECS, 2.0 * resolved_interval)
     )
-    resolved_max_gap = float(max_gap_secs)
-    resolved_max_guard_price_age = float(max_guard_price_age_secs)
-    # P1 #8: Strictly enforce <= 5.0s polling upper bound (never allow > MAX_ALLOWED_INTERVAL_SEC).
+    resolved_max_gap = _validate_positive_finite_float("max_gap_secs", max_gap_secs)
+    resolved_max_guard_price_age = _validate_positive_finite_float(
+        "max_guard_price_age_secs", max_guard_price_age_secs
+    )
+    resolved_future_skew_tol = _validate_nonneg_finite_float(
+        "future_skew_tolerance_secs", future_skew_tolerance_secs
+    )
+    # P1 #8 / F08: Strictly enforce <= 5.0s polling upper bound before any rounding.
     unknown_poll_gap_threshold = min(
         MAX_ALLOWED_INTERVAL_SEC,
-        max(float(interval_sec), float(interval_sec) * 1.25),
+        max(resolved_interval, resolved_interval * 1.25),
     )
     expected_paper_only = expected_environment == "PAPER"
 
@@ -1865,14 +2180,18 @@ def evaluate_samples(
     ]
     first_t = time_points[0][0]
     last_t = time_points[-1][0]
-    window_duration_secs = (
-        round(max(0.0, last_t - first_t), 3)
-        if math.isfinite(first_t) and math.isfinite(last_t)
-        else 0.0
-    )
     dts = [dt for _, dt, _, _ in time_points if dt is not None]
     window_start_dt = dts[0] if dts else None
     window_end_dt = dts[-1] if dts else None
+    mono_span_secs = (
+        max(0.0, last_t - first_t) if math.isfinite(first_t) and math.isfinite(last_t) else 0.0
+    )
+    wall_span_secs = (
+        max(0.0, (window_end_dt - window_start_dt).total_seconds())
+        if window_start_dt is not None and window_end_dt is not None
+        else 0.0
+    )
+    window_duration_secs = round(max(mono_span_secs, wall_span_secs), 3)
 
     # Tracking accumulators
     sessions_ordered: list[str] = []
@@ -1942,6 +2261,8 @@ def evaluate_samples(
     unknown_intervals: list[dict[str, Any]] = []
     prev_sample_t: float | None = None
     prev_sample_dt: datetime | None = None
+    first_valid_mono_t: float | None = None
+    first_valid_wall_dt: datetime | None = None
     prev_sample_mono_valid = True
     prev_declared_sample_index: int | None = None
     prev_sample_utc: str | None = None
@@ -1995,6 +2316,8 @@ def evaluate_samples(
     strong_process_epochs_observed: list[str] = []
     status_process_epoch_missing_count = 0
     status_pid_only_count = 0
+    status_boot_id_only_count = 0
+    status_invalid_process_identity_count = 0
     max_guard_price_age_observed: float | None = None
     guard_price_age_violations: list[dict[str, Any]] = []
 
@@ -2028,37 +2351,37 @@ def evaluate_samples(
         curr_clock_integrity_ok = True
         curr_index_continuity_ok = True
 
-        # P1 #8: Validate declared sample_index continuity & finite monotonic clock per poll
-        if "sample_index" in sample and sample.get("sample_index") is not None:
-            decl_idx = _parse_nonneg_int(sample.get("sample_index"))
-            if decl_idx is None:
+        # P1 #8 / F08: Require declared consecutive sample_index & finite monotonic clock per poll
+        raw_decl_idx = sample.get("sample_index")
+        decl_idx = _parse_nonneg_int(raw_decl_idx)
+        if "sample_index" not in sample or decl_idx is None:
+            curr_index_continuity_ok = False
+            _add_unique(c2_reasons, "SAMPLE_INDEX_GAP_OR_INVALID")
+            c2_failures.append(
+                {
+                    "sample_index": idx,
+                    "code": "SAMPLE_INDEX_GAP_OR_INVALID",
+                    "detail": f"Missing or invalid sample_index={raw_decl_idx!r}",
+                }
+            )
+        else:
+            if prev_declared_sample_index is not None and decl_idx != (
+                prev_declared_sample_index + 1
+            ):
                 curr_index_continuity_ok = False
                 _add_unique(c2_reasons, "SAMPLE_INDEX_GAP_OR_INVALID")
                 c2_failures.append(
                     {
                         "sample_index": idx,
                         "code": "SAMPLE_INDEX_GAP_OR_INVALID",
-                        "detail": f"Invalid sample_index={sample.get('sample_index')!r}",
+                        "detail": (
+                            f"Non-consecutive sample_index {prev_declared_sample_index} -> "
+                            f"{decl_idx}"
+                        ),
                     }
                 )
-            else:
-                if prev_declared_sample_index is not None and decl_idx != (
-                    prev_declared_sample_index + 1
-                ):
-                    curr_index_continuity_ok = False
-                    _add_unique(c2_reasons, "SAMPLE_INDEX_GAP_OR_INVALID")
-                    c2_failures.append(
-                        {
-                            "sample_index": idx,
-                            "code": "SAMPLE_INDEX_GAP_OR_INVALID",
-                            "detail": (
-                                f"Non-consecutive sample_index {prev_declared_sample_index} -> "
-                                f"{decl_idx}"
-                            ),
-                        }
-                    )
-                prev_declared_sample_index = decl_idx
-        if mono_present and not mono_valid:
+            prev_declared_sample_index = decl_idx
+        if not mono_present or not mono_valid:
             curr_clock_integrity_ok = False
             _add_unique(c2_reasons, "CLOCK_INTEGRITY_BROKEN")
             c2_failures.append(
@@ -2066,11 +2389,14 @@ def evaluate_samples(
                     "sample_index": idx,
                     "code": "CLOCK_INTEGRITY_BROKEN",
                     "detail": (
-                        f"Non-finite or invalid sampled_at_mono_secs="
+                        f"Missing or non-finite sampled_at_mono_secs="
                         f"{sample.get('sampled_at_mono_secs')!r}"
                     ),
                 }
             )
+        elif first_valid_mono_t is None and dt_now is not None:
+            first_valid_mono_t = t_now
+            first_valid_wall_dt = dt_now
 
         cov_ok = sample.get("coverage_read_ok") is True
         cov = sample.get("coverage") if isinstance(sample.get("coverage"), Mapping) else None
@@ -2163,19 +2489,56 @@ def evaluate_samples(
                         }
                     )
                 prev_status_gen_dt = st_gen_dt
-            # P1 #13: Distinguish restart-discriminating generation fields from PID-only
-            # and track missing epoch identity per poll (partial coverage never claims continuity).
-            strong_epoch_parts = [
-                f"{ek}={status_doc.get(ek)}"
-                for ek in ("process_epoch", "boot_id", "started_at_utc")
-                if status_doc.get(ek) not in (None, "")
-            ]
-            weak_pid_parts = [
-                f"{ek}={status_doc.get(ek)}"
-                for ek in ("pid", "process_id")
-                if status_doc.get(ek) not in (None, "")
-            ]
-            if strong_epoch_parts:
+            # P1 #13 / F12: Require validated restart-discriminating process generation
+            # (strict string process_epoch or valid ISO UTC started_at_utc). Reject bool/non-string
+            # values and NEVER accept host boot_id or PID alone as supervisor process continuity.
+            strong_epoch_parts: list[str] = []
+            host_boot_parts: list[str] = []
+            weak_pid_parts: list[str] = []
+            poll_identity_invalid = False
+
+            raw_pe = status_doc.get("process_epoch")
+            if raw_pe not in (None, ""):
+                pe_str = _strict_nonempty_str(raw_pe)
+                if pe_str is not None:
+                    strong_epoch_parts.append(f"process_epoch={pe_str}")
+                else:
+                    poll_identity_invalid = True
+
+            raw_sa = status_doc.get("started_at_utc")
+            if raw_sa not in (None, ""):
+                sa_str = _strict_nonempty_str(raw_sa)
+                sa_dt = _parse_iso_utc(sa_str) if sa_str is not None else None
+                if sa_dt is not None:
+                    strong_epoch_parts.append(f"started_at_utc={sa_dt.isoformat()}")
+                else:
+                    poll_identity_invalid = True
+
+            raw_bid = status_doc.get("boot_id")
+            if raw_bid not in (None, ""):
+                bid_str = _strict_nonempty_str(raw_bid)
+                if bid_str is not None:
+                    host_boot_parts.append(f"boot_id={bid_str}")
+                else:
+                    poll_identity_invalid = True
+
+            for ek in ("pid", "process_id"):
+                raw_pid = status_doc.get(ek)
+                if raw_pid not in (None, ""):
+                    if isinstance(raw_pid, bool):
+                        poll_identity_invalid = True
+                    elif isinstance(raw_pid, int) and raw_pid > 0:
+                        weak_pid_parts.append(f"{ek}={raw_pid}")
+                    elif isinstance(raw_pid, str) and raw_pid.strip():
+                        weak_pid_parts.append(f"{ek}={raw_pid.strip()}")
+                    else:
+                        poll_identity_invalid = True
+
+            if poll_identity_invalid:
+                status_invalid_process_identity_count += 1
+                _add_unique(c6_unverified_reasons, "PROCESS_IDENTITY_INVALID")
+
+            if strong_epoch_parts and not poll_identity_invalid:
                 strong_token = "|".join(strong_epoch_parts)
                 if (
                     not strong_process_epochs_observed
@@ -2184,9 +2547,12 @@ def evaluate_samples(
                     strong_process_epochs_observed.append(strong_token)
             else:
                 status_process_epoch_missing_count += 1
-                if weak_pid_parts:
+                if host_boot_parts and not strong_epoch_parts:
+                    status_boot_id_only_count += 1
+                elif weak_pid_parts and not strong_epoch_parts:
                     status_pid_only_count += 1
-            epoch_parts = [*strong_epoch_parts, *weak_pid_parts]
+
+            epoch_parts = [*strong_epoch_parts, *host_boot_parts, *weak_pid_parts]
             if epoch_parts:
                 epoch_token = "|".join(epoch_parts)
                 if not observed_process_epochs:
@@ -2640,21 +3006,31 @@ def evaluate_samples(
                 sessions_ordered.append(session)
             if session == "OVERNIGHT" and curr_ny_date_iso is not None:
                 overnight_ny_dates_observed.add(curr_ny_date_iso)
-            # P1 #5 / H2000: Require timestamps strictly on BOTH sides of the actual 20:00 ET
-            # calendar boundary before crediting the AFTER_HOURS -> OVERNIGHT transition
-            # (never certify a window ending at 19:59:59 ET via boundary skew!).
+            # P1 #5 / F06 / H2000: Require BOTH sampler wall time AND producer evidence to straddle
+            # the actual 20:00 ET calendar boundary (never certify 19:59:54..19:59:59 sampler
+            # polls even when producer generated_at_utc leads to 20:00:00!).
+            sampler_exact_ny_sess: str | None = None
+            sampler_ny_date_iso: str | None = None
+            if dt_now is not None:
+                sampler_ny_dt = dt_now.astimezone(_NY_TZ)
+                sampler_ny_date_iso = sampler_ny_dt.date().isoformat()
+                sampler_exact_ny_sess, _ = _expected_ny_sessions_at(dt_now)
             if (
                 session == "AFTER_HOURS"
                 and exact_ny_sess == "AFTER_HOURS"
+                and sampler_exact_ny_sess == "AFTER_HOURS"
                 and session_calendar_ok
                 and curr_ny_date_iso is not None
+                and sampler_ny_date_iso == curr_ny_date_iso
             ):
                 pre_boundary_ah_dates.add(curr_ny_date_iso)
             if (
                 session == "OVERNIGHT"
                 and exact_ny_sess == "OVERNIGHT"
+                and sampler_exact_ny_sess == "OVERNIGHT"
                 and session_calendar_ok
                 and curr_ny_date_iso is not None
+                and sampler_ny_date_iso == curr_ny_date_iso
                 and curr_ny_date_iso in pre_boundary_ah_dates
             ):
                 after_hours_to_overnight_seen = True
@@ -2716,13 +3092,27 @@ def evaluate_samples(
                 or not math.isfinite(raw_mono_delta)
                 or raw_mono_delta <= 0.0
             )
-            wall_clock_inconsistent = wall_delta is not None and (
-                not math.isfinite(wall_delta)
-                or wall_delta <= 0.0
-                or (
-                    not clock_regressed
-                    and abs(wall_delta - raw_mono_delta)
-                    > max(2.0, float(future_skew_tolerance_secs))
+            per_step_drift_tol = min(2.0, resolved_future_skew_tol)
+            cum_drift_exceeded = False
+            if (
+                not clock_regressed
+                and first_valid_mono_t is not None
+                and first_valid_wall_dt is not None
+                and dt_now is not None
+            ):
+                cum_mono_span = t_now - first_valid_mono_t
+                cum_wall_span = (dt_now - first_valid_wall_dt).total_seconds()
+                if abs(cum_wall_span - cum_mono_span) > 2.0:
+                    cum_drift_exceeded = True
+            wall_clock_inconsistent = cum_drift_exceeded or (
+                wall_delta is not None
+                and (
+                    not math.isfinite(wall_delta)
+                    or wall_delta <= 0.0
+                    or (
+                        not clock_regressed
+                        and abs(wall_delta - raw_mono_delta) > per_step_drift_tol
+                    )
                 )
             )
             effective_interval_secs = (
@@ -2735,7 +3125,12 @@ def evaluate_samples(
                 )
                 else (raw_mono_delta if not clock_regressed else max(0.0, wall_delta or 0.0))
             )
-            interval_delta = round(max(0.0, effective_interval_secs), 3)
+            interval_exceeds_cap = effective_interval_secs > unknown_poll_gap_threshold
+            interval_delta = (
+                round(max(0.0, effective_interval_secs), 6)
+                if interval_exceeds_cap
+                else round(max(0.0, effective_interval_secs), 3)
+            )
             observed_elapsed_intervals_secs.append(interval_delta)
             if interval_delta > max_inter_sample_gap_secs:
                 max_inter_sample_gap_secs = interval_delta
@@ -2768,13 +3163,13 @@ def evaluate_samples(
                         "code": "CLOCK_INTEGRITY_BROKEN",
                         "detail": (
                             f"Wall-clock delta {wall_delta!r}s disagrees with monotonic delta "
-                            f"{raw_mono_delta:.3f}s"
+                            f"{raw_mono_delta:.3f}s (cum_drift_exceeded={cum_drift_exceeded})"
                         ),
                     }
                 )
             elif not prev_sample_complete_ok or not curr_complete_ok:
                 unknown_reason = "INCOMPLETE_OR_UNREADABLE_SAMPLE"
-            elif interval_delta > unknown_poll_gap_threshold + 1e-6:
+            elif interval_exceeds_cap:
                 unknown_reason = "UNSAMPLED_POLL_GAP"
                 _add_unique(c2_reasons, "IRREGULAR_POLL_GAP")
                 c2_failures.append(
@@ -2782,7 +3177,7 @@ def evaluate_samples(
                         "sample_index": idx,
                         "code": "IRREGULAR_POLL_GAP",
                         "detail": (
-                            f"Inter-sample gap {interval_delta:.3f}s > "
+                            f"Inter-sample gap {effective_interval_secs:.6f}s > "
                             f"allowed threshold {unknown_poll_gap_threshold:.3f}s"
                         ),
                     }
@@ -3118,6 +3513,64 @@ def evaluate_samples(
             row_whole_sum += whole
             row_native_sum += row_native
             row_synth_sum += row_synth
+            row_orders_readable = raw_row.get("orders_readable")
+            if row_orders_readable is False or (
+                row_orders_readable is not None and not isinstance(row_orders_readable, bool)
+            ):
+                sample_row_integrity_ok = False
+                _add_unique(c2_reasons, "ORDERS_UNREADABLE")
+                c2_failures.append(
+                    {
+                        "sample_index": idx,
+                        "code": "ORDERS_UNREADABLE",
+                        "detail": f"{pos_key} row orders_readable={row_orders_readable!r}",
+                    }
+                )
+                c4_violations.append(
+                    {
+                        "sample_index": idx,
+                        "account": acct,
+                        "symbol": sym,
+                        "code": "ORDERS_UNREADABLE",
+                        "detail": f"{pos_key} row orders_readable={row_orders_readable!r}",
+                    }
+                )
+            if (
+                session != "CLOSED"
+                and whole_parsed is not None
+                and row_native_parsed is not None
+                and row_synth_parsed is not None
+                and row_unprot_parsed is not None
+                and (row_native + row_synth + row_unprot != whole)
+            ):
+                sample_row_integrity_ok = False
+                acct_mismatch_detail = (
+                    f"{pos_key} row share buckets native({row_native}) + "
+                    f"synth({row_synth}) + unprot({row_unprot}) != whole_shares({whole})"
+                )
+                _add_unique(c2_reasons, "ROW_SHARE_ACCOUNTING_MISMATCH")
+                c2_failures.append(
+                    {
+                        "sample_index": idx,
+                        "code": "ROW_SHARE_ACCOUNTING_MISMATCH",
+                        "detail": acct_mismatch_detail,
+                    }
+                )
+                c4_violations.append(
+                    {
+                        "sample_index": idx,
+                        "account": acct,
+                        "symbol": sym,
+                        "code": "ROW_SHARE_ACCOUNTING_MISMATCH",
+                        "detail": acct_mismatch_detail,
+                    }
+                )
+                if whole > (row_native + row_synth):
+                    unaccounted_shares = whole - (row_native + row_synth)
+                    if unaccounted_shares > row_unprot:
+                        row_unprot_sum += unaccounted_shares - row_unprot
+                        if unaccounted_shares > peak_unprotected_shares:
+                            peak_unprotected_shares = unaccounted_shares
             row_mode = str(raw_row.get("mode") or "").strip()
             row_reason = _normalize_reason(raw_row.get("unprotected_reason"))
             row_exit_in_flight = raw_row.get("exit_in_flight") is True
@@ -4376,12 +4829,12 @@ def evaluate_samples(
                                 }
                                 guard_price_age_violations.append(sp_age_viol)
                                 c6_violations.append(sp_age_viol)
-                    # P1 #15: Track triggered guards from status across ALL generations/events
-                    # even if symbol is absent from coverage table or a second guard triggers.
+                    # P1 #15 / F14 / F16: Track triggered guards from status across ALL
+                    # generations/events with strict string identity validation (never bool!).
                     sp_gen_id = (
-                        str(spos.get("client_order_id") or "").strip()
-                        or str(spos.get("lifecycle_id") or "").strip()
-                        or str(spos.get("broker_order_id") or "").strip()
+                        _strict_nonempty_str(spos.get("client_order_id"))
+                        or _strict_nonempty_str(spos.get("lifecycle_id"))
+                        or _strict_nonempty_str(spos.get("broker_order_id"))
                         or "<anonymous>"
                     )
                     if spos.get("exit_triggered") is not True and sp_sym:
@@ -4394,13 +4847,12 @@ def evaluate_samples(
                     if spos.get("exit_triggered") is True and sp_sym:
                         sp_broker_exit = spos.get("broker_exit_order")
                         sp_exit_oid = (
-                            str(spos.get("exit_order_id") or "").strip()
+                            _strict_nonempty_str(spos.get("exit_order_id"))
                             or (
-                                str(
-                                    sp_broker_exit.get("id") or sp_broker_exit.get("order_id") or ""
-                                ).strip()
+                                _strict_nonempty_str(sp_broker_exit.get("id"))
+                                or _strict_nonempty_str(sp_broker_exit.get("order_id"))
                                 if isinstance(sp_broker_exit, Mapping)
-                                else str(sp_broker_exit or "").strip()
+                                else _strict_nonempty_str(sp_broker_exit)
                             )
                             or None
                         )
@@ -4423,10 +4875,12 @@ def evaluate_samples(
                                 "account": sp_acct,
                                 "symbol": sp_sym,
                                 "side": str(spos.get("side") or "").strip().upper(),
-                                "client_order_id": str(spos.get("client_order_id") or "") or None,
-                                "lifecycle_id": str(spos.get("lifecycle_id") or "").strip() or None,
-                                "broker_order_id": (
-                                    str(spos.get("broker_order_id") or "").strip() or None
+                                "client_order_id": _strict_nonempty_str(
+                                    spos.get("client_order_id")
+                                ),
+                                "lifecycle_id": _strict_nonempty_str(spos.get("lifecycle_id")),
+                                "broker_order_id": _strict_nonempty_str(
+                                    spos.get("broker_order_id")
                                 ),
                                 "exit_order_id": sp_exit_oid,
                                 "first_triggered_sample_index": idx,
@@ -4451,18 +4905,16 @@ def evaluate_samples(
                                 sp_exit_oid
                             )
 
-                    # P1 #16: Require two valid integer counters AND an explicit matching guard
-                    # generation (NEVER default missing baseline to 0 or fall back to sp_key!).
+                    # P1 #16 / F16: Require two valid integer counters AND an explicit string
+                    # guard generation (reject bool/int like client_order_id=True) AND bind
+                    # CROSS_SESSION_AFTER_HOURS_TO_OVERNIGHT re-pegs strictly to the observed
+                    # OVERNIGHT transition (never credit pre-transition AFTER_HOURS markers!).
                     raw_repeg_count = _parse_nonneg_int(spos.get("exit_repeg_count"))
                     explicit_guard_gen = (
-                        str(
-                            spos.get("client_order_id")
-                            or spos.get("lifecycle_id")
-                            or spos.get("broker_order_id")
-                            or spos.get("guard_client_order_id")
-                            or ""
-                        ).strip()
-                        or None
+                        _strict_nonempty_str(spos.get("client_order_id"))
+                        or _strict_nonempty_str(spos.get("lifecycle_id"))
+                        or _strict_nonempty_str(spos.get("broker_order_id"))
+                        or _strict_nonempty_str(spos.get("guard_client_order_id"))
                     )
                     prev_gen_entry = c8_guard_repeg_state.get(sp_key)
                     same_guard_generation = bool(
@@ -4499,6 +4951,19 @@ def evaluate_samples(
                             repeg_outcome = "unchanged_final_rung"
                         else:
                             repeg_outcome = "cancel_request_marker_only"
+                        at_or_after_ah_to_on = bool(
+                            session == "OVERNIGHT" and after_hours_to_overnight_seen
+                        )
+                        ah_to_on_bound = bool(
+                            repeg_reason == CROSS_SESSION_AH_TO_ON_REASON and at_or_after_ah_to_on
+                        )
+                        repeg_credited = bool(
+                            repeg_rose
+                            and (
+                                repeg_reason != CROSS_SESSION_AH_TO_ON_REASON
+                                or at_or_after_ah_to_on
+                            )
+                        )
                         ev = {
                             "sample_index": idx,
                             "sampled_at_utc": sampled_at_str,
@@ -4515,8 +4980,8 @@ def evaluate_samples(
                                 else None
                             ),
                             "repeg_count_rose": repeg_rose,
-                            "matches_ah_to_overnight": repeg_reason
-                            == CROSS_SESSION_AH_TO_ON_REASON,
+                            "observed_at_or_after_ah_to_on_transition": at_or_after_ah_to_on,
+                            "matches_ah_to_overnight": ah_to_on_bound,
                             "cancel_requested": bool(cancel_req)
                             if cancel_req is not None
                             else True,
@@ -4529,7 +4994,7 @@ def evaluate_samples(
                                 pred_term is True and succ_acc is True
                             ),
                         }
-                        if repeg_rose:
+                        if repeg_credited:
                             if not any(
                                 prev_ev["symbol"] == ev["symbol"]
                                 and prev_ev["guard_generation"] == ev["guard_generation"]
@@ -4538,13 +5003,21 @@ def evaluate_samples(
                                 for prev_ev in c8_repeg_events
                             ):
                                 c8_repeg_events.append(ev)
-                        elif not any(
-                            m["symbol"] == ev["symbol"]
-                            and m["guard_generation"] == ev["guard_generation"]
-                            and m["exit_repeg_count"] == ev["exit_repeg_count"]
-                            for m in c8_stale_unchanged_repeg_markers
-                        ):
-                            c8_stale_unchanged_repeg_markers.append(ev)
+                        else:
+                            if (
+                                repeg_rose
+                                and repeg_reason == CROSS_SESSION_AH_TO_ON_REASON
+                                and not at_or_after_ah_to_on
+                            ):
+                                ev["rejected_reason"] = "PRE_TRANSITION_REPEG_MARKER"
+                            if not any(
+                                m["symbol"] == ev["symbol"]
+                                and m["guard_generation"] == ev["guard_generation"]
+                                and m["exit_repeg_count"] == ev["exit_repeg_count"]
+                                and m.get("rejected_reason") == ev.get("rejected_reason")
+                                for m in c8_stale_unchanged_repeg_markers
+                            ):
+                                c8_stale_unchanged_repeg_markers.append(ev)
 
         # C8: follow positions that had an open AFTER_HOURS exit into OVERNIGHT (expired order case)
         if session == "OVERNIGHT" and c8_ah_exit_open_keys:
@@ -4865,7 +5338,142 @@ def evaluate_samples(
         else:
             c1_status = "PASS"
 
+    # --- Finalize C6 (status freshness, process epoch, guard price age, entry paths) ---
+    # Computed before C3/C5 so durable_event_proof_effective binds to verified C6 continuity.
+    if final_entry_hold_held:
+        c6_violations.append(
+            {
+                "sample_index": sample_count - 1,
+                "code": "PERSISTENT_ENTRY_HOLD_NOT_CLEARED",
+                "detail": f"entry_hold still held at window end: {final_entry_hold_detail}",
+            }
+        )
+    if c6_all_protection_faults:
+        c6_violations.append(
+            {
+                "sample_index": c6_all_protection_faults[0]["sample_index"],
+                "code": "PROTECTION_FAULTS_NON_EMPTY",
+                "detail": f"Observed {len(c6_all_protection_faults)} protection fault event(s)",
+            }
+        )
+    if final_data_stale_symbols:
+        c6_violations.append(
+            {
+                "sample_index": sample_count - 1,
+                "code": "DATA_STALE_SYMBOLS_NON_EMPTY",
+                "detail": f"data_stale_symbols non-empty at window end: {final_data_stale_symbols}",
+            }
+        )
+    if status_read_errors:
+        c6_violations.append(
+            {
+                "sample_index": status_read_errors[0]["sample_index"],
+                "code": "STATUS_FILE_READ_ERROR",
+                "detail": f"Failed to read status file on {len(status_read_errors)} sample(s)",
+            }
+        )
+    # P1 #11: ANY poll missing status.generated_at_utc marks C6 UNVERIFIED across the window.
+    if status_timestamp_missing_count > 0:
+        _add_unique(c6_unverified_reasons, "STATUS_TIMESTAMP_MISSING_UNVERIFIED")
+    # P1 #13 / F12: Require a validated restart-discriminating generation (strict string
+    # process_epoch or valid ISO UTC started_at_utc) on EVERY poll; never certify unknown,
+    # invalid, partial, host boot_id only, or PID-only process continuity as PASS.
+    if len(observed_process_epochs) > 1 or len(strong_process_epochs_observed) > 1:
+        process_continuity = "changed_mid_window"
+    elif (
+        status_samples_count > 0
+        and len(strong_process_epochs_observed) == 1
+        and status_process_epoch_missing_count == 0
+        and status_invalid_process_identity_count == 0
+    ):
+        process_continuity = "single_epoch_observed"
+    elif status_invalid_process_identity_count > 0:
+        process_continuity = "invalid_process_identity"
+        _add_unique(c6_unverified_reasons, "PROCESS_IDENTITY_INVALID")
+    elif strong_process_epochs_observed and status_process_epoch_missing_count > 0:
+        process_continuity = "partial_epoch_coverage"
+        _add_unique(c6_unverified_reasons, "PROCESS_EPOCH_PARTIAL_COVERAGE")
+    elif status_boot_id_only_count > 0:
+        process_continuity = "host_boot_id_only_unverified"
+        _add_unique(c6_unverified_reasons, "PROCESS_CONTINUITY_BOOT_ID_ONLY_UNVERIFIED")
+    elif status_pid_only_count > 0:
+        process_continuity = "pid_only_unverified"
+        _add_unique(c6_unverified_reasons, "PROCESS_CONTINUITY_PID_ONLY_UNVERIFIED")
+    elif status_samples_count > 0:
+        process_continuity = "unknown"
+        _add_unique(c6_unverified_reasons, "PROCESS_CONTINUITY_UNVERIFIED")
+    else:
+        process_continuity = "unknown"
+        _add_unique(c6_unverified_reasons, "STATUS_SAMPLES_MISSING_UNVERIFIED")
+
+    c6_reasons: list[str] = []
+    for viol in c6_violations:
+        _add_unique(c6_reasons, viol["code"])
+    if c6_reasons:
+        c6_status: CheckStatus = "FAIL"
+    elif c6_unverified_reasons:
+        for ur in c6_unverified_reasons:
+            _add_unique(c6_reasons, ur)
+        c6_status = "UNVERIFIED"
+    else:
+        c6_status = "PASS"
+
     # --- Finalize C3 & C3-a (continuous invariant vs retrospective <=60s + inter-poll unknowns) ---
+    # F09: Reconcile any recorded gap_transition records from JSONL traces against recomputed
+    # transition_records so a recorded trace exposure can NEVER be silently dropped on replay.
+    def _transition_pos_key(rec_map: Mapping[str, Any]) -> str:
+        pk = str(rec_map.get("position_key") or "").strip()
+        if pk:
+            return pk
+        r_acct = str(rec_map.get("account") or "").strip()
+        r_sym = str(rec_map.get("symbol") or "").strip().upper()
+        if r_acct and r_sym:
+            return f"{r_acct}:{r_sym}"
+        return r_sym
+
+    recorded_transition_discrepancies: list[dict[str, Any]] = []
+    recomputed_transition_keys: set[tuple[str, str, int | None]] = {
+        (
+            str(t.get("transition") or "").strip().upper(),
+            _transition_pos_key(t),
+            _parse_nonneg_int(t.get("sample_index")),
+        )
+        for t in transition_records
+    }
+    for grec in recorded_gap_transitions or ():
+        rec_trans = str(grec.get("transition") or "").strip().upper()
+        rec_pos_key = _transition_pos_key(grec)
+        rec_idx = _parse_nonneg_int(grec.get("sample_index"))
+        rec_unprot = _parse_nonneg_int(grec.get("unprotected_shares_count"))
+        if (
+            rec_trans not in {"OPEN", "REASON_CHANGE", "CLOSE"}
+            or (
+                rec_trans,
+                rec_pos_key,
+                rec_idx,
+            )
+            not in recomputed_transition_keys
+        ):
+            discrepancy = {
+                "code": "RECORDED_GAP_TRANSITION_DISCREPANCY",
+                "transition": rec_trans or None,
+                "position_key": rec_pos_key or None,
+                "sample_index": rec_idx,
+                "sampled_at_utc": grec.get("sampled_at_utc") or grec.get("at_utc"),
+                "unprotected_shares_count": rec_unprot,
+                "detail": (
+                    f"Recorded JSONL gap_transition ({rec_trans or 'INVALID'} {rec_pos_key} "
+                    f"sample_index={rec_idx}, unprotected_shares_count={rec_unprot}) does not "
+                    f"match recomputed sample transitions."
+                ),
+            }
+            recorded_transition_discrepancies.append(discrepancy)
+            if rec_unprot is not None and rec_unprot > peak_unprotected_shares:
+                peak_unprotected_shares = rec_unprot
+            elif rec_trans in {"OPEN", "REASON_CHANGE"} and peak_unprotected_shares == 0:
+                peak_unprotected_shares = 1
+            c5_violations.append(discrepancy)
+
     max_gap_secs_overall = max((ep["duration_secs"] for ep in closed_gaps), default=0.0)
     scanner_gaps = [ep for ep in closed_gaps if ep["origin_class"] == "SCANNER"]
     unknown_origin_gaps = [ep for ep in closed_gaps if ep["origin_class"] == "UNKNOWN_ORIGIN"]
@@ -4886,19 +5494,27 @@ def evaluate_samples(
     total_unknown_interval_secs = round(
         sum(float(item["duration_secs"]) for item in unknown_intervals), 3
     )
-    continuous_invariant_breach_observed = len(positive_unprotected_samples) > 0
+    continuous_invariant_breach_observed = bool(
+        len(positive_unprotected_samples) > 0 or len(recorded_transition_discrepancies) > 0
+    )
     observed_zero_unprotected_at_all_polls = bool(
         not continuous_invariant_breach_observed
         and c2_status != "FAIL"
         and len(unknown_intervals) == 0
     )
-    # P1 #9: Bind positive durable_event_sequence_verified attestation to verified window evidence.
+    # P1 #9 / F09: Bind positive durable_event_sequence_verified attestation strictly to verified
+    # multi-sample window & continuous status/process-epoch telemetry (NEVER snapshot-only input!).
     durable_event_proof_effective = bool(
         durable_event_sequence_verified is True
         and c2_status == "PASS"
+        and c6_status == "PASS"
+        and process_continuity == "single_epoch_observed"
         and len(unknown_intervals) == 0
         and sample_count >= 2
         and len(distinct_generated_at) >= 2
+        and status_samples_count == sample_count
+        and len(status_distinct_generated_at) >= 2
+        and not recorded_transition_discrepancies
         and not duckdb_snapshot_caveats
     )
     continuous_zero_unprotected_held = bool(
@@ -4915,6 +5531,8 @@ def evaluate_samples(
         _add_unique(c3_reasons, "UNKNOWN_ORIGIN_GAP_EXCEEDS_60S")
     if unclosed_scanner_or_unknown:
         _add_unique(c3_reasons, "UNCLOSED_GAP_AT_WINDOW_END")
+    if recorded_transition_discrepancies:
+        _add_unique(c3_reasons, "RECORDED_GAP_TRANSITION_DISCREPANCY")
     if continuous_invariant_breach_observed:
         _add_unique(c3_reasons, "CONTINUOUS_ZERO_UNPROTECTED_BREACHED")
     if c3_reasons:
@@ -5014,73 +5632,6 @@ def evaluate_samples(
     else:
         c5_status = "PASS"
 
-    # --- Finalize C6 (status freshness, process epoch, guard price age, entry paths) ---
-    if final_entry_hold_held:
-        c6_violations.append(
-            {
-                "sample_index": sample_count - 1,
-                "code": "PERSISTENT_ENTRY_HOLD_NOT_CLEARED",
-                "detail": f"entry_hold still held at window end: {final_entry_hold_detail}",
-            }
-        )
-    if c6_all_protection_faults:
-        c6_violations.append(
-            {
-                "sample_index": c6_all_protection_faults[0]["sample_index"],
-                "code": "PROTECTION_FAULTS_NON_EMPTY",
-                "detail": f"Observed {len(c6_all_protection_faults)} protection fault event(s)",
-            }
-        )
-    if final_data_stale_symbols:
-        c6_violations.append(
-            {
-                "sample_index": sample_count - 1,
-                "code": "DATA_STALE_SYMBOLS_NON_EMPTY",
-                "detail": f"data_stale_symbols non-empty at window end: {final_data_stale_symbols}",
-            }
-        )
-    if status_read_errors:
-        c6_violations.append(
-            {
-                "sample_index": status_read_errors[0]["sample_index"],
-                "code": "STATUS_FILE_READ_ERROR",
-                "detail": f"Failed to read status file on {len(status_read_errors)} sample(s)",
-            }
-        )
-    # P1 #11: ANY poll missing status.generated_at_utc marks C6 UNVERIFIED across the window.
-    if status_timestamp_missing_count > 0:
-        _add_unique(c6_unverified_reasons, "STATUS_TIMESTAMP_MISSING_UNVERIFIED")
-    # P1 #13: Require a stable restart-discriminating generation across ALL status polls before
-    # claiming single_epoch_observed (never for partial coverage or PID-only).
-    if len(observed_process_epochs) > 1 or len(strong_process_epochs_observed) > 1:
-        process_continuity = "changed_mid_window"
-    elif (
-        status_samples_count > 0
-        and len(strong_process_epochs_observed) == 1
-        and status_process_epoch_missing_count == 0
-    ):
-        process_continuity = "single_epoch_observed"
-    elif strong_process_epochs_observed and status_process_epoch_missing_count > 0:
-        process_continuity = "partial_epoch_coverage"
-        _add_unique(c6_unverified_reasons, "PROCESS_EPOCH_PARTIAL_COVERAGE")
-    elif status_pid_only_count > 0:
-        process_continuity = "pid_only_unverified"
-        _add_unique(c6_unverified_reasons, "PROCESS_CONTINUITY_PID_ONLY_UNVERIFIED")
-    else:
-        process_continuity = "unknown"
-
-    c6_reasons: list[str] = []
-    for viol in c6_violations:
-        _add_unique(c6_reasons, viol["code"])
-    if c6_reasons:
-        c6_status: CheckStatus = "FAIL"
-    elif c6_unverified_reasons:
-        for ur in c6_unverified_reasons:
-            _add_unique(c6_reasons, ur)
-        c6_status = "UNVERIFIED"
-    else:
-        c6_status = "PASS"
-
     # --- Finalize C7 (unified positive-ID/causal/window-bound matcher across all generations) ---
     duckdb_trigger_events = (
         _extract_duckdb_trigger_latency_events(
@@ -5113,12 +5664,14 @@ def evaluate_samples(
     c7_rejected_earlier_lifecycle_wires: list[dict[str, Any]] = []
     c7_unmatched_triggered_exits: list[dict[str, Any]] = []
     consumed_status_wire_indices: set[int] = set()
+    consumed_status_order_keys: set[tuple[str, ...]] = set()
     for trig_key, trig_info in sorted(c7_triggered_positions_observed.items()):
         t_acct = str(trig_info.get("account") or "").strip().upper()
         t_sym = str(trig_info.get("symbol") or "").strip().upper()
         t_first_dt = trig_info.get("first_triggered_dt")
         t_pre_dt = trig_info.get("last_pre_trigger_dt")
         trig_ids = _extract_lifecycle_ids(trig_info)
+        trig_exit_oid = _strict_nonempty_str(trig_info.get("exit_order_id"))
 
         (
             _matched_idx,
@@ -5140,6 +5693,8 @@ def evaluate_samples(
             window_end_utc=window_end_dt,
             wire_orders=wire_exit_orders_observed,
             consumed_wire_indices=consumed_status_wire_indices,
+            trigger_exit_order_id=trig_exit_oid,
+            consumed_order_keys=consumed_status_order_keys,
         )
         for d_item in discarded_wires:
             c7_rejected_earlier_lifecycle_wires.append({"position_key": trig_key, **d_item})
@@ -5288,6 +5843,8 @@ def evaluate_samples(
                 "continuous_zero_unprotected_held": continuous_zero_unprotected_held,
                 "continuous_invariant_breach_observed": continuous_invariant_breach_observed,
                 "durable_event_sequence_verified": durable_event_sequence_verified,
+                "durable_event_proof_effective": durable_event_proof_effective,
+                "recorded_transition_discrepancies": recorded_transition_discrepancies,
                 "retrospective_scanner_gap_le_60s": retrospective_scanner_gap_le_60s,
                 "peak_unprotected_shares": peak_unprotected_shares,
                 "positive_unprotected_samples_count": len(positive_unprotected_samples),
@@ -5338,6 +5895,7 @@ def evaluate_samples(
                 "status_samples_count": status_samples_count,
                 "durable_event_sequence_verified": durable_event_sequence_verified,
                 "durable_event_proof_effective": durable_event_proof_effective,
+                "recorded_transition_discrepancies": recorded_transition_discrepancies,
                 "actions_observed_count": len(c5_actions_observed),
                 "actions_observed": c5_actions_observed,
                 "stop_counter_baselines": c5_first_stop_counters,
@@ -5367,6 +5925,8 @@ def evaluate_samples(
                 "strong_process_epochs_observed": strong_process_epochs_observed,
                 "process_epoch_missing_polls": status_process_epoch_missing_count,
                 "process_pid_only_polls": status_pid_only_count,
+                "process_boot_id_only_polls": status_boot_id_only_count,
+                "process_invalid_identity_polls": status_invalid_process_identity_count,
                 "max_guard_price_age_secs_allowed": resolved_max_guard_price_age,
                 "max_guard_price_age_observed": max_guard_price_age_observed,
                 "guard_price_age_violations": guard_price_age_violations,
@@ -5417,7 +5977,8 @@ def evaluate_samples(
             "details": {
                 "after_hours_open_exit_positions": sorted(c8_ah_exit_open_keys),
                 "cross_session_repeg_observed": any(
-                    ev["matches_ah_to_overnight"]
+                    ev["matches_ah_to_overnight"] is True
+                    and ev.get("observed_at_or_after_ah_to_on_transition") is True
                     and ev.get("same_guard_generation") is True
                     and ev.get("repeg_count_rose") is True
                     for ev in c8_repeg_events
@@ -5705,6 +6266,9 @@ def verify_protection_observation_receipt(
         obs_envs = fi.get("observed_environments")
         if not isinstance(obs_envs, list) or obs_envs != [expected_environment]:
             _reject("OBSERVED_ENVIRONMENT_MISMATCH")
+        fi_viols = fi.get("violations")
+        if not isinstance(fi_viols, list) or len(fi_viols) > 0:
+            _reject("FILE_IDENTITY_VIOLATIONS_NON_EMPTY")
 
     if (
         isinstance(max_interval_sec, bool)
@@ -5724,6 +6288,8 @@ def verify_protection_observation_receipt(
     if sample_count is None or sample_count < 2:
         _reject("INSUFFICIENT_SAMPLES")
 
+    max_gap_val: float | None = None
+    obs_intervals_sum: float | None = None
     fresh = receipt.get("freshness")
     if not isinstance(fresh, Mapping):
         _reject("FRESHNESS_MISSING")
@@ -5734,17 +6300,33 @@ def verify_protection_observation_receipt(
         if distinct_gen is None or distinct_gen < 2:
             _reject("GENERATION_CONTINUITY_NOT_PROVEN")
         max_gap_val = _parse_nonneg_float(fresh.get("max_inter_sample_gap_secs"))
-        if max_gap_val is None or max_gap_val > effective_max_interval + 1e-6:
+        if max_gap_val is None or max_gap_val > effective_max_interval:
             _reject("INTER_SAMPLE_GAP_EXCEEDS_MAX_INTERVAL")
+        raw_obs_intervals = fresh.get("observed_elapsed_intervals_secs")
+        if sample_count is not None and raw_obs_intervals is not None:
+            if not isinstance(raw_obs_intervals, list) or len(raw_obs_intervals) != (
+                sample_count - 1
+            ):
+                _reject("OBSERVED_INTERVALS_COUNT_MISMATCH")
+            else:
+                parsed_obs_iv: list[float] = []
+                for iv in raw_obs_intervals:
+                    pv = _parse_nonneg_float(iv)
+                    if pv is None or pv > effective_max_interval:
+                        _reject("OBSERVED_INTERVALS_INVALID")
+                        break
+                    parsed_obs_iv.append(pv)
+                if len(parsed_obs_iv) == sample_count - 1:
+                    obs_intervals_sum = sum(parsed_obs_iv)
 
-    # P1 #1: Strict finite typed fields and contradiction checks across flags, counts, and lists
+    # P1 #1 / F01: Strict finite typed fields and contradiction checks across flags, counts, lists
     unknown_count = _parse_nonneg_int(receipt.get("unknown_interval_count"))
     if unknown_count is None:
         _reject("UNKNOWN_INTERVAL_COUNT_INVALID")
     elif unknown_count > 0:
         _reject("UNKNOWN_INTERVALS_PRESENT")
     unknown_list = receipt.get("unknown_intervals")
-    if unknown_list is not None and (not isinstance(unknown_list, list) or len(unknown_list) > 0):
+    if not isinstance(unknown_list, list) or len(unknown_list) > 0:
         _reject("UNKNOWN_INTERVALS_PRESENT")
 
     if require_handover_2000 and receipt.get("overnight_handover_observed") is not True:
@@ -5757,7 +6339,8 @@ def verify_protection_observation_receipt(
     pos_unprot_count = _parse_nonneg_int(receipt.get("positive_unprotected_samples_count"))
     pos_unprot_list = receipt.get("positive_unprotected_samples")
     gap_episodes_count = _parse_nonneg_int(receipt.get("gap_episodes_count"))
-    if peak_unprot is None or pos_unprot_count is None:
+    gap_episodes_list = receipt.get("gap_episodes")
+    if peak_unprot is None or pos_unprot_count is None or gap_episodes_count is None:
         _reject("UNPROTECTED_METRIC_INVALID")
     if (
         receipt.get("observed_zero_unprotected_at_all_polls") is not True
@@ -5765,13 +6348,21 @@ def verify_protection_observation_receipt(
         or receipt.get("continuous_invariant_breach_observed") is not False
         or (peak_unprot is not None and peak_unprot > 0)
         or (pos_unprot_count is not None and pos_unprot_count > 0)
-        or (
-            pos_unprot_list is not None
-            and (not isinstance(pos_unprot_list, list) or len(pos_unprot_list) > 0)
-        )
+        or not isinstance(pos_unprot_list, list)
+        or len(pos_unprot_list) > 0
         or (gap_episodes_count is not None and gap_episodes_count > 0)
+        or not isinstance(gap_episodes_list, list)
+        or len(gap_episodes_list) > 0
     ):
         _reject("CONTINUOUS_ZERO_UNPROTECTED_NOT_HELD")
+    for bound_list_key in (
+        "overall_gaps_exceeding_bound",
+        "scanner_gaps_exceeding_bound",
+        "unknown_origin_gaps_exceeding_bound",
+    ):
+        bl = receipt.get(bound_list_key)
+        if bl is not None and (not isinstance(bl, list) or len(bl) > 0):
+            _reject("CONTINUOUS_ZERO_UNPROTECTED_NOT_HELD")
 
     if receipt.get("stage_manifest_protection_gate_passed") is not True:
         _reject("STAGE_MANIFEST_PROTECTION_GATE_NOT_PASSED")
@@ -5800,17 +6391,17 @@ def verify_protection_observation_receipt(
             if status != "PASS":
                 _reject(f"GATE_{cid}_{status or 'MISSING'}")
             gate_reasons = entry.get("reasons")
-            if gate_reasons is not None and (
-                not isinstance(gate_reasons, list) or len(gate_reasons) > 0
-            ):
+            if not isinstance(gate_reasons, list) or len(gate_reasons) > 0:
                 _reject(f"GATE_{cid}_REASONS_NON_EMPTY")
             details = entry.get("details")
-            if not isinstance(details, Mapping):
+            if not isinstance(details, Mapping) or len(details) == 0:
                 _reject(f"GATE_{cid}_DETAILS_MISSING")
                 continue
             if cid == "C1":
                 raw_hdate = details.get("handover_ny_date")
-                c1_handover_date = str(raw_hdate).strip() if raw_hdate not in (None, "") else None
+                c1_handover_date = (
+                    raw_hdate.strip() if isinstance(raw_hdate, str) and raw_hdate.strip() else None
+                )
                 if require_handover_2000 and (
                     details.get("after_hours_to_overnight_transition_observed") is not True
                     or (_parse_nonneg_int(details.get("overnight_samples_count")) or 0) < 1
@@ -5823,40 +6414,83 @@ def verify_protection_observation_receipt(
                     details.get("orders_truncated_detected") is not False
                     or details.get("exhaustive_order_book_certified") is not True
                     or details.get("frozen_detected") is not False
-                    or (
-                        c2_fails is not None
-                        and (not isinstance(c2_fails, list) or len(c2_fails) > 0)
-                    )
+                    or not isinstance(c2_fails, list)
+                    or len(c2_fails) > 0
                 ):
                     _reject("GATE_C2_DETAILS_CONTRADICTORY")
             elif cid == "C3":
                 c3_unk = _parse_nonneg_int(details.get("unknown_interval_count"))
+                c3_peak = _parse_nonneg_int(details.get("peak_unprotected_shares"))
+                c3_pos = _parse_nonneg_int(details.get("positive_unprotected_samples_count"))
+                c3_eps = _parse_nonneg_int(details.get("total_gap_episodes"))
+                c3_disc = details.get("recorded_transition_discrepancies")
                 if (
                     details.get("continuous_zero_unprotected_held") is not True
                     or details.get("continuous_invariant_breach_observed") is not False
                     or details.get("observed_zero_unprotected_at_all_polls") is not True
+                    or details.get("durable_event_sequence_verified") is not True
+                    or details.get("durable_event_proof_effective") is not True
+                    or (c3_disc is not None and (not isinstance(c3_disc, list) or len(c3_disc) > 0))
                     or c3_unk != 0
+                    or c3_peak != 0
+                    or c3_pos != 0
+                    or c3_eps != 0
                 ):
                     _reject("GATE_C3_DETAILS_CONTRADICTORY")
             elif cid == "C4":
                 mismatches = details.get("guard_qty_mismatches")
+                id_unv = details.get("guard_identity_unverified")
+                fresh_unv = details.get("guard_freshness_unverified")
+                c4_viols = details.get("violations")
                 if (
                     details.get("empty_book") is not False
                     or details.get("guard_parent_fill_reconciled") is not True
+                    or not isinstance(mismatches, list)
+                    or len(mismatches) > 0
+                    or not isinstance(id_unv, list)
+                    or len(id_unv) > 0
                     or (
-                        mismatches is not None
-                        and (not isinstance(mismatches, list) or len(mismatches) > 0)
+                        fresh_unv is not None
+                        and (not isinstance(fresh_unv, list) or len(fresh_unv) > 0)
                     )
+                    or not isinstance(c4_viols, list)
+                    or len(c4_viols) > 0
                 ):
                     _reject("GATE_C4_DETAILS_CONTRADICTORY")
             elif cid == "C5":
                 viols = details.get("violations")
-                if viols is not None and (not isinstance(viols, list) or len(viols) > 0):
+                unexp = details.get("unexplained_counter_increases")
+                if (
+                    details.get("durable_event_sequence_verified") is not True
+                    or details.get("durable_event_proof_effective") is not True
+                    or not isinstance(viols, list)
+                    or len(viols) > 0
+                    or not isinstance(unexp, list)
+                    or len(unexp) > 0
+                ):
                     _reject("GATE_C5_DETAILS_CONTRADICTORY")
             elif cid == "C6":
                 viols = details.get("violations")
-                if details.get("final_entry_hold_held") is not False or (
-                    viols is not None and (not isinstance(viols, list) or len(viols) > 0)
+                st_errs = details.get("status_read_errors")
+                age_viols = details.get("guard_price_age_violations")
+                fresh_unv6 = details.get("guard_freshness_unverified")
+                st_ts_miss = _parse_nonneg_int(details.get("status_timestamp_missing_count"))
+                pf_cnt = _parse_nonneg_int(details.get("protection_faults_count"))
+                if (
+                    details.get("final_entry_hold_held") is not False
+                    or details.get("process_continuity") != "single_epoch_observed"
+                    or st_ts_miss != 0
+                    or pf_cnt != 0
+                    or not isinstance(viols, list)
+                    or len(viols) > 0
+                    or not isinstance(st_errs, list)
+                    or len(st_errs) > 0
+                    or not isinstance(age_viols, list)
+                    or len(age_viols) > 0
+                    or (
+                        fresh_unv6 is not None
+                        and (not isinstance(fresh_unv6, list) or len(fresh_unv6) > 0)
+                    )
                 ):
                     _reject("GATE_C6_DETAILS_CONTRADICTORY")
             elif cid == "C7":
@@ -5864,14 +6498,16 @@ def verify_protection_observation_receipt(
                     "unmatched_triggered_exits",
                     "rejected_wire_exits",
                     "forbidden_exit_faults",
+                    "rising_exit_refusal_violations",
+                    "duckdb_snapshot_caveats",
                 ):
                     v7 = details.get(k7)
-                    if v7 is not None and (not isinstance(v7, list) or len(v7) > 0):
+                    if not isinstance(v7, list) or len(v7) > 0:
                         _reject("GATE_C7_DETAILS_CONTRADICTORY")
                         break
             elif cid in {"C8", "R13"}:
                 viols = details.get("violations")
-                if viols is not None and (not isinstance(viols, list) or len(viols) > 0):
+                if not isinstance(viols, list) or len(viols) > 0:
                     _reject(f"GATE_{cid}_DETAILS_CONTRADICTORY")
 
     if receipt.get("verdict") != "PASS":
@@ -5881,23 +6517,54 @@ def verify_protection_observation_receipt(
     if require_handover_2000 and receipt.get("handover_2000_verdict") != "PASS":
         _reject(f"HANDOVER_2000_VERDICT_{receipt.get('handover_2000_verdict')}")
 
-    # P1 #2: Observation window endpoints, trading-date binding, and freshness deadline
+    # P1 #2 / F02 / F03 / F17: Observation window endpoints, duration/sample/gap reconciliation,
+    # trading-date binding, and unified staleness + future-timestamp deadline on ALL clock paths.
     win_start_dt = _parse_iso_utc(receipt.get("window_start_utc"))
     win_end_dt = _parse_iso_utc(receipt.get("window_end_utc"))
+    win_dur_val = _parse_nonneg_float(receipt.get("window_duration_secs"))
     if win_start_dt is None or win_end_dt is None or win_end_dt < win_start_dt:
         _reject("OBSERVATION_WINDOW_TIMESTAMPS_INVALID")
     else:
+        actual_span_secs = (win_end_dt - win_start_dt).total_seconds()
+        span_tol = max(2.0, DEFAULT_FUTURE_SKEW_TOLERANCE_SECS)
+        if win_dur_val is None or abs(actual_span_secs - win_dur_val) > span_tol:
+            _reject("OBSERVATION_WINDOW_DURATION_INCONSISTENT")
+        if sample_count is not None and sample_count >= 2:
+            gap_cap = (
+                min(max_gap_val, effective_max_interval)
+                if max_gap_val is not None
+                else effective_max_interval
+            )
+            max_possible_span = (sample_count - 1) * gap_cap + 0.5
+            if actual_span_secs > max_possible_span:
+                _reject("OBSERVATION_WINDOW_DURATION_INCONSISTENT")
+        if obs_intervals_sum is not None and abs(actual_span_secs - obs_intervals_sum) > span_tol:
+            _reject("OBSERVATION_WINDOW_DURATION_INCONSISTENT")
+
         win_start_ny = win_start_dt.astimezone(_NY_TZ)
         if require_handover_2000 and c1_handover_date is not None:
-            if win_start_ny.date().isoformat() != c1_handover_date:
-                _reject("HANDOVER_TRADING_DATE_WINDOW_MISMATCH")
-            boundary_2000 = (
-                datetime.fromisoformat(f"{c1_handover_date}T20:00:00")
-                .replace(tzinfo=_NY_TZ)
-                .astimezone(UTC)
-            )
-            if not (win_start_dt < boundary_2000 <= win_end_dt):
-                _reject("OBSERVATION_WINDOW_DOES_NOT_SPAN_2000_ET")
+            parsed_hdate: date | None = None
+            if len(c1_handover_date) == 10:
+                try:
+                    parsed_hdate = date.fromisoformat(c1_handover_date)
+                except ValueError:
+                    parsed_hdate = None
+            if parsed_hdate is None:
+                _reject("HANDOVER_NY_DATE_INVALID")
+            else:
+                if win_start_ny.date() != parsed_hdate:
+                    _reject("HANDOVER_TRADING_DATE_WINDOW_MISMATCH")
+                boundary_2000 = datetime(
+                    parsed_hdate.year,
+                    parsed_hdate.month,
+                    parsed_hdate.day,
+                    20,
+                    0,
+                    0,
+                    tzinfo=_NY_TZ,
+                ).astimezone(UTC)
+                if not (win_start_dt < boundary_2000 <= win_end_dt):
+                    _reject("OBSERVATION_WINDOW_DOES_NOT_SPAN_2000_ET")
 
         if expected_trading_date is not None:
             exp_date = expected_trading_date.strip()
@@ -5927,21 +6594,14 @@ def verify_protection_observation_receipt(
             if age_limit is None or age_limit <= 0.0:
                 _reject("MAX_RECEIPT_AGE_INVALID")
             else:
-                if as_of_utc is not None:
-                    ref_dt = _coerce_utc(as_of_utc)
-                    if ref_dt is None:
-                        _reject("AS_OF_UTC_INVALID")
-                    else:
-                        if (ref_dt - win_end_dt).total_seconds() > age_limit:
-                            _reject("RECEIPT_STALE_OBSERVATION_WINDOW")
-                        if (
-                            win_end_dt - ref_dt
-                        ).total_seconds() > DEFAULT_FUTURE_SKEW_TOLERANCE_SECS:
-                            _reject("RECEIPT_FUTURE_OBSERVATION_WINDOW")
+                ref_dt = _coerce_utc(as_of_utc) if as_of_utc is not None else datetime.now(UTC)
+                if ref_dt is None:
+                    _reject("AS_OF_UTC_INVALID")
                 else:
-                    ref_dt = datetime.now(UTC)
                     if (ref_dt - win_end_dt).total_seconds() > age_limit:
                         _reject("RECEIPT_STALE_OBSERVATION_WINDOW")
+                    if (win_end_dt - ref_dt).total_seconds() > DEFAULT_FUTURE_SKEW_TOLERANCE_SECS:
+                        _reject("RECEIPT_FUTURE_OBSERVATION_WINDOW")
 
     return {
         "accepted": len(reasons) == 0,
@@ -5980,7 +6640,14 @@ def evaluate_jsonl_trace(
             "durable_event_sequence_verified must be a strict bool, "
             f"got {type(durable_event_sequence_verified).__name__}"
         )
+    _validate_positive_finite_float("interval_sec", interval_sec)
+    if max_stale_secs is not None:
+        _validate_positive_finite_float("max_stale_secs", max_stale_secs)
+    _validate_positive_finite_float("max_gap_secs", max_gap_secs)
+    _validate_positive_finite_float("max_guard_price_age_secs", max_guard_price_age_secs)
+    _validate_nonneg_finite_float("future_skew_tolerance_secs", future_skew_tolerance_secs)
     samples: list[dict[str, Any]] = []
+    recorded_gap_transitions: list[dict[str, Any]] = []
     raw_lines = jsonl_path.read_text(encoding="utf-8").splitlines()
     for line_no, raw_line in enumerate(raw_lines, start=1):
         stripped = raw_line.strip()
@@ -5992,6 +6659,10 @@ def evaluate_jsonl_trace(
         rec_type = parsed.get("record_type")
         if rec_type in (None, "sample"):
             samples.append(parsed)
+        elif rec_type == "gap_transition":
+            recorded_gap_transitions.append(parsed)
+        else:
+            raise ValueError(f"{jsonl_path}:{line_no}: unexpected record_type={rec_type!r}")
     return evaluate_samples(
         samples,
         interval_sec=interval_sec,
@@ -6006,6 +6677,7 @@ def evaluate_jsonl_trace(
         pre_handover_eligibility=pre_handover_eligibility,
         decisions_db_paths=decisions_db_paths,
         out_jsonl_path=jsonl_path,
+        recorded_gap_transitions=recorded_gap_transitions,
     )
 
 
@@ -6465,18 +7137,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     db_paths = tuple(args.decisions_db_paths or ())
 
-    # P1 #3: Reject colliding input/output paths (including aliases, symlinks, ledgers & WALs)
-    # strictly BEFORE the first file read or write.
+    # P1 #3 / F04 / F05 / F11: Reject invalid numeric thresholds and colliding input/output paths
+    # (including aliases, symlinks, declared coverage & status in BOTH live and replay modes,
+    # ledgers, and physical WALs) strictly BEFORE the first file read or write.
     protected_inputs: list[tuple[str, Path | None]] = [
+        ("coverage_path", args.coverage_path),
+        ("status_path", args.status_path),
+        ("replay_jsonl", args.replay_jsonl),
         ("origin_map_json", args.origin_map_json),
         ("pre_handover_eligibility_json", args.pre_handover_eligibility_json),
     ]
-    if args.replay_jsonl is not None:
-        protected_inputs.append(("replay_jsonl", args.replay_jsonl))
-    else:
-        protected_inputs.append(("coverage_path", args.coverage_path))
-        protected_inputs.append(("status_path", args.status_path))
     try:
+        iv = _validate_positive_finite_float("interval_sec", args.interval_sec)
+        if iv > MAX_ALLOWED_INTERVAL_SEC:
+            raise ValueError(
+                f"interval_sec must be <= {MAX_ALLOWED_INTERVAL_SEC}s; got {args.interval_sec!r}"
+            )
+        if args.duration_sec is not None:
+            _validate_positive_finite_float("duration_sec", args.duration_sec)
+        if args.max_stale_secs is not None:
+            _validate_positive_finite_float("max_stale_secs", args.max_stale_secs)
+        _validate_positive_finite_float("max_gap_secs", args.max_gap_secs)
+        _validate_positive_finite_float("max_guard_price_age_secs", args.max_guard_price_age_secs)
         _assert_no_input_output_path_collision(
             input_paths=protected_inputs,
             output_paths=[
