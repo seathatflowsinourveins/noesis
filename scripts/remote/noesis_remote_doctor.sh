@@ -264,7 +264,7 @@ EXPECTED_WORKSPACES_ROOT="${NOESIS_WORKSPACES_ROOT:-${TIER0_WORKSPACES_DIR:-${HO
 
 # 9. Orca headless browser readiness (browser.headless.v1, degradations null/empty, /opt/Orca/orca-ide, 20-browser-provider.conf)
 if [[ -n "$ORCA_BIN_PATH" && "$ORCA_GNOME_CONFLICT" == "false" ]]; then
-  ORCA_STATUS_RAW="$(ORCA_USER_DATA_PATH="${ORCA_SERVE_PROFILE}" "$ORCA_BIN_PATH" status --json 2>/dev/null || true)"
+  ORCA_STATUS_RAW="$(env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN_PATH" status --environment local --json 2>/dev/null || true)"
   ORCA_BROWSER_RES="$(python3 - "$ORCA_STATUS_RAW" "$ORCA_BROWSER_DROPIN" <<'PY'
 import json
 import os
@@ -314,7 +314,7 @@ fi
 
 # 10. Orca native Linux ext4 worktreeBasePath + workspaceDir ($HOME/workspaces, canonical Noesis repo/host match, read-only profile-state.db?mode=ro)
 if [[ -n "$ORCA_BIN_PATH" && "$ORCA_GNOME_CONFLICT" == "false" ]]; then
-  ORCA_SETUPS_RAW="$(ORCA_USER_DATA_PATH="${ORCA_SERVE_PROFILE}" "$ORCA_BIN_PATH" project setups --json 2>/dev/null || true)"
+  ORCA_SETUPS_RAW="$(env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN_PATH" project setups --environment local --json 2>/dev/null || true)"
   ORCA_WS_RES="$(python3 - "$ORCA_SETUPS_RAW" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$EXPECTED_WORKSPACES_ROOT" "$NOESIS_REPO_ROOT" "$NOESIS_ORCA_HOST_ID" <<'PY'
 import json
 import os

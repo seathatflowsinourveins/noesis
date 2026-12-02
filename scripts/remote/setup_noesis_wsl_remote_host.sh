@@ -285,38 +285,24 @@ is_user_service_active() {
   run_as_target systemctl --user is-active --quiet "$unit_name" 2>/dev/null
 }
 
-# Probes processes matching a pgrep -f pattern without swallowing pgrep errors.
-# Return codes:
-#   0 = confirmed matching process (excluding current shell PID)
-#   1 = confirmed no matching process (pgrep exit 1, or only self PID matched)
-#   2 = pgrep unavailable, exited >= 2, or produced invalid output (fail-closed)
+# Probes processes matching a pgrep -f pattern without swallowing or rewriting pgrep errors.
+# Uses a bracketed ERE lead character (e.g. [o]rcad/..., [/]opt/...) so the probe regex
+# never self-matches a shell command line. Preserves raw pgrep exit status strictly:
+#   0 = matching process found (raw pgrep exit 0 — fail-closed, NEVER rewritten to 1)
+#   1 = confirmed no matching process (ONLY raw pgrep exit 1 may proceed)
+#   2 = pgrep unavailable or exited >= 2 (fail-closed)
 is_process_matching() {
   local pattern="$1"
   command -v pgrep >/dev/null 2>&1 || return 2
-  local pgrep_out=""
+  local probe_pattern="$pattern"
+  if [[ "$probe_pattern" =~ ^[A-Za-z0-9/] ]]; then
+    probe_pattern="[${probe_pattern:0:1}]${probe_pattern:1}"
+  fi
   local pgrep_rc=0
-  pgrep_out="$(pgrep -f "$pattern" 2>/dev/null)" || pgrep_rc=$?
+  pgrep -f "$probe_pattern" >/dev/null 2>&1 || pgrep_rc=$?
   case "$pgrep_rc" in
     0)
-      local pid=""
-      local self_pid="$$"
-      local sub_pid="${BASHPID:-$$}"
-      local seen_valid_pid=0
-      while IFS= read -r pid; do
-        pid="${pid//[[:space:]]/}"
-        [[ -z "$pid" ]] && continue
-        if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
-          return 2
-        fi
-        seen_valid_pid=1
-        if [[ "$pid" != "$self_pid" && "$pid" != "$sub_pid" ]]; then
-          return 0
-        fi
-      done <<<"$pgrep_out"
-      if [[ "$seen_valid_pid" -eq 0 ]]; then
-        return 2
-      fi
-      return 1
+      return 0
       ;;
     1)
       return 1
@@ -1127,7 +1113,7 @@ fi
 # 6. Verify/install SHA-256-pinned stablyai/orca v1.4.285 Linux server binary on ext4.
 NEED_ORCA_INSTALL=true
 if [[ -x "$ORCA_BIN" ]]; then
-  INSTALLED_VER="$("$ORCA_BIN" --version 2>/dev/null || true)"
+  INSTALLED_VER="$(env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "$ORCA_BIN" --version 2>/dev/null || true)"
   if version_matches_exact "$INSTALLED_VER" "$ORCA_VERSION"; then
     NEED_ORCA_INSTALL=false
   fi
@@ -1196,7 +1182,7 @@ run_as_target mkdir -p "${WORKSPACES_ROOT}"
 WORKSPACES_ROOT="$(resolve_and_validate_workspaces_root "$WORKSPACES_ROOT")" || exit 2
 write_orca_systemd_dropins "orca-serve.service"
 
-run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "PATH=${SANITIZED_SERVE_PATH}" "$ORCA_BIN" serve service install \
+run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "PATH=${SANITIZED_SERVE_PATH}" "$ORCA_BIN" serve service install \
   --command "$ORCA_BIN" \
   --port "$ORCA_SERVE_PORT" \
   --bind 127.0.0.1 \
@@ -1255,11 +1241,12 @@ UNIT_SHOW_OUT="$(run_as_target systemctl --user show -p ActiveState -p Environme
   echo "FAIL-CLOSED: unable to inspect effective environment of ${ORCA_UNIT_NAME} via systemctl --user show" >&2
   exit 2
 }
-python3 - "${ORCA_UNIT_NAME}" "${ORCA_SERVE_PROFILE}" "${UNIT_SHOW_OUT}" <<'PY' || exit 2
+printf '%s\n' "${UNIT_SHOW_OUT}" | python3 -c '
 import shlex
 import sys
 
-unit_name, expected_profile, raw_show = sys.argv[1:4]
+unit_name, expected_profile = sys.argv[1:3]
+raw_show = sys.stdin.read()
 active_state = ""
 env_tokens: list[str] = []
 
@@ -1279,8 +1266,9 @@ for line in raw_show.splitlines():
                 sys.exit(2)
 
 if active_state != "active":
+    state_label = active_state or "unknown"
     print(
-        f"FAIL-CLOSED: {unit_name} is not active after restart (ActiveState={active_state or 'unknown'})",
+        f"FAIL-CLOSED: {unit_name} is not active after restart (ActiveState={state_label})",
         file=sys.stderr,
     )
     sys.exit(2)
@@ -1299,13 +1287,13 @@ if effective_profile != expected_profile:
         file=sys.stderr,
     )
     sys.exit(2)
-PY
+' "${ORCA_UNIT_NAME}" "${ORCA_SERVE_PROFILE}" || exit 2
 
 # 7b. Wait for orca-serve readiness, apply v1.4.285 transports RPC permission convergence,
 #     and fail closed unless DB + canonical project readbacks strictly match.
 ORCA_READY=false
 for ((i = 0; i < ORCA_READY_WAIT_SECS; i++)); do
-  if run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" status --json >/dev/null 2>&1; then
+  if run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" status --environment local --json >/dev/null 2>&1; then
     ORCA_READY=true
     break
   fi
@@ -1429,8 +1417,8 @@ fi
 check_orca_profile_db_state "readback" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$WORKSPACES_ROOT" "$ORCA_AGENT_PERMISSION_DEFAULT" || exit 2
 
 # Sync ONLY canonical Noesis project setup(s) for this local/target host and verify exact (hostId, setupId) readback.
-SETUPS_JSON="$(run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --json)" || {
-  echo "FAIL-CLOSED: 'orca project setups --json' failed" >&2
+SETUPS_JSON="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --environment local --json)" || {
+  echo "FAIL-CLOSED: 'orca project setups --environment local --json' failed" >&2
   exit 2
 }
 
@@ -1527,13 +1515,14 @@ PY
 
 while IFS=$'\t' read -r action setup_host setup_id; do
   [[ "$action" != "UPDATE" || -z "$setup_id" || -z "$setup_host" ]] && continue
-  UPDATE_OUT="$(run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setup-update \
+  UPDATE_OUT="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setup-update \
+    --environment local \
     --host "$setup_host" \
     --setup "$setup_id" \
     --worktree-base-path "${WORKSPACES_ROOT}" \
     --json)" || {
     rc=$?
-    echo "FAIL-CLOSED: 'orca project setup-update --host ${setup_host} --setup ${setup_id}' failed with exit code ${rc}" >&2
+    echo "FAIL-CLOSED: 'orca project setup-update --environment local --host ${setup_host} --setup ${setup_id}' failed with exit code ${rc}" >&2
     exit "$rc"
   }
   python3 - "$UPDATE_OUT" "$setup_host" "$setup_id" <<'PY'
@@ -1573,8 +1562,8 @@ PY
 done <<<"$SETUPS_PLAN"
 
 # Mandatory readback of canonical Noesis project worktreeBasePath keyed by exact (hostId, setupId).
-SETUPS_AFTER_JSON="$(run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --json)" || {
-  echo "FAIL-CLOSED: 'orca project setups --json' readback failed" >&2
+SETUPS_AFTER_JSON="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --environment local --json)" || {
+  echo "FAIL-CLOSED: 'orca project setups --environment local --json' readback failed" >&2
   exit 2
 }
 python3 - "$SETUPS_AFTER_JSON" "$WORKSPACES_ROOT" "$NOESIS_REPO_ROOT" "$NOESIS_ORCA_HOST_ID" "$SETUPS_PLAN" <<'PY'

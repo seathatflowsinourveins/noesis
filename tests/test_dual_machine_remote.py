@@ -845,7 +845,11 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
         finally:
             con.close()
 
-    def _run_doctor(*, allow_tmpfs: bool = True) -> dict[str, object]:
+    def _run_doctor(
+        *,
+        allow_tmpfs: bool = True,
+        extra_env: dict[str, str] | None = None,
+    ) -> dict[str, object]:
         env = dict(
             os.environ,
             HOME=fake_home.as_posix(),
@@ -858,6 +862,8 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
             env["NOESIS_TEST_ALLOW_TMPFS_WORKSPACES"] = "1"
         else:
             env.pop("NOESIS_TEST_ALLOW_TMPFS_WORKSPACES", None)
+        if extra_env:
+            env.update(extra_env)
         proc = subprocess.run(
             [bash, str(DOCTOR_SH), "--json"],
             env=env,
@@ -1081,6 +1087,169 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
         assert isinstance(checks_kind, dict)
         assert checks_kind["orca_worktree_base_path"]["ok"] is True, (repo_kind, checks_kind)
 
+    # 11. [R4 P1-1] Doctor pins --environment local and strips ORCA_ENVIRONMENT / ORCA_PAIRING_CODE
+    # even when a paired peer inventory is converged while local is stale (and vice versa).
+    local_setups_file = tmp_path / "doctor-local-setups.json"
+    peer_setups_file = tmp_path / "doctor-peer-setups.json"
+    local_status_file = tmp_path / "doctor-local-status.json"
+    peer_status_file = tmp_path / "doctor-peer-status.json"
+    doctor_orca_log = tmp_path / "doctor-orca-calls.log"
+    fake_orca.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+sub="${{1:-}}"
+sub2="${{2:-}}"
+env_flag=""
+args=("$@")
+for ((i=0; i<${{#args[@]}}; i++)); do
+  if [[ "${{args[$i]}}" == "--environment" && $((i + 1)) -lt ${{#args[@]}} ]]; then
+    env_flag="${{args[$((i + 1))]}}"
+  fi
+done
+printf '%s|%s|%s|%s|%s\\n' \\
+  "$sub" "$sub2" "$env_flag" "${{ORCA_ENVIRONMENT:-}}" "${{ORCA_PAIRING_CODE:-}}" \\
+  >> "{doctor_orca_log}"
+effective_env="${{env_flag:-${{ORCA_ENVIRONMENT:-}}}}"
+if [[ -z "$effective_env" && -n "${{ORCA_PAIRING_CODE:-}}" ]]; then
+  effective_env="pairing-code"
+fi
+if [[ -z "$effective_env" ]]; then
+  effective_env="local"
+fi
+if [[ "$sub" == "project" && "$sub2" == "setups" ]]; then
+  if [[ "$effective_env" == "local" ]]; then
+    cat "{local_setups_file}"
+  else
+    cat "{peer_setups_file}"
+  fi
+  exit 0
+fi
+if [[ "$effective_env" == "local" ]]; then
+  cat "{local_status_file}"
+else
+  cat "{peer_status_file}"
+fi
+""",
+        encoding="utf-8",
+    )
+    fake_orca.chmod(0o755)
+
+    # Case 11a: paired peer is converged, local is stale -> MUST fail closed on local.
+    local_setups_file.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "result": {
+                    "setups": [
+                        {
+                            "id": "local-noesis",
+                            "hostId": "local",
+                            "path": "/mnt/z/noesis",
+                            "worktreeBasePath": "/mnt/z/workspaces",
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    peer_setups_file.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "result": {
+                    "setups": [
+                        {
+                            "id": "local-noesis",
+                            "hostId": "local",
+                            "path": "/mnt/z/noesis",
+                            "worktreeBasePath": ws_root,
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_status_file.write_text(
+        json.dumps({"ok": True, "result": {"runtime": {"state": "starting", "capabilities": []}}}),
+        encoding="utf-8",
+    )
+    peer_status_file.write_text(status_payload, encoding="utf-8")
+    doc_peer_env_stale_local = _run_doctor(
+        extra_env={
+            "ORCA_ENVIRONMENT": "test-peer",
+            "ORCA_PAIRING_CODE": "orca://pair?token=test-peer-token",
+        }
+    )
+    checks_peer_stale = doc_peer_env_stale_local["checks"]
+    assert isinstance(checks_peer_stale, dict)
+    assert checks_peer_stale["orca_worktree_base_path"]["ok"] is False, checks_peer_stale
+    assert checks_peer_stale["orca_headless_browser_ready"]["ok"] is False, checks_peer_stale
+    assert "runtime=starting" in checks_peer_stale["orca_headless_browser_ready"]["detail"]
+    logged_calls = doctor_orca_log.read_text(encoding="utf-8").splitlines()
+    assert len(logged_calls) == 2, logged_calls
+    for entry in logged_calls:
+        _, _, env_flag, env_var, pair_var = entry.split("|")
+        assert env_flag == "local", entry
+        assert env_var == "", entry
+        assert pair_var == "", entry
+
+    # Case 11b: paired peer is stale, local is converged -> MUST pass on local.
+    local_setups_file.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "result": {
+                    "setups": [
+                        {
+                            "id": "local-noesis",
+                            "hostId": "local",
+                            "path": "/mnt/z/noesis",
+                            "worktreeBasePath": ws_root,
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    peer_setups_file.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "result": {
+                    "setups": [
+                        {
+                            "id": "local-noesis",
+                            "hostId": "local",
+                            "path": "/mnt/z/noesis",
+                            "worktreeBasePath": "/mnt/z/peer-stale",
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_status_file.write_text(status_payload, encoding="utf-8")
+    peer_status_file.write_text(
+        json.dumps({"ok": True, "result": {"runtime": {"state": "degraded", "capabilities": []}}}),
+        encoding="utf-8",
+    )
+    doc_peer_env_ok_local = _run_doctor(
+        extra_env={
+            "ORCA_ENVIRONMENT": "test-peer",
+            "ORCA_PAIRING_CODE": "orca://pair?token=test-peer-token",
+        }
+    )
+    checks_peer_ok = doc_peer_env_ok_local["checks"]
+    assert isinstance(checks_peer_ok, dict)
+    assert checks_peer_ok["orca_worktree_base_path"]["ok"] is True, checks_peer_ok
+    assert "runtime=ready" in checks_peer_ok["orca_headless_browser_ready"]["detail"]
+    assert "worktreeBasePath=" in checks_peer_ok["orca_worktree_base_path"]["detail"]
+    assert "/mnt/z/peer-stale" not in checks_peer_ok["orca_worktree_base_path"]["detail"]
+
 
 def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
     tmp_path: Path,
@@ -1104,6 +1273,9 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
         installer_path_log: Path
         setup_updates_log: Path
         setups_file: Path
+        peer_setups_file: Path
+        orca_calls_log: Path
+        pgrep_args_log: Path
 
     bash = shutil.which("bash")
     assert bash is not None
@@ -1162,13 +1334,16 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
         gui_active: bool = False,
         systemctl_broken: bool = False,
         pgrep_rc: int = 1,
+        pgrep_script_override: str | None = None,
         setup_update_rc: int = 0,
         setup_update_noop: bool = False,
         custom_setups: list[dict[str, object]] | None = None,
+        peer_setups: list[dict[str, object]] | None = None,
         show_env_override: str | None = None,
         show_active_state_override: str | None = None,
         create_db_on_restart_payload: dict[str, object] | None = None,
         extra_path_prefix: str = "",
+        extra_env: dict[str, str] | None = None,
     ) -> _SetupSandbox:
         home = case_dir / "home"
         repo_dir = case_dir / "repo-noesis"
@@ -1196,7 +1371,10 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
         dpkg_log = state_dir / "dpkg.log"
         installer_path_log = state_dir / "installer-path.log"
         setup_updates_log = state_dir / "setup-updates.log"
+        orca_calls_log = state_dir / "orca-calls.log"
+        pgrep_args_log = state_dir / "pgrep-args.log"
         setups_file = state_dir / "setups.json"
+        peer_setups_file = state_dir / "peer-setups.json"
         default_setups: list[dict[str, object]] = [
             {
                 "id": "unrelated-proj",
@@ -1221,6 +1399,23 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
         setups_list = custom_setups if custom_setups is not None else default_setups
         setups_file.write_text(
             json.dumps({"ok": True, "result": {"setups": setups_list}}),
+            encoding="utf-8",
+        )
+        peer_setups_list: list[dict[str, object]] = (
+            peer_setups
+            if peer_setups is not None
+            else [
+                {
+                    "id": "local-noesis",
+                    "hostId": "local",
+                    "displayName": "noesis",
+                    "path": repo_dir.as_posix(),
+                    "worktreeBasePath": "/mnt/z/peer-untouched",
+                }
+            ]
+        )
+        peer_setups_file.write_text(
+            json.dumps({"ok": True, "result": {"setups": peer_setups_list}}),
             encoding="utf-8",
         )
 
@@ -1252,8 +1447,17 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
         (fake_bin / "Xvfb").chmod(0o755)
         (fake_bin / "ss").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         (fake_bin / "ss").chmod(0o755)
+        if pgrep_script_override is not None:
+            pgrep_body = (
+                f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{pgrep_args_log}"\n'
+                f"{pgrep_script_override}\n"
+            )
+        else:
+            pgrep_body = (
+                f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{pgrep_args_log}"\nexit {pgrep_rc}\n'
+            )
         (fake_bin / "pgrep").write_text(
-            f"#!/usr/bin/env bash\nexit {pgrep_rc}\n",
+            pgrep_body,
             encoding="utf-8",
         )
         (fake_bin / "pgrep").chmod(0o755)
@@ -1411,6 +1615,27 @@ exit 0
         orca_bin = home / ".local" / "opt" / "orca-server" / "bin" / "orca-ide"
         orca_script = f"""#!/usr/bin/env bash
 set -euo pipefail
+env_flag=""
+raw_args=("$@")
+for ((i=0; i<${{#raw_args[@]}}; i++)); do
+  if [[ "${{raw_args[$i]}}" == "--environment" && $((i + 1)) -lt ${{#raw_args[@]}} ]]; then
+    env_flag="${{raw_args[$((i + 1))]}}"
+  fi
+done
+printf '%s|%s|%s|%s|%s\\n' \\
+  "${{1:-}}" "${{2:-}}" "$env_flag" "${{ORCA_ENVIRONMENT:-}}" "${{ORCA_PAIRING_CODE:-}}" \\
+  >> "{orca_calls_log}"
+effective_env="${{env_flag:-${{ORCA_ENVIRONMENT:-}}}}"
+if [[ -z "$effective_env" && -n "${{ORCA_PAIRING_CODE:-}}" ]]; then
+  effective_env="pairing-code"
+fi
+if [[ -z "$effective_env" ]]; then
+  effective_env="local"
+fi
+target_setups_file="{setups_file}"
+if [[ "$effective_env" != "local" ]]; then
+  target_setups_file="{peer_setups_file}"
+fi
 case "${{1:-}}" in
   --version)
     echo "{server_ver}"
@@ -1433,7 +1658,7 @@ case "${{1:-}}" in
     ;;
   project)
     if [[ "${{2:-}}" == "setups" ]]; then
-      cat "{setups_file}"
+      cat "$target_setups_file"
       exit 0
     elif [[ "${{2:-}}" == "setup-update" ]]; then
       echo "$*" >> "{setup_updates_log}"
@@ -1450,13 +1675,14 @@ case "${{1:-}}" in
       shift 2
       while [[ $# -gt 0 ]]; do
         case "$1" in
+          --environment) shift 2 ;;
           --host) shost="$2"; shift 2 ;;
           --setup) sid="$2"; shift 2 ;;
           --worktree-base-path) wpath="$2"; shift 2 ;;
           *) shift ;;
         esac
       done
-      python3 - "{setups_file}" "$shost" "$sid" "$wpath" <<'PY'
+      python3 - "$target_setups_file" "$shost" "$sid" "$wpath" <<'PY'
 import json, sys
 from pathlib import Path
 p = Path(sys.argv[1])
@@ -1504,6 +1730,8 @@ exit 0
         )
         env.pop("NOESIS_WORKSPACES_ROOT", None)
         env.pop("TIER0_WORKSPACES_DIR", None)
+        if extra_env:
+            env.update(extra_env)
         return {
             "env": env,
             "home": home,
@@ -1515,6 +1743,9 @@ exit 0
             "installer_path_log": installer_path_log,
             "setup_updates_log": setup_updates_log,
             "setups_file": setups_file,
+            "peer_setups_file": peer_setups_file,
+            "orca_calls_log": orca_calls_log,
+            "pgrep_args_log": pgrep_args_log,
         }
 
     # --- [P1-1] + [P2-3] + [P2-5]: serve service install activates unit + stale workspaceDir +
@@ -2072,6 +2303,175 @@ exit 0
         assert "FAIL-CLOSED" in r_bad.stderr
         assert "REMOTE HOST READY" not in r_bad.stdout
         assert c_bad["db_path"].read_bytes() == before_bytes, f"{schema_label}: DB was modified!"
+
+    # --- [R4 P1-1]: Setup pins --environment local & strips ORCA_ENVIRONMENT/ORCA_PAIRING_CODE ---
+    # Subcase A: local is stale while paired peer has distinct inventory -> updates local ONLY,
+    # leaves paired peer completely untouched, and strips env vars on every local Orca CLI call.
+    case_peer_iso = tmp_path / "r4-p1-1-peer-isolation"
+    peer_iso_repo = (case_peer_iso / "repo-noesis").as_posix()
+    c_peer_iso = _build_env(
+        case_peer_iso,
+        custom_setups=[
+            {
+                "id": "local-noesis",
+                "hostId": "local",
+                "kind": "git",
+                "path": peer_iso_repo,
+                "worktreeBasePath": "/mnt/z/workspaces",
+            }
+        ],
+        peer_setups=[
+            {
+                "id": "local-noesis",
+                "hostId": "local",
+                "kind": "git",
+                "path": peer_iso_repo,
+                "worktreeBasePath": "/mnt/z/peer-untouched",
+            }
+        ],
+        extra_env={
+            "ORCA_ENVIRONMENT": "test-peer",
+            "ORCA_PAIRING_CODE": "orca://pair?token=test-peer-token",
+        },
+    )
+    _create_db(
+        c_peer_iso["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_peer_iso["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+        },
+    )
+    peer_bytes_before = c_peer_iso["peer_setups_file"].read_bytes()
+    r_peer_iso = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=c_peer_iso["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_peer_iso.returncode == 0, f"stderr={r_peer_iso.stderr}\nstdout={r_peer_iso.stdout}"
+    assert "NOESIS WSL2 REMOTE HOST READY" in r_peer_iso.stdout
+    local_after = json.loads(c_peer_iso["setups_file"].read_text(encoding="utf-8"))["result"][
+        "setups"
+    ]
+    assert local_after[0]["worktreeBasePath"] == os.path.realpath(c_peer_iso["ws_dir"])
+    assert c_peer_iso["peer_setups_file"].read_bytes() == peer_bytes_before
+    peer_update_log = c_peer_iso["setup_updates_log"].read_text(encoding="utf-8")
+    assert "--environment local --host local --setup local-noesis" in peer_update_log, (
+        peer_update_log
+    )
+    orca_calls = c_peer_iso["orca_calls_log"].read_text(encoding="utf-8").splitlines()
+    assert orca_calls, "expected logged orca calls"
+    for call_row in orca_calls:
+        cmd1, cmd2, env_flag, env_var, pair_var = call_row.split("|")
+        assert env_var == "", f"ORCA_ENVIRONMENT leaked into {call_row}"
+        assert pair_var == "", f"ORCA_PAIRING_CODE leaked into {call_row}"
+        if cmd1 == "status" or (cmd1 == "project" and cmd2 in ("setups", "setup-update")):
+            assert env_flag == "local", f"expected --environment local on {call_row}"
+
+    # Subcase B: paired peer is ALREADY converged while local remains stale (setup-update no-op)
+    # -> setup MUST fail closed (exit 2) rather than reading converged peer inventory.
+    case_peer_mask = tmp_path / "r4-p1-1-peer-cannot-mask-stale-local"
+    peer_mask_repo = (case_peer_mask / "repo-noesis").as_posix()
+    peer_mask_ws = os.path.realpath(case_peer_mask / "home" / "workspaces")
+    c_peer_mask = _build_env(
+        case_peer_mask,
+        setup_update_noop=True,
+        custom_setups=[
+            {
+                "id": "local-noesis",
+                "hostId": "local",
+                "kind": "git",
+                "path": peer_mask_repo,
+                "worktreeBasePath": "/mnt/z/workspaces",
+            }
+        ],
+        peer_setups=[
+            {
+                "id": "local-noesis",
+                "hostId": "local",
+                "kind": "git",
+                "path": peer_mask_repo,
+                "worktreeBasePath": peer_mask_ws,
+            }
+        ],
+        extra_env={
+            "ORCA_ENVIRONMENT": "test-peer",
+            "ORCA_PAIRING_CODE": "orca://pair?token=test-peer-token",
+        },
+    )
+    _create_db(
+        c_peer_mask["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_peer_mask["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+        },
+    )
+    r_peer_mask = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=c_peer_mask["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_peer_mask.returncode == 2, f"rc={r_peer_mask.returncode} stderr={r_peer_mask.stderr}"
+    assert "FAIL-CLOSED" in r_peer_mask.stderr
+    assert "REMOTE HOST READY" not in r_peer_mask.stdout
+
+    # --- [R4 P1-2]: Preserve raw pgrep exit status — ONLY raw exit 1 proceeds to download ---
+    # BOTH server and desktop replacement paths MUST abort fail-closed (exit 2, zero downloads)
+    # when pgrep prints $$ ($PPID of setup shell) and exits 0, or prints an external PID and
+    # exits 0; ONLY raw pgrep exit 1 proceeds to curl download.
+    r4_pgrep_stop_cases = [
+        ("srv-self-pid-exit0", "1.4.281", EXPECTED_ORCA_VERSION, 'printf "%s\\n" "$PPID"\nexit 0'),
+        ("deb-self-pid-exit0", EXPECTED_ORCA_VERSION, "1.4.281", 'printf "%s\\n" "$PPID"\nexit 0'),
+        ("srv-ext-pid-exit0", "1.4.281", EXPECTED_ORCA_VERSION, "printf '424242\\n'\nexit 0"),
+        ("deb-ext-pid-exit0", EXPECTED_ORCA_VERSION, "1.4.281", "printf '424242\\n'\nexit 0"),
+    ]
+    for label, s_ver, d_ver, p_script in r4_pgrep_stop_cases:
+        cp0 = _build_env(
+            tmp_path / f"r4-p1-2-{label}",
+            server_ver=s_ver,
+            deb_ver=d_ver,
+            pgrep_script_override=p_script,
+        )
+        rp0 = subprocess.run(
+            [bash, str(WSL_SETUP_SH)],
+            env=cp0["env"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert rp0.returncode == 2, f"{label}: rc={rp0.returncode} stderr={rp0.stderr}"
+        assert "FAIL-CLOSED" in rp0.stderr, label
+        assert not cp0["curl_log"].exists(), f"{label}: curl must not run when pgrep exits 0"
+        assert not cp0["dpkg_log"].exists(), f"{label}: dpkg must not run when pgrep exits 0"
+        pgrep_invocations = cp0["pgrep_args_log"].read_text(encoding="utf-8")
+        assert "-f [/" in pgrep_invocations or "-f [o]" in pgrep_invocations, (
+            f"{label}: expected bracketed ERE probe pattern, got: {pgrep_invocations}"
+        )
+
+    # Confirm raw pgrep exit 1 DOES proceed past guard to download on BOTH server & desktop paths.
+    for label, s_ver, d_ver in (
+        ("srv-raw-exit1-proceeds", "1.4.281", EXPECTED_ORCA_VERSION),
+        ("deb-raw-exit1-proceeds", EXPECTED_ORCA_VERSION, "1.4.281"),
+    ):
+        cp1 = _build_env(
+            tmp_path / f"r4-p1-2-{label}",
+            server_ver=s_ver,
+            deb_ver=d_ver,
+            pgrep_rc=1,
+        )
+        rp1 = subprocess.run(
+            [bash, str(WSL_SETUP_SH)],
+            env=cp1["env"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        # Stub curl logs the download invocation and exits 99 -> proves guard allowed download!
+        assert rp1.returncode == 99, f"{label}: rc={rp1.returncode} stderr={rp1.stderr}"
+        assert cp1["curl_log"].exists(), f"{label}: curl should have been invoked on pgrep exit 1"
 
 
 def test_item57_adr_runbook_and_manifest_convergence() -> None:
