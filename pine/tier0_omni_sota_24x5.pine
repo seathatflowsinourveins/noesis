@@ -698,13 +698,19 @@ plotshape(exited_rev,    title="Auto-Reverse Flatten",   style=shape.flag,      
 plotshape(ep_momentum_burst, title="EP / 4% Momentum Burst", style=shape.diamond,  location=location.belowbar, color=color.yellow,  size=size.small)
 plotshape(vcp_breakout and not entered_long, title="VCP Breakout", style=shape.diamond, location=location.belowbar, color=color.aqua, size=size.tiny)
 plotshape(pead_drift and not entered_long, title="PEAD Gap Drift", style=shape.square, location=location.belowbar, color=color.new(color.lime, 20), size=size.tiny)
-plotshape(exhaustion_hammer, title="Exhaustion Hammer",  style=shape.labelup,      location=location.belowbar, color=color.new(color.teal, 20), text="H", textcolor=color.white, size=size.tiny)
 plotshape(hidden_vol_bull, title="Hidden Vol Accum",     style=shape.circle,       location=location.belowbar, color=color.new(color.green, 15), size=size.tiny)
 plotshape(hidden_vol_bear, title="Hidden Vol Distrib",   style=shape.circle,       location=location.abovebar, color=color.new(color.maroon, 15), size=size.tiny)
 plotshape(parabolic_top,      title="Parabolic Top",             style=shape.xcross,       location=location.abovebar, color=color.yellow, size=size.tiny)
-plotshape(premarket_ignition, title="Premarket Early Ignition",  style=shape.labelup,      location=location.belowbar, color=color.new(color.aqua, 10), text="PRE", textcolor=color.black, size=size.tiny)
-plotshape(first_hint_uv_ignition and not entered_long, title="First-Hint UV Ignition", style=shape.labelup, location=location.belowbar, color=color.new(color.lime, 10), text="FH", textcolor=color.black, size=size.tiny)
-plotshape(peak_hit_exhaustion, title="Peak-Hit Climax Reverse",  style=shape.labeldown,    location=location.abovebar, color=color.new(color.fuchsia, 10), text="PK", textcolor=color.white, size=size.tiny)
+
+// Render text-badge markers via label.new (uses max_labels_count=200, 0 plot slots) to stay <= 64 TradingView plot limit (67 -> 63).
+if exhaustion_hammer
+    label.new(bar_index, low, "H", xloc=xloc.bar_index, yloc=yloc.belowbar, style=label.style_label_up, color=color.new(color.teal, 20), textcolor=color.white, size=size.tiny, tooltip="Exhaustion Hammer")
+if premarket_ignition
+    label.new(bar_index, low, "PRE", xloc=xloc.bar_index, yloc=yloc.belowbar, style=label.style_label_up, color=color.new(color.aqua, 10), textcolor=color.black, size=size.tiny, tooltip="Premarket Early Ignition")
+if first_hint_uv_ignition and not entered_long
+    label.new(bar_index, low, "FH", xloc=xloc.bar_index, yloc=yloc.belowbar, style=label.style_label_up, color=color.new(color.lime, 10), textcolor=color.black, size=size.tiny, tooltip="First-Hint UV Ignition")
+if peak_hit_exhaustion
+    label.new(bar_index, high, "PK", xloc=xloc.bar_index, yloc=yloc.abovebar, style=label.style_label_down, color=color.new(color.fuchsia, 10), textcolor=color.white, size=size.tiny, tooltip="Peak-Hit Climax Reverse")
 
 plot(first_hint_uv_ignition ? 1.0 : 0.0, title="T0_PINE_SCREENER_FIRST_HINT", color=color.aqua, display=display.data_window)
 plot(hidden_vol_bull ? 1.0 : 0.0,        title="T0_PINE_SCREENER_DP_ABSORB",  color=color.lime, display=display.data_window)
