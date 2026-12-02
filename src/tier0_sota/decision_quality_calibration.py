@@ -1,4 +1,11 @@
-"""Offline FIT-only decision attribution. No staging, execution or market-data discovery."""
+"""Offline FIT-only decision attribution. No staging, execution or market-data discovery.
+
+Input rows are Table-2 playback events, optionally joined with the columns of
+`tier0_sota.table2_event_enrichment` on `event_id`. The two manifests built here, the
+decision-quality scorecard and the 24/5 preset calibration, are shadow-only evidence:
+`promotion_eligible` and `live_intake` are always false, no code on main reads either
+contract, and no preset field changes an order today.
+"""
 
 from __future__ import annotations
 
@@ -181,6 +188,14 @@ def natr_at_close(rows: Sequence[Mapping[str, Any]], period: int = 14) -> dict[i
 
 
 class Event(Strict):
+    """One Table-2 playback event, optionally joined with its enrichment columns on `event_id`.
+
+    The exporter's columns keep its names and meanings. It leaves `hit_1r` and `mfe_r` null on
+    REVERSAL rows, whose outcome flag is `reversal_hit`. Its `natr_pit` is a 1-minute measure
+    and is not read here: schedule buckets use the enrichment's daily `natr_daily_pit`.
+    R is the exporter's `entry_price * stop_frac` throughout.
+    """
+
     event_id: str = Field(min_length=1)
     symbol: str = Field(pattern=r"^[A-Z][A-Z0-9.\-]{0,14}$")
     event_kind: Kind
@@ -191,9 +206,11 @@ class Event(Strict):
     signal_bar_close_ns: int
     label_end_ns: int
     entry_price: FiniteFloat = Field(gt=0)
-    natr_pit: FiniteFloat = Field(gt=0)
-    hit_1r: bool
-    mfe_r: FiniteFloat = Field(ge=0)
+    hit_1r: bool | None = None
+    reversal_hit: bool | None = None
+    mfe_r: FiniteFloat | None = Field(default=None, ge=0)
+    replay_mfe_r: FiniteFloat | None = Field(default=None, ge=0)
+    natr_daily_pit: FiniteFloat | None = Field(default=None, gt=0)
     feature_asof_ns: int | None = None
     trf_available_ns: int | None = None
     trf_session: str | None = None
@@ -237,7 +254,19 @@ class Event(Strict):
     @model_validator(mode="after")
     def clocks(self) -> Event:
         seal([self.model_dump()])
+        if (self.reversal_hit if self.event_kind == "REVERSAL" else self.hit_1r) is None:
+            raise ValueError("event lacks the outcome flag of its kind")
         return self
+
+    @property
+    def won(self) -> bool:
+        """Reached +1R before its stop: `reversal_hit` on a REVERSAL row, else `hit_1r`."""
+        return bool(self.reversal_hit if self.event_kind == "REVERSAL" else self.hit_1r)
+
+    @property
+    def mfe(self) -> float | None:
+        """Favorable excursion in R: the exporter's `mfe_r`, else the enrichment's replay."""
+        return self.mfe_r if self.mfe_r is not None else self.replay_mfe_r
 
 
 class Metrics(Strict):
@@ -290,7 +319,9 @@ def qualifies(e: Event) -> bool | None:
     """Predeclared trigger rules; never select on the paired outcome.
 
     None means the export carries no enrichment. With enrichment present, an absent vote,
-    TRF reading or climax measure counts against the trigger.
+    TRF reading or climax measure counts against the trigger. A reversal confirmed on its own
+    climax bar does not qualify: confirmation must come on a later bar. The exporter emits
+    reversals standalone, so the cooldown applies only to a row that names a prior exit.
     """
     if e.feature_asof_ns is None:
         return None
@@ -315,7 +346,7 @@ def qualifies(e: Event) -> bool | None:
         and e.brk_idx is not None
         and e.entry_idx is not None
         and e.climax_idx < e.brk_idx <= e.entry_idx
-        and _cooled_down(e)
+        and ((e.prior_exit_ns is None and e.cooldown_bars is None) or _cooled_down(e))
     )
 
 
@@ -382,10 +413,10 @@ def metrics(rows: Sequence[Event]) -> Metrics:
         if primary is not None and control is not None
         else None,
         edge_vs_control_hac_t=hac,
-        trigger_precision=_mean([float(e.hit_1r) for e in triggered]),
+        trigger_precision=_mean([float(e.won) for e in triggered]),
         lead_time_p05_bars=quantiles[0],
         lead_time_p50_bars=quantiles[1],
-        mfe_capture_ratio=_ratio([e.realized_r for e in rows], [e.mfe_r for e in rows]),
+        mfe_capture_ratio=_ratio([e.realized_r for e in rows], [e.mfe for e in rows]),
         mae_adverse_ratio=_ratio(
             [max(0.0, -e.realized_r) if e.realized_r is not None else None for e in rows],
             [e.mae_r for e in rows],
@@ -481,7 +512,7 @@ def shadow(rows: Sequence[Event]) -> Shadow:
     mid = len(rows) // 2
     if max(e.label_end_ns for e in rows[:mid]) >= rows[mid].signal_bar_close_ns:
         return Shadow()  # Reference labels were not yet known at the monitoring boundary.
-    hit = np.asarray([e.hit_1r for e in rows], dtype=int)
+    hit = np.asarray([e.won for e in rows], dtype=int)
     monitor = RiskMonitoring(risk="accuracy", warn=False)
     monitor.compute_threshold(np.ones_like(hit[:mid]), hit[:mid])
     monitor.update(np.ones_like(hit[mid:]), hit[mid:])
@@ -546,12 +577,13 @@ def replay_l1(rows: Sequence[Event], feeds: Mapping[str, tuple[Any, Any]]) -> L1
             entry_ts_ns=e.signal_bar_close_ns,
             horizon_ns=e.label_end_ns - e.signal_bar_close_ns,
         )
-        submitted += int(r["passive_order_submitted"])
-        partial += int(r["partially_filled"])
+        sent, part, markout = research_l1_fill(r)
+        submitted += int(sent)
+        partial += int(part)
         if r["passive_filled"]:
-            if not isfinite(r["markout_bps"]) or not r["fill_price"]:
+            if markout is None:
                 return None
-            markouts.append(r["markout_bps"])
+            markouts.append(markout)
     return (
         L1(
             side=side,
@@ -573,6 +605,50 @@ class Gates(Strict):
     dsr_pbo_credible: bool
     hansen_spa_significant: bool
     hac_t_stat_significant: bool
+
+
+# The only place this module names a key of a `tier0_sota.research` result. Gates 2 to 6
+# come from `falsify_trade_returns(...)["gate_checks"]`; Gate 1 is decided here from the L1
+# replay and never taken from research's optional-L1 wrapper.
+RESEARCH_GATE_KEYS: Mapping[str, str] = {
+    "return_positive": "2_return_positive",
+    "cpcv_oos_positive": "3_cpcv_oos_positive",
+    "dsr_pbo_credible": "4_dsr_pbo_credible",
+    "hansen_spa_significant": "5_hansen_spa_significant",
+    "hac_t_stat_significant": "6_hac_t_stat_significant",
+}
+RESEARCH_L1_KEYS = ("passive_order_submitted", "partially_filled", "passive_filled")
+
+
+def research_gates(result: Mapping[str, Any]) -> dict[str, bool]:
+    """Gates 2 to 6 of one `falsify_trade_returns` result; a missing or non-bool key fails."""
+    checks = result["gate_checks"]
+    if any(type(checks.get(key)) is not bool for key in RESEARCH_GATE_KEYS.values()):
+        raise ValueError("research gate_checks no longer carries the expected gate keys")
+    return {name: checks[key] for name, key in RESEARCH_GATE_KEYS.items()}
+
+
+def research_l1_fill(result: Mapping[str, Any]) -> tuple[bool, bool, float | None]:
+    """(submitted, partial, markout of a fill) from one `evaluate_hftbacktest_queue_markout`.
+
+    The markout is None when there was no fill or the result gives no finite markout and
+    fill price for it, whether research reports that as a number or as None.
+    """
+    if any(type(result.get(key)) is not bool for key in RESEARCH_L1_KEYS):
+        raise ValueError("research L1 markout result no longer carries the expected keys")
+    markout, price = result.get("markout_bps"), result.get("fill_price")
+    observed = (
+        result["passive_filled"]
+        and isinstance(markout, (int, float))
+        and not isinstance(markout, bool)
+        and isfinite(markout)
+        and bool(price)
+    )
+    return (
+        result["passive_order_submitted"],
+        result["partially_filled"],
+        float(markout) if observed and markout is not None else None,
+    )
 
 
 def _finite(value: Any) -> float | None:
@@ -605,7 +681,6 @@ def falsification(
     if cpcv_min_samples() != 48:
         raise ValueError("unexpected upstream CPCV contract")
     result = falsify_trade_returns(np.asarray(sample), n_trials_total=n_trials_total)
-    raw = result["gate_checks"]
     # The upstream optional-L1 wrapper treats None as passing. Never use it here.
     gate1 = (
         l1 is not None
@@ -618,9 +693,7 @@ def falsification(
         and isfinite(l1.markout_bps)
         and l1.markout_bps >= -20.0
     )
-    gates = Gates(
-        hftbacktest_l1_markout=gate1, **{k.split("_", 1)[1]: bool(v) for k, v in raw.items()}
-    )
+    gates = Gates(hftbacktest_l1_markout=gate1, **research_gates(result))
     # No honest PBO estimate from one predeclared rule. Upstream Gate 4 stays closed.
     return Falsification(
         cost_mult=cost,
@@ -700,7 +773,12 @@ def calibrate_leverage(
 
 
 class Cohort(Strict):
-    """Every decision of one kind, direction, session and quality tier, pooled over symbols."""
+    """Every decision of one kind, direction, session and quality tier, pooled over symbols.
+
+    `leverage` is the cell's ceiling and what the cell has earned. A leveraged or inverse
+    ETF inside the cell is still capped at 1.00x by `leverage_ceiling(symbol=...)`;
+    `leveraged_etf_samples` says how much of the cell's evidence comes from such symbols.
+    """
 
     kind: Kind
     direction: Direction
@@ -708,6 +786,7 @@ class Cohort(Strict):
     quality_tier: Tier
     samples: int = Field(ge=1)
     symbols: int = Field(ge=1)
+    leveraged_etf_samples: int = Field(ge=0)
     triggered: int = Field(ge=0)
     disarmed: int = Field(ge=0)
     candidate_mean_bps_2x: Metric
@@ -717,14 +796,38 @@ class Cohort(Strict):
     leverage: Leverage
 
 
+def _doc(text: str, default: Any = ...) -> Any:
+    """A field that differs from a bare annotation only by its published description."""
+    return Field(default=default, description=text)
+
+
 class Manifest(Strict):
-    window: Literal["FIT"] = "FIT"
-    fit_cutoff_ns: Literal[1790899200000000000] = FIT_NS
-    wall_date: Literal["2026-10-15"] = WALL
-    holdout_outcome_reads: Literal[0] = 0
-    broker_calls: Literal[0] = 0
-    promotion_eligible: Literal[False] = False
-    source: Literal["TABLE2", "SYNTHETIC"]
+    window: Literal["FIT"] = _doc(
+        "Evidence window. Always FIT: every decision and label is at or before the FIT cutoff.",
+        "FIT",
+    )
+    fit_cutoff_ns: Literal[1790899200000000000] = _doc(
+        "FIT cutoff, 2026-10-01 20:00 America/New_York, in UTC epoch nanoseconds.", FIT_NS
+    )
+    wall_date: Literal["2026-10-15"] = _doc(
+        "Pre-wall data wall, an ISO date in America/New_York. Nothing stamped after it is read.",
+        WALL,
+    )
+    holdout_outcome_reads: Literal[0] = _doc(
+        "Outcome rows read from after the FIT cutoff (count). Always 0.", 0
+    )
+    broker_calls: Literal[0] = _doc(
+        "Broker or live-service calls made to build this file (count). Always 0.", 0
+    )
+    promotion_eligible: Literal[False] = _doc(
+        "Always false. This file is offline, shadow-only evidence; it promotes nothing to a "
+        "live lane and no code on main reads it.",
+        False,
+    )
+    source: Literal["TABLE2", "SYNTHETIC"] = _doc(
+        "TABLE2 for events of the Table-2 playback export; SYNTHETIC for fixture events, "
+        "which select_preset never serves."
+    )
 
 
 class PilotContract(Strict):
@@ -745,17 +848,41 @@ class Scorecard(Manifest):
 
 
 class StagePreset(Strict):
-    symbol: str
-    side: Direction
-    session: Session
-    order_type: Literal["STOP_MARKET", "STOP_LIMIT"]
-    limit_collar_bps: Exact
-    natr_pct: Exact
-    spread_bps: Exact
-    entry_price: Exact
-    qty: Literal[1] = 1
-    auto_reverse: Literal[False] = False
-    auto_reentry: Literal[False] = False
+    """One unconfirmed one-share ticket in the shape `stage_semi_auto_order_preset` takes.
+
+    Shadow only. No code on main reads it and it changes no order today.
+    """
+
+    symbol: str = _doc("Ticker symbol.")
+    side: Direction = _doc("LONG or SHORT leg of the ticket.")
+    session: Session = _doc("24/5 session the ticket is for.")
+    order_type: Literal["STOP_MARKET", "STOP_LIMIT"] = _doc(
+        "Protective order mode of the engine session profile, copied unchanged. STOP_MARKET in "
+        "RTH. Outside RTH the value STOP_LIMIT stands for a supervised in-memory stop whose "
+        "exit is a collared DAY limit order with extended_hours set, sent when the stop "
+        "triggers. It is never a stop-limit order resting at the broker: outside RTH the "
+        "broker fills only extended-hours DAY or GTC limit orders."
+    )
+    limit_collar_bps: Exact = _doc(
+        "Width of the outside-RTH exit limit collar in basis points (35 = 0.35% of price), "
+        "copied from the engine session profile; 0 in RTH. The live lane's counterpart, "
+        "limit_collar_pct, is a fraction (0.0035)."
+    )
+    natr_pct: Exact = _doc(
+        "Daily NATR as a fraction of price (0.02 = 2%): mean true range over close of the "
+        "prior 14 sessions. Not the Table-2 export's 1-minute natr_pit."
+    )
+    spread_bps: Exact = _doc("Quoted spread assumed for the ticket, in basis points.")
+    entry_price: Exact = _doc(
+        "Entry price of the latest decision behind the preset, in dollars per share."
+    )
+    qty: Literal[1] = _doc("Share count. Always 1.", 1)
+    auto_reverse: Literal[False] = _doc(
+        "Always false: the ticket never reverses automatically.", False
+    )
+    auto_reentry: Literal[False] = _doc(
+        "Always false: the ticket never re-enters automatically.", False
+    )
 
     @model_validator(mode="after")
     def session_guard(self) -> StagePreset:
@@ -772,26 +899,83 @@ class StagePreset(Strict):
 
 
 class StageKwargs(Strict):
-    preset: StagePreset
-    live_intake: Literal[False] = False
+    """Arguments for staging one unconfirmed ticket. Shadow only."""
+
+    preset: StagePreset = _doc("The staged one-share ticket.")
+    live_intake: Literal[False] = _doc(
+        "Always false: nothing in this file is taken in by a live lane.", False
+    )
 
 
 class FastSell(Strict):
-    ema_vwap_break_bars: int = Field(ge=1, le=60)
-    adverse_cut_r: Exact
-    trigger_r: Exact
+    """Fast-sell thresholds for the first non-noise trend change, in R multiples and bars.
+
+    1R is the entry price times the Table-2 export's stop fraction. The live guard's
+    fast-sell and adverse cut are percent-of-price thresholds, not R.
+    """
+
+    ema_vwap_break_bars: int = Field(
+        ge=1,
+        le=60,
+        description=(
+            "Consecutive 1-minute closes on the wrong side of both the 5-bar EMA and session "
+            "VWAP that a winner absorbed, plus one (bar count)."
+        ),
+    )
+    adverse_cut_r: Exact = _doc(
+        "Adverse move from entry, before any profit lock, that a winner absorbed "
+        "(R multiple, within (0, 1])."
+    )
+    trigger_r: Exact = _doc(
+        "Pullback from the favorable extreme, once armed, that a winner absorbed "
+        "(R multiple, within (0, 1])."
+    )
 
 
 class CalibrationMetadata(Strict):
-    winners: int = Field(ge=8)
-    min_trailing_pct: Exact
-    min_trailing_evidence_q95: Exact
-    spread_evidence: Literal["FIT_L1", "NONE_TIER_OR_COLLAR_CEILING"]
-    gain_protect_arm_r: Exact
-    gain_protect_lock_floor_r: Exact
-    fast_sell_trend_change_threshold: FastSell
-    outside_hours_max_spread_bps: Exact
-    outside_hours_extended_hours: bool
+    """Calibrated exit parameters of one preset. Shadow only; no code on main reads them."""
+
+    winners: int = Field(
+        ge=8,
+        description="Decisions that reached +1R and supplied every calibration input (count).",
+    )
+    min_trailing_pct: Exact = _doc(
+        "Minimum trailing distance as a fraction of price (0.0100 = 1.00%): the smaller of "
+        "min_trailing_evidence_q95 and the session risk cap, min(MAX_STOP_LOSS_PCT, session "
+        "initial_max_loss_pct). It is keyed per session here. The live lane's guard takes one "
+        "calibrated value per symbol with no session branch, then clamps it per session to at "
+        "least two ticks and 1.5 x spread and at most that same cap, so the value the lane "
+        "would use can differ from this one."
+    )
+    min_trailing_evidence_q95: Exact = _doc(
+        "95th percentile, over the winners, of the largest pullback from the running "
+        "favorable extreme on the way to the peak (fraction of price). min_trailing_pct is "
+        "this value capped."
+    )
+    spread_evidence: Literal["FIT_L1", "NONE_TIER_OR_COLLAR_CEILING"] = _doc(
+        "FIT_L1 when at least 8 decisions carry a quoted spread. NONE_TIER_OR_COLLAR_CEILING "
+        "when none do: the spread bound is then the tier or collar ceiling, not a measurement."
+    )
+    gain_protect_arm_r: Exact = _doc(
+        "Favorable move at which gain-protect arms, as an R multiple (1R = entry price x the "
+        "Table-2 export's stop fraction). The live guard's profit lock is in percent and "
+        "ratios, not R."
+    )
+    gain_protect_lock_floor_r: Exact = _doc(
+        "Profit kept once armed, as an R multiple: 5th percentile of the deepest pullback "
+        "after +1R. At least 0 and below gain_protect_arm_r."
+    )
+    fast_sell_trend_change_threshold: FastSell = _doc(
+        "Fast-sell thresholds for the first non-noise trend change (R multiples and bars)."
+    )
+    outside_hours_max_spread_bps: Exact = _doc(
+        "Largest quoted spread this preset accepts, in basis points; outside RTH never above "
+        "the session collar. No exit-side gate on main reads it."
+    )
+    outside_hours_extended_hours: bool = _doc(
+        "True outside RTH and false in RTH: whether the exit is an extended-hours order. The "
+        "lane's supervised exit sets extended_hours only outside RTH."
+    )
 
 
 def _check_metadata(meta: CalibrationMetadata, session: Session, natr: Decimal) -> None:
@@ -821,18 +1005,27 @@ def _check_metadata(meta: CalibrationMetadata, session: Session, natr: Decimal) 
 class SituationPreset(Strict):
     """Exit parameters of one market situation, pooled over the symbols of a quality tier."""
 
-    quality_tier: Tier
-    direction: Direction
-    session: Session
-    natr_bucket: Literal["LOW", "MEDIUM", "HIGH"]
-    samples: int = Field(ge=0)
+    quality_tier: Tier = _doc("ADR-0039 liquidity and quality tier of the pooled symbols.")
+    direction: Direction = _doc("LONG or SHORT leg.")
+    session: Session = _doc("24/5 session of the entry.")
+    natr_bucket: Literal["LOW", "MEDIUM", "HIGH"] = _doc(
+        "Pooled trailing schedule of the engine by daily NATR: LOW at or below 0.015, MEDIUM "
+        "at or below 0.030, HIGH above (fractions of price)."
+    )
+    samples: int = Field(ge=0, description="Decisions in this situation (count).")
     status: Literal[
         "CALIBRATED_SHADOW",
         "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
         "NOT_VALIDATED_NO_PREWALL_BARS",
-    ]
-    promotion_eligible: Literal[False] = False
-    calibration_metadata: CalibrationMetadata | None
+    ] = _doc(
+        "CALIBRATED_SHADOW when at least 8 winners carry every calibration input and the "
+        "bounds hold. NOT_VALIDATED_NO_PREWALL_BARS when the pre-wall lake has no bars in "
+        "this session at all (OVERNIGHT): nothing about it is validated on real data."
+    )
+    promotion_eligible: Literal[False] = _doc("Always false: shadow only.", False)
+    calibration_metadata: CalibrationMetadata | None = _doc(
+        "Calibrated exit parameters; null unless the status is CALIBRATED_SHADOW."
+    )
 
     @model_validator(mode="after")
     def invariants(self) -> SituationPreset:
@@ -844,17 +1037,46 @@ class SituationPreset(Strict):
 
 
 class Preset(Strict):
-    symbol: str
-    direction: Direction
-    session: Session
-    liq_cohort: str
-    natr_bucket: Literal["LOW", "MEDIUM", "HIGH"]
-    last_evidence_ns: int
-    samples: int = Field(ge=1)
-    status: Literal["CALIBRATED_SHADOW", "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"]
-    promotion_eligible: Literal[False] = False
-    stage_kwargs: StageKwargs | None
-    calibration_metadata: CalibrationMetadata | None
+    """Exit parameters of one symbol in one situation. Offline and shadow only.
+
+    The key is symbol, direction, session, liquidity cohort and daily-NATR bucket. The live
+    lane's guard is keyed differently: it holds one calibrated `min_trailing_pct` per symbol
+    with no session branch and clamps it per session afterwards (at least two ticks and
+    1.5 x spread; at most the smaller of `MAX_STOP_LOSS_PCT` and the session's
+    `initial_max_loss_pct`). A per-session preset value and the value the lane would use can
+    therefore differ. No code on main reads a preset, and nothing here changes an order.
+    """
+
+    symbol: str = _doc("Ticker symbol (part of the preset key).")
+    direction: Direction = _doc("LONG or SHORT leg (part of the key).")
+    session: Session = _doc(
+        "24/5 session of the entry (part of the key). The live lane's calibrated minimum "
+        "trail has no session key; see calibration_metadata.min_trailing_pct."
+    )
+    liq_cohort: str = _doc(
+        "20-day dollar-volume bucket of the Table-2 export: LT_10M, 10M_50M, 50M_200M, "
+        "GE_200M or UNKNOWN (part of the key)."
+    )
+    natr_bucket: Literal["LOW", "MEDIUM", "HIGH"] = _doc(
+        "Pooled trailing schedule of the engine by daily NATR: LOW at or below 0.015, MEDIUM "
+        "at or below 0.030, HIGH above (fractions of price). Part of the key."
+    )
+    last_evidence_ns: int = _doc(
+        "Latest label end among the decisions behind this preset, in UTC epoch nanoseconds. "
+        "select_preset refuses evidence more than 7 days old."
+    )
+    samples: int = Field(ge=1, description="Decisions behind this preset (count).")
+    status: Literal["CALIBRATED_SHADOW", "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"] = _doc(
+        "CALIBRATED_SHADOW when at least 8 winners carry every calibration input and the "
+        "bounds hold; otherwise uncalibrated, with no parameters."
+    )
+    promotion_eligible: Literal[False] = _doc("Always false: shadow only.", False)
+    stage_kwargs: StageKwargs | None = _doc(
+        "Arguments for staging one unconfirmed one-share ticket; null when uncalibrated."
+    )
+    calibration_metadata: CalibrationMetadata | None = _doc(
+        "Calibrated exit parameters; null when uncalibrated."
+    )
 
     @model_validator(mode="after")
     def invariants(self) -> Preset:
@@ -879,11 +1101,23 @@ class Preset(Strict):
 
 
 class Presets(Manifest):
-    schema_version: Literal["tier0.lossless-24x5-preset-calibration.v1"] = (
-        "tier0.lossless-24x5-preset-calibration.v1"
+    """Offline, shadow-only 24/5 exit presets calibrated on pre-wall FIT decisions.
+
+    No code on main reads `tier0.lossless-24x5-preset-calibration.v1`. `promotion_eligible`
+    and every `live_intake` are false, and nothing here changes an order today.
+    """
+
+    schema_version: Literal["tier0.lossless-24x5-preset-calibration.v1"] = _doc(
+        "Contract name of this file.", "tier0.lossless-24x5-preset-calibration.v1"
     )
-    presets: list[Preset]
-    situations: list[SituationPreset]
+    presets: list[Preset] = _doc(
+        "Per-symbol presets, one per symbol, direction, session, liquidity cohort and "
+        "daily-NATR bucket."
+    )
+    situations: list[SituationPreset] = _doc(
+        "Per-situation presets pooled over the symbols of a quality tier, one per tier, "
+        "direction, session and daily-NATR bucket, including the cells with no evidence."
+    )
 
 
 _SCHEDULE_BUCKET: Mapping[str, Literal["LOW", "MEDIUM", "HIGH"]] = {
@@ -974,7 +1208,7 @@ def calibrate_metadata(
 def calibrate_preset(rows: Sequence[Event]) -> Preset:
     """One symbol in one situation; the staged ticket stays one share, shadow only."""
     e = rows[-1]
-    natr = Decimal(str(e.natr_pit))
+    natr = Decimal(str(e.natr_daily_pit))
     _, schedules = select_pooled_trailing_schedule(natr)
     prof = get_session_protection_profile(e.session, schedules)
     key = dict(
@@ -1017,8 +1251,8 @@ def calibrate_situations(events: Sequence[Event]) -> list[SituationPreset]:
     """One row per tier, direction, session and NATR bucket, including what has no evidence."""
     groups: dict[tuple[str, str, str, str], list[Event]] = defaultdict(list)
     for e in events:
-        if e.quality_tier is not None:
-            natr_bucket = bucket(Decimal(str(e.natr_pit)))
+        if e.quality_tier is not None and e.natr_daily_pit is not None:
+            natr_bucket = bucket(Decimal(str(e.natr_daily_pit)))
             groups[e.quality_tier, e.direction, e.session, natr_bucket].append(e)
     seen = {session for _, _, session, _ in groups}
     out = []
@@ -1057,12 +1291,12 @@ def select_preset(
     direction: Direction,
     session: Session,
     liq_cohort: str,
-    natr_pit: Exact,
+    natr_daily_pit: Exact,
     spread_bps: Exact,
     asof_ns: int,
 ) -> StageKwargs | None:
     asof = fit_ns(asof_ns)
-    natr, spread = Decimal(natr_pit), Decimal(spread_bps)
+    natr, spread = Decimal(natr_daily_pit), Decimal(spread_bps)
     key = (symbol, direction, session, liq_cohort, bucket(natr))
     if not spread.is_finite() or spread < 0 or manifest.source == "SYNTHETIC":
         return None
@@ -1106,9 +1340,7 @@ def _cohort(
     by_symbol: dict[str, list[Event]] = defaultdict(list)
     for e in rows:
         by_symbol[e.symbol].append(e)
-    fits = empirical_bayes(
-        [(sum(e.hit_1r for e in part), len(part)) for part in by_symbol.values()]
-    )
+    fits = empirical_bayes([(sum(e.won for e in part), len(part)) for part in by_symbol.values()])
     prior = fits[0].model_copy(
         update={"posterior_hit_rate": fits[0].alpha / (fits[0].alpha + fits[0].beta)}
     )
@@ -1125,6 +1357,7 @@ def _cohort(
         quality_tier=tier,
         samples=len(rows),
         symbols=len(by_symbol),
+        leveraged_etf_samples=sum(is_leveraged_etf(e.symbol) for e in rows),
         triggered=len(taken),
         disarmed=sum(bool(e.disarmed) for e in rows),
         candidate_mean_bps_2x=_mean([returns(e, 2) for e in rows]),
@@ -1161,9 +1394,10 @@ def build(
     cells: dict[tuple[Kind, Direction, Session, Tier], list[Event]] = defaultdict(list)
     for e in events:
         groups[e.symbol, e.event_kind, e.direction, e.session, e.liq_cohort].append(e)
-        preset_groups[
-            e.symbol, e.direction, e.session, e.liq_cohort, bucket(Decimal(str(e.natr_pit)))
-        ].append(e)
+        if e.natr_daily_pit is not None:
+            # No daily NATR, no schedule bucket and no preset: never a fallback bucket.
+            daily = bucket(Decimal(str(e.natr_daily_pit)))
+            preset_groups[e.symbol, e.direction, e.session, e.liq_cohort, daily].append(e)
         if e.quality_tier is not None:
             cells[e.event_kind, e.direction, e.session, e.quality_tier].append(e)
     cohort_keys: dict[
@@ -1173,7 +1407,7 @@ def build(
         cohort_keys[key[1:]].append(key)
     eb: dict[tuple[str, Kind, Direction, Session, str], EB] = {}
     for keys in cohort_keys.values():
-        fits = empirical_bayes([(sum(e.hit_1r for e in groups[k]), len(groups[k])) for k in keys])
+        fits = empirical_bayes([(sum(e.won for e in groups[k]), len(groups[k])) for k in keys])
         eb.update(zip(keys, fits, strict=True))
     slices = []
     for key, part in sorted(groups.items()):

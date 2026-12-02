@@ -215,7 +215,7 @@ def test_real_stage_contract_and_selector(manifests: tuple[dq.Scorecard, dq.Pres
                 direction=p.direction,
                 session=p.session,
                 liq_cohort=p.liq_cohort,
-                natr_pit="0.02",
+                natr_daily_pit="0.02",
                 spread_bps=spread_bps,
                 asof_ns=asof_ns,
             )
@@ -236,7 +236,8 @@ def test_real_stage_contract_and_selector(manifests: tuple[dq.Scorecard, dq.Pres
 
 def test_table2_projection_and_absent_enrichment(tmp_path: Path) -> None:
     row = synthetic_events(1)[0]
-    base = {k: v for k, v in row.items() if dq.Event.model_fields[k].is_required()}
+    plain = {"hit_1r", "mfe_r"}  # exporter outcome columns of an IGNITION row
+    base = {k: v for k, v in row.items() if dq.Event.model_fields[k].is_required() or k in plain}
     seal = dict(
         trade_date=date(2026, 10, 1),
         window="FIT",
@@ -249,7 +250,10 @@ def test_table2_projection_and_absent_enrichment(tmp_path: Path) -> None:
     s, p = dq.build(read_events(path), source="TABLE2")
     assert s.slices[0].metrics.status == dq.MISSING
     assert s.slices[0].metrics.mfe_capture_ratio is None
-    assert p.presets[0].stage_kwargs is None
+    # No daily NATR, so no schedule bucket: no preset at all, never a fallback bucket.
+    assert p.presets == [] and not any(x.calibration_metadata for x in p.situations)
+    with pytest.raises(ValidationError, match="outcome flag of its kind"):
+        dq.Event.model_validate(base | {"hit_1r": None})
     pl.DataFrame([row | seal]).write_parquet(path)
     assert (
         dq.build(read_events(path), source="TABLE2")[0].slices[0].metrics.edge_vs_control_bps_2x
@@ -356,3 +360,194 @@ def test_mlflow_explicit_local_only(tmp_path: Path) -> None:
     assert dq.log_local_mlflow(tmp_path / "absent.json") is None
     with pytest.raises(ValueError, match="explicit local"):
         dq.log_local_mlflow(tmp_path / "absent.json", tracking_uri="http://127.0.0.1:5000")
+
+
+def test_schedule_bucket_reads_the_daily_natr_never_the_exporters_one_minute_natr() -> None:
+    assert "natr_pit" not in dq.Event.model_fields
+    rows = [r for r in synthetic_events(8) if r["session"] == "RTH" and r["direction"] == "LONG"]
+    wide = [r | {"natr_daily_pit": 0.04} for r in rows]
+    _, presets = dq.build(wide, source="TABLE2")
+    assert {p.natr_bucket for p in presets.presets} == {"HIGH"}
+    assert {s.natr_bucket for s in presets.situations if s.samples} == {"HIGH"}
+    for p in presets.presets:
+        assert p.stage_kwargs is not None and p.stage_kwargs.preset.natr_pct == "0.04"
+    # The exporter's natr_pit is a 1-minute range near 0.002; it is rejected, not bucketed.
+    with pytest.raises(ValidationError):
+        dq.Event.model_validate(wide[0] | {"natr_pit": 0.002})
+    _, none = dq.build([r | {"natr_daily_pit": None} for r in rows], source="TABLE2")
+    assert none.presets == [] and not any(s.samples for s in none.situations)
+
+
+def test_exported_reversal_rows_use_their_own_outcome_flag() -> None:
+    row = next(r for r in synthetic_events(1) if r["event_kind"] == "REVERSAL")
+    event = dq.Event.model_validate(row)
+    assert event.hit_1r is None and event.mfe_r is None  # as the exporter leaves them
+    assert event.won is row["reversal_hit"] and event.mfe == row["replay_mfe_r"]
+    lost = dq.Event.model_validate(row | {"reversal_hit": False})
+    assert lost.won is False
+    with pytest.raises(ValidationError, match="outcome flag of its kind"):
+        dq.Event.model_validate(row | {"reversal_hit": None, "hit_1r": True})
+    # A standalone exported reversal names no prior exit, so no cooldown applies to it.
+    alone = row | {"prior_exit_ns": None, "cooldown_bars": None}
+    assert dq.qualifies(dq.Event.model_validate(alone)) is True
+    # Confirmation on the climax bar itself does not qualify.
+    assert dq.qualifies(dq.Event.model_validate(alone | {"climax_idx": 5})) is False
+
+
+def test_research_gate_keys_are_read_in_one_place() -> None:
+    import numpy as np
+
+    from tier0_sota.research import falsify_trade_returns
+
+    rng = np.random.default_rng(0)
+    thin = falsify_trade_returns(np.asarray([0.001, -0.001, 0.002]), n_trials_total=1)
+    full = falsify_trade_returns(rng.normal(0.0005, 0.01, 96), n_trials_total=1)
+    assert thin["verdict"] == "DISCARD_INSUFFICIENT_TRADES" and full["cpcv_oos_paths"] == 21
+    for result in (thin, full):
+        # Both return shapes of research.py carry exactly the five keys this module reads.
+        assert set(result["gate_checks"]) == set(dq.RESEARCH_GATE_KEYS.values())
+        gates = dq.research_gates(result)
+        assert set(gates) == set(dq.Gates.model_fields) - {"hftbacktest_l1_markout"}
+        assert all(type(v) is bool for v in gates.values())
+    renamed = {"gate_checks": {f"gate{k}": v for k, v in full["gate_checks"].items()}}
+    with pytest.raises(ValueError, match="expected gate keys"):
+        dq.research_gates(renamed)
+    with pytest.raises(ValueError, match="expected gate keys"):
+        dq.research_gates({"gate_checks": full["gate_checks"] | {"2_return_positive": None}})
+
+    fill = dict(passive_order_submitted=True, partially_filled=False, passive_filled=True)
+    assert dq.research_l1_fill(fill | {"markout_bps": 1.5, "fill_price": 10.0}) == (
+        True,
+        False,
+        1.5,
+    )
+    # A fill with no observable markout: 0.0-with-no-price today, None once research reports it so.
+    for unobserved in (
+        {"markout_bps": 0.0, "fill_price": None},
+        {"markout_bps": None, "fill_price": 10.0, "markout_observable": False},
+        {"markout_bps": float("nan"), "fill_price": 10.0},
+    ):
+        assert dq.research_l1_fill(fill | unobserved) == (True, False, None)
+    with pytest.raises(ValueError, match="expected keys"):
+        dq.research_l1_fill({"passive_filled": True, "markout_bps": 1.0})
+
+
+def test_presets_are_offline_shadow_only_and_every_field_states_its_unit(
+    manifests: tuple[dq.Scorecard, dq.Presets],
+) -> None:
+    _, presets = manifests
+    schema = dq.canonical_schema(presets.schema_version)
+
+    def walk(node: Any, path: str = "") -> None:
+        if isinstance(node, dict):
+            for name, prop in (node.get("properties") or {}).items():
+                assert prop.get("description"), f"{path}.{name} has no description"
+            for key, child in node.items():
+                walk(child, f"{path}/{key}")
+        elif isinstance(node, list):
+            for child in node:
+                walk(child, path)
+
+    walk(schema)
+    defs = schema["$defs"]
+    meta, stage, fast = (
+        defs[name]["properties"] for name in ("CalibrationMetadata", "StagePreset", "FastSell")
+    )
+    units = {
+        "fraction of price": [
+            meta["min_trailing_pct"],
+            meta["min_trailing_evidence_q95"],
+            stage["natr_pct"],
+        ],
+        "basis points": [
+            stage["limit_collar_bps"],
+            stage["spread_bps"],
+            meta["outside_hours_max_spread_bps"],
+        ],
+        "R multiple": [
+            meta["gain_protect_arm_r"],
+            meta["gain_protect_lock_floor_r"],
+            fast["adverse_cut_r"],
+            fast["trigger_r"],
+        ],
+        "bar count": [fast["ema_vwap_break_bars"]],
+        "nanoseconds": [
+            defs["Preset"]["properties"]["last_evidence_ns"],
+            schema["properties"]["fit_cutoff_ns"],
+        ],
+    }
+    for unit, fields in units.items():
+        for field in fields:
+            assert unit in field["description"], (unit, field["description"])
+    assert "limit_collar_pct, is a fraction" in stage["limit_collar_bps"]["description"]
+    assert "per symbol with no session branch" in meta["min_trailing_pct"]["description"]
+    assert "never a stop-limit order resting at the broker" in stage["order_type"]["description"]
+    assert "per symbol" in (dq.Preset.__doc__ or "") and "clamps it per session" in (
+        dq.Preset.__doc__ or ""
+    )
+
+    # Shadow only: the flags are false and cannot be set.
+    assert presets.promotion_eligible is False
+    for p in presets.presets:
+        assert p.stage_kwargs is not None and p.promotion_eligible is False
+        ticket = p.stage_kwargs.preset
+        assert p.stage_kwargs.live_intake is False and ticket.qty == 1
+        assert ticket.auto_reverse is False and ticket.auto_reentry is False
+        for model, patch in (
+            (dq.Preset, p.model_dump() | {"promotion_eligible": True}),
+            (dq.StageKwargs, p.stage_kwargs.model_dump() | {"live_intake": True}),
+            (dq.StagePreset, ticket.model_dump() | {"qty": 2}),
+            (dq.StagePreset, ticket.model_dump() | {"auto_reverse": True}),
+        ):
+            with pytest.raises(ValidationError):
+                model.model_validate(patch)
+    with pytest.raises(ValidationError):
+        dq.Presets.model_validate(presets.model_dump() | {"promotion_eligible": True})
+
+    # No consumer: no package module names the calibration module or its contracts.
+    package = SCHEMAS.parent / "src" / "tier0_sota"
+    own = {"decision_quality_calibration.py", "table2_event_enrichment.py"}
+    tokens = (
+        "decision_quality_calibration",
+        "lossless-24x5-preset-calibration",
+        "lossless_24x5_preset_calibration",
+        "decision-quality-scorecard",
+    )
+    readers = [
+        str(path.relative_to(package))
+        for path in sorted(package.rglob("*.py"))
+        if path.name not in own and any(token in path.read_text() for token in tokens)
+    ]
+    assert readers == []
+
+
+def test_outside_hours_order_shape_is_pinned_to_the_engine_session_profile(
+    manifests: tuple[dq.Scorecard, dq.Presets],
+) -> None:
+    from tier0_sota.engine import get_session_protection_profile, select_pooled_trailing_schedule
+
+    _, presets = manifests
+    assert {p.session for p in presets.presets} == set(dq.SESSIONS)
+    for p in presets.presets:
+        assert p.stage_kwargs is not None and p.calibration_metadata is not None
+        ticket, meta = p.stage_kwargs.preset, p.calibration_metadata
+        _, schedule = select_pooled_trailing_schedule(Decimal(ticket.natr_pct))
+        profile = get_session_protection_profile(p.session, schedule)
+        outside = p.session != "RTH"
+        # extended_hours is true outside RTH and false in RTH.
+        assert meta.outside_hours_extended_hours is outside
+        # The order mode and the collar are the engine session profile's, copied unchanged.
+        assert ticket.order_type == profile.order_mode
+        assert ticket.order_type == ("STOP_LIMIT" if outside else "STOP_MARKET")
+        collar = Decimal(ticket.limit_collar_bps)
+        assert collar == profile.limit_collar_bps == profile.limit_collar_pct * 10_000
+        assert (collar > 0) is outside
+        if outside:
+            assert Decimal(meta.outside_hours_max_spread_bps) <= collar
+        other = "STOP_MARKET" if outside else "STOP_LIMIT"
+        for patch in ({"order_type": other}, {"limit_collar_bps": str(collar + 1)}):
+            with pytest.raises(ValidationError, match="unsafe session order type or collar"):
+                dq.StagePreset.model_validate(ticket.model_dump() | patch)
+        flipped = meta.model_dump() | {"outside_hours_extended_hours": not outside}
+        with pytest.raises(ValidationError, match="extended-hours flag mismatch"):
+            dq.Preset.model_validate(p.model_dump() | {"calibration_metadata": flipped})

@@ -2,7 +2,7 @@
   "$defs": {
     "Cohort": {
       "additionalProperties": false,
-      "description": "Every decision of one kind, direction, session and quality tier, pooled over symbols.",
+      "description": "Every decision of one kind, direction, session and quality tier, pooled over symbols.\n\n`leverage` is the cell's ceiling and what the cell has earned. A leveraged or inverse\nETF inside the cell is still capped at 1.00x by `leverage_ceiling(symbol=...)`;\n`leveraged_etf_samples` says how much of the cell's evidence comes from such symbols.",
       "properties": {
         "candidate_mean_bps_2x": {
           "anyOf": [
@@ -46,6 +46,11 @@
         },
         "leverage": {
           "$ref": "#/$defs/Leverage"
+        },
+        "leveraged_etf_samples": {
+          "minimum": 0,
+          "title": "Leveraged Etf Samples",
+          "type": "integer"
         },
         "metrics": {
           "$ref": "#/$defs/Metrics"
@@ -95,6 +100,7 @@
         "falsification",
         "kind",
         "leverage",
+        "leveraged_etf_samples",
         "metrics",
         "prior_hit_rate",
         "quality_tier",
@@ -817,6 +823,7 @@
     "broker_calls": {
       "const": 0,
       "default": 0,
+      "description": "Broker or live-service calls made to build this file (count). Always 0.",
       "title": "Broker Calls",
       "type": "integer"
     },
@@ -830,12 +837,14 @@
     "fit_cutoff_ns": {
       "const": 1790899200000000000,
       "default": 1790899200000000000,
+      "description": "FIT cutoff, 2026-10-01 20:00 America/New_York, in UTC epoch nanoseconds.",
       "title": "Fit Cutoff Ns",
       "type": "integer"
     },
     "holdout_outcome_reads": {
       "const": 0,
       "default": 0,
+      "description": "Outcome rows read from after the FIT cutoff (count). Always 0.",
       "title": "Holdout Outcome Reads",
       "type": "integer"
     },
@@ -850,6 +859,7 @@
     "promotion_eligible": {
       "const": false,
       "default": false,
+      "description": "Always false. This file is offline, shadow-only evidence; it promotes nothing to a live lane and no code on main reads it.",
       "title": "Promotion Eligible",
       "type": "boolean"
     },
@@ -867,6 +877,7 @@
       "type": "array"
     },
     "source": {
+      "description": "TABLE2 for events of the Table-2 playback export; SYNTHETIC for fixture events, which select_preset never serves.",
       "enum": [
         "TABLE2",
         "SYNTHETIC"
@@ -877,12 +888,14 @@
     "wall_date": {
       "const": "2026-10-15",
       "default": "2026-10-15",
+      "description": "Pre-wall data wall, an ISO date in America/New_York. Nothing stamped after it is read.",
       "title": "Wall Date",
       "type": "string"
     },
     "window": {
       "const": "FIT",
       "default": "FIT",
+      "description": "Evidence window. Always FIT: every decision and label is at or before the FIT cutoff.",
       "title": "Window",
       "type": "string"
     }

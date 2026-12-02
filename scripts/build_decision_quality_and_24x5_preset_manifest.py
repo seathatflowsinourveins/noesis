@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Build offline decision-quality and 24/5 preset manifests from a single local FIT export.
 
-Optional enrichment columns use Event's names and strict types. Plain Table-2
-exports are supported without imputing any absent outcomes. Use a dedicated
+The events are a Table-2 export of `scripts/build_persymbol_mtf_playback_manifest.py`.
+`--enrichment-parquet` joins the columns of `scripts/enrich_table2_playback_events.py` on
+`event_id`; a plain export is supported without imputing any absent outcome. Use a dedicated
 /tmp output directory; neither the scanner nor the broker is contacted.
 `--evidence-json` also writes the compact per-tier evidence that is kept in the repository.
 """
@@ -13,6 +14,7 @@ import argparse
 import json
 import os
 from collections import Counter
+from contextlib import ExitStack
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -46,36 +48,75 @@ CLOCKS = (
     "prior_exit_ns",
     "delayed_entry_ns",
 )
+SYMBOL_PATTERN = Event.model_json_schema()["properties"]["symbol"]["pattern"]
 SEAL_COLS = ("trade_date", "window", "wall_date", "fit_end_date", "label_truncated_at_wall")
 
 
-def read_events(path: Path) -> list[dict[str, Any]]:
-    from tier0_sota.decision_quality_calibration import seal
-
+def _explicit_parquet(path: Path) -> Path:
     path = path.resolve(strict=True)
     if path.suffix != ".parquet" or not path.is_file() or any(c in str(path) for c in "*?[]"):
         raise ValueError("expected one explicit local Parquet file, not a glob")
-    with (
-        path.open("rb") as fd,
-        duckdb.connect(
-            ":memory:",
-            config={
-                "threads": "1",
-                "memory_limit": "256MB",
-                "autoload_known_extensions": "false",
-                "autoinstall_known_extensions": "false",
-            },
-        ) as db,
-    ):
-        # Pin the inode across the clock-only pass and bounded outcome projection.
-        filename = f"/proc/self/fd/{fd.fileno()}"
-        stamp = os.fstat(fd.fileno())
-        schema = {
-            name: typ
-            for name, typ, *_ in db.execute(
-                "DESCRIBE SELECT * FROM read_parquet(?)", [filename]
-            ).fetchall()
-        }
+    return path
+
+
+def _stable(fd: Any) -> tuple[int, int, int]:
+    now = os.fstat(fd.fileno())  # atime may move under a read; these three may not
+    return now.st_size, now.st_mtime_ns, now.st_ctime_ns
+
+
+def read_joined(
+    path: Path, enrichment: Path | None = None
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Rows of one Table-2 FIT export, joined with its enrichment on `event_id` when given.
+
+    The enrichment may share only `event_id` with the export and must cover exactly its
+    event ids, so the join can neither add, drop nor overwrite anything the exporter wrote.
+    Returns the usable rows and a count of the rows left out, by reason: a `CLOSED` session
+    has no session preset, a symbol outside the event model's pattern has no slice, and an
+    event the enrichment could not complete carries its reason in `enrichment_status`.
+    """
+    from tier0_sota.decision_quality_calibration import seal
+
+    paths = [_explicit_parquet(p) for p in (path, enrichment) if p is not None]
+    with ExitStack() as stack:
+        fds = [stack.enter_context(p.open("rb")) for p in paths]
+        db = stack.enter_context(
+            duckdb.connect(
+                ":memory:",
+                config={
+                    "threads": "1",
+                    "memory_limit": "1GB",
+                    "autoload_known_extensions": "false",
+                    "autoinstall_known_extensions": "false",
+                },
+            )
+        )
+        # Pin the inodes across the clock-only pass and the bounded outcome projection.
+        names = [f"/proc/self/fd/{fd.fileno()}" for fd in fds]
+        stamps = [_stable(fd) for fd in fds]
+
+        def describe(name: str) -> dict[str, str]:
+            rows = db.execute("DESCRIBE SELECT * FROM read_parquet(?)", [name]).fetchall()
+            return {column: typ for column, typ, *_ in rows}
+
+        schema = describe(names[0])
+        source = "read_parquet(?)"
+        if enrichment is not None:
+            added = describe(names[1])
+            if set(schema) & set(added) != {"event_id"} or "enrichment_status" not in added:
+                raise ValueError("enrichment may share only event_id with the Table-2 export")
+            source = "read_parquet(?) AS e JOIN read_parquet(?) AS x USING (event_id)"
+            counts = db.execute(
+                "SELECT (SELECT count(*) FROM read_parquet(?)),"
+                " (SELECT count(*) FROM read_parquet(?)),"
+                " (SELECT count(DISTINCT event_id) FROM read_parquet(?)),"
+                " (SELECT count(*) FROM read_parquet(?) AS e"
+                " JOIN read_parquet(?) AS x USING (event_id))",
+                [names[0], names[1], names[1], *names],
+            ).fetchone()
+            if counts is None or len(set(counts)) != 1:
+                raise ValueError("enrichment must cover exactly the export's event ids")
+            schema |= added
         expected = {
             "signal_bar_close_ns": "BIGINT",
             "label_end_ns": "BIGINT",
@@ -90,14 +131,12 @@ def read_events(path: Path) -> list[dict[str, Any]]:
             raise ValueError("invalid Table-2 FIT seal column types")
         clocks = [c for c in CLOCKS if c in schema] + list(SEAL_COLS)
         cursor = db.execute(
-            f"SELECT {', '.join(f'"{c}"' for c in clocks)} FROM read_parquet(?)",  # noqa: S608 - model-defined projection names
-            [filename],
+            f"SELECT {', '.join(f'"{c}"' for c in clocks)} FROM {source}",  # noqa: S608 - model-defined projection names
+            names,
         )
         count = 0
         while batch := cursor.fetchmany(BATCH):
             count += len(batch)
-            if count > MAX_ROWS:
-                raise ValueError("FIT input exceeds bounded decision budget")
             rows = [dict(zip(clocks, row, strict=True)) for row in batch]
             seal(rows)
             for row in rows:
@@ -117,32 +156,42 @@ def read_events(path: Path) -> list[dict[str, Any]]:
         ]
         if any(c not in schema for c in columns):
             raise ValueError("missing required Table-2 event columns")
-        if stamp != os.fstat(fd.fileno()):
-            # Compare stable state fields below; reads can change atime.
-            now = os.fstat(fd.fileno())
-            if (stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns) != (
-                now.st_size,
-                now.st_mtime_ns,
-                now.st_ctime_ns,
-            ):
-                raise ValueError("FIT input changed during clock scan")
+        if stamps != [_stable(fd) for fd in fds]:
+            raise ValueError("FIT input changed during clock scan")
+        status = '"enrichment_status"' if "enrichment_status" in schema else "'OK'"
+        reason = (
+            f"CASE WHEN \"session\" = 'CLOSED' THEN 'SESSION_CLOSED' "
+            f"WHEN NOT regexp_full_match(\"symbol\", '{SYMBOL_PATTERN}') THEN 'UNSUPPORTED_SYMBOL' "
+            f"WHEN {status} <> 'OK' THEN {status} END"
+        )
+        skipped = {
+            str(why): int(n)
+            for why, n in db.execute(
+                f"SELECT {reason} AS why, count(*) FROM {source} GROUP BY 1",  # noqa: S608 - fixed text
+                names,
+            ).fetchall()
+            if why is not None
+        }
+        kept = count - sum(skipped.values())
+        if kept > MAX_ROWS:
+            raise ValueError("FIT input exceeds bounded decision budget")
         cursor = db.execute(
-            f"SELECT {', '.join(f'"{c}"' for c in columns)} FROM read_parquet(?)",  # noqa: S608 - model-defined projection names
-            [filename],
+            f"SELECT {', '.join(f'"{c}"' for c in columns)} FROM {source} WHERE {reason} IS NULL",  # noqa: S608 - model-defined projection names
+            names,
         )
         out = []
         while batch := cursor.fetchmany(BATCH):
             out.extend(dict(zip(columns, row, strict=True)) for row in batch)
-            if len(out) > count:
+            if len(out) > kept:
                 raise ValueError("FIT export changed during projection")
-        now = os.fstat(fd.fileno())
-        if len(out) != count or (stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns) != (
-            now.st_size,
-            now.st_mtime_ns,
-            now.st_ctime_ns,
-        ):
+        if len(out) != kept or stamps != [_stable(fd) for fd in fds]:
             raise ValueError("FIT input changed during outcome projection")
-        return out
+        return out, skipped
+
+
+def read_events(path: Path) -> list[dict[str, Any]]:
+    """Rows of a plain Table-2 FIT export with no enrichment."""
+    return read_joined(path)[0]
 
 
 def synthetic_events(samples: int = 48) -> list[dict[str, Any]]:
@@ -171,9 +220,11 @@ def synthetic_events(samples: int = 48) -> list[dict[str, Any]]:
                         signal_bar_close_ns=ts,
                         label_end_ns=ts + 3 * MINUTE,
                         entry_price=100.0,
-                        natr_pit=0.02,
-                        hit_1r=i % 3 != 0,
-                        mfe_r=1.8,
+                        natr_daily_pit=0.02,
+                        hit_1r=None if kind == "REVERSAL" else i % 3 != 0,
+                        reversal_hit=i % 3 != 0 if kind == "REVERSAL" else None,
+                        mfe_r=None if kind == "REVERSAL" else 1.8,
+                        replay_mfe_r=1.8,
                         feature_asof_ns=ts,
                         trf_available_ns=trf,
                         trf_session="2026-09-29",
@@ -218,7 +269,12 @@ def synthetic_events(samples: int = 48) -> list[dict[str, Any]]:
     return rows
 
 
-def evidence(score: Scorecard, presets: Presets, receipt: dict[str, Any] | None) -> dict[str, Any]:
+def evidence(
+    score: Scorecard,
+    presets: Presets,
+    receipt: dict[str, Any] | None,
+    skipped: dict[str, int] | None = None,
+) -> dict[str, Any]:
     """Per-tier cells and situation presets; the per-symbol detail stays in the manifests."""
     calibrated = [p for p in presets.presets if p.status == "CALIBRATED_SHADOW"]
     return dict(
@@ -234,6 +290,7 @@ def evidence(score: Scorecard, presets: Presets, receipt: dict[str, Any] | None)
         n_trials_total=score.n_trials_total,
         receipt=receipt,
         decisions=sum(s.samples for s in score.slices),
+        rows_left_out_by_reason=skipped or {},
         symbol_slices=len(score.slices),
         symbol_slices_by_status=dict(Counter(s.metrics.status for s in score.slices)),
         symbol_presets=len(presets.presets),
@@ -252,6 +309,7 @@ def main() -> int:
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--synthetic-smoke", action="store_true")
     inputs.add_argument("--events-parquet", type=Path)
+    parser.add_argument("--enrichment-parquet", type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--n-trials-total", type=int, default=1)
     parser.add_argument("--receipt-json", type=Path)
@@ -275,8 +333,12 @@ def main() -> int:
         or any(dest.is_relative_to(p) or p.is_relative_to(dest) for p in protected)
     ):
         parser.error("use a dedicated directory under /tmp, outside scanner roots")
+    if args.synthetic_smoke:
+        rows, skipped = synthetic_events(), {}
+    else:
+        rows, skipped = read_joined(args.events_parquet, args.enrichment_parquet)
     manifests = build(
-        synthetic_events() if args.synthetic_smoke else read_events(args.events_parquet),
+        rows,
         source="SYNTHETIC" if args.synthetic_smoke else "TABLE2",
         n_trials_total=args.n_trials_total,
     )
@@ -293,9 +355,10 @@ def main() -> int:
         print(f"{name}: schema errors=0 SHA-256={digest}")
     if args.evidence_json is not None:
         receipt = json.loads(args.receipt_json.read_text()) if args.receipt_json else None
-        summary = evidence(manifests[0], manifests[1], receipt)
+        summary = evidence(manifests[0], manifests[1], receipt, skipped)
         args.evidence_json.write_text(json.dumps(summary, indent=1, sort_keys=True) + "\n")
         print(f"evidence: {args.evidence_json}")
+    print(f"rows used={len(rows)} left out={json.dumps(skipped, sort_keys=True)}")
     print(f"FIT cutoff={FIT_NS} holdout outcome reads=0 broker calls=0")
     return 0
 

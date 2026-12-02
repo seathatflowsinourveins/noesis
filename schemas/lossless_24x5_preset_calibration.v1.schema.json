@@ -2,40 +2,49 @@
   "$defs": {
     "CalibrationMetadata": {
       "additionalProperties": false,
+      "description": "Calibrated exit parameters of one preset. Shadow only; no code on main reads them.",
       "properties": {
         "fast_sell_trend_change_threshold": {
-          "$ref": "#/$defs/FastSell"
+          "$ref": "#/$defs/FastSell",
+          "description": "Fast-sell thresholds for the first non-noise trend change (R multiples and bars)."
         },
         "gain_protect_arm_r": {
+          "description": "Favorable move at which gain-protect arms, as an R multiple (1R = entry price x the Table-2 export's stop fraction). The live guard's profit lock is in percent and ratios, not R.",
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
           "title": "Gain Protect Arm R",
           "type": "string"
         },
         "gain_protect_lock_floor_r": {
+          "description": "Profit kept once armed, as an R multiple: 5th percentile of the deepest pullback after +1R. At least 0 and below gain_protect_arm_r.",
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
           "title": "Gain Protect Lock Floor R",
           "type": "string"
         },
         "min_trailing_evidence_q95": {
+          "description": "95th percentile, over the winners, of the largest pullback from the running favorable extreme on the way to the peak (fraction of price). min_trailing_pct is this value capped.",
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
           "title": "Min Trailing Evidence Q95",
           "type": "string"
         },
         "min_trailing_pct": {
+          "description": "Minimum trailing distance as a fraction of price (0.0100 = 1.00%): the smaller of min_trailing_evidence_q95 and the session risk cap, min(MAX_STOP_LOSS_PCT, session initial_max_loss_pct). It is keyed per session here. The live lane's guard takes one calibrated value per symbol with no session branch, then clamps it per session to at least two ticks and 1.5 x spread and at most that same cap, so the value the lane would use can differ from this one.",
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
           "title": "Min Trailing Pct",
           "type": "string"
         },
         "outside_hours_extended_hours": {
+          "description": "True outside RTH and false in RTH: whether the exit is an extended-hours order. The lane's supervised exit sets extended_hours only outside RTH.",
           "title": "Outside Hours Extended Hours",
           "type": "boolean"
         },
         "outside_hours_max_spread_bps": {
+          "description": "Largest quoted spread this preset accepts, in basis points; outside RTH never above the session collar. No exit-side gate on main reads it.",
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
           "title": "Outside Hours Max Spread Bps",
           "type": "string"
         },
         "spread_evidence": {
+          "description": "FIT_L1 when at least 8 decisions carry a quoted spread. NONE_TIER_OR_COLLAR_CEILING when none do: the spread bound is then the tier or collar ceiling, not a measurement.",
           "enum": [
             "FIT_L1",
             "NONE_TIER_OR_COLLAR_CEILING"
@@ -44,6 +53,7 @@
           "type": "string"
         },
         "winners": {
+          "description": "Decisions that reached +1R and supplied every calibration input (count).",
           "minimum": 8,
           "title": "Winners",
           "type": "integer"
@@ -65,19 +75,23 @@
     },
     "FastSell": {
       "additionalProperties": false,
+      "description": "Fast-sell thresholds for the first non-noise trend change, in R multiples and bars.\n\n1R is the entry price times the Table-2 export's stop fraction. The live guard's\nfast-sell and adverse cut are percent-of-price thresholds, not R.",
       "properties": {
         "adverse_cut_r": {
+          "description": "Adverse move from entry, before any profit lock, that a winner absorbed (R multiple, within (0, 1]).",
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
           "title": "Adverse Cut R",
           "type": "string"
         },
         "ema_vwap_break_bars": {
+          "description": "Consecutive 1-minute closes on the wrong side of both the 5-bar EMA and session VWAP that a winner absorbed, plus one (bar count).",
           "maximum": 60,
           "minimum": 1,
           "title": "Ema Vwap Break Bars",
           "type": "integer"
         },
         "trigger_r": {
+          "description": "Pullback from the favorable extreme, once armed, that a winner absorbed (R multiple, within (0, 1]).",
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
           "title": "Trigger R",
           "type": "string"
@@ -93,6 +107,7 @@
     },
     "Preset": {
       "additionalProperties": false,
+      "description": "Exit parameters of one symbol in one situation. Offline and shadow only.\n\nThe key is symbol, direction, session, liquidity cohort and daily-NATR bucket. The live\nlane's guard is keyed differently: it holds one calibrated `min_trailing_pct` per symbol\nwith no session branch and clamps it per session afterwards (at least two ticks and\n1.5 x spread; at most the smaller of `MAX_STOP_LOSS_PCT` and the session's\n`initial_max_loss_pct`). A per-session preset value and the value the lane would use can\ntherefore differ. No code on main reads a preset, and nothing here changes an order.",
       "properties": {
         "calibration_metadata": {
           "anyOf": [
@@ -102,9 +117,11 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Calibrated exit parameters; null when uncalibrated."
         },
         "direction": {
+          "description": "LONG or SHORT leg (part of the key).",
           "enum": [
             "LONG",
             "SHORT"
@@ -113,14 +130,17 @@
           "type": "string"
         },
         "last_evidence_ns": {
+          "description": "Latest label end among the decisions behind this preset, in UTC epoch nanoseconds. select_preset refuses evidence more than 7 days old.",
           "title": "Last Evidence Ns",
           "type": "integer"
         },
         "liq_cohort": {
+          "description": "20-day dollar-volume bucket of the Table-2 export: LT_10M, 10M_50M, 50M_200M, GE_200M or UNKNOWN (part of the key).",
           "title": "Liq Cohort",
           "type": "string"
         },
         "natr_bucket": {
+          "description": "Pooled trailing schedule of the engine by daily NATR: LOW at or below 0.015, MEDIUM at or below 0.030, HIGH above (fractions of price). Part of the key.",
           "enum": [
             "LOW",
             "MEDIUM",
@@ -132,15 +152,18 @@
         "promotion_eligible": {
           "const": false,
           "default": false,
+          "description": "Always false: shadow only.",
           "title": "Promotion Eligible",
           "type": "boolean"
         },
         "samples": {
+          "description": "Decisions behind this preset (count).",
           "minimum": 1,
           "title": "Samples",
           "type": "integer"
         },
         "session": {
+          "description": "24/5 session of the entry (part of the key). The live lane's calibrated minimum trail has no session key; see calibration_metadata.min_trailing_pct.",
           "enum": [
             "PRE_MARKET",
             "RTH",
@@ -158,9 +181,11 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Arguments for staging one unconfirmed one-share ticket; null when uncalibrated."
         },
         "status": {
+          "description": "CALIBRATED_SHADOW when at least 8 winners carry every calibration input and the bounds hold; otherwise uncalibrated, with no parameters.",
           "enum": [
             "CALIBRATED_SHADOW",
             "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"
@@ -169,6 +194,7 @@
           "type": "string"
         },
         "symbol": {
+          "description": "Ticker symbol (part of the preset key).",
           "title": "Symbol",
           "type": "string"
         }
@@ -201,9 +227,11 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Calibrated exit parameters; null unless the status is CALIBRATED_SHADOW."
         },
         "direction": {
+          "description": "LONG or SHORT leg.",
           "enum": [
             "LONG",
             "SHORT"
@@ -212,6 +240,7 @@
           "type": "string"
         },
         "natr_bucket": {
+          "description": "Pooled trailing schedule of the engine by daily NATR: LOW at or below 0.015, MEDIUM at or below 0.030, HIGH above (fractions of price).",
           "enum": [
             "LOW",
             "MEDIUM",
@@ -223,10 +252,12 @@
         "promotion_eligible": {
           "const": false,
           "default": false,
+          "description": "Always false: shadow only.",
           "title": "Promotion Eligible",
           "type": "boolean"
         },
         "quality_tier": {
+          "description": "ADR-0039 liquidity and quality tier of the pooled symbols.",
           "enum": [
             "TIER_1_MEGA_FLAGSHIP_LIQUID",
             "TIER_2_MID_INSTITUTIONAL_LIQUID",
@@ -236,11 +267,13 @@
           "type": "string"
         },
         "samples": {
+          "description": "Decisions in this situation (count).",
           "minimum": 0,
           "title": "Samples",
           "type": "integer"
         },
         "session": {
+          "description": "24/5 session of the entry.",
           "enum": [
             "PRE_MARKET",
             "RTH",
@@ -251,6 +284,7 @@
           "type": "string"
         },
         "status": {
+          "description": "CALIBRATED_SHADOW when at least 8 winners carry every calibration input and the bounds hold. NOT_VALIDATED_NO_PREWALL_BARS when the pre-wall lake has no bars in this session at all (OVERNIGHT): nothing about it is validated on real data.",
           "enum": [
             "CALIBRATED_SHADOW",
             "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
@@ -275,15 +309,18 @@
     },
     "StageKwargs": {
       "additionalProperties": false,
+      "description": "Arguments for staging one unconfirmed ticket. Shadow only.",
       "properties": {
         "live_intake": {
           "const": false,
           "default": false,
+          "description": "Always false: nothing in this file is taken in by a live lane.",
           "title": "Live Intake",
           "type": "boolean"
         },
         "preset": {
-          "$ref": "#/$defs/StagePreset"
+          "$ref": "#/$defs/StagePreset",
+          "description": "The staged one-share ticket."
         }
       },
       "required": [
@@ -295,35 +332,42 @@
     },
     "StagePreset": {
       "additionalProperties": false,
+      "description": "One unconfirmed one-share ticket in the shape `stage_semi_auto_order_preset` takes.\n\nShadow only. No code on main reads it and it changes no order today.",
       "properties": {
         "auto_reentry": {
           "const": false,
           "default": false,
+          "description": "Always false: the ticket never re-enters automatically.",
           "title": "Auto Reentry",
           "type": "boolean"
         },
         "auto_reverse": {
           "const": false,
           "default": false,
+          "description": "Always false: the ticket never reverses automatically.",
           "title": "Auto Reverse",
           "type": "boolean"
         },
         "entry_price": {
+          "description": "Entry price of the latest decision behind the preset, in dollars per share.",
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
           "title": "Entry Price",
           "type": "string"
         },
         "limit_collar_bps": {
+          "description": "Width of the outside-RTH exit limit collar in basis points (35 = 0.35% of price), copied from the engine session profile; 0 in RTH. The live lane's counterpart, limit_collar_pct, is a fraction (0.0035).",
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
           "title": "Limit Collar Bps",
           "type": "string"
         },
         "natr_pct": {
+          "description": "Daily NATR as a fraction of price (0.02 = 2%): mean true range over close of the prior 14 sessions. Not the Table-2 export's 1-minute natr_pit.",
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
           "title": "Natr Pct",
           "type": "string"
         },
         "order_type": {
+          "description": "Protective order mode of the engine session profile, copied unchanged. STOP_MARKET in RTH. Outside RTH the value STOP_LIMIT stands for a supervised in-memory stop whose exit is a collared DAY limit order with extended_hours set, sent when the stop triggers. It is never a stop-limit order resting at the broker: outside RTH the broker fills only extended-hours DAY or GTC limit orders.",
           "enum": [
             "STOP_MARKET",
             "STOP_LIMIT"
@@ -334,10 +378,12 @@
         "qty": {
           "const": 1,
           "default": 1,
+          "description": "Share count. Always 1.",
           "title": "Qty",
           "type": "integer"
         },
         "session": {
+          "description": "24/5 session the ticket is for.",
           "enum": [
             "PRE_MARKET",
             "RTH",
@@ -348,6 +394,7 @@
           "type": "string"
         },
         "side": {
+          "description": "LONG or SHORT leg of the ticket.",
           "enum": [
             "LONG",
             "SHORT"
@@ -356,11 +403,13 @@
           "type": "string"
         },
         "spread_bps": {
+          "description": "Quoted spread assumed for the ticket, in basis points.",
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
           "title": "Spread Bps",
           "type": "string"
         },
         "symbol": {
+          "description": "Ticker symbol.",
           "title": "Symbol",
           "type": "string"
         }
@@ -385,26 +434,31 @@
   "$id": "https://noesis.invalid/schemas/lossless_24x5_preset_calibration.v1.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
+  "description": "Offline, shadow-only 24/5 exit presets calibrated on pre-wall FIT decisions.\n\nNo code on main reads `tier0.lossless-24x5-preset-calibration.v1`. `promotion_eligible`\nand every `live_intake` are false, and nothing here changes an order today.",
   "properties": {
     "broker_calls": {
       "const": 0,
       "default": 0,
+      "description": "Broker or live-service calls made to build this file (count). Always 0.",
       "title": "Broker Calls",
       "type": "integer"
     },
     "fit_cutoff_ns": {
       "const": 1790899200000000000,
       "default": 1790899200000000000,
+      "description": "FIT cutoff, 2026-10-01 20:00 America/New_York, in UTC epoch nanoseconds.",
       "title": "Fit Cutoff Ns",
       "type": "integer"
     },
     "holdout_outcome_reads": {
       "const": 0,
       "default": 0,
+      "description": "Outcome rows read from after the FIT cutoff (count). Always 0.",
       "title": "Holdout Outcome Reads",
       "type": "integer"
     },
     "presets": {
+      "description": "Per-symbol presets, one per symbol, direction, session, liquidity cohort and daily-NATR bucket.",
       "items": {
         "$ref": "#/$defs/Preset"
       },
@@ -414,16 +468,19 @@
     "promotion_eligible": {
       "const": false,
       "default": false,
+      "description": "Always false. This file is offline, shadow-only evidence; it promotes nothing to a live lane and no code on main reads it.",
       "title": "Promotion Eligible",
       "type": "boolean"
     },
     "schema_version": {
       "const": "tier0.lossless-24x5-preset-calibration.v1",
       "default": "tier0.lossless-24x5-preset-calibration.v1",
+      "description": "Contract name of this file.",
       "title": "Schema Version",
       "type": "string"
     },
     "situations": {
+      "description": "Per-situation presets pooled over the symbols of a quality tier, one per tier, direction, session and daily-NATR bucket, including the cells with no evidence.",
       "items": {
         "$ref": "#/$defs/SituationPreset"
       },
@@ -431,6 +488,7 @@
       "type": "array"
     },
     "source": {
+      "description": "TABLE2 for events of the Table-2 playback export; SYNTHETIC for fixture events, which select_preset never serves.",
       "enum": [
         "TABLE2",
         "SYNTHETIC"
@@ -441,12 +499,14 @@
     "wall_date": {
       "const": "2026-10-15",
       "default": "2026-10-15",
+      "description": "Pre-wall data wall, an ISO date in America/New_York. Nothing stamped after it is read.",
       "title": "Wall Date",
       "type": "string"
     },
     "window": {
       "const": "FIT",
       "default": "FIT",
+      "description": "Evidence window. Always FIT: every decision and label is at or before the FIT cutoff.",
       "title": "Window",
       "type": "string"
     }
