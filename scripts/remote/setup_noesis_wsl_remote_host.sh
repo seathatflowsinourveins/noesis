@@ -1078,24 +1078,21 @@ except json.JSONDecodeError:
 if not isinstance(doc, dict) or doc.get("ok") is not True:
     sys.exit(1)
 
-res = doc.get("result")
-if res is not None:
-    if not isinstance(res, dict):
-        sys.exit(1)
-    if "runtime" in res:
-        runtime = res["runtime"]
-        if not isinstance(runtime, dict):
-            sys.exit(1)
-        if runtime.get("state") != "ready":
-            sys.exit(1)
-        if "reachable" in runtime and runtime["reachable"] is not True:
-            sys.exit(1)
-    if "graph" in res:
-        graph = res["graph"]
-        if not isinstance(graph, dict):
-            sys.exit(1)
-        if graph.get("state") != "ready":
-            sys.exit(1)
+result = doc.get("result")
+if not isinstance(result, dict):
+    sys.exit(1)
+
+runtime = result.get("runtime")
+if not isinstance(runtime, dict):
+    sys.exit(1)
+if runtime.get("state") != "ready" or runtime.get("reachable") is not True:
+    sys.exit(1)
+
+graph = result.get("graph")
+if not isinstance(graph, dict):
+    sys.exit(1)
+if graph.get("state") != "ready":
+    sys.exit(1)
 
 sys.exit(0)
 PY

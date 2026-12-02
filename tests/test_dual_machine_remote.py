@@ -802,7 +802,14 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
     status_payload = json.dumps(
         {
             "ok": True,
-            "result": {"runtime": {"state": "ready", "capabilities": ["browser.headless.v1"]}},
+            "result": {
+                "runtime": {
+                    "state": "ready",
+                    "reachable": True,
+                    "capabilities": ["browser.headless.v1"],
+                },
+                "graph": {"state": "ready"},
+            },
         }
     )
     fake_orca = fake_home / ".local" / "opt" / "orca-server" / "bin" / "orca-ide"
@@ -1624,7 +1631,10 @@ exit 0
         status_case_body = (
             status_script_override
             if status_script_override is not None
-            else 'echo \'{"ok":true,"result":{"runtime":{"state":"ready"}}}\'\n    exit 0'
+            else (
+                'echo \'{"ok":true,"result":{"runtime":{"state":"ready","reachable":true},'
+                '"graph":{"state":"ready"}}}\'\n    exit 0'
+            )
         )
         project_setups_case_body = (
             project_setups_script_override
@@ -2768,6 +2778,55 @@ exit 0
     assert r_ready_stuck.returncode == 2
     assert "FAIL-CLOSED" in r_ready_stuck.stderr
     assert "REMOTE HOST READY" not in r_ready_stuck.stdout
+
+    # [Codex R1 P1]: Incomplete status shapes must NEVER pass readiness even when
+    # `project setups` returns healthy ok=true; each must exhaust retries and fail closed (exit 2).
+    incomplete_status_cases: tuple[tuple[str, dict[str, object]], ...] = (
+        ("ok-only", {"ok": True}),
+        ("empty-result", {"ok": True, "result": {}}),
+        (
+            "missing-reachable",
+            {"ok": True, "result": {"runtime": {"state": "ready"}, "graph": {"state": "ready"}}},
+        ),
+        (
+            "missing-runtime-state",
+            {"ok": True, "result": {"runtime": {"reachable": True}, "graph": {"state": "ready"}}},
+        ),
+        (
+            "missing-graph",
+            {"ok": True, "result": {"runtime": {"state": "ready", "reachable": True}}},
+        ),
+    )
+    for inc_label, inc_payload in incomplete_status_cases:
+        inc_json = json.dumps(inc_payload, separators=(",", ":"))
+        c_inc = _build_env(
+            tmp_path / f"item57-bug2-incomplete-{inc_label}",
+            status_script_override=f"echo '{inc_json}'; exit 0",
+            extra_env={"NOESIS_ORCA_READY_WAIT_SECS": "2"},
+        )
+        _create_db(
+            c_inc["db_path"],
+            {
+                "workspaceDir": os.path.realpath(c_inc["ws_dir"]),
+                "agentPermissionDefault": "full-access",
+            },
+        )
+        r_inc = subprocess.run(
+            [bash, str(WSL_SETUP_SH)],
+            env=c_inc["env"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_inc.returncode == 2, f"{inc_label}: rc={r_inc.returncode} stderr={r_inc.stderr}"
+        assert "FAIL-CLOSED" in r_inc.stderr, inc_label
+        assert "REMOTE HOST READY" not in r_inc.stdout, inc_label
+        inc_status_calls = [
+            row
+            for row in c_inc["orca_calls_log"].read_text(encoding="utf-8").splitlines()
+            if row.startswith("status|")
+        ]
+        assert len(inc_status_calls) == 2, (inc_label, inc_status_calls)
 
     # --- [Item #57 Cutover Bug #3]: Idempotent canonical local repo registration before setup
     # sync with strict --environment local & peer isolation ---
