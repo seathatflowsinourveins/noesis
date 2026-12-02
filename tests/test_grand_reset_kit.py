@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import http.server
 import importlib.util
 import json
 import os
@@ -9,8 +11,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import tomllib
 import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, cast
 
@@ -1565,12 +1569,12 @@ def test_orca_account_failover_wsl2_safety_and_error_redaction(
     with pytest.raises(RuntimeError) as exc_info:
         failover._run_orca_json(["account", "list"])
     err_msg = str(exc_info.value)
+    assert err_msg == "orca_cli_failed exit_code=1"
     assert "my_secret_xyz" not in err_msg
     assert "bob.jones@example.com" not in err_msg
-    assert "bo***@example.com" in err_msg
-    assert "[REDACTED]" in err_msg
+    assert "bo***@example.com" not in err_msg
 
-    # Structured JSON error responses must emit only allowlisted metadata + exit code.
+    # Structured JSON error responses must emit only safe machine codes + exit_code (no message).
     json_not_ok = json.dumps(
         {
             "ok": False,
@@ -1591,10 +1595,10 @@ def test_orca_account_failover_wsl2_safety_and_error_redaction(
     with pytest.raises(RuntimeError) as json_exc:
         failover._run_orca_json(["account", "list"])
     json_err_msg = str(json_exc.value)
-    assert "exit=0" in json_err_msg
+    assert "exit_code=0" in json_err_msg
     assert "error=rate_limited" in json_err_msg
     assert "code=429" in json_err_msg
-    assert "ca***@example.com" in json_err_msg
+    assert "ca***@example.com" not in json_err_msg
     assert "carol.test@example.com" not in json_err_msg
     assert quoted_tok not in json_err_msg
     assert "SENSITIVE_EXTRA_BLOB_42" not in json_err_msg
@@ -4150,7 +4154,9 @@ class _FakeOmniRouteHttpResponse:
         self._body = body
         self.status = status
 
-    def read(self) -> bytes:
+    def read(self, amt: int = -1) -> bytes:
+        if amt is not None and amt >= 0:
+            return self._body[:amt]
         return self._body
 
     def __enter__(self) -> _FakeOmniRouteHttpResponse:
@@ -4694,9 +4700,8 @@ def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playgroun
     monkeypatch.setattr(failover.urllib.request, "urlopen", _err_urlopen)
     res_err = failover.probe_omniroute_health("http://127.0.0.1:20128")
     assert res_err["reachable"] is False
-    assert res_err["error"] is not None
+    assert res_err["error"] == "connection_failed"
     assert fake_secret not in res_err["error"]
-    assert "[REDACTED]" in res_err["error"]
 
 
 def test_select_sota_route_for_task_tier_quality_guards_and_fail_closed() -> None:
@@ -4730,12 +4735,22 @@ def test_select_sota_route_for_task_tier_quality_guards_and_fail_closed() -> Non
         for route in all_routes:
             assert all(pg not in route for pg in forbidden_playground)
 
-    copy_a = failover.select_sota_route_for_task_tier("  Trading-Engine  ")
+    copy_a = failover.select_sota_route_for_task_tier("trading-engine")
     copy_a["fallback_routes"].append("mutated")
     copy_b = failover.select_sota_route_for_task_tier("trading-engine")
     assert "mutated" not in copy_b["fallback_routes"]
 
-    for bad_tier in ("", "   ", "free-playground", "unknown-tier", "aihorde"):
+    for bad_tier in (
+        "",
+        "   ",
+        "Trading-Engine",
+        "TRADING-ENGINE",
+        "  trading-engine  ",
+        "trading-engine ",
+        "free-playground",
+        "unknown-tier",
+        "aihorde",
+    ):
         with pytest.raises(ValueError):
             failover.select_sota_route_for_task_tier(bad_tier)
     with pytest.raises(ValueError):
@@ -4841,3 +4856,1076 @@ def test_cli_pre_reset_apply_and_human_summary_telemetry(
     assert parsed["strategy"] == "lowest-usage"
     assert parsed["agents"]["codex"]["needs_switch"] is False
     assert parsed["pinned_workers_affected_agents"] == []
+
+
+def _start_loopback_http_server(
+    handler_cls: type[http.server.BaseHTTPRequestHandler],
+) -> tuple[http.server.ThreadingHTTPServer, str, threading.Thread]:
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return (server, f"http://127.0.0.1:{port}", thread)
+
+
+def test_p1_1_finite_bounded_usage_and_monthly_bucket_saturation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    now_ms = 1_800_000_000_000
+    soon_ms = now_ms + 3_600_000
+    bad_usages: list[tuple[str, dict[str, Any]]] = [
+        ("neg", {"status": "ok", "weekly": {"usedPercent": -1.0, "resetsAt": soon_ms}}),
+        ("over100", {"status": "ok", "weekly": {"usedPercent": 100.5, "resetsAt": soon_ms}}),
+        ("nan", {"status": "ok", "weekly": {"usedPercent": float("nan"), "resetsAt": soon_ms}}),
+        ("pinf", {"status": "ok", "weekly": {"usedPercent": float("inf"), "resetsAt": soon_ms}}),
+        ("ninf", {"status": "ok", "weekly": {"usedPercent": float("-inf"), "resetsAt": soon_ms}}),
+        ("bool_t", {"status": "ok", "weekly": {"usedPercent": True, "resetsAt": soon_ms}}),
+        ("bool_f", {"status": "ok", "weekly": {"usedPercent": False, "resetsAt": soon_ms}}),
+        ("str", {"status": "ok", "weekly": {"usedPercent": "15", "resetsAt": soon_ms}}),
+        ("none", {"status": "ok", "weekly": {"usedPercent": None, "resetsAt": soon_ms}}),
+        ("absent_pct", {"status": "ok", "weekly": {"resetsAt": soon_ms}}),
+        ("empty_rl", {"status": "ok"}),
+        (
+            "mixed_nan_bucket",
+            {
+                "status": "ok",
+                "weekly": {"usedPercent": 10, "resetsAt": soon_ms},
+                "session": {"usedPercent": float("nan")},
+            },
+        ),
+    ]
+
+    for case_name, bad_rl in bad_usages:
+        payload = {
+            "ok": True,
+            "result": {
+                "codex": {
+                    "activeAccountId": "acc-active",
+                    "accounts": [
+                        {"id": "acc-active", "email": "act@example.com", "providerAccountId": "p1"},
+                        {"id": "acc-bad", "email": "bad@example.com", "providerAccountId": "p2"},
+                    ],
+                },
+                "rateLimits": {
+                    "codex": {
+                        "status": "ok",
+                        "weekly": {"usedPercent": 90, "resetsAt": now_ms + 86_400_000},
+                    },
+                    "inactiveCodexAccounts": [{"accountId": "acc-bad", "rateLimits": bad_rl}],
+                },
+            },
+        }
+        dec = failover.evaluate_agent_failover(payload, "codex", now_ms=now_ms)
+        assert dec["healthy_alternates_count"] == 0, f"case {case_name} marked healthy"
+        assert dec["recommended_target"] is None, f"case {case_name} selected invalid alt"
+
+        # Under proactive drain with healthy active, invalid alternate must never trigger select.
+        payload["result"]["rateLimits"]["codex"]["weekly"]["usedPercent"] = 10
+        dec_drain = failover.evaluate_agent_failover(payload, "codex", now_ms=now_ms)
+        assert dec_drain["needs_switch"] is False, f"case {case_name} triggered proactive drain"
+        assert dec_drain["recommended_target"] is None
+
+    # Verify apply=True does NOT invoke account select when only alternate has NaN usage.
+    select_calls: list[list[str]] = []
+    nan_payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-active",
+                "accounts": [
+                    {"id": "acc-active", "email": "act@example.com", "providerAccountId": "p1"},
+                    {"id": "acc-nan", "email": "nan@example.com", "providerAccountId": "p2"},
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "weekly": {"usedPercent": 10, "resetsAt": now_ms + 86_400_000},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "acc-nan",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": float("nan"), "resetsAt": soon_ms},
+                        },
+                    }
+                ],
+            },
+        },
+    }
+
+    def _fake_orca(args: list[str]) -> dict[str, Any]:
+        if args == ["account", "list"]:
+            return nan_payload
+        select_calls.append(list(args))
+        return {"ok": True}
+
+    monkeypatch.setattr(failover, "_run_orca_json", _fake_orca)
+    rep = failover.run_failover_check(
+        agents=["codex"],
+        apply=True,
+        probe_omniroute=False,
+        now_ms=now_ms,
+    )
+    assert select_calls == []
+    assert rep["agents"]["codex"]["switched"] is False
+
+    # Monthly-only 100% bucket MUST count toward saturation (both active and alternate).
+    monthly_payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-monthly-full",
+                "accounts": [
+                    {
+                        "id": "acc-monthly-full",
+                        "email": "m1@example.com",
+                        "providerAccountId": "m1",
+                    },
+                    {
+                        "id": "acc-monthly-alt-full",
+                        "email": "m2@example.com",
+                        "providerAccountId": "m2",
+                    },
+                    {
+                        "id": "acc-monthly-ok",
+                        "email": "m3@example.com",
+                        "providerAccountId": "m3",
+                    },
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "monthly": {"usedPercent": 100, "resetsAt": soon_ms},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "acc-monthly-alt-full",
+                        "rateLimits": {
+                            "status": "ok",
+                            "monthly": {"usedPercent": 100, "resetsAt": now_ms + 600_000},
+                        },
+                    },
+                    {
+                        "accountId": "acc-monthly-ok",
+                        "rateLimits": {
+                            "status": "ok",
+                            "monthly": {"usedPercent": 20, "resetsAt": now_ms + 7_200_000},
+                        },
+                    },
+                ],
+            },
+        },
+    }
+    dec_monthly = failover.evaluate_agent_failover(monthly_payload, "codex", now_ms=now_ms)
+    assert dec_monthly["needs_switch"] is True
+    assert dec_monthly["switch_reason"] == "watermark_threshold"
+    assert dec_monthly["active_monthly_used_pct"] == 100.0
+    assert dec_monthly["healthy_alternates_count"] == 1
+    assert dec_monthly["recommended_target"] == "acc-monthly-ok"
+
+
+def test_p1_2_single_clock_future_reset_windows_and_snapshot_staleness() -> None:
+    from scripts import orca_account_failover as failover
+
+    now_ms = 1_800_000_000_000
+    yesterday_ms = now_ms - 86_400_000
+    soon_future_ms = now_ms + 7_200_000
+    later_future_ms = now_ms + 86_400_000
+    thirty_days_ago_ms = now_ms - 30 * 86_400_000
+    fresh_ms = now_ms - 300_000
+
+    # Expired past reset MUST NEVER beat a trustworthy future reset window.
+    payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-later",
+                "accounts": [
+                    {"id": "acc-later", "email": "later@example.com", "providerAccountId": "p1"},
+                    {"id": "acc-past", "email": "past@example.com", "providerAccountId": "p2"},
+                    {"id": "acc-soon", "email": "soon@example.com", "providerAccountId": "p3"},
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "updatedAt": fresh_ms,
+                    "weekly": {"usedPercent": 10, "resetsAt": later_future_ms},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "acc-past",
+                        "rateLimits": {
+                            "status": "ok",
+                            "updatedAt": fresh_ms,
+                            "weekly": {"usedPercent": 5, "resetsAt": yesterday_ms},
+                        },
+                    },
+                    {
+                        "accountId": "acc-soon",
+                        "rateLimits": {
+                            "status": "ok",
+                            "updatedAt": fresh_ms,
+                            "weekly": {"usedPercent": 40, "resetsAt": soon_future_ms},
+                        },
+                    },
+                ],
+            },
+        },
+    }
+    dec = failover.evaluate_agent_failover(payload, "codex", now_ms=now_ms)
+    assert dec["evaluated_at_ms"] == now_ms
+    assert dec["needs_switch"] is True
+    assert dec["switch_reason"] == "pre_reset_drain"
+    assert dec["recommended_target"] == "acc-soon"
+
+    # If the only alternate has an expired reset window, proactive drain MUST NOT trigger.
+    payload["result"]["codex"]["accounts"] = [
+        acc for acc in payload["result"]["codex"]["accounts"] if acc["id"] != "acc-soon"
+    ]
+    dec_past_only = failover.evaluate_agent_failover(payload, "codex", now_ms=now_ms)
+    assert dec_past_only["needs_switch"] is False
+    assert dec_past_only["recommended_target"] is None
+    assert dec_past_only["needs_refresh"] is True
+
+    # 30-day-old stale updatedAt on alternate marks it stale/ineligible and needing refresh.
+    stale_alt_payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-active",
+                "accounts": [
+                    {"id": "acc-active", "email": "act@example.com", "providerAccountId": "p1"},
+                    {"id": "acc-stale", "email": "stale@example.com", "providerAccountId": "p2"},
+                    {"id": "acc-bad-ts", "email": "badts@example.com", "providerAccountId": "p3"},
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "updatedAt": fresh_ms,
+                    "weekly": {"usedPercent": 90, "resetsAt": later_future_ms},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "acc-stale",
+                        "rateLimits": {
+                            "status": "ok",
+                            "updatedAt": thirty_days_ago_ms,
+                            "weekly": {"usedPercent": 5, "resetsAt": soon_future_ms},
+                        },
+                    },
+                    {
+                        "accountId": "acc-bad-ts",
+                        "rateLimits": {
+                            "status": "ok",
+                            "updatedAt": float("nan"),
+                            "weekly": {"usedPercent": 5, "resetsAt": soon_future_ms},
+                        },
+                    },
+                ],
+            },
+        },
+    }
+    dec_stale = failover.evaluate_agent_failover(stale_alt_payload, "codex", now_ms=now_ms)
+    assert dec_stale["healthy_alternates_count"] == 0
+    assert dec_stale["recommended_target"] is None
+    assert dec_stale["needs_refresh"] is True
+    assert dec_stale["stale_snapshots_count"] == 2
+
+    # 30-day-old stale active snapshot withholds watermark mutation until refreshed.
+    stale_active_payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-active",
+                "accounts": [
+                    {"id": "acc-active", "email": "act@example.com", "providerAccountId": "p1"},
+                    {"id": "acc-fresh", "email": "fresh@example.com", "providerAccountId": "p2"},
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "updatedAt": thirty_days_ago_ms,
+                    "weekly": {"usedPercent": 92, "resetsAt": later_future_ms},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "acc-fresh",
+                        "rateLimits": {
+                            "status": "ok",
+                            "updatedAt": fresh_ms,
+                            "weekly": {"usedPercent": 10, "resetsAt": soon_future_ms},
+                        },
+                    }
+                ],
+            },
+        },
+    }
+    dec_stale_act = failover.evaluate_agent_failover(stale_active_payload, "codex", now_ms=now_ms)
+    assert dec_stale_act["needs_refresh"] is True
+    assert dec_stale_act["needs_switch"] is False
+    assert dec_stale_act["recommended_target"] is None
+
+
+def test_p1_3_reconcile_account_and_rate_limit_health_and_delegated_refresh() -> None:
+    from scripts import orca_account_failover as failover
+
+    now_ms = 1_800_000_000_000
+    soon_ms = now_ms + 3_600_000
+
+    # Contradictory alternates (status="ok" + failureKind / error / needs_reauth / bad authStatus)
+    # MUST all be rejected in favor of the genuinely healthy alternate.
+    contradictory_payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-active",
+                "accounts": [
+                    {"id": "acc-active", "email": "act@example.com", "providerAccountId": "p0"},
+                    {"id": "alt-fk", "email": "fk@example.com", "providerAccountId": "p1"},
+                    {"id": "alt-err", "email": "err@example.com", "providerAccountId": "p2"},
+                    {
+                        "id": "alt-reauth",
+                        "email": "reauth@example.com",
+                        "providerAccountId": "p3",
+                        "needs_reauth": True,
+                    },
+                    {
+                        "id": "alt-auth-status",
+                        "email": "authst@example.com",
+                        "providerAccountId": "p4",
+                        "authStatus": "expired",
+                    },
+                    {
+                        "id": "alt-delegated",
+                        "email": "del@example.com",
+                        "providerAccountId": "p5",
+                    },
+                    {"id": "alt-clean", "email": "clean@example.com", "providerAccountId": "p6"},
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "error",
+                    "usageMetadata": {"failureKind": "delegated-refresh-required"},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "alt-fk",
+                        "rateLimits": {
+                            "status": "ok",
+                            "usageMetadata": {"failureKind": "stale-token"},
+                            "weekly": {"usedPercent": 1, "resetsAt": soon_ms},
+                        },
+                    },
+                    {
+                        "accountId": "alt-err",
+                        "rateLimits": {
+                            "status": "ok",
+                            "error": "token verification failed",
+                            "weekly": {"usedPercent": 1, "resetsAt": soon_ms},
+                        },
+                    },
+                    {
+                        "accountId": "alt-reauth",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": 1, "resetsAt": soon_ms},
+                        },
+                    },
+                    {
+                        "accountId": "alt-auth-status",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": 1, "resetsAt": soon_ms},
+                        },
+                    },
+                    {
+                        "accountId": "alt-delegated",
+                        "rateLimits": {
+                            "status": "error",
+                            "usageMetadata": {"failureKind": "delegated-refresh-required"},
+                        },
+                    },
+                    {
+                        "accountId": "alt-clean",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": 22, "resetsAt": now_ms + 7_200_000},
+                        },
+                    },
+                ],
+            },
+        },
+    }
+    dec = failover.evaluate_agent_failover(contradictory_payload, "codex", now_ms=now_ms)
+    assert dec["needs_switch"] is True
+    assert dec["switch_reason"] == "delegated_refresh_required"
+    assert dec["recommended_target"] == "alt-clean"
+    assert dec["healthy_alternates_count"] == 1
+
+    stale_by_id = {entry["account_id"]: entry for entry in dec["stale_accounts"]}
+    assert "acc-active" in stale_by_id
+    assert stale_by_id["acc-active"]["failure_kind"] == "delegated-refresh-required"
+    assert stale_by_id["acc-active"]["recovery_action"] == "codex_cli_refresh_or_reauth"
+    assert "alt-fk" in stale_by_id
+    assert "alt-reauth" in stale_by_id
+    assert "alt-auth-status" in stale_by_id
+    assert "alt-delegated" in stale_by_id
+    assert "alt-clean" not in stale_by_id
+
+
+def test_p1_4_loopback_probe_refuses_redirects_and_disables_env_proxies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    # Verify opener explicitly disables proxies (no active ProxyHandler) and installs
+    # _NoRedirectHandler.
+    opener = failover._build_omniroute_opener()
+    opener_handlers: list[Any] = list(getattr(opener, "handlers", []))
+    proxy_handlers = [h for h in opener_handlers if isinstance(h, urllib.request.ProxyHandler)]
+    assert all(h.proxies == {} for h in proxy_handlers)
+    assert not any(getattr(h, "proxies", None) for h in opener_handlers)
+    redirect_handlers = [
+        h for h in opener_handlers if isinstance(h, urllib.request.HTTPRedirectHandler)
+    ]
+    assert len(redirect_handlers) == 1
+    assert isinstance(redirect_handlers[0], failover._NoRedirectHandler)
+
+    def _make_redirect_handler(
+        status_code: int, req_log: list[str]
+    ) -> type[http.server.BaseHTTPRequestHandler]:
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                req_log.append(self.path)
+                self.send_response(status_code)
+                self.send_header("Location", "http://192.0.2.1/off-loopback-canary")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return None
+
+        return _RedirectHandler
+
+    # Real loopback server returning 301/302/303/307/308 with off-loopback Location.
+    for redirect_code in (301, 302, 303, 307, 308):
+        seen_requests: list[str] = []
+        srv, base_url, thread = _start_loopback_http_server(
+            _make_redirect_handler(redirect_code, seen_requests)
+        )
+        try:
+            res = failover.probe_omniroute_health(base_url, timeout_s=2.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2.0)
+
+        assert len(seen_requests) == 1, f"status {redirect_code} followed redirect"
+        assert res["reachable"] is True
+        assert res["healthy"] is False
+        assert res["http_status"] == redirect_code
+        assert res["error"] == "redirect_refused"
+        serialized = json.dumps(res)
+        assert "192.0.2.1" not in serialized
+        assert "off-loopback-canary" not in serialized
+
+    # Verify env proxies (HTTP_PROXY/http_proxy/ALL_PROXY) are ignored on real loopback probe.
+    ok_payload = json.dumps(
+        {
+            "object": "list",
+            "data": [
+                {"id": "auto/best-coding", "owned_by": "combo"},
+                {"id": "anthropic/claude-opus", "owned_by": "anthropic"},
+            ],
+        }
+    ).encode("utf-8")
+
+    class _OkHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(ok_payload)))
+            self.end_headers()
+            self.wfile.write(ok_payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    srv_ok, base_ok, thread_ok = _start_loopback_http_server(_OkHandler)
+    try:
+        res_ok = failover.probe_omniroute_health(base_ok, timeout_s=2.0)
+    finally:
+        srv_ok.shutdown()
+        srv_ok.server_close()
+        thread_ok.join(timeout=2.0)
+
+    assert res_ok["reachable"] is True
+    assert res_ok["healthy"] is True
+    assert res_ok["http_status"] == 200
+
+
+def test_p1_5_refused_url_components_and_zero_raw_url_echo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    def _forbid_open(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("network I/O must not occur for refused URLs")
+
+    monkeypatch.setattr(failover.urllib.request, "urlopen", _forbid_open)
+    monkeypatch.setattr(failover, "_omniroute_open", _forbid_open)
+
+    canary_user = "_".join(["usr", "canary", "9911"])
+    canary_cred_val = "_".join(["val", "canary", "8822"])
+    canary_q = "_".join(["q", "canary", "7733"])
+    canary_frag = "_".join(["frag", "canary", "6644"])
+    refused_cases = [
+        (f"http://{canary_user}:{canary_cred_val}@127.0.0.1:20128", "refused_url_components"),
+        (f"http://127.0.0.1:20128?api_key={canary_q}", "refused_url_components"),
+        (f"http://127.0.0.1:20128#{canary_frag}", "refused_url_components"),
+        (f"http://127.0.0.1:20128/secret/{canary_q}", "refused_url_components"),
+        (f"https://evil.example:20128?k={canary_q}", "refused_url_components"),
+        ("https://remote-secret-host.example:20128", "non_loopback_base_url_refused"),
+        ("file:///etc/passwd", "non_loopback_base_url_refused"),
+    ]
+    for raw_url, expected_err in refused_cases:
+        res = failover.probe_omniroute_health(raw_url)
+        assert res["reachable"] is False
+        assert res["healthy"] is False
+        assert res["base_url"] == "<refused>"
+        assert res["error"] == expected_err
+        dumped = json.dumps(res)
+        for canary in (canary_user, canary_cred_val, canary_q, canary_frag, "remote-secret-host"):
+            assert canary not in dumped
+
+    # Verify CLI (both human and JSON) and written manifest never echo refused raw URL.
+    monkeypatch.setattr(
+        failover,
+        "_run_orca_json",
+        lambda _args: {
+            "ok": True,
+            "result": {
+                "codex": {
+                    "activeAccountId": "c1",
+                    "accounts": [{"id": "c1", "email": "ok@example.com"}],
+                },
+                "rateLimits": {"codex": {"status": "ok", "weekly": {"usedPercent": 10}}},
+            },
+        },
+    )
+    bad_cli_url = (
+        f"http://{canary_user}:{canary_cred_val}@127.0.0.1:20128?api_key={canary_q}#{canary_frag}"
+    )
+    manifest_file = tmp_path / "refused_url_manifest.json"
+    rc_human = failover.main(
+        ["--agent", "codex", "--omniroute-url", bad_cli_url, "--manifest", str(manifest_file)]
+    )
+    assert rc_human == 0
+    human_out = capsys.readouterr().out
+    manifest_text = manifest_file.read_text(encoding="utf-8")
+
+    rc_json = failover.main(
+        ["--agent", "codex", "--omniroute-url", bad_cli_url, "--json", "--manifest", ""]
+    )
+    assert rc_json == 0
+    json_out = capsys.readouterr().out
+
+    for output_blob in (human_out, json_out, manifest_text):
+        assert "<refused>" in output_blob
+        for canary in (canary_user, canary_cred_val, canary_q, canary_frag):
+            assert canary not in output_blob
+
+
+def test_p1_6_zero_untrusted_reset_description_and_catalog_canary_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    email_canary = "canary.leak@secret-domain.example"
+    key_canary = "-".join(["sk", "synthetic", "CANARY9988776655"])
+    lower_key_canary = "-".join(["sk", "synthetic", "canary9988776655"])
+    reset_ts_ms = 1_800_003_600_000
+
+    payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "c1",
+                "accounts": [{"id": "c1", "email": "safe@example.com", "providerAccountId": "p1"}],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "weekly": {
+                        "usedPercent": 20,
+                        "resetsAt": reset_ts_ms,
+                        "resetDescription": f"Resets soon {email_canary} {key_canary}",
+                    },
+                }
+            },
+        },
+    }
+    catalog_body = json.dumps(
+        {
+            "object": "list",
+            "data": [
+                {"id": "auto/best-coding", "owned_by": "combo"},
+                {"id": f"noesis/{lower_key_canary}", "owned_by": "combo"},
+                {"id": f"auto/evil-{key_canary}", "owned_by": "combo"},
+                {"id": "anthropic/claude-opus", "owned_by": "anthropic"},
+                {"id": "weird/model", "owned_by": f"bad_owner_{key_canary}"},
+            ],
+        }
+    ).encode("utf-8")
+
+    monkeypatch.setattr(failover, "_run_orca_json", lambda _args: payload)
+    monkeypatch.setattr(
+        failover.urllib.request,
+        "urlopen",
+        lambda _req, timeout=3.0: _FakeOmniRouteHttpResponse(catalog_body, status=200),
+    )
+
+    manifest_path = tmp_path / "p1_6_manifest.json"
+    rc_human = failover.main(["--agent", "codex", "--manifest", str(manifest_path)])
+    assert rc_human == 0
+    human_out = capsys.readouterr().out
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+
+    rc_json = failover.main(["--agent", "codex", "--json", "--manifest", ""])
+    assert rc_json == 0
+    json_out = capsys.readouterr().out
+    parsed = json.loads(json_out)
+
+    expected_iso = failover._format_utc_ms(reset_ts_ms)
+    assert parsed["agents"]["codex"]["active_resets_at_utc"] == expected_iso
+    assert parsed["agents"]["codex"]["active_reset_description"] == expected_iso
+    assert parsed["omniroute"]["combos"] == ["auto/best-coding"]
+    assert parsed["omniroute"]["sota_combos_present"] == ["auto/best-coding"]
+    assert parsed["omniroute"]["rejected_combo_ids_count"] == 2
+    assert parsed["omniroute"]["provider_model_counts"].get("invalid_owner") == 1
+
+    for blob in (human_out, json_out, manifest_text):
+        for canary in (email_canary, key_canary, lower_key_canary, "secret-domain.example"):
+            assert canary not in blob
+
+
+def test_p1_7_strip_child_stderr_and_http_error_headers_from_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    bearer_canary = "_".join(["opaque", "bearer", "val", "4455"])
+    apikey_canary = "_".join(["opaque", "xapi", "val", "6677"])
+    cookie_canary = "_".join(["opaque", "sess", "val", "8899"])
+    header_leak_blob = (
+        f"Authorization: Bearer {bearer_canary}\n"
+        f"X-API-Key: {apikey_canary}\n"
+        f"Cookie: session={cookie_canary}"
+    )
+
+    fake_cli = Path(sys.executable)
+    monkeypatch.setattr(failover, "_resolve_orca_executable", lambda: str(fake_cli))
+    monkeypatch.setattr(
+        failover.subprocess,
+        "run",
+        lambda cmd, *_a, **_kw: subprocess.CompletedProcess(
+            args=cmd, returncode=7, stdout="", stderr=header_leak_blob
+        ),
+    )
+    rc_err = failover.main(["--agent", "codex", "--no-omniroute", "--manifest", ""])
+    assert rc_err == 1
+    captured = capsys.readouterr()
+    assert "ORCA_ACCOUNT_FAILOVER_ERR: orca_cli_failed exit_code=7" in captured.err
+    for canary in (bearer_canary, apikey_canary, cookie_canary, "Authorization", "X-API-Key"):
+        assert canary not in captured.err
+        assert canary not in captured.out
+
+    # Real loopback HTTP 401/500 with sensitive headers in response body must not leak.
+    class _AuthErrHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = header_leak_blob.encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    srv, base_url, thread = _start_loopback_http_server(_AuthErrHandler)
+    try:
+        res_401 = failover.probe_omniroute_health(base_url, timeout_s=2.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2.0)
+
+    assert res_401["reachable"] is True
+    assert res_401["healthy"] is False
+    assert res_401["http_status"] == 401
+    assert res_401["error"] == "http_status_401"
+    dumped = json.dumps(res_401)
+    for canary in (bearer_canary, apikey_canary, cookie_canary, "Authorization", "X-API-Key"):
+        assert canary not in dumped
+
+
+def test_p1_8_verified_paid_provider_and_conflicting_owner_model_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    def _probe_with(data_rows: list[Any]) -> dict[str, Any]:
+        body = json.dumps({"object": "list", "data": data_rows}).encode("utf-8")
+        monkeypatch.setattr(
+            failover.urllib.request,
+            "urlopen",
+            lambda _req, timeout=3.0: _FakeOmniRouteHttpResponse(body, status=200),
+        )
+        return failover.probe_omniroute_health("http://127.0.0.1:20128")
+
+    # 1. Combo-only catalog (no backing provider) MUST be unhealthy.
+    combo_only = _probe_with([{"id": "auto/best-free", "owned_by": "combo"}])
+    assert combo_only["healthy"] is False
+    assert combo_only["verified_paid_providers"] == []
+    assert combo_only["availability_scope"] == "catalog_only"
+    assert any("no_verified_paid_provider" in w for w in combo_only["warnings"])
+
+    # 2. Free provider + combo + empty dict {} MUST stay unhealthy and ignore empty dict.
+    free_plus_empty = _probe_with(
+        [
+            {"id": "auto/best-free", "owned_by": "combo"},
+            {"id": "aihorde/2DN", "owned_by": "aihorde"},
+            {},
+        ]
+    )
+    assert free_plus_empty["healthy"] is False
+    assert free_plus_empty["playground_only"] is True
+    assert free_plus_empty["invalid_model_rows"] == 1
+    assert free_plus_empty["total_models"] == 2
+
+    # 3. Conflicting free-owned rows with paid-looking model IDs MUST be rejected.
+    conflicting = _probe_with(
+        [
+            {"id": "auto/best-coding", "owned_by": "combo"},
+            {"id": "anthropic/claude-opus-4-6", "owned_by": "aihorde"},
+            {"id": "openai/gpt-5.4", "owned_by": "duckduckgo-web"},
+            {"id": "codex/gpt-5.4", "owned_by": "cloudflare-playground"},
+        ]
+    )
+    assert conflicting["healthy"] is False
+    assert conflicting["conflicting_model_rows"] == 3
+    assert conflicting["banked_anthropic_ready"] is False
+    assert conflicting["banked_openai_ready"] is False
+    assert conflicting["verified_paid_providers"] == []
+    assert any("conflicting_model_rows_rejected" in w for w in conflicting["warnings"])
+
+
+def test_p1_9_strict_finite_json_and_catalog_shape_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    def _probe_raw(raw_bytes: bytes) -> dict[str, Any]:
+        monkeypatch.setattr(
+            failover.urllib.request,
+            "urlopen",
+            lambda _req, timeout=3.0: _FakeOmniRouteHttpResponse(raw_bytes, status=200),
+        )
+        return failover.probe_omniroute_health("http://127.0.0.1:20128")
+
+    # Non-finite JSON constants (NaN / Infinity / -Infinity) rejected cleanly.
+    for bad_json in (
+        b'{"object":"list","data":[{"id":NaN,"owned_by":"anthropic"}]}',
+        b'{"object":"list","data":[{"id":"anthropic/m","score":Infinity}]}',
+        b'{"object":"list","data":[{"id":"anthropic/m","score":-Infinity}]}',
+    ):
+        res_nf = _probe_raw(bad_json)
+        assert res_nf["reachable"] is True
+        assert res_nf["healthy"] is False
+        assert res_nf["error"] == "invalid_json_non_finite"
+
+    # Object-valued data: {}, missing data, and non-dict top-level rejected cleanly.
+    for bad_shape in (
+        b'{"object":"list","data":{}}',
+        b'{"object":"list"}',
+        b'[{"id":"auto/best-coding","owned_by":"combo"}]',
+    ):
+        res_shape = _probe_raw(bad_shape)
+        assert res_shape["reachable"] is True
+        assert res_shape["healthy"] is False
+        assert res_shape["error"] == "invalid_catalog_shape"
+
+    # Non-dict and empty-dict rows excluded from total_models and counted in invalid_model_rows.
+    mixed_rows = json.dumps(
+        {
+            "object": "list",
+            "data": [
+                {"id": "auto/best-coding", "owned_by": "combo"},
+                {"id": "anthropic/claude-opus", "owned_by": "anthropic"},
+                {},
+                "not-a-dict",
+                123,
+                {"id": "", "owned_by": "openai"},
+                {"id": 456, "owned_by": "openai"},
+            ],
+        }
+    ).encode("utf-8")
+    res_mixed = _probe_raw(mixed_rows)
+    assert res_mixed["healthy"] is True
+    assert res_mixed["total_models"] == 2
+    assert res_mixed["invalid_model_rows"] == 5
+    assert res_mixed["banked_anthropic_ready"] is True
+    assert res_mixed["banked_openai_ready"] is False
+
+
+def test_p1_10_strict_reset_credits_and_extra_usage_boolean_validation() -> None:
+    from scripts import orca_account_failover as failover
+
+    now_ms = 1_800_000_000_000
+    payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-malformed",
+                "accounts": [
+                    {"id": "acc-malformed", "email": "m@example.com", "providerAccountId": "p1"},
+                    {"id": "acc-valid", "email": "v@example.com", "providerAccountId": "p2"},
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "weekly": {"usedPercent": 15, "resetsAt": now_ms + 86_400_000},
+                    "rateLimitResetCredits": {
+                        "availableCount": "not-a-number",
+                        "totalEarnedCount": float("inf"),
+                        "nextExpiresAt": "bad-date",
+                    },
+                    "extraUsage": {
+                        "enabled": "false",
+                        "unlimited": "true",
+                        "balance": float("nan"),
+                        "spent": -5,
+                    },
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "acc-valid",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": 20, "resetsAt": now_ms + 172_800_000},
+                            "rateLimitResetCredits": {
+                                "availableCount": 3,
+                                "totalEarnedCount": 5,
+                                "nextExpiresAt": now_ms + 90_000_000,
+                            },
+                            "extraUsage": {
+                                "enabled": False,
+                                "unlimited": False,
+                                "balance": 100.0,
+                                "unit": "credits",
+                            },
+                        },
+                    }
+                ],
+            },
+        },
+    }
+    dec = failover.evaluate_agent_failover(payload, "codex", now_ms=now_ms)
+    malformed_cand = next(c for c in dec["candidates"] if c["account_id"] == "acc-malformed")
+
+    # Credits: malformed fields emit typed diagnostics, NOT coerced to 0, excluded from aggregate.
+    credits_cand = malformed_cand["rate_limit_reset_credits"]
+    assert credits_cand["valid"] is False
+    assert credits_cand["available_count"] is None
+    assert credits_cand["total_earned_count"] is None
+    assert set(credits_cand["invalid_fields"]) >= {
+        "availableCount",
+        "totalEarnedCount",
+        "nextExpiresAt",
+    }
+    credits_sum = dec["reset_credits_summary"]
+    assert credits_sum["total_available_count"] == 3
+    assert credits_sum["accounts_with_credits"] == 1
+    assert len(credits_sum["by_account"]) == 1
+    assert credits_sum["invalid_accounts_count"] == 1
+    assert credits_sum["invalid_accounts"][0]["account_id"] == "acc-malformed"
+
+    # Extra usage: string "false" NEVER enables extraUsage; excluded from aggregates.
+    extra_cand = malformed_cand["extra_usage"]
+    assert extra_cand["valid"] is False
+    assert extra_cand["enabled"] is None
+    assert extra_cand["unlimited"] is None
+    assert set(extra_cand["invalid_fields"]) >= {"enabled", "unlimited", "balance", "spent"}
+    extra_sum = dec["extra_usage_summary"]
+    assert extra_sum["enabled_accounts_count"] == 0
+    assert extra_sum["accounts_reporting"] == 1
+    assert extra_sum["invalid_accounts_count"] == 1
+    assert extra_sum["invalid_accounts"][0]["account_id"] == "acc-malformed"
+
+
+def test_p2_1_to_5_size_cap_http_status_ipv6_v1_cache_and_strict_tiers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    # P2-1: Real loopback response padded > 2 MiB fails cleanly with response_too_large.
+    oversized_body = (
+        b'{"object":"list","data":[{"id":"auto/best-coding","owned_by":"combo"}],'
+        b'"pad":"' + (b"x" * (failover.MAX_OMNIROUTE_RESPONSE_BYTES + 1024)) + b'"}'
+    )
+
+    class _LargeHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(oversized_body)))
+            self.end_headers()
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(oversized_body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    srv_lg, url_lg, thread_lg = _start_loopback_http_server(_LargeHandler)
+    try:
+        res_lg = failover.probe_omniroute_health(url_lg, timeout_s=3.0)
+    finally:
+        srv_lg.shutdown()
+        srv_lg.server_close()
+        thread_lg.join(timeout=2.0)
+    assert res_lg["reachable"] is True
+    assert res_lg["healthy"] is False
+    assert res_lg["error"] == "response_too_large"
+
+    def _make_status_handler(status_code: int) -> type[http.server.BaseHTTPRequestHandler]:
+        class _ErrStatusHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(status_code)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return None
+
+        return _ErrStatusHandler
+
+    # P2-2: Real loopback HTTP 401/403/500 report reachable=True, healthy=False, http_status=code.
+    for err_code in (401, 403, 500):
+        srv_e, url_e, thread_e = _start_loopback_http_server(_make_status_handler(err_code))
+        try:
+            res_e = failover.probe_omniroute_health(url_e, timeout_s=2.0)
+        finally:
+            srv_e.shutdown()
+            srv_e.server_close()
+            thread_e.join(timeout=2.0)
+        assert res_e["reachable"] is True
+        assert res_e["healthy"] is False
+        assert res_e["http_status"] == err_code
+        assert res_e["error"] == f"http_status_{err_code}"
+
+    # P2-3: Malformed bracketed IPv6 and bad/out-of-range ports fail inside controlled boundary
+    # without aborting run_failover_check.
+    for bad_url in (
+        "http://[::1",
+        "http://[::1]:bad",
+        "http://[::1]:",
+        "http://127.0.0.1:abc",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:70000",
+        "http://127.0.0.1:",
+    ):
+        res_bad = failover.probe_omniroute_health(bad_url)
+        assert res_bad["reachable"] is False
+        assert res_bad["healthy"] is False
+        assert res_bad["base_url"] == "<refused>"
+        assert res_bad["error"] == "invalid_base_url"
+
+    monkeypatch.setattr(
+        failover,
+        "_run_orca_json",
+        lambda _args: {
+            "ok": True,
+            "result": {
+                "codex": {
+                    "activeAccountId": "c1",
+                    "accounts": [{"id": "c1", "email": "ok@example.com"}],
+                },
+                "rateLimits": {"codex": {"status": "ok", "weekly": {"usedPercent": 10}}},
+            },
+        },
+    )
+    rep_ipv6_bad = failover.run_failover_check(
+        agents=["codex"],
+        probe_omniroute=True,
+        omniroute_base_url="http://[::1",
+    )
+    assert rep_ipv6_bad["agents"]["codex"]["active_account_id"] == "c1"
+    assert rep_ipv6_bad["omniroute"]["error"] == "invalid_base_url"
+    assert rep_ipv6_bad["omniroute"]["base_url"] == "<refused>"
+
+    # P2-4: Legacy v1 cache replay preserves 95.0% threshold & labels absent strategy legacy.
+    legacy_manifest = tmp_path / "legacy_v1_manifest.json"
+    legacy_manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.orca-account-failover.v1",
+                "generated_at_utc": "2026-04-01T00:00:00+00:00",
+                "threshold_pct": 95.0,
+                "include_fable": True,
+                "agents": {
+                    "codex": {
+                        "agent": "codex",
+                        "active_account_id": "legacy-acc",
+                        "active_status": "ok",
+                        "needs_switch": False,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _missing_orca(_args: list[str]) -> dict[str, Any]:
+        raise FileNotFoundError("orca-ide not found")
+
+    monkeypatch.setattr(failover, "_run_orca_json", _missing_orca)
+    replayed = failover.run_failover_check(
+        agents=["codex"],
+        apply=False,
+        manifest_path=legacy_manifest,
+        probe_omniroute=False,
+    )
+    assert replayed["source"] == "cached_manifest_readonly"
+    assert replayed["threshold_pct"] == 95.0
+    assert replayed["strategy"] == "legacy"
+    assert replayed["include_fable"] is True
+
+    # P2-5: Strict canonical lowercase tier spelling contract.
+    assert failover.select_sota_route_for_task_tier("trading-engine")["tier"] == "trading-engine"
+    for rejected_tier in (
+        "Trading-Engine",
+        "trading-engine ",
+        " trading-engine",
+        "LIVE-PROTECTION",
+    ):
+        with pytest.raises(ValueError):
+            failover.select_sota_route_for_task_tier(rejected_tier)
