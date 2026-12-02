@@ -813,17 +813,42 @@ def _resolve_point_in_time_playback_lookup(
     excluded_future = 0
     mode = "POINT_IN_TIME_EMPTY"
 
+    _pit_timestamp_keys: tuple[str, ...] = (
+        "generated_at_utc",
+        "as_of_utc",
+        "manifest_generated_at_utc",
+        "playback_generated_at_utc",
+        "published_at_utc",
+        "end_utc",
+        "max_observed_bar_close_utc",
+        "max_bar_close_utc",
+        "last_included_close_utc",
+        "manifest_max_observed_bar_close_utc",
+    )
+    _close_timestamp_keys: tuple[str, ...] = (
+        "max_observed_bar_close_utc",
+        "max_bar_close_utc",
+        "last_included_close_utc",
+        "manifest_max_observed_bar_close_utc",
+    )
+
+    def _all_present_timestamps_within_ceiling(mapping: Mapping[str, Any]) -> bool:
+        for ts_key in _pit_timestamp_keys:
+            raw_val = mapping.get(ts_key)
+            if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+                continue
+            parsed_ns = _parse_iso_utc_ns(raw_val)
+            if parsed_ns is None or parsed_ns > ceiling_ns:
+                return False
+        return True
+
     def _entry_is_causally_valid(
         entry: Mapping[str, Any],
         *,
         manifest_close_dt: datetime | None = None,
     ) -> bool:
-        for extra_key in ("end_utc", "published_at_utc"):
-            raw_extra = entry.get(extra_key)
-            if raw_extra is not None and not (isinstance(raw_extra, str) and not raw_extra.strip()):
-                parsed_extra = _parse_iso_utc_ns(raw_extra)
-                if parsed_extra is None or parsed_extra > ceiling_ns:
-                    return False
+        if not _all_present_timestamps_within_ceiling(entry):
+            return False
         return bool(
             scanner._is_playback_profile_available_as_of(
                 entry,
@@ -852,31 +877,66 @@ def _resolve_point_in_time_playback_lookup(
         if not isinstance(doc, Mapping):
             raise ValueError(f"Invalid playback manifest payload: {p}")
 
-        # F8 + F4: Support native `per_symbol_profiles` via scanner's production PIT loader.
+        # F8 + F4 + R3-5: Support native `per_symbol_profiles` via scanner's production PIT loader,
+        # while enforcing ALL header and raw row publication/close timestamps strictly <= ceiling.
         raw_native = doc.get("per_symbol_profiles")
         if isinstance(raw_native, Mapping):
-            if p.name == scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME:
-                loaded = scanner._load_persymbol_mtf_playback_lookup(p.parent, as_of_utc=as_of_dt)
+            if not _all_present_timestamps_within_ceiling(doc):
+                excluded_future += len(raw_native)
             else:
-                with tempfile.TemporaryDirectory(prefix="tier0_pb_manifest_") as tmp_dir:
-                    shutil.copy2(p, Path(tmp_dir) / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME)
-                    loaded = scanner._load_persymbol_mtf_playback_lookup(
-                        Path(tmp_dir), as_of_utc=as_of_dt
-                    )
-            for sym_k, prof_v in loaded.items():
-                if isinstance(prof_v, Mapping):
-                    filtered[str(sym_k).strip().upper()] = dict(prof_v)
-            excluded_future += max(0, len(raw_native) - len(filtered))
+                native_close_dt: datetime | None = None
+                for close_k in _close_timestamp_keys:
+                    raw_c = doc.get(close_k)
+                    if raw_c is None or (isinstance(raw_c, str) and not raw_c.strip()):
+                        continue
+                    parsed_c = _parse_iso_utc_ns(raw_c)
+                    if parsed_c is not None:
+                        c_dt = datetime.fromtimestamp(parsed_c / 1_000_000_000, UTC)
+                        if native_close_dt is None or c_dt > native_close_dt:
+                            native_close_dt = c_dt
+                raw_allowed_syms: set[str] = set()
+                for raw_sym, raw_prof in raw_native.items():
+                    sym = str(raw_sym).strip().upper()
+                    if (
+                        sym
+                        and isinstance(raw_prof, Mapping)
+                        and _all_present_timestamps_within_ceiling(raw_prof)
+                    ):
+                        raw_allowed_syms.add(sym)
+                if raw_allowed_syms:
+                    if p.name == scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME:
+                        loaded = scanner._load_persymbol_mtf_playback_lookup(
+                            p.parent, as_of_utc=as_of_dt
+                        )
+                    else:
+                        with tempfile.TemporaryDirectory(prefix="tier0_pb_manifest_") as tmp_dir:
+                            shutil.copy2(
+                                p, Path(tmp_dir) / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
+                            )
+                            loaded = scanner._load_persymbol_mtf_playback_lookup(
+                                Path(tmp_dir), as_of_utc=as_of_dt
+                            )
+                    for sym_k, prof_v in loaded.items():
+                        sym = str(sym_k).strip().upper()
+                        if (
+                            sym in raw_allowed_syms
+                            and isinstance(prof_v, Mapping)
+                            and _entry_is_causally_valid(prof_v, manifest_close_dt=native_close_dt)
+                        ):
+                            filtered[sym] = dict(prof_v)
+                excluded_future += max(0, len(raw_native) - len(filtered))
         else:
             raw_map = doc.get("symbols") or doc.get("per_symbol") or doc.get("profiles") or {}
             if isinstance(raw_map, Mapping):
-                top_pub_ok = True
+                top_pub_ok = _all_present_timestamps_within_ceiling(doc)
                 top_pub_ns: int | None = None
                 for pub_k in (
                     "generated_at_utc",
                     "as_of_utc",
                     "manifest_generated_at_utc",
                     "playback_generated_at_utc",
+                    "published_at_utc",
+                    "end_utc",
                 ):
                     raw_val = doc.get(pub_k)
                     if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
@@ -888,7 +948,7 @@ def _resolve_point_in_time_playback_lookup(
                     top_pub_ns = parsed_ns if top_pub_ns is None else max(top_pub_ns, parsed_ns)
 
                 manifest_close_dt: datetime | None = None
-                for close_k in ("max_observed_bar_close_utc", "last_included_close_utc"):
+                for close_k in _close_timestamp_keys:
                     raw_c = doc.get(close_k)
                     if raw_c is None or (isinstance(raw_c, str) and not raw_c.strip()):
                         continue

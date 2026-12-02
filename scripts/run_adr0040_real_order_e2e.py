@@ -188,8 +188,23 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
         if not isinstance(checkpoints, list) or not checkpoints:
             raise ValueError("live_branch_lifecycle.coverage_checkpoints must be non-empty")
 
+        def _strict_nonneg_int(val: Any, field_name: str) -> int:
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(
+                    f"Checkpoint field {field_name} must be a non-negative int, got {val!r}"
+                )
+            return val
+
+        def _strict_bool(val: Any, field_name: str) -> bool:
+            if not isinstance(val, bool):
+                raise ValueError(
+                    f"Checkpoint field {field_name} must be a strict bool, got {val!r}"
+                )
+            return val
+
         step_index: dict[str, int] = {}
         cp_by_step: dict[str, Mapping[str, Any]] = {}
+        parsed_cps: list[tuple[str, int, int, bool, bool, bool]] = []
         for idx, cp in enumerate(checkpoints):
             if not isinstance(cp, Mapping):
                 raise ValueError("coverage_checkpoints entries must be mappings")
@@ -198,39 +213,40 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
                 raise ValueError("coverage_checkpoints entry missing step name")
             if step_name in step_index:
                 raise ValueError(f"Duplicate coverage checkpoint step: {step_name}")
+            measured_u = _strict_nonneg_int(
+                cp.get("measured_uncovered_shares"), f"{step_name}.measured_uncovered_shares"
+            )
+            expected_u = _strict_nonneg_int(
+                cp.get("expected_uncovered_shares"), f"{step_name}.expected_uncovered_shares"
+            )
+            all_prot_b = _strict_bool(
+                cp.get("all_shares_protected"), f"{step_name}.all_shares_protected"
+            )
+            complete_b = _strict_bool(cp.get("complete"), f"{step_name}.complete")
+            is_fault_b = _strict_bool(
+                cp.get("is_intentional_fault_window"), f"{step_name}.is_intentional_fault_window"
+            )
             step_index[step_name] = idx
             cp_by_step[step_name] = cp
+            parsed_cps.append(
+                (step_name, measured_u, expected_u, all_prot_b, complete_b, is_fault_b)
+            )
 
-        measured_peak = max(int(c["measured_uncovered_shares"]) for c in checkpoints)
-        measured_final = int(checkpoints[-1]["measured_uncovered_shares"])
-        derived_all = all(
-            int(c["measured_uncovered_shares"]) == 0
-            and bool(c["all_shares_protected"])
-            and bool(c["complete"])
-            for c in checkpoints
-        )
-        derived_final_all = (
-            measured_final == 0
-            and bool(checkpoints[-1]["all_shares_protected"])
-            and bool(checkpoints[-1]["complete"])
-        )
+        measured_peak = max(item[1] for item in parsed_cps)
+        measured_final = parsed_cps[-1][1]
+        derived_all = all(item[1] == 0 and item[3] and item[4] for item in parsed_cps)
+        derived_final_all = measured_final == 0 and parsed_cps[-1][3] and parsed_cps[-1][4]
         # F2: Derive intentional-fault eligibility strictly from the single named fault step.
         canonical_fault_step = "intentional_partial_stop_fault"
-        for cp in checkpoints:
-            cp_step = str(cp.get("step") or "").strip()
-            if cp_step != canonical_fault_step and bool(cp.get("is_intentional_fault_window")):
+        for step_name, _mu, _eu, _ap, _comp, is_fault_b in parsed_cps:
+            if step_name != canonical_fault_step and is_fault_b:
                 raise ValueError(
                     f"Only {canonical_fault_step} may set is_intentional_fault_window=True "
-                    f"(found on {cp_step})"
+                    f"(found on {step_name})"
                 )
-        non_fault_cps = [
-            c for c in checkpoints if str(c.get("step") or "").strip() != canonical_fault_step
-        ]
-        derived_non_fault_all = bool(non_fault_cps) and all(
-            int(c["measured_uncovered_shares"]) == 0
-            and bool(c["all_shares_protected"])
-            and bool(c["complete"])
-            for c in non_fault_cps
+        non_fault_parsed = [item for item in parsed_cps if item[0] != canonical_fault_step]
+        derived_non_fault_all = bool(non_fault_parsed) and all(
+            item[1] == 0 and item[3] and item[4] for item in non_fault_parsed
         )
 
         if self.final_unprotected_shares_count != measured_final:
@@ -321,18 +337,18 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
             fault_cp = cp_by_step[fault_step]
             repair_cp = cp_by_step[repair_step]
             fault_window_ok = (
-                bool(fault_cp.get("is_intentional_fault_window")) is True
-                and int(fault_cp.get("expected_uncovered_shares", -1)) == 1
-                and int(fault_cp.get("measured_uncovered_shares", -1)) == 1
-                and bool(fault_cp.get("all_shares_protected")) is False
-                and bool(fault_cp.get("complete")) is True
+                fault_cp.get("is_intentional_fault_window") is True
+                and fault_cp.get("expected_uncovered_shares") == 1
+                and fault_cp.get("measured_uncovered_shares") == 1
+                and fault_cp.get("all_shares_protected") is False
+                and fault_cp.get("complete") is True
             )
             repair_window_ok = (
-                bool(repair_cp.get("is_intentional_fault_window")) is False
-                and int(repair_cp.get("expected_uncovered_shares", -1)) == 0
-                and int(repair_cp.get("measured_uncovered_shares", -1)) == 0
-                and bool(repair_cp.get("all_shares_protected")) is True
-                and bool(repair_cp.get("complete")) is True
+                repair_cp.get("is_intentional_fault_window") is False
+                and repair_cp.get("expected_uncovered_shares") == 0
+                and repair_cp.get("measured_uncovered_shares") == 0
+                and repair_cp.get("all_shares_protected") is True
+                and repair_cp.get("complete") is True
             )
 
             pre_entry_cov = lc.get("pre_entry_coverage_audit")
@@ -340,6 +356,7 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
             exercised = lc.get("exercised_families")
             sized_cands = replay.get("sized_candidates")
             cand_count = replay.get("scanner_candidates_count")
+            bar_prov = replay.get("bar_provenance")
             lead_cand = (
                 sized_cands[0]
                 if isinstance(sized_cands, list)
@@ -354,11 +371,36 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
                 fval = float(val)
                 return fval if fval > 0.0 and Decimal(str(fval)).is_finite() else None
 
-            # F3: Require a typed, populated lead candidate bound to lifecycle & valid stop prices.
+            def _is_exact_int(val: Any, target: int) -> bool:
+                return isinstance(val, int) and not isinstance(val, bool) and val == target
+
+            # F3 + R3-4: Require typed lead candidate bound to causal bar close, cutoff, & entry.
             lead_sym = str(lead_cand.get("symbol") or "").strip().upper()
             lead_side = str(lead_cand.get("side") or "").strip().upper()
             lead_close = _pos_finite_num(lead_cand.get("last_close"))
+            lead_open_ns = lead_cand.get("last_bar_open_ns")
             lead_as_of_ns = lead_cand.get("as_of_ns")
+            lead_as_of_utc = str(lead_cand.get("as_of_utc") or "").strip()
+            prov_cutoff_ns = (
+                bar_prov.get("prewall_cutoff_utc_ns") if isinstance(bar_prov, Mapping) else None
+            )
+            eff_cutoff_ns = (
+                min(node_pilot.PREWALL_CUTOFF_UTC_NS, prov_cutoff_ns)
+                if isinstance(prov_cutoff_ns, int) and not isinstance(prov_cutoff_ns, bool)
+                else node_pilot.PREWALL_CUTOFF_UTC_NS
+            )
+            lead_ts_ok = (
+                isinstance(lead_as_of_ns, int)
+                and not isinstance(lead_as_of_ns, bool)
+                and lead_as_of_ns > 0
+                and lead_as_of_ns <= eff_cutoff_ns
+                and isinstance(lead_open_ns, int)
+                and not isinstance(lead_open_ns, bool)
+                and lead_open_ns > 0
+                and lead_as_of_ns == lead_open_ns + disc.BAR_DURATION_NS
+                and lead_as_of_utc
+                == datetime.fromtimestamp(lead_as_of_ns / 1_000_000_000, UTC).isoformat()
+            )
             lead_sessions = lead_cand.get("sessions")
             rth_sess = (
                 lead_sessions.get("RTH")
@@ -381,22 +423,20 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
                 and isinstance(rth_sess.get("shadow_qty"), int)
                 and not isinstance(rth_sess.get("shadow_qty"), bool)
                 and int(rth_sess["shadow_qty"]) >= 1
-                and rth_sess.get("stage_capped_qty") == 1
+                and _is_exact_int(rth_sess.get("stage_capped_qty"), 1)
                 and rth_sess.get("replay_matches") is True
                 and bool(str(rth_sess.get("inputs_sha256") or "").strip())
                 and bool(str(rth_sess.get("sizing_policy_digest") or "").strip())
                 and (
                     lc.get("sizer_shadow_qty") is None
-                    or lc.get("sizer_shadow_qty") == int(rth_sess["shadow_qty"])
+                    or _is_exact_int(lc.get("sizer_shadow_qty"), int(rth_sess["shadow_qty"]))
                 )
             )
             lead_bound_ok = (
                 bool(lead_sym)
                 and lead_side in {"LONG", "SHORT"}
                 and lead_close is not None
-                and isinstance(lead_as_of_ns, int)
-                and not isinstance(lead_as_of_ns, bool)
-                and lead_as_of_ns > 0
+                and lead_ts_ok
                 and lead_sess_ok
             )
 
@@ -405,36 +445,69 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
             entry_px_f = _pos_finite_num(lc.get("entry_price"))
             init_stop_f = _pos_finite_num(lc.get("initial_stop_price"))
             ratch_stop_f = _pos_finite_num(lc.get("ratcheted_stop_price"))
+            entry_bound_ok = False
+            if lead_close is not None and entry_px_f is not None and lead_side in {"LONG", "SHORT"}:
+                typed_lead_side: Literal["LONG", "SHORT"] = (
+                    "SHORT" if lead_side == "SHORT" else "LONG"
+                )
+                expected_entry_px = float(
+                    rk.quantize_rule_612(
+                        Decimal(str(lead_close)), side=typed_lead_side, is_stop=False
+                    )
+                )
+                entry_bound_ok = abs(entry_px_f - expected_entry_px) <= 1e-6
+
+            # R3-3: Validate side-aware stop monotonicity across EVERY step from initial to final.
             ratchet_trace = lc.get("ratchet_trace")
-            trace_final_stop = (
-                _pos_finite_num(ratchet_trace[-1].get("stop_price"))
-                if isinstance(ratchet_trace, list)
-                and ratchet_trace
-                and isinstance(ratchet_trace[-1], Mapping)
-                else None
-            )
-            stop_direction_ok = (
+            trace_monotonic_ok = False
+            if (
                 entry_px_f is not None
                 and init_stop_f is not None
                 and ratch_stop_f is not None
-                and trace_final_stop is not None
-                and abs(trace_final_stop - ratch_stop_f) <= 1e-6
-                and (
-                    (init_stop_f < entry_px_f and ratch_stop_f > init_stop_f)
-                    if lc_side == "LONG"
-                    else (
-                        (init_stop_f > entry_px_f and ratch_stop_f < init_stop_f)
-                        if lc_side == "SHORT"
-                        else False
+                and lc_side in {"LONG", "SHORT"}
+                and isinstance(ratchet_trace, list)
+                and len(ratchet_trace) >= 1
+            ):
+                prev_stop = init_stop_f
+                steps_ok = True
+                for tr_item in ratchet_trace:
+                    if not isinstance(tr_item, Mapping):
+                        steps_ok = False
+                        break
+                    step_stop = _pos_finite_num(tr_item.get("stop_price"))
+                    if step_stop is None:
+                        steps_ok = False
+                        break
+                    if lc_side == "LONG" and step_stop < prev_stop:
+                        steps_ok = False
+                        break
+                    if lc_side == "SHORT" and step_stop > prev_stop:
+                        steps_ok = False
+                        break
+                    prev_stop = step_stop
+                trace_monotonic_ok = (
+                    steps_ok
+                    and abs(prev_stop - ratch_stop_f) <= 1e-6
+                    and (
+                        (init_stop_f < entry_px_f and ratch_stop_f > init_stop_f)
+                        if lc_side == "LONG"
+                        else (init_stop_f > entry_px_f and ratch_stop_f < init_stop_f)
                     )
                 )
-            )
+
             all_non_fault_expected_zero = all(
-                int(c.get("expected_uncovered_shares", -1)) == 0
-                and int(c.get("measured_uncovered_shares", -1)) == 0
-                and bool(c.get("all_shares_protected")) is True
-                and bool(c.get("complete")) is True
-                for c in non_fault_cps
+                item[2] == 0 and item[1] == 0 and item[3] is True and item[4] is True
+                for item in non_fault_parsed
+            )
+            rem_exec_qty = (
+                clean_flat.get("remaining_executable_qty")
+                if isinstance(clean_flat, Mapping)
+                else None
+            )
+            rem_exec_zero = (
+                isinstance(rem_exec_qty, (int, float))
+                and not isinstance(rem_exec_qty, bool)
+                and float(rem_exec_qty) == 0.0
             )
             required_true = (
                 not self.errors,
@@ -451,18 +524,19 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
                 and cand_count >= 1,
                 isinstance(sized_cands, list) and len(sized_cands) >= 1,
                 lead_bound_ok,
+                entry_bound_ok,
                 replay.get("session_scale_verified") is True,
                 replay.get("scan_release_digest_match") is True,
                 lc.get("autonomous_live_entry_held") is True,
                 lc.get("qty2_choke_point_refused") is True,
                 lc.get("cold_restart_guard_restored") is True,
                 lc.get("stage") == "E2E",
-                lc.get("stage_cap_qty") == 1,
-                lc.get("entry_qty") == 1,
+                _is_exact_int(lc.get("stage_cap_qty"), 1),
+                _is_exact_int(lc.get("entry_qty"), 1),
                 lc_side in {"LONG", "SHORT"},
                 lc_side == lead_side,
                 lc_sym == lead_sym,
-                stop_direction_ok,
+                trace_monotonic_ok,
                 isinstance(pre_entry_cov, Mapping) and pre_entry_cov.get("verified") is True,
                 _is_replace_422_checkpoint_recovered(patch_cp),
                 lc.get("replace_422_fault_recovered") is True,
@@ -476,17 +550,18 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
                 and exercised.get("partial_stop_adoption_repair") is True
                 and exercised.get("cold_restart_restore") is True
                 and exercised.get("clean_flatten_with_open_order_readback") is True,
+                # R3-1: Require explicit broker response-validity evidence (never default to True).
                 isinstance(clean_flat, Mapping)
                 and clean_flat.get("flattened_cleanly") is True
-                and clean_flat.get("positions_response_valid", True) is True
-                and clean_flat.get("orders_response_valid", True) is True
-                and clean_flat.get("open_orders_saturated", False) is False
-                and clean_flat.get("unreadable_positions_count", 0) == 0
-                and clean_flat.get("remaining_positions_count") == 0
-                and clean_flat.get("open_orders_count") == 0
-                and clean_flat.get("open_nested_legs_count") == 0
-                and clean_flat.get("remaining_executable_qty") == 0
-                and clean_flat.get("unexpected_open_orders_count") == 0,
+                and clean_flat.get("positions_response_valid") is True
+                and clean_flat.get("orders_response_valid") is True
+                and clean_flat.get("open_orders_saturated") is False
+                and _is_exact_int(clean_flat.get("unreadable_positions_count"), 0)
+                and _is_exact_int(clean_flat.get("remaining_positions_count"), 0)
+                and _is_exact_int(clean_flat.get("open_orders_count"), 0)
+                and _is_exact_int(clean_flat.get("open_nested_legs_count"), 0)
+                and rem_exec_zero
+                and _is_exact_int(clean_flat.get("unexpected_open_orders_count"), 0),
             )
             if not all(required_true):
                 raise ValueError("Cannot certify PASS verdict with failing lifecycle invariants")

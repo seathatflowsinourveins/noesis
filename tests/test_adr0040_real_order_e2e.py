@@ -1772,3 +1772,91 @@ def test_r5_f2_and_f3_readback_rejects_fake_fault_window_blank_lead_and_contrary
     f3b_doc["live_branch_lifecycle"]["ratchet_trace"][-1]["stop_price"] = 1.0
     with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
         e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(f3b_doc))
+
+
+def test_r6_codex_r3_findings_1_to_4_receipt_readback_hardening(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R6 (Codex R3 #1-#4): Reject omitted readback flags, bad types, retreats & post-wall lead."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+
+    receipt, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=tmp_path / "r6_base.json",
+        lake_root=tmp_path / "no-lake",
+        check_ports=False,
+    )
+    assert receipt.verdict == "PASS"
+
+    def _rehash(doc: dict[str, Any]) -> dict[str, Any]:
+        rp = doc.get("lake_bar_replay")
+        if isinstance(rp, dict) and "replay_sha256" in rp:
+            rp_body = {k: v for k, v in rp.items() if k != "replay_sha256"}
+            rp["replay_sha256"] = compute_canonical_sha256(rp_body)
+        body = {k: v for k, v in doc.items() if k != "receipt_sha256"}
+        body["receipt_sha256"] = compute_canonical_sha256(body)
+        return body
+
+    # R3-1: Omitting positions_response_valid or orders_response_valid (R2 receipt) must fail.
+    for omitted_key in ("positions_response_valid", "orders_response_valid"):
+        d1 = receipt.model_dump(mode="json")
+        d1["live_branch_lifecycle"]["clean_flatten_readback"].pop(omitted_key, None)
+        with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+            e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(d1))
+
+    # R3-2a: Fractional measured_uncovered_shares (0.5) must fail validation (never truncate to 0).
+    d2a = receipt.model_dump(mode="json")
+    for cp in d2a["live_branch_lifecycle"]["coverage_checkpoints"]:
+        if cp["step"] == "post_entry":
+            cp["measured_uncovered_shares"] = 0.5
+    with pytest.raises(ValidationError, match="measured_uncovered_shares"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(d2a))
+
+    # R3-2b: String "false" for complete / all_shares_protected must fail strict bool validation.
+    d2b = receipt.model_dump(mode="json")
+    for cp in d2b["live_branch_lifecycle"]["coverage_checkpoints"]:
+        if cp["step"] == "post_entry":
+            cp["complete"] = "false"
+            cp["all_shares_protected"] = "false"
+    with pytest.raises(ValidationError, match="all_shares_protected|complete"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(d2b))
+
+    # R3-3a: Intermediate LONG ratchet retreat ($1.00 mid-trace) fails even with rising endpoints.
+    d3a = receipt.model_dump(mode="json")
+    d3a["live_branch_lifecycle"]["ratchet_trace"].insert(
+        1,
+        {"step": "mid_retreat", "stop_price": 1.0, "mark_price": 150.0},
+    )
+    with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(d3a))
+
+    # R3-3b: Intermediate SHORT ratchet retreat ($900 mid-trace) fails even with falling endpoints.
+    d3b = receipt.model_dump(mode="json")
+    d3b["live_branch_lifecycle"]["side"] = "SHORT"
+    d3b["lake_bar_replay"]["sized_candidates"][0]["side"] = "SHORT"
+    d3b["live_branch_lifecycle"]["initial_stop_price"] = 160.0
+    d3b["live_branch_lifecycle"]["ratcheted_stop_price"] = 150.0
+    d3b["live_branch_lifecycle"]["ratchet_trace"] = [
+        {"step": "init", "stop_price": 160.0},
+        {"step": "bad_widening", "stop_price": 900.0},
+        {"step": "final", "stop_price": 150.0},
+    ]
+    with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(d3b))
+
+    # R3-4a: Post-wall as_of_ns on lead candidate fails PASS readback even after rehashing.
+    d4a = receipt.model_dump(mode="json")
+    d4a["lake_bar_replay"]["sized_candidates"][0]["as_of_ns"] = 1792108800000000000
+    d4a["lake_bar_replay"]["sized_candidates"][0]["as_of_utc"] = "2026-10-16T00:00:00+00:00"
+    with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(d4a))
+
+    # R3-4b: Forged lead last_close inconsistent with lifecycle entry_price fails PASS readback.
+    d4b = receipt.model_dump(mode="json")
+    d4b["lake_bar_replay"]["sized_candidates"][0]["last_close"] = 999.0
+    with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(d4b))

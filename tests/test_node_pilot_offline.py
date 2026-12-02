@@ -557,3 +557,65 @@ def test_r5_f4_and_f8_scanner_pit_checks_and_native_per_symbol_profiles_manifest
     assert loaded_rep["playback_lookup_provenance"]["symbols_loaded"] == ["AMD"]
     assert loaded_rep["playback_lookup_provenance"]["future_profiles_excluded_count"] == 0
     assert loaded_rep["sized_candidates"][0]["scanner_score"] >= base_score
+
+
+def test_r6_codex_r3_finding_5_native_playback_rejects_future_header_and_row_timestamps(
+    tmp_path: Path,
+) -> None:
+    """R6 (Codex R3 #5): Native per_symbol_profiles rejects future header & row timestamps."""
+    import json
+
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    baseline = node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+    base_score = baseline["sized_candidates"][0]["scanner_score"]
+
+    base_manifest: dict[str, Any] = {
+        "prewall_cutoff_iso": "2026-10-15",
+        "strict_causal_pit": True,
+        "zero_postwall_data": True,
+        "generated_at_utc": "2026-10-15T14:52:00Z",
+        "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+        "per_symbol_profiles": {
+            "AMD": {
+                "symbol": "AMD",
+                "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+                "mtf_edge_bonus": 4.0,
+                "ignition_1r_hit_rate": 0.85,
+                "reconcile_reversal_hit_rate": 0.80,
+                "n_ignition_events": 25,
+                "n_reconcile_events": 15,
+                "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+            }
+        },
+    }
+
+    # (a) Future header timestamp fields ignored by scanner's loader must reject the manifest.
+    for hdr_key in (
+        "playback_generated_at_utc",
+        "manifest_generated_at_utc",
+        "published_at_utc",
+        "end_utc",
+    ):
+        doc = json.loads(json.dumps(base_manifest))
+        doc[hdr_key] = "2026-10-15T23:50:00Z"
+        p = tmp_path / f"future_hdr_{hdr_key}.json"
+        p.write_text(json.dumps(doc), encoding="utf-8")
+        rep = node_pilot.replay_production_scan_and_sizer(
+            bars, stage="E2E", playback_manifest_path=p
+        )
+        assert rep["sized_candidates"][0]["scanner_score"] == base_score
+        assert rep["playback_lookup_provenance"]["symbols_loaded"] == []
+        assert rep["playback_lookup_provenance"]["future_profiles_excluded_count"] == 1
+
+    # (b) Future raw row timestamp fields ignored by scanner's loader must exclude the symbol.
+    for row_key in ("published_at_utc", "end_utc"):
+        doc = json.loads(json.dumps(base_manifest))
+        doc["per_symbol_profiles"]["AMD"][row_key] = "2026-10-15T23:50:00Z"
+        p = tmp_path / f"future_row_{row_key}.json"
+        p.write_text(json.dumps(doc), encoding="utf-8")
+        rep = node_pilot.replay_production_scan_and_sizer(
+            bars, stage="E2E", playback_manifest_path=p
+        )
+        assert rep["sized_candidates"][0]["scanner_score"] == base_score
+        assert rep["playback_lookup_provenance"]["symbols_loaded"] == []
+        assert rep["playback_lookup_provenance"]["future_profiles_excluded_count"] == 1

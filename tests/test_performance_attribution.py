@@ -2296,3 +2296,354 @@ def test_r5_f7_and_f9_non_finite_manifest_and_discarded_partial_shortfall(
     assert man_f9["live_summary"]["results_by_origin"]["UNKNOWN"]["mean_is_bps"] == pytest.approx(
         1.0
     )
+
+
+def test_r6_codex_r3_finding_6_open_mixed_simultaneous_tie_order_independent_and_incomplete(
+    tmp_path: Path,
+) -> None:
+    """R6 (Codex R3 #6): Open BUY 100+120 & SELL 150 at t0 is order-independent & incomplete."""
+    rows_fwd = [
+        (
+            "2026-10-15T14:00:00Z",
+            "ALPACA_LIVE1",
+            "LV1",
+            "ord-1",
+            "NVDA",
+            "BUY",
+            1.0,
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            "ex-1",
+        ),
+        (
+            "2026-10-15T14:00:00Z",
+            "ALPACA_LIVE1",
+            "LV1",
+            "ord-2",
+            "NVDA",
+            "BUY",
+            1.0,
+            120.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            "ex-2",
+        ),
+        (
+            "2026-10-15T14:00:00Z",
+            "ALPACA_LIVE1",
+            "LV1",
+            "ord-3",
+            "NVDA",
+            "SELL",
+            1.0,
+            150.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            "ex-3",
+        ),
+    ]
+    rows_rev = [rows_fwd[1], rows_fwd[0], rows_fwd[2]]
+
+    manifests_out: list[dict[str, Any]] = []
+    for label, rows in (("fwd", rows_fwd), ("rev", rows_rev)):
+        m_dir = tmp_path / label / "manifests"
+        l_dir = tmp_path / label / "live" / "manifests"
+        m_dir.mkdir(parents=True)
+        l_dir.mkdir(parents=True)
+        with duckdb.connect(
+            str(l_dir / "paper_lane_live1.duckdb"), config={"threads": "1"}
+        ) as conn:
+            _create_tca_table(conn)
+            tca_sql = (
+                "INSERT INTO paper_tca_fills VALUES "
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            )
+            conn.executemany(tca_sql, rows)
+        manifests_out.append(build_live_lane_performance_manifest(m_dir, live_manifest_dir=l_dir))
+
+    for man in manifests_out:
+        assert man["live_summary"]["realized_pnl_usd"] == pytest.approx(0.0)
+        assert man["live_summary"]["economics_complete"] is False
+        assert man["live_summary"]["unresolved_ambiguous_ties_count"] == 1
+        assert man["fifo_attribution"]["realized_pnl_usd"] == pytest.approx(0.0)
+        assert man["fifo_attribution"]["economics_complete"] is False
+        assert man["fifo_attribution"]["unresolved_ambiguous_ties_count"] == 1
+        unk = man["live_summary"]["results_by_origin"]["UNKNOWN"]
+        assert unk["realized_pnl_usd"] == pytest.approx(0.0)
+        assert unk["economics_complete"] is False
+        assert unk["unresolved_ambiguous_ties_count"] == 1
+
+
+def test_r6_codex_r3_finding_7_split_uniform_closes_exact_slices_and_no_phantom_unknown() -> None:
+    """R6 (Codex R3 #7): Two 2-sh $100 buys + four 1-sh $115 sells -> 2 slices ea & 0 UNKNOWN."""
+    from tier0_sota.live.performance import _compute_origin_attributed_results
+
+    t0 = "2026-10-15T14:00:00Z"
+    res = _compute_origin_attributed_results(
+        (),
+        [
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("2"),
+                "fill_price": Decimal("100"),
+                "ts_utc": t0,
+                "broker_order_id": "b-1",
+                "origin": "SCANNER_AUTO",
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("2"),
+                "fill_price": Decimal("100"),
+                "ts_utc": t0,
+                "broker_order_id": "b-2",
+                "origin": "OWNER_MANUAL",
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "SELL",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("115"),
+                "ts_utc": "2026-10-15T14:01:00Z",
+                "broker_order_id": "s-1",
+                "origin": None,
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "SELL",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("115"),
+                "ts_utc": "2026-10-15T14:02:00Z",
+                "broker_order_id": "s-2",
+                "origin": None,
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "SELL",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("115"),
+                "ts_utc": "2026-10-15T14:03:00Z",
+                "broker_order_id": "s-3",
+                "origin": None,
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "SELL",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("115"),
+                "ts_utc": "2026-10-15T14:04:00Z",
+                "broker_order_id": "s-4",
+                "origin": None,
+            },
+        ],
+    )
+    for owner in ("SCANNER_AUTO", "OWNER_MANUAL"):
+        assert res[owner]["realized_pnl_usd"] == pytest.approx(30.0)
+        assert res[owner]["matched_slice_count"] == 2
+        assert res[owner]["slice_win_count"] == 2
+        assert res[owner]["slice_loss_count"] == 0
+        assert res[owner]["lifecycle_count"] == 1
+        assert res[owner]["win_count"] == 1
+    unk = res["UNKNOWN"]
+    assert unk["realized_pnl_usd"] == pytest.approx(0.0)
+    assert unk["lifecycle_count"] == 0
+    assert unk["win_count"] == 0
+    assert unk["loss_count"] == 0
+    assert unk["matched_slice_count"] == 0
+
+
+def test_r6_codex_r3_finding_8_unparseable_timestamp_excluded_overall_and_merged(
+    tmp_path: Path,
+) -> None:
+    """R6 (Codex R3 #8): Unparseable ts_utc excluded in overall FIFO & merged with NaN reasons."""
+    m_dir = tmp_path / "manifests"
+    l_dir = tmp_path / "live" / "manifests"
+    m_dir.mkdir(parents=True)
+    l_dir.mkdir(parents=True)
+    with duckdb.connect(str(l_dir / "paper_lane_live1.duckdb"), config={"threads": "1"}) as conn:
+        conn.execute(
+            "CREATE TABLE paper_tca_fills (account VARCHAR, symbol VARCHAR, side VARCHAR, "
+            "filled_qty DOUBLE, fill_price DOUBLE, ts_utc VARCHAR, broker_order_id VARCHAR, "
+            "implementation_shortfall_bps DOUBLE)"
+        )
+        conn.executemany(
+            "INSERT INTO paper_tca_fills VALUES ('ALPACA_LIVE1','NVDA',?,?,?,?,?,?)",
+            [
+                ("BUY", 1.0, 100.0, "2026-10-15T14:00:00Z", "ok-buy", 1.0),
+                ("SELL", 1.0, 160.0, "bad-date", "bad-ts", 1.0),
+                ("SELL", 1.0, float("nan"), "2026-10-15T14:02:00Z", "bad-nan", 1.0),
+            ],
+        )
+
+    man = build_live_lane_performance_manifest(m_dir, live_manifest_dir=l_dir)
+    assert man["live_summary"]["realized_pnl_usd"] == pytest.approx(0.0)
+    assert man["fifo_attribution"]["realized_pnl_usd"] == pytest.approx(0.0)
+    assert man["live_summary"]["excluded_fills_count"] == 2
+    assert man["live_summary"]["excluded_fill_reasons"] == {
+        "NON_FINITE_PRICE": 1,
+        "UNPARSEABLE_TIMESTAMP": 1,
+    }
+    assert man["fifo_attribution"]["excluded_fill_reasons"] == {
+        "NON_FINITE_PRICE": 1,
+        "UNPARSEABLE_TIMESTAMP": 1,
+    }
+    assert man["live_summary"]["economics_complete"] is False
+
+
+def test_r6_codex_r3_finding_9_null_fill_price_tca_metrics_no_typeerror(tmp_path: Path) -> None:
+    """R6 (Codex R3 #9): PaperPerformanceAggregator handles NULL fill_price without TypeError."""
+    m_dir = tmp_path / "manifests"
+    m_dir.mkdir(parents=True)
+    with duckdb.connect(str(m_dir / "paper_lane_pa1.duckdb"), config={"threads": "1"}) as conn:
+        conn.execute(
+            "CREATE TABLE paper_tca_fills (account VARCHAR, symbol VARCHAR, side VARCHAR, "
+            "filled_qty DOUBLE, fill_price DOUBLE, ts_utc VARCHAR, broker_order_id VARCHAR, "
+            "implementation_shortfall_bps DOUBLE)"
+        )
+        conn.execute(
+            "INSERT INTO paper_tca_fills VALUES ('ALPACA_PA1','NVDA','BUY',1.0,NULL,"
+            "'2026-10-15T14:00:00Z','ord-null-px',2.0)"
+        )
+
+    agg = PaperPerformanceAggregator(manifest_dir=m_dir)
+    metrics = agg.collect_lane_metrics("ALPACA_PA1")
+    assert isinstance(metrics, dict)
+    assert metrics["tca_fills_count"] == 1
+    assert metrics["mean_is_bps"] == pytest.approx(2.0)
+
+
+def test_r6_codex_r3_finding_10_unavailable_ledger_not_present_or_complete(tmp_path: Path) -> None:
+    """R6 (Codex R3 #10): Missing or corrupt live DuckDB must set present=False & complete=False."""
+    for mode in ("missing", "corrupt"):
+        m_dir = tmp_path / mode / "manifests"
+        l_dir = tmp_path / mode / "live" / "manifests"
+        m_dir.mkdir(parents=True)
+        l_dir.mkdir(parents=True)
+        (m_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+            json.dumps({"account": {"equity": 10000.0, "cash": 10000.0}}),
+            encoding="utf-8",
+        )
+        if mode == "corrupt":
+            (l_dir / "paper_lane_live1.duckdb").write_bytes(b"not-a-valid-duckdb-file")
+
+        man = build_live_lane_performance_manifest(m_dir, live_manifest_dir=l_dir)
+        ls = man["live_summary"]
+        assert ls["present"] is False
+        assert ls["telemetry_present"] is True
+        assert ls["snapshot_available"] is False
+        assert ls["economics_complete"] is False
+        assert isinstance(ls["unavailable_reason"], str) and ls["unavailable_reason"]
+        assert man["fifo_attribution"]["present"] is False
+        assert man["fifo_attribution"]["economics_complete"] is False
+        assert man["entry_decision_lifecycle"]["present"] is False
+        assert man["entry_decision_lifecycle"]["economics_complete"] is False
+
+
+def test_r6_codex_r3_finding_11_p2_missing_shortfall_references_return_null(
+    tmp_path: Path,
+) -> None:
+    """R6 (Codex R3 #11 P2): Zero canonical IS references report None (not 0.0) overall & origin."""
+    m_dir = tmp_path / "manifests"
+    l_dir = tmp_path / "live" / "manifests"
+    m_dir.mkdir(parents=True)
+    l_dir.mkdir(parents=True)
+    with duckdb.connect(str(l_dir / "paper_lane_live1.duckdb"), config={"threads": "1"}) as conn:
+        _create_tca_table(conn)
+        tca_sql = (
+            "INSERT INTO paper_tca_fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        conn.executemany(
+            tca_sql,
+            [
+                (
+                    "2026-10-15T14:00:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-buy-2",
+                    "NVDA",
+                    "BUY",
+                    2.0,
+                    100.0,
+                    0.0,
+                    0.0,
+                    None,
+                    None,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    None,
+                ),
+                (
+                    "2026-10-15T14:00:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-buy-2",
+                    "NVDA",
+                    "BUY",
+                    1.0,
+                    100.0,
+                    0.0,
+                    0.0,
+                    10.0,
+                    10.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-partial-1",
+                ),
+                (
+                    "2026-10-15T14:05:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-sell-2",
+                    "NVDA",
+                    "SELL",
+                    2.0,
+                    110.0,
+                    0.0,
+                    0.0,
+                    None,
+                    None,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-sell-2",
+                ),
+            ],
+        )
+
+    man = build_live_lane_performance_manifest(m_dir, live_manifest_dir=l_dir)
+    assert man["live_summary"]["tca_fills_count"] == 2
+    assert man["live_summary"]["tca_reference_fills_count"] == 0
+    assert man["live_summary"]["mean_is_bps"] is None
+    assert man["fifo_attribution"]["mean_is_bps"] is None
+    assert man["live_summary"]["results_by_origin"]["UNKNOWN"]["mean_is_bps"] is None
