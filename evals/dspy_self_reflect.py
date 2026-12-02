@@ -159,6 +159,70 @@ class Tier0SelfReflectionProgram(dspy.Module):
 _DSPY_LM_CACHE_REGISTRY: WeakKeyDictionary[dspy.LM, dict[str, Any]] = WeakKeyDictionary()
 
 
+class _BypassAdapterRequestProxy:
+    """Thin delegating view that hides `_build_adapter_request` to prevent infinite recursion
+    when `_CachedPrefixDSPyLM` delegates to `dspy.clients.requests.build_request`."""
+
+    __slots__ = ("_target",)
+
+    def __init__(self, target: dspy.LM) -> None:
+        self._target = target
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "_build_adapter_request":
+            return None
+        return getattr(self._target, name)
+
+
+class _CachedPrefixDSPyLM(dspy.LM):
+    """dspy.LM subclass that injects a validated cached static system prefix and provider-native
+    `dspy.lm15.CacheConfig` directly into DSPy 3.5.0's `build_request` path while preserving
+    caller system instructions and sticky `X-Session-Id` routing."""
+
+    def __init__(
+        self,
+        *args: Any,
+        _cached_system_prefix: str | None = None,
+        _prefix_bundle: Any = None,
+        _sticky_session_id: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self._cached_system_prefix = _cached_system_prefix
+        self._prefix_bundle = _prefix_bundle
+        self._sticky_session_id = _sticky_session_id
+        super().__init__(*args, **kwargs)
+
+    def _build_adapter_request(
+        self,
+        prompt: Any,
+        options: dict[str, Any] | None = None,
+    ) -> Any:
+        from dspy.adapters import Prompt
+        from dspy.clients.requests import build_request
+        from dspy.lm15 import Message
+
+        merged_prompt: Any = prompt
+        if self._cached_system_prefix:
+            prefix = self._cached_system_prefix
+            if isinstance(prompt, str):
+                merged_prompt = Prompt(system=prefix, messages=(Message.user(prompt),))
+            else:
+                caller_sys = getattr(prompt, "system", None)
+                if not caller_sys or not str(caller_sys).strip():
+                    merged_sys = prefix
+                elif caller_sys == prefix or str(caller_sys).startswith(f"{prefix}\n\n"):
+                    merged_sys = str(caller_sys)
+                else:
+                    merged_sys = f"{prefix}\n\n{caller_sys}"
+                merged_prompt = Prompt(system=merged_sys, messages=tuple(prompt.messages))
+        return build_request(_BypassAdapterRequestProxy(self), merged_prompt, options)
+
+
+def _is_anthropic_dspy_model(model: str) -> bool:
+    norm = model.strip().lower()
+    return norm.startswith("anthropic/") or "claude" in norm
+
+
 def build_omniroute_dspy_lm(
     model: str = DEFAULT_OMNIROUTE_MODEL,
     api_base: str = DEFAULT_OMNIROUTE_API_BASE,
@@ -171,9 +235,13 @@ def build_omniroute_dspy_lm(
 ) -> dspy.LM:
     """Construct a DSPy LM routed through local OmniRoute :20128 OpenAI-compatible gateway.
 
-    Optionally binds a deterministic sticky `X-Session-Id` header and a byte-stable cached
-    static system prefix validated via `evals.prompt_cache_bank`.
+    Optionally binds a deterministic sticky `X-Session-Id` header and injects a byte-stable cached
+    static system prefix + provider-appropriate `dspy.lm15.CacheConfig` directly into DSPy 3.5.0's
+    native request path via `_CachedPrefixDSPyLM._build_adapter_request`.
     """
+    from dspy.clients.lm import _is_openai_reasoning_model
+    from dspy.lm15 import CacheConfig
+
     configure_safe_dspy_cache()
     resolved_auth = (
         api_key
@@ -185,6 +253,7 @@ def build_omniroute_dspy_lm(
     extra_kwargs: dict[str, Any] = {}
     prefix_bundle: Any = None
     resolved_session_id: str | None = None
+    prompt_cache_cfg: CacheConfig | None = None
 
     if session_id is not None:
         cleaned_sid = session_id.strip()
@@ -195,6 +264,7 @@ def build_omniroute_dspy_lm(
     if cached_system_prefix is not None:
         from evals.prompt_cache_bank import (
             build_cached_prefix_blocks,
+            supports_openai_24h_retention,
             validate_provider_endpoint_url,
         )
 
@@ -209,23 +279,54 @@ def build_omniroute_dspy_lm(
         if resolved_session_id is None:
             resolved_session_id = prefix_bundle.sticky_session_id
 
+        if _is_anthropic_dspy_model(model):
+            prompt_cache_cfg = CacheConfig(
+                mode="auto",
+                prefix="stable",
+                retention="long" if cache_ttl == "1h" else None,
+            )
+        else:
+            oai_cache_key = f"tier0-oai-{prefix_bundle.prefix_sha256[:32]}"
+            prompt_cache_cfg = CacheConfig(
+                mode="auto",
+                prefix="stable",
+                key=oai_cache_key,
+                retention="long" if supports_openai_24h_retention(model) else None,
+            )
+
     if resolved_session_id is not None:
         from evals.prompt_cache_bank import validate_provider_endpoint_url
 
         validate_provider_endpoint_url(api_base, provider="omniroute")
         extra_kwargs["extra_headers"] = {"X-Session-Id": resolved_session_id}
 
-    lm = dspy.LM(
-        model=model,
-        api_base=api_base,
-        api_key=resolved_auth,
-        temperature=0.1,
-        **extra_kwargs,
-    )
+    resolved_temp: float | None = None if _is_openai_reasoning_model(model) else 0.1
+
+    if prefix_bundle is not None:
+        lm: dspy.LM = _CachedPrefixDSPyLM(
+            model=model,
+            api_base=api_base,
+            api_key=resolved_auth,
+            temperature=resolved_temp,
+            prompt_cache=prompt_cache_cfg,
+            _cached_system_prefix=cached_system_prefix,
+            _prefix_bundle=prefix_bundle,
+            _sticky_session_id=resolved_session_id,
+            **extra_kwargs,
+        )
+    else:
+        lm = dspy.LM(
+            model=model,
+            api_base=api_base,
+            api_key=resolved_auth,
+            temperature=resolved_temp,
+            **extra_kwargs,
+        )
     if prefix_bundle is not None or resolved_session_id is not None:
         _DSPY_LM_CACHE_REGISTRY[lm] = {
             "prefix_bundle": prefix_bundle,
             "sticky_session_id": resolved_session_id,
+            "prompt_cache": prompt_cache_cfg,
         }
     return lm
 
@@ -233,16 +334,22 @@ def build_omniroute_dspy_lm(
 def get_dspy_lm_cache_metadata(lm: dspy.LM) -> dict[str, Any]:
     """Return attached prompt-cache prefix & sticky X-Session-Id metadata for a DSPy LM."""
     entry = _DSPY_LM_CACHE_REGISTRY.get(lm) or {}
-    bundle = entry.get("prefix_bundle")
+    bundle = entry.get("prefix_bundle") or getattr(lm, "_prefix_bundle", None)
     extra_headers = lm.kwargs.get("extra_headers") if isinstance(lm.kwargs, dict) else None
     header_sid = extra_headers.get("X-Session-Id") if isinstance(extra_headers, dict) else None
-    sticky_sid = entry.get("sticky_session_id") or header_sid
+    sticky_sid = (
+        entry.get("sticky_session_id") or getattr(lm, "_sticky_session_id", None) or header_sid
+    )
+    prompt_cache_cfg = entry.get("prompt_cache") or (
+        lm.kwargs.get("prompt_cache") if isinstance(lm.kwargs, dict) else None
+    )
     return {
         "sticky_session_id": sticky_sid,
         "has_cached_prefix": bundle is not None,
         "prefix_sha256": getattr(bundle, "prefix_sha256", None),
         "cache_ttl": getattr(bundle, "ttl", None),
         "cached_system_blocks": list(bundle.system) if bundle is not None else [],
+        "prompt_cache_config": prompt_cache_cfg,
     }
 
 

@@ -6,10 +6,11 @@ import ast
 import hashlib
 import json
 from collections.abc import Mapping
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 import dspy
 import pytest
@@ -24,6 +25,7 @@ from evals.prompt_cache_bank import (
     FIT_END_DATE,
     MAX_ANTHROPIC_CACHE_BREAKPOINTS,
     MIN_CACHEABLE_TOKENS_HAIKU,
+    MIN_CACHEABLE_TOKENS_OPUS_HAIKU_45,
     MIN_CACHEABLE_TOKENS_SONNET_OPUS,
     OPENAI_CORPUS_AUDIT_RESPONSE_FORMAT,
     OPENAI_CORPUS_AUDIT_SCHEMA_SHA256,
@@ -38,11 +40,13 @@ from evals.prompt_cache_bank import (
     DailyBudgetExceededError,
     EndpointAllowlistError,
     HttpResponse,
+    ModelPricing,
     PrefixStabilityError,
     SealedHoldoutViolationError,
     SecFilingDigest,
     anonymize_pit_text,
     assert_pit_holdout_seal,
+    build_anthropic_batch_requests,
     build_anthropic_message_batch_jsonl,
     build_cached_prefix_blocks,
     build_cross_family_eval_dspy_workload,
@@ -53,17 +57,27 @@ from evals.prompt_cache_bank import (
     compute_prompt_cache_telemetry,
     derive_issuer_alias,
     make_anthropic_cache_control,
+    min_cacheable_tokens_for_model,
+    resolve_model_pricing,
     send_anthropic_message,
     send_openai_cached_request,
     submit_anthropic_message_batch,
     submit_openai_batch,
+    supports_openai_24h_retention,
+    supports_openai_retention,
+    urllib_http_transport,
     validate_provider_endpoint_url,
     verify_immutable_response_format,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _STATIC_SONNET_PREFIX = "tier0 invariant static rubric token " * 150  # > 1024 and < 2048 tokens
-_STATIC_HAIKU_PREFIX = "tier0 invariant static haiku rubric token " * 300  # > 2048 tokens
+_STATIC_HAIKU_PREFIX = (
+    "tier0 invariant static haiku rubric token " * 300
+)  # > 2048 and < 4096 tokens
+_STATIC_OPUS_HAIKU45_PREFIX = (
+    "tier0 invariant static opus45 haiku45 rubric token " * 450
+)  # > 4096 tokens
 
 
 def test_prefix_builder_canonical_order_determinism_and_tail_isolation() -> None:
@@ -162,7 +176,7 @@ def test_prefix_builder_rejects_volatile_timestamps_uuids_thresholds_ttls_and_br
     with pytest.raises(PrefixStabilityError, match="TTL"):
         make_anthropic_cache_control(cast(Any, "24h"))
 
-    # Minimum cacheable token thresholds: 1024 for Sonnet/Opus, 2048 for Haiku
+    # Minimum cacheable token thresholds: 1024 Sonnet 4.5, 2048 Haiku 3.5, 4096 Opus/Haiku 4.5
     with pytest.raises(PrefixStabilityError, match=str(MIN_CACHEABLE_TOKENS_SONNET_OPUS)):
         build_cached_prefix_blocks(
             model="claude-sonnet-4-5-20250929",
@@ -170,14 +184,19 @@ def test_prefix_builder_rejects_volatile_timestamps_uuids_thresholds_ttls_and_br
         )
     with pytest.raises(PrefixStabilityError, match=str(MIN_CACHEABLE_TOKENS_HAIKU)):
         build_cached_prefix_blocks(
-            model="claude-haiku-4-5-20251001",
+            model="claude-3-5-haiku-20241022",
             system_blocks=[_STATIC_SONNET_PREFIX],  # >1024 but <2048
+        )
+    with pytest.raises(PrefixStabilityError, match=str(MIN_CACHEABLE_TOKENS_OPUS_HAIKU_45)):
+        build_cached_prefix_blocks(
+            model="claude-haiku-4-5-20251001",
+            system_blocks=[_STATIC_HAIKU_PREFIX],  # >2048 but <4096
         )
     haiku_ok = build_cached_prefix_blocks(
         model="claude-haiku-4-5-20251001",
-        system_blocks=[_STATIC_HAIKU_PREFIX],
+        system_blocks=[_STATIC_OPUS_HAIKU45_PREFIX],
     )
-    assert haiku_ok.estimated_prefix_tokens >= MIN_CACHEABLE_TOKENS_HAIKU
+    assert haiku_ok.estimated_prefix_tokens >= MIN_CACHEABLE_TOKENS_OPUS_HAIKU_45
 
     # Max 4 cache breakpoints: 4 accepted, 5 rejected
     four_bp = build_cached_prefix_blocks(
@@ -185,7 +204,7 @@ def test_prefix_builder_rejects_volatile_timestamps_uuids_thresholds_ttls_and_br
         tools=[{"name": "tool_a", "description": "desc"}],
         cache_tools=True,
         system_blocks=[
-            {"type": "text", "text": _STATIC_SONNET_PREFIX, "cache_breakpoint": True},
+            {"type": "text", "text": _STATIC_OPUS_HAIKU45_PREFIX, "cache_breakpoint": True},
             {"type": "text", "text": "System layer two", "cache_breakpoint": True},
         ],
         static_messages=[{"role": "user", "content": "Dossier", "cache_breakpoint": True}],
@@ -198,7 +217,7 @@ def test_prefix_builder_rejects_volatile_timestamps_uuids_thresholds_ttls_and_br
             tools=[{"name": "tool_a", "description": "desc"}],
             cache_tools=True,
             system_blocks=[
-                {"type": "text", "text": _STATIC_SONNET_PREFIX, "cache_breakpoint": True},
+                {"type": "text", "text": _STATIC_OPUS_HAIKU45_PREFIX, "cache_breakpoint": True},
                 {"type": "text", "text": "System layer two", "cache_breakpoint": True},
             ],
             static_messages=[
@@ -589,7 +608,7 @@ def test_telemetry_95pct_batch_savings_drift_alert_and_daily_budget_cap() -> Non
 
     bundle = build_cached_prefix_blocks(
         model="claude-opus-4-5-20251101",
-        system_blocks=[_STATIC_SONNET_PREFIX],
+        system_blocks=[_STATIC_OPUS_HAIKU45_PREFIX],
         dynamic_messages=[{"role": "user", "content": "hi"}],
     )
     with pytest.raises(DailyBudgetExceededError):
@@ -746,9 +765,11 @@ def test_all_three_sota_workloads_offline_ready() -> None:
     assert w2.openai_schema_sha256 == OPENAI_EVAL_GRADER_SCHEMA_SHA256
 
     # Workload 3: Multi-Breakpoint Full-Corpus ADR / Upstream-Release / EOD Post-Mortem Deep Audit
+    # Default Opus 4.5 enforces 4,096 minimum cacheable tokens across the cached prefix.
     w3 = build_multi_breakpoint_corpus_audit_workload(
         adr_corpus_text=(
-            "ADR-0018: Multi-Model Harness & Banked Prompt Cache. ADR-0041: 1,000 RPM Scarcity."
+            "ADR-0018: Multi-Model Harness & Banked Prompt Cache. ADR-0041: 1,000 RPM Scarcity. "
+            + _STATIC_OPUS_HAIKU45_PREFIX
         ),
         session_dossier_text=(
             "EOD Post-Mortem: paper_only=True, live_execution_enabled=False, profit_factor=1.42."
@@ -904,3 +925,880 @@ def test_eval_wiring_dspy_and_catalyst_research_and_hot_path_isolation() -> None
                     assert "prompt_cache_bank" not in alias_node.name
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert "prompt_cache_bank" not in node.module
+
+
+# ---------------------------------------------------------------------------
+# Round 2 Regression Tests Closing All 2 P0 + 14 P1 + 1 P2 Findings
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_strict_no_redirect_and_no_env_proxy_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-1: Strict urllib opener disables ambient proxies and rejects ALL 3xx redirects
+    BEFORE constructing any follow-up request."""
+    import email.message
+    import io
+    import urllib.request
+    import urllib.response
+
+    from evals.prompt_cache_bank import _build_strict_no_redirect_opener
+
+    # Ambient proxy env vars MUST NOT install any ProxyHandler on the strict opener
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:9")
+    opener = _build_strict_no_redirect_opener()
+    handlers = cast(list[Any], getattr(opener, "handlers", []))
+    assert not any(isinstance(h, urllib.request.ProxyHandler) for h in handlers)
+
+    # Every 3xx redirect code MUST fail closed on the first hop with zero follow-up requests
+    for code in (300, 301, 302, 303, 307, 308):
+        open_calls: list[str] = []
+
+        def _fake_http_open(
+            self: Any,
+            req: urllib.request.Request,
+            _code: int = code,
+            _calls: list[str] = open_calls,
+        ) -> Any:
+            del self
+            _calls.append(req.full_url)
+            hdrs = email.message.Message()
+            hdrs["Location"] = "https://evil.example.com/steal?secret=leak"
+            resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, code=_code)
+            cast(Any, resp).msg = "Redirect"
+            return resp
+
+        monkeypatch.setattr(urllib.request.HTTPHandler, "http_open", _fake_http_open)
+        with pytest.raises(EndpointAllowlistError, match="ERR_REDIRECT_FORBIDDEN") as exc_info:
+            urllib_http_transport(
+                "POST",
+                "http://127.0.0.1:20128/v1/messages",
+                {"authorization": "Bearer SYNTHETIC_SECRET_TOKEN_P01"},
+                b"{}",
+                5.0,
+            )
+        assert len(open_calls) == 1
+        assert "SYNTHETIC_SECRET_TOKEN_P01" not in str(exc_info.value)
+        assert "evil.example.com" not in str(exc_info.value)
+
+
+def test_p0_2_holdout_evidence_sealed_before_anonymization_and_opaque_ids() -> None:
+    """P0-2: Seal source evidence & nested provenance before anonymization/caching, emit
+    opaque external IDs, and reject holdout/post-FIT observations across all 3 presets."""
+    # 1. Workload 1: nested items dict with Oct 8 observation -> SealedHoldoutViolationError
+    with pytest.raises(SealedHoldoutViolationError):
+        build_cached_sec_catalyst_rubric_batch(
+            [
+                {
+                    "filing_id": "NVDA_2026-10-01_8K",
+                    "ticker": "NVDA",
+                    "form_type": "8-K",
+                    "filing_date": "2026-10-01",
+                    "excerpt_text": "Clean pre-wall 8-K revenue update.",
+                    "items": [{"item": "2.02", "observed": "2026-10-08", "ret": "+14%"}],
+                }
+            ]
+        )
+
+    # 2. Workload 1: Oct 8 date inside excerpt_text with future outcome MUST fail BEFORE redaction
+    with pytest.raises(SealedHoldoutViolationError):
+        build_sec_dilution_catalyst_workload(
+            [
+                SecFilingDigest(
+                    filing_id="NVDA_2026-10-01_8K",
+                    ticker="NVDA",
+                    form_type="8-K",
+                    filing_date="2026-10-01",
+                    excerpt_text=(
+                        "Filed Oct 1; by October 8, 2026 stock closed up 19% after earnings."
+                    ),
+                )
+            ]
+        )
+    with pytest.raises(SealedHoldoutViolationError):
+        anonymize_pit_text(
+            "Future outcome observed on 2026-10-08: closed +22%.",
+            ticker="NVDA",
+            filing_date=date(2026, 10, 1),
+        )
+
+    # 3. Workload 1: raw filing_id MUST NEVER appear in either provider batch envelope
+    clean_w1 = build_sec_dilution_catalyst_workload(
+        [
+            SecFilingDigest(
+                filing_id="NVDA_2026-09-15_8K",
+                ticker="NVDA",
+                company_name="NVIDIA Corporation",
+                form_type="8-K",
+                filing_date="2026-09-15",
+                items=("Item 2.02",),
+                excerpt_text="NVIDIA Corporation ($NVDA) raised guidance on 2026-09-15.",
+            )
+        ]
+    )
+    assert "NVDA_2026-09-15_8K" not in clean_w1.anthropic_batch_jsonl
+    assert "NVDA_2026-09-15_8K" not in clean_w1.openai_batch_jsonl
+    assert "NVDA" not in clean_w1.anthropic_batch_jsonl
+    assert "NVDA" not in clean_w1.openai_batch_jsonl
+    assert clean_w1.anthropic_batch_requests[0]["custom_id"].startswith("DOC_")
+    assert clean_w1.openai_batch_requests[0]["custom_id"].startswith("DOC_")
+    assert (
+        clean_w1.anonymized_issuer_map["NVDA_2026-09-15_8K"]["external_custom_id"]
+        == clean_w1.anthropic_batch_requests[0]["custom_id"]
+    )
+
+    # 4. Workload 2: DSPy reference_metrics with Oct 8 or Oct 16 rejected
+    for bad_date in ("2026-10-08", "2026-10-16", "October 8, 2026"):
+        with pytest.raises(SealedHoldoutViolationError):
+            build_cross_family_eval_dspy_workload(
+                [
+                    CrossFamilyEvalItem(
+                        item_id="eval_leak_01",
+                        eval_framework="dspy_gepa",
+                        candidate_payload="Keep immutable risk.py.",
+                        reference_metrics=f"session={bad_date} mean_bps=12.4",
+                    )
+                ]
+            )
+    # Policy cutoff mention in ADR appendix passes, actual observation fails
+    ok_w2 = build_cross_family_eval_dspy_workload(
+        [
+            CrossFamilyEvalItem(
+                item_id="eval_ok_01",
+                eval_framework="dspy_gepa",
+                candidate_payload="Keep immutable risk.py and 1,000 RPM scarcity.",
+                reference_metrics="mean_bps=12.4 dsr=0.97",
+            )
+        ],
+        adr_invariants_appendix=(
+            "Policy: pre-wall PIT <= 2026-10-15, FIT <= 2026-10-01, holdout 2026-10-02..2026-10-15."
+        ),
+    )
+    assert len(ok_w2.anthropic_batch_requests) == 1
+
+    # 5. Workload 3: EOD session dossier with Oct 8 or Oct 16 observation rejected
+    for bad_date in ("2026-10-08", "2026-10-16"):
+        with pytest.raises(SealedHoldoutViolationError):
+            build_multi_breakpoint_corpus_audit_workload(
+                adr_corpus_text="ADR-0018 policy <= 2026-10-15. " + _STATIC_OPUS_HAIKU45_PREFIX,
+                session_dossier_text=f"EOD summary for {bad_date}: profit_factor=1.5",
+                audit_questions=[("q1", "Check invariants.")],
+            )
+
+
+def test_p1_1_pit_timezone_aware_instants_and_strict_bool() -> None:
+    """P1-1: Compare aware instants to 2026-10-01 20:00:00 America/New_York, reject naive
+    datetimes, handle timezone conversions accurately, and require strict bool flags."""
+    ny = ZoneInfo("America/New_York")
+    # Exact inclusive FIT cutoff: 2026-10-01 20:00:00 ET == 2026-10-02 00:00:00Z
+    assert assert_pit_holdout_seal("2026-10-01T20:00:00-04:00") == date(2026, 10, 1)
+    assert assert_pit_holdout_seal("2026-10-02T00:00:00Z") == date(2026, 10, 1)
+    assert assert_pit_holdout_seal(datetime(2026, 10, 1, 20, 0, 0, tzinfo=ny)) == date(2026, 10, 1)
+    assert assert_pit_holdout_seal(datetime(2026, 10, 2, 0, 0, 0, tzinfo=UTC)) == date(2026, 10, 1)
+
+    # 1 second past cutoff -> sealed holdout in BOTH modes
+    for allow_post in (False, True):
+        with pytest.raises(SealedHoldoutViolationError):
+            assert_pit_holdout_seal("2026-10-01T20:00:01-04:00", allow_postwall_live=allow_post)
+        with pytest.raises(SealedHoldoutViolationError):
+            assert_pit_holdout_seal("2026-10-02T00:00:01Z", allow_postwall_live=allow_post)
+
+    # Naive / ambiguous datetimes MUST fail closed
+    with pytest.raises(SealedHoldoutViolationError):
+        assert_pit_holdout_seal("2026-10-01T21:00:00")
+    with pytest.raises(SealedHoldoutViolationError):
+        assert_pit_holdout_seal(datetime(2026, 10, 1, 12, 0, 0))
+
+    # Oct 16 00:15 +09:00 is still Oct 15 11:15 ET (inside sealed holdout!) -> MUST FAIL
+    with pytest.raises(SealedHoldoutViolationError):
+        assert_pit_holdout_seal("2026-10-16T00:15:00+09:00", allow_postwall_live=True)
+
+    # Oct 16 00:00:00 ET == Oct 16 04:00:00Z -> post-wall live only
+    with pytest.raises(SealedHoldoutViolationError):
+        assert_pit_holdout_seal("2026-10-16T00:00:00-04:00", allow_postwall_live=False)
+    assert assert_pit_holdout_seal("2026-10-16T00:00:00-04:00", allow_postwall_live=True) == date(
+        2026, 10, 16
+    )
+    assert assert_pit_holdout_seal("2026-10-16T04:00:00Z", allow_postwall_live=True) == date(
+        2026, 10, 16
+    )
+
+    # Non-boolean allow_postwall_live (e.g. string "false", int 1) MUST fail closed
+    for bad_flag in ("false", "true", 1, 0, None):
+        with pytest.raises(SealedHoldoutViolationError, match="strict bool"):
+            assert_pit_holdout_seal("2026-10-16", allow_postwall_live=cast(Any, bad_flag))
+
+
+def test_p1_2_sanitized_endpoint_errors_and_full_url_transport_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-2: Rejected endpoints emit fixed reason codes + sanitized authority with zero secret
+    echo; raw urllib_http_transport validates the full URL and sanitizes exception chains."""
+    import urllib.error
+
+    from evals.prompt_cache_bank import _build_strict_no_redirect_opener
+
+    secret_cases = [
+        ("https://SECRET_USER:SECRET_PASS@api.anthropic.com", "anthropic", "ERR_USERINFO"),
+        ("https://api.openai.com/v1/chat?api_key=SECRET_QUERY", "openai", "ERR_QUERY"),
+        ("https://api.openai.com/v1/chat#SECRET_FRAGMENT", "openai", "ERR_QUERY"),
+        ("https://SECRET_USER:SECRET_PASS@api.openai.com:notaport", "openai", "ERR_USERINFO"),
+        ("https://api.openai.com/\nSECRET_CONTROL", "openai", "ERR_CONTROL_CHARS"),
+    ]
+    for bad_url, prov, expected_code in secret_cases:
+        with pytest.raises(EndpointAllowlistError, match=expected_code) as exc_info:
+            validate_provider_endpoint_url(bad_url, provider=cast(Any, prov))
+        msg = str(exc_info.value)
+        for marker in (
+            "SECRET_USER",
+            "SECRET_PASS",
+            "SECRET_QUERY",
+            "SECRET_FRAGMENT",
+            "SECRET_CONTROL",
+        ):
+            assert marker not in msg
+        assert exc_info.value.__cause__ is None
+
+    # Raw urllib_http_transport MUST reject query and fragment BEFORE opening
+    opened = False
+
+    def _fail_opener() -> Any:
+        nonlocal opened
+        opened = True
+        return _build_strict_no_redirect_opener()
+
+    monkeypatch.setattr("evals.prompt_cache_bank._build_strict_no_redirect_opener", _fail_opener)
+    for bad_target in (
+        "https://api.openai.com/v1/chat/completions?api_key=SECRET_Q",
+        "https://api.anthropic.com/v1/messages#SECRET_F",
+    ):
+        with pytest.raises(EndpointAllowlistError, match="ERR_QUERY_OR_FRAGMENT") as exc_info:
+            urllib_http_transport("POST", bad_target, {}, b"{}", 5.0)
+        assert "SECRET_" not in str(exc_info.value)
+    assert opened is False
+
+    # Transport exceptions MUST be sanitized with zero raw cause chain
+    class _FailingOpener:
+        def open(self, req: Any, timeout: float = 5.0) -> Any:
+            del req, timeout
+            raise urllib.error.URLError("Bearer SECRET_LEAKED_CREDENTIAL")
+
+    monkeypatch.setattr(
+        "evals.prompt_cache_bank._build_strict_no_redirect_opener", lambda: _FailingOpener()
+    )
+    with pytest.raises(RuntimeError, match="HTTP transport error") as rt_exc:
+        urllib_http_transport("POST", "https://api.openai.com/v1/chat/completions", {}, b"{}", 5.0)
+    assert "SECRET_LEAKED_CREDENTIAL" not in str(rt_exc.value)
+    assert rt_exc.value.__cause__ is None
+
+
+def test_p1_3_anthropic_ttl_ordering_default_5m_max_4_and_nonempty_messages() -> None:
+    """P1-3: Enforce Anthropic TTL ordering (never 5m before 1h), default omitted TTL to 5m,
+    reserve top-level cache_control (no 4 explicit + 1 auto = 5), and reject 0-message rows."""
+    # Omitted ttl on explicit marker MUST default to "5m" (NOT "1h")
+    default_5m_bundle = build_cached_prefix_blocks(
+        model="claude-sonnet-4-5-20250929",
+        system_blocks=[
+            {"type": "text", "text": _STATIC_SONNET_PREFIX, "cache_control": {"type": "ephemeral"}}
+        ],
+        dynamic_messages=[{"role": "user", "content": "hi"}],
+    )
+    assert default_5m_bundle.system[-1]["cache_control"] == {"type": "ephemeral", "ttl": "5m"}
+
+    # Valid order: 1h before 5m -> PASSES
+    valid_mixed = build_cached_prefix_blocks(
+        model="claude-sonnet-4-5-20250929",
+        system_blocks=[
+            {
+                "type": "text",
+                "text": _STATIC_SONNET_PREFIX,
+                "cache_control": {"type": "ephemeral", "ttl": "1h"},
+            }
+        ],
+        static_messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "5m static layer",
+                        "cache_control": {"type": "ephemeral", "ttl": "5m"},
+                    }
+                ],
+            }
+        ],
+        dynamic_messages=[{"role": "user", "content": "tail"}],
+    )
+    assert valid_mixed.breakpoint_count == 2
+
+    # Invalid order: 5m before 1h (including explicit omitted-ttl 5m before 1h) -> FAILS
+    with pytest.raises(PrefixStabilityError, match="TTL ordering"):
+        build_cached_prefix_blocks(
+            model="claude-sonnet-4-5-20250929",
+            system_blocks=[
+                {
+                    "type": "text",
+                    "text": _STATIC_SONNET_PREFIX,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+            static_messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "1h after 5m",
+                            "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                        }
+                    ],
+                }
+            ],
+        )
+
+    # Top-level cache_control in extra_params is reserved (blocks 4 explicit + 1 auto = 5)
+    four_bp = build_cached_prefix_blocks(
+        model="claude-sonnet-4-5-20250929",
+        tools=[{"name": "t1", "description": "tool"}],
+        cache_tools=True,
+        system_blocks=[
+            {"type": "text", "text": _STATIC_SONNET_PREFIX, "cache_breakpoint": True},
+            {"type": "text", "text": "layer 2", "cache_breakpoint": True},
+        ],
+        static_messages=[{"role": "user", "content": "dossier", "cache_breakpoint": True}],
+        dynamic_messages=[{"role": "user", "content": "tail"}],
+    )
+    with pytest.raises(PrefixStabilityError, match="cache_control"):
+        four_bp.to_anthropic_params(extra_params={"cache_control": {"type": "ephemeral"}})
+
+    # System-only bundle (0 messages) MUST be rejected on submission/batch row build
+    sys_only = build_cached_prefix_blocks(
+        model="claude-sonnet-4-5-20250929",
+        system_blocks=[_STATIC_SONNET_PREFIX],
+    )
+    with pytest.raises(PrefixStabilityError, match="at least one message"):
+        sys_only.to_anthropic_params()
+    with pytest.raises(PrefixStabilityError, match="at least one message"):
+        build_anthropic_batch_requests(
+            [AnthropicBatchItem(custom_id="empty_msgs", prefix_bundle=sys_only, max_tokens=256)]
+        )
+
+
+def test_p1_4_deep_frozen_anthropic_prefix_and_duplicate_tool_rejection() -> None:
+    """P1-4: Returned Anthropic prefix structures are deeply frozen and duplicate tool names
+    fail closed."""
+    src_system = [{"type": "text", "text": _STATIC_SONNET_PREFIX}]
+    bundle = build_cached_prefix_blocks(
+        model="claude-sonnet-4-5-20250929",
+        tools=[{"name": "alpha", "description": "A", "input_schema": {"k": "v"}}],
+        system_blocks=src_system,
+        static_messages=[{"role": "user", "content": "static context"}],
+        dynamic_messages=[{"role": "user", "content": "query"}],
+        cache_tools=True,
+    )
+    # Post-build mutation of returned nested dicts MUST raise TypeError
+    with pytest.raises(TypeError):
+        cast(Any, bundle.system[0])["text"] = "TAMPERED"
+    with pytest.raises(TypeError):
+        cast(Any, bundle.tools[0])["description"] = "TAMPERED"
+    with pytest.raises(TypeError):
+        bundle.static_messages[0]["content"][0]["text"] = "TAMPERED"
+
+    # Mutating caller input list/dict after build does NOT alter bundle
+    src_system[0]["text"] = "MUTATED_AFTER_BUILD"
+    assert bundle.system[0]["text"] == _STATIC_SONNET_PREFIX
+
+    # Duplicate tool names with different definitions MUST fail closed
+    with pytest.raises(PrefixStabilityError, match="Duplicate tool name"):
+        build_cached_prefix_blocks(
+            model="claude-sonnet-4-5-20250929",
+            tools=[
+                {"name": "dup_tool", "description": "def A"},
+                {"name": "dup_tool", "description": "def B"},
+            ],
+            system_blocks=[_STATIC_SONNET_PREFIX],
+        )
+
+
+def test_p1_5_volatile_iso8601_all_precisions_and_offsets() -> None:
+    """P1-5: Reject volatile ISO-8601 timestamps across ALL precisions (incl. minute-only)
+    and offsets before cache breakpoints in both Anthropic and OpenAI prefixes."""
+    volatile_samples = (
+        "2026-09-01T09:24Z",
+        "2026-09-01 09:24",
+        "2026-09-01T09:24+05:30",
+        "2026-09-01T09:24-0400",
+        "2026-09-01T09:24:15.123456+00:00",
+        "20260901T0924Z",
+    )
+    for ts in volatile_samples:
+        with pytest.raises(PrefixStabilityError, match="ISO-8601"):
+            build_cached_prefix_blocks(
+                model="claude-sonnet-4-5-20250929",
+                system_blocks=[f"{_STATIC_SONNET_PREFIX} stamp={ts}"],
+            )
+        with pytest.raises(PrefixStabilityError, match="ISO-8601"):
+            build_openai_cached_request(
+                model="gpt-5-mini",
+                static_system_prompt=f"{_STATIC_SONNET_PREFIX} stamp={ts}",
+                dynamic_user_content="hello",
+                response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+                expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+            )
+
+
+def test_p1_6_openai_responses_api_batch_payload() -> None:
+    """P1-6: `/v1/responses` batch rows emit true OpenAI Responses API fields (`input`,
+    `max_output_tokens`, `text.format`) and ZERO Chat Completions fields."""
+    req = build_openai_cached_request(
+        model="gpt-5-mini",
+        static_system_prompt=_STATIC_SONNET_PREFIX,
+        dynamic_user_content="Verify filing.",
+        response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        max_completion_tokens=768,
+    )
+    jsonl, rows = build_openai_batch_jsonl([("resp_1", req)], endpoint="/v1/responses")
+    parsed = json.loads(jsonl.strip())
+    assert len(rows) == 1
+    assert parsed["url"] == "/v1/responses"
+    body = parsed["body"]
+    assert "input" in body and isinstance(body["input"], list) and len(body["input"]) == 2
+    assert body["max_output_tokens"] == 768
+    assert body["text"]["format"]["type"] == "json_schema"
+    assert body["text"]["format"]["name"] == "tier0_sec_dilution_catalyst_verifier_v1"
+    assert body["text"]["format"]["strict"] is True
+    assert "schema" in body["text"]["format"]
+    assert body["prompt_cache_key"] == req.prompt_cache_key
+    assert body["prompt_cache_retention"] == "24h"
+    # Chat Completions keys MUST NOT be present on /v1/responses
+    for forbidden_key in ("messages", "max_completion_tokens", "max_tokens", "response_format"):
+        assert forbidden_key not in body
+
+
+def test_p1_7_openai_model_capabilities_retention_and_temperature_gating() -> None:
+    """P1-7: Gate OpenAI temperature and retention strictly by pinned model capabilities;
+    reject invented model IDs and unsupported sampling/retention combinations."""
+    # Original GPT-5 reasoning family omits temperature by default and rejects temperature=0.0
+    req_gpt5 = build_openai_cached_request(
+        model="gpt-5-mini",
+        static_system_prompt=_STATIC_SONNET_PREFIX,
+        dynamic_user_content="Check filing.",
+        response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+    )
+    assert "temperature" not in req_gpt5.payload
+
+    with pytest.raises(PrefixStabilityError, match="temperature"):
+        build_openai_cached_request(
+            model="gpt-5",
+            static_system_prompt=_STATIC_SONNET_PREFIX,
+            dynamic_user_content="Check filing.",
+            response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+            expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+            temperature=0.0,
+        )
+
+    # Non-reasoning gpt-4.1 allows temperature=0.0 and both retention modes
+    req_41 = build_openai_cached_request(
+        model="gpt-4.1",
+        static_system_prompt=_STATIC_SONNET_PREFIX,
+        dynamic_user_content="Check filing.",
+        response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        retention="in_memory",
+        temperature=0.0,
+    )
+    assert req_41.payload["temperature"] == 0.0
+    assert req_41.payload["prompt_cache_retention"] == "in_memory"
+
+    # OpenAI SDK 3.61.0: gpt-5.5 supports 24h ONLY (rejects in_memory)
+    assert supports_openai_retention("gpt-5.5", "24h") is True
+    assert supports_openai_retention("gpt-5.5", "in_memory") is False
+    with pytest.raises(PrefixStabilityError, match="in_memory"):
+        build_openai_cached_request(
+            model="gpt-5.5",
+            static_system_prompt=_STATIC_SONNET_PREFIX,
+            dynamic_user_content="Check filing.",
+            response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+            expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+            retention="in_memory",
+        )
+
+    # Invented wildcard model suffix MUST fail closed
+    assert supports_openai_24h_retention("gpt-5-invented-99") is False
+    with pytest.raises(PrefixStabilityError, match="Unsupported or unverified OpenAI model"):
+        build_openai_cached_request(
+            model="gpt-5-invented-99",
+            static_system_prompt=_STATIC_SONNET_PREFIX,
+            dynamic_user_content="Check filing.",
+            response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+            expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        )
+
+
+def test_p1_8_finite_non_negative_decimal_enforcement() -> None:
+    """P1-8: Reject NaN, Infinity, -Infinity, negative Decimals, and non-Decimals on all
+    prices, multipliers, priors, and daily USD budgets."""
+    bad_decimals: tuple[Any, ...] = (
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        Decimal("-0.01"),
+        1.5,
+        True,
+    )
+    for bad in bad_decimals:
+        with pytest.raises(ValueError):
+            ModelPricing(
+                input_usd_per_1m=bad,
+                output_usd_per_1m=Decimal("1"),
+                cache_read_multiplier=Decimal("0.1"),
+            )
+        with pytest.raises(ValueError):
+            compute_prompt_cache_telemetry(
+                {"input_tokens": 100, "output_tokens": 10},
+                provider="anthropic",
+                model="claude-sonnet-4-5-20250929",
+                cache_ttl="1h",
+                prior_daily_spend_usd=bad,
+            )
+        with pytest.raises(ValueError):
+            compute_prompt_cache_telemetry(
+                {"input_tokens": 100, "output_tokens": 10},
+                provider="anthropic",
+                model="claude-sonnet-4-5-20250929",
+                cache_ttl="1h",
+                daily_budget_usd=bad,
+            )
+
+
+def test_p1_9_missing_usage_unmeasured_vs_explicit_zero() -> None:
+    """P1-9: Distinguish missing provider usage (marked UNMEASURED with None costs/ratios
+    and drift alert) from explicit zero usage (measured $0, no div-by-zero)."""
+    for prov, model, ttl in (
+        ("anthropic", "claude-sonnet-4-5-20250929", "1h"),
+        ("openai", "gpt-5-mini", "24h"),
+    ):
+        for missing_usage in ({}, None):
+            unm = compute_prompt_cache_telemetry(
+                missing_usage,
+                provider=cast(Any, prov),
+                model=model,
+                cache_ttl=cast(Any, ttl),
+            )
+            assert unm.usage_measured is False
+            assert unm.usage_status == "UNMEASURED"
+            assert unm.estimated_total_cost_usd is None
+            assert unm.cache_read_ratio is None
+            assert unm.total_input_tokens is None
+            assert unm.cumulative_daily_spend_usd is None
+            assert unm.prefix_drift_alert is True
+            d = unm.to_dict()
+            assert d["usage_measured"] is False
+            assert d["usage_status"] == "UNMEASURED"
+            assert d["estimated_total_cost_usd"] is None
+
+    # Explicit zero usage IS measured as $0 with zero drift alert
+    z_anth = compute_prompt_cache_telemetry(
+        {"input_tokens": 0, "output_tokens": 0},
+        provider="anthropic",
+        model="claude-sonnet-4-5-20250929",
+        cache_ttl="1h",
+    )
+    assert z_anth.usage_measured is True
+    assert z_anth.usage_status == "MEASURED"
+    assert z_anth.estimated_total_cost_usd == Decimal("0")
+    assert z_anth.cache_read_ratio == Decimal("0")
+    assert z_anth.prefix_drift_alert is False
+
+    z_oai = compute_prompt_cache_telemetry(
+        {"prompt_tokens": 0, "completion_tokens": 0},
+        provider="openai",
+        model="gpt-5-mini",
+        cache_ttl="24h",
+    )
+    assert z_oai.usage_measured is True
+    assert z_oai.estimated_total_cost_usd == Decimal("0")
+    assert z_oai.prefix_drift_alert is False
+
+
+def test_p1_10_litellm_exact_model_pricing_and_unknown_fail_closed() -> None:
+    """P1-10: Pin exact model-specific LiteLLM 1.111.1 pricing rates and fail closed on
+    unknown models (never fall back to fabricated defaults)."""
+    p_gpt5_mini = resolve_model_pricing("openai", "gpt-5-mini")
+    assert p_gpt5_mini.input_usd_per_1m == Decimal("0.25")
+    assert p_gpt5_mini.output_usd_per_1m == Decimal("2.00")
+    assert p_gpt5_mini.cache_read_multiplier == Decimal("0.10")
+
+    p_opus45 = resolve_model_pricing("anthropic", "claude-opus-4-5-20251101")
+    assert p_opus45.input_usd_per_1m == Decimal("5.00")
+    assert p_opus45.output_usd_per_1m == Decimal("25.00")
+    assert p_opus45.cache_read_multiplier == Decimal("0.10")
+
+    p_gpt4o = resolve_model_pricing("openai", "gpt-4o")
+    assert p_gpt4o.input_usd_per_1m == Decimal("2.50")
+    assert p_gpt4o.output_usd_per_1m == Decimal("10.00")
+    assert p_gpt4o.cache_read_multiplier == Decimal("0.50")
+
+    # Unknown models MUST fail closed (no silent fallback)
+    with pytest.raises(ValueError, match="Unknown model pricing"):
+        resolve_model_pricing("anthropic", "claude-unknown-99")
+    with pytest.raises(ValueError, match="Unknown model pricing"):
+        resolve_model_pricing("openai", "gpt-99-unverified")
+
+
+def test_p1_11_anthropic_mixed_ttl_cache_creation_pricing() -> None:
+    """P1-11: Price Anthropic `usage.cache_creation` per-TTL counters separately and
+    reconcile their sum against `cache_creation_input_tokens`."""
+    tel = compute_prompt_cache_telemetry(
+        {
+            "input_tokens": 0,
+            "cache_creation_input_tokens": 100,
+            "cache_creation": {
+                "ephemeral_1h_input_tokens": 40,
+                "ephemeral_5m_input_tokens": 60,
+            },
+            "cache_read_input_tokens": 0,
+            "output_tokens": 0,
+        },
+        provider="anthropic",
+        model="claude-sonnet-4-5-20250929",
+        is_batch=False,
+        cache_ttl="1h",
+        is_warmup=True,
+    )
+    # 40 * 2.00 + 60 * 1.25 = 80 + 75 = 155 -> 155 / 100 = 1.55x
+    assert tel.effective_input_cost_multiplier == Decimal("1.55")
+    assert tel.cache_creation_1h_input_tokens == 40
+    assert tel.cache_creation_5m_input_tokens == 60
+    assert tel.estimated_input_cost_usd == Decimal("0.000465")
+
+    # Mismatched breakdown sum MUST fail closed
+    with pytest.raises(ValueError, match="does not match"):
+        compute_prompt_cache_telemetry(
+            {
+                "input_tokens": 0,
+                "cache_creation_input_tokens": 99,
+                "cache_creation": {
+                    "ephemeral_1h_input_tokens": 40,
+                    "ephemeral_5m_input_tokens": 60,
+                },
+                "output_tokens": 0,
+            },
+            provider="anthropic",
+            model="claude-sonnet-4-5-20250929",
+            cache_ttl="1h",
+        )
+
+
+def test_p1_12_preflight_budget_cold_write_and_no_openai_double_count() -> None:
+    """P1-12: Preflight reserves Anthropic 1h cold-write multiplier (2.0x) and counts OpenAI
+    static prefix + dynamic tail strictly once (no double-counting)."""
+    called = 0
+
+    def _mock_transport(
+        method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float
+    ) -> HttpResponse:
+        nonlocal called
+        del method, url, headers, body, timeout
+        called += 1
+        return HttpResponse(status=200, body=b'{"id":"ok"}', headers={})
+
+    # Anthropic: 1,000-token 1h prefix on Sonnet ($3/1M base -> $0.006 1h write)
+    # + 1 output ($0.000015) exceeds $0.005 cap -> MUST reject BEFORE transport is invoked!
+    anth_bundle = build_cached_prefix_blocks(
+        model="claude-sonnet-4-5-20250929",
+        system_blocks=["static prefix"],
+        static_messages=[{"role": "user", "content": "static"}],
+        ttl="1h",
+        enforce_min_tokens=False,
+        token_counter=lambda _: 1000,
+    )
+    with pytest.raises(DailyBudgetExceededError):
+        send_anthropic_message(
+            anth_bundle,
+            max_tokens=1,
+            api_key="test-key",
+            daily_budget_usd=Decimal("0.005"),
+            http_transport=_mock_transport,
+        )
+    assert called == 0
+
+    # Same 1,000-token 1h prefix in batch (0.5x discount -> $0.0030075 <= $0.005) -> PASSES
+    submit_anthropic_message_batch(
+        [AnthropicBatchItem(custom_id="b1", prefix_bundle=anth_bundle, max_tokens=1)],
+        api_key="test-key",
+        daily_budget_usd=Decimal("0.005"),
+        http_transport=_mock_transport,
+    )
+    assert called == 1
+
+    # OpenAI: gpt-4.1 ($2/1M in, $8/1M out): 1,758 static + 100 dynamic = 1,858 input ($0.003716)
+    # + 15 output ($0.000120) = $0.003836 <= $0.005594 cap (double-counting would exceed cap!).
+    def _oai_counter(text: str) -> int:
+        return 100 if text == "dynamic query" else 1758
+
+    oai_req = build_openai_cached_request(
+        model="gpt-4.1",
+        static_system_prompt=_STATIC_SONNET_PREFIX,
+        dynamic_user_content="dynamic query",
+        response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        max_completion_tokens=15,
+        token_counter=_oai_counter,
+    )
+    res = send_openai_cached_request(
+        oai_req,
+        api_key="test-key",
+        daily_budget_usd=Decimal("0.005594"),
+        http_transport=_mock_transport,
+    )
+    assert res["id"] == "ok"
+    assert called == 2
+
+
+def test_p1_13_dspy_35_native_request_prefix_injection_and_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-13: Configured DSPy static system prefix + provider-appropriate CacheConfig actually
+    enter DSPy 3.5.0 native inference requests while preserving caller system instructions."""
+    from dspy.adapters import Prompt
+    from dspy.clients.requests import build_request
+    from dspy.lm15 import Message, Response, TextPart, Usage
+
+    # 1. OpenAI/OmniRoute model with cached_system_prefix
+    lm_oai = build_omniroute_dspy_lm(
+        model="openai/gpt-5-mini",
+        cached_system_prefix=_STATIC_SONNET_PREFIX,
+        enforce_min_cache_tokens=True,
+    )
+    meta_oai = get_dspy_lm_cache_metadata(lm_oai)
+    req_plain = build_request(lm_oai, "Evaluate optuna trial #7.")
+    assert req_plain.system == _STATIC_SONNET_PREFIX
+    assert req_plain.config.cache is not None
+    assert req_plain.config.cache.prefix == "stable"
+    assert req_plain.config.cache.retention == "long"
+    assert req_plain.config.cache.key is not None
+    oai_extra_headers = lm_oai.kwargs.get("extra_headers")
+    assert isinstance(oai_extra_headers, dict)
+    assert oai_extra_headers["X-Session-Id"] == meta_oai["sticky_session_id"]
+
+    # Caller system instructions MUST be preserved after the cached prefix
+    req_with_sys = build_request(
+        lm_oai,
+        Prompt(system="Caller signature instructions.", messages=(Message.user("Analyze."),)),
+    )
+    assert req_with_sys.system == f"{_STATIC_SONNET_PREFIX}\n\nCaller signature instructions."
+
+    # 2. Anthropic model with 1h TTL -> CacheConfig(retention="long", key=None)
+    lm_anth = build_omniroute_dspy_lm(
+        model="anthropic/claude-sonnet-4-5-20250929",
+        cached_system_prefix=_STATIC_SONNET_PREFIX,
+        cache_ttl="1h",
+        enforce_min_cache_tokens=True,
+    )
+    req_anth = build_request(lm_anth, "Grade candidate.")
+    assert req_anth.system == _STATIC_SONNET_PREFIX
+    assert req_anth.config.cache is not None
+    assert req_anth.config.cache.retention == "long"
+    assert req_anth.config.cache.key is None
+
+    # 3. Request-capture mock executing through dspy.LM.__call__ (live inference path)
+    captured_requests: list[tuple[Any, Mapping[str, str]]] = []
+
+    def _mock_execute(lm_obj: Any, call: Any) -> Any:
+        from dspy.clients.call_result import CallResult
+
+        captured_requests.append((call.request, dict(lm_obj.kwargs.get("extra_headers") or {})))
+        resp = Response(
+            id="resp_mock_1",
+            model=lm_obj.model,
+            message=Message(role="assistant", parts=(TextPart(text="ok"),)),
+            finish_reason="stop",
+            usage=Usage(input_tokens=10, output_tokens=2),
+        )
+        return CallResult.native(resp)
+
+    monkeypatch.setattr("dspy.clients.execution.execute", _mock_execute)
+    outputs = lm_oai("Run reflection check.", cache=False)
+    assert outputs == ["ok"]
+    assert len(captured_requests) == 1
+    sent_req, sent_headers = captured_requests[0]
+    assert sent_req.system == _STATIC_SONNET_PREFIX
+    assert sent_req.config.cache is not None
+    assert sent_headers["X-Session-Id"] == meta_oai["sticky_session_id"]
+
+
+def test_p1_14_per_model_min_cacheable_token_floors_and_breakpoint_slicing() -> None:
+    """P1-14: Enforce 4,096 floor for Opus 4.5 & Haiku 4.5, 1,024 for Sonnet 4.5, and
+    evaluate token counts strictly through the actual breakpoint."""
+    assert min_cacheable_tokens_for_model("claude-opus-4-5-20251101") == 4096
+    assert min_cacheable_tokens_for_model("claude-haiku-4-5-20251001") == 4096
+    assert min_cacheable_tokens_for_model("claude-sonnet-4-5-20250929") == 1024
+
+    # Opus 4.5 rejects 1,500 tokens, admits 4,096 tokens
+    with pytest.raises(PrefixStabilityError, match="4096"):
+        build_cached_prefix_blocks(
+            model="claude-opus-4-5-20251101",
+            system_blocks=["opus prefix"],
+            token_counter=lambda _: 1500,
+        )
+    opus_ok = build_cached_prefix_blocks(
+        model="claude-opus-4-5-20251101",
+        system_blocks=["opus prefix"],
+        token_counter=lambda _: 4096,
+    )
+    assert opus_ok.estimated_prefix_tokens == 4096
+
+    # Haiku 4.5 rejects 2,500 tokens, admits 4,096 tokens
+    with pytest.raises(PrefixStabilityError, match="4096"):
+        build_cached_prefix_blocks(
+            model="claude-haiku-4-5-20251001",
+            system_blocks=["haiku prefix"],
+            token_counter=lambda _: 2500,
+        )
+    haiku_ok = build_cached_prefix_blocks(
+        model="claude-haiku-4-5-20251001",
+        system_blocks=["haiku prefix"],
+        token_counter=lambda _: 4096,
+    )
+    assert haiku_ok.estimated_prefix_tokens == 4096
+
+    # Uncached block AFTER the actual breakpoint MUST NOT count toward minimum cacheable floor
+    with pytest.raises(PrefixStabilityError, match="1024"):
+        build_cached_prefix_blocks(
+            model="claude-sonnet-4-5-20250929",
+            system_blocks=[
+                {"type": "text", "text": "tiny cached block", "cache_breakpoint": True},
+                {"type": "text", "text": _STATIC_OPUS_HAIKU45_PREFIX},
+            ],
+        )
+
+
+def test_p2_1_malformed_sec_mapping_strict_validation() -> None:
+    """P2-1: Reject malformed SEC mappings (None/blank ticker, non-list/int items, etc.)."""
+    base_row: dict[str, Any] = {
+        "filing_id": "sec_valid_01",
+        "ticker": "ACME",
+        "form_type": "8-K",
+        "filing_date": "2026-09-10",
+        "excerpt_text": "Clean pre-wall 8-K disclosure.",
+    }
+    bad_mutations: list[tuple[dict[str, Any], type[Exception]]] = [
+        ({**base_row, "ticker": None}, ValueError),
+        ({**base_row, "ticker": "   "}, ValueError),
+        ({**base_row, "filing_id": None}, ValueError),
+        ({**base_row, "excerpt_text": 12345}, ValueError),
+        ({**base_row, "items": 123}, TypeError),
+        ({**base_row, "items": "2.02"}, TypeError),
+        ({**base_row, "items": [123]}, ValueError),
+        ({**base_row, "items": [""]}, ValueError),
+        ({**base_row, "company_name": 42}, ValueError),
+        ({**base_row, "cik": "  "}, ValueError),
+    ]
+    for mutated, expected_exc in bad_mutations:
+        with pytest.raises(expected_exc):
+            build_cached_sec_catalyst_rubric_batch([mutated])

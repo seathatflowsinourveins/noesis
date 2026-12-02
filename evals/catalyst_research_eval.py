@@ -610,6 +610,15 @@ def enforce_catalyst_pit_holdout_seal(
     return assert_pit_holdout_seal(filing_date, allow_postwall_live=allow_postwall_live)
 
 
+def _require_non_blank_str_field(mapping: Mapping[str, Any], key: str, *, idx: int) -> str:
+    if key not in mapping:
+        raise ValueError(f"filings[{idx}] missing required field {key!r}")
+    val = mapping[key]
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"filings[{idx}].{key} must be a non-empty string, got {val!r}")
+    return val
+
+
 def build_cached_sec_catalyst_rubric_batch(
     filings: Sequence[Any],
     *,
@@ -625,30 +634,76 @@ def build_cached_sec_catalyst_rubric_batch(
     """Build Anthropic 1h-TTL cached + batched SEC/dilution/catalyst rubric payloads and OpenAI
     24h-cached immutable Structured Outputs verifier payloads under strict PIT/holdout sealing.
     """
-    from evals.prompt_cache_bank import SecFilingDigest, build_sec_dilution_catalyst_workload
+    from evals.prompt_cache_bank import (
+        SecFilingDigest,
+        assert_no_sealed_holdout_evidence,
+        build_sec_dilution_catalyst_workload,
+    )
 
     digests: list[SecFilingDigest] = []
     for idx, item in enumerate(filings):
         if isinstance(item, SecFilingDigest):
             digests.append(item)
         elif isinstance(item, Mapping):
-            raw_items = item.get("items", ())
-            items_tuple = (
-                tuple(str(x) for x in raw_items)
-                if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes))
-                else ()
+            # Seal raw mapping & ALL nested provenance BEFORE type validation or conversion.
+            assert_no_sealed_holdout_evidence(
+                item,
+                allow_postwall_live=allow_postwall_live,
+                allow_policy_cutoff_mentions=False,
+                context=f"filings[{idx}]",
             )
+            filing_id = _require_non_blank_str_field(item, "filing_id", idx=idx)
+            ticker = _require_non_blank_str_field(item, "ticker", idx=idx)
+            form_type = _require_non_blank_str_field(item, "form_type", idx=idx)
+            excerpt_text = _require_non_blank_str_field(item, "excerpt_text", idx=idx)
+            if "filing_date" not in item:
+                raise ValueError(f"filings[{idx}] missing required field 'filing_date'")
+
+            raw_company = item.get("company_name")
+            if raw_company is not None and (
+                not isinstance(raw_company, str) or not raw_company.strip()
+            ):
+                raise ValueError(
+                    f"filings[{idx}].company_name must be a non-empty string or None, "
+                    f"got {raw_company!r}"
+                )
+            raw_cik = item.get("cik")
+            if raw_cik is not None and (not isinstance(raw_cik, str) or not raw_cik.strip()):
+                raise ValueError(
+                    f"filings[{idx}].cik must be a non-empty string or None, got {raw_cik!r}"
+                )
+
+            items_tuple: tuple[str, ...]
+            if "items" not in item or item["items"] is None:
+                items_tuple = ()
+            else:
+                raw_items = item["items"]
+                if not isinstance(raw_items, Sequence) or isinstance(
+                    raw_items, (str, bytes, bytearray)
+                ):
+                    raise TypeError(
+                        f"filings[{idx}].items must be a sequence of non-empty strings, "
+                        f"got {type(raw_items).__name__}"
+                    )
+                validated_items: list[str] = []
+                for item_idx, entry in enumerate(raw_items):
+                    if not isinstance(entry, str) or not entry.strip():
+                        raise ValueError(
+                            f"filings[{idx}].items[{item_idx}] must be a non-empty string, "
+                            f"got {entry!r}"
+                        )
+                    validated_items.append(entry.strip())
+                items_tuple = tuple(validated_items)
+
             digests.append(
                 SecFilingDigest(
-                    filing_id=str(item["filing_id"]),
-                    ticker=str(item["ticker"]),
-                    form_type=str(item["form_type"]),
+                    filing_id=filing_id,
+                    ticker=ticker,
+                    form_type=form_type,
                     filing_date=item["filing_date"],
-                    excerpt_text=str(item["excerpt_text"]),
-                    company_name=(
-                        str(item["company_name"]) if item.get("company_name") is not None else None
-                    ),
-                    cik=str(item["cik"]) if item.get("cik") is not None else None,
+                    excerpt_text=excerpt_text,
+                    company_name=raw_company,
+                    cik=raw_cik,
                     items=items_tuple,
                 )
             )
