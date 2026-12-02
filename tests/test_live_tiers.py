@@ -5128,6 +5128,43 @@ def test_fill_event_after_the_owner_limit_filled_first_takes_no_owner_price(
     assert not sim.calls("close_position") and not sim.calls("close_all_positions")
 
 
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_fill_event_buys_no_read_once_the_guard_found_no_position(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str
+) -> None:
+    # An owner's stop for all 100 adopted shares, restored cold, with the lane's pacer down to
+    # its exit reserve. A gap fills it (flat) and its fill event reaches the guard: no read, the
+    # stop held every share. Prints 1 s apart then rebound: the guard's ratchet sends a replace
+    # of that stop, the broker refuses it (the stop is filled) and the read after the refusal
+    # finds no position. From then on the guard records no share, so no stop holds part of its
+    # shares and the event still buys no read, as on main: one position read and one
+    # exit-reserve slot in all (the refused replace's), no trigger, no journal write.
+    clock = _PrintClock(monkeypatch)
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 100 if side == "LONG" else -100, "100")
+    owner = sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), qty=100))
+    farm, lane = _live_farm(tmp_path, sim)
+    execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    guard = execution.restore_guards(farm, _broker_positions(sim))["NVDA"]
+    assert str(guard.child.id) == str(owner.id)
+    saves = _counted_saves(monkeypatch, guard)
+    full = _spend_to_the_exit_reserve(lane)
+    sim.reset_call_log()
+    clock.print_at(sim, _mirrored("99.85", side), 1.0, guard)  # the gap fills the owner's stop
+    assert sim.inspect_order(owner.id).status is OrderStatus.FILLED
+    _fill_event(guard, owner)
+    for raw in ("99.95", "100.50", "101.00", "101.50", "102.00"):
+        clock.print_at(sim, _mirrored(raw, side), 1.0, guard)
+    assert Decimal(guard.parent.filled_qty) == 0  # the refused replace's read found no position
+    assert [call.name for call in sim.calls(kind="read")] == ["get_open_position"]
+    assert len(lane.rate_budget._timestamps) - full == 1
+    assert [(call.name, call.outcome) for call in sim.calls(kind="mutating")] == [
+        ("replace_order_by_id", "error:422")
+    ]
+    assert not guard.triggered and saves == []
+
+
 def _journal_signature(lane: pf.AlpacaPaperLane) -> tuple[tuple[int, int, int] | None, ...]:
     """The lane journal's file stats, which the supervisor's refresh compares between ticks."""
     signature: list[tuple[int, int, int] | None] = []
