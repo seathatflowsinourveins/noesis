@@ -1803,13 +1803,22 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
     }
     farm = PaperFarmCoordinator(exec_dir, alpaca_clients=brokers)
 
+    # Pin to 10:00 ET RTH so refresh_accounts evaluates the settled daily fuse rather than the
+    # 00:00-04:00 ET pre-settlement interim baseline window.
+    rth_now = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
+
+    class _ClockMeta(type):
+        def __instancecheck__(cls, obj: object) -> bool:
+            return isinstance(obj, datetime)
+
+    class _RthClock(datetime, metaclass=_ClockMeta):
+        @classmethod
+        def now(cls, tz: Any = None) -> _RthClock:
+            return cls.fromtimestamp(rth_now.timestamp(), tz)
+
     class _Quotes:
         def get_stock_latest_quote(self, request):
-            return {
-                "SMCI": SimpleNamespace(
-                    bid_price=50.00, ask_price=50.02, timestamp=datetime.now(UTC)
-                )
-            }
+            return {"SMCI": SimpleNamespace(bid_price=50.00, ask_price=50.02, timestamp=rth_now)}
 
     class _Stream:
         def __init__(self, *args, feed) -> None:
@@ -1825,9 +1834,7 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
             assert self.subscribed.wait(15)
             if self.feed.value == "sip":
                 asyncio.run(
-                    self.callback(
-                        SimpleNamespace(symbol="SMCI", price=50.01, timestamp=datetime.now(UTC))
-                    )
+                    self.callback(SimpleNamespace(symbol="SMCI", price=50.01, timestamp=rth_now))
                 )
                 stop.set()
             assert stop.wait(15)
@@ -1835,7 +1842,7 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
         def stop(self) -> None:
             stop.set()
 
-    now = datetime.now(UTC).isoformat()
+    now = rth_now.isoformat()
     (exec_dir / "tca_calibration_manifest.json").write_text(
         json.dumps(
             {
@@ -1880,6 +1887,7 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
     monkeypatch.setattr(
         execution.ExtremeMoverScanner, "from_env", lambda: SimpleNamespace(data_client=_Quotes())
     )
+    monkeypatch.setattr(execution, "datetime", _RthClock)
     monkeypatch.setattr(execution.engine, "classify_us_equity_session_et", lambda _: "RTH")
     execution.run_execution(exec_dir, stop=stop)
     assert len(brokers["ALPACA_PA1"].orders) == 0
