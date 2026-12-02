@@ -3190,6 +3190,9 @@ _PLAYBACK_DERIVED_ENRICHMENT_KEYS: Final[frozenset[str]] = frozenset(
     {
         "symbol_quality_score",
         "playback_event_count",
+        "playback_events_n",
+        "playback_confidence",
+        "playback_scarcity",
         "intervals_available_session",
         "intervals_available_session_median",
         "scarcity_flag",
@@ -3198,8 +3201,14 @@ _PLAYBACK_DERIVED_ENRICHMENT_KEYS: Final[frozenset[str]] = frozenset(
         "early_extreme_volume_confirmed",
         "recommended_auto_leverage_tier",
         "auto_leverage_max_multiplier",
+        "auto_leverage_plan",
     }
 )
+
+
+def _strip_derived_playback_enrichment_fields(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip derived playback enrichment outputs so they are recomputed from validated inputs."""
+    return {k: v for k, v in mapping.items() if k not in _PLAYBACK_DERIVED_ENRICHMENT_KEYS}
 
 
 def _strip_rejected_playback_fields(mapping: Mapping[str, Any]) -> dict[str, Any]:
@@ -3273,6 +3282,7 @@ def _resolve_cutoff_validated_historical_tier(
     row_for_playback: Mapping[str, Any],
     raw_hist_ctx: Mapping[str, Any] | None,
     hist_ctx: Mapping[str, Any],
+    raw_ext_hist_ctx: Mapping[str, Any] | None = None,
     raw_pb_ctx: Mapping[str, Any] | None,
     pb_ctx: Mapping[str, Any],
     mtf_sum: Mapping[str, Any],
@@ -3283,10 +3293,13 @@ def _resolve_cutoff_validated_historical_tier(
 
     Never lets a copied ``mtf_summary.historical_edge_tier`` (or flat positive tier) survive after
     source history was rejected by the UTC decision cutoff, while always preserving the
-    ``NEGATIVE_PREWALL_EDGE`` safety disarm.
+    ``NEGATIVE_PREWALL_EDGE`` safety disarm across both external and inline history sources.
     """
     hist_rejected = _is_playback_mapping_rejected_as_of(
         raw_hist_ctx, as_of_dt, decision_ts_invalid=decision_ts_invalid
+    )
+    ext_hist_rejected = _is_playback_mapping_rejected_as_of(
+        raw_ext_hist_ctx, as_of_dt, decision_ts_invalid=decision_ts_invalid
     )
     pb_rejected = _is_playback_mapping_rejected_as_of(
         raw_pb_ctx, as_of_dt, decision_ts_invalid=decision_ts_invalid, require_provenance=True
@@ -3294,7 +3307,9 @@ def _resolve_cutoff_validated_historical_tier(
     row_rejected = _is_playback_mapping_rejected_as_of(
         row, as_of_dt, decision_ts_invalid=decision_ts_invalid
     )
-    source_history_rejected = decision_ts_invalid or hist_rejected or pb_rejected or row_rejected
+    source_history_rejected = (
+        decision_ts_invalid or hist_rejected or ext_hist_rejected or pb_rejected or row_rejected
+    )
 
     raw_neg_tier = next(
         (
@@ -3302,6 +3317,7 @@ def _resolve_cutoff_validated_historical_tier(
             for src in (
                 row,
                 raw_hist_ctx,
+                raw_ext_hist_ctx,
                 raw_pb_ctx,
                 mtf_sum,
                 hist_ctx,
@@ -3365,8 +3381,6 @@ def _compute_scarcity_and_playback_stats(
     if n_rec is None:
         n_rec = _first_int(eff_row, "n_reconcile_events", "climax_reverse_events")
     explicit_pb = _first_int(pb, "playback_events_n", "playback_event_count")
-    if explicit_pb is None:
-        explicit_pb = _first_int(eff_row, "playback_events_n", "playback_event_count")
 
     n_ign_val = max(0, n_ign or 0)
     n_rec_val = max(0, n_rec or 0)
@@ -3814,7 +3828,6 @@ def _compute_first_hint_opportunity_enrichment(
             row,
             "n_ignition_events",
             "early_extreme_volume_events",
-            "playback_event_count",
             "ignition_events",
         )
     n_ign_val = max(0, n_ign or 0)
@@ -3966,8 +3979,6 @@ def _compute_first_hint_opportunity_enrichment(
     opp_conf = conv.evaluate_symbol_opportunity_confidence(opp_inp)
 
     explicit_pb = _first_int(playback_ctx, "playback_event_count")
-    if explicit_pb is None:
-        explicit_pb = _first_int(row, "playback_event_count")
     pb_count = (
         max(0, explicit_pb)
         if explicit_pb is not None
@@ -7459,11 +7470,17 @@ class ExtremeMoverScanner:
             hist_ctx = pb_ctx | hist_edge_ctx
             mtf_summary_entry = dict(mtf_sum)
             mtf_summary_entry["mtf_sync_state"] = str(market_indicator_mtf_sync["mtf_sync_state"])
+            raw_inline_scan_hist: Mapping[str, Any] | None = (
+                raw_ih
+                if isinstance((raw_ih := enriched.get("historical_context")), Mapping)
+                else None
+            )
             resolved_scan_tier = _resolve_cutoff_validated_historical_tier(
                 row=enriched,
                 row_for_playback=enriched,
                 raw_hist_ctx=hist_edge_by_sym.get(sym),
                 hist_ctx=hist_edge_ctx,
+                raw_ext_hist_ctx=raw_inline_scan_hist,
                 raw_pb_ctx=playback_by_sym.get(sym),
                 pb_ctx=pb_ctx,
                 mtf_sum=mtf_summary_entry,
@@ -8590,18 +8607,28 @@ def build_grand_market_ranking(
             or 0.0
         )
 
-        raw_hist_ctx = (
-            dict(raw_hc)
-            if isinstance((raw_hc := row.get("historical_context")), Mapping)
-            else dict((historical_edge_by_symbol or {}).get(sym) or {})
+        raw_inline_hist_ctx = (
+            dict(raw_hc) if isinstance((raw_hc := row.get("historical_context")), Mapping) else {}
+        )
+        raw_ext_hist_ctx = (
+            dict(raw_ehc)
+            if isinstance((raw_ehc := (historical_edge_by_symbol or {}).get(sym)), Mapping)
+            else {}
         )
         raw_pb_ctx = (playback_by_symbol or {}).get(sym)
-        hist_ctx = _filter_playback_mapping_as_of(
-            raw_hist_ctx,
+        ext_hist_ctx = _filter_playback_mapping_as_of(
+            raw_ext_hist_ctx,
             as_of_dt,
             decision_ts_invalid=decision_ts_invalid,
             keep_non_playback=True,
         )
+        inline_hist_ctx = _filter_playback_mapping_as_of(
+            raw_inline_hist_ctx,
+            as_of_dt,
+            decision_ts_invalid=decision_ts_invalid,
+            keep_non_playback=True,
+        )
+        hist_ctx = ext_hist_ctx | inline_hist_ctx
         pb_ctx = _filter_playback_mapping_as_of(
             raw_pb_ctx,
             as_of_dt,
@@ -8619,15 +8646,16 @@ def build_grand_market_ranking(
         hist_tier = _resolve_cutoff_validated_historical_tier(
             row=row,
             row_for_playback=row_for_playback,
-            raw_hist_ctx=raw_hist_ctx,
+            raw_hist_ctx=raw_inline_hist_ctx,
             hist_ctx=hist_ctx,
+            raw_ext_hist_ctx=raw_ext_hist_ctx,
             raw_pb_ctx=raw_pb_ctx,
             pb_ctx=pb_ctx,
             mtf_sum=mtf_sum,
             as_of_dt=as_of_dt,
             decision_ts_invalid=decision_ts_invalid,
         )
-        if hist_tier == "NEGATIVE_PREWALL_EDGE" and hist_ctx:
+        if hist_tier == "NEGATIVE_PREWALL_EDGE":
             hist_ctx["historical_edge_tier"] = "NEGATIVE_PREWALL_EDGE"
         if mtf_sum:
             mtf_sum["historical_edge_tier"] = hist_tier
@@ -9261,11 +9289,13 @@ def build_live_lane_preset_bundle(
         raw_mtf_sum = (
             dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
         )
-        row_pb_filtered = _filter_playback_mapping_as_of(
-            row,
-            bundle_as_of_dt,
-            decision_ts_invalid=bundle_ts_invalid,
-            keep_non_playback=True,
+        row_pb_filtered = _strip_derived_playback_enrichment_fields(
+            _filter_playback_mapping_as_of(
+                row,
+                bundle_as_of_dt,
+                decision_ts_invalid=bundle_ts_invalid,
+                keep_non_playback=True,
+            )
         )
         hist_rejected = _is_playback_mapping_rejected_as_of(
             raw_hist_ctx, bundle_as_of_dt, decision_ts_invalid=bundle_ts_invalid
@@ -9279,20 +9309,16 @@ def build_live_lane_preset_bundle(
         row_rejected = _is_playback_mapping_rejected_as_of(
             row, bundle_as_of_dt, decision_ts_invalid=bundle_ts_invalid
         )
-        row_has_unprovenanced_opp = (
+        prewall_replay_bundle = (
             not bundle_ts_invalid
             and bundle_as_of_dt is not None
-            and any(k in row and row.get(k) is not None for k in _PLAYBACK_DERIVED_ENRICHMENT_KEYS)
-            and not _is_playback_profile_available_as_of(row, bundle_as_of_dt)
+            and bundle_as_of_dt.date().isoformat() <= PREWALL_PIT_WALL_DATE
         )
-        playback_cutoff_rejected = (
-            bundle_ts_invalid
-            or hist_rejected
-            or pb_rejected
-            or row_rejected
-            or row_has_unprovenanced_opp
-        )
-        if bundle_ts_invalid or row_rejected or row_has_unprovenanced_opp:
+        playback_cutoff_rejected = bundle_ts_invalid or hist_rejected or pb_rejected or row_rejected
+        # Never treat a candidate row's own earlier bar close as provenance for flat copied
+        # playback stats or enrichment fields; strip them on any cutoff rejection or pre-wall replay
+        # so derived preset outputs are recomputed strictly from cutoff-validated playback inputs.
+        if playback_cutoff_rejected or prewall_replay_bundle:
             row_pb_filtered = _strip_rejected_playback_fields(row_pb_filtered)
         if bundle_ts_invalid or hist_rejected:
             filtered_hist_ctx = _strip_rejected_playback_fields(filtered_hist_ctx)
@@ -9308,7 +9334,7 @@ def build_live_lane_preset_bundle(
             as_of_dt=bundle_as_of_dt,
             decision_ts_invalid=bundle_ts_invalid,
         )
-        if validated_bundle_tier == "NEGATIVE_PREWALL_EDGE" and merged_hist_ctx:
+        if validated_bundle_tier == "NEGATIVE_PREWALL_EDGE":
             merged_hist_ctx["historical_edge_tier"] = "NEGATIVE_PREWALL_EDGE"
         if raw_mtf_sum:
             raw_mtf_sum["historical_edge_tier"] = validated_bundle_tier
@@ -9333,10 +9359,6 @@ def build_live_lane_preset_bundle(
                 raw_mtf_sum.get("mtf_sync_state") or mtf_sync_doc.get("mtf_sync_state") or "UNKNOWN"
             ),
         )
-        if not playback_cutoff_rejected:
-            for opp_key in opp_fields:
-                if row_pb_filtered.get(opp_key) is not None:
-                    opp_fields[opp_key] = row_pb_filtered[opp_key]
 
         top_symbols.append(
             {
