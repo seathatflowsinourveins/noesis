@@ -62,7 +62,7 @@ WRITE_GRANTS: dict[tuple[str, str], frozenset[str]] = {
 # (workflow file, job id, step name) -> the only step conditional a required job (or its upstream
 # gate job) may carry. `!cancelled()` runs whenever `success()` would, and also after a failure.
 REQUIRED_JOB_STEP_CONDITIONS: dict[tuple[str, str, str], str] = {
-    ("ci.yml", "pytest-and-evals", "Upload JUnit XML test report"): "${{ !cancelled() }}",
+    ("_pytest-shard.yml", "pytest-shard", "Upload JUnit XML test report"): "${{ !cancelled() }}",
     ("ci.yml", "docs-governance-pytest", "Upload JUnit XML test report"): "${{ !cancelled() }}",
 }
 
@@ -146,11 +146,15 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
         wf_jobs = workflows[file_name]["jobs"]
         job = wf_jobs[job_id]
         if (file_name, job_id) == ("ci.yml", "sota-quality-and-safety-gate"):
-            assert job.get("if") == "always()"
+            assert job.get("if") == "${{ always() }}"
             assert set(job.get("needs", [])) == {
                 "change-scope",
                 "fast-quality-gate",
-                "pytest-and-evals",
+                "pytest-shard-1",
+                "pytest-shard-2",
+                "pytest-shard-3",
+                "pytest-shard-4",
+                "safety-evals-and-containers",
                 "docs-governance-pytest",
             }
             assert not {"strategy", "continue-on-error"} & set(job), (context, sorted(job))
@@ -167,7 +171,26 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
             )
         for dep_id in sorted(_needed_job_ids(wf_jobs, job_id)):
             dep_job = wf_jobs[dep_id]
-            assert not {"strategy", "continue-on-error"} & set(dep_job), (file_name, dep_id)
+            assert "continue-on-error" not in dep_job, (file_name, dep_id)
+            assert "strategy" not in dep_job, (file_name, dep_id)
+            if "uses" in dep_job:
+                callee_ref = str(dep_job["uses"])
+                assert callee_ref.startswith(("$/", "./")), (file_name, dep_id, callee_ref)
+                callee_file = Path(callee_ref.removeprefix("$/").removeprefix("./")).name
+                callee_doc = workflows[callee_file]
+                for callee_job_id, callee_job in callee_doc["jobs"].items():
+                    assert "continue-on-error" not in callee_job, (callee_file, callee_job_id)
+                    assert "strategy" not in callee_job, (callee_file, callee_job_id)
+                    for index, step in enumerate(callee_job.get("steps", [])):
+                        step_name = str(step.get("name", f"steps[{index}]"))
+                        assert "continue-on-error" not in step, (
+                            callee_file,
+                            callee_job_id,
+                            step_name,
+                        )
+                        if "if" in step:
+                            step_conditions[(callee_file, callee_job_id, step_name)] = step["if"]
+                continue
             for index, step in enumerate(dep_job.get("steps", [])):
                 step_name = str(step.get("name", f"steps[{index}]"))
                 assert "continue-on-error" not in step, (file_name, dep_id, step_name)
@@ -400,6 +423,7 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
         "dependency-groups"
     ]
     assert "pytest-xdist>=3.8.0" in groups["dev"]
+    assert "pytest-split==0.11.0" in groups["dev"]
     thread_vars = {
         "OPENBLAS_NUM_THREADS",
         "OMP_NUM_THREADS",
@@ -416,10 +440,18 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
     win_flags = "-n auto --maxprocesses=$maxProcesses --dist worksteal"
     win_cap = "if ($env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES } else { 16 }"
 
-    pytest_job = _load_workflows()["ci.yml"]["jobs"]["pytest-and-evals"]
+    pytest_job = _load_workflows()["_pytest-shard.yml"]["jobs"]["pytest-shard"]
     (pytest_step,) = [s for s in pytest_job["steps"] if "pytest " in s.get("run", "")]
     assert "env -u INSPECT_LOG_DIR TMPDIR=/tmp" in pytest_step["run"]
-    assert f'pytest {unix_flags} -q --junitxml="$JUNIT_XML_PATH"' in pytest_step["run"]
+    assert f"pytest {unix_flags} -q" in pytest_step["run"]
+    assert (
+        '--splits "$SHARD_TOTAL" --group "$SHARD_INDEX" --splitting-algorithm least_duration'
+        in pytest_step["run"]
+    )
+    assert '--junitxml="$JUNIT_XML_PATH"' in pytest_step["run"]
+    assert pytest_step["env"]["SHARD_INDEX"] == "${{ inputs.shard_index }}"
+    assert pytest_step["env"]["SHARD_TOTAL"] == "${{ inputs.shard_total }}"
+    assert pytest_step["env"]["TIER0_SKIP_UVX_CROSSHAIR"] == "1"
     assert all(pytest_step["env"][name] == "1" for name in thread_vars)
 
     just = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
@@ -498,19 +530,65 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     assert ") &" in static and 'pids+=("$!")' in static and 'wait "$pid"' in static
     assert "zensical build --clean --strict" in "\n".join(fast_runs[fast_runs.index(static) + 1 :])
 
-    pytest_job = ci_jobs["pytest-and-evals"]
-    assert pytest_job["needs"] == ["change-scope"]
-    assert pytest_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
+    workflows = _load_workflows()
+    ci_jobs = workflows["ci.yml"]["jobs"]
+    assert "pytest-shards" not in ci_jobs
+    for shard_idx in range(1, 5):
+        shard_job = ci_jobs[f"pytest-shard-{shard_idx}"]
+        assert shard_job["name"] == f"Parallel Pytest (Shard {shard_idx}/4)"
+        assert shard_job["needs"] == ["change-scope"]
+        assert shard_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
+        assert shard_job["permissions"] == {"contents": "read"}
+        assert shard_job["uses"] == "$/.github/workflows/_pytest-shard.yml"
+        assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": 4}
+        assert "strategy" not in shard_job
+
+    shard_wf = workflows["_pytest-shard.yml"]
+    wf_inputs = shard_wf["on"]["workflow_call"]["inputs"]
+    assert wf_inputs["shard_index"]["type"] == "number"
+    assert wf_inputs["shard_index"]["required"] is True
+    assert wf_inputs["shard_total"]["type"] == "number"
+    assert wf_inputs["shard_total"]["required"] is True
+    assert wf_inputs["shard_total"]["default"] == 4
+
+    pytest_job = shard_wf["jobs"]["pytest-shard"]
     pytest_runs = "\n".join(str(s.get("run", "")) for s in pytest_job["steps"])
     for cmd in (
         "env -u INSPECT_LOG_DIR TMPDIR=/tmp",
         "pytest ",
+        '--splits "$SHARD_TOTAL" --group "$SHARD_INDEX" --splitting-algorithm least_duration',
         "scripts/sync_manifest.py --check",
-        "verify_inspect_safety_suite",
-        "crosshair check",
-        "caddy validate",
     ):
         assert cmd in pytest_runs
+    (junit_upload,) = [
+        s for s in pytest_job["steps"] if s.get("name") == "Upload JUnit XML test report"
+    ]
+    assert junit_upload["with"]["name"] == "junit-shard-${{ inputs.shard_index }}"
+    assert junit_upload["with"]["if-no-files-found"] == "error"
+
+    # Zero custom inline pytest shard plugin/hooks anywhere in .github/workflows/.
+    forbidden_hooks = (
+        "ci_pytest_shard",
+        "_tier0_pytest_shard",
+        "pytest_collection_modifyitems",
+    )
+    for wf_path in sorted(WORKFLOWS_DIR.glob("*.y*ml")):
+        wf_text = wf_path.read_text(encoding="utf-8")
+        for forbidden in forbidden_hooks:
+            assert forbidden not in wf_text, (wf_path.name, forbidden)
+
+    evals_job = ci_jobs["safety-evals-and-containers"]
+    assert evals_job["needs"] == ["change-scope"]
+    assert evals_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
+    evals_runs = "\n".join(str(s.get("run", "")) for s in evals_job["steps"])
+    for cmd in (
+        "env -u INSPECT_LOG_DIR TMPDIR=/tmp",
+        "verify_inspect_safety_suite",
+        "crosshair check",
+        "time just spec",
+        "caddy validate",
+    ):
+        assert cmd in evals_runs
 
     docs_pytest_job = ci_jobs["docs-governance-pytest"]
     assert docs_pytest_job["needs"] == ["change-scope"]
@@ -531,6 +609,10 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         "verify_inspect_safety_suite",
     ):
         assert cmd in docs_pytest_runs
+    (docs_junit_upload,) = [
+        s for s in docs_pytest_job["steps"] if s.get("name") == "Upload JUnit XML test report"
+    ]
+    assert docs_junit_upload["with"]["if-no-files-found"] == "error"
 
     if os.name != "nt":
         bash = shutil.which("bash")
@@ -704,24 +786,22 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             )
             assert out_lines["docs_only"] == expected, (label, proc.stdout, out_lines)
 
-        # Exercise the final unconditional aggregator gate fail-closed across result combinations.
+        # Exercise the final non-cancelled aggregator gate fail-closed across all 4 shards.
         (agg_step,) = [s for s in ci_jobs["sota-quality-and-safety-gate"]["steps"] if "run" in s]
         agg_script = str(agg_step["run"])
         summary_file = tmp_path / "ci_gate_summary.md"
-        for scope_r, docs_only, fast_r, pytest_r, docs_pytest_r, expected_rc in (
-            ("success", "false", "success", "success", "skipped", 0),
-            ("success", "true", "success", "skipped", "success", 0),
-            ("success", "true", "success", "skipped", "failure", 1),
-            ("success", "true", "success", "skipped", "skipped", 1),
-            ("success", "false", "success", "skipped", "skipped", 1),
-            ("success", "false", "failure", "success", "skipped", 1),
-            ("success", "false", "success", "failure", "skipped", 1),
-            ("success", "false", "success", "cancelled", "skipped", 1),
-            ("failure", "false", "success", "skipped", "skipped", 1),
-            ("success", "true", "failure", "skipped", "success", 1),
-        ):
+
+        def _run_agg(
+            *,
+            scope_r: str,
+            docs_only: str,
+            fast_r: str,
+            shards: tuple[str, str, str, str],
+            evals_r: str,
+            docs_pytest_r: str,
+        ) -> subprocess.CompletedProcess[str]:
             summary_file.write_text("", encoding="utf-8")
-            proc = subprocess.run(
+            return subprocess.run(
                 [bash, "-c", agg_script],
                 env={
                     "PATH": os.environ["PATH"],
@@ -729,22 +809,107 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     "DOCS_ONLY": docs_only,
                     "CHANGED_COUNT": "2",
                     "FAST_RESULT": fast_r,
-                    "PYTEST_RESULT": pytest_r,
+                    "PYTEST_SHARD_1_RESULT": shards[0],
+                    "PYTEST_SHARD_2_RESULT": shards[1],
+                    "PYTEST_SHARD_3_RESULT": shards[2],
+                    "PYTEST_SHARD_4_RESULT": shards[3],
+                    "SAFETY_EVALS_RESULT": evals_r,
                     "DOCS_PYTEST_RESULT": docs_pytest_r,
                     "GITHUB_STEP_SUMMARY": str(summary_file),
                 },
                 capture_output=True,
                 text=True,
             )
+
+        all_ok = ("success", "success", "success", "success")
+        all_skip = ("skipped", "skipped", "skipped", "skipped")
+        for scope_r, docs_only, fast_r, shards, evals_r, docs_pytest_r, expected_rc in (
+            ("success", "false", "success", all_ok, "success", "skipped", 0),
+            ("success", "true", "success", all_skip, "skipped", "success", 0),
+            ("success", "true", "success", all_ok, "skipped", "success", 0),
+            ("success", "true", "success", all_skip, "skipped", "failure", 1),
+            ("success", "true", "success", all_skip, "skipped", "skipped", 1),
+            ("success", "true", "success", all_skip, "failure", "success", 1),
+            ("success", "false", "success", all_skip, "success", "skipped", 1),
+            ("success", "false", "success", all_ok, "skipped", "skipped", 1),
+            ("success", "false", "success", all_ok, "failure", "skipped", 1),
+            ("success", "false", "failure", all_ok, "success", "skipped", 1),
+            ("failure", "false", "success", all_skip, "skipped", "skipped", 1),
+            ("success", "true", "failure", all_skip, "skipped", "success", 1),
+        ):
+            proc = _run_agg(
+                scope_r=scope_r,
+                docs_only=docs_only,
+                fast_r=fast_r,
+                shards=shards,
+                evals_r=evals_r,
+                docs_pytest_r=docs_pytest_r,
+            )
             assert proc.returncode == expected_rc, (
                 scope_r,
                 docs_only,
                 fast_r,
-                pytest_r,
+                shards,
+                evals_r,
                 docs_pytest_r,
                 proc.stdout,
                 proc.stderr,
             )
+
+        # On the code path, ANY single missing/cancelled/failed/skipped shard MUST fail closed
+        # and name the exact offending shard index in the gate error summary.
+        for bad_idx in range(1, 5):
+            for bad_state in ("cancelled", "failure", "skipped", ""):
+                shards_list = ["success", "success", "success", "success"]
+                shards_list[bad_idx - 1] = bad_state
+                shards_tuple = (
+                    shards_list[0],
+                    shards_list[1],
+                    shards_list[2],
+                    shards_list[3],
+                )
+                proc = _run_agg(
+                    scope_r="success",
+                    docs_only="false",
+                    fast_r="success",
+                    shards=shards_tuple,
+                    evals_r="success",
+                    docs_pytest_r="skipped",
+                )
+                assert proc.returncode == 1, (bad_idx, bad_state, proc.stdout, proc.stderr)
+                expected_label = f"pytest-shard-{bad_idx}={bad_state or 'empty'}"
+                assert expected_label in (proc.stdout + proc.stderr), (
+                    expected_label,
+                    proc.stdout,
+                    proc.stderr,
+                )
+
+        # On the docs-only path, ANY single cancelled/failed shard MUST also fail closed.
+        for bad_idx in range(1, 5):
+            for bad_state in ("cancelled", "failure"):
+                shards_list = ["skipped", "skipped", "skipped", "skipped"]
+                shards_list[bad_idx - 1] = bad_state
+                shards_tuple = (
+                    shards_list[0],
+                    shards_list[1],
+                    shards_list[2],
+                    shards_list[3],
+                )
+                proc = _run_agg(
+                    scope_r="success",
+                    docs_only="true",
+                    fast_r="success",
+                    shards=shards_tuple,
+                    evals_r="skipped",
+                    docs_pytest_r="success",
+                )
+                assert proc.returncode == 1, (bad_idx, bad_state, proc.stdout, proc.stderr)
+                expected_label = f"pytest-shard-{bad_idx}={bad_state}"
+                assert expected_label in (proc.stdout + proc.stderr), (
+                    expected_label,
+                    proc.stdout,
+                    proc.stderr,
+                )
 
 
 def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
@@ -777,21 +942,59 @@ def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
     assert "|| true" not in dog
 
 
-def _uses_values(doc: dict[str, Any]) -> list[str]:
-    refs: list[str] = []
+def _uses_values(doc: dict[str, Any]) -> list[tuple[str, str]]:
+    refs: list[tuple[str, str]] = []
     for job in doc["jobs"].values():
         if "uses" in job:
-            refs.append(str(job["uses"]))
-        refs.extend(str(step["uses"]) for step in job.get("steps", []) if "uses" in step)
+            refs.append(("job", str(job["uses"])))
+        refs.extend(("step", str(step["uses"])) for step in job.get("steps", []) if "uses" in step)
     return refs
 
 
+def _uses_line_call_sites(raw_text: str) -> dict[int, str]:
+    """Map 1-based line numbers of YAML ``uses:`` keys to ``'job'`` or ``'step'``."""
+    root = yaml.compose(raw_text)
+    if not isinstance(root, yaml.MappingNode):
+        return {}
+    jobs_node: yaml.Node | None = None
+    for key_node, val_node in root.value:
+        if isinstance(key_node, yaml.ScalarNode) and key_node.value == "jobs":
+            jobs_node = val_node
+            break
+    if not isinstance(jobs_node, yaml.MappingNode):
+        return {}
+    line_sites: dict[int, str] = {}
+    for _job_key, job_node in jobs_node.value:
+        if not isinstance(job_node, yaml.MappingNode):
+            continue
+        for field_key, field_val in job_node.value:
+            if not isinstance(field_key, yaml.ScalarNode):
+                continue
+            if field_key.value == "uses":
+                line_sites[field_key.start_mark.line + 1] = "job"
+            elif field_key.value == "steps" and isinstance(field_val, yaml.SequenceNode):
+                for step_node in field_val.value:
+                    if not isinstance(step_node, yaml.MappingNode):
+                        continue
+                    for step_key, _step_val in step_node.value:
+                        if isinstance(step_key, yaml.ScalarNode) and step_key.value == "uses":
+                            line_sites[step_key.start_mark.line + 1] = "step"
+    return line_sites
+
+
 def test_every_action_is_pinned_to_a_full_commit_sha() -> None:
+    from scripts.build_sota_tracking_manifest import _is_valid_same_repo_uses
+
     # Every `uses` value as GitHub reads it, whatever the YAML style of the line.
     checked = 0
     for file_name, doc in _load_workflows().items():
-        for ref in _uses_values(doc):
-            if ref.startswith("./"):
+        for call_site, ref in _uses_values(doc):
+            if ref.startswith(("./", "$/")):
+                assert _is_valid_same_repo_uses(ref, REPO_ROOT, call_site=call_site), (
+                    file_name,
+                    call_site,
+                    ref,
+                )
                 continue
             assert not ref.startswith("docker://"), (file_name, ref)
             _action, _, version = ref.partition("@")
@@ -800,18 +1003,332 @@ def test_every_action_is_pinned_to_a_full_commit_sha() -> None:
     assert checked > 0
     # Every line that holds a `uses:` key is a block-style line with the release tag as a comment.
     for path in sorted(WORKFLOWS_DIR.glob("*.y*ml")):
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        raw_text = path.read_text(encoding="utf-8")
+        line_call_sites = _uses_line_call_sites(raw_text)
+        for lineno, line in enumerate(raw_text.splitlines(), 1):
             if not USES_KEY.search(line.split("#", 1)[0]):
                 continue
             match = USES_LINE.match(line)
             assert match is not None, f"{path.name}:{lineno}: put `uses:` on its own line"
-            if match["ref"].startswith("./"):
+            if match["ref"].startswith(("./", "$/")):
+                call_site = line_call_sites.get(lineno, "unknown")
+                assert _is_valid_same_repo_uses(match["ref"], REPO_ROOT, call_site=call_site), (
+                    f"{path.name}:{lineno}: invalid same-repo uses ref "
+                    f"{match['ref']!r} at {call_site!r}"
+                )
                 continue
             assert match["comment"], f"{path.name}:{lineno}: add the release tag as a comment"
 
 
+def test_same_repo_uses_requires_job_call_site_and_workflow_call_trigger(tmp_path: Path) -> None:
+    from scripts.build_sota_tracking_manifest import _is_valid_same_repo_uses
+
+    pinned_sha = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+
+    # Real repo: job-level reusable workflow passes; non-workflow_call & step-level refs fail.
+    assert _is_valid_same_repo_uses(
+        "./.github/workflows/_pytest-shard.yml", REPO_ROOT, call_site="job"
+    )
+    assert _is_valid_same_repo_uses(
+        "$/.github/workflows/_pytest-shard.yml", REPO_ROOT, call_site="job"
+    )
+    for bad_job_ref in (
+        "./.github/workflows/security.yml",
+        "$/.github/workflows/security.yml",
+        "seathatflowsinourveins/noesis/.github/workflows/security.yml",
+    ):
+        assert not _is_valid_same_repo_uses(bad_job_ref, REPO_ROOT, call_site="job"), bad_job_ref
+
+    for bad_step_ref in (
+        "./.github/workflows/_pytest-shard.yml",
+        "$/.github/workflows/_pytest-shard.yml",
+        "seathatflowsinourveins/noesis/.github/workflows/_pytest-shard.yml",
+        f"./.github/workflows/_pytest-shard.yml@{pinned_sha}",
+        f"$/.github/workflows/_pytest-shard.yml@{pinned_sha}",
+    ):
+        assert not _is_valid_same_repo_uses(bad_step_ref, REPO_ROOT, call_site="step"), bad_step_ref
+
+    assert not _is_valid_same_repo_uses(
+        "./.github/workflows/_pytest-shard.yml", REPO_ROOT, call_site="unknown"
+    )
+
+    # Callee trigger forms: str, list, and dict declaring workflow_call pass ONLY at job level.
+    from scripts.build_sota_tracking_manifest import _load_yaml12
+
+    # Ensure global PyYAML SafeLoader implicit resolvers are never mutated by _Yaml12SafeLoader.
+    assert yaml.safe_load("on: 1") == {True: 1}
+    assert _load_yaml12("on: 1") == {"on": 1}
+
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    valid_triggers = {
+        "str-bare.yml": "name: T\non: workflow_call\njobs: {}\n",
+        "str-quoted.yml": 'name: T\n"on": workflow_call\njobs: {}\n',
+        "str-single-quoted.yml": "name: T\n'on': workflow_call\njobs: {}\n",
+        "list-form.yml": "name: T\non: [push, workflow_call]\njobs: {}\n",
+        "dict-null.yml": "name: T\non:\n  workflow_call:\njobs: {}\n",
+        "dict-empty.yml": "name: T\non:\n  workflow_call: {}\njobs: {}\n",
+        "dict-schedule-and-call.yml": (
+            "name: T\non:\n  schedule:\n    - cron: '0 0 * * *'\n  workflow_call:\njobs: {}\n"
+        ),
+        "dict-schedule-named-cron.yml": (
+            "name: T\non:\n  schedule:\n    - cron: '*/15 0,12 1-15 JAN-DEC MON-FRI'\n"
+            "  workflow_call:\njobs: {}\n"
+        ),
+        "dict-schedule-with-timezone.yml": (
+            "name: T\non:\n  schedule:\n    - cron: '0 9 * * 1-5'\n"
+            "      timezone: 'America/New_York'\n  workflow_call:\njobs: {}\n"
+        ),
+        "dict-schedule-with-etc-utc.yml": (
+            "name: T\non:\n  schedule:\n    - cron: '0 9 * * 1-5'\n"
+            "      timezone: 'Etc/UTC'\n  workflow_call:\njobs: {}\n"
+        ),
+        "dict-wc-input-typed-control.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n      label:\n"
+            "        required: false\n        type: string\njobs: {}\n"
+        ),
+        "dict-full-workflow-call-and-alias.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n      a: &inp\n"
+            "        description: Shared input\n        required: true\n"
+            "        type: string\n        default: ok\n      b: *inp\n"
+            "      n:\n        type: number\n        default: 4\n"
+            "      flag:\n        type: boolean\n        default: false\n"
+            "    outputs:\n      out1:\n        description: Result\n"
+            "        value: ${{ jobs.a.outputs.x }}\n"
+            "    secrets:\n      SEC_NULL:\n      SEC_REQ:\n"
+            "        description: Token\n        required: true\njobs: {}\n"
+        ),
+    }
+    for name, body in valid_triggers.items():
+        (wf_dir / name).write_text(body, encoding="utf-8")
+        assert _is_valid_same_repo_uses(f"./.github/workflows/{name}", tmp_path, call_site="job"), (
+            name
+        )
+        assert _is_valid_same_repo_uses(f"$/.github/workflows/{name}", tmp_path, call_site="job"), (
+            name
+        )
+        assert not _is_valid_same_repo_uses(
+            f"./.github/workflows/{name}", tmp_path, call_site="step"
+        ), name
+        assert not _is_valid_same_repo_uses(
+            f"$/.github/workflows/{name}", tmp_path, call_site="step"
+        ), name
+
+    invalid_triggers = {
+        "list-push.yml": "name: T\non: [push]\njobs: {}\n",
+        "dict-pr.yml": "name: T\non:\n  pull_request: {}\njobs: {}\n",
+        "on-null.yml": "name: T\non: null\njobs: {}\n",
+        "quoted-on-null-true-fallback.yml": (
+            'name: T\n"on": null\ntrue: workflow_call\njobs: {}\n'
+        ),
+        "true-key-map.yml": "name: T\ntrue:\n  workflow_call:\njobs: {}\n",
+        "title-true-key-map.yml": "name: T\nTrue:\n  workflow_call:\njobs: {}\n",
+        "upper-true-key-map.yml": "name: T\nTRUE:\n  workflow_call:\njobs: {}\n",
+        "yes-key-map.yml": "name: T\nyes:\n  workflow_call:\njobs: {}\n",
+        "title-yes-key-map.yml": "name: T\nYes:\n  workflow_call:\njobs: {}\n",
+        "y-key-map.yml": "name: T\ny:\n  workflow_call:\njobs: {}\n",
+        "upper-on-key-map.yml": "name: T\nON:\n  workflow_call:\njobs: {}\n",
+        "bool-tag-on-key.yml": 'name: T\n!!bool "on":\n  workflow_call:\njobs: {}\n',
+        "int-one-not-bool-true.yml": "name: T\n1: workflow_call\njobs: {}\n",
+        "int-one-map.yml": "name: T\n1:\n  workflow_call:\njobs: {}\n",
+        "dup-on-keys.yml": "name: T\non: [push]\non: workflow_call\njobs: {}\n",
+        "dup-quoted-on-keys.yml": 'name: T\n"on": null\non: workflow_call\njobs: {}\n',
+        "list-non-str.yml": "name: T\non: [123, null, {workflow_call: null}]\njobs: {}\n",
+        "list-with-int.yml": "name: T\non: [workflow_call, 123]\njobs: {}\n",
+        "list-with-bool.yml": "name: T\non: [workflow_call, true]\njobs: {}\n",
+        "list-with-null.yml": "name: T\non: [workflow_call, null]\njobs: {}\n",
+        "list-with-empty-str.yml": 'name: T\non: [workflow_call, ""]\njobs: {}\n',
+        "list-with-upper.yml": "name: T\non: [workflow_call, Push]\njobs: {}\n",
+        "dict-call-list.yml": "name: T\non:\n  workflow_call: []\njobs: {}\n",
+        "dict-call-bool.yml": "name: T\non:\n  workflow_call: true\njobs: {}\n",
+        "dict-call-str.yml": 'name: T\non:\n  workflow_call: "bad"\njobs: {}\n',
+        "dict-call-int.yml": "name: T\non:\n  workflow_call: 123\njobs: {}\n",
+        "dict-bool-key.yml": "name: T\non:\n  true: {}\n  workflow_call:\njobs: {}\n",
+        "dict-int-key.yml": "name: T\non:\n  1: {}\n  workflow_call:\njobs: {}\n",
+        "dict-null-key.yml": "name: T\non:\n  null: {}\n  workflow_call:\njobs: {}\n",
+        "dict-empty-key.yml": 'name: T\non:\n  "": {}\n  workflow_call:\njobs: {}\n',
+        "dict-other-event-list.yml": "name: T\non:\n  push: []\n  workflow_call:\njobs: {}\n",
+        "dict-schedule-empty.yml": "name: T\non:\n  schedule: []\n  workflow_call:\njobs: {}\n",
+        "dict-schedule-dict.yml": "name: T\non:\n  schedule: {}\n  workflow_call:\njobs: {}\n",
+        "dict-schedule-str-item.yml": (
+            'name: T\non:\n  schedule:\n    - "0 0 * * *"\n  workflow_call:\njobs: {}\n'
+        ),
+        "dict-dup-call-key.yml": (
+            "name: T\non:\n  workflow_call: []\n  workflow_call: {}\njobs: {}\n"
+        ),
+        "merge-top-level.yml": "name: T\n<<: {on: workflow_call}\njobs: {}\n",
+        "merge-top-anchor.yml": "name: T\nbase: &b\n  on: workflow_call\n<<: *b\njobs: {}\n",
+        "merge-nested-on.yml": "name: T\non:\n  <<: {workflow_call: null}\njobs: {}\n",
+        "merge-explicit-tag.yml": "name: T\n!!merge <<: {on: workflow_call}\njobs: {}\n",
+        "list-typo-event.yml": "name: T\non: [workflow_call, workflow_dispach]\njobs: {}\n",
+        "list-schedule-event.yml": "name: T\non: [schedule, workflow_call]\njobs: {}\n",
+        "dict-typo-event.yml": (
+            "name: T\non:\n  workflow_dispach: {}\n  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-empty-entry.yml": (
+            "name: T\non:\n  schedule: [{}]\n  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-empty-cron.yml": (
+            'name: T\non:\n  schedule:\n    - cron: ""\n  workflow_call: {}\njobs: {}\n'
+        ),
+        "dict-schedule-int-cron.yml": (
+            "name: T\non:\n  schedule:\n    - cron: 123\n  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-unknown-key.yml": (
+            'name: T\non:\n  schedule:\n    - foo: "* * * * *"\n  workflow_call: {}\njobs: {}\n'
+        ),
+        "dict-schedule-extra-key.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      foo: "bar"\n'
+            "  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-tz-int.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      timezone: 123\n'
+            "  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-tz-empty.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      timezone: ""\n'
+            "  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-tz-blank.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      timezone: "   "\n'
+            "  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-tz-null.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      timezone: null\n'
+            "  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-tz-space.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n'
+            '      timezone: "America/New York"\n  workflow_call: {}\njobs: {}\n'
+        ),
+        "dict-schedule-tz-only.yml": (
+            'name: T\non:\n  schedule:\n    - timezone: "America/New_York"\n'
+            "  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-6-fields.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "0 0 * * * *"\n  workflow_call: {}\njobs: {}\n'
+        ),
+        "dict-schedule-oob-min.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "99 0 * * *"\n  workflow_call: {}\njobs: {}\n'
+        ),
+        "dict-wc-inputs-int.yml": "name: T\non:\n  workflow_call:\n    inputs: 123\njobs: {}\n",
+        "dict-wc-inputs-list.yml": "name: T\non:\n  workflow_call:\n    inputs: []\njobs: {}\n",
+        "dict-wc-inputs-bad-id.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            "      1bad:\n        type: string\njobs: {}\n"
+        ),
+        "dict-wc-inputs-missing-type.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            "      label:\n        required: false\njobs: {}\n"
+        ),
+        "dict-wc-inputs-empty-spec.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n      label: {}\njobs: {}\n"
+        ),
+        "dict-wc-inputs-null-spec.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n      label:\njobs: {}\n"
+        ),
+        "dict-wc-inputs-bad-type.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            "      a:\n        type: choice\njobs: {}\n"
+        ),
+        "dict-wc-inputs-bad-type-env.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            "      a:\n        type: environment\njobs: {}\n"
+        ),
+        "dict-wc-inputs-bad-req.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            '      a:\n        type: string\n        required: "true"\njobs: {}\n'
+        ),
+        "dict-wc-inputs-bad-desc.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            "      a:\n        type: string\n        description: 123\njobs: {}\n"
+        ),
+        "dict-wc-inputs-bad-default.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            "      a:\n        type: string\n        default: [1, 2]\njobs: {}\n"
+        ),
+        "dict-wc-inputs-unknown-key.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            "      a:\n        type: string\n        extra: 1\njobs: {}\n"
+        ),
+        "dict-wc-outputs-int.yml": "name: T\non:\n  workflow_call:\n    outputs: 123\njobs: {}\n",
+        "dict-wc-outputs-missing-val.yml": (
+            "name: T\non:\n  workflow_call:\n    outputs:\n"
+            "      o1:\n        description: d\njobs: {}\n"
+        ),
+        "dict-wc-outputs-empty-val.yml": (
+            'name: T\non:\n  workflow_call:\n    outputs:\n      o1:\n        value: ""\njobs: {}\n'
+        ),
+        "dict-wc-outputs-null.yml": (
+            "name: T\non:\n  workflow_call:\n    outputs:\n      o1:\njobs: {}\n"
+        ),
+        "dict-wc-secrets-int.yml": "name: T\non:\n  workflow_call:\n    secrets: 123\njobs: {}\n",
+        "dict-wc-secrets-bad-req.yml": (
+            "name: T\non:\n  workflow_call:\n    secrets:\n"
+            '      S1:\n        required: "yes"\njobs: {}\n'
+        ),
+        "dict-wc-secrets-unknown-key.yml": (
+            "name: T\non:\n  workflow_call:\n    secrets:\n      S1:\n        extra: 1\njobs: {}\n"
+        ),
+        "dict-wc-unknown-top-key.yml": (
+            "name: T\non:\n  workflow_call:\n    unknown: {}\njobs: {}\n"
+        ),
+        "malformed.yml": "name: T\non: [unclosed\n",
+        "non-mapping.yml": "- workflow_call\n",
+    }
+    for name, body in invalid_triggers.items():
+        (wf_dir / name).write_text(body, encoding="utf-8")
+        assert not _is_valid_same_repo_uses(
+            f"./.github/workflows/{name}", tmp_path, call_site="job"
+        ), name
+        assert not _is_valid_same_repo_uses(
+            f"$/.github/workflows/{name}", tmp_path, call_site="job"
+        ), name
+
+    import zoneinfo
+
+    if zoneinfo.available_timezones():
+        bad_tz_name = "dict-schedule-tz-unknown-iana.yml"
+        (wf_dir / bad_tz_name).write_text(
+            'name: T\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n'
+            '      timezone: "Not/A_Real_Zone"\n  workflow_call: {}\njobs: {}\n',
+            encoding="utf-8",
+        )
+        assert not _is_valid_same_repo_uses(
+            f"./.github/workflows/{bad_tz_name}", tmp_path, call_site="job"
+        )
+        assert not _is_valid_same_repo_uses(
+            f"$/.github/workflows/{bad_tz_name}", tmp_path, call_site="job"
+        )
+
+    # Verify _uses_values and _uses_line_call_sites preserve job vs step context accurately.
+    sample_yaml = textwrap.dedent(
+        """\
+        name: Sample
+        on: [pull_request]
+        jobs:
+          caller:
+            uses: ./.github/workflows/_pytest-shard.yml
+          runner:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+              - name: Bad Step
+                uses: ./.github/workflows/_pytest-shard.yml
+        """
+    )
+    sample_doc = yaml.safe_load(sample_yaml)
+    assert _uses_values(sample_doc) == [
+        ("job", "./.github/workflows/_pytest-shard.yml"),
+        ("step", "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"),
+        ("step", "./.github/workflows/_pytest-shard.yml"),
+    ]
+    assert _uses_line_call_sites(sample_yaml) == {5: "job", 9: "step", 11: "step"}
+
+
 def test_workflow_token_permissions_are_least_privilege() -> None:
-    for file_name, doc in _load_workflows().items():
+    workflows = _load_workflows()
+    for file_name, doc in workflows.items():
         assert doc.get("permissions") == {}, file_name
         for job_id, job in doc["jobs"].items():
             permissions = job.get("permissions")
@@ -822,6 +1339,13 @@ def test_workflow_token_permissions_are_least_privilege() -> None:
                 job_id,
                 sorted(writes),
             )
+            if "uses" in job:
+                callee = str(job["uses"])
+                assert callee.startswith(("$/", "./")), (file_name, job_id, callee)
+                assert "steps" not in job, (file_name, job_id)
+                callee_name = Path(callee.removeprefix("$/").removeprefix("./")).name
+                assert callee_name in workflows, (file_name, job_id, callee)
+                continue
             steps = job.get("steps", [])
             assert steps, (file_name, job_id)
             first_step = steps[0]

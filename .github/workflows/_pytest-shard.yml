@@ -1,0 +1,97 @@
+# Upstream directives:
+#   - https://github.com/astral-sh/setup-uv | https://github.com/pytest-dev/pytest
+#   - https://github.com/jerry-git/pytest-split | https://github.com/pytest-dev/pytest-xdist
+
+name: Pytest Shard Reusable Workflow
+
+on:
+  workflow_call:
+    inputs:
+      shard_index:
+        description: "1-based pytest shard index"
+        required: true
+        type: number
+      shard_total:
+        description: "Total number of pytest shards"
+        required: true
+        type: number
+        default: 4
+
+permissions: {}
+
+env:
+  TIER0_CATBOOST_TASK_TYPE: "CPU"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  pytest-shard:
+    name: Run Pytest Shard
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.10"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Sync locked environment
+        run: uv sync --frozen --no-progress
+
+      - name: Install Just for recipe tests
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        with:
+          version: 2026.11.14
+          install_args: --locked just
+          cache: false
+
+      - name: Unit tests (shard ${{ inputs.shard_index }}/${{ inputs.shard_total }})
+        shell: bash
+        env:
+          # Each xdist worker owns a core; avoid N workers each spawning N native threads.
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          NUMEXPR_NUM_THREADS: "1"
+          BLIS_NUM_THREADS: "1"
+          POLARS_MAX_THREADS: "1"
+          RAYON_NUM_THREADS: "1"
+          TIER0_DUCKDB_THREADS: "1"
+          TIER0_LGBM_THREADS: "1"
+          TIER0_CATBOOST_THREAD_COUNT: "1"
+          # CrossHair runs once in safety-evals-and-containers on every full PR run.
+          TIER0_SKIP_UVX_CROSSHAIR: "1"
+          SHARD_INDEX: ${{ inputs.shard_index }}
+          SHARD_TOTAL: ${{ inputs.shard_total }}
+          JUNIT_XML_PATH: ${{ runner.temp }}/test-results/junit-shard-${{ inputs.shard_index }}.xml
+        run: |
+          set -euo pipefail
+          env -u INSPECT_LOG_DIR TMPDIR=/tmp \
+            uv run --no-sync pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q \
+            --splits "$SHARD_TOTAL" --group "$SHARD_INDEX" --splitting-algorithm least_duration \
+            --junitxml="$JUNIT_XML_PATH"
+
+      - name: Post-pytest manifest & clean-tree check
+        run: uv run --no-sync python scripts/sync_manifest.py --check
+
+      - name: Upload JUnit XML test report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-shard-${{ inputs.shard_index }}
+          path: ${{ runner.temp }}/test-results/junit-shard-${{ inputs.shard_index }}.xml
+          retention-days: 14
+          if-no-files-found: error
