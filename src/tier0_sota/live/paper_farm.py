@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Collection, Generator, Mapping
+from collections.abc import Collection, Generator, Iterable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -1118,7 +1118,89 @@ _ENTRY_DECISION_TIER_COLUMN_DDL: tuple[str, ...] = (
     "ALTER TABLE paper_entry_decisions "
     "ADD COLUMN IF NOT EXISTS attribution_source_client_id VARCHAR",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS held_flat_at TIMESTAMPTZ",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS lifecycle_id VARCHAR",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS leg_anchor_order_id VARCHAR",
 )
+
+LIVE_COVERAGE_MANIFEST_NAME = "lossless_coverage_manifest.json"
+LIVE_COVERAGE_MANIFEST_MAX_AGE_SECS = 60.0
+
+
+def validate_live_coverage_evidence(
+    summary: Mapping[str, Any] | None,
+    *,
+    expected_environment: str | None = "LIVE",
+    expected_accounts: Iterable[str] | None = None,
+    expected_venue_profile: str | None = None,
+    now_utc: datetime | None = None,
+    max_age_secs: float = LIVE_COVERAGE_MANIFEST_MAX_AGE_SECS,
+    require_fresh: bool = True,
+    require_binding: bool = True,
+) -> tuple[int, str | None]:
+    """Validate lossless coverage evidence fail-closed.
+
+    Returns ``(unprotected_shares_count, None)`` when complete, fresh, and bound;
+    otherwise returns ``(-1, reason)``.
+    """
+    if not isinstance(summary, Mapping):
+        return -1, "COVERAGE_EVIDENCE_MISSING"
+    if summary.get("complete") is not True:
+        return -1, "COVERAGE_AUDIT_INCOMPLETE"
+    count = summary.get("unprotected_shares_count")
+    if type(count) is not int or count < 0:
+        return -1, "COVERAGE_COUNT_INVALID"
+    if summary.get("accounts_not_read"):
+        return -1, "COVERAGE_ACCOUNTS_UNREAD"
+    if summary.get("orders_unreadable_accounts"):
+        return -1, "COVERAGE_ORDERS_UNREADABLE"
+    if require_binding:
+        if expected_environment is not None:
+            env = str(summary.get("environment") or "").strip().upper()
+            if env != expected_environment.strip().upper():
+                return -1, "COVERAGE_ENVIRONMENT_MISMATCH"
+            if (
+                expected_environment.strip().upper() == "LIVE"
+                and summary.get("paper_only") is not False
+            ):
+                return -1, "COVERAGE_PAPER_ONLY_MISMATCH"
+        if expected_accounts is not None:
+            req_accts = {str(a).strip().upper() for a in expected_accounts if str(a).strip()}
+            audited: set[str] = set()
+            for key in ("accounts", "required_accounts"):
+                raw_accts = summary.get(key)
+                if isinstance(raw_accts, (list, tuple, set)):
+                    audited.update(str(a).strip().upper() for a in raw_accts if str(a).strip())
+            for map_key in ("ledger_broker_delta", "rate_budget"):
+                raw_map = summary.get(map_key)
+                if isinstance(raw_map, Mapping):
+                    audited.update(str(k).strip().upper() for k in raw_map if str(k).strip())
+            if not req_accts or not req_accts.issubset(audited):
+                return -1, "COVERAGE_ACCOUNT_MISMATCH"
+        if expected_venue_profile:
+            raw_venue = str(summary.get("venue_profile") or "").strip()
+            if raw_venue and raw_venue != expected_venue_profile.strip():
+                return -1, "COVERAGE_VENUE_MISMATCH"
+        if not str(summary.get("inputs_hash") or "").strip():
+            return -1, "COVERAGE_HASH_MISSING"
+    if require_fresh:
+        raw_ts = summary.get("generated_at_utc")
+        if not isinstance(raw_ts, str) or not raw_ts.strip():
+            return -1, "COVERAGE_TIMESTAMP_MISSING"
+        try:
+            gen_dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return -1, "COVERAGE_TIMESTAMP_INVALID"
+        if gen_dt.tzinfo is None:
+            return -1, "COVERAGE_TIMESTAMP_NAIVE"
+        ref_now = now_utc or datetime.now(UTC)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=UTC)
+        age = (ref_now - gen_dt.astimezone(UTC)).total_seconds()
+        if age < 0.0:
+            return -1, "COVERAGE_TIMESTAMP_FUTURE"
+        if age > max_age_secs:
+            return -1, "COVERAGE_MANIFEST_STALE"
+    return count, None
 
 
 def _ensure_entry_decisions_table(conn: duckdb.DuckDBPyConnection) -> None:
@@ -4933,6 +5015,57 @@ class AlpacaPaperLane:
     order_remaining_low: bool = field(default=False, init=False)
     # PAPER-only legacy pacing inputs (not observations; never published as a response).
     _paper_pacing_headers: tuple[int | None, int | None] = field(default=(None, None), init=False)
+    # Verified live stop-coverage audit recorded by the supervisor (P1-7).
+    verified_coverage_audit: dict[str, Any] | None = field(default=None, init=False, repr=False)
+
+    def record_verified_coverage_audit(self, record: Mapping[str, Any] | None) -> None:
+        """Record or clear the supervisor's latest verified coverage audit for this lane."""
+        if record is None or record.get("complete") is not True:
+            self.verified_coverage_audit = None
+            return
+        self.verified_coverage_audit = dict(record)
+
+    def verify_live_coverage_for_entry(
+        self,
+        *,
+        coverage_evidence: Mapping[str, Any] | None = None,
+        now_s: float | None = None,
+        max_age_secs: float = LIVE_COVERAGE_MANIFEST_MAX_AGE_SECS,
+    ) -> str | None:
+        """Return ``None`` iff fresh, complete, account-bound 0-gap LIVE coverage is verified."""
+        if self.environment != "LIVE":
+            return None
+        now_dt = datetime.fromtimestamp(now_s, tz=UTC) if now_s is not None else datetime.now(UTC)
+        source: Mapping[str, Any] | None
+        if coverage_evidence is not None:
+            source = coverage_evidence
+        elif self.verified_coverage_audit is not None:
+            source = self.verified_coverage_audit
+        else:
+            cov_path = self.manifest_dir / LIVE_COVERAGE_MANIFEST_NAME
+            source = None
+            if cov_path.is_file():
+                try:
+                    loaded = json.loads(cov_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, Mapping):
+                        source = loaded
+                except (OSError, ValueError):
+                    source = None
+        count, reason = validate_live_coverage_evidence(
+            source,
+            expected_environment="LIVE",
+            expected_accounts=(self.account,),
+            expected_venue_profile=self.venue_profile or None,
+            now_utc=now_dt,
+            max_age_secs=max_age_secs,
+            require_fresh=True,
+            require_binding=True,
+        )
+        if reason is not None:
+            return reason
+        if count != 0:
+            return "UNPROTECTED_SHARES_PRESENT"
+        return None
 
     def _attach_ratelimit_header_hook(self) -> None:
         """ADR-0046 S5: pinned private alpaca-py 0.45.0 Session until U1 exposes headers."""
@@ -5573,6 +5706,7 @@ class AlpacaPaperLane:
         confidence_risk_pct: Decimal | None = None,
         confidence_notional_pct: Decimal | None = None,
         symbol_quality_tier: str | None = None,
+        coverage_evidence: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Submit a Rule-612 stop-protected entry if tier, lock, breaker, and RPM allow.
 
@@ -5635,6 +5769,14 @@ class AlpacaPaperLane:
                 raise PermissionError(
                     f"Refused micro-live entry on {self.account}: max_qty must be 1, got {max_qty}"
                 )
+        if self.environment == "LIVE":
+            cov_hold = self.verify_live_coverage_for_entry(
+                coverage_evidence=coverage_evidence,
+                now_s=now_s,
+            )
+            if cov_hold is not None:
+                self.counters["entry_holds"] = self.counters.get("entry_holds", 0) + 1
+                return None
         if session == "OVERNIGHT" and (side == "SHORT" or not overnight_tradable):
             return None
         if (

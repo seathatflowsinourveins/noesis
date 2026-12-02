@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from alpaca.data.enums import DataFeed
 from tests import test_live_tiers as tiers
 from tests.test_execution_auto_reverse_reentry import _make_closed_or_open_guard
 
@@ -241,8 +242,10 @@ def test_failed_coverage_audit_keeps_pyramid_blocked_and_micro_entry_held(
     assert run.status["entry_holds"].get("NVDA") == "UNPROTECTED_SHARES_PRESENT"
     assert run.status["supervision_faults"]["process"] == 0 and not sim.calls("submit_order")
     assert run.status["lossless_coverage"]["complete"] is False
+    assert run.status["lossless_coverage"]["all_shares_protected"] is False
     assert not pyramid_counts
-    assert run.status["lossless_coverage"]["unprotected_shares_count"] == last_count
+    assert run.status["lossless_coverage"]["unprotected_shares_count"] is None
+    assert run.status["lossless_coverage"]["last_known_unprotected_shares_count"] == last_count
     if last_count:
         assert owner_prints and min(owner_prints) >= 2
 
@@ -288,7 +291,8 @@ def test_micro_paths_require_complete_coverage(tmp_path, monkeypatch, path, audi
     assert run.status["entry_holds"][run.symbol] == "UNPROTECTED_SHARES_PRESENT"
     coverage = run.status["lossless_coverage"]
     assert coverage["complete"] is (audit == "first_print")
-    assert coverage["unprotected_shares_count"] == (1 if audit == "first_print" else 0)
+    assert coverage["all_shares_protected"] is False
+    assert coverage["unprotected_shares_count"] == (1 if audit == "first_print" else None)
 
 
 @pytest.mark.parametrize("path", ["scanner", "reentry", "reverse"])
@@ -486,3 +490,377 @@ def test_reverse_refuses_gap_before_reads_and_checks_unsupplied_coverage(
     assert result == (False, "UNPROTECTED_SHARES_PRESENT") and not run.sim.calls("submit_order")
     if coverage == "known_gap":
         assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Round-5 adversarial regression tests (P1-3, P1-4, P1-5, P1-6, P1-7 — LONG & SHORT)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_3_publication_failure_after_zero_clears_all_protected_disk_and_blocks_pyramid(
+    tmp_path, monkeypatch
+):
+    """P1-3: A coverage publication OSError after a good 0 audit sets complete=False,
+    all_shares_protected=False, unprotected_shares_count=None, invalidates the disk manifest,
+    and blocks eligible owner pyramid preflight."""
+    sim = tiers._live_sim(session="RTH")
+    sim.open_position("MSFT", 1, "100")
+    sim.submit_order(tiers._sell_stop("MSFT", 1, 98.5))
+    margin = conviction.extract_broker_margin_snapshot(sim.get_account())
+    sim.reset_call_log()
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "false")
+    monkeypatch.setattr(tiers, "_live_sim", lambda **_: sim)
+    monkeypatch.setattr(execution, "STOP_COVERAGE_RECONCILE_SECS", 0)
+    monkeypatch.setattr(execution, "LOSSLESS_COVERAGE_REPORT_SECS", 0)
+    monkeypatch.setattr(execution, "_minute_of_day_et", lambda _: 600)
+    init = tiers._SupervisorDrive.__init__
+    monkeypatch.setattr(
+        tiers._SupervisorDrive,
+        "__init__",
+        lambda drive, feed, prints: init(drive, feed, ("MSFT", *prints)),
+    )
+    old_write = tiers._SupervisorDrive.write_json
+    writes = []
+
+    def fail_second_write(drive, path, record):
+        if path.name == "lossless_coverage_manifest.json":
+            writes.append(record["unprotected_shares_count"])
+            if len(writes) > 1:
+                raise OSError("offline publication failure")
+        old_write(drive, path, record)
+
+    monkeypatch.setattr(tiers._SupervisorDrive, "write_json", fail_second_write)
+    orig_drive = execution.drive_guard_price
+
+    def mark_eligible(guard, *args, **kwargs):
+        res = orig_drive(guard, *args, **kwargs)
+        guard.lock_tier = 1
+        guard.lane.margin_snapshot = margin
+        guard.last_pyramid_mono = guard.last_stop_replace_mono = 0.0
+        return res
+
+    monkeypatch.setattr(execution, "drive_guard_price", mark_eligible)
+    preflight_calls = []
+    orig_pre = execution._pyramid_in_memory_preflight_reason
+
+    def spy_pre(*args, **kwargs):
+        preflight_calls.append(kwargs["unprotected_shares_count"])
+        return orig_pre(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "_pyramid_in_memory_preflight_reason", spy_pre)
+    run = tiers._drive_live_supervisor(tmp_path, session="RTH", opt_in=False)
+    cov = run.status["lossless_coverage"]
+    assert cov["complete"] is False
+    assert cov["all_shares_protected"] is False
+    assert cov["unprotected_shares_count"] is None
+    assert cov["last_known_unprotected_shares_count"] == 0
+    assert not (run.live_dir / "lossless_coverage_manifest.json").exists()
+    assert preflight_calls == []
+    assert not sim.calls("submit_order")
+
+
+@pytest.mark.parametrize("scaled", [False, True], ids=["micro", "scaled"])
+@pytest.mark.parametrize(
+    "variant", ["deferred", "unexpected", "none_positions", "none_orders", "truncated"]
+)
+def test_p1_4_snapshot_faults_none_and_truncated_orders_invalidate_prior_zero(
+    tmp_path, monkeypatch, scaled, variant
+):
+    """P1-4: After a good startup 0-gap audit and a newly exposed AMD share, deferred reads,
+    RuntimeError, get_all_positions() -> None, get_orders() -> None, and truncated order pages
+    immediately invalidate the prior 0 audit across both micro and scaled paths."""
+    sim = tiers._live_sim(session="OVERNIGHT")
+    calls = []
+    raw_snap = execution._read_broker_snapshots
+
+    def faulty_snapshot(farm, now, *args, **kwargs):
+        calls.append(len(calls))
+        if len(calls) == 1:
+            return raw_snap(farm, now, *args, **kwargs)
+        sim.open_position("AMD", 1, "100")
+        sim.set_asset("AMD", tradable=False)
+        if variant == "unexpected":
+            sim.fail_next("get_all_positions", RuntimeError("unexpected snapshot error"))
+            return raw_snap(farm, now)
+        with pytest.MonkeyPatch.context() as inner:
+            if variant == "deferred":
+                inner.setattr(execution, "_consume_read_slot", lambda *_a, **_kw: False)
+            elif variant == "none_positions":
+                inner.setattr(sim, "get_all_positions", lambda: None)
+            elif variant == "none_orders":
+                inner.setattr(sim, "get_orders", lambda *_a, **_kw: None)
+            elif variant == "truncated":
+                inner.setattr(
+                    sim,
+                    "get_orders",
+                    lambda *_a, **_kw: (
+                        [SimpleNamespace(symbol="ZZZ", legs=[])]
+                        * execution.runner.OPEN_ORDER_READ_LIMIT
+                    ),
+                )
+            return raw_snap(farm, now)
+
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", str(scaled).lower())
+    monkeypatch.setenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", "false")
+    monkeypatch.setattr(tiers, "_live_sim", lambda **_: sim)
+    monkeypatch.setattr(execution, "_read_broker_snapshots", faulty_snapshot)
+    monkeypatch.setattr(execution, "STOP_COVERAGE_RECONCILE_SECS", 0)
+    run = tiers._drive_live_supervisor(tmp_path, opt_in=False, session="OVERNIGHT")
+    cov = run.status["lossless_coverage"]
+    assert cov["complete"] is False
+    assert cov["all_shares_protected"] is False
+    assert cov["unprotected_shares_count"] is None
+    assert not sim.calls("submit_order")
+    assert run.status["entry_holds"].get("NVDA") == "UNPROTECTED_SHARES_PRESENT"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("unprot", [1, -1], ids=["known_gap", "unknown"])
+def test_p1_5_clamped_confidence_scaled_reverse_requires_zero_coverage(
+    tmp_path, monkeypatch, side, unprot
+):
+    """P1-5: Confidence-scaled live reverses clamped to 1 share require 0 unprotected shares
+    before sizing/submitting on both LONG and SHORT."""
+    sim = tiers._live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.set_asset("NVDA", shortable=True, easy_to_borrow=True, attributes=["overnight_tradable"])
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    lane.equity_verified_at = sim.now.timestamp()
+    now = sim.now
+    doc, _, _ = tiers._scan_with_one_mover("RTH", side)
+    (tmp_path / tiers._SCAN_MANIFEST).write_text(json.dumps(doc))
+    (tmp_path / tiers._TCA_MANIFEST).write_text(json.dumps(tiers._MEASURED_TCA_RECEIPT))
+    stamp = now.isoformat()
+    rev = execution.PendingReverseCandidate(
+        source_symbol="NVDA",
+        source_side="SHORT" if side == "LONG" else "LONG",
+        source_client_id="prior",
+        reverse_symbol="NVDA",
+        reverse_side=side,
+        reverse_origin=pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX
+        + ("DIRECT_LONG_REVERSAL" if side == "LONG" else "DIRECT_SHORT_ETB"),
+        fallback_inverse_symbol="NVDS",
+        session="RTH",
+        natr_pct=Decimal("0.015"),
+        spread_bps=Decimal("2"),
+        trigger_px=Decimal("100"),
+        armed_at_utc=stamp,
+        enqueued_at_utc=stamp,
+        preferred_account=lane.account,
+        paper_only=False,
+        entry_authority="OPERATOR_CONFIRMED",
+    )
+    data = SimpleNamespace(
+        get_stock_latest_quote=lambda _: {
+            "NVDA": SimpleNamespace(bid_price=99.98, ask_price=100.02, timestamp=now)
+        }
+    )
+    orig_sizer = execution.resolve_dynamic_confidence_sizing
+    monkeypatch.setattr(
+        execution,
+        "resolve_dynamic_confidence_sizing",
+        lambda *a, **kw: {**orig_sizer(*a, **kw), "force_qty_one": True},
+    )
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true")
+    ok, reason = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=SimpleNamespace(symbol="NVDA", timestamp=now, price=100.0),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses={"NVDA": rev},
+        reentry_cooldowns={},
+        now_utc=now,
+        unprotected_shares_count=unprot,
+    )
+    assert (ok, reason) == (False, "UNPROTECTED_SHARES_PRESENT")
+    assert not sim.calls("submit_order")
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize(
+    "bad_manifest",
+    [
+        {
+            "complete": True,
+            "unprotected_shares_count": 0,
+            "generated_at_utc": "1999-01-01T00:00:00Z",
+        },
+        {
+            "complete": True,
+            "unprotected_shares_count": 0,
+            "environment": "LIVE",
+            "paper_only": False,
+            "accounts": ["ALPACA_LIVE1"],
+            "inputs_hash": "abc",
+            "generated_at_utc": "2099-01-01T00:00:00Z",
+        },
+        {
+            "complete": True,
+            "unprotected_shares_count": 0,
+            "environment": "PAPER",
+            "paper_only": True,
+            "accounts": ["ALPACA_PA1"],
+            "inputs_hash": "abc",
+        },
+        {
+            "complete": True,
+            "unprotected_shares_count": 0,
+            "environment": "LIVE",
+            "paper_only": False,
+            "accounts": ["ALPACA_PA1"],
+            "inputs_hash": "abc",
+        },
+    ],
+    ids=["stale_1999", "future_2099", "paper_manifest", "wrong_account"],
+)
+def test_p1_6_reverse_disk_fallback_rejects_stale_future_paper_and_wrong_account(
+    tmp_path, monkeypatch, side, bad_manifest
+):
+    """P1-6: Disk fallback for micro reverse enforces freshness, rejects future/stale/missing
+    timestamps, and requires LIVE environment + account binding on both LONG and SHORT."""
+    sim = tiers._live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.set_asset("NVDA", shortable=True, easy_to_borrow=True, attributes=["overnight_tradable"])
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    lane.equity_verified_at = sim.now.timestamp()
+    now = sim.now
+    doc, _, _ = tiers._scan_with_one_mover("RTH", side)
+    (tmp_path / tiers._SCAN_MANIFEST).write_text(json.dumps(doc))
+    (tmp_path / tiers._TCA_MANIFEST).write_text(json.dumps(tiers._MEASURED_TCA_RECEIPT))
+    payload = dict(bad_manifest)
+    payload.setdefault("generated_at_utc", now.isoformat())
+    (tmp_path / "lossless_coverage_manifest.json").write_text(json.dumps(payload))
+    stamp = now.isoformat()
+    rev = execution.PendingReverseCandidate(
+        source_symbol="NVDA",
+        source_side="SHORT" if side == "LONG" else "LONG",
+        source_client_id="prior",
+        reverse_symbol="NVDA",
+        reverse_side=side,
+        reverse_origin=pf.MICRO_LIVE_ORIGIN_PREFIX
+        + ("DIRECT_LONG_REVERSAL" if side == "LONG" else "DIRECT_SHORT_ETB"),
+        fallback_inverse_symbol="NVDS",
+        session="RTH",
+        natr_pct=Decimal("0.015"),
+        spread_bps=Decimal("2"),
+        trigger_px=Decimal("100"),
+        armed_at_utc=stamp,
+        enqueued_at_utc=stamp,
+        preferred_account=lane.account,
+        paper_only=False,
+        entry_authority="OPERATOR_CONFIRMED",
+    )
+    data = SimpleNamespace(
+        get_stock_latest_quote=lambda _: {
+            "NVDA": SimpleNamespace(bid_price=99.98, ask_price=100.02, timestamp=now)
+        }
+    )
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "false")
+    ok, reason = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=SimpleNamespace(symbol="NVDA", timestamp=now, price=100.0),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses={"NVDA": rev},
+        reentry_cooldowns={},
+        now_utc=now,
+        unprotected_shares_count=None,
+    )
+    assert (ok, reason) == (False, "UNPROTECTED_SHARES_PRESENT")
+    assert not sim.calls("submit_order")
+
+
+@pytest.mark.parametrize("scaled", [False, True], ids=["micro", "scaled"])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_p1_7_submit_guarded_entry_live_boundary_enforces_verified_coverage(
+    tmp_path, monkeypatch, scaled, side
+):
+    """P1-7: Direct AlpacaPaperLane.submit_guarded_entry on a LIVE lane enforces fresh,
+    complete, account-bound 0-gap coverage before claiming a symbol or submitting an order
+    for both micro (1 share) and confidence-scaled entries on LONG and SHORT."""
+    sim = tiers._live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("AMD", 1, "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    lane.equity_verified_at = sim.now.timestamp()
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", str(scaled).lower())
+    risk_pct = Decimal("0.005") if scaled else None
+    notional_pct = Decimal("0.18") if scaled else None
+    quality_tier = "TIER_1_MEGA_FLAGSHIP_LIQUID" if scaled else None
+    origin = (
+        pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX if scaled else pf.MICRO_LIVE_ORIGIN_PREFIX
+    ) + "EARLY_EP"
+
+    def _submit() -> dict[str, object] | None:
+        return lane.submit_guarded_entry(
+            symbol="NVDA",
+            side=side,
+            ref_price=Decimal("100"),
+            origin=origin,
+            entry_authority="OPERATOR_CONFIRMED",
+            now_s=sim.now.timestamp(),
+            confidence_risk_pct=risk_pct,
+            confidence_notional_pct=notional_pct,
+            symbol_quality_tier=quality_tier,
+        )
+
+    # 1. Missing coverage manifest/audit -> fail-closed None, symbol_lock untouched.
+    blocked = _submit()
+    assert blocked is None
+    assert not sim.calls("submit_order")
+    assert farm.symbol_lock.snapshot() == {}
+
+    # 2. Stale 1999-01-01 disk manifest -> fail-closed None.
+    (tmp_path / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "complete": True,
+                "unprotected_shares_count": 0,
+                "environment": "LIVE",
+                "paper_only": False,
+                "accounts": [lane.account],
+                "inputs_hash": "stale-hash",
+                "generated_at_utc": "1999-01-01T00:00:00Z",
+            }
+        )
+    )
+    blocked_stale = _submit()
+    assert blocked_stale is None
+    assert not sim.calls("submit_order")
+    assert farm.symbol_lock.snapshot() == {}
+
+    # 3. Real broker audit sees AMD's 1 uncovered share -> fail-closed None.
+    cov_gap = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=sim.now, last_feed_trade={}
+    )
+    cov_gap["complete"] = True
+    lane.record_verified_coverage_audit(cov_gap)
+    assert cov_gap["unprotected_shares_count"] == 1
+    blocked_gap = _submit()
+    assert blocked_gap is None
+    assert not sim.calls("submit_order")
+
+    # 4. Once AMD is protected and fresh complete 0-gap LIVE audit is recorded -> admitted!
+    sim.submit_order(tiers._sell_stop("AMD", 1, 98.5))
+    cov_ok = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=sim.now, last_feed_trade={}
+    )
+    cov_ok["complete"] = True
+    assert cov_ok["unprotected_shares_count"] == 0
+    lane.record_verified_coverage_audit(cov_ok)
+    admitted = _submit()
+    assert admitted is not None
+    qty = admitted["qty"]
+    assert isinstance(qty, int)
+    assert qty == 1 if not scaled else qty > 1

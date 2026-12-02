@@ -382,7 +382,8 @@ def test_adoption_cold_restore_round_trips_every_journal_guard_field(
     monkeypatch.setattr(execution, "_live_restore_decisions", record_columns)
     restored = execution.restore_guards(farm, tiers._broker_positions(sim))["NVDA"]
     fields = {
-        "client_order_id": ("client_id", "lifecycle_id"),
+        "client_order_id": ("client_id",),
+        "lifecycle_id": ("lifecycle_id",),
         "symbol": ("symbol",),
         "side": ("side",),
         "initial_stop": ("initial",),
@@ -407,6 +408,8 @@ def test_adoption_cold_restore_round_trips_every_journal_guard_field(
         "macro_regime",  # Restore reads scanner context. Adoption has no regime input.
         "attribution_source_client_id",  # Selects the flat-settlement path, never a Guard field.
         "held_flat_at",  # Selects the hand-off of a row held across a flat, never a Guard field.
+        "leg_anchor_order_id",  # Broker fill-continuity watermark, never a Guard field.
+        "entry_qty",  # Legacy continuity check input, never a Guard field.
     }
 
     def journal_fields(guard):
@@ -1191,7 +1194,18 @@ def test_position_adoption_declines_under_a_hold_eligible_row(
         return
     assert (readopt, sorted(guards), skipped) == ({}, ["NVDA"], {})
     guard = guards["NVDA"]
-    assert (guard.client_id, guard.triggered, guard.stop, guard.initial) == (cid, False, 99, 98)
+    if marked and decline == "fractional_only":
+        # P0-2: Marked fractional re-entry starts fresh non-triggered exit state from the
+        # current live position (never resurrects stale stop/trigger), keeping restrictive
+        # attribution.
+        assert (guard.client_id, guard.triggered, guard.stop, guard.initial) == (
+            cid,
+            False,
+            Decimal("98.00"),
+            Decimal("98.00"),
+        )
+    else:
+        assert (guard.client_id, guard.triggered, guard.stop, guard.initial) == (cid, False, 99, 98)
     assert (guard.entry_origin, guard.entry_authority) == (SCANNER, "OPERATOR_CONFIRMED")
 
 
@@ -1266,10 +1280,14 @@ def test_held_row_whose_rebuy_adoption_declines_sends_no_order(
         guards = {sym: g for sym, g in run.guards.items() if not g.lifecycle_closed}
     assert len(sim.calls("submit_order")) == sent  # neither an exit nor a stop
     assert tiers._position_qty(sim, "NVDA") == owner_qty
-    assert "NVDA" not in guards
     if decline == "fractional":
-        assert held_row()[0] is False
+        # P0-2: Fractional held re-entry starts a fresh non-triggered guard from the live
+        # position (stop 98.50, triggered=False) and sends zero exits.
+        assert "NVDA" in guards
+        assert guards["NVDA"].triggered is False and guards["NVDA"].stop == Decimal("98.50")
+        assert held_row()[0] is True and held_row()[2] is False
     else:
+        assert "NVDA" not in guards
         assert held_row() == stored
         assert skips == [_DECLINE_REASONS[decline]] * len(skips)
 
@@ -1613,11 +1631,10 @@ def test_pair_source_lookup_error_lets_the_rows_ahead_of_the_source_take_effect(
     assert (_exit_orders(sim, sent), tiers._position_qty(sim, "AMD")) == ([], 5)
     assert fresh.client_id != amd.client_id and not fresh.triggered
     assert amd_row == (True,)  # closed on the failing pass
-    if times == 1:
-        assert raised is None and guards["NVDA"].client_id == nvda
-    else:
-        assert raised == ("APIError" if fault == 500 else "TimeoutError")
-    assert lookups == 2 and ledger_free == [True, True]
+    # P0-1: Single deterministic lookup per source per pass; failed pair lookup keeps NVDA
+    # protection active at restricted AUTONOMOUS authority without a second lookup.
+    assert raised is None and guards["NVDA"].client_id == nvda
+    assert lookups == 1 and ledger_free == [True]
 
 
 @pytest.mark.parametrize("sequence", ["hold_rebind", "flat_read_first", "no_hold"])
@@ -1685,10 +1702,6 @@ def test_flagged_pair_source_keeps_its_mark_when_the_alias_rebinds(
         tiers._tick(guard, "100", "RTH")
         sim.advance(1)
     exits, held = _exit_orders(sim, sent), tiers._position_qty(sim, "NVDA")
-    if sequence == "no_hold" and not marked:
-        assert (guard.client_id, guard.triggered) == ("scanner-parent", True)
-        assert (exits, held) == (["exit-scanner-parent"], 0)
-        return
     assert (exits, held) == ([], 5)
     assert (guard.stop, guard.triggered, guard.lock_tier) == (Decimal("98.50"), False, 0)
     if sequence == "hold_rebind":
@@ -1707,7 +1720,8 @@ def test_flagged_pair_source_keeps_its_mark_when_the_alias_rebinds(
         (None, SCANNER, "adopted-prior", "AUTONOMOUS"),
         ("unknown", SCANNER, "scanner-parent", "AUTONOMOUS"),
         (None, "", "ordinary", "AUTONOMOUS"),
-        ("OWNER_ADOPTED", SCANNER, "scanner-parent", "OWNER_LINEAGE"),
+        ("OWNER_ADOPTED", SCANNER, "scanner-parent", "AUTONOMOUS"),
+        (None, SCANNER, "noesis-tv-legacy", "AUTONOMOUS"),
         ("OPERATOR_CONFIRMED", "ADOPTED_EXTERNAL_POSITION", "adopted-prior", "OPERATOR_CONFIRMED"),
     ],
 )
@@ -1967,3 +1981,389 @@ def test_tighter_resting_stop_is_unchanged_by_adoption(
     )
     assert [(s.id, Decimal(str(s.stop_price))) for s in stops] == [(resting.id, level)]
     assert not guard.triggered and abs(tiers._position_qty(sim, "NVDA")) == 1
+
+
+# ---------------------------------------------------------------------------
+# Round-5 adversarial regression tests (P0-1, P0-2, P0-3, P1-1, P1-2 — LONG & SHORT)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("fault", [500, 429, "timeout", ConnectionResetError("offline reset")])
+def test_p0_1_ambiguous_scanner_alias_transient_fault_never_escalates_or_pyramids(
+    tmp_path, monkeypatch, side, fault
+):
+    """P0-1: A real filled scanner-parent alongside a legacy OWNER_ADOPTED alias under a
+    transient lookup fault followed by 404 resolves once per pass, keeps protection active at
+    restricted AUTONOMOUS authority, and NEVER escalates to OWNER_LINEAGE or pyramids."""
+    from tier0_sota import conviction
+
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    sim.set_price("NVDA", "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    sim.submit_order(
+        MarketOrderRequest(
+            symbol="NVDA",
+            qty=1,
+            side=OrderSide.BUY if side == "LONG" else OrderSide.SELL,
+            time_in_force=TimeInForce.DAY,
+            client_order_id="scanner-parent",
+        )
+    )
+    _scanner_row(lane, side=side, initial=_mirror(side, "98"))
+    _open_row(
+        lane,
+        "adopted-legacy",
+        side=side,
+        origin="ADOPTED_EXTERNAL_POSITION",
+        authority="OWNER_ADOPTED",
+    )
+    sim.set_price("NVDA", _mirror(side, "103"))
+    lane.margin_snapshot = conviction.extract_broker_margin_snapshot(sim.get_account())
+    lane.equity_verified_at = sim.now.timestamp()
+    before_lookups = len(sim.calls("get_order_by_client_id"))
+    sim.fail_next("get_order_by_client_id", fault)
+    sim.fail_next("get_order_by_client_id", 404)
+    guards = execution.restore_guards(farm, tiers._broker_positions(sim))
+    tiers._cover(farm, guards, "RTH")
+    assert len(sim.calls("get_order_by_client_id")) - before_lookups == 1
+    guard = guards["NVDA"]
+    assert guard.entry_authority == "AUTONOMOUS"
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+    guard.lock_tier = 1
+    guard.stop = _mirror(side, "100.20")
+    guard.last_stop_replace_mono = 0.0
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", "false")
+    monkeypatch.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "false")
+    res = execution.execute_house_money_pyramid_tranche(
+        lane,
+        guard,
+        session="RTH",
+        now_utc=sim.now,
+        quote_price=_mirror(side, "103"),
+        spread_bps=Decimal("2"),
+        macro_regime=1 if side == "LONG" else -1,
+        conviction_score=Decimal("85"),
+        realized_vol_annual=Decimal("0.15"),
+        entry_authority=guard.entry_authority,
+    )
+    assert res["ok"] is False and res["allowed"] is False and res["add_qty"] == 0
+    assert abs(tiers._position_qty(sim, "NVDA")) == 1
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("phase", ["cold", "warm"])
+@pytest.mark.parametrize("trigger", [True, False])
+def test_p0_2_manual_reentry_between_polls_never_liquidates_owner(tmp_path, side, phase, trigger):
+    """P0-2: Closing a scanner leg and reopening an unrelated manual same-side position between
+    polls (with no intervening flat poll) detects broken broker fill continuity and starts fresh
+    exit state so stale scanner triggers/stops NEVER liquidate the owner's shares."""
+    sim, farm, lane = _holding(tmp_path, side=side)
+    _scanner_row(lane, side=side, initial=_mirror(side, "98"))
+    old = _adopt(sim, farm)
+    old.triggered = trigger
+    old.stop = _mirror(side, "100.5")
+    old.save()
+    sim.close_all_positions(cancel_orders=True)
+    assert tiers._position_qty(sim, "NVDA") == 0
+    owner_qty = 3 if side == "LONG" else -3
+    sim.open_position("NVDA", owner_qty, "100")
+    before = len(sim.calls("submit_order"))
+    guards, _ = _warm_pass(
+        farm, {} if phase == "cold" else {"NVDA": old}, tiers._broker_positions(sim)
+    )
+    fresh = guards["NVDA"]
+    assert fresh.triggered is False
+    assert fresh.stop == _mirror(side, "98.50")
+    assert fresh.lifecycle_id != old.lifecycle_id
+    for _ in range(3):
+        tiers._tick(fresh, "100", "RTH")
+        sim.advance(1)
+    assert _exit_orders(sim, before) == []
+    assert tiers._position_qty(sim, "NVDA") == owner_qty
+    assert tiers._stop_cover_qty(sim, "NVDA") == 3
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_p0_2_supervisor_startup_after_manual_reopen_never_liquidates(tmp_path, monkeypatch, side):
+    """P0-2: Full supervisor startup after same-side manual close+reopen sends zero exits."""
+    live = tmp_path / "live"
+    live.mkdir()
+    sim, farm, lane = _holding(live, side=side)
+    _scanner_row(lane, side=side, initial=_mirror(side, "98"))
+    old = _adopt(sim, farm)
+    old.stop = _mirror(side, "99")
+    old.triggered = True
+    old.save()
+    sim.close_all_positions(cancel_orders=True)
+    owner_qty = 3 if side == "LONG" else -3
+    sim.open_position("NVDA", owner_qty, "100")
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    _supervisor_start(monkeypatch, live, sim, prints=4)
+    assert tiers._position_qty(sim, "NVDA") == owner_qty
+    assert _exit_orders(sim) == []
+    assert tiers._stop_cover_qty(sim, "NVDA") == 3
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("mark_ts", ["1999-01-01", "2099-01-01"])
+def test_p0_2_fractional_held_reentry_then_whole_never_liquidates(tmp_path, side, mark_ts):
+    """P0-2: Even when a held re-entry begins at 0.5 shares and fills to 1.0 share, prior
+    exit_triggered=True NEVER resurrects to liquidate the owner's share on LONG or SHORT."""
+    sim, farm, lane = _holding(tmp_path, side=side)
+    _scanner_row(lane, side=side, initial=_mirror(side, "98"))
+    old = _adopt(sim, farm)
+    old.triggered = True
+    old.save()
+    sim.close_all_positions(cancel_orders=True)
+    sim.fail_next("get_orders", "timeout")
+    execution.restore_guards(farm, tiers._broker_positions(sim))
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        db.execute("UPDATE paper_entry_decisions SET held_flat_at=?", [mark_ts])
+    sign = 1 if side == "LONG" else -1
+    sim.open_position("NVDA", Decimal("0.5") * sign, "100")
+    guards, _ = _warm_pass(farm, {}, tiers._broker_positions(sim))
+    guard = guards["NVDA"]
+    assert guard.triggered is False
+    assert (Decimal("100") - guard.stop) * sign > 0
+    sim.open_position("NVDA", Decimal("0.5") * sign, "100")
+    sent = len(sim.calls("submit_order"))
+    for _ in range(4):
+        tiers._tick(guard, "100", "RTH")
+        sim.advance(1)
+    assert _exit_orders(sim, sent) == []
+    assert tiers._position_qty(sim, "NVDA") == Decimal(sign)
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_p0_3_rebound_lifecycle_gets_fresh_exit_namespace_and_exhaustion_preserves_stop(
+    tmp_path, side
+):
+    """P0-3: (1) After 15 terminal historical exits on leg 1, a held re-entry allocates a fresh
+    durable lifecycle_id and exit ladder namespace so it exits cleanly with 0 gap;
+    (2) Even if all 15 rungs of the active lifecycle_id are exhausted, _run_exit_ladder NEVER
+    cancels the resting native protective stop."""
+    max_rungs = execution.MAX_SUPERVISED_EXIT_ATTEMPTS + execution.CLOSE_RUNG_MAX_ATTEMPTS
+    order_side = OrderSide.SELL if side == "LONG" else OrderSide.BUY
+    sign = 1 if side == "LONG" else -1
+
+    # Part 1: 15 spent IDs on leg 1 -> rebind gets fresh lifecycle_id and exits cleanly.
+    rebind_dir = tmp_path / "rebind"
+    rebind_dir.mkdir()
+    sim, farm, lane = _holding(rebind_dir, side=side)
+    _scanner_row(lane, side=side, initial=_mirror(side, "98"))
+    old = _adopt(sim, farm)
+    for stop in tiers._resting_stops(sim, "NVDA"):
+        sim.external_cancel(stop.id)
+    for i in range(max_rungs):
+        cid = f"exit-{old._order_id_stem()}" + (f"-{i}" if i else "")
+        if i + 1 == max_rungs:
+            sim.submit_order(
+                MarketOrderRequest(
+                    symbol="NVDA",
+                    qty=1,
+                    side=order_side,
+                    time_in_force=TimeInForce.DAY,
+                    client_order_id=cid,
+                )
+            )
+        else:
+            order = sim.submit_order(
+                LimitOrderRequest(
+                    symbol="NVDA",
+                    qty=1,
+                    side=order_side,
+                    limit_price=120 if side == "LONG" else 80,
+                    time_in_force=TimeInForce.DAY,
+                    client_order_id=cid,
+                )
+            )
+            sim.external_cancel(order.id)
+    assert tiers._position_qty(sim, "NVDA") == 0
+    sim.fail_next("get_orders", "timeout")
+    assert execution.restore_guards(farm, tiers._broker_positions(sim)) == {}
+    sim.open_position("NVDA", sign, "100")
+    guards, _ = _warm_pass(farm, {}, tiers._broker_positions(sim))
+    guard = guards["NVDA"]
+    assert guard.lifecycle_id != old.lifecycle_id
+    assert guard._order_id_stem() != old._order_id_stem()
+    start = len(sim.calls("submit_order"))
+    guard.reverse_flatten = True
+    for _ in range(5):
+        tiers._tick(guard, "100", "RTH")
+        sim.advance(1)
+    assert _exit_orders(sim, start)
+    assert guard.protection_fault_code is None
+    assert tiers._position_qty(sim, "NVDA") == 0
+    rec = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        tiers._broker_positions(sim),
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={},
+    )
+    assert rec["unprotected_shares_count"] == 0
+
+    # Part 2: Exhausting ALL 15 rungs of the CURRENT lifecycle retains the resting native stop.
+    exhausted_dir = tmp_path / "exhausted"
+    exhausted_dir.mkdir()
+    sim2, farm2, lane2 = _holding(exhausted_dir, side=side)
+    _scanner_row(lane2, side=side, initial=_mirror(side, "98"))
+    g2 = _adopt(sim2, farm2)
+    for stop in tiers._resting_stops(sim2, "NVDA"):
+        sim2.external_cancel(stop.id)
+    for i in range(max_rungs):
+        cid = f"exit-{g2._order_id_stem()}" + (f"-{i}" if i else "")
+        order = sim2.submit_order(
+            LimitOrderRequest(
+                symbol="NVDA",
+                qty=1,
+                side=order_side,
+                limit_price=120 if side == "LONG" else 80,
+                time_in_force=TimeInForce.DAY,
+                client_order_id=cid,
+            )
+        )
+        sim2.external_cancel(order.id)
+    tiers._cover(farm2, {"NVDA": g2}, "RTH")
+    assert tiers._stop_cover_qty(sim2, "NVDA") == 1
+    g2.reverse_flatten = True
+    for _ in range(3):
+        tiers._tick(g2, "100", "RTH")
+        sim2.advance(1)
+    assert g2.protection_fault_code == "EXIT_LADDER_EXHAUSTED"
+    assert abs(tiers._position_qty(sim2, "NVDA")) == 1
+    assert tiers._stop_cover_qty(sim2, "NVDA") == 1
+    rec2 = execution.build_lossless_coverage_record(
+        farm2,
+        {"NVDA": g2},
+        tiers._broker_positions(sim2),
+        session="RTH",
+        now_utc=sim2.now,
+        last_feed_trade={},
+    )
+    assert rec2["unprotected_shares_count"] == 0
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_p1_1_single_false_flat_empty_book_preserves_scanner_identity(tmp_path, side):
+    """P1-1: With resting stop canceled and a readable empty open-order book, one transient wrong
+    flat position snapshot persists held_flat_at instead of closing scanner identity and minting
+    an adopted-... OWNER_LINEAGE row."""
+    sim, farm, lane = _holding(tmp_path, side=side)
+    _scanner_row(lane, side=side, initial=_mirror(side, "98"))
+    guard = _adopt(sim, farm)
+    for stop in tiers._resting_stops(sim, "NVDA"):
+        sim.external_cancel(stop.id)
+    sim.advance(2)
+    assert execution._read_open_orders(sim) == []
+    execution.restore_guards(farm, {lane.account: {}}, existing_guards={"NVDA": guard})
+    assert tiers._open_ledger_rows(lane) == 1
+    assert _open_marks(lane) == {"scanner-parent": True}
+    guards, _ = _warm_pass(farm, {}, tiers._broker_positions(sim))
+    rebound = guards["NVDA"]
+    assert rebound.client_id == "scanner-parent"
+    assert rebound.entry_authority == "OPERATOR_CONFIRMED"
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+    # Real flat with broker closing fill still settles cleanly.
+    sim.close_all_positions(cancel_orders=True)
+    assert execution.restore_guards(farm, tiers._broker_positions(sim)) == {}
+    assert tiers._open_ledger_rows(lane) == 0
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_p1_2_alias_repair_revalidates_transactionally_and_syncs_source_id(
+    tmp_path, monkeypatch, side
+):
+    """P1-2: Concurrent close of alias or source during unlocked lookup prevents stale repair,
+    and selecting a newer source with matching (origin, authority) syncs source ID."""
+    # Case A: Concurrent close of alias leaves archived provenance untouched.
+    close_alias_dir = tmp_path / "close_alias"
+    close_alias_dir.mkdir()
+    sim_a, farm_a, lane_a = _holding(close_alias_dir, side=side)
+    alias_id = _adopt(sim_a, farm_a).client_id
+    _scanner_row(lane_a, side=side)
+    orig_lookup_a = sim_a.get_order_by_client_id
+
+    def close_alias_mid_io(cid):
+        with pf.open_bounded_duckdb(lane_a.duckdb_path) as db:
+            db.execute(
+                "UPDATE paper_entry_decisions SET closed_at=current_timestamp, "
+                "close_cause='NATIVE_STOP_OR_EXTERNAL_CLOSE' WHERE client_order_id=?",
+                [alias_id],
+            )
+        return orig_lookup_a(cid)
+
+    monkeypatch.setattr(sim_a, "get_order_by_client_id", close_alias_mid_io)
+    guards_a = execution.restore_guards(farm_a, tiers._broker_positions(sim_a))
+    assert "NVDA" not in guards_a
+    with pf.open_bounded_duckdb(lane_a.duckdb_path, read_only=True) as db:
+        row_a = db.execute(
+            "SELECT origin, entry_authority, attribution_source_client_id, closed_at IS NOT NULL "
+            "FROM paper_entry_decisions WHERE client_order_id=?",
+            [alias_id],
+        ).fetchone()
+    assert row_a == ("ADOPTED_EXTERNAL_POSITION", "OWNER_ADOPTED", None, True)
+
+    # Case B: Concurrent close of owner source prevents attaching closed source to scanner alias.
+    close_source_dir = tmp_path / "close_source"
+    close_source_dir.mkdir()
+    sim_b, farm_b, lane_b = _holding(close_source_dir, side=side)
+    _open_row(
+        lane_b,
+        "adopted-legacy",
+        side=side,
+        origin=SCANNER,
+        authority="OPERATOR_CONFIRMED",
+        source="historic-scanner",
+    )
+    _open_row(
+        lane_b,
+        "former-owner",
+        side=side,
+        origin="TV_HALF_AUTO_CONFIRMED",
+        authority="OWNER_LINEAGE",
+        decided_at="2026-10-01",
+    )
+    orig_lookup_b = sim_b.get_order_by_client_id
+
+    def close_source_mid_io(cid):
+        with pf.open_bounded_duckdb(lane_b.duckdb_path) as db:
+            db.execute(
+                "UPDATE paper_entry_decisions SET closed_at=current_timestamp "
+                "WHERE client_order_id=?",
+                [cid],
+            )
+        return orig_lookup_b(cid)
+
+    monkeypatch.setattr(sim_b, "get_order_by_client_id", close_source_mid_io)
+    guards_b = execution.restore_guards(farm_b, tiers._broker_positions(sim_b))
+    assert guards_b["NVDA"].entry_authority == "OPERATOR_CONFIRMED"
+
+    # Case C: Newer source with same (origin, authority) syncs attribution_source_client_id.
+    same_auth_dir = tmp_path / "same_auth_src"
+    same_auth_dir.mkdir()
+    sim_c, farm_c, lane_c = _holding(same_auth_dir, side=side)
+    alias_c = _adopt(sim_c, farm_c).client_id
+    _scanner_row(lane_c, side=side)
+    execution.restore_guards(farm_c, tiers._broker_positions(sim_c))
+    with pf.open_bounded_duckdb(lane_c.duckdb_path) as db:
+        db.execute(
+            "INSERT INTO paper_entry_decisions "
+            "(client_order_id,symbol,side,initial_stop,natr_pct,session,"
+            "origin,entry_authority,decided_at) "
+            "SELECT 'source-b',symbol,side,initial_stop,natr_pct,session,"
+            "origin,entry_authority,decided_at+INTERVAL '1 day' "
+            "FROM paper_entry_decisions WHERE client_order_id='scanner-parent'"
+        )
+    execution.restore_guards(farm_c, tiers._broker_positions(sim_c))
+    with pf.open_bounded_duckdb(lane_c.duckdb_path, read_only=True) as db:
+        synced = db.execute(
+            "SELECT attribution_source_client_id, prior_origin, prior_entry_authority "
+            "FROM paper_entry_decisions WHERE client_order_id=?",
+            [alias_c],
+        ).fetchone()
+    assert synced == ("source-b", "ADOPTED_EXTERNAL_POSITION", "OWNER_ADOPTED")

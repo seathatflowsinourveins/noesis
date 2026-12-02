@@ -481,6 +481,16 @@ def test_tier3_off_preserves_owner_flatten_first_reverse_and_60s_reentry(
             == expected
         )
     assert execution._symbol_has_owner_lineage(lane, "SOXL")
+    cov_rec = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        {lane.account: {}},
+        session=sim.market_session,
+        now_utc=sim.now,
+        last_feed_trade={},
+    )
+    cov_rec["complete"] = True
+    lane.record_verified_coverage_audit(cov_rec)
     entry = lane.submit_guarded_entry(
         symbol="SOXL",
         side="LONG",

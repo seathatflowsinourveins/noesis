@@ -1303,6 +1303,7 @@ def test_property_no_unauthorised_entry_reaches_submit_order(
         sim = _live_sim(session=session)
         sim.set_price("NVDA", "100.00")
         lane = _live_lane(Path(raw_dir), sim, live_execution_enabled=opt_in)
+        _record_clean_live_coverage(lane, now_utc=datetime.fromtimestamp(now_s, tz=UTC))
         if equity_verified:
             lane.equity_verified_at = now_s
         if breaker_tripped:
@@ -2300,6 +2301,27 @@ def test_adoption_stop_attach_fault_still_builds_the_tick_supervised_guard(
 # ------------------- stop coverage (R1), exit state machine (R4) and adoption (R5): simulator
 
 _STOP_ORDER_TYPES = (OrderType.STOP, OrderType.STOP_LIMIT, OrderType.TRAILING_STOP)
+
+
+def _record_clean_live_coverage(
+    lane: pf.AlpacaPaperLane, *, now_utc: datetime | None = None
+) -> None:
+    """Seed a fresh broker-verified 0-gap live coverage audit for direct lane unit tests."""
+    lane.record_verified_coverage_audit(
+        {
+            "complete": True,
+            "all_shares_protected": True,
+            "unprotected_shares_count": 0,
+            "environment": "LIVE",
+            "paper_only": False,
+            "accounts": [lane.account],
+            "required_accounts": [lane.account],
+            "venue_profile": lane.venue_profile,
+            "generated_at_utc": (now_utc or datetime.now(UTC)).isoformat(),
+            "inputs_hash": "test-verified-0-gap",
+            "audit_generation": "test-gen",
+        }
+    )
 
 
 def _live_farm(
@@ -5345,6 +5367,7 @@ def test_entry_rejection_closes_row_and_does_not_hold_entries(tmp_path: Path) ->
     live_sim = _live_sim(session="RTH")
     live_farm, live_lane = _live_farm(tmp_path / "live", live_sim)
     live_lane.equity_verified_at = time.time()
+    _record_clean_live_coverage(live_lane)
     live_sim.fail_next("submit_order", 422)
     with pytest.raises(APIError):
         live_lane.submit_guarded_entry(
@@ -5837,6 +5860,7 @@ def test_tier1_owner_lineage_auto_reverse_and_60s_reentry_on_live(tmp_path: Path
     assert sim.mutating_call_count == 0
 
     # Tier 1 owner-lineage flatten-first auto-reverse (SHORT) succeeds without Tier-3 opt-in.
+    _record_clean_live_coverage(lane)
     rev = lane.submit_guarded_entry(
         symbol="NVDA",
         side="SHORT",
@@ -6321,6 +6345,7 @@ def test_micro_live_1share_defaults_false_and_enforces_qty1_choke_point(
     assert auto_held is None and sim.mutating_call_count == 0
 
     # 3. Valid 1-share micro-live entry executes with qty == 1 and zero unprotected shares.
+    _record_clean_live_coverage(lane)
     res = lane.submit_guarded_entry(
         symbol="NVDA",
         side="LONG",
@@ -6497,6 +6522,7 @@ def test_micro_live_1share_e2e_entry_reentry_reverse_and_zero_gaps(
         )
         assert ready_ok is True
         sim.set_price(symbol, "100.00")
+        _record_clean_live_coverage(lane, now_utc=sim.now + timedelta(seconds=61))
         reentry = lane.submit_guarded_entry(
             symbol=symbol,
             side="LONG",
@@ -6671,6 +6697,7 @@ def test_wave9_live1_preserves_60s_cooldown_and_1share_cap(
     farm, lane = _live_farm(tmp_path / "live60", sim)
     lane.start_equity = Decimal("100000")
     lane.equity_verified_at = sim.now.timestamp()
+    _record_clean_live_coverage(lane, now_utc=sim.now)
     assert execution._lane_reentry_cooldown_secs(lane) == 60.0
     assert execution._lane_trailing_modify_cadence_secs(lane) == 1.5
     spec = lane.order_handle_spec(session="RTH")
@@ -7185,6 +7212,7 @@ def test_wave12_live_dynamic_confidence_sizing_defaults_false_and_enforces_bound
             symbol_quality_tier="TIER_1_MEGA_FLAGSHIP_LIQUID",
         )
 
+    _record_clean_live_coverage(lane)
     t3_res = lane.submit_guarded_entry(
         symbol="IONQ",
         side="LONG",

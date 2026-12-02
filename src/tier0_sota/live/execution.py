@@ -31,7 +31,7 @@ from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from alpaca.data.live import StockDataStream
 from alpaca.data.requests import StockLatestQuoteRequest, StockLatestTradeRequest
-from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
+from alpaca.trading.enums import OrderClass, OrderSide, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import (
     GetOrderByIdRequest,
     GetOrdersRequest,
@@ -60,6 +60,7 @@ from tier0_sota.live.paper_farm import (
     CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX,
     IBKR_PAPER_ACCOUNT,
     INVERSE_HEDGE_SYMBOLS,
+    LIVE_COVERAGE_MANIFEST_MAX_AGE_SECS,
     LIVE_ENTRY_REPEG_SECS,
     MICRO_LIVE_MAX_QTY,
     MICRO_LIVE_ORIGIN_PREFIX,
@@ -105,6 +106,7 @@ from tier0_sota.live.paper_farm import (
     resolve_mtf_sync_context,
     select_short_or_inverse_fallback,
     select_situation_lane,
+    validate_live_coverage_evidence,
 )
 from tier0_sota.live.runner import refresh_accounts, verify_paper_environment
 from tier0_sota.live.scanner import (
@@ -262,17 +264,48 @@ def _normalize_guard_entry_authority(
     return default
 
 
-def _journal_guard_authority(authority: Any, origin: str, client_id: str) -> EntryAuthority:
-    owner = origin in {
+_AFFIRMATIVE_OWNER_ORIGINS: frozenset[str] = frozenset(
+    {
         _ADOPTED_EXTERNAL_ORIGIN,
+        "ADOPTED_EXTERNAL",
         "TV_HALF_AUTO_CONFIRMED",
         "TV_HALF_AUTO_CONFIRMED_LIVE",
     }
-    if not origin and client_id.startswith("adopted-"):
-        owner = True
+)
+
+
+def _is_scanner_live_origin(origin: str) -> bool:
+    raw = str(origin or "").strip().upper()
+    return bool(
+        raw
+        and (
+            is_micro_live_origin(raw)
+            or is_confidence_scaled_live_origin(raw)
+            or raw == "AUTO_ENTRY"
+            or raw.startswith("TREND_ALIGNED_")
+            or raw.startswith("EARLY_EP")
+        )
+    )
+
+
+def _journal_guard_authority(authority: Any, origin: str, client_id: str) -> EntryAuthority:
+    raw_origin = str(origin or "").strip().upper()
+    raw_auth = str(authority or "").strip().upper()
+    is_scanner = _is_scanner_live_origin(raw_origin)
+    if is_scanner:
+        # Scanner origins never escalate to OWNER_LINEAGE, even with conflicting legacy tokens
+        # or TV-prefixed IDs (P0-1).
+        if raw_auth == "OPERATOR_CONFIRMED":
+            return "OPERATOR_CONFIRMED"
+        return "AUTONOMOUS"
+    owner_origin = raw_origin in _AFFIRMATIVE_OWNER_ORIGINS
+    if raw_auth == _OWNER_ADOPTED_AUTHORITY:
+        return "OWNER_LINEAGE" if (not raw_origin or owner_origin) else "AUTONOMOUS"
+    if not raw_origin and (client_id.startswith("adopted-") or client_id.startswith("noesis-tv-")):
+        owner_origin = True
     return _normalize_guard_entry_authority(
         authority,
-        default="OWNER_LINEAGE" if owner or client_id.startswith("noesis-tv-") else "AUTONOMOUS",
+        default="OWNER_LINEAGE" if owner_origin else "AUTONOMOUS",
     )
 
 
@@ -1562,9 +1595,14 @@ class Guard:
     def _order_id_stem(self) -> str:
         """Lifecycle-unique stem of this guard's client order ids.
 
-        The broker's own order id for an entry the harness sent; the adoption id (which ends in
-        the lifecycle id) for an adopted position.
+        The broker's own order id for an entry the harness sent; for an adopted or rebound
+        position, incorporates the durable per-position ``lifecycle_id`` so rebinds never
+        collide with a previous lifecycle's spent exit ladder namespace (P0-3).
         """
+        if self._synthetic_parent:
+            if self.lifecycle_id and not self.client_id.endswith(f"-{self.lifecycle_id}"):
+                return f"{self.client_id}-{self.lifecycle_id}"
+            return self.client_id
         return str(getattr(self.parent, "id", "") or self.client_id)
 
     def _next_stop_client_id(self) -> str:
@@ -1844,8 +1882,11 @@ class Guard:
             vwap_ext = abs(price - vwap_px) / max(Decimal("0.0001"), vwap_px * natr_clamped)
 
         etb_flag = bool(ctx.get("etb_available", False))
+        raw_unprot_in = int(unprotected_shares_count)
+        ctx_unprot_in = int(ctx.get("unprotected_shares_count") or 0)
         eff_unprot = max(
-            0, int(unprotected_shares_count), int(ctx.get("unprotected_shares_count") or 0)
+            1 if raw_unprot_in < 0 else raw_unprot_in,
+            1 if ctx_unprot_in < 0 else ctx_unprot_in,
         )
         raw_risk_pct = _dec_or(self.lane.profile.get("risk_per_trade_pct"), Decimal("0.0050"))
         eff_risk_pct = min(Decimal("0.0150"), max(Decimal("0.0001"), raw_risk_pct))
@@ -3042,30 +3083,22 @@ class Guard:
         long = self.side == "LONG"
         self.fetch()
         broker = self.lane.trading_client
-        # Wait for the broker to release reserved shares and settle late partial fills.
-        for order in (self.parent, self.child):
-            if order and order.status.value not in TERMINAL:
-                if (
-                    order is self.child
-                    and not force_exit
-                    and session == "RTH"
-                    and order.status.value in {"pending_replace", "pending_new"}
-                ):
-                    return
-                if order.status.value != "pending_cancel":
-                    try:
-                        self.lane.broker_cancel(order.id)
-                    except APIError as exc:
-                        if exc.status_code not in (404, 422):
-                            raise
-                        LOG.warning(
-                            "Protective order cancel race for %s (%s): %s; reconciling state",
-                            self.symbol,
-                            order.id,
-                            exc,
-                        )
-                        self.fetch()
-                return
+        # Cancel any still-open parent entry order first (never leave an entry working mid-exit).
+        if self.parent and self.parent.status.value not in TERMINAL:
+            if self.parent.status.value != "pending_cancel":
+                try:
+                    self.lane.broker_cancel(self.parent.id)
+                except APIError as exc:
+                    if exc.status_code not in (404, 422):
+                        raise
+                    LOG.warning(
+                        "Protective order cancel race for %s (%s): %s; reconciling state",
+                        self.symbol,
+                        self.parent.id,
+                        exc,
+                    )
+                    self.fetch()
+            return
         if Decimal(self.parent.filled_qty or "0") == 0:
             if self._synthetic_parent:
                 self._end_lifecycle_when_flat()  # fetch() found no position for this adoption
@@ -3079,6 +3112,7 @@ class Guard:
         rejected = 0
         exit_client_id = base_id
         limit = engine.compute_collared_limit_price(price, self.side, collar_base)
+        get_by_cid = getattr(broker, "get_order_by_client_id", None)
         while attempt < max_orders:
             exit_client_id = base_id if attempt == 0 else f"{base_id}-{attempt}"
             limit = engine.compute_collared_limit_price(
@@ -3086,8 +3120,10 @@ class Guard:
                 self.side,
                 collar_base * _exit_collar_mult(attempt, rejected + self.exit_refusal_count),
             )
+            if not callable(get_by_cid):
+                break
             try:
-                existing = broker.get_order_by_client_id(exit_client_id)
+                existing = get_by_cid(exit_client_id)
             except APIError as exc:
                 if exc.status_code != 404:
                     raise
@@ -3151,14 +3187,62 @@ class Guard:
             rejected += int(exit_status == "rejected")
             attempt += 1
         else:
+            # P0-3: Never cancel resting native protection when the exit ladder is exhausted;
+            # retain an active stop or restore native coverage if no working stop remains.
             self._note_protection_fault(
                 "EXIT_LADDER_EXHAUSTED", f"{max_orders} exit orders ended without reaching flat"
             )
+            if self.child is None or self.child.status.value in TERMINAL:
+                try:
+                    pos_fallback = broker.get_open_position(self.symbol)
+                except APIError as exc:
+                    if exc.status_code == 404:
+                        self._end_lifecycle_when_flat()
+                    return
+                parsed_fb = _parse_position_for_adoption(pos_fallback)
+                if parsed_fb is not None and parsed_fb[1] == self.side:
+                    fb_orders = _read_open_orders(broker) or []
+                    _ensure_guard_stop_coverage(
+                        self.lane,
+                        self,
+                        position_qty=parsed_fb[2],
+                        qty_available=_available_qty(pos_fallback, long=long),
+                        current_price=runner._positive_decimal(
+                            getattr(pos_fallback, "current_price", None)
+                        )
+                        or price,
+                        open_orders=fb_orders,
+                        session=session,
+                        now_utc=now_utc,
+                        fault_counter="stop_attach_faults",
+                    )
             return
         refusals = rejected + self.exit_refusal_count
         closing = attempt >= MAX_SUPERVISED_EXIT_ATTEMPTS or refusals >= EXIT_LADDER_MAX_REFUSALS
         if time.monotonic() < self.next_exit_attempt_mono:
             return  # Backing off after a refused close-position order.
+        # Release a resting protective stop ONLY once an open exit rung is confirmed available.
+        if self.child and self.child.status.value not in TERMINAL:
+            if (
+                not force_exit
+                and session == "RTH"
+                and self.child.status.value in {"pending_replace", "pending_new"}
+            ):
+                return
+            if self.child.status.value != "pending_cancel":
+                try:
+                    self.lane.broker_cancel(self.child.id)
+                except APIError as exc:
+                    if exc.status_code not in (404, 422):
+                        raise
+                    LOG.warning(
+                        "Protective order cancel race for %s (%s): %s; reconciling state",
+                        self.symbol,
+                        self.child.id,
+                        exc,
+                    )
+                    self.fetch()
+            return
         try:
             position = broker.get_open_position(self.symbol)
         except APIError as exc:
@@ -4355,15 +4439,30 @@ def _read_broker_snapshots(
             faults.append(f"{acct}:*:READ_DEFERRED")
             continue
         try:
-            positions = list(lane.trading_client.get_all_positions() or ())
+            raw_positions = lane.trading_client.get_all_positions()
         except (APIError, OSError) as exc:
             LOG.warning("Broker snapshot: positions of %s unreadable: %s", acct, exc)
             faults.append(f"{acct}:*:READ_FAULT")
             continue
-        open_orders = _read_open_orders(lane.trading_client)
-        if open_orders is None:
-            LOG.warning("Broker snapshot: open orders of %s unreadable", acct)
+        if not isinstance(raw_positions, (list, tuple)):
+            LOG.warning(
+                "Broker snapshot: positions of %s returned invalid type %s",
+                acct,
+                type(raw_positions).__name__,
+            )
             faults.append(f"{acct}:*:READ_FAULT")
+            continue
+        positions = list(raw_positions)
+        open_orders, orders_complete = _read_open_order_book(lane.trading_client)
+        if open_orders is None or not orders_complete:
+            LOG.warning(
+                "Broker snapshot: open orders of %s %s",
+                acct,
+                "unreadable" if open_orders is None else "truncated",
+            )
+            faults.append(
+                f"{acct}:*:READ_FAULT" if open_orders is None else f"{acct}:*:ORDERS_TRUNCATED"
+            )
             continue
         snapshots[acct] = (positions, open_orders)
     return snapshots, faults
@@ -4711,7 +4810,13 @@ def build_lossless_coverage_record(
         "schema_version": LOSSLESS_COVERAGE_SCHEMA,
         "generator": LOSSLESS_COVERAGE_GENERATOR,
         "generated_at_utc": now_utc.isoformat(),
+        "audit_generation": uuid4().hex,
         "environment": farm.environment,
+        "accounts": sorted(farm.lanes.keys()),
+        "required_accounts": sorted(farm.required_accounts),
+        "venue_profile": next(
+            (lane.venue_profile for lane in farm.lanes.values() if lane.venue_profile), ""
+        ),
         "paper_only": farm.environment == "PAPER",
         "live_execution_enabled": farm.autonomous_opt_in is True,
         "session": session,
@@ -6687,6 +6792,7 @@ def execute_house_money_pyramid_tranche(
             "allowed": False,
             "reason": reason,
             "symbol": sym,
+            "add_qty": 0,
             "plan": plan,
         }
 
@@ -6761,6 +6867,54 @@ def execute_house_money_pyramid_tranche(
             if hold_reason is not None:
                 return _blocked(hold_reason)
         else:
+            # P0-1: Require affirmative verified owner evidence before enabling OWNER_LINEAGE
+            # pyramiding on LIVE — a scanner fill or ambiguous open pair must NEVER pyramid.
+            if guard.entry_authority != "OWNER_LINEAGE" or _is_scanner_live_origin(
+                guard.entry_origin
+            ):
+                return _blocked("OWNER_LINEAGE_NOT_VERIFIED")
+            if lane.duckdb_path.is_file():
+                try:
+                    with open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+                        if ("paper_entry_decisions",) in db.execute("SHOW TABLES").fetchall():
+                            open_rows = db.execute(
+                                "SELECT client_order_id, origin, entry_authority, "
+                                "attribution_source_client_id "
+                                "FROM paper_entry_decisions "
+                                "WHERE symbol=? AND side=? AND closed_at IS NULL",
+                                [sym, guard.side],
+                            ).fetchall()
+                            if open_rows:
+                                guard_verified = False
+                                for r_cid, r_origin, r_auth, r_src in open_rows:
+                                    r_resolved = _journal_guard_authority(
+                                        r_auth, str(r_origin or ""), str(r_cid or "")
+                                    )
+                                    if r_resolved != "OWNER_LINEAGE":
+                                        return _blocked("OWNER_LINEAGE_NOT_VERIFIED")
+                                    if str(r_cid or "") == guard.client_id:
+                                        if r_src:
+                                            src_row = db.execute(
+                                                "SELECT origin, entry_authority "
+                                                "FROM paper_entry_decisions "
+                                                "WHERE client_order_id=?",
+                                                [r_src],
+                                            ).fetchone()
+                                            if (
+                                                src_row is not None
+                                                and _journal_guard_authority(
+                                                    src_row[1],
+                                                    str(src_row[0] or ""),
+                                                    str(r_src),
+                                                )
+                                                != "OWNER_LINEAGE"
+                                            ):
+                                                return _blocked("OWNER_LINEAGE_NOT_VERIFIED")
+                                        guard_verified = True
+                                if not guard_verified:
+                                    return _blocked("OWNER_LINEAGE_NOT_VERIFIED")
+                except duckdb.Error:
+                    return _blocked("OWNER_LINEAGE_LEDGER_UNREADABLE")
             hold_reason = lane.entry_hold_reason("OWNER_LINEAGE_ENTRY")
             if hold_reason is not None:
                 return _blocked(hold_reason)
@@ -7354,6 +7508,133 @@ def _broker_order_or_none(broker: Any, client_id: str) -> Any:
         raise
 
 
+def _read_symbol_fill_history(broker: Any, symbol: str) -> list[Any] | None:
+    """Chronological filled orders for ``symbol``, or ``None`` if unreadable or truncated."""
+    sym = symbol.strip().upper()
+    get_orders = getattr(broker, "get_orders", None)
+    if not callable(get_orders):
+        return None
+    try:
+        raw = get_orders(
+            GetOrdersRequest(
+                status=QueryOrderStatus.ALL,
+                symbols=[sym],
+                limit=runner.OPEN_ORDER_READ_LIMIT,
+            )
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(raw, list) or len(raw) >= runner.OPEN_ORDER_READ_LIMIT:
+        return None
+    filled: list[tuple[datetime, int, Any]] = []
+    for idx, order in enumerate(_flatten_open_orders(raw)):
+        if str(getattr(order, "symbol", "") or "").strip().upper() != sym:
+            continue
+        fqty = _parse_positive_decimal(getattr(order, "filled_qty", None))
+        if fqty is None or fqty <= Decimal("0"):
+            continue
+        ts_raw = (
+            getattr(order, "filled_at", None)
+            or getattr(order, "updated_at", None)
+            or getattr(order, "submitted_at", None)
+            or getattr(order, "created_at", None)
+        )
+        ts = _as_utc(ts_raw) or datetime.min.replace(tzinfo=UTC)
+        filled.append((ts, idx, order))
+    filled.sort(key=lambda item: (item[0], -item[1]))
+    return [order for _, _, order in filled]
+
+
+def _analyze_symbol_fill_history(
+    filled_orders: list[Any], side: risk.Side
+) -> tuple[str | None, Decimal, bool, bool]:
+    """Walk chronological fills for one symbol.
+
+    Returns ``(current_leg_anchor_order_id, running_qty, had_flat_crossing, closed_to_flat)``.
+    """
+    running = Decimal("0")
+    leg_start_id: str | None = None
+    had_position = False
+    had_flat_crossing = False
+    closed_to_flat = False
+    for order in filled_orders:
+        fqty = _parse_positive_decimal(getattr(order, "filled_qty", None))
+        if fqty is None or fqty <= Decimal("0"):
+            continue
+        o_side = _enum_text(getattr(order, "side", ""))
+        if o_side not in ("buy", "sell"):
+            continue
+        delta = fqty if o_side == "buy" else -fqty
+        prev = running
+        running += delta
+        oid = str(getattr(order, "id", "") or getattr(order, "client_order_id", "") or "")
+        if running == Decimal("0"):
+            if prev != Decimal("0"):
+                had_flat_crossing = True
+                closed_to_flat = True
+            leg_start_id = None
+        elif prev == Decimal("0"):
+            if had_position:
+                had_flat_crossing = True
+            had_position = True
+            closed_to_flat = False
+            leg_start_id = oid or None
+        elif (prev > Decimal("0")) != (running > Decimal("0")):
+            had_position = True
+            had_flat_crossing = True
+            closed_to_flat = False
+            leg_start_id = oid or None
+        else:
+            had_position = True
+            closed_to_flat = False
+    expected_sign = 1 if side == "LONG" else -1
+    if running == Decimal("0") or (1 if running > Decimal("0") else -1) != expected_sign:
+        return None, running, had_flat_crossing, closed_to_flat
+    return leg_start_id, running, had_flat_crossing, closed_to_flat
+
+
+def _broker_confirms_flat_closure(
+    broker: Any,
+    symbol: str,
+    side: risk.Side,
+    *,
+    held_flat_already: bool,
+    fill_history: list[Any] | None = None,
+) -> bool:
+    """Return True iff broker truth independently corroborates that ``symbol`` is closed flat.
+
+    A single transient wrong flat snapshot (even with readable empty open orders) never
+    retires scanner identity (P1-1). Closure requires either:
+    1. Independent broker confirmation that the position is 404 AND fill history shows a
+       closing fill taking the symbol flat (net == 0), OR
+    2. A corroborated later flat observation (``held_flat_already=True``) with broker
+       ``get_open_position`` confirming 404 (not open on ``side``).
+    """
+    sym = symbol.strip().upper()
+    get_pos = getattr(broker, "get_open_position", None)
+    broker_404 = False
+    if callable(get_pos):
+        try:
+            pos = get_pos(sym)
+        except APIError as exc:
+            if exc.status_code != 404:
+                return False
+            broker_404 = True
+        except Exception:  # noqa: BLE001
+            return False
+        else:
+            ident = _position_identity(pos)
+            if ident is not None and ident[1] == side:
+                return False
+            broker_404 = True
+    hist = fill_history if fill_history is not None else _read_symbol_fill_history(broker, sym)
+    if hist is not None:
+        _, running_qty, _, closed_to_flat = _analyze_symbol_fill_history(hist, side)
+        if closed_to_flat and running_qty == Decimal("0") and (broker_404 or not callable(get_pos)):
+            return True
+    return bool(held_flat_already and broker_404)
+
+
 def _live_alias_pairs(db: duckdb.DuckDBPyConnection, rows: list[tuple]) -> list[tuple]:
     """The ledger's candidate pairs of a legacy alias and a same-side source; none unless a
     symbol and side has more than one open row."""
@@ -7361,7 +7642,7 @@ def _live_alias_pairs(db: duckdb.DuckDBPyConnection, rows: list[tuple]) -> list[
         return []
     return db.execute(
         "SELECT a.client_order_id, s.client_order_id, s.symbol, s.side, s.origin, "
-        "s.entry_authority, a.origin, a.entry_authority, EXISTS ("
+        "s.entry_authority, a.origin, a.entry_authority, a.attribution_source_client_id, EXISTS ("
         "SELECT 1 FROM paper_entry_decisions c WHERE c.symbol=s.symbol AND c.side=s.side "
         "AND c.closed_at IS NOT NULL AND c.decided_at > s.decided_at "
         "AND c.attribution_source_client_id IS DISTINCT FROM s.client_order_id "
@@ -7384,72 +7665,172 @@ def _live_restore_decisions(
     pairs: list[tuple],
     positions: Mapping[str, Any],
     source_orders: dict[str, Any],
+    ambiguous_restricted: set[tuple[str, str]] | None = None,
 ) -> list[tuple]:
     """Repair the synthetic alias older releases could journal after a parent lookup 404.
 
-    An alias pairs with a same-side source only in that shape: the broker answers 404 for the
-    source's order. Restore has closed the ledger before this runs, as main's restore has before
-    its parent lookups, so no lookup holds a ledger connection; each source of ``pairs`` is
-    looked up once per pass. A source whose order the broker knows, filled or working, is a
-    second lifecycle: both rows go to restore, whose overlap check raises, as on main, and the
-    order goes into ``source_orders`` for restore's parent lookup to reuse, so that the pair
-    costs main's one lookup per pass. A repair reopens the ledger to write it, then rereads the
-    rows and the pairs; a pair whose source this pass did not look up stays unpaired until the
-    next pass. So does a pair whose lookup fails with an error other than 404: main looks the
-    source up at its own row's turn, so restore's parent lookup of that source raises there,
-    after the rows ahead of it took effect. A closed legacy alias with no recorded source keeps
-    the later position's owner attribution.
+    P0-1 & P1-2:
+    - Each unique source in ``pairs`` is resolved to ONE deterministic broker result per pass
+      (``ORDER``, ``NOT_FOUND``, or ``ERROR``) with the lane ledger closed.
+    - Whenever a source lookup fails with an error other than 404, protection remains active on
+      the open alias at restricted ``AUTONOMOUS`` authority (recorded in ``ambiguous_restricted``)
+      and the source is NOT queried a second time in the same pass.
+    - After unlocked broker I/O, any alias repair runs inside a short conditional transaction
+      revalidating both open rows, side, expected source, prior attribution and unspent status
+      (and syncing ``attribution_source_client_id`` whenever the selected source changes).
     """
-    looked_up: dict[str, Any] = {}
-    unread: set[str] = set()
+    if not pairs:
+        return rows
+    source_results: dict[str, tuple[str, Any]] = {}
     for _, source, *_ in pairs:
-        if source in looked_up or source in unread:
+        if source in source_results:
             continue
         try:
-            looked_up[source] = _broker_order_or_none(lane.trading_client, source)
-        except Exception as exc:  # noqa: BLE001 - restore's own lookup raises it in turn
-            unread.add(source)
-            LOG.warning("Pair source %s unread (%s): unpaired for this pass", source, exc)
-    source_orders.update(
-        (source, order) for source, order in looked_up.items() if order is not None
-    )
+            order = _broker_order_or_none(lane.trading_client, source)
+        except Exception as exc:  # noqa: BLE001
+            source_results[source] = ("ERROR", exc)
+            LOG.warning(
+                "Pair source %s lookup failed (%s): restricting same-side alias to AUTONOMOUS",
+                source,
+                exc,
+            )
+        else:
+            if order is None:
+                source_results[source] = ("NOT_FOUND", None)
+            else:
+                source_results[source] = ("ORDER", order)
+                source_orders[source] = order
     repairs = []
-    for alias, source, _, _, origin, auth, old_origin, old_auth, spent in pairs:
-        if source not in looked_up or looked_up[source] is not None or spent:
+    for (
+        alias,
+        source,
+        symbol,
+        side,
+        origin,
+        auth,
+        old_origin,
+        old_auth,
+        old_source,
+        spent,
+    ) in pairs:
+        tag, _ = source_results.get(source, ("UNSEEN", None))
+        if tag != "NOT_FOUND" or spent:
             continue
         authority = _journal_guard_authority(auth, origin, source)
-        if (old_origin, old_auth) != (origin, authority):
-            repairs.append((alias, source, origin, authority, old_origin, old_auth))
-    if repairs:
-        with open_bounded_duckdb(lane.duckdb_path) as db:
-            for alias, source, origin, authority, old_origin, old_auth in repairs:
-                db.execute(
+        if (old_origin, old_auth, old_source) != (origin, authority, source):
+            repairs.append(
+                (
+                    alias,
+                    source,
+                    symbol,
+                    side,
+                    origin,
+                    auth,
+                    authority,
+                    old_origin,
+                    old_auth,
+                    old_source,
+                )
+            )
+    # Revalidate inside a short transaction after unlocked broker I/O and re-read fresh rows.
+    with open_bounded_duckdb(lane.duckdb_path) as db:
+        if repairs:
+            db.begin()
+            for (
+                alias,
+                source,
+                symbol,
+                side,
+                origin,
+                raw_source_auth,
+                authority,
+                old_origin,
+                old_auth,
+                old_source,
+            ) in repairs:
+                updated = db.execute(
                     "UPDATE paper_entry_decisions SET "
                     "prior_origin=CASE WHEN attribution_source_client_id IS NULL THEN origin "
-                    "ELSE prior_origin END, prior_entry_authority=CASE "
+                    "ELSE prior_origin END, "
+                    "prior_entry_authority=CASE "
                     "WHEN attribution_source_client_id IS NULL THEN entry_authority "
                     "ELSE prior_entry_authority END, "
                     "attribution_source_client_id=?, origin=?, entry_authority=? "
-                    "WHERE client_order_id=?",
-                    [source, origin, authority, alias],
-                )
-                LOG.warning(
-                    "Reattributed adoption %s from source %s: origin %s -> %s, authority %s -> %s",
-                    alias,
-                    source,
-                    old_origin,
-                    origin,
-                    old_auth,
-                    authority,
-                )
-            rows = db.execute(query).fetchall()
-            pairs = _live_alias_pairs(db, rows)
+                    "WHERE client_order_id=? AND symbol=? AND side=? "
+                    "AND closed_at IS NULL AND adopted_external = true "
+                    "AND origin IS NOT DISTINCT FROM ? "
+                    "AND entry_authority IS NOT DISTINCT FROM ? "
+                    "AND attribution_source_client_id IS NOT DISTINCT FROM ? "
+                    "AND EXISTS ("
+                    "SELECT 1 FROM paper_entry_decisions s "
+                    "WHERE s.client_order_id=? AND s.symbol=? AND s.side=? "
+                    "AND s.closed_at IS NULL "
+                    "AND s.origin IS NOT DISTINCT FROM ? "
+                    "AND s.entry_authority IS NOT DISTINCT FROM ? "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM paper_entry_decisions c "
+                    "WHERE c.symbol=s.symbol AND c.side=s.side "
+                    "AND c.closed_at IS NOT NULL AND c.decided_at > s.decided_at "
+                    "AND c.attribution_source_client_id IS DISTINCT FROM s.client_order_id "
+                    "AND NOT starts_with(coalesce(c.close_cause, ''), ?))) "
+                    "RETURNING client_order_id",
+                    [
+                        source,
+                        origin,
+                        authority,
+                        alias,
+                        symbol,
+                        side,
+                        old_origin,
+                        old_auth,
+                        old_source,
+                        source,
+                        symbol,
+                        side,
+                        origin,
+                        raw_source_auth,
+                        _ENTRY_REJECT_CAUSE_PREFIX,
+                    ],
+                ).fetchone()
+                if updated is None:
+                    LOG.warning(
+                        "Skipped alias repair for %s from source %s: concurrent row/source change",
+                        alias,
+                        source,
+                    )
+                else:
+                    LOG.warning(
+                        "Reattributed adoption %s from source %s: origin %s -> %s, "
+                        "authority %s -> %s, source %s -> %s",
+                        alias,
+                        source,
+                        old_origin,
+                        origin,
+                        old_auth,
+                        authority,
+                        old_source,
+                        source,
+                    )
+            db.commit()
+        rows = db.execute(query).fetchall()
+        pairs = _live_alias_pairs(db, rows)
     aliases: dict[tuple[str, str], str] = {}
-    for alias, source, symbol, side, *_ in pairs:
-        if source in looked_up and looked_up[source] is None:
+    error_sources: set[str] = set()
+    for alias, source, symbol, side, _origin, _auth, _old_o, _old_a, _old_s, spent in pairs:
+        tag, _ = source_results.get(source, ("UNSEEN", None))
+        if tag == "NOT_FOUND":
             aliases.setdefault((symbol, side), alias)
+        elif tag == "ERROR":
+            error_sources.add(source)
+            if not spent:
+                aliases.setdefault((symbol, side), alias)
+                if ambiguous_restricted is not None:
+                    ambiguous_restricted.add((symbol, side))
     restored = []
     for row in rows:
+        if row[0] in error_sources:
+            # Source already resolved to ERROR for this pass: never re-query it.
+            continue
         decision = _restore_adoption_row(row, aliases.get((row[1], row[2])), positions.get(row[1]))
         if decision is not None:
             restored.append(decision)
@@ -7620,6 +8001,13 @@ def adopt_unmanaged_broker_positions(
             if fav_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]:
                 peak_reverse_armed = True
 
+            # Read broker fill continuity BEFORE opening DuckDB (never hold ledger across I/O).
+            current_leg_anchor: str | None = None
+            if lane.environment == "LIVE":
+                fill_hist = _read_symbol_fill_history(broker, sym)
+                if fill_hist is not None:
+                    current_leg_anchor, _, _, _ = _analyze_symbol_fill_history(fill_hist, side)
+
             # The ledger row comes first: the anchor is on record before any order is sent.
             lane.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
             with open_bounded_duckdb(lane.duckdb_path) as db:
@@ -7628,17 +8016,35 @@ def adopt_unmanaged_broker_positions(
                 cid, origin, authority = _adoption_entry_identity(
                     db, lane, sym, side, (readopt or {}).get(f"{acct}:{sym}")
                 )
+                existing_row = db.execute(
+                    "SELECT adopted_external, lifecycle_id, held_flat_at "
+                    "FROM paper_entry_decisions WHERE client_order_id=?",
+                    [cid],
+                ).fetchone()
+                # P0-3: Separate immutable source attribution (client_order_id) from a durable
+                # per-position lifecycle identifier. Every rebind of an already-adopted/held row
+                # allocates a fresh lifecycle_id so exit ladder IDs never collide with an
+                # earlier leg.
+                is_rebind = existing_row is not None and (
+                    bool(existing_row[0])
+                    or existing_row[1] is not None
+                    or existing_row[2] is not None
+                )
+                lifecycle_id = uuid4().hex[:12] if is_rebind else cid.rsplit("-", 1)[-1]
                 db.execute(
                     "INSERT INTO paper_entry_decisions "
                     "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
                     "annual_rate,prior_close,initial_stop,natr_pct,active_stop,exit_triggered,"
-                    "adopted_external,entry_authority,entry_qty,adoption_anchor_price) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "adopted_external,entry_authority,entry_qty,adoption_anchor_price,"
+                    "lifecycle_id,leg_anchor_order_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT (client_order_id) DO UPDATE SET adopted_external=true, "
                     "initial_stop=excluded.initial_stop, natr_pct=excluded.natr_pct, "
                     "session=excluded.session, entry_qty=excluded.entry_qty, "
                     "active_stop=excluded.active_stop, exit_triggered=excluded.exit_triggered, "
                     "adoption_anchor_price=excluded.adoption_anchor_price, "
+                    "lifecycle_id=excluded.lifecycle_id, "
+                    "leg_anchor_order_id=excluded.leg_anchor_order_id, "
                     "reconcile_reverse_state=NULL, reverse_queue_state=NULL, held_flat_at=NULL",
                     (
                         cid,
@@ -7658,6 +8064,8 @@ def adopt_unmanaged_broker_positions(
                         authority,
                         whole_qty,
                         anchor_px,
+                        lifecycle_id,
+                        current_leg_anchor,
                     ),
                 )
                 db.commit()
@@ -7723,7 +8131,7 @@ def adopt_unmanaged_broker_positions(
                 spread_bps=spread_d,
                 calibrated_min_trailing_pct=cal_trail,
                 _synthetic_parent=True,
-                lifecycle_id=cid.rsplit("-", 1)[-1],
+                lifecycle_id=lifecycle_id,
                 adoption_anchor_price=anchor_px,
                 fractional_remainder=abs_qty - whole_qty,
                 entry_origin=origin if lane.environment == "LIVE" else "",
@@ -7754,7 +8162,12 @@ def adopt_unmanaged_broker_positions(
 
 def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     """Preserve monotonic in-memory trailing/reverse state across supervisor refreshes."""
-    if prev is None or prev.client_id != guard.client_id or prev.side != guard.side:
+    if (
+        prev is None
+        or prev.client_id != guard.client_id
+        or prev.side != guard.side
+        or (guard.lifecycle_id and prev.lifecycle_id and prev.lifecycle_id != guard.lifecycle_id)
+    ):
         return guard
     better = max if guard.side == "LONG" else min
     guard.stop = better(guard.stop, prev.stop)
@@ -8010,6 +8423,10 @@ def restore_guards(
         # A failed read stays unknown for every row in this restore pass.
         return _read_open_orders(farm.lanes[account].trading_client)
 
+    @cache
+    def symbol_fill_history(account: str, symbol: str) -> list[Any] | None:
+        return _read_symbol_fill_history(farm.lanes[account].trading_client, symbol)
+
     for acct, lane in farm.lanes.items():
         for oid, sup in load_armed_supervised_stops_duckdb(lane.duckdb_path).items():
             lane.supervised_stops.setdefault(oid, sup)
@@ -8022,7 +8439,8 @@ def restore_guards(
                 "coalesce(active_stop,initial_stop),"
                 "natr_pct,session,exit_triggered,origin,adoption_anchor_price,"
                 "strategy_assignment,reconcile_reverse_state,entry_authority,macro_regime,"
-                "attribution_source_client_id,held_flat_at,adopted_external "
+                "attribution_source_client_id,held_flat_at,lifecycle_id,"
+                "leg_anchor_order_id,entry_qty,adopted_external "
                 "FROM paper_entry_decisions WHERE closed_at IS NULL"
             )
             rows = db.execute(query).fetchall()
@@ -8040,9 +8458,16 @@ def restore_guards(
         # The ledger is closed: the pair repair's broker lookups hold no connection to it, as
         # main's parent lookups below hold none. A source order it reads is reused below.
         source_orders: dict[str, Any] = {}
+        ambiguous_restricted: set[tuple[str, str]] = set()
         if lane.environment == "LIVE":
             rows = _live_restore_decisions(
-                lane, query, rows, pairs, positions.get(acct, {}), source_orders
+                lane,
+                query,
+                rows,
+                pairs,
+                positions.get(acct, {}),
+                source_orders,
+                ambiguous_restricted,
             )
         for (
             cid,
@@ -8061,6 +8486,9 @@ def restore_guards(
             row_macro_regime,
             attribution_source_client_id,
             held_flat_at,
+            row_lifecycle_id,
+            stored_leg_anchor,
+            row_entry_qty,
             adopted_external,
         ) in rows:
             is_synthetic_adopted = origin == _ADOPTED_EXTERNAL_ORIGIN or str(cid).startswith(
@@ -8073,8 +8501,16 @@ def restore_guards(
                         not is_synthetic_adopted or attribution_source_client_id is not None
                     ):
                         lane_open_orders = open_orders(acct)
-                        if lane_open_orders is None or _has_working_exit_stop(
-                            lane_open_orders, sym, side
+                        if (
+                            lane_open_orders is None
+                            or _has_working_exit_stop(lane_open_orders, sym, side)
+                            or not _broker_confirms_flat_closure(
+                                lane.trading_client,
+                                sym,
+                                side,
+                                held_flat_already=held_flat_at is not None,
+                                fill_history=symbol_fill_history(acct, sym),
+                            )
                         ):
                             if held_flat_at is None:
                                 _mark_held_flat(lane, cid)
@@ -8096,29 +8532,98 @@ def restore_guards(
                         open_orders=open_orders(acct),
                     )
                     continue
-                if (
-                    lane.environment == "LIVE"
-                    and held_flat_at is not None
-                    and (not is_synthetic_adopted or attribution_source_client_id is not None)
-                    and abs_qty.to_integral_value(rounding=ROUND_FLOOR) >= 1
-                ):
-                    # The flat hold above kept this row open across a flat and marked it: its
-                    # stored stop and trigger may be those of a lifecycle that ended while the
-                    # order list was unreadable or a stop was still listed. The position goes to
-                    # adoption in this pass, on a cold start as on a running supervisor. Adoption
-                    # binds the row, builds the guard from the position and clears the mark, or
-                    # it declines the position (not tradable, not a US equity) and records the
-                    # skip: no guard, the mark kept, as main leaves that position after closing
-                    # its alias at the flat. A fractional-only position is rebuilt from the row
-                    # below; that guard has no whole share to sell and ends the lifecycle. An
-                    # unmarked row never left a flat behind, so it keeps its stored state, as
-                    # main keeps its alias's.
-                    if sym in guards or sym in handed:
-                        raise PermissionError("Overlapping managed paper orders")
-                    handed.add(sym)
-                    if readopt is not None:
-                        readopt[f"{acct}:{sym}"] = cid
-                    continue
+                whole_qty = abs_qty.to_integral_value(rounding=ROUND_FLOOR)
+                continuity_broken = False
+                cur_leg_anchor: str | None = None
+                if lane.environment == "LIVE":
+                    fill_hist = symbol_fill_history(acct, sym)
+                    had_flat_crossing = False
+                    if fill_hist is not None:
+                        cur_leg_anchor, _, had_flat_crossing, _ = _analyze_symbol_fill_history(
+                            fill_hist, side
+                        )
+                    stop_through = runner._at_or_through(curr_px, stop, long=side == "LONG")
+                    qty_changed = (
+                        row_entry_qty is not None and Decimal(str(row_entry_qty)) != abs_qty
+                    )
+                    if held_flat_at is not None and (
+                        not is_synthetic_adopted or attribution_source_client_id is not None
+                    ):
+                        continuity_broken = True
+                    elif not fill_hist:
+                        # Unreadable or lagging empty order list: fail-closed whenever prior
+                        # exit state could trigger or size changed; otherwise preserve a
+                        # non-triggered matching-qty guard and its linked stop.
+                        if triggered or stop_through or qty_changed:
+                            continuity_broken = True
+                    elif stored_leg_anchor is not None:
+                        if cur_leg_anchor != str(stored_leg_anchor):
+                            continuity_broken = True
+                    elif had_flat_crossing or (
+                        (cur_leg_anchor is None or qty_changed) and (triggered or stop_through)
+                    ):
+                        continuity_broken = True
+                if lane.environment == "LIVE" and continuity_broken:
+                    if whole_qty >= 1:
+                        # P0-2: Ambiguous or broken broker continuity (or held flat re-entry)
+                        # must NEVER restore prior exit_triggered / stale stop; hand off to
+                        # adoption for fresh exit state, fresh lifecycle_id, and restrictive
+                        # attribution.
+                        if sym in guards or sym in handed:
+                            raise PermissionError("Overlapping managed paper orders")
+                        handed.add(sym)
+                        if readopt is not None:
+                            readopt[f"{acct}:{sym}"] = cid
+                        continue
+                    # Fractional (< 1 whole share) re-entry after a flat or broken continuity:
+                    # start fresh non-triggered exit state from the current live position and
+                    # allocate a fresh lifecycle_id so stale triggers NEVER survive once the
+                    # position fills to a whole share (P0-2).
+                    is_long_frac = side == "LONG"
+                    behind_frac = (lambda a, b: a < b) if is_long_frac else (lambda a, b: a > b)
+                    frac_anchor = curr_px if behind_frac(curr_px, entry_px) else None
+                    frac_ref = frac_anchor if frac_anchor is not None else entry_px
+                    frac_natr = (
+                        natr
+                        if natr is not None and Decimal(str(natr)) > Decimal("0")
+                        else Decimal("0.015")
+                    )
+                    frac_sess = session or "RTH"
+                    frac_spec = engine.compute_non_noise_min_trail_spec(
+                        symbol=sym,
+                        entry_price=frac_ref,
+                        side=side,
+                        session=frac_sess,
+                        natr_pct=Decimal(str(frac_natr)),
+                        spread_bps=Decimal("5") if frac_sess == "RTH" else Decimal("8"),
+                        archetype="EARLY_EP_MOMENTUM_BURST",
+                        venue_profile=lane.venue_profile,
+                    )
+                    fresh_stop = frac_spec["initial_stop_price"]
+                    fresh_lifecycle_id = uuid4().hex[:12]
+                    with open_bounded_duckdb(lane.duckdb_path) as db:
+                        db.execute(
+                            "UPDATE paper_entry_decisions SET "
+                            "initial_stop=?, active_stop=?, exit_triggered=false, "
+                            "adoption_anchor_price=?, lifecycle_id=?, leg_anchor_order_id=?, "
+                            "reconcile_reverse_state=NULL, reverse_queue_state=NULL, "
+                            "held_flat_at=NULL "
+                            "WHERE client_order_id=? AND closed_at IS NULL",
+                            [
+                                fresh_stop,
+                                fresh_stop,
+                                frac_anchor,
+                                fresh_lifecycle_id,
+                                cur_leg_anchor,
+                                cid,
+                            ],
+                        )
+                    initial = fresh_stop
+                    stop = fresh_stop
+                    triggered = False
+                    anchor = frac_anchor
+                    reconcile_state = None
+                    row_lifecycle_id = fresh_lifecycle_id
                 exit_side_str = "sell" if side == "LONG" else "buy"
                 child = _find_open_broker_stop(
                     lane.trading_client, sym, exit_side_str, open_orders=open_orders(acct) or []
@@ -8140,7 +8645,14 @@ def restore_guards(
                     submitted_at=datetime.now(UTC),
                 )
                 peak_px = max(ref_px, curr_px) if side == "LONG" else min(ref_px, curr_px)
-                whole_qty = abs_qty.to_integral_value(rounding=ROUND_FLOOR)
+                resolved_auth: EntryAuthority = (
+                    "AUTONOMOUS"
+                    if (sym, side) in ambiguous_restricted
+                    else _journal_guard_authority(entry_auth, origin, cid)
+                )
+                guard_lifecycle_id = (
+                    str(row_lifecycle_id) if row_lifecycle_id else str(cid).rsplit("-", 1)[-1]
+                )
                 guard = Guard(
                     lane,
                     cid,
@@ -8156,13 +8668,11 @@ def restore_guards(
                     adopted_external=True,
                     peak_favorable_px=peak_px,
                     _synthetic_parent=True,
-                    # The adoption id ends in its lifecycle id; the anchor is the one written
-                    # when the position was first seen, so the stop stays where it was.
-                    lifecycle_id=str(cid).rsplit("-", 1)[-1],
+                    lifecycle_id=guard_lifecycle_id,
                     adoption_anchor_price=anchor_px,
                     fractional_remainder=abs_qty - whole_qty,
                     entry_origin=(origin or "") if lane.environment == "LIVE" else "",
-                    entry_authority=_journal_guard_authority(entry_auth, origin, cid),
+                    entry_authority=resolved_auth,
                     macro_regime=(int(row_macro_regime) if row_macro_regime is not None else None),
                 )
                 guard._apply_reconcile_state_payload(reconcile_state)
@@ -8182,6 +8692,8 @@ def restore_guards(
                 ):
                     _retain_linked_stop(guard)
                 guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
+                if (sym, side) in ambiguous_restricted:
+                    guards[sym].entry_authority = "AUTONOMOUS"
                 continue
             try:
                 parent = (
@@ -8969,6 +9481,7 @@ def admit_pending_reverse_on_tick(
     reentry_cooldowns: Mapping[str, RapidReentryCooldown],
     now_utc: datetime | None = None,
     unprotected_shares_count: int | None = None,
+    coverage_evidence: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Consume a queued flatten-first reverse on a fresh tick with full Tier-0 safety gates."""
     sym = str(getattr(trade, "symbol", "") or "").strip().upper()
@@ -9023,7 +9536,7 @@ def admit_pending_reverse_on_tick(
             _write_reverse_queue(farm.lanes[pending_rev.journal_account], pending_rev, clear=True)
         pending_reverses.pop(sym, None)
         return False, "PENDING_REVERSE_EXPIRED"
-    if is_micro_live_rev and unprotected_shares_count not in (None, 0):
+    if is_live_farm and unprotected_shares_count not in (None, 0):
         return False, "UNPROTECTED_SHARES_PRESENT"
 
     # Strict flatten-first check: never permit simultaneous opposing legs.
@@ -9409,11 +9922,78 @@ def admit_pending_reverse_on_tick(
                 return False, "HOLD_SPARSE_EVIDENCE"
             return False, "MTF_LOW_CONFIDENCE_DISARMED"
         rev_quality_tier = str(rev_dec["symbol_quality_tier"])
-        eff_unprotected = (
-            int(unprotected_shares_count)
-            if unprotected_shares_count is not None
-            else _read_unprotected_shares_count(manifest_dir)
-        )
+        # P1-5 & P1-6: Require fresh, complete, account-bound 0-gap LIVE coverage BEFORE
+        # sizing or submitting EVERY live reverse (micro, confidence-scaled clamped to 1 share,
+        # unclamped, or owner-lineage).
+        rev_coverage_evidence: Mapping[str, Any] | None = None
+        if coverage_evidence is not None:
+            eff_unprotected = _coverage_unprotected_count(
+                coverage_evidence,
+                expected_environment="LIVE",
+                expected_accounts=tuple(sorted(farm.required_accounts)),
+                expected_venue_profile=lane.venue_profile or None,
+                now_utc=now,
+                require_fresh=True,
+                require_binding=True,
+            )
+            if eff_unprotected != 0:
+                return False, "UNPROTECTED_SHARES_PRESENT"
+            rev_coverage_evidence = coverage_evidence
+        elif unprotected_shares_count is None:
+            disk_cov = _read_json_mapping(manifest_dir / LOSSLESS_COVERAGE_MANIFEST)
+            eff_unprotected = _coverage_unprotected_count(
+                disk_cov,
+                expected_environment="LIVE",
+                expected_accounts=tuple(sorted(farm.required_accounts)),
+                expected_venue_profile=lane.venue_profile or None,
+                now_utc=now,
+                require_fresh=True,
+                require_binding=True,
+            )
+            if eff_unprotected != 0:
+                return False, "UNPROTECTED_SHARES_PRESENT"
+            rev_coverage_evidence = disk_cov
+        else:
+            if int(unprotected_shares_count) != 0:
+                return False, "UNPROTECTED_SHARES_PRESENT"
+            if (
+                lane.verified_coverage_audit is not None
+                and _coverage_unprotected_count(
+                    lane.verified_coverage_audit,
+                    expected_environment="LIVE",
+                    expected_accounts=tuple(sorted(farm.required_accounts)),
+                    expected_venue_profile=lane.venue_profile or None,
+                    now_utc=now,
+                    require_fresh=True,
+                    require_binding=True,
+                )
+                == 0
+            ):
+                rev_coverage_evidence = lane.verified_coverage_audit
+            else:
+                fresh_cov = build_lossless_coverage_record(
+                    farm,
+                    guards,
+                    positions,
+                    session=session,
+                    now_utc=now,
+                    last_feed_trade={},
+                )
+                fresh_cov["complete"] = set(positions) >= set(farm.required_accounts)
+                if (
+                    _coverage_unprotected_count(
+                        fresh_cov,
+                        expected_environment="LIVE",
+                        expected_accounts=tuple(sorted(farm.required_accounts)),
+                        expected_venue_profile=lane.venue_profile or None,
+                        now_utc=now,
+                        require_fresh=True,
+                        require_binding=True,
+                    )
+                    != 0
+                ):
+                    return False, "UNPROTECTED_SHARES_PRESENT"
+                rev_coverage_evidence = fresh_cov
         if is_conf_scaled_live_rev:
             open_live_notional = _open_live_notional_usd(guards)
             rev_dyn = resolve_dynamic_confidence_sizing(
@@ -9445,10 +10025,6 @@ def admit_pending_reverse_on_tick(
             or rev_quality_tier == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
         ):
             rev_max_qty = MICRO_LIVE_MAX_QTY
-        if (
-            is_micro_live_rev or rev_max_qty is None or rev_max_qty > MICRO_LIVE_MAX_QTY
-        ) and eff_unprotected != 0:
-            return False, "UNPROTECTED_SHARES_PRESENT"
 
     res = lane.submit_guarded_entry(
         symbol=eff_sym,
@@ -9475,6 +10051,7 @@ def admit_pending_reverse_on_tick(
         confidence_risk_pct=rev_conf_risk_pct,
         confidence_notional_pct=rev_conf_notional_pct,
         symbol_quality_tier=rev_quality_tier,
+        coverage_evidence=rev_coverage_evidence if is_live_farm else None,
     )
     if not res:
         return False, "SUBMIT_REJECTED"
@@ -10597,6 +11174,39 @@ def run_execution(
                         )
         cached_ledger_sig = _ledger_sig()
 
+    def _invalidate_coverage_audit(
+        reason: str, now_dt: datetime | None = None, *, remove_disk_manifest: bool = True
+    ) -> None:
+        """Fail-closed invalidation of coverage state on incomplete reads or audit errors."""
+        nonlocal coverage_summary, last_coverage_hash
+        prev_known_count = (
+            coverage_summary.get("unprotected_shares_count")
+            if coverage_summary.get("complete") is True
+            and type(coverage_summary.get("unprotected_shares_count")) is int
+            else coverage_summary.get("last_known_unprotected_shares_count")
+        )
+        prev_known_at = (
+            coverage_summary.get("generated_at_utc")
+            if coverage_summary.get("complete") is True
+            else coverage_summary.get("last_known_complete_at_utc")
+        )
+        coverage_summary = {
+            "manifest": coverage_path.name,
+            "generated_at_utc": (now_dt or datetime.now(UTC)).isoformat(),
+            "complete": False,
+            "all_shares_protected": False,
+            "unprotected_shares_count": None,
+            "coverage_invalid_reason": reason,
+            "last_known_unprotected_shares_count": prev_known_count,
+            "last_known_complete_at_utc": prev_known_at,
+        }
+        last_coverage_hash = ""
+        for cov_lane in farm.lanes.values():
+            cov_lane.record_verified_coverage_audit(None)
+        if remove_disk_manifest:
+            with contextlib.suppress(OSError):
+                coverage_path.unlink(missing_ok=True)
+
     def audit_coverage(
         snapshots: Mapping[str, tuple[list[Any], list[Any]]], now_dt: datetime, sess: str
     ) -> None:
@@ -10606,7 +11216,9 @@ def run_execution(
         reconcile left behind plus whatever happened since. Entries are held while a position
         in it has no guard, or neither full native cover nor an exit in flight; the hold
         clears on the first complete audit that finds none. An audit that could not read every
-        lane decides nothing. It never raises into the reconcile.
+        lane publishes explicit unknown coverage (``unprotected_shares_count=None``,
+        ``all_shares_protected=False``) and clears verified lane coverage. It never raises into
+        the reconcile.
         """
         nonlocal coverage_summary, last_coverage_hash, last_coverage_write
         try:
@@ -10650,6 +11262,17 @@ def run_execution(
                     entry_hold.pop("status_before", None)
                     report(base_status, force=True)
             unprotected = sum(row["unprotected_shares_count"] for row in rows)
+            prev_known_count = (
+                coverage_summary.get("unprotected_shares_count")
+                if coverage_summary.get("complete") is True
+                and type(coverage_summary.get("unprotected_shares_count")) is int
+                else coverage_summary.get("last_known_unprotected_shares_count")
+            )
+            prev_known_at = (
+                coverage_summary.get("generated_at_utc")
+                if coverage_summary.get("complete") is True
+                else coverage_summary.get("last_known_complete_at_utc")
+            )
             # What the record states, without the ages that move on every cycle.
             stated = [
                 [row[key] for key in sorted(row) if not key.endswith("_age_secs")] for row in rows
@@ -10659,6 +11282,9 @@ def run_execution(
             ).hexdigest()
             due = time.monotonic() - last_coverage_write >= LOSSLESS_COVERAGE_REPORT_SECS
             if digest == last_coverage_hash and not due:
+                if not complete:
+                    for cov_lane in farm.lanes.values():
+                        cov_lane.record_verified_coverage_audit(None)
                 return
             record = build_lossless_coverage_record(
                 farm,
@@ -10674,25 +11300,45 @@ def run_execution(
             record["complete"] = complete
             record["accounts_not_read"] = sorted(set(farm.required_accounts) - set(snapshots))
             if not complete:
-                # A lane that was not read attests nothing about its shares.
+                # P1-3: Never publish numeric 0 when an audit is incomplete; publish explicit
+                # unknown (None) and clear all_shares_protected.
                 record["all_shares_protected"] = False
+                record["unprotected_shares_count"] = None
+                record["last_known_unprotected_shares_count"] = prev_known_count
+                record["last_known_complete_at_utc"] = prev_known_at
             record["entry_hold"] = dict(entry_hold)
             _atomic_write_json(coverage_path, record)
             last_coverage_write, last_coverage_hash = time.monotonic(), digest
+            reported_unprotected: int | None = unprotected if complete else None
             coverage_summary = {
                 "manifest": coverage_path.name,
                 "generated_at_utc": record["generated_at_utc"],
+                "audit_generation": record["audit_generation"],
+                "environment": record["environment"],
+                "paper_only": record["paper_only"],
+                "accounts": record["accounts"],
+                "required_accounts": record["required_accounts"],
+                "venue_profile": record["venue_profile"],
                 "complete": complete,
                 "all_shares_protected": record["all_shares_protected"],
                 "position_shares_total": record["position_shares_total"],
                 "natively_protected_shares": record["natively_protected_shares"],
                 "synthetically_supervised_shares": record["synthetically_supervised_shares"],
-                "unprotected_shares_count": unprotected,
+                "unprotected_shares_count": reported_unprotected,
                 "inputs_hash": record["inputs_hash"],
+                **(
+                    {}
+                    if complete
+                    else {
+                        "last_known_unprotected_shares_count": prev_known_count,
+                        "last_known_complete_at_utc": prev_known_at,
+                    }
+                ),
             }
+            for cov_lane in farm.lanes.values():
+                cov_lane.record_verified_coverage_audit(record if complete else None)
         except Exception:
-            coverage_summary = {**coverage_summary, "complete": False}
-            last_coverage_hash = ""
+            _invalidate_coverage_audit("COVERAGE_AUDIT_EXCEPTION", now_dt)
             supervision_faults["coverage_audit"] += 1
             LOG.exception("Coverage audit failed")
 
@@ -10709,7 +11355,11 @@ def run_execution(
         stream) rebuilds without waiting out the pause after an unresolved rebuild.
         """
         nonlocal cached_ledger_sig, stop_coverage_actions
-        snapshots, read_tags = _read_broker_snapshots(farm, now_dt.timestamp(), same_tick)
+        try:
+            snapshots, read_tags = _read_broker_snapshots(farm, now_dt.timestamp(), same_tick)
+        except Exception:
+            _invalidate_coverage_audit("SNAPSHOT_READ_EXCEPTION", now_dt)
+            raise
         audit_coverage(snapshots, now_dt, sess)
         actions = read_tags + ensure_native_protective_stops(
             farm, guards, session=sess, now_utc=now_dt, snapshots=snapshots
@@ -11781,7 +12431,7 @@ def run_execution(
             # wall clock decides here, so a skewed host clock cannot stop a protective exit.
             guard = guards[sym]
             now_et_dt = datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
-            unprot_cnt = int(coverage_summary.get("unprotected_shares_count", 0))
+            unprot_cnt = _coverage_unprotected_count(coverage_summary)
             tick_accepted = drive_guard_price(
                 guard,
                 Decimal(str(trade.price)),
@@ -11828,7 +12478,7 @@ def run_execution(
                 and guard.regt_trim_target_qty is None
                 and guard.lane.margin_snapshot is not None
                 and guard.lock_tier >= 1
-                and coverage_summary.get("unprotected_shares_count", 0) == 0
+                and unprot_cnt == 0
                 and _minute_of_day_et(now_et_dt) < conviction.DEFAULT_EOD_REGT_TRIM_MINUTE_ET
                 and time.monotonic() - guard.last_pyramid_mono >= STOP_REPLACE_MIN_INTERVAL_SECS
                 and time.monotonic() - guard.last_stop_replace_mono
@@ -11841,9 +12491,7 @@ def run_execution(
                     session=session,
                     minute_et=minute_et,
                     now_s=now_et_dt.timestamp(),
-                    unprotected_shares_count=int(
-                        coverage_summary.get("unprotected_shares_count", 0)
-                    ),
+                    unprotected_shares_count=unprot_cnt,
                     entry_hold_held=bool(entry_hold["held"]),
                     check_spread=False,
                 )
@@ -11880,9 +12528,7 @@ def run_execution(
                         asset_cache=asset_policy_cache,
                         evidence_dir=evidence_dir,
                         manifest_dir=manifest_dir,
-                        unprotected_shares_count=int(
-                            coverage_summary.get("unprotected_shares_count", 0)
-                        ),
+                        unprotected_shares_count=unprot_cnt,
                         entry_hold_held=bool(entry_hold["held"]),
                         entry_authority=guard.entry_authority,
                         macro_regime=guard.macro_regime,
@@ -12173,9 +12819,19 @@ def run_execution(
         submit_conf_risk_pct: Decimal | None = None
         submit_conf_notional_pct: Decimal | None = None
         submit_quality_tier = str(decisive.get("symbol_quality_tier") or "") or None
-        if (dyn_live_active or micro_live_active) and _coverage_unprotected_count(
-            coverage_summary
-        ) != 0:
+        if (
+            is_live
+            and _coverage_unprotected_count(
+                coverage_summary,
+                expected_environment="LIVE",
+                expected_accounts=tuple(sorted(farm.required_accounts)),
+                expected_venue_profile=lane.venue_profile or None,
+                now_utc=now,
+                require_fresh=True,
+                require_binding=True,
+            )
+            != 0
+        ):
             entry_holds[sym] = "UNPROTECTED_SHARES_PRESENT"
             return
         if dyn_live_active:
@@ -12408,6 +13064,7 @@ def run_execution(
                 confidence_risk_pct=submit_conf_risk_pct,
                 confidence_notional_pct=submit_conf_notional_pct,
                 symbol_quality_tier=submit_quality_tier,
+                coverage_evidence=coverage_summary if is_live else None,
             )
         except APIError as exc:
             reject_code = _entry_refusal_http(exc)
@@ -12816,10 +13473,16 @@ def run_execution(
             )
             _restore_reverse_queue(farm, pending_reverses, now_utc=init_now)
             if is_live and (
-                is_live_micro_1share_enabled() or is_live_dynamic_confidence_sizing_enabled()
+                is_live_micro_1share_enabled()
+                or is_live_dynamic_confidence_sizing_enabled()
+                or (not guards and not any(positions.values()))
             ):
-                snapshots, _ = _read_broker_snapshots(farm, init_now.timestamp())
-                audit_coverage(snapshots, init_now, init_sess)
+                try:
+                    snapshots, _ = _read_broker_snapshots(farm, init_now.timestamp())
+                except Exception:
+                    _invalidate_coverage_audit("STARTUP_SNAPSHOT_READ_EXCEPTION", init_now)
+                else:
+                    audit_coverage(snapshots, init_now, init_sess)
             for g_sym, guard in guards.items():
                 parsed_cal = _parse_calibrated_min_trailing_pct(init_cal_trails.get(g_sym))
                 if parsed_cal is not None:
@@ -12937,6 +13600,9 @@ def run_execution(
                                     same_tick=regt_pairs,
                                 )
                             except Exception:
+                                _invalidate_coverage_audit(
+                                    "STOP_COVERAGE_RECONCILE_FAILED", reconcile_now
+                                )
                                 stop_coverage_faults += 1
                                 LOG.exception("Stop-coverage reconcile failed")
                         tick_sess = current_session()
@@ -13130,17 +13796,49 @@ def _lookup_mover_entry(manifest_dir: Path, symbol: str) -> dict[str, Any] | Non
     return row
 
 
-def _coverage_unprotected_count(summary: Mapping[str, Any] | None) -> int:
-    """Use -1 for unknown coverage so only an audited zero admits the entry."""
-    if summary is None or summary.get("complete") is not True:
-        return -1
-    count = summary.get("unprotected_shares_count")
-    return count if type(count) is int and count >= 0 else -1
+def _coverage_unprotected_count(
+    summary: Mapping[str, Any] | None,
+    *,
+    expected_environment: str | None = None,
+    expected_accounts: Iterable[str] | None = None,
+    expected_venue_profile: str | None = None,
+    now_utc: datetime | None = None,
+    max_age_secs: float = LIVE_COVERAGE_MANIFEST_MAX_AGE_SECS,
+    require_fresh: bool = False,
+    require_binding: bool = False,
+) -> int:
+    """Use -1 for unknown/invalid/stale coverage so only an audited zero admits the entry."""
+    count, reason = validate_live_coverage_evidence(
+        summary,
+        expected_environment=expected_environment,
+        expected_accounts=expected_accounts,
+        expected_venue_profile=expected_venue_profile,
+        now_utc=now_utc,
+        max_age_secs=max_age_secs,
+        require_fresh=require_fresh,
+        require_binding=require_binding,
+    )
+    return count if reason is None else -1
 
 
-def _read_unprotected_shares_count(manifest_dir: Path) -> int:
+def _read_unprotected_shares_count(
+    manifest_dir: Path,
+    *,
+    expected_environment: str | None = "LIVE",
+    expected_accounts: Iterable[str] | None = None,
+    expected_venue_profile: str | None = None,
+    now_utc: datetime | None = None,
+    max_age_secs: float = LIVE_COVERAGE_MANIFEST_MAX_AGE_SECS,
+) -> int:
     return _coverage_unprotected_count(
-        _read_json_mapping(manifest_dir / "lossless_coverage_manifest.json")
+        _read_json_mapping(manifest_dir / LOSSLESS_COVERAGE_MANIFEST),
+        expected_environment=expected_environment,
+        expected_accounts=expected_accounts,
+        expected_venue_profile=expected_venue_profile,
+        now_utc=now_utc or datetime.now(UTC),
+        max_age_secs=max_age_secs,
+        require_fresh=True,
+        require_binding=True,
     )
 
 
