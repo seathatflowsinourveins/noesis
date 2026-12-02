@@ -115,7 +115,8 @@ atr_pct_dp             = close > 0 ? math.max(0.001, math.min(0.50, nz(atr_14 / 
 vwap_reclaim           = not na(vwap_val) and close >= vwap_val and (close > open or clv >= 0.25)
 non_parabolic_dp       = not na(vwap_val) and close <= vwap_val * (1.0 + 2.0 * atr_pct_dp)
 first_hint_uv_ignition = barstate.isconfirmed and squeeze_contraction and (rvol >= 2.0 or (vol_buildup_ratio >= i_vel_min and rvol >= 1.5)) and liq_ok and vwap_reclaim and non_parabolic_dp
-peak_rev_proxy         = barstate.isconfirmed and (dp_distrib_bear or cvd_bear_div or climax_spike)
+// Distribution alone is a mover; only divergence or a climax is peak evidence.
+peak_rev_proxy         = barstate.isconfirmed and (cvd_bear_div or climax_spike)
 
 // Decisive-Moment False-Alarm Disarmer (0..100 causal quality score + ta.barssince cooldown)
 bool dp_bear_bias      = dp_distrib_bear or cvd_bear_div or (not na(vwap_val) and close < vwap_val and clv < 0.0)
@@ -130,8 +131,8 @@ int  bars_since_dp_dec = ta.barssince(dp_raw_candidate[1])
 bool dp_cooldown_ok    = na(bars_since_dp_dec) or bars_since_dp_dec >= i_alert_cooldown_bars
 bool dp_decisive_gate  = decisive_score >= i_decisive_min_score and liq_ok and dp_cooldown_ok
 bool dp_disarm_pass    = not i_disarm_low_quality_alerts or dp_decisive_gate
-bool decisive_long_mover  = barstate.isconfirmed and (first_hint_uv_ignition or uv_ramp) and not dp_absorb_bull and dp_decisive_gate
-bool decisive_short_mover = barstate.isconfirmed and dp_distrib_bear and not climax_spike and not peak_rev_proxy and dp_decisive_gate
+bool decisive_long_mover  = barstate.isconfirmed and (first_hint_uv_ignition or uv_ramp) and not dp_absorb_bull and not dp_distrib_bear and dp_decisive_gate
+bool decisive_short_mover = barstate.isconfirmed and dp_distrib_bear and not peak_rev_proxy and dp_decisive_gate
 bool decisive_long_rev    = barstate.isconfirmed and (dp_absorb_bull or cvd_bull_div) and dp_decisive_gate
 bool decisive_short_rev   = barstate.isconfirmed and peak_rev_proxy and dp_decisive_gate
 int  decisive_signal      = decisive_long_mover ? 2 : decisive_short_mover ? -2 : decisive_long_rev ? 1 : decisive_short_rev ? -1 : 0
@@ -230,12 +231,35 @@ dp_is_after = ny_mins >= 960 and ny_mins < 1200
 dp_sess     = is_pre ? "PRE_MARKET" : dp_is_rth ? "RTH" : dp_is_after ? "AFTER_HOURS" : "OVERNIGHT"
 dp_otype    = dp_is_rth ? "STOP_MARKET" : "STOP_LIMIT"
 dp_collar   = dp_is_rth ? 0 : (is_pre or dp_is_after) ? 35 : 50
-dp_init_cap = dp_is_rth ? 0.015 : (is_pre or dp_is_after) ? 0.0125 : 0.010
-dp_sched    = atr_pct_dp <= 0.015 ? "tight_near_lossless" : atr_pct_dp <= 0.030 ? "baseline" : "wide_natr_adaptive"
+// Classify the same six-decimal NATR that the bridge receives.
+dp_natr     = math.round(atr_pct_dp, 6)
+dp_sched    = dp_natr <= 0.015 ? "tight_near_lossless" : dp_natr <= 0.030 ? "baseline" : "wide_natr_adaptive"
+dp_is_ext   = is_pre or dp_is_after
+dp_init_cap = dp_sched == "tight_near_lossless" ? (dp_is_rth ? 0.0150 : dp_is_ext ? 0.0125 : 0.0100) : (dp_is_rth ? 0.0200 : dp_is_ext ? 0.0150 : 0.0100)
 
-emit_dp_alert_json(string sig_side, string setup_arch, string cal_cat) =>
-    float trig_px = math.max(0.0001, close)
-    float stp_px  = math.max(0.0001, sig_side == "BUY" ? trig_px * (1.0 - dp_init_cap) : trig_px * (1.0 + dp_init_cap))
+// Same integer-tick kernel as omni/strategy: na means no legal stop within cap.
+hard_stop(float ref_px, int side, float cap) =>
+    int ref_ticks = math.round(ref_px * 10000)
+    int cap_bps = math.min(200, math.max(1, math.round(cap * 10000)))
+    int numerator = ref_ticks * (10000 - side * cap_bps)
+    int raw_ticks = math.max(1, math.floor((numerator + (side == 1 ? 9999 : 0)) / 10000))
+    int step_ticks = raw_ticks >= 10000 ? 100 : 1
+    int inward_offset = side == 1 ? step_ticks - 1 : 0
+    int stop_ticks = math.floor((raw_ticks + inward_offset) / step_ticks) * step_ticks
+    if side == 1 and stop_ticks >= ref_ticks
+        int back_step = ref_ticks > 10000 ? 100 : 1
+        int cand = math.max(1, ref_ticks - back_step)
+        int cs = cand >= 10000 ? 100 : 1
+        stop_ticks := math.floor((cand + cs - 1) / cs) * cs
+    else if side == -1 and stop_ticks <= ref_ticks
+        int fwd_step = ref_ticks >= 10000 ? 100 : 1
+        int cand = ref_ticks + fwd_step
+        int cs = cand >= 10000 ? 100 : 1
+        stop_ticks := math.floor(cand / cs) * cs
+    int distance = side * (ref_ticks - stop_ticks)
+    stop_ticks > 0 and distance > 0 and distance * 10000 <= cap_bps * ref_ticks ? stop_ticks / 10000.0 : na
+
+emit_dp_alert_json(string sig_side, string setup_arch, string cal_cat, float trig_px, float stp_px) =>
     float stp_d   = math.min(0.02, math.max(0.0, math.round(math.abs(trig_px - stp_px) / trig_px, 6)))
     (
         "{\"schema_version\":\"tier0.tv-alert.v1\"" +
@@ -253,7 +277,7 @@ emit_dp_alert_json(string sig_side, string setup_arch, string cal_cat) =>
         ",\"stop_distance_pct\":" + str.tostring(stp_d, "0.######") +
         ",\"limit_collar_bps\":" + str.tostring(dp_collar, "0") +
         ",\"trailing_schedule\":\"" + dp_sched + "\"" +
-        ",\"natr_pct\":" + str.tostring(atr_pct_dp, "0.######") +
+        ",\"natr_pct\":" + str.tostring(dp_natr, "0.######") +
         ",\"auto_reverse\":true" +
         ",\"auto_reentry\":true" +
         ",\"reentry_cooldown_secs\":60" +
@@ -270,9 +294,7 @@ emit_dp_alert_json(string sig_side, string setup_arch, string cal_cat) =>
         ",\"data_source\":\"tradingview_pine_v6\"}"
     )
 
-emit_dp_grand_alert_json(string sig_side, string setup_arch, string cal_cat, string rev_stage) =>
-    float trig_px = math.max(0.0001, close)
-    float stp_px  = math.max(0.0001, sig_side == "BUY" ? trig_px * (1.0 - dp_init_cap) : trig_px * (1.0 + dp_init_cap))
+emit_dp_grand_alert_json(string sig_side, string setup_arch, string cal_cat, string rev_stage, float trig_px, float stp_px) =>
     float stp_d   = math.min(0.02, math.max(0.0, math.round(math.abs(trig_px - stp_px) / trig_px, 6)))
     float rec_px  = math.max(0.0001, nz(reconcile_target_px, trig_px))
     (
@@ -291,7 +313,7 @@ emit_dp_grand_alert_json(string sig_side, string setup_arch, string cal_cat, str
         ",\"stop_distance_pct\":" + str.tostring(stp_d, "0.######") +
         ",\"limit_collar_bps\":" + str.tostring(dp_collar, "0") +
         ",\"trailing_schedule\":\"" + dp_sched + "\"" +
-        ",\"natr_pct\":" + str.tostring(atr_pct_dp, "0.######") +
+        ",\"natr_pct\":" + str.tostring(dp_natr, "0.######") +
         ",\"auto_reverse\":true" +
         ",\"auto_reentry\":true" +
         ",\"reentry_cooldown_secs\":60" +
@@ -306,24 +328,32 @@ emit_dp_grand_alert_json(string sig_side, string setup_arch, string cal_cat, str
         ",\"data_source\":\"tradingview_pine_v6\"}"
     )
 
+send_dp_alert(string sig_side, string setup_arch, string cal_cat, string rev_stage = "") =>
+    float trig_px = math.max(0.0001, math.round(close, 4))
+    float stp_px = hard_stop(trig_px, sig_side == "BUY" ? 1 : -1, dp_init_cap)
+    if not na(stp_px)
+        string payload = rev_stage == "" ? emit_dp_alert_json(sig_side, setup_arch, cal_cat, trig_px, stp_px) : emit_dp_grand_alert_json(sig_side, setup_arch, cal_cat, rev_stage, trig_px, stp_px)
+        alert(payload, alert.freq_once_per_bar_close)
+
 if i_emit_fh_alert and barstate.isconfirmed and dp_disarm_pass
-    if first_hint_uv_ignition
-        alert(emit_dp_alert_json("BUY", "EARLY_EP_MOMENTUM_BURST", "FIRST_HINT_UV_IGNITION"), alert.freq_once_per_bar_close)
+    if first_hint_uv_ignition and not dp_distrib_bear
+        send_dp_alert("BUY", "EARLY_EP_MOMENTUM_BURST", "FIRST_HINT_UV_IGNITION")
     else if dp_absorb_bull
-        alert(emit_dp_alert_json("BUY", "HIDDEN_VOL_ACCUM", "DARKPOOL_ACCUMULATION"), alert.freq_once_per_bar_close)
+        send_dp_alert("BUY", "HIDDEN_VOL_ACCUM", "DARKPOOL_ACCUMULATION")
     else if dp_distrib_bear
-        alert(emit_dp_alert_json("SELL", "PEAK_REVERSAL", "PARABOLIC_PEAK_REVERSAL"), alert.freq_once_per_bar_close)
+        send_dp_alert("SELL", peak_rev_proxy ? "PEAK_REVERSAL" : "CRASH_ALIGNMENT", peak_rev_proxy ? "PARABOLIC_PEAK_REVERSAL" : "CRASH_INVERSE_HEDGE")
     if extreme_vol_ign
-        alert(emit_dp_grand_alert_json("BUY", "EARLY_EP_MOMENTUM_BURST", "EARLY_EXTREME_VOL_BREAKPOINT", "NONE"), alert.freq_once_per_bar_close)
+        send_dp_alert("BUY", "EARLY_EP_MOMENTUM_BURST", "EARLY_EXTREME_VOL_BREAKPOINT", "NONE")
     if approaching_rev_sig != 0
-        alert(emit_dp_grand_alert_json(approaching_rev_sig == 1 ? "BUY" : "SELL", approaching_rev_sig == 1 ? "EXTREME_REVERSAL" : "PEAK_REVERSAL", "APPROACHING_REVERSAL_EARLY_WARN", "APPROACHING_REVERSAL_POINT"), alert.freq_once_per_bar_close)
+        send_dp_alert(approaching_rev_sig == 1 ? "BUY" : "SELL", approaching_rev_sig == 1 ? "EXTREME_REVERSAL" : "PEAK_REVERSAL", "APPROACHING_REVERSAL_EARLY_WARN", "APPROACHING_REVERSAL_POINT")
     if reconcile_rev_sig != 0
-        alert(emit_dp_grand_alert_json(reconcile_rev_sig == 1 ? "BUY" : "SELL", reconcile_rev_sig == 1 ? "HIDDEN_VOL_ACCUM" : "PEAK_REVERSAL", "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE", "AT_DECISIVE_REVERSAL"), alert.freq_once_per_bar_close)
+        send_dp_alert(reconcile_rev_sig == 1 ? "BUY" : "SELL", reconcile_rev_sig == 1 ? "HIDDEN_VOL_ACCUM" : "PEAK_REVERSAL", "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE", "AT_DECISIVE_REVERSAL")
 
 alertcondition(first_hint_uv_ignition, title="Tier-0 First-Hint UV Ignition",       message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EARLY_EP_MOMENTUM_BURST\",\"calibrated_category\":\"FIRST_HINT_UV_IGNITION\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
 alertcondition(uv_ramp,                title="Tier-0 UV Velocity Ramp",            message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EARLY_EP_MOMENTUM_BURST\",\"calibrated_category\":\"SUDDEN_VOLUME_SURGE\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
 alertcondition(dp_absorb_bull,         title="Tier-0 Darkpool Bull Absorption",    message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"HIDDEN_VOL_ACCUM\",\"calibrated_category\":\"DARKPOOL_ACCUMULATION\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
-alertcondition(dp_distrib_bear,        title="Tier-0 Darkpool Bear Distribution",  message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PEAK_REVERSAL\",\"calibrated_category\":\"PARABOLIC_PEAK_REVERSAL\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(dp_distrib_bear and peak_rev_proxy, title="Tier-0 Darkpool Bear Distribution at Peak", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PEAK_REVERSAL\",\"calibrated_category\":\"PARABOLIC_PEAK_REVERSAL\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(dp_distrib_bear and not peak_rev_proxy, title="Tier-0 Darkpool Bear Distribution", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"CRASH_ALIGNMENT\",\"calibrated_category\":\"CRASH_INVERSE_HEDGE\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
 alertcondition(vwap_pin_absorb,        title="Tier-0 VWAP-Pin Darkpool Proxy",     message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"HIDDEN_VOL_ACCUM\",\"calibrated_category\":\"DARKPOOL_ACCUMULATION\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
 alertcondition(cvd_bull_div,           title="Tier-0 CVD Bullish Divergence",      message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"HIDDEN_VOL_ACCUM\",\"calibrated_category\":\"DARKPOOL_ACCUMULATION\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
 alertcondition(cvd_bear_div,           title="Tier-0 CVD Bearish Divergence",      message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PEAK_REVERSAL\",\"calibrated_category\":\"PARABOLIC_PEAK_REVERSAL\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
