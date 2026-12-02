@@ -674,7 +674,7 @@ def build_cached_sec_catalyst_rubric_batch(
                 )
 
             items_tuple: tuple[str, ...]
-            if "items" not in item or item["items"] is None:
+            if "items" not in item:
                 items_tuple = ()
             else:
                 raw_items = item["items"]

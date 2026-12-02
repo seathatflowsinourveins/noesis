@@ -122,13 +122,10 @@ OPENAI_MODEL_CAPABILITIES: Mapping[str, OpenAIModelCapability] = MappingProxyTyp
         "gpt-5.4-nano-2026-03-17": OpenAIModelCapability(
             _RET_BOTH, supports_custom_temperature=False
         ),
-        # OpenAI SDK 3.61.0: gpt-5.5 and gpt-5.5-pro support ONLY 24h retention
+        # OpenAI SDK 3.61.0: gpt-5.5 supports ONLY 24h retention and strict Chat/Responses schema
+        # (gpt-5.5-pro / gpt-5.5-pro-2026-04-23 excluded: Responses-only, no response_schema).
         "gpt-5.5": OpenAIModelCapability(_RET_24H_ONLY, supports_custom_temperature=False),
         "gpt-5.5-2026-04-23": OpenAIModelCapability(
-            _RET_24H_ONLY, supports_custom_temperature=False
-        ),
-        "gpt-5.5-pro": OpenAIModelCapability(_RET_24H_ONLY, supports_custom_temperature=False),
-        "gpt-5.5-pro-2026-04-23": OpenAIModelCapability(
             _RET_24H_ONLY, supports_custom_temperature=False
         ),
         # GPT-4.1 family (non-reasoning, supports custom temperature and both retention modes)
@@ -172,12 +169,15 @@ DEFAULT_OPENAI_24H_MODEL_PREFIXES: tuple[str, ...] = tuple(
 
 DEFAULT_ANTHROPIC_API_BASE: str = "https://api.anthropic.com"
 DEFAULT_OPENAI_API_BASE: str = "https://api.openai.com"
+DEFAULT_BIFROST_BASE: str = "http://127.0.0.1:8080"
 DEFAULT_OMNIROUTE_BASE: str = "http://127.0.0.1:20128"
 ANTHROPIC_API_VERSION: str = "2023-06-01"
 
 FORBIDDEN_LIVE_PORTS: frozenset[int] = frozenset({4001, 7496, 8796, 8798})
 _ALLOWED_OMNIROUTE_TARGETS: frozenset[tuple[str, str, int]] = frozenset(
     {
+        ("http", "127.0.0.1", 8080),
+        ("http", "localhost", 8080),
         ("http", "127.0.0.1", 20128),
         ("http", "localhost", 20128),
     }
@@ -233,20 +233,25 @@ _ISO_DATETIME_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?$"
 )
 _TEXT_ISO_DATE_RE = re.compile(
-    r"\b(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])\b"
+    r"(?<![0-9])(?:19|20)\d{2}([-/_])(?:0?[1-9]|1[0-2])\1(?:0?[1-9]|[12]\d|3[01])(?![0-9])"
 )
-_TEXT_US_DATE_RE = re.compile(r"\b(?:0?[1-9]|1[0-2])/(?:0?[1-9]|[12]\d|3[01])/(?:19|20)\d{2}\b")
+_TEXT_COMPACT_ISO_DATE_RE = re.compile(
+    r"(?<![0-9])(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?![0-9])"
+)
+_TEXT_US_DATE_RE = re.compile(
+    r"(?<![0-9])(?:0?[1-9]|1[0-2])/(?:0?[1-9]|[12]\d|3[01])/(?:19|20)\d{2}(?![0-9])"
+)
 _TEXT_MONTH_DATE_RE = re.compile(
-    r"\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+    r"(?<![A-Za-z])(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
     r"Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
-    r"\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+(?:19|20)\d{2}\b",
+    r"\.?(?:\s+|_)\d{1,2}(?:st|nd|rd|th)?,?(?:\s+|_)(?:19|20)\d{2}(?![0-9])",
     re.IGNORECASE,
 )
 _TEXT_DMY_MONTH_DATE_RE = re.compile(
-    r"\b\d{1,2}(?:st|nd|rd|th)?\s+"
+    r"(?<![0-9])\d{1,2}(?:st|nd|rd|th)?(?:\s+|_)"
     r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
     r"Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
-    r"\.?,?\s+(?:19|20)\d{2}\b",
+    r"\.?,?(?:\s+|_)(?:19|20)\d{2}(?![0-9])",
     re.IGNORECASE,
 )
 _TEXT_FISCAL_YEAR_RE = re.compile(
@@ -316,6 +321,21 @@ def estimate_token_count(obj: Any) -> int:
     byte_est = len(text.encode("utf-8")) // 4
     word_est = len(_NON_WS_TOKEN_RE.findall(text))
     return max(1, byte_est, word_est)
+
+
+def estimate_token_upper_bound(obj: Any) -> int:
+    """Proven strict upper bound on byte-level BPE token counts (UTF-8 byte length).
+
+    Every byte-level BPE token (OpenAI o200k_base/cl100k_base and Anthropic BPE) encodes at
+    least 1 UTF-8 byte, so UTF-8 byte length can never under-estimate input tokens on
+    budget-capped pre-flight requests.
+    """
+    if obj is None:
+        return 0
+    text = obj if isinstance(obj, str) else canonical_json_dumps(obj)
+    if not text:
+        return 0
+    return len(text.encode("utf-8"))
 
 
 def _normalize_model_id(model: str) -> str:
@@ -456,12 +476,16 @@ def validate_provider_endpoint_url(
             "Endpoint rejected [ERR_CONTROL_CHARS]: URL contains control characters or whitespace"
         )
 
+    parsed: urllib.parse.ParseResult | None = None
+    parse_failed = False
     try:
         parsed = urllib.parse.urlparse(cleaned)
     except ValueError:
+        parse_failed = True
+    if parse_failed or parsed is None:
         raise EndpointAllowlistError(
             "Endpoint rejected [ERR_MALFORMED_URL]: URL could not be parsed"
-        ) from None
+        )
 
     sanitized = _sanitize_endpoint_authority(cleaned)
     scheme = parsed.scheme.lower()
@@ -487,12 +511,17 @@ def validate_provider_endpoint_url(
             "Endpoint rejected [ERR_EMPTY_HOSTNAME]: "
             f"URL has empty hostname (authority={sanitized})"
         )
+    port: int | None = None
+    port_failed = False
     try:
-        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+        raw_port = parsed.port
+        port = raw_port if raw_port is not None else (443 if scheme == "https" else 80)
     except ValueError:
+        port_failed = True
+    if port_failed or port is None:
         raise EndpointAllowlistError(
             f"Endpoint rejected [ERR_INVALID_PORT]: invalid port (authority={sanitized})"
-        ) from None
+        )
 
     if port in FORBIDDEN_LIVE_PORTS:
         raise EndpointAllowlistError(
@@ -612,10 +641,21 @@ def urllib_http_transport(
         raise ValueError("HTTP timeout must be a finite positive number")
 
     # Validate the FULL target URL (scheme, host, port, zero userinfo, zero query/fragment).
-    try:
-        endpoint = validate_provider_endpoint_url(url, provider="anthropic")
-    except EndpointAllowlistError:
-        endpoint = validate_provider_endpoint_url(url, provider="openai")
+    # Exit every except scope before raising so BOTH __cause__ and __context__ remain None.
+    endpoint: ValidatedEndpoint | None = None
+    validation_err_msg: str | None = None
+    for candidate_provider in ("anthropic", "openai"):
+        try:
+            endpoint = validate_provider_endpoint_url(url, provider=candidate_provider)
+            validation_err_msg = None
+            break
+        except EndpointAllowlistError as exc:
+            validation_err_msg = str(exc)
+    if endpoint is None:
+        raise EndpointAllowlistError(
+            validation_err_msg
+            or "Endpoint rejected [ERR_NOT_ALLOWLISTED]: target is not allowlisted"
+        )
 
     sanitized_authority = f"{endpoint.scheme}://{endpoint.hostname}:{endpoint.port}"
     # Full URL (scheme, host, port, userinfo, query, fragment) has been strictly validated above.
@@ -626,31 +666,47 @@ def urllib_http_transport(
         method=method.strip().upper(),
     )
     opener = _build_strict_no_redirect_opener()
+    allowlist_error_msg: str | None = None
+    redirect_status: int | None = None
+    transport_error_type: str | None = None
+    result: HttpResponse | None = None
     try:
         with opener.open(req, timeout=float(timeout)) as resp:  # noqa: S310
             status = int(resp.status)
             if 300 <= status < 400:
-                raise EndpointAllowlistError(
-                    f"Endpoint rejected [ERR_REDIRECT_FORBIDDEN]: HTTP {status} redirect refused"
-                )
-            raw = resp.read()
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            return HttpResponse(status=status, body=raw, headers=resp_headers)
-    except EndpointAllowlistError:
-        raise
+                redirect_status = status
+            else:
+                raw = resp.read()
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                result = HttpResponse(status=status, body=raw, headers=resp_headers)
+    except EndpointAllowlistError as exc:
+        allowlist_error_msg = str(exc)
     except urllib.error.HTTPError as exc:
         status = int(exc.code)
         if 300 <= status < 400:
-            raise EndpointAllowlistError(
-                f"Endpoint rejected [ERR_REDIRECT_FORBIDDEN]: HTTP {status} redirect refused"
-            ) from None
-        err_body = exc.read() if exc.fp is not None else b""
-        err_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-        return HttpResponse(status=status, body=err_body, headers=err_headers)
+            redirect_status = status
+        else:
+            err_body = exc.read() if exc.fp is not None else b""
+            err_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            result = HttpResponse(status=status, body=err_body, headers=err_headers)
     except Exception as exc:
+        transport_error_type = type(exc).__name__
+
+    if allowlist_error_msg is not None:
+        raise EndpointAllowlistError(allowlist_error_msg)
+    if redirect_status is not None:
+        raise EndpointAllowlistError(
+            f"Endpoint rejected [ERR_REDIRECT_FORBIDDEN]: HTTP {redirect_status} redirect refused"
+        )
+    if transport_error_type is not None:
         raise RuntimeError(
-            f"HTTP transport error ({type(exc).__name__}) for authority={sanitized_authority}"
-        ) from None
+            f"HTTP transport error ({transport_error_type}) for authority={sanitized_authority}"
+        )
+    if result is None:
+        raise RuntimeError(
+            f"HTTP transport error (EmptyResponse) for authority={sanitized_authority}"
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -902,6 +958,11 @@ class CachedPrefixBundle:
     estimated_prefix_1h_tokens: int = 0
     estimated_prefix_5m_tokens: int = 0
     estimated_uncached_static_tokens: int = 0
+    estimated_dynamic_tokens: int = 0
+    budget_prefix_1h_tokens: int | None = None
+    budget_prefix_5m_tokens: int | None = None
+    budget_uncached_static_tokens: int | None = None
+    budget_dynamic_tokens: int | None = None
 
     def to_anthropic_params(
         self,
@@ -1142,6 +1203,11 @@ def build_cached_prefix_blocks(
             return int(token_counter(payload_str))
         return estimate_token_count(payload_str)
 
+    def _count_budget(payload_str: str) -> int:
+        if token_counter is not None:
+            return int(token_counter(payload_str))
+        return estimate_token_upper_bound(payload_str)
+
     est_tokens = _count(canonical_cached_slice)
     if enforce_min_tokens and est_tokens < threshold:
         raise PrefixStabilityError(
@@ -1149,15 +1215,21 @@ def build_cached_prefix_blocks(
             f"below minimum cacheable threshold {threshold} for model {model!r}"
         )
 
+    budget_cached_total = _count_budget(canonical_cached_slice)
+
     # Exact per-TTL token breakdown for cold-write preflight accounting
     has_1h = any(m_ttl == "1h" for _, m_ttl in markers)
     has_5m = any(m_ttl == "5m" for _, m_ttl in markers)
     if has_1h and not has_5m:
         est_1h_tokens = est_tokens
         est_5m_tokens = 0
+        budget_1h_tokens = budget_cached_total
+        budget_5m_tokens = 0
     elif has_5m and not has_1h:
         est_1h_tokens = 0
         est_5m_tokens = est_tokens
+        budget_1h_tokens = 0
+        budget_5m_tokens = budget_cached_total
     else:
         slice_1h, _ = _slice_anthropic_prefix_through_breakpoint(
             tools=frozen_tools,
@@ -1165,17 +1237,24 @@ def build_cached_prefix_blocks(
             static_messages=frozen_static_msgs,
             target_ttl="1h",
         )
-        est_1h_tokens = min(est_tokens, _count(canonical_json_dumps(slice_1h)))
+        canonical_slice_1h = canonical_json_dumps(slice_1h)
+        est_1h_tokens = min(est_tokens, _count(canonical_slice_1h))
         est_5m_tokens = max(0, est_tokens - est_1h_tokens)
+        budget_1h_tokens = min(budget_cached_total, _count_budget(canonical_slice_1h))
+        budget_5m_tokens = max(0, budget_cached_total - budget_1h_tokens)
 
     has_uncached_static = bool(
         uncached_static_rem["tools"]
         or uncached_static_rem["system"]
         or uncached_static_rem["static_messages"]
     )
-    est_uncached_static = (
-        _count(canonical_json_dumps(uncached_static_rem)) if has_uncached_static else 0
-    )
+    canonical_uncached_static = canonical_json_dumps(uncached_static_rem)
+    est_uncached_static = _count(canonical_uncached_static) if has_uncached_static else 0
+    budget_uncached_static = _count_budget(canonical_uncached_static) if has_uncached_static else 0
+
+    canonical_dynamic = canonical_json_dumps(frozen_dynamic_msgs) if frozen_dynamic_msgs else ""
+    est_dynamic_tokens = _count(canonical_dynamic) if canonical_dynamic else 0
+    budget_dynamic_tokens = _count_budget(canonical_dynamic) if canonical_dynamic else 0
 
     prefix_sha256 = hashlib.sha256(canonical_prefix.encode("utf-8")).hexdigest()
     sticky_session_id = derive_sticky_session_id(prefix_sha256, namespace=session_namespace)
@@ -1198,6 +1277,11 @@ def build_cached_prefix_blocks(
         estimated_prefix_1h_tokens=est_1h_tokens,
         estimated_prefix_5m_tokens=est_5m_tokens,
         estimated_uncached_static_tokens=est_uncached_static,
+        estimated_dynamic_tokens=est_dynamic_tokens,
+        budget_prefix_1h_tokens=budget_1h_tokens,
+        budget_prefix_5m_tokens=budget_5m_tokens,
+        budget_uncached_static_tokens=budget_uncached_static,
+        budget_dynamic_tokens=budget_dynamic_tokens,
     )
 
 
@@ -1282,7 +1366,12 @@ def _resolve_provider_api_key(
             raise ValueError(f"Explicit API key for {env_var} must be non-empty")
         return explicit_key
     if is_omniroute_loopback:
-        return os.environ.get("OMNIROUTE_API_KEY") or os.environ.get(env_var) or "omniroute"
+        return (
+            os.environ.get("BIFROST_API_KEY")
+            or os.environ.get("OMNIROUTE_API_KEY")
+            or os.environ.get(env_var)
+            or "omniroute"
+        )
     val = os.environ.get(env_var, "").strip()
     if not val:
         raise RuntimeError(
@@ -1306,20 +1395,25 @@ def _assert_projected_spend_within_budget(
     """Fail-closed pre-flight daily USD spend cap check before issuing live HTTP traffic.
 
     Reserves uncached input tail (1.0x), worst-case cold cache writes by TTL (2.0x for 1h,
-    1.25x for 5m on Anthropic; 1.0x on OpenAI), and max output tokens, scaled by batch
-    discount when `is_batch=True`.
+    1.25x for 5m on Anthropic; 1.0x on OpenAI), and max output tokens, selecting applicable
+    long-context pricing tiers (>272k) and rejecting lengths exceeding model max_input_tokens.
     """
     _validate_finite_non_negative_decimal(prior_daily_spend_usd, name="prior_daily_spend_usd")
     if daily_budget_usd is None:
         return prior_daily_spend_usd
     _validate_finite_non_negative_decimal(daily_budget_usd, name="daily_budget_usd")
 
-    pricing = resolve_model_pricing(provider, model)
+    uncached_in = max(0, estimated_input_tokens)
+    write_1h = max(0, estimated_cache_write_1h_tokens)
+    write_5m = max(0, estimated_cache_write_5m_tokens)
+    total_projected_input = uncached_in + write_1h + write_5m
+
+    pricing = resolve_model_pricing(provider, model, total_input_tokens=total_projected_input)
     batch_mult = pricing.batch_discount_multiplier if is_batch else Decimal("1")
     weighted_input_units = (
-        Decimal(max(0, estimated_input_tokens))
-        + Decimal(max(0, estimated_cache_write_1h_tokens)) * pricing.cache_write_1h_multiplier
-        + Decimal(max(0, estimated_cache_write_5m_tokens)) * pricing.cache_write_5m_multiplier
+        Decimal(uncached_in)
+        + Decimal(write_1h) * pricing.cache_write_1h_multiplier
+        + Decimal(write_5m) * pricing.cache_write_5m_multiplier
     )
     projected_input = weighted_input_units * batch_mult * pricing.input_usd_per_1m / _ONE_MILLION
     projected_output = (
@@ -1335,16 +1429,33 @@ def _assert_projected_spend_within_budget(
 
 
 def _anthropic_bundle_preflight_tokens(bundle: CachedPrefixBundle) -> tuple[int, int, int]:
-    """Return `(uncached_tail_tokens, write_1h_tokens, write_5m_tokens)` without double-counting."""
-    dynamic_tokens = estimate_token_count(bundle.dynamic_messages) if bundle.dynamic_messages else 0
+    """Return `(uncached_tail_tokens, write_1h_tokens, write_5m_tokens)` without double-counting
+    or under-estimating (honors caller token_counter across full input, else strict UTF-8 upper
+    bound)."""
+    if (
+        bundle.budget_prefix_1h_tokens is not None
+        and bundle.budget_prefix_5m_tokens is not None
+        and bundle.budget_uncached_static_tokens is not None
+        and bundle.budget_dynamic_tokens is not None
+    ):
+        uncached_tail = bundle.budget_uncached_static_tokens + bundle.budget_dynamic_tokens
+        return uncached_tail, bundle.budget_prefix_1h_tokens, bundle.budget_prefix_5m_tokens
+
+    dynamic_tokens = (
+        estimate_token_upper_bound(bundle.dynamic_messages) if bundle.dynamic_messages else 0
+    )
     uncached_tail = bundle.estimated_uncached_static_tokens + dynamic_tokens
     write_1h = bundle.estimated_prefix_1h_tokens
     write_5m = bundle.estimated_prefix_5m_tokens
     if write_1h == 0 and write_5m == 0 and bundle.estimated_prefix_tokens > 0:
+        fallback_prefix = max(
+            bundle.estimated_prefix_tokens,
+            estimate_token_upper_bound(bundle.canonical_prefix_json),
+        )
         if bundle.ttl == "1h":
-            write_1h = bundle.estimated_prefix_tokens
+            write_1h = fallback_prefix
         else:
-            write_5m = bundle.estimated_prefix_tokens
+            write_5m = fallback_prefix
     return uncached_tail, write_1h, write_5m
 
 
@@ -1659,6 +1770,8 @@ class OpenAICachedRequest:
     estimated_prefix_tokens: int
     payload: Mapping[str, Any]
     estimated_dynamic_tokens: int | None = None
+    budget_prefix_tokens: int | None = None
+    budget_dynamic_tokens: int | None = None
 
 
 def _chat_response_format_to_responses_text(response_format: Mapping[str, Any]) -> dict[str, Any]:
@@ -1775,6 +1888,14 @@ def build_openai_cached_request(
         if token_counter is not None
         else estimate_token_count(dynamic_user_content)
     )
+    budget_prefix_tokens = (
+        est_tokens if token_counter is not None else estimate_token_upper_bound(canonical_prefix)
+    )
+    budget_dynamic_tokens = (
+        est_dynamic_tokens
+        if token_counter is not None
+        else estimate_token_upper_bound(dynamic_user_content)
+    )
     if enforce_min_tokens and est_tokens < threshold:
         raise PrefixStabilityError(
             f"OpenAI static prefix estimated at {est_tokens} tokens, below minimum threshold "
@@ -1811,6 +1932,8 @@ def build_openai_cached_request(
         estimated_prefix_tokens=est_tokens,
         payload=_deep_freeze(payload),
         estimated_dynamic_tokens=est_dynamic_tokens,
+        budget_prefix_tokens=budget_prefix_tokens,
+        budget_dynamic_tokens=budget_dynamic_tokens,
     )
 
 
@@ -1902,19 +2025,32 @@ def send_openai_cached_request(
     """Send a single OpenAI 24h-cached Structured Outputs request via direct API or OmniRoute."""
     endpoint = validate_provider_endpoint_url(base_url, provider="openai")
     max_comp = int(request.payload.get("max_completion_tokens", 1024))
-    if request.estimated_dynamic_tokens is not None:
-        dynamic_tokens = request.estimated_dynamic_tokens
+    if request.budget_prefix_tokens is not None and request.budget_dynamic_tokens is not None:
+        preflight_input_tokens = request.budget_prefix_tokens + request.budget_dynamic_tokens
     else:
         msgs = request.payload.get("messages", ())
-        dynamic_tokens = (
-            estimate_token_count(msgs[-1].get("content", ""))
-            if isinstance(msgs, Sequence) and msgs and isinstance(msgs[-1], Mapping)
-            else 0
+        if request.budget_dynamic_tokens is not None:
+            dynamic_tokens = request.budget_dynamic_tokens
+        elif isinstance(msgs, Sequence) and msgs and isinstance(msgs[-1], Mapping):
+            dynamic_tokens = max(
+                request.estimated_dynamic_tokens or 0,
+                estimate_token_upper_bound(msgs[-1].get("content", "")),
+            )
+        else:
+            dynamic_tokens = request.estimated_dynamic_tokens or 0
+        prefix_tokens = (
+            request.budget_prefix_tokens
+            if request.budget_prefix_tokens is not None
+            else max(
+                request.estimated_prefix_tokens,
+                estimate_token_upper_bound(msgs[:-1]) if isinstance(msgs, Sequence) else 0,
+            )
         )
+        preflight_input_tokens = prefix_tokens + dynamic_tokens
     _assert_projected_spend_within_budget(
         provider="openai",
         model=request.model,
-        estimated_input_tokens=request.estimated_prefix_tokens + dynamic_tokens,
+        estimated_input_tokens=preflight_input_tokens,
         max_output_tokens=max_comp,
         is_batch=False,
         daily_budget_usd=daily_budget_usd,
@@ -2001,7 +2137,7 @@ def submit_openai_batch(
 
 @dataclass(frozen=True, slots=True)
 class ModelPricing:
-    """Exact Decimal token pricing profile (USD per 1M tokens + cache/batch multipliers)."""
+    """Exact Decimal token pricing profile (USD per 1M tokens + cache/batch/long-context tiers)."""
 
     input_usd_per_1m: Decimal
     output_usd_per_1m: Decimal
@@ -2009,6 +2145,12 @@ class ModelPricing:
     cache_write_5m_multiplier: Decimal = Decimal("1.25")
     cache_write_1h_multiplier: Decimal = Decimal("2.00")
     batch_discount_multiplier: Decimal = Decimal("0.50")
+    long_context_threshold_tokens: int | None = None
+    long_context_input_usd_per_1m: Decimal | None = None
+    long_context_output_usd_per_1m: Decimal | None = None
+    long_context_cache_read_multiplier: Decimal | None = None
+    long_context_batch_discount_multiplier: Decimal | None = None
+    max_input_tokens: int | None = None
 
     def __post_init__(self) -> None:
         _validate_finite_non_negative_decimal(self.input_usd_per_1m, name="input_usd_per_1m")
@@ -2025,9 +2167,90 @@ class ModelPricing:
         _validate_finite_non_negative_decimal(
             self.batch_discount_multiplier, name="batch_discount_multiplier"
         )
+        if self.long_context_threshold_tokens is not None:
+            _validate_positive_int(
+                self.long_context_threshold_tokens, name="long_context_threshold_tokens"
+            )
+        if self.long_context_input_usd_per_1m is not None:
+            _validate_finite_non_negative_decimal(
+                self.long_context_input_usd_per_1m, name="long_context_input_usd_per_1m"
+            )
+        if self.long_context_output_usd_per_1m is not None:
+            _validate_finite_non_negative_decimal(
+                self.long_context_output_usd_per_1m, name="long_context_output_usd_per_1m"
+            )
+        if self.long_context_cache_read_multiplier is not None:
+            _validate_finite_non_negative_decimal(
+                self.long_context_cache_read_multiplier,
+                name="long_context_cache_read_multiplier",
+            )
+        if self.long_context_batch_discount_multiplier is not None:
+            _validate_finite_non_negative_decimal(
+                self.long_context_batch_discount_multiplier,
+                name="long_context_batch_discount_multiplier",
+            )
+        if self.max_input_tokens is not None:
+            _validate_positive_int(self.max_input_tokens, name="max_input_tokens")
+
+    def for_input_tokens(self, total_input_tokens: int, *, model_label: str = "") -> ModelPricing:
+        """Select applicable context-window pricing tier and enforce max_input_tokens ceiling."""
+        _validate_non_negative_int(total_input_tokens, name="total_input_tokens")
+        if self.max_input_tokens is not None and total_input_tokens > self.max_input_tokens:
+            label = f" for {model_label}" if model_label else ""
+            raise ValueError(
+                f"Input length {total_input_tokens} tokens exceeds supported max_input_tokens "
+                f"{self.max_input_tokens}{label}"
+            )
+        if (
+            self.long_context_threshold_tokens is not None
+            and total_input_tokens > self.long_context_threshold_tokens
+        ):
+            if (
+                self.long_context_input_usd_per_1m is None
+                or self.long_context_output_usd_per_1m is None
+            ):
+                label = f" for {model_label}" if model_label else ""
+                raise ValueError(
+                    f"Input length {total_input_tokens} tokens exceeds standard pricing ceiling "
+                    f"{self.long_context_threshold_tokens}{label} with no long-context rates pinned"
+                )
+            return ModelPricing(
+                input_usd_per_1m=self.long_context_input_usd_per_1m,
+                output_usd_per_1m=self.long_context_output_usd_per_1m,
+                cache_read_multiplier=(
+                    self.long_context_cache_read_multiplier
+                    if self.long_context_cache_read_multiplier is not None
+                    else self.cache_read_multiplier
+                ),
+                cache_write_5m_multiplier=self.cache_write_5m_multiplier,
+                cache_write_1h_multiplier=self.cache_write_1h_multiplier,
+                batch_discount_multiplier=(
+                    self.long_context_batch_discount_multiplier
+                    if self.long_context_batch_discount_multiplier is not None
+                    else self.batch_discount_multiplier
+                ),
+                long_context_threshold_tokens=self.long_context_threshold_tokens,
+                long_context_input_usd_per_1m=self.long_context_input_usd_per_1m,
+                long_context_output_usd_per_1m=self.long_context_output_usd_per_1m,
+                long_context_cache_read_multiplier=self.long_context_cache_read_multiplier,
+                long_context_batch_discount_multiplier=self.long_context_batch_discount_multiplier,
+                max_input_tokens=self.max_input_tokens,
+            )
+        return self
 
 
-def _oai_pricing(in_1m: str, out_1m: str, cr_mult: str) -> ModelPricing:
+def _oai_pricing(
+    in_1m: str,
+    out_1m: str,
+    cr_mult: str,
+    *,
+    max_input_tokens: int,
+    long_threshold: int | None = None,
+    long_in_1m: str | None = None,
+    long_out_1m: str | None = None,
+    long_cr_mult: str | None = None,
+    long_batch_mult: str | None = None,
+) -> ModelPricing:
     return ModelPricing(
         input_usd_per_1m=Decimal(in_1m),
         output_usd_per_1m=Decimal(out_1m),
@@ -2035,10 +2258,20 @@ def _oai_pricing(in_1m: str, out_1m: str, cr_mult: str) -> ModelPricing:
         cache_write_5m_multiplier=Decimal("1.00"),
         cache_write_1h_multiplier=Decimal("1.00"),
         batch_discount_multiplier=Decimal("0.50"),
+        long_context_threshold_tokens=long_threshold,
+        long_context_input_usd_per_1m=Decimal(long_in_1m) if long_in_1m is not None else None,
+        long_context_output_usd_per_1m=Decimal(long_out_1m) if long_out_1m is not None else None,
+        long_context_cache_read_multiplier=(
+            Decimal(long_cr_mult) if long_cr_mult is not None else None
+        ),
+        long_context_batch_discount_multiplier=(
+            Decimal(long_batch_mult) if long_batch_mult is not None else None
+        ),
+        max_input_tokens=max_input_tokens,
     )
 
 
-def _anth_pricing(in_1m: str, out_1m: str) -> ModelPricing:
+def _anth_pricing(in_1m: str, out_1m: str, *, max_input_tokens: int) -> ModelPricing:
     return ModelPricing(
         input_usd_per_1m=Decimal(in_1m),
         output_usd_per_1m=Decimal(out_1m),
@@ -2046,47 +2279,70 @@ def _anth_pricing(in_1m: str, out_1m: str) -> ModelPricing:
         cache_write_5m_multiplier=Decimal("1.25"),
         cache_write_1h_multiplier=Decimal("2.00"),
         batch_discount_multiplier=Decimal("0.50"),
+        max_input_tokens=max_input_tokens,
     )
 
 
-# Exact pinned model-specific pricing matching installed LiteLLM 1.111.1 catalog snapshot.
-_ANTH_OPUS_45 = _anth_pricing("5.00", "25.00")
-_ANTH_SONNET_45 = _anth_pricing("3.00", "15.00")
-_ANTH_HAIKU_45 = _anth_pricing("1.00", "5.00")
+# Exact pinned model-specific pricing & context tiers matching installed LiteLLM 1.111.1 snapshot.
+_ANTH_OPUS_45 = _anth_pricing("5.00", "25.00", max_input_tokens=200_000)
+_ANTH_OPUS_1M = _anth_pricing("5.00", "25.00", max_input_tokens=1_000_000)
+_ANTH_SONNET_45 = _anth_pricing("3.00", "15.00", max_input_tokens=200_000)
+_ANTH_SONNET_1M = _anth_pricing("3.00", "15.00", max_input_tokens=1_000_000)
+_ANTH_HAIKU_45 = _anth_pricing("1.00", "5.00", max_input_tokens=200_000)
 
 DEFAULT_ANTHROPIC_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
     {
         "claude-opus-4-5": _ANTH_OPUS_45,
         "claude-opus-4-5-20251101": _ANTH_OPUS_45,
-        "claude-opus-4-6": _ANTH_OPUS_45,
-        "claude-opus-4-6-20260205": _ANTH_OPUS_45,
-        "claude-opus-4-7": _ANTH_OPUS_45,
-        "claude-opus-4-7-20260416": _ANTH_OPUS_45,
-        "claude-opus-4-8": _ANTH_OPUS_45,
+        "claude-opus-4-6": _ANTH_OPUS_1M,
+        "claude-opus-4-6-20260205": _ANTH_OPUS_1M,
+        "claude-opus-4-7": _ANTH_OPUS_1M,
+        "claude-opus-4-7-20260416": _ANTH_OPUS_1M,
+        "claude-opus-4-8": _ANTH_OPUS_1M,
         "claude-sonnet-4-5": _ANTH_SONNET_45,
         "claude-sonnet-4-5-20250929": _ANTH_SONNET_45,
-        "claude-sonnet-4-6": _ANTH_SONNET_45,
+        "claude-sonnet-4-6": _ANTH_SONNET_1M,
         "claude-haiku-4-5": _ANTH_HAIKU_45,
         "claude-haiku-4-5-20251001": _ANTH_HAIKU_45,
     }
 )
 
-_OAI_GPT5 = _oai_pricing("1.25", "10.00", "0.10")
-_OAI_GPT5_MINI = _oai_pricing("0.25", "2.00", "0.10")
-_OAI_GPT5_NANO = _oai_pricing("0.05", "0.40", "0.10")
-_OAI_GPT5_2 = _oai_pricing("1.75", "14.00", "0.10")
-_OAI_GPT5_4 = _oai_pricing("2.50", "15.00", "0.10")
-_OAI_GPT5_4_MINI = _oai_pricing("0.75", "4.50", "0.10")
-_OAI_GPT5_4_NANO = _oai_pricing("0.20", "1.25", "0.10")
-_OAI_GPT5_5 = _oai_pricing("5.00", "30.00", "0.10")
-_OAI_GPT4_1 = _oai_pricing("2.00", "8.00", "0.25")
-_OAI_GPT4_1_MINI = _oai_pricing("0.40", "1.60", "0.25")
-_OAI_GPT4_1_NANO = _oai_pricing("0.10", "0.40", "0.25")
-_OAI_GPT4O = _oai_pricing("2.50", "10.00", "0.50")
-_OAI_GPT4O_MINI = _oai_pricing("0.15", "0.60", "0.50")
-_OAI_O3 = _oai_pricing("2.00", "8.00", "0.25")
-_OAI_O3_MINI = _oai_pricing("1.10", "4.40", "0.50")
-_OAI_O4_MINI = _oai_pricing("1.10", "4.40", "0.25")
+_OAI_GPT5 = _oai_pricing("1.25", "10.00", "0.10", max_input_tokens=272_000)
+_OAI_GPT5_MINI = _oai_pricing("0.25", "2.00", "0.10", max_input_tokens=272_000)
+_OAI_GPT5_NANO = _oai_pricing("0.05", "0.40", "0.10", max_input_tokens=272_000)
+_OAI_GPT5_2 = _oai_pricing("1.75", "14.00", "0.10", max_input_tokens=272_000)
+_OAI_GPT5_4 = _oai_pricing(
+    "2.50",
+    "15.00",
+    "0.10",
+    max_input_tokens=1_050_000,
+    long_threshold=272_000,
+    long_in_1m="5.00",
+    long_out_1m="22.50",
+    long_cr_mult="0.10",
+    long_batch_mult="0.50",
+)
+_OAI_GPT5_4_MINI = _oai_pricing("0.75", "4.50", "0.10", max_input_tokens=272_000)
+_OAI_GPT5_4_NANO = _oai_pricing("0.20", "1.25", "0.10", max_input_tokens=272_000)
+_OAI_GPT5_5 = _oai_pricing(
+    "5.00",
+    "30.00",
+    "0.10",
+    max_input_tokens=1_050_000,
+    long_threshold=272_000,
+    long_in_1m="10.00",
+    long_out_1m="45.00",
+    long_cr_mult="0.10",
+    long_batch_mult="0.50",
+)
+_OAI_GPT4_1 = _oai_pricing("2.00", "8.00", "0.25", max_input_tokens=1_047_576)
+_OAI_GPT4_1_MINI = _oai_pricing("0.40", "1.60", "0.25", max_input_tokens=1_047_576)
+_OAI_GPT4_1_NANO = _oai_pricing("0.10", "0.40", "0.25", max_input_tokens=1_047_576)
+_OAI_GPT4O = _oai_pricing("2.50", "10.00", "0.50", max_input_tokens=128_000)
+_OAI_GPT4O_MINI = _oai_pricing("0.15", "0.60", "0.50", max_input_tokens=128_000)
+_OAI_O3 = _oai_pricing("2.00", "8.00", "0.25", max_input_tokens=200_000)
+_OAI_O3_MINI = _oai_pricing("1.10", "4.40", "0.50", max_input_tokens=200_000)
+_OAI_O4_MINI = _oai_pricing("1.10", "4.40", "0.25", max_input_tokens=200_000)
 
 DEFAULT_OPENAI_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
     {
@@ -2137,8 +2393,10 @@ def resolve_model_pricing(
     model: str,
     *,
     pricing_override: ModelPricing | None = None,
+    total_input_tokens: int | None = None,
 ) -> ModelPricing:
-    """Resolve exact pinned Decimal pricing profile; fail closed on unknown models."""
+    """Resolve exact pinned Decimal pricing profile (including >272k long-context tiers);
+    fail closed on unknown models or context lengths exceeding max_input_tokens."""
     if pricing_override is not None:
         if not isinstance(pricing_override, ModelPricing):
             raise ValueError(
@@ -2165,6 +2423,10 @@ def resolve_model_pricing(
             pricing_override.batch_discount_multiplier,
             name="pricing_override.batch_discount_multiplier",
         )
+        if total_input_tokens is not None:
+            return pricing_override.for_input_tokens(
+                total_input_tokens, model_label=f"{provider}/{model!r}"
+            )
         return pricing_override
     if not isinstance(model, str) or not model.strip():
         raise ValueError("model must be a non-empty string")
@@ -2181,6 +2443,8 @@ def resolve_model_pricing(
             f"Unknown model pricing for {provider}/{model!r}; supply an explicit "
             "pricing_override or use a pinned catalog model"
         )
+    if total_input_tokens is not None:
+        return prof.for_input_tokens(total_input_tokens, model_label=f"{provider}/{model!r}")
     return prof
 
 
@@ -2425,6 +2689,9 @@ def compute_prompt_cache_telemetry(
             write_5m = cache_write if cache_ttl == "5m" else 0
 
         total_input = uncached_input + cache_write + cache_read
+        pricing = resolve_model_pricing(
+            provider, model, pricing_override=pricing_override, total_input_tokens=total_input
+        )
         weighted_write_units = (
             Decimal(write_1h) * pricing.cache_write_1h_multiplier
             + Decimal(write_5m) * pricing.cache_write_5m_multiplier
@@ -2495,6 +2762,9 @@ def compute_prompt_cache_telemetry(
             )
 
         total_input = int(raw_in)
+        pricing = resolve_model_pricing(
+            provider, model, pricing_override=pricing_override, total_input_tokens=total_input
+        )
         cache_read = int(raw_cached) if raw_cached is not None else 0
         cache_write = 0
         write_1h = 0
@@ -2598,14 +2868,14 @@ _MONTH_NAME_TO_NUM: Mapping[str, int] = MappingProxyType(
         "december": 12,
     }
 )
-_POLICY_CUTOFF_MENTION_RE = re.compile(
-    r"(?:"
-    r"(?:<=|>=|<|>)\s*2026-10-(?:01|15)\b"
-    r"|"
-    r"\b2026-10-02\s*(?:\.\.|-|to|through)\s*2026-10-15\b"
-    r")",
-    re.IGNORECASE,
+TRUSTED_PIT_POLICY_DECLARATION: str = (
+    "TRUSTED PIT/HOLDOUT POLICY DECLARATION (SYSTEM-GENERATED, READ-ONLY): "
+    f"FIT <= {FIT_END_DATE.isoformat()}; "
+    f"SEALED HOLDOUT {SEALED_HOLDOUT_START_DATE.isoformat()}.."
+    f"{SEALED_HOLDOUT_END_DATE.isoformat()} (UNCONDITIONALLY FORBIDDEN); "
+    f"PRE-WALL CUTOFF <= {SEALED_HOLDOUT_END_DATE.isoformat()}."
 )
+ALLOWED_EVAL_FRAMEWORKS: frozenset[str] = frozenset({"inspect_ai", "dspy_gepa", "skillevaluator"})
 
 
 def _parse_pit_temporal(raw_date: date | datetime | str) -> tuple[date, datetime | None]:
@@ -2716,8 +2986,15 @@ def _check_text_for_sealed_dates(
     allow_policy_cutoff_mentions: bool,
     context: str,
 ) -> None:
-    """Inspect free text for ANY embedded sealed-holdout or disallowed post-FIT dates/instants."""
-    scan_text = _POLICY_CUTOFF_MENTION_RE.sub(" ", text) if allow_policy_cutoff_mentions else text
+    """Inspect free text for ANY embedded sealed-holdout or disallowed post-FIT dates/instants.
+
+    Never strips arbitrary caller prose containing holdout ranges; when
+    `allow_policy_cutoff_mentions=True`, only an exact verbatim `TRUSTED_PIT_POLICY_DECLARATION`
+    system header is excluded from scanning so observed evidence cannot spoof policy headers.
+    """
+    scan_text = (
+        text.replace(TRUSTED_PIT_POLICY_DECLARATION, " ") if allow_policy_cutoff_mentions else text
+    )
 
     # 1. Embedded ISO-8601 datetimes (aware checked as instants; naive rejected if >= Oct 1 20:00).
     # Mask validated ISO-8601 datetime spans before bare-date scanning so UTC-equivalent FIT
@@ -2745,11 +3022,20 @@ def _check_text_for_sealed_dates(
 
     scan_text = _ISO8601_TIMESTAMP_RE.sub(_check_and_mask_iso_dt, scan_text)
 
-    # 2. ISO / slash dates (YYYY-MM-DD or YYYY/MM/DD)
+    # 2. ISO / slash / underscore dates (YYYY-MM-DD, YYYY/MM/DD, YYYY_MM_DD incl. inside IDs)
     for m in _TEXT_ISO_DATE_RE.finditer(scan_text):
-        parts = re.split(r"[-/]", m.group(0))
+        parts = re.split(r"[-/_]", m.group(0))
         try:
             d = date(int(parts[0]), int(parts[1]), int(parts[2]))
+        except ValueError:
+            continue
+        assert_pit_holdout_seal(d, allow_postwall_live=allow_postwall_live)
+
+    # 2b. Compact YYYYMMDD dates (e.g., EOD_20261008_FINAL)
+    for m in _TEXT_COMPACT_ISO_DATE_RE.finditer(scan_text):
+        raw = m.group(0)
+        try:
+            d = date(int(raw[0:4]), int(raw[4:6]), int(raw[6:8]))
         except ValueError:
             continue
         assert_pit_holdout_seal(d, allow_postwall_live=allow_postwall_live)
@@ -2763,10 +3049,10 @@ def _check_text_for_sealed_dates(
             continue
         assert_pit_holdout_seal(d, allow_postwall_live=allow_postwall_live)
 
-    # 4. Month-name dates (Oct 8, 2026 / October 8th, 2026)
+    # 4. Month-name dates (Oct 8, 2026 / October 8th, 2026 / Oct_8_2026)
     for m in _TEXT_MONTH_DATE_RE.finditer(scan_text):
         cleaned = re.sub(r"[.,]", "", m.group(0))
-        tokens = cleaned.split()
+        tokens = [t for t in re.split(r"[\s_]+", cleaned) if t]
         if len(tokens) == 3:
             month_num = _MONTH_NAME_TO_NUM.get(tokens[0].lower())
             day_str = re.sub(r"(?:st|nd|rd|th)$", "", tokens[1], flags=re.IGNORECASE)
@@ -2777,10 +3063,10 @@ def _check_text_for_sealed_dates(
                     continue
                 assert_pit_holdout_seal(d, allow_postwall_live=allow_postwall_live)
 
-    # 5. Day-Month-Year dates (8 Oct 2026 / 16 October 2026)
+    # 5. Day-Month-Year dates (8 Oct 2026 / 16 October 2026 / 8_Oct_2026)
     for m in _TEXT_DMY_MONTH_DATE_RE.finditer(scan_text):
         cleaned = re.sub(r"[.,]", "", m.group(0))
-        tokens = cleaned.split()
+        tokens = [t for t in re.split(r"[\s_]+", cleaned) if t]
         if len(tokens) == 3:
             day_str = re.sub(r"(?:st|nd|rd|th)$", "", tokens[0], flags=re.IGNORECASE)
             month_num = _MONTH_NAME_TO_NUM.get(tokens[1].lower())
@@ -3227,7 +3513,7 @@ def build_sec_dilution_catalyst_workload(
         assert_no_sealed_holdout_evidence(
             rubric_override,
             allow_postwall_live=allow_postwall_live,
-            allow_policy_cutoff_mentions=True,
+            allow_policy_cutoff_mentions=False,
             context="rubric_override",
         )
     static_rubric = (
@@ -3424,6 +3710,7 @@ class CrossFamilyEvalItem:
     eval_framework: Literal["inspect_ai", "dspy_gepa", "skillevaluator"]
     candidate_payload: str
     reference_metrics: str
+    observation_date: date | datetime | str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3459,8 +3746,8 @@ def build_cross_family_eval_dspy_workload(
 
     Pins static eval rubric + ADR invariants into 1h Anthropic / 24h OpenAI cache with
     deterministic sticky X-Session-Id for Inspect AI, DSPy+GEPA, and SkillEvaluator grading.
-    Seals all candidate payloads, reference metrics, and appendix inputs against holdout/post-FIT
-    contamination before caching or envelope emission.
+    Requires a verified `observation_date` per evidence item, allowlists `eval_framework`, and
+    seals all caller-supplied appendix/item fields with zero prose exemptions before caching.
     """
     _validate_strict_bool(
         allow_postwall_live,
@@ -3476,11 +3763,11 @@ def build_cross_family_eval_dspy_workload(
         assert_no_sealed_holdout_evidence(
             adr_invariants_appendix,
             allow_postwall_live=allow_postwall_live,
-            allow_policy_cutoff_mentions=True,
+            allow_policy_cutoff_mentions=False,
             context="adr_invariants_appendix",
         )
 
-    static_rubric = _CROSS_FAMILY_EVAL_RUBRIC_V1
+    static_rubric = f"{TRUSTED_PIT_POLICY_DECLARATION}\n\n{_CROSS_FAMILY_EVAL_RUBRIC_V1}"
     if adr_invariants_appendix.strip():
         static_rubric = (
             f"{static_rubric}\n\nADR INVARIANTS APPENDIX:\n{adr_invariants_appendix.strip()}"
@@ -3491,7 +3778,33 @@ def build_cross_family_eval_dspy_workload(
     openai_items: list[tuple[str, OpenAICachedRequest]] = []
 
     for idx, item in enumerate(eval_items):
+        if not isinstance(item, CrossFamilyEvalItem):
+            raise TypeError(
+                f"eval_items[{idx}] must be CrossFamilyEvalItem, got {type(item).__name__}"
+            )
+        if item.observation_date is None:
+            raise SealedHoldoutViolationError(
+                f"eval_items[{idx}] missing required verified observation_date"
+            )
+        assert_pit_holdout_seal(item.observation_date, allow_postwall_live=allow_postwall_live)
+
         cid = _validate_custom_id(item.item_id)
+        if not isinstance(item.eval_framework, str) or not item.eval_framework.strip():
+            raise ValueError(
+                f"eval_items[{idx}].eval_framework must be one of "
+                f"{sorted(ALLOWED_EVAL_FRAMEWORKS)}, got {item.eval_framework!r}"
+            )
+        assert_no_sealed_holdout_evidence(
+            item.eval_framework,
+            allow_postwall_live=allow_postwall_live,
+            allow_policy_cutoff_mentions=False,
+            context=f"eval_items[{idx}].eval_framework",
+        )
+        if item.eval_framework not in ALLOWED_EVAL_FRAMEWORKS:
+            raise ValueError(
+                f"Unsupported eval_items[{idx}].eval_framework {item.eval_framework!r}; "
+                f"expected one of {sorted(ALLOWED_EVAL_FRAMEWORKS)}"
+            )
         ref_metrics = _validate_non_blank_str(
             item.reference_metrics, name=f"eval_items[{idx}].reference_metrics"
         )
@@ -3501,6 +3814,7 @@ def build_cross_family_eval_dspy_workload(
         assert_no_sealed_holdout_evidence(
             {
                 "item_id": cid,
+                "eval_framework": item.eval_framework,
                 "reference_metrics": ref_metrics,
                 "candidate_payload": cand_payload,
             },
@@ -3514,6 +3828,12 @@ def build_cross_family_eval_dspy_workload(
             f"REFERENCE_METRICS:\n{ref_metrics}\n\n"
             f"CANDIDATE_OUTPUT:\n{cand_payload}\n\n"
             "Grade this candidate strictly per the pinned static rubric and emit JSON only."
+        )
+        assert_no_sealed_holdout_evidence(
+            {"custom_id": cid, "dynamic_prompt": dynamic_prompt},
+            allow_postwall_live=allow_postwall_live,
+            allow_policy_cutoff_mentions=False,
+            context=f"emitted eval_items[{idx}]",
         )
         anth_bundle = build_cached_prefix_blocks(
             model=anthropic_model,
@@ -3588,6 +3908,7 @@ def build_multi_breakpoint_corpus_audit_workload(
     adr_corpus_text: str,
     session_dossier_text: str,
     audit_questions: Sequence[tuple[str, str]],
+    dossier_observation_date: date | datetime | str | None = None,
     anthropic_model: str = "claude-opus-4-5-20251101",
     openai_model: str = "gpt-5",
     anthropic_ttl: Literal["1h", "5m"] = "1h",
@@ -3597,17 +3918,23 @@ def build_multi_breakpoint_corpus_audit_workload(
 ) -> MultiBreakpointAuditWorkloadBundle:
     """Workload 3: Multi-Breakpoint Full-Corpus ADR / Upstream-Release / EOD Post-Mortem Audit.
 
-    - Breakpoint 1 (`system`, ttl='1h'): Static ADR/docs corpus + audit charter.
-    - Breakpoint 2 (`static_messages`, ttl='1h'): Immutable session dossier (releases / EOD report).
+    - Breakpoint 1 (`system`, ttl='1h'): Trusted PIT policy + static ADR/docs corpus + charter.
+    - Breakpoint 2 (`static_messages`, ttl='1h'): Verified-date immutable session dossier.
     - Dynamic tail (`dynamic_messages`, uncached): Multi-angle audit questions sharing the
       exact same 2-breakpoint static prefix hash for maximum batch KV reuse.
-    - Seals ADR corpus, session dossier, and audit questions against holdout/post-FIT leaks.
+    - Requires verified `dossier_observation_date` and seals ALL caller-supplied text with zero
+      prose exemptions against holdout/post-FIT leaks.
     """
     _validate_strict_bool(
         allow_postwall_live,
         name="allow_postwall_live",
         error_cls=SealedHoldoutViolationError,
     )
+    if dossier_observation_date is None:
+        raise SealedHoldoutViolationError(
+            "Workload 3 requires verified dossier_observation_date for session_dossier_text"
+        )
+    assert_pit_holdout_seal(dossier_observation_date, allow_postwall_live=allow_postwall_live)
     if not isinstance(adr_corpus_text, str) or not adr_corpus_text.strip():
         raise PrefixStabilityError("adr_corpus_text must be a non-empty string")
     if not isinstance(session_dossier_text, str) or not session_dossier_text.strip():
@@ -3618,7 +3945,7 @@ def build_multi_breakpoint_corpus_audit_workload(
     assert_no_sealed_holdout_evidence(
         adr_corpus_text,
         allow_postwall_live=allow_postwall_live,
-        allow_policy_cutoff_mentions=True,
+        allow_policy_cutoff_mentions=False,
         context="adr_corpus_text",
     )
     assert_no_sealed_holdout_evidence(
@@ -3629,6 +3956,7 @@ def build_multi_breakpoint_corpus_audit_workload(
     )
 
     bp1_system_text = (
+        f"{TRUSTED_PIT_POLICY_DECLARATION}\n\n"
         f"{_CORPUS_AUDIT_CHARTER_V1}\n\nSTATIC ADR & DOCS CORPUS:\n{adr_corpus_text.strip()}"
     )
     bp2_dossier_text = (
@@ -3648,6 +3976,17 @@ def build_multi_breakpoint_corpus_audit_workload(
             allow_postwall_live=allow_postwall_live,
             allow_policy_cutoff_mentions=False,
             context=f"audit_questions[{q_idx}]",
+        )
+        dynamic_question = (
+            f"AUDIT_ANGLE_ID: {cid}\n"
+            f"QUESTION: {question_text.strip()}\n"
+            "Cite exact ADR IDs and dossier evidence. Emit JSON only."
+        )
+        assert_no_sealed_holdout_evidence(
+            {"custom_id": cid, "dynamic_prompt": dynamic_question},
+            allow_postwall_live=allow_postwall_live,
+            allow_policy_cutoff_mentions=False,
+            context=f"emitted audit_questions[{q_idx}]",
         )
 
         anth_bundle = build_cached_prefix_blocks(
@@ -3669,16 +4008,7 @@ def build_multi_breakpoint_corpus_audit_workload(
                     "cache_breakpoint": True,
                 },
             ],
-            dynamic_messages=[
-                {
-                    "role": "user",
-                    "content": (
-                        f"AUDIT_ANGLE_ID: {cid}\n"
-                        f"QUESTION: {question_text.strip()}\n"
-                        "Cite exact ADR IDs and dossier evidence. Emit JSON only."
-                    ),
-                }
-            ],
+            dynamic_messages=[{"role": "user", "content": dynamic_question}],
             ttl=anthropic_ttl,
             cache_system=True,
             cache_static_messages=True,
@@ -3703,11 +4033,7 @@ def build_multi_breakpoint_corpus_audit_workload(
             model=openai_model,
             static_system_prompt=bp1_system_text,
             static_corpus_messages=[{"role": "user", "content": bp2_dossier_text}],
-            dynamic_user_content=(
-                f"AUDIT_ANGLE_ID: {cid}\n"
-                f"QUESTION: {question_text.strip()}\n"
-                "Cite exact ADR IDs and dossier evidence. Emit JSON only."
-            ),
+            dynamic_user_content=dynamic_question,
             response_format=OPENAI_CORPUS_AUDIT_RESPONSE_FORMAT,
             expected_schema_sha256=OPENAI_CORPUS_AUDIT_SCHEMA_SHA256,
             retention=openai_retention,
@@ -3740,6 +4066,7 @@ def build_multi_breakpoint_corpus_audit_workload(
 
 __all__ = [
     "ALLOWED_ANTHROPIC_TTLS",
+    "ALLOWED_EVAL_FRAMEWORKS",
     "ALLOWED_OPENAI_RETENTIONS",
     "ANTHROPIC_API_VERSION",
     "AnthropicBatchItem",
@@ -3751,6 +4078,7 @@ __all__ = [
     "DEFAULT_ANTHROPIC_PRICING_BY_MODEL",
     "DEFAULT_ANTHROPIC_PRICING_BY_PREFIX",
     "DEFAULT_ANTHROPIC_TTL",
+    "DEFAULT_BIFROST_BASE",
     "DEFAULT_CACHE_READ_RATIO_ALERT_THRESHOLD",
     "DEFAULT_OMNIROUTE_BASE",
     "DEFAULT_OPENAI_24H_MODEL_PREFIXES",
@@ -3791,6 +4119,7 @@ __all__ = [
     "SecCatalystWorkloadBundle",
     "SecFilingDigest",
     "SealedHoldoutViolationError",
+    "TRUSTED_PIT_POLICY_DECLARATION",
     "ValidatedEndpoint",
     "anonymize_pit_text",
     "assert_no_sealed_holdout_evidence",
@@ -3810,6 +4139,7 @@ __all__ = [
     "derive_issuer_alias",
     "derive_sticky_session_id",
     "estimate_token_count",
+    "estimate_token_upper_bound",
     "make_anthropic_cache_control",
     "min_cacheable_tokens_for_model",
     "parse_pit_filing_date",

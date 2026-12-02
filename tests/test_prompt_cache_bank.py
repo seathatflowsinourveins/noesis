@@ -348,6 +348,24 @@ def test_endpoint_allowlist_fail_closed() -> None:
         ).is_omniroute_loopback
         is True
     )
+    assert (
+        validate_provider_endpoint_url(
+            "http://127.0.0.1:8080/v1", provider="omniroute"
+        ).is_omniroute_loopback
+        is True
+    )
+    assert (
+        validate_provider_endpoint_url(
+            "http://localhost:8080", provider="anthropic"
+        ).is_omniroute_loopback
+        is True
+    )
+    assert (
+        validate_provider_endpoint_url(
+            "http://127.0.0.1:8080/v1", provider="openai"
+        ).is_omniroute_loopback
+        is True
+    )
     assert validate_provider_endpoint_url("https://api.openai.com", provider="openai").port == 443
 
     bad_urls: list[tuple[str, Any]] = [
@@ -361,8 +379,9 @@ def test_endpoint_allowlist_fail_closed() -> None:
         ("http://127.0.0.1:7496", "openai"),  # forbidden live broker port
         ("http://127.0.0.1:8796", "omniroute"),  # forbidden live broker port
         ("http://127.0.0.1:8798", "omniroute"),  # forbidden live broker port
-        ("http://127.0.0.1:8080", "omniroute"),  # non-20128 loopback port
+        ("http://127.0.0.1:9999", "omniroute"),  # unapproved loopback port
         ("https://127.0.0.1:20128", "omniroute"),  # wrong loopback scheme
+        ("https://127.0.0.1:8080", "omniroute"),  # wrong loopback scheme
         ("file:///etc/passwd", "anthropic"),  # non-HTTP scheme
         ("https://api.openai.com?foo=bar", "openai"),  # query injection
     ]
@@ -749,12 +768,14 @@ def test_all_three_sota_workloads_offline_ready() -> None:
                 eval_framework="dspy_gepa",
                 candidate_payload="Keep 1000 RPM scarcity and immutable risk.py.",
                 reference_metrics="mean_bps=18.5 dsr=0.97 pbo=0.14",
+                observation_date="2026-10-01",
             ),
             CrossFamilyEvalItem(
                 item_id="eval_inspect_02",
                 eval_framework="inspect_ai",
                 candidate_payload="Verified 7/7 safety invariants.",
                 reference_metrics="inspect_accuracy=1.0",
+                observation_date="2026-10-01",
             ),
         ],
         adr_invariants_appendix="ADR-0018 prompt caching active; ADR-0041 1,000 RPM scarcity.",
@@ -774,6 +795,7 @@ def test_all_three_sota_workloads_offline_ready() -> None:
         session_dossier_text=(
             "EOD Post-Mortem: paper_only=True, live_execution_enabled=False, profit_factor=1.42."
         ),
+        dossier_observation_date="2026-10-01",
         audit_questions=[
             ("angle_safety", "Verify zero hot-path LLM contamination and immutable risk.py."),
             (
@@ -819,9 +841,8 @@ def test_eval_wiring_dspy_and_catalyst_research_and_hot_path_isolation() -> None
     assert meta_1["has_cached_prefix"] is True
     assert meta_1["prefix_sha256"] == meta_2["prefix_sha256"]
     assert meta_1["sticky_session_id"] == meta_2["sticky_session_id"]
-    extra_headers = lm_cached_1.kwargs.get("extra_headers")
-    assert isinstance(extra_headers, dict)
-    assert extra_headers["X-Session-Id"] == meta_1["sticky_session_id"]
+    assert meta_1["sticky_headers"] == {"X-Session-Id": meta_1["sticky_session_id"]}
+    assert "extra_headers" not in lm_cached_1.kwargs
     assert meta_1["cached_system_blocks"][-1]["cache_control"] == {
         "type": "ephemeral",
         "ttl": "1h",
@@ -1059,10 +1080,11 @@ def test_p0_2_holdout_evidence_sealed_before_anonymization_and_opaque_ids() -> N
                         eval_framework="dspy_gepa",
                         candidate_payload="Keep immutable risk.py.",
                         reference_metrics=f"session={bad_date} mean_bps=12.4",
+                        observation_date="2026-10-01",
                     )
                 ]
             )
-    # Policy cutoff mention in ADR appendix passes, actual observation fails
+    # Clean Workload 2 passes with verified observation_date and system-generated trusted policy
     ok_w2 = build_cross_family_eval_dspy_workload(
         [
             CrossFamilyEvalItem(
@@ -1070,20 +1092,21 @@ def test_p0_2_holdout_evidence_sealed_before_anonymization_and_opaque_ids() -> N
                 eval_framework="dspy_gepa",
                 candidate_payload="Keep immutable risk.py and 1,000 RPM scarcity.",
                 reference_metrics="mean_bps=12.4 dsr=0.97",
+                observation_date="2026-10-01",
             )
         ],
-        adr_invariants_appendix=(
-            "Policy: pre-wall PIT <= 2026-10-15, FIT <= 2026-10-01, holdout 2026-10-02..2026-10-15."
-        ),
+        adr_invariants_appendix="ADR-0018 prompt cache stability and FIT discipline.",
     )
     assert len(ok_w2.anthropic_batch_requests) == 1
+    assert "TRUSTED PIT/HOLDOUT POLICY DECLARATION" in ok_w2.static_rubric_text
 
     # 5. Workload 3: EOD session dossier with Oct 8 or Oct 16 observation rejected
     for bad_date in ("2026-10-08", "2026-10-16"):
         with pytest.raises(SealedHoldoutViolationError):
             build_multi_breakpoint_corpus_audit_workload(
-                adr_corpus_text="ADR-0018 policy <= 2026-10-15. " + _STATIC_OPUS_HAIKU45_PREFIX,
+                adr_corpus_text="ADR-0018 corpus summary. " + _STATIC_OPUS_HAIKU45_PREFIX,
                 session_dossier_text=f"EOD summary for {bad_date}: profit_factor=1.5",
+                dossier_observation_date="2026-10-01",
                 audit_questions=[("q1", "Check invariants.")],
             )
 
@@ -1660,16 +1683,15 @@ def test_p1_12_preflight_budget_cold_write_and_no_openai_double_count() -> None:
     assert called == 2
 
 
-def test_p1_13_dspy_35_native_request_prefix_injection_and_capture(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_p1_13_dspy_35_native_request_prefix_injection_and_capture() -> None:
     """P1-13: Configured DSPy static system prefix + provider-appropriate CacheConfig actually
-    enter DSPy 3.5.0 native inference requests while preserving caller system instructions."""
+    enter DSPy 3.5.0 native inference requests while preserving caller system instructions and
+    binding sticky X-Session-Id without LiteLLM compatibility fallback."""
     from dspy.adapters import Prompt
     from dspy.clients.requests import build_request
-    from dspy.lm15 import Message, Response, TextPart, Usage
+    from dspy.lm15 import Message
 
-    # 1. OpenAI/OmniRoute model with cached_system_prefix
+    # 1. OpenAI/loopback model with cached_system_prefix
     lm_oai = build_omniroute_dspy_lm(
         model="openai/gpt-5-mini",
         cached_system_prefix=_STATIC_SONNET_PREFIX,
@@ -1682,9 +1704,8 @@ def test_p1_13_dspy_35_native_request_prefix_injection_and_capture(
     assert req_plain.config.cache.prefix == "stable"
     assert req_plain.config.cache.retention == "long"
     assert req_plain.config.cache.key is not None
-    oai_extra_headers = lm_oai.kwargs.get("extra_headers")
-    assert isinstance(oai_extra_headers, dict)
-    assert oai_extra_headers["X-Session-Id"] == meta_oai["sticky_session_id"]
+    assert meta_oai["sticky_headers"] == {"X-Session-Id": meta_oai["sticky_session_id"]}
+    assert "extra_headers" not in lm_oai.kwargs
 
     # Caller system instructions MUST be preserved after the cached prefix
     req_with_sys = build_request(
@@ -1705,31 +1726,7 @@ def test_p1_13_dspy_35_native_request_prefix_injection_and_capture(
     assert req_anth.config.cache is not None
     assert req_anth.config.cache.retention == "long"
     assert req_anth.config.cache.key is None
-
-    # 3. Request-capture mock executing through dspy.LM.__call__ (live inference path)
-    captured_requests: list[tuple[Any, Mapping[str, str]]] = []
-
-    def _mock_execute(lm_obj: Any, call: Any) -> Any:
-        from dspy.clients.call_result import CallResult
-
-        captured_requests.append((call.request, dict(lm_obj.kwargs.get("extra_headers") or {})))
-        resp = Response(
-            id="resp_mock_1",
-            model=lm_obj.model,
-            message=Message(role="assistant", parts=(TextPart(text="ok"),)),
-            finish_reason="stop",
-            usage=Usage(input_tokens=10, output_tokens=2),
-        )
-        return CallResult.native(resp)
-
-    monkeypatch.setattr("dspy.clients.execution.execute", _mock_execute)
-    outputs = lm_oai("Run reflection check.", cache=False)
-    assert outputs == ["ok"]
-    assert len(captured_requests) == 1
-    sent_req, sent_headers = captured_requests[0]
-    assert sent_req.system == _STATIC_SONNET_PREFIX
-    assert sent_req.config.cache is not None
-    assert sent_headers["X-Session-Id"] == meta_oai["sticky_session_id"]
+    assert "extra_headers" not in lm_anth.kwargs
 
 
 def test_p1_14_per_model_min_cacheable_token_floors_and_breakpoint_slicing() -> None:
@@ -1802,3 +1799,582 @@ def test_p2_1_malformed_sec_mapping_strict_validation() -> None:
     for mutated, expected_exc in bad_mutations:
         with pytest.raises(expected_exc):
             build_cached_sec_catalyst_rubric_batch([mutated])
+
+
+# ===========================================================================
+# Round 3 Final Closure Regression Tests (1 P0 + 5 P1 + 2 P2 + Bifrost :8080)
+# ===========================================================================
+
+
+def test_r3_p0_holdout_underscores_prose_obs_dates_and_framework_allowlist() -> None:
+    """R3 P0: Reject underscore/compact holdout IDs, reject holdout range prose in caller inputs
+    (no prose erasure), require verified observation dates per evidence record, and allowlist
+    eval_framework."""
+    from evals.prompt_cache_bank import TRUSTED_PIT_POLICY_DECLARATION
+
+    # 1. Underscore & compact date-bearing holdout identifiers MUST fail across all 3 presets
+    for leak_token in (
+        "EOD_2026-10-08_FINAL realized return +17%",
+        "EOD_2026_10_08_FINAL realized return +17%",
+        "report_20261008_v2 realized return +17%",
+        "EOD_Oct_8_2026 realized return +17%",
+    ):
+        with pytest.raises(SealedHoldoutViolationError):
+            build_sec_dilution_catalyst_workload(
+                [
+                    SecFilingDigest(
+                        filing_id="sec_clean_01",
+                        ticker="ACME",
+                        form_type="8-K",
+                        filing_date="2026-10-01",
+                        excerpt_text=leak_token,
+                    )
+                ]
+            )
+        with pytest.raises(SealedHoldoutViolationError):
+            build_cross_family_eval_dspy_workload(
+                [
+                    CrossFamilyEvalItem(
+                        item_id="eval_clean_01",
+                        eval_framework="dspy_gepa",
+                        candidate_payload="Keep immutable risk.py.",
+                        reference_metrics=leak_token,
+                        observation_date="2026-10-01",
+                    )
+                ]
+            )
+        with pytest.raises(SealedHoldoutViolationError):
+            build_multi_breakpoint_corpus_audit_workload(
+                adr_corpus_text=_STATIC_OPUS_HAIKU45_PREFIX,
+                session_dossier_text=leak_token,
+                dossier_observation_date="2026-10-01",
+                audit_questions=[("q_clean", "Audit invariants.")],
+            )
+
+    # Date-bearing filing_id / item_id with holdout date MUST also fail
+    with pytest.raises(SealedHoldoutViolationError):
+        build_sec_dilution_catalyst_workload(
+            [
+                SecFilingDigest(
+                    filing_id="EOD_2026-10-08_FINAL",
+                    ticker="ACME",
+                    form_type="8-K",
+                    filing_date="2026-10-01",
+                    excerpt_text="Clean excerpt text.",
+                )
+            ]
+        )
+
+    # 2. Non-policy prose containing holdout range MUST fail across rubric/appendix/ADR corpus
+    holdout_prose = "Realized holdout return over 2026-10-02..2026-10-15 was +14%."
+    spoofed_policy = "Policy: holdout 2026-10-02..2026-10-15 realized +14%."
+    for prose in (holdout_prose, spoofed_policy):
+        with pytest.raises(SealedHoldoutViolationError):
+            build_sec_dilution_catalyst_workload(
+                [
+                    SecFilingDigest(
+                        filing_id="sec_clean_02",
+                        ticker="ACME",
+                        form_type="8-K",
+                        filing_date="2026-10-01",
+                        excerpt_text="Clean pre-wall disclosure.",
+                    )
+                ],
+                rubric_override=f"{_STATIC_SONNET_PREFIX}\n{prose}",
+            )
+        with pytest.raises(SealedHoldoutViolationError):
+            build_cross_family_eval_dspy_workload(
+                [
+                    CrossFamilyEvalItem(
+                        item_id="eval_clean_02",
+                        eval_framework="dspy_gepa",
+                        candidate_payload="Keep immutable risk.py.",
+                        reference_metrics="mean_bps=12.4",
+                        observation_date="2026-10-01",
+                    )
+                ],
+                adr_invariants_appendix=prose,
+            )
+        with pytest.raises(SealedHoldoutViolationError):
+            build_multi_breakpoint_corpus_audit_workload(
+                adr_corpus_text=f"{_STATIC_OPUS_HAIKU45_PREFIX}\n{prose}",
+                session_dossier_text="Clean EOD dossier.",
+                dossier_observation_date="2026-10-01",
+                audit_questions=[("q1", "Verify invariants.")],
+            )
+
+    # 3. Missing or holdout observation_date MUST fail closed on Workloads 2 and 3
+    with pytest.raises(SealedHoldoutViolationError, match="observation_date"):
+        build_cross_family_eval_dspy_workload(
+            [
+                CrossFamilyEvalItem(
+                    item_id="eval_no_date",
+                    eval_framework="dspy_gepa",
+                    candidate_payload="Keep immutable risk.py.",
+                    reference_metrics="mean_bps=12.4",
+                )
+            ]
+        )
+    with pytest.raises(SealedHoldoutViolationError):
+        build_cross_family_eval_dspy_workload(
+            [
+                CrossFamilyEvalItem(
+                    item_id="eval_bad_date",
+                    eval_framework="dspy_gepa",
+                    candidate_payload="Keep immutable risk.py.",
+                    reference_metrics="mean_bps=12.4",
+                    observation_date="2026-10-08",
+                )
+            ]
+        )
+    with pytest.raises(SealedHoldoutViolationError, match="dossier_observation_date"):
+        build_multi_breakpoint_corpus_audit_workload(
+            adr_corpus_text=_STATIC_OPUS_HAIKU45_PREFIX,
+            session_dossier_text="Clean EOD dossier.",
+            audit_questions=[("q1", "Verify invariants.")],
+        )
+
+    # 4. Unallowlisted eval_framework MUST fail closed (and holdout-bearing raises sealed error)
+    with pytest.raises(ValueError, match="eval_framework"):
+        build_cross_family_eval_dspy_workload(
+            [
+                CrossFamilyEvalItem(
+                    item_id="eval_bad_fw",
+                    eval_framework=cast(Any, "arbitrary_runner"),
+                    candidate_payload="Keep immutable risk.py.",
+                    reference_metrics="mean_bps=12.4",
+                    observation_date="2026-10-01",
+                )
+            ]
+        )
+    with pytest.raises(SealedHoldoutViolationError):
+        build_cross_family_eval_dspy_workload(
+            [
+                CrossFamilyEvalItem(
+                    item_id="eval_leak_fw",
+                    eval_framework=cast(Any, "runner_2026-10-08"),
+                    candidate_payload="Keep immutable risk.py.",
+                    reference_metrics="mean_bps=12.4",
+                    observation_date="2026-10-01",
+                )
+            ]
+        )
+
+    # Trusted system policy header is cleanly separated from observed evidence
+    assert "TRUSTED PIT/HOLDOUT POLICY DECLARATION" in TRUSTED_PIT_POLICY_DECLARATION
+
+
+def test_r3_p1_1_dspy_35_unmodified_loopback_http_both_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 P1-1: Unmodified DSPy 3.5.0 execution over a real private loopback HTTP responder
+    succeeds for BOTH openai/gpt-5-mini and anthropic/claude-sonnet-4-5-20250929 with sticky
+    X-Session-Id header and cached static system prefix arriving intact on the wire."""
+    import http.server
+    import threading
+
+    import evals.prompt_cache_bank as pcb
+
+    captured: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+
+    class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            captured.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+            if self.path.endswith("/messages"):
+                resp_payload: dict[str, Any] = {
+                    "id": "msg_r3_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": body.get("model", "claude-sonnet-4-5-20250929"),
+                    "content": [{"type": "text", "text": "anthropic-loopback-ok"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 16, "output_tokens": 4},
+                }
+            else:
+                resp_payload = {
+                    "id": "resp_r3_1",
+                    "object": "response",
+                    "status": "completed",
+                    "model": body.get("model", "gpt-5-mini"),
+                    "output": [
+                        {
+                            "id": "msg_r3_oai_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": "openai-loopback-ok"}],
+                        }
+                    ],
+                    "usage": {"input_tokens": 16, "output_tokens": 4, "total_tokens": 20},
+                }
+            raw = json.dumps(resp_payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _LoopbackHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Allowlist ONLY this ephemeral local test port; DSPy execution itself is 100% unmodified.
+        monkeypatch.setattr(
+            pcb,
+            "_ALLOWED_OMNIROUTE_TARGETS",
+            pcb._ALLOWED_OMNIROUTE_TARGETS | {("http", "127.0.0.1", port)},
+        )
+        api_base = f"http://127.0.0.1:{port}/v1"
+
+        lm_oai = build_omniroute_dspy_lm(
+            model="openai/gpt-5-mini",
+            api_base=api_base,
+            api_key="test-ephemeral-key",
+            cached_system_prefix="Policy",
+            session_id="unit-session",
+        )
+        out_oai = lm_oai("Review.", cache=False)
+        assert out_oai == ["openai-loopback-ok"]
+
+        lm_anth = build_omniroute_dspy_lm(
+            model="anthropic/claude-sonnet-4-5-20250929",
+            api_base=api_base,
+            api_key="test-ephemeral-key",
+            cached_system_prefix="Policy",
+            session_id="unit-session",
+            cache_ttl="1h",
+        )
+        out_anth = lm_anth("Review.", cache=False)
+        assert out_anth == ["anthropic-loopback-ok"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert len(captured) == 2
+    oai_path, oai_headers, oai_body = captured[0]
+    assert oai_path == "/v1/responses"
+    assert oai_headers.get("x-session-id") == "unit-session"
+    assert oai_body.get("prompt_cache_retention") == "24h"
+    assert str(oai_body.get("prompt_cache_key", "")).startswith("tier0-oai-")
+    assert "Policy" in json.dumps(oai_body)
+
+    anth_path, anth_headers, anth_body = captured[1]
+    assert anth_path == "/v1/messages"
+    assert anth_headers.get("x-session-id") == "unit-session"
+    assert anth_body["system"][0]["text"] == "Policy"
+    assert anth_body["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+
+
+def test_r3_p1_2_budget_upper_bound_and_full_input_token_counter() -> None:
+    """R3 P1-2: Default budget preflight uses strict UTF-8 byte upper bound so adversarial tails
+    like `'1+2-' * 1500` (6,000 tokens) cannot bypass daily caps, and explicit caller counters
+    carry through to the complete Anthropic input including dynamic tail."""
+    called = 0
+
+    def _mock_transport(
+        method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float
+    ) -> HttpResponse:
+        nonlocal called
+        del method, url, headers, body, timeout
+        called += 1
+        return HttpResponse(status=200, body=b'{"id":"ok"}', headers={})
+
+    # Exact Codex R2 reproducer: gpt-5-mini ($0.25/1M in), tail = "1+2-" * 1500
+    # (6,000 tokens = $0.0015). Cap = $0.001 MUST reject BEFORE transport is invoked!
+    oai_req = build_openai_cached_request(
+        model="gpt-5-mini",
+        static_system_prompt="Policy",
+        dynamic_user_content="1+2-" * 1500,
+        response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        max_completion_tokens=1,
+        enforce_min_tokens=False,
+    )
+    with pytest.raises(DailyBudgetExceededError):
+        send_openai_cached_request(
+            oai_req,
+            api_key="test-key",
+            daily_budget_usd=Decimal("0.001"),
+            http_transport=_mock_transport,
+        )
+    assert called == 0
+
+    # Anthropic path: supplied token_counter MUST also govern dynamic_messages tail
+    anth_bundle = build_cached_prefix_blocks(
+        model="claude-sonnet-4-5-20250929",
+        system_blocks=["static"],
+        dynamic_messages=[{"role": "user", "content": "tail"}],
+        ttl="1h",
+        enforce_min_tokens=False,
+        token_counter=lambda payload: 2000 if "tail" in payload else 100,
+    )
+    assert anth_bundle.estimated_dynamic_tokens == 2000
+    # 100 * 2.0 * $3/1M ($0.0006) + 2000 * $3/1M ($0.006) = $0.0066 > $0.002 cap
+    with pytest.raises(DailyBudgetExceededError):
+        send_anthropic_message(
+            anth_bundle,
+            max_tokens=1,
+            api_key="test-key",
+            daily_budget_usd=Decimal("0.002"),
+            http_transport=_mock_transport,
+        )
+    assert called == 0
+
+
+def test_r3_p1_3_long_context_above_272k_pricing_preflight_and_telemetry() -> None:
+    """R3 P1-3: Apply LiteLLM 1.111.1 >272k long-context pricing ($10/$45 on gpt-5.5, $5/$22.50
+    on gpt-5.4, including cache and batch tiers) in BOTH preflight AND telemetry, and fail closed
+    above max_input_tokens."""
+    # Telemetry: gpt-5.5 with 300,000 uncached input + 100 output -> $3.0045 (NOT $1.5030!)
+    tel_55 = compute_prompt_cache_telemetry(
+        {"prompt_tokens": 300_000, "completion_tokens": 100},
+        provider="openai",
+        model="gpt-5.5",
+        is_batch=False,
+        cache_ttl="24h",
+        is_warmup=True,
+    )
+    assert tel_55.estimated_input_cost_usd == Decimal("3.0000")
+    assert tel_55.estimated_output_cost_usd == Decimal("0.0045")
+    assert tel_55.estimated_total_cost_usd == Decimal("3.0045")
+
+    # Batch tier above 272k (0.50x) -> $1.50225
+    tel_55_batch = compute_prompt_cache_telemetry(
+        {"prompt_tokens": 300_000, "completion_tokens": 100},
+        provider="openai",
+        model="gpt-5.5",
+        is_batch=True,
+        cache_ttl="24h",
+        is_warmup=True,
+    )
+    assert tel_55_batch.estimated_total_cost_usd == Decimal("1.50225")
+
+    # Cached read tier above 272k on gpt-5.5:
+    # 250k cached @ $1/1M ($0.25) + 50k uncached @ $10/1M ($0.50) = $0.75
+    tel_55_cached = compute_prompt_cache_telemetry(
+        {
+            "prompt_tokens": 300_000,
+            "prompt_tokens_details": {"cached_tokens": 250_000},
+            "completion_tokens": 0,
+        },
+        provider="openai",
+        model="gpt-5.5",
+        is_batch=False,
+        cache_ttl="24h",
+    )
+    assert tel_55_cached.estimated_input_cost_usd == Decimal("0.75")
+
+    # gpt-5.4 above 272k: $5/1M in + $22.50/1M out -> 300k*$5/1M + 100*$22.50/1M = $1.50225
+    tel_54 = compute_prompt_cache_telemetry(
+        {"prompt_tokens": 300_000, "completion_tokens": 100},
+        provider="openai",
+        model="gpt-5.4",
+        is_batch=False,
+        cache_ttl="24h",
+        is_warmup=True,
+    )
+    assert tel_54.estimated_total_cost_usd == Decimal("1.50225")
+
+    # Preflight: matching gpt-5.5 300,000-token request under $2 cap MUST fail closed (0 HTTP calls)
+    called = 0
+
+    def _mock_transport(
+        method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float
+    ) -> HttpResponse:
+        nonlocal called
+        del method, url, headers, body, timeout
+        called += 1
+        return HttpResponse(status=200, body=b'{"id":"ok"}', headers={})
+
+    req_55_long = build_openai_cached_request(
+        model="gpt-5.5",
+        static_system_prompt="Policy",
+        dynamic_user_content="Query",
+        response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        max_completion_tokens=100,
+        enforce_min_tokens=False,
+        token_counter=lambda text: 299_000 if "Policy" in text else 1_000,
+    )
+    with pytest.raises(DailyBudgetExceededError):
+        send_openai_cached_request(
+            req_55_long,
+            api_key="test-key",
+            daily_budget_usd=Decimal("2.00"),
+            http_transport=_mock_transport,
+        )
+    assert called == 0
+
+    # Context lengths exceeding max_input_tokens MUST fail closed
+    with pytest.raises(ValueError, match="max_input_tokens"):
+        compute_prompt_cache_telemetry(
+            {"prompt_tokens": 1_100_000, "completion_tokens": 10},
+            provider="openai",
+            model="gpt-5.5",
+            cache_ttl="24h",
+        )
+    with pytest.raises(ValueError, match="max_input_tokens"):
+        compute_prompt_cache_telemetry(
+            {"prompt_tokens": 300_000, "completion_tokens": 10},
+            provider="openai",
+            model="gpt-5-mini",
+            cache_ttl="24h",
+        )
+
+
+def test_r3_p1_4_gpt55_pro_excluded_and_all_admitted_models_aligned() -> None:
+    """R3 P1-4: gpt-5.5-pro / gpt-5.5-pro-2026-04-23 are excluded from mandatory-schema builders,
+    and every admitted OpenAI capability model has an exact pinned pricing entry."""
+    from evals.prompt_cache_bank import DEFAULT_OPENAI_PRICING_BY_MODEL, OPENAI_MODEL_CAPABILITIES
+
+    for pro_id in ("gpt-5.5-pro", "gpt-5.5-pro-2026-04-23"):
+        assert pro_id not in OPENAI_MODEL_CAPABILITIES
+        assert supports_openai_24h_retention(pro_id) is False
+        with pytest.raises(PrefixStabilityError, match="Unsupported or unverified OpenAI model"):
+            build_openai_cached_request(
+                model=pro_id,
+                static_system_prompt=_STATIC_SONNET_PREFIX,
+                dynamic_user_content="Check filing.",
+                response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+                expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+            )
+        with pytest.raises(ValueError, match="Unknown model pricing"):
+            resolve_model_pricing("openai", pro_id)
+
+    # Every admitted capability model MUST have an exact pinned pricing profile
+    assert set(OPENAI_MODEL_CAPABILITIES.keys()) == set(DEFAULT_OPENAI_PRICING_BY_MODEL.keys())
+
+
+def test_r3_p1_5_sanitized_exception_chain_cause_and_context_both_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 P1-5: Sanitized URL parser, port parser, allowlist, and transport errors MUST be raised
+    outside every except scope so BOTH __cause__ and __context__ are None."""
+    import urllib.error
+    import urllib.parse
+
+    # 1. urlparse raising diagnostic containing synthetic marker -> __cause__ AND __context__ None
+    def _exploding_urlparse(url: str) -> Any:
+        del url
+        raise ValueError("SYNTHETIC_URLPARSE_SECRET_MARKER")
+
+    monkeypatch.setattr(urllib.parse, "urlparse", _exploding_urlparse)
+    with pytest.raises(EndpointAllowlistError, match="ERR_MALFORMED_URL") as parse_exc:
+        validate_provider_endpoint_url("https://api.openai.com", provider="openai")
+    assert "SYNTHETIC_URLPARSE_SECRET_MARKER" not in str(parse_exc.value)
+    assert parse_exc.value.__cause__ is None
+    assert parse_exc.value.__context__ is None
+
+    with pytest.raises(EndpointAllowlistError, match="ERR_MALFORMED_URL") as raw_parse_exc:
+        urllib_http_transport("POST", "https://api.openai.com/v1/chat/completions", {}, b"{}", 5.0)
+    assert "SYNTHETIC_URLPARSE_SECRET_MARKER" not in str(raw_parse_exc.value)
+    assert raw_parse_exc.value.__cause__ is None
+    assert raw_parse_exc.value.__context__ is None
+    monkeypatch.undo()
+
+    # 2. Invalid port -> __cause__ AND __context__ None
+    with pytest.raises(EndpointAllowlistError, match="ERR_INVALID_PORT") as port_exc:
+        validate_provider_endpoint_url("https://api.openai.com:notaport", provider="openai")
+    assert port_exc.value.__cause__ is None
+    assert port_exc.value.__context__ is None
+
+    # 3. Raw urllib_http_transport opener failure -> __cause__ AND __context__ None
+    class _SecretFailingOpener:
+        def open(self, req: Any, timeout: float = 5.0) -> Any:
+            del req, timeout
+            raise urllib.error.URLError("Bearer SYNTHETIC_OPENER_SECRET_MARKER")
+
+    monkeypatch.setattr(
+        "evals.prompt_cache_bank._build_strict_no_redirect_opener",
+        lambda: _SecretFailingOpener(),
+    )
+    with pytest.raises(RuntimeError, match="HTTP transport error") as rt_exc:
+        urllib_http_transport("POST", "https://api.openai.com/v1/chat/completions", {}, b"{}", 5.0)
+    assert "SYNTHETIC_OPENER_SECRET_MARKER" not in str(rt_exc.value)
+    assert rt_exc.value.__cause__ is None
+    assert rt_exc.value.__context__ is None
+
+
+def test_r3_p2_1_explicit_null_sec_items_rejected() -> None:
+    """R3 P2-1: Explicit items=None in SEC mapping fails closed while absent items passes."""
+    base_row: dict[str, Any] = {
+        "filing_id": "sec_null_items_01",
+        "ticker": "ACME",
+        "form_type": "8-K",
+        "filing_date": "2026-09-10",
+        "excerpt_text": "Clean pre-wall 8-K disclosure.",
+    }
+    # Absent 'items' key is valid
+    ok_bundle = build_cached_sec_catalyst_rubric_batch([base_row])
+    assert len(ok_bundle.openai_batch_requests) == 1
+
+    # Explicit 'items': None MUST fail closed
+    with pytest.raises(TypeError, match="items"):
+        build_cached_sec_catalyst_rubric_batch([{**base_row, "items": None}])
+
+
+def test_r3_p2_2_dspy_structured_textpart_tuple_preserved() -> None:
+    """R3 P2-2: Structured Prompt(system=(TextPart(...),)) preserves native TextPart tuple without
+    flattening to Python repr syntax."""
+    from dspy.adapters import Prompt
+    from dspy.clients.requests import build_request
+    from dspy.lm15 import Message, TextPart
+
+    lm = build_omniroute_dspy_lm(
+        model="openai/gpt-5-mini",
+        cached_system_prefix="Policy",
+        session_id="unit-session",
+    )
+    prompt = Prompt(
+        system=(TextPart(text="Caller rubric."),),
+        messages=(Message.user("Review."),),
+    )
+    req = build_request(lm, prompt)
+    assert isinstance(req.system, tuple)
+    assert len(req.system) == 2
+    assert isinstance(req.system[0], TextPart) and req.system[0].text == "Policy"
+    assert isinstance(req.system[1], TextPart) and req.system[1].text == "Caller rubric."
+    assert "TextPart(" not in "".join(p.text for p in req.system if isinstance(p, TextPart))
+
+    # Idempotent if already prefixed
+    req_idem = build_request(
+        lm,
+        Prompt(system=req.system, messages=(Message.user("Review."),)),
+    )
+    assert req_idem.system == req.system
+
+
+def test_r3_bifrost_8080_loopback_gateway_alignment() -> None:
+    """R3 Gateway Alignment: Optional loopback Bifrost :8080 is accepted alongside :20128 and
+    direct vendor endpoints while preserving all existing exported symbol names."""
+    from evals.prompt_cache_bank import DEFAULT_BIFROST_BASE, DEFAULT_OMNIROUTE_BASE
+
+    assert DEFAULT_BIFROST_BASE == "http://127.0.0.1:8080"
+    assert DEFAULT_OMNIROUTE_BASE == "http://127.0.0.1:20128"
+    for url in (
+        "http://127.0.0.1:8080",
+        "http://127.0.0.1:8080/v1",
+        "http://localhost:8080",
+        "http://localhost:8080/v1",
+    ):
+        for prov in ("omniroute", "anthropic", "openai"):
+            ep = validate_provider_endpoint_url(url, provider=cast(Any, prov))
+            assert ep.port == 8080
+            assert ep.is_omniroute_loopback is True
+
+    # DSPy LM accepts Bifrost :8080 loopback gateway natively
+    lm_bifrost = build_omniroute_dspy_lm(
+        model="openai/gpt-5-mini",
+        api_base="http://127.0.0.1:8080/v1",
+        cached_system_prefix="Policy",
+        session_id="bifrost-session",
+    )
+    meta = get_dspy_lm_cache_metadata(lm_bifrost)
+    assert meta["sticky_session_id"] == "bifrost-session"
+    assert meta["has_cached_prefix"] is True
