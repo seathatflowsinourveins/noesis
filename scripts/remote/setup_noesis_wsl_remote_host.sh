@@ -267,6 +267,7 @@ MANAGED_PORTAL_PORTS = {
     "3000",
     "3001",
     "4213",
+    "4214",
     "5000",
     "6900",
     "7575",
@@ -613,7 +614,7 @@ mode, db_path, profile_dir, expected_ws, target_perm = sys.argv[1:6]
 ALLOWED_MODES = {"ask", "auto", "full-access"}
 EXPECTED_PROFILE_ID = "local-default"
 MAX_SAFE_INT = (1 << 53) - 1
-if mode not in {"precheck", "online_precheck", "readback"}:
+if mode not in {"precheck", "online_precheck", "readback", "export_overrides"}:
     print("FAIL-CLOSED: invalid profile DB check mode", file=sys.stderr)
     sys.exit(2)
 REGISTERED_AGENTS = frozenset({
@@ -802,25 +803,89 @@ def _reject_non_finite_const(_token: str) -> object:
     raise ValueError("non_finite_json_constant")
 
 
-def strict_json_loads(raw_text: str) -> object:
-    parsed = json.loads(raw_text, parse_constant=_reject_non_finite_const)
-    stack: list[object] = [parsed]
+def _parse_finite_int(token: str) -> int:
+    if len(token.lstrip("-")) > 400:
+        raise ValueError("non_finite_json_number")
+    val = int(token)
+    try:
+        as_float = float(val)
+    except OverflowError as exc:
+        raise ValueError("non_finite_json_number") from exc
+    if not math.isfinite(as_float):
+        raise ValueError("non_finite_json_number")
+    return val
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError("non_finite_json_number")
+    return val
+
+
+def _assert_finite_json_tree(obj: object) -> None:
+    stack: list[object] = [obj]
     while stack:
         cur = stack.pop()
-        if isinstance(cur, float):
-            if not math.isfinite(cur):
+        if isinstance(cur, bool):
+            continue
+        if isinstance(cur, (int, float)):
+            try:
+                as_float = float(cur)
+            except OverflowError as exc:
+                raise ValueError("non_finite_json_number") from exc
+            if not math.isfinite(as_float):
                 raise ValueError("non_finite_json_number")
         elif isinstance(cur, dict):
             stack.extend(cur.values())
         elif isinstance(cur, list):
             stack.extend(cur)
+
+
+def strict_json_loads(raw_text: str) -> object:
+    parsed = json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_const,
+        parse_int=_parse_finite_int,
+        parse_float=_parse_finite_float,
+    )
+    _assert_finite_json_tree(parsed)
     return parsed
+
+
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        balanced = True
+        in_quote: str | None = None
+        for idx, ch in enumerate(s):
+            if in_quote is not None:
+                if ch == in_quote:
+                    in_quote = None
+                continue
+            if ch in ("'", '"'):
+                in_quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx != len(s) - 1:
+                    balanced = False
+                    break
+        if not balanced or depth != 0:
+            break
+        s = s[1:-1].strip()
+    return s
 
 
 def is_null_default(col_default: object) -> bool:
     if col_default is None:
         return True
-    return str(col_default).strip().upper() == "NULL"
+    stripped = _strip_outer_parens(str(col_default))
+    if not stripped:
+        return True
+    return stripped.upper() == "NULL"
 
 
 def verify_revision_ceiling(
@@ -953,20 +1018,32 @@ def validate_schema_and_read_settings(con: sqlite3.Connection) -> tuple[dict[str
 
 
 try:
-    con = sqlite3.connect(f"{Path(real_db).as_uri()}?mode=ro", uri=True)
+    con = sqlite3.connect(f"{Path(real_db).as_uri()}?mode=ro", uri=True, isolation_level=None)
     try:
-        data, _, _ = validate_schema_and_read_settings(con)
+        con.execute("BEGIN DEFERRED")
+        try:
+            data, _, _ = validate_schema_and_read_settings(con)
+        finally:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
     finally:
         con.close()
 except sqlite3.Error as exc:
     fail_closed(f"unable to read settings from {real_db} ({type(exc).__name__})")
 
-raw_ws = str(data.get("workspaceDir") or "").strip()
-ws_is_abs = bool(raw_ws) and os.path.isabs(raw_ws)
-actual_ws = os.path.realpath(raw_ws) if ws_is_abs else ""
+raw_ws_val = data.get("workspaceDir")
+ws_is_abs = (
+    isinstance(raw_ws_val, str)
+    and bool(raw_ws_val)
+    and raw_ws_val == raw_ws_val.strip()
+    and os.path.isabs(raw_ws_val)
+)
+actual_ws = os.path.realpath(raw_ws_val) if ws_is_abs else ""
 ws_match = ws_is_abs and actual_ws == expected_ws
 
-actual_perm, _, perm_error = validate_permission_settings(data, require_present=bool(target_perm))
+actual_perm, actual_overrides, perm_error = validate_permission_settings(
+    data, require_present=bool(target_perm)
+)
 if perm_error:
     fail_closed(f"{perm_error} in {real_db}")
 
@@ -977,7 +1054,7 @@ if mode == "precheck":
 
 if not ws_is_abs:
     fail_closed(
-        f"settings.workspaceDir in {real_db} must be an absolute path (expected '{expected_ws}')"
+        f"settings.workspaceDir in {real_db} must be an absolute path without leading/trailing whitespace (expected '{expected_ws}')"
     )
 if actual_ws != expected_ws:
     fail_closed(
@@ -991,6 +1068,8 @@ if target_perm and actual_perm != target_perm:
     fail_closed(
         f"settings permission mode in {real_db} is '{actual_label}' (expected '{target_perm}')"
     )
+if mode == "export_overrides":
+    print(json.dumps(actual_overrides, separators=(",", ":"), sort_keys=True, allow_nan=False))
 sys.exit(0)
 PY
 }
@@ -1287,6 +1366,39 @@ try:
     for guarded in {unit_name, "orca-wsl-gui.service"}:
         assert_unit_inactive(guarded)
 
+    def _strip_outer_parens(expr: str) -> str:
+        s = expr.strip()
+        while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+            depth = 0
+            balanced = True
+            in_quote: str | None = None
+            for idx, ch in enumerate(s):
+                if in_quote is not None:
+                    if ch == in_quote:
+                        in_quote = None
+                    continue
+                if ch in ("'", '"'):
+                    in_quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0 and idx != len(s) - 1:
+                        balanced = False
+                        break
+            if not balanced or depth != 0:
+                break
+            s = s[1:-1].strip()
+        return s
+
+    def is_null_default(col_default: object) -> bool:
+        if col_default is None:
+            return True
+        stripped = _strip_outer_parens(str(col_default))
+        if not stripped:
+            return True
+        return stripped.upper() == "NULL"
+
     con = sqlite3.connect(real_db)
     try:
         con.execute("BEGIN IMMEDIATE")
@@ -1326,9 +1438,7 @@ try:
                 col_default = col[4]
                 col_pk = int(col[5])
                 actual_cols[col_name] = (col_type, col_notnull, col_pk)
-                if col_name not in expected_cols and col_notnull == 1 and (
-                    col_default is None or str(col_default).strip().upper() == "NULL"
-                ):
+                if col_name not in expected_cols and col_notnull == 1 and is_null_default(col_default):
                     con.rollback()
                     fail_closed(
                         f"refusing offline write; table '{tbl}' has incompatible extra NOT NULL column without usable non-null default"
@@ -1414,19 +1524,51 @@ try:
         def _reject_non_finite_const(_token: str) -> object:
             raise ValueError("non_finite_json_constant")
 
-        try:
-            settings = json.loads(payload, parse_constant=_reject_non_finite_const)
-            stack: list[object] = [settings]
+        def _parse_finite_int(token: str) -> int:
+            if len(token.lstrip("-")) > 400:
+                raise ValueError("non_finite_json_number")
+            val = int(token)
+            try:
+                as_float = float(val)
+            except OverflowError as exc:
+                raise ValueError("non_finite_json_number") from exc
+            if not math.isfinite(as_float):
+                raise ValueError("non_finite_json_number")
+            return val
+
+        def _parse_finite_float(token: str) -> float:
+            val = float(token)
+            if not math.isfinite(val):
+                raise ValueError("non_finite_json_number")
+            return val
+
+        def _assert_finite_json_tree(obj: object) -> None:
+            stack: list[object] = [obj]
             while stack:
                 cur_val = stack.pop()
-                if isinstance(cur_val, float):
-                    if not math.isfinite(cur_val):
+                if isinstance(cur_val, bool):
+                    continue
+                if isinstance(cur_val, (int, float)):
+                    try:
+                        as_float = float(cur_val)
+                    except OverflowError as exc:
+                        raise ValueError("non_finite_json_number") from exc
+                    if not math.isfinite(as_float):
                         raise ValueError("non_finite_json_number")
                 elif isinstance(cur_val, dict):
                     stack.extend(cur_val.values())
                 elif isinstance(cur_val, list):
                     stack.extend(cur_val)
-        except (json.JSONDecodeError, ValueError):
+
+        try:
+            settings = json.loads(
+                payload,
+                parse_constant=_reject_non_finite_const,
+                parse_int=_parse_finite_int,
+                parse_float=_parse_finite_float,
+            )
+            _assert_finite_json_tree(settings)
+        except (json.JSONDecodeError, ValueError, OverflowError):
             con.rollback()
             fail_closed("refusing offline write; settings payload JSON invalid or non-finite")
         if not isinstance(settings, dict):
@@ -1440,8 +1582,16 @@ try:
             con.rollback()
             fail_closed(f"refusing offline write; {perm_err} in {real_db}")
 
-        old_ws = str(settings.get("workspaceDir") or "").strip().rstrip("/")
-        if old_ws and os.path.isabs(old_ws) and os.path.realpath(old_ws) != target_ws:
+        raw_old_ws = settings.get("workspaceDir")
+        old_ws = (
+            raw_old_ws.rstrip("/")
+            if isinstance(raw_old_ws, str)
+            and bool(raw_old_ws)
+            and raw_old_ws == raw_old_ws.strip()
+            and os.path.isabs(raw_old_ws)
+            else ""
+        )
+        if old_ws and os.path.realpath(old_ws) != target_ws:
             history = settings.get("workspaceDirHistory")
             if not isinstance(history, list):
                 history = []
@@ -1472,8 +1622,9 @@ try:
                     nested_perm["overrides"] = dict(next_overrides)
 
         try:
+            _assert_finite_json_tree(settings)
             new_payload = json.dumps(settings, separators=(",", ":"), allow_nan=False)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             con.rollback()
             fail_closed("refusing offline write; serialized settings JSON contains non-finite values")
         new_hash = hashlib.sha256(new_payload.encode("utf-8")).hexdigest()
@@ -1623,6 +1774,203 @@ if not isinstance(doc, dict) or doc.get("ok") is not True:
 
 res = doc.get("result")
 if not isinstance(res, dict) or not isinstance(res.get("setups"), list):
+    sys.exit(1)
+
+sys.exit(0)
+PY
+}
+
+# Verify canonical profile-bound orca-runtime.json, pinned sOg/knn Unix socket path (raw-path Mtr
+# hash parity), private fallback directory mode/ownership, and SO_PEERCRED against the restarted
+# orca-serve MainPID BEFORE issuing ANY CLI readiness probes (orca-ide status / project setups).
+verify_orca_live_peer_transport() {
+  local profile_dir="$1"
+  local expected_main_pid="$2"
+  run_as_target python3 - "${profile_dir}/orca-runtime.json" "$profile_dir" "$expected_main_pid" <<'PY'
+import hashlib
+import json
+import math
+import os
+import posixpath
+import re
+import socket
+import stat
+import struct
+import sys
+from pathlib import Path
+
+rt_path = Path(sys.argv[1])
+profile_dir = sys.argv[2]
+expected_main_pid_raw = sys.argv[3] if len(sys.argv) > 3 else ""
+
+MAX_SAFE_INT = (1 << 53) - 1
+LINUX_SUN_PATH_MAX = 107
+
+if not re.fullmatch(r"[1-9][0-9]*", expected_main_pid_raw):
+    sys.exit(1)
+expected_main_pid = int(expected_main_pid_raw)
+
+real_profile = os.path.realpath(profile_dir)
+real_rt = os.path.realpath(rt_path)
+if (
+    not rt_path.exists()
+    or rt_path.is_symlink()
+    or os.path.commonpath([real_profile, real_rt]) != real_profile
+    or real_rt == real_profile
+    or not os.path.isfile(real_rt)
+):
+    sys.exit(1)
+
+
+def _reject_non_finite_const(_token: str) -> object:
+    raise ValueError("non_finite_json_constant")
+
+
+def _parse_finite_int(token: str) -> int:
+    if len(token.lstrip("-")) > 400:
+        raise ValueError("non_finite_json_number")
+    val = int(token)
+    try:
+        as_float = float(val)
+    except OverflowError as exc:
+        raise ValueError("non_finite_json_number") from exc
+    if not math.isfinite(as_float):
+        raise ValueError("non_finite_json_number")
+    return val
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError("non_finite_json_number")
+    return val
+
+
+def is_safe_int(val: object, minimum: int) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and minimum <= val <= MAX_SAFE_INT
+
+
+def derive_pinned_socket_paths(
+    base_profile: str, canon_profile: str, pid: int, runtime_id: str, uid: int
+) -> set[str]:
+    tag = re.sub(r"[^a-zA-Z0-9_-]", "", runtime_id)[:4] or "rt"
+    sock_name = f"o-{pid}-{tag}.sock"
+    candidates: set[str] = set()
+    for pdir in (base_profile, canon_profile):
+        direct = posixpath.normpath(posixpath.join(pdir, sock_name))
+        if len(direct.encode("utf-8")) <= LINUX_SUN_PATH_MAX:
+            candidates.add(direct)
+        else:
+            digest12 = hashlib.sha256(pdir.encode("utf-8")).hexdigest()[:12]
+            candidates.add(posixpath.join(f"/tmp/.orca-daemon-{uid}", digest12, sock_name))
+    return candidates
+
+
+def verify_private_dir(dir_path: str, uid: int) -> bool:
+    try:
+        st = os.lstat(dir_path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == uid and (st.st_mode & 0o77) == 0
+
+
+def pid_belongs_to_service(peer_pid: int, service_main_pid: int) -> bool:
+    if service_main_pid <= 0:
+        return False
+    cur = peer_pid
+    for _ in range(16):
+        if cur == service_main_pid:
+            return True
+        if cur <= 1:
+            return False
+        try:
+            stat_txt = Path(f"/proc/{cur}/stat").read_text(encoding="utf-8")
+        except OSError:
+            return False
+        rparen = stat_txt.rfind(")")
+        if rparen == -1:
+            return False
+        rest = stat_txt[rparen + 2 :].split()
+        if len(rest) < 2 or not re.fullmatch(r"[0-9]+", rest[1]):
+            return False
+        nxt = int(rest[1])
+        if nxt == cur:
+            return False
+        cur = nxt
+    return False
+
+
+try:
+    rt = json.loads(
+        Path(real_rt).read_text(encoding="utf-8"),
+        parse_constant=_reject_non_finite_const,
+        parse_int=_parse_finite_int,
+        parse_float=_parse_finite_float,
+    )
+except (OSError, json.JSONDecodeError, ValueError, OverflowError):
+    sys.exit(1)
+
+if not isinstance(rt, dict):
+    sys.exit(1)
+
+rt_pid = rt.get("pid")
+rt_id = rt.get("runtimeId")
+if not is_safe_int(rt_pid, 1) or not isinstance(rt_id, str) or not rt_id.strip():
+    sys.exit(1)
+
+sock_path = None
+transports = rt.get("transports")
+if isinstance(transports, list):
+    for item in transports:
+        if (
+            isinstance(item, dict)
+            and item.get("kind") == "unix"
+            and isinstance(item.get("endpoint"), str)
+            and item["endpoint"].strip()
+        ):
+            sock_path = item["endpoint"].strip()
+            break
+if not sock_path and isinstance(rt.get("transport"), dict):
+    tr = rt["transport"]
+    if tr.get("kind") == "unix" and isinstance(tr.get("endpoint"), str) and tr["endpoint"].strip():
+        sock_path = tr["endpoint"].strip()
+
+if not sock_path:
+    sys.exit(1)
+
+euid = os.geteuid()
+norm_sock = posixpath.normpath(sock_path)
+expected_sockets = derive_pinned_socket_paths(profile_dir, real_profile, int(rt_pid), rt_id, euid)
+if norm_sock not in expected_sockets:
+    sys.exit(1)
+
+fallback_prefix = f"/tmp/.orca-daemon-{euid}/"
+if norm_sock.startswith(fallback_prefix):
+    sock_parent = posixpath.dirname(norm_sock)
+    sock_root = posixpath.dirname(sock_parent)
+    if not (verify_private_dir(sock_root, euid) and verify_private_dir(sock_parent, euid)):
+        sys.exit(1)
+else:
+    if os.path.realpath(posixpath.dirname(norm_sock)) != real_profile:
+        sys.exit(1)
+
+try:
+    sock_st = os.lstat(norm_sock)
+except OSError:
+    sys.exit(1)
+
+if not stat.S_ISSOCK(sock_st.st_mode) or sock_st.st_uid != euid:
+    sys.exit(1)
+
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5.0)
+        sock.connect(norm_sock)
+        peer_cred = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        peer_pid, peer_uid, _peer_gid = struct.unpack("3i", peer_cred)
+        if peer_uid != euid or peer_pid != int(rt_pid) or not pid_belongs_to_service(peer_pid, expected_main_pid):
+            sys.exit(1)
+except OSError:
     sys.exit(1)
 
 sys.exit(0)
@@ -1854,6 +2202,14 @@ fi
 # Converge global settings.workspaceDir & agentPermissionDefault offline under exclusive orcad.lock ownership.
 converge_orca_workspace_dir "$ORCA_PROFILE_DB" "$ORCA_LOCK_FILE" "$WORKSPACES_ROOT" "$ORCA_UNIT_NAME" "$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_SERVE_PROFILE"
 
+# Capture verified pre-restart explicit per-agent overrides when profile-state.db already exists
+# so post-restart verification catches any override loss even when agentPermissionDefault matches.
+OFFLINE_EXPECTED_OVERRIDES_JSON=""
+if [[ -e "$ORCA_PROFILE_DB" || -L "$ORCA_PROFILE_DB" ]]; then
+  CANON_WS_FOR_EXPORT="$(resolve_and_validate_workspaces_root "$WORKSPACES_ROOT")" || exit 2
+  OFFLINE_EXPECTED_OVERRIDES_JSON="$(check_orca_profile_db_state "export_overrides" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$CANON_WS_FOR_EXPORT" "$ORCA_AGENT_PERMISSION_DEFAULT")" || exit 2
+fi
+
 run_as_target systemctl --user daemon-reload
 run_as_target systemctl --user enable "${ORCA_UNIT_NAME}"
 run_as_target systemctl --user restart "${ORCA_UNIT_NAME}"
@@ -1923,18 +2279,22 @@ if not re.fullmatch(r"[1-9][0-9]*", main_pid_raw):
 print(main_pid_raw)
 ' "${ORCA_UNIT_NAME}" "${ORCA_SERVE_PROFILE}")" || exit 2
 
-# 7b. Wait for orca-serve readiness, apply v1.4.285 transports RPC permission convergence,
-#     and fail closed unless DB + canonical project readbacks strictly match.
+# 7b. Wait for verified live peer transport + orca-serve readiness, apply v1.4.285 transports RPC
+#     permission convergence, and fail closed unless DB + canonical project readbacks strictly match.
 ORCA_READY=false
+ORCA_PEER_VERIFIED=false
 for ((i = 0; i < ORCA_READY_WAIT_SECS; i++)); do
-  READY_STATUS_OUT=""
-  if READY_STATUS_OUT="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" status --environment local --json 2>/dev/null)" \
-    && is_orca_status_ready "$READY_STATUS_OUT"; then
-    READY_SETUPS_OUT=""
-    if READY_SETUPS_OUT="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --environment local --json 2>/dev/null)" \
-      && is_orca_project_setups_ready "$READY_SETUPS_OUT"; then
-      ORCA_READY=true
-      break
+  if verify_orca_live_peer_transport "$ORCA_SERVE_PROFILE" "$ORCA_SERVE_MAIN_PID" >/dev/null 2>&1; then
+    ORCA_PEER_VERIFIED=true
+    READY_STATUS_OUT=""
+    if READY_STATUS_OUT="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" status --environment local --json 2>/dev/null)" \
+      && is_orca_status_ready "$READY_STATUS_OUT"; then
+      READY_SETUPS_OUT=""
+      if READY_SETUPS_OUT="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --environment local --json 2>/dev/null)" \
+        && is_orca_project_setups_ready "$READY_SETUPS_OUT"; then
+        ORCA_READY=true
+        break
+      fi
     fi
   fi
   if (( i + 1 < ORCA_READY_WAIT_SECS )); then
@@ -1942,7 +2302,11 @@ for ((i = 0; i < ORCA_READY_WAIT_SECS; i++)); do
   fi
 done
 if [[ "$ORCA_READY" != "true" ]]; then
-  echo "FAIL-CLOSED: orca-serve did not become ready (orca status --json / project setups --json not ready)" >&2
+  if [[ "$ORCA_PEER_VERIFIED" != "true" ]]; then
+    echo "FAIL-CLOSED: orca-serve live unix peer transport failed verification (orca-runtime.json / pinned socket / SO_PEERCRED MainPID); refusing CLI readiness probes" >&2
+  else
+    echo "FAIL-CLOSED: orca-serve did not become ready (orca status --json / project setups --json not ready)" >&2
+  fi
   exit 2
 fi
 
@@ -1966,8 +2330,9 @@ fi
 
 # Converge and verify owner-approved permissions across BOTH settings.get and settings.getAgentLaunch
 # against the validated profile-state.db (profile-bound sOg/knn Unix socket + SO_PEERCRED MainPID check,
-# strict typed agentPermission.{default,overrides}, exact ok===true + id, explicit & effective override parity).
-run_as_target python3 - "${ORCA_SERVE_PROFILE}/orca-runtime.json" "$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$ORCA_SERVE_MAIN_PID" <<'PY'
+# strict typed agentPermission.{default,overrides}, exact ok===true + id, explicit & effective override parity,
+# plus pre-restart converged override preservation).
+run_as_target python3 - "${ORCA_SERVE_PROFILE}/orca-runtime.json" "$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$ORCA_SERVE_MAIN_PID" "$OFFLINE_EXPECTED_OVERRIDES_JSON" <<'PY'
 import hashlib
 import json
 import math
@@ -1986,6 +2351,7 @@ target_mode = sys.argv[2]
 db_path = sys.argv[3]
 profile_dir = sys.argv[4]
 expected_main_pid_raw = sys.argv[5] if len(sys.argv) > 5 else "0"
+offline_expected_overrides_raw = sys.argv[6] if len(sys.argv) > 6 else ""
 
 ALLOWED_MODES = {"ask", "auto", "full-access"}
 EXPECTED_PROFILE_ID = "local-default"
@@ -2060,8 +2426,8 @@ if target_mode not in ALLOWED_MODES:
     )
     sys.exit(2)
 
-if not re.fullmatch(r"[0-9]+", expected_main_pid_raw):
-    print("FAIL-CLOSED: invalid expected service MainPID argument", file=sys.stderr)
+if not re.fullmatch(r"[1-9][0-9]*", expected_main_pid_raw):
+    print("FAIL-CLOSED: invalid or zero expected service MainPID argument", file=sys.stderr)
     sys.exit(2)
 expected_main_pid = int(expected_main_pid_raw)
 
@@ -2084,18 +2450,53 @@ def _reject_non_finite_const(_token: str) -> object:
     raise ValueError("non_finite_json_constant")
 
 
-def strict_json_loads(raw_text: str) -> object:
-    parsed = json.loads(raw_text, parse_constant=_reject_non_finite_const)
-    stack: list[object] = [parsed]
+def _parse_finite_int(token: str) -> int:
+    if len(token.lstrip("-")) > 400:
+        raise ValueError("non_finite_json_number")
+    val = int(token)
+    try:
+        as_float = float(val)
+    except OverflowError as exc:
+        raise ValueError("non_finite_json_number") from exc
+    if not math.isfinite(as_float):
+        raise ValueError("non_finite_json_number")
+    return val
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError("non_finite_json_number")
+    return val
+
+
+def _assert_finite_json_tree(obj: object) -> None:
+    stack: list[object] = [obj]
     while stack:
         cur = stack.pop()
-        if isinstance(cur, float):
-            if not math.isfinite(cur):
+        if isinstance(cur, bool):
+            continue
+        if isinstance(cur, (int, float)):
+            try:
+                as_float = float(cur)
+            except OverflowError as exc:
+                raise ValueError("non_finite_json_number") from exc
+            if not math.isfinite(as_float):
                 raise ValueError("non_finite_json_number")
         elif isinstance(cur, dict):
             stack.extend(cur.values())
         elif isinstance(cur, list):
             stack.extend(cur)
+
+
+def strict_json_loads(raw_text: str) -> object:
+    parsed = json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_const,
+        parse_int=_parse_finite_int,
+        parse_float=_parse_finite_float,
+    )
+    _assert_finite_json_tree(parsed)
     return parsed
 
 
@@ -2103,10 +2504,39 @@ def is_safe_int(val: object, minimum: int) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and minimum <= val <= MAX_SAFE_INT
 
 
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        balanced = True
+        in_quote: str | None = None
+        for idx, ch in enumerate(s):
+            if in_quote is not None:
+                if ch == in_quote:
+                    in_quote = None
+                continue
+            if ch in ("'", '"'):
+                in_quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx != len(s) - 1:
+                    balanced = False
+                    break
+        if not balanced or depth != 0:
+            break
+        s = s[1:-1].strip()
+    return s
+
+
 def is_null_default(col_default: object) -> bool:
     if col_default is None:
         return True
-    return str(col_default).strip().upper() == "NULL"
+    stripped = _strip_outer_parens(str(col_default))
+    if not stripped:
+        return True
+    return stripped.upper() == "NULL"
 
 
 try:
@@ -2158,12 +2588,11 @@ def derive_pinned_socket_paths(base_profile: str, canon_profile: str, pid: int, 
     sock_name = f"o-{pid}-{tag}.sock"
     candidates: set[str] = set()
     for pdir in (base_profile, canon_profile):
-        norm_dir = posixpath.normpath(pdir)
-        direct = posixpath.join(norm_dir, sock_name)
+        direct = posixpath.normpath(posixpath.join(pdir, sock_name))
         if len(direct.encode("utf-8")) <= LINUX_SUN_PATH_MAX:
             candidates.add(direct)
         else:
-            digest12 = hashlib.sha256(norm_dir.encode("utf-8")).hexdigest()[:12]
+            digest12 = hashlib.sha256(pdir.encode("utf-8")).hexdigest()[:12]
             candidates.add(posixpath.join(f"/tmp/.orca-daemon-{uid}", digest12, sock_name))
     return candidates
 
@@ -2225,7 +2654,7 @@ auth_token = rt.get("authToken") if isinstance(rt.get("authToken"), str) else No
 
 def pid_belongs_to_service(peer_pid: int, service_main_pid: int) -> bool:
     if service_main_pid <= 0:
-        return True
+        return False
     cur = peer_pid
     for _ in range(16):
         if cur == service_main_pid:
@@ -2382,85 +2811,92 @@ def read_verified_db_permissions() -> tuple[str, dict[str, str]]:
         raise RuntimeError("profile-state.db canonical path check failed")
 
     try:
-        con = sqlite3.connect(f"{Path(real_db).as_uri()}?mode=ro", uri=True)
+        con = sqlite3.connect(
+            f"{Path(real_db).as_uri()}?mode=ro", uri=True, isolation_level=None
+        )
         try:
-            uv_row = con.execute("PRAGMA user_version").fetchone()
-            user_version = uv_row[0] if uv_row else None
-            if not isinstance(user_version, int) or isinstance(user_version, bool) or user_version != 3:
-                raise RuntimeError("unsupported online profile-state schema user_version (expected 3)")
-            tables = {
-                row[0]
-                for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-                if isinstance(row[0], str)
-            }
-            for tbl, expected_cols in REQUIRED_TABLES_V3.items():
-                if tbl not in tables:
-                    raise RuntimeError(f"profile-state DB missing required table '{tbl}'")
-                col_rows = con.execute(f"PRAGMA table_info({tbl})").fetchall()
-                actual_cols: dict[str, tuple[str, int, int]] = {}
-                for col in col_rows:
-                    if len(col) < 6 or not isinstance(col[1], str) or not isinstance(col[2], str):
-                        raise RuntimeError(f"profile-state table '{tbl}' has malformed column metadata")
-                    col_name = col[1]
-                    actual_cols[col_name] = (col[2].upper(), int(col[3]), int(col[5]))
-                    if col_name not in expected_cols and int(col[3]) == 1 and is_null_default(col[4]):
-                        raise RuntimeError(
-                            f"profile-state table '{tbl}' has incompatible extra NOT NULL column without usable non-null default"
-                        )
-                for col_name, spec in expected_cols.items():
-                    if actual_cols.get(col_name) != spec:
-                        raise RuntimeError(
-                            f"profile-state table '{tbl}' has incompatible required column '{col_name}'"
-                        )
+            con.execute("BEGIN DEFERRED")
+            try:
+                uv_row = con.execute("PRAGMA user_version").fetchone()
+                user_version = uv_row[0] if uv_row else None
+                if not isinstance(user_version, int) or isinstance(user_version, bool) or user_version != 3:
+                    raise RuntimeError("unsupported online profile-state schema user_version (expected 3)")
+                tables = {
+                    row[0]
+                    for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                    if isinstance(row[0], str)
+                }
+                for tbl, expected_cols in REQUIRED_TABLES_V3.items():
+                    if tbl not in tables:
+                        raise RuntimeError(f"profile-state DB missing required table '{tbl}'")
+                    col_rows = con.execute(f"PRAGMA table_info({tbl})").fetchall()
+                    actual_cols: dict[str, tuple[str, int, int]] = {}
+                    for col in col_rows:
+                        if len(col) < 6 or not isinstance(col[1], str) or not isinstance(col[2], str):
+                            raise RuntimeError(f"profile-state table '{tbl}' has malformed column metadata")
+                        col_name = col[1]
+                        actual_cols[col_name] = (col[2].upper(), int(col[3]), int(col[5]))
+                        if col_name not in expected_cols and int(col[3]) == 1 and is_null_default(col[4]):
+                            raise RuntimeError(
+                                f"profile-state table '{tbl}' has incompatible extra NOT NULL column without usable non-null default"
+                            )
+                    for col_name, spec in expected_cols.items():
+                        if actual_cols.get(col_name) != spec:
+                            raise RuntimeError(
+                                f"profile-state table '{tbl}' has incompatible required column '{col_name}'"
+                            )
 
-            pid_rows = con.execute("SELECT value FROM profile_state_meta WHERE key='profile_id'").fetchall()
-            if len(pid_rows) != 1 or pid_rows[0][0] != EXPECTED_PROFILE_ID:
-                raise RuntimeError("profile-state DB profile_id mismatch")
+                pid_rows = con.execute("SELECT value FROM profile_state_meta WHERE key='profile_id'").fetchall()
+                if len(pid_rows) != 1 or pid_rows[0][0] != EXPECTED_PROFILE_ID:
+                    raise RuntimeError("profile-state DB profile_id mismatch")
 
-            meta_rev = 0
-            rev_rows = con.execute("SELECT value FROM profile_state_meta WHERE key='revision'").fetchall()
-            if len(rev_rows) > 1:
-                raise RuntimeError("profile-state DB duplicate revision metadata")
-            if len(rev_rows) == 1:
-                if not isinstance(rev_rows[0][0], str) or not re.fullmatch(r"[0-9]+", rev_rows[0][0]):
-                    raise RuntimeError("profile-state DB invalid revision metadata")
-                meta_rev = int(rev_rows[0][0])
-                if not is_safe_int(meta_rev, 0):
-                    raise RuntimeError("profile-state DB revision exceeds safe integer bound")
+                meta_rev = 0
+                rev_rows = con.execute("SELECT value FROM profile_state_meta WHERE key='revision'").fetchall()
+                if len(rev_rows) > 1:
+                    raise RuntimeError("profile-state DB duplicate revision metadata")
+                if len(rev_rows) == 1:
+                    if not isinstance(rev_rows[0][0], str) or not re.fullmatch(r"[0-9]+", rev_rows[0][0]):
+                        raise RuntimeError("profile-state DB invalid revision metadata")
+                    meta_rev = int(rev_rows[0][0])
+                    if not is_safe_int(meta_rev, 0):
+                        raise RuntimeError("profile-state DB revision exceeds safe integer bound")
 
-            rev_tables: list[tuple[str, int]] = [
-                ("profile_state_documents", 1),
-                ("profile_state_automation_runs_meta", 0),
-                ("profile_state_automation_runs", 1),
-            ]
-            if "profile_state_document_parts_meta" in tables:
-                rev_tables.append(("profile_state_document_parts_meta", 1))
-            for rev_tbl, min_rev in rev_tables:
-                for (row_rev,) in con.execute(f"SELECT revision FROM {rev_tbl}").fetchall():
-                    if not is_safe_int(row_rev, min_rev) or int(row_rev) > meta_rev:
-                        raise RuntimeError(
-                            f"profile-state table '{rev_tbl}' revision exceeds or violates profile revision"
-                        )
+                rev_tables: list[tuple[str, int]] = [
+                    ("profile_state_documents", 1),
+                    ("profile_state_automation_runs_meta", 0),
+                    ("profile_state_automation_runs", 1),
+                ]
+                if "profile_state_document_parts_meta" in tables:
+                    rev_tables.append(("profile_state_document_parts_meta", 1))
+                for rev_tbl, min_rev in rev_tables:
+                    for (row_rev,) in con.execute(f"SELECT revision FROM {rev_tbl}").fetchall():
+                        if not is_safe_int(row_rev, min_rev) or int(row_rev) > meta_rev:
+                            raise RuntimeError(
+                                f"profile-state table '{rev_tbl}' revision exceeds or violates profile revision"
+                            )
 
-            rows = con.execute(
-                "SELECT payload, domain_version, revision, updated_at, content_hash "
-                "FROM profile_state_documents WHERE domain='settings'"
-            ).fetchall()
-            if len(rows) != 1:
-                raise RuntimeError("profile-state DB missing or duplicate settings document")
-            payload, domain_version, doc_rev, updated_at, content_hash = rows[0]
-            if (
-                not isinstance(payload, str)
-                or not payload
-                or not is_safe_int(domain_version, 1)
-                or not is_safe_int(doc_rev, 1)
-                or not is_safe_int(updated_at, 0)
-                or not isinstance(content_hash, str)
-                or not HEX64_RE.fullmatch(content_hash)
-                or hashlib.sha256(payload.encode("utf-8")).hexdigest() != content_hash
-                or doc_rev > meta_rev
-            ):
-                raise RuntimeError("profile-state DB settings row integrity check failed")
+                rows = con.execute(
+                    "SELECT payload, domain_version, revision, updated_at, content_hash "
+                    "FROM profile_state_documents WHERE domain='settings'"
+                ).fetchall()
+                if len(rows) != 1:
+                    raise RuntimeError("profile-state DB missing or duplicate settings document")
+                payload, domain_version, doc_rev, updated_at, content_hash = rows[0]
+                if (
+                    not isinstance(payload, str)
+                    or not payload
+                    or not is_safe_int(domain_version, 1)
+                    or not is_safe_int(doc_rev, 1)
+                    or not is_safe_int(updated_at, 0)
+                    or not isinstance(content_hash, str)
+                    or not HEX64_RE.fullmatch(content_hash)
+                    or hashlib.sha256(payload.encode("utf-8")).hexdigest() != content_hash
+                    or doc_rev > meta_rev
+                ):
+                    raise RuntimeError("profile-state DB settings row integrity check failed")
+            finally:
+                if con.in_transaction:
+                    con.execute("ROLLBACK")
         finally:
             con.close()
     except sqlite3.Error as exc:
@@ -2558,6 +2994,24 @@ def read_live_rpc_effective(tag: str) -> tuple[str, dict[str, str]]:
     return launch_mode, dict(launch_overrides)
 
 
+offline_expected_overrides: dict[str, str] | None = None
+if offline_expected_overrides_raw != "":
+    try:
+        parsed_offline_ovr = strict_json_loads(offline_expected_overrides_raw)
+    except (json.JSONDecodeError, ValueError, OverflowError):
+        print(
+            "FAIL-CLOSED: invalid pre-restart explicit overrides snapshot argument",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    try:
+        offline_expected_overrides = validate_overrides_map(
+            parsed_offline_ovr, "agentPermissionOverrides", "pre-restart snapshot"
+        )
+    except RuntimeError as exc:
+        print(f"FAIL-CLOSED: {exc}", file=sys.stderr)
+        sys.exit(2)
+
 try:
     db_mode, db_overrides = read_verified_db_permissions()
     cur_mode, cur_overrides = read_live_rpc_effective("1")
@@ -2568,6 +3022,18 @@ try:
     ):
         raise RuntimeError(
             "initial live RPC explicit or effective per-agent permissions disagree with profile-state.db"
+        )
+
+    if offline_expected_overrides is not None and (
+        db_overrides != offline_expected_overrides
+        or cur_overrides != offline_expected_overrides
+        or effective_agent_map(db_mode, db_overrides)
+        != effective_agent_map(db_mode, offline_expected_overrides)
+        or effective_agent_map(cur_mode, cur_overrides)
+        != effective_agent_map(cur_mode, offline_expected_overrides)
+    ):
+        raise RuntimeError(
+            "post-restart explicit or effective per-agent overrides diverged from pre-restart converged profile-state.db"
         )
 
     if cur_mode != target_mode:

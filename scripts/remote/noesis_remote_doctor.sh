@@ -212,6 +212,7 @@ MANAGED_PORTAL_PORTS = {
     "3000",
     "3001",
     "4213",
+    "4214",
     "5000",
     "6900",
     "7575",
@@ -320,10 +321,274 @@ ORCA_BROWSER_DROPIN="${HOME}/.config/systemd/user/orca-serve.service.d/20-browse
 EXPECTED_WORKSPACES_ROOT="${NOESIS_WORKSPACES_ROOT:-${TIER0_WORKSPACES_DIR:-${HOME}/workspaces}}"
 ORCA_AGENT_PERMISSION_DEFAULT="${NOESIS_ORCA_AGENT_PERMISSION_DEFAULT:-full-access}"
 
+# Verify active profile-matched orca-serve.service MainPID + canonical orca-runtime.json + pinned
+# sOg/knn Unix socket + SO_PEERCRED BEFORE invoking any orca-ide CLI commands (status / project setups).
+ORCA_SERVE_UNIT_SHOW=""
+if command -v systemctl >/dev/null 2>&1; then
+  ORCA_SERVE_UNIT_SHOW="$(systemctl --user show -p ActiveState -p MainPID -p Environment orca-serve.service 2>/dev/null || true)"
+fi
+ORCA_PEER_RES="$(python3 - "$ORCA_SERVE_PROFILE" "$ORCA_SERVE_UNIT_SHOW" <<'PY'
+import hashlib
+import json
+import math
+import os
+import posixpath
+import re
+import shlex
+import socket
+import stat
+import struct
+import sys
+from pathlib import Path
+
+profile_str = sys.argv[1]
+unit_show_raw = sys.argv[2] if len(sys.argv) > 2 else ""
+
+MAX_SAFE_INT = (1 << 53) - 1
+LINUX_SUN_PATH_MAX = 107
+real_profile = os.path.realpath(profile_str)
+
+
+def _reject_non_finite_const(_token: str) -> object:
+    raise ValueError("non_finite_json_constant")
+
+
+def _parse_finite_int(token: str) -> int:
+    if len(token.lstrip("-")) > 400:
+        raise ValueError("non_finite_json_number")
+    val = int(token)
+    try:
+        as_float = float(val)
+    except OverflowError as exc:
+        raise ValueError("non_finite_json_number") from exc
+    if not math.isfinite(as_float):
+        raise ValueError("non_finite_json_number")
+    return val
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError("non_finite_json_number")
+    return val
+
+
+def is_safe_int(val: object, minimum: int) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and minimum <= val <= MAX_SAFE_INT
+
+
+def parse_matching_service_identity(
+    raw_show: str, expected_profile: str, canon_profile: str
+) -> tuple[int, str]:
+    if not raw_show.strip():
+        return 0, ""
+    active_state = ""
+    main_pid_raw = ""
+    env_tokens: list[str] = []
+    for line in raw_show.splitlines():
+        if line.startswith("ActiveState="):
+            active_state = line.split("=", 1)[1].strip()
+        elif line.startswith("MainPID="):
+            main_pid_raw = line.split("=", 1)[1].strip()
+        elif line.startswith("Environment="):
+            val = line.split("=", 1)[1]
+            if val:
+                try:
+                    env_tokens.extend(shlex.split(val, posix=True))
+                except ValueError:
+                    return 0, ""
+    if active_state != "active":
+        return 0, ""
+    unit_profile = None
+    for tok in env_tokens:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            if k == "ORCA_USER_DATA_PATH":
+                unit_profile = v
+    if not isinstance(unit_profile, str) or not unit_profile:
+        return 0, ""
+    if unit_profile != expected_profile and os.path.realpath(unit_profile) != canon_profile:
+        return 0, ""
+    if not re.fullmatch(r"[1-9][0-9]*", main_pid_raw):
+        return 0, ""
+    return int(main_pid_raw), unit_profile
+
+
+def pid_belongs_to_service(peer_pid: int, service_main_pid: int) -> bool:
+    if service_main_pid <= 0:
+        return False
+    cur = peer_pid
+    for _ in range(16):
+        if cur == service_main_pid:
+            return True
+        if cur <= 1:
+            return False
+        try:
+            stat_txt = Path(f"/proc/{cur}/stat").read_text(encoding="utf-8")
+        except OSError:
+            return False
+        rparen = stat_txt.rfind(")")
+        if rparen == -1:
+            return False
+        rest = stat_txt[rparen + 2 :].split()
+        if len(rest) < 2 or not re.fullmatch(r"[0-9]+", rest[1]):
+            return False
+        nxt = int(rest[1])
+        if nxt == cur:
+            return False
+        cur = nxt
+    return False
+
+
+def derive_pinned_socket_paths(
+    pdirs: tuple[str, ...], pid: int, runtime_id: str, uid: int
+) -> set[str]:
+    tag = re.sub(r"[^a-zA-Z0-9_-]", "", runtime_id)[:4] or "rt"
+    sock_name = f"o-{pid}-{tag}.sock"
+    candidates: set[str] = set()
+    for pdir in pdirs:
+        if not pdir:
+            continue
+        direct = posixpath.normpath(posixpath.join(pdir, sock_name))
+        if len(direct.encode("utf-8")) <= LINUX_SUN_PATH_MAX:
+            candidates.add(direct)
+        else:
+            digest12 = hashlib.sha256(pdir.encode("utf-8")).hexdigest()[:12]
+            candidates.add(posixpath.join(f"/tmp/.orca-daemon-{uid}", digest12, sock_name))
+    return candidates
+
+
+def verify_private_dir(dir_path: str, uid: int) -> bool:
+    try:
+        st = os.lstat(dir_path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == uid and (st.st_mode & 0o77) == 0
+
+
+expected_main_pid, unit_profile = parse_matching_service_identity(
+    unit_show_raw, profile_str, real_profile
+)
+if expected_main_pid <= 0:
+    print("false|service_identity_unavailable")
+    sys.exit(0)
+
+rt_path = Path(profile_str) / "orca-runtime.json"
+if not (rt_path.exists() or rt_path.is_symlink()):
+    print("false|runtime_metadata_missing")
+    sys.exit(0)
+
+real_rt = os.path.realpath(rt_path)
+if (
+    rt_path.is_symlink()
+    or os.path.commonpath([real_profile, real_rt]) != real_profile
+    or real_rt == real_profile
+    or not os.path.isfile(real_rt)
+):
+    print("false|escaped_symlink")
+    sys.exit(0)
+
+try:
+    rt_doc = json.loads(
+        Path(real_rt).read_text(encoding="utf-8"),
+        parse_constant=_reject_non_finite_const,
+        parse_int=_parse_finite_int,
+        parse_float=_parse_finite_float,
+    )
+except (OSError, json.JSONDecodeError, ValueError, OverflowError):
+    print("false|invalid_runtime_json")
+    sys.exit(0)
+
+if not isinstance(rt_doc, dict):
+    print("false|invalid_runtime_json")
+    sys.exit(0)
+
+rt_pid = rt_doc.get("pid")
+rt_id = rt_doc.get("runtimeId")
+if not is_safe_int(rt_pid, 1) or not isinstance(rt_id, str) or not rt_id.strip():
+    print("false|invalid_runtime_json")
+    sys.exit(0)
+
+sock_path = None
+transports = rt_doc.get("transports")
+if isinstance(transports, list):
+    for item in transports:
+        if (
+            isinstance(item, dict)
+            and item.get("kind") == "unix"
+            and isinstance(item.get("endpoint"), str)
+            and item["endpoint"].strip()
+        ):
+            sock_path = item["endpoint"].strip()
+            break
+if not sock_path and isinstance(rt_doc.get("transport"), dict):
+    tr = rt_doc["transport"]
+    if tr.get("kind") == "unix" and isinstance(tr.get("endpoint"), str) and tr["endpoint"].strip():
+        sock_path = tr["endpoint"].strip()
+
+if not sock_path:
+    print("false|unreachable")
+    sys.exit(0)
+
+euid = os.geteuid()
+norm_sock = posixpath.normpath(sock_path)
+expected_sockets = derive_pinned_socket_paths(
+    (profile_str, real_profile, unit_profile), int(rt_pid), rt_id, euid
+)
+fallback_prefix = f"/tmp/.orca-daemon-{euid}/"
+if norm_sock not in expected_sockets:
+    print("false|endpoint_mismatch")
+    sys.exit(0)
+if norm_sock.startswith(fallback_prefix):
+    sock_parent = posixpath.dirname(norm_sock)
+    sock_root = posixpath.dirname(sock_parent)
+    if not (verify_private_dir(sock_root, euid) and verify_private_dir(sock_parent, euid)):
+        print("false|endpoint_mismatch")
+        sys.exit(0)
+elif os.path.realpath(posixpath.dirname(norm_sock)) != real_profile:
+    print("false|endpoint_mismatch")
+    sys.exit(0)
+
+try:
+    sock_st = os.lstat(norm_sock)
+except OSError:
+    print("false|unreachable")
+    sys.exit(0)
+
+if not stat.S_ISSOCK(sock_st.st_mode) or sock_st.st_uid != euid:
+    print("false|endpoint_mismatch")
+    sys.exit(0)
+
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5.0)
+        sock.connect(norm_sock)
+        peer_cred = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        peer_pid, peer_uid, _peer_gid = struct.unpack("3i", peer_cred)
+        if (
+            peer_uid != euid
+            or peer_pid != int(rt_pid)
+            or not pid_belongs_to_service(peer_pid, expected_main_pid)
+        ):
+            print("false|peer_mismatch")
+            sys.exit(0)
+except OSError:
+    print("false|unreachable")
+    sys.exit(0)
+
+print("true|ok")
+PY
+)"
+ORCA_PEER_OK="${ORCA_PEER_RES%%|*}"
+ORCA_PEER_REASON="${ORCA_PEER_RES#*|}"
+
 # 9. Orca headless browser readiness (browser.headless.v1, degradations null/empty, /opt/Orca/orca-ide, 20-browser-provider.conf)
 if [[ -n "$ORCA_BIN_PATH" && "$ORCA_GNOME_CONFLICT" == "false" ]]; then
-  ORCA_STATUS_RAW="$(env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN_PATH" status --environment local --json 2>/dev/null || true)"
-  ORCA_BROWSER_RES="$(python3 - "$ORCA_STATUS_RAW" "$ORCA_BROWSER_DROPIN" <<'PY'
+  if [[ "$ORCA_PEER_OK" != "true" ]]; then
+    record_check "orca_headless_browser_ready" "false" "peer_transport_unverified=${ORCA_PEER_REASON}"
+  else
+    ORCA_STATUS_RAW="$(env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN_PATH" status --environment local --json 2>/dev/null || true)"
+    ORCA_BROWSER_RES="$(python3 - "$ORCA_STATUS_RAW" "$ORCA_BROWSER_DROPIN" <<'PY'
 import json
 import os
 import sys
@@ -365,14 +630,18 @@ print(
 )
 PY
 )"
-  record_check "orca_headless_browser_ready" "${ORCA_BROWSER_RES%%|*}" "${ORCA_BROWSER_RES#*|}"
+    record_check "orca_headless_browser_ready" "${ORCA_BROWSER_RES%%|*}" "${ORCA_BROWSER_RES#*|}"
+  fi
 else
   record_check "orca_headless_browser_ready" "false" "orca_binary_missing_or_gnome_conflict"
 fi
 
 # 10. Orca native Linux ext4 worktreeBasePath + workspaceDir ($HOME/workspaces, canonical Noesis repo/host match, read-only profile-state.db?mode=ro)
 if [[ -n "$ORCA_BIN_PATH" && "$ORCA_GNOME_CONFLICT" == "false" ]]; then
-  ORCA_SETUPS_RAW="$(env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN_PATH" project setups --environment local --json 2>/dev/null || true)"
+  if [[ "$ORCA_PEER_OK" != "true" ]]; then
+    record_check "orca_worktree_base_path" "false" "peer_transport_unverified=${ORCA_PEER_REASON}"
+  else
+    ORCA_SETUPS_RAW="$(env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN_PATH" project setups --environment local --json 2>/dev/null || true)"
   ORCA_WS_RES="$(python3 - "$ORCA_SETUPS_RAW" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$EXPECTED_WORKSPACES_ROOT" "$NOESIS_REPO_ROOT" "$NOESIS_ORCA_HOST_ID" <<'PY'
 import hashlib
 import json
@@ -479,8 +748,14 @@ try:
                 resolved_paths = []
                 all_match = True
                 for item in matched:
-                    w_raw = str(item.get("worktreeBasePath") or "").strip()
-                    w_real = os.path.realpath(w_raw) if w_raw.startswith("/") else ""
+                    w_raw_val = item.get("worktreeBasePath")
+                    w_valid_str = (
+                        isinstance(w_raw_val, str)
+                        and bool(w_raw_val)
+                        and w_raw_val == w_raw_val.strip()
+                        and w_raw_val.startswith("/")
+                    )
+                    w_real = os.path.realpath(w_raw_val) if w_valid_str else ""
                     resolved_paths.append(w_real or "unset")
                     if not w_real or w_real != expected_ws or detect_fstype(w_real) not in allowed_fs:
                         all_match = False
@@ -532,28 +807,92 @@ def is_safe_int(val: object, minimum: int) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and minimum <= val <= MAX_SAFE_INT
 
 
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        balanced = True
+        in_quote: str | None = None
+        for idx, ch in enumerate(s):
+            if in_quote is not None:
+                if ch == in_quote:
+                    in_quote = None
+                continue
+            if ch in ("'", '"'):
+                in_quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx != len(s) - 1:
+                    balanced = False
+                    break
+        if not balanced or depth != 0:
+            break
+        s = s[1:-1].strip()
+    return s
+
+
 def is_null_default(col_default: object) -> bool:
     if col_default is None:
         return True
-    return str(col_default).strip().upper() == "NULL"
+    stripped = _strip_outer_parens(str(col_default))
+    if not stripped:
+        return True
+    return stripped.upper() == "NULL"
 
 
 def _reject_non_finite_const(_token: str) -> object:
     raise ValueError("non_finite_json_constant")
 
 
-def strict_json_loads(raw_text: str) -> object:
-    parsed = json.loads(raw_text, parse_constant=_reject_non_finite_const)
-    stack: list[object] = [parsed]
+def _parse_finite_int(token: str) -> int:
+    if len(token.lstrip("-")) > 400:
+        raise ValueError("non_finite_json_number")
+    val = int(token)
+    try:
+        as_float = float(val)
+    except OverflowError as exc:
+        raise ValueError("non_finite_json_number") from exc
+    if not math.isfinite(as_float):
+        raise ValueError("non_finite_json_number")
+    return val
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError("non_finite_json_number")
+    return val
+
+
+def _assert_finite_json_tree(obj: object) -> None:
+    stack: list[object] = [obj]
     while stack:
         cur = stack.pop()
-        if isinstance(cur, float):
-            if not math.isfinite(cur):
+        if isinstance(cur, bool):
+            continue
+        if isinstance(cur, (int, float)):
+            try:
+                as_float = float(cur)
+            except OverflowError as exc:
+                raise ValueError("non_finite_json_number") from exc
+            if not math.isfinite(as_float):
                 raise ValueError("non_finite_json_number")
         elif isinstance(cur, dict):
             stack.extend(cur.values())
         elif isinstance(cur, list):
             stack.extend(cur)
+
+
+def strict_json_loads(raw_text: str) -> object:
+    parsed = json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_const,
+        parse_int=_parse_finite_int,
+        parse_float=_parse_finite_float,
+    )
+    _assert_finite_json_tree(parsed)
     return parsed
 
 
@@ -661,16 +1000,37 @@ if db_path.exists() or db_path.is_symlink():
         db_ok = False
     elif db_path.is_file():
         try:
-            con = sqlite3.connect(f"{Path(real_db).as_uri()}?mode=ro", uri=True)
+            con = sqlite3.connect(
+                f"{Path(real_db).as_uri()}?mode=ro", uri=True, isolation_level=None
+            )
             try:
-                settings, ws_integrity = read_verified_ws_settings(con)
+                con.execute("BEGIN DEFERRED")
+                try:
+                    settings, ws_integrity = read_verified_ws_settings(con)
+                finally:
+                    if con.in_transaction:
+                        con.execute("ROLLBACK")
                 if settings is None:
                     db_ws = ws_integrity
                     db_ok = False
                 else:
-                    raw_ws = str(settings.get("workspaceDir") or "").strip()
-                    db_ws = os.path.realpath(raw_ws) if raw_ws.startswith("/") else (raw_ws or "unset")
-                    db_ok = bool(raw_ws.startswith("/")) and (db_ws == expected_ws) and (detect_fstype(db_ws) in allowed_fs)
+                    raw_ws_val = settings.get("workspaceDir")
+                    ws_valid_str = (
+                        isinstance(raw_ws_val, str)
+                        and bool(raw_ws_val)
+                        and raw_ws_val == raw_ws_val.strip()
+                        and raw_ws_val.startswith("/")
+                    )
+                    if ws_valid_str:
+                        db_ws = os.path.realpath(raw_ws_val)
+                        db_ok = (db_ws == expected_ws) and (detect_fstype(db_ws) in allowed_fs)
+                    else:
+                        db_ws = (
+                            "invalid_whitespace"
+                            if (isinstance(raw_ws_val, str) and raw_ws_val.strip())
+                            else "unset"
+                        )
+                        db_ok = False
             finally:
                 con.close()
         except sqlite3.Error as exc:
@@ -685,17 +1045,14 @@ print(
 )
 PY
 )"
-  record_check "orca_worktree_base_path" "${ORCA_WS_RES%%|*}" "${ORCA_WS_RES#*|}"
+    record_check "orca_worktree_base_path" "${ORCA_WS_RES%%|*}" "${ORCA_WS_RES#*|}"
+  fi
 else
   record_check "orca_worktree_base_path" "false" "orca_binary_missing_or_gnome_conflict"
 fi
 
-# 11. Orca agent permission posture (validates pinned v3 profile-state.db schema/bounds/revision ceiling/finite JSON/canonical local-default identity/SHA-256/registered-agent overrides, profile-bound sOg/knn Unix socket + SO_PEERCRED peer verification, mandatory read-only settings.get + strict typed settings.getAgentLaunch explicit & effective per-agent parity when live listener is active, and configured target mode; fails closed on missing/invalid/mismatched config, failed socket inventory, or any non-loopback/wildcard/managed-portal bind) + canonical login-shell PATH order
+# 11. Orca agent permission posture (validates pinned v3 profile-state.db schema/bounds/revision ceiling/finite JSON/canonical local-default identity/SHA-256/registered-agent overrides, profile-bound sOg/knn Unix socket + active service MainPID + SO_PEERCRED peer verification, mandatory read-only settings.get + strict typed settings.getAgentLaunch explicit & effective per-agent parity when live listener is active, and configured target mode; fails closed on missing/invalid/mismatched config, unverifiable service identity, failed socket inventory, or any non-loopback/wildcard/managed-portal bind) + canonical login-shell PATH order
 LOGIN_PATH_VAL="$(bash -lc 'printf "%s" "$PATH"' 2>/dev/null || true)"
-ORCA_SERVE_UNIT_SHOW=""
-if command -v systemctl >/dev/null 2>&1; then
-  ORCA_SERVE_UNIT_SHOW="$(systemctl --user show -p ActiveState -p MainPID -p Environment orca-serve.service 2>/dev/null || true)"
-fi
 ORCA_PERM_PATH_RES="$(python3 - "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$LOGIN_PATH_VAL" "$HOME" "$SS_OK" "$ORCA_LOOPBACK" "$ORCA_NONLOOP" "${#WILDCARD_HITS[@]}" "$ORCA_AGENT_PERMISSION_DEFAULT" "$SSHD_NONLOOP" "$PORTAL_NONLOOP" "$ORCA_SERVE_UNIT_SHOW" <<'PY'
 import hashlib
 import json
@@ -878,28 +1235,92 @@ def evaluate_permission_object(
     return valid, resolved, merged_overrides, default_label, native_label, conflict, inv_overrides
 
 
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        balanced = True
+        in_quote: str | None = None
+        for idx, ch in enumerate(s):
+            if in_quote is not None:
+                if ch == in_quote:
+                    in_quote = None
+                continue
+            if ch in ("'", '"'):
+                in_quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx != len(s) - 1:
+                    balanced = False
+                    break
+        if not balanced or depth != 0:
+            break
+        s = s[1:-1].strip()
+    return s
+
+
 def is_null_default(col_default: object) -> bool:
     if col_default is None:
         return True
-    return str(col_default).strip().upper() == "NULL"
+    stripped = _strip_outer_parens(str(col_default))
+    if not stripped:
+        return True
+    return stripped.upper() == "NULL"
 
 
 def _reject_non_finite_const(_token: str) -> object:
     raise ValueError("non_finite_json_constant")
 
 
-def strict_json_loads(raw_text: str) -> object:
-    parsed = json.loads(raw_text, parse_constant=_reject_non_finite_const)
-    stack: list[object] = [parsed]
+def _parse_finite_int(token: str) -> int:
+    if len(token.lstrip("-")) > 400:
+        raise ValueError("non_finite_json_number")
+    val = int(token)
+    try:
+        as_float = float(val)
+    except OverflowError as exc:
+        raise ValueError("non_finite_json_number") from exc
+    if not math.isfinite(as_float):
+        raise ValueError("non_finite_json_number")
+    return val
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError("non_finite_json_number")
+    return val
+
+
+def _assert_finite_json_tree(obj: object) -> None:
+    stack: list[object] = [obj]
     while stack:
         cur = stack.pop()
-        if isinstance(cur, float):
-            if not math.isfinite(cur):
+        if isinstance(cur, bool):
+            continue
+        if isinstance(cur, (int, float)):
+            try:
+                as_float = float(cur)
+            except OverflowError as exc:
+                raise ValueError("non_finite_json_number") from exc
+            if not math.isfinite(as_float):
                 raise ValueError("non_finite_json_number")
         elif isinstance(cur, dict):
             stack.extend(cur.values())
         elif isinstance(cur, list):
             stack.extend(cur)
+
+
+def strict_json_loads(raw_text: str) -> object:
+    parsed = json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_const,
+        parse_int=_parse_finite_int,
+        parse_float=_parse_finite_float,
+    )
+    _assert_finite_json_tree(parsed)
     return parsed
 
 
@@ -1063,9 +1484,16 @@ if db_path.exists() or db_path.is_symlink():
         db_integrity = "escaped_symlink"
     elif db_path.is_file():
         try:
-            con = sqlite3.connect(f"{Path(real_db).as_uri()}?mode=ro", uri=True)
+            con = sqlite3.connect(
+                f"{Path(real_db).as_uri()}?mode=ro", uri=True, isolation_level=None
+            )
             try:
-                settings, db_integrity = read_verified_settings_db(con)
+                con.execute("BEGIN DEFERRED")
+                try:
+                    settings, db_integrity = read_verified_settings_db(con)
+                finally:
+                    if con.in_transaction:
+                        con.execute("ROLLBACK")
             finally:
                 con.close()
         except sqlite3.Error as exc:
@@ -1092,9 +1520,11 @@ if db_path.exists() or db_path.is_symlink():
             perm_ok = False
 
 
-def parse_matching_service_main_pid(raw_show: str, expected_profile: str, canon_profile: str) -> int:
+def parse_matching_service_identity(
+    raw_show: str, expected_profile: str, canon_profile: str
+) -> tuple[int, str]:
     if not raw_show.strip():
-        return 0
+        return 0, ""
     active_state = ""
     main_pid_raw = ""
     env_tokens: list[str] = []
@@ -1109,29 +1539,27 @@ def parse_matching_service_main_pid(raw_show: str, expected_profile: str, canon_
                 try:
                     env_tokens.extend(shlex.split(val, posix=True))
                 except ValueError:
-                    return 0
+                    return 0, ""
     if active_state != "active":
-        return 0
+        return 0, ""
     unit_profile = None
     for tok in env_tokens:
         if "=" in tok:
             k, v = tok.split("=", 1)
             if k == "ORCA_USER_DATA_PATH":
                 unit_profile = v
-    if unit_profile is None:
-        return 0
+    if not isinstance(unit_profile, str) or not unit_profile:
+        return 0, ""
     if unit_profile != expected_profile and os.path.realpath(unit_profile) != canon_profile:
-        return 0
+        return 0, ""
     if not re.fullmatch(r"[1-9][0-9]*", main_pid_raw):
-        return -1
-    return int(main_pid_raw)
+        return 0, ""
+    return int(main_pid_raw), unit_profile
 
 
 def pid_belongs_to_service(peer_pid: int, service_main_pid: int) -> bool:
-    if service_main_pid < 0:
+    if service_main_pid <= 0:
         return False
-    if service_main_pid == 0:
-        return True
     cur = peer_pid
     for _ in range(16):
         if cur == service_main_pid:
@@ -1155,17 +1583,20 @@ def pid_belongs_to_service(peer_pid: int, service_main_pid: int) -> bool:
     return False
 
 
-def derive_pinned_socket_paths(base_profile: str, canon_profile: str, pid: int, runtime_id: str, uid: int) -> set[str]:
+def derive_pinned_socket_paths(
+    pdirs: tuple[str, ...], pid: int, runtime_id: str, uid: int
+) -> set[str]:
     tag = re.sub(r"[^a-zA-Z0-9_-]", "", runtime_id)[:4] or "rt"
     sock_name = f"o-{pid}-{tag}.sock"
     candidates: set[str] = set()
-    for pdir in (base_profile, canon_profile):
-        norm_dir = posixpath.normpath(pdir)
-        direct = posixpath.join(norm_dir, sock_name)
+    for pdir in pdirs:
+        if not pdir:
+            continue
+        direct = posixpath.normpath(posixpath.join(pdir, sock_name))
         if len(direct.encode("utf-8")) <= LINUX_SUN_PATH_MAX:
             candidates.add(direct)
         else:
-            digest12 = hashlib.sha256(norm_dir.encode("utf-8")).hexdigest()[:12]
+            digest12 = hashlib.sha256(pdir.encode("utf-8")).hexdigest()[:12]
             candidates.add(posixpath.join(f"/tmp/.orca-daemon-{uid}", digest12, sock_name))
     return candidates
 
@@ -1235,14 +1666,21 @@ def call_readonly_rpc(
 
 
 # Mandatory read-only settings.get + settings.getAgentLaunch RPC parity check when live listener is active.
-# Never mutates, never echoes tokens or raw invalid values; missing metadata marks runtime permissions unverified.
+# Never mutates, never echoes tokens or raw invalid values; missing metadata or unverifiable service identity marks runtime permissions unverified/unavailable.
 rpc_status = "runtime_metadata_missing" if orca_loopback else "unverified_offline"
 rpc_mode = "unverified"
 rpc_ok = False
 euid = os.geteuid()
-expected_main_pid = parse_matching_service_main_pid(unit_show_raw, profile_str, real_profile)
+expected_main_pid, unit_profile = parse_matching_service_identity(
+    unit_show_raw, profile_str, real_profile
+)
 rt_path = Path(profile_str) / "orca-runtime.json"
-if rt_path.exists() or rt_path.is_symlink():
+if expected_main_pid <= 0:
+    if orca_loopback or rt_path.exists() or rt_path.is_symlink():
+        rpc_status = "service_identity_unavailable"
+        rpc_mode = "unavailable"
+    rpc_ok = False
+elif rt_path.exists() or rt_path.is_symlink():
     real_rt = os.path.realpath(rt_path)
     if (
         rt_path.is_symlink()
@@ -1302,7 +1740,7 @@ if rt_path.exists() or rt_path.is_symlink():
             else:
                 norm_sock = posixpath.normpath(sock_path)
                 expected_sockets = derive_pinned_socket_paths(
-                    profile_str, real_profile, int(rt_pid), rt_id, euid
+                    (profile_str, real_profile, unit_profile), int(rt_pid), rt_id, euid
                 )
                 fallback_prefix = f"/tmp/.orca-daemon-{euid}/"
                 if norm_sock not in expected_sockets:
