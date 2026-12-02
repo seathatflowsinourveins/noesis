@@ -434,9 +434,13 @@ def test_compounding_feedback_policy_quarantine_stepdown_and_counterfactual(
     }
     assert load_compounding_feedback_policy(manifests_dir) is None
 
-    # Emit TCA parity manifest first so BE+fee thresholds flow into feedback policy
+    # Emit TCA parity manifest first so BE+fee thresholds flow into feedback policy.
+    # Pin explicit decision time relative to the 2026-11-28 fills so the fixture never rots.
+    as_of_nov30 = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
     run_tca_parity_reconciliation(manifests_dir=manifests_dir, write_manifest=True)
-    policy = build_compounding_feedback_policy(manifests_dir, write_manifest=True)
+    policy = build_compounding_feedback_policy(
+        manifests_dir, write_manifest=True, now_utc=as_of_nov30
+    )
     validated = CompoundingFeedbackPolicyV1.model_validate(policy)
 
     assert validated.schema_version == COMPOUNDING_FEEDBACK_SCHEMA
@@ -507,7 +511,7 @@ def test_compounding_feedback_policy_quarantine_stepdown_and_counterfactual(
 
     # Counterfactual: PA1:SOXL (-$5000), ANDD (-$1500), CRWV (-$800), MU (-$1500) avoided,
     # while PA2:SOXL (+$2500), PA3:SOXL (+$1500), TQQQ (+$1000) stay captured!
-    cf = simulate_paper_counterfactual_policy(manifests_dir)
+    cf = simulate_paper_counterfactual_policy(manifests_dir, now_utc=as_of_nov30)
     assert cf["paper"]["baseline_pnl_usd"] < 0.0
     assert cf["paper"]["filtered_pnl_usd"] > 4900.0
     assert cf["paper"]["avoided_bleed_usd"] > 8000.0
@@ -567,7 +571,7 @@ def test_performance_workflow_and_definitions_telemetry_fixes(
         ),
     )
     run_tca_parity_reconciliation(manifests_dir=m_dir, write_manifest=True)
-    build_compounding_feedback_policy(m_dir, write_manifest=True)
+    build_compounding_feedback_policy(m_dir, write_manifest=True, now_utc=now)
 
     # Live & paper execution / coverage manifests (positions omit explicit symbol_quality_tier!)
     (l_dir / "lossless_coverage_manifest.json").write_text(
@@ -766,3 +770,51 @@ def test_compounding_feedback_policy_corrupt_and_schema_mismatch_fail_closed(
         evaluate_symbol_feedback_gate(bad_schema_dir, "TQQQ", lane_account="ALPACA_PA1")
         == expected_fail_closed
     )
+    for side in ("LONG", "SHORT"):
+        assert (
+            evaluate_symbol_feedback_gate(corrupt_dir, "TQQQ", lane_account="ALPACA_PA1", side=side)
+            == expected_fail_closed
+        )
+        assert (
+            evaluate_symbol_feedback_gate(
+                bad_schema_dir, "TQQQ", lane_account="ALPACA_PA1", side=side
+            )
+            == expected_fail_closed
+        )
+
+
+@pytest.mark.parametrize("raw_mult", [0, -1, "NaN", "inf", True, False, [], {}])
+@pytest.mark.parametrize("side", [None, "LONG", "SHORT"])
+def test_pr216_parity_unusable_or_zero_multiplier_never_bypassed_by_side_override(
+    tmp_path: Path, raw_mult: Any, side: str | None
+) -> None:
+    """PR #216 parity: invalid or nonpositive global notional_multiplier denies ALL sides."""
+    policy_path = tmp_path / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
+    policy_path.write_text(
+        json.dumps(
+            {
+                "schema_version": COMPOUNDING_FEEDBACK_SCHEMA,
+                "symbol_rules": {
+                    "NVDA": {
+                        "symbol": "NVDA",
+                        "status": "NEUTRAL",
+                        "notional_multiplier": raw_mult,
+                        "auto_leverage_allowed": True,
+                        "side_overrides": {"LONG": "PROMOTED_WINNER", "SHORT": "NEUTRAL"},
+                        "reasons": [],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    gate = evaluate_symbol_feedback_gate(tmp_path, "NVDA", side=side)
+    assert gate["policy_present"] is True
+    assert gate["allowed"] is False
+    assert gate["auto_leverage_allowed"] is False
+    assert gate["notional_multiplier"] == Decimal("0")
+    if type(raw_mult) is int:
+        assert gate["disarm_reason"] == "FEEDBACK_NOTIONAL_ZERO:NVDA"
+    else:
+        assert gate["status"] == "POLICY_CORRUPT_FAIL_CLOSED"
+        assert gate["disarm_reason"] == "FEEDBACK_INVALID_NOTIONAL_MULTIPLIER:NVDA"
