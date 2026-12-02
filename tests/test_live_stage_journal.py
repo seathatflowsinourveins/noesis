@@ -675,6 +675,39 @@ def test_held_repaired_pair_rebinds_its_alias_after_a_drop_without_a_reset_loop(
     assert len(sim.calls("submit_order")) == sent
 
 
+def _open_marks(lane):
+    """``client_order_id -> held_flat_at is set`` for every open row."""
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        return dict(
+            db.execute(
+                "SELECT client_order_id, held_flat_at IS NOT NULL FROM paper_entry_decisions "
+                "WHERE closed_at IS NULL"
+            ).fetchall()
+        )
+
+
+def test_rebind_of_a_held_alias_clears_its_sources_mark(tmp_path, monkeypatch):
+    """id-e4. A repaired pair held across a flat: the hold keeps both rows open and marks both.
+    Adoption's rebind of the alias ends that hold for the pair: the upsert's transaction clears
+    the source's mark with the alias's, so no open row keeps the mark of a hold that ended."""
+    sim, farm, lane = _holding(tmp_path)
+    alias = _repaired_pair(sim, farm, lane)
+    sim.close_all_positions(cancel_orders=True)
+    read = execution._read_open_orders
+    monkeypatch.setattr(execution, "_read_open_orders", lambda _broker: None)
+    guards, _ = _warm_pass(farm, {"NVDA": alias}, tiers._broker_positions(sim))
+    assert guards == {}
+    assert _open_marks(lane) == {alias.client_id: True, "scanner-parent": True}
+    monkeypatch.setattr(execution, "_read_open_orders", read)
+    sim.open_position("NVDA", 1, "100")
+    guards, adopted = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    assert adopted == [alias.client_id]
+    assert _open_marks(lane) == {alias.client_id: False, "scanner-parent": False}
+    # The pair stays repaired and bound: the next pass rebuilds the alias from its row.
+    guards, adopted = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    assert adopted == [] and guards["NVDA"].client_id == alias.client_id
+
+
 def _exit_orders(sim, since=0):
     return [
         str(call.payload.get("client_order_id"))
