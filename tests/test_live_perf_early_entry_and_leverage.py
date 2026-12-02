@@ -5,7 +5,9 @@ from __future__ import annotations
 import ast
 import json
 import pathlib
+import sqlite3
 import time
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from importlib.metadata import version
@@ -18,6 +20,7 @@ from alpaca.data.enums import DataFeed
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderClass, OrderSide, OrderStatus, TimeInForce
 from alpaca.trading.requests import LimitOrderRequest, StopLossRequest
+from pydantic import ValidationError
 from requests import Request, Response, Session
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tests.test_live_tiers import (
@@ -1132,6 +1135,8 @@ def test_observation_control_consumer_inventory() -> None:
                 sites.add((file.name, owner.name))
                 if owner.name in {"run_execution", "_lane_trailing_modify_cadence_secs"}:
                     assert name == "order_remaining_low"
+                if owner.name == "broker_flatten":
+                    assert name == "_last_response"  # Decode-error HTTP diagnostics only.
     assert sites == {
         ("execution.py", "run_execution"),
         ("execution.py", "_lane_trailing_modify_cadence_secs"),
@@ -1139,6 +1144,7 @@ def test_observation_control_consumer_inventory() -> None:
         ("paper_farm.py", "resolve_effective_rpm_governor"),
         ("paper_farm.py", "AlpacaPaperLane"),
         ("paper_farm.py", "_tier0_capture_ratelimit_hook"),
+        ("paper_farm.py", "broker_flatten"),
         ("performance.py", "build_unified_performance_scoreboard"),
         ("performance.py", "build_live_lane_performance_manifest"),
         ("workflow_manifest.py", "_build_decision_quality_scarcity_summary"),
@@ -1971,3 +1977,121 @@ def test_k4_bulk_names_every_failure(tmp_path: pathlib.Path) -> None:
         symbol = row["symbol"]
         status = "unknown" if symbol in {"MISSING", "NULL", "EMPTY", "XYZ"} else symbol.lower()
         assert f"{symbol}:status={status} http={row['status']}" in str(caught.value)
+
+
+@pytest.mark.parametrize("malformed", ["future_status", "missing", None, ""])
+def test_k4_sdk_decoder_failure_requires_reconciliation(
+    tmp_path: pathlib.Path, malformed: str | None
+) -> None:
+    sim = _live_sim(session="RTH")
+    _, lane = _live_farm(tmp_path, sim)
+    sim.open_position("AMD", 1, 100)
+    handler = sim._handle_close_all_positions
+
+    def wire_json(params: dict[str, Any]) -> list[dict[str, Any]]:
+        rows = handler(params)
+        if malformed == "missing":
+            del rows[0]["body"]["status"]
+        else:
+            rows[0]["body"]["status"] = malformed
+        _respond(sim, "/v2/positions", method="DELETE", status=200)
+        return rows
+
+    # Only the simulated REST response changes. The SDK's list TypeAdapter still runs.
+    with (
+        patch.object(sim, "_handle_close_all_positions", wire_json),
+        pytest.raises(RuntimeError) as caught,
+    ):
+        lane.broker_flatten()
+    assert isinstance(caught.value.__cause__, ValidationError)
+    expected = "future_status" if malformed == "future_status" else "validation_error"
+    assert f"AMD:status={expected} http=200 (transport)" in str(caught.value)
+    assert "reconcile protection" in str(caught.value)
+    assert len(sim.calls("close_all_positions")) == 1
+
+
+def test_asset_sdk_decode_failure_blocks_self_check(tmp_path: pathlib.Path) -> None:
+    from tier0_sota.live import runner
+
+    sim = _live_sim(session="RTH")
+    sim.open_position("AMD", 1, 100)
+    farm, _ = _live_farm(tmp_path, sim)
+    handler = sim._handle_get_asset
+
+    def wire_json(params: dict[str, Any], symbol: str) -> dict[str, Any]:
+        body = handler(params, symbol)
+        del body["tradable"]
+        return body
+
+    with (
+        patch.object(runner, "verify_live_environment", return_value=False),
+        patch.object(runner, "build_live_venue_coordinator", return_value=farm),
+        patch.object(sim, "_handle_get_asset", wire_json),
+    ):
+        report = runner.run_live_self_check(tmp_path, shared_dir=tmp_path / "shared")
+    assert report["start_blockers"] == ["LIVE_TV_PROBE_ASSET_UNVERIFIED"]
+    assert report["status"] == "DEFERRED" and "stops_to_attach" not in report
+    assert [call.name for call in sim.calls()] == ["get_account", *_PAIR, "get_clock", "get_asset"]
+
+
+def test_corrupt_probe_tradability_needs_fresh_admission(tmp_path: pathlib.Path) -> None:
+    sim = _live_sim(session="RTH")
+    _, lane = _live_farm(tmp_path, sim)
+    probe = pf._LiveTradingReads(lane, False, tmp_path)
+    sim.set_asset("AMD", tradable=False)
+    with patch.object(pf, "monotonic_ns", return_value=0) as tick:
+        assert probe.get_asset("AMD").tradable is False
+        for _ in range(4):
+            probe.get_clock()
+        with closing(sqlite3.connect(tmp_path / "live_tv_probe_budget.sqlite3")) as db, db:
+            db.execute("PRAGMA ignore_check_constraints=ON")
+            db.execute("UPDATE probe_asset_cache SET tradable=2 WHERE symbol='AMD'")
+        with pytest.raises(pf.ProbeRateDeferred, match="BUDGET"):
+            probe.get_asset("AMD")
+        assert len(sim.calls("get_asset")) == 1
+        with closing(sqlite3.connect(tmp_path / "live_tv_probe_budget.sqlite3")) as db:
+            assert db.execute("SELECT tradable FROM probe_asset_cache").fetchall() == []
+        tick.return_value = 60_000_000_000
+        assert probe.get_asset("AMD").tradable is False and len(sim.calls("get_asset")) == 2
+
+
+@pytest.mark.parametrize("reboot", [False, True])
+def test_probe_asset_cache_checks_both_clocks(tmp_path: pathlib.Path, reboot: bool) -> None:
+    sim = _live_sim(session="RTH")
+    _, lane = _live_farm(tmp_path, sim)
+    probe = pf._LiveTradingReads(lane, False, tmp_path)
+    with (
+        patch.object(pf, "monotonic_ns", return_value=100_000_000_000 if reboot else 0) as tick,
+        patch.object(pf.time, "time", return_value=0.0) as utc,
+    ):
+        assert probe.get_asset("AMD").tradable is True
+        sim.set_asset("AMD", tradable=False)
+        if reboot:
+            tick.return_value = 1_000_000_000
+            utc.return_value = 1
+        else:
+            tick.return_value, utc.return_value = 840_000_000_000, 840
+            assert probe.get_asset("AMD").tradable is True and len(sim.calls("get_asset")) == 1
+            tick.return_value, utc.return_value = 900_000_000_000, 600
+        assert probe.get_asset("AMD").tradable is False and len(sim.calls("get_asset")) == 2
+
+
+def test_probe_migrates_legacy_cache_without_resetting_admissions(tmp_path: pathlib.Path) -> None:
+    sim = _live_sim(session="RTH")
+    _, lane = _live_farm(tmp_path, sim)
+    sim.set_asset("AMD", tradable=False)
+    probe = pf._LiveTradingReads(lane, False, tmp_path)
+    with patch.object(pf, "monotonic_ns", return_value=0) as tick:
+        for _ in range(5):
+            probe.get_clock()
+        with closing(sqlite3.connect(tmp_path / "live_tv_probe_budget.sqlite3")) as db, db:
+            db.execute(
+                "CREATE TABLE probe_asset_cache(symbol TEXT PRIMARY KEY, "
+                "tradable INTEGER, cached_at_utc REAL)"
+            )
+            db.execute("INSERT INTO probe_asset_cache VALUES ('AMD', 1, ?)", [time.time()])
+        with pytest.raises(pf.ProbeRateDeferred, match="BUDGET"):
+            probe.get_asset("AMD")
+        assert not sim.calls("get_asset")
+        tick.return_value = 60_000_000_000
+        assert probe.get_asset("AMD").tradable is False and len(sim.calls("get_asset")) == 1

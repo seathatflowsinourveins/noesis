@@ -4789,6 +4789,36 @@ def _probe_ledger_path(manifest_dir: Path) -> Path:
     return path
 
 
+def _bulk_close_decode_failure(exc: ValidationError, transport_http: int | None) -> str:
+    # alpaca-py's list decoder reports union errors per row. Missing-field inputs can
+    # contain the order body even when the enum error contains only the offending value.
+    rows: dict[int | str, dict[str, str]] = {}
+    for error in exc.errors(include_url=False, include_context=False):
+        loc = error["loc"]
+        row = rows.setdefault(loc[0] if loc else "?", {})
+        data = error.get("input")
+        if isinstance(data, Mapping):
+            body = data.get("body", data)
+            if isinstance(body, Mapping):
+                if symbol := (body.get("symbol") or data.get("symbol")):
+                    row["symbol"] = str(symbol)
+                if body.get("status") is not None and str(body["status"]).strip():
+                    row["status"] = str(body["status"]).strip().lower()
+            if "body" in data and isinstance(data.get("status"), int):
+                row["http"] = str(data["status"])
+        elif loc[-1:] == ("status",) and "body" in loc and isinstance(data, str) and data.strip():
+            row["status"] = data.strip().lower()
+        row["error"] = error["type"]
+    # A union field error may omit the envelope's per-symbol HTTP code. In that
+    # case identify the observed transport code as such, not an inferred row code.
+    fallback = f"{transport_http} (transport)" if transport_http is not None else "2xx (decoder)"
+    return "; ".join(
+        f"{r.get('symbol', 'UNKNOWN')}:status={r.get('status', 'validation_error')} "
+        f"http={r.get('http', fallback)} error={r['error']}"
+        for r in rows.values()
+    )
+
+
 def _admit_live_probe(path: Path, symbol: str | None) -> bool | None:
     """Return cached tradability or commit one admission before the SDK call."""
     truncated = path.stat().st_size == 0
@@ -4806,21 +4836,30 @@ def _admit_live_probe(path: Path, symbol: str | None) -> bool | None:
             db.execute("CREATE TABLE admissions (tick_ns INTEGER NOT NULL)")
             db.executemany("INSERT INTO admissions VALUES (?)", [(now,)] * limit)
         if symbol is not None:
+            # Pre-R5 rows have no elapsed-time evidence; never backfill them as fresh.
+            columns = {col[1] for col in db.execute("PRAGMA table_info(probe_asset_cache)")}
+            if columns and "cached_at_mono" not in columns:
+                db.execute("DROP TABLE probe_asset_cache")
             db.execute(
                 "CREATE TABLE IF NOT EXISTS probe_asset_cache (symbol TEXT PRIMARY KEY, "
                 "tradable INTEGER NOT NULL CHECK(tradable IN (0,1)), "
-                "cached_at_utc REAL NOT NULL)"
+                "cached_at_utc REAL NOT NULL, cached_at_mono REAL NOT NULL)"
             )
             utc = time.time()
+            mono = now / 1_000_000_000
             db.execute(
-                "DELETE FROM probe_asset_cache WHERE cached_at_utc<=? OR cached_at_utc>?",
-                (utc - _PROBE_ASSET_TTL_SECS, utc),
+                "DELETE FROM probe_asset_cache WHERE NOT (cached_at_utc>? AND cached_at_utc<=? "
+                "AND cached_at_mono>? AND cached_at_mono<=?)",
+                (utc - _PROBE_ASSET_TTL_SECS, utc, mono - _PROBE_ASSET_TTL_SECS, mono),
             )
             cached = db.execute(
                 "SELECT tradable FROM probe_asset_cache WHERE symbol=?", (symbol,)
             ).fetchone()
             if cached is not None:
-                return bool(cached[0])
+                value = cached[0]
+                if type(value) is int and value in (0, 1):
+                    return value == 1
+                db.execute("DELETE FROM probe_asset_cache WHERE symbol=?", (symbol,))
         # Monotonic clocks agree across processes. After a reboot, conservatively
         # retain future stamps for one more window rather than granting fresh capacity.
         db.execute("UPDATE admissions SET tick_ns=? WHERE tick_ns>?", (now, now))
@@ -4865,14 +4904,24 @@ class _LiveTradingReads:
                     if cached is not None:
                         return SimpleNamespace(tradable=cached)
                     if symbol is not None:
-                        asset = method(*args, **kwargs)
+                        try:
+                            asset = method(*args, **kwargs)
+                        except (ValueError, TypeError) as exc:
+                            # Asset(**response): Pydantic ValidationError or a non-mapping body.
+                            raise ProbeRateDeferred("LIVE_TV_PROBE_ASSET_UNVERIFIED") from exc
                         if not isinstance(getattr(asset, "tradable", None), bool):
                             raise ProbeRateDeferred("LIVE_TV_PROBE_ASSET_UNVERIFIED")
                         with closing(sqlite3.connect(path)) as db, db:
                             db.execute(
                                 "INSERT OR REPLACE INTO probe_asset_cache "
-                                "(symbol, tradable, cached_at_utc) VALUES (?, ?, ?)",
-                                (symbol, asset.tradable, time.time()),
+                                "(symbol, tradable, cached_at_utc, cached_at_mono) "
+                                "VALUES (?, ?, ?, ?)",
+                                (
+                                    symbol,
+                                    asset.tradable,
+                                    time.time(),
+                                    monotonic_ns() / 1_000_000_000,
+                                ),
                             )
                         return asset
                 except ProbeRateDeferred:
@@ -5639,7 +5688,23 @@ class AlpacaPaperLane:
         if not self.paper_only:
             self._admit_live_wire(is_exit=True)
             self.broker_mutation_attempts += 1
-            closed = self.trading_client.close_all_positions(cancel_orders=True)
+            previous_response = self._last_response
+            try:
+                closed = self.trading_client.close_all_positions(cancel_orders=True)
+            except ValidationError as exc:
+                response = self._last_response
+                http = (
+                    response.http_status
+                    if response is not None
+                    and response is not previous_response
+                    and response.method == "DELETE"
+                    and response.path == "/v2/positions"
+                    else None
+                )
+                raise RuntimeError(
+                    "Unreadable live liquidation; stops may have been canceled; "
+                    f"reconcile protection: {_bulk_close_decode_failure(exc, http)}"
+                ) from exc
             if not isinstance(closed, list):
                 raise RuntimeError("Unreadable live bulk close response; reconcile holdings")
             failures = []
