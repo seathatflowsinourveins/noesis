@@ -230,10 +230,19 @@ def test_pine_v6_alertcondition_and_darkpool_json_templates() -> None:
             assert doc["bar_confirmed"] is True
             assert doc["trigger_price"] == pytest.approx(138.45)
 
+    dp_payload = _render_darkpool_rth_payload("emit_dp_alert_json", {})
+    TvAlertV1.model_validate(dp_payload)
+    staged = validate_tv_alert_payload(dp_payload, venue="IBKR")
+    assert staged["calibrated_category"] == "FIRST_HINT_UV_IGNITION"
+    assert staged["semi_auto_confirmed"] is False
+    assert staged["qty"] == 1
+
+
+def _render_darkpool_rth_payload(emitter: str, overrides: dict[str, str]) -> dict[str, Any]:
     dp_src = (PINE_DIR / "tier0_darkpool_uv_buildup.pine").read_text(encoding="utf-8")
-    dp_payload = _render_pine_function_json(
+    return _render_pine_function_json(
         dp_src,
-        "emit_dp_alert_json",
+        emitter,
         {
             "str.upper(syminfo.ticker)": "NVDA",
             'str.tostring(time_close, "0")': "1760542200000",
@@ -245,7 +254,7 @@ def test_pine_v6_alertcondition_and_darkpool_json_templates() -> None:
             'str.tostring(stp_d, "0.######")': "0.015023",
             'str.tostring(dp_collar, "0")': "0",
             "dp_sched": "tight_near_lossless",
-            'str.tostring(atr_pct_dp, "0.######")': "0.012",
+            'str.tostring(dp_natr, "0.######")': "0.012",
             "setup_arch": "EARLY_EP_MOMENTUM_BURST",
             "cal_cat": "FIRST_HINT_UV_IGNITION",
             'str.tostring(math.max(0.0, nz(rvol, 1.0)), "0.##")': "2.65",
@@ -253,13 +262,9 @@ def test_pine_v6_alertcondition_and_darkpool_json_templates() -> None:
             'str.tostring(math.max(0.0, nz(vol_buildup_ratio, 1.0)), "0.##")': "2.05",
             "str.tostring(uv_ramp or first_hint_uv_ignition)": "true",
             "str.tostring(peak_rev_proxy)": "false",
+            **overrides,
         },
     )
-    TvAlertV1.model_validate(dp_payload)
-    staged = validate_tv_alert_payload(dp_payload, venue="IBKR")
-    assert staged["calibrated_category"] == "FIRST_HINT_UV_IGNITION"
-    assert staged["semi_auto_confirmed"] is False
-    assert staged["qty"] == 1
 
 
 def _write_sample_movers_manifest(path: Path) -> None:
