@@ -951,6 +951,7 @@ def test_run_observation_window_jsonl_replay_and_cli_no_sleeps(
         coverage_path=cov_path,
         status_path=st_path,
         decisions_db_paths=(db_path,),
+        enable_offline_duckdb_copy=True,
         out_jsonl=out_jsonl,
         receipt_path=receipt_path,
         interval_sec=2.5,
@@ -1489,3 +1490,281 @@ def test_verified_section8_c2_over_5s_c7_rising_refusal_and_exhausted_flat_c8_fo
     assert r_c8["checks"]["C8"]["details"]["position_followups"][0]["position_key"] == (
         "ALPACA_LIVE1:NVDA"
     )
+
+
+def test_t2_json_only_default_never_opens_duckdb_and_midwrite_copy_error_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane_dir = tmp_path / "live_manifests"
+    lane_dir.mkdir(parents=True)
+    cov_path = lane_dir / "lossless_coverage_manifest.json"
+    st_path = lane_dir / "paper_farm_execution_status.json"
+    db_path = _create_decisions_duckdb(
+        lane_dir / "paper_lane_live1.duckdb",
+        [
+            (
+                "noesis-scanner-nvda-001",
+                "NVDA",
+                "LONG",
+                "TREND_ALIGNED_LONG",
+                "AUTONOMOUS",
+                False,
+                None,
+            )
+        ],
+    )
+    # Create sibling empty .wal file so we verify .duckdb + .wal are copied together.
+    wal_path = Path(f"{db_path}.wal")
+    wal_path.write_bytes(b"")
+
+    sim_clock = [0.0]
+    sampling_active = [False]
+    duckdb_calls_during_sampling: list[Path] = []
+    duckdb_calls_all: list[Path] = []
+    wal_present_in_temp_copy: list[bool] = []
+
+    real_connect = duckdb.connect
+
+    def _spy_connect(database: Any = ":memory:", *args: Any, **kwargs: Any) -> Any:
+        if isinstance(database, (str, Path)) and str(database) != ":memory:":
+            p = Path(database).resolve()
+            duckdb_calls_all.append(p)
+            if sampling_active[0]:
+                duckdb_calls_during_sampling.append(p)
+            wal_present_in_temp_copy.append(Path(f"{p}.wal").is_file())
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(duckdb, "connect", _spy_connect)
+
+    def _write_tick(t: float) -> None:
+        ts = _BASE_TS + timedelta(seconds=t)
+        cov_doc = _make_coverage(generated_at=ts, session="OVERNIGHT", rows=[])
+        st_doc = _make_status(generated_at=ts, session="OVERNIGHT")
+        cov_path.write_text(json.dumps(cov_doc), encoding="utf-8")
+        st_path.write_text(json.dumps(st_doc), encoding="utf-8")
+        import os
+
+        mtime_ns = int(1_700_000_000_000_000_000 + t * 1_000_000_000)
+        os.utime(cov_path, ns=(mtime_ns, mtime_ns))
+        os.utime(st_path, ns=(mtime_ns, mtime_ns))
+
+    _write_tick(0.0)
+
+    def _fake_wait(secs: float) -> None:
+        sampling_active[0] = True
+        sim_clock[0] += secs
+        _write_tick(sim_clock[0])
+
+    # 1. Default JSON-only mode: NEVER opens DuckDB (even if decisions_db_paths populated)
+    r_json_only = run_observation_window(
+        SamplerConfig(
+            coverage_path=cov_path,
+            status_path=st_path,
+            decisions_db_paths=(db_path,),
+            interval_sec=2.5,
+            max_samples=3,
+        ),
+        clock_utc=lambda: _BASE_TS + timedelta(seconds=sim_clock[0]),
+        clock_mono=lambda: 100.0 + sim_clock[0],
+        wait_fn=_fake_wait,
+    )
+    assert r_json_only["verdict"] == "PASS"
+    assert r_json_only["sampling_mode"] == "json_only"
+    assert r_json_only["live_duckdb_opened_during_sampling"] is False
+    assert duckdb_calls_all == []
+
+    # 2. CLI live mode rejects --decisions-db-path without --enable-offline-duckdb-copy
+    with pytest.raises(SystemExit) as exc_info:
+        main(
+            [
+                "--coverage-path",
+                str(cov_path),
+                "--decisions-db-path",
+                str(db_path),
+                "--max-samples",
+                "2",
+            ]
+        )
+    assert exc_info.value.code == 2
+
+    # 3. Opt-in post-hoc copy-only mode: NEVER opens DuckDB during live sampling;
+    # copies .duckdb + .wal together to an isolated temp directory post-hoc.
+    sim_clock[0] = 0.0
+    _write_tick(0.0)
+    sampling_active[0] = True
+
+    def _fake_wait_posthoc(secs: float) -> None:
+        sim_clock[0] += secs
+        _write_tick(sim_clock[0])
+        if sim_clock[0] >= 5.0:
+            sampling_active[0] = False
+
+    r_posthoc = run_observation_window(
+        SamplerConfig(
+            coverage_path=cov_path,
+            status_path=st_path,
+            decisions_db_paths=(db_path,),
+            enable_offline_duckdb_copy=True,
+            interval_sec=2.5,
+            max_samples=3,
+        ),
+        clock_utc=lambda: _BASE_TS + timedelta(seconds=sim_clock[0]),
+        clock_mono=lambda: 200.0 + sim_clock[0],
+        wait_fn=_fake_wait_posthoc,
+    )
+    assert r_posthoc["verdict"] == "PASS"
+    assert r_posthoc["sampling_mode"] == "json_only_with_posthoc_duckdb_copy"
+    assert r_posthoc["live_duckdb_opened_during_sampling"] is False
+    assert duckdb_calls_during_sampling == []
+    assert len(duckdb_calls_all) == 1
+    assert duckdb_calls_all[0] != db_path.resolve()
+    assert duckdb_calls_all[0].parent != db_path.parent.resolve()
+    assert wal_present_in_temp_copy == [True]
+    assert r_posthoc["origin_sources"]["duckdb"][0]["wal_copied"] is True
+
+    # 4. Mid-write copy open error: never crashes, records explicit caveat, fails closed C7
+    corrupt_db = lane_dir / "paper_lane_corrupt.duckdb"
+    corrupt_db.write_bytes(b"NOT_A_VALID_DUCKDB_MID_WRITE_BYTES")
+    Path(f"{corrupt_db}.wal").write_bytes(b"CORRUPT_WAL")
+    r_corrupt, _ = evaluate_samples(
+        _build_happy_handover_samples(gap_duration_secs=5.0),
+        origin_map={"NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}},
+        decisions_db_paths=(corrupt_db,),
+    )
+    assert r_corrupt["verdict"] == "FAIL"
+    assert r_corrupt["checks"]["C7"]["status"] == "FAIL"
+    assert "DUCKDB_SNAPSHOT_COPY_UNREADABLE" in r_corrupt["checks"]["C7"]["reasons"]
+    assert len(r_corrupt["duckdb_snapshot_caveats"]) == 1
+    assert "mid-write" in r_corrupt["duckdb_snapshot_caveats"][0].lower()
+    assert r_corrupt["origin_sources"]["duckdb"][0]["ok"] is False
+    assert r_corrupt["origin_sources"]["duckdb"][0]["wal_copied"] is True
+
+
+def test_verified_live_release_20261201_schema_keys_and_no_heartbeat_stale(
+    tmp_path: Path,
+) -> None:
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    # 1. HEARTBEAT_STALE removed from active masking reasons
+    assert "HEARTBEAT_STALE" not in sampler_mod._MASKING_REASONS
+
+    # 2. Exact 20261201T034403Z live schema keys (no reconcile_health, no stage manifest)
+    cov_path = tmp_path / "lossless_coverage_manifest.json"
+    st_path = tmp_path / "paper_farm_execution_status.json"
+    sim_clock = [0.0]
+
+    def _write_live_20261201_tick(t: float) -> None:
+        ts = _BASE_TS + timedelta(seconds=t)
+        cov_doc = {
+            "environment": "LIVE",
+            "paper_only": False,
+            "live_execution_enabled": False,
+            "session": "RTH",
+            "complete": True,
+            "all_shares_protected": True,
+            "unprotected_shares_count": 0,
+            "natively_protected_shares": 0,
+            "synthetically_supervised_shares": 0,
+            "position_shares_total": 0,
+            "fractional_unprotected_qty": "0",
+            "accounts_not_read": [],
+            "share_protection_table": [],
+            "entry_hold": {"held": False, "cause": None, "positions": [], "holds_total": 0},
+            "orders_unreadable_accounts": [],
+            "ledger_broker_delta": {"drift_count": 0},
+            "generated_at_utc": ts.isoformat(),
+        }
+        st_doc = {
+            "paper_only": False,
+            "live_execution_enabled": False,
+            "active_positions": [],
+            "active_positions_count": 0,
+            "active_session": "RTH",
+            "stop_coverage": {
+                "adoption_skipped": {},
+                "last_actions": [],
+                "reconcile_faults": 0,
+                "reconcile_secs": 2.0,
+            },
+            "entry_hold": {"held": False, "cause": None, "positions": [], "holds_total": 0},
+            "entry_holds": {},
+            "data_plane": {
+                "data_stale_after_secs": 30,
+                "data_stale_symbols": [],
+                "rest_fallback_after_secs": 15,
+                "rest_polls": 12,
+                "stream_faults": {},
+                "streams_ended": [],
+                "trade_update_fill_events": 4,
+                "trade_update_streams": {"ALPACA_LIVE1": "connected"},
+            },
+            "protection_faults": {},
+            "supervision_faults": {"coverage_audit": 0},
+            "venue_order_handles": {
+                "venues": {"ALPACA_LIVE_PRO_LINE_1000": {"supports_extended_overnight_24x5": False}}
+            },
+        }
+        cov_path.write_text(json.dumps(cov_doc), encoding="utf-8")
+        st_path.write_text(json.dumps(st_doc), encoding="utf-8")
+        import os
+
+        mtime_ns = int(1_700_000_000_000_000_000 + t * 1_000_000_000)
+        os.utime(cov_path, ns=(mtime_ns, mtime_ns))
+        os.utime(st_path, ns=(mtime_ns, mtime_ns))
+
+    _write_live_20261201_tick(0.0)
+
+    def _fake_wait(secs: float) -> None:
+        sim_clock[0] += secs
+        _write_live_20261201_tick(sim_clock[0])
+
+    receipt = run_observation_window(
+        SamplerConfig(
+            coverage_path=cov_path,
+            status_path=st_path,
+            expected_environment="LIVE",
+            interval_sec=2.5,
+            max_samples=3,
+        ),
+        clock_utc=lambda: _BASE_TS + timedelta(seconds=sim_clock[0]),
+        clock_mono=lambda: 300.0 + sim_clock[0],
+        wait_fn=_fake_wait,
+    )
+    assert receipt["verdict"] == "PASS"
+    assert receipt["handover_2000_verdict"] == "INCOMPLETE_NO_OVERNIGHT"
+    assert receipt["file_identity"]["ok"] is True
+    assert receipt["sampling_mode"] == "json_only"
+    obs = receipt["observed_schema_keys"]
+    assert "ledger_broker_delta" in obs["coverage_keys"]
+    assert "active_positions_count" in obs["status_keys"]
+    assert "entry_holds" in obs["status_keys"]
+    assert "reconcile_health" in obs["absent_optional_fields"]
+    assert set(obs["status_data_plane_keys"]) == {
+        "data_stale_after_secs",
+        "data_stale_symbols",
+        "rest_fallback_after_secs",
+        "rest_polls",
+        "stream_faults",
+        "streams_ended",
+        "trade_update_fill_events",
+        "trade_update_streams",
+    }
+    assert set(obs["status_stop_coverage_keys"]) == {
+        "adoption_skipped",
+        "last_actions",
+        "reconcile_faults",
+        "reconcile_secs",
+    }
+    assert receipt["checks"]["C2"]["details"]["ledger_broker_delta_observed"] == {"drift_count": 0}
+    assert receipt["checks"]["C6"]["details"]["active_positions_count_observed"] == 0
+    assert receipt["checks"]["C6"]["details"]["entry_holds_observed"] == {}
+    assert receipt["checks"]["C6"]["details"]["data_plane_telemetry"]["rest_polls"] == 12
+    assert (
+        receipt["checks"]["C6"]["details"]["data_plane_telemetry"]["trade_update_fill_events"] == 4
+    )
+    # Audit cadence caveat present in receipt + C2 + C3
+    cadence = receipt["refutation_caveats"]["audit_cadence"]
+    assert "2s timer" in cadence
+    assert "fill event" in cadence
+    assert receipt["checks"]["C2"]["details"]["audit_cadence_caveat"] == cadence
+    assert receipt["checks"]["C3"]["details"]["audit_cadence_caveat"] == cadence

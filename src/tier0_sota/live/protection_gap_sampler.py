@@ -82,8 +82,13 @@ REFUTATION_CAVEATS: Final[dict[str, str]] = {
     "C3-a": (
         "Any positive unprotected_shares_count > 0 is a continuous-invariant breach even when "
         "brief or explained by handover; the retrospective <=60s scanner gate is strictly "
-        "additional. <=5s snapshot polling cannot reconstruct transitions strictly between "
-        "polls; unsampled or incomplete intervals are marked unknown."
+        "additional. Coverage audits run on a 2s timer or on the loop's next pass after a fill "
+        "event; <=5s snapshot polling cannot reconstruct transitions strictly between audits or "
+        "polls, and unsampled or incomplete intervals are marked unknown."
+    ),
+    "audit_cadence": (
+        "Coverage audits run on a 2s timer or on the loop's next pass after a fill event; "
+        "snapshot polling observes discrete audit outputs rather than continuous broker state."
     ),
     "C3-lineage": (
         "After a restart where a scanner parent returns HTTP 404, adoption can reclassify a "
@@ -176,7 +181,6 @@ _MASKING_REASONS: Final[frozenset[str]] = frozenset(
         "DATA_STALE",
         "PRICE_OUTSIDE_SESSION",
         "NO_CONFIRMED_PRICE",
-        "HEARTBEAT_STALE",
         "NO_GUARD",
         "ORDERS_UNREADABLE",
     }
@@ -222,6 +226,7 @@ class SamplerConfig:
     expected_environment: Literal["LIVE", "PAPER"] = DEFAULT_EXPECTED_ENVIRONMENT
     status_path: Path | None = None
     decisions_db_paths: tuple[Path, ...] = ()
+    enable_offline_duckdb_copy: bool = False
     origin_map: Mapping[str, Mapping[str, Any]] | None = None
     pre_handover_eligibility: Mapping[str, Mapping[str, Any]] | None = None
     out_jsonl: Path | None = None
@@ -435,18 +440,24 @@ def _duckdb_snapshot_tables(
     db_path: Path,
     *,
     attempts: int = 3,
-) -> tuple[dict[str, list[dict[str, Any]]] | None, str | None, str | None]:
-    """Read DuckDB tables via private temporary copy so the live supervisor DB is never locked."""
+) -> tuple[dict[str, list[dict[str, Any]]] | None, str | None, bool, str | None]:
+    """Read DuckDB tables via isolated temp copy (.duckdb + sibling .wal) outside lane folder.
+
+    Returns ``(tables_or_none, db_sha256_or_none, wal_copied, error_or_none)``. Mid-write copy
+    open errors are caught and returned fail-closed rather than crashing or blocking.
+    """
     if not db_path.is_file():
-        return None, None, f"DuckDB file not found: {db_path}"
+        return None, None, False, f"DuckDB file not found: {db_path}"
     wal_path = Path(f"{db_path}.wal")
     last_err: str | None = None
     last_sha: str | None = None
+    last_wal_copied = False
     for _ in range(max(1, attempts)):
         try:
             raw_bytes = db_path.read_bytes()
             last_sha = hashlib.sha256(raw_bytes).hexdigest()
             wal_bytes = wal_path.read_bytes() if wal_path.is_file() else None
+            last_wal_copied = wal_bytes is not None
         except OSError as exc:
             last_err = f"OSError reading {db_path}: {exc}"
             continue
@@ -461,7 +472,7 @@ def _duckdb_snapshot_tables(
                         "Copy-only DuckDB safety guard: refusing to open source DuckDB in place"
                     )
                 snap.write_bytes(raw_bytes)
-                if wal_bytes:
+                if wal_bytes is not None:
                     (Path(tmp_dir) / "snapshot.duckdb.wal").write_bytes(wal_bytes)
                 conn: duckdb.DuckDBPyConnection | None = None
                 cfg: dict[str, str | bool | int | float | list[str]] = {
@@ -491,42 +502,60 @@ def _duckdb_snapshot_tables(
                         tables[table_name] = [
                             dict(zip(cols, row, strict=True)) for row in cur.fetchall()
                         ]
-                    return tables, last_sha, None
+                    return tables, last_sha, last_wal_copied, None
                 finally:
                     if conn is not None:
                         conn.close()
-        except (duckdb.Error, OSError) as exc:
+        except (duckdb.Error, OSError, RuntimeError) as exc:
             last_err = f"{type(exc).__name__}: {exc}"
-    return None, last_sha, last_err or f"Failed to read DuckDB snapshot: {db_path}"
+    return (
+        None,
+        last_sha,
+        last_wal_copied,
+        last_err or f"Failed to read DuckDB snapshot: {db_path}",
+    )
 
 
-def load_origin_attribution_from_duckdb(
+def _load_duckdb_snapshot_bundle(
     db_paths: Sequence[Path],
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """Load non-blocking read-only origin attribution and exit telemetry from DuckDB ledgers.
-
-    Returns ``(by_client_order_id, by_symbol, source_reports)`` where ``by_symbol`` prioritizes
-    open rows (``closed_at IS NULL``) and newest ``decided_at`` timestamps.
-    """
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    list[dict[str, Any]],
+    list[tuple[Path, dict[str, list[dict[str, Any]]]]],
+    list[str],
+]:
+    """Read each opted-in DuckDB once via isolated temp copy (.duckdb + .wal) fail-closed."""
     by_cid: dict[str, dict[str, Any]] = {}
     by_symbol_candidates: dict[str, list[tuple[int, str, dict[str, Any]]]] = {}
     sources: list[dict[str, Any]] = []
+    cached_tables: list[tuple[Path, dict[str, list[dict[str, Any]]]]] = []
+    caveats: list[str] = []
 
     for db_path in db_paths:
-        tables, sha256_hex, err = _duckdb_snapshot_tables(db_path)
+        tables, sha256_hex, wal_copied, err = _duckdb_snapshot_tables(db_path)
         source_entry: dict[str, Any] = {
             "path": str(db_path),
             "ok": tables is not None,
             "opened_via_temp_copy": True,
+            "wal_copied": wal_copied,
             "sha256": sha256_hex,
             "error": err,
+            "copy_caveat": None,
             "decisions_rows": 0,
             "supervised_stops_rows": 0,
             "wire_orders_rows": 0,
         }
         if tables is None:
+            caveat_msg = (
+                f"Isolated temp-copy snapshot of {db_path.name} (wal_copied={wal_copied}) "
+                f"failed to open fail-closed (possible mid-write copy race): {err}"
+            )
+            source_entry["copy_caveat"] = caveat_msg
+            caveats.append(caveat_msg)
             sources.append(source_entry)
             continue
+        cached_tables.append((db_path, tables))
         decisions = tables.get("paper_entry_decisions") or []
         source_entry["decisions_rows"] = len(decisions)
         source_entry["supervised_stops_rows"] = len(tables.get("paper_supervised_stops") or [])
@@ -554,21 +583,30 @@ def load_origin_attribution_from_duckdb(
     for sym, candidates in by_symbol_candidates.items():
         candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
         by_symbol[sym] = candidates[0][2]
+    return by_cid, by_symbol, sources, cached_tables, caveats
+
+
+def load_origin_attribution_from_duckdb(
+    db_paths: Sequence[Path],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Load non-blocking read-only origin attribution and exit telemetry from DuckDB ledgers.
+
+    Returns ``(by_client_order_id, by_symbol, source_reports)`` where ``by_symbol`` prioritizes
+    open rows (``closed_at IS NULL``) and newest ``decided_at`` timestamps.
+    """
+    by_cid, by_symbol, sources, _, _ = _load_duckdb_snapshot_bundle(db_paths)
     return by_cid, by_symbol, sources
 
 
 def _extract_duckdb_trigger_latency_events(
-    db_paths: Sequence[Path],
+    cached_tables: Sequence[tuple[Path, dict[str, list[dict[str, Any]]]]],
     *,
     window_start_utc: datetime | None,
     window_end_utc: datetime | None,
 ) -> list[dict[str, Any]]:
     """Surface trigger-to-accepted exit evidence from paper_supervised_stops + paper_wire_orders."""
     events: list[dict[str, Any]] = []
-    for db_path in db_paths:
-        tables, _, _ = _duckdb_snapshot_tables(db_path)
-        if not tables:
-            continue
+    for db_path, tables in cached_tables:
         stops = tables.get("paper_supervised_stops") or []
         wire = tables.get("paper_wire_orders") or []
         wire_exits_by_sym: dict[str, list[tuple[datetime, dict[str, Any]]]] = {}
@@ -631,17 +669,14 @@ def _extract_duckdb_trigger_latency_events(
 
 
 def _extract_duckdb_wire_exit_orders(
-    db_paths: Sequence[Path],
+    cached_tables: Sequence[tuple[Path, dict[str, list[dict[str, Any]]]]],
     *,
     window_start_utc: datetime | None,
     window_end_utc: datetime | None,
 ) -> list[dict[str, Any]]:
     """Read copied paper_wire_orders exit rows in the observation window (copy-only, C7)."""
     rows_out: list[dict[str, Any]] = []
-    for db_path in db_paths:
-        tables, _, _ = _duckdb_snapshot_tables(db_path)
-        if not tables:
-            continue
+    for db_path, tables in cached_tables:
         for row in tables.get("paper_wire_orders") or ():
             order_type = str(row.get("order_type") or "")
             if not order_type.startswith(("STOP_LIMIT_SUPERVISED_EXIT", "STOP_MARKET_FAST_EXIT")):
@@ -706,6 +741,7 @@ def _compact_coverage_doc(doc: Mapping[str, Any]) -> dict[str, Any]:
         "fractional_protection_policy": doc.get("fractional_protection_policy"),
         "entry_hold": doc.get("entry_hold"),
         "entry_hold_positions": doc.get("entry_hold_positions"),
+        "ledger_broker_delta": doc.get("ledger_broker_delta"),
         "share_protection_table": rows,
         "last_feed_trade_utc": doc.get("last_feed_trade_utc"),
     }
@@ -790,13 +826,20 @@ def _compact_status_doc(doc: Mapping[str, Any]) -> dict[str, Any]:
         "account_counters": account_counters,
         "entry_fault": doc.get("entry_fault"),
         "entry_hold": doc.get("entry_hold"),
+        "entry_holds": doc.get("entry_holds"),
+        "active_positions_count": doc.get("active_positions_count"),
         "protection_faults": doc.get("protection_faults"),
         "data_plane": {
+            "data_stale_after_secs": raw_dp.get("data_stale_after_secs"),
             "data_stale_symbols": list(raw_dp.get("data_stale_symbols") or []),
+            "rest_fallback_after_secs": raw_dp.get("rest_fallback_after_secs"),
+            "rest_polls": raw_dp.get("rest_polls"),
             "stream_faults": dict(raw_dp.get("stream_faults") or {})
             if isinstance(raw_dp.get("stream_faults"), Mapping)
             else {},
             "streams_ended": list(raw_dp.get("streams_ended") or []),
+            "trade_update_fill_events": raw_dp.get("trade_update_fill_events"),
+            "trade_update_streams": raw_dp.get("trade_update_streams"),
         },
         "stop_coverage": {
             "reconcile_secs": raw_sc.get("reconcile_secs"),
@@ -833,7 +876,7 @@ def _resolve_row_origin(
             if candidate_key and candidate_key in mapping:
                 entry = mapping[candidate_key]
                 if isinstance(entry, Mapping):
-                    return classify_origin_attribution(
+                    classified = classify_origin_attribution(
                         origin=entry.get("origin") or entry.get("entry_origin"),
                         entry_authority=entry.get("entry_authority"),
                         adopted_external=entry.get("adopted_external"),
@@ -845,6 +888,13 @@ def _resolve_row_origin(
                             else None
                         ),
                     )
+                    if (
+                        source_label == "sample_origin_attribution"
+                        and classified["origin_class"] == "UNKNOWN_ORIGIN"
+                        and not classified["adopted_origin_ambiguous"]
+                    ):
+                        continue
+                    return classified
     if guard_client_order_id and guard_client_order_id in duckdb_by_cid:
         return dict(duckdb_by_cid[guard_client_order_id])
     if symbol in duckdb_by_sym:
@@ -1010,11 +1060,12 @@ def evaluate_samples(
     unknown_poll_gap_threshold = max(MAX_ALLOWED_INTERVAL_SEC, float(interval_sec) * 1.25)
     expected_paper_only = expected_environment == "PAPER"
 
-    duckdb_by_cid, duckdb_by_sym, db_sources = (
-        load_origin_attribution_from_duckdb(decisions_db_paths)
+    duckdb_by_cid, duckdb_by_sym, db_sources, cached_duckdb_tables, duckdb_snapshot_caveats = (
+        _load_duckdb_snapshot_bundle(decisions_db_paths)
         if decisions_db_paths
-        else ({}, {}, [])
+        else ({}, {}, [], [], [])
     )
+    sampling_mode = "json_only_with_posthoc_duckdb_copy" if decisions_db_paths else "json_only"
 
     sample_count = len(samples)
     if sample_count == 0:
@@ -1031,12 +1082,27 @@ def evaluate_samples(
             "generator": GENERATOR_NAME,
             "read_only": True,
             "broker_calls": 0,
+            "sampling_mode": sampling_mode,
+            "live_duckdb_opened_during_sampling": False,
             "duckdb_copy_only_enforced": DUCKDB_COPY_ONLY_SAFETY,
+            "duckdb_snapshot_caveats": duckdb_snapshot_caveats,
             "sufficiency_status": SUFFICIENCY_STATUS,
             "sufficiency_caveat": SUFFICIENCY_CAVEAT,
             "stage_manifest_protection_gate_passed": False,
             "stage_manifest_protection_gate_note": STAGE_MANIFEST_PROTECTION_GATE_NOTE,
             "refutation_caveats": dict(REFUTATION_CAVEATS),
+            "observed_schema_keys": {
+                "coverage_keys": [],
+                "status_keys": [],
+                "status_data_plane_keys": [],
+                "status_stop_coverage_keys": [],
+                "absent_optional_fields": ["reconcile_health"],
+                "release_stage_manifest_note": (
+                    "Live release directories (e.g. 20261201T034403Z) may omit "
+                    "LIVE_E2E_STAGE_MANIFEST.json and status.reconcile_health; "
+                    "the verifier inspects present fields gracefully without requiring them."
+                ),
+            },
             "file_identity": {
                 "expected_environment": expected_environment,
                 "expected_paper_only": expected_paper_only,
@@ -1079,7 +1145,12 @@ def evaluate_samples(
                 "max_unadvanced_mtime_secs": 0.0,
                 "frozen_detected": True,
             },
-            "origin_sources": {"duckdb": db_sources, "explicit_map_entries": len(origin_map or {})},
+            "origin_sources": {
+                "duckdb_copy_only_enforced": DUCKDB_COPY_ONLY_SAFETY,
+                "duckdb": db_sources,
+                "duckdb_snapshot_caveats": duckdb_snapshot_caveats,
+                "explicit_map_entries": len(origin_map or {}),
+            },
             "checks": empty_checks,
             "verdict": "FAIL",
             "handover_2000_verdict": "FAIL",
@@ -1107,7 +1178,7 @@ def evaluate_samples(
     after_hours_to_overnight_seen = False
     prev_session: str | None = None
 
-    # File identity accumulators (verified first per SPEC.md Section 8)
+    # File identity & observed live schema accumulators (verified first per SPEC.md Section 8)
     file_identity_violations: list[dict[str, Any]] = []
     observed_environments: set[str] = set()
     coverage_paper_only_values: set[bool] = set()
@@ -1117,6 +1188,14 @@ def evaluate_samples(
     venue_overnight_flag_readings: dict[str, Any] = {}
     boats_last_trade_utc_observed: list[str] = []
     active_position_price_sources: dict[str, list[str]] = {}
+    observed_coverage_keys: set[str] = set()
+    observed_status_keys: set[str] = set()
+    observed_status_dp_keys: set[str] = set()
+    observed_status_sc_keys: set[str] = set()
+    ledger_broker_delta_observed: Any = None
+    entry_holds_observed: Any = None
+    active_positions_count_observed: int | None = None
+    data_plane_telemetry: dict[str, Any] = {}
 
     # C2 accumulators
     c2_reasons: list[str] = []
@@ -1219,6 +1298,37 @@ def evaluate_samples(
 
         if status_ok is True and status_doc is not None:
             status_samples_count += 1
+            raw_st_keys = sample.get("status_observed_keys")
+            if isinstance(raw_st_keys, list) and raw_st_keys:
+                observed_status_keys.update(str(k) for k in raw_st_keys)
+            else:
+                observed_status_keys.update(str(k) for k in status_doc)
+            raw_dp_keys = sample.get("status_data_plane_observed_keys")
+            if isinstance(raw_dp_keys, list) and raw_dp_keys:
+                observed_status_dp_keys.update(str(k) for k in raw_dp_keys)
+            elif isinstance(status_doc.get("data_plane"), Mapping):
+                observed_status_dp_keys.update(str(k) for k in status_doc["data_plane"])
+            raw_sc_keys = sample.get("status_stop_coverage_observed_keys")
+            if isinstance(raw_sc_keys, list) and raw_sc_keys:
+                observed_status_sc_keys.update(str(k) for k in raw_sc_keys)
+            elif isinstance(status_doc.get("stop_coverage"), Mapping):
+                observed_status_sc_keys.update(str(k) for k in status_doc["stop_coverage"])
+            if status_doc.get("entry_holds") is not None:
+                entry_holds_observed = status_doc.get("entry_holds")
+            apc = _parse_nonneg_int(status_doc.get("active_positions_count"))
+            if apc is not None:
+                active_positions_count_observed = apc
+            st_dp = status_doc.get("data_plane")
+            if isinstance(st_dp, Mapping):
+                for dp_k in (
+                    "data_stale_after_secs",
+                    "rest_fallback_after_secs",
+                    "rest_polls",
+                    "trade_update_fill_events",
+                    "trade_update_streams",
+                ):
+                    if st_dp.get(dp_k) is not None:
+                        data_plane_telemetry[dp_k] = st_dp.get(dp_k)
         elif status_ok is False:
             status_read_errors.append(
                 {
@@ -1263,6 +1373,13 @@ def evaluate_samples(
             continue
 
         # --- File Identity Verification First (SPEC.md Section 8) ---
+        raw_cov_keys = sample.get("coverage_observed_keys")
+        if isinstance(raw_cov_keys, list) and raw_cov_keys:
+            observed_coverage_keys.update(str(k) for k in raw_cov_keys)
+        else:
+            observed_coverage_keys.update(str(k) for k in cov)
+        if cov.get("ledger_broker_delta") is not None:
+            ledger_broker_delta_observed = cov.get("ledger_broker_delta")
         cov_env = str(cov.get("environment") or "").strip().upper()
         if cov_env:
             observed_environments.add(cov_env)
@@ -1374,7 +1491,7 @@ def evaluate_samples(
                         c7_last_account_counters[str(acct_k)] = c7_snap
 
         schema_ver = cov.get("schema_version")
-        if schema_ver != COVERAGE_MANIFEST_SCHEMA:
+        if schema_ver is not None and schema_ver != COVERAGE_MANIFEST_SCHEMA:
             _add_unique(c2_reasons, "COVERAGE_SCHEMA_INVALID")
             c2_failures.append(
                 {
@@ -2779,20 +2896,20 @@ def evaluate_samples(
     # --- Finalize C7 ---
     duckdb_trigger_events = (
         _extract_duckdb_trigger_latency_events(
-            decisions_db_paths,
+            cached_duckdb_tables,
             window_start_utc=window_start_dt,
             window_end_utc=window_end_dt,
         )
-        if decisions_db_paths
+        if cached_duckdb_tables
         else []
     )
     wire_exit_orders_observed = (
         _extract_duckdb_wire_exit_orders(
-            decisions_db_paths,
+            cached_duckdb_tables,
             window_start_utc=window_start_dt,
             window_end_utc=window_end_dt,
         )
-        if decisions_db_paths
+        if cached_duckdb_tables
         else []
     )
     all_trigger_events = [*c7_trigger_to_accepted, *duckdb_trigger_events]
@@ -2807,6 +2924,8 @@ def evaluate_samples(
         _add_unique(c7_reasons, ff["code"])
     for rv in c7_rising_refusal_violations:
         _add_unique(c7_reasons, rv["code"])
+    if duckdb_snapshot_caveats:
+        _add_unique(c7_reasons, "DUCKDB_SNAPSHOT_COPY_UNREADABLE")
     c7_status: CheckStatus = "FAIL" if c7_reasons else "PASS"
 
     # --- Finalize C8 ---
@@ -2858,8 +2977,10 @@ def evaluate_samples(
                 "max_unadvanced_generated_secs": max_unadvanced_gen_secs,
                 "max_unadvanced_mtime_secs": max_unadvanced_mtime_secs,
                 "coverage_audit_faults_max": coverage_audit_faults_max,
+                "ledger_broker_delta_observed": ledger_broker_delta_observed,
                 "frozen_detected": frozen_detected,
                 "exhaustive_order_book_certified": False,
+                "audit_cadence_caveat": REFUTATION_CAVEATS["audit_cadence"],
                 "order_book_caveat": REFUTATION_CAVEATS["C2-b"],
                 "failures": c2_failures,
             },
@@ -2886,6 +3007,7 @@ def evaluate_samples(
                 "unknown_origin_gaps_exceeding_bound_count": len(unknown_exceeding),
                 "overall_gaps_exceeding_bound_count": len(overall_exceeding),
                 "unclosed_scanner_or_unknown_count": len(unclosed_scanner_or_unknown),
+                "audit_cadence_caveat": REFUTATION_CAVEATS["audit_cadence"],
                 "caveat": REFUTATION_CAVEATS["C3-a"],
             },
         },
@@ -2937,11 +3059,14 @@ def evaluate_samples(
                 "status_read_errors": status_read_errors,
                 "entry_hold_events_count": len(c6_entry_hold_events),
                 "entry_hold_events": c6_entry_hold_events,
+                "entry_holds_observed": entry_holds_observed,
+                "active_positions_count_observed": active_positions_count_observed,
                 "final_entry_hold_held": final_entry_hold_held,
                 "protection_faults_count": len(c6_all_protection_faults),
                 "protection_faults": c6_all_protection_faults,
                 "final_data_stale_symbols": final_data_stale_symbols,
                 "data_stale_symbol_max_secs": stale_symbol_max_secs,
+                "data_plane_telemetry": data_plane_telemetry,
                 "caveat": REFUTATION_CAVEATS["C6-a"],
                 "violations": c6_violations,
             },
@@ -2956,6 +3081,7 @@ def evaluate_samples(
                 "exhausted_position_checks": c7_exhausted_position_checks,
                 "other_exit_faults_observed": c7_other_exit_faults,
                 "wire_exit_orders_observed": wire_exit_orders_observed,
+                "duckdb_snapshot_caveats": duckdb_snapshot_caveats,
                 "account_exit_counters": c7_last_account_counters,
                 "trigger_to_accepted_events": all_trigger_events,
                 "caveat": f"{REFUTATION_CAVEATS['C7-a']} {REFUTATION_CAVEATS['C7-c']}",
@@ -3002,17 +3128,36 @@ def evaluate_samples(
     if out_jsonl_path is not None and out_jsonl_path.is_file():
         out_jsonl_sha256 = hashlib.sha256(out_jsonl_path.read_bytes()).hexdigest()
 
+    absent_optional_fields: list[str] = []
+    if "reconcile_health" not in observed_status_keys:
+        absent_optional_fields.append("reconcile_health")
+
     receipt: dict[str, Any] = {
         "schema_version": OBSERVATION_RECEIPT_SCHEMA,
         "generator": GENERATOR_NAME,
         "read_only": True,
         "broker_calls": 0,
+        "sampling_mode": sampling_mode,
+        "live_duckdb_opened_during_sampling": False,
         "duckdb_copy_only_enforced": DUCKDB_COPY_ONLY_SAFETY,
+        "duckdb_snapshot_caveats": duckdb_snapshot_caveats,
         "sufficiency_status": SUFFICIENCY_STATUS,
         "sufficiency_caveat": SUFFICIENCY_CAVEAT,
         "stage_manifest_protection_gate_passed": False,
         "stage_manifest_protection_gate_note": STAGE_MANIFEST_PROTECTION_GATE_NOTE,
         "refutation_caveats": dict(REFUTATION_CAVEATS),
+        "observed_schema_keys": {
+            "coverage_keys": sorted(observed_coverage_keys),
+            "status_keys": sorted(observed_status_keys),
+            "status_data_plane_keys": sorted(observed_status_dp_keys),
+            "status_stop_coverage_keys": sorted(observed_status_sc_keys),
+            "absent_optional_fields": absent_optional_fields,
+            "release_stage_manifest_note": (
+                "Live release directories (e.g. 20261201T034403Z) may omit "
+                "LIVE_E2E_STAGE_MANIFEST.json and status.reconcile_health; "
+                "the verifier inspects present fields gracefully without requiring them."
+            ),
+        },
         "file_identity": {
             "expected_environment": expected_environment,
             "expected_paper_only": expected_paper_only,
@@ -3076,6 +3221,7 @@ def evaluate_samples(
         "origin_sources": {
             "duckdb_copy_only_enforced": DUCKDB_COPY_ONLY_SAFETY,
             "duckdb": db_sources,
+            "duckdb_snapshot_caveats": duckdb_snapshot_caveats,
             "explicit_map_entries": len(origin_map or {}),
         },
         "checks": checks,
@@ -3179,23 +3325,34 @@ def _capture_single_sample(
     sample_index: int,
     now_utc: datetime,
     now_mono: float,
-    duckdb_by_cid: Mapping[str, dict[str, Any]],
-    duckdb_by_sym: Mapping[str, dict[str, Any]],
     wait_fn: Callable[[float], None] | None,
 ) -> dict[str, Any]:
+    """Capture one strictly JSON-only sample (coverage + status); NEVER opens DuckDB."""
     cov_snap = _read_json_snapshot(config.coverage_path, wait_fn=wait_fn)
-    cov_compact = _compact_coverage_doc(cov_snap["doc"]) if cov_snap["ok"] else None
+    cov_doc = cov_snap["doc"] if cov_snap["ok"] and isinstance(cov_snap["doc"], Mapping) else None
+    cov_compact = _compact_coverage_doc(cov_doc) if cov_doc is not None else None
+    cov_observed_keys = sorted(str(k) for k in cov_doc) if cov_doc is not None else []
 
     status_read_ok: bool | None = None
     status_error: str | None = None
     status_mtime_ns: int | None = None
     status_compact: dict[str, Any] | None = None
+    status_observed_keys: list[str] = []
+    status_dp_observed_keys: list[str] = []
+    status_sc_observed_keys: list[str] = []
     if config.status_path is not None:
         st_snap = _read_json_snapshot(config.status_path, wait_fn=wait_fn)
         status_read_ok = bool(st_snap["ok"])
         status_error = st_snap["error"]
         status_mtime_ns = st_snap["mtime_ns"]
-        status_compact = _compact_status_doc(st_snap["doc"]) if st_snap["ok"] else None
+        st_doc = st_snap["doc"] if st_snap["ok"] and isinstance(st_snap["doc"], Mapping) else None
+        if st_doc is not None:
+            status_compact = _compact_status_doc(st_doc)
+            status_observed_keys = sorted(str(k) for k in st_doc)
+            if isinstance(st_doc.get("data_plane"), Mapping):
+                status_dp_observed_keys = sorted(str(k) for k in st_doc["data_plane"])
+            if isinstance(st_doc.get("stop_coverage"), Mapping):
+                status_sc_observed_keys = sorted(str(k) for k in st_doc["stop_coverage"])
 
     origin_attribution: dict[str, dict[str, Any]] = {}
     if cov_compact is not None:
@@ -3217,8 +3374,8 @@ def _capture_single_sample(
                 symbol=sym,
                 guard_client_order_id=row_cid,
                 origin_map=config.origin_map,
-                duckdb_by_cid=duckdb_by_cid,
-                duckdb_by_sym=duckdb_by_sym,
+                duckdb_by_cid={},
+                duckdb_by_sym={},
                 status_doc=status_compact,
                 sample_origin_map=None,
             )
@@ -3235,11 +3392,15 @@ def _capture_single_sample(
         "coverage_mtime_ns": cov_snap["mtime_ns"],
         "coverage_size_bytes": cov_snap["size_bytes"],
         "coverage_sha256": cov_snap["sha256"],
+        "coverage_observed_keys": cov_observed_keys,
         "coverage": cov_compact,
         "status_path": str(config.status_path) if config.status_path is not None else None,
         "status_read_ok": status_read_ok,
         "status_error": status_error,
         "status_mtime_ns": status_mtime_ns,
+        "status_observed_keys": status_observed_keys,
+        "status_data_plane_observed_keys": status_dp_observed_keys,
+        "status_stop_coverage_observed_keys": status_sc_observed_keys,
         "status": status_compact,
         "origin_attribution": origin_attribution,
     }
@@ -3267,13 +3428,9 @@ def run_observation_window(
     if duration_sec is None and max_samples is None:
         duration_sec = DEFAULT_WINDOW_DURATION_SEC
 
-    # Refresh read-only DuckDB origin map lazily at start and whenever a new symbol appears.
-    duckdb_by_cid, duckdb_by_sym, _ = (
-        load_origin_attribution_from_duckdb(config.decisions_db_paths)
-        if config.decisions_db_paths
-        else ({}, {}, [])
-    )
-
+    # Live polling is strictly JSON-only (lossless_coverage_manifest.json + status JSON);
+    # live DuckDB is NEVER opened during sampling. Optional post-hoc copy-only DuckDB reading
+    # runs strictly after the sampling loop finishes when explicitly opted in.
     start_mono = clock_mono()
     deadline_mono = (start_mono + float(duration_sec)) if duration_sec is not None else None
     samples: list[dict[str, Any]] = []
@@ -3289,43 +3446,8 @@ def run_observation_window(
             sample_index=sample_index,
             now_utc=now_utc,
             now_mono=now_mono,
-            duckdb_by_cid=duckdb_by_cid,
-            duckdb_by_sym=duckdb_by_sym,
             wait_fn=effective_wait,
         )
-        # If any held symbol had UNKNOWN_ORIGIN and DuckDB paths exist, do one fresh snapshot read.
-        if config.decisions_db_paths and any(
-            info.get("origin_class") == "UNKNOWN_ORIGIN"
-            for info in sample["origin_attribution"].values()
-        ):
-            duckdb_by_cid, duckdb_by_sym, _ = load_origin_attribution_from_duckdb(
-                config.decisions_db_paths
-            )
-            cov = sample.get("coverage")
-            if isinstance(cov, Mapping):
-                for row in cov.get("share_protection_table") or ():
-                    if not isinstance(row, Mapping):
-                        continue
-                    acct = str(row.get("account") or "").strip()
-                    sym = str(row.get("symbol") or "").strip().upper()
-                    if not sym:
-                        continue
-                    pos_key = f"{acct}:{sym}" if acct else sym
-                    row_cid = (
-                        str(row.get("guard_client_order_id")).strip()
-                        if row.get("guard_client_order_id") not in (None, "")
-                        else None
-                    )
-                    sample["origin_attribution"][pos_key] = _resolve_row_origin(
-                        account=acct,
-                        symbol=sym,
-                        guard_client_order_id=row_cid,
-                        origin_map=config.origin_map,
-                        duckdb_by_cid=duckdb_by_cid,
-                        duckdb_by_sym=duckdb_by_sym,
-                        status_doc=sample.get("status"),
-                        sample_origin_map=None,
-                    )
 
         samples.append(sample)
         if config.out_jsonl is not None:
@@ -3416,6 +3538,7 @@ def run_observation_window(
             effective_wait(remaining_wait)
         keep_running = not ev.is_set()
 
+    posthoc_db_paths = config.decisions_db_paths if config.enable_offline_duckdb_copy else ()
     receipt, _ = evaluate_samples(
         samples,
         interval_sec=config.interval_sec,
@@ -3426,7 +3549,7 @@ def run_observation_window(
         require_overnight_window=config.require_overnight_window,
         origin_map=config.origin_map,
         pre_handover_eligibility=config.pre_handover_eligibility,
-        decisions_db_paths=config.decisions_db_paths,
+        decisions_db_paths=posthoc_db_paths,
         out_jsonl_path=config.out_jsonl,
     )
     if config.receipt_path is not None:
@@ -3514,8 +3637,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=[],
         help=(
-            "Optional read-only DuckDB path(s) containing paper_entry_decisions "
-            "(copied to private snapshot; never blocks or write-locks supervisor)."
+            "Optional offline/post-hoc DuckDB path(s) containing paper_entry_decisions "
+            "(copies .duckdb + sibling .wal into an isolated temp directory; live sampling "
+            "is strictly JSON-only by default and requires --enable-offline-duckdb-copy)."
+        ),
+    )
+    parser.add_argument(
+        "--enable-offline-duckdb-copy",
+        action="store_true",
+        default=False,
+        help=(
+            "Explicit opt-in to enable post-hoc isolated temp-copy (.duckdb + .wal) DuckDB "
+            "reading after live JSON-only sampling finishes. Never opens live DuckDB in place "
+            "or during the live polling loop."
         ),
     )
     parser.add_argument(
@@ -3581,6 +3715,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.receipt_path is not None:
             write_receipt_atomic(args.receipt_path, receipt)
     else:
+        if db_paths and not args.enable_offline_duckdb_copy:
+            parser.error(
+                "T2 live sampling is strictly JSON-only by default and never opens live "
+                "DuckDB during sampling; pass --enable-offline-duckdb-copy to opt into "
+                "post-hoc isolated temp-copy (.duckdb + .wal) reading after sampling ends, "
+                "or use --replay-jsonl for offline analysis."
+            )
         stop_event = threading.Event()
 
         def _handle_sig(_signum: int, _frame: Any) -> None:
@@ -3596,6 +3737,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_environment=args.expected_environment,
                 status_path=args.status_path,
                 decisions_db_paths=db_paths,
+                enable_offline_duckdb_copy=bool(args.enable_offline_duckdb_copy),
                 origin_map=origin_map,
                 pre_handover_eligibility=pre_handover_eligibility,
                 out_jsonl=args.out_jsonl,
@@ -3614,7 +3756,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     summary = {
         "schema_version": receipt["schema_version"],
+        "sampling_mode": receipt["sampling_mode"],
+        "live_duckdb_opened_during_sampling": receipt["live_duckdb_opened_during_sampling"],
         "duckdb_copy_only_enforced": receipt["duckdb_copy_only_enforced"],
+        "duckdb_snapshot_caveats": receipt["duckdb_snapshot_caveats"],
         "sufficiency_status": receipt["sufficiency_status"],
         "stage_manifest_protection_gate_passed": receipt["stage_manifest_protection_gate_passed"],
         "file_identity_ok": receipt["file_identity"]["ok"],
