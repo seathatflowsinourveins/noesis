@@ -2662,6 +2662,7 @@ class Guard:
             # stop is left to the broker and the coverage pass, as before this read.
             and self._synthetic_parent
             and not _is_harness_stop(self.child)
+            and Decimal(self.parent.filled_qty or "0") >= 1
             and not _stop_covers_position(
                 self.child,
                 Decimal(self.parent.filled_qty or "0").to_integral_value(rounding=ROUND_FLOOR),
