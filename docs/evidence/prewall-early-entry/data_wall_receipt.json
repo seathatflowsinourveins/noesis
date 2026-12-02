@@ -1,17 +1,37 @@
 {
   "schema_version": "tier0.prewall-early-entry-data-wall-receipt.v1",
-  "how_this_file_was_made": "Assembled by hand by the PR's author on 2026-12-02 from the machine receipts embedded below. The entries under 'incidental_reads_inside_2026-10-02_to_2026-10-15' are a hand-written disclosure, not machine output.",
+  "how_this_file_was_made": "Assembled by hand by the PR's author on 2026-12-02 from the machine receipts embedded below, after the second run. The entries under 'incidental_reads_inside_2026-10-02_to_2026-10-15' are a hand-written disclosure about the first run's session, carried over from the first receipt; they are not machine output. The second run displayed and listed nothing inside that window.",
   "path_redaction": {
     "what": "The repository forbids home-directory paths in committed files. In every JSON file of this folder two local path prefixes are replaced by the placeholders <repo> (the worktree root) and <scratch> (the session's scratch directory). Nothing else differs from the build outputs; putting the prefixes back reproduces them byte for byte.",
     "sha256_of_the_build_outputs_before_replacement": {
-      "evidence.json": "a3d8cb89c437678756ea5086d1852f1b9d8d12f201f99c27052c88474fe545d7",
-      "favorable_first_sensitivity.json": "76fe8051034d285f70731dff34bacfbf0efe74d1e3f119bc3edaf23ab57b9025"
+      "evidence.json": "f3b6868ec9c2dcce2de082bf04a801f9ed4965a9b80c4841ec273955f1b23ff8",
+      "favorable_first_sensitivity.json": "b90048b186fd671e27f4ca06532587cae9cf0d219b113a79fd502cd7b801b183"
     }
   },
   "fit_cutoff": {
     "ns_utc": 1790899200000000000,
     "local": "2026-10-01T20:00:00-04:00",
     "rule": "The runs that produced this evidence opened no day partition and returned no row dated after 2026-10-01."
+  },
+  "guard_counts_on_the_real_data": {
+    "export_window": "FIT",
+    "export_rows_clock_checked": 211134,
+    "export_rows_with_a_clock_outside_fit": 0,
+    "bar_partitions_clock_checked": 690,
+    "bar_partitions_rejected": 0,
+    "bar_clocks_checked": 1138441262,
+    "bars_outside_their_partition_day": 0,
+    "bars_closing_after_the_fit_cutoff": 0,
+    "latest_bar_close_among_partitions_read": "2026-10-01T20:00:00-04:00",
+    "decisions_scored": 202863,
+    "decisions_with_an_outcome_clock_after_the_fit_cutoff": 0,
+    "latest_outcome_clock_ns": 1790899200000000000,
+    "managed_exits_after_the_fit_cutoff": 0,
+    "managed_exits_outside_their_label_window": 0,
+    "managed_outcomes_without_an_exit_clock": 0,
+    "how_the_three_counts_above_were_taken": "Counted on the export's clocks joined with the enrichment file, before any model validation. The scorecard's reader also refuses the whole build on one such row, and both builds completed.",
+    "enriched_decisions_without_a_bar_at_the_control_minute": 25272,
+    "triggered_decisions_without_a_control": 11225
   },
   "runs": [
     {
@@ -113,14 +133,15 @@
           "rows_in_file_footer": 7039270,
           "measured_as": "One aggregate scan by the author at 13:57 ET with trade_date <= '2026-10-01' as a predicate inside the scan, returning max(trade_date) and a row count only. No row was displayed."
         }
-      }
+      },
+      "reuse": "Run once, before the first evidence run. The second run reused its output after checking the SHA-256 a5f7bf7a2f6e7cb63d32f457712d6f307d05128f4b07e20030e9f9ca27e6d907; the exporter was not run again."
     },
     {
       "step": 2,
       "what": "This PR's enrichment of those events, both same-bar bookings in one pass",
-      "command": "scripts/enrich_table2_playback_events.py --data-root /mnt/z/sota-data --events-parquet <scratch>/study/table2_fit_events_n144.parquet --output-dir <scratch>/run_n144",
+      "command": "scripts/enrich_table2_playback_events.py --data-root /mnt/z/sota-data --events-parquet <scratch>/study/table2_fit_events_n144.parquet --output-dir <scratch>/r2/run",
       "exit_status": 0,
-      "elapsed": "27:20.28",
+      "elapsed": "32:16.53",
       "receipt": {
         "added_columns": [
           "enrichment_status",
@@ -178,6 +199,15 @@
           "/mnt/z/sota-data/prewall-lake/alpaca-sip/raw/bars-1min": {
             "files_read": 35360,
             "max_timestamp_read": "2026-10-01T20:00:00-04:00",
+            "partition_clock_check": {
+              "latest_bar_close_accepted": "2026-10-01T20:00:00-04:00",
+              "partitions_checked": 690,
+              "partitions_rejected": 0,
+              "rejected": [],
+              "rows_after_fit": 0,
+              "rows_checked": 1138441262,
+              "rows_outside_their_day": 0
+            },
             "rows_read": 19893581
           },
           "/mnt/z/sota-data/prewall-lake/public-tables/short_volume.parquet": {
@@ -190,8 +220,8 @@
           }
         },
         "days_read": 690,
-        "enrichment_parquet": "<scratch>/run_n144/table2_event_enrichment.parquet",
-        "enrichment_parquet_sha256": "017b2d52d302fe93f03c11b980fbe35c2a19edfd7c95d70928c6c715c3e05da3",
+        "enrichment_parquet": "<scratch>/r2/run/table2_event_enrichment.parquet",
+        "enrichment_parquet_sha256": "e731c3abeb7029f5be8663b74f48586a6afe77c8c0f5bfb99a25c6fd8529c876",
         "enrichment_rows": 211134,
         "enrichment_status_counts": {
           "NO_DELAYED_CONTROL_BAR": 2170,
@@ -199,6 +229,10 @@
           "THIN_HISTORY": 6101
         },
         "event_days": 690,
+        "events_clock_check": {
+          "rows_checked": 211134,
+          "rows_outside_fit": 0
+        },
         "events_first_trade_date": "2024-01-02",
         "events_last_trade_date": "2026-10-01",
         "events_latest_label_end_ns": 1790899200000000000,
@@ -225,11 +259,11 @@
           "wall_date": "2026-10-15",
           "window": "FIT"
         },
-        "favorable_first_sensitivity_parquet": "<scratch>/run_n144/table2_event_enrichment.favorable_first_sensitivity.parquet",
-        "favorable_first_sensitivity_parquet_sha256": "579e616980165a9f8199eb7104eebf7e0f0b47ebdbf4435d6348b9e03412f6f8",
+        "favorable_first_sensitivity_parquet": "<scratch>/r2/run/table2_event_enrichment.favorable_first_sensitivity.parquet",
+        "favorable_first_sensitivity_parquet_sha256": "2029e9ce1b528ae55e7780b5fe92be934b615de2f3ddfaac0d0176391a0f8106",
         "fit_cutoff_ns": 1790899200000000000,
         "git_dirty": false,
-        "git_sha": "5a1fa146bd15c809191c68a25786845b7457cd7b",
+        "git_sha": "d1fa420982993d34e786283e86bac70d6abe2966",
         "ignition_replay_mfe_r_max_abs_diff": 0.0,
         "ok_by_kind_direction": [
           [
@@ -253,6 +287,8 @@
             55594
           ]
         ],
+        "ok_rows": 202863,
+        "ok_rows_without_control": 25272,
         "reversal_climax_bar_located": 112847,
         "reversal_hit_agreement": 1.0,
         "reversal_ok_rows": 112852,
@@ -336,21 +372,21 @@
       "step": 3,
       "what": "Scorecard and preset build (adverse-first) and the favourable-first sensitivity build. They read only the two parquet files written by steps 1 and 2; they open no lake file.",
       "commands": [
-        "scripts/build_decision_quality_and_24x5_preset_manifest.py --events-parquet <events> --enrichment-parquet <enrichment> --output-dir <scratch>/score_n144 --n-trials-total 4 --receipt-json <enrichment receipt> --evidence-json <scratch>/score_n144/evidence.json",
-        "the same with --enrichment-parquet <favourable-first sensitivity parquet> and --evidence-json <scratch>/score_n144_sensitivity/sensitivity.json; this run publishes no manifest"
+        "scripts/build_decision_quality_and_24x5_preset_manifest.py --events-parquet <events> --enrichment-parquet <enrichment> --output-dir <scratch>/r2/score --n-trials-total 5 --receipt-json <enrichment receipt> --evidence-json <scratch>/r2/score/evidence.json",
+        "the same with --enrichment-parquet <favourable-first sensitivity parquet> and --evidence-json <scratch>/r2/score_sens/sensitivity.json; this run publishes no manifest"
       ],
       "exit_status": [
         0,
         0
       ],
       "elapsed": [
-        "1:23.69",
-        "1:21.31"
+        "1:22.85",
+        "1:25.36"
       ],
       "outputs_sha256": {
-        "evidence.json as committed": "cdf21bfbdefb75afaf3990b8f394c92908bcd01776827f709b3a9eb1a166c1eb",
-        "favorable_first_sensitivity.json as committed": "76fe8051034d285f70731dff34bacfbf0efe74d1e3f119bc3edaf23ab57b9025",
-        "decision_quality_scorecard.json (not committed, 3,847,707 bytes)": "5819a1b995badc50d494b2bdaea036395d68cc897e697787cbca8bb1a2c517b6",
+        "evidence.json as committed": "180fef09162efd4ee5490630e9334fe5c7adf32aa149c20a3d540e3fdcebcdf3",
+        "favorable_first_sensitivity.json as committed": "b90048b186fd671e27f4ca06532587cae9cf0d219b113a79fd502cd7b801b183",
+        "decision_quality_scorecard.json (not committed, 3,894,928 bytes)": "9075dbc013820b84672fe20cee6810b9fdd3dbec722c2e0e3da5588f8b6d62b0",
         "lossless_24x5_preset_calibration.json (not committed, 851,288 bytes)": "939ba3e82e8ece6e3e7ee7654b981138756c39b8d5896ddbf3be69c7909b2555"
       }
     }
@@ -358,7 +394,9 @@
   "other_real_data_runs_in_this_session": [
     "An earlier run of the same exporter with --max-symbols 48 --cutoff-date 2026-10-01 (126,074 events, 39 symbols). Used for timing only.",
     "A scratch smoke that enriched the last three trade dates of the 144-symbol export (all at or before 2026-10-01). It printed status, tier and exit-cause counts, a median daily NATR and a mean decisive score. No rule was changed after it.",
-    "A first full enrichment run under one booking, stopped by the author after about 25 minutes because the two-booking code replaced it. Same bounds; its output was not used."
+    "A first full enrichment run under one booking, stopped by the author after about 25 minutes because the two-booking code replaced it. Same bounds; its output was not used.",
+    "The first evidence run: the enrichment and both scorecard builds on the same export, at commit 5a1fa14 with --n-trials-total 4. Its evidence was committed at afed886 and is replaced by the second run's. It is counted as one trial.",
+    "Before the second run, the partition clock check alone over the same 690 FIT partitions: it read the t_ns column only and returned counts (0 partitions rejected, 0 bars after the cutoff). No price or volume column was read by it."
   ],
   "single_file_tables_read_through_bounded_scans": [
     {
@@ -403,7 +441,7 @@
     {
       "entry": "names only, no partition opened",
       "time": "2026-12-02 12:11:05 America/New_York",
-      "what": "A directory listing of alpaca-sip/raw/bars-1min printed the directory names 2026-10-13, 2026-10-14 and 2026-10-15 and a count of 700 directories. At 13:20 ET a search of the first attempt's session log showed the same kind of listing (names 2026-10-09 to 2026-10-15).",
+      "what": "A directory listing of alpaca-sip/raw/bars-1min printed the directory names 2026-10-13, 2026-10-14 and 2026-10-15 and a count of 700 directories. At 13:20 ET a search of an earlier session's log showed the same kind of listing (names 2026-10-09 to 2026-10-15).",
       "used_in": "used in no computation"
     },
     {
@@ -416,7 +454,8 @@
   ],
   "holdout_outcome_reads": {
     "value": 0,
-    "why_it_is_0": "It counts outcome rows dated after the FIT cutoff that entered the build. It is 0 only because no outcome was read: no 1-minute bar, price, event or outcome dated after 2026-10-01 was read. It does not say the window was unopened; the entries above list what was displayed or listed inside it."
+    "how_it_is_counted": "Counted when the manifests are built: decisions whose label end, control entry or managed exit is stamped after the FIT cutoff. A build whose count is not 0 is refused. In this run the count over 202,863 decisions is 0 and the latest outcome clock is 1790899200000000000, the cutoff itself.",
+    "what_it_does_not_say": "It does not say the window 2026-10-02 to 2026-10-15 was unopened; the entries above list what the first run's session displayed or listed inside it."
   },
   "broker_calls": 0
 }
