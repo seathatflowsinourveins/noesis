@@ -10,14 +10,21 @@ import math
 import os
 import re
 import sys
+import threading
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal, cast, get_args
 from zoneinfo import ZoneInfo
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    _fcntl = None  # type: ignore[assignment]
 
 from pydantic import (
     BaseModel,
@@ -184,6 +191,25 @@ _DUCKDB_INSERT_SQL = (
     "reverse_short_mode, script_kind, order_preset_id, venue_profile, status) VALUES ("
     "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
+_DUCKDB_CONTRACTS_SCHEMA_SQL = (
+    "CREATE TABLE IF NOT EXISTS tv_staged_preset_contracts ("
+    "alert_id VARCHAR PRIMARY KEY, contract_schema_version VARCHAR, input_form VARCHAR, "
+    "venue VARCHAR, venue_profile VARCHAR, session VARCHAR, execution_mechanism VARCHAR, "
+    "protective_order_mechanism VARCHAR, broker_entry_order_json VARCHAR, "
+    "broker_protective_order_json VARCHAR, market_data_source_policy_json VARCHAR, "
+    "contract_json VARCHAR, updated_at_utc VARCHAR)"
+)
+_DUCKDB_CONTRACTS_INSERT_SQL = (
+    "INSERT OR REPLACE INTO tv_staged_preset_contracts ("
+    "alert_id, contract_schema_version, input_form, venue, venue_profile, session, "
+    "execution_mechanism, protective_order_mechanism, broker_entry_order_json, "
+    "broker_protective_order_json, market_data_source_policy_json, contract_json, "
+    "updated_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_CONTRACT_SCHEMA_VERSION = "tier0.staged-preset-contract.v1"
+_ALPACA_OTO_MIN_STOP_DISTANCE = Decimal("0.01")
+_RTH_ENTRY_COLLAR_PCT = Decimal("0.0010")
+_STAGED_IO_LOCK = threading.RLock()
 
 
 class TvAlertV1(BaseModel):
@@ -500,6 +526,88 @@ def _opt_db_str(val: Any) -> str | None:
     return s or None
 
 
+def extract_active_preset_contract(
+    preset: Mapping[str, Any], *, input_form: str | None = None
+) -> dict[str, Any]:
+    """Build canonical active broker/protection/source contract for a staged preset."""
+    sess = str(preset.get("session") or "RTH").strip().upper()
+    sop = preset.get("session_order_presets")
+    active_sp = sop.get(sess) if isinstance(sop, Mapping) and sess in sop else None
+    entry_order = (
+        preset.get("broker_entry_order")
+        if isinstance(preset.get("broker_entry_order"), Mapping)
+        else (
+            active_sp.get("broker_entry_order")
+            if isinstance(active_sp, Mapping)
+            and isinstance(active_sp.get("broker_entry_order"), Mapping)
+            else None
+        )
+    )
+    prot_order = (
+        preset.get("broker_protective_order")
+        if isinstance(preset.get("broker_protective_order"), Mapping)
+        else (
+            active_sp.get("broker_protective_order")
+            if isinstance(active_sp, Mapping)
+            and isinstance(active_sp.get("broker_protective_order"), Mapping)
+            else None
+        )
+    )
+    src_policy = (
+        preset.get("market_data_source_policy")
+        if isinstance(preset.get("market_data_source_policy"), Mapping)
+        else (
+            active_sp.get("market_data_source_policy")
+            if isinstance(active_sp, Mapping)
+            and isinstance(active_sp.get("market_data_source_policy"), Mapping)
+            else None
+        )
+    )
+    prot_mech = (
+        _opt_db_str(preset.get("protective_order_mechanism"))
+        or (
+            _opt_db_str(active_sp.get("protective_order_mechanism"))
+            if isinstance(active_sp, Mapping)
+            else None
+        )
+        or _SESSION_PROTECTIVE_MECHANISM.get(sess, "unknown")
+    )
+    exec_mech = (
+        _opt_db_str(preset.get("execution_mechanism"))
+        or (
+            _opt_db_str(active_sp.get("execution_mechanism"))
+            if isinstance(active_sp, Mapping)
+            else None
+        )
+        or _SESSION_EXEC_MECHANISM.get(sess, "unknown")
+    )
+    inferred_form = input_form or (
+        "tv_alert_v1" if preset.get("schema_version") == "tier0.tv-alert.v1" else "minimal"
+    )
+    return {
+        "contract_schema_version": _CONTRACT_SCHEMA_VERSION,
+        "alert_id": _opt_db_str(preset.get("alert_id")),
+        "input_form": inferred_form,
+        "symbol": str(preset.get("symbol") or "").strip().upper(),
+        "side": str(preset.get("side") or "").strip().upper(),
+        "qty": int(preset.get("qty") or 1),
+        "venue": str(preset.get("venue") or "IBKR").strip().upper(),
+        "venue_profile": _opt_db_str(preset.get("venue_profile")),
+        "session": sess,
+        "order_type": _opt_db_str(preset.get("order_type")),
+        "trigger_price": _opt_db_float(preset.get("trigger_price")),
+        "stop_price": _opt_db_float(preset.get("stop_price")),
+        "limit_collar_bps": _opt_db_float(preset.get("limit_collar_bps")),
+        "semi_auto_confirmed": False,
+        "live_execution_enabled": False,
+        "execution_mechanism": exec_mech,
+        "protective_order_mechanism": prot_mech,
+        "broker_entry_order": dict(entry_order) if entry_order is not None else None,
+        "broker_protective_order": dict(prot_order) if prot_order is not None else None,
+        "market_data_source_policy": dict(src_policy) if src_policy is not None else None,
+    }
+
+
 def persist_tv_presets_duckdb(
     duckdb_path: Path,
     presets: Sequence[Mapping[str, Any]],
@@ -507,11 +615,13 @@ def persist_tv_presets_duckdb(
     source: str = "tv_bridge",
     meta_by_alert_id: Mapping[str, Mapping[str, Any]] | None = None,
     status: str | None = None,
+    input_form: str | None = None,
 ) -> None:
     """Batch-persist schema-validated semi-auto TV presets (qty=1, semi_auto_confirmed=False)."""
     if not presets:
         return
     rows: list[tuple[Any, ...]] = []
+    contract_rows: list[tuple[Any, ...]] = []
     now_iso = datetime.now(UTC).isoformat()
     for preset in presets:
         refuse_live_endpoints(preset)
@@ -563,6 +673,29 @@ def persist_tv_presets_duckdb(
                 row_status,
             )
         )
+        c_doc = extract_active_preset_contract(preset, input_form=input_form)
+        if (
+            c_doc["broker_entry_order"] is not None
+            or c_doc["broker_protective_order"] is not None
+            or c_doc["market_data_source_policy"] is not None
+        ):
+            contract_rows.append(
+                (
+                    aid,
+                    c_doc["contract_schema_version"],
+                    c_doc["input_form"],
+                    c_doc["venue"],
+                    c_doc["venue_profile"],
+                    c_doc["session"],
+                    c_doc["execution_mechanism"],
+                    c_doc["protective_order_mechanism"],
+                    json.dumps(c_doc["broker_entry_order"], sort_keys=True),
+                    json.dumps(c_doc["broker_protective_order"], sort_keys=True),
+                    json.dumps(c_doc["market_data_source_policy"], sort_keys=True),
+                    json.dumps(c_doc, sort_keys=True),
+                    now_iso,
+                )
+            )
 
     from tier0_sota.live.paper_farm import open_bounded_duckdb
 
@@ -572,7 +705,10 @@ def persist_tv_presets_duckdb(
         conn.execute(_DUCKDB_BASE_SCHEMA_SQL)
         for alter_sql in _DUCKDB_ALTER_STMTS:
             conn.execute(alter_sql)
+        conn.execute(_DUCKDB_CONTRACTS_SCHEMA_SQL)
         conn.executemany(_DUCKDB_INSERT_SQL, rows)
+        if contract_rows:
+            conn.executemany(_DUCKDB_CONTRACTS_INSERT_SQL, contract_rows)
         with TemporaryDirectory(dir=duckdb_path.parent, prefix="tv_staged_presets.tmp.") as td:
             tmp_pq = Path(td) / "tv_staged_presets.parquet"
             conn.table("tv_staged_presets").write_parquet(str(tmp_pq))
@@ -586,12 +722,143 @@ def persist_tv_preset_duckdb(
     source: str = "tv_bridge",
     meta: Mapping[str, Any] | None = None,
     status: str | None = None,
+    input_form: str | None = None,
 ) -> None:
     """Persist a schema-validated semi-auto TV preset (qty=1, semi_auto_confirmed=False)."""
     meta_map = {str(preset["alert_id"]): meta} if meta and "alert_id" in preset else None
     persist_tv_presets_duckdb(
-        duckdb_path, [preset], source=source, meta_by_alert_id=meta_map, status=status
+        duckdb_path,
+        [preset],
+        source=source,
+        meta_by_alert_id=meta_map,
+        status=status,
+        input_form=input_form,
     )
+
+
+def load_tv_staged_preset_audit_record(duckdb_path: Path, alert_id: str) -> dict[str, Any] | None:
+    """Read back a staged preset + canonical active contract from a fresh DuckDB connection."""
+    aid = str(alert_id or "").strip()
+    if not aid or not duckdb_path.is_file():
+        return None
+    from tier0_sota.live.paper_farm import open_bounded_duckdb
+
+    with open_bounded_duckdb(duckdb_path, read_only=True) as conn:
+        tables = {str(r[0]) for r in conn.execute("SHOW TABLES").fetchall()}
+        if "tv_staged_presets" not in tables:
+            return None
+        col_names = [str(r[0]) for r in conn.execute("DESCRIBE tv_staged_presets").fetchall()]
+        row = conn.execute("SELECT * FROM tv_staged_presets WHERE alert_id = ?", [aid]).fetchone()
+        if row is None:
+            return None
+        rec: dict[str, Any] = dict(zip(col_names, row, strict=True))
+        if "tv_staged_preset_contracts" in tables:
+            crow = conn.execute(
+                "SELECT contract_schema_version, input_form, execution_mechanism, "
+                "protective_order_mechanism, broker_entry_order_json, "
+                "broker_protective_order_json, market_data_source_policy_json, contract_json "
+                "FROM tv_staged_preset_contracts WHERE alert_id = ?",
+                [aid],
+            ).fetchone()
+            if crow is not None:
+                rec["contract_schema_version"] = crow[0]
+                rec["input_form"] = crow[1]
+                rec["execution_mechanism"] = crow[2]
+                rec["protective_order_mechanism"] = crow[3]
+                rec["broker_entry_order"] = json.loads(crow[4]) if crow[4] else None
+                rec["broker_protective_order"] = json.loads(crow[5]) if crow[5] else None
+                rec["market_data_source_policy"] = json.loads(crow[6]) if crow[6] else None
+                rec["contract"] = json.loads(crow[7]) if crow[7] else None
+                return rec
+        rec.setdefault("contract_schema_version", "unknown")
+        rec.setdefault("input_form", "unknown")
+        rec.setdefault("execution_mechanism", "unknown")
+        rec.setdefault("protective_order_mechanism", "unknown")
+        rec.setdefault("broker_entry_order", None)
+        rec.setdefault("broker_protective_order", None)
+        rec.setdefault("market_data_source_policy", None)
+        rec.setdefault("contract", None)
+        return rec
+
+
+@contextmanager
+def _staged_file_lock(staged_path: Path) -> Generator[None]:
+    """Serialize staged JSON + DuckDB read/merge/write across threads and processes."""
+    staged_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = staged_path.with_name(f".{staged_path.name}.lock")
+    with _STAGED_IO_LOCK:
+        if _fcntl is None:
+            yield
+            return
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+
+
+def persist_staged_preset_record(
+    staged_path: Path,
+    preset: Mapping[str, Any],
+    *,
+    source: str = "tv_bridge",
+    status: str = "ACTIVE_STAGED",
+    input_form: str | None = None,
+) -> dict[str, Any]:
+    """Atomically merge-upsert a staged preset into JSON and DuckDB preserving prior tickets."""
+    aid = str(preset.get("alert_id") or "").strip()
+    if not aid:
+        raise ValueError("Staged preset must carry a stable non-empty alert_id")
+    contract = extract_active_preset_contract(preset, input_form=input_form)
+    with _staged_file_lock(staged_path):
+        existing: Mapping[str, Any] = {}
+        if staged_path.is_file():
+            loaded = json.loads(staged_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, Mapping):
+                existing = loaded
+        merged_presets: dict[str, Any] = {}
+        legacy_idx = 0
+        raw_existing_presets = existing.get("presets")
+        if isinstance(raw_existing_presets, list):
+            for item in raw_existing_presets:
+                if not isinstance(item, Mapping):
+                    continue
+                item_aid = str(item.get("alert_id") or "").strip()
+                key = item_aid if item_aid else f"__legacy_{legacy_idx}"
+                if not item_aid:
+                    legacy_idx += 1
+                merged_presets[key] = dict(item)
+        merged_presets[aid] = dict(preset)
+
+        raw_contracts = existing.get("preset_contracts_by_alert_id")
+        merged_contracts: dict[str, Any] = (
+            {str(k): v for k, v in raw_contracts.items()}
+            if isinstance(raw_contracts, Mapping)
+            else {}
+        )
+        merged_contracts[aid] = contract
+
+        _atomic_write_json(
+            staged_path,
+            {
+                "schema_version": "tier0.staged-tv-presets.v1",
+                "updated_at_utc": datetime.now(UTC).isoformat(),
+                "paper_only": True,
+                "semi_auto_confirmed": False,
+                "live_execution_enabled": False,
+                "presets": list(merged_presets.values()),
+                "preset_contracts_by_alert_id": merged_contracts,
+            },
+        )
+        persist_tv_preset_duckdb(
+            _resolve_tv_audit_duckdb_path(staged_path),
+            preset,
+            source=source,
+            status=status,
+            input_form=contract["input_form"],
+        )
+    return contract
 
 
 def sync_tv_audit_duckdb_snapshot(duckdb_path: Path) -> bool:
@@ -692,7 +959,7 @@ def validate_native_trailing_stop_params(
     ref_price: Any = None,
     session: str = "RTH",
 ) -> tuple[Decimal | None, Decimal | None]:
-    """Enforce RTH-only, exclusive, finite positive trail within Tier-0 strategy cap."""
+    """Enforce RTH-only, exclusive, finite positive-after-quantization trail within cap."""
     sess = str(session or "").strip().upper()
     if sess != "RTH":
         raise ValueError(
@@ -707,7 +974,12 @@ def validate_native_trailing_stop_params(
         max_pct = _risk.MAX_STOP_LOSS_PCT * Decimal("100")
         if pct_d <= Decimal("0") or pct_d > max_pct:
             raise ValueError(f"trail_percent {pct_d} must be in (0, {max_pct}]")
-        return None, pct_d
+        q_pct = pct_d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if q_pct <= Decimal("0") or q_pct > max_pct:
+            raise ValueError(
+                f"Quantized trail_percent {q_pct} (from {pct_d}) outside (0, {max_pct}]"
+            )
+        return None, q_pct
     price_d = _parse_strict_finite_decimal(trail_price, "trail_price")
     if price_d <= Decimal("0"):
         raise ValueError(f"trail_price must be strictly positive, got {price_d}")
@@ -722,7 +994,13 @@ def validate_native_trailing_stop_params(
             f"trail_price {price_d} exceeds strategy cap {max_price} "
             f"({_risk.MAX_STOP_LOSS_PCT * Decimal('100')}% of {ref_d})"
         )
-    return price_d, None
+    tick = _risk.tick_size_for(ref_d)
+    q_price = price_d.quantize(tick, rounding=ROUND_HALF_UP)
+    if q_price <= Decimal("0") or q_price > max_price:
+        raise ValueError(
+            f"Quantized trail_price {q_price} (from {price_d}) outside (0, {max_price}]"
+        )
+    return q_price, None
 
 
 def build_validated_alpaca_rth_trailing_stop_request(
@@ -766,18 +1044,14 @@ def build_validated_alpaca_rth_trailing_stop_request(
     if not cid:
         raise ValueError("client_order_id must be non-empty")
 
-    price_d, pct_d = validate_native_trailing_stop_params(
+    q_price, q_pct = validate_native_trailing_stop_params(
         trail_price=trail_price,
         trail_percent=trail_percent,
         ref_price=ref_price,
         session=session,
     )
     tif_enum = TimeInForce.DAY if tif_u == "DAY" else TimeInForce.GTC
-    if pct_d is not None:
-        q_pct = pct_d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        max_pct = _risk.MAX_STOP_LOSS_PCT * Decimal("100")
-        if q_pct <= Decimal("0") or q_pct > max_pct:
-            raise ValueError(f"Quantized trail_percent {q_pct} outside (0, {max_pct}]")
+    if q_pct is not None:
         return TrailingStopOrderRequest(
             symbol=sym,
             qty=qty,
@@ -787,14 +1061,8 @@ def build_validated_alpaca_rth_trailing_stop_request(
             extended_hours=False,
             client_order_id=cid,
         )
-    if price_d is None:
+    if q_price is None:
         raise ValueError("Specify exactly one of trail_price or trail_percent")
-    ref_d = _parse_strict_finite_decimal(ref_price, "ref_price")
-    tick = _risk.tick_size_for(ref_d)
-    q_price = price_d.quantize(tick, rounding=ROUND_HALF_UP)
-    max_price = ref_d * _risk.MAX_STOP_LOSS_PCT
-    if q_price <= Decimal("0") or q_price > max_price:
-        raise ValueError(f"Quantized trail_price {q_price} outside (0, {max_price}]")
     return TrailingStopOrderRequest(
         symbol=sym,
         qty=qty,
@@ -804,6 +1072,51 @@ def build_validated_alpaca_rth_trailing_stop_request(
         extended_hours=False,
         client_order_id=cid,
     )
+
+
+def validate_rth_oto_stop_feasibility(
+    *,
+    venue: str,
+    session: str,
+    route_side: _risk.Side,
+    ref_price: Decimal,
+    entry_limit_price: Decimal,
+    stop_price: Decimal,
+    profile_stop_price: Decimal | None = None,
+) -> None:
+    """Enforce Alpaca RTH OTO minimum $0.01 base-to-stop distance and immutable risk cap."""
+    if venue.strip().upper() != "ALPACA" or session.strip().upper() != "RTH":
+        return
+    stops_to_check: list[Decimal] = [stop_price]
+    if profile_stop_price is not None and profile_stop_price != stop_price:
+        stops_to_check.append(profile_stop_price)
+    for base_label, base_px in (
+        ("entry_limit_price", entry_limit_price),
+        ("trigger_price", ref_price),
+    ):
+        for s_px in stops_to_check:
+            if route_side == "LONG":
+                if s_px > base_px - _ALPACA_OTO_MIN_STOP_DISTANCE:
+                    raise ValueError(
+                        f"RTH OTO BUY stop {s_px} violates Alpaca minimum $0.01 distance "
+                        f"from {base_label} {base_px}"
+                    )
+            elif s_px < base_px + _ALPACA_OTO_MIN_STOP_DISTANCE:
+                raise ValueError(
+                    f"RTH OTO SELL stop {s_px} violates Alpaca minimum $0.01 distance "
+                    f"from {base_label} {base_px}"
+                )
+    if abs(ref_price - stop_price) / ref_price > _risk.MAX_STOP_LOSS_PCT:
+        raise ValueError(
+            f"RTH OTO stop {stop_price} exceeds immutable risk cap {_risk.MAX_STOP_LOSS_PCT} "
+            f"from trigger_price {ref_price}"
+        )
+    eff_prof_stop = profile_stop_price if profile_stop_price is not None else stop_price
+    if abs(entry_limit_price - eff_prof_stop) / entry_limit_price > _risk.MAX_STOP_LOSS_PCT:
+        raise ValueError(
+            f"RTH OTO stop {eff_prof_stop} exceeds immutable risk cap {_risk.MAX_STOP_LOSS_PCT} "
+            f"from entry_limit_price {entry_limit_price}"
+        )
 
 
 def validate_session_preset_contract(
@@ -821,6 +1134,7 @@ def validate_session_preset_contract(
     semi_auto_confirmed: Any = None,
     live_execution_enabled: Any = None,
     paper_only: Any = None,
+    validate_local_stop_price: bool = False,
 ) -> dict[str, Any]:
     """Unified fail-closed session contract for both minimal and TradingView v1 presets."""
     if isinstance(qty, bool) or type(qty) is not int or qty != 1:
@@ -894,6 +1208,11 @@ def validate_session_preset_contract(
 
     expected_collar_bps = prof.limit_collar_pct * Decimal("10000")
     if limit_collar_bps is None:
+        if sess != "RTH":
+            raise ValueError(
+                f"Off-hours session {sess} requires explicit finite limit_collar_bps > 0 "
+                f"(expected {expected_collar_bps})"
+            )
         collar_d = expected_collar_bps
     else:
         collar_d = _parse_strict_finite_decimal(limit_collar_bps, "limit_collar_bps")
@@ -910,8 +1229,29 @@ def validate_session_preset_contract(
                 f"{expected_collar_bps} for {sess}"
             )
 
+    validated_local_stop: Decimal | None = None
     if wire_fields is not None:
         is_ext = sess != "RTH"
+        expected_tif = "DAY" if is_ext else "GTC"
+        expected_cls = "SIMPLE" if is_ext else "OTO"
+
+        if "manual_confirmation" in wire_fields and wire_fields["manual_confirmation"] is not None:
+            mc_val = wire_fields["manual_confirmation"]
+            if not isinstance(mc_val, bool) or mc_val is not True:
+                raise ValueError(
+                    f"Semi-auto staging requires manual_confirmation=True, got {mc_val!r}"
+                )
+
+        for borrow_key in ("shortable", "easy_to_borrow"):
+            if borrow_key in wire_fields and wire_fields[borrow_key] is not None:
+                b_val = wire_fields[borrow_key]
+                if not isinstance(b_val, bool):
+                    raise ValueError(f"{borrow_key} must be boolean, got {b_val!r}")
+                if out_side == "SELL" and b_val is False:
+                    raise ValueError(
+                        f"SELL preset rejected for non-ETB symbol ({borrow_key}=False)"
+                    )
+
         if "extended_hours" in wire_fields and wire_fields["extended_hours"] is not None:
             ext_val = wire_fields["extended_hours"]
             if not isinstance(ext_val, bool):
@@ -937,10 +1277,10 @@ def validate_session_preset_contract(
                 if not isinstance(raw_tif, str) or not raw_tif.strip():
                     raise ValueError(f"{tif_key} must be a non-empty string, got {raw_tif!r}")
                 tif_u = raw_tif.strip().upper()
-                if tif_u not in _ELIGIBLE_ALPACA_TIF:
+                if tif_u != expected_tif:
                     raise ValueError(
                         f"Contradictory {tif_key}={raw_tif!r} for {sess}; "
-                        "only DAY or GTC is eligible"
+                        f"effective broker entry requires {expected_tif}"
                     )
                 tif_vals.add(tif_u)
         if len(tif_vals) > 1:
@@ -950,12 +1290,16 @@ def validate_session_preset_contract(
             if not isinstance(raw_cls, str) or not raw_cls.strip():
                 raise ValueError(f"order_class must be a non-empty string, got {raw_cls!r}")
             cls_u = raw_cls.strip().upper()
-            if is_ext and cls_u != "SIMPLE":
+            if cls_u != expected_cls:
                 raise ValueError(
-                    f"Off-hours session {sess} requires SIMPLE order_class, got {raw_cls!r}"
+                    f"Contradictory order_class={raw_cls!r} for {sess}; "
+                    f"effective broker entry requires {expected_cls}"
                 )
-            if not is_ext and cls_u not in {"OTO", "SIMPLE"}:
-                raise ValueError(f"RTH session requires OTO or SIMPLE order_class, got {raw_cls!r}")
+        for leg_key in ("stop_loss", "take_profit"):
+            if leg_key in wire_fields and wire_fields[leg_key] is not None:
+                raise ValueError(
+                    f"Unsupported native leg override {leg_key!r} on regular staging path"
+                )
         if "notional" in wire_fields and wire_fields["notional"] is not None:
             raise ValueError("notional sizing is unsupported; semi-auto staging requires qty == 1")
         if "type" in wire_fields and wire_fields["type"] is not None:
@@ -963,19 +1307,54 @@ def validate_session_preset_contract(
             if not isinstance(raw_type, str) or not raw_type.strip():
                 raise ValueError(f"order wire type must be a non-empty string, got {raw_type!r}")
             type_u = raw_type.strip().upper()
-            if is_ext and type_u != "LIMIT":
+            if type_u != "LIMIT":
                 raise ValueError(
-                    f"Off-hours session {sess} only permits LIMIT broker orders, got {raw_type!r}"
+                    f"Contradictory wire type={raw_type!r} for {sess}; "
+                    "effective broker entry requires LIMIT"
                 )
         has_tp = "trail_price" in wire_fields and wire_fields["trail_price"] is not None
         has_tpct = "trail_percent" in wire_fields and wire_fields["trail_percent"] is not None
         if has_tp or has_tpct:
-            validate_native_trailing_stop_params(
-                trail_price=wire_fields.get("trail_price"),
-                trail_percent=wire_fields.get("trail_percent"),
-                ref_price=ref_price,
-                session=sess,
+            raise ValueError(
+                "Native trailing stop fields (trail_price/trail_percent) are not accepted on "
+                "the regular staging path; use build_validated_alpaca_rth_trailing_stop_request"
             )
+        if "limit_price" in wire_fields and wire_fields["limit_price"] is not None:
+            lim_d = _parse_strict_finite_decimal(wire_fields["limit_price"], "limit_price")
+            if lim_d <= Decimal("0"):
+                raise ValueError(f"limit_price must be strictly positive, got {lim_d}")
+            if ref_price is not None:
+                entry_collar = prof.limit_collar_pct if is_ext else _RTH_ENTRY_COLLAR_PCT
+                expected_lim = _eng.compute_collared_entry_limit_price(
+                    ref_price, route_side, entry_collar
+                )
+                if lim_d != expected_lim:
+                    raise ValueError(
+                        f"Contradictory limit_price={lim_d} for {sess}; "
+                        f"effective broker entry limit is {expected_lim}"
+                    )
+        if (
+            validate_local_stop_price
+            and "stop_price" in wire_fields
+            and wire_fields["stop_price"] is not None
+        ):
+            raw_stop_d = _parse_strict_finite_decimal(wire_fields["stop_price"], "stop_price")
+            if raw_stop_d <= Decimal("0"):
+                raise ValueError(f"stop_price must be strictly positive, got {raw_stop_d}")
+            q_stop = _risk.quantize_rule_612(raw_stop_d, side=route_side, is_stop=True)
+            if ref_price is not None:
+                if out_side == "BUY" and (raw_stop_d >= ref_price or q_stop >= ref_price):
+                    raise ValueError(
+                        f"BUY stop {raw_stop_d} (quantized {q_stop}) must be < trigger {ref_price}"
+                    )
+                if out_side == "SELL" and min(raw_stop_d, q_stop) <= ref_price:
+                    raise ValueError(
+                        f"SELL stop {raw_stop_d} (quantized {q_stop}) must be > trigger {ref_price}"
+                    )
+                dist_pct = abs(ref_price - q_stop) / ref_price
+                if dist_pct > _risk.MAX_STOP_LOSS_PCT:
+                    raise ValueError(f"Stop distance {dist_pct} exceeds {_risk.MAX_STOP_LOSS_PCT}")
+            validated_local_stop = q_stop
 
     return {
         "session": sess,
@@ -987,6 +1366,7 @@ def validate_session_preset_contract(
         "profile": prof,
         "order_type": eff_order_type,
         "limit_collar_bps": float(collar_d),
+        "validated_stop_price": validated_local_stop,
     }
 
 
@@ -996,13 +1376,18 @@ def build_session_broker_metadata(
     venue: str = "ALPACA",
     ts_utc_ms: int | None = None,
     data_source: str | None = None,
+    observed_data_source: str | None = None,
+    observed_data_ts_utc_ms: int | None = None,
 ) -> dict[str, Any]:
-    """Build accurate broker entry, protective order, and active market-data source metadata."""
+    """Build venue-accurate broker entry, protective order, and market-data source metadata."""
     sess = str(session or "").strip().upper()
     if sess not in _VALID_SESSIONS_24X5:
         raise ValueError(f"Unsupported or closed session {session!r}")
     vu = str(venue or "ALPACA").strip().upper()
+    if vu not in {"IBKR", "ALPACA"}:
+        raise ValueError(f"Unsupported venue {venue!r}")
     is_ext = sess != "RTH"
+    is_alpaca = vu == "ALPACA"
 
     ref_ns = (
         int(ts_utc_ms) * 1_000_000
@@ -1011,75 +1396,139 @@ def build_session_broker_metadata(
     )
     dt_et = datetime.fromtimestamp(ref_ns / 1_000_000_000, tz=UTC).astimezone(_NY_TZ)
     post_cutover = dt_et.date() >= _eng.SIP_23X5_CUTOVER_DATE
+    is_dark_window = sess == "OVERNIGHT" and _eng.is_sip_dark_boats_overnight_window_et(ref_ns)
 
     if sess != "OVERNIGHT":
-        scheduled_primary = "alpaca_sip"
+        scheduled_primary = "alpaca_sip" if is_alpaca else "ibkr_realtime"
         fallback_feed: str | None = None
-        policy_mode = "SIP_PRIMARY"
+        policy_mode = "SIP_PRIMARY" if is_alpaca else "IBKR_PRIMARY"
+        exec_mech = _SESSION_EXEC_MECHANISM[sess]
     elif not post_cutover:
-        scheduled_primary = "alpaca_boats"
+        scheduled_primary = "alpaca_boats" if is_alpaca else "ibkr_overnight"
         fallback_feed = None
         policy_mode = "PRE_CUTOVER_BOATS_PRIMARY"
-    elif _eng.is_sip_dark_boats_overnight_window_et(ref_ns):
-        scheduled_primary = "alpaca_boats"
+        exec_mech = "SYNTHETIC_BOATS_COLLARED_LIMIT"
+    elif is_dark_window:
+        scheduled_primary = "alpaca_boats" if is_alpaca else "ibkr_overnight"
         fallback_feed = None
         policy_mode = "POST_CUTOVER_2000_2100_ET_BOATS_PRIMARY"
+        exec_mech = "SYNTHETIC_BOATS_COLLARED_LIMIT"
     else:
-        scheduled_primary = "alpaca_sip"
-        fallback_feed = "alpaca_boats"
+        scheduled_primary = "alpaca_sip" if is_alpaca else "ibkr_overnight"
+        fallback_feed = "alpaca_boats" if is_alpaca else None
         policy_mode = "POST_CUTOVER_SIP_23X5_PRIMARY_WITH_BOATS_FALLBACK"
+        exec_mech = "SYNTHETIC_SIP_23X5_COLLARED_LIMIT"
 
     declared = (
         str(data_source).strip() if isinstance(data_source, str) and data_source.strip() else None
     )
-    active_source = (
-        declared
-        if declared in {"alpaca_sip", "alpaca_boats", "alpaca_sip_boats_overnight"}
-        else scheduled_primary
+    has_obs = (
+        isinstance(observed_data_source, str)
+        and bool(observed_data_source.strip())
+        and isinstance(observed_data_ts_utc_ms, int)
+        and not isinstance(observed_data_ts_utc_ms, bool)
+        and observed_data_ts_utc_ms >= 0
     )
+    observed_src = observed_data_source.strip() if has_obs and observed_data_source else "unknown"
+    observed_ts = observed_data_ts_utc_ms if has_obs else None
     protective_mech = _SESSION_PROTECTIVE_MECHANISM[sess]
 
-    broker_entry_order: dict[str, Any] = {
-        "order_type": "LIMIT",
-        "order_class": "SIMPLE" if is_ext else "OTO",
-        "time_in_force": "DAY" if is_ext else "GTC",
-        "eligible_time_in_force": ["DAY", "GTC"],
-        "extended_hours": is_ext,
-        "qty": 1,
-        "attached_stop_loss": not is_ext,
-        "alpaca_request_class": "LimitOrderRequest",
-    }
-    broker_protective_order: dict[str, Any] = (
-        {
-            "mechanism": protective_mech,
-            "local_protection_label": "STOP_LIMIT",
+    if is_alpaca:
+        broker_entry_order: dict[str, Any] = {
+            "venue": "ALPACA",
             "order_type": "LIMIT",
-            "time_in_force": "DAY",
-            "extended_hours": True,
+            "order_class": "SIMPLE" if is_ext else "OTO",
+            "time_in_force": "DAY" if is_ext else "GTC",
+            "eligible_time_in_force": ["DAY"] if is_ext else ["GTC"],
+            "extended_hours": is_ext,
+            "qty": 1,
+            "attached_stop_loss": not is_ext,
+            "broker_request_class": "LimitOrderRequest",
             "alpaca_request_class": "LimitOrderRequest",
-            "attached_on_entry_class": None,
-            "native_trailing_on_normal_path": False,
-            "optional_native_trailing_request_class": None,
         }
-        if is_ext
-        else {
-            "mechanism": protective_mech,
-            "local_protection_label": "STOP_MARKET",
-            "order_type": "STOP",
-            "time_in_force": "GTC",
-            "extended_hours": False,
-            "alpaca_request_class": "StopOrderRequest",
-            "attached_on_entry_class": "OTO",
-            "native_trailing_on_normal_path": False,
-            "optional_native_trailing_request_class": "TrailingStopOrderRequest",
+        broker_protective_order: dict[str, Any] = (
+            {
+                "venue": "ALPACA",
+                "mechanism": protective_mech,
+                "local_protection_label": "STOP_LIMIT",
+                "order_type": "LIMIT",
+                "time_in_force": "DAY",
+                "extended_hours": True,
+                "broker_request_class": "LimitOrderRequest",
+                "alpaca_request_class": "LimitOrderRequest",
+                "attached_on_entry_class": None,
+                "native_trailing_on_normal_path": False,
+                "optional_native_trailing_request_class": None,
+            }
+            if is_ext
+            else {
+                "venue": "ALPACA",
+                "mechanism": protective_mech,
+                "local_protection_label": "STOP_MARKET",
+                "order_type": "STOP",
+                "time_in_force": "GTC",
+                "extended_hours": False,
+                "broker_request_class": "StopOrderRequest",
+                "alpaca_request_class": "StopOrderRequest",
+                "attached_on_entry_class": "OTO",
+                "native_trailing_on_normal_path": False,
+                "optional_native_trailing_request_class": "TrailingStopOrderRequest",
+            }
+        )
+    else:
+        broker_entry_order = {
+            "venue": "IBKR",
+            "order_type": "LIMIT",
+            "order_class": "SIMPLE" if is_ext else "OTO",
+            "time_in_force": "DAY" if is_ext else "GTC",
+            "eligible_time_in_force": ["DAY"] if is_ext else ["GTC"],
+            "extended_hours": is_ext,
+            "outside_rth": is_ext,
+            "qty": 1,
+            "attached_stop_loss": not is_ext,
+            "broker_request_class": "IBKR_LMT_OUTSIDE_RTH" if is_ext else "IBKR_LMT_ORDER",
+            "alpaca_request_class": None,
         }
-    )
+        broker_protective_order = (
+            {
+                "venue": "IBKR",
+                "mechanism": protective_mech,
+                "local_protection_label": "STOP_LIMIT",
+                "order_type": "STOP_LIMIT",
+                "time_in_force": "DAY",
+                "extended_hours": True,
+                "outside_rth": True,
+                "broker_request_class": "IBKR_STP_LMT_OUTSIDE_RTH",
+                "alpaca_request_class": None,
+                "attached_on_entry_class": None,
+                "native_trailing_on_normal_path": False,
+                "optional_native_trailing_request_class": None,
+            }
+            if is_ext
+            else {
+                "venue": "IBKR",
+                "mechanism": protective_mech,
+                "local_protection_label": "STOP_MARKET",
+                "order_type": "STOP",
+                "time_in_force": "GTC",
+                "extended_hours": False,
+                "outside_rth": False,
+                "broker_request_class": "IBKR_STP_ORDER",
+                "alpaca_request_class": None,
+                "attached_on_entry_class": "OTO",
+                "native_trailing_on_normal_path": False,
+                "optional_native_trailing_request_class": "IBKR_TRAIL_ORDER",
+            }
+        )
+
     market_data_source_policy: dict[str, Any] = {
         "session": sess,
         "venue": vu,
         "scheduled_primary_feed": scheduled_primary,
         "fallback_feed": fallback_feed,
-        "active_market_data_source": active_source,
+        "observed_data_source": observed_src,
+        "observed_data_ts_utc_ms": observed_ts,
+        "active_market_data_source": observed_src,
         "declared_data_source": declared,
         "policy_mode": policy_mode,
         "sip_23x5_cutover_date": _eng.SIP_23X5_CUTOVER_DATE.isoformat(),
@@ -1088,6 +1537,7 @@ def build_session_broker_metadata(
         "legacy_execution_mechanism_label": _SESSION_EXEC_MECHANISM[sess],
     }
     return {
+        "execution_mechanism": exec_mech,
         "broker_entry_order": broker_entry_order,
         "protective_order_mechanism": protective_mech,
         "broker_protective_order": broker_protective_order,
@@ -1102,22 +1552,53 @@ def enrich_session_order_presets_with_broker_metadata(
     ts_utc_ms: int | None = None,
     data_source: str | None = None,
     active_session: str | None = None,
+    observed_data_source: str | None = None,
+    observed_data_ts_utc_ms: int | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Attach distinct broker entry/protection/source metadata to each session preset entry."""
+    """Attach venue-accurate broker entry/protection/source metadata to each session entry."""
+    vu = str(venue or "ALPACA").strip().upper()
     active_u = str(active_session or "").strip().upper() or None
     enriched: dict[str, dict[str, Any]] = {}
     for sess_key, raw_entry in session_presets.items():
         sess_u = str(sess_key).strip().upper()
         entry_copy = dict(raw_entry)
         if sess_u in _VALID_SESSIONS_24X5:
-            sess_ds = data_source if (active_u is None or sess_u == active_u) else None
+            is_active = active_u is None or sess_u == active_u
+            sess_ds = data_source if is_active else None
+            sess_obs = observed_data_source if is_active else None
+            sess_obs_ts = observed_data_ts_utc_ms if is_active else None
             meta = build_session_broker_metadata(
                 sess_u,
-                venue=venue,
+                venue=vu,
                 ts_utc_ms=ts_utc_ms,
                 data_source=sess_ds,
+                observed_data_source=sess_obs,
+                observed_data_ts_utc_ms=sess_obs_ts,
             )
             entry_copy.update(meta)
+            is_ext = sess_u != "RTH"
+            if vu == "ALPACA":
+                entry_copy["alpaca_order_request"] = (
+                    "LimitOrderRequest(order_class=SIMPLE, time_in_force=DAY, "
+                    "extended_hours=True) + SupervisedCollaredDayLimitExit"
+                    if is_ext
+                    else "LimitOrderRequest(order_class=OTO, time_in_force=GTC, "
+                    "extended_hours=False) + StopOrderRequest(GTC)"
+                )
+                entry_copy["broker_order_request"] = entry_copy["alpaca_order_request"]
+                entry_copy["optional_native_trailing_request"] = (
+                    None if is_ext else "TrailingStopOrderRequest"
+                )
+            else:
+                entry_copy["alpaca_order_request"] = None
+                entry_copy["broker_order_request"] = (
+                    "IBKR_LMT_OUTSIDE_RTH(DAY) + IBKR_STP_LMT_OUTSIDE_RTH"
+                    if is_ext
+                    else "IBKR_LMT_ORDER(GTC, OTO) + IBKR_STP_ORDER(GTC)"
+                )
+                entry_copy["optional_native_trailing_request"] = (
+                    None if is_ext else "IBKR_TRAIL_ORDER"
+                )
         enriched[sess_key] = entry_copy
     return enriched
 
@@ -1551,6 +2032,15 @@ def validate_tv_alert_payload(
         active_session=m.session,
     )
     active_sp = session_presets[m.session]
+    validate_rth_oto_stop_feasibility(
+        venue=vu,
+        session=m.session,
+        route_side=route_side,
+        ref_price=m.trigger_price,
+        entry_limit_price=Decimal(str(active_sp["entry_limit_price"])),
+        stop_price=q_stop,
+        profile_stop_price=Decimal(str(active_sp["initial_stop_price"])),
+    )
     eff_min_trail = round(float(active_sp["min_trailing_pct"]), 6)
     r_locks: dict[str, Any] = {
         "be_plus_fee_price": active_sp["be_plus_fee_price"],
@@ -1634,8 +2124,9 @@ def validate_tv_alert_payload(
         "semi_auto_confirmed": False,
         "staged_at_utc": datetime.fromtimestamp(now_ms / 1000, tz=UTC).isoformat(),
         "min_trailing_pct": eff_min_trail,
-        "execution_mechanism": _SESSION_EXEC_MECHANISM.get(
-            m.session, "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT"
+        "execution_mechanism": str(
+            active_sp.get("execution_mechanism")
+            or _SESSION_EXEC_MECHANISM.get(m.session, "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT")
         ),
         "auto_reverse_policy": m.auto_reverse_policy or "FLATTEN_FIRST_PEAK_CLIMAX_REVERSE",
         "r_lock_levels": r_locks,
@@ -1700,29 +2191,12 @@ def stage_tv_alert_preset(
             staged_path=staged_path,
             now_utc=datetime.fromtimestamp(time.time_ns() / 1_000_000_000, tz=UTC),
         )
-    existing = (
-        json.loads(staged_path.read_text(encoding="utf-8"))
-        if staged_path.is_file()
-        else {"presets": []}
-    )
-    by_id = {str(x["alert_id"]): x for x in existing.get("presets", []) if "alert_id" in x}
-    by_id[preset["alert_id"]] = preset
-    _atomic_write_json(
+    persist_staged_preset_record(
         staged_path,
-        {
-            "schema_version": "tier0.staged-tv-presets.v1",
-            "updated_at_utc": datetime.now(UTC).isoformat(),
-            "paper_only": True,
-            "semi_auto_confirmed": False,
-            "live_execution_enabled": False,
-            "presets": list(by_id.values()),
-        },
-    )
-    persist_tv_preset_duckdb(
-        _resolve_tv_audit_duckdb_path(staged_path),
         preset,
         source="tv_bridge",
         status="ACTIVE_STAGED",
+        input_form="tv_alert_v1",
     )
     return preset
 

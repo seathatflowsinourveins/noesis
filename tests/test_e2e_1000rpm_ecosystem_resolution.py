@@ -1232,6 +1232,7 @@ def test_tier1_f5_mcp_stage_semi_auto_preset_forces_qty1_and_unconfirmed(tmp_pat
         side="BUY",
         session="OVERNIGHT",
         qty=1,
+        payload={"limit_collar_bps": 50},
         staged_path=str(staged_file),
         venue="ALPACA",
         venue_profile="ALPACA_PAPER_1000",
@@ -1245,10 +1246,13 @@ def test_tier1_f5_mcp_stage_semi_auto_preset_forces_qty1_and_unconfirmed(tmp_pat
     assert res["broker_entry_order"]["time_in_force"] == "DAY"
     assert res["broker_entry_order"]["extended_hours"] is True
     assert staged_file.is_file()
+    assert staged_file.with_name("tv_half_auto_audit.duckdb").is_file()
 
 
 def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path: Path) -> None:
     """Persist & reload minimal and v1 presets across 4 sessions and verify real sim requests."""
+    from decimal import ROUND_CEILING, ROUND_FLOOR
+
     from tests.alpaca_sim import FaultInjectingAlpacaSim
 
     from tier0_sota.live import paper_farm as pf
@@ -1261,21 +1265,24 @@ def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path
         prof = engine.SESSION_PROTECTION_24X5[sess]
         collar_bps = float(prof.limit_collar_pct * Decimal("10000"))
 
-        minimal_staged = tmp_path / f"minimal_{sess.lower()}.json"
+        minimal_staged = tmp_path / f"minimal_{sess.lower()}" / "staged_tv_presets.json"
         v1_staged = tmp_path / f"v1_{sess.lower()}" / "staged_tv_presets.json"
 
         sim_min = FaultInjectingAlpacaSim(paper=True)
         sim_v1 = FaultInjectingAlpacaSim(paper=True)
 
+        min_payload: dict[str, Any] = {
+            "symbol": "SOXL",
+            "side": "BUY",
+            "session": sess,
+            "trigger_price": 40.03,
+            "natr_pct": 0.015,
+            "ts_utc_ms": int(post_cutover_ts.timestamp() * 1000),
+        }
+        if is_ext:
+            min_payload["limit_collar_bps"] = collar_bps
         min_res = mcp_mod.stage_semi_auto_order_preset(
-            payload={
-                "symbol": "SOXL",
-                "side": "BUY",
-                "session": sess,
-                "trigger_price": 40.00,
-                "natr_pct": 0.015,
-                "ts_utc_ms": int(post_cutover_ts.timestamp() * 1000),
-            },
+            payload=min_payload,
             staged_path=str(minimal_staged),
             venue="ALPACA",
             venue_profile="ALPACA_PAPER_1000",
@@ -1286,8 +1293,8 @@ def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path
                 side="BUY",
                 session=sess,
                 order_type=prof.order_mode,
-                trigger_price="40.00",
-                stop_price="39.60",
+                trigger_price="40.03",
+                stop_price="39.63",
                 limit_collar_bps=int(collar_bps),
                 ts_utc=post_cutover_ts,
             ),
@@ -1312,6 +1319,12 @@ def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path
             assert reloaded["session"] == sess
             assert reloaded["order_type"] == prof.order_mode
             assert reloaded["limit_collar_bps"] == pytest.approx(collar_bps)
+            audit_rec = bridge.load_tv_staged_preset_audit_record(
+                disk_path.with_name("tv_half_auto_audit.duckdb"), reloaded["alert_id"]
+            )
+            assert audit_rec is not None
+            assert audit_rec["qty"] == 1 and audit_rec["semi_auto_confirmed"] is False
+            assert audit_rec["broker_entry_order"] is not None
 
             if sess == "OVERNIGHT":
                 sim.set_asset("SOXL", attributes=("overnight_tradable",))
@@ -1345,10 +1358,11 @@ def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path
                 assert "stop_loss" not in req_payload and "stop_price" not in req_payload
                 assert entry["protective_stop_mode"] == "COLLARED_STOP_LIMIT_SUPERVISED"
                 stop_d = Decimal(str(entry["stop_price"]))
-                expected_exit_lim = engine.compute_collared_limit_price(
-                    stop_d, "LONG", prof.limit_collar_pct
-                )
-                assert entry["stop_limit_price"] == pytest.approx(float(expected_exit_lim))
+                # Independent Decimal expectation (closing SELL rounds UP to cent, >= raw floor).
+                raw_floor = stop_d * (Decimal("1") - prof.limit_collar_pct)
+                independent_exit_lim = raw_floor.quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+                assert Decimal(str(entry["stop_limit_price"])) == independent_exit_lim
+                assert Decimal(str(entry["stop_limit_price"])) >= raw_floor
                 assert Decimal(str(entry["stop_limit_price"])) < stop_d
 
                 # Fill the entry on the simulator and trigger supervised stop breach.
@@ -1366,7 +1380,8 @@ def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path
                 assert exit_payload["side"] == "sell"
                 assert exit_payload["time_in_force"] == "day"
                 assert exit_payload["extended_hours"] is True
-                assert Decimal(str(exit_payload["limit_price"])) == expected_exit_lim
+                assert Decimal(str(exit_payload["limit_price"])) == independent_exit_lim
+                assert Decimal(str(exit_payload["limit_price"])) >= raw_floor
                 assert "stop_price" not in exit_payload
                 assert "trail_price" not in exit_payload and "trail_percent" not in exit_payload
             else:
@@ -1376,6 +1391,39 @@ def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path
                 assert "stop_loss" in req_payload
                 assert entry["protective_stop_mode"] == "NATIVE_OTO_STOP"
                 assert entry["stop_limit_price"] is None
+
+    # Also verify SHORT closing BUY exit rounds DOWN (<= raw ceiling) on simulator in PRE_MARKET.
+    sim_short = FaultInjectingAlpacaSim(paper=True)
+    sim_short.set_session("PRE_MARKET")
+    lane_short = pf.AlpacaPaperLane(
+        "ALPACA_PA1", tmp_path / "lane_short_pre", sim_short, pf.CrossLaneSymbolLock()
+    )
+    short_entry = lane_short.submit_guarded_entry(
+        symbol="SOXL",
+        side="SHORT",
+        ref_price=Decimal("40.03"),
+        session="PRE_MARKET",
+        max_qty=1,
+        natr_pct=Decimal("0.015"),
+        client_order_id="noesis-short-pre-entry",
+    )
+    assert short_entry is not None
+    short_stop_d = Decimal(str(short_entry["stop_price"]))
+    raw_ceiling = short_stop_d * Decimal("1.0035")
+    independent_buy_lim = raw_ceiling.quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+    assert Decimal(str(short_entry["stop_limit_price"])) == independent_buy_lim
+    assert Decimal(str(short_entry["stop_limit_price"])) <= raw_ceiling
+    sim_short.set_price("SOXL", Decimal(str(short_entry["limit_price"])))
+    short_exit = lane_short.trigger_supervised_stop(
+        short_entry["broker_order_id"],
+        trigger_px=short_stop_d,
+        natr_pct=Decimal("0.015"),
+    )
+    assert short_exit is not None
+    short_exit_payload = sim_short.calls("submit_order")[1].payload
+    assert short_exit_payload["side"] == "buy"
+    assert Decimal(str(short_exit_payload["limit_price"])) == independent_buy_lim
+    assert Decimal(str(short_exit_payload["limit_price"])) <= raw_ceiling
 
 
 def test_tier1_f5_bridge_ingest_stdin_cli_persists_json_duckdb_and_parquet(tmp_path: Path) -> None:
@@ -3062,20 +3110,47 @@ def test_tier3_f5_f7_four_session_adversarial_staging_and_post_dec6_source_polic
 
     # 1. Fail-closed rejections across minimal and v1 inputs
     for bad_min in (
+        {"symbol": "SOXL", "side": "BUY", "session": "PRE_MARKET"},
+        {"symbol": "SOXL", "side": "BUY", "session": "PRE_MARKET", "limit_collar_bps": None},
         {"symbol": "SOXL", "side": "BUY", "session": "PRE_MARKET", "limit_collar_bps": 0},
         {"symbol": "SOXL", "side": "BUY", "session": "AFTER_HOURS", "limit_collar_bps": 0},
         {"symbol": "SOXL", "side": "BUY", "session": "OVERNIGHT", "limit_collar_bps": 0},
         {"symbol": "SOXL", "side": "BUY", "session": "RTH", "order_type": "STOP_LIMIT"},
+        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "type": "market"},
+        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "order_class": "SIMPLE"},
+        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "time_in_force": "day"},
+        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "trail_price": 0.50},
         {
             "symbol": "SOXL",
             "side": "BUY",
             "session": "OVERNIGHT",
+            "limit_collar_bps": 50,
+            "time_in_force": "gtc",
+        },
+        {
+            "symbol": "SOXL",
+            "side": "BUY",
+            "session": "OVERNIGHT",
+            "limit_collar_bps": 50,
             "extended_hours": False,
             "time_in_force": "ioc",
         },
-        {"symbol": "SOXL", "side": "BUY", "session": "OVERNIGHT", "qty": 0.5},
-        {"symbol": "SOXL", "side": "BUY", "session": "OVERNIGHT", "qty": 2},
-        {"symbol": "SOXL", "side": "SELL", "session": "OVERNIGHT"},
+        {
+            "symbol": "SOXL",
+            "side": "BUY",
+            "session": "OVERNIGHT",
+            "limit_collar_bps": 50,
+            "qty": 0.5,
+        },
+        {"symbol": "SOXL", "side": "BUY", "session": "OVERNIGHT", "limit_collar_bps": 50, "qty": 2},
+        {"symbol": "SOXL", "side": "SELL", "session": "OVERNIGHT", "limit_collar_bps": 50},
+        {
+            "symbol": "PENNY",
+            "side": "BUY",
+            "session": "RTH",
+            "trigger_price": 0.5432,
+            "natr_pct": 0.015,
+        },
     ):
         rej = mcp_mod.stage_semi_auto_order_preset(
             payload=bad_min,
@@ -3098,11 +3173,14 @@ def test_tier3_f5_f7_four_session_adversarial_staging_and_post_dec6_source_polic
         live_intake=False,
     )
     assert ok_ovn["ok"] is True
+    assert ok_ovn["execution_mechanism"] == "SYNTHETIC_SIP_23X5_COLLARED_LIMIT"
     assert ok_ovn["protective_order_mechanism"] == "SUPERVISED_STOP_COLLARED_DAY_LIMIT"
     assert ok_ovn["broker_entry_order"]["extended_hours"] is True
     assert ok_ovn["broker_entry_order"]["time_in_force"] == "DAY"
     assert ok_ovn["market_data_source_policy"]["scheduled_primary_feed"] == "alpaca_sip"
     assert ok_ovn["market_data_source_policy"]["fallback_feed"] == "alpaca_boats"
+    assert ok_ovn["market_data_source_policy"]["observed_data_source"] == "unknown"
+    assert ok_ovn["market_data_source_policy"]["active_market_data_source"] == "unknown"
     assert ok_ovn["market_data_source_policy"]["post_cutover_sip_23x5_active"] is True
 
     with duckdb.connect(str(staged_dir / "tv_half_auto_audit.duckdb"), read_only=True) as con:
@@ -3112,7 +3190,7 @@ def test_tier3_f5_f7_four_session_adversarial_staging_and_post_dec6_source_polic
         ).fetchall()
         assert rows == [("SOXL", "OVERNIGHT", "STOP_LIMIT", 50.0, 1, False)]
 
-    # 3. Optional native RTH trailing helper works on simulator while zero trail_price fails
+    # 3. Optional native RTH trailing helper works on simulator while zero/sub-quantum fails
     with pytest.raises(ValueError, match="strictly positive"):
         bridge.build_validated_alpaca_rth_trailing_stop_request(
             symbol="SOXL",
@@ -3121,6 +3199,14 @@ def test_tier3_f5_f7_four_session_adversarial_staging_and_post_dec6_source_polic
             trail_price=0,
             ref_price="40.00",
             client_order_id="noesis-zero-trail",
+        )
+    with pytest.raises(ValueError, match="Quantized trail_percent"):
+        bridge.build_validated_alpaca_rth_trailing_stop_request(
+            symbol="SOXL",
+            qty=1,
+            side="LONG",
+            trail_percent="0.001",
+            client_order_id="noesis-subquantum-trail",
         )
 
     sim = FaultInjectingAlpacaSim(paper=True)

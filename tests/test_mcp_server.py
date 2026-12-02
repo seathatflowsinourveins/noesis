@@ -9,7 +9,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -210,7 +210,11 @@ def test_manifests_ranking_and_semi_auto_staging(tmp_path: Path) -> None:
 
     staged_p = tmp_path / "staged.json"
     ok_s = mcp_srv.stage_semi_auto_order_preset(
-        symbol="NVDA", side="BUY", session="AFTER_HOURS", staged_path=str(staged_p)
+        symbol="NVDA",
+        side="BUY",
+        session="AFTER_HOURS",
+        payload={"limit_collar_bps": 35},
+        staged_path=str(staged_p),
     )
     assert ok_s["ok"] is True and ok_s["semi_auto_confirmed"] is False
     bad_live = mcp_srv.stage_semi_auto_order_preset(
@@ -468,6 +472,7 @@ def test_mcp_stage_preset_24x5_session_parity_and_watchlist_tv_sync(tmp_path: Pa
             "symbol": "DRAM",
             "side": "BUY",
             "session": "PRE_MARKET",
+            "limit_collar_bps": 35,
             "trigger_price": 37.24,
             "natr_pct": 0.012,
             "rvol": 2.8,
@@ -490,7 +495,12 @@ def test_mcp_stage_preset_24x5_session_parity_and_watchlist_tv_sync(tmp_path: Pa
     sop = res["session_order_presets"]
     assert sorted(sop.keys()) == ["AFTER_HOURS", "OVERNIGHT", "PRE_MARKET", "RTH"]
     assert sop["RTH"]["order_mode"] == "STOP_MARKET"
-    assert sop["RTH"]["alpaca_order_request"] == "TrailingStopOrderRequest"
+    assert (
+        sop["RTH"]["alpaca_order_request"]
+        == "LimitOrderRequest(order_class=OTO, time_in_force=GTC, extended_hours=False) "
+        "+ StopOrderRequest(GTC)"
+    )
+    assert sop["RTH"]["optional_native_trailing_request"] == "TrailingStopOrderRequest"
     assert sop["RTH"]["nautilus_order_type"] == "TrailingStopMarketOrder"
     assert sop["RTH"]["protective_order_mechanism"] == "GTC_NATIVE_STOP_RATCHET"
     assert sop["RTH"]["broker_entry_order"]["order_class"] == "OTO"
@@ -991,7 +1001,6 @@ def test_mcp_stage_preset_4session_minimal_and_v1_parity_and_broker_transparency
     """Minimal and v1 presets enforce identical 4-session contracts with zero dispatch."""
     from alpaca.trading.client import TradingClient
 
-    from tier0_sota import engine as eng
     from tier0_sota.live.paper_farm import AlpacaPaperLane
     from tier0_sota.tv import bridge as tv_bridge
 
@@ -1021,15 +1030,18 @@ def test_mcp_stage_preset_4session_minimal_and_v1_parity_and_broker_transparency
         expected_collar = float(prof.limit_collar_pct * Decimal("10000"))
 
         min_path = tmp_path / f"min_{sess.lower()}.json"
+        min_payload: dict[str, Any] = {
+            "symbol": "SOXL",
+            "side": "BUY",
+            "session": sess,
+            "trigger_price": 100.00,
+            "natr_pct": 0.020,
+            "ts_utc_ms": int(post_cutover_ovn.timestamp() * 1000),
+        }
+        if is_ext:
+            min_payload["limit_collar_bps"] = expected_collar
         min_res = mcp_srv.stage_semi_auto_order_preset(
-            payload={
-                "symbol": "SOXL",
-                "side": "BUY",
-                "session": sess,
-                "trigger_price": 100.00,
-                "natr_pct": 0.020,
-                "ts_utc_ms": int(post_cutover_ovn.timestamp() * 1000),
-            },
+            payload=min_payload,
             venue="ALPACA",
             venue_profile="ALPACA_PAPER_1000",
             staged_path=str(min_path),
@@ -1099,22 +1111,26 @@ def test_mcp_stage_preset_4session_minimal_and_v1_parity_and_broker_transparency
                 if sess == "OVERNIGHT":
                     assert src_meta["scheduled_primary_feed"] == "alpaca_sip"
                     assert src_meta["fallback_feed"] == "alpaca_boats"
+                    assert src_meta["observed_data_source"] == "unknown"
+                    assert src_meta["active_market_data_source"] == "unknown"
                     assert src_meta["post_cutover_sip_23x5_active"] is True
                     assert src_meta["policy_mode"] == (
                         "POST_CUTOVER_SIP_23X5_PRIMARY_WITH_BOATS_FALLBACK"
                     )
+                    assert rec["execution_mechanism"] == "SYNTHETIC_SIP_23X5_COLLARED_LIMIT"
                 else:
                     assert src_meta["scheduled_primary_feed"] == "alpaca_sip"
+                    assert src_meta["observed_data_source"] == "unknown"
+                    assert src_meta["active_market_data_source"] == "unknown"
                     assert src_meta["policy_mode"] == "SIP_PRIMARY"
 
-            # Verify quantized collar on the protective side in session_order_presets.
+            # Verify quantized collar inward on the protective side with independent Decimal math.
             stop_d = Decimal(str(sp["initial_stop_price"]))
             if is_ext:
-                expected_lim = eng.compute_collared_limit_price(
-                    stop_d, "LONG", prof.limit_collar_pct
-                )
-                assert sp["stop_limit_price"] == pytest.approx(float(expected_lim))
-                assert sp["stop_limit_price"] < sp["initial_stop_price"]
+                raw_floor = stop_d * (Decimal("1") - prof.limit_collar_pct)
+                stop_lim_d = Decimal(str(sp["stop_limit_price"]))
+                assert stop_lim_d >= raw_floor
+                assert stop_lim_d < stop_d
             else:
                 assert sp["stop_limit_price"] is None
 
@@ -1279,11 +1295,19 @@ def test_mcp_stage_preset_fail_closed_adversarial_matrix(tmp_path: Path) -> None
     assert "ALPACA_OVERNIGHT_SHORT_UNSUPPORTED" in r_alp_v1["error"]
 
     r_ibkr_min = mcp_srv.stage_semi_auto_order_preset(
-        payload={"symbol": "SOXL", "side": "SELL", "session": "OVERNIGHT"},
+        payload={
+            "symbol": "SOXL",
+            "side": "SELL",
+            "session": "OVERNIGHT",
+            "limit_collar_bps": 50,
+        },
         venue="IBKR",
         venue_profile="IBKR_PAPER_4002",
     )
     assert r_ibkr_min["ok"] is True and r_ibkr_min["side"] == "SELL"
+    assert r_ibkr_min["broker_entry_order"]["alpaca_request_class"] is None
+    assert r_ibkr_min["broker_entry_order"]["broker_request_class"] == "IBKR_LMT_OUTSIDE_RTH"
+    assert r_ibkr_min["session_order_presets"]["RTH"]["alpaca_order_request"] is None
 
 
 def test_native_rth_trailing_stop_helper_blocks_alpaca_zero_trail_price_gap() -> None:
@@ -1378,3 +1402,496 @@ def test_native_rth_trailing_stop_helper_blocks_alpaca_zero_trail_price_gap() ->
     assert ok_pct.trail_price is None
     assert ok_pct.extended_hours is False
     assert ok_pct.time_in_force == TimeInForce.GTC
+
+
+def test_r2_p1_2_closing_side_collar_quantization_independent_decimal_bounds() -> None:
+    """P1-2: Protective exit limits always round inward on the closing order side."""
+    from tier0_sota import engine as eng
+
+    # Exact independent Decimal expectations (never using production helper as oracle):
+    cases: list[tuple[Decimal, Literal["LONG", "SHORT"], Decimal, Decimal]] = [
+        # LONG exit = SELL limit -> floor = trig * (1 - collar), rounded UP to tick
+        (Decimal("39.67"), "LONG", Decimal("0.0035"), Decimal("39.54")),  # 39.531155 -> 39.54
+        (Decimal("39.83"), "LONG", Decimal("0.0050"), Decimal("39.64")),  # 39.630850 -> 39.64
+        (Decimal("0.5383"), "LONG", Decimal("0.0035"), Decimal("0.5365")),  # 0.53641595 -> 0.5365
+        (Decimal("100.00"), "LONG", Decimal("0.0050"), Decimal("99.50")),  # exact cent
+        # SHORT exit = BUY limit -> ceiling = trig * (1 + collar), rounded DOWN to tick
+        (Decimal("40.38"), "SHORT", Decimal("0.0035"), Decimal("40.52")),  # 40.521330 -> 40.52
+        (Decimal("0.9363"), "SHORT", Decimal("0.0035"), Decimal("0.9395")),  # 0.93957705 -> 0.9395
+        (Decimal("0.5481"), "SHORT", Decimal("0.0050"), Decimal("0.5508")),  # 0.5508405 -> 0.5508
+    ]
+    for stop_px, pos_side, collar_pct, expected_lim in cases:
+        actual = eng.compute_collared_limit_price(stop_px, pos_side, collar_pct)
+        assert actual == expected_lim, (stop_px, pos_side, collar_pct, actual, expected_lim)
+        if pos_side == "LONG":
+            raw_floor = stop_px * (Decimal("1") - collar_pct)
+            assert actual >= raw_floor and actual < stop_px
+        else:
+            raw_ceiling = stop_px * (Decimal("1") + collar_pct)
+            assert actual <= raw_ceiling and actual > stop_px
+
+
+def test_r2_p1_3_minimal_v1_atomic_merge_duckdb_readback_and_concurrency(tmp_path: Path) -> None:
+    """P1-3: Minimal & v1 preserve earlier tickets, persist canonical DuckDB audit, & serialize."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import duckdb
+
+    from tier0_sota.tv import bridge as tv_bridge
+
+    staged_p = tmp_path / "tv_sota_pack" / "staged_tv_presets.json"
+    wl_p = tmp_path / "watchlist.json"
+    wl_p.write_text(json.dumps({"entries": [{"symbol": "SOXL"}, {"symbol": "NVDA"}]}), "utf-8")
+    db_p = staged_p.with_name("tv_half_auto_audit.duckdb")
+
+    # 1. Stage v1 RTH -> then minimal PRE_MARKET at same path: BOTH must survive!
+    v1_rth = mcp_srv.stage_semi_auto_order_preset(
+        payload=_make_v1_session_payload(session="RTH"),
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(staged_p),
+        watchlist_path=str(wl_p),
+    )
+    assert v1_rth["ok"] is True
+    v1_id = v1_rth["alert_id"]
+
+    min_pre = mcp_srv.stage_semi_auto_order_preset(
+        payload={
+            "symbol": "NVDA",
+            "side": "BUY",
+            "session": "PRE_MARKET",
+            "limit_collar_bps": 35,
+            "trigger_price": 120.00,
+        },
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(staged_p),
+    )
+    assert min_pre["ok"] is True
+    min_id = min_pre["alert_id"]
+    assert isinstance(min_id, str) and len(min_id) == 16 and min_id != v1_id
+
+    doc_after = json.loads(staged_p.read_text(encoding="utf-8"))
+    ids_on_disk = {row["alert_id"] for row in doc_after["presets"]}
+    assert {v1_id, min_id} <= ids_on_disk
+    assert {v1_id, min_id} <= set(doc_after["preset_contracts_by_alert_id"].keys())
+
+    # 2. Repeated identical minimal input is idempotent (same alert_id, no duplicate row).
+    min_pre_dup = mcp_srv.stage_semi_auto_order_preset(
+        payload={
+            "symbol": "NVDA",
+            "side": "BUY",
+            "session": "PRE_MARKET",
+            "limit_collar_bps": 35,
+            "trigger_price": 120.00,
+        },
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(staged_p),
+    )
+    assert min_pre_dup["ok"] is True and min_pre_dup["alert_id"] == min_id
+    assert len(json.loads(staged_p.read_text(encoding="utf-8"))["presets"]) == 2
+
+    # 3. Minimal -> v1 at a fresh path also preserves minimal ticket.
+    staged_rev = tmp_path / "rev" / "staged_tv_presets.json"
+    rev_min = mcp_srv.stage_semi_auto_order_preset(
+        payload={
+            "symbol": "SOXL",
+            "side": "BUY",
+            "session": "AFTER_HOURS",
+            "limit_collar_bps": 35,
+        },
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(staged_rev),
+    )
+    rev_v1 = mcp_srv.stage_semi_auto_order_preset(
+        payload=_make_v1_session_payload(session="RTH"),
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(staged_rev),
+        watchlist_path=str(wl_p),
+    )
+    assert rev_min["ok"] is True and rev_v1["ok"] is True
+    rev_ids = {r["alert_id"] for r in json.loads(staged_rev.read_text("utf-8"))["presets"]}
+    assert {rev_min["alert_id"], rev_v1["alert_id"]} == rev_ids
+
+    # 4. Validation failure leaves existing file byte-identical.
+    before_bytes = staged_p.read_bytes()
+    bad = mcp_srv.stage_semi_auto_order_preset(
+        payload={"symbol": "NVDA", "side": "BUY", "session": "OVERNIGHT"},  # missing collar
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(staged_p),
+    )
+    assert bad["ok"] is False
+    assert staged_p.read_bytes() == before_bytes
+
+    # 5. Fresh DuckDB connection reconstructs canonical active contract for BOTH minimal & v1,
+    #    while keeping tv_staged_presets strictly at 30 columns.
+    with duckdb.connect(str(db_p), read_only=True) as conn:
+        assert len(conn.execute("DESCRIBE tv_staged_presets").fetchall()) == 30
+    v1_audit = tv_bridge.load_tv_staged_preset_audit_record(db_p, v1_id)
+    min_audit = tv_bridge.load_tv_staged_preset_audit_record(db_p, min_id)
+    assert v1_audit is not None and min_audit is not None
+    assert v1_audit["input_form"] == "tv_alert_v1"
+    assert v1_audit["protective_order_mechanism"] == "GTC_NATIVE_STOP_RATCHET"
+    assert v1_audit["broker_entry_order"] == v1_rth["broker_entry_order"]
+    assert v1_audit["broker_protective_order"] == v1_rth["broker_protective_order"]
+    assert v1_audit["market_data_source_policy"] == v1_rth["market_data_source_policy"]
+    assert min_audit["input_form"] == "minimal"
+    assert min_audit["protective_order_mechanism"] == "SUPERVISED_STOP_COLLARED_DAY_LIMIT"
+    assert min_audit["broker_entry_order"] == min_pre["broker_entry_order"]
+    assert min_audit["market_data_source_policy"] == min_pre["market_data_source_policy"]
+
+    # 6. Legacy 30-col DuckDB row without contracts table reads optional contract fields as unknown.
+    legacy_db = tmp_path / "legacy.duckdb"
+    with duckdb.connect(str(legacy_db)) as conn:
+        conn.execute(tv_bridge._DUCKDB_BASE_SCHEMA_SQL)
+        for stmt in tv_bridge._DUCKDB_ALTER_STMTS:
+            conn.execute(stmt)
+        conn.execute(
+            "INSERT INTO tv_staged_presets (alert_id, symbol, side, qty, venue, session, "
+            "order_type, trigger_price, stop_price, limit_collar_bps, trailing_schedule, "
+            "semi_auto_confirmed, data_source, source, staged_at_utc) VALUES "
+            "('aaaaaaaaaaaaaaaa', 'SOXL', 'BUY', 1, 'ALPACA', 'RTH', 'STOP_MARKET', "
+            "40.0, 39.2, 0.0, 'baseline', FALSE, 'tradingview_pine_v6', 'legacy', '2026-10-15')"
+        )
+    leg_rec = tv_bridge.load_tv_staged_preset_audit_record(legacy_db, "aaaaaaaaaaaaaaaa")
+    assert leg_rec is not None
+    assert leg_rec["contract_schema_version"] == "unknown"
+    assert leg_rec["broker_entry_order"] is None
+
+    # 7. Concurrent writers preserve all staged tickets cleanly.
+    conc_p = tmp_path / "conc" / "staged_tv_presets.json"
+    syms = ("AAPL", "MSFT", "NVDA", "SOXL", "AMD", "META")
+
+    def _stage_one(s: str) -> str:
+        r = mcp_srv.stage_semi_auto_order_preset(
+            payload={"symbol": s, "side": "BUY", "session": "RTH", "trigger_price": 100.0},
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(conc_p),
+        )
+        assert r["ok"] is True
+        return str(r["alert_id"])
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        conc_ids = set(pool.map(_stage_one, syms))
+    conc_disk = {r["alert_id"] for r in json.loads(conc_p.read_text("utf-8"))["presets"]}
+    assert conc_ids == conc_disk and len(conc_disk) == len(syms)
+
+
+def test_r2_p1_4_p1_5_p1_7_p1_8_p1_9_p1_10_comprehensive_contract_hardening(
+    tmp_path: Path,
+) -> None:
+    """Cover P1-4 wire overrides, P1-5 collar required, P1-7 venue/borrow, P1-8/9/10."""
+    from tier0_sota.tv import bridge as tv_bridge
+
+    staged_p = tmp_path / "existing.json"
+    wl_p = tmp_path / "wl.json"
+    wl_p.write_text(json.dumps({"entries": [{"symbol": "SOXL"}]}), encoding="utf-8")
+    seed = mcp_srv.stage_semi_auto_order_preset(
+        payload={"symbol": "SOXL", "side": "BUY", "session": "RTH", "trigger_price": 40.0},
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(staged_p),
+    )
+    assert seed["ok"] is True
+    frozen_bytes = staged_p.read_bytes()
+
+    # P1-4: Contradictory minimal wire overrides rejected & pre-existing file stays byte-identical.
+    bad_overrides: list[dict[str, Any]] = [
+        {"session": "RTH", "type": "market"},
+        {"session": "RTH", "type": "trailing_stop"},
+        {"session": "RTH", "order_class": "SIMPLE"},
+        {"session": "RTH", "time_in_force": "day"},
+        {"session": "RTH", "trail_price": 0.50},
+        {"session": "RTH", "trail_percent": 1.0},
+        {"session": "RTH", "stop_loss": {"stop_price": 35.0}},
+        {"session": "RTH", "take_profit": {"limit_price": 45.0}},
+        {"session": "RTH", "limit_price": -1.0},
+        {"session": "RTH", "limit_price": 99.0},
+        {"session": "RTH", "stop_price": -5.0},
+        {"session": "RTH", "stop_price": float("nan")},
+        {"session": "RTH", "manual_confirmation": False},
+        {"session": "OVERNIGHT", "limit_collar_bps": 50, "time_in_force": "gtc"},
+        {"session": "PRE_MARKET", "limit_collar_bps": 35, "stop_loss": {"stop_price": 35.0}},
+        {"session": "AFTER_HOURS", "limit_collar_bps": 35, "take_profit": {"limit_price": 45.0}},
+        {"session": "AFTER_HOURS", "limit_collar_bps": 35, "limit_price": -1.0},
+    ]
+    for ov in bad_overrides:
+        res = mcp_srv.stage_semi_auto_order_preset(
+            payload={"symbol": "SOXL", "side": "BUY", "trigger_price": 40.0, **ov},
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(staged_p),
+        )
+        assert res["ok"] is False, f"Expected reject for {ov}"
+        assert staged_p.read_bytes() == frozen_bytes
+
+    # Positive controls for matching explicit wire terms on minimal input.
+    ok_rth_wire = mcp_srv.stage_semi_auto_order_preset(
+        payload={
+            "symbol": "SOXL",
+            "side": "BUY",
+            "session": "RTH",
+            "trigger_price": 40.0,
+            "type": "LIMIT",
+            "order_class": "OTO",
+            "time_in_force": "GTC",
+            "extended_hours": False,
+            "manual_confirmation": True,
+        },
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+    )
+    assert ok_rth_wire["ok"] is True
+    ok_ovn_wire = mcp_srv.stage_semi_auto_order_preset(
+        payload={
+            "symbol": "SOXL",
+            "side": "BUY",
+            "session": "OVERNIGHT",
+            "limit_collar_bps": 50,
+            "trigger_price": 40.0,
+            "type": "LIMIT",
+            "order_class": "SIMPLE",
+            "time_in_force": "DAY",
+            "extended_hours": True,
+            "manual_confirmation": True,
+        },
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+    )
+    assert ok_ovn_wire["ok"] is True
+
+    # P1-5: Missing and null off-hours limit_collar_bps rejected across all 3 off-hours sessions.
+    for ext_sess in ("PRE_MARKET", "AFTER_HOURS", "OVERNIGHT"):
+        for extra in ({}, {"limit_collar_bps": None}):
+            r = mcp_srv.stage_semi_auto_order_preset(
+                payload={"symbol": "SOXL", "side": "BUY", "session": ext_sess, **extra},
+                venue="ALPACA",
+                venue_profile="ALPACA_PAPER_1000",
+                staged_path=str(staged_p),
+            )
+            assert r["ok"] is False, f"Expected missing/null collar reject for {ext_sess} {extra}"
+            assert staged_p.read_bytes() == frozen_bytes
+
+    # P1-7: Venue-profile conflict rejected even when payload.venue omitted, plus non-ETB SELL.
+    r_conflict = mcp_srv.stage_semi_auto_order_preset(
+        payload={
+            "symbol": "SOXL",
+            "side": "SELL",
+            "session": "OVERNIGHT",
+            "limit_collar_bps": 50,
+            "venue_profile": "IBKR_PAPER_4002",
+        },
+        venue="ALPACA",
+    )
+    assert r_conflict["ok"] is False and "disagrees with routed venue" in r_conflict["error"]
+
+    for sess, col in (("PRE_MARKET", 35), ("RTH", 0), ("AFTER_HOURS", 35)):
+        for borrow_bad in ({"shortable": False}, {"easy_to_borrow": False}):
+            r_nb = mcp_srv.stage_semi_auto_order_preset(
+                payload={
+                    "symbol": "SOXL",
+                    "side": "SELL",
+                    "session": sess,
+                    "limit_collar_bps": col,
+                    **borrow_bad,
+                },
+                venue="ALPACA",
+                venue_profile="ALPACA_PAPER_1000",
+            )
+            assert r_nb["ok"] is False and "non-ETB" in r_nb["error"]
+
+    # P1-8: Default IBKR route never advertises Alpaca request classes; unobserved source=unknown.
+    dec2_ms = int(datetime(2026, 12, 3, 3, 5, 0, tzinfo=UTC).timestamp() * 1000)
+    ibkr_rth = mcp_srv.stage_semi_auto_order_preset(
+        payload={"symbol": "SOXL", "side": "BUY", "session": "RTH"},
+        venue="IBKR",
+    )
+    assert ibkr_rth["ok"] is True
+    assert ibkr_rth["broker_entry_order"]["alpaca_request_class"] is None
+    assert ibkr_rth["broker_entry_order"]["broker_request_class"] == "IBKR_LMT_ORDER"
+    assert ibkr_rth["broker_protective_order"]["alpaca_request_class"] is None
+    assert ibkr_rth["session_order_presets"]["RTH"]["alpaca_order_request"] is None
+
+    dec2_decl_sip = mcp_srv.stage_semi_auto_order_preset(
+        payload={
+            "symbol": "SOXL",
+            "side": "BUY",
+            "session": "OVERNIGHT",
+            "limit_collar_bps": 50,
+            "ts_utc_ms": dec2_ms,
+            "data_source": "alpaca_sip",
+        },
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+    )
+    assert dec2_decl_sip["ok"] is True
+    pol = dec2_decl_sip["market_data_source_policy"]
+    assert pol["scheduled_primary_feed"] == "alpaca_boats"
+    assert pol["declared_data_source"] == "alpaca_sip"
+    assert pol["observed_data_source"] == "unknown"
+    assert pol["active_market_data_source"] == "unknown"
+    assert dec2_decl_sip["execution_mechanism"] == "SYNTHETIC_BOATS_COLLARED_LIMIT"
+
+    # Observed source only populated with timestamped observation.
+    obs_meta = tv_bridge.build_session_broker_metadata(
+        "OVERNIGHT",
+        venue="ALPACA",
+        ts_utc_ms=int(datetime(2026, 12, 7, 2, 5, 0, tzinfo=UTC).timestamp() * 1000),
+        observed_data_source="alpaca_boats",
+        observed_data_ts_utc_ms=int(datetime(2026, 12, 7, 2, 4, 58, tzinfo=UTC).timestamp() * 1000),
+    )
+    assert obs_meta["execution_mechanism"] == "SYNTHETIC_SIP_23X5_COLLARED_LIMIT"
+    assert obs_meta["market_data_source_policy"]["scheduled_primary_feed"] == "alpaca_sip"
+    assert obs_meta["market_data_source_policy"]["observed_data_source"] == "alpaca_boats"
+    assert obs_meta["market_data_source_policy"]["active_market_data_source"] == "alpaca_boats"
+
+    # P1-9: Post-quantization sub-quantum trail_percent="0.001" and trail_price="0.001" MUST fail.
+    with pytest.raises(ValueError, match="Quantized trail_percent"):
+        tv_bridge.validate_native_trailing_stop_params(trail_percent="0.001", session="RTH")
+    with pytest.raises(ValueError, match="Quantized trail_percent"):
+        tv_bridge.build_validated_alpaca_rth_trailing_stop_request(
+            symbol="SOXL", qty=1, side="LONG", trail_percent="0.001", client_order_id="cid"
+        )
+    with pytest.raises(ValueError, match="Quantized trail_price"):
+        tv_bridge.validate_native_trailing_stop_params(
+            trail_price="0.001", ref_price="100.00", session="RTH"
+        )
+    min_q = tv_bridge.build_validated_alpaca_rth_trailing_stop_request(
+        symbol="SOXL", qty=1, side="LONG", trail_percent="0.01", client_order_id="cid-min"
+    )
+    assert min_q.trail_percent == pytest.approx(0.01)
+
+    # P1-10: Sub-dollar RTH OTO $0.01 base-to-stop feasibility ($0.5432 fails, $0.9234 passes).
+    for side in ("BUY", "SELL"):
+        bad_min = mcp_srv.stage_semi_auto_order_preset(
+            payload={
+                "symbol": "PENNY",
+                "side": side,
+                "session": "RTH",
+                "trigger_price": 0.5432,
+                "natr_pct": 0.015,
+            },
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(staged_p),
+        )
+        assert bad_min["ok"] is False and "$0.01" in bad_min["error"]
+        assert staged_p.read_bytes() == frozen_bytes
+
+        v1_bad_stop = 0.5353 if side == "BUY" else 0.5511
+        bad_v1 = mcp_srv.stage_semi_auto_order_preset(
+            payload=_make_v1_session_payload(
+                session="RTH",
+                side=side,
+                symbol="PENNY",
+                trigger_price=0.5432,
+                stop_price=v1_bad_stop,
+                natr_pct=0.015,
+                trailing_schedule="tight_near_lossless",
+            ),
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(staged_p),
+            watchlist_path=str(wl_p),
+        )
+        assert bad_v1["ok"] is False and "$0.01" in bad_v1["error"]
+        assert staged_p.read_bytes() == frozen_bytes
+
+        ok_min = mcp_srv.stage_semi_auto_order_preset(
+            payload={
+                "symbol": "PENNY",
+                "side": side,
+                "session": "RTH",
+                "trigger_price": 0.9234,
+                "natr_pct": 0.015,
+            },
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+        )
+        assert ok_min["ok"] is True
+
+        v1_ok_stop = 0.9100 if side == "BUY" else 0.9368
+        ok_v1 = mcp_srv.stage_semi_auto_order_preset(
+            payload=_make_v1_session_payload(
+                session="RTH",
+                side=side,
+                symbol="PENNY",
+                trigger_price=0.9234,
+                stop_price=v1_ok_stop,
+                natr_pct=0.015,
+                trailing_schedule="tight_near_lossless",
+            ),
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(tmp_path / f"ok_9234_{side}.json"),
+            watchlist_path=str(wl_p),
+        )
+        assert ok_v1["ok"] is True
+
+
+def test_r2_p1_6_mcp_protocol_boundary_rejects_coerced_outer_qty(tmp_path: Path) -> None:
+    """P1-6: Real in-memory MCP ClientSession refuses qty=true, 1.0, and '1' on minimal & v1."""
+    import anyio
+    from mcp.client.session import ClientSession
+    from mcp.shared.message import SessionMessage
+    from mcp.types import JSONRPCMessage
+
+    wl_p = tmp_path / "wl.json"
+    wl_p.write_text(json.dumps({"entries": [{"symbol": "SOXL"}]}), encoding="utf-8")
+
+    async def _run_protocol_checks() -> None:
+        c2s_send, c2s_recv = anyio.create_memory_object_stream[SessionMessage | Exception](16)
+        s2c_send, s2c_recv = anyio.create_memory_object_stream[SessionMessage](16)
+
+        server = mcp_srv.mcp._mcp_server
+        init_opts = server.create_initialization_options()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(server.run, c2s_recv, s2c_send, init_opts)
+            async with ClientSession(s2c_recv, c2s_send) as client:
+                await client.initialize()
+                v1_payload = _make_v1_session_payload(session="RTH")
+                min_payload = {"symbol": "SOXL", "side": "BUY", "session": "RTH"}
+
+                for form_name, pl_dict in (("minimal", min_payload), ("v1", v1_payload)):
+                    for bad_qty in (True, 1.0, "1", 0.5, 2):
+                        res = await client.call_tool(
+                            "stage_semi_auto_order_preset",
+                            {
+                                "payload": pl_dict,
+                                "qty": bad_qty,
+                                "venue": "ALPACA",
+                                "venue_profile": "ALPACA_PAPER_1000",
+                                "staged_path": str(tmp_path / f"bad_{form_name}.json"),
+                                "watchlist_path": str(wl_p),
+                            },
+                        )
+                        if not res.isError:
+                            txt = getattr(res.content[0], "text", "")
+                            parsed = json.loads(txt)
+                            assert parsed.get("ok") is False, (
+                                f"MCP boundary accepted {bad_qty!r} on {form_name}: {parsed}"
+                            )
+                    assert not (tmp_path / f"bad_{form_name}.json").exists()
+
+                ok_res = await client.call_tool(
+                    "stage_semi_auto_order_preset",
+                    {
+                        "payload": min_payload,
+                        "qty": 1,
+                        "venue": "ALPACA",
+                        "venue_profile": "ALPACA_PAPER_1000",
+                        "staged_path": str(tmp_path / "ok_min.json"),
+                    },
+                )
+                assert not ok_res.isError
+                assert json.loads(getattr(ok_res.content[0], "text", ""))["ok"] is True
+                _ = JSONRPCMessage  # keep import check happy
+            tg.cancel_scope.cancel()
+
+    asyncio.run(_run_protocol_checks())

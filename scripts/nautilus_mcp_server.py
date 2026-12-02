@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -50,6 +51,7 @@ _apply_mcp_stdio_thread_bounds()
 import polars as pl  # noqa: E402
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
+from pydantic import StrictInt  # noqa: E402
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -93,11 +95,12 @@ from tier0_sota.tv.bridge import (  # noqa: E402
     DEFAULT_MANIFEST_DIR,
     DEFAULT_STAGED_PATH,
     DEFAULT_WATCHLIST_PATH,
-    _atomic_write_json,
     build_session_broker_metadata,
     enrich_session_order_presets_with_broker_metadata,
+    persist_staged_preset_record,
     refuse_live_endpoints,
     stage_tv_alert_preset,
+    validate_rth_oto_stop_feasibility,
     validate_session_preset_contract,
 )
 from tier0_sota.tv.tickets import (  # noqa: E402
@@ -2084,18 +2087,19 @@ def _stage_minimal_order_preset(
     if not sym or len(sym) > 16 or not sym.replace(".", "").replace("-", "").isalnum():
         raise ValueError(f"Invalid symbol: {src.get('symbol')!r}")
     vu = venue.strip().upper()
-    req_vp = str(src.get("venue_profile") or "").strip().upper()
-    if req_vp:
-        vprof = validate_venue_order_capability(req_vp)
-        vu = vprof.broker
-        resolved_vp = vprof.venue_id
-    else:
-        if vu not in ("IBKR", "ALPACA"):
-            raise ValueError(f"Unsupported venue {venue!r}")
-        resolved_vp = "IBKR_PAPER_4002" if vu == "IBKR" else resolve_alpaca_paper_venue_profile()[0]
+    if vu not in ("IBKR", "ALPACA"):
+        raise ValueError(f"Unsupported venue {venue!r}")
     src_venue = str(src.get("venue") or "").strip().upper()
     if src_venue and src_venue != vu:
         raise ValueError(f"Preset venue {src_venue!r} disagrees with routed venue {vu!r}")
+    req_vp = str(src.get("venue_profile") or "").strip().upper()
+    if req_vp:
+        vprof = validate_venue_order_capability(req_vp)
+        if vprof.broker != vu:
+            raise ValueError(f"Preset venue_profile {req_vp!r} disagrees with routed venue {vu!r}")
+        resolved_vp = vprof.venue_id
+    else:
+        resolved_vp = "IBKR_PAPER_4002" if vu == "IBKR" else resolve_alpaca_paper_venue_profile()[0]
     raw_px: Any = "100.00"
     for px_key in ("trigger_price", "entry_price", "price"):
         if px_key in src and src[px_key] is not None:
@@ -2125,6 +2129,7 @@ def _stage_minimal_order_preset(
         semi_auto_confirmed=src.get("semi_auto_confirmed"),
         live_execution_enabled=src.get("live_execution_enabled"),
         paper_only=src.get("paper_only"),
+        validate_local_stop_price=True,
     )
     out_side: str = contract["out_side"]
     route_side: Side = contract["route_side"]
@@ -2155,6 +2160,13 @@ def _stage_minimal_order_preset(
         else None
     )
     raw_ds = str(src.get("data_source") or "").strip() or None
+    raw_obs_ds = str(src.get("observed_data_source") or "").strip() or None
+    raw_obs_ts = src.get("observed_data_ts_utc_ms")
+    obs_ts_ms = (
+        raw_obs_ts
+        if isinstance(raw_obs_ts, int) and not isinstance(raw_obs_ts, bool) and raw_obs_ts >= 0
+        else None
+    )
     session_presets = enrich_session_order_presets_with_broker_metadata(
         build_symbol_24x5_session_presets(
             symbol=sym,
@@ -2171,13 +2183,32 @@ def _stage_minimal_order_preset(
         ts_utc_ms=ts_utc_ms,
         data_source=raw_ds,
         active_session=prof.session,
+        observed_data_source=raw_obs_ds,
+        observed_data_ts_utc_ms=obs_ts_ms,
     )
     active_sp = session_presets[prof.session]
+    prof_stop_d = Decimal(str(active_sp["initial_stop_price"]))
+    eff_stop_d = (
+        contract["validated_stop_price"]
+        if contract["validated_stop_price"] is not None
+        else prof_stop_d
+    )
+    validate_rth_oto_stop_feasibility(
+        venue=vu,
+        session=prof.session,
+        route_side=route_side,
+        ref_price=ref_px,
+        entry_limit_price=Decimal(str(active_sp["entry_limit_price"])),
+        stop_price=eff_stop_d,
+        profile_stop_price=prof_stop_d,
+    )
     active_meta = build_session_broker_metadata(
         prof.session,
         venue=vu,
         ts_utc_ms=ts_utc_ms,
         data_source=raw_ds,
+        observed_data_source=raw_obs_ds,
+        observed_data_ts_utc_ms=obs_ts_ms,
     )
     r_locks: dict[str, Any] = {
         "be_plus_fee_price": active_sp["be_plus_fee_price"],
@@ -2210,7 +2241,13 @@ def _stage_minimal_order_preset(
         )
         if v is not None
     }
+    digest_src = (
+        f"minimal:{sym}:{ts_utc_ms or 0}:{out_side}:{prof.session}:{resolved_vp}:"
+        f"{Decimal(str(float(ref_px)))}:{Decimal(str(float(eff_stop_d)))}:{req_sched}:{collar}"
+    )
+    alert_id = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:16]
     norm_preset: dict[str, Any] = {
+        "alert_id": alert_id,
         "symbol": sym,
         "qty": 1,
         "side": out_side,
@@ -2219,11 +2256,11 @@ def _stage_minimal_order_preset(
         "venue_profile": resolved_vp,
         "order_type": order_type,
         "trigger_price": float(ref_px),
-        "stop_price": float(active_sp["initial_stop_price"]),
+        "stop_price": float(eff_stop_d),
         "limit_collar_bps": collar,
         "trailing_schedule": req_sched,
         "min_trailing_pct": float(active_sp["min_trailing_pct"]),
-        "execution_mechanism": active_sp["execution_mechanism"],
+        "execution_mechanism": active_meta["execution_mechanism"],
         "broker_entry_order": active_meta["broker_entry_order"],
         "protective_order_mechanism": active_meta["protective_order_mechanism"],
         "broker_protective_order": active_meta["broker_protective_order"],
@@ -2234,6 +2271,7 @@ def _stage_minimal_order_preset(
         "auto_reverse_policy": "FLATTEN_FIRST_PEAK_CLIMAX_REVERSE",
         "auto_reentry": bool(src.get("auto_reentry", True)),
         "reentry_cooldown_secs": cd,
+        "staged_at_utc": datetime.now(UTC).isoformat(),
         "paper_only": True,
         "semi_auto_confirmed": False,
         "live_execution_enabled": False,
@@ -2281,15 +2319,12 @@ def _stage_minimal_order_preset(
             raise ValueError(f"Unsupported script_kind: {src['script_kind']!r}")
         norm_preset["script_kind"] = sk
     if staged_path is not None:
-        _atomic_write_json(
+        persist_staged_preset_record(
             Path(staged_path),
-            {
-                "schema_version": "tier0.staged-tv-presets.v1",
-                "paper_only": True,
-                "semi_auto_confirmed": False,
-                "live_execution_enabled": False,
-                "presets": [norm_preset],
-            },
+            norm_preset,
+            source="mcp_minimal",
+            status="ACTIVE_STAGED",
+            input_form="minimal",
         )
     return norm_preset
 
@@ -2300,7 +2335,7 @@ def stage_semi_auto_order_preset(
     symbol: str | None = None,
     side: str | None = None,
     session: str | None = None,
-    qty: int = 1,
+    qty: StrictInt = 1,
     preset: dict[str, Any] | None = None,
     order_preset: dict[str, Any] | None = None,
     entry: dict[str, Any] | None = None,
@@ -2334,16 +2369,21 @@ def stage_semi_auto_order_preset(
             if path is not None and (not path.strip() or Path(path).is_dir()):
                 raise ValueError("Expected a nonempty file path")
         if "schema_version" in src:
+            vu = venue.strip().upper()
+            if vu not in ("IBKR", "ALPACA"):
+                raise ValueError(f"Unsupported venue {venue!r}")
             req_vp = str(src.get("venue_profile") or "").strip().upper()
-            resolved_vp = (
-                validate_venue_order_capability(req_vp).venue_id
-                if req_vp
-                else (
-                    "IBKR_PAPER_4002"
-                    if venue.strip().upper() == "IBKR"
-                    else resolve_alpaca_paper_venue_profile()[0]
+            if req_vp:
+                vprof = validate_venue_order_capability(req_vp)
+                if vprof.broker != vu:
+                    raise ValueError(
+                        f"Alert venue_profile {req_vp!r} disagrees with routed venue {vu!r}"
+                    )
+                resolved_vp = vprof.venue_id
+            else:
+                resolved_vp = (
+                    "IBKR_PAPER_4002" if vu == "IBKR" else resolve_alpaca_paper_venue_profile()[0]
                 )
-            )
             s_path = DEFAULT_STAGED_PATH if staged_path is None else Path(staged_path)
             w_path = DEFAULT_WATCHLIST_PATH if watchlist_path is None else Path(watchlist_path)
             staged = stage_tv_alert_preset(
@@ -2354,26 +2394,17 @@ def stage_semi_auto_order_preset(
                 live_intake=live_intake,
             )
             staged_sess = str(staged.get("session") or "RTH")
-            staged_meta = build_session_broker_metadata(
-                staged_sess,
-                venue=str(staged.get("venue") or venue),
-                ts_utc_ms=staged.get("ts_utc_ms")
-                if isinstance(staged.get("ts_utc_ms"), int)
-                else None,
-                data_source=staged.get("data_source")
-                if isinstance(staged.get("data_source"), str)
-                else None,
-            )
+            staged_sp = staged["session_order_presets"][staged_sess]
             staged_with_handle = {
                 **staged,
                 "venue_profile": resolved_vp,
                 "paper_only": True,
                 "live_execution_enabled": False,
                 "lossless_trailing_profile": "4_TIER_LOSSLESS_PROGRESSIVE",
-                "broker_entry_order": staged_meta["broker_entry_order"],
-                "protective_order_mechanism": staged_meta["protective_order_mechanism"],
-                "broker_protective_order": staged_meta["broker_protective_order"],
-                "market_data_source_policy": staged_meta["market_data_source_policy"],
+                "broker_entry_order": staged_sp["broker_entry_order"],
+                "protective_order_mechanism": staged_sp["protective_order_mechanism"],
+                "broker_protective_order": staged_sp["broker_protective_order"],
+                "market_data_source_policy": staged_sp["market_data_source_policy"],
                 "order_handle_spec": build_venue_order_handle_spec(
                     resolved_vp,
                     session=staged_sess,

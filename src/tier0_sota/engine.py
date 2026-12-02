@@ -893,7 +893,12 @@ def is_sip_dark_boats_overnight_window_et(ts_utc_ns: int) -> bool:
 def compute_collared_limit_price(
     trigger_price: Decimal, side: Side, collar_pct: Decimal
 ) -> Decimal:
-    """Compute a Rule-612 collared limit price for extended/overnight STOP_LIMIT exits."""
+    """Compute a Rule-612 collared limit price for extended/overnight STOP_LIMIT exits.
+
+    Quantizes inward using the closing order side so the limit stays inside the stated
+    collar bound: LONG exits sell (round UP to tick, >= floor) and SHORT exits buy
+    (round DOWN to tick, <= ceiling).
+    """
     trig, collar = Decimal(str(trigger_price)), Decimal(str(collar_pct))
     if (
         not trig.is_finite()
@@ -905,7 +910,8 @@ def compute_collared_limit_price(
     if side not in ("LONG", "SHORT"):
         raise ValueError(f"Unsupported side: {side!r}")
     px = max(_rk.TICK_SUB_DOLLAR, trig * (_ONE - collar if side == "LONG" else _ONE + collar))
-    return _rk.quantize_rule_612(px, side=side, is_stop=False)
+    closing_side: Side = "SHORT" if side == "LONG" else "LONG"
+    return _rk.quantize_rule_612(px, side=closing_side, is_stop=False)
 
 
 def compute_collared_entry_limit_price(

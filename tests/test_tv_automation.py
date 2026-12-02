@@ -3999,7 +3999,12 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
         sop = row["session_order_presets"]
         assert sorted(sop.keys()) == ["AFTER_HOURS", "OVERNIGHT", "PRE_MARKET", "RTH"]
         assert sop["RTH"]["order_mode"] == "STOP_MARKET"
-        assert sop["RTH"]["alpaca_order_request"] == "TrailingStopOrderRequest"
+        assert (
+            sop["RTH"]["alpaca_order_request"]
+            == "LimitOrderRequest(order_class=OTO, time_in_force=GTC, extended_hours=False) "
+            "+ StopOrderRequest(GTC)"
+        )
+        assert sop["RTH"]["optional_native_trailing_request"] == "TrailingStopOrderRequest"
         assert sop["RTH"]["nautilus_order_type"] == "TrailingStopMarketOrder"
         assert sop["PRE_MARKET"]["order_mode"] == "STOP_LIMIT"
         assert sop["PRE_MARKET"]["collar_bps"] == pytest.approx(35.0)

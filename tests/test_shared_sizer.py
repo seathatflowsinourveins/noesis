@@ -166,7 +166,7 @@ def short_case(**kw):
         first_limit=D("100.10"),
         hard_limit=D("99.99"),
         stop=D("101.95"),
-        exit_bound=D("103.48"),
+        exit_bound=D("103.47"),
     )
     return case("SHORT", p=p, **kw)
 
@@ -191,7 +191,7 @@ def test_short_notional_ceiling_falls_but_integer_qty_may_not():
         first_limit=D(100),
         hard_limit=D(100),
         stop=D("100.10"),
-        exit_bound=D("101.61"),
+        exit_bound=D("101.60"),
     )
     i = case("SHORT", p=p, equity=D(1000), risk_per_trade_pct=D(".01"), max_notional_pct=D(".1998"))
     assert z.size_entry(i).qty == int(D("199.8") / 100) == 1
@@ -328,7 +328,7 @@ def oracle(i):
     hard, stop, eq = map(F, (p.hard_limit, p.stop, i.equity))
     raw = stop * (1 + (-1 if long else 1) * F(".015"))
     tick = F(".01") if raw >= 1 else F(".0001")
-    x = (raw // tick if long else -(-raw // tick)) * tick
+    x = (-(-raw // tick) if long else raw // tick) * tick
     nprice = hard if long else stop
     floor = i.negative_evidence or i.calibration_status == "ACCEPTED_NO_ROW"
     scale = F(i.session_scale) * F(i.derate)

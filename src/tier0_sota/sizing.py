@@ -588,9 +588,10 @@ def _numbers(
         desired_distance = anchor - desired_q if long else desired_q - anchor
         if desired_distance < max(2 * tick, anchor * D(".0005"), abs(p.desired_stop - anchor) / 2):
             return hold("HOLD_STOP_UNREPRESENTABLE")
+    closing_side: risk.Side = "SHORT" if long else "LONG"
     modeled = risk.quantize_rule_612(
         max(risk.TICK_SUB_DOLLAR, stop * (ONE + (-1 if long else 1) * 3 * MAX_SUPERVISED_COLLAR)),
-        side=p.side,
+        side=closing_side,
         is_stop=False,
     )
     if modeled != x:
