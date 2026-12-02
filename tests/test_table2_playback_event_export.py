@@ -994,3 +994,478 @@ def test_bad_explicit_liquidity_paths(tmp_path: Path) -> None:
         export(corrupt)
     assert not out.exists() and not pb_builder.table2_events_sidecar_path(out).exists()
     assert export(None).sidecar_payload["pit_liquidity_source"] is None
+
+
+@pytest.mark.parametrize("contradictory_first", [False, True])
+def test_pit_mixed_glob_trade_date_presence_fails_closed(
+    tmp_path: Path, contradictory_first: bool
+) -> None:
+    import pyarrow as pa
+
+    data_root = tmp_path / "sota-data"
+    bars_root = data_root / LAKE_REL
+    _write_lake_partition(
+        bars_root, "2026-10-01", _make_ignition_and_climax_day("NVDA", "2026-10-01")
+    )
+    baseline_out = data_root / "studies" / "baseline.parquet"
+    pb_builder.export_table2_playback_events(
+        events_parquet=baseline_out, mode="lake", data_root=data_root
+    )
+    sig = int(sorted(pl.read_parquet(baseline_out)["signal_bar_close_ns"].to_list())[0])
+
+    glob_dir = data_root / "liquidity_td"
+    glob_dir.mkdir(parents=True, exist_ok=True)
+    no_td_table = pa.table(
+        {
+            "symbol": ["OTHER"],
+            "feature_available_ns": pa.array([sig // 1000], type=pa.timestamp("us", "UTC")),
+            "dvol_20d_pit": [100_000_000.0],
+        }
+    )
+    bad_td_table = pa.table(
+        {
+            "symbol": ["NVDA"],
+            "feature_available_ns": pa.array([sig // 1000], type=pa.timestamp("us", "UTC")),
+            "dvol_20d_pit": [314_159_265.0],
+            "trade_date": [date(2026, 10, 16)],
+        }
+    )
+    if contradictory_first:
+        pq.write_table(bad_td_table, glob_dir / "a.parquet")
+        pq.write_table(no_td_table, glob_dir / "b.parquet")
+    else:
+        pq.write_table(no_td_table, glob_dir / "a.parquet")
+        pq.write_table(bad_td_table, glob_dir / "b.parquet")
+
+    out_pq = data_root / "studies" / "mixed_td.parquet"
+    with pytest.raises(ValueError, match="inconsistent trade_date"):
+        pb_builder.export_table2_playback_events(
+            events_parquet=out_pq,
+            mode="lake",
+            data_root=data_root,
+            pit_liquidity_path=glob_dir / "*.parquet",
+        )
+    assert not out_pq.exists()
+
+    # Valid mixed glob (one file omits optional trade_date, second has consistent Oct 1 trade_date).
+    good_td_table = pa.table(
+        {
+            "symbol": ["NVDA"],
+            "feature_available_ns": pa.array([sig // 1000], type=pa.timestamp("us", "UTC")),
+            "dvol_20d_pit": [314_159_265.0],
+            "trade_date": [date(2026, 10, 1)],
+        }
+    )
+    pq.write_table(no_td_table, glob_dir / "a.parquet")
+    pq.write_table(good_td_table, glob_dir / "b.parquet")
+    pb_builder.export_table2_playback_events(
+        events_parquet=out_pq,
+        mode="lake",
+        data_root=data_root,
+        pit_liquidity_path=glob_dir / "*.parquet",
+    )
+    df_good = pl.read_parquet(out_pq)
+    assert set(df_good["liq_cohort"].to_list()) == {"GE_200M"}
+
+
+@pytest.mark.parametrize("us_first", [True, False])
+def test_pit_mixed_precision_glob_preserves_ns_in_both_orders(
+    tmp_path: Path, us_first: bool
+) -> None:
+    import pyarrow as pa
+
+    data_root = tmp_path / "sota-data"
+    bars_root = data_root / LAKE_REL
+    _write_lake_partition(
+        bars_root, "2026-10-01", _make_ignition_and_climax_day("NVDA", "2026-10-01")
+    )
+    baseline_out = data_root / "studies" / "baseline.parquet"
+    pb_builder.export_table2_playback_events(
+        events_parquet=baseline_out, mode="lake", data_root=data_root
+    )
+    sig = int(sorted(pl.read_parquet(baseline_out)["signal_bar_close_ns"].to_list())[0])
+
+    glob_dir = data_root / "liquidity_prec"
+    glob_dir.mkdir(parents=True, exist_ok=True)
+    us_file = glob_dir / ("a.parquet" if us_first else "b.parquet")
+    ns_file = glob_dir / ("b.parquet" if us_first else "a.parquet")
+
+    pq.write_table(
+        pa.table(
+            {
+                "symbol": ["OTHER"],
+                "feature_available_ns": pa.array([sig // 1000], type=pa.timestamp("us", "UTC")),
+                "dvol_20d_pit": [100_000_000.0],
+            }
+        ),
+        us_file,
+    )
+    # Signal + 1ns trap: must NEVER truncate down to sig and leak into the sig event.
+    pq.write_table(
+        pa.table(
+            {
+                "symbol": ["NVDA"],
+                "feature_available_ns": pa.array([sig + 1], type=pa.timestamp("ns", "UTC")),
+                "dvol_20d_pit": [314_159_265.0],
+            }
+        ),
+        ns_file,
+    )
+    out_pq = data_root / "studies" / "mixed_prec.parquet"
+    pb_builder.export_table2_playback_events(
+        events_parquet=out_pq,
+        mode="lake",
+        data_root=data_root,
+        pit_liquidity_path=glob_dir / "*.parquet",
+    )
+    first_event = pl.read_parquet(out_pq).filter(pl.col("signal_bar_close_ns") == sig)
+    assert first_event.height == 1
+    assert first_event["dvol_20d_pit"].to_list() == [None]
+    assert first_event["liq_cohort"].to_list() == ["UNKNOWN"]
+
+    # FIT_END_CLOSE_UTC_NS + 1ns trap: must NEVER truncate down into FIT.
+    pq.write_table(
+        pa.table(
+            {
+                "symbol": ["NVDA"],
+                "feature_available_ns": pa.array(
+                    [disc.FIT_END_CLOSE_UTC_NS + 1], type=pa.timestamp("ns", "UTC")
+                ),
+                "dvol_20d_pit": [314_159_265.0],
+            }
+        ),
+        ns_file,
+    )
+    loaded_over, _ = pb_builder._load_pit_liquidity_frame(
+        glob_dir / "*.parquet",
+        cutoff_date=disc.FIT_END_DATE,
+        cutoff_close_ns=disc.FIT_END_CLOSE_UTC_NS,
+        eligible_symbols=["NVDA"],
+    )
+    assert loaded_over is None
+
+    # Exact inclusive FIT_END_CLOSE_UTC_NS control must be retained.
+    pq.write_table(
+        pa.table(
+            {
+                "symbol": ["NVDA"],
+                "feature_available_ns": pa.array(
+                    [disc.FIT_END_CLOSE_UTC_NS], type=pa.timestamp("ns", "UTC")
+                ),
+                "dvol_20d_pit": [314_159_265.0],
+            }
+        ),
+        ns_file,
+    )
+    loaded_exact, _ = pb_builder._load_pit_liquidity_frame(
+        glob_dir / "*.parquet",
+        cutoff_date=disc.FIT_END_DATE,
+        cutoff_close_ns=disc.FIT_END_CLOSE_UTC_NS,
+        eligible_symbols=["NVDA"],
+    )
+    assert loaded_exact is not None
+    assert loaded_exact["feature_available_ns"].to_list() == [disc.FIT_END_CLOSE_UTC_NS]
+
+
+def test_pit_bounded_transfer_asof_pushdown_and_wide_string_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pyarrow as pa
+
+    base = _et_ns("2026-10-01", 10, 0)
+    n = 131_072
+    wide_path = tmp_path / "wide_131k.parquet"
+    schema = pa.schema(
+        [
+            ("symbol", pa.string()),
+            ("trade_date", pa.date32()),
+            ("feature_available_ns", pa.int64()),
+            ("dvol_20d_pit", pa.float64()),
+            ("dvol_definition", pa.string()),
+            ("unused", pa.binary()),
+        ]
+    )
+    with pq.ParquetWriter(
+        wide_path, schema, compression="NONE", use_dictionary=False, write_statistics=True
+    ) as wr:
+        for i in range(0, n, 1024):
+            ns = [base + j for j in range(i, i + 1024)]
+            wr.write_table(
+                pa.table(
+                    {
+                        "symbol": ["NVDA"] * 1024,
+                        "trade_date": [date(2026, 10, 1)] * 1024,
+                        "feature_available_ns": ns,
+                        "dvol_20d_pit": [100.0 + float(i)] * 1024,
+                        "dvol_definition": ["PIT_USD_" + "v" * 72] * 1024,
+                        "unused": [b"x" * 64] * 1024,
+                    },
+                    schema=schema,
+                )
+            )
+        # Duplicate timestamp last-row-wins + post-wall control row.
+        wr.write_table(
+            pa.table(
+                {
+                    "symbol": ["NVDA", "NVDA"],
+                    "trade_date": [date(2026, 10, 1), date(2026, 10, 16)],
+                    "feature_available_ns": [base + n - 1, _et_ns("2026-10-16", 12, 0)],
+                    "dvol_20d_pit": [250_000_000.0, 999_000_000.0],
+                    "dvol_definition": ["last_wins_pit", "postwall_control"],
+                    "unused": [b"", b""],
+                },
+                schema=schema,
+            )
+        )
+
+    real_open = pb_builder._open_table2_duckdb
+    real_frame = pl.DataFrame
+
+    def open_8mib() -> Any:
+        con, threads = real_open()
+        con.execute("SET memory_limit='8 MiB'")
+        return con, threads
+
+    # 1) With event_keys (DuckDB ASOF pushdown): transfers only 1 row (< 256 bytes) under 8 MiB!
+    asof_batches: list[tuple[int, int]] = []
+
+    def capture_asof(batch: Any) -> pl.DataFrame:
+        asof_batches.append((batch.num_rows, batch.nbytes))
+        return real_frame(batch)
+
+    event_keys = pl.DataFrame({"symbol": ["NVDA"], "signal_bar_close_ns": [base + n]})
+    with monkeypatch.context() as mp:
+        mp.setattr(pb_builder, "_open_table2_duckdb", open_8mib)
+        mp.setattr(pl, "DataFrame", capture_asof)
+        matched, _ = pb_builder._load_pit_liquidity_frame(
+            wide_path,
+            cutoff_date=disc.FIT_END_DATE,
+            cutoff_close_ns=disc.FIT_END_CLOSE_UTC_NS,
+            eligible_symbols=["NVDA"],
+            event_keys=event_keys,
+        )
+    assert matched is not None and matched.height == 1
+    assert matched["feature_available_ns"].to_list() == [base + n - 1]
+    assert matched["dvol_20d_pit"].to_list() == [250_000_000.0]
+    assert matched["dvol_definition"].to_list() == ["last_wins_pit"]
+    assert len(asof_batches) == 1
+    assert asof_batches[0][0] == 1 and asof_batches[0][1] < 256
+
+    # 2) Without event_keys under 8 MiB: fails closed strictly BEFORE exceeding 8 MiB budget.
+    unbounded_batches: list[tuple[int, int]] = []
+
+    def capture_unbounded(batch: Any) -> pl.DataFrame:
+        unbounded_batches.append((batch.num_rows, batch.nbytes))
+        return real_frame(batch)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pb_builder, "_open_table2_duckdb", open_8mib)
+        mp.setattr(pl, "DataFrame", capture_unbounded)
+        with pytest.raises(ValueError, match="memory budget"):
+            pb_builder._load_pit_liquidity_frame(
+                wide_path,
+                cutoff_date=disc.FIT_END_DATE,
+                cutoff_close_ns=disc.FIT_END_CLOSE_UTC_NS,
+                eligible_symbols=["NVDA"],
+            )
+    assert unbounded_batches
+    assert max(rows for rows, _ in unbounded_batches) <= pb_builder._PIT_ARROW_BATCH_ROWS
+    assert max(nbytes for _, nbytes in unbounded_batches) < 512 * 1024
+    assert sum(nbytes for _, nbytes in unbounded_batches) <= 8 * 1024 * 1024
+
+    # 3) Wide 2,500-byte dvol_definition: rejected in DuckDB BEFORE transferring any Arrow batch.
+    wide_def_path = tmp_path / "wide_def.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "symbol": ["NVDA"] * 2048,
+                "feature_available_ns": list(range(base, base + 2048)),
+                "dvol_20d_pit": [250_000_000.0] * 2048,
+                "dvol_definition": ["x" * 2500] * 2048,
+            }
+        ),
+        wide_def_path,
+        compression="NONE",
+        use_dictionary=False,
+    )
+    wide_def_batches: list[tuple[int, int]] = []
+
+    def capture_wide_def(batch: Any) -> pl.DataFrame:
+        wide_def_batches.append((batch.num_rows, batch.nbytes))
+        return real_frame(batch)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pb_builder, "_open_table2_duckdb", open_8mib)
+        mp.setattr(pl, "DataFrame", capture_wide_def)
+        with pytest.raises(ValueError, match="maximum allowed byte length"):
+            pb_builder._load_pit_liquidity_frame(
+                wide_def_path,
+                cutoff_date=disc.FIT_END_DATE,
+                cutoff_close_ns=disc.FIT_END_CLOSE_UTC_NS,
+                eligible_symbols=["NVDA"],
+            )
+    assert wide_def_batches == []
+
+
+def test_portable_import_and_cli_help_without_fcntl(monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+    import io
+    import runpy
+
+    script_path = REPO_ROOT / "scripts" / "build_persymbol_mtf_playback_manifest.py"
+    with (
+        monkeypatch.context() as mp,
+        contextlib.redirect_stdout(io.StringIO()) as out_buf,
+    ):
+        mp.setitem(sys.modules, "fcntl", None)
+        mp.setattr(sys, "argv", [str(script_path), "--help"])
+        with pytest.raises(SystemExit) as exc_info:
+            runpy.run_path(str(script_path), run_name="__main__")
+    assert exc_info.value.code == 0
+    assert "--events-parquet" in out_buf.getvalue()
+
+
+def test_verify_table2_export_rejects_refreshed_digest_on_out_of_window_or_modified_rows(
+    tmp_path: Path,
+) -> None:
+    import pyarrow as pa
+
+    out = tmp_path / "studies" / "seal_check.parquet"
+    fit = pb_builder.export_table2_playback_events(
+        events_parquet=out,
+        mode="smoke",
+        data_root=tmp_path,
+        max_symbols=1,
+        cutoff_date="2026-10-01",
+        allow_holdout=False,
+    )
+    fit_meta = pq.read_schema(out).metadata
+    fit_table = pq.read_table(out)
+
+    pb_builder.export_table2_playback_events(
+        events_parquet=out,
+        mode="smoke",
+        data_root=tmp_path,
+        max_symbols=1,
+        cutoff_date="2026-10-15",
+        allow_holdout=True,
+    )
+    hold_table = pq.read_table(out)
+    assert hold_table.num_rows == fit.row_count
+
+    # Attack 1: Swap PREWALL rows under the FIT footer AND refresh sidecar bytes + SHA-256.
+    pq.write_table(
+        hold_table.replace_schema_metadata(fit_meta),
+        out,
+        **pb_builder.TABLE2_PARQUET_WRITER_SETTINGS,
+    )
+    refreshed = dict(
+        fit.sidecar_payload,
+        events_parquet_sha256=pb_builder._sha256_file(out),
+        events_parquet_bytes=out.stat().st_size,
+    )
+    fit.sidecar_path.write_text(json.dumps(refreshed), encoding="utf-8")
+    with pytest.raises(ValueError, match="violate sealed window or cutoff bounds"):
+        pb_builder.verify_table2_export(out)
+    with pytest.raises(ValueError, match="violate sealed window or cutoff bounds"):
+        pb_builder.read_verified_table2_export(out)
+
+    # Attack 2: Modify an in-window FIT row value AND refresh sidecar bytes + SHA-256.
+    entry_idx = fit_table.column_names.index("entry_price")
+    orig_prices = fit_table.column("entry_price").to_pylist()
+    orig_prices[0] = float(orig_prices[0]) + 1.25
+    tampered_fit = fit_table.set_column(
+        entry_idx, "entry_price", pa.array(orig_prices, type=pa.float64())
+    )
+    pq.write_table(
+        tampered_fit.replace_schema_metadata(fit_meta),
+        out,
+        **pb_builder.TABLE2_PARQUET_WRITER_SETTINGS,
+    )
+    refreshed_tamper = dict(
+        fit.sidecar_payload,
+        events_parquet_sha256=pb_builder._sha256_file(out),
+        events_parquet_bytes=out.stat().st_size,
+    )
+    fit.sidecar_path.write_text(json.dumps(refreshed_tamper), encoding="utf-8")
+    with pytest.raises(ValueError, match="generation_id does not match seal"):
+        pb_builder.verify_table2_export(out)
+
+
+def test_table2_suffix_case_parity_and_atomic_verified_reader(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    lower = tmp_path / "studies" / "events.parquet"
+    upper = tmp_path / "studies" / "events.PARQUET"
+
+    fit = pb_builder.export_table2_playback_events(
+        events_parquet=lower,
+        mode="smoke",
+        data_root=tmp_path,
+        max_symbols=1,
+        cutoff_date="2026-10-01",
+        allow_holdout=False,
+    )
+
+    # Uppercase .PARQUET must be rejected consistently across export, sidecar, lock, and verify.
+    with pytest.raises(ValueError, match=r"lowercase '\.parquet'"):
+        pb_builder.export_table2_playback_events(
+            events_parquet=upper,
+            mode="smoke",
+            data_root=tmp_path,
+            max_symbols=1,
+            cutoff_date="2026-10-15",
+            allow_holdout=True,
+        )
+    with pytest.raises(ValueError, match=r"lowercase '\.parquet'"):
+        pb_builder.table2_events_sidecar_path(upper)
+    with pytest.raises(ValueError, match=r"lowercase '\.parquet'"):
+        pb_builder._table2_export_lock_path(upper)
+    with pytest.raises(ValueError, match=r"lowercase '\.parquet'"):
+        pb_builder.verify_table2_export(upper)
+    with pytest.raises(ValueError, match=r"lowercase '\.parquet'"):
+        pb_builder.read_verified_table2_export(upper)
+    with (
+        pytest.raises(ValueError, match=r"lowercase '\.parquet'"),
+        pb_builder.open_verified_table2_export(upper),
+    ):
+        pass
+
+    # Original lowercase export remains completely intact and verifiable.
+    assert not upper.exists()
+    df_fit, payload_fit = pb_builder.read_verified_table2_export(lower)
+    assert payload_fit == fit.sidecar_payload
+    assert df_fit.height == fit.row_count
+    assert set(df_fit["window"].to_list()) == {"FIT"}
+
+    # Atomic snapshot consistency under concurrent FIT/PREWALL publishers (NB-1).
+    def publish(prewall: bool) -> str:
+        res = pb_builder.export_table2_playback_events(
+            events_parquet=lower,
+            mode="smoke",
+            data_root=tmp_path,
+            max_symbols=1,
+            cutoff_date="2026-10-15" if prewall else "2026-10-01",
+            allow_holdout=prewall,
+        )
+        return str(res.sidecar_payload["window"])
+
+    def atomic_read() -> str:
+        frame, receipt = pb_builder.read_verified_table2_export(lower)
+        assert frame.height == receipt["row_count"]
+        assert set(frame["window"].to_list()) == {receipt["window"]}
+        assert max(frame["signal_bar_close_ns"].to_list()) <= receipt["cutoff_close_utc_ns"]
+        with pb_builder.open_verified_table2_export(lower) as (resolved, ctx_receipt):
+            ctx_frame = pl.read_parquet(resolved)
+            assert set(ctx_frame["window"].to_list()) == {ctx_receipt["window"]}
+        return str(receipt["window"])
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for _ in range(3):
+            f_fit = pool.submit(publish, False)
+            f_pre = pool.submit(publish, True)
+            f_reads = pool.submit(lambda: [atomic_read() for _ in range(8)])
+            assert f_fit.result() == "FIT"
+            assert f_pre.result() == "PREWALL"
+            seen = f_reads.result()
+            assert len(seen) == 8 and set(seen) <= {"FIT", "PREWALL"}

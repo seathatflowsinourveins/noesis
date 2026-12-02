@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import bisect
-import fcntl
 import glob
 import hashlib
 import json
@@ -1715,9 +1714,24 @@ def build_persymbol_mtf_playback_manifest(
     return result.output_path, result.payload, result.skipped
 
 
+def _require_lowercase_parquet_suffix(path: Path, *, label: str = "Table-2 events path") -> None:
+    """Enforce exact lowercase `.parquet` spelling so sidecar and lock paths never alias."""
+    if path.suffix != ".parquet":
+        raise ValueError(
+            f"{label} must end with lowercase '.parquet' (zero CSV allowed), got {path}"
+        )
+
+
 def table2_events_sidecar_path(events_path: Path) -> Path:
     """Return canonical SHA-256 metadata sidecar JSON path for a Table-2 events Parquet file."""
+    _require_lowercase_parquet_suffix(events_path)
     return events_path.with_suffix(".meta.json")
+
+
+def _table2_export_lock_path(events_path: Path) -> Path:
+    """Return canonical persistent companion lock path for a Table-2 events Parquet file."""
+    _require_lowercase_parquet_suffix(events_path)
+    return events_path.with_name(f".{events_path.name}.lock")
 
 
 def _validate_events_parquet_output_path(
@@ -1727,14 +1741,12 @@ def _validate_events_parquet_output_path(
     allowed_study_roots: Sequence[Path] | None = None,
 ) -> Path:
     """Allowlist study-only `.parquet` output strictly outside scanner/source roots."""
-    if events_parquet.suffix.lower() != ".parquet":
-        raise ValueError(
-            f"--events-parquet must end with '.parquet' (zero CSV allowed), got {events_parquet}"
-        )
+    _require_lowercase_parquet_suffix(events_parquet, label="--events-parquet")
     if events_parquet.is_symlink():
         raise ValueError(f"Refusing symlink for --events-parquet: {events_parquet}")
 
     target = events_parquet.resolve(strict=False)
+    _require_lowercase_parquet_suffix(target, label="--events-parquet")
     resolved_data_root = data_root.resolve(strict=False)
     resolved_repo_root = REPO_ROOT.resolve(strict=False)
     forbidden_roots = (
@@ -1853,14 +1865,255 @@ def _classify_liq_cohort(dvol_20d_pit: float | None) -> str:
     return "LT_10M"
 
 
+_PIT_MAX_SYMBOL_BYTES = 32
+_PIT_MAX_DVOL_DEF_BYTES = 256
+_PIT_ARROW_BATCH_ROWS = 1024
+_PIT_EVENT_KEY_CHUNK_SIZE = 512
+_PIT_DEFAULT_MAX_TRANSFER_BYTES = 8 * 1024 * 1024
+_BYTE_LIMIT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([A-Za-z]*)\s*$")
+_BYTE_UNIT_MULTIPLIERS: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "bytes": 1,
+    "kb": 1_000,
+    "mb": 1_000**2,
+    "gb": 1_000**3,
+    "tb": 1_000**4,
+    "kib": 1024,
+    "mib": 1024**2,
+    "gib": 1024**3,
+    "tib": 1024**4,
+}
+
+
+def _parse_byte_limit(raw: str) -> int | None:
+    """Parse DuckDB human-readable byte strings (e.g. '8.0 MiB', '2GB') into exact bytes."""
+    match = _BYTE_LIMIT_RE.match(raw)
+    if match is None:
+        return None
+    mult = _BYTE_UNIT_MULTIPLIERS.get(match.group(2).lower())
+    if mult is None:
+        return None
+    val = int(float(match.group(1)) * mult)
+    return val if val > 0 else None
+
+
+def _is_arrow_string_type(dtype: pa.DataType) -> bool:
+    if pa.types.is_dictionary(dtype):
+        return _is_arrow_string_type(dtype.value_type)
+    return bool(
+        pa.types.is_string(dtype)
+        or pa.types.is_large_string(dtype)
+        or getattr(pa.types, "is_string_view", lambda _t: False)(dtype)
+    )
+
+
+def _is_arrow_numeric_type(dtype: pa.DataType) -> bool:
+    return bool(
+        pa.types.is_integer(dtype) or pa.types.is_floating(dtype) or pa.types.is_decimal(dtype)
+    )
+
+
+@dataclass(frozen=True)
+class _PitSchemaGroup:
+    """Contiguous run of PIT liquidity Parquet files sharing an exact physical schema contract."""
+
+    dvol_col: str
+    avail_kind: Literal["integer", "aware", "date_only"]
+    avail_unit: str | None
+    has_trade_date: bool
+    has_dvol_def: bool
+    files: tuple[str, ...]
+
+
+def _inspect_pit_liquidity_groups(files: Sequence[str]) -> list[_PitSchemaGroup]:
+    """Inspect every Parquet footer individually so mixed globs never drop columns or precision."""
+    avail_kinds: set[str] = set()
+    runs: list[tuple[tuple[Any, ...], _PitSchemaGroup, list[str]]] = []
+    for file in files:
+        schema = pq.read_schema(file)
+        names = set(schema.names)
+        dvol_col = next((key for key in ("dvol_20d_pit", "mean_20d_dvol") if key in names), None)
+        if "symbol" not in names or dvol_col is None:
+            raise ValueError("PIT liquidity requires symbol and dvol_20d_pit or mean_20d_dvol")
+
+        sym_type = schema.field("symbol").type
+        if not _is_arrow_string_type(sym_type):
+            raise ValueError(f"Unsupported PIT symbol type {sym_type} in {file}")
+        dvol_type = schema.field(dvol_col).type
+        if not _is_arrow_numeric_type(dvol_type):
+            raise ValueError(f"Unsupported PIT {dvol_col} type {dvol_type} in {file}")
+
+        avail_unit: str | None = None
+        if "feature_available_ns" not in names:
+            avail_kind: Literal["integer", "aware", "date_only"] = "date_only"
+            avail_type_sig = "date_only"
+        else:
+            avail_type = schema.field("feature_available_ns").type
+            if pa.types.is_integer(avail_type):
+                avail_kind = "integer"
+                avail_type_sig = f"integer:{avail_type}"
+            elif pa.types.is_timestamp(avail_type) and avail_type.tz:
+                avail_kind = "aware"
+                avail_unit = str(avail_type.unit)
+                avail_type_sig = f"aware:{avail_unit}"
+            else:
+                raise ValueError(
+                    f"Unsupported PIT feature_available_ns type {avail_type} in {file}"
+                )
+        avail_kinds.add(avail_kind)
+
+        has_trade_date = "trade_date" in names
+        if has_trade_date:
+            td_type = schema.field("trade_date").type
+            if not (pa.types.is_date(td_type) or _is_arrow_string_type(td_type)):
+                raise ValueError(f"PIT trade_date must be a DATE or ISO date string in {file}")
+            td_type_sig = f"td:{td_type}"
+        else:
+            if avail_kind == "date_only":
+                raise ValueError("PIT liquidity requires feature_available_ns or trade_date")
+            td_type_sig = "td:none"
+
+        has_dvol_def = "dvol_definition" in names
+        if has_dvol_def:
+            def_type = schema.field("dvol_definition").type
+            if not (pa.types.is_null(def_type) or _is_arrow_string_type(def_type)):
+                raise ValueError(f"Unsupported PIT dvol_definition type {def_type} in {file}")
+            def_type_sig = f"def:{def_type}"
+        else:
+            def_type_sig = "def:none"
+
+        sig = (
+            dvol_col,
+            avail_type_sig,
+            td_type_sig,
+            def_type_sig,
+            str(sym_type),
+            str(dvol_type),
+        )
+        if runs and runs[-1][0] == sig:
+            runs[-1][2].append(file)
+        else:
+            proto = _PitSchemaGroup(
+                dvol_col=dvol_col,
+                avail_kind=avail_kind,
+                avail_unit=avail_unit,
+                has_trade_date=has_trade_date,
+                has_dvol_def=has_dvol_def,
+                files=(),
+            )
+            runs.append((sig, proto, [file]))
+
+    if len(avail_kinds) != 1:
+        raise ValueError("Mixed PIT liquidity availability contracts across files")
+
+    return [
+        _PitSchemaGroup(
+            dvol_col=proto.dvol_col,
+            avail_kind=proto.avail_kind,
+            avail_unit=proto.avail_unit,
+            has_trade_date=proto.has_trade_date,
+            has_dvol_def=proto.has_dvol_def,
+            files=tuple(group_files),
+        )
+        for _sig, proto, group_files in runs
+    ]
+
+
+def _validate_pit_group_and_build_sql(
+    con: Any,
+    group: _PitSchemaGroup,
+) -> tuple[str, str, str, str]:
+    """Validate one homogeneous file group in DuckDB and return normalized SQL fragments."""
+    source = "read_parquet(?, hive_partitioning=false)"
+    group_files = list(group.files)
+    rel = con.sql(f"FROM {source}", params=[group_files])
+    cols = dict(zip(rel.columns, map(str, rel.types), strict=True))
+
+    if "symbol" not in cols or group.dvol_col not in cols:
+        raise ValueError("PIT liquidity requires symbol and dvol_20d_pit or mean_20d_dvol")
+
+    td = "CAST(trade_date AS DATE)" if group.has_trade_date else "NULL::DATE"
+    if group.has_trade_date and cols.get("trade_date") not in {"DATE", "VARCHAR"}:
+        raise ValueError("PIT trade_date must be a DATE or ISO date string")
+
+    if group.avail_kind == "integer":
+        # Contemporary market data only: reject counts that could be s/ms/us or overflow ns.
+        ns = (
+            "CASE WHEN feature_available_ns BETWEEN 1000000000000000000 "
+            "AND 9223372036854775806 "
+            "THEN CAST(feature_available_ns AS BIGINT) "
+            "ELSE error('Invalid or ambiguous PIT integer nanoseconds') END"
+        )
+    elif group.avail_kind == "aware":
+        duckdb_ts_type = cols.get("feature_available_ns")
+        allowed_ts_types = (
+            {"TIMESTAMP_NS WITH TIME ZONE", "TIMESTAMPTZ_NS"}
+            if group.avail_unit == "ns"
+            else {"TIMESTAMP WITH TIME ZONE", "TIMESTAMP_NS WITH TIME ZONE", "TIMESTAMPTZ_NS"}
+        )
+        if duckdb_ts_type not in allowed_ts_types:
+            raise ValueError(
+                f"DuckDB did not preserve timezone-aware PIT availability precision "
+                f"(unit={group.avail_unit}, got {duckdb_ts_type})"
+            )
+        ns = "epoch_ns(feature_available_ns)"
+    else:
+        ns = f"epoch_ns(timezone('America/New_York', {td}::TIMESTAMP))"
+
+    # Validate independently of the window filter so a future trade_date paired with
+    # an earlier availability cannot silently disappear or enter the as-of join.
+    bad_date = (
+        "OR td IS NULL OR td != timezone('America/New_York', "
+        "make_timestamptz((ns // 1000000000 - "
+        "CASE WHEN ns < 0 AND ns % 1000000000 != 0 THEN 1 ELSE 0 END) * 1000000))::DATE"
+        if group.has_trade_date
+        else ""
+    )
+    # Fragments are fixed schema choices; all external values are bound parameters.
+    invalid_sql = (
+        f"SELECT 1 FROM (SELECT {ns} AS ns, {td} AS td FROM {source}) "  # noqa: S608
+        f"WHERE ns IS NULL {bad_date} LIMIT 1"
+    )
+    if con.sql(invalid_sql, params=[group_files]).fetchall():
+        raise ValueError("Invalid PIT availability or inconsistent trade_date")
+
+    # Enforce strict byte limits on variable-width columns before any Arrow transfer.
+    def_width_clause = (
+        f"OR (dvol_definition IS NOT NULL AND "
+        f"strlen(CAST(dvol_definition AS VARCHAR)) > {_PIT_MAX_DVOL_DEF_BYTES})"
+        if group.has_dvol_def
+        else ""
+    )
+    width_sql = (
+        f"SELECT 1 FROM {source} "  # noqa: S608
+        f"WHERE strlen(trim(CAST(symbol AS VARCHAR))) > {_PIT_MAX_SYMBOL_BYTES} "
+        f"{def_width_clause} LIMIT 1"
+    )
+    if con.sql(width_sql, params=[group_files]).fetchall():
+        raise ValueError(
+            "PIT liquidity variable-width field exceeds maximum allowed byte length "
+            f"(symbol <= {_PIT_MAX_SYMBOL_BYTES}B, dvol_definition <= {_PIT_MAX_DVOL_DEF_BYTES}B)"
+        )
+
+    default_def = (
+        "df10_prior_20d_mean_dvol_usd" if group.dvol_col == "mean_20d_dvol" else "pit_20d_dvol_usd"
+    )
+    definition = "coalesce(CAST(dvol_definition AS VARCHAR), ?)" if group.has_dvol_def else "?"
+    td_cutoff = f"AND {td} <= ?::DATE" if group.has_trade_date else ""
+    return ns, default_def, definition, td_cutoff
+
+
 def _load_pit_liquidity_frame(
     pit_liquidity_path: Path | None,
     *,
     cutoff_close_ns: int,
     cutoff_date: date,
     eligible_symbols: Sequence[str],
+    event_keys: pl.DataFrame | None = None,
+    max_transfer_bytes: int | None = None,
 ) -> tuple[pl.DataFrame | None, int]:
-    """Validate PIT timestamps in DuckDB, then transfer only eligible projected rows."""
+    """Validate PIT timestamps per file in DuckDB, then transfer strictly bounded rows."""
     con, verified_threads = _open_table2_duckdb()
     try:
         if pit_liquidity_path is None:
@@ -1877,92 +2130,153 @@ def _load_pit_liquidity_frame(
                 f"Expected a PIT liquidity Parquet file or glob: {pit_liquidity_path}"
             )
 
-        # Inspect each physical footer before DuckDB can coerce mixed file schemas.
-        availability_types = set()
-        for file in files:
-            schema = pq.read_schema(file)
-            if "feature_available_ns" not in schema.names:
-                availability_types.add("date_only")
-                continue
-            dtype = schema.field("feature_available_ns").type
-            if pa.types.is_integer(dtype):
-                availability_types.add("integer")
-            elif pa.types.is_timestamp(dtype) and dtype.tz:
-                availability_types.add("aware")
-            else:
-                raise ValueError(f"Unsupported PIT feature_available_ns type {dtype} in {file}")
-        if len(availability_types) != 1:
-            raise ValueError("Mixed PIT liquidity availability contracts across files")
-
-        source = "read_parquet(?, hive_partitioning=false)"
-        rel = con.sql(f"FROM {source}", params=[files])
-        cols = dict(zip(rel.columns, map(str, rel.types), strict=True))
-        dvol = next((key for key in ("dvol_20d_pit", "mean_20d_dvol") if key in cols), None)
-        if "symbol" not in cols or dvol is None:
-            raise ValueError("PIT liquidity requires symbol and dvol_20d_pit or mean_20d_dvol")
-        td = "CAST(trade_date AS DATE)" if "trade_date" in cols else "NULL::DATE"
-        if "trade_date" in cols and cols["trade_date"] not in {"DATE", "VARCHAR"}:
-            raise ValueError("PIT trade_date must be a DATE or ISO date string")
-        if availability_types == {"integer"}:
-            # Contemporary market data only: reject counts that could be s/ms/us or overflow ns.
-            ns = (
-                "CASE WHEN feature_available_ns BETWEEN 1000000000000000000 "
-                "AND 9223372036854775806 "
-                "THEN CAST(feature_available_ns AS BIGINT) "
-                "ELSE error('Invalid or ambiguous PIT integer nanoseconds') END"
+        mem_rows = con.sql("SELECT current_setting('memory_limit')", params=[]).fetchall()
+        duckdb_mem_bytes = _parse_byte_limit(str(mem_rows[0][0])) if mem_rows else None
+        transfer_budget_bytes = (
+            max_transfer_bytes
+            if max_transfer_bytes is not None
+            else (
+                duckdb_mem_bytes
+                if duckdb_mem_bytes is not None
+                else _PIT_DEFAULT_MAX_TRANSFER_BYTES
             )
-        elif availability_types == {"aware"}:
-            if cols.get("feature_available_ns") not in {
-                "TIMESTAMP WITH TIME ZONE",
-                "TIMESTAMP_NS WITH TIME ZONE",
-                "TIMESTAMPTZ_NS",
-            }:
-                raise ValueError("DuckDB did not preserve timezone-aware PIT availability")
-            ns = "epoch_ns(feature_available_ns)"
-        elif "trade_date" in cols:
-            ns = f"epoch_ns(timezone('America/New_York', {td}::TIMESTAMP))"
+        )
+
+        # Inspect and validate every physical file group before combining across files so
+        # optional trade_date columns and nanosecond timestamp precision can never be dropped.
+        groups = _inspect_pit_liquidity_groups(files)
+        validated_groups = [
+            (group, *_validate_pit_group_and_build_sql(con, group)) for group in groups
+        ]
+
+        eligible_syms = sorted(
+            {sym.strip().upper() for sym in eligible_symbols if sym and sym.strip()}
+        )
+        if not eligible_syms:
+            return None, verified_threads
+
+        def _build_union_liq_sql(
+            symbols_for_query: Sequence[str],
+            *,
+            include_row_order: bool,
+        ) -> tuple[str, list[Any]]:
+            branches: list[str] = []
+            branch_params: list[Any] = []
+            read_opts = (
+                "hive_partitioning=false, filename=true, file_row_number=true"
+                if include_row_order
+                else "hive_partitioning=false"
+            )
+            order_cols = (
+                ", filename AS _src_file, file_row_number AS _src_row" if include_row_order else ""
+            )
+            sym_list = list(symbols_for_query)
+            for group, ns, default_def, definition, td_cutoff in validated_groups:
+                branches.append(
+                    f"""SELECT upper(trim(CAST(symbol AS VARCHAR))) AS symbol,
+                               {ns} AS feature_available_ns,
+                               CAST({group.dvol_col} AS DOUBLE) AS dvol_20d_pit,
+                               {definition}::VARCHAR AS dvol_definition{order_cols}
+                        FROM read_parquet(?, {read_opts})
+                        WHERE {ns} <= ?::BIGINT
+                          AND list_contains(?::VARCHAR[], upper(trim(CAST(symbol AS VARCHAR))))
+                          {td_cutoff}
+                          AND isfinite(CAST({group.dvol_col} AS DOUBLE))
+                          AND CAST({group.dvol_col} AS DOUBLE) >= 0"""  # noqa: S608
+                )
+                branch_params.extend([default_def, list(group.files), cutoff_close_ns, sym_list])
+                if td_cutoff:
+                    branch_params.append(cutoff_date)
+            return "\nUNION ALL\n".join(branches), branch_params
+
+        batches: list[pl.DataFrame] = []
+        transferred_bytes = 0
+        retained_bytes = 0
+
+        def _consume_bounded_reader(reader: Any) -> None:
+            nonlocal transferred_bytes, retained_bytes
+            with reader:
+                for batch in reader:
+                    transferred_bytes += int(batch.nbytes)
+                    if transferred_bytes > transfer_budget_bytes:
+                        raise ValueError(
+                            "PIT liquidity transfer exceeded memory budget "
+                            f"({transferred_bytes} > {transfer_budget_bytes} bytes); "
+                            "supply event_keys for DuckDB as-of pushdown"
+                        )
+                    frame = pl.DataFrame(batch)
+                    retained_bytes += int(frame.estimated_size())
+                    if retained_bytes > transfer_budget_bytes:
+                        raise ValueError(
+                            "PIT liquidity retained frame exceeded memory budget "
+                            f"({retained_bytes} > {transfer_budget_bytes} bytes); "
+                            "supply event_keys for DuckDB as-of pushdown"
+                        )
+                    batches.append(frame)
+
+        if event_keys is not None:
+            if event_keys.height == 0:
+                return None, verified_threads
+            eligible_set = set(eligible_syms)
+            dedup_keys = (
+                event_keys.select(
+                    pl.col("symbol").cast(pl.String).str.strip_chars().str.to_uppercase(),
+                    pl.col("signal_bar_close_ns").cast(pl.Int64),
+                )
+                .filter(pl.col("symbol").is_in(list(eligible_set)))
+                .unique()
+                .sort(["symbol", "signal_bar_close_ns"])
+            )
+            if dedup_keys.height == 0:
+                return None, verified_threads
+            key_syms = dedup_keys["symbol"].to_list()
+            key_sig_ns = dedup_keys["signal_bar_close_ns"].to_list()
+            for start in range(0, len(key_syms), _PIT_EVENT_KEY_CHUNK_SIZE):
+                sub_syms = key_syms[start : start + _PIT_EVENT_KEY_CHUNK_SIZE]
+                sub_sig_ns = key_sig_ns[start : start + _PIT_EVENT_KEY_CHUNK_SIZE]
+                chunk_syms = sorted(set(sub_syms))
+                liq_sql, liq_params = _build_union_liq_sql(chunk_syms, include_row_order=True)
+                asof_query = f"""
+                    WITH keys AS (
+                        SELECT DISTINCT upper(trim(sym)) AS symbol, sig_ns AS signal_bar_close_ns
+                        FROM (SELECT unnest(?::VARCHAR[]) AS sym, unnest(?::BIGINT[]) AS sig_ns)
+                    ),
+                    liq AS (
+                        {liq_sql}
+                    ),
+                    winning_ts AS (
+                        SELECT DISTINCT l.symbol, l.feature_available_ns
+                        FROM keys k
+                        ASOF JOIN (SELECT symbol, feature_available_ns FROM liq) l
+                          ON k.symbol = l.symbol
+                         AND k.signal_bar_close_ns >= l.feature_available_ns
+                    )
+                    SELECT
+                        l.symbol,
+                        l.feature_available_ns,
+                        arg_max(
+                            l.dvol_20d_pit,
+                            struct_pack(f := l._src_file, r := l._src_row)
+                        ) AS dvol_20d_pit,
+                        arg_max(
+                            l.dvol_definition,
+                            struct_pack(f := l._src_file, r := l._src_row)
+                        ) AS dvol_definition
+                    FROM liq l
+                    SEMI JOIN winning_ts w
+                      ON l.symbol = w.symbol AND l.feature_available_ns = w.feature_available_ns
+                    GROUP BY l.symbol, l.feature_available_ns
+                    ORDER BY l.symbol, l.feature_available_ns
+                """  # noqa: S608
+                reader = con.sql(
+                    asof_query, params=[sub_syms, sub_sig_ns, *liq_params]
+                ).to_arrow_reader(_PIT_ARROW_BATCH_ROWS)
+                _consume_bounded_reader(reader)
         else:
-            raise ValueError("PIT liquidity requires feature_available_ns or trade_date")
+            union_sql, union_params = _build_union_liq_sql(eligible_syms, include_row_order=False)
+            reader = con.sql(union_sql, params=union_params).to_arrow_reader(_PIT_ARROW_BATCH_ROWS)
+            _consume_bounded_reader(reader)
 
-        # Validate independently of the window filter so a future trade_date paired with
-        # an earlier availability cannot silently disappear or enter the as-of join.
-        bad_date = (
-            "OR td IS NULL OR td != timezone('America/New_York', "
-            "make_timestamptz((ns // 1000000000 - "
-            "CASE WHEN ns < 0 AND ns % 1000000000 != 0 THEN 1 ELSE 0 END) * 1000000))::DATE"
-            if "trade_date" in cols
-            else ""
-        )
-        # Fragments are fixed schema choices; all external values are bound parameters.
-        invalid_sql = (
-            f"SELECT 1 FROM (SELECT {ns} AS ns, {td} AS td FROM {source}) "  # noqa: S608
-            f"WHERE ns IS NULL {bad_date} LIMIT 1"
-        )
-        invalid = con.sql(invalid_sql, params=[files]).fetchall()
-        if invalid:
-            raise ValueError("Invalid PIT availability or inconsistent trade_date")
-
-        default_def = (
-            "df10_prior_20d_mean_dvol_usd" if dvol == "mean_20d_dvol" else "pit_20d_dvol_usd"
-        )
-        definition = (
-            "coalesce(CAST(dvol_definition AS VARCHAR), ?)" if "dvol_definition" in cols else "?"
-        )
-        td_cutoff = f"AND {td} <= ?::DATE" if "trade_date" in cols else ""
-        params: list[Any] = [default_def, files, cutoff_close_ns, list(eligible_symbols)]
-        if td_cutoff:
-            params.append(cutoff_date)
-        query = f"""SELECT upper(trim(CAST(symbol AS VARCHAR))) AS symbol,
-                       {ns} AS feature_available_ns, CAST({dvol} AS DOUBLE) AS dvol_20d_pit,
-                       {definition}::VARCHAR AS dvol_definition
-                FROM {source}
-                WHERE {ns} <= ?::BIGINT
-                  AND list_contains(?::VARCHAR[], upper(trim(CAST(symbol AS VARCHAR))))
-                  {td_cutoff}
-                  AND isfinite(CAST({dvol} AS DOUBLE)) AND CAST({dvol} AS DOUBLE) >= 0"""  # noqa: S608
-        reader = con.sql(query, params=params).to_arrow_reader(4096)
-        with reader:
-            batches = [pl.DataFrame(batch) for batch in reader]
         if not batches:
             return None, verified_threads
         return (
@@ -2030,14 +2344,70 @@ _TABLE2_SEAL_KEY = b"noesis.table2.export"
 
 @contextmanager
 def _table2_export_lock(path: Path, *, exclusive: bool) -> Generator[None]:
+    """Acquire a cross-process shared or exclusive lock on the artifact's companion lock."""
+    lock_path = _table2_export_lock_path(path)
     # The lock inode must persist; unlinking it can split the lock across waiters.
-    with path.with_name(f".{path.name}.lock").open("a+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-        yield
+    with lock_path.open("a+b") as lock:
+        if sys.platform == "win32":
+            import ctypes
+            import msvcrt
+
+            class _Overlapped(ctypes.Structure):
+                _fields_ = [
+                    ("Internal", ctypes.c_void_p),
+                    ("InternalHigh", ctypes.c_void_p),
+                    ("Offset", ctypes.c_uint32),
+                    ("OffsetHigh", ctypes.c_uint32),
+                    ("hEvent", ctypes.c_void_p),
+                ]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            lock_file_ex = kernel32.LockFileEx
+            lock_file_ex.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(_Overlapped),
+            ]
+            lock_file_ex.restype = ctypes.c_int
+            unlock_file_ex = kernel32.UnlockFileEx
+            unlock_file_ex.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(_Overlapped),
+            ]
+            unlock_file_ex.restype = ctypes.c_int
+
+            handle = msvcrt.get_osfhandle(lock.fileno())
+            overlapped = _Overlapped()
+            flags = 0x00000002 if exclusive else 0  # LOCKFILE_EXCLUSIVE_LOCK
+            if not lock_file_ex(handle, flags, 0, 1, 0, ctypes.byref(overlapped)):
+                raise OSError(ctypes.get_last_error(), f"LockFileEx failed for {lock_path}")
+            try:
+                yield
+            finally:
+                unlock_file_ex(handle, 0, 1, 0, ctypes.byref(overlapped))
+        else:
+            try:
+                import fcntl
+            except ModuleNotFoundError as exc:
+                raise RuntimeError(
+                    "Cross-process file locking requires fcntl on POSIX platforms"
+                ) from exc
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 def _publish_table2_export(path: Path, df: pl.DataFrame, payload: dict[str, Any]) -> str:
     """Stage both files privately, then publish the pair to lock-aware readers."""
+    _require_lowercase_parquet_suffix(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     ordered = df.select([pl.col(col).cast(dtype) for col, dtype in TABLE2_EVENTS_SCHEMA.items()])
     seal = {key: payload[key] for key in _TABLE2_SEAL_KEYS if key != "generation_id"}
@@ -2071,13 +2441,21 @@ def _publish_table2_export(path: Path, df: pl.DataFrame, payload: dict[str, Any]
     return digest
 
 
-def verify_table2_export(path: Path) -> dict[str, Any]:
-    """Verify public Table-2 artifact and sidecar under a shared generation lock."""
-    path = path.resolve()
-    with _table2_export_lock(path, exclusive=False):
-        payload = json.loads(table2_events_sidecar_path(path).read_text(encoding="utf-8"))
-        metadata = pq.read_metadata(path)
-        if not isinstance(payload, dict) or not metadata.metadata:
+def _verify_table2_export_unlocked(
+    path: Path, *, load_frame: bool = False
+) -> tuple[pl.DataFrame | None, dict[str, Any]]:
+    """Verify sidecar, footer, SHA-256, streamed row bounds, and generation on one open fd."""
+    payload = json.loads(table2_events_sidecar_path(path).read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("Missing Table-2 export provenance")
+
+    with path.open("rb") as fh:
+        actual_size = os.fstat(fh.fileno()).st_size
+        actual_digest = hashlib.file_digest(fh, "sha256").hexdigest()
+        fh.seek(0)
+        pf = pq.ParquetFile(fh)
+        metadata = pf.metadata
+        if not metadata.metadata:
             raise ValueError("Missing Table-2 export provenance")
         seal = json.loads(metadata.metadata.get(_TABLE2_SEAL_KEY, b"null"))
         if (
@@ -2085,19 +2463,109 @@ def verify_table2_export(path: Path) -> dict[str, Any]:
             or set(seal) != set(_TABLE2_SEAL_KEYS)
             or any(key not in payload or payload[key] != val for key, val in seal.items())
             or seal["window"] not in {"FIT", "PREWALL"}
+            or not isinstance(seal["cutoff_date"], str)
+            or isinstance(seal["cutoff_close_utc_ns"], bool)
+            or not isinstance(seal["cutoff_close_utc_ns"], int)
+            or isinstance(seal["row_count"], bool)
+            or not isinstance(seal["row_count"], int)
+            or seal["row_count"] < 0
             or not isinstance(seal["generation_id"], str)
             or re.fullmatch(r"[0-9a-f]{64}", seal["generation_id"]) is None
             or metadata.num_rows != seal["row_count"]
-            or path.stat().st_size != payload.get("events_parquet_bytes")
-            or _sha256_file(path) != payload.get("events_parquet_sha256")
+            or actual_size != payload.get("events_parquet_bytes")
+            or actual_digest != payload.get("events_parquet_sha256")
         ):
             raise ValueError("Table-2 export artifact and sidecar do not match")
-        _, cutoff_ns = _event_close_cutoff_ns(
+
+        cutoff_d, cutoff_ns = _event_close_cutoff_ns(
             seal["cutoff_date"], allow_holdout=seal["window"] == "PREWALL"
         )
         if cutoff_ns != seal["cutoff_close_utc_ns"]:
             raise ValueError("Invalid Table-2 export cutoff provenance")
+
+        if pf.schema_arrow.names != list(TABLE2_EVENTS_COLUMNS):
+            raise ValueError("Table-2 export Parquet schema columns do not match contract")
+
+        base_seal = {key: seal[key] for key in _TABLE2_SEAL_KEYS if key != "generation_id"}
+        generation = hashlib.sha256(json.dumps(base_seal, sort_keys=True).encode())
+        expected_schema_items = list(TABLE2_EVENTS_SCHEMA.items())
+        total_rows = 0
+        loaded_batches: list[pl.DataFrame] = []
+        for batch in pf.iter_batches(batch_size=4096):
+            raw_df = pl.from_arrow(batch)
+            if not isinstance(raw_df, pl.DataFrame):
+                raise ValueError("Table-2 export RecordBatch is not tabular")
+            if list(raw_df.schema.items()) != expected_schema_items:
+                raise ValueError("Table-2 export Parquet column types do not match contract")
+            total_rows += raw_df.height
+            if raw_df.height > 0:
+                if (
+                    raw_df["window"].null_count() > 0
+                    or not bool((raw_df["window"] == seal["window"]).all())
+                    or raw_df["trade_date"].null_count() > 0
+                    or not bool((raw_df["trade_date"] <= cutoff_d).all())
+                    or raw_df["signal_bar_close_ns"].null_count() > 0
+                    or not bool((raw_df["signal_bar_close_ns"] <= cutoff_ns).all())
+                    or raw_df["label_end_ns"].null_count() > 0
+                    or not bool((raw_df["label_end_ns"] > raw_df["signal_bar_close_ns"]).all())
+                    or not bool((raw_df["label_end_ns"] <= cutoff_ns).all())
+                    or not bool((raw_df["label_end_ns"] <= disc.DISCOVERY_WALL_UTC_NS).all())
+                    or raw_df["wall_date"].null_count() > 0
+                    or not bool((raw_df["wall_date"] == disc.DISCOVERY_WALL_DATE).all())
+                    or raw_df["fit_end_date"].null_count() > 0
+                    or not bool((raw_df["fit_end_date"] == disc.FIT_END_DATE).all())
+                ):
+                    raise ValueError("Table-2 export rows violate sealed window or cutoff bounds")
+                generation.update(raw_df.hash_rows().to_numpy().astype("<u8", copy=False).tobytes())
+                if load_frame:
+                    loaded_batches.append(raw_df)
+
+        if total_rows != seal["row_count"] or total_rows != metadata.num_rows:
+            raise ValueError("Table-2 export streamed row count does not match seal")
+        if generation.hexdigest() != seal["generation_id"]:
+            raise ValueError("Table-2 export content generation_id does not match seal")
+
+        if not load_frame:
+            return None, payload
+        frame = (
+            pl.concat(loaded_batches)
+            if loaded_batches
+            else pl.DataFrame(schema=TABLE2_EVENTS_SCHEMA)
+        )
+        return frame, payload
+
+
+def verify_table2_export(path: Path) -> dict[str, Any]:
+    """Verify public Table-2 artifact, sidecar, row bounds, and generation under a shared lock."""
+    _require_lowercase_parquet_suffix(path)
+    resolved = path.resolve()
+    _require_lowercase_parquet_suffix(resolved)
+    with _table2_export_lock(resolved, exclusive=False):
+        _, payload = _verify_table2_export_unlocked(resolved, load_frame=False)
         return payload
+
+
+def read_verified_table2_export(path: Path) -> tuple[pl.DataFrame, dict[str, Any]]:
+    """Atomically verify and read `(df, sidecar_payload)` under one shared generation lock."""
+    _require_lowercase_parquet_suffix(path)
+    resolved = path.resolve()
+    _require_lowercase_parquet_suffix(resolved)
+    with _table2_export_lock(resolved, exclusive=False):
+        frame, payload = _verify_table2_export_unlocked(resolved, load_frame=True)
+        if frame is None:
+            raise RuntimeError("Expected DataFrame from verified Table-2 export read")
+        return frame, payload
+
+
+@contextmanager
+def open_verified_table2_export(path: Path) -> Generator[tuple[Path, dict[str, Any]]]:
+    """Hold a shared generation lock while yielding `(resolved_path, verified_sidecar)`."""
+    _require_lowercase_parquet_suffix(path)
+    resolved = path.resolve()
+    _require_lowercase_parquet_suffix(resolved)
+    with _table2_export_lock(resolved, exclusive=False):
+        _, payload = _verify_table2_export_unlocked(resolved, load_frame=False)
+        yield resolved, payload
 
 
 @dataclass(frozen=True)
@@ -2262,6 +2730,7 @@ def export_table2_playback_events(
         cutoff_close_ns=cutoff_close_ns,
         cutoff_date=cutoff_d,
         eligible_symbols=base_df["symbol"].unique().to_list(),
+        event_keys=base_df.select("symbol", "signal_bar_close_ns"),
     )
     full_df = (
         _attach_pit_liquidity(base_df, liq_df)
