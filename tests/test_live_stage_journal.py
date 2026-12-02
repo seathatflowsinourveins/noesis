@@ -3698,11 +3698,16 @@ def test_r9_p1_1_transient_empty_inventory_retains_running_owner_guard(tmp_path,
     assert tiers._stop_cover_qty(sim, "NVDA") == 1
 
     bound: dict[str, execution.Guard] = {}
+
+    def _bind(m: dict[str, execution.Guard]) -> None:
+        bound.clear()
+        bound.update(m)
+
     execution._restore_and_adopt(
         farm,
         {lane.account: {}},
         g1,
-        bind=lambda m: (bound.clear(), bound.update(m)),
+        bind=_bind,
         skipped={},
         session="RTH",
         movers_by_symbol=None,
