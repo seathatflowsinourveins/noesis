@@ -149,7 +149,9 @@ def _supervisor_start(monkeypatch, live_dir, sim, *, prints=0):
         # Stand-in for runner.refresh_accounts, which still demands the three paper accounts.
         inventory = {}
         for acct, lane in farm.lanes.items():
-            lane.start_equity = Decimal(str(lane.trading_client.get_account().equity))
+            account = lane.trading_client.get_account()
+            lane.broker_account_id = str(account.id).strip()
+            lane.start_equity = Decimal(str(account.equity))
             inventory[acct] = {p.symbol: p for p in lane.trading_client.get_all_positions()}
         return inventory
 
@@ -448,8 +450,14 @@ def _repaired_pair(sim, farm, lane):
 def test_closed_repaired_alias_does_not_spend_its_source(tmp_path, new_alias):
     sim, farm, lane = _holding(tmp_path)
     alias = _repaired_pair(sim, farm, lane)
-    # The guard's flat reading can close just its own row while the source stays open.
-    alias._end_lifecycle_when_flat()
+    # Simulate a legacy ledger state where the repaired alias row closed while its source
+    # remained open (live _end_lifecycle_when_flat refuses uncorroborated flat closure).
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        db.execute(
+            "UPDATE paper_entry_decisions SET closed_at=current_timestamp, "
+            "close_cause='NATIVE_STOP_OR_EXTERNAL_CLOSE' WHERE client_order_id=?",
+            [alias.client_id],
+        )
     assert tiers._open_ledger_rows(lane) == 1
     if new_alias:
         with pf.open_bounded_duckdb(lane.duckdb_path) as db:
@@ -2367,3 +2375,396 @@ def test_p1_2_alias_repair_revalidates_transactionally_and_syncs_source_id(
             [alias_c],
         ).fetchone()
     assert synced == ("source-b", "ADOPTED_EXTERNAL_POSITION", "OWNER_ADOPTED")
+
+
+# ---------------------------------------------------------------------------
+# Round-6 regression suite (P0-1..P0-3, P1-1..P1-4) — full LONG & SHORT parity
+# ---------------------------------------------------------------------------
+
+
+def _submit_broker_scanner_parent(
+    sim, lane, *, side: str = "LONG", cid: str = "scanner-broker-parent"
+) -> None:
+    """Submit a real 1-share broker-backed GTC OTO scanner order and persist its open ledger row."""
+    from alpaca.trading.enums import OrderClass
+    from alpaca.trading.requests import StopLossRequest
+
+    sim.set_price("NVDA", "100")
+    sim.submit_order(
+        LimitOrderRequest(
+            symbol="NVDA",
+            qty=1,
+            side=OrderSide.BUY if side == "LONG" else OrderSide.SELL,
+            limit_price=101.0 if side == "LONG" else 99.0,
+            time_in_force=TimeInForce.GTC,
+            order_class=OrderClass.OTO,
+            stop_loss=StopLossRequest(stop_price=float(_mirror(side, "98"))),
+            client_order_id=cid,
+        )
+    )
+    _open_row(
+        lane,
+        cid,
+        side=side,
+        origin=SCANNER,
+        authority="OPERATOR_CONFIRMED",
+    )
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        db.execute(
+            "UPDATE paper_entry_decisions SET entry_qty=1, session='RTH', adopted_external=false "
+            "WHERE client_order_id=?",
+            [cid],
+        )
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("phase", ["cold", "warm", "startup"])
+@pytest.mark.parametrize("trigger", [True, False])
+def test_r6_p0_1_ordinary_broker_parent_replacement_never_liquidates_owner(
+    tmp_path, monkeypatch, side, phase, trigger
+):
+    """P0-1: A filled ordinary broker-backed scanner order with persisted trigger or crossed
+    stop closed between polls and replaced by 3 owner shares on the same side NEVER liquidates
+    the owner's shares across warm restore, cold restore, or supervisor startup."""
+    live = tmp_path / "live"
+    live.mkdir()
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    farm, lane = tiers._live_farm(live, sim)
+    _submit_broker_scanner_parent(sim, lane, side=side)
+    initial_guards = execution.restore_guards(farm, tiers._broker_positions(sim))
+    old = initial_guards["NVDA"]
+    assert old._synthetic_parent is False
+    old.triggered = trigger
+    old.stop = _mirror(side, "100.50")
+    old.save()
+    sim.close_all_positions(cancel_orders=True)
+    assert tiers._position_qty(sim, "NVDA") == 0
+    owner_qty = 3 if side == "LONG" else -3
+    sim.open_position("NVDA", owner_qty, "100")
+    before = len(sim.calls("submit_order"))
+    if phase == "startup":
+        monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+        _supervisor_start(monkeypatch, live, sim, prints=4)
+    else:
+        guards, _ = _warm_pass(
+            farm, {} if phase == "cold" else {"NVDA": old}, tiers._broker_positions(sim)
+        )
+        fresh = guards["NVDA"]
+        assert fresh.triggered is False
+        assert fresh.lifecycle_id != old.lifecycle_id
+        for _ in range(3):
+            tiers._tick(fresh, "100", "RTH")
+            sim.advance(1)
+    assert _exit_orders(sim, before) == []
+    assert tiers._position_qty(sim, "NVDA") == owner_qty
+    assert tiers._stop_cover_qty(sim, "NVDA") == 3
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("row_kind", ["adopted", "broker_parent"])
+def test_r6_p0_2_lagging_fill_history_never_liquidates_replacement_owner(
+    tmp_path, monkeypatch, side, row_kind
+):
+    """P0-2: Lagging fill history reconstructing only the prior 1-share leg (even with matching
+    leg anchor) while broker positions report 3 owner shares treats continuity as broken and
+    preserves all 3 owner shares on both adopted and broker-backed parent rows."""
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    if row_kind == "adopted":
+        sim.set_price("NVDA", "100")
+        sim.open_position("NVDA", 1 if side == "LONG" else -1, "100")
+        _scanner_row(lane, side=side, initial=_mirror(side, "98"))
+        old = _adopt(sim, farm)
+    else:
+        _submit_broker_scanner_parent(sim, lane, side=side)
+        old = execution.restore_guards(farm, tiers._broker_positions(sim))["NVDA"]
+    old.triggered = True
+    old.stop = _mirror(side, "100.50")
+    old.save()
+    # Snapshot lagging 1-share fill history before closing and opening 3 replacement shares.
+    from alpaca.trading.enums import QueryOrderStatus
+    from alpaca.trading.requests import GetOrdersRequest
+
+    lagging_hist = list(
+        sim.get_orders(GetOrdersRequest(status=QueryOrderStatus.ALL, symbols=["NVDA"], limit=500))
+    )
+    assert lagging_hist
+    sim.close_all_positions(cancel_orders=True)
+    owner_qty = 3 if side == "LONG" else -3
+    sim.open_position("NVDA", owner_qty, "100")
+    real_get_orders = sim.get_orders
+
+    def lagging_get_orders(req=None):
+        if req is not None and getattr(req, "status", None) == QueryOrderStatus.ALL:
+            return list(lagging_hist)
+        return real_get_orders(req)
+
+    monkeypatch.setattr(sim, "get_orders", lagging_get_orders)
+    before = len(sim.calls("submit_order"))
+    guards, _ = _warm_pass(farm, {"NVDA": old}, tiers._broker_positions(sim))
+    fresh = guards["NVDA"]
+    assert fresh.triggered is False
+    assert fresh.lifecycle_id != old.lifecycle_id
+    for _ in range(3):
+        tiers._tick(fresh, "100", "RTH")
+        sim.advance(1)
+    assert _exit_orders(sim, before) == []
+    assert tiers._position_qty(sim, "NVDA") == owner_qty
+    assert tiers._stop_cover_qty(sim, "NVDA") == 3
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("coverage_case", ["missing_stop", "partial_stop"])
+def test_r6_p0_3_exhausted_exit_ladder_restores_missing_and_partial_native_stops(
+    tmp_path, side, coverage_case
+):
+    """P0-3: On EXIT_LADDER_EXHAUSTED (all 15 exit IDs spent), full native stop coverage is
+    restored while triggered/flattening for both missing stop (0/2) and partial stop (1/2)."""
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 2 if side == "LONG" else -2, "100")
+    farm, _lane = tiers._live_farm(tmp_path, sim)
+    guards_init: dict[str, execution.Guard] = {}
+    execution.adopt_unmanaged_broker_positions(
+        farm, guards_init, positions=tiers._broker_positions(sim), session="RTH", now_utc=sim.now
+    )
+    guard = guards_init["NVDA"]
+    assert tiers._stop_cover_qty(sim, "NVDA") == 2
+    # Release initial stop so all 15 exit ladder client IDs can be submitted and cancelled.
+    for st in tiers._resting_stops(sim, "NVDA"):
+        sim.external_cancel(st.id)
+    stem = guard._order_id_stem()
+    exit_side = OrderSide.SELL if side == "LONG" else OrderSide.BUY
+    max_orders = execution.MAX_SUPERVISED_EXIT_ATTEMPTS + execution.CLOSE_RUNG_MAX_ATTEMPTS
+    for i in range(max_orders):
+        cid = (
+            f"{execution._HARNESS_EXIT_PREFIX}{stem}"
+            if i == 0
+            else f"{execution._HARNESS_EXIT_PREFIX}{stem}-{i}"
+        )
+        o = sim.submit_order(
+            LimitOrderRequest(
+                symbol="NVDA",
+                qty=1,
+                side=exit_side,
+                time_in_force=TimeInForce.DAY,
+                limit_price=float(_mirror(side, "120")),
+                client_order_id=cid,
+            )
+        )
+        sim.cancel_order_by_id(o.id)
+    # Leave either 0 stops (missing_stop) or a 1-share partial cover against 2 held shares.
+    if coverage_case == "partial_stop":
+        from alpaca.trading.requests import StopOrderRequest
+
+        sim.submit_order(
+            StopOrderRequest(
+                symbol="NVDA",
+                qty=1,
+                side=exit_side,
+                stop_price=98.5 if side == "LONG" else 101.5,
+                time_in_force=TimeInForce.GTC,
+            )
+        )
+        assert tiers._stop_cover_qty(sim, "NVDA") == 1
+    else:
+        assert tiers._stop_cover_qty(sim, "NVDA") == 0
+    guard.fetch()
+    guard.reverse_flatten = True
+    guard.last_stop_replace_mono = 0.0
+    for _ in range(4):
+        tiers._tick(guard, "100", "RTH")
+        sim.advance(1)
+    assert guard.protection_fault_code == "EXIT_LADDER_EXHAUSTED"
+    assert abs(tiers._position_qty(sim, "NVDA")) == 2
+    assert tiers._stop_cover_qty(sim, "NVDA") == 2
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("fault", [500, "timeout"])
+def test_r6_p1_1_ambiguous_authority_preserved_across_adoption_handoff(
+    tmp_path, monkeypatch, side, fault
+):
+    """P1-1: Legacy OWNER_ADOPTED alias + failing parent lookup + unreadable fill history +
+    stored trigger hands off to adoption while preserving restricted AUTONOMOUS authority."""
+    sim, farm, lane = _holding(tmp_path, side=side)
+    _open_row(
+        lane,
+        "adopted-legacy",
+        side=side,
+        origin="ADOPTED_EXTERNAL_POSITION",
+        authority="OWNER_ADOPTED",
+        triggered=True,
+    )
+    _scanner_row(lane, side=side)
+    sim.fail_next("get_order_by_client_id", fault)
+    real_get_orders = sim.get_orders
+    from alpaca.trading.enums import QueryOrderStatus
+
+    def fail_fill_history(req=None):
+        if req is not None and getattr(req, "status", None) == QueryOrderStatus.ALL:
+            raise TimeoutError("simulated fill history timeout")
+        return real_get_orders(req)
+
+    monkeypatch.setattr(sim, "get_orders", fail_fill_history)
+    guards, _ = _warm_pass(farm, {}, tiers._broker_positions(sim))
+    rebuilt = guards["NVDA"]
+    assert rebuilt.entry_authority == "AUTONOMOUS"
+    assert rebuilt.triggered is False
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("fault", [500, "timeout"])
+def test_r6_p1_2_recovered_scanner_lookup_reconciles_already_linked_alias(tmp_path, side, fault):
+    """P1-2: Error -> 404 -> recovered real parent lookup reconciles the already-linked alias
+    as one lifecycle without raising overlap, while unrelated unlinked rows still raise."""
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    _submit_broker_scanner_parent(sim, lane, side=side, cid="src-linked")
+    _open_row(
+        lane,
+        "adopted-legacy",
+        side=side,
+        origin="ADOPTED_EXTERNAL_POSITION",
+        authority="OWNER_ADOPTED",
+    )
+    positions = tiers._broker_positions(sim)
+    # Pass 1: lookup error -> AUTONOMOUS.
+    sim.fail_next("get_order_by_client_id", fault)
+    g1, _ = _warm_pass(farm, {}, positions)
+    assert g1["NVDA"].entry_authority == "AUTONOMOUS"
+    # Pass 2: lookup 404 -> alias linked to src-linked at OPERATOR_CONFIRMED.
+    sim.fail_next("get_order_by_client_id", 404)
+    g2, _ = _warm_pass(farm, g1, positions)
+    assert g2["NVDA"].entry_authority == "OPERATOR_CONFIRMED"
+    assert g2["NVDA"].client_id == "adopted-legacy"
+    # Pass 3: parent lookup recovers and returns real filled order -> single lifecycle, no error!
+    g3, _ = _warm_pass(farm, g2, positions)
+    assert g3["NVDA"].client_id == "adopted-legacy"
+    assert g3["NVDA"].entry_authority == "OPERATOR_CONFIRMED"
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+
+    # Control: genuinely unrelated unlinked alias + known broker order STILL raises overlap!
+    ctrl_dir = tmp_path / "unrelated"
+    ctrl_dir.mkdir()
+    sim_u = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    farm_u, lane_u = tiers._live_farm(ctrl_dir, sim_u)
+    _submit_broker_scanner_parent(sim_u, lane_u, side=side, cid="src-unrelated")
+    _open_row(
+        lane_u,
+        "adopted-unlinked",
+        side=side,
+        origin="ADOPTED_EXTERNAL_POSITION",
+        authority="OWNER_ADOPTED",
+    )
+    with pytest.raises(PermissionError, match="Overlapping managed paper orders"):
+        execution.restore_guards(farm_u, tiers._broker_positions(sim_u))
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("path", ["ordinary_parent_empty_snapshot", "adopted_tick_exit_404"])
+def test_r6_p1_3_single_flat_read_never_retires_ordinary_parent_or_tick_exit_fetch(
+    tmp_path, side, path
+):
+    """P1-3: Single uncorroborated flat read never retires scanner identity on either an
+    ordinary filled broker-backed parent OR a tick-driven adopted exit-ladder fetch."""
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    if path == "ordinary_parent_empty_snapshot":
+        _submit_broker_scanner_parent(sim, lane, side=side, cid="scanner-parent")
+        for st in tiers._resting_stops(sim, "NVDA"):
+            sim.external_cancel(st.id)
+        # Single bogus empty position snapshot while broker still holds the share.
+        execution.restore_guards(farm, {lane.account: {}})
+        assert tiers._open_ledger_rows(lane) == 1
+        guards, _ = _warm_pass(farm, {}, tiers._broker_positions(sim))
+        tiers._cover(farm, guards, "RTH")
+        assert guards["NVDA"].entry_authority == "OPERATOR_CONFIRMED"
+        assert guards["NVDA"].entry_origin == SCANNER
+        assert tiers._stop_cover_qty(sim, "NVDA") == 1
+    else:
+        sim.set_price("NVDA", "100")
+        sim.open_position("NVDA", 1 if side == "LONG" else -1, "100")
+        _scanner_row(lane, side=side)
+        guard = _adopt(sim, farm)
+        assert guard.entry_authority == "OPERATOR_CONFIRMED"
+        # Inject ONE transient 404 on get_open_position during triggered tick exit fetch.
+        guard.triggered = True
+        guard.last_exit_check = 0.0
+        guard.checked = 0.0
+        sim.fail_next("get_open_position", 404, times=1)
+        tiers._tick(guard, _mirror(side, "97"), "RTH")
+        assert guard.lifecycle_closed is False
+        assert tiers._open_ledger_rows(lane) == 1
+        guards, _ = _warm_pass(farm, {}, tiers._broker_positions(sim))
+        assert guards["NVDA"].entry_authority == "OPERATOR_CONFIRMED"
+        # Genuine closure DOES retire the row cleanly.
+        sim.close_all_positions(cancel_orders=True)
+        assert execution.restore_guards(farm, tiers._broker_positions(sim)) == {}
+        assert tiers._open_ledger_rows(lane) == 0
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r6_p1_4_post_io_transaction_never_commits_superseded_owner_source(
+    tmp_path, monkeypatch, side
+):
+    """P1-4: Inserting a newer scanner source while unlocked lookup of an older owner source
+    is in flight never commits the superseded OWNER_LINEAGE source."""
+    sim, farm, lane = _holding(tmp_path, side=side)
+    _open_row(
+        lane,
+        "adopted-legacy",
+        side=side,
+        origin="ADOPTED_EXTERNAL_POSITION",
+        authority="OWNER_ADOPTED",
+    )
+    _open_row(
+        lane,
+        "src-owner-older",
+        side=side,
+        origin="TV_HALF_AUTO_CONFIRMED",
+        authority="OWNER_LINEAGE",
+        decided_at="2026-11-20",
+    )
+    orig_lookup = sim.get_order_by_client_id
+    inserted = False
+    ledger_free_during_io = []
+
+    def insert_newer_scanner_mid_io(cid):
+        nonlocal inserted
+        ledger_free_during_io.append(_ledger_free(lane.duckdb_path))
+        if not inserted and cid == "src-owner-older":
+            inserted = True
+            _open_row(
+                lane,
+                "src-scanner-newer",
+                side=side,
+                origin=SCANNER,
+                authority="OPERATOR_CONFIRMED",
+                decided_at="2026-11-25",
+            )
+        return orig_lookup(cid)
+
+    monkeypatch.setattr(sim, "get_order_by_client_id", insert_newer_scanner_mid_io)
+    positions = tiers._broker_positions(sim)
+    # Pass 1: stale owner source must NOT be committed; alias stays restricted AUTONOMOUS.
+    g1 = execution.restore_guards(farm, positions)
+    assert ledger_free_during_io == [True]
+    assert g1["NVDA"].entry_authority == "AUTONOMOUS"
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        row1 = db.execute(
+            "SELECT origin, entry_authority, attribution_source_client_id "
+            "FROM paper_entry_decisions WHERE client_order_id='adopted-legacy'"
+        ).fetchone()
+    assert row1 != ("TV_HALF_AUTO_CONFIRMED", "OWNER_LINEAGE", "src-owner-older")
+    # Pass 2: newer scanner source wins cleanly.
+    g2 = execution.restore_guards(farm, positions)
+    assert g2["NVDA"].entry_authority == "OPERATOR_CONFIRMED"
+    assert g2["NVDA"].entry_origin == SCANNER
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        row2 = db.execute(
+            "SELECT origin, entry_authority, attribution_source_client_id "
+            "FROM paper_entry_decisions WHERE client_order_id='adopted-legacy'"
+        ).fetchone()
+    assert row2 == (SCANNER, "OPERATOR_CONFIRMED", "src-scanner-newer")

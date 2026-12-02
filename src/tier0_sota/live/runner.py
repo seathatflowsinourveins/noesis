@@ -1120,6 +1120,7 @@ def refresh_accounts(
     now_et = now.astimezone(NY)
     for lane, (account, positions, _orders) in zip(lanes_list, snapshots, strict=True):
         inventory[lane.account] = {p.symbol: p for p in positions}
+        lane.broker_account_id = str(account.id).strip()
         lane.margin_snapshot = conviction.extract_broker_margin_snapshot(account)
         equity = _positive_decimal(account.equity)
         yesterday = _positive_decimal(account.last_equity)

@@ -1665,6 +1665,7 @@ def _drive_live_supervisor(
             orders = broker.get_orders(GetOrdersRequest(limit=500))
             inventory[acct] = {position.symbol: position for position in positions}
             owners.update(dict.fromkeys({item.symbol for item in [*positions, *orders]}, acct))
+            lane.broker_account_id = str(account.id).strip()
             lane.start_equity = Decimal(str(account.equity))
             if equity_verified:
                 lane.equity_verified_at = now.timestamp()
@@ -2307,6 +2308,13 @@ def _record_clean_live_coverage(
     lane: pf.AlpacaPaperLane, *, now_utc: datetime | None = None
 ) -> None:
     """Seed a fresh broker-verified 0-gap live coverage audit for direct lane unit tests."""
+    raw_sim_uid = getattr(lane.trading_client, "_account_id", None)
+    acct_uid = (
+        lane.broker_account_id
+        or (str(raw_sim_uid).strip() if raw_sim_uid is not None else "")
+        or "test-account-uuid"
+    )
+    lane.broker_account_id = acct_uid
     lane.record_verified_coverage_audit(
         {
             "complete": True,
@@ -2316,6 +2324,7 @@ def _record_clean_live_coverage(
             "paper_only": False,
             "accounts": [lane.account],
             "required_accounts": [lane.account],
+            "broker_account_ids": {lane.account: acct_uid},
             "venue_profile": lane.venue_profile,
             "generated_at_utc": (now_utc or datetime.now(UTC)).isoformat(),
             "inputs_hash": "test-verified-0-gap",
@@ -4249,7 +4258,9 @@ def _run_p3_supervisor(
                 inventory: dict[str, dict[str, Any]] = {}
                 for acct, lane in farm.lanes.items():
                     broker = lane.trading_client
-                    lane.start_equity = Decimal(str(broker.get_account().equity))
+                    account = broker.get_account()
+                    lane.broker_account_id = str(account.id).strip()
+                    lane.start_equity = Decimal(str(account.equity))
                     lane.equity_verified_at = now.timestamp()
                     inventory[acct] = {pos.symbol: pos for pos in broker.get_all_positions()}
                 return inventory
@@ -6402,6 +6413,7 @@ def test_micro_live_1share_e2e_entry_reentry_reverse_and_zero_gaps(
             orders = broker.get_orders(GetOrdersRequest(limit=500))
             inventory[acct] = {pos.symbol: pos for pos in positions}
             owners.update(dict.fromkeys({item.symbol for item in [*positions, *orders]}, acct))
+            lane.broker_account_id = str(account.id).strip()
             lane.start_equity = Decimal(str(account.equity))
             lane.equity_verified_at = now.timestamp()
         farm.symbol_lock.reconcile(owners)

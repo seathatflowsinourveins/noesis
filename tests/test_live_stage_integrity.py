@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 from alpaca.data.enums import DataFeed
@@ -30,6 +31,7 @@ def test_owner_and_journaled_scanner_adoption_keep_coverage_and_authority(tmp_pa
         (tmp_path / source).mkdir()
         farm, lane = tiers._live_farm(tmp_path / source, sim)
         lane.margin_snapshot = conviction.extract_broker_margin_snapshot(sim.get_account())
+        lane.broker_account_id = str(sim.get_account().id)
         lane.equity_verified_at = sim.now.timestamp()
         if source == "scanner":
             with pf.open_bounded_duckdb(lane.duckdb_path) as db:
@@ -86,6 +88,16 @@ def test_owner_and_journaled_scanner_adoption_keep_coverage_and_authority(tmp_pa
         guard.lock_tier = 1
         guard.stop = Decimal("100.20")
         guard.last_stop_replace_mono = 0
+        cov_ok = execution.build_lossless_coverage_record(
+            farm,
+            guards,
+            tiers._broker_positions(sim),
+            session="RTH",
+            now_utc=sim.now,
+            last_feed_trade={},
+        )
+        cov_ok["complete"] = True
+        lane.record_verified_coverage_audit(cov_ok)
         result = execution.execute_house_money_pyramid_tranche(
             lane,
             guard,
@@ -627,6 +639,7 @@ def test_p1_5_clamped_confidence_scaled_reverse_requires_zero_coverage(
     sim.set_price("NVDA", "100")
     sim.set_asset("NVDA", shortable=True, easy_to_borrow=True, attributes=["overnight_tradable"])
     farm, lane = tiers._live_farm(tmp_path, sim)
+    lane.broker_account_id = str(sim.get_account().id)
     lane.equity_verified_at = sim.now.timestamp()
     now = sim.now
     doc, _, _ = tiers._scan_with_one_mover("RTH", side)
@@ -728,6 +741,7 @@ def test_p1_6_reverse_disk_fallback_rejects_stale_future_paper_and_wrong_account
     sim.set_price("NVDA", "100")
     sim.set_asset("NVDA", shortable=True, easy_to_borrow=True, attributes=["overnight_tradable"])
     farm, lane = tiers._live_farm(tmp_path, sim)
+    lane.broker_account_id = str(sim.get_account().id)
     lane.equity_verified_at = sim.now.timestamp()
     now = sim.now
     doc, _, _ = tiers._scan_with_one_mover("RTH", side)
@@ -792,6 +806,7 @@ def test_p1_7_submit_guarded_entry_live_boundary_enforces_verified_coverage(
     sim.set_price("NVDA", "100")
     sim.open_position("AMD", 1, "100")
     farm, lane = tiers._live_farm(tmp_path, sim)
+    lane.broker_account_id = str(sim.get_account().id)
     lane.equity_verified_at = sim.now.timestamp()
     monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
     monkeypatch.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", str(scaled).lower())
@@ -864,3 +879,502 @@ def test_p1_7_submit_guarded_entry_live_boundary_enforces_verified_coverage(
     qty = admitted["qty"]
     assert isinstance(qty, int)
     assert qty == 1 if not scaled else qty > 1
+
+
+# ---------------------------------------------------------------------------
+# Round-6 regression suite (P1-5..P1-10, P2-1) — full LONG & SHORT parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r6_p1_5_publication_and_unlink_failure_never_leaves_zero_admissible(
+    tmp_path: Path, monkeypatch, side: Literal["LONG", "SHORT"]
+):
+    """P1-5: When coverage publication fails AND unlinking the prior zero disk manifest fails,
+    invalidation stays active on the lane, revocation failure is surfaced loudly, and direct
+    lane verification/submission rejects the stale on-disk zero file."""
+    from alpaca.trading.enums import OrderSide, TimeInForce
+    from alpaca.trading.requests import StopOrderRequest
+
+    sim = tiers._live_sim(session="RTH")
+    sim.open_position("MSFT", 1 if side == "LONG" else -1, "100")
+    sim.submit_order(
+        StopOrderRequest(
+            symbol="MSFT",
+            qty=1,
+            side=OrderSide.SELL if side == "LONG" else OrderSide.BUY,
+            stop_price=98.5 if side == "LONG" else 101.5,
+            time_in_force=TimeInForce.GTC,
+        )
+    )
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setattr(tiers, "_live_sim", lambda **_: sim)
+    old_write = tiers._SupervisorDrive.write_json
+    writes = []
+
+    def fail_second_cov_write(drive, path, record):
+        if path.name == "lossless_coverage_manifest.json":
+            writes.append(record["unprotected_shares_count"])
+            if len(writes) > 1:
+                raise OSError("simulated read-only mount write error")
+        old_write(drive, path, record)
+
+    monkeypatch.setattr(tiers._SupervisorDrive, "write_json", fail_second_cov_write)
+    orig_unlink = Path.unlink
+
+    def fail_cov_unlink(self, *args, **kwargs):
+        if self.name == "lossless_coverage_manifest.json":
+            raise PermissionError("simulated read-only mount unlink failure")
+        return orig_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_cov_unlink)
+    monkeypatch.setattr(execution, "STOP_COVERAGE_RECONCILE_SECS", 0)
+    run = tiers._drive_live_supervisor(tmp_path, session="RTH", opt_in=False, side=side)
+    cov = run.status["lossless_coverage"]
+    assert cov["complete"] is False
+    assert cov["all_shares_protected"] is False
+    assert cov["unprotected_shares_count"] is None
+    assert cov["manifest_revocation_failed"] is True
+    assert run.status["supervision_faults"]["coverage_audit"] >= 2
+    # The old disk file is still physically present, yet direct lane verifier MUST reject it!
+    assert (run.live_dir / "lossless_coverage_manifest.json").is_file()
+    assert run.lane.verify_live_coverage_for_entry(now_s=sim.now.timestamp()) is not None
+    res = run.lane.submit_guarded_entry(
+        symbol="NVDA",
+        side=side,
+        ref_price=Decimal("100"),
+        session="RTH",
+        origin=pf.MICRO_LIVE_ORIGIN_PREFIX + f"TREND_ALIGNED_{side}",
+        now_s=sim.now.timestamp(),
+        entry_authority="OPERATOR_CONFIRMED",
+        max_qty=1,
+    )
+    assert res is None
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r6_p1_6_public_owner_pyramid_requires_verified_live_coverage_when_omitted(
+    tmp_path: Path, side: str
+):
+    """P1-6: Omitting unprotected_shares_count in execute_house_money_pyramid_tranche on LIVE
+    never defaults to 0 — uncovered AMD with no verified audit blocks pyramid on LONG & SHORT."""
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    quote_px = Decimal("103") if side == "LONG" else Decimal("97")
+    sim.set_price("NVDA", str(quote_px))
+    sim.set_price("AMD", "100")
+    sim.open_position("NVDA", 1 if side == "LONG" else -1, "100")
+    sim.open_position("AMD", 1, "100")  # Uncovered!
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    lane.margin_snapshot = conviction.extract_broker_margin_snapshot(sim.get_account())
+    lane.broker_account_id = str(sim.get_account().id)
+    lane.equity_verified_at = sim.now.timestamp()
+    # Adopt NVDA only (leaving AMD uncovered and no verified audit recorded on lane).
+    positions = {lane.account: {"NVDA": sim.get_open_position("NVDA")}}
+    guards: dict[str, execution.Guard] = {}
+    execution.adopt_unmanaged_broker_positions(
+        farm, guards, positions=positions, session="RTH", now_utc=sim.now
+    )
+    guard = guards["NVDA"]
+    assert guard.entry_authority == "OWNER_LINEAGE"
+    guard.lock_tier = 1
+    guard.stop = Decimal("100.20") if side == "LONG" else Decimal("99.80")
+    guard.last_stop_replace_mono = 0.0
+    before = len(sim.calls("submit_order"))
+    res_blocked = execution.execute_house_money_pyramid_tranche(
+        lane,
+        guard,
+        session="RTH",
+        now_utc=sim.now,
+        quote_price=quote_px,
+        spread_bps=Decimal("2"),
+        macro_regime=1 if side == "LONG" else -1,
+        conviction_score=Decimal("85"),
+        realized_vol_annual=Decimal("0.15"),
+        entry_authority="OWNER_LINEAGE",
+    )
+    assert res_blocked["ok"] is False
+    assert res_blocked["reason"] == "UNPROTECTED_SHARES_PRESENT"
+    assert res_blocked["add_qty"] == 0
+    assert len(sim.calls("submit_order")) == before
+    # Once AMD is protected and fresh verified 0-gap live audit is recorded -> pyramid succeeds.
+    sim.submit_order(tiers._sell_stop("AMD", 1, 98.5))
+    cov_ok = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        tiers._broker_positions(sim),
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={},
+    )
+    cov_ok["complete"] = True
+    assert cov_ok["unprotected_shares_count"] == 0
+    lane.record_verified_coverage_audit(cov_ok)
+    guard.last_pyramid_mono = 0.0
+    res_ok = execution.execute_house_money_pyramid_tranche(
+        lane,
+        guard,
+        session="RTH",
+        now_utc=sim.now,
+        quote_price=quote_px,
+        spread_bps=Decimal("2"),
+        macro_regime=1 if side == "LONG" else -1,
+        conviction_score=Decimal("85"),
+        realized_vol_annual=Decimal("0.15"),
+        entry_authority="OWNER_LINEAGE",
+    )
+    assert res_ok["ok"] is True and res_ok["add_qty"] > 0
+
+
+@pytest.mark.parametrize("scaled", [False, True], ids=["micro", "scaled"])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("bad_kind", ["missing_qty", "nan_qty"])
+def test_r6_p1_7_unreadable_position_in_valid_response_invalidates_coverage(
+    tmp_path: Path, monkeypatch, scaled: bool, side: str, bad_kind: str
+):
+    """P1-7: Any unreadable position inside a valid get_all_positions() list (missing qty or
+    NaN qty) invalidates the lane coverage snapshot instead of silently certifying zero gap."""
+    from alpaca.trading.models import Position
+
+    sim = tiers._live_sim(session="RTH")
+    monkeypatch.setattr(tiers, "_live_sim", lambda **_: sim)
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv(
+        "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true" if scaled else "false"
+    )
+    real_pos = sim.get_all_positions
+    calls = 0
+
+    def inject_bad_position():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return real_pos()
+        if bad_kind == "missing_qty":
+            return [SimpleNamespace(symbol="AMD", side="long")]
+        return [
+            Position.model_validate(
+                {
+                    "asset_id": "00000000-0000-0000-0000-000000000001",
+                    "symbol": "AMD",
+                    "exchange": "NASDAQ",
+                    "asset_class": "us_equity",
+                    "avg_entry_price": "100",
+                    "qty": "NaN",
+                    "side": "long",
+                    "market_value": "100",
+                    "cost_basis": "100",
+                    "unrealized_pl": "0",
+                    "unrealized_plpc": "0",
+                    "unrealized_intraday_pl": "0",
+                    "unrealized_intraday_plpc": "0",
+                    "current_price": "100",
+                    "lastday_price": "100",
+                    "change_today": "0",
+                }
+            )
+        ]
+
+    monkeypatch.setattr(sim, "get_all_positions", inject_bad_position)
+    monkeypatch.setattr(execution, "STOP_COVERAGE_RECONCILE_SECS", 0)
+    run = tiers._drive_live_supervisor(tmp_path, opt_in=False, session="RTH", side=side)
+    cov = run.status["lossless_coverage"]
+    assert cov["complete"] is False
+    assert cov["all_shares_protected"] is False
+    assert cov["unprotected_shares_count"] is None
+    assert not sim.calls("submit_order")
+    assert run.status["entry_holds"].get("NVDA") == "UNPROTECTED_SHARES_PRESENT"
+
+
+@pytest.mark.parametrize("scaled", [False, True], ids=["micro", "scaled"])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("order_fault", ["none_orders", "truncated_500"])
+def test_r6_p1_8_reverse_fallback_audit_enforces_order_page_completeness(
+    tmp_path: Path, monkeypatch, scaled: bool, side: Literal["LONG", "SHORT"], order_fault: str
+):
+    """P1-8: Reverse fallback audit carries order-page completeness and rejects None orders
+    or a full 500-order truncated page before sizing or submitting on micro & scaled."""
+    now = datetime(2026, 11, 30, 16, 5, tzinfo=UTC)
+    sim = tiers._live_sim(session="RTH", start=now)
+    sim.set_price("NVDA", "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    lane.broker_account_id = str(sim.get_account().id)
+    lane.equity_verified_at = now.timestamp()
+    lane.broker_account_id = str(sim.get_account().id)
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv(
+        "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true" if scaled else "false"
+    )
+    doc, _, _ = tiers._scan_with_one_mover("RTH", side)
+    (tmp_path / tiers._SCAN_MANIFEST).write_text(json.dumps(doc))
+    (tmp_path / tiers._TCA_MANIFEST).write_text(json.dumps(tiers._MEASURED_TCA_RECEIPT))
+    stamp = now.isoformat()
+    rev = execution.PendingReverseCandidate(
+        source_symbol="NVDA",
+        source_side="SHORT" if side == "LONG" else "LONG",
+        source_client_id="prior",
+        reverse_symbol="NVDA",
+        reverse_side=side,
+        reverse_origin=(
+            pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX if scaled else pf.MICRO_LIVE_ORIGIN_PREFIX
+        )
+        + ("DIRECT_LONG_REVERSAL" if side == "LONG" else "DIRECT_SHORT_ETB"),
+        fallback_inverse_symbol="NVDS",
+        session="RTH",
+        natr_pct=Decimal("0.015"),
+        spread_bps=Decimal("2"),
+        trigger_px=Decimal("100"),
+        armed_at_utc=stamp,
+        enqueued_at_utc=stamp,
+        preferred_account=lane.account,
+        paper_only=False,
+        entry_authority="OPERATOR_CONFIRMED",
+    )
+    # Let call #1 (inventory refresh inside admit_pending_reverse_on_tick) succeed cleanly,
+    # then inject None or a full 500-order page on call #2 (the reverse fallback coverage audit).
+    real_get_orders = sim.get_orders
+    order_read_calls = 0
+
+    def fault_on_fallback_audit(req=None):
+        nonlocal order_read_calls
+        order_read_calls += 1
+        if order_read_calls == 1:
+            return real_get_orders(req)
+        if order_fault == "none_orders":
+            return None
+        return [
+            SimpleNamespace(id=f"ord-{i}", symbol="MSFT", side="sell", status="new")
+            for i in range(500)
+        ]
+
+    monkeypatch.setattr(sim, "get_orders", fault_on_fallback_audit)
+    sizing_called = False
+    orig_sizing = execution.resolve_dynamic_confidence_sizing
+
+    def track_sizing(*args, **kwargs):
+        nonlocal sizing_called
+        sizing_called = True
+        return orig_sizing(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "resolve_dynamic_confidence_sizing", track_sizing)
+    data = SimpleNamespace(
+        get_stock_latest_quote=lambda _: {
+            "NVDA": SimpleNamespace(bid_price=99.98, ask_price=100.02, timestamp=now)
+        }
+    )
+    trade = SimpleNamespace(symbol="NVDA", price=100.0, size=100, timestamp=now)
+    ok, reason = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=trade,
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses={"NVDA": rev},
+        reentry_cooldowns={},
+        now_utc=now,
+        unprotected_shares_count=0,
+    )
+    assert (ok, reason) == (False, "UNPROTECTED_SHARES_PRESENT")
+    assert sizing_called is False
+    assert not sim.calls("submit_order")
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("variant", ["micro_direct", "scaled_direct", "micro_reverse"])
+def test_r6_p1_9_disk_evidence_bound_to_broker_account_uuid_not_lane_name(
+    tmp_path: Path, monkeypatch, side: Literal["LONG", "SHORT"], variant: str
+):
+    """P1-9: A fresh genuine zero manifest from broker account A under lane ALPACA_LIVE1 is
+    rejected by distinct broker account B under the same lane name across all live variants."""
+    now = datetime(2026, 11, 30, 16, 5, tzinfo=UTC)
+    sim_a = tiers._live_sim(session="RTH", start=now)
+    sim_b = tiers._live_sim(session="RTH", start=now)
+    assert str(sim_a.get_account().id) != str(sim_b.get_account().id)
+    sim_b.set_price("NVDA", "100")
+    sim_b.set_price("AMD", "100")
+    sim_b.open_position("AMD", 1, "100")  # Uncovered on Account B!
+    dir_a = tmp_path / "acct_a"
+    dir_b = tmp_path / "acct_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    farm_a, lane_a = tiers._live_farm(dir_a, sim_a)
+    lane_a.broker_account_id = str(sim_a.get_account().id)
+    cov_a = execution.build_lossless_coverage_record(
+        farm_a,
+        {},
+        {"ALPACA_LIVE1": {}},
+        session="RTH",
+        now_utc=now,
+        last_feed_trade={},
+    )
+    cov_a["complete"] = True
+    assert cov_a["unprotected_shares_count"] == 0
+    assert cov_a["broker_account_ids"]["ALPACA_LIVE1"] == str(sim_a.get_account().id)
+    # Write Account A's fresh genuine zero manifest into Account B's manifest directory.
+    (dir_b / "lossless_coverage_manifest.json").write_text(json.dumps(cov_a))
+    farm_b, lane_b = tiers._live_farm(dir_b, sim_b)
+    lane_b.equity_verified_at = now.timestamp()
+    lane_b.broker_account_id = str(sim_b.get_account().id)
+    scaled = variant == "scaled_direct"
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv(
+        "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true" if scaled else "false"
+    )
+    if variant == "micro_reverse":
+        doc, _, _ = tiers._scan_with_one_mover("RTH", side)
+        (dir_b / tiers._SCAN_MANIFEST).write_text(json.dumps(doc))
+        (dir_b / tiers._TCA_MANIFEST).write_text(json.dumps(tiers._MEASURED_TCA_RECEIPT))
+        stamp = now.isoformat()
+        rev = execution.PendingReverseCandidate(
+            source_symbol="NVDA",
+            source_side="SHORT" if side == "LONG" else "LONG",
+            source_client_id="prior",
+            reverse_symbol="NVDA",
+            reverse_side=side,
+            reverse_origin=pf.MICRO_LIVE_ORIGIN_PREFIX
+            + ("DIRECT_LONG_REVERSAL" if side == "LONG" else "DIRECT_SHORT_ETB"),
+            fallback_inverse_symbol="NVDS",
+            session="RTH",
+            natr_pct=Decimal("0.015"),
+            spread_bps=Decimal("2"),
+            trigger_px=Decimal("100"),
+            armed_at_utc=stamp,
+            enqueued_at_utc=stamp,
+            preferred_account=lane_b.account,
+            paper_only=False,
+            entry_authority="OPERATOR_CONFIRMED",
+        )
+        data = SimpleNamespace(
+            get_stock_latest_quote=lambda _: {
+                "NVDA": SimpleNamespace(bid_price=99.98, ask_price=100.02, timestamp=now)
+            }
+        )
+        trade = SimpleNamespace(symbol="NVDA", price=100.0, size=100, timestamp=now)
+        ok, reason = execution.admit_pending_reverse_on_tick(
+            farm=farm_b,
+            manifest_dir=dir_b,
+            data=data,
+            trade=trade,
+            feed=DataFeed.SIP,
+            session="RTH",
+            guards={},
+            pending_reverses={"NVDA": rev},
+            reentry_cooldowns={},
+            now_utc=now,
+            unprotected_shares_count=None,
+        )
+        assert (ok, reason) == (False, "UNPROTECTED_SHARES_PRESENT")
+    else:
+        origin = (
+            pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX if scaled else pf.MICRO_LIVE_ORIGIN_PREFIX
+        ) + f"TREND_ALIGNED_{side}"
+        res = lane_b.submit_guarded_entry(
+            symbol="NVDA",
+            side=side,
+            ref_price=Decimal("100"),
+            session="RTH",
+            origin=origin,
+            now_s=now.timestamp(),
+            entry_authority="OPERATOR_CONFIRMED",
+            max_qty=None if scaled else 1,
+            confidence_risk_pct=Decimal("0.005") if scaled else None,
+            confidence_notional_pct=Decimal("0.18") if scaled else None,
+        )
+        assert res is None
+    assert not sim_b.calls("submit_order")
+
+
+@pytest.mark.parametrize("scaled", [False, True], ids=["micro", "scaled"])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r6_p1_10_older_caller_supplied_zero_never_overrides_newer_verified_gap(
+    tmp_path: Path, monkeypatch, scaled: bool, side: Literal["LONG", "SHORT"]
+):
+    """P1-10: An older caller-supplied 0-gap audit record can never override a newer verified
+    coverage gap recorded on the same lane."""
+    t1 = datetime(2026, 11, 30, 16, 5, 0, tzinfo=UTC)
+    t2 = t1 + timedelta(seconds=1)
+    sim = tiers._live_sim(session="RTH", start=t1)
+    sim.set_price("NVDA", "100")
+    sim.set_price("AMD", "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    lane.broker_account_id = str(sim.get_account().id)
+    lane.equity_verified_at = t1.timestamp()
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv(
+        "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true" if scaled else "false"
+    )
+    cov_zero_t1 = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    cov_zero_t1["complete"] = True
+    assert cov_zero_t1["unprotected_shares_count"] == 0
+    lane.record_verified_coverage_audit(cov_zero_t1)
+    # Advance 1 second, open uncovered AMD, record actual gap=1 audit.
+    sim.set_time(t2)
+    sim.open_position("AMD", 1, "100")
+    cov_gap_t2 = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t2, last_feed_trade={}
+    )
+    cov_gap_t2["complete"] = True
+    assert cov_gap_t2["unprotected_shares_count"] == 1
+    lane.record_verified_coverage_audit(cov_gap_t2)
+    # Supplying the older T1 zero record to submit_guarded_entry MUST be rejected!
+    origin = (
+        pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX if scaled else pf.MICRO_LIVE_ORIGIN_PREFIX
+    ) + f"TREND_ALIGNED_{side}"
+    res = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side=side,
+        ref_price=Decimal("100"),
+        session="RTH",
+        origin=origin,
+        now_s=t2.timestamp(),
+        entry_authority="OPERATOR_CONFIRMED",
+        max_qty=None if scaled else 1,
+        confidence_risk_pct=Decimal("0.005") if scaled else None,
+        confidence_notional_pct=Decimal("0.18") if scaled else None,
+        coverage_evidence=cov_zero_t1,
+    )
+    assert res is None
+    assert not sim.calls("submit_order")
+
+
+@pytest.mark.parametrize("scaled", [False, True], ids=["micro", "scaled"])
+def test_r6_p2_1_inverse_entry_cost_check_applies_to_micro_and_confidence_scaled(
+    tmp_path: Path, monkeypatch, scaled: bool
+):
+    """P2-1: Inverse-entry cost-input check (requiring annual_borrow_rate & prior_close)
+    applies identically to BOTH micro and confidence-scaled stage prefixes."""
+    now = datetime(2026, 11, 30, 16, 5, tzinfo=UTC)
+    sim = tiers._live_sim(session="RTH", start=now)
+    sim.set_price("NVDS", "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    lane.broker_account_id = str(sim.get_account().id)
+    lane.equity_verified_at = now.timestamp()
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv(
+        "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true" if scaled else "false"
+    )
+    cov_ok = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=now, last_feed_trade={}
+    )
+    cov_ok["complete"] = True
+    lane.record_verified_coverage_audit(cov_ok)
+    origin = (
+        pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX if scaled else pf.MICRO_LIVE_ORIGIN_PREFIX
+    ) + "INVERSE_HEDGE_NVDA_SHORT"
+    res = lane.submit_guarded_entry(
+        symbol="NVDS",
+        side="LONG",
+        ref_price=Decimal("100"),
+        session="RTH",
+        origin=origin,
+        now_s=now.timestamp(),
+        entry_authority="OPERATOR_CONFIRMED",
+        max_qty=None if scaled else 1,
+        confidence_risk_pct=Decimal("0.005") if scaled else None,
+        confidence_notional_pct=Decimal("0.18") if scaled else None,
+    )
+    assert res is None
+    assert not sim.calls("submit_order")

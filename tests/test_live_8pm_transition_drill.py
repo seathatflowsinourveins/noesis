@@ -481,6 +481,7 @@ def test_tier3_off_preserves_owner_flatten_first_reverse_and_60s_reentry(
             == expected
         )
     assert execution._symbol_has_owner_lineage(lane, "SOXL")
+    lane.broker_account_id = str(sim.get_account().id)
     cov_rec = execution.build_lossless_coverage_record(
         farm,
         guards,
