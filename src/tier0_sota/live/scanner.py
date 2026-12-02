@@ -3206,9 +3206,50 @@ _PLAYBACK_DERIVED_ENRICHMENT_KEYS: Final[frozenset[str]] = frozenset(
 )
 
 
+_INDEPENDENT_FLAT_PLAYBACK_CLOSE_KEYS: Final[tuple[str, ...]] = (
+    "manifest_max_observed_bar_close_utc",
+    "max_observed_bar_close_utc",
+    "last_included_close_utc",
+)
+_INDEPENDENT_FLAT_PLAYBACK_PUB_KEYS: Final[tuple[str, ...]] = (
+    "manifest_generated_at_utc",
+    "generated_at_utc",
+    "as_of_utc",
+)
+
+
 def _strip_derived_playback_enrichment_fields(mapping: Mapping[str, Any]) -> dict[str, Any]:
     """Strip derived playback enrichment outputs so they are recomputed from validated inputs."""
     return {k: v for k, v in mapping.items() if k not in _PLAYBACK_DERIVED_ENRICHMENT_KEYS}
+
+
+def _has_independent_flat_playback_provenance_as_of(
+    mapping: Mapping[str, Any] | None,
+    as_of_dt: datetime | None,
+    *,
+    decision_ts_invalid: bool = False,
+) -> bool:
+    """Return True iff flat playback carries independent cutoff-validated close & pub timestamps.
+
+    A candidate row's own market-data ``max_bar_close_utc`` MUST NEVER validate flat playback
+    fields; flat playback requires an explicit playback-manifest close timestamp AND publication
+    timestamp, both strictly parseable UTC timestamps <= ``as_of_dt`` (and close <= pre-wall).
+    """
+    if decision_ts_invalid or not isinstance(mapping, Mapping) or as_of_dt is None:
+        return False
+    if not _is_playback_profile_available_as_of(mapping, as_of_dt, require_provenance=True):
+        return False
+    has_independent_close = any(
+        (parsed := _parse_utc_iso_opt(mapping.get(k))) is not None
+        and parsed <= as_of_dt
+        and parsed.date().isoformat() <= PREWALL_PIT_WALL_DATE
+        for k in _INDEPENDENT_FLAT_PLAYBACK_CLOSE_KEYS
+    )
+    has_independent_pub = any(
+        (parsed := _parse_utc_iso_opt(mapping.get(k))) is not None and parsed <= as_of_dt
+        for k in _INDEPENDENT_FLAT_PLAYBACK_PUB_KEYS
+    )
+    return has_independent_close and has_independent_pub
 
 
 def _strip_rejected_playback_fields(mapping: Mapping[str, Any]) -> dict[str, Any]:
@@ -3871,7 +3912,11 @@ def _compute_first_hint_opportunity_enrichment(
     if hit_1r is None:
         hit_1r = _safe_finite(row.get("ignition_1r_hit_rate"))
     if hit_1r is None:
+        hit_1r = _safe_finite(row.get("early_extreme_volume_win_1r"))
+    if hit_1r is None:
         hist_wr = _safe_finite(playback_ctx.get("historical_win_rate"))
+        if hist_wr is None:
+            hist_wr = _safe_finite(row.get("historical_win_rate"))
         if hist_wr is not None and 0.0 <= hist_wr <= 1.0:
             hit_1r = hist_wr
     hit_1r_val = min(1.0, max(0.0, hit_1r)) if hit_1r is not None else 0.45
@@ -3886,6 +3931,8 @@ def _compute_first_hint_opportunity_enrichment(
         rec_hit = _safe_finite(playback_ctx.get("climax_reverse_win_1r"))
     if rec_hit is None:
         rec_hit = _safe_finite(row.get("reconcile_reversal_hit_rate"))
+    if rec_hit is None:
+        rec_hit = _safe_finite(row.get("climax_reverse_win_1r"))
     rec_hit_val = min(1.0, max(0.0, rec_hit)) if rec_hit is not None else 0.45
 
     natr_raw = _safe_finite(row.get("natr_pct") or mtf_sum.get("natr_pct"))
@@ -9315,10 +9362,13 @@ def build_live_lane_preset_bundle(
             and bundle_as_of_dt.date().isoformat() <= PREWALL_PIT_WALL_DATE
         )
         playback_cutoff_rejected = bundle_ts_invalid or hist_rejected or pb_rejected or row_rejected
+        flat_playback_provenance_ok = _has_independent_flat_playback_provenance_as_of(
+            row, bundle_as_of_dt, decision_ts_invalid=bundle_ts_invalid
+        )
         # Never treat a candidate row's own earlier bar close as provenance for flat copied
-        # playback stats or enrichment fields; strip them on any cutoff rejection or pre-wall replay
-        # so derived preset outputs are recomputed strictly from cutoff-validated playback inputs.
-        if playback_cutoff_rejected or prewall_replay_bundle:
+        # playback stats or enrichment fields; preserve raw flat playback inputs during pre-wall
+        # replay ONLY when they carry independent cutoff-validated close & publication timestamps.
+        if playback_cutoff_rejected or (prewall_replay_bundle and not flat_playback_provenance_ok):
             row_pb_filtered = _strip_rejected_playback_fields(row_pb_filtered)
         if bundle_ts_invalid or hist_rejected:
             filtered_hist_ctx = _strip_rejected_playback_fields(filtered_hist_ctx)

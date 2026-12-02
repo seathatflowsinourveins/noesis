@@ -892,9 +892,11 @@ def _run_stage_2_reflection(
     stage_started_utc = _utc_now().isoformat()
     pre_refl_bytes = _read_bytes_optional(refl_path)
     pre_refl_doc = _read_json_optional(refl_path)
+    pre_hist_doc = _read_json_optional(manifest_dir / HISTORICAL_CALIBRATION_FILENAME)
+    pre_prewall_doc = _read_json_optional(manifest_dir / PREWALL_CALIBRATION_FILENAME)
     pre_s2_sqlite_map, pre_s2_snapshotted_dbs, pre_s2_absent_dbs = _snapshot_stage1_sqlite_state(
         manifest_dir,
-        pre_docs=(pre_refl_doc,),
+        pre_docs=(pre_refl_doc, pre_hist_doc, pre_prewall_doc),
         extra_env=extra_env,
     )
     res = _run_stage_subprocess(cmd, cwd=repo_root, timeout_secs=timeout_secs, extra_env=extra_env)
@@ -2178,12 +2180,26 @@ def _compute_compounding_totals(
             else _extract_manifest_trial_count(cal_optuna, ("n_trials", "trials_total"))
         )
         if stage_1_live:
-            s1_non_sqlite_trials = explicit_s1 if explicit_s1 is not None else 0
+            if stage_1.get("manifest_updated") is False:
+                s1_non_sqlite_trials = 0
+            else:
+                s1_non_sqlite_trials = explicit_s1 if explicit_s1 is not None else 0
 
     # Stage 2 trial accounting (strict per-stage SQLite COMPLETE interval dedup when DB exists;
     # honors verified explicit current-run delta on cold heartbeat before uncredited SQLite history;
-    # without a usable storage locator, ONLY counts verified COMPLETE trials; on study rotation
-    # requires a per-study pre-run baseline before crediting IDs).
+    # when Stage 2's own pre-run baseline lacks a concrete study key, falls back to Stage 1's
+    # verified post-run observed IDs on that same study as Stage 2's lower bound; on non-SQLite
+    # branches, a byte-identical/unchanged manifest credits strictly 0).
+    stage_1_post_seen = (
+        _parse_seen_trial_id_map(stage_1.get("post_run_complete_trials_by_study"))
+        if stage_1.get("status") not in {"skipped", "dry_run"} and stage_1.get("mode") != "dry_run"
+        else {}
+    )
+    stage_2_cycle_pre_seen: dict[str, set[int]] = {k: set(v) for k, v in cycle_pre_seen.items()}
+    for skey, s1_post_ids in stage_1_post_seen.items():
+        if skey not in stage_2_pre_seen:
+            stage_2_cycle_pre_seen[skey] = stage_2_cycle_pre_seen.get(skey, set()) | s1_post_ids
+
     s2_sqlite = _resolve_optuna_sqlite_path(refl_optuna)
     s2_study_name = str(refl_optuna.get("study_name") or "").strip() or None
     s2_study_key = _study_identity_key(refl_optuna, "default_stage2_study")
@@ -2201,7 +2217,7 @@ def _compute_compounding_totals(
             study_name=s2_study_name,
             explicit_delta=explicit_s2,
             prev_seen_by_study=prev_seen_by_study,
-            cycle_pre_seen=cycle_pre_seen,
+            cycle_pre_seen=stage_2_cycle_pre_seen,
             prev_optuna_val=prev_optuna_val,
         )
         for skey, ids in s2_credited.items():
@@ -2226,7 +2242,10 @@ def _compute_compounding_totals(
                 else refl_optuna.get("baseline_complete_trials")
             )
         if stage_2_live:
-            if explicit_s2 is not None:
+            if stage_2.get("manifest_updated") is False:
+                # Byte-identical / unchanged manifest with no SQLite observation: credit strictly 0.
+                s2_non_sqlite_trials = 0
+            elif explicit_s2 is not None:
                 s2_non_sqlite_trials = explicit_s2
             elif s2_verified_complete is not None:
                 if pre_run_s2_hw is not None:
