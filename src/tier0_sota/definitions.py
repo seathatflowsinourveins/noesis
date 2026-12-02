@@ -1441,14 +1441,16 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
             "dataset_digest": dataset_digest,
             "catalog_snapshot_sha256": None,
             "cost_table_sha256": cost_table_sha256,
-            "split_config": prov.SplitConfigV2(
-                prewall_cutoff=DISCOVERY_WALL_ISO,
-                cpcv_n_folds=res.CPCV_N_FOLDS,
-                cpcv_n_test_folds=res.CPCV_N_TEST_FOLDS,
-                cpcv_oos_paths=21,
-                cpcv_min_samples=res.cpcv_min_samples(),
-                tuning_window="2024-01-01..2026-10-01",
-                holdout_window="2026-10-02..2026-10-15",
+            "split_config": prov.SplitConfigV2.model_validate(
+                {
+                    "prewall_cutoff": DISCOVERY_WALL_ISO,
+                    "cpcv_n_folds": res.CPCV_N_FOLDS,
+                    "cpcv_n_test_folds": res.CPCV_N_TEST_FOLDS,
+                    "cpcv_oos_paths": 21,
+                    "cpcv_min_samples": res.cpcv_min_samples(),
+                    "tuning_window": "2024-01-01..2026-10-01",
+                    "holdout_window": "2026-10-02..2026-10-15",
+                }
             ).model_dump(mode="json"),
             "n_trials_cumulative": int(n_trials_cumulative),
             "window": "FIT",

@@ -1938,7 +1938,7 @@ def _evaluate_l1_gate1(
 
     if "events_replayed" in l1:
         raw_ev = l1["events_replayed"]
-        if not _is_strict_int(raw_ev) or int(raw_ev) < 0:
+        if not _is_strict_int(raw_ev) or int(raw_ev) < 1:
             return False, fills
 
     if "fill_rate" in l1:

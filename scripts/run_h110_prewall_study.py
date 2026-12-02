@@ -31,7 +31,7 @@ from datetime import UTC, date, datetime
 from datetime import time as dt_time
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -800,6 +800,8 @@ def _evaluate_real_l1_overlap_gate(
             long_g1
             and short_g1
             and both_observable
+            and int(a.get("events_replayed", 0)) > 0
+            and int(b.get("events_replayed", 0)) > 0
             and tot_s > 0
             and tot_f >= res.MIN_CPCV_SAMPLES
             and c_mean is not None
@@ -854,6 +856,7 @@ def _evaluate_leg_six_gates(
     l1_gate_info: Mapping[str, Any],
     n_trials_total: int,
     trial_returns: Sequence[np.ndarray] | None,
+    leg_direction: Literal["LONG", "SHORT", "COMBINED"] | None = None,
 ) -> dict[str, Any]:
     """Delegate all 6 statistical gates to canonical tier0_sota.research (zero gate relaxation)."""
     f1 = res.falsify_trade_returns(
@@ -864,21 +867,43 @@ def _evaluate_leg_six_gates(
     )
     hlz = float(res.hlz_t_hurdle(n_trials_total))
     g1_flag = isinstance(l1_gate_info, Mapping) and l1_gate_info.get("gate_1_passed") is True
-    g1_eval_ok, _ = res._evaluate_l1_gate1(l1_gate_info, min_l1_fills=res.MIN_CPCV_SAMPLES)
-    constituents = (
-        l1_gate_info.get("constituent_gate_1_passed") if isinstance(l1_gate_info, Mapping) else None
+    expected_side: Literal["BUY", "SELL"] | None = None
+    require_side = False
+    direction_valid = True
+    if leg_direction == "LONG":
+        expected_side = "BUY"
+        require_side = True
+    elif leg_direction == "SHORT":
+        expected_side = "SELL"
+        require_side = True
+    elif leg_direction not in (None, "COMBINED"):
+        direction_valid = False
+
+    g1_eval_ok, _ = res._evaluate_l1_gate1(
+        l1_gate_info,
+        min_l1_fills=res.MIN_CPCV_SAMPLES,
+        expected_side=expected_side,
+        require_side=require_side,
     )
-    constituents_ok = (
-        (
-            isinstance(constituents, Mapping)
-            and bool(constituents)
-            and all(v is True for v in constituents.values())
+    has_constituents = isinstance(l1_gate_info, Mapping) and (
+        "constituent_gate_1_passed" in l1_gate_info
+    )
+    require_constituents = bool(leg_direction == "COMBINED" or has_constituents)
+    if require_constituents:
+        constituents = (
+            l1_gate_info.get("constituent_gate_1_passed")
+            if isinstance(l1_gate_info, Mapping)
+            else None
         )
-        if "constituent_gate_1_passed"
-        in (l1_gate_info if isinstance(l1_gate_info, Mapping) else {})
-        else True
-    )
-    g1_ok = bool(g1_flag and g1_eval_ok and constituents_ok)
+        constituents_ok = bool(
+            isinstance(constituents, Mapping)
+            and set(constituents.keys()) == {"LONG", "SHORT"}
+            and constituents.get("LONG") is True
+            and constituents.get("SHORT") is True
+        )
+    else:
+        constituents_ok = True
+    g1_ok = bool(direction_valid and g1_flag and g1_eval_ok and constituents_ok)
     f1_gc = f1.get("gate_checks") or {}
     f2_gc = f2.get("gate_checks") or {}
     g2_ok = bool(f1_gc.get("2_return_positive") is True and f2_gc.get("2_return_positive") is True)
@@ -920,6 +945,71 @@ def _evaluate_leg_six_gates(
     }
 
 
+def _assert_catalog_bars_prewall_strict(catalog_dir: Path) -> None:
+    """Fail-closed PIT pre-wall check on BOTH ts_event and ts_init across all catalog bar files.
+
+    Normalizes supported integer-ns (Int64/UInt64) and Arrow timestamp (s/ms/us/ns, with or
+    without timezone) columns to UTC integer nanoseconds strictly BEFORE opening
+    ParquetDataCatalog, and rejects unsupported physical timestamp schemas or null timestamps.
+    """
+    bars_root = catalog_dir / "data" / "bars"
+    if not bars_root.is_dir():
+        raise FileNotFoundError(f"ParquetDataCatalog missing data/bars directory: {bars_root}")
+
+    pq_files = sorted(bars_root.rglob("*.parquet"))
+    if not pq_files:
+        raise ValueError(f"No bar Parquet files found in catalog: {catalog_dir}")
+
+    def _to_utc_ns_expr(col_name: str, dtype: pl.DataType, pq_path: Path) -> pl.Expr:
+        if dtype in (pl.Int64, pl.UInt64):
+            return pl.col(col_name)
+        if isinstance(dtype, pl.Datetime):
+            return pl.col(col_name).dt.epoch("ns")
+        raise ValueError(
+            f"Unsupported physical timestamp schema for {col_name} in {pq_path}: {dtype!r}"
+        )
+
+    total_rows = 0
+    for pq_path in pq_files:
+        lf = pl.scan_parquet(pq_path)
+        schema = lf.collect_schema()
+        missing = [c for c in ("ts_event", "ts_init") if c not in schema]
+        if missing:
+            raise ValueError(
+                f"Catalog Parquet {pq_path} missing required timestamp column(s): {missing}"
+            )
+        ev_expr = _to_utc_ns_expr("ts_event", schema["ts_event"], pq_path)
+        init_expr = _to_utc_ns_expr("ts_init", schema["ts_init"], pq_path)
+        stats = lf.select(
+            [
+                pl.len().alias("n_rows"),
+                pl.col("ts_event").is_null().sum().alias("ev_nulls"),
+                pl.col("ts_init").is_null().sum().alias("init_nulls"),
+                ev_expr.min().alias("ev_min"),
+                ev_expr.max().alias("ev_max"),
+                init_expr.min().alias("init_min"),
+                init_expr.max().alias("init_max"),
+            ]
+        ).collect()
+        n_rows = int(stats["n_rows"][0])
+        if n_rows == 0:
+            continue
+        total_rows += n_rows
+        if int(stats["ev_nulls"][0]) > 0 or int(stats["init_nulls"][0]) > 0:
+            raise ValueError(f"Null timestamp detected in catalog Parquet: {pq_path}")
+        ev_min = int(stats["ev_min"][0])
+        ev_max = int(stats["ev_max"][0])
+        init_min = int(stats["init_min"][0])
+        init_max = int(stats["init_max"][0])
+        if ev_min < 0 or init_min < 0:
+            raise ValueError(f"Negative timestamp detected in catalog Parquet: {pq_path}")
+        disc.assert_pre_wall_ns(ev_max)
+        disc.assert_pre_wall_ns(init_max)
+
+    if total_rows == 0:
+        raise ValueError(f"No matching bar Parquet rows found in catalog: {catalog_dir}")
+
+
 def _run_catalog_payoff_asymmetry_ab(
     catalog_dir: Path,
     *,
@@ -934,8 +1024,8 @@ def _run_catalog_payoff_asymmetry_ab(
             "arm_id": "H110_PAYOFF_AB_SKIPPED",
         }
 
-    # Fail-closed PIT pre-wall catalog check strictly BEFORE materializing bars or signals.
-    eng._assert_catalog_prewall(catalog_dir, [], enforce_prewall=True)
+    # Fail-closed PIT pre-wall catalog check on BOTH ts_event & ts_init strictly BEFORE opening.
+    _assert_catalog_bars_prewall_strict(catalog_dir)
 
     cat = ParquetDataCatalog(str(catalog_dir))
     insts = list(cat.instruments())
@@ -952,6 +1042,9 @@ def _run_catalog_payoff_asymmetry_ab(
         bars = list(cat.query_bars(identifiers=[bt_str]))
         if not bars:
             continue
+        for b in bars:
+            disc.assert_pre_wall_ns(int(b.ts_event))
+            disc.assert_pre_wall_ns(int(b.ts_init))
         rows_frames.append(
             pl.DataFrame(
                 {
@@ -1398,6 +1491,7 @@ def run_h110_study(
         l1_gate_info=l1_primary["LONG"],
         n_trials_total=n_trials_total,
         trial_returns=tuning_long_arrays,
+        leg_direction="LONG",
     )
     short_6g = _evaluate_leg_six_gates(
         returns_1x=ho_rets["SHORT"]["1x"],
@@ -1405,6 +1499,7 @@ def run_h110_study(
         l1_gate_info=l1_primary["SHORT"],
         n_trials_total=n_trials_total,
         trial_returns=tuning_short_arrays,
+        leg_direction="SHORT",
     )
     comb_6g = _evaluate_leg_six_gates(
         returns_1x=ho_rets["COMBINED"]["1x"],
@@ -1412,6 +1507,7 @@ def run_h110_study(
         l1_gate_info=l1_primary["COMBINED"],
         n_trials_total=n_trials_total,
         trial_returns=tuning_comb_arrays,
+        leg_direction="COMBINED",
     )
     cross_leg_promoted = bool(long_6g["promoted"] and short_6g["promoted"])
     verdict = {

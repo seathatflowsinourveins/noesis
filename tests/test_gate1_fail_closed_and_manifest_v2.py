@@ -1279,7 +1279,7 @@ def test_r2_p1_6_rejects_contradictory_gate_claims_against_study_thresholds() ->
     # 5) LONG 2x HAC t=0.5 below HLZ hurdle with gates.gate6=True & promotion_eligible=True
     m_hac = copy.deepcopy(valid_fit)
     m_hac["legs"]["primary"]["LONG"]["falsification_2x"]["hac_t"] = 0.5
-    _assert_all_reject(m_hac, check_schema=False)
+    _assert_all_reject(m_hac, check_schema=True)
 
     # 6) COMBINED gate1=True while SHORT gate1=False
     m_comb = copy.deepcopy(valid_fit)
@@ -1370,3 +1370,428 @@ def test_r2_p2_1_dagster_manifest_records_measured_risk_digest_on_mismatch(
     schema = prov.load_unified_sota_backtest_manifest_v2_schema()
     jsonschema.Draft202012Validator(schema).validate(doc)
     prov.validate_unified_sota_backtest_manifest_v2(doc, verify_manifest_sha256=True)
+
+
+def _assert_all_four_manifest_interfaces_reject(
+    doc: dict[str, Any],
+    validator: Any,
+    *,
+    check_resealed: bool = True,
+) -> None:
+    """Assert builder, direct Pydantic model, Draft 2020-12, and public verifier all reject."""
+    with pytest.raises((ValidationError, ValueError)):
+        prov.build_unified_sota_backtest_manifest_v2(doc)
+    with pytest.raises((ValidationError, ValueError)):
+        prov.UnifiedSotaBacktestManifestV2.model_validate(doc)
+    with pytest.raises(jsonschema.ValidationError):
+        validator.validate(doc)
+    with pytest.raises((ValidationError, ValueError)):
+        prov.validate_unified_sota_backtest_manifest_v2(doc, verify_manifest_sha256=False)
+    with pytest.raises((ValidationError, ValueError)):
+        prov.validate_unified_sota_backtest_manifest_v2(doc, verify_manifest_sha256=True)
+    if check_resealed:
+        resealed = copy.deepcopy(doc)
+        resealed["manifest_sha256"] = prov.compute_unified_manifest_v2_sha256(doc)
+        with pytest.raises((ValidationError, ValueError)):
+            prov.validate_unified_sota_backtest_manifest_v2(resealed, verify_manifest_sha256=True)
+
+
+def test_r3_p1_1_zero_events_replayed_rejected_everywhere() -> None:
+    """R3 P1-1: Positive fills with events_replayed=0 fail Gate 1, H110, and all 4 manifest APIs."""
+    zero_ev_l1 = {
+        "side": "BUY",
+        "passive_order_submitted": True,
+        "passive_fills": 16,
+        "passive_orders_submitted": 16,
+        "events_replayed": 0,
+        "fill_rate": 1.0,
+        "markout_observable": True,
+        "markout_bps": 2.0,
+        "gate_1_passed": True,
+    }
+    ok, fills = res._evaluate_l1_gate1(zero_ev_l1, min_l1_fills=16)
+    assert ok is False
+    assert fills == 16
+
+    long_ret = _strong_returns(171, 64)
+    rng = np.random.default_rng(172)
+    trials = [0.004 + 0.0025 * rng.standard_normal(64) for _ in range(8)]
+    trials[0] = long_ret.copy()
+    h110_res = h110_eval_leg_six_gates(
+        returns_1x=long_ret,
+        returns_2x=long_ret - 0.0004,
+        l1_gate_info=zero_ev_l1,
+        n_trials_total=8,
+        trial_returns=trials,
+        leg_direction="LONG",
+    )
+    assert h110_res["gates"]["gate_1_l1_queue_markout"] is False
+    assert h110_res["gates_passed_count"] == 5
+    assert h110_res["verdict"] == "DISCARD"
+
+    validator = jsonschema.Draft202012Validator(
+        prov.load_unified_sota_backtest_manifest_v2_schema()
+    )
+    valid_fit = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(window="FIT", synthetic=False)
+    )
+    mut = copy.deepcopy(valid_fit)
+    mut["legs"]["primary"]["LONG"]["l1"]["events_replayed"] = 0
+    _assert_all_four_manifest_interfaces_reject(mut, validator)
+
+
+def test_r3_p1_2_h110_combined_requires_complete_constituents_and_direction() -> None:
+    """R3 P1-2: H110 consumer enforces expected direction and complete {LONG, SHORT} keys."""
+    long_ret = _strong_returns(181, 64)
+    rng = np.random.default_rng(182)
+    trials = [0.004 + 0.0025 * rng.standard_normal(64) for _ in range(8)]
+    trials[0] = long_ret.copy()
+    base_buy = {
+        "side": "BUY",
+        "passive_order_submitted": True,
+        "passive_fills": 16,
+        "passive_orders_submitted": 16,
+        "events_replayed": 65,
+        "fill_rate": 1.0,
+        "markout_observable": True,
+        "markout_bps": 2.0,
+        "gate_1_passed": True,
+    }
+
+    # Incomplete or arbitrary constituent maps MUST fail even when leg_direction is omitted.
+    for bad_constituents in (
+        {"LONG": True},
+        {"SHORT": True},
+        {"other": True},
+        {"LONG": True, "SHORT": False},
+    ):
+        info = {**base_buy, "constituent_gate_1_passed": bad_constituents}
+        out = h110_eval_leg_six_gates(
+            returns_1x=long_ret,
+            returns_2x=long_ret - 0.0004,
+            l1_gate_info=info,
+            n_trials_total=8,
+            trial_returns=trials,
+        )
+        assert out["gates"]["gate_1_l1_queue_markout"] is False
+        assert out["verdict"] == "DISCARD"
+
+    # Explicit COMBINED with missing constituent_gate_1_passed MUST fail closed.
+    out_comb_missing = h110_eval_leg_six_gates(
+        returns_1x=long_ret,
+        returns_2x=long_ret - 0.0004,
+        l1_gate_info=base_buy,
+        n_trials_total=8,
+        trial_returns=trials,
+        leg_direction="COMBINED",
+    )
+    assert out_comb_missing["gates"]["gate_1_l1_queue_markout"] is False
+    assert out_comb_missing["verdict"] == "DISCARD"
+
+    # Explicit SHORT with BUY receipt MUST fail closed; explicit LONG with BUY passes Gate 1.
+    out_wrong_dir = h110_eval_leg_six_gates(
+        returns_1x=long_ret,
+        returns_2x=long_ret - 0.0004,
+        l1_gate_info=base_buy,
+        n_trials_total=8,
+        trial_returns=trials,
+        leg_direction="SHORT",
+    )
+    assert out_wrong_dir["gates"]["gate_1_l1_queue_markout"] is False
+    assert out_wrong_dir["verdict"] == "DISCARD"
+
+    out_long_ok = h110_eval_leg_six_gates(
+        returns_1x=long_ret,
+        returns_2x=long_ret - 0.0004,
+        l1_gate_info=base_buy,
+        n_trials_total=8,
+        trial_returns=trials,
+        leg_direction="LONG",
+    )
+    assert out_long_ok["gates"]["gate_1_l1_queue_markout"] is True
+
+    # Complete COMBINED with both LONG and SHORT True passes Gate 1.
+    comb_ok = {k: v for k, v in base_buy.items() if k != "side"} | {
+        "constituent_gate_1_passed": {"LONG": True, "SHORT": True}
+    }
+    out_comb_ok = h110_eval_leg_six_gates(
+        returns_1x=long_ret,
+        returns_2x=long_ret - 0.0004,
+        l1_gate_info=comb_ok,
+        n_trials_total=8,
+        trial_returns=trials,
+        leg_direction="COMBINED",
+    )
+    assert out_comb_ok["gates"]["gate_1_l1_queue_markout"] is True
+
+
+def test_r3_p1_3_catalog_precheck_blocks_postwall_ts_init_and_arrow_units(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 P1-3: Catalog precheck blocks post-wall ts_init, Arrow us/ms/s/ns, & bad schemas early."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+    import scripts.run_h110_prewall_study as h110
+    from scripts.run_sim_backtest_tearsheet_suite import populate_nautilus_parquet_catalog
+
+    cat = tmp_path / "catalog"
+    populate_nautilus_parquet_catalog(_build_prewall_bars_df("NVDA", 10), cat, clear_existing=True)
+    parq_path = next((cat / "data" / "bars").glob("*/*.parquet"))
+    base_table = pq.read_table(parq_path)
+    postwall_ns = _WALL_NS + 1  # 2026-10-16T00:00:00Z = 1792108800000000000
+
+    for label, unit, only_init in (
+        ("midnight_native", "int_ns", False),
+        ("postwall_availability", "int_ns", True),
+        ("midnight_arrow_ns", "ns", False),
+        ("midnight_arrow_us", "us", False),
+        ("midnight_arrow_ms", "ms", False),
+        ("midnight_arrow_s", "s", False),
+    ):
+        batch = base_table
+        for key in ("ts_event", "ts_init"):
+            col = base_table[key].to_pylist()
+            if key == "ts_init" or not only_init:
+                col[-1] = postwall_ns
+            arr = pa.array(col, type=base_table.schema.field(key).type)
+            if unit != "int_ns":
+                arr = pc.cast(pc.cast(arr, pa.int64()), pa.timestamp("ns", tz="UTC"))
+                arr = pc.cast(arr, pa.timestamp(unit, tz="UTC"), safe=False)
+            batch = batch.set_column(base_table.schema.get_field_index(key), key, arr)
+        pq.write_table(batch, parq_path)
+
+        opened = {"catalog": 0, "signals": 0}
+
+        def _make_forbidden_catalog(counts: dict[str, int], case_label: str) -> type:
+            class _ForbiddenCatalog:
+                def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                    counts["catalog"] += 1
+                    raise AssertionError(f"ParquetDataCatalog must not open for {case_label}")
+
+            return _ForbiddenCatalog
+
+        def _make_forbidden_signals(counts: dict[str, int], case_label: str) -> Any:
+            def _forbidden_signals(*_args: Any, **_kwargs: Any) -> Any:
+                counts["signals"] += 1
+                raise AssertionError(f"Signals must not be built for {case_label}")
+
+            return _forbidden_signals
+
+        monkeypatch.setattr(h110, "ParquetDataCatalog", _make_forbidden_catalog(opened, label))
+        monkeypatch.setattr(
+            h110, "build_causal_multi_session_signals", _make_forbidden_signals(opened, label)
+        )
+        with pytest.raises(disc.PreWallViolationError):
+            h110._run_catalog_payoff_asymmetry_ab(cat, tearsheet_path=None, dry_run=False)
+        assert opened == {"catalog": 0, "signals": 0}, f"Failed early block for {label}"
+
+    # Unsupported physical timestamp schema (Utf8) MUST also fail before opening ParquetDataCatalog.
+    bad_schema_table = base_table.set_column(
+        base_table.schema.get_field_index("ts_init"),
+        "ts_init",
+        pa.array([str(x) for x in base_table["ts_init"].to_pylist()], type=pa.string()),
+    )
+    pq.write_table(bad_schema_table, parq_path)
+    with pytest.raises(ValueError, match="Unsupported physical timestamp schema"):
+        h110._run_catalog_payoff_asymmetry_ab(cat, tearsheet_path=None, dry_run=False)
+
+
+def test_r3_p1_4_to_p1_10_and_p2_1_manifest_v2_adversarial_matrix() -> None:
+    """R3 P1-4..P1-10 & P2-1: Full adversarial parity across all 4 manifest v2 interfaces."""
+    validator = jsonschema.Draft202012Validator(
+        prov.load_unified_sota_backtest_manifest_v2_schema()
+    )
+    valid_fit = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(window="FIT", synthetic=False)
+    )
+    assert valid_fit["promotion_eligible"] is True
+
+    # Positive control passes all 4 interfaces + external digest checks.
+    prov.validate_unified_sota_backtest_manifest_v2(
+        valid_fit,
+        verify_manifest_sha256=True,
+        expected_dataset_digest=valid_fit["dataset_digest"],
+        expected_cost_table_sha256=valid_fit["cost_table_sha256"],
+        expected_prereg_sha256=valid_fit["prereg_sha256"],
+    )
+    with pytest.raises(ValueError, match="dataset_digest mismatch"):
+        prov.validate_unified_sota_backtest_manifest_v2(valid_fit, expected_dataset_digest="f" * 64)
+
+    # P1-4: Omitted required safety/version keys rejected by ALL 4 interfaces.
+    for key in ("live_execution_enabled", "schema_version", "post_wall_rows_accessed"):
+        mut = copy.deepcopy(valid_fit)
+        del mut[key]
+        _assert_all_four_manifest_interfaces_reject(mut, validator)
+
+    # P1-4: Wire-type bool/int cross-coercions rejected by ALL 4 interfaces even when resealed.
+    for dotted, bad_val in (
+        ("live_execution_enabled", 0),
+        ("post_wall_rows_accessed", False),
+        ("joint_spa.1x.spa_studentize", 1),
+        ("joint_spa.1x.spa_nested", 0),
+    ):
+        mut = copy.deepcopy(valid_fit)
+        cur: Any = mut
+        parts = dotted.split(".")
+        for part in parts[:-1]:
+            cur = cur[part]
+        cur[parts[-1]] = bad_val
+        _assert_all_four_manifest_interfaces_reject(mut, validator)
+
+    # P1-5: Window evidence, universe selection time, split bounds, and dataset_digest hex.
+    p1_5_cases: list[dict[str, Any]] = []
+    # FIT universe selected after FIT end
+    m = copy.deepcopy(valid_fit)
+    m["universe_selected_at_ns"] = valid_fit["holdout_end_ns"]
+    p1_5_cases.append(m)
+    # FIT max_input_ts_ns after declared fit_end_ns
+    m = copy.deepcopy(valid_fit)
+    m["fit_end_ns"] = valid_fit["fit_end_ns"] - 10
+    m["universe_selected_at_ns"] = valid_fit["fit_end_ns"] - 10
+    p1_5_cases.append(m)
+    # HOLDOUT claiming only FIT inputs with zero holdout rows
+    m = copy.deepcopy(valid_fit)
+    m["window"] = "HOLDOUT"
+    m["parent_manifest_sha256"] = valid_fit["manifest_sha256"]
+    m["run_seq"] = 2
+    m["holdout_rows_accessed"] = 0
+    p1_5_cases.append(m)
+    # Post-wall split_config.holdout_window
+    m = copy.deepcopy(valid_fit)
+    m["split_config"]["holdout_window"] = "2026-10-16..2026-10-30"
+    p1_5_cases.append(m)
+    # Contradictory CPCV split metadata
+    m = copy.deepcopy(valid_fit)
+    m["split_config"]["cpcv_min_samples"] = 1
+    m["split_config"]["cpcv_oos_paths"] = 1
+    p1_5_cases.append(m)
+    # Non-hex dataset_digest
+    m = copy.deepcopy(valid_fit)
+    m["dataset_digest"] = "this-is-no-digest"
+    p1_5_cases.append(m)
+    for case_doc in p1_5_cases:
+        _assert_all_four_manifest_interfaces_reject(case_doc, validator)
+
+    # P1-6: Failed study-level joint_spa at 1x or 2x blocks promotion on ALL 4 interfaces.
+    for cost_k in ("1x", "2x"):
+        m = copy.deepcopy(valid_fit)
+        for pkey in ("spa_p_lower", "spa_p_consistent", "spa_p_upper"):
+            m["joint_spa"][cost_k][pkey] = 1.0
+        _assert_all_four_manifest_interfaces_reject(m, validator)
+
+    # P1-7: Caller-lowered HLZ hurdle rejected on ALL 4 interfaces.
+    m = copy.deepcopy(valid_fit)
+    m["thresholds"]["hlz_t_hurdle"] = 0.01
+    m["legs"]["primary"]["LONG"]["falsification_2x"]["hlz_t_hurdle"] = 0.01
+    m["legs"]["primary"]["LONG"]["falsification_2x"]["hac_t"] = 0.02
+    _assert_all_four_manifest_interfaces_reject(m, validator)
+
+    # P1-8: Zero/collapsed 2x costs, under-scaled 2x, and sub-floor 1x/2x rejected on ALL 4 APIs.
+    m = copy.deepcopy(valid_fit)
+    m["legs"]["primary"]["LONG"]["falsification_2x"]["cost_bps_per_side"] = "0"
+    m["legs"]["primary"]["LONG"]["falsification_2x"]["cost_bps_round_trip"] = "0"
+    _assert_all_four_manifest_interfaces_reject(m, validator)
+
+    m_same_2x = copy.deepcopy(valid_fit)
+    m_same_2x["legs"]["primary"]["LONG"]["falsification_2x"]["cost_bps_per_side"] = "4.00"
+    m_same_2x["legs"]["primary"]["LONG"]["falsification_2x"]["cost_bps_round_trip"] = "8.00"
+    _assert_all_four_manifest_interfaces_reject(m_same_2x, validator)
+
+    m_tiny_both = copy.deepcopy(valid_fit)
+    m_tiny_both["legs"]["primary"]["LONG"]["falsification_1x"]["cost_bps_per_side"] = "0.01"
+    m_tiny_both["legs"]["primary"]["LONG"]["falsification_1x"]["cost_bps_round_trip"] = "0.02"
+    m_tiny_both["legs"]["primary"]["LONG"]["falsification_2x"]["cost_bps_per_side"] = "0.02"
+    m_tiny_both["legs"]["primary"]["LONG"]["falsification_2x"]["cost_bps_round_trip"] = "0.04"
+    _assert_all_four_manifest_interfaces_reject(m_tiny_both, validator)
+
+    m_tca_bad = copy.deepcopy(valid_fit)
+    m_tca_bad["legs"]["primary"]["LONG"]["falsification_1x"]["cost_bps_per_side"] = "6.87"
+    m_tca_bad["legs"]["primary"]["LONG"]["falsification_1x"]["cost_bps_round_trip"] = "13.74"
+    m_tca_bad["legs"]["primary"]["LONG"]["falsification_2x"]["cost_bps_per_side"] = "8.00"
+    m_tca_bad["legs"]["primary"]["LONG"]["falsification_2x"]["cost_bps_round_trip"] = "16.00"
+    _assert_all_four_manifest_interfaces_reject(m_tca_bad, validator)
+
+    # Positive control: calibrated TCA 1x (6.87/13.74) & 2x (13.74/27.48) passes ALL 4 interfaces.
+    m_tca_ok = copy.deepcopy(valid_fit)
+    m_tca_ok["legs"]["primary"]["LONG"]["falsification_1x"]["cost_bps_per_side"] = "6.87"
+    m_tca_ok["legs"]["primary"]["LONG"]["falsification_1x"]["cost_bps_round_trip"] = "13.74"
+    m_tca_ok["legs"]["primary"]["LONG"]["falsification_2x"]["cost_bps_per_side"] = "13.74"
+    m_tca_ok["legs"]["primary"]["LONG"]["falsification_2x"]["cost_bps_round_trip"] = "27.48"
+    sealed_tca = prov.build_unified_sota_backtest_manifest_v2(m_tca_ok)
+    prov.UnifiedSotaBacktestManifestV2.model_validate(sealed_tca)
+    validator.validate(sealed_tca)
+    prov.validate_unified_sota_backtest_manifest_v2(sealed_tca, verify_manifest_sha256=True)
+
+    # P1-1 / P1-4 / P1-7 extra guards: submitted-with-zero-events, promoted n_trials=0, bool CPCV.
+    m_sub_zero = copy.deepcopy(valid_fit)
+    m_sub_zero["legs"]["primary"]["LONG"]["l1"]["passive_fills"] = 0
+    m_sub_zero["legs"]["primary"]["LONG"]["l1"]["fill_rate"] = 0.0
+    m_sub_zero["legs"]["primary"]["LONG"]["l1"]["events_replayed"] = 0
+    m_sub_zero["legs"]["primary"]["LONG"]["gate1_wrapper"]["passed"] = False
+    m_sub_zero["legs"]["primary"]["LONG"]["gate1_wrapper"]["passive_fills"] = 0
+    m_sub_zero["legs"]["primary"]["LONG"]["gates"]["gate1"] = False
+    m_sub_zero["legs"]["primary"]["LONG"]["gates"]["all_passed"] = False
+    m_sub_zero["legs"]["primary"]["LONG"]["promotion_eligible"] = False
+    m_sub_zero["promotion_eligible"] = False
+    _assert_all_four_manifest_interfaces_reject(m_sub_zero, validator)
+
+    m_zero_trials = copy.deepcopy(valid_fit)
+    m_zero_trials["n_trials_cumulative"] = 0
+    _assert_all_four_manifest_interfaces_reject(m_zero_trials, validator)
+
+    bad_cpcv = copy.deepcopy(valid_fit["legs"]["primary"]["LONG"]["cpcv"])
+    bad_cpcv["n_groups"] = True
+    with pytest.raises((ValidationError, ValueError)):
+        prov.CpcvSpecV2.model_validate(bad_cpcv)
+
+    # P1-9: Zero observed CPCV samples & zero/incomplete causal coverage rejected on ALL 4 APIs.
+    m = copy.deepcopy(valid_fit)
+    m["legs"]["primary"]["LONG"]["cpcv"]["min_test_samples_observed"] = 0
+    _assert_all_four_manifest_interfaces_reject(m, validator)
+
+    for bad_checked in (0, 10):
+        m = copy.deepcopy(valid_fit)
+        m["legs"]["primary"]["LONG"]["causality_counts"]["bar_close"]["checked"] = bad_checked
+        _assert_all_four_manifest_interfaces_reject(m, validator)
+
+    # P1-10: Sole failing leg, hac_t, min_trl, & strict_study_floor rejected on ALL 4 APIs.
+    m_fail_leg = copy.deepcopy(valid_fit)
+    m_fail_leg["legs"]["primary"]["SHORT"]["falsification_2x"]["dsr"] = 0.0
+    m_fail_leg["legs"]["primary"]["SHORT"]["gates"]["gate4"] = False
+    m_fail_leg["legs"]["primary"]["SHORT"]["gates"]["all_passed"] = False
+    m_fail_leg["legs"]["primary"]["SHORT"]["promotion_eligible"] = False
+    _assert_all_four_manifest_interfaces_reject(m_fail_leg, validator)
+
+    for leg_name in ("LONG", "SHORT", "COMBINED"):
+        for cost_k in ("1x", "2x"):
+            for fld, bad_val in (("hac_t", 0.5), ("min_trl", 1000.0)):
+                m = copy.deepcopy(valid_fit)
+                m["legs"]["primary"][leg_name][f"falsification_{cost_k}"][fld] = bad_val
+                _assert_all_four_manifest_interfaces_reject(m, validator)
+
+    m_floor = copy.deepcopy(valid_fit)
+    m_floor["thresholds"]["gate1_markout_floor_bps"] = 3.0
+    m_floor["legs"]["primary"]["LONG"]["l1"]["markout_bps"] = 2.0
+    _assert_all_four_manifest_interfaces_reject(m_floor, validator)
+
+    # P2-1: Non-finite in-memory extensions (NaN, +Inf, -Inf) rejected by ALL 4 interfaces.
+    for bad_num in (math.nan, math.inf, -math.inf):
+        m_eec = copy.deepcopy(valid_fit)
+        m_eec["legs"]["primary"]["LONG"]["early_entry_control"] = {"score": bad_num}
+        _assert_all_four_manifest_interfaces_reject(m_eec, validator, check_resealed=False)
+        m_nv2 = copy.deepcopy(valid_fit)
+        m_nv2["nautilus_v2"] = {"nested": [bad_num]}
+        _assert_all_four_manifest_interfaces_reject(m_nv2, validator, check_resealed=False)
+        m_reg = copy.deepcopy(valid_fit)
+        m_reg["legs"]["primary"]["LONG"]["stress_regimes"]["regimes"] = {"vix": bad_num}
+        _assert_all_four_manifest_interfaces_reject(m_reg, validator, check_resealed=False)
+
+    # Positive control: valid null inside optional extension seals cleanly & stale seal fails.
+    m_null_ext = copy.deepcopy(valid_fit)
+    m_null_ext["nautilus_v2"] = {"unsealed": None}
+    with pytest.raises(ValueError, match="manifest_sha256 mismatch"):
+        prov.validate_unified_sota_backtest_manifest_v2(m_null_ext, verify_manifest_sha256=True)
+    sealed_ext = prov.build_unified_sota_backtest_manifest_v2(m_null_ext)
+    validator.validate(sealed_ext)
+    prov.validate_unified_sota_backtest_manifest_v2(sealed_ext, verify_manifest_sha256=True)

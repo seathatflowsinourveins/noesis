@@ -24,6 +24,7 @@ from decimal import Decimal, InvalidOperation
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
+from statistics import NormalDist
 from typing import Annotated, Any, Final, Literal
 
 import duckdb
@@ -60,6 +61,9 @@ UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA_PATH: Final[Path] = (
 PREWALL_WALL_UTC_NS: Final[int] = 1_792_108_799_999_999_999
 PREWALL_FIT_MAX_UTC_NS: Final[int] = 1_790_899_199_999_999_999
 PREWALL_MAX_DATE: Final[date] = date(2026, 10, 15)
+PREWALL_FIT_MAX_DATE: Final[date] = date(2026, 10, 1)
+_CANONICAL_HLZ_FLOOR_K1: Final[float] = float(NormalDist().inv_cdf(1.0 - 0.00135))
+_MIN_PINNED_1X_COST_BPS_PER_SIDE: Final[Decimal] = Decimal("4.0")
 _RISK_MAX_STOP_LOSS_PCT: Final[Decimal] = Decimal("0.0200")
 _RISK_DAILY_DRAWDOWN_BREAKER_PCT: Final[Decimal] = Decimal("0.0150")
 _RISK_MIN_EXIT_RATE_RESERVE_FRACTION: Final[Decimal] = Decimal("0.10")
@@ -72,6 +76,7 @@ _SHA1_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _DECIMAL_STR_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATE_RANGE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})$")
 _DEFAULT_ENGINE_PACKAGES: Final[tuple[str, ...]] = (
     "nautilus_trader",
     "hftbacktest",
@@ -1195,6 +1200,62 @@ def _require_prewall_iso_date_strict(value: Any, *, field_name: str) -> str:
     return res
 
 
+def _canonical_hlz_t_hurdle(n_trials_cumulative: int) -> float:
+    """Canonical project HLZ one-sided Bonferroni normal critical value for cumulative trials."""
+    return float(NormalDist().inv_cdf(1.0 - 0.00135 / max(1, int(n_trials_cumulative))))
+
+
+def _utc_day_start_ns(day: date) -> int:
+    return int(datetime(day.year, day.month, day.day, 0, 0, 0, tzinfo=UTC).timestamp()) * (
+        1_000_000_000
+    )
+
+
+def _utc_day_end_ns(day: date) -> int:
+    return (
+        int(datetime(day.year, day.month, day.day, 23, 59, 59, tzinfo=UTC).timestamp())
+        * 1_000_000_000
+        + 999_999_999
+    )
+
+
+def _parse_iso_date_range(
+    value: Any, *, field_name: str, max_end_date: date
+) -> tuple[date, date] | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a YYYY-MM-DD..YYYY-MM-DD string, got {value!r}")
+    match = _ISO_DATE_RANGE_RE.fullmatch(value)
+    if match is None:
+        raise ValueError(f"{field_name} must match YYYY-MM-DD..YYYY-MM-DD, got {value!r}")
+    start_d = date.fromisoformat(match.group(1))
+    end_d = date.fromisoformat(match.group(2))
+    if start_d > end_d:
+        raise ValueError(f"{field_name} start ({start_d}) exceeds end ({end_d})")
+    if end_d > max_end_date:
+        raise ValueError(
+            f"{field_name} end ({end_d.isoformat()}) exceeds allowed cutoff "
+            f"({max_end_date.isoformat()})"
+        )
+    return start_d, end_d
+
+
+def _require_exact_bool(value: Any, *, expected: bool, path: str) -> None:
+    if type(value) is not bool or value is not expected:
+        raise ValueError(f"Expected exact boolean {expected!r} at {path}, got {value!r}")
+
+
+def _require_exact_int(value: Any, *, expected: int, path: str) -> None:
+    if type(value) is not int or value != expected:
+        raise ValueError(f"Expected exact integer {expected!r} at {path}, got {value!r}")
+
+
+def _require_exact_str(value: Any, *, expected: str, path: str) -> None:
+    if type(value) is not str or value != expected:
+        raise ValueError(f"Expected exact string {expected!r} at {path}, got {value!r}")
+
+
 def _assert_finite_wire_tree(obj: Any, *, path: str = "$") -> None:
     """Recursively reject non-finite in-memory floats (`NaN`, `±Inf`) across any wire tree."""
     if isinstance(obj, bool) or obj is None or isinstance(obj, (str, int)):
@@ -1406,7 +1467,7 @@ def _require_keys_present(obj: Any, keys: Sequence[str], *, path: str) -> None:
 def _assert_strict_wire_manifest_v2(
     payload: Mapping[str, Any], *, require_manifest_sha256: bool = True
 ) -> None:
-    """Enforce Draft 2020-12 key presence and finite wire types on raw uncoerced payload."""
+    """Enforce Draft 2020-12 key presence, exact scalar types, and finite wire trees."""
     if not isinstance(payload, Mapping):
         raise ValueError(f"Expected mapping for manifest v2, got {type(payload).__name__}")
     _assert_finite_wire_tree(payload)
@@ -1416,17 +1477,44 @@ def _assert_strict_wire_manifest_v2(
         else _MANIFEST_V2_REQUIRED_TOP_KEYS
     )
     _require_keys_present(payload, top_keys, path="$")
-    _require_keys_present(
-        payload["split_config"], _SPLIT_CONFIG_V2_REQUIRED_KEYS, path="$.split_config"
+    _require_exact_str(
+        payload["schema_version"],
+        expected=UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA,
+        path="$.schema_version",
+    )
+    _require_exact_bool(
+        payload["live_execution_enabled"],
+        expected=False,
+        path="$.live_execution_enabled",
+    )
+    _require_exact_int(
+        payload["post_wall_rows_accessed"],
+        expected=0,
+        path="$.post_wall_rows_accessed",
+    )
+    split_cfg = payload["split_config"]
+    _require_keys_present(split_cfg, _SPLIT_CONFIG_V2_REQUIRED_KEYS, path="$.split_config")
+    _require_exact_int(split_cfg["cpcv_n_folds"], expected=8, path="$.split_config.cpcv_n_folds")
+    _require_exact_int(
+        split_cfg["cpcv_n_test_folds"], expected=3, path="$.split_config.cpcv_n_test_folds"
+    )
+    _require_exact_int(
+        split_cfg["cpcv_oos_paths"], expected=21, path="$.split_config.cpcv_oos_paths"
+    )
+    _require_exact_int(
+        split_cfg["cpcv_min_samples"], expected=48, path="$.split_config.cpcv_min_samples"
     )
     _require_keys_present(payload["thresholds"], _THRESHOLDS_V2_REQUIRED_KEYS, path="$.thresholds")
     _require_keys_present(payload["joint_spa"], ("1x", "2x"), path="$.joint_spa")
     for cost_k in ("1x", "2x"):
-        _require_keys_present(
-            payload["joint_spa"][cost_k],
-            _JOINT_SPA_BLOCK_REQUIRED_KEYS,
-            path=f"$.joint_spa.{cost_k}",
-        )
+        jblock = payload["joint_spa"][cost_k]
+        jpath = f"$.joint_spa.{cost_k}"
+        _require_keys_present(jblock, _JOINT_SPA_BLOCK_REQUIRED_KEYS, path=jpath)
+        _require_exact_bool(jblock["spa_studentize"], expected=True, path=f"{jpath}.spa_studentize")
+        _require_exact_bool(jblock["spa_nested"], expected=False, path=f"{jpath}.spa_nested")
+        _require_exact_int(jblock["spa_block_size"], expected=2, path=f"{jpath}.spa_block_size")
+        _require_exact_int(jblock["spa_reps"], expected=300, path=f"{jpath}.spa_reps")
+        _require_exact_int(jblock["spa_seed"], expected=42, path=f"{jpath}.spa_seed")
     legs_obj = payload["legs"]
     if not isinstance(legs_obj, Mapping):
         raise ValueError("$.legs must be a JSON object")
@@ -1439,13 +1527,39 @@ def _assert_strict_wire_manifest_v2(
             _require_keys_present(
                 leg["gate1_wrapper"], _GATE1_WRAPPER_REQUIRED_KEYS, path=f"{lpath}.gate1_wrapper"
             )
-            _require_keys_present(leg["cpcv"], _CPCV_REQUIRED_KEYS, path=f"{lpath}.cpcv")
-            _require_keys_present(
-                leg["falsification_1x"], _FALS_COST_REQUIRED_KEYS, path=f"{lpath}.falsification_1x"
+            cpcv_blk = leg["cpcv"]
+            _require_keys_present(cpcv_blk, _CPCV_REQUIRED_KEYS, path=f"{lpath}.cpcv")
+            _require_exact_int(cpcv_blk["n_groups"], expected=8, path=f"{lpath}.cpcv.n_groups")
+            _require_exact_int(
+                cpcv_blk["n_test_groups"], expected=3, path=f"{lpath}.cpcv.n_test_groups"
             )
-            _require_keys_present(
-                leg["falsification_2x"], _FALS_COST_REQUIRED_KEYS, path=f"{lpath}.falsification_2x"
+            _require_exact_int(
+                cpcv_blk["n_oos_paths"], expected=21, path=f"{lpath}.cpcv.n_oos_paths"
             )
+            _require_exact_int(
+                cpcv_blk["purge_observations"], expected=2, path=f"{lpath}.cpcv.purge_observations"
+            )
+            _require_exact_int(
+                cpcv_blk["embargo_observations"],
+                expected=2,
+                path=f"{lpath}.cpcv.embargo_observations",
+            )
+            _require_exact_int(
+                cpcv_blk["cpcv_min_samples"], expected=48, path=f"{lpath}.cpcv.cpcv_min_samples"
+            )
+            for fkey in ("falsification_1x", "falsification_2x"):
+                fblk = leg[fkey]
+                fpath = f"{lpath}.{fkey}"
+                _require_keys_present(fblk, _FALS_COST_REQUIRED_KEYS, path=fpath)
+                _require_exact_int(
+                    fblk["spa_block_size"], expected=2, path=f"{fpath}.spa_block_size"
+                )
+                _require_exact_int(fblk["spa_reps"], expected=300, path=f"{fpath}.spa_reps")
+                _require_exact_int(fblk["spa_seed"], expected=42, path=f"{fpath}.spa_seed")
+                if fblk["borrow_cost_bps"] is not None:
+                    raise ValueError(
+                        f"Expected null at {fpath}.borrow_cost_bps, got {fblk['borrow_cost_bps']!r}"
+                    )
             _require_keys_present(
                 leg["risk_invariants"], _RISK_INV_REQUIRED_KEYS, path=f"{lpath}.risk_invariants"
             )
@@ -1468,18 +1582,56 @@ class SplitConfigV2(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     prewall_cutoff: str
-    cpcv_n_folds: Annotated[StrictInt, Field(ge=2)]
-    cpcv_n_test_folds: Annotated[StrictInt, Field(ge=1)]
-    cpcv_oos_paths: Annotated[StrictInt, Field(ge=1)]
-    cpcv_min_samples: Annotated[StrictInt, Field(ge=1)]
+    cpcv_n_folds: Literal[8]
+    cpcv_n_test_folds: Literal[3]
+    cpcv_oos_paths: Literal[21]
+    cpcv_min_samples: Literal[48]
     tuning_window: str | None = None
     holdout_window: str | None = None
-    purge_gap_trading_days: StrictInt | None = None
+    purge_gap_trading_days: NonNegInt | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _val_raw_split_ints(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            for fld, expected in (
+                ("cpcv_n_folds", 8),
+                ("cpcv_n_test_folds", 3),
+                ("cpcv_oos_paths", 21),
+                ("cpcv_min_samples", 48),
+            ):
+                if fld in data:
+                    _require_exact_int(data[fld], expected=expected, path=f"$.split_config.{fld}")
+        return data
 
     @field_validator("prewall_cutoff", mode="before")
     @classmethod
     def _val_prewall_cutoff(cls, v: Any) -> str:
         return _require_prewall_iso_date_strict(v, field_name="split_config.prewall_cutoff")
+
+    @model_validator(mode="after")
+    def _validate_split_windows(self) -> SplitConfigV2:
+        cutoff_date = date.fromisoformat(self.prewall_cutoff)
+        tuning_bounds = _parse_iso_date_range(
+            self.tuning_window,
+            field_name="split_config.tuning_window",
+            max_end_date=min(PREWALL_FIT_MAX_DATE, cutoff_date),
+        )
+        holdout_bounds = _parse_iso_date_range(
+            self.holdout_window,
+            field_name="split_config.holdout_window",
+            max_end_date=min(PREWALL_MAX_DATE, cutoff_date),
+        )
+        if (
+            tuning_bounds is not None
+            and holdout_bounds is not None
+            and tuning_bounds[1] >= holdout_bounds[0]
+        ):
+            raise ValueError(
+                f"split_config.tuning_window end ({tuning_bounds[1].isoformat()}) must precede "
+                f"holdout_window start ({holdout_bounds[0].isoformat()})"
+            )
+        return self
 
 
 class OfflineAttestationV2(BaseModel):
@@ -1541,7 +1693,9 @@ class ManifestV2Thresholds(BaseModel):
     @field_validator("hlz_t_hurdle", mode="before")
     @classmethod
     def _val_hlz(cls, v: Any) -> float:
-        return _require_finite_float_strict(v, field_name="hlz_t_hurdle", gt=0.0)
+        return _require_finite_float_strict(
+            v, field_name="hlz_t_hurdle", ge=_CANONICAL_HLZ_FLOOR_K1 - 1e-5
+        )
 
     @field_validator("max_stop_loss_pct", "max_session_drawdown_pct", mode="before")
     @classmethod
@@ -1590,6 +1744,23 @@ class JointSpaBlockV2(BaseModel):
     spa_studentize: Literal[True] = True
     spa_nested: Literal[False] = False
 
+    @model_validator(mode="before")
+    @classmethod
+    def _val_raw_joint_spa_literals(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            if "spa_studentize" in data:
+                _require_exact_bool(
+                    data["spa_studentize"], expected=True, path="$.joint_spa.spa_studentize"
+                )
+            if "spa_nested" in data:
+                _require_exact_bool(
+                    data["spa_nested"], expected=False, path="$.joint_spa.spa_nested"
+                )
+            for fld, expected in (("spa_block_size", 2), ("spa_reps", 300), ("spa_seed", 42)):
+                if fld in data:
+                    _require_exact_int(data[fld], expected=expected, path=f"$.joint_spa.{fld}")
+        return data
+
     @field_validator("spa_p_lower", "spa_p_consistent", "spa_p_upper", mode="before")
     @classmethod
     def _val_pvals(cls, v: Any) -> float | None:
@@ -1625,6 +1796,15 @@ class CausalityCounterV2(BaseModel):
     checked: NonNegInt
     violations: NonNegInt
 
+    @model_validator(mode="after")
+    def _validate_counter_bounds(self) -> CausalityCounterV2:
+        if self.violations > self.checked:
+            raise ValueError(
+                f"causality counter violations ({self.violations}) cannot exceed "
+                f"checked ({self.checked})"
+            )
+        return self
+
 
 class CausalityCountsV2(BaseModel):
     """Required PIT causality counters across bar close, FINRA T-1, and SEC acceptance."""
@@ -1641,6 +1821,24 @@ class CausalityCountsV2(BaseModel):
             int(self.bar_close.violations)
             + int(self.finra_t1_lag.violations)
             + int(self.sec_acceptance.violations)
+        )
+
+    @property
+    def has_complete_coverage(self) -> bool:
+        return bool(
+            self.bar_close.eligible >= 1
+            and self.bar_close.checked >= self.bar_close.eligible
+            and self.bar_close.violations == 0
+            and (
+                self.finra_t1_lag.eligible == 0
+                or self.finra_t1_lag.checked >= self.finra_t1_lag.eligible
+            )
+            and self.finra_t1_lag.violations == 0
+            and (
+                self.sec_acceptance.eligible == 0
+                or self.sec_acceptance.checked >= self.sec_acceptance.eligible
+            )
+            and self.sec_acceptance.violations == 0
         )
 
 
@@ -1690,6 +1888,25 @@ class L1QueueMarkoutV2(BaseModel):
     def _val_markout(cls, v: Any) -> float | None:
         return _require_finite_float(v, field_name="markout_bps", allow_none=True)
 
+    @model_validator(mode="after")
+    def _validate_l1_consistency(self) -> L1QueueMarkoutV2:
+        if self.passive_order_submitted is True and self.events_replayed < 1:
+            raise ValueError(
+                "L1 receipt cannot report passive_order_submitted=True with events_replayed == 0"
+            )
+        if self.passive_fills > 0:
+            if self.events_replayed < 1:
+                raise ValueError(
+                    "L1 receipt cannot report passive_fills > 0 with events_replayed == 0"
+                )
+            if self.passive_order_submitted is not True:
+                raise ValueError(
+                    "L1 receipt cannot report passive_fills > 0 with passive_order_submitted=False"
+                )
+            if self.fill_rate <= 0.0:
+                raise ValueError("L1 receipt cannot report passive_fills > 0 with fill_rate <= 0")
+        return self
+
 
 class CpcvSpecV2(BaseModel):
     """Canonical skfolio 8/3 CPCV (21 OOS paths, 48-sample total_input_trades floor) metadata."""
@@ -1711,6 +1928,22 @@ class CpcvSpecV2(BaseModel):
     cpcv_min_samples_scope: Literal["total_input_trades"] = "total_input_trades"
     observed_splits: NonNegInt
     observed_oos_paths: NonNegInt
+
+    @model_validator(mode="before")
+    @classmethod
+    def _val_raw_cpcv_literals(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            for fld, expected in (
+                ("n_groups", 8),
+                ("n_test_groups", 3),
+                ("n_oos_paths", 21),
+                ("purge_observations", 2),
+                ("embargo_observations", 2),
+                ("cpcv_min_samples", 48),
+            ):
+                if fld in data:
+                    _require_exact_int(data[fld], expected=expected, path=f"$.cpcv.{fld}")
+        return data
 
 
 class FalsificationCostBlockV2(BaseModel):
@@ -1772,10 +2005,28 @@ class FalsificationCostBlockV2(BaseModel):
     def _val_pbo(cls, v: Any) -> float | None:
         return _require_finite_float(v, field_name="pbo", allow_none=True, ge=0.0, le=1.0)
 
-    @field_validator("dsr_trial_variance", "hlz_t_hurdle", mode="before")
+    @model_validator(mode="before")
+    @classmethod
+    def _val_raw_fals_literals(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            for fld, expected in (("spa_block_size", 2), ("spa_reps", 300), ("spa_seed", 42)):
+                if fld in data:
+                    _require_exact_int(data[fld], expected=expected, path=f"$.falsification.{fld}")
+            if "borrow_cost_bps" in data and data["borrow_cost_bps"] is not None:
+                raise ValueError(f"Expected null borrow_cost_bps, got {data['borrow_cost_bps']!r}")
+        return data
+
+    @field_validator("dsr_trial_variance", mode="before")
     @classmethod
     def _val_pos_float(cls, v: Any) -> float:
-        return _require_finite_float_strict(v, field_name="positive_float", gt=0.0)
+        return _require_finite_float_strict(v, field_name="dsr_trial_variance", gt=0.0)
+
+    @field_validator("hlz_t_hurdle", mode="before")
+    @classmethod
+    def _val_hlz_hurdle(cls, v: Any) -> float:
+        return _require_finite_float_strict(
+            v, field_name="hlz_t_hurdle", ge=_CANONICAL_HLZ_FLOOR_K1 - 1e-5
+        )
 
     @field_validator("sr_trials_std", mode="before")
     @classmethod
@@ -1796,9 +2047,10 @@ class FalsificationCostBlockV2(BaseModel):
     def _validate_costs(self) -> FalsificationCostBlockV2:
         per_side = Decimal(self.cost_bps_per_side)
         round_trip = Decimal(self.cost_bps_round_trip)
-        if per_side < Decimal("0") or round_trip < per_side:
+        if per_side <= Decimal("0") or round_trip != Decimal("2") * per_side:
             raise ValueError(
-                f"Invalid cost_bps bounds: per_side={per_side}, round_trip={round_trip}"
+                f"Invalid cost_bps bounds: require per_side > 0 and round_trip == 2*per_side, "
+                f"got per_side={per_side}, round_trip={round_trip}"
             )
         return self
 
@@ -1884,6 +2136,13 @@ class StressRegimesV2(BaseModel):
     baml_hy_oas_vintage: str | None = None
     regimes: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _val_finite_regimes(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            _assert_finite_wire_tree(data, path="$.stress_regimes")
+        return data
+
 
 class EmpiricalBayesCalibrationV2(BaseModel):
     """Empirical-Bayes scarcity shrinkage calibration metadata (ADR-0041)."""
@@ -1950,6 +2209,13 @@ class LegEvaluationV2(BaseModel):
     shadow: MapieShadowBlockV2
     promotion_eligible: StrictBool
 
+    @model_validator(mode="before")
+    @classmethod
+    def _val_finite_leg(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            _assert_finite_wire_tree(data, path="$.leg")
+        return data
+
     @field_validator("source_sha256", "params_sha256", mode="before")
     @classmethod
     def _val_hashes(cls, v: Any) -> str:
@@ -1959,10 +2225,34 @@ class LegEvaluationV2(BaseModel):
     def _validate_leg_invariants(self) -> LegEvaluationV2:
         if any(not isinstance(tf, str) or not tf for tf in self.timeframes):
             raise ValueError("timeframes must contain non-empty strings")
+        c1_side = Decimal(self.falsification_1x.cost_bps_per_side)
+        c2_side = Decimal(self.falsification_2x.cost_bps_per_side)
+        c1_rt = Decimal(self.falsification_1x.cost_bps_round_trip)
+        c2_rt = Decimal(self.falsification_2x.cost_bps_round_trip)
+        if c1_side < _MIN_PINNED_1X_COST_BPS_PER_SIDE:
+            raise ValueError(
+                f"Fail-closed 1x cost invariant: falsification_1x.cost_bps_per_side "
+                f"({c1_side} bps) must be >= pinned cost floor "
+                f"({_MIN_PINNED_1X_COST_BPS_PER_SIDE} bps)"
+            )
+        if c2_side < Decimal("2") * c1_side or c2_rt < Decimal("2") * c1_rt:
+            raise ValueError(
+                f"Fail-closed 2x cost invariant: falsification_2x costs "
+                f"({c2_side}/{c2_rt} bps) must be >= 2x falsification_1x costs "
+                f"({c1_side}/{c1_rt} bps)"
+            )
+        if self.falsification_1x.cost_table_source != self.falsification_2x.cost_table_source:
+            raise ValueError(
+                "Fail-closed cost table invariant: falsification_1x.cost_table_source "
+                f"({self.falsification_1x.cost_table_source!r}) != "
+                f"falsification_2x.cost_table_source "
+                f"({self.falsification_2x.cost_table_source!r})"
+            )
         l1_valid = bool(
             self.l1 is not None
             and self.l1.passive_order_submitted is True
             and self.l1.passive_fills > 0
+            and self.l1.events_replayed >= 1
             and self.l1.passive_fills >= self.gate1_wrapper.min_l1_fills
             and self.l1.fill_rate > 0.0
             and self.l1.markout_bps is not None
@@ -1983,12 +2273,21 @@ class LegEvaluationV2(BaseModel):
             )
         if self.gates.gate1 is not self.gate1_wrapper.passed:
             raise ValueError("gates.gate1 must match gate1_wrapper.passed")
+        if self.gates.gate3 and self.cpcv.min_test_samples_observed < 1:
+            raise ValueError(
+                "Fail-closed CPCV invariant: gates.gate3=True requires "
+                "cpcv.min_test_samples_observed >= 1"
+            )
         if self.shadow.harmful_shift_detected and self.promotion_eligible:
             raise ValueError(
                 "Fail-closed shadow invariant: harmful_shift_detected=True blocks promotion"
             )
         if self.causality_counts.total_violations > 0 and self.promotion_eligible:
             raise ValueError("Fail-closed PIT invariant: causality violations > 0 blocks promotion")
+        if self.promotion_eligible and not self.causality_counts.has_complete_coverage:
+            raise ValueError(
+                "Fail-closed PIT invariant: incomplete causal check coverage blocks promotion"
+            )
         if not self.gates.all_passed and self.promotion_eligible:
             raise ValueError("Fail-closed 6-gate invariant: all_passed=False blocks promotion")
         return self
@@ -2018,15 +2317,13 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    schema_version: Literal["tier0.unified-sota-backtest-manifest.v2"] = (
-        UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA
-    )
+    schema_version: Literal["tier0.unified-sota-backtest-manifest.v2"]
     # All 9 BacktestRunManifestV1 provenance field names reused verbatim (zero aliases):
     study_id: str = Field(min_length=1)
     git_commit: str
     risk_kernel_sha256: str
     prereg_sha256: str | None = None
-    dataset_digest: str = Field(min_length=16)
+    dataset_digest: str = Field(min_length=64, max_length=64)
     catalog_snapshot_sha256: str | None = None
     cost_table_sha256: str
     split_config: SplitConfigV2
@@ -2051,8 +2348,8 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
     max_label_end_ns: NonNegInt
     mtf_asof_lag_ns: NonNegInt
     holdout_rows_accessed: NonNegInt
-    post_wall_rows_accessed: Literal[0] = 0
-    live_execution_enabled: Literal[False] = False
+    post_wall_rows_accessed: Literal[0]
+    live_execution_enabled: Literal[False]
     offline_attestation: OfflineAttestationV2
     thresholds: ManifestV2Thresholds
     joint_spa: JointSpaV2
@@ -2072,6 +2369,13 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
     tradingview_official_v4: dict[str, Any] | None = None
     upstream_control_planes: dict[str, Any] | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_raw_wire_contract(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            _assert_strict_wire_manifest_v2(data, require_manifest_sha256=True)
+        return data
+
     @field_validator("git_commit", mode="before")
     @classmethod
     def _val_git_commit(cls, v: Any) -> str:
@@ -2084,6 +2388,7 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
 
     @field_validator(
         "risk_kernel_sha256",
+        "dataset_digest",
         "cost_table_sha256",
         "universe_sha256",
         "manifest_sha256",
@@ -2125,10 +2430,46 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
                 f"fit_end_ns ({self.fit_end_ns}) encroaches on holdout boundary "
                 f"({PREWALL_FIT_MAX_UTC_NS})"
             )
-        if self.universe_selected_at_ns > self.wall_ns:
-            raise ValueError("universe_selected_at_ns exceeds wall_ns")
+        if self.universe_selected_at_ns > self.fit_end_ns:
+            raise ValueError(
+                f"universe_selected_at_ns ({self.universe_selected_at_ns}) exceeds "
+                f"fit_end_ns ({self.fit_end_ns})"
+            )
         if self.max_input_ts_ns > self.wall_ns or self.max_label_end_ns > self.wall_ns:
             raise ValueError("max_input_ts_ns and max_label_end_ns must be <= wall_ns")
+
+        cutoff_date = date.fromisoformat(self.split_config.prewall_cutoff)
+        if self.wall_ns > _utc_day_end_ns(cutoff_date):
+            raise ValueError(
+                f"wall_ns ({self.wall_ns}) exceeds split_config.prewall_cutoff "
+                f"({self.split_config.prewall_cutoff})"
+            )
+        if self.split_config.tuning_window is not None:
+            t_bounds = _parse_iso_date_range(
+                self.split_config.tuning_window,
+                field_name="split_config.tuning_window",
+                max_end_date=min(PREWALL_FIT_MAX_DATE, cutoff_date),
+            )
+            if t_bounds is not None and (
+                self.fit_start_ns < _utc_day_start_ns(t_bounds[0])
+                or self.fit_end_ns > _utc_day_end_ns(t_bounds[1])
+            ):
+                raise ValueError(
+                    "fit_start_ns/fit_end_ns contradict split_config.tuning_window bounds"
+                )
+        if self.split_config.holdout_window is not None:
+            h_bounds = _parse_iso_date_range(
+                self.split_config.holdout_window,
+                field_name="split_config.holdout_window",
+                max_end_date=min(PREWALL_MAX_DATE, cutoff_date),
+            )
+            if h_bounds is not None and (
+                self.holdout_start_ns < _utc_day_start_ns(h_bounds[0])
+                or self.holdout_end_ns > _utc_day_end_ns(h_bounds[1])
+            ):
+                raise ValueError(
+                    "holdout_start_ns/holdout_end_ns contradict split_config.holdout_window bounds"
+                )
 
         if self.risk_kernel_sha256_match is not None:
             actual_match = self.risk_kernel_sha256 == EXPECTED_RISK_SHA256
@@ -2149,16 +2490,22 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
                     "FIT window requires max_input_ts_ns <= fit_end_ns and "
                     "max_label_end_ns <= fit_end_ns"
                 )
-        elif self.parent_manifest_sha256 is None:
-            raise ValueError("HOLDOUT window requires non-null parent_manifest_sha256")
-        elif (
-            self.max_input_ts_ns > self.holdout_end_ns
-            or self.max_label_end_ns > self.holdout_end_ns
-        ):
-            raise ValueError(
-                "HOLDOUT window requires max_input_ts_ns <= holdout_end_ns and "
-                "max_label_end_ns <= holdout_end_ns"
-            )
+        else:
+            if self.parent_manifest_sha256 is None:
+                raise ValueError("HOLDOUT window requires non-null parent_manifest_sha256")
+            if self.holdout_rows_accessed < 1:
+                raise ValueError(
+                    "HOLDOUT window requires holdout_rows_accessed >= 1 "
+                    "(cannot claim HOLDOUT with zero HOLDOUT rows)"
+                )
+            if not (self.holdout_start_ns <= self.max_input_ts_ns <= self.holdout_end_ns):
+                raise ValueError(
+                    "HOLDOUT window requires holdout_start_ns <= max_input_ts_ns <= holdout_end_ns"
+                )
+            if not (self.holdout_start_ns <= self.max_label_end_ns <= self.holdout_end_ns):
+                raise ValueError(
+                    "HOLDOUT window requires holdout_start_ns <= max_label_end_ns <= holdout_end_ns"
+                )
 
         if not self.synthetic and self.prereg_sha256 is None:
             raise ValueError("Admitted non-synthetic runs require non-null prereg_sha256")
@@ -2166,6 +2513,12 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
             raise ValueError("Synthetic runs cannot be promotion_eligible")
 
         th = self.thresholds
+        canonical_hlz = _canonical_hlz_t_hurdle(self.n_trials_cumulative)
+        if th.hlz_t_hurdle < canonical_hlz - 1e-6:
+            raise ValueError(
+                f"thresholds.hlz_t_hurdle ({th.hlz_t_hurdle}) cannot relax canonical HLZ hurdle "
+                f"({canonical_hlz:.6f}) for n_trials_cumulative={self.n_trials_cumulative}"
+            )
         any_harmful_shift = False
         any_causality_violation = False
         any_kind_fully_promoted = False
@@ -2196,6 +2549,7 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
                     leg.l1 is None
                     or leg.l1.passive_order_submitted is not True
                     or leg.l1.passive_fills < eff_min_fills
+                    or leg.l1.events_replayed < 1
                     or leg.l1.fill_rate <= 0.0
                     or leg.l1.markout_bps is None
                     or leg.l1.markout_bps < eff_mk_floor
@@ -2208,6 +2562,16 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
                         f"{loc}.gates.gate1=True contradicts L1 receipt or study thresholds"
                     )
                 f1, f2 = leg.falsification_1x, leg.falsification_2x
+                for cost_lbl, fb in (("1x", f1), ("2x", f2)):
+                    if (
+                        fb.hlz_t_hurdle < canonical_hlz - 1e-6
+                        or fb.hlz_t_hurdle < th.hlz_t_hurdle - 1e-6
+                    ):
+                        raise ValueError(
+                            f"{loc}.falsification_{cost_lbl}.hlz_t_hurdle ({fb.hlz_t_hurdle}) "
+                            f"cannot relax canonical/study HLZ hurdle "
+                            f"({max(canonical_hlz, th.hlz_t_hurdle):.6f})"
+                        )
                 if leg.gates.gate2 and not (
                     f1.n_obs >= 16 and f2.n_obs >= 16 and f1.sharpe > 0.0 and f2.sharpe > 0.0
                 ):
@@ -2220,6 +2584,7 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
                     and f2.n_obs >= min_cpcv
                     and leg.cpcv.observed_oos_paths >= th.cpcv_min_oos_paths
                     and leg.cpcv.observed_splits >= 1
+                    and leg.cpcv.min_test_samples_observed >= 1
                 ):
                     raise ValueError(f"{loc}.gates.gate3=True contradicts CPCV sample/path floor")
                 if leg.gates.gate4:
@@ -2244,8 +2609,8 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
                             )
                 if leg.gates.gate6:
                     for cost_lbl, fb in (("1x", f1), ("2x", f2)):
-                        eff_hurdle = max(fb.hlz_t_hurdle, th.hlz_t_hurdle)
-                        if fb.hlz_t_hurdle < th.hlz_t_hurdle - 1e-6 or fb.hac_t < eff_hurdle:
+                        eff_hurdle = max(canonical_hlz, th.hlz_t_hurdle, fb.hlz_t_hurdle)
+                        if fb.hac_t < eff_hurdle - 1e-6:
                             raise ValueError(
                                 f"{loc}.gates.gate6=True contradicts falsification_{cost_lbl} "
                                 f"HAC t-stat ({fb.hac_t}) vs HLZ hurdle ({eff_hurdle})"
@@ -2270,6 +2635,8 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
                 "manifest promotion_eligible"
             )
         if self.promotion_eligible:
+            if self.n_trials_cumulative < 1:
+                raise ValueError("promotion_eligible=True requires n_trials_cumulative >= 1")
             if self.risk_kernel_sha256 != EXPECTED_RISK_SHA256:
                 raise ValueError("promotion_eligible=True requires immutable risk_kernel_sha256")
             if self.prereg_sha256 is None:
@@ -2279,6 +2646,24 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
                     "promotion_eligible=True requires at least one leg kind with LONG, SHORT, "
                     "and COMBINED all promotion_eligible=True"
                 )
+            for cost_lbl, jblock in (
+                ("1x", self.joint_spa.cost_1x),
+                ("2x", self.joint_spa.cost_2x),
+            ):
+                if (
+                    jblock.spa_n_models < 1
+                    or jblock.spa_n_dates < 1
+                    or jblock.spa_p_lower is None
+                    or jblock.spa_p_consistent is None
+                    or jblock.spa_p_upper is None
+                    or jblock.spa_p_lower >= th.spa_alpha
+                    or jblock.spa_p_consistent >= th.spa_alpha
+                    or jblock.spa_p_upper >= th.spa_alpha
+                ):
+                    raise ValueError(
+                        f"promotion_eligible=True requires passing joint_spa.{cost_lbl} "
+                        f"(n_models>=1, n_dates>=1, p_lower/p_consistent/p_upper < {th.spa_alpha})"
+                    )
         return self
 
 
@@ -2298,6 +2683,9 @@ def validate_unified_sota_backtest_manifest_v2(
     payload: Mapping[str, Any],
     *,
     verify_manifest_sha256: bool = True,
+    expected_dataset_digest: str | None = None,
+    expected_cost_table_sha256: str | None = None,
+    expected_prereg_sha256: str | None = None,
 ) -> UnifiedSotaBacktestManifestV2:
     """Validate a raw `tier0.unified-sota-backtest-manifest.v2` wire mapping fail-closed."""
     _assert_strict_wire_manifest_v2(payload, require_manifest_sha256=True)
@@ -2309,6 +2697,23 @@ def validate_unified_sota_backtest_manifest_v2(
             raise ValueError(
                 f"manifest_sha256 mismatch: expected {expected_sha}, got {model.manifest_sha256}"
             )
+    if expected_dataset_digest is not None and model.dataset_digest != expected_dataset_digest:
+        raise ValueError(
+            f"dataset_digest mismatch: expected {expected_dataset_digest}, "
+            f"got {model.dataset_digest}"
+        )
+    if (
+        expected_cost_table_sha256 is not None
+        and model.cost_table_sha256 != expected_cost_table_sha256
+    ):
+        raise ValueError(
+            f"cost_table_sha256 mismatch: expected {expected_cost_table_sha256}, "
+            f"got {model.cost_table_sha256}"
+        )
+    if expected_prereg_sha256 is not None and model.prereg_sha256 != expected_prereg_sha256:
+        raise ValueError(
+            f"prereg_sha256 mismatch: expected {expected_prereg_sha256}, got {model.prereg_sha256}"
+        )
     return model
 
 
@@ -2320,7 +2725,6 @@ def build_unified_sota_backtest_manifest_v2(
 ) -> dict[str, Any]:
     """Build, seal (`manifest_sha256`), fail-closed validate, and optionally write a v2 manifest."""
     working = dict(payload)
-    working.setdefault("schema_version", UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA)
     _assert_strict_wire_manifest_v2(working, require_manifest_sha256=False)
     working["manifest_sha256"] = "0" * 64
     prelim = UnifiedSotaBacktestManifestV2.model_validate(working)
