@@ -1634,7 +1634,8 @@ def test_tier1_f8_formal_risk_z3_proofs_pass() -> None:
     assert proc.returncode == 0, proc.stderr + proc.stdout
 
 
-def test_tier1_f8_ast_grep_scan_zero_violations() -> None:
+def test_tier1_f8_ast_grep_risk_smoke_and_ci_full_scan_contract() -> None:
+    """F8: Verify sgconfig.yml rules, CI full-repo ast-grep gate, and targeted risk.py smoke."""
     sg_config_path = REPO_ROOT / "sgconfig.yml"
     assert sg_config_path.is_file(), "sgconfig.yml missing at repo root"
     sg_config = yaml.safe_load(sg_config_path.read_text(encoding="utf-8"))

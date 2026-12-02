@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import http.client
 import inspect
@@ -10,10 +9,7 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
-import time
 import tomllib
-from collections.abc import Generator
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -45,7 +41,6 @@ from tests.e2e_catalyst.conftest import (
     PREWALL_CUTOFF_DATE_ISO,
     PREWALL_CUTOFF_NS,
     REPO_ROOT,
-    HeadlessChromeProbeResult,
     build_repo_zensical_site,
     count_zero_self_invention_violations,
     extract_grafana_panel_metrics,
@@ -118,64 +113,6 @@ def _risk_file_sha256() -> str:
 def _validate_zensical_build(tmp_path: Path) -> Path:
     del tmp_path
     return build_repo_zensical_site(REPO_ROOT)
-
-
-@contextlib.contextmanager
-def _headless_chrome_serial_lock() -> Generator[None]:
-    """Serialize headless Chrome launches across xdist workers on low-vCPU CI runners."""
-    try:
-        import fcntl
-    except ImportError:
-        yield
-        return
-    lock_path = Path(tempfile.gettempdir()) / "tier0_headless_chrome.lock"
-    with lock_path.open("a+", encoding="utf-8") as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-
-
-def _probe_headless_chrome_serialized(
-    url: str,
-    *,
-    user_data_dir: Path,
-    timeout_s: float = 30.0,
-    capture_cdp: bool = True,
-    max_attempts: int = 3,
-) -> HeadlessChromeProbeResult:
-    """Run ``probe_headless_chrome`` under a cross-worker lock with transient startup retries."""
-    last_exc: TimeoutError | None = None
-    for attempt in range(1, max_attempts + 1):
-        attempt_dir = user_data_dir / f"attempt_{attempt}"
-        xdg_config = attempt_dir / "xdg_config"
-        xdg_cache = attempt_dir / "xdg_cache"
-        xdg_config.mkdir(parents=True, exist_ok=True)
-        xdg_cache.mkdir(parents=True, exist_ok=True)
-        with _headless_chrome_serial_lock():
-            prev_xdg = {key: os.environ.get(key) for key in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME")}
-            os.environ["XDG_CONFIG_HOME"] = str(xdg_config)
-            os.environ["XDG_CACHE_HOME"] = str(xdg_cache)
-            try:
-                return probe_headless_chrome(
-                    url,
-                    user_data_dir=attempt_dir,
-                    timeout_s=timeout_s,
-                    capture_cdp=capture_cdp,
-                )
-            except TimeoutError as exc:
-                last_exc = exc
-            finally:
-                for key, val in prev_xdg.items():
-                    if val is None:
-                        os.environ.pop(key, None)
-                    else:
-                        os.environ[key] = val
-        if attempt < max_attempts:
-            time.sleep(0.5 * attempt)
-    assert last_exc is not None
-    raise last_exc
 
 
 # ---------------------------------------------------------------------------
@@ -889,7 +826,7 @@ def test_t1_f5_04_zensical_build_strict_and_headless_chrome_dom(tmp_path: Path) 
     assert chrome_bin is not None, "google-chrome binary must be available for R2 DOM verification"
 
     index_url = (site_path / "index.html").resolve().as_uri()
-    probe = _probe_headless_chrome_serialized(
+    probe = probe_headless_chrome(
         index_url, user_data_dir=tmp_path / "chrome_idx", capture_cdp=True
     )
     assert probe.returncode == 0, f"Chrome failed: {probe.stderr_excerpt}"
@@ -902,7 +839,7 @@ def test_t1_f5_04_zensical_build_strict_and_headless_chrome_dom(tmp_path: Path) 
     assert "ADR-0043" in adr_path.read_text(encoding="utf-8")
     adr_html = site_path / "adr" / "ADR-0043" / "index.html"
     assert adr_html.is_file(), "Built Zensical site missing adr/ADR-0043/index.html"
-    adr_probe = _probe_headless_chrome_serialized(
+    adr_probe = probe_headless_chrome(
         adr_html.resolve().as_uri(), user_data_dir=tmp_path / "chrome_adr", capture_cdp=True
     )
     assert adr_probe.returncode == 0
@@ -982,7 +919,7 @@ def test_t1_f5_06_agent_as_judge_r2_sota_rubric_pass(tmp_path: Path) -> None:
     site_path = _validate_zensical_build(tmp_path)
     adr_html_path = site_path / "adr" / "ADR-0043" / "index.html"
     assert adr_html_path.is_file(), "Built Zensical site missing adr/ADR-0043/index.html"
-    chrome_res = _probe_headless_chrome_serialized(
+    chrome_res = probe_headless_chrome(
         adr_html_path.resolve().as_uri(),
         user_data_dir=tmp_path / "chrome_judge_f5",
         capture_cdp=True,

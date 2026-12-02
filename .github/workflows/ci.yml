@@ -215,104 +215,49 @@ jobs:
       - name: Strict docs build
         run: uv run --no-sync zensical build --clean --strict
 
-  pytest-shards:
-    name: Parallel Pytest (Shard ${{ matrix.shard }}/4)
+  pytest-shard-1:
+    name: Parallel Pytest (Shard 1/4)
     needs: [change-scope]
     if: needs.change-scope.outputs.docs_only != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
-    steps:
-      - name: Harden runner (egress audit)
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: audit
+    uses: $/.github/workflows/_pytest-shard.yml
+    with:
+      shard_index: 1
+      shard_total: 4
 
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+  pytest-shard-2:
+    name: Parallel Pytest (Shard 2/4)
+    needs: [change-scope]
+    if: needs.change-scope.outputs.docs_only != 'true'
+    permissions:
+      contents: read
+    uses: $/.github/workflows/_pytest-shard.yml
+    with:
+      shard_index: 2
+      shard_total: 4
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          version: "0.13.10"
-          enable-cache: true
-          cache-dependency-glob: "uv.lock"
+  pytest-shard-3:
+    name: Parallel Pytest (Shard 3/4)
+    needs: [change-scope]
+    if: needs.change-scope.outputs.docs_only != 'true'
+    permissions:
+      contents: read
+    uses: $/.github/workflows/_pytest-shard.yml
+    with:
+      shard_index: 3
+      shard_total: 4
 
-      - name: Sync locked environment
-        run: uv sync --frozen --no-progress
-
-      - name: Install Just for recipe tests
-        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
-        with:
-          version: 2026.11.14
-          install_args: --locked just
-          cache: false
-
-      - name: Unit tests (shard ${{ matrix.shard }}/4)
-        shell: bash
-        env:
-          # Each xdist worker owns a core; avoid N workers each spawning N native threads.
-          OPENBLAS_NUM_THREADS: "1"
-          OMP_NUM_THREADS: "1"
-          MKL_NUM_THREADS: "1"
-          NUMEXPR_NUM_THREADS: "1"
-          BLIS_NUM_THREADS: "1"
-          POLARS_MAX_THREADS: "1"
-          RAYON_NUM_THREADS: "1"
-          TIER0_DUCKDB_THREADS: "1"
-          TIER0_LGBM_THREADS: "1"
-          TIER0_CATBOOST_THREAD_COUNT: "1"
-          CI_SHARD_INDEX: ${{ matrix.shard }}
-          CI_SHARD_TOTAL: "4"
-          JUNIT_XML_PATH: ${{ runner.temp }}/test-results/junit-shard-${{ matrix.shard }}.xml
-        run: |
-          set -euo pipefail
-          shard_dir="${RUNNER_TEMP}/ci-pytest-shard"
-          mkdir -p "$shard_dir"
-          cat > "${shard_dir}/ci_pytest_shard.py" <<'PYEOF'
-          """Deterministic round-robin pytest collection sharding plugin."""
-          import os
-          import pytest
-
-
-          @pytest.hookimpl(trylast=True)
-          def pytest_collection_modifyitems(config, items):
-              shard_index = int(os.environ["CI_SHARD_INDEX"])
-              shard_total = int(os.environ["CI_SHARD_TOTAL"])
-              if not (1 <= shard_index <= shard_total):
-                  raise ValueError(f"invalid shard {shard_index}/{shard_total}")
-              selected = [
-                  item for idx, item in enumerate(items) if idx % shard_total == shard_index - 1
-              ]
-              deselected = [
-                  item for idx, item in enumerate(items) if idx % shard_total != shard_index - 1
-              ]
-              if deselected:
-                  config.hook.pytest_deselected(items=deselected)
-              items[:] = selected
-          PYEOF
-          PYTHONPATH="${shard_dir}${PYTHONPATH:+:${PYTHONPATH}}" \
-            env -u INSPECT_LOG_DIR TMPDIR=/tmp \
-            uv run --no-sync pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q --junitxml="$JUNIT_XML_PATH" -p ci_pytest_shard
-
-      - name: Post-pytest manifest & clean-tree check
-        run: uv run --no-sync python scripts/sync_manifest.py --check
-
-      - name: Upload JUnit XML test report
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: junit-shard-${{ matrix.shard }}
-          path: ${{ runner.temp }}/test-results/junit-shard-${{ matrix.shard }}.xml
-          retention-days: 14
-          if-no-files-found: warn
+  pytest-shard-4:
+    name: Parallel Pytest (Shard 4/4)
+    needs: [change-scope]
+    if: needs.change-scope.outputs.docs_only != 'true'
+    permissions:
+      contents: read
+    uses: $/.github/workflows/_pytest-shard.yml
+    with:
+      shard_index: 4
+      shard_total: 4
 
   safety-evals-and-containers:
     name: Safety Evals, Formal Specs & Container Checks
@@ -451,7 +396,7 @@ jobs:
           name: pytest-docs-junit-report
           path: ${{ runner.temp }}/test-results/junit-docs.xml
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error
 
   sota-quality-and-safety-gate:
     name: Quality, AST, Formal Risk & Manifest Gate
@@ -459,7 +404,10 @@ jobs:
       [
         change-scope,
         fast-quality-gate,
-        pytest-shards,
+        pytest-shard-1,
+        pytest-shard-2,
+        pytest-shard-3,
+        pytest-shard-4,
         safety-evals-and-containers,
         docs-governance-pytest,
       ]
@@ -474,14 +422,17 @@ jobs:
         with:
           egress-policy: audit
 
-      - name: Enforce fast gate, 4-shard pytest, safety evals and docs-only parity (fail-closed)
+      - name: Enforce fast gate, 4 independent pytest shards, safety evals and docs-only parity (fail-closed)
         shell: bash
         env:
           SCOPE_RESULT: ${{ needs.change-scope.result }}
           DOCS_ONLY: ${{ needs.change-scope.outputs.docs_only }}
           CHANGED_COUNT: ${{ needs.change-scope.outputs.changed_count }}
           FAST_RESULT: ${{ needs.fast-quality-gate.result }}
-          PYTEST_SHARDS_RESULT: ${{ needs.pytest-shards.result }}
+          PYTEST_SHARD_1_RESULT: ${{ needs.pytest-shard-1.result }}
+          PYTEST_SHARD_2_RESULT: ${{ needs.pytest-shard-2.result }}
+          PYTEST_SHARD_3_RESULT: ${{ needs.pytest-shard-3.result }}
+          PYTEST_SHARD_4_RESULT: ${{ needs.pytest-shard-4.result }}
           SAFETY_EVALS_RESULT: ${{ needs.safety-evals-and-containers.result }}
           DOCS_PYTEST_RESULT: ${{ needs.docs-governance-pytest.result }}
         run: |
@@ -493,7 +444,10 @@ jobs:
             echo "| --- | --- |"
             echo "| \`change-scope\` (\`docs_only=${DOCS_ONLY}\`, \`changed=${CHANGED_COUNT}\`) | \`${SCOPE_RESULT}\` |"
             echo "| \`fast-quality-gate\` | \`${FAST_RESULT}\` |"
-            echo "| \`pytest-shards\` (4-shard matrix) | \`${PYTEST_SHARDS_RESULT}\` |"
+            echo "| \`pytest-shard-1\` | \`${PYTEST_SHARD_1_RESULT}\` |"
+            echo "| \`pytest-shard-2\` | \`${PYTEST_SHARD_2_RESULT}\` |"
+            echo "| \`pytest-shard-3\` | \`${PYTEST_SHARD_3_RESULT}\` |"
+            echo "| \`pytest-shard-4\` | \`${PYTEST_SHARD_4_RESULT}\` |"
             echo "| \`safety-evals-and-containers\` | \`${SAFETY_EVALS_RESULT}\` |"
             echo "| \`docs-governance-pytest\` | \`${DOCS_PYTEST_RESULT}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -511,8 +465,16 @@ jobs:
               echo "::error::docs-governance-pytest did not succeed on docs-only PR (result=${DOCS_PYTEST_RESULT})"
               exit 1
             fi
-            if [[ "$PYTEST_SHARDS_RESULT" != "skipped" && "$PYTEST_SHARDS_RESULT" != "success" ]]; then
-              echo "::error::pytest-shards had unexpected result on docs-only PR (result=${PYTEST_SHARDS_RESULT})"
+            bad_shards=()
+            for idx in 1 2 3 4; do
+              var="PYTEST_SHARD_${idx}_RESULT"
+              val="${!var:-}"
+              if [[ "$val" != "skipped" && "$val" != "success" ]]; then
+                bad_shards+=("pytest-shard-${idx}=${val:-empty}")
+              fi
+            done
+            if [[ ${#bad_shards[@]} -gt 0 ]]; then
+              echo "::error::pytest shards had unexpected result on docs-only PR (${bad_shards[*]})"
               exit 1
             fi
             if [[ "$SAFETY_EVALS_RESULT" != "skipped" && "$SAFETY_EVALS_RESULT" != "success" ]]; then
@@ -522,8 +484,16 @@ jobs:
             echo "CI_GATE_OK=1 mode=docs_governance_fast_path changed=${CHANGED_COUNT}"
             exit 0
           fi
-          if [[ "$PYTEST_SHARDS_RESULT" != "success" ]]; then
-            echo "::error::pytest-shards did not succeed (result=${PYTEST_SHARDS_RESULT})"
+          bad_shards=()
+          for idx in 1 2 3 4; do
+            var="PYTEST_SHARD_${idx}_RESULT"
+            val="${!var:-}"
+            if [[ "$val" != "success" ]]; then
+              bad_shards+=("pytest-shard-${idx}=${val:-empty}")
+            fi
+          done
+          if [[ ${#bad_shards[@]} -gt 0 ]]; then
+            echo "::error::pytest shards did not all succeed (${bad_shards[*]})"
             exit 1
           fi
           if [[ "$SAFETY_EVALS_RESULT" != "success" ]]; then

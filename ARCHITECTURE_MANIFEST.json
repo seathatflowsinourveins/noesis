@@ -455,7 +455,7 @@
     "src_files_mapped_ratio": "31/31",
     "zero_paper_winners_audit": {
       "ok": true,
-      "checked_default_packages": 52,
+      "checked_default_packages": 53,
       "imported_packages_count": 41,
       "cli_mcp_portal_mapped": [
         "ast-grep-cli",
@@ -465,6 +465,7 @@
         "optuna-dashboard",
         "pyarrow",
         "pytest",
+        "pytest-split",
         "pytest-xdist",
         "ruff",
         "ty",
@@ -1047,6 +1048,7 @@
     ".github/rulesets/protect-main.json",
     ".github/trivy-license-fs.yaml",
     ".github/trivy-license-rootfs.yaml",
+    ".github/workflows/_pytest-shard.yml",
     ".github/workflows/ci.yml",
     ".github/workflows/compounding-sota-audit.yml",
     ".github/workflows/dependabot-auto-merge.yml",
@@ -1327,6 +1329,7 @@
     "tests/e2e_catalyst/fixtures/__init__.py",
     "tests/e2e_catalyst/fixtures/judge_rubrics.py",
     "tests/e2e_catalyst/fixtures/pit_catalyst_universe.py",
+    "tests/e2e_catalyst/test_headless_chrome_probe.py",
     "tests/e2e_catalyst/test_tier1_happy_path.py",
     "tests/e2e_catalyst/test_tier2_boundaries.py",
     "tests/e2e_catalyst/test_tier3_pairwise.py",

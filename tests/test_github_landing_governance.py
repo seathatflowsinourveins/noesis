@@ -8,7 +8,6 @@ Offline only: these tests read committed files (workflows, the ruleset snapshot,
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -63,7 +62,7 @@ WRITE_GRANTS: dict[tuple[str, str], frozenset[str]] = {
 # (workflow file, job id, step name) -> the only step conditional a required job (or its upstream
 # gate job) may carry. `!cancelled()` runs whenever `success()` would, and also after a failure.
 REQUIRED_JOB_STEP_CONDITIONS: dict[tuple[str, str, str], str] = {
-    ("ci.yml", "pytest-shards", "Upload JUnit XML test report"): "${{ !cancelled() }}",
+    ("_pytest-shard.yml", "pytest-shard", "Upload JUnit XML test report"): "${{ !cancelled() }}",
     ("ci.yml", "docs-governance-pytest", "Upload JUnit XML test report"): "${{ !cancelled() }}",
 }
 
@@ -151,7 +150,10 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
             assert set(job.get("needs", [])) == {
                 "change-scope",
                 "fast-quality-gate",
-                "pytest-shards",
+                "pytest-shard-1",
+                "pytest-shard-2",
+                "pytest-shard-3",
+                "pytest-shard-4",
                 "safety-evals-and-containers",
                 "docs-governance-pytest",
             }
@@ -170,13 +172,25 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
         for dep_id in sorted(_needed_job_ids(wf_jobs, job_id)):
             dep_job = wf_jobs[dep_id]
             assert "continue-on-error" not in dep_job, (file_name, dep_id)
-            if (file_name, dep_id) == ("ci.yml", "pytest-shards"):
-                assert dep_job.get("strategy") == {
-                    "fail-fast": False,
-                    "matrix": {"shard": [1, 2, 3, 4]},
-                }, (file_name, dep_id)
-            else:
-                assert "strategy" not in dep_job, (file_name, dep_id)
+            assert "strategy" not in dep_job, (file_name, dep_id)
+            if "uses" in dep_job:
+                callee_ref = str(dep_job["uses"])
+                assert callee_ref.startswith(("$/", "./")), (file_name, dep_id, callee_ref)
+                callee_file = Path(callee_ref.removeprefix("$/").removeprefix("./")).name
+                callee_doc = workflows[callee_file]
+                for callee_job_id, callee_job in callee_doc["jobs"].items():
+                    assert "continue-on-error" not in callee_job, (callee_file, callee_job_id)
+                    assert "strategy" not in callee_job, (callee_file, callee_job_id)
+                    for index, step in enumerate(callee_job.get("steps", [])):
+                        step_name = str(step.get("name", f"steps[{index}]"))
+                        assert "continue-on-error" not in step, (
+                            callee_file,
+                            callee_job_id,
+                            step_name,
+                        )
+                        if "if" in step:
+                            step_conditions[(callee_file, callee_job_id, step_name)] = step["if"]
+                continue
             for index, step in enumerate(dep_job.get("steps", [])):
                 step_name = str(step.get("name", f"steps[{index}]"))
                 assert "continue-on-error" not in step, (file_name, dep_id, step_name)
@@ -409,6 +423,7 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
         "dependency-groups"
     ]
     assert "pytest-xdist>=3.8.0" in groups["dev"]
+    assert any(dep.startswith("pytest-split>=") for dep in groups["dev"])
     thread_vars = {
         "OPENBLAS_NUM_THREADS",
         "OMP_NUM_THREADS",
@@ -425,15 +440,18 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
     win_flags = "-n auto --maxprocesses=$maxProcesses --dist worksteal"
     win_cap = "if ($env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES } else { 16 }"
 
-    pytest_job = _load_workflows()["ci.yml"]["jobs"]["pytest-shards"]
+    pytest_job = _load_workflows()["_pytest-shard.yml"]["jobs"]["pytest-shard"]
     (pytest_step,) = [s for s in pytest_job["steps"] if "pytest " in s.get("run", "")]
     assert "env -u INSPECT_LOG_DIR TMPDIR=/tmp" in pytest_step["run"]
+    assert f"pytest {unix_flags} -q" in pytest_step["run"]
     assert (
-        f'pytest {unix_flags} -q --junitxml="$JUNIT_XML_PATH" -p ci_pytest_shard'
+        '--splits "$SHARD_TOTAL" --group "$SHARD_INDEX" --splitting-algorithm least_duration'
         in pytest_step["run"]
     )
-    assert pytest_step["env"]["CI_SHARD_INDEX"] == "${{ matrix.shard }}"
-    assert pytest_step["env"]["CI_SHARD_TOTAL"] == "4"
+    assert '--junitxml="$JUNIT_XML_PATH"' in pytest_step["run"]
+    assert pytest_step["env"]["SHARD_INDEX"] == "${{ inputs.shard_index }}"
+    assert pytest_step["env"]["SHARD_TOTAL"] == "${{ inputs.shard_total }}"
+    assert pytest_step["env"]["TIER0_SKIP_UVX_CROSSHAIR"] == "1"
     assert all(pytest_step["env"][name] == "1" for name in thread_vars)
 
     just = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
@@ -512,63 +530,52 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     assert ") &" in static and 'pids+=("$!")' in static and 'wait "$pid"' in static
     assert "zensical build --clean --strict" in "\n".join(fast_runs[fast_runs.index(static) + 1 :])
 
-    pytest_job = ci_jobs["pytest-shards"]
-    assert pytest_job["needs"] == ["change-scope"]
-    assert pytest_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
-    assert pytest_job["strategy"] == {"fail-fast": False, "matrix": {"shard": [1, 2, 3, 4]}}
+    workflows = _load_workflows()
+    ci_jobs = workflows["ci.yml"]["jobs"]
+    assert "pytest-shards" not in ci_jobs
+    for shard_idx in range(1, 5):
+        shard_job = ci_jobs[f"pytest-shard-{shard_idx}"]
+        assert shard_job["name"] == f"Parallel Pytest (Shard {shard_idx}/4)"
+        assert shard_job["needs"] == ["change-scope"]
+        assert shard_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
+        assert shard_job["permissions"] == {"contents": "read"}
+        assert shard_job["uses"] == "$/.github/workflows/_pytest-shard.yml"
+        assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": 4}
+        assert "strategy" not in shard_job
+
+    shard_wf = workflows["_pytest-shard.yml"]
+    wf_inputs = shard_wf["on"]["workflow_call"]["inputs"]
+    assert wf_inputs["shard_index"]["type"] == "number"
+    assert wf_inputs["shard_index"]["required"] is True
+    assert wf_inputs["shard_total"]["type"] == "number"
+    assert wf_inputs["shard_total"]["required"] is True
+    assert wf_inputs["shard_total"]["default"] == 4
+
+    pytest_job = shard_wf["jobs"]["pytest-shard"]
     pytest_runs = "\n".join(str(s.get("run", "")) for s in pytest_job["steps"])
     for cmd in (
         "env -u INSPECT_LOG_DIR TMPDIR=/tmp",
         "pytest ",
-        "-p ci_pytest_shard",
+        '--splits "$SHARD_TOTAL" --group "$SHARD_INDEX" --splitting-algorithm least_duration',
         "scripts/sync_manifest.py --check",
     ):
         assert cmd in pytest_runs
     (junit_upload,) = [
         s for s in pytest_job["steps"] if s.get("name") == "Upload JUnit XML test report"
     ]
-    assert junit_upload["with"]["name"] == "junit-shard-${{ matrix.shard }}"
+    assert junit_upload["with"]["name"] == "junit-shard-${{ inputs.shard_index }}"
+    assert junit_upload["with"]["if-no-files-found"] == "error"
 
-    # Verify the embedded ci_pytest_shard.py plugin produces a 100% exact disjoint 4-way partition.
-    (shard_step,) = [s for s in pytest_job["steps"] if "-p ci_pytest_shard" in str(s.get("run"))]
-    shard_plugin_path = tmp_path / "ci_pytest_shard.py"
-    shard_plugin_path.write_text(_extract_pyeof_heredoc(str(shard_step["run"])), encoding="utf-8")
-    spec = importlib.util.spec_from_file_location("_ci_pytest_shard_check", shard_plugin_path)
-    assert spec is not None and spec.loader is not None
-    shard_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(shard_mod)
-    modify_items = shard_mod.pytest_collection_modifyitems
-    synthetic_items = [f"test_{idx}" for idx in range(255)]
-    deselected_log: list[list[str]] = []
-
-    class _FakeHook:
-        def pytest_deselected(self, *, items: list[str]) -> None:
-            deselected_log.append(list(items))
-
-    class _FakeConfig:
-        hook = _FakeHook()
-
-    seen: list[str] = []
-    old_idx, old_total = os.environ.get("CI_SHARD_INDEX"), os.environ.get("CI_SHARD_TOTAL")
-    try:
-        os.environ["CI_SHARD_TOTAL"] = "4"
-        for shard_idx in range(1, 5):
-            os.environ["CI_SHARD_INDEX"] = str(shard_idx)
-            bucket = list(synthetic_items)
-            modify_items(_FakeConfig(), bucket)
-            assert bucket, f"shard {shard_idx} empty"
-            seen.extend(bucket)
-        assert len(seen) == len(synthetic_items)
-        assert set(seen) == set(synthetic_items)
-    finally:
-        if old_idx is None:
-            os.environ.pop("CI_SHARD_INDEX", None)
-        else:
-            os.environ["CI_SHARD_INDEX"] = old_idx
-        if old_total is None:
-            os.environ.pop("CI_SHARD_TOTAL", None)
-        else:
-            os.environ["CI_SHARD_TOTAL"] = old_total
+    # Zero custom inline pytest shard plugin/hooks anywhere in .github/workflows/.
+    forbidden_hooks = (
+        "ci_pytest_shard",
+        "_tier0_pytest_shard",
+        "pytest_collection_modifyitems",
+    )
+    for wf_path in sorted(WORKFLOWS_DIR.glob("*.y*ml")):
+        wf_text = wf_path.read_text(encoding="utf-8")
+        for forbidden in forbidden_hooks:
+            assert forbidden not in wf_text, (wf_path.name, forbidden)
 
     evals_job = ci_jobs["safety-evals-and-containers"]
     assert evals_job["needs"] == ["change-scope"]
@@ -602,6 +609,10 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         "verify_inspect_safety_suite",
     ):
         assert cmd in docs_pytest_runs
+    (docs_junit_upload,) = [
+        s for s in docs_pytest_job["steps"] if s.get("name") == "Upload JUnit XML test report"
+    ]
+    assert docs_junit_upload["with"]["if-no-files-found"] == "error"
 
     if os.name != "nt":
         bash = shutil.which("bash")
@@ -775,27 +786,22 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             )
             assert out_lines["docs_only"] == expected, (label, proc.stdout, out_lines)
 
-        # Exercise the final non-cancelled aggregator gate fail-closed across result combinations.
+        # Exercise the final non-cancelled aggregator gate fail-closed across all 4 shards.
         (agg_step,) = [s for s in ci_jobs["sota-quality-and-safety-gate"]["steps"] if "run" in s]
         agg_script = str(agg_step["run"])
         summary_file = tmp_path / "ci_gate_summary.md"
-        for scope_r, docs_only, fast_r, pytest_r, evals_r, docs_pytest_r, expected_rc in (
-            ("success", "false", "success", "success", "success", "skipped", 0),
-            ("success", "true", "success", "skipped", "skipped", "success", 0),
-            ("success", "true", "success", "skipped", "skipped", "failure", 1),
-            ("success", "true", "success", "skipped", "skipped", "skipped", 1),
-            ("success", "true", "success", "skipped", "failure", "success", 1),
-            ("success", "false", "success", "skipped", "success", "skipped", 1),
-            ("success", "false", "success", "success", "skipped", "skipped", 1),
-            ("success", "false", "success", "success", "failure", "skipped", 1),
-            ("success", "false", "failure", "success", "success", "skipped", 1),
-            ("success", "false", "success", "failure", "success", "skipped", 1),
-            ("success", "false", "success", "cancelled", "success", "skipped", 1),
-            ("failure", "false", "success", "skipped", "skipped", "skipped", 1),
-            ("success", "true", "failure", "skipped", "skipped", "success", 1),
-        ):
+
+        def _run_agg(
+            *,
+            scope_r: str,
+            docs_only: str,
+            fast_r: str,
+            shards: tuple[str, str, str, str],
+            evals_r: str,
+            docs_pytest_r: str,
+        ) -> subprocess.CompletedProcess[str]:
             summary_file.write_text("", encoding="utf-8")
-            proc = subprocess.run(
+            return subprocess.run(
                 [bash, "-c", agg_script],
                 env={
                     "PATH": os.environ["PATH"],
@@ -803,7 +809,10 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     "DOCS_ONLY": docs_only,
                     "CHANGED_COUNT": "2",
                     "FAST_RESULT": fast_r,
-                    "PYTEST_SHARDS_RESULT": pytest_r,
+                    "PYTEST_SHARD_1_RESULT": shards[0],
+                    "PYTEST_SHARD_2_RESULT": shards[1],
+                    "PYTEST_SHARD_3_RESULT": shards[2],
+                    "PYTEST_SHARD_4_RESULT": shards[3],
                     "SAFETY_EVALS_RESULT": evals_r,
                     "DOCS_PYTEST_RESULT": docs_pytest_r,
                     "GITHUB_STEP_SUMMARY": str(summary_file),
@@ -811,16 +820,96 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 capture_output=True,
                 text=True,
             )
+
+        all_ok = ("success", "success", "success", "success")
+        all_skip = ("skipped", "skipped", "skipped", "skipped")
+        for scope_r, docs_only, fast_r, shards, evals_r, docs_pytest_r, expected_rc in (
+            ("success", "false", "success", all_ok, "success", "skipped", 0),
+            ("success", "true", "success", all_skip, "skipped", "success", 0),
+            ("success", "true", "success", all_ok, "skipped", "success", 0),
+            ("success", "true", "success", all_skip, "skipped", "failure", 1),
+            ("success", "true", "success", all_skip, "skipped", "skipped", 1),
+            ("success", "true", "success", all_skip, "failure", "success", 1),
+            ("success", "false", "success", all_skip, "success", "skipped", 1),
+            ("success", "false", "success", all_ok, "skipped", "skipped", 1),
+            ("success", "false", "success", all_ok, "failure", "skipped", 1),
+            ("success", "false", "failure", all_ok, "success", "skipped", 1),
+            ("failure", "false", "success", all_skip, "skipped", "skipped", 1),
+            ("success", "true", "failure", all_skip, "skipped", "success", 1),
+        ):
+            proc = _run_agg(
+                scope_r=scope_r,
+                docs_only=docs_only,
+                fast_r=fast_r,
+                shards=shards,
+                evals_r=evals_r,
+                docs_pytest_r=docs_pytest_r,
+            )
             assert proc.returncode == expected_rc, (
                 scope_r,
                 docs_only,
                 fast_r,
-                pytest_r,
+                shards,
                 evals_r,
                 docs_pytest_r,
                 proc.stdout,
                 proc.stderr,
             )
+
+        # On the code path, ANY single missing/cancelled/failed/skipped shard MUST fail closed
+        # and name the exact offending shard index in the gate error summary.
+        for bad_idx in range(1, 5):
+            for bad_state in ("cancelled", "failure", "skipped", ""):
+                shards_list = ["success", "success", "success", "success"]
+                shards_list[bad_idx - 1] = bad_state
+                shards_tuple = (
+                    shards_list[0],
+                    shards_list[1],
+                    shards_list[2],
+                    shards_list[3],
+                )
+                proc = _run_agg(
+                    scope_r="success",
+                    docs_only="false",
+                    fast_r="success",
+                    shards=shards_tuple,
+                    evals_r="success",
+                    docs_pytest_r="skipped",
+                )
+                assert proc.returncode == 1, (bad_idx, bad_state, proc.stdout, proc.stderr)
+                expected_label = f"pytest-shard-{bad_idx}={bad_state or 'empty'}"
+                assert expected_label in (proc.stdout + proc.stderr), (
+                    expected_label,
+                    proc.stdout,
+                    proc.stderr,
+                )
+
+        # On the docs-only path, ANY single cancelled/failed shard MUST also fail closed.
+        for bad_idx in range(1, 5):
+            for bad_state in ("cancelled", "failure"):
+                shards_list = ["skipped", "skipped", "skipped", "skipped"]
+                shards_list[bad_idx - 1] = bad_state
+                shards_tuple = (
+                    shards_list[0],
+                    shards_list[1],
+                    shards_list[2],
+                    shards_list[3],
+                )
+                proc = _run_agg(
+                    scope_r="success",
+                    docs_only="true",
+                    fast_r="success",
+                    shards=shards_tuple,
+                    evals_r="skipped",
+                    docs_pytest_r="success",
+                )
+                assert proc.returncode == 1, (bad_idx, bad_state, proc.stdout, proc.stderr)
+                expected_label = f"pytest-shard-{bad_idx}={bad_state}"
+                assert expected_label in (proc.stdout + proc.stderr), (
+                    expected_label,
+                    proc.stdout,
+                    proc.stderr,
+                )
 
 
 def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
@@ -867,7 +956,9 @@ def test_every_action_is_pinned_to_a_full_commit_sha() -> None:
     checked = 0
     for file_name, doc in _load_workflows().items():
         for ref in _uses_values(doc):
-            if ref.startswith("./"):
+            if ref.startswith(("./", "$/")):
+                rel = ref.removeprefix("$/").removeprefix("./")
+                assert (REPO_ROOT / rel).exists(), (file_name, ref)
                 continue
             assert not ref.startswith("docker://"), (file_name, ref)
             _action, _, version = ref.partition("@")
@@ -881,13 +972,14 @@ def test_every_action_is_pinned_to_a_full_commit_sha() -> None:
                 continue
             match = USES_LINE.match(line)
             assert match is not None, f"{path.name}:{lineno}: put `uses:` on its own line"
-            if match["ref"].startswith("./"):
+            if match["ref"].startswith(("./", "$/")):
                 continue
             assert match["comment"], f"{path.name}:{lineno}: add the release tag as a comment"
 
 
 def test_workflow_token_permissions_are_least_privilege() -> None:
-    for file_name, doc in _load_workflows().items():
+    workflows = _load_workflows()
+    for file_name, doc in workflows.items():
         assert doc.get("permissions") == {}, file_name
         for job_id, job in doc["jobs"].items():
             permissions = job.get("permissions")
@@ -898,6 +990,13 @@ def test_workflow_token_permissions_are_least_privilege() -> None:
                 job_id,
                 sorted(writes),
             )
+            if "uses" in job:
+                callee = str(job["uses"])
+                assert callee.startswith(("$/", "./")), (file_name, job_id, callee)
+                assert "steps" not in job, (file_name, job_id)
+                callee_name = Path(callee.removeprefix("$/").removeprefix("./")).name
+                assert callee_name in workflows, (file_name, job_id, callee)
+                continue
             steps = job.get("steps", [])
             assert steps, (file_name, job_id)
             first_step = steps[0]
