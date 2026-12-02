@@ -542,11 +542,30 @@ def detect_fstype(path: str) -> str:
     return best_fs or "unknown"
 
 
-if not raw_ws or not raw_ws.startswith("/"):
-    print(f"FAIL-CLOSED: workspaces root must be an absolute path: '{raw_ws}'", file=sys.stderr)
+if (
+    not raw_ws
+    or raw_ws != raw_ws.strip()
+    or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_ws)
+    or not raw_ws.startswith("/")
+):
+    print(
+        f"FAIL-CLOSED: workspaces root must be a clean absolute path without leading/trailing whitespace or control characters: '{raw_ws}'",
+        file=sys.stderr,
+    )
     sys.exit(2)
 
 real_ws = os.path.realpath(raw_ws)
+if (
+    not real_ws
+    or real_ws != real_ws.strip()
+    or any(ord(ch) < 32 or ord(ch) == 127 for ch in real_ws)
+    or not real_ws.startswith("/")
+):
+    print(
+        f"FAIL-CLOSED: resolved workspaces root is invalid or contains whitespace/control characters: '{real_ws}'",
+        file=sys.stderr,
+    )
+    sys.exit(2)
 fstype = detect_fstype(real_ws)
 allowed = {"ext4"}
 if allow_tmpfs:
@@ -600,7 +619,8 @@ check_orca_profile_db_state() {
   local profile_dir="$3"
   local expected_ws="$4"
   local target_perm="${5:-}"
-  run_as_target python3 - "$mode" "$db_path" "$profile_dir" "$expected_ws" "$target_perm" <<'PY'
+  local overrides_out_file="${6:-}"
+  run_as_target python3 - "$mode" "$db_path" "$profile_dir" "$expected_ws" "$target_perm" "$overrides_out_file" <<'PY'
 import hashlib
 import json
 import math
@@ -611,6 +631,7 @@ import sys
 from pathlib import Path
 
 mode, db_path, profile_dir, expected_ws, target_perm = sys.argv[1:6]
+overrides_out_file = sys.argv[6] if len(sys.argv) > 6 else ""
 ALLOWED_MODES = {"ask", "auto", "full-access"}
 EXPECTED_PROFILE_ID = "local-default"
 MAX_SAFE_INT = (1 << 53) - 1
@@ -888,6 +909,94 @@ def is_null_default(col_default: object) -> bool:
     return stripped.upper() == "NULL"
 
 
+TABLE_UPSERT_PROBES: dict[str, tuple[str, ...]] = {
+    "profile_state_meta": (
+        "INSERT INTO profile_state_meta (key, value) VALUES ('revision', '1') "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        "INSERT INTO profile_state_meta (key, value) VALUES ('revision', '2') "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    ),
+    "profile_state_documents": (
+        "INSERT INTO profile_state_documents "
+        "(domain, payload, domain_version, revision, updated_at, content_hash) "
+        "VALUES ('settings', '{}', 1, 1, 0, "
+        "'0000000000000000000000000000000000000000000000000000000000000000') "
+        "ON CONFLICT(domain) DO UPDATE SET "
+        "payload = excluded.payload, domain_version = excluded.domain_version, "
+        "revision = excluded.revision, updated_at = excluded.updated_at, "
+        "content_hash = excluded.content_hash",
+        "INSERT INTO profile_state_documents "
+        "(domain, payload, domain_version, revision, updated_at, content_hash) "
+        "VALUES ('settings', '{\"v\":2}', 1, 2, 1, "
+        "'1111111111111111111111111111111111111111111111111111111111111111') "
+        "ON CONFLICT(domain) DO UPDATE SET "
+        "payload = excluded.payload, domain_version = excluded.domain_version, "
+        "revision = excluded.revision, updated_at = excluded.updated_at, "
+        "content_hash = excluded.content_hash",
+        "UPDATE profile_state_documents SET payload = '{}', revision = 3, updated_at = 2, "
+        "content_hash = '2222222222222222222222222222222222222222222222222222222222222222' "
+        "WHERE domain = 'settings'",
+    ),
+    "profile_state_automation_runs_meta": (
+        "INSERT INTO profile_state_automation_runs_meta "
+        "(domain, presence, domain_version, revision, updated_at, content_hash) "
+        "VALUES ('automationRuns', 'present', 1, 0, 0, "
+        "'0000000000000000000000000000000000000000000000000000000000000000') "
+        "ON CONFLICT(domain) DO UPDATE SET "
+        "presence = excluded.presence, domain_version = excluded.domain_version, "
+        "revision = excluded.revision, updated_at = excluded.updated_at, "
+        "content_hash = excluded.content_hash",
+        "INSERT INTO profile_state_automation_runs_meta "
+        "(domain, presence, domain_version, revision, updated_at, content_hash) "
+        "VALUES ('automationRuns', 'present', 1, 1, 1, "
+        "'1111111111111111111111111111111111111111111111111111111111111111') "
+        "ON CONFLICT(domain) DO UPDATE SET "
+        "presence = excluded.presence, domain_version = excluded.domain_version, "
+        "revision = excluded.revision, updated_at = excluded.updated_at, "
+        "content_hash = excluded.content_hash",
+    ),
+    "profile_state_automation_runs": (
+        "INSERT INTO profile_state_automation_runs "
+        "(run_id, ordinal, payload, content_hash, revision, updated_at) "
+        "VALUES ('probe-run', 0, '{}', "
+        "'0000000000000000000000000000000000000000000000000000000000000000', 1, 0) "
+        "ON CONFLICT(run_id) DO UPDATE SET "
+        "ordinal = excluded.ordinal, payload = excluded.payload, "
+        "content_hash = excluded.content_hash, revision = excluded.revision, "
+        "updated_at = excluded.updated_at",
+        "INSERT INTO profile_state_automation_runs "
+        "(run_id, ordinal, payload, content_hash, revision, updated_at) "
+        "VALUES ('probe-run', 1, '{}', "
+        "'1111111111111111111111111111111111111111111111111111111111111111', 2, 1) "
+        "ON CONFLICT(run_id) DO UPDATE SET "
+        "ordinal = excluded.ordinal, payload = excluded.payload, "
+        "content_hash = excluded.content_hash, revision = excluded.revision, "
+        "updated_at = excluded.updated_at",
+    ),
+}
+
+
+def verify_table_upsert_compatibility(con: sqlite3.Connection, tbl: str) -> bool:
+    probes = TABLE_UPSERT_PROBES.get(tbl)
+    if not probes:
+        return True
+    ddl_row = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+    ).fetchone()
+    if not ddl_row or not isinstance(ddl_row[0], str) or not ddl_row[0].strip():
+        return False
+    probe_con = sqlite3.connect(":memory:")
+    try:
+        probe_con.execute(ddl_row[0])
+        for stmt in probes:
+            probe_con.execute(stmt)
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        probe_con.close()
+
+
 def verify_revision_ceiling(
     con: sqlite3.Connection, tables: set[str], meta_rev: int
 ) -> None:
@@ -952,6 +1061,10 @@ def validate_schema_and_read_settings(con: sqlite3.Connection) -> tuple[dict[str
                 fail_closed(
                     f"profile-state table '{tbl}' has incompatible required column '{col_name}'"
                 )
+        if not verify_table_upsert_compatibility(con, tbl):
+            fail_closed(
+                f"profile-state table '{tbl}' failed isolated SQLite upsert compatibility probe"
+            )
 
     pid_rows = con.execute(
         "SELECT value FROM profile_state_meta WHERE key='profile_id'"
@@ -1050,7 +1163,14 @@ if perm_error:
 perm_match = (not target_perm) or (actual_perm == target_perm)
 
 if mode == "precheck":
-    sys.exit(0 if (ws_match and perm_match) else 10)
+    if ws_match and perm_match:
+        if overrides_out_file:
+            Path(overrides_out_file).write_text(
+                json.dumps(actual_overrides, separators=(",", ":"), sort_keys=True, allow_nan=False),
+                encoding="utf-8",
+            )
+        sys.exit(0)
+    sys.exit(10)
 
 if not ws_is_abs:
     fail_closed(
@@ -1081,17 +1201,22 @@ converge_orca_workspace_dir() {
   local unit_name="$4"
   local target_perm="${5:-}"
   local profile_dir="${6:-$(dirname "$lock_path")}"
+  local overrides_out_file="${7:-}"
 
   local canonical_ws=""
   canonical_ws="$(resolve_and_validate_workspaces_root "$target_ws")" || exit 2
 
   if [[ ! -e "$db_path" && ! -L "$db_path" ]]; then
+    if [[ -n "$overrides_out_file" ]]; then
+      rm -f "$overrides_out_file"
+    fi
     return 0
   fi
 
   # Read-only pre-check: strictly validate DB ancestry + v1.4.285 schema BEFORE accepting existing state.
+  # When already converged, emits exact overrides from the SAME single BEGIN DEFERRED snapshot.
   local precheck_rc=0
-  check_orca_profile_db_state "precheck" "$db_path" "$profile_dir" "$canonical_ws" "$target_perm" || precheck_rc=$?
+  check_orca_profile_db_state "precheck" "$db_path" "$profile_dir" "$canonical_ws" "$target_perm" "$overrides_out_file" || precheck_rc=$?
 
   if [[ "$precheck_rc" -eq 0 ]]; then
     return 0
@@ -1113,7 +1238,7 @@ converge_orca_workspace_dir() {
   done
 
   # Acquire exclusive O_CREAT|O_EXCL orcad.lock ownership across the entire BEGIN IMMEDIATE transaction.
-  run_as_target python3 - "$db_path" "$lock_path" "$profile_dir" "$canonical_ws" "$unit_name" "$target_perm" "${ORCA_VERSION:-1.4.285}" <<'PY'
+  run_as_target python3 - "$db_path" "$lock_path" "$profile_dir" "$canonical_ws" "$unit_name" "$target_perm" "${ORCA_VERSION:-1.4.285}" "$overrides_out_file" <<'PY'
 import datetime
 import hashlib
 import json
@@ -1126,8 +1251,10 @@ import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 
 db_path, lock_path, profile_dir, target_ws, unit_name, target_perm, orca_ver = sys.argv[1:8]
+overrides_out_file = sys.argv[8] if len(sys.argv) > 8 else ""
 ALLOWED_MODES = {"ask", "auto", "full-access"}
 EXPECTED_PROFILE_ID = "local-default"
 MAX_SAFE_INT = (1 << 53) - 1
@@ -1399,6 +1526,92 @@ try:
             return True
         return stripped.upper() == "NULL"
 
+    TABLE_UPSERT_PROBES: dict[str, tuple[str, ...]] = {
+        "profile_state_meta": (
+            "INSERT INTO profile_state_meta (key, value) VALUES ('revision', '1') "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            "INSERT INTO profile_state_meta (key, value) VALUES ('revision', '2') "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        ),
+        "profile_state_documents": (
+            "INSERT INTO profile_state_documents "
+            "(domain, payload, domain_version, revision, updated_at, content_hash) "
+            "VALUES ('settings', '{}', 1, 1, 0, "
+            "'0000000000000000000000000000000000000000000000000000000000000000') "
+            "ON CONFLICT(domain) DO UPDATE SET "
+            "payload = excluded.payload, domain_version = excluded.domain_version, "
+            "revision = excluded.revision, updated_at = excluded.updated_at, "
+            "content_hash = excluded.content_hash",
+            "INSERT INTO profile_state_documents "
+            "(domain, payload, domain_version, revision, updated_at, content_hash) "
+            "VALUES ('settings', '{\"v\":2}', 1, 2, 1, "
+            "'1111111111111111111111111111111111111111111111111111111111111111') "
+            "ON CONFLICT(domain) DO UPDATE SET "
+            "payload = excluded.payload, domain_version = excluded.domain_version, "
+            "revision = excluded.revision, updated_at = excluded.updated_at, "
+            "content_hash = excluded.content_hash",
+            "UPDATE profile_state_documents SET payload = '{}', revision = 3, updated_at = 2, "
+            "content_hash = '2222222222222222222222222222222222222222222222222222222222222222' "
+            "WHERE domain = 'settings'",
+        ),
+        "profile_state_automation_runs_meta": (
+            "INSERT INTO profile_state_automation_runs_meta "
+            "(domain, presence, domain_version, revision, updated_at, content_hash) "
+            "VALUES ('automationRuns', 'present', 1, 0, 0, "
+            "'0000000000000000000000000000000000000000000000000000000000000000') "
+            "ON CONFLICT(domain) DO UPDATE SET "
+            "presence = excluded.presence, domain_version = excluded.domain_version, "
+            "revision = excluded.revision, updated_at = excluded.updated_at, "
+            "content_hash = excluded.content_hash",
+            "INSERT INTO profile_state_automation_runs_meta "
+            "(domain, presence, domain_version, revision, updated_at, content_hash) "
+            "VALUES ('automationRuns', 'present', 1, 1, 1, "
+            "'1111111111111111111111111111111111111111111111111111111111111111') "
+            "ON CONFLICT(domain) DO UPDATE SET "
+            "presence = excluded.presence, domain_version = excluded.domain_version, "
+            "revision = excluded.revision, updated_at = excluded.updated_at, "
+            "content_hash = excluded.content_hash",
+        ),
+        "profile_state_automation_runs": (
+            "INSERT INTO profile_state_automation_runs "
+            "(run_id, ordinal, payload, content_hash, revision, updated_at) "
+            "VALUES ('probe-run', 0, '{}', "
+            "'0000000000000000000000000000000000000000000000000000000000000000', 1, 0) "
+            "ON CONFLICT(run_id) DO UPDATE SET "
+            "ordinal = excluded.ordinal, payload = excluded.payload, "
+            "content_hash = excluded.content_hash, revision = excluded.revision, "
+            "updated_at = excluded.updated_at",
+            "INSERT INTO profile_state_automation_runs "
+            "(run_id, ordinal, payload, content_hash, revision, updated_at) "
+            "VALUES ('probe-run', 1, '{}', "
+            "'1111111111111111111111111111111111111111111111111111111111111111', 2, 1) "
+            "ON CONFLICT(run_id) DO UPDATE SET "
+            "ordinal = excluded.ordinal, payload = excluded.payload, "
+            "content_hash = excluded.content_hash, revision = excluded.revision, "
+            "updated_at = excluded.updated_at",
+        ),
+    }
+
+    def verify_table_upsert_compatibility(con_obj: sqlite3.Connection, tbl_name: str) -> bool:
+        probes = TABLE_UPSERT_PROBES.get(tbl_name)
+        if not probes:
+            return True
+        ddl_row = con_obj.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (tbl_name,)
+        ).fetchone()
+        if not ddl_row or not isinstance(ddl_row[0], str) or not ddl_row[0].strip():
+            return False
+        probe_con = sqlite3.connect(":memory:")
+        try:
+            probe_con.execute(ddl_row[0])
+            for stmt in probes:
+                probe_con.execute(stmt)
+            return True
+        except sqlite3.Error:
+            return False
+        finally:
+            probe_con.close()
+
     con = sqlite3.connect(real_db)
     try:
         con.execute("BEGIN IMMEDIATE")
@@ -1449,6 +1662,11 @@ try:
                     fail_closed(
                         f"refusing offline write; table '{tbl}' has incompatible required column '{col_name}'"
                     )
+            if not verify_table_upsert_compatibility(con, tbl):
+                con.rollback()
+                fail_closed(
+                    f"refusing offline write; table '{tbl}' failed isolated SQLite upsert compatibility probe"
+                )
 
         pid_rows = con.execute(
             "SELECT value FROM profile_state_meta WHERE key='profile_id'"
@@ -1606,12 +1824,14 @@ try:
             settings["workspaceDirHistory"] = history
 
         settings["workspaceDir"] = target_ws
+        committed_overrides = dict(merged_overrides)
         if target_perm:
             next_overrides = dict(merged_overrides)
             if target_perm == "auto" and prev_perm and prev_perm != "auto":
                 for non_auto_agent in NON_AUTO_CONFIGURABLE_AGENTS:
                     if non_auto_agent not in next_overrides:
                         next_overrides[non_auto_agent] = prev_perm
+            committed_overrides = dict(next_overrides)
             settings["agentPermissionDefault"] = target_perm
             settings["nativeChatPermissionMode"] = target_perm
             settings["agentPermissionOverrides"] = next_overrides
@@ -1646,6 +1866,11 @@ try:
             (str(new_rev),),
         )
         con.commit()
+        if overrides_out_file:
+            Path(overrides_out_file).write_text(
+                json.dumps(committed_overrides, separators=(",", ":"), sort_keys=True, allow_nan=False),
+                encoding="utf-8",
+            )
     except sqlite3.Error as exc:
         con.rollback()
         fail_closed(f"SQLite error while converging {real_db} ({type(exc).__name__})")
@@ -1742,19 +1967,12 @@ result = doc.get("result")
 if not isinstance(result, dict):
     sys.exit(1)
 
-runtime = result.get("runtime")
-if not isinstance(runtime, dict):
-    sys.exit(1)
-if runtime.get("state") != "ready" or runtime.get("reachable") is not True:
-    sys.exit(1)
+# Direct orcad-server.js status.get RPC shape: {runtimeId, graphStatus: "ready", ...}
+rt_id = result.get("runtimeId")
+if result.get("graphStatus") == "ready" and isinstance(rt_id, str) and bool(rt_id.strip()):
+    sys.exit(0)
 
-graph = result.get("graph")
-if not isinstance(graph, dict):
-    sys.exit(1)
-if graph.get("state") != "ready":
-    sys.exit(1)
-
-sys.exit(0)
+sys.exit(1)
 PY
 }
 
@@ -1780,13 +1998,19 @@ sys.exit(0)
 PY
 }
 
-# Verify canonical profile-bound orca-runtime.json, pinned sOg/knn Unix socket path (raw-path Mtr
-# hash parity), private fallback directory mode/ownership, and SO_PEERCRED against the restarted
-# orca-serve MainPID BEFORE issuing ANY CLI readiness probes (orca-ide status / project setups).
-verify_orca_live_peer_transport() {
+# Execute a single Orca v1.4.285 Unix-socket RPC directly over a SO_PEERCRED-verified connection
+# bound strictly to the single pinned sOg/knn/Mtr socket derived from the matched service's exact
+# raw ORCA_USER_DATA_PATH argument (never closing and reopening an unverified CLI socket).
+call_verified_orca_rpc() {
   local profile_dir="$1"
   local expected_main_pid="$2"
-  run_as_target python3 - "${profile_dir}/orca-runtime.json" "$profile_dir" "$expected_main_pid" <<'PY'
+  local req_id="$3"
+  local method="$4"
+  local params_json="${5:-}"
+  if [[ -z "$params_json" ]]; then
+    params_json="{}"
+  fi
+  run_as_target python3 - "${profile_dir}/orca-runtime.json" "$profile_dir" "$expected_main_pid" "$req_id" "$method" "$params_json" <<'PY'
 import hashlib
 import json
 import math
@@ -1802,11 +2026,14 @@ from pathlib import Path
 rt_path = Path(sys.argv[1])
 profile_dir = sys.argv[2]
 expected_main_pid_raw = sys.argv[3] if len(sys.argv) > 3 else ""
+req_id = sys.argv[4] if len(sys.argv) > 4 else ""
+method = sys.argv[5] if len(sys.argv) > 5 else ""
+params_raw = sys.argv[6] if len(sys.argv) > 6 else "{}"
 
 MAX_SAFE_INT = (1 << 53) - 1
 LINUX_SUN_PATH_MAX = 107
 
-if not re.fullmatch(r"[1-9][0-9]*", expected_main_pid_raw):
+if not re.fullmatch(r"[1-9][0-9]*", expected_main_pid_raw) or not req_id or not method:
     sys.exit(1)
 expected_main_pid = int(expected_main_pid_raw)
 
@@ -1846,24 +2073,48 @@ def _parse_finite_float(token: str) -> float:
     return val
 
 
+def _assert_finite_json_tree(obj: object) -> None:
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, bool):
+            continue
+        if isinstance(cur, (int, float)):
+            try:
+                as_float = float(cur)
+            except OverflowError as exc:
+                raise ValueError("non_finite_json_number") from exc
+            if not math.isfinite(as_float):
+                raise ValueError("non_finite_json_number")
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
+def strict_json_loads(raw_text: str) -> object:
+    parsed = json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_const,
+        parse_int=_parse_finite_int,
+        parse_float=_parse_finite_float,
+    )
+    _assert_finite_json_tree(parsed)
+    return parsed
+
+
 def is_safe_int(val: object, minimum: int) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and minimum <= val <= MAX_SAFE_INT
 
 
-def derive_pinned_socket_paths(
-    base_profile: str, canon_profile: str, pid: int, runtime_id: str, uid: int
-) -> set[str]:
+def derive_pinned_socket_path(raw_profile_arg: str, pid: int, runtime_id: str, uid: int) -> str:
     tag = re.sub(r"[^a-zA-Z0-9_-]", "", runtime_id)[:4] or "rt"
     sock_name = f"o-{pid}-{tag}.sock"
-    candidates: set[str] = set()
-    for pdir in (base_profile, canon_profile):
-        direct = posixpath.normpath(posixpath.join(pdir, sock_name))
-        if len(direct.encode("utf-8")) <= LINUX_SUN_PATH_MAX:
-            candidates.add(direct)
-        else:
-            digest12 = hashlib.sha256(pdir.encode("utf-8")).hexdigest()[:12]
-            candidates.add(posixpath.join(f"/tmp/.orca-daemon-{uid}", digest12, sock_name))
-    return candidates
+    direct = posixpath.normpath(posixpath.join(raw_profile_arg, sock_name))
+    if len(direct.encode("utf-8")) <= LINUX_SUN_PATH_MAX:
+        return direct
+    digest12 = hashlib.sha256(raw_profile_arg.encode("utf-8")).hexdigest()[:12]
+    return posixpath.join(f"/tmp/.orca-daemon-{uid}", digest12, sock_name)
 
 
 def verify_private_dir(dir_path: str, uid: int) -> bool:
@@ -1901,16 +2152,12 @@ def pid_belongs_to_service(peer_pid: int, service_main_pid: int) -> bool:
 
 
 try:
-    rt = json.loads(
-        Path(real_rt).read_text(encoding="utf-8"),
-        parse_constant=_reject_non_finite_const,
-        parse_int=_parse_finite_int,
-        parse_float=_parse_finite_float,
-    )
+    rt = strict_json_loads(Path(real_rt).read_text(encoding="utf-8"))
+    params_obj = strict_json_loads(params_raw)
 except (OSError, json.JSONDecodeError, ValueError, OverflowError):
     sys.exit(1)
 
-if not isinstance(rt, dict):
+if not isinstance(rt, dict) or not isinstance(params_obj, dict):
     sys.exit(1)
 
 rt_pid = rt.get("pid")
@@ -1940,8 +2187,8 @@ if not sock_path:
 
 euid = os.geteuid()
 norm_sock = posixpath.normpath(sock_path)
-expected_sockets = derive_pinned_socket_paths(profile_dir, real_profile, int(rt_pid), rt_id, euid)
-if norm_sock not in expected_sockets:
+expected_socket = derive_pinned_socket_path(profile_dir, int(rt_pid), rt_id, euid)
+if norm_sock != expected_socket:
     sys.exit(1)
 
 fallback_prefix = f"/tmp/.orca-daemon-{euid}/"
@@ -1962,6 +2209,11 @@ except OSError:
 if not stat.S_ISSOCK(sock_st.st_mode) or sock_st.st_uid != euid:
     sys.exit(1)
 
+auth_token = rt.get("authToken") if isinstance(rt.get("authToken"), str) else None
+body: dict[str, object] = {"id": req_id, "method": method, "params": params_obj}
+if auth_token:
+    body["authToken"] = auth_token
+
 try:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(5.0)
@@ -1970,9 +2222,31 @@ try:
         peer_pid, peer_uid, _peer_gid = struct.unpack("3i", peer_cred)
         if peer_uid != euid or peer_pid != int(rt_pid) or not pid_belongs_to_service(peer_pid, expected_main_pid):
             sys.exit(1)
+        sock.sendall((json.dumps(body, allow_nan=False) + "\n").encode("utf-8"))
+        buf = b""
+        while b"\n" not in buf:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
 except OSError:
     sys.exit(1)
 
+if not buf:
+    sys.exit(1)
+try:
+    resp = strict_json_loads(buf.decode("utf-8").splitlines()[0])
+except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OverflowError):
+    sys.exit(1)
+if (
+    not isinstance(resp, dict)
+    or resp.get("id") != req_id
+    or resp.get("ok") is not True
+    or resp.get("error")
+    or not isinstance(resp.get("result"), dict)
+):
+    sys.exit(1)
+print(json.dumps(resp, separators=(",", ":"), allow_nan=False))
 sys.exit(0)
 PY
 }
@@ -2030,8 +2304,12 @@ fi
 echo "[STEP] Writing hardened loopback-only ${SSH_DROPIN}..."
 SSHD_TMP="$(mktemp)"
 ORCA_TMP_DIR=""
+OFFLINE_OVERRIDES_FILE=""
 cleanup_tmp() {
   rm -f "$SSHD_TMP"
+  if [[ -n "$OFFLINE_OVERRIDES_FILE" ]]; then
+    rm -f "$OFFLINE_OVERRIDES_FILE"
+  fi
   if [[ -n "$ORCA_TMP_DIR" ]]; then
     rm -rf "$ORCA_TMP_DIR"
   fi
@@ -2199,15 +2477,15 @@ if [[ "$UNIT_STOPPED" != "true" ]]; then
   exit 2
 fi
 
-# Converge global settings.workspaceDir & agentPermissionDefault offline under exclusive orcad.lock ownership.
-converge_orca_workspace_dir "$ORCA_PROFILE_DB" "$ORCA_LOCK_FILE" "$WORKSPACES_ROOT" "$ORCA_UNIT_NAME" "$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_SERVE_PROFILE"
-
-# Capture verified pre-restart explicit per-agent overrides when profile-state.db already exists
-# so post-restart verification catches any override loss even when agentPermissionDefault matches.
+# Converge global settings.workspaceDir & agentPermissionDefault offline under exclusive orcad.lock ownership,
+# capturing exact committed (or already-converged snapshot) per-agent overrides atomically BEFORE releasing orcad.lock.
+OFFLINE_OVERRIDES_FILE="$(mktemp)"
+rm -f "$OFFLINE_OVERRIDES_FILE"
+converge_orca_workspace_dir "$ORCA_PROFILE_DB" "$ORCA_LOCK_FILE" "$WORKSPACES_ROOT" "$ORCA_UNIT_NAME" "$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_SERVE_PROFILE" "$OFFLINE_OVERRIDES_FILE"
 OFFLINE_EXPECTED_OVERRIDES_JSON=""
-if [[ -e "$ORCA_PROFILE_DB" || -L "$ORCA_PROFILE_DB" ]]; then
-  CANON_WS_FOR_EXPORT="$(resolve_and_validate_workspaces_root "$WORKSPACES_ROOT")" || exit 2
-  OFFLINE_EXPECTED_OVERRIDES_JSON="$(check_orca_profile_db_state "export_overrides" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$CANON_WS_FOR_EXPORT" "$ORCA_AGENT_PERMISSION_DEFAULT")" || exit 2
+if [[ -f "$OFFLINE_OVERRIDES_FILE" ]]; then
+  OFFLINE_EXPECTED_OVERRIDES_JSON="$(cat "$OFFLINE_OVERRIDES_FILE")"
+  rm -f "$OFFLINE_OVERRIDES_FILE"
 fi
 
 run_as_target systemctl --user daemon-reload
@@ -2279,18 +2557,21 @@ if not re.fullmatch(r"[1-9][0-9]*", main_pid_raw):
 print(main_pid_raw)
 ' "${ORCA_UNIT_NAME}" "${ORCA_SERVE_PROFILE}")" || exit 2
 
-# 7b. Wait for verified live peer transport + orca-serve readiness, apply v1.4.285 transports RPC
-#     permission convergence, and fail closed unless DB + canonical project readbacks strictly match.
+# Enforce ADR-0034 listener bind policy BEFORE sending ANY readiness or settings RPCs.
+enforce_adr0034_listener_bind_policy "offline"
+
+# 7b. Wait for active loopback listener + verified direct SO_PEERCRED Unix-socket readiness RPCs
+#     (status.get + projectHostSetup.list sent on the SAME verified connection, never via unverified CLI sockets),
+#     apply v1.4.285 transports RPC permission convergence, and fail closed unless DB + canonical readbacks match.
 ORCA_READY=false
-ORCA_PEER_VERIFIED=false
 for ((i = 0; i < ORCA_READY_WAIT_SECS; i++)); do
-  if verify_orca_live_peer_transport "$ORCA_SERVE_PROFILE" "$ORCA_SERVE_MAIN_PID" >/dev/null 2>&1; then
-    ORCA_PEER_VERIFIED=true
+  enforce_adr0034_listener_bind_policy "offline"
+  if ( enforce_adr0034_listener_bind_policy "online" >/dev/null 2>&1 ); then
     READY_STATUS_OUT=""
-    if READY_STATUS_OUT="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" status --environment local --json 2>/dev/null)" \
+    if READY_STATUS_OUT="$(call_verified_orca_rpc "$ORCA_SERVE_PROFILE" "$ORCA_SERVE_MAIN_PID" "setup-status-${i}" "status.get" "{}" 2>/dev/null)" \
       && is_orca_status_ready "$READY_STATUS_OUT"; then
       READY_SETUPS_OUT=""
-      if READY_SETUPS_OUT="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --environment local --json 2>/dev/null)" \
+      if READY_SETUPS_OUT="$(call_verified_orca_rpc "$ORCA_SERVE_PROFILE" "$ORCA_SERVE_MAIN_PID" "setup-setups-${i}" "projectHostSetup.list" "{}" 2>/dev/null)" \
         && is_orca_project_setups_ready "$READY_SETUPS_OUT"; then
         ORCA_READY=true
         break
@@ -2302,16 +2583,11 @@ for ((i = 0; i < ORCA_READY_WAIT_SECS; i++)); do
   fi
 done
 if [[ "$ORCA_READY" != "true" ]]; then
-  if [[ "$ORCA_PEER_VERIFIED" != "true" ]]; then
-    echo "FAIL-CLOSED: orca-serve live unix peer transport failed verification (orca-runtime.json / pinned socket / SO_PEERCRED MainPID); refusing CLI readiness probes" >&2
-  else
-    echo "FAIL-CLOSED: orca-serve did not become ready (orca status --json / project setups --json not ready)" >&2
-  fi
+  echo "FAIL-CLOSED: orca-serve did not become ready over verified SO_PEERCRED Unix socket (status.get / projectHostSetup.list not ready)" >&2
   exit 2
 fi
 
-# Enforce ADR-0034 listener bind policy (requires active loopback Orca listener & valid ss inventory)
-# BEFORE inspecting or mutating live runtime permissions.
+# Re-verify ADR-0034 online listener bind policy BEFORE inspecting or mutating live runtime permissions.
 enforce_adr0034_listener_bind_policy "online"
 
 # Validate materialized profile-state.db (exact v3 schema, matching absolute workspaceDir, revision ceiling,
@@ -2539,6 +2815,94 @@ def is_null_default(col_default: object) -> bool:
     return stripped.upper() == "NULL"
 
 
+TABLE_UPSERT_PROBES: dict[str, tuple[str, ...]] = {
+    "profile_state_meta": (
+        "INSERT INTO profile_state_meta (key, value) VALUES ('revision', '1') "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        "INSERT INTO profile_state_meta (key, value) VALUES ('revision', '2') "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    ),
+    "profile_state_documents": (
+        "INSERT INTO profile_state_documents "
+        "(domain, payload, domain_version, revision, updated_at, content_hash) "
+        "VALUES ('settings', '{}', 1, 1, 0, "
+        "'0000000000000000000000000000000000000000000000000000000000000000') "
+        "ON CONFLICT(domain) DO UPDATE SET "
+        "payload = excluded.payload, domain_version = excluded.domain_version, "
+        "revision = excluded.revision, updated_at = excluded.updated_at, "
+        "content_hash = excluded.content_hash",
+        "INSERT INTO profile_state_documents "
+        "(domain, payload, domain_version, revision, updated_at, content_hash) "
+        "VALUES ('settings', '{\"v\":2}', 1, 2, 1, "
+        "'1111111111111111111111111111111111111111111111111111111111111111') "
+        "ON CONFLICT(domain) DO UPDATE SET "
+        "payload = excluded.payload, domain_version = excluded.domain_version, "
+        "revision = excluded.revision, updated_at = excluded.updated_at, "
+        "content_hash = excluded.content_hash",
+        "UPDATE profile_state_documents SET payload = '{}', revision = 3, updated_at = 2, "
+        "content_hash = '2222222222222222222222222222222222222222222222222222222222222222' "
+        "WHERE domain = 'settings'",
+    ),
+    "profile_state_automation_runs_meta": (
+        "INSERT INTO profile_state_automation_runs_meta "
+        "(domain, presence, domain_version, revision, updated_at, content_hash) "
+        "VALUES ('automationRuns', 'present', 1, 0, 0, "
+        "'0000000000000000000000000000000000000000000000000000000000000000') "
+        "ON CONFLICT(domain) DO UPDATE SET "
+        "presence = excluded.presence, domain_version = excluded.domain_version, "
+        "revision = excluded.revision, updated_at = excluded.updated_at, "
+        "content_hash = excluded.content_hash",
+        "INSERT INTO profile_state_automation_runs_meta "
+        "(domain, presence, domain_version, revision, updated_at, content_hash) "
+        "VALUES ('automationRuns', 'present', 1, 1, 1, "
+        "'1111111111111111111111111111111111111111111111111111111111111111') "
+        "ON CONFLICT(domain) DO UPDATE SET "
+        "presence = excluded.presence, domain_version = excluded.domain_version, "
+        "revision = excluded.revision, updated_at = excluded.updated_at, "
+        "content_hash = excluded.content_hash",
+    ),
+    "profile_state_automation_runs": (
+        "INSERT INTO profile_state_automation_runs "
+        "(run_id, ordinal, payload, content_hash, revision, updated_at) "
+        "VALUES ('probe-run', 0, '{}', "
+        "'0000000000000000000000000000000000000000000000000000000000000000', 1, 0) "
+        "ON CONFLICT(run_id) DO UPDATE SET "
+        "ordinal = excluded.ordinal, payload = excluded.payload, "
+        "content_hash = excluded.content_hash, revision = excluded.revision, "
+        "updated_at = excluded.updated_at",
+        "INSERT INTO profile_state_automation_runs "
+        "(run_id, ordinal, payload, content_hash, revision, updated_at) "
+        "VALUES ('probe-run', 1, '{}', "
+        "'1111111111111111111111111111111111111111111111111111111111111111', 2, 1) "
+        "ON CONFLICT(run_id) DO UPDATE SET "
+        "ordinal = excluded.ordinal, payload = excluded.payload, "
+        "content_hash = excluded.content_hash, revision = excluded.revision, "
+        "updated_at = excluded.updated_at",
+    ),
+}
+
+
+def verify_table_upsert_compatibility(con: sqlite3.Connection, tbl: str) -> bool:
+    probes = TABLE_UPSERT_PROBES.get(tbl)
+    if not probes:
+        return True
+    ddl_row = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+    ).fetchone()
+    if not ddl_row or not isinstance(ddl_row[0], str) or not ddl_row[0].strip():
+        return False
+    probe_con = sqlite3.connect(":memory:")
+    try:
+        probe_con.execute(ddl_row[0])
+        for stmt in probes:
+            probe_con.execute(stmt)
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        probe_con.close()
+
+
 try:
     rt = strict_json_loads(Path(real_rt).read_text(encoding="utf-8"))
 except (OSError, json.JSONDecodeError, ValueError):
@@ -2583,18 +2947,14 @@ if not sock_path:
     sys.exit(2)
 
 
-def derive_pinned_socket_paths(base_profile: str, canon_profile: str, pid: int, runtime_id: str, uid: int) -> set[str]:
+def derive_pinned_socket_path(raw_profile_arg: str, pid: int, runtime_id: str, uid: int) -> str:
     tag = re.sub(r"[^a-zA-Z0-9_-]", "", runtime_id)[:4] or "rt"
     sock_name = f"o-{pid}-{tag}.sock"
-    candidates: set[str] = set()
-    for pdir in (base_profile, canon_profile):
-        direct = posixpath.normpath(posixpath.join(pdir, sock_name))
-        if len(direct.encode("utf-8")) <= LINUX_SUN_PATH_MAX:
-            candidates.add(direct)
-        else:
-            digest12 = hashlib.sha256(pdir.encode("utf-8")).hexdigest()[:12]
-            candidates.add(posixpath.join(f"/tmp/.orca-daemon-{uid}", digest12, sock_name))
-    return candidates
+    direct = posixpath.normpath(posixpath.join(raw_profile_arg, sock_name))
+    if len(direct.encode("utf-8")) <= LINUX_SUN_PATH_MAX:
+        return direct
+    digest12 = hashlib.sha256(raw_profile_arg.encode("utf-8")).hexdigest()[:12]
+    return posixpath.join(f"/tmp/.orca-daemon-{uid}", digest12, sock_name)
 
 
 def verify_private_dir(dir_path: str, uid: int) -> bool:
@@ -2607,8 +2967,8 @@ def verify_private_dir(dir_path: str, uid: int) -> bool:
 
 euid = os.geteuid()
 norm_sock = posixpath.normpath(sock_path)
-expected_sockets = derive_pinned_socket_paths(profile_dir, real_profile, int(rt_pid), rt_id, euid)
-if norm_sock not in expected_sockets:
+expected_socket = derive_pinned_socket_path(profile_dir, int(rt_pid), rt_id, euid)
+if norm_sock != expected_socket:
     print(
         "FAIL-CLOSED: orca-runtime.json unix endpoint does not match pinned profile-derived socket path",
         file=sys.stderr,
@@ -2845,6 +3205,10 @@ def read_verified_db_permissions() -> tuple[str, dict[str, str]]:
                             raise RuntimeError(
                                 f"profile-state table '{tbl}' has incompatible required column '{col_name}'"
                             )
+                    if not verify_table_upsert_compatibility(con, tbl):
+                        raise RuntimeError(
+                            f"profile-state table '{tbl}' failed isolated SQLite upsert compatibility probe"
+                        )
 
                 pid_rows = con.execute("SELECT value FROM profile_state_meta WHERE key='profile_id'").fetchall()
                 if len(pid_rows) != 1 or pid_rows[0][0] != EXPECTED_PROFILE_ID:
