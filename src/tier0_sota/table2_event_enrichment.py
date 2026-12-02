@@ -66,6 +66,7 @@ Status = Literal[
     "OK",
     "THIN_HISTORY",
     "NO_BARS",
+    "PARTITION_REJECTED",
     "NO_SIGNAL_BAR",
     "ENTRY_PRICE_MISMATCH",
     "SESSION_CLOSED",

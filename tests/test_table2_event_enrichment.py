@@ -769,3 +769,92 @@ def test_a_prewall_export_is_refused_on_metadata_before_any_row_is_decoded(
     assert script.rows_outside_fit(pl.concat([clocks, late_row])) == 1
     no_date = clocks.with_columns(pl.lit(None, dtype=pl.Date).alias("trade_date"))
     assert script.rows_outside_fit(no_date) == clocks.height
+
+
+def test_a_partition_holding_another_day_or_a_bar_after_fit_is_rejected_on_its_clocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def partition(root: Path, day: date, opens: list[int]) -> None:
+        folder = root / script.BARS / day.isoformat()
+        folder.mkdir(parents=True)
+        n = len(opens)
+        pl.DataFrame(
+            dict(symbol=["SYNTH"] * n, t_ns=opens, o=[100.0] * n, h=[101.0] * n)
+            | dict(l=[99.0] * n, c=[100.5] * n, v=[1000.0] * n)
+        ).write_parquet(folder / "chunk-000.parquet")
+
+    clean, mixed, last = date(2026, 9, 29), date(2026, 9, 30), dq.FIT_DAY
+    partition(tmp_path, clean, [_open_ns(clean, 330), _open_ns(clean, 959)])
+    partition(tmp_path, mixed, [_open_ns(mixed, 330), _open_ns(clean, 331)])  # yesterday's bar
+    # The reviewer's case: an October 1 partition with one of its own bars and one of October 2.
+    partition(tmp_path, last, [_open_ns(last, 330), _open_ns(date(2026, 10, 2), 330)])
+
+    projected: list[list[str]] = []
+    read = pl.read_parquet
+
+    def spy(source: Any, **kwargs: Any) -> pl.DataFrame:
+        projected.append(list(kwargs["columns"]))
+        return read(source, **kwargs)
+
+    monkeypatch.setattr(pl, "read_parquet", spy)
+    prices = ["symbol", "t_ns", "o", "h", "l", "c", "v"]
+    lake = script.Lake(tmp_path)
+    assert lake.bars(last, ["SYNTH"]) is None and lake.bars(mixed, ["SYNTH"]) is None
+    assert projected == [["t_ns"], ["t_ns"]]  # no price or volume column was read
+    kept = lake.bars(clean, ["SYNTH"])
+    assert kept is not None and kept.height == 2 and projected[2:] == [["t_ns"], prices]
+    noted = lake.receipt[str(tmp_path / script.BARS)]
+    assert noted["rows_read"] == 2 and noted["files_read"] == 1
+    check = noted["partition_clock_check"]
+    assert check["partitions_checked"] == 3 and check["partitions_rejected"] == 2
+    assert check["rows_checked"] == 6
+    assert check["rows_outside_their_day"] == 2 and check["rows_after_fit"] == 1
+    assert check["latest_bar_close_accepted"] == "2026-09-29T20:00:00-04:00"
+    assert check["rejected"] == [
+        dict(partition="2026-10-01", rows=2, rows_outside_its_day=1, rows_after_fit=1),
+        dict(partition="2026-09-30", rows=2, rows_outside_its_day=1, rows_after_fit=0),
+    ]
+
+    # The last FIT bar closes exactly at the cutoff and is kept. A bar that opens at the
+    # cutoff is still October 1 in New York, and it is refused for closing after FIT.
+    edge, over = tmp_path / "edge", tmp_path / "over"
+    partition(edge, last, [_open_ns(last, 959)])
+    partition(over, last, [_open_ns(last, 959), _open_ns(last, 960)])
+    assert _open_ns(last, 959) + dq.MINUTE == dq.FIT_NS
+    final = script.Lake(edge)
+    closing = final.bars(last, ["SYNTH"])
+    assert closing is not None and closing.height == 1
+    assert final.receipt[str(edge / script.BARS)]["partition_clock_check"]["rows_after_fit"] == 0
+    blank = tmp_path / "blank"
+    partition(blank, last, [_open_ns(last, 959)])
+    chunk = blank / script.BARS / last.isoformat() / "chunk-001.parquet"
+    read(chunk.with_name("chunk-000.parquet")).with_columns(
+        pl.lit(None, dtype=pl.Int64).alias("t_ns")
+    ).write_parquet(chunk)
+    assert script.Lake(blank).bars(last, ["SYNTH"]) is None  # a bar without a clock
+    beyond = script.Lake(over)
+    assert beyond.bars(last, ["SYNTH"]) is None
+    assert beyond.receipt[str(over / script.BARS)]["partition_clock_check"]["rejected"] == [
+        dict(partition="2026-10-01", rows=2, rows_outside_its_day=0, rows_after_fit=1)
+    ]
+
+    # An event on a rejected day is kept, and it says why it has no enrichment.
+    table = tmp_path / script.SHORT_VOLUME
+    table.parent.mkdir(parents=True)
+    pl.DataFrame(dict(day=[clean.isoformat()], symbol=["SYNTH"], total_volume=[1.0])).write_parquet(
+        table
+    )
+    events = pl.DataFrame(
+        [
+            dict(event_id=f"e{i}", symbol="SYNTH", event_kind="IGNITION", direction="LONG")
+            | dict(session="RTH", trade_date=day, signal_bar_close_ns=_open_ns(day, 331))
+            | dict(label_end_ns=_open_ns(day, 391), entry_price=100.5, stop_frac=0.02)
+            | dict(dvol_20d_pit=1e6)
+            for i, day in enumerate((clean, mixed, last))
+        ]
+    )
+    frame, opposite, _ = script.build_enrichment(script.Lake(tmp_path), events, code_commit="x")
+    for booked in (frame, opposite):
+        assert dict(booked.select("event_id", "enrichment_status").iter_rows()) == dict(
+            e0="THIN_HISTORY", e1="PARTITION_REJECTED", e2="PARTITION_REJECTED"
+        )

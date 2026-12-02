@@ -7,10 +7,17 @@ the pre-wall 1m bar lake. Output: one Parquet holding `event_id` plus the added 
 row per input event, and a receipt naming every dataset read and the latest timestamp read
 from it. No event is created, dropped or re-timed, and no exporter column is rewritten.
 
+The export is refused unless its sidecar and its Parquet footer both say FIT and the footer's
+clock statistics end inside FIT; that is decided before a row of it is decoded. Row clocks are
+then counted on a clock-only projection, and the exporter's outcome columns are read last.
+
 Only day partitions dated at or before the latest event date are opened, and that date must
-be at or before the FIT end (2026-10-01). The FINRA short-volume table is one file that also
-holds later days: it is read only through a scan whose day bound is a predicate inside the
-scan, never unfiltered, and the receipt records that predicate and the largest day returned.
+be at or before the FIT end (2026-10-01). Each partition's bar clocks are read first, alone:
+a partition holding a bar of another New York day, or a bar closing after the FIT cutoff, is
+rejected whole before any price or volume column is read, and the receipt counts it. The
+FINRA short-volume table is one file that also holds later days: it is read only through a
+scan whose day bound is a predicate inside the scan, never unfiltered, and the receipt
+records that predicate and the largest day returned.
 
 Outcomes are booked adverse first inside a bar. A second file, the favorable-first
 sensitivity, holds the same events under the opposite booking; nothing is calibrated from it.
@@ -26,7 +33,7 @@ import json
 import os
 import re
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -155,11 +162,15 @@ class Lake:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.receipt: dict[str, dict[str, Any]] = {}
+        self.rejected: set[date] = set()  # partitions refused on their clocks
 
-    def _note(self, dataset: Path, *, rows: int, stamp: str, files: int) -> None:
-        entry = self.receipt.setdefault(
+    def _entry(self, dataset: Path) -> dict[str, Any]:
+        return self.receipt.setdefault(
             str(self.root / dataset), {"rows_read": 0, "files_read": 0, "max_timestamp_read": ""}
         )
+
+    def _note(self, dataset: Path, *, rows: int, stamp: str, files: int) -> None:
+        entry = self._entry(dataset)
         entry["rows_read"] += rows
         entry["files_read"] += files
         entry["max_timestamp_read"] = max(entry["max_timestamp_read"], stamp)
@@ -172,13 +183,53 @@ class Lake:
             names = [e.name for e in entries if DAY_DIR.match(e.name)]
         return sorted(d for d in map(date.fromisoformat, names) if d <= last)
 
+    def clocks_hold(self, day: date, files: list[Path]) -> bool:
+        """Whether a partition holds only bars of its own New York day that close inside FIT.
+
+        Only `t_ns` is read. A partition that fails is rejected whole and counted in the
+        receipt; none of its price or volume columns is ever read.
+        """
+        check = self._entry(BARS).setdefault(
+            "partition_clock_check",
+            dict(partitions_checked=0, partitions_rejected=0, rows_checked=0)
+            | dict(rows_outside_their_day=0, rows_after_fit=0, latest_bar_close_accepted="")
+            | dict(rejected=[]),
+        )
+        opens = pl.read_parquet(files, columns=["t_ns"])
+        t, first, after = pl.col("t_ns"), _ns(day, 0), _ns(day + timedelta(days=1), 0)
+        rows, elsewhere, late, last_open = opens.select(
+            pl.len().alias("rows"),
+            (~t.is_between(first, after, closed="left")).fill_null(True).sum().alias("elsewhere"),
+            (t + MINUTE > FIT_NS).sum().alias("late"),
+            t.max().alias("last_open"),
+        ).row(0)
+        check["partitions_checked"] += 1
+        check["rows_checked"] += rows
+        check["rows_outside_their_day"] += elsewhere
+        check["rows_after_fit"] += late
+        if elsewhere or late:
+            check["partitions_rejected"] += 1
+            check["rejected"].append(
+                dict(partition=day.isoformat(), rows=rows)
+                | dict(rows_outside_its_day=elsewhere, rows_after_fit=late)
+            )
+            return False
+        if rows:
+            close = datetime.fromtimestamp((last_open + MINUTE) // 10**9, NY).isoformat()
+            check["latest_bar_close_accepted"] = max(check["latest_bar_close_accepted"], close)
+        return True
+
     def bars(self, day: date, symbols: list[str]) -> pl.DataFrame | None:
+        """One day's bars for `symbols`, or None for a missing or a rejected partition."""
         if day > FIT_DAY:
             raise ValueError("bar partition after the FIT end is never opened")
         folder = self.root / BARS / day.isoformat()
         if not folder.is_dir():
             return None
         files = sorted(folder.glob("*.parquet"))
+        if not self.clocks_hold(day, files):
+            self.rejected.add(day)
+            return None
         frame = (
             pl.read_parquet(files, columns=["symbol", "t_ns", "o", "h", "l", "c", "v"])
             .with_columns(pl.col("symbol").cast(pl.String).str.strip_chars().str.to_uppercase())
@@ -352,9 +403,10 @@ def build_enrichment(
         floor = sorted(history["day"].unique().to_list())[-HISTORY_SESSIONS:][0]
         history = history.filter(pl.col("day") >= floor)
         previous = parts
-    for left in by_day.values():  # event dates with no bar partition at all
+    for day, left in by_day.items():  # event dates with no usable bar partition
+        status = "PARTITION_REJECTED" if day in lake.rejected else "NO_BARS"
         for booked in (rows, opposite):
-            booked.extend(unenriched(e, "NO_BARS", code_commit) for e in left["event_id"].to_list())
+            booked.extend(unenriched(e, status, code_commit) for e in left["event_id"].to_list())
     expected = sorted(events["event_id"].to_list())
     frames = []
     for booked in (rows, opposite):
