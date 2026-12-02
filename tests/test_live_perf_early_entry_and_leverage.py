@@ -943,7 +943,7 @@ def test_status_and_fill_sync_on_supervisor_tick(
             _respond(sim, "/v2/clock", limit=1000, remaining=999)
         if remaining == 30:
             lane = ctx.farm.lanes["ALPACA_LIVE1"]
-            assert lane.rate_budget.try_consume(time.time(), is_exit=False)
+            assert lane.rate_budget.try_consume(time.monotonic(), is_exit=False)
             _respond(
                 sim,
                 "/v2/orders?client_order_id=private",
@@ -1391,10 +1391,11 @@ def test_saturated_minute_at_transport(
     assert sim.inspect_position("SPY") is not None
     sim.set_price("NVDA", "104")
     # Let ALL setup calls expire. Advance the wall and monotonic clocks together.
+    mono_start = time.monotonic() + 61
     start = time.time() + 61
     elapsed = 0.0
     monkeypatch.setattr(time, "time", lambda: start + elapsed)
-    monkeypatch.setattr(time, "monotonic", lambda: 1000 + elapsed)
+    monkeypatch.setattr(time, "monotonic", lambda: mono_start + elapsed)
     ratchet.last_stop_replace_mono = 0
     sim.reset_call_log()
     ratchet.on_price(Decimal(104), "RTH")
@@ -1523,13 +1524,13 @@ def test_live_transport_accounting(tmp_path: pathlib.Path, monkeypatch: pytest.M
         {},
         [f"{lane.account}:*:READ_FAULT"],
     )
-    assert len(sim.calls()) == count + 1 <= len(lane.rate_budget._timestamps)
+    assert len(sim.calls()) == count + 1 == len(lane.rate_budget._timestamps)
 
 
 def test_supervisor_fill_burst_and_fresh_generation_wire_parity(tmp_path: pathlib.Path) -> None:
     sim = _live_sim(session="RTH")
     # The supervisor fixture uses real refresh_accounts, with the streams driven offline.
-    # Fill flags coalesce throughout the half-open minute. Only scheduled pairs spend reserve.
+    # Fill flags coalesce; only scheduled pairs, the attach and its verification spend reserve.
     epoch = time.time()
     elapsed = 0.0
     with patch.object(execution, "time", wraps=time) as clock:
@@ -1550,12 +1551,26 @@ def test_supervisor_fill_burst_and_fresh_generation_wire_parity(tmp_path: pathli
                 while lane.live_capacity(is_exit=False):
                     lane.broker_read(sim.get_clock)
                 sim.reset_call_log()
+                (tmp_path / "manifests" / "live_whole_market_movers_manifest.json").unlink(
+                    missing_ok=True
+                )
+            if tick == 2:
+                sim.open_position("AMD", "0.25", 100)
+                _journal_row(lane, "flat-ambiguous", "INTC")
+            if tick == 60:
+                assert len(sim.calls()) + 93 == len(lane.rate_budget._timestamps)
+                assert lane.live_capacity(is_exit=True, slots=6)
+            if tick == 47:
+                sim.open_position("NVDA", 1, 100)
+            if tick == 48:
+                assert _stop_cover_qty(sim, "NVDA") == 1
+                assert lane.symbol_lock.snapshot().get("INTC") == lane.account
             if tick >= 2:
                 elapsed = float(tick - 1)
                 for _ in range(3):
-                    ctx.drive.trade_updates.emit("fill", "NVDA")
+                    ctx.drive.trade_updates.emit("partial_fill", "NVDA" if tick == 47 else "AMD")
 
-        with patch.object(pf.time, "time", side_effect=lambda: epoch + elapsed):
+        with patch.object(pf, "time", clock):
             run = _run_p3_supervisor(
                 tmp_path,
                 sim,
@@ -1568,4 +1583,243 @@ def test_supervisor_fill_burst_and_fresh_generation_wire_parity(tmp_path: pathli
                 constants={"CLOCK_SKEW_CHECK_SECS": 1000.0, "LIVE_TCA_SYNC_INTERVAL_SECS": 1000.0},
             )
     assert run.status["stop_coverage"]["reconcile_faults"] == 0
-    assert [c.name for c in sim.calls()] == _PAIR * 30
+    names = [c.name for c in sim.calls()]
+    assert names.count("submit_order") == 1
+    assert _stop_cover_qty(sim, "NVDA") == 1
+    assert run.farm.lanes["ALPACA_LIVE1"].counters["restore_lookup_deferred_total"] >= 1
+    assert names.count("get_all_positions") == names.count("get_orders") == 31
+    assert len(names) == names.count("get_all_positions") * 2 + 1
+    assert len(names) < 67
+    with pf.open_bounded_duckdb(run.farm.lanes["ALPACA_LIVE1"].duckdb_path) as db:
+        assert db.execute(
+            "SELECT closed_at FROM paper_entry_decisions WHERE client_order_id='flat-ambiguous'"
+        ).fetchone() == (None,)
+
+
+def _journal_row(lane: pf.AlpacaPaperLane, cid: str, symbol: str) -> None:
+    lane.duckdb_path.parent.mkdir(exist_ok=True, parents=True)
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        pf._ensure_entry_decisions_table(db)
+        db.execute(
+            "INSERT INTO paper_entry_decisions (client_order_id,symbol,side,session,origin,"
+            "entry_authority,decision_price,arrival_price,initial_stop,natr_pct,annual_rate) "
+            "VALUES (?,?,'LONG','RTH','OWNER_LINEAGE','OWNER_LINEAGE',100,100,98,0.01,0)",
+            [cid, symbol],
+        )
+
+
+@pytest.mark.parametrize("spare", [0, 1])
+def test_bulk_flatten_never_strips_last_stop(tmp_path: pathlib.Path, spare: int) -> None:
+    sim = _live_sim(session="RTH")
+    sim.open_position("NVDA", 1, 100)
+    farm, lane = _live_farm(tmp_path, sim)
+    execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    assert _stop_cover_qty(sim, "NVDA") == 1
+    while len(lane.rate_budget._timestamps) < 160 - spare:
+        lane.broker_read(sim.get_clock, is_exit=True)
+    before = len(sim.calls())
+    if spare:
+        _, closed = lane.broker_flatten()
+        assert [item.status for item in closed] == [200]
+        assert sim.inspect_position("NVDA") is None
+    else:
+        with pytest.raises(pf.LaneRateDeferred):
+            lane.broker_flatten()
+        assert sim.inspect_position("NVDA") is not None and _stop_cover_qty(sim, "NVDA") == 1
+    assert [c.name for c in sim.calls()[before:]] == ["close_all_positions"] * spare
+
+
+@pytest.mark.parametrize("bad", ["positions", "orders", "full"])
+def test_unattested_book_never_releases_stop(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    sim = _live_sim(session="RTH")
+    sim.open_position("NVDA", 1, 100)
+    farm, lane = _live_farm(tmp_path, sim)
+    execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    assert _stop_cover_qty(sim, "NVDA") == 1
+    call = sim.get_all_positions if bad == "positions" else sim.get_orders
+
+    def malformed(*args: Any) -> Any:
+        value = call(*args)
+        return value * execution.runner.OPEN_ORDER_READ_LIMIT if bad == "full" else None
+
+    monkeypatch.setattr(sim, call.__name__, malformed)
+    assert execution._read_broker_snapshots(farm, time.time()) == (
+        {},
+        [f"{lane.account}:*:READ_FAULT"],
+    )
+    assert execution.ensure_native_protective_stops(farm, {}, session="RTH", now_utc=sim.now) == [
+        f"{lane.account}:*:READ_FAULT"
+    ]
+    assert _stop_cover_qty(sim, "NVDA") == 1 and not sim.calls("cancel_order_by_id")
+
+
+def test_live_pair_dispatch_clock_and_reservation(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sim = _live_sim(session="RTH")
+    farm, lane = _live_farm(tmp_path, sim)
+    tick = 100.0
+    wall = time.time()
+    monkeypatch.setattr(time, "monotonic", lambda: tick)
+    monkeypatch.setattr(time, "time", lambda: wall)
+    for _ in range(158):
+        lane.broker_read(sim.get_clock, is_exit=True)
+    original = sim.get_all_positions
+
+    def delay() -> Any:
+        nonlocal tick, wall
+        pos = original()
+        # Another protected caller cannot take the second reserved slot.
+        with pytest.raises(pf.LaneRateDeferred):
+            lane.broker_read(sim.get_clock, is_exit=True)
+        tick += 1
+        wall -= 0.55
+        return pos
+
+    monkeypatch.setattr(sim, "get_all_positions", delay)
+    assert execution._read_broker_snapshots(farm, wall)[1] == []
+    assert list(lane.rate_budget._timestamps)[-2:] == [100, 101]
+    assert len(sim.calls()) == 160
+    tick = 160.0
+    for _ in range(158):
+        lane.broker_read(sim.get_clock, is_exit=True)
+    count = len(sim.calls())
+    assert execution._read_broker_snapshots(farm, wall)[1] == [f"{lane.account}:*:READ_DEFERRED"]
+    assert len(sim.calls()) == count and len(lane.rate_budget._timestamps) == 159
+    lane.broker_read(sim.get_clock, is_exit=True)
+    with pytest.raises(pf.LaneRateDeferred):
+        lane.broker_read(sim.get_clock, is_exit=True)
+    assert len(lane.rate_budget._timestamps) == 160
+
+
+def test_paper_failed_book_and_one_slot_timer_preserved(tmp_path: pathlib.Path) -> None:
+    sims = _paper_sims(session="RTH")
+    sim = sims["ALPACA_PA1"]
+    farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=sims)
+    lane = farm.lanes["ALPACA_PA1"]
+    sim.open_position("NVDA", 1, 100)
+    sim.fail_next("get_orders", 503)
+    execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    assert _stop_cover_qty(sim, "NVDA") == 1
+    rb = lane.rate_budget
+    now = time.time()
+    while len(rb._timestamps) < rb.max_rpm - rb.exit_reserve_rpm - 1:
+        assert rb.try_consume(now, is_exit=False)
+    sim.reset_call_log()
+    assert execution._read_broker_snapshots(farm, now)[1] == [f"{lane.account}:*:READ_DEFERRED"]
+    assert not sim.calls() and len(rb._timestamps) == rb.max_rpm - rb.exit_reserve_rpm
+
+
+@pytest.mark.parametrize("refusal", ["equity", "rate", "timeout"])
+def test_settle_only_definitive_no_send(tmp_path: pathlib.Path, refusal: str) -> None:
+    sim = _live_sim(session="RTH")
+    farm, lane = _live_farm(tmp_path, sim)
+    _journal_row(lane, "owner-test", "NVDA")
+    farm.symbol_lock.try_claim("NVDA", lane.account)
+    if refusal != "equity":
+        lane.equity_verified_at = time.time()
+    if refusal == "timeout":
+        sim.fail_next("submit_order", "timeout")
+    elif refusal == "rate":
+        while lane.live_capacity(is_exit=False):
+            lane.broker_read(sim.get_clock)
+    req = LimitOrderRequest(
+        symbol="NVDA",
+        qty=1,
+        side=OrderSide.BUY,
+        time_in_force=TimeInForce.GTC,
+        limit_price=100,
+        client_order_id="owner-test",
+    )
+    with pytest.raises((PermissionError, pf.LaneRateDeferred, TimeoutError)):
+        lane.broker_submit(req, intent="OWNER_LINEAGE_ENTRY", journaled_entry=True)
+    assert len(sim.calls("submit_order")) == int(refusal == "timeout")
+    assert ("NVDA" in lane.symbol_lock.snapshot()) == (refusal == "timeout")
+    assert not execution._symbol_has_owner_lineage(lane, "NVDA")
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        assert db.execute("SELECT closed_at IS NULL FROM paper_entry_decisions").fetchone() == (
+            refusal == "timeout",
+        )
+        assert db.execute(
+            "SELECT count(*) FROM paper_entry_decisions WHERE closed_at IS NOT NULL "
+            "AND NOT regexp_matches(coalesce(close_cause,''),?)",
+            [pf._NO_TRADE_CAUSE_PATTERN],
+        ).fetchone() == (0,)
+        db.execute("UPDATE paper_entry_decisions SET closed_at=now(), close_cause='STOP_FILLED'")
+    assert execution._symbol_has_owner_lineage(lane, "NVDA")
+
+
+def test_live_probe_and_published_replay_accounting(tmp_path: pathlib.Path) -> None:
+    from tier0_sota.live import runner
+
+    sim = _live_sim(session="RTH")
+    farm, lane = _live_farm(tmp_path / "live", sim)
+    sim.open_position("NVDA", 1, 100)
+    sim.open_position("AMD", 1, 100)
+    with (
+        patch.object(runner, "verify_live_environment", return_value=False),
+        patch.object(runner, "build_live_venue_coordinator", return_value=farm),
+    ):
+        runner.run_live_self_check(tmp_path / "live", shared_dir=tmp_path / "shared")
+    assert len(sim.calls()) == len(lane.rate_budget._timestamps) == 6
+    # Unmatched owner fills cause the ancestry resolver to check the journal's candidate parent.
+    _journal_row(lane, "unknown-parent", "NVDA")
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        db.execute("UPDATE paper_entry_decisions SET decided_at=?", [sim.now - timedelta(days=1)])
+    runner.reconcile_fills(lane)
+    names = [c.name for c in sim.calls()[6:]]
+    assert names.count("get_account_activities") == 1 and names.count("get_order_by_id") == 2
+    assert "get_order_by_client_id" in names
+    assert len(sim.calls()) == len(lane.rate_budget._timestamps)
+
+
+def test_historical_coverage_does_not_set_live_budget() -> None:
+    from scripts.refresh_live_tier1_telemetry import _extract_live_rate_budget_utilization
+
+    from tier0_sota.live.workflow_manifest import _extract_account_utilization
+
+    now = datetime.now(UTC)
+    cov = {
+        "generated_at_utc": (now - timedelta(days=1)).isoformat(),
+        "rate_budget": {
+            "ALPACA_LIVE1": {
+                "max_rpm": 1000,
+                "exit_reserve_rpm": 100,
+                "entry_modify_rpm_budget": 900,
+            }
+        },
+    }
+    current = {
+        "generated_at_utc": now.isoformat(),
+        "rate_budget_live_rpm": {
+            "per_account": {
+                "ALPACA_LIVE1": {
+                    "max_rpm": 160,
+                    "exit_reserve_rpm": 67,
+                    "entry_modify_budget_rpm": 93,
+                }
+            }
+        },
+    }
+    tel = _extract_live_rate_budget_utilization(
+        cov_doc=cov, exec_doc=current, broker_ratelimit_headers=None
+    )
+    assert (
+        tel["max_rpm"],
+        tel["exit_reserve_rpm"],
+        tel["entry_modify_rpm_budget"],
+        tel["effective_live_reserve_fraction"],
+    ) == (160, 67, 93, 0.41875)
+    util = _extract_account_utilization(
+        account="ALPACA_LIVE1",
+        environment="LIVE",
+        lane_id=None,
+        venue_profile=execution.engine.LIVE_TIERED_VENUE_ID,
+        ready=True,
+        default_max_rpm=160,
+        cov_doc=cov,
+        exec_doc=current,
+    )
+    assert (util.max_rpm, util.exit_reserve_rpm, util.entry_modify_rpm_budget) == (160, 67, 93)

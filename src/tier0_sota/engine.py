@@ -166,6 +166,33 @@ VenueOrderIntent = Literal[
 _VENUE_ORDER_INTENTS: tuple[VenueOrderIntent, ...] = get_args(VenueOrderIntent)
 LIVE_TIERED_VENUE_ID = "ALPACA_LIVE_PRO_LINE_1000"
 LIVE_KEY_RPM_SHARES = MappingProxyType({"lane": 160, "telemetry": 5, "tv_probes": 5})
+
+
+def live_reporting_budget(*observations: tuple[Any, Mapping[str, Any]]) -> tuple[int, int, int]:
+    """Newest compatible lane configuration; observations never enlarge the live venue."""
+    profile = EXECUTION_VENUE_PROFILES[LIVE_TIERED_VENUE_ID]
+    candidates = []
+    for raw_stamp, observation in observations:
+        try:
+            stamp = datetime.fromisoformat(str(raw_stamp))
+            maximum = int(observation["max_rpm"])
+            reserve = int(observation["exit_reserve_rpm"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (
+            stamp.tzinfo is not None
+            and 0 < maximum <= profile.max_rpm
+            and (math.ceil(maximum * profile.min_exit_reserve_fraction) <= reserve <= maximum)
+        ):
+            candidates.append((stamp, maximum, reserve))
+    if candidates:
+        _, maximum, reserve = max(candidates, key=lambda row: row[0])
+    else:
+        maximum = profile.max_rpm
+        reserve = math.ceil(maximum * profile.min_exit_reserve_fraction)
+    return maximum, reserve, maximum - reserve
+
+
 # Tiers 1-2 on the single tiered LIVE venue. AUTONOMOUS_ENTRY (tier 3) is never a standing
 # grant: it needs the owner opt-in and a per-leg paper-merit record on every call.
 LIVE_VENUE_INTENT_GRANTS: Mapping[str, frozenset[str]] = MappingProxyType(

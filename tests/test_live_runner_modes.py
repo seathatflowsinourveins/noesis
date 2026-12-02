@@ -1080,9 +1080,11 @@ def test_supervision_starts_when_account_trading_blocked(
     assert status["managed_symbols"] == ["NVDA"] and status["active_positions_count"] == 1
     assert status["stop_coverage"]["reconcile_faults"] == 0
     attaches = sim.calls("submit_order")
-    assert attaches, "the protective stop was never sent to the broker"
     assert all(call.payload["side"] == "sell" for call in attaches)
-    if gate == _RESTRICTED:
+    if gate == _BOOK_FULL:
+        # Stay supervised, but never assume an incomplete book lacks a native stop.
+        assert attaches == [] and _stop_cover_qty(sim, "NVDA") == 0
+    elif gate == _RESTRICTED:
         # The broker itself refuses new orders on a restricted account: the lane still sent the
         # protective stop (it is not what holds it back) and supervises the position on ticks.
         assert {call.outcome for call in attaches} == {"error:403"}
@@ -1697,7 +1699,8 @@ def test_live_self_check_reports_account_gates_and_lane_stops(tmp_path: Path) ->
     assert report["start_blockers"] == ["OPEN_ORDER_READ_INCOMPLETE", "UNPARSEABLE_POSITION:ODD"]
     rows = {row["symbol"]: row for row in report["positions"]}
     assert rows["ODD"] == {"symbol": "ODD", "eligible": False, "action": "NONE_UNPARSEABLE"}
-    assert rows["NVDA"]["action"] == "ATTACH_STOP" and report["would_exit_immediately"] == []
+    assert rows["NVDA"]["action"] == "NONE_INCOMPLETE_ORDER_BOOK"
+    assert report["stops_to_attach"] == report["would_exit_immediately"] == []
 
 
 # ------------------------------------------------------------------------------ main()

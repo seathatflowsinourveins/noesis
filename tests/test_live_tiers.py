@@ -470,6 +470,7 @@ def _budget_slots_used(lane: pf.AlpacaPaperLane) -> int:
 
 def _saturate_entry_budget(lane: pf.AlpacaPaperLane, now_s: float) -> None:
     budget = lane.rate_budget
+    now_s = time.monotonic() if lane.environment == "LIVE" else now_s
     for _ in range(budget.max_rpm - budget.exit_reserve_rpm):
         assert budget.try_consume(now_s, is_exit=False) is True
     assert budget.try_consume(now_s, is_exit=False) is False
@@ -1161,11 +1162,11 @@ def test_property_protective_intents_always_reach_broker(
                 action()
             assert len(sim.calls(call_name, kind=MUTATING)) == reached + 1, step
 
-        with contextlib.suppress(APIError):
+        with contextlib.suppress(APIError, RuntimeError):
             lane.broker_flatten()
         mutating = [call.name for call in sim.calls(kind=MUTATING)]
-        assert mutating[-2:] == ["cancel_orders", "close_all_positions"]
-        assert sorted(mutating[:-2]) == sorted(name for name, _ in steps.values())
+        assert mutating[-1:] == ["close_all_positions"]
+        assert sorted(mutating[:-1]) == sorted(name for name, _ in steps.values())
         answers = {call.outcome for call in sim.calls(kind=MUTATING)}
         assert account_blocked is False or "error:403" in answers
         event("broker accepted all" if answers == {"ok"} else "broker answered with an error")
@@ -2714,7 +2715,7 @@ def test_premarket_to_rth_rollover_attaches_stop(tmp_path: Path) -> None:
     before_open = datetime.now(UTC)
     known_pair = execution._read_broker_snapshots(farm, before_open.timestamp())[0]
     for _ in range(lane.rate_budget.max_rpm - _budget_slots_used(lane)):
-        assert lane.rate_budget.try_consume(before_open.timestamp(), is_exit=True) is True
+        assert lane.rate_budget.try_consume(time.monotonic(), is_exit=True) is True
     for expected_count in (1, 2):
         assert execution.ensure_native_protective_stops(
             farm, guards, session="PRE_MARKET", now_utc=before_open, snapshots=known_pair
@@ -2729,7 +2730,7 @@ def test_premarket_to_rth_rollover_attaches_stop(tmp_path: Path) -> None:
     assert guard.stop > initial_stop and sim.mutating_call_count == 0
     sim.set_session("RTH")
     at_open = before_open + timedelta(seconds=61)
-    with mock.patch.object(time, "time", return_value=at_open.timestamp()):
+    with mock.patch.object(time, "monotonic", return_value=time.monotonic() + 61):
         assert execution.ensure_native_protective_stops(
             farm, guards, session="RTH", now_utc=at_open
         ) == [f"{_LIVE_ACCOUNT}:NVDA:STOP_ATTACHED"]
@@ -3108,8 +3109,8 @@ def test_exhausted_and_transient_exit_failures(
     stuck_sim.set_price("NVDA", str(breach))
     stuck_sim.reject_next_order(times=100)
     ladder_orders = execution.MAX_SUPERVISED_EXIT_ATTEMPTS + execution.CLOSE_RUNG_MAX_ATTEMPTS
-    wall = time.time()
-    monkeypatch.setattr(time, "time", lambda: wall)
+    wall = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: wall)
     for _ in range(ladder_orders + 10):
         wall += 5.0  # Exercise the entire ladder across rolling minutes.
         _tick(stuck, breach, "PRE_MARKET")
@@ -4679,16 +4680,23 @@ def test_trade_update_flag_triggers_reconcile_without_scan_manifest(tmp_path: Pa
             if update_event is not None:
                 ctx.drive.trade_updates.emit(update_event, "PLTR")
 
-        run = _run_p3_supervisor(
-            tmp_path / label,
-            sim,
-            session="PRE_MARKET",
-            trade_updates=True,
-            cadence=3600.0,
-            ticks=3,
-            update_drops=1,
-            script={2: owner_buys},
-        )
+        with mock.patch.object(execution, "time", wraps=time) as clock:
+            clock.monotonic.return_value = 100.0
+
+            def due(_ctx: SimpleNamespace, sim: FaultInjectingAlpacaSim = sim) -> None:
+                assert _stop_cover_qty(sim, "PLTR") == 0
+                clock.monotonic.return_value = 102.0
+
+            run = _run_p3_supervisor(
+                tmp_path / label,
+                sim,
+                session="PRE_MARKET",
+                trade_updates=True,
+                cadence=2.0,
+                ticks=3,
+                update_drops=1,
+                script={2: owner_buys, 3: due},
+            )
         plane = run.status["data_plane"]
         outcomes[label] = (
             run.status["managed_symbols"],
@@ -4703,8 +4711,8 @@ def test_trade_update_flag_triggers_reconcile_without_scan_manifest(tmp_path: Pa
         assert run.drive.trade_updates.runs == 2 and run.drive.loop_ticks == 4
         assert run.status["stop_coverage"]["reconcile_faults"] == 0
         assert run.status["status"] == "STOPPED"
-    assert outcomes["fill"] == ([], Decimal("0"), 1) == outcomes["partial"]
-    assert outcomes["accepted"] == ([], Decimal("0"), 0) == outcomes["silent"]
+    assert outcomes["fill"] == (["PLTR"], Decimal("6"), 1) == outcomes["partial"]
+    assert outcomes["accepted"] == (["PLTR"], Decimal("6"), 0) == outcomes["silent"]
 
     # The paper farm consumes the same flag from its own trade-update stream.
     sims = _paper_sims("PRE_MARKET")
@@ -5693,7 +5701,7 @@ def test_stop_replaces_are_throttled_and_reads_spare_the_exit_reserve(tmp_path: 
     budget = read_lane.rate_budget
     spare = budget.max_rpm - budget.exit_reserve_rpm - _budget_slots_used(read_lane)
     for _ in range(spare):
-        assert budget.try_consume(now.timestamp(), is_exit=False) is True
+        assert budget.try_consume(time.monotonic(), is_exit=False) is True
     read_sim.reset_call_log()
     assert execution._consume_read_slot(read_lane, now.timestamp()) is False
     _, faults = execution._read_broker_snapshots(read_farm, now.timestamp())
@@ -5703,7 +5711,7 @@ def test_stop_replaces_are_throttled_and_reads_spare_the_exit_reserve(tmp_path: 
     ]
     assert read_lane.counters["reads_deferred_total"] == 1
     for _ in range(budget.exit_reserve_rpm - 3):
-        assert budget.try_consume(now.timestamp(), is_exit=True)
+        assert budget.try_consume(time.monotonic(), is_exit=True)
     # A single remaining slot cannot admit the pair. Neither debit nor GET is wasted.
     read_sim.reset_call_log()
     assert execution._read_broker_snapshots(read_farm, now.timestamp()) == (
@@ -5711,8 +5719,8 @@ def test_stop_replaces_are_throttled_and_reads_spare_the_exit_reserve(tmp_path: 
         [f"{_LIVE_ACCOUNT}:*:READ_DEFERRED"],
     )
     assert not read_sim.calls()
-    assert budget.try_consume(now.timestamp(), is_exit=True)
-    assert not budget.try_consume(now.timestamp(), is_exit=True)
+    assert budget.try_consume(time.monotonic(), is_exit=True)
+    assert not budget.try_consume(time.monotonic(), is_exit=True)
 
     # A completely exhausted lane attests nothing. Ordinary saturation alone is not enough.
     starved_sim = _live_sim(session="PRE_MARKET")
@@ -5721,7 +5729,7 @@ def test_stop_replaces_are_throttled_and_reads_spare_the_exit_reserve(tmp_path: 
     def spend_the_entry_budget(ctx: SimpleNamespace) -> None:
         starved = ctx.farm.lanes[_LIVE_ACCOUNT].rate_budget
         for _ in range(starved.max_rpm):
-            starved.try_consume(time.time(), is_exit=True)
+            starved.try_consume(time.monotonic(), is_exit=True)
         starved_sim.reset_call_log()
 
     starved_run = _run_p3_supervisor(

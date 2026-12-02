@@ -39,7 +39,6 @@ from tier0_sota.risk import (
     DAILY_DRAWDOWN_BREAKER_PCT,
     MAX_STOP_LOSS_PCT,
     MIN_EXIT_RATE_RESERVE_FRACTION,
-    ProtectiveExitRateBudget,
     compute_capped_stop_price,
     quantize_rule_612,
 )
@@ -381,41 +380,18 @@ def _extract_live_rate_budget_utilization(
     cov_m: Mapping[str, Any] = cov_rb if isinstance(cov_rb, Mapping) else {}
     exec_m: Mapping[str, Any] = exec_rb if isinstance(exec_rb, Mapping) else {}
 
-    max_rpm = _safe_nonneg_int(cov_m.get("max_rpm"))
-    if max_rpm is None:
-        max_rpm = _safe_nonneg_int(exec_m.get("max_rpm"))
-    if max_rpm is None:
-        max_rpm = engine.EXECUTION_VENUE_PROFILES[engine.LIVE_TIERED_VENUE_ID].max_rpm
-
-    exit_reserve_rpm = _safe_nonneg_int(cov_m.get("exit_reserve_rpm"))
-    if exit_reserve_rpm is None:
-        exit_reserve_rpm = _safe_nonneg_int(exec_m.get("exit_reserve_rpm"))
-    if exit_reserve_rpm is None:
-        exit_reserve_rpm = (
-            ProtectiveExitRateBudget(
-                max_rpm,
-                engine.EXECUTION_VENUE_PROFILES[
-                    engine.LIVE_TIERED_VENUE_ID
-                ].min_exit_reserve_fraction,
-            ).exit_reserve_rpm
-            if max_rpm
-            else 0
-        )
-
-    entry_modify_rpm_budget = _safe_nonneg_int(cov_m.get("entry_modify_rpm_budget"))
-    if entry_modify_rpm_budget is None:
-        entry_modify_rpm_budget = _safe_nonneg_int(exec_m.get("entry_modify_budget_rpm"))
-    if entry_modify_rpm_budget is None:
-        entry_modify_rpm_budget = max(0, max_rpm - exit_reserve_rpm)
-
+    max_rpm, exit_reserve_rpm, entry_modify_rpm_budget = engine.live_reporting_budget(
+        ((exec_doc or {}).get("generated_at_utc"), exec_m),
+        ((cov_doc or {}).get("generated_at_utc"), cov_m),
+    )
     used_rpm_60s = _safe_nonneg_int(exec_m.get("used_rpm_60s"))
     if used_rpm_60s is None:
         used_rpm_60s = _safe_nonneg_int(cov_m.get("used_rpm_60s"))
     if used_rpm_60s is None:
         used_rpm_60s = _safe_nonneg_int(exec_rb_root.get("alpaca_used_rpm_60s"))
 
-    util_pct = _to_float(exec_m.get("utilization_pct"))
-    if util_pct is None and used_rpm_60s is not None and max_rpm > 0:
+    util_pct = None
+    if used_rpm_60s is not None and max_rpm > 0:
         util_pct = round((used_rpm_60s / float(max_rpm)) * 100.0, 2)
 
     hdrs = {str(k).lower(): v for k, v in (broker_ratelimit_headers or {}).items()}
@@ -440,6 +416,9 @@ def _extract_live_rate_budget_utilization(
         "max_rpm": max_rpm,
         "exit_reserve_rpm": exit_reserve_rpm,
         "entry_modify_rpm_budget": entry_modify_rpm_budget,
+        "effective_live_reserve_fraction": exit_reserve_rpm / max_rpm,
+        "coverage_observation_utc": (cov_doc or {}).get("generated_at_utc"),
+        "execution_observation_utc": (exec_doc or {}).get("generated_at_utc"),
         "used_rpm_60s": used_rpm_60s,
         "utilization_pct": util_pct,
         "broker_ratelimit_limit": broker_limit,
@@ -957,7 +936,12 @@ def build_tier1_telemetry_manifest_from_snapshot(
             "rth_order_mode": "STOP_MARKET",
             "rth_limit_collar_bps": 0.0,
             "daily_drawdown_breaker_pct": float(DAILY_DRAWDOWN_BREAKER_PCT),
-            "min_exit_rate_reserve_fraction": float(MIN_EXIT_RATE_RESERVE_FRACTION),
+            "kernel_min_exit_rate_reserve_fraction": float(MIN_EXIT_RATE_RESERVE_FRACTION),
+            "live_min_exit_reserve_fraction": float(
+                engine.EXECUTION_VENUE_PROFILES[
+                    engine.LIVE_TIERED_VENUE_ID
+                ].min_exit_reserve_fraction
+            ),
         },
         "forbidden_ports_verified_absent": sorted(engine.FORBIDDEN_LIVE_IBKR_PORTS),
         "account": {

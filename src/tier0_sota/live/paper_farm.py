@@ -476,6 +476,9 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
 }
 
 _ENTRY_REJECT_CAUSE_PREFIX = "ENTRY_REJECTED_HTTP_"
+# Parameter for DuckDB regexp_matches: neither a local no-send nor a definitive
+# broker rejection is a completed position for lineage, cooldown or re-entry.
+_NO_TRADE_CAUSE_PATTERN = r"^ENTRY_(DEFERRED_|REJECTED_)"
 
 
 def _entry_refusal_http(exc: APIError) -> int | None:
@@ -3217,6 +3220,8 @@ def _lane_exit_reserve_intact(
     now_s: float | None = None,
 ) -> bool:
     """Inspect the same sliding window as try_consume without spending a preview slot."""
+    if isinstance(lane, AlpacaPaperLane) and lane.environment == "LIVE":
+        return lane.live_capacity(is_exit=False)
     now = time.time() if now_s is None else now_s
     with lane._budget_lock:
         rb = lane.rate_budget
@@ -4769,6 +4774,7 @@ class _LiveTradingReads:
 
     def __getattr__(self, name: str) -> Callable[..., Any]:
         if name not in {
+            "get",
             "get_clock",
             "get_asset",
             "get_account",
@@ -4819,6 +4825,7 @@ def resolve_effective_rpm_governor(
         errors = list(lane._trading_errors)
         paper_limit, paper_rem = lane._paper_pacing_headers
         low_order_remaining = lane.order_remaining_low
+        now = time.monotonic() if live else now
         used_rpm_60s = sum(ts > now - 60 for ts in rb._timestamps)
     obs_limit = obs.limit if obs else None
     obs_rem = obs.remaining if obs else None
@@ -4918,6 +4925,7 @@ class AlpacaPaperLane:
     start_equity: Decimal = Decimal("100000")
     rate_budget: rk.ProtectiveExitRateBudget = field(default_factory=_default_alpaca_rate_budget)
     breaker: rk.DailyDrawdownBreaker = field(init=False)
+    _reserved_slots: int = field(default=0, init=False, repr=False)
     _budget_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _batch_conn: duckdb.DuckDBPyConnection | None = field(default=None, init=False, repr=False)
     _breaker_day_et: date | None = field(default=None, init=False)
@@ -5023,7 +5031,7 @@ class AlpacaPaperLane:
                         remaining if obs.remaining is None else obs.remaining,
                     )
                 if not 200 <= obs.http_status < 300:
-                    cutoff = now.timestamp() - 60
+                    cutoff = (now.timestamp() if self.paper_only else time.monotonic()) - 60
                     error = {
                         "method": obs.method,
                         "path": path,
@@ -5099,19 +5107,53 @@ class AlpacaPaperLane:
             return self.rate_budget.try_consume(now_s, is_exit=is_exit)
         return self.live_capacity(is_exit=is_exit)
 
+    @contextmanager
+    def reserved_live_reads(
+        self, slots: int, *, is_exit: bool = True
+    ) -> Generator[Callable[..., Any]]:
+        """Reserve capacity, not timestamps. Unused promises expire on scope exit."""
+        with self._budget_lock:
+            if not self.live_capacity(is_exit=is_exit, slots=slots):
+                self.counters["reads_deferred_total"] = (
+                    self.counters.get("reads_deferred_total", 0) + 1
+                )
+                raise LaneRateDeferred("DEFERRED_RATE_BUDGET")
+            self._reserved_slots += slots
+        remaining = slots
+
+        def dispatch(method: Callable[..., Any], *args: Any) -> Any:
+            nonlocal remaining
+            with self._budget_lock:
+                if remaining <= 0 or not self.rate_budget.try_consume(
+                    time.monotonic(), is_exit=is_exit
+                ):
+                    raise LaneRateDeferred("DEFERRED_RATE_BUDGET")
+                remaining -= 1
+                self._reserved_slots -= 1
+            return method(*args)
+
+        try:
+            yield dispatch
+        finally:
+            with self._budget_lock:
+                self._reserved_slots -= remaining
+                remaining = 0
+
     def live_capacity(self, *, is_exit: bool, slots: int = 1) -> bool:
         with self._budget_lock:
             rb = self.rate_budget
-            cutoff = time.time() - 60
+            cutoff = time.monotonic() - 60
             used = sum(ts > cutoff for ts in rb._timestamps)
             limit = rb.max_rpm if is_exit else rb.max_rpm - rb.exit_reserve_rpm
-            return used + slots <= limit
+            return used + self._reserved_slots + slots <= limit
 
     def _admit_live_wire(self, *, is_exit: bool, read: bool = False) -> None:
         if self.paper_only:
             return
         with self._budget_lock:
-            if self.rate_budget.try_consume(time.time(), is_exit=is_exit):
+            if self.live_capacity(is_exit=is_exit) and self.rate_budget.try_consume(
+                time.monotonic(), is_exit=is_exit
+            ):
                 return
             if read:
                 self.counters["reads_deferred_total"] = (
@@ -5400,29 +5442,31 @@ class AlpacaPaperLane:
         symbol_quality_tier: str | None = None,
     ) -> Any:
         """Send through the tier gate; settle a journaled entry only on a definitive refusal."""
-        self._authorize_broker_mutation(intent, leg_merit=leg_merit)
-        self._enforce_micro_live_qty_one(
-            request,
-            intent=intent,
-            micro_live_1share=micro_live_1share,
-            entry_origin=entry_origin,
-        )
-        self._enforce_confidence_scaled_live_entry(
-            request,
-            intent=intent,
-            entry_origin=entry_origin,
-            entry_price=entry_price,
-            stop_price=stop_price,
-            live_max_notional_pct=live_max_notional_pct,
-            symbol_quality_tier=symbol_quality_tier,
-        )
+        dispatched = False
         try:
+            self._authorize_broker_mutation(intent, leg_merit=leg_merit)
+            self._enforce_micro_live_qty_one(
+                request,
+                intent=intent,
+                micro_live_1share=micro_live_1share,
+                entry_origin=entry_origin,
+            )
+            self._enforce_confidence_scaled_live_entry(
+                request,
+                intent=intent,
+                entry_origin=entry_origin,
+                entry_price=entry_price,
+                stop_price=stop_price,
+                live_max_notional_pct=live_max_notional_pct,
+                symbol_quality_tier=symbol_quality_tier,
+            )
             self._admit_live_wire(is_exit=intent == "PROTECTIVE")
             self.broker_mutation_attempts += 1
+            dispatched = True
             return self.trading_client.submit_order(request)
-        except (APIError, LaneRateDeferred) as exc:
+        except (APIError, PermissionError, ValueError, LaneRateDeferred) as exc:
             code = _entry_refusal_http(exc) if isinstance(exc, APIError) else None
-            deferred = isinstance(exc, LaneRateDeferred)
+            deferred = not dispatched and not self.paper_only
             if journaled_entry and intent in _ENTRY_INTENTS and (deferred or code):
                 # All entry paths (scanner, reverse, TV and batch) journal before sending.
                 # Commit the outcome before releasing the symbol. Never infer it from a 404.
@@ -5436,7 +5480,11 @@ class AlpacaPaperLane:
                         "close_cause=? WHERE client_order_id=? AND symbol=? "
                         "AND closed_at IS NULL RETURNING symbol",
                         [
-                            "ENTRY_DEFERRED_RATE_BUDGET"
+                            (
+                                "ENTRY_DEFERRED_RATE_BUDGET"
+                                if isinstance(exc, LaneRateDeferred)
+                                else "ENTRY_DEFERRED_LOCAL_REFUSAL"
+                            )
                             if deferred
                             else f"{_ENTRY_REJECT_CAUSE_PREFIX}{code}",
                             request.client_order_id,
@@ -5484,12 +5532,19 @@ class AlpacaPaperLane:
     def broker_flatten(
         self, *, intent: eng.VenueOrderIntent = "PROTECTIVE"
     ) -> tuple[list[Any], list[Any]]:
-        """Choke point of the K4 flatten: cancel every order, then close every position.
+        """K4 flatten: live uses one native close-all call with cancellation enabled.
 
-        Returns ``(cancel responses, close responses)``. The close is attempted even when the
-        cancel raises (it cancels resting orders itself); the cancel error then propagates.
+        Returns ``(cancel responses, close responses)``. Paper attempts the close even if
+        the separate cancel raises; the cancel error then propagates.
         """
         self._authorize_broker_mutation(intent)
+        if not self.paper_only:
+            self._admit_live_wire(is_exit=True)
+            self.broker_mutation_attempts += 1
+            closed = self.trading_client.close_all_positions(cancel_orders=True)
+            if not isinstance(closed, list) or any(not 200 <= item.status < 300 for item in closed):
+                raise RuntimeError("Live bulk close did not confirm every position")
+            return [], closed
         self.broker_mutation_attempts += 1
         try:
             self._admit_live_wire(is_exit=True)
