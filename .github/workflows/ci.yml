@@ -221,7 +221,7 @@ jobs:
     if: needs.change-scope.outputs.docs_only != 'true'
     permissions:
       contents: read
-    uses: $/.github/workflows/_pytest-shard.yml
+    uses: ./.github/workflows/_pytest-shard.yml # zizmor: ignore[self-repository]
     with:
       shard_index: 1
       shard_total: 4
@@ -232,7 +232,7 @@ jobs:
     if: needs.change-scope.outputs.docs_only != 'true'
     permissions:
       contents: read
-    uses: $/.github/workflows/_pytest-shard.yml
+    uses: ./.github/workflows/_pytest-shard.yml # zizmor: ignore[self-repository]
     with:
       shard_index: 2
       shard_total: 4
@@ -243,7 +243,7 @@ jobs:
     if: needs.change-scope.outputs.docs_only != 'true'
     permissions:
       contents: read
-    uses: $/.github/workflows/_pytest-shard.yml
+    uses: ./.github/workflows/_pytest-shard.yml # zizmor: ignore[self-repository]
     with:
       shard_index: 3
       shard_total: 4
@@ -254,7 +254,7 @@ jobs:
     if: needs.change-scope.outputs.docs_only != 'true'
     permissions:
       contents: read
-    uses: $/.github/workflows/_pytest-shard.yml
+    uses: ./.github/workflows/_pytest-shard.yml # zizmor: ignore[self-repository]
     with:
       shard_index: 4
       shard_total: 4
