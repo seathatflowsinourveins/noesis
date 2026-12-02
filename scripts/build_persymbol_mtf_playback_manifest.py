@@ -61,6 +61,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 from tier0_sota import conviction as conv  # noqa: E402
 from tier0_sota import discovery as disc  # noqa: E402
 from tier0_sota import engine as eng  # noqa: E402
+from tier0_sota import research as res  # noqa: E402
 from tier0_sota import risk as rk  # noqa: E402
 from tier0_sota.live.compounding_feedback import atomic_write_text  # noqa: E402
 from tier0_sota.provenance import detect_git_provenance  # noqa: E402
@@ -488,14 +489,22 @@ def _resolve_footer_workers(*, max_cap: int = 4) -> int:
     return max(1, min(parsed, max_cap))
 
 
-def _discover_lake_symbols(day_dirs: Sequence[Path], max_symbols: int | None) -> list[str]:
+def _discover_lake_symbols(
+    day_dirs: Sequence[Path],
+    max_symbols: int | None,
+    *,
+    scan_all_days: bool = False,
+) -> list[str]:
     if not day_dirs:
         return []
-    sample_dirs = [day_dirs[-1]]
-    if len(day_dirs) > 10:
-        sample_dirs.append(day_dirs[len(day_dirs) // 2])
-    if len(day_dirs) > 20:
-        sample_dirs.append(day_dirs[0])
+    if scan_all_days and len(day_dirs) <= 20:
+        sample_dirs = list(day_dirs)
+    else:
+        sample_dirs = [day_dirs[-1]]
+        if len(day_dirs) > 10:
+            sample_dirs.append(day_dirs[len(day_dirs) // 2])
+        if len(day_dirs) > 20:
+            sample_dirs.append(day_dirs[0])
     seen: set[str] = set()
     for d in sample_dirs:
         files = sorted(d.glob("*.parquet"))
@@ -537,6 +546,7 @@ def _collect_symbol_frames(
     symbols: Sequence[str],
     *,
     cutoff_ns: int,
+    fail_closed_above_cutoff: bool = False,
 ) -> dict[str, pl.DataFrame]:
     """Collect pre-wall bars of ``symbols`` from parquet ``sources`` (paths or globs), by symbol."""
     if not sources or not symbols:
@@ -551,15 +561,20 @@ def _collect_symbol_frames(
                 "t_close_ns"
             ),
         )
-        .filter(pl.col("symbol").is_in(sym_set) & (pl.col("t_close_ns") <= cutoff_ns))
-        .sort(["symbol", "t_ns"])
+        .filter(pl.col("symbol").is_in(sym_set))
     )
-    df_all = lf.collect(engine="streaming")
+    if not fail_closed_above_cutoff:
+        lf = lf.filter(pl.col("t_close_ns") <= cutoff_ns)
+    df_all = lf.sort(["symbol", "t_ns"]).collect(engine="streaming")
     if df_all.height == 0:
         return {}
     max_close = df_all.select(pl.col("t_close_ns").max()).item()
     if isinstance(max_close, int):
         disc.assert_pre_wall_ns(max_close)
+        if fail_closed_above_cutoff and max_close > cutoff_ns:
+            raise disc.PreWallViolationError(
+                f"Refused bar close t_close_ns={max_close} > FIT close cutoff={cutoff_ns}"
+            )
     # The frame is sorted by symbol, so each symbol is one contiguous run: hand out slices of
     # it (views, no copy) rather than one materialized frame per symbol on top of the whole.
     out: dict[str, pl.DataFrame] = {}
@@ -1755,7 +1770,9 @@ def _validate_events_parquet_output_path(
 def _open_table2_duckdb() -> tuple[duckdb.DuckDBPyConnection, int]:
     """Open single-threaded in-memory DuckDB enforcing TIER0_DUCKDB_THREADS=1."""
     os.environ["TIER0_DUCKDB_THREADS"] = str(TABLE2_DUCKDB_THREADS)
-    con = duckdb.connect(":memory:", config={"threads": TABLE2_DUCKDB_THREADS})
+    cfg = res.duckdb_runtime_config(default_threads=TABLE2_DUCKDB_THREADS)
+    cfg["threads"] = TABLE2_DUCKDB_THREADS
+    con = duckdb.connect(":memory:", config=dict(cfg))
     rows = con.execute("SELECT current_setting('threads')").fetchall()
     verified = int(rows[0][0]) if rows else -1
     if verified != TABLE2_DUCKDB_THREADS:
@@ -1960,75 +1977,6 @@ def _attach_pit_liquidity(events_df: pl.DataFrame, liq_df: pl.DataFrame | None) 
     )
 
 
-def _discover_event_lake_symbols(day_dirs: Sequence[Path], max_symbols: int | None) -> list[str]:
-    """Discover non-crypto symbols from bounded ET day_dirs (all days when <= 20 days)."""
-    if len(day_dirs) > 20:
-        return _discover_lake_symbols(day_dirs, max_symbols=max_symbols)
-    seen: set[str] = set()
-    for d in day_dirs:
-        files = sorted(d.glob("*.parquet"))
-        if not files:
-            continue
-        syms = (
-            pl.scan_parquet([str(f) for f in files])
-            .select(pl.col("symbol").cast(pl.String).str.to_uppercase().unique())
-            .collect(engine="streaming")["symbol"]
-            .to_list()
-        )
-        for s in syms:
-            cleaned = str(s or "").strip().upper()
-            if cleaned and not _is_crypto_symbol(cleaned):
-                seen.add(cleaned)
-    prioritized = [s for s in CORE_PRIORITY_SYMBOLS if s in seen]
-    rest = sorted(s for s in seen if s not in set(prioritized))
-    ordered = prioritized + rest
-    if max_symbols is not None:
-        return ordered[: max(1, max_symbols)]
-    return ordered
-
-
-def _collect_event_symbol_frames(
-    sources: Sequence[str],
-    symbols: Sequence[str],
-    *,
-    cutoff_close_ns: int,
-    fail_closed_above_cutoff: bool,
-) -> dict[str, pl.DataFrame]:
-    """Collect 1m bars for Table-2 event export; fail closed on FIT close cutoff violations."""
-    if not sources or not symbols:
-        return {}
-    sym_set = [str(s).strip().upper() for s in symbols]
-    lf = (
-        pl.scan_parquet(list(sources))
-        .select(["symbol", "t_ns", "o", "h", "l", "c", "v"])
-        .with_columns(
-            pl.col("symbol").cast(pl.String).str.strip_chars().str.to_uppercase().alias("symbol"),
-            (pl.col("t_ns").cast(pl.Int64) + pl.lit(BAR_DURATION_NS, dtype=pl.Int64)).alias(
-                "t_close_ns"
-            ),
-        )
-        .filter(pl.col("symbol").is_in(sym_set))
-    )
-    if not fail_closed_above_cutoff:
-        lf = lf.filter(pl.col("t_close_ns") <= cutoff_close_ns)
-    df_all = lf.sort(["symbol", "t_ns"]).collect(engine="streaming")
-    if df_all.height == 0:
-        return {}
-    max_close = df_all.select(pl.col("t_close_ns").max()).item()
-    if isinstance(max_close, int):
-        disc.assert_pre_wall_ns(max_close)
-        if fail_closed_above_cutoff and max_close > cutoff_close_ns:
-            raise disc.PreWallViolationError(
-                f"Refused bar close t_close_ns={max_close} > FIT close cutoff={cutoff_close_ns}"
-            )
-    out: dict[str, pl.DataFrame] = {}
-    offset = 0
-    for sym_name, rows in df_all.group_by("symbol", maintain_order=True).len().iter_rows():
-        out[str(sym_name).upper()] = df_all.slice(offset, rows)
-        offset += rows
-    return out
-
-
 def _write_table2_parquet_atomic(path: Path, df: pl.DataFrame) -> tuple[str, int]:
     """Atomically write canonical Table-2 Parquet with pinned deterministic writer settings."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2182,16 +2130,16 @@ def export_table2_playback_events(
             file_index[day_name] = [
                 _read_chunk_symbol_range(bars_root / day_name / name) for name in names
             ]
-        targets = _discover_event_lake_symbols(day_dirs, max_symbols=max_symbols)
+        targets = _discover_lake_symbols(day_dirs, max_symbols=max_symbols, scan_all_days=True)
         if not targets:
             raise RuntimeError(f"No non-crypto symbols discovered under {bars_root}")
         targets_sorted = sorted(targets)
         for start in range(0, len(targets_sorted), LAKE_SYMBOL_BATCH_SIZE):
             batch = targets_sorted[start : start + LAKE_SYMBOL_BATCH_SIZE]
-            frames = _collect_event_symbol_frames(
+            frames = _collect_symbol_frames(
                 _select_batch_chunks(bars_root, file_index, batch),
                 batch,
-                cutoff_close_ns=cutoff_close_ns,
+                cutoff_ns=cutoff_close_ns,
                 fail_closed_above_cutoff=not allow_holdout,
             )
             for sym in batch:
