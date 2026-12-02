@@ -3663,3 +3663,274 @@ def test_live_ecosystem_strict_post_resolution_acceptance() -> None:
     assert proc.returncode == 0, proc.stderr
     mcp_tier = json.loads(proc.stdout)
     _assert_strict_post_resolution_acceptance(LIVE_DATA_ROOT, t1, mcp_tier)
+
+
+def test_r3_f4_failed_duckdb_commit_does_not_publish_active_json_and_retry_reconciles(
+    tmp_path: Path,
+) -> None:
+    """F4: Failed DuckDB write never publishes active JSON; interrupted JSON retry reconciles."""
+    staged_p = tmp_path / "staged_tv_presets.json"
+    db_p = tmp_path / "tv_half_auto_audit.duckdb"
+    # Write invalid garbage bytes to DuckDB path so open_bounded_duckdb fails cleanly.
+    db_p.write_bytes(b"NOT_A_VALID_DUCKDB_DATABASE_FILE_CONTENT")
+
+    res = mcp_mod.stage_semi_auto_order_preset(
+        payload={"symbol": "SOXL", "side": "BUY", "session": "RTH"},
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(staged_p),
+    )
+    assert res["ok"] is False
+    assert not staged_p.exists()
+
+    # Now start clean, commit once, remove JSON to simulate post-DuckDB crash, then retry.
+    db_p.unlink()
+    first = mcp_mod.stage_semi_auto_order_preset(
+        payload={"symbol": "SOXL", "side": "BUY", "session": "RTH", "ts_utc_ms": 1763481600000},
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(staged_p),
+    )
+    assert first["ok"] is True
+    aid = first["alert_id"]
+    staged_p.unlink()
+
+    retry = mcp_mod.stage_semi_auto_order_preset(
+        payload={"symbol": "SOXL", "side": "BUY", "session": "RTH", "ts_utc_ms": 1763481600000},
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(staged_p),
+    )
+    assert retry["ok"] is True
+    assert retry["alert_id"] == aid
+    doc = json.loads(staged_p.read_text(encoding="utf-8"))
+    assert len(doc["presets"]) == 1
+    assert aid in doc["preset_contracts_by_alert_id"]
+    audit = bridge.load_tv_staged_preset_audit_record(db_p, aid)
+    assert audit is not None
+    assert audit["alert_id"] == aid
+
+
+def test_r3_f5_concurrent_prune_and_stage_preserves_new_ticket_and_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F5: Prune acquires _staged_file_lock, prevents lost tickets, and retains contract map."""
+    import threading
+    import time as _time
+
+    staged_p = tmp_path / "staged_tv_presets.json"
+    wl_p = _write_json(tmp_path / "wl.json", {"entries": [{"symbol": "SOXL"}, {"symbol": "NVDA"}]})
+    now_utc = datetime(2026, 11, 18, 16, 5, 0, tzinfo=UTC)  # RTH 11:05 ET
+    now_ms = int(now_utc.timestamp() * 1000)
+
+    def _v1_alert(sym: str, sess: str, ts_ms: int) -> dict[str, Any]:
+        is_ext = sess != "RTH"
+        return {
+            "schema_version": "tier0.tv-alert.v1",
+            "symbol": sym,
+            "ts_utc_ms": ts_ms,
+            "bar_confirmed": True,
+            "side": "BUY",
+            "qty": 1,
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "session": sess,
+            "order_type": "STOP_LIMIT" if is_ext else "STOP_MARKET",
+            "trigger_price": 100.0,
+            "stop_price": 98.5,
+            "limit_collar_bps": 35.0 if is_ext else 0.0,
+            "trailing_schedule": "baseline",
+            "natr_pct": 0.02,
+            "auto_reverse": True,
+            "auto_reentry": True,
+            "reentry_cooldown_secs": 60,
+            "strategy_id": "SignalExecutionStrategy",
+            "semi_auto_confirmed": False,
+        }
+
+    keep_a = bridge.stage_tv_alert_preset(
+        _v1_alert("SOXL", "RTH", now_ms),
+        staged_path=staged_p,
+        watchlist_path=wl_p,
+        venue="ALPACA",
+    )
+    expired_x = bridge.stage_tv_alert_preset(
+        _v1_alert("SOXL", "PRE_MARKET", now_ms - 3_600_000),
+        staged_path=staged_p,
+        watchlist_path=wl_p,
+        venue="ALPACA",
+    )
+
+    prune_entered = threading.Event()
+    orig_collect = bridge._collect_executed_tv_alert_ids
+
+    def _delayed_collect(manifest_dir: Path) -> set[str]:
+        prune_entered.set()
+        _time.sleep(0.20)
+        return orig_collect(manifest_dir)
+
+    monkeypatch.setattr(bridge, "_collect_executed_tv_alert_ids", _delayed_collect)
+
+    errors: list[Exception] = []
+    staged_b_holder: dict[str, Any] = {}
+
+    def _run_prune() -> None:
+        try:
+            bridge.prune_and_archive_staged_presets(
+                staged_path=staged_p, now_utc=now_utc, active_session="RTH"
+            )
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def _run_stage_b() -> None:
+        try:
+            assert prune_entered.wait(timeout=5.0)
+            staged_b_holder["preset"] = bridge.stage_tv_alert_preset(
+                _v1_alert("NVDA", "RTH", now_ms),
+                staged_path=staged_p,
+                watchlist_path=wl_p,
+                venue="ALPACA",
+            )
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_run_prune)
+    t2 = threading.Thread(target=_run_stage_b)
+    t1.start()
+    t2.start()
+    t1.join(timeout=15.0)
+    t2.join(timeout=15.0)
+    assert not errors
+    aid_b = staged_b_holder["preset"]["alert_id"]
+
+    doc = json.loads(staged_p.read_text(encoding="utf-8"))
+    ids = {p["alert_id"] for p in doc["presets"]}
+    assert ids == {keep_a["alert_id"], aid_b}
+    assert expired_x["alert_id"] not in ids
+    assert set(doc["preset_contracts_by_alert_id"].keys()) == {keep_a["alert_id"], aid_b}
+
+    # Single-threaded prune also preserves preset_contracts_by_alert_id for retained tickets.
+    monkeypatch.setattr(bridge, "_collect_executed_tv_alert_ids", orig_collect)
+    prune2 = bridge.prune_and_archive_staged_presets(
+        staged_path=staged_p, now_utc=now_utc, active_session="RTH", always_write=True
+    )
+    assert prune2["kept_count"] == 2
+    doc2 = json.loads(staged_p.read_text(encoding="utf-8"))
+    assert set(doc2["preset_contracts_by_alert_id"].keys()) == {keep_a["alert_id"], aid_b}
+
+
+def test_r3_f8_post_cutover_overnight_live_quote_uses_sip_primary_and_boats_fallback(
+    tmp_path: Path,
+) -> None:
+    """F8: Post-Dec 6 21:05 ET live quote sources SIP primary, falls back to BOATS, persists obs."""
+    from alpaca.data.enums import DataFeed
+
+    wl = _write_json(
+        tmp_path / "movers_f8.json", {"entries": [{"symbol": "SOXL", "natr_pct": 0.015}]}
+    )
+    # 2026-12-06 21:05:00 EST == 2026-12-07 02:05:00 UTC (post-cutover overnight, outside 20-21 ET)
+    post_utc = datetime(2026, 12, 7, 2, 5, 0, tzinfo=UTC)
+    sip_ts = post_utc - timedelta(seconds=2)
+    boats_ts = post_utc - timedelta(seconds=3)
+
+    class _DualFeedClient:
+        def __init__(self, *, fail_sip: bool = False) -> None:
+            self.fail_sip = fail_sip
+            self.feeds_requested: list[Any] = []
+
+        def get_stock_latest_quote(self, req: Any) -> dict[str, Any]:
+            feed = getattr(req, "feed", None)
+            self.feeds_requested.append(feed)
+            if feed == DataFeed.SIP:
+                if self.fail_sip:
+                    raise RuntimeError("SIP feed unavailable")
+                return {"SOXL": SimpleNamespace(bid_price=59.99, ask_price=60.01, timestamp=sip_ts)}
+            return {"SOXL": SimpleNamespace(bid_price=39.99, ask_price=40.01, timestamp=boats_ts)}
+
+    # Case 1: Post-cutover healthy SIP primary (60.01) beats BOATS (40.01).
+    staged_sip = tmp_path / "staged_sip.json"
+    sip_client = _DualFeedClient(fail_sip=False)
+    res_sip = bridge.stage_symbol_from_live_quote(
+        "SOXL",
+        staged_path=staged_sip,
+        watchlist_path=wl,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        data_client=sip_client,
+        now_utc=post_utc,
+    )
+    assert res_sip["feed"] == "sip"
+    assert res_sip["preset"]["trigger_price"] == pytest.approx(60.01)
+    assert res_sip["preset"]["data_source"] == "alpaca_sip"
+    assert sip_client.feeds_requested == [DataFeed.SIP]
+    sip_pol = res_sip["preset"]["market_data_source_policy"]
+    assert sip_pol["scheduled_primary_feed"] == "alpaca_sip"
+    assert sip_pol["fallback_feed"] == "alpaca_boats"
+    assert sip_pol["observed_data_source"] == "alpaca_sip"
+    assert sip_pol["active_market_data_source"] == "alpaca_sip"
+    assert sip_pol["observed_data_ts_utc_ms"] == int(sip_ts.timestamp() * 1000)
+
+    # Persisted JSON, contract map, and DuckDB agree on observed SIP source & timestamp.
+    doc_sip = json.loads(staged_sip.read_text(encoding="utf-8"))
+    aid_sip = res_sip["alert_id"]
+    assert doc_sip["preset_contracts_by_alert_id"][aid_sip]["market_data_source_policy"] == sip_pol
+    audit_sip = bridge.load_tv_staged_preset_audit_record(
+        tmp_path / "tv_half_auto_audit.duckdb", aid_sip
+    )
+    assert audit_sip is not None
+    assert audit_sip["market_data_source_policy"] == sip_pol
+
+    # Case 2: SIP failure triggers explicit BOATS fallback (40.01) with observed BOATS provenance.
+    staged_fb = tmp_path / "staged_boats_fb.json"
+    fb_client = _DualFeedClient(fail_sip=True)
+    res_fb = bridge.stage_symbol_from_live_quote(
+        "SOXL",
+        staged_path=staged_fb,
+        watchlist_path=wl,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        data_client=fb_client,
+        now_utc=post_utc,
+    )
+    assert res_fb["feed"] == "boats"
+    assert res_fb["preset"]["trigger_price"] == pytest.approx(40.01)
+    assert res_fb["preset"]["data_source"] == "alpaca_boats"
+    assert fb_client.feeds_requested == [DataFeed.SIP, DataFeed.BOATS]
+    fb_pol = res_fb["preset"]["market_data_source_policy"]
+    assert fb_pol["scheduled_primary_feed"] == "alpaca_sip"
+    assert fb_pol["fallback_feed"] == "alpaca_boats"
+    assert fb_pol["observed_data_source"] == "alpaca_boats"
+    assert fb_pol["active_market_data_source"] == "alpaca_boats"
+    assert fb_pol["observed_data_ts_utc_ms"] == int(boats_ts.timestamp() * 1000)
+
+    # Case 3: Post-cutover 20:00-21:00 ET dark window uses BOATS primary directly.
+    dark_utc = datetime(2026, 12, 7, 1, 30, 0, tzinfo=UTC)  # 2026-12-06 20:30:00 EST
+    dark_boats_ts = dark_utc - timedelta(seconds=2)
+
+    class _DarkWindowClient:
+        def __init__(self) -> None:
+            self.feeds_requested: list[Any] = []
+
+        def get_stock_latest_quote(self, req: Any) -> dict[str, Any]:
+            feed = getattr(req, "feed", None)
+            self.feeds_requested.append(feed)
+            return {
+                "SOXL": SimpleNamespace(bid_price=39.99, ask_price=40.01, timestamp=dark_boats_ts)
+            }
+
+    dark_client = _DarkWindowClient()
+    res_dark = bridge.stage_symbol_from_live_quote(
+        "SOXL",
+        staged_path=tmp_path / "staged_dark.json",
+        watchlist_path=wl,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        data_client=dark_client,
+        now_utc=dark_utc,
+    )
+    assert res_dark["feed"] == "boats"
+    assert dark_client.feeds_requested[0] == DataFeed.BOATS
+    assert res_dark["preset"]["market_data_source_policy"]["observed_data_source"] == "alpaca_boats"
+    assert res_dark["preset"]["market_data_source_policy"]["observed_data_ts_utc_ms"] == int(
+        dark_boats_ts.timestamp() * 1000
+    )

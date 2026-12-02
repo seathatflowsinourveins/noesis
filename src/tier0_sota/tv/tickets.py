@@ -2297,6 +2297,24 @@ def _build_validated_alert_preset(
     live_scan: bool,
 ) -> dict[str, Any]:
     sym = str(row["symbol"]).strip().upper()
+    eff_stop_px = row["stop_now"]
+    eff_stop_dist = round(float(ctx["dist_now"]), 6)
+    if vu == "ALPACA" and active_sess == "RTH":
+        rth_sp = (row.get("session_order_presets") or {}).get("RTH")
+        if (
+            isinstance(rth_sp, Mapping)
+            and rth_sp.get("entry_limit_price") is not None
+            and rth_sp.get("initial_stop_price") is not None
+        ):
+            rth_lim_d = Decimal(str(rth_sp["entry_limit_price"]))
+            cand_stop_d = Decimal(str(eff_stop_px))
+            if rth_lim_d > Decimal("0") and (
+                abs(rth_lim_d - cand_stop_d) / rth_lim_d > _risk.MAX_STOP_LOSS_PCT
+            ):
+                capped_stop_d = Decimal(str(rth_sp["initial_stop_price"]))
+                live_px_d = Decimal(str(row["live_price"]))
+                eff_stop_px = float(capped_stop_d)
+                eff_stop_dist = round(float(abs(live_px_d - capped_stop_d) / live_px_d), 6)
     alert_in: dict[str, Any] = {
         "schema_version": "tier0.tv-alert.v1",
         "symbol": sym,
@@ -2309,8 +2327,8 @@ def _build_validated_alert_preset(
         "session": active_sess,
         "order_type": row["order_type_now"],
         "trigger_price": row["live_price"],
-        "stop_price": row["stop_now"],
-        "stop_distance_pct": round(float(ctx["dist_now"]), 6),
+        "stop_price": eff_stop_px,
+        "stop_distance_pct": eff_stop_dist,
         "limit_collar_bps": float(ctx["collar_bps"]),
         "trailing_schedule": row["schedule"],
         "natr_pct": row["natr_pct"],

@@ -1895,3 +1895,387 @@ def test_r2_p1_6_mcp_protocol_boundary_rejects_coerced_outer_qty(tmp_path: Path)
             tg.cancel_scope.cancel()
 
     asyncio.run(_run_protocol_checks())
+
+
+def test_r3_f1_rth_oto_entry_limit_vs_stop_risk_cap_both_forms_and_sides(tmp_path: Path) -> None:
+    """F1: RTH OTO must check accepted stop_price against entry_limit_price for <= 2% cap."""
+    staged_p = tmp_path / "staged_f1.json"
+    wl_p = tmp_path / "wl_f1.json"
+    wl_p.write_text(
+        json.dumps({"entries": [{"symbol": "SOXL", "shortable": True, "easy_to_borrow": True}]}),
+        encoding="utf-8",
+    )
+
+    for side, bad_stop, ok_stop in (("BUY", 98.00, 98.10), ("SELL", 102.00, 101.90)):
+        bad_min = mcp_srv.stage_semi_auto_order_preset(
+            payload={
+                "symbol": "SOXL",
+                "side": side,
+                "session": "RTH",
+                "trigger_price": 100.00,
+                "stop_price": bad_stop,
+                "natr_pct": 0.02,
+            },
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(staged_p),
+            watchlist_path=str(wl_p),
+        )
+        assert bad_min["ok"] is False
+        assert "entry_limit_price" in bad_min["error"]
+        assert not staged_p.exists()
+
+        bad_v1 = mcp_srv.stage_semi_auto_order_preset(
+            payload=_make_v1_session_payload(
+                session="RTH",
+                side=side,
+                symbol="SOXL",
+                trigger_price=100.00,
+                stop_price=bad_stop,
+                natr_pct=0.02,
+                trailing_schedule="baseline",
+            ),
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(staged_p),
+            watchlist_path=str(wl_p),
+        )
+        assert bad_v1["ok"] is False
+        assert "entry_limit_price" in bad_v1["error"]
+        assert not staged_p.exists()
+
+        ok_min = mcp_srv.stage_semi_auto_order_preset(
+            payload={
+                "symbol": "SOXL",
+                "side": side,
+                "session": "RTH",
+                "trigger_price": 100.00,
+                "stop_price": ok_stop,
+                "natr_pct": 0.02,
+            },
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(tmp_path / f"ok_min_{side}.json"),
+            watchlist_path=str(wl_p),
+        )
+        assert ok_min["ok"] is True
+        assert ok_min["stop_price"] == pytest.approx(ok_stop)
+
+        ok_v1 = mcp_srv.stage_semi_auto_order_preset(
+            payload=_make_v1_session_payload(
+                session="RTH",
+                side=side,
+                symbol="SOXL",
+                trigger_price=100.00,
+                stop_price=ok_stop,
+                natr_pct=0.02,
+                trailing_schedule="baseline",
+            ),
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(tmp_path / f"ok_v1_{side}.json"),
+            watchlist_path=str(wl_p),
+        )
+        assert ok_v1["ok"] is True
+        assert ok_v1["stop_price"] == pytest.approx(ok_stop)
+
+
+def test_r3_f2_explicit_stop_synchronizes_active_session_stop_and_collar(tmp_path: Path) -> None:
+    """F2: Explicit stop_price syncs active_sp.initial_stop_price & stop_limit_price (BUY/SELL)."""
+    wl_p = tmp_path / "wl_f2.json"
+    wl_p.write_text(
+        json.dumps({"entries": [{"symbol": "SOXL", "shortable": True, "easy_to_borrow": True}]}),
+        encoding="utf-8",
+    )
+
+    for side, explicit_stop, expected_stop_lim in (
+        ("BUY", 39.91, 39.78),
+        ("SELL", 40.15, 40.29),
+    ):
+        min_path = tmp_path / f"min_f2_{side}.json"
+        res_min = mcp_srv.stage_semi_auto_order_preset(
+            payload={
+                "symbol": "SOXL",
+                "side": side,
+                "session": "PRE_MARKET",
+                "trigger_price": 40.03,
+                "stop_price": explicit_stop,
+                "limit_collar_bps": 35.0,
+                "natr_pct": 0.02,
+            },
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(min_path),
+            watchlist_path=str(wl_p),
+        )
+        assert res_min["ok"] is True
+        sp_min = res_min["session_order_presets"]["PRE_MARKET"]
+        assert sp_min["initial_stop_price"] == pytest.approx(explicit_stop)
+        assert sp_min["stop_limit_price"] == pytest.approx(expected_stop_lim)
+        disk_min = json.loads(min_path.read_text(encoding="utf-8"))["presets"][0]
+        assert disk_min["session_order_presets"]["PRE_MARKET"][
+            "initial_stop_price"
+        ] == pytest.approx(explicit_stop)
+        assert disk_min["session_order_presets"]["PRE_MARKET"]["stop_limit_price"] == pytest.approx(
+            expected_stop_lim
+        )
+
+        v1_path = tmp_path / f"v1_f2_{side}.json"
+        res_v1 = mcp_srv.stage_semi_auto_order_preset(
+            payload=_make_v1_session_payload(
+                session="PRE_MARKET",
+                side=side,
+                symbol="SOXL",
+                trigger_price=40.03,
+                stop_price=explicit_stop,
+                natr_pct=0.02,
+                trailing_schedule="baseline",
+            ),
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(v1_path),
+            watchlist_path=str(wl_p),
+        )
+        assert res_v1["ok"] is True
+        sp_v1 = res_v1["session_order_presets"]["PRE_MARKET"]
+        assert sp_v1["initial_stop_price"] == pytest.approx(explicit_stop)
+        assert sp_v1["stop_limit_price"] == pytest.approx(expected_stop_lim)
+        disk_v1 = json.loads(v1_path.read_text(encoding="utf-8"))["presets"][0]
+        assert disk_v1["session_order_presets"]["PRE_MARKET"][
+            "initial_stop_price"
+        ] == pytest.approx(explicit_stop)
+        assert disk_v1["session_order_presets"]["PRE_MARKET"]["stop_limit_price"] == pytest.approx(
+            expected_stop_lim
+        )
+
+    # RTH explicit stop syncs initial_stop_price and keeps stop_limit_price=None.
+    rth_res = mcp_srv.stage_semi_auto_order_preset(
+        payload={
+            "symbol": "SOXL",
+            "side": "BUY",
+            "session": "RTH",
+            "trigger_price": 100.00,
+            "stop_price": 98.50,
+            "natr_pct": 0.02,
+        },
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(tmp_path / "rth_f2.json"),
+    )
+    assert rth_res["ok"] is True
+    assert rth_res["session_order_presets"]["RTH"]["initial_stop_price"] == pytest.approx(98.50)
+    assert rth_res["session_order_presets"]["RTH"]["stop_limit_price"] is None
+
+
+def test_r3_f3_rth_entry_limit_collar_matches_5bps_ssot(tmp_path: Path) -> None:
+    """F3: RTH explicit limit_price check must match paper_farm 5 bps collar (100.05/99.95)."""
+    wl_p = tmp_path / "wl_f3.json"
+    wl_p.write_text(
+        json.dumps({"entries": [{"symbol": "SOXL", "shortable": True, "easy_to_borrow": True}]}),
+        encoding="utf-8",
+    )
+    for side, ok_lim, bad_lim in (("BUY", 100.05, 100.10), ("SELL", 99.95, 99.90)):
+        ok_res = mcp_srv.stage_semi_auto_order_preset(
+            payload={
+                "symbol": "SOXL",
+                "side": side,
+                "session": "RTH",
+                "trigger_price": 100.00,
+                "limit_price": ok_lim,
+                "natr_pct": 0.02,
+            },
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(tmp_path / f"f3_ok_{side}.json"),
+            watchlist_path=str(wl_p),
+        )
+        assert ok_res["ok"] is True
+        assert ok_res["session_order_presets"]["RTH"]["entry_limit_price"] == pytest.approx(ok_lim)
+
+        bad_path = tmp_path / f"f3_bad_{side}.json"
+        bad_res = mcp_srv.stage_semi_auto_order_preset(
+            payload={
+                "symbol": "SOXL",
+                "side": side,
+                "session": "RTH",
+                "trigger_price": 100.00,
+                "limit_price": bad_lim,
+                "natr_pct": 0.02,
+            },
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(bad_path),
+            watchlist_path=str(wl_p),
+        )
+        assert bad_res["ok"] is False
+        assert "Contradictory limit_price" in bad_res["error"]
+        assert not bad_path.exists()
+
+
+def test_r3_f6_persisted_v1_rows_carry_broker_metadata_and_validate(tmp_path: Path) -> None:
+    """F6: Serialized v1 presets[] rows carry all 4 top-level broker fields and validate."""
+    from tier0_sota.tv import bridge as tv_bridge
+
+    staged_p = tmp_path / "staged_f6.json"
+    wl_p = tmp_path / "wl_f6.json"
+    wl_p.write_text(json.dumps({"entries": [{"symbol": "SOXL"}]}), encoding="utf-8")
+
+    res = mcp_srv.stage_semi_auto_order_preset(
+        payload=_make_v1_session_payload(session="PRE_MARKET", side="BUY", symbol="SOXL"),
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(staged_p),
+        watchlist_path=str(wl_p),
+    )
+    assert res["ok"] is True
+    aid = res["alert_id"]
+    doc = json.loads(staged_p.read_text(encoding="utf-8"))
+    persisted_row = doc["presets"][0]
+    contract_row = doc["preset_contracts_by_alert_id"][aid]
+    audit_row = tv_bridge.load_tv_staged_preset_audit_record(
+        tmp_path / "tv_half_auto_audit.duckdb", aid
+    )
+    assert audit_row is not None
+
+    for key in (
+        "broker_entry_order",
+        "protective_order_mechanism",
+        "broker_protective_order",
+        "market_data_source_policy",
+    ):
+        assert key in persisted_row
+        assert persisted_row[key] == res[key]
+        assert persisted_row[key] == contract_row[key]
+        assert persisted_row[key] == audit_row[key]
+
+    # Persisted v1 row validates cleanly under TvAlertV1 while schema_v1.json parity holds.
+    tv_bridge.TvAlertV1.model_validate(persisted_row)
+    schema_v1 = json.loads(
+        (
+            Path(__file__).resolve().parents[1] / "src" / "tier0_sota" / "tv" / "schema_v1.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert set(schema_v1["properties"].keys()) == set(
+        tv_bridge.TvAlertV1.model_json_schema()["properties"].keys()
+    )
+
+    # Fresh un-staged payload with injected broker_entry_order still fails extra="forbid".
+    injected = _make_v1_session_payload(session="PRE_MARKET", side="BUY", symbol="SOXL")
+    injected["broker_entry_order"] = persisted_row["broker_entry_order"]
+    with pytest.raises(ValueError, match="Invalid TV alert schema"):
+        tv_bridge.validate_tv_alert_payload(injected, venue="ALPACA")
+
+    # Tampered derived field on a replayed staged row fails closed.
+    tampered = dict(persisted_row)
+    tampered["broker_entry_order"] = {**persisted_row["broker_entry_order"], "order_class": "OTO"}
+    with pytest.raises(ValueError, match="Contradictory broker_entry_order"):
+        tv_bridge.validate_tv_alert_payload(tampered, venue="ALPACA")
+
+
+def test_r3_f7_minimal_sell_enforces_watchlist_borrow_gate_all_sessions(tmp_path: Path) -> None:
+    """F7: Minimal SELL enforces watchlist shortable/easy_to_borrow gate before writing."""
+    wl_p = tmp_path / "wl_f7.json"
+    wl_p.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {"symbol": "HTBSYM", "shortable": False, "easy_to_borrow": True},
+                    {"symbol": "NOETB", "shortable": True, "easy_to_borrow": False},
+                    {"symbol": "ETBOK", "shortable": True, "easy_to_borrow": True},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for sess in ("PRE_MARKET", "RTH", "AFTER_HOURS"):
+        extra = {"limit_collar_bps": 35.0} if sess != "RTH" else {}
+        for blocked_sym in ("HTBSYM", "NOETB"):
+            bad_path = tmp_path / f"f7_bad_{sess}_{blocked_sym}.json"
+            res = mcp_srv.stage_semi_auto_order_preset(
+                payload={"symbol": blocked_sym, "side": "SELL", "session": sess, **extra},
+                venue="ALPACA",
+                venue_profile="ALPACA_PAPER_1000",
+                staged_path=str(bad_path),
+                watchlist_path=str(wl_p),
+            )
+            assert res["ok"] is False
+            assert "watchlist borrow gate" in res["error"]
+            assert not bad_path.exists()
+
+        ok_sell = mcp_srv.stage_semi_auto_order_preset(
+            payload={"symbol": "ETBOK", "side": "SELL", "session": sess, **extra},
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(tmp_path / f"f7_ok_sell_{sess}.json"),
+            watchlist_path=str(wl_p),
+        )
+        assert ok_sell["ok"] is True
+
+        ok_buy = mcp_srv.stage_semi_auto_order_preset(
+            payload={"symbol": "HTBSYM", "side": "BUY", "session": sess, **extra},
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(tmp_path / f"f7_ok_buy_{sess}.json"),
+            watchlist_path=str(wl_p),
+        )
+        assert ok_buy["ok"] is True
+
+
+def test_r3_f9_f10_minimal_ts_utc_ms_age_pruning_and_unknown_duckdb_data_source(
+    tmp_path: Path,
+) -> None:
+    """F9 + F10: Minimal ts_utc_ms enables max_age_ms pruning; omitted data_source -> 'unknown'."""
+    from tier0_sota.tv import bridge as tv_bridge
+
+    staged_p = tmp_path / "staged_f9_f10.json"
+    now_utc = datetime(2026, 11, 18, 16, 0, 0, tzinfo=UTC)  # RTH 11:00 ET
+    old_ts_ms = int((now_utc - timedelta(hours=2)).timestamp() * 1000)
+
+    for bad_ts in (True, -1, "123456", 123.45):
+        bad_res = mcp_srv.stage_semi_auto_order_preset(
+            payload={
+                "symbol": "SOXL",
+                "side": "BUY",
+                "session": "RTH",
+                "ts_utc_ms": bad_ts,
+            },
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(staged_p),
+        )
+        assert bad_res["ok"] is False
+        assert "ts_utc_ms" in bad_res["error"]
+
+    res = mcp_srv.stage_semi_auto_order_preset(
+        payload={
+            "symbol": "SOXL",
+            "side": "BUY",
+            "session": "RTH",
+            "ts_utc_ms": old_ts_ms,
+        },
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(staged_p),
+    )
+    assert res["ok"] is True
+    assert res["ts_utc_ms"] == old_ts_ms
+
+    # F10: Minimal preset without data_source records 'unknown' in DuckDB (not tradingview_pine_v6).
+    audit_row = tv_bridge.load_tv_staged_preset_audit_record(
+        tmp_path / "tv_half_auto_audit.duckdb", res["alert_id"]
+    )
+    assert audit_row is not None
+    assert audit_row["data_source"] == "unknown"
+
+    # F9: Same-session age pruning archives the 2-hour-old minimal preset cleanly.
+    prune_res = tv_bridge.prune_and_archive_staged_presets(
+        staged_path=staged_p,
+        now_utc=now_utc,
+        active_session="RTH",
+        max_age_ms=60_000,
+    )
+    assert prune_res["ok"] is True
+    assert prune_res["kept_count"] == 0
+    assert prune_res["pruned_counts"]["EXPIRED_SESSION"] == 1
+    assert json.loads(staged_p.read_text(encoding="utf-8"))["presets"] == []

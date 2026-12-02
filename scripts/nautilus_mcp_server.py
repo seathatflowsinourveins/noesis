@@ -48,6 +48,7 @@ def _apply_mcp_stdio_thread_bounds() -> None:
 
 _apply_mcp_stdio_thread_bounds()
 
+import duckdb  # noqa: E402
 import polars as pl  # noqa: E402
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
@@ -95,11 +96,14 @@ from tier0_sota.tv.bridge import (  # noqa: E402
     DEFAULT_MANIFEST_DIR,
     DEFAULT_STAGED_PATH,
     DEFAULT_WATCHLIST_PATH,
+    _load_watchlist_manifest,
+    _lookup_watchlist_entry,
     build_session_broker_metadata,
     enrich_session_order_presets_with_broker_metadata,
     persist_staged_preset_record,
     refuse_live_endpoints,
     stage_tv_alert_preset,
+    sync_active_session_stop_and_collar,
     validate_rth_oto_stop_feasibility,
     validate_session_preset_contract,
 )
@@ -2080,7 +2084,11 @@ def rank_symbols_advisory(
 
 
 def _stage_minimal_order_preset(
-    src: Mapping[str, Any], *, staged_path: str | None, venue: str
+    src: Mapping[str, Any],
+    *,
+    staged_path: str | None,
+    venue: str,
+    watchlist_path: str | None = None,
 ) -> dict[str, Any]:
     refuse_live_endpoints(src)
     sym = str(src.get("symbol") or "").strip().upper()
@@ -2139,6 +2147,15 @@ def _stage_minimal_order_preset(
     order_type: str = contract["order_type"]
     collar: float = contract["limit_collar_bps"]
 
+    if out_side == "SELL":
+        w_path = DEFAULT_WATCHLIST_PATH if watchlist_path is None else Path(watchlist_path)
+        wl_data = _load_watchlist_manifest(w_path)
+        wl_entry = _lookup_watchlist_entry(wl_data, sym)
+        if wl_entry is not None and (
+            not wl_entry.get("shortable", True) or not wl_entry.get("easy_to_borrow", True)
+        ):
+            raise ValueError(f"SELL preset rejected by watchlist borrow gate for {sym}")
+
     raw_cd = src.get("reentry_cooldown_secs", 60)
     if isinstance(raw_cd, bool) or type(raw_cd) is not int:
         raise ValueError(f"reentry_cooldown_secs must be an integer, got {raw_cd!r}")
@@ -2154,10 +2171,15 @@ def _stage_minimal_order_preset(
     )
     cal_trail = src.get("min_trailing_pct")
     raw_ts_ms = src.get("ts_utc_ms")
-    ts_utc_ms = (
-        raw_ts_ms
-        if isinstance(raw_ts_ms, int) and not isinstance(raw_ts_ms, bool) and raw_ts_ms >= 0
-        else None
+    if raw_ts_ms is not None:
+        if isinstance(raw_ts_ms, bool) or type(raw_ts_ms) is not int or raw_ts_ms < 0:
+            raise ValueError(f"ts_utc_ms must be a non-negative integer, got {raw_ts_ms!r}")
+        explicit_ts_ms: int | None = raw_ts_ms
+    else:
+        explicit_ts_ms = None
+    staged_now = datetime.now(UTC)
+    effective_ts_ms = (
+        explicit_ts_ms if explicit_ts_ms is not None else int(staged_now.timestamp() * 1000)
     )
     raw_ds = str(src.get("data_source") or "").strip() or None
     raw_obs_ds = str(src.get("observed_data_source") or "").strip() or None
@@ -2180,18 +2202,24 @@ def _stage_minimal_order_preset(
             inverse_hedge_symbol=(str(src.get("pair_symbol") or "").strip().upper() or None),
         ),
         venue=vu,
-        ts_utc_ms=ts_utc_ms,
+        ts_utc_ms=effective_ts_ms,
         data_source=raw_ds,
         active_session=prof.session,
         observed_data_source=raw_obs_ds,
         observed_data_ts_utc_ms=obs_ts_ms,
     )
-    active_sp = session_presets[prof.session]
-    prof_stop_d = Decimal(str(active_sp["initial_stop_price"]))
+    prof_stop_d = Decimal(str(session_presets[prof.session]["initial_stop_price"]))
     eff_stop_d = (
         contract["validated_stop_price"]
         if contract["validated_stop_price"] is not None
         else prof_stop_d
+    )
+    active_sp = sync_active_session_stop_and_collar(
+        session_presets,
+        session=prof.session,
+        route_side=route_side,
+        stop_price=eff_stop_d,
+        limit_collar_pct=prof.limit_collar_pct,
     )
     validate_rth_oto_stop_feasibility(
         venue=vu,
@@ -2200,12 +2228,11 @@ def _stage_minimal_order_preset(
         ref_price=ref_px,
         entry_limit_price=Decimal(str(active_sp["entry_limit_price"])),
         stop_price=eff_stop_d,
-        profile_stop_price=prof_stop_d,
     )
     active_meta = build_session_broker_metadata(
         prof.session,
         venue=vu,
-        ts_utc_ms=ts_utc_ms,
+        ts_utc_ms=effective_ts_ms,
         data_source=raw_ds,
         observed_data_source=raw_obs_ds,
         observed_data_ts_utc_ms=obs_ts_ms,
@@ -2242,13 +2269,14 @@ def _stage_minimal_order_preset(
         if v is not None
     }
     digest_src = (
-        f"minimal:{sym}:{ts_utc_ms or 0}:{out_side}:{prof.session}:{resolved_vp}:"
+        f"minimal:{sym}:{explicit_ts_ms or 0}:{out_side}:{prof.session}:{resolved_vp}:"
         f"{Decimal(str(float(ref_px)))}:{Decimal(str(float(eff_stop_d)))}:{req_sched}:{collar}"
     )
     alert_id = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:16]
     norm_preset: dict[str, Any] = {
         "alert_id": alert_id,
         "symbol": sym,
+        "ts_utc_ms": effective_ts_ms,
         "qty": 1,
         "side": out_side,
         "session": prof.session,
@@ -2271,7 +2299,7 @@ def _stage_minimal_order_preset(
         "auto_reverse_policy": "FLATTEN_FIRST_PEAK_CLIMAX_REVERSE",
         "auto_reentry": bool(src.get("auto_reentry", True)),
         "reentry_cooldown_secs": cd,
-        "staged_at_utc": datetime.now(UTC).isoformat(),
+        "staged_at_utc": staged_now.isoformat(),
         "paper_only": True,
         "semi_auto_confirmed": False,
         "live_execution_enabled": False,
@@ -2420,7 +2448,9 @@ def stage_semi_auto_order_preset(
             }
         if live_intake:
             raise ValueError("Live intake requires a complete tier0.tv-alert.v1 payload")
-        norm = _stage_minimal_order_preset(src, staged_path=staged_path, venue=venue)
+        norm = _stage_minimal_order_preset(
+            src, staged_path=staged_path, venue=venue, watchlist_path=watchlist_path
+        )
     except (
         ValueError,
         TypeError,
@@ -2429,6 +2459,7 @@ def stage_semi_auto_order_preset(
         OverflowError,
         PermissionError,
         InvalidOperation,
+        duckdb.Error,
     ) as exc:
         return {"ok": False, "error": str(exc), "semi_auto_confirmed": False}
     return {
