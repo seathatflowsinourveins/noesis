@@ -32,7 +32,7 @@ import urllib.parse
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 SCHEMA_VERSION = "tier0.nonstop-compounding-loop.v1"
 EXPECTED_RISK_KERNEL_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -502,12 +502,21 @@ def _parse_sqlite_url_path_candidate(raw_url: Any) -> Path | None:
     return Path(tail).resolve(strict=False)
 
 
+_GENERIC_STORAGE_KINDS: Final[frozenset[str]] = frozenset(
+    {"rdb", "sqlite", "postgres", "postgresql", "mysql", "in_memory", "memory"}
+)
+
+
 def _stage1_study_identity(
     optuna_doc: Mapping[str, Any],
     *,
     extra_env: Mapping[str, str] | None = None,
 ) -> tuple[str, str]:
-    """Return normalized ``(storage_locator, study_name)`` identity for Stage-1 delta binding."""
+    """Return normalized concrete ``(storage_locator, study_name)`` for Stage-1 delta binding.
+
+    Generic storage kinds (e.g. ``"rdb"``, ``"in_memory"``) without a concrete URI/path locator
+    normalize to ``""`` so unrelated snapshots never compare equal and get subtracted.
+    """
     sqlite_p = _resolve_optuna_sqlite_path(optuna_doc, extra_env=extra_env)
     if sqlite_p is not None:
         storage_loc = str(sqlite_p)
@@ -516,12 +525,14 @@ def _stage1_study_identity(
         storage_loc = _sanitize_storage_locator(raw_loc)
         if not storage_loc:
             storage_kind = str(optuna_doc.get("storage") or "").strip().lower()
-            if storage_kind == "in_memory":
-                storage_loc = "in_memory"
-            elif extra_env and str(extra_env.get("TIER0_OPTUNA_STORAGE") or "").strip():
+            if (
+                storage_kind != "in_memory"
+                and extra_env
+                and str(extra_env.get("TIER0_OPTUNA_STORAGE") or "").strip()
+            ):
                 storage_loc = _sanitize_storage_locator(extra_env.get("TIER0_OPTUNA_STORAGE"))
-            else:
-                storage_loc = storage_kind
+        if storage_loc.lower() in _GENERIC_STORAGE_KINDS:
+            storage_loc = ""
     study_name = str(optuna_doc.get("study_name") or "").strip()
     return storage_loc, study_name
 
@@ -532,17 +543,20 @@ def _snapshot_stage1_sqlite_state(
     pre_docs: Sequence[Mapping[str, Any] | None],
     extra_env: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, set[int]], set[Path], set[Path]]:
-    """Capture pre-run SQLite COMPLETE trial IDs, snapshotted DB paths, and absent DB targets."""
+    """Capture pre-run SQLite COMPLETE IDs, confirmed-readable DB paths, and absent targets."""
     existing_dbs: set[Path] = set()
     absent_dbs: set[Path] = set()
 
     def _register_candidate(cand: Path | None) -> None:
         if cand is None:
             return
-        if cand.is_file():
-            existing_dbs.add(cand.resolve())
-        else:
-            absent_dbs.add(cand.resolve(strict=False))
+        try:
+            if cand.is_file():
+                existing_dbs.add(cand.resolve())
+            elif not cand.exists():
+                absent_dbs.add(cand.resolve(strict=False))
+        except OSError:
+            return
 
     if extra_env:
         _register_candidate(_parse_sqlite_url_path_candidate(extra_env.get("TIER0_OPTUNA_STORAGE")))
@@ -561,10 +575,16 @@ def _snapshot_stage1_sqlite_state(
                     existing_dbs.add(p.resolve())
 
     merged: dict[str, set[int]] = {}
+    confirmed_dbs: set[Path] = set()
     for db_p in sorted(existing_dbs):
-        for skey, ids in _query_sqlite_complete_trial_ids(db_p).items():
+        queried = _try_query_sqlite_complete_trial_ids(db_p)
+        if queried is None:
+            # Query failed (e.g. unreadable/locked/corrupt): NEVER mark db_p as snapshotted.
+            continue
+        confirmed_dbs.add(db_p)
+        for skey, ids in queried.items():
             merged.setdefault(_sanitize_study_key(skey), set()).update(ids)
-    return merged, existing_dbs, absent_dbs
+    return merged, confirmed_dbs, absent_dbs
 
 
 def _compute_stage1_verified_delta(
@@ -597,10 +617,11 @@ def _compute_stage1_verified_delta(
             pre_absent_sqlite_paths or set()
         )
         if known_pre_study or known_pre_db:
-            post_map = _query_sqlite_complete_trial_ids(post_sqlite, study_name=post_study_name)
-            post_ids = post_map.get(skey, set())
-            pre_ids = (pre_sqlite_complete_by_study or {}).get(skey, set())
-            sqlite_verified_delta = len(post_ids - pre_ids)
+            post_map = _try_query_sqlite_complete_trial_ids(post_sqlite, study_name=post_study_name)
+            if post_map is not None:
+                post_ids = post_map.get(skey, set())
+                pre_ids = (pre_sqlite_complete_by_study or {}).get(skey, set())
+                sqlite_verified_delta = len(post_ids - pre_ids)
 
     if post_bytes is None or post_bytes == pre_bytes:
         if sqlite_verified_delta is not None:
@@ -644,13 +665,15 @@ def _compute_stage1_verified_delta(
 
     pre_id = _stage1_study_identity(pre_optuna, extra_env=extra_env)
     post_id = _stage1_study_identity(post_optuna, extra_env=extra_env)
+    pre_concrete = bool(pre_id[0] and pre_id[1])
+    post_concrete = bool(post_id[0] and post_id[1])
     pre_verified = _extract_verified_complete_trial_count(pre_optuna)
     if pre_doc is not None and pre_verified is not None:
-        if pre_id == post_id:
+        if pre_concrete and post_concrete and pre_id == post_id:
             return max(0, post_verified - pre_verified)
-        # Never subtract cumulative counts across different (storage_locator, study_name) studies!
+        # Never subtract cumulative counts without BOTH concrete storage locator AND study name!
         return 0
-    if pre_doc is not None and any(pre_id) and pre_id != post_id:
+    if pre_doc is not None:
         return 0
     return post_verified
 
@@ -790,6 +813,20 @@ def _run_stage_1_calibration(
                     res["pre_run_complete_trials_by_study"] = {
                         skey: sorted(pre_sqlite_map.get(skey, set()))
                     }
+                    res["sqlite_baseline_verified"] = True
+                else:
+                    res["sqlite_baseline_verified"] = False
+                    res["unverified_baseline_studies"] = [skey]
+            elif post_sqlite in pre_snapshotted_dbs or post_sqlite in pre_absent_dbs:
+                res["sqlite_baseline_verified"] = True
+                db_prefix = f"{_sanitize_storage_locator(str(post_sqlite))}::"
+                matched_pre = {
+                    k: sorted(v) for k, v in pre_sqlite_map.items() if k.startswith(db_prefix)
+                }
+                if matched_pre:
+                    res["pre_run_complete_trials_by_study"] = matched_pre
+            else:
+                res["sqlite_baseline_verified"] = False
     return res
 
 
@@ -833,6 +870,12 @@ def _run_stage_2_reflection(
             "duration_secs": 0.0,
         }
     stage_started_utc = _utc_now().isoformat()
+    pre_refl_doc = _read_json_optional(refl_path)
+    pre_s2_sqlite_map, pre_s2_snapshotted_dbs, pre_s2_absent_dbs = _snapshot_stage1_sqlite_state(
+        manifest_dir,
+        pre_docs=(pre_refl_doc,),
+        extra_env=extra_env,
+    )
     res = _run_stage_subprocess(cmd, cwd=repo_root, timeout_secs=timeout_secs, extra_env=extra_env)
     res["started_at_utc"] = stage_started_utc
     refl_doc = _read_json_optional(refl_path)
@@ -849,6 +892,27 @@ def _run_stage_2_reflection(
         res["xerj_pushed"] = bool(xerj_doc.get("pushed"))
         res["inspect_accuracy"] = inspect_doc.get("accuracy")
         res["dspy_ok"] = bool(dspy_doc.get("ok"))
+        post_s2_sqlite = _resolve_optuna_sqlite_path(optuna_doc, extra_env=extra_env)
+        post_s2_study = str(optuna_doc.get("study_name") or "").strip() or None
+        if post_s2_sqlite is not None:
+            if post_s2_study:
+                s2_skey = _sanitize_study_key(f"{post_s2_sqlite}::{post_s2_study}")
+                if (
+                    s2_skey in pre_s2_sqlite_map
+                    or post_s2_sqlite in pre_s2_snapshotted_dbs
+                    or post_s2_sqlite in pre_s2_absent_dbs
+                ):
+                    res["pre_run_complete_trials_by_study"] = {
+                        s2_skey: sorted(pre_s2_sqlite_map.get(s2_skey, set()))
+                    }
+                    res["sqlite_baseline_verified"] = True
+                else:
+                    res["sqlite_baseline_verified"] = False
+                    res["unverified_baseline_studies"] = [s2_skey]
+            elif post_s2_sqlite in pre_s2_snapshotted_dbs or post_s2_sqlite in pre_s2_absent_dbs:
+                res["sqlite_baseline_verified"] = True
+            else:
+                res["sqlite_baseline_verified"] = False
     else:
         res["manifest_present"] = False
     return res
@@ -1571,18 +1635,24 @@ def _resolve_optuna_sqlite_path(
     return None
 
 
-def _query_sqlite_complete_trial_ids(
+def _try_query_sqlite_complete_trial_ids(
     db_path: Path,
     *,
     study_name: str | None = None,
-) -> dict[str, set[int]]:
-    """Read exact COMPLETE trial IDs per (storage, study_name) from an Optuna SQLite DB."""
+) -> dict[str, set[int]] | None:
+    """Read exact COMPLETE trial IDs per (storage, study_name), returning None on query error."""
     out: dict[str, set[int]] = {}
-    resolved = db_path.resolve()
+    try:
+        resolved = db_path.resolve()
+        if not resolved.is_file():
+            return None
+        file_size = resolved.stat().st_size
+    except OSError:
+        return None
     try:
         con = sqlite3.Connection(f"file:{resolved}?mode=ro", uri=True)
     except sqlite3.Error:
-        return out
+        return None
     try:
         if study_name:
             rows = con.execute(
@@ -1602,10 +1672,21 @@ def _query_sqlite_complete_trial_ids(
                 key = f"{resolved}::{sname}"
                 out.setdefault(key, set()).add(int(tid))
     except sqlite3.Error:
-        return {}
+        if file_size == 0:
+            return {}
+        return None
     finally:
         con.close()
     return out
+
+
+def _query_sqlite_complete_trial_ids(
+    db_path: Path,
+    *,
+    study_name: str | None = None,
+) -> dict[str, set[int]]:
+    """Read exact COMPLETE trial IDs per (storage, study_name) from an Optuna SQLite DB."""
+    return _try_query_sqlite_complete_trial_ids(db_path, study_name=study_name) or {}
 
 
 def _sanitize_storage_locator(raw: Any) -> str:
@@ -1725,14 +1806,18 @@ def _extract_verified_run_complete_delta(
 ) -> int | None:
     """Return explicit verified COMPLETE trials completed during the current run, if reported."""
     explicit_stage = _opt_nonneg_int(stage_doc.get("trials_completed"))
-    if explicit_stage is not None:
-        return explicit_stage
+    explicit_manifest: int | None = None
     for key in ("complete_trials_this_run", "trials_completed_this_run"):
         if key in optuna_doc:
             val = _opt_nonneg_int(optuna_doc.get(key))
             if val is not None:
-                return val
-    return None
+                explicit_manifest = val
+                break
+    if explicit_stage is not None and explicit_manifest is not None:
+        return min(explicit_stage, explicit_manifest)
+    if explicit_stage is not None:
+        return explicit_stage
+    return explicit_manifest
 
 
 def _snapshot_optuna_complete_baselines(
@@ -1766,7 +1851,10 @@ def _snapshot_optuna_complete_baselines(
                     candidates.add(p.resolve())
     merged: dict[str, set[int]] = {}
     for db_p in sorted(candidates):
-        for skey, ids in _query_sqlite_complete_trial_ids(db_p).items():
+        queried = _try_query_sqlite_complete_trial_ids(db_p)
+        if queried is None:
+            continue
+        for skey, ids in queried.items():
             merged.setdefault(_sanitize_study_key(skey), set()).update(ids)
     return merged
 
@@ -1788,9 +1876,12 @@ def _extract_prewall_ledger_k(
     """Read committed ``trial_ledger.cumulative_trials_total`` with ledger identity verification.
 
     Ignores uncommitted/offline projections where ``ledger_appended`` is not literally ``True``,
-    and verifies matching ``ledger_path`` identity before adopting a new cumulative total.
+    never carries forward an unbound prior ``K`` lacking ``ledger_path``, and applies the monotone
+    floor strictly when both prior and current non-empty bound ``ledger_path`` identities match.
     """
     expected_path = _normalize_ledger_identity(prev_ledger_path)
+    verified_prev_k = prev_ledger_k if expected_path else None
+    verified_prev_path = expected_path or None
     observations: list[tuple[datetime | None, int, str]] = []
     any_trial_ledger_block = False
     for doc in (early_tuning_doc, refl_doc):
@@ -1828,14 +1919,17 @@ def _extract_prewall_ledger_k(
                 # Without timestamps, combine observations only when ledger identity matches.
                 distinct_paths = {obs[2] for obs in observations if obs[2]}
                 if len(distinct_paths) > 1:
-                    return prev_ledger_k, prev_ledger_path
+                    return verified_prev_k, verified_prev_path
                 chosen_path = next(iter(distinct_paths))
         same_path_max = max(obs[1] for obs in observations if obs[2] == chosen_path)
-        final_k = max(prev_ledger_k, same_path_max) if prev_ledger_k is not None else same_path_max
+        if verified_prev_k is not None and verified_prev_path == chosen_path:
+            final_k = max(verified_prev_k, same_path_max)
+        else:
+            final_k = same_path_max
         return final_k, chosen_path
 
     if any_trial_ledger_block:
-        return prev_ledger_k, prev_ledger_path
+        return verified_prev_k, verified_prev_path
 
     # Legacy fallback only when neither manifest carries a nested trial_ledger block AND a
     # non-empty bound ledger_path identity is verified (never publish an unbound committed K).
@@ -1845,9 +1939,12 @@ def _extract_prewall_ledger_k(
             for key in ("n_trials_cumulative", "cumulative_trials_total"):
                 val = _opt_nonneg_int(refl_doc.get(key))
                 if val is not None:
-                    final_k = max(prev_ledger_k, val) if prev_ledger_k is not None else val
+                    if verified_prev_k is not None and verified_prev_path == lpath:
+                        final_k = max(verified_prev_k, val)
+                    else:
+                        final_k = val
                     return final_k, lpath
-    return prev_ledger_k, prev_ledger_path
+    return verified_prev_k, verified_prev_path
 
 
 def _parse_seen_trial_id_map(raw_map: Any) -> dict[str, set[int]]:
@@ -1925,6 +2022,12 @@ def _compute_compounding_totals(
         )
     s1_study_name = str(cal_optuna.get("study_name") or "").strip() or None
     explicit_s1 = _extract_verified_run_complete_delta(stage_1, cal_optuna)
+    s1_unverified_baseline = stage_1.get("sqlite_baseline_verified") is False
+    s1_unverified_studies = {
+        _sanitize_study_key(str(k))
+        for k in (stage_1.get("unverified_baseline_studies") or ())
+        if isinstance(k, str) and k.strip()
+    }
     s1_ran_trials = 0
     if s1_sqlite is not None:
         s1_complete_map = {
@@ -1939,15 +2042,24 @@ def _compute_compounding_totals(
             had_prev_key = skey in seen_by_study
             had_pre_run_key = skey in pre_run_seen
             prev_ids = seen_by_study.get(skey, set()) | pre_run_seen.get(skey, set())
+            is_unverified = s1_unverified_baseline or (skey in s1_unverified_studies)
             if stage_1_live and explicit_s1 != 0:
                 if had_prev_key or had_pre_run_key:
-                    s1_ran_trials += len(ids - prev_ids)
+                    new_count = len(ids - prev_ids)
+                    if remaining_explicit_s1 is not None:
+                        credit = min(new_count, remaining_explicit_s1)
+                        s1_ran_trials += credit
+                        remaining_explicit_s1 -= credit
+                    else:
+                        s1_ran_trials += new_count
                 elif remaining_explicit_s1 is not None:
                     credit = min(len(ids), remaining_explicit_s1)
                     s1_ran_trials += credit
                     remaining_explicit_s1 -= credit
-                elif prev_optuna_val is None:
+                elif prev_optuna_val is None and not is_unverified:
                     s1_ran_trials += len(ids - prev_ids)
+                # Else: newly discovered/unreadable SQLite store without verified pre-run baseline;
+                # initialize as baseline watermark (+0 now) so the next genuine +1 adds +1.
             seen_by_study[skey] = prev_ids | ids
         if stage_1_live and explicit_s1 == 0:
             s1_ran_trials = 0
@@ -1972,6 +2084,12 @@ def _compute_compounding_totals(
         str(prev_totals.get("stage_2_study_key") or "default_stage2_study")
     )
     explicit_s2 = _extract_verified_run_complete_delta(stage_2, refl_optuna)
+    s2_unverified_baseline = stage_2.get("sqlite_baseline_verified") is False
+    s2_unverified_studies = {
+        _sanitize_study_key(str(k))
+        for k in (stage_2.get("unverified_baseline_studies") or ())
+        if isinstance(k, str) and k.strip()
+    }
     s2_ran_trials = 0
 
     if s2_sqlite is not None:
@@ -1987,16 +2105,23 @@ def _compute_compounding_totals(
             had_prev_key = skey in seen_by_study
             had_pre_run_key = skey in pre_run_seen
             prev_ids = seen_by_study.get(skey, set()) | pre_run_seen.get(skey, set())
+            is_unverified = s2_unverified_baseline or (skey in s2_unverified_studies)
             if stage_2_live and explicit_s2 != 0:
                 if had_prev_key or had_pre_run_key:
-                    s2_ran_trials += len(ids - prev_ids)
+                    new_count = len(ids - prev_ids)
+                    if remaining_explicit_s2 is not None:
+                        credit = min(new_count, remaining_explicit_s2)
+                        s2_ran_trials += credit
+                        remaining_explicit_s2 -= credit
+                    else:
+                        s2_ran_trials += new_count
                 elif remaining_explicit_s2 is not None:
                     credit = min(len(ids), remaining_explicit_s2)
                     s2_ran_trials += credit
                     remaining_explicit_s2 -= credit
-                elif prev_optuna_val is None:
+                elif prev_optuna_val is None and not is_unverified:
                     s2_ran_trials += len(ids - prev_ids)
-                # Else: rotated to an unseen study without a per-study pre-run baseline; record
+                # Else: rotated or unseen SQLite store without verified pre-run baseline; record
                 # ids as baseline (+0 now) so the next 1 new completion adds exactly +1.
             seen_by_study[skey] = prev_ids | ids
         if stage_2_live and explicit_s2 == 0:
@@ -2056,11 +2181,15 @@ def _compute_compounding_totals(
         if isinstance(early_tuning_doc, dict)
         else None
     )
-    prev_ledger_k = _opt_nonneg_int(prev_totals.get("prewall_ledger_cumulative_k"))
     prev_ledger_path_raw = prev_totals.get("prewall_ledger_path")
     prev_ledger_path = (
-        str(prev_ledger_path_raw).strip()
+        _normalize_ledger_identity(prev_ledger_path_raw)
         if isinstance(prev_ledger_path_raw, str) and prev_ledger_path_raw.strip()
+        else None
+    )
+    prev_ledger_k = (
+        _opt_nonneg_int(prev_totals.get("prewall_ledger_cumulative_k"))
+        if prev_ledger_path
         else None
     )
     prewall_ledger_k, prewall_ledger_path = _extract_prewall_ledger_k(

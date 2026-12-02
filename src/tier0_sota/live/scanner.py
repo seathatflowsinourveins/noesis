@@ -3177,9 +3177,27 @@ _PLAYBACK_STAT_KEYS: Final[frozenset[str]] = frozenset(
         "max_bar_close_utc",
         "last_included_close_utc",
         "max_observed_bar_close_utc",
+        "manifest_max_observed_bar_close_utc",
         "generated_at_utc",
+        "as_of_utc",
+        "manifest_generated_at_utc",
         "prewall_cutoff_iso",
         "prewall_cutoff_date",
+    }
+)
+
+_PLAYBACK_DERIVED_ENRICHMENT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "symbol_quality_score",
+        "playback_event_count",
+        "intervals_available_session",
+        "intervals_available_session_median",
+        "scarcity_flag",
+        "scarcity_penalized",
+        "opportunity_confidence",
+        "early_extreme_volume_confirmed",
+        "recommended_auto_leverage_tier",
+        "auto_leverage_max_multiplier",
     }
 )
 
@@ -3188,7 +3206,7 @@ def _strip_rejected_playback_fields(mapping: Mapping[str, Any]) -> dict[str, Any
     """Strip every derived playback field on cutoff rejection while preserving safety disarms."""
     out: dict[str, Any] = {}
     for k, v in mapping.items():
-        if k in _PLAYBACK_STAT_KEYS:
+        if k in _PLAYBACK_STAT_KEYS or k in _PLAYBACK_DERIVED_ENRICHMENT_KEYS:
             continue
         if k == "historical_edge_tier" and str(v or "").strip() != "NEGATIVE_PREWALL_EDGE":
             continue
@@ -3281,12 +3299,22 @@ def _resolve_cutoff_validated_historical_tier(
     raw_neg_tier = next(
         (
             "NEGATIVE_PREWALL_EDGE"
-            for src in (row, raw_hist_ctx, raw_pb_ctx, mtf_sum)
+            for src in (
+                row,
+                raw_hist_ctx,
+                raw_pb_ctx,
+                mtf_sum,
+                hist_ctx,
+                pb_ctx,
+                row_for_playback,
+            )
             if isinstance(src, Mapping)
             and str(src.get("historical_edge_tier") or "").strip() == "NEGATIVE_PREWALL_EDGE"
         ),
         "",
     )
+    if raw_neg_tier:
+        return "NEGATIVE_PREWALL_EDGE"
     validated_tier = str(
         pb_ctx.get("historical_edge_tier")
         or hist_ctx.get("historical_edge_tier")
@@ -3299,7 +3327,7 @@ def _resolve_cutoff_validated_historical_tier(
             or (as_of_dt is None or as_of_dt.date().isoformat() > PREWALL_PIT_WALL_DATE)
         ):
             validated_tier = mtf_tier
-    return validated_tier or raw_neg_tier or "UNMAPPED"
+    return validated_tier or "UNMAPPED"
 
 
 def _compute_scarcity_and_playback_stats(
@@ -3531,11 +3559,20 @@ def _is_playback_profile_available_as_of(
 ) -> bool:
     """Verify causal availability of a playback profile at ``as_of_dt`` (no lookahead)."""
     has_explicit_close = manifest_close_dt is not None
+    bar_close_keys = {
+        "max_observed_bar_close_utc",
+        "max_bar_close_utc",
+        "last_included_close_utc",
+        "manifest_max_observed_bar_close_utc",
+    }
     for key in (
         "max_observed_bar_close_utc",
         "max_bar_close_utc",
         "last_included_close_utc",
+        "manifest_max_observed_bar_close_utc",
         "generated_at_utc",
+        "as_of_utc",
+        "manifest_generated_at_utc",
     ):
         raw_val = profile.get(key)
         if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
@@ -3543,7 +3580,7 @@ def _is_playback_profile_available_as_of(
         parsed = _parse_utc_iso_opt(raw_val)
         if parsed is None or parsed > as_of_dt:
             return False
-        if key in {"max_observed_bar_close_utc", "max_bar_close_utc", "last_included_close_utc"}:
+        if key in bar_close_keys:
             if parsed.date().isoformat() > PREWALL_PIT_WALL_DATE:
                 return False
             has_explicit_close = True
@@ -3612,6 +3649,17 @@ def _load_persymbol_mtf_playback_lookup(
         if manifest_close_dt is None or parsed_obs > manifest_close_dt:
             manifest_close_dt = parsed_obs
 
+    manifest_pub_dt: datetime | None = None
+    for key in ("generated_at_utc", "as_of_utc"):
+        raw_pub = doc.get(key)
+        if raw_pub is None or (isinstance(raw_pub, str) and not raw_pub.strip()):
+            continue
+        parsed_pub = _parse_utc_iso_opt(raw_pub)
+        if parsed_pub is None:
+            return {}
+        if manifest_pub_dt is None or parsed_pub > manifest_pub_dt:
+            manifest_pub_dt = parsed_pub
+
     as_of_dt: datetime | None = None
     if as_of_utc is not None:
         as_of_dt = _parse_utc_iso_opt(as_of_utc)
@@ -3619,11 +3667,8 @@ def _load_persymbol_mtf_playback_lookup(
             return {}
         if manifest_close_dt is not None and manifest_close_dt > as_of_dt:
             return {}
-        raw_gen = doc.get("generated_at_utc")
-        if raw_gen is not None and (not isinstance(raw_gen, str) or raw_gen.strip()):
-            parsed_gen = _parse_utc_iso_opt(raw_gen)
-            if parsed_gen is None or parsed_gen > as_of_dt:
-                return {}
+        if manifest_pub_dt is not None and manifest_pub_dt > as_of_dt:
+            return {}
 
     raw_profiles = doc.get("per_symbol_profiles")
     if not isinstance(raw_profiles, Mapping):
@@ -3649,11 +3694,19 @@ def _load_persymbol_mtf_playback_lookup(
         prof = dict(raw_prof)
         prof.setdefault("prewall_cutoff_iso", wall_raw)
         prof.setdefault("prewall_cutoff_date", wall_raw)
-        if (
-            manifest_close_dt is not None
-            and not str(prof.get("max_observed_bar_close_utc") or "").strip()
-        ):
-            prof["max_observed_bar_close_utc"] = manifest_close_dt.isoformat()
+        if manifest_close_dt is not None:
+            prof["manifest_max_observed_bar_close_utc"] = manifest_close_dt.isoformat()
+            if not str(prof.get("max_observed_bar_close_utc") or "").strip():
+                prof["max_observed_bar_close_utc"] = manifest_close_dt.isoformat()
+        if manifest_pub_dt is not None:
+            prof["manifest_generated_at_utc"] = manifest_pub_dt.isoformat()
+            raw_prof_gen = prof.get("generated_at_utc")
+            if raw_prof_gen is None or (isinstance(raw_prof_gen, str) and not raw_prof_gen.strip()):
+                prof["generated_at_utc"] = manifest_pub_dt.isoformat()
+            else:
+                parsed_prof_gen = _parse_utc_iso_opt(raw_prof_gen)
+                if parsed_prof_gen is not None and manifest_pub_dt > parsed_prof_gen:
+                    prof["generated_at_utc"] = manifest_pub_dt.isoformat()
         if as_of_dt is not None and not _is_playback_profile_available_as_of(
             prof, as_of_dt, manifest_close_dt=manifest_close_dt
         ):
@@ -4080,12 +4133,26 @@ def compute_first_hint_unusual_volume_movers(
         mtf_sum = dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
         sec_score = _safe_finite(row.get("sec_catalyst_score")) or 0.0
         mtf_score = _safe_finite(mtf_sum.get("mtf_alignment_score"))
-        hist_tier = str(
-            row.get("historical_edge_tier")
-            or mtf_sum.get("historical_edge_tier")
-            or hist_ctx.get("historical_edge_tier")
-            or "UNMAPPED"
-        ).strip()
+        hist_tier = (
+            "NEGATIVE_PREWALL_EDGE"
+            if any(
+                isinstance(src, Mapping)
+                and str(src.get("historical_edge_tier") or "").strip() == "NEGATIVE_PREWALL_EDGE"
+                for src in (
+                    row,
+                    mtf_sum,
+                    hist_ctx,
+                    pb_lookup.get(sym),
+                    (historical_edge_by_symbol or {}).get(sym),
+                )
+            )
+            else str(
+                row.get("historical_edge_tier")
+                or mtf_sum.get("historical_edge_tier")
+                or hist_ctx.get("historical_edge_tier")
+                or "UNMAPPED"
+            ).strip()
+        )
         raw_side = str(row.get("side") or "").strip().upper()
         side = raw_side if raw_side in {"BUY", "SELL"} else ("BUY" if chg >= 0.0 else "SELL")
         eff_aligned = _first_int(
@@ -7392,9 +7459,19 @@ class ExtremeMoverScanner:
             hist_ctx = pb_ctx | hist_edge_ctx
             mtf_summary_entry = dict(mtf_sum)
             mtf_summary_entry["mtf_sync_state"] = str(market_indicator_mtf_sync["mtf_sync_state"])
-            mtf_summary_entry["historical_edge_tier"] = str(
-                hist_ctx.get("historical_edge_tier") or "UNMAPPED"
+            resolved_scan_tier = _resolve_cutoff_validated_historical_tier(
+                row=enriched,
+                row_for_playback=enriched,
+                raw_hist_ctx=hist_edge_by_sym.get(sym),
+                hist_ctx=hist_edge_ctx,
+                raw_pb_ctx=playback_by_sym.get(sym),
+                pb_ctx=pb_ctx,
+                mtf_sum=mtf_summary_entry,
+                as_of_dt=now,
             )
+            if resolved_scan_tier == "NEGATIVE_PREWALL_EDGE":
+                hist_ctx["historical_edge_tier"] = "NEGATIVE_PREWALL_EDGE"
+            mtf_summary_entry["historical_edge_tier"] = resolved_scan_tier
             enriched["mtf_summary"] = mtf_summary_entry
             enriched["historical_context"] = hist_ctx
             dec = evaluate_decisive_moment_and_quality(
@@ -8550,6 +8627,8 @@ def build_grand_market_ranking(
             as_of_dt=as_of_dt,
             decision_ts_invalid=decision_ts_invalid,
         )
+        if hist_tier == "NEGATIVE_PREWALL_EDGE" and hist_ctx:
+            hist_ctx["historical_edge_tier"] = "NEGATIVE_PREWALL_EDGE"
         if mtf_sum:
             mtf_sum["historical_edge_tier"] = hist_tier
 
@@ -9159,8 +9238,9 @@ def build_live_lane_preset_bundle(
 
         bundle_as_of_dt = _parse_utc_iso_opt(bundle_as_of) if bundle_as_of is not None else None
         bundle_ts_invalid = bundle_as_of is not None and bundle_as_of_dt is None
+        raw_pb_ctx = playback_lookup.get(sym)
         pb_row_ctx = _filter_playback_mapping_as_of(
-            playback_lookup.get(sym),
+            raw_pb_ctx,
             bundle_as_of_dt,
             decision_ts_invalid=bundle_ts_invalid,
             keep_non_playback=False,
@@ -9187,17 +9267,49 @@ def build_live_lane_preset_bundle(
             decision_ts_invalid=bundle_ts_invalid,
             keep_non_playback=True,
         )
+        hist_rejected = _is_playback_mapping_rejected_as_of(
+            raw_hist_ctx, bundle_as_of_dt, decision_ts_invalid=bundle_ts_invalid
+        )
+        pb_rejected = _is_playback_mapping_rejected_as_of(
+            raw_pb_ctx,
+            bundle_as_of_dt,
+            decision_ts_invalid=bundle_ts_invalid,
+            require_provenance=True,
+        )
+        row_rejected = _is_playback_mapping_rejected_as_of(
+            row, bundle_as_of_dt, decision_ts_invalid=bundle_ts_invalid
+        )
+        row_has_unprovenanced_opp = (
+            not bundle_ts_invalid
+            and bundle_as_of_dt is not None
+            and any(k in row and row.get(k) is not None for k in _PLAYBACK_DERIVED_ENRICHMENT_KEYS)
+            and not _is_playback_profile_available_as_of(row, bundle_as_of_dt)
+        )
+        playback_cutoff_rejected = (
+            bundle_ts_invalid
+            or hist_rejected
+            or pb_rejected
+            or row_rejected
+            or row_has_unprovenanced_opp
+        )
+        if bundle_ts_invalid or row_rejected or row_has_unprovenanced_opp:
+            row_pb_filtered = _strip_rejected_playback_fields(row_pb_filtered)
+        if bundle_ts_invalid or hist_rejected:
+            filtered_hist_ctx = _strip_rejected_playback_fields(filtered_hist_ctx)
+            merged_hist_ctx = pb_row_ctx | filtered_hist_ctx
         validated_bundle_tier = _resolve_cutoff_validated_historical_tier(
             row=row,
             row_for_playback=row_pb_filtered,
             raw_hist_ctx=raw_hist_ctx,
             hist_ctx=filtered_hist_ctx,
-            raw_pb_ctx=playback_lookup.get(sym),
+            raw_pb_ctx=raw_pb_ctx,
             pb_ctx=pb_row_ctx,
             mtf_sum=raw_mtf_sum,
             as_of_dt=bundle_as_of_dt,
             decision_ts_invalid=bundle_ts_invalid,
         )
+        if validated_bundle_tier == "NEGATIVE_PREWALL_EDGE" and merged_hist_ctx:
+            merged_hist_ctx["historical_edge_tier"] = "NEGATIVE_PREWALL_EDGE"
         if raw_mtf_sum:
             raw_mtf_sum["historical_edge_tier"] = validated_bundle_tier
         opp_fields = _compute_first_hint_opportunity_enrichment(
@@ -9221,9 +9333,10 @@ def build_live_lane_preset_bundle(
                 raw_mtf_sum.get("mtf_sync_state") or mtf_sync_doc.get("mtf_sync_state") or "UNKNOWN"
             ),
         )
-        for opp_key in opp_fields:
-            if row.get(opp_key) is not None:
-                opp_fields[opp_key] = row[opp_key]
+        if not playback_cutoff_rejected:
+            for opp_key in opp_fields:
+                if row_pb_filtered.get(opp_key) is not None:
+                    opp_fields[opp_key] = row_pb_filtered[opp_key]
 
         top_symbols.append(
             {

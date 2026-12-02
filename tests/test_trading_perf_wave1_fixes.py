@@ -3982,3 +3982,764 @@ def test_r5_p2_8_legacy_ledger_fallback_requires_bound_path_and_preserves_monoto
         )
         assert prev["prewall_ledger_cumulative_k"] == expected_k
         assert prev["prewall_ledger_path"] == "/z/prewall_trial_ledger.jsonl"
+
+
+# ==============================================================================
+# Round 6 Codex Sign-Off Regression Tests (3 Scanner P1s + 5 Compounding Loop P2s)
+# ==============================================================================
+
+
+def test_r6_p1_1_negative_prewall_edge_disarm_overrides_positive_playback_profile(
+    tmp_path: Path,
+) -> None:
+    """[R6 P1-1] NEGATIVE_PREWALL_EDGE stays DISARMED_FALSE_ALARM over positive playback."""
+    replay_ts = "2026-10-15T14:35:00+00:00"
+    valid_positive_profile = {
+        "symbol": "CBRS",
+        "intervals_available_count": 5,
+        "early_extreme_volume_events": 595,
+        "climax_reverse_events": 365,
+        "early_extreme_volume_win_1r": 0.62,
+        "climax_reverse_win_1r": 0.55,
+        "ignition_stop_survival_rate": 0.68,
+        "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+        "prewall_cutoff_iso": "2026-10-15",
+        "max_bar_close_utc": "2026-10-15T14:31:00+00:00",
+        "generated_at_utc": "2026-10-15T14:32:00+00:00",
+    }
+    (tmp_path / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
+                "prewall_cutoff_iso": "2026-10-15",
+                "strict_causal_pit": True,
+                "zero_postwall_data": True,
+                "max_observed_bar_close_utc": "2026-10-15T14:31:00+00:00",
+                "generated_at_utc": "2026-10-15T14:32:00+00:00",
+                "per_symbol_profiles": {"CBRS": valid_positive_profile},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Test explicit NEGATIVE_PREWALL_EDGE placed on candidate, historical_context, and mtf_summary.
+    variants = [
+        {"historical_edge_tier": "NEGATIVE_PREWALL_EDGE"},
+        {"historical_context": {"historical_edge_tier": "NEGATIVE_PREWALL_EDGE"}},
+        {
+            "mtf_summary": {
+                "mtf_alignment_score": 20.0,
+                "intervals_aligned_long": 1,
+                "intervals_aligned_short": 4,
+                "historical_edge_tier": "NEGATIVE_PREWALL_EDGE",
+            }
+        },
+    ]
+    for extra in variants:
+        cand = {
+            "symbol": "CBRS",
+            "last_price": 117.0,
+            "daily_change_pct": -3.0,
+            "tod_rvol": 5.0,
+            "dollar_vol": 200_000_000.0,
+            "spread_bps": 4.0,
+            "side": "SELL",
+            "session": "RTH",
+            "extreme_mover_eligible": True,
+            "mtf_summary": {
+                "mtf_alignment_score": 20.0,
+                "intervals_aligned_long": 1,
+                "intervals_aligned_short": 4,
+            },
+            **extra,
+        }
+        ranked = scanner.build_grand_market_ranking(
+            [cand],
+            playback_by_symbol={"CBRS": valid_positive_profile},
+            macro_regime=-1,
+            active_session="RTH",
+            generated_at_utc=replay_ts,
+            top_n=5,
+        )
+        assert ranked["top_candidates"] == [], extra
+        assert len(ranked["disarmed_candidates"]) == 1
+        entry = ranked["disarmed_candidates"][0]
+        assert entry["confidence_tier"] == "DISARMED_FALSE_ALARM"
+        assert "NEGATIVE_PREWALL_EDGE" in entry["disarm_reasons"]
+        assert entry["grand_rank_score"] <= 49.0
+
+        # Preset bundle must also preserve NEGATIVE_PREWALL_EDGE over the valid positive profile.
+        bundle = scanner.build_live_lane_preset_bundle(
+            {
+                "generated_at_utc": replay_ts,
+                "session": "RTH",
+                "macro_regime": {"regime": -1},
+                "entries": [cand],
+            },
+            playback_manifest_dir=tmp_path,
+        )
+        b_row = bundle["top_potential_symbols"][0]
+        assert b_row["mtf_summary"]["historical_edge_tier"] == "NEGATIVE_PREWALL_EDGE"
+
+
+def test_r6_p1_2_preset_bundle_discards_copied_playback_enrichment_on_cutoff_rejection(
+    tmp_path: Path,
+) -> None:
+    """[R6 P1-2] Rebuilding preset at 14:35 discards 15:01 copied count/confidence/leverage."""
+    replay_1435 = "2026-10-15T14:35:00+00:00"
+    post_1505 = "2026-10-15T15:05:00+00:00"
+    pb_manifest = {
+        "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
+        "prewall_cutoff_iso": "2026-10-15",
+        "strict_causal_pit": True,
+        "zero_postwall_data": True,
+        "max_observed_bar_close_utc": "2026-10-15T15:01:00+00:00",
+        "generated_at_utc": "2026-10-15T15:01:00+00:00",
+        "per_symbol_profiles": {
+            "CBRS": {
+                "symbol": "CBRS",
+                "intervals_available_count": 5,
+                "early_extreme_volume_events": 595,
+                "climax_reverse_events": 365,
+                "early_extreme_volume_win_1r": 0.62,
+                "climax_reverse_win_1r": 0.55,
+                "ignition_stop_survival_rate": 0.70,
+                "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+                "max_bar_close_utc": "2026-10-15T15:01:00+00:00",
+            }
+        },
+    }
+    (tmp_path / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).write_text(
+        json.dumps(pb_manifest), encoding="utf-8"
+    )
+
+    base_cand = {
+        "symbol": "CBRS",
+        "last_price": 117.0,
+        "daily_change_pct": -3.0,
+        "session_move_pct": -3.0,
+        "tod_rvol": 5.0,
+        "rvol_normalized": 5.0,
+        "dollar_vol": 200_000_000.0,
+        "spread_bps": 4.0,
+        "side": "SELL",
+        "session": "RTH",
+        "extreme_mover_eligible": True,
+        "mtf_summary": {
+            "mtf_alignment_score": 20.0,
+            "mtf_sync_state": "STRONG_SHORT",
+            "intervals_aligned_long": 1,
+            "intervals_aligned_short": 4,
+            "intervals_available_count": 5,
+        },
+    }
+
+    # Clean zero-history reference at 14:35.
+    clean_bundle = scanner.build_live_lane_preset_bundle(
+        {
+            "generated_at_utc": replay_1435,
+            "session": "RTH",
+            "macro_regime": {"regime": -1},
+            "entries": [dict(base_cand)],
+        },
+        playback_manifest_dir=tmp_path,
+    )
+    clean_row = clean_bundle["top_potential_symbols"][0]
+    assert clean_row["playback_event_count"] == 0
+    assert clean_row["scarcity_penalized"] is True
+    assert clean_row["auto_leverage_max_multiplier"] == pytest.approx(1.0)
+
+    # Build preset at 15:05 where the 15:01 profile IS causally available -> 960 events, 2.0x lev.
+    enriched_bundle = scanner.build_live_lane_preset_bundle(
+        {
+            "generated_at_utc": post_1505,
+            "session": "RTH",
+            "macro_regime": {"regime": -1},
+            "entries": [dict(base_cand)],
+        },
+        playback_manifest_dir=tmp_path,
+    )
+    enriched_row = enriched_bundle["top_potential_symbols"][0]
+    assert enriched_row["playback_event_count"] == 960
+    assert enriched_row["opportunity_confidence"] > clean_row["opportunity_confidence"]
+    assert enriched_row["auto_leverage_max_multiplier"] > 1.0
+    assert enriched_row["scarcity_penalized"] is False
+
+    # Copy ALL enrichment fields from the 15:05 preset into the candidate and rebuild at 14:35!
+    copied_cand = dict(base_cand)
+    for k in (
+        "symbol_quality_score",
+        "playback_event_count",
+        "intervals_available_session",
+        "scarcity_penalized",
+        "opportunity_confidence",
+        "early_extreme_volume_confirmed",
+        "recommended_auto_leverage_tier",
+        "auto_leverage_max_multiplier",
+        "mtf_summary",
+        "historical_context",
+    ):
+        copied_cand[k] = enriched_row[k]
+
+    for pb_dir in (tmp_path, tmp_path / "empty_dir"):
+        rebuilt = scanner.build_live_lane_preset_bundle(
+            {
+                "generated_at_utc": replay_1435,
+                "session": "RTH",
+                "macro_regime": {"regime": -1},
+                "entries": [dict(copied_cand)],
+            },
+            playback_manifest_dir=pb_dir,
+        )
+        r_row = rebuilt["top_potential_symbols"][0]
+        assert r_row["mtf_summary"]["historical_edge_tier"] == "UNMAPPED"
+        assert r_row["playback_event_count"] == 0
+        assert r_row["opportunity_confidence"] == pytest.approx(clean_row["opportunity_confidence"])
+        assert r_row["auto_leverage_max_multiplier"] == pytest.approx(1.0)
+        assert r_row["scarcity_penalized"] is True
+        assert (
+            r_row["recommended_auto_leverage_tier"] == clean_row["recommended_auto_leverage_tier"]
+        )
+
+
+def test_r6_p1_3_deferred_playback_loader_preserves_manifest_publication_time(
+    tmp_path: Path,
+) -> None:
+    """[R6 P1-3] Manifest closing 14:31 / generated 15:01 is rejected at 14:35 on deferred load."""
+    replay_1435 = "2026-10-15T14:35:00+00:00"
+    pb_manifest = {
+        "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
+        "prewall_cutoff_iso": "2026-10-15",
+        "strict_causal_pit": True,
+        "zero_postwall_data": True,
+        "max_observed_bar_close_utc": "2026-10-15T14:31:00+00:00",
+        "generated_at_utc": "2026-10-15T15:01:00+00:00",
+        "per_symbol_profiles": {
+            "CBRS": {
+                "symbol": "CBRS",
+                "intervals_available_count": 5,
+                "early_extreme_volume_events": 595,
+                "climax_reverse_events": 365,
+                "early_extreme_volume_win_1r": 0.62,
+                "climax_reverse_win_1r": 0.55,
+                "ignition_stop_survival_rate": 0.70,
+                "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+            }
+        },
+    }
+    (tmp_path / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).write_text(
+        json.dumps(pb_manifest), encoding="utf-8"
+    )
+
+    timed_lookup = scanner._load_persymbol_mtf_playback_lookup(tmp_path, as_of_utc=replay_1435)
+    assert timed_lookup == {}
+
+    deferred_lookup = scanner._load_persymbol_mtf_playback_lookup(tmp_path)
+    assert "CBRS" in deferred_lookup
+    assert deferred_lookup["CBRS"]["manifest_generated_at_utc"] == "2026-10-15T15:01:00+00:00"
+    assert deferred_lookup["CBRS"]["generated_at_utc"] == "2026-10-15T15:01:00+00:00"
+    assert (
+        deferred_lookup["CBRS"]["manifest_max_observed_bar_close_utc"]
+        == "2026-10-15T14:31:00+00:00"
+    )
+
+    cand = {
+        "symbol": "CBRS",
+        "last_price": 117.0,
+        "daily_change_pct": -3.0,
+        "tod_rvol": 5.0,
+        "dollar_vol": 200_000_000.0,
+        "spread_bps": 4.0,
+        "side": "SELL",
+    }
+    ranked_timed = scanner.build_grand_market_ranking(
+        [dict(cand)],
+        playback_by_symbol=timed_lookup,
+        macro_regime=0,
+        active_session="RTH",
+        generated_at_utc=replay_1435,
+        top_n=5,
+    )
+    ranked_deferred = scanner.build_grand_market_ranking(
+        [dict(cand)],
+        playback_by_symbol=deferred_lookup,
+        macro_regime=0,
+        active_session="RTH",
+        generated_at_utc=replay_1435,
+        top_n=5,
+    )
+    entry_timed = (ranked_timed["top_candidates"] + ranked_timed["disarmed_candidates"])[0]
+    entry_deferred = (ranked_deferred["top_candidates"] + ranked_deferred["disarmed_candidates"])[0]
+    assert entry_deferred["playback_scarcity"]["playback_events_n"] == 0
+    assert entry_deferred["grand_rank_score"] == pytest.approx(entry_timed["grand_rank_score"])
+
+    # After 15:01 UTC publication time, the deferred profile IS causally available.
+    ranked_after = scanner.build_grand_market_ranking(
+        [dict(cand)],
+        playback_by_symbol=deferred_lookup,
+        macro_regime=0,
+        active_session="RTH",
+        generated_at_utc="2026-10-15T15:05:00+00:00",
+        top_n=5,
+    )
+    entry_after = (ranked_after["top_candidates"] + ranked_after["disarmed_candidates"])[0]
+    assert entry_after["playback_scarcity"]["playback_events_n"] == 960
+
+
+def test_r6_p2_4_stage1_requires_concrete_storage_locator_and_study_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R6 P2-4] Generic storage='rdb' without concrete locator/study never subtracts counts."""
+    mod = _load_nonstop_loop_module()
+
+    cases: list[tuple[str, dict[str, Any], dict[str, Any], int]] = [
+        (
+            "rdb_no_locator_no_study",
+            {"storage": "rdb", "complete_trials": 2},
+            {"storage": "rdb", "complete_trials": 9},
+            0,
+        ),
+        (
+            "rdb_no_locator_same_study",
+            {"storage": "rdb", "study_name": "same_study", "complete_trials": 2},
+            {"storage": "rdb", "study_name": "same_study", "complete_trials": 9},
+            0,
+        ),
+        (
+            "concrete_url_missing_study",
+            {"storage_url": "postgresql://host:5432/optuna", "complete_trials": 2},
+            {"storage_url": "postgresql://host:5432/optuna", "complete_trials": 9},
+            0,
+        ),
+        (
+            "rdb_no_locator_explicit_delta_accepted",
+            {"storage": "rdb", "complete_trials": 2},
+            {"storage": "rdb", "complete_trials": 9, "complete_trials_this_run": 1},
+            1,
+        ),
+        (
+            "concrete_url_and_same_study_subtracts",
+            {
+                "storage_url": "postgresql://host:5432/optuna",
+                "study_name": "same_study",
+                "complete_trials": 2,
+            },
+            {
+                "storage_url": "postgresql://host:5432/optuna",
+                "study_name": "same_study",
+                "complete_trials": 9,
+            },
+            7,
+        ),
+    ]
+
+    for label, pre_opt, post_opt, expected_delta in cases:
+        cdir = tmp_path / label
+        cdir.mkdir()
+        hist_p = cdir / mod.HISTORICAL_CALIBRATION_FILENAME
+        hist_p.write_text(json.dumps({"optuna": pre_opt}), encoding="utf-8")
+
+        def _write_post(
+            *_a: Any, _p: Path = hist_p, _opt: dict[str, Any] = post_opt, **_kw: Any
+        ) -> dict[str, Any]:
+            _p.write_text(json.dumps({"optuna": _opt}), encoding="utf-8")
+            return {"status": "ok", "returncode": 0, "duration_secs": 0.1}
+
+        monkeypatch.setattr(mod, "_run_stage_subprocess", _write_post)
+        s1_res = mod._run_stage_1_calibration(
+            repo_root=tmp_path,
+            manifest_dir=cdir,
+            trials=1,
+            skip_calibration=False,
+            dry_run=False,
+            timeout_secs=30,
+        )
+        assert s1_res["trials_completed"] == expected_delta, label
+        totals = mod._compute_compounding_totals(
+            manifest_dir=cdir,
+            prev_status={"compounding_totals": {"optuna_trials_total": 10}},
+            stage_1=s1_res,
+            stage_2={"status": "skipped"},
+            stage_3={"manifests": {}},
+        )
+        assert totals["optuna_trials_total"] == 10 + expected_delta, label
+
+
+def test_r6_p2_5_unreadable_pre_run_sqlite_not_treated_as_empty_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R6 P2-5] Unreadable pre-run SQLite (8 COMPLETE) restored + 1 new never jumps 10 -> 19."""
+    import os
+
+    import optuna
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("chmod 000 does not restrict root")
+
+    mod = _load_nonstop_loop_module()
+    m_dir = tmp_path / "unreadable_sqlite"
+    m_dir.mkdir()
+    db_path = m_dir / "scratch.sqlite3"
+    study = optuna.create_study(study_name="s_perm", storage=f"sqlite:///{db_path}")
+    for i in range(8):
+        study.tell(study.ask(), float(i))
+
+    hist_p = m_dir / mod.HISTORICAL_CALIBRATION_FILENAME
+    hist_p.write_text(
+        json.dumps({"optuna": {"study_name": "s_perm", "storage_path": str(db_path)}}),
+        encoding="utf-8",
+    )
+
+    def _restore_and_add_one(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        os.chmod(db_path, 0o644)
+        st = optuna.load_study(study_name="s_perm", storage=f"sqlite:///{db_path}")
+        st.tell(st.ask(), 99.0)  # 8 -> 9
+        hist_p.write_text(
+            json.dumps(
+                {
+                    "optuna": {
+                        "study_name": "s_perm",
+                        "storage_path": str(db_path),
+                        "n_trials": 9,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {"status": "ok", "returncode": 0, "duration_secs": 0.1}
+
+    monkeypatch.setattr(mod, "_run_stage_subprocess", _restore_and_add_one)
+    os.chmod(db_path, 0o000)
+    try:
+        s1_res = mod._run_stage_1_calibration(
+            repo_root=tmp_path,
+            manifest_dir=m_dir,
+            trials=1,
+            skip_calibration=False,
+            dry_run=False,
+            timeout_secs=30,
+        )
+    finally:
+        os.chmod(db_path, 0o644)
+
+    assert s1_res["trials_completed"] is None
+    assert "pre_run_complete_trials_by_study" not in s1_res
+    assert s1_res["sqlite_baseline_verified"] is False
+
+    # Warm heartbeat MUST NOT jump 10 -> 19 (initializes 9 IDs as watermark with +0 credit).
+    t_warm = mod._compute_compounding_totals(
+        manifest_dir=m_dir,
+        prev_status={"compounding_totals": {"optuna_trials_total": 10}},
+        stage_1=s1_res,
+        stage_2={"status": "skipped"},
+        stage_3={"manifests": {}},
+    )
+    assert t_warm["optuna_trials_total"] == 10
+    skey = f"{db_path.resolve()}::s_perm"
+    assert len(t_warm["optuna_seen_complete_trials_by_study"][skey]) == 9
+
+    # Cold heartbeat MUST also publish 0 (never 9).
+    t_cold = mod._compute_compounding_totals(
+        manifest_dir=m_dir,
+        prev_status=None,
+        stage_1=s1_res,
+        stage_2={"status": "skipped"},
+        stage_3={"manifests": {}},
+    )
+    assert t_cold["optuna_trials_total"] == 0
+    assert len(t_cold["optuna_seen_complete_trials_by_study"][skey]) == 9
+
+
+def test_r6_p2_6_explicit_delta_caps_sqlite_credit_with_nonempty_baseline_stage1_and_stage2(
+    tmp_path: Path,
+) -> None:
+    """[R6 P2-6] Verified baseline + 3 new DB rows with explicit delta=1 credits +1, not +3."""
+    import optuna
+
+    mod = _load_nonstop_loop_module()
+
+    # --- Stage 1 ---
+    s1_dir = tmp_path / "s1_cap"
+    s1_dir.mkdir()
+    s1_db = s1_dir / "s1.sqlite3"
+    st1 = optuna.create_study(study_name="s1_study", storage=f"sqlite:///{s1_db}")
+    for i in range(5):
+        st1.tell(st1.ask(), float(i))
+    pre_s1 = mod._snapshot_optuna_complete_baselines(s1_dir)
+    # 2 other completions + 1 current-run completion -> 3 new DB rows, explicit delta = 1.
+    for i in range(3):
+        st1.tell(st1.ask(), 50.0 + float(i))
+    (s1_dir / mod.HISTORICAL_CALIBRATION_FILENAME).write_text(
+        json.dumps(
+            {
+                "optuna": {
+                    "study_name": "s1_study",
+                    "storage_path": str(s1_db),
+                    "complete_trials_this_run": 1,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    t_s1 = mod._compute_compounding_totals(
+        manifest_dir=s1_dir,
+        prev_status={
+            "compounding_totals": {
+                "optuna_trials_total": 10,
+                "optuna_seen_complete_trials_by_study": {k: sorted(v) for k, v in pre_s1.items()},
+            }
+        },
+        stage_1={"status": "ok", "trials_completed": 1},
+        stage_2={"status": "skipped"},
+        stage_3={"manifests": {}},
+        pre_run_seen_by_study=pre_s1,
+    )
+    assert t_s1["optuna_trials_total"] == 11  # 10 + 1, NEVER 13!
+    s1_key = f"{s1_db.resolve()}::s1_study"
+    assert len(t_s1["optuna_seen_complete_trials_by_study"][s1_key]) == 8
+
+    # Next quiet cycle (no new DB rows) stays 11 because all 8 IDs were watermarked.
+    t_s1_next = mod._compute_compounding_totals(
+        manifest_dir=s1_dir,
+        prev_status={"compounding_totals": t_s1},
+        stage_1={"status": "ok"},
+        stage_2={"status": "skipped"},
+        stage_3={"manifests": {}},
+    )
+    assert t_s1_next["optuna_trials_total"] == 11
+
+    # --- Stage 2 (including multi-study matched DB) ---
+    s2_dir = tmp_path / "s2_cap"
+    s2_dir.mkdir()
+    s2_db = s2_dir / "s2.sqlite3"
+    st2_a = optuna.create_study(study_name="s2_a", storage=f"sqlite:///{s2_db}")
+    st2_b = optuna.create_study(study_name="s2_b", storage=f"sqlite:///{s2_db}")
+    for i in range(4):
+        st2_a.tell(st2_a.ask(), float(i))
+        st2_b.tell(st2_b.ask(), float(i))
+    pre_s2 = mod._snapshot_optuna_complete_baselines(s2_dir)
+    # 2 completions in s2_a + 1 completion in s2_b = 3 new DB rows, explicit delta = 1.
+    st2_a.tell(st2_a.ask(), 10.0)
+    st2_a.tell(st2_a.ask(), 11.0)
+    st2_b.tell(st2_b.ask(), 12.0)
+    (s2_dir / "compounding_self_reflection_manifest.json").write_text(
+        json.dumps(
+            {
+                "optuna": {
+                    "storage_path": str(s2_db),
+                    "complete_trials_this_run": 1,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    t_s2 = mod._compute_compounding_totals(
+        manifest_dir=s2_dir,
+        prev_status={
+            "compounding_totals": {
+                "optuna_trials_total": 10,
+                "optuna_seen_complete_trials_by_study": {k: sorted(v) for k, v in pre_s2.items()},
+            }
+        },
+        stage_1={"status": "skipped"},
+        stage_2={"status": "ok", "trials_completed": 1},
+        stage_3={"manifests": {}},
+        pre_run_seen_by_study=pre_s2,
+    )
+    assert t_s2["optuna_trials_total"] == 11  # Strictly capped across ALL matched study keys!
+    assert len(t_s2["optuna_seen_complete_trials_by_study"][f"{s2_db.resolve()}::s2_a"]) == 6
+    assert len(t_s2["optuna_seen_complete_trials_by_study"][f"{s2_db.resolve()}::s2_b"]) == 5
+
+
+def test_r6_p2_7_cold_heartbeat_unverified_external_sqlite_initializes_watermark_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R6 P2-7] Unseen external SQLite DB (8 old + 1 new, no delta) credits 0 on cold start."""
+    import optuna
+
+    mod = _load_nonstop_loop_module()
+    m_dir = tmp_path / "manifests"
+    m_dir.mkdir()
+    ext_dir = tmp_path / "external_store"
+    ext_dir.mkdir()
+    ext_db = ext_dir / "hidden_external.sqlite3"
+    ext_study = optuna.create_study(study_name="ext_s1", storage=f"sqlite:///{ext_db}")
+    for i in range(8):
+        ext_study.tell(ext_study.ask(), float(i))
+
+    hist_p = m_dir / mod.HISTORICAL_CALIBRATION_FILENAME
+
+    def _switch_to_external_db(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        ext_study.tell(ext_study.ask(), 88.0)  # 8 -> 9
+        hist_p.write_text(
+            json.dumps(
+                {
+                    "optuna": {
+                        "study_name": "ext_s1",
+                        "storage_path": str(ext_db),
+                        "n_trials": 9,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {"status": "ok", "returncode": 0, "duration_secs": 0.1}
+
+    monkeypatch.setattr(mod, "_run_stage_subprocess", _switch_to_external_db)
+    s1_res = mod._run_stage_1_calibration(
+        repo_root=tmp_path,
+        manifest_dir=m_dir,
+        trials=1,
+        skip_calibration=False,
+        dry_run=False,
+        timeout_secs=30,
+    )
+    assert s1_res["trials_completed"] is None
+    assert s1_res["sqlite_baseline_verified"] is False
+
+    # Cold heartbeat MUST publish 0 (NEVER 9!) and watermark all 9 existing IDs.
+    t_cold = mod._compute_compounding_totals(
+        manifest_dir=m_dir,
+        prev_status=None,
+        stage_1=s1_res,
+        stage_2={"status": "skipped"},
+        stage_3={"manifests": {}},
+    )
+    assert t_cold["optuna_trials_total"] == 0
+    skey = f"{ext_db.resolve()}::ext_s1"
+    assert len(t_cold["optuna_seen_complete_trials_by_study"][skey]) == 9
+
+    # Subsequent cycle with +1 genuine completion advances cleanly 0 -> 1.
+    def _add_one_more(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        ext_study.tell(ext_study.ask(), 99.0)  # 9 -> 10
+        hist_p.write_text(
+            json.dumps(
+                {
+                    "optuna": {
+                        "study_name": "ext_s1",
+                        "storage_path": str(ext_db),
+                        "n_trials": 10,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {"status": "ok", "returncode": 0, "duration_secs": 0.1}
+
+    monkeypatch.setattr(mod, "_run_stage_subprocess", _add_one_more)
+    s1_next = mod._run_stage_1_calibration(
+        repo_root=tmp_path,
+        manifest_dir=m_dir,
+        trials=1,
+        skip_calibration=False,
+        dry_run=False,
+        timeout_secs=30,
+    )
+    assert s1_next["trials_completed"] == 1
+    t_next = mod._compute_compounding_totals(
+        manifest_dir=m_dir,
+        prev_status={"compounding_totals": t_cold},
+        stage_1=s1_next,
+        stage_2={"status": "skipped"},
+        stage_3={"manifests": {}},
+    )
+    assert t_next["optuna_trials_total"] == 1
+
+
+def test_r6_p2_8_legacy_unbound_committed_k_never_carried_or_poisons_named_ledger(
+    tmp_path: Path,
+) -> None:
+    """[R6 P2-8] Legacy heartbeat (k=300, path=None) never republishes 300 or poisons 72."""
+    mod = _load_nonstop_loop_module()
+    m_dir = tmp_path / "ledger_migration"
+    m_dir.mkdir()
+    refl_p = m_dir / "compounding_self_reflection_manifest.json"
+
+    legacy_prev = {
+        "compounding_totals": {
+            "prewall_ledger_cumulative_k": 300,
+            "prewall_ledger_path": None,
+        }
+    }
+
+    # 1. With no new committed ledger, legacy unbound 300 / None is dropped (NOT republished!).
+    t_empty = mod._compute_compounding_totals(
+        manifest_dir=m_dir,
+        prev_status=legacy_prev,
+        stage_1={"status": "skipped"},
+        stage_2={"status": "skipped"},
+        stage_3={"manifests": {}},
+    )
+    assert t_empty["prewall_ledger_cumulative_k"] is None
+    assert t_empty["prewall_ledger_path"] is None
+
+    # 2. Direct upgrade from legacy 300/None to a genuine named-ledger commit of 72 -> 72 (not 300).
+    refl_p.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-12-01T12:00:00+00:00",
+                "trial_ledger": {
+                    "ledger_path": "/z/prewall_trial_ledger.jsonl",
+                    "cumulative_trials_total": 72,
+                    "ledger_appended": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    t_named = mod._compute_compounding_totals(
+        manifest_dir=m_dir,
+        prev_status=legacy_prev,
+        stage_1={"status": "skipped"},
+        stage_2={"status": "skipped"},
+        stage_3={"manifests": {}},
+    )
+    assert t_named["prewall_ledger_cumulative_k"] == 72
+    assert t_named["prewall_ledger_path"] == "/z/prewall_trial_ledger.jsonl"
+
+    # 3. Same bound ledger reporting 65 keeps monotone floor 72; mismatched ledger 999 is ignored.
+    refl_p.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-12-01T13:00:00+00:00",
+                "trial_ledger": {
+                    "ledger_path": "/z/prewall_trial_ledger.jsonl",
+                    "cumulative_trials_total": 65,
+                    "ledger_appended": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    t_floor = mod._compute_compounding_totals(
+        manifest_dir=m_dir,
+        prev_status={"compounding_totals": t_named},
+        stage_1={"status": "skipped"},
+        stage_2={"status": "skipped"},
+        stage_3={"manifests": {}},
+    )
+    assert t_floor["prewall_ledger_cumulative_k"] == 72
+    assert t_floor["prewall_ledger_path"] == "/z/prewall_trial_ledger.jsonl"
+
+    refl_p.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-12-01T14:00:00+00:00",
+                "trial_ledger": {
+                    "ledger_path": "/z/other_ledger.jsonl",
+                    "cumulative_trials_total": 999,
+                    "ledger_appended": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    t_other = mod._compute_compounding_totals(
+        manifest_dir=m_dir,
+        prev_status={"compounding_totals": t_floor},
+        stage_1={"status": "skipped"},
+        stage_2={"status": "skipped"},
+        stage_3={"manifests": {}},
+    )
+    assert t_other["prewall_ledger_cumulative_k"] == 72
+    assert t_other["prewall_ledger_path"] == "/z/prewall_trial_ledger.jsonl"
