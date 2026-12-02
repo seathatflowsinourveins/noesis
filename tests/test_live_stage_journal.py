@@ -3554,3 +3554,295 @@ def test_r8_p1_3_single_empty_inventory_retains_unlinked_owner_lineage_adoption(
         ).fetchone()
     assert state is not None and state[0] is None and state[1] is not None
     assert tiers._stop_cover_qty(sim, "NVDA") == 1
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("guard_kind", ["ordinary", "adopted"])
+def test_r9_p0_1_nonempty_stale_orders_page_never_liquidates_equal_price_replacement(
+    tmp_path, monkeypatch, side, guard_kind
+):
+    """R9 P0-1: A nonempty stale ALL-orders page showing the old $100 fill MUST NOT liquidate
+    an equal-price replacement when independent FILL activities show the new leg anchor."""
+    from alpaca.trading.enums import QueryOrderStatus
+
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    if guard_kind == "ordinary":
+        _submit_broker_scanner_parent(sim, lane, side=side, cid="scanner-r9-p0-1")
+        guard = execution.restore_guards(farm, tiers._broker_positions(sim))["NVDA"]
+    else:
+        sim.open_position("NVDA", 1 if side == "LONG" else -1, "100.00")
+        guard = _adopt(sim, farm)
+    assert guard.bound_leg_anchor is not None
+    # Capture the original nonempty ALL-orders page BEFORE replacing the position.
+    captured_stale_all_orders = list(
+        sim.get_orders(
+            execution.GetOrdersRequest(status=QueryOrderStatus.ALL, symbols=["NVDA"], limit=500)
+        )
+    )
+    assert len(captured_stale_all_orders) >= 1
+    guard.triggered = True
+    guard.save()
+
+    for st in tiers._resting_stops(sim, "NVDA"):
+        sim.external_cancel(st.id)
+    guard.child = None
+    sim.open_position("NVDA", -1 if side == "LONG" else 1, "100.00")
+    sim.open_position("NVDA", 1 if side == "LONG" else -1, "100.00")
+    sim.reset_call_log()
+
+    orig_get_orders = sim.get_orders
+
+    def serve_stale_all(req=None):
+        if req is not None and getattr(req, "status", None) == QueryOrderStatus.ALL:
+            return list(captured_stale_all_orders)
+        return orig_get_orders(req)
+
+    monkeypatch.setattr(sim, "get_orders", serve_stale_all)
+    breach = guard.stop - Decimal("0.50") if side == "LONG" else guard.stop + Decimal("0.50")
+    sim.set_price("NVDA", str(breach))
+    for _ in range(5):
+        guard.last_exit_check = 0.0
+        guard.checked = 0.0
+        tiers._tick(guard, breach, "RTH")
+        sim.advance(1)
+    assert not sim.calls("submit_order")
+    assert abs(tiers._position_qty(sim, "NVDA")) == 1
+    assert guard.lifecycle_closed is True
+    assert guard.triggered is False
+
+    # Restore MUST also detect broken continuity via FILL activities and request readopt.
+    readopt: dict[str, str] = {}
+    restored = execution.restore_guards(farm, tiers._broker_positions(sim), readopt=readopt)
+    assert "NVDA" not in restored
+    assert f"{lane.account}:NVDA" in readopt
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("ladder_case", ["free_rung", "spent_15_rungs"])
+def test_r9_p0_2_ladder_io_replacement_revalidated_before_submit_or_stop_attach(
+    tmp_path, monkeypatch, side, ladder_case
+):
+    """R9 P0-2: Replacing the position INSIDE get_order_by_client_id after the initial binding
+    check MUST be caught by post-ladder revalidation before submit, cancel, or stop attach."""
+    from alpaca.trading.enums import OrderSide, TimeInForce
+    from alpaca.trading.requests import LimitOrderRequest
+
+    t0 = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    sim = tiers._live_sim(session="RTH", start=t0, auto_fill=(ladder_case == "free_rung"))
+    init_qty = 1 if ladder_case == "free_rung" else 2
+    sim.open_position("NVDA", init_qty if side == "LONG" else -init_qty, "100.00")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    guard.stop = Decimal("99.99") if side == "LONG" else Decimal("100.01")
+    guard.triggered = True
+    guard.save()
+    for st in tiers._resting_stops(sim, "NVDA"):
+        sim.external_cancel(st.id)
+    guard.child = None
+
+    exit_side = OrderSide.SELL if side == "LONG" else OrderSide.BUY
+    far_px = 130.0 if side == "LONG" else 70.0
+    base_id = f"exit-{guard._order_id_stem()}"
+    if ladder_case == "spent_15_rungs":
+        for idx in range(15):
+            cid = base_id if idx == 0 else f"{base_id}-{idx}"
+            ord_i = sim.submit_order(
+                LimitOrderRequest(
+                    symbol="NVDA",
+                    qty=1,
+                    side=exit_side,
+                    time_in_force=TimeInForce.DAY,
+                    limit_price=far_px,
+                    client_order_id=cid,
+                )
+            )
+            sim.external_cancel(ord_i.id)
+    sim.reset_call_log()
+
+    orig_get_by_cid = sim.get_order_by_client_id
+    replaced = False
+    target_cid = base_id if ladder_case == "free_rung" else f"{base_id}-14"
+
+    def replace_during_ladder_io(cid_arg: str):
+        nonlocal replaced
+        if not replaced and cid_arg == target_cid:
+            replaced = True
+            sim.open_position("NVDA", -init_qty if side == "LONG" else init_qty, "100.00")
+            sim.open_position("NVDA", 3 if side == "LONG" else -3, "100.00")
+        return orig_get_by_cid(cid_arg)
+
+    monkeypatch.setattr(sim, "get_order_by_client_id", replace_during_ladder_io)
+    sim.set_price("NVDA", "100.00")
+    guard.last_exit_check = 0.0
+    guard.checked = 0.0
+    tiers._tick(guard, Decimal("100.00"), "RTH")
+
+    assert replaced is True
+    assert guard.lifecycle_closed is True
+    assert not sim.calls("submit_order")
+    assert not tiers._resting_stops(sim, "NVDA")
+    adverse = Decimal("99.00") if side == "LONG" else Decimal("101.00")
+    sim.set_price("NVDA", str(adverse))
+    assert tiers._position_qty(sim, "NVDA") == (Decimal("3") if side == "LONG" else Decimal("-3"))
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r9_p1_1_transient_empty_inventory_retains_running_owner_guard(tmp_path, side):
+    """R9 P1-1: Passing one empty inventory map to _restore_and_adopt while direct broker lookup
+    and native stop confirm the open position MUST retain the running guard (not bind {})."""
+    sim, farm, lane = _holding(tmp_path, side=side)
+    g1 = {"NVDA": _adopt(sim, farm)}
+    tiers._cover(farm, g1, "RTH")
+    assert g1["NVDA"].entry_authority == "OWNER_LINEAGE"
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+
+    bound: dict[str, execution.Guard] = {}
+    execution._restore_and_adopt(
+        farm,
+        {lane.account: {}},
+        g1,
+        bind=lambda m: (bound.clear(), bound.update(m)),
+        skipped={},
+        session="RTH",
+        movers_by_symbol=None,
+        calibration_trails=None,
+        now_utc=sim.now,
+    )
+    assert "NVDA" in bound and bound["NVDA"] is g1["NVDA"]
+    assert tiers._open_ledger_rows(lane) == 1
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r9_p1_2_unlinked_owner_guard_never_closes_on_single_tick_path_404(
+    tmp_path, monkeypatch, side
+):
+    """R9 P1-2: A single transient 404 on the tick path MUST NOT close an unlinked OWNER_LINEAGE
+    adoption guard or persist closed_at while the share and working stop are still open."""
+    sim, farm, lane = _holding(tmp_path, side=side)
+    guard = _adopt(sim, farm)
+    tiers._cover(farm, {"NVDA": guard}, "RTH")
+    guard.triggered = True
+    guard.save()
+    guard.child = None
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+
+    orig_get_pos = sim.get_open_position
+    calls = 0
+
+    def transient_first_404(sym_arg: str):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise APIError(
+                '{"message": "position does not exist"}',
+                http_error=SimpleNamespace(response=SimpleNamespace(status_code=404)),
+            )
+        return orig_get_pos(sym_arg)
+
+    monkeypatch.setattr(sim, "get_open_position", transient_first_404)
+    # Triggered guard ticks at $100.00 (without crossing/filling the resting native stop).
+    guard.last_exit_check = 0.0
+    guard.checked = 0.0
+    tiers._tick(guard, Decimal("100.00"), "RTH")
+
+    assert calls >= 2
+    assert guard.lifecycle_closed is False
+    assert tiers._open_ledger_rows(lane) == 1
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        row = db.execute(
+            "SELECT closed_at, held_flat_at FROM paper_entry_decisions WHERE client_order_id=?",
+            [guard.client_id],
+        ).fetchone()
+    assert row is not None and row[0] is None and row[1] is not None
+    assert abs(tiers._position_qty(sim, "NVDA")) == 1
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("write_kind", ["held_flat", "close_flat"])
+def test_r9_p1_3_unlocked_flat_restore_never_clobbers_concurrently_rebound_row(
+    tmp_path, monkeypatch, side, write_kind
+):
+    """R9 P1-3: Unlocked flat restore writes (held_flat_at and closed_at) predicate on observed
+    lifecycle/anchor/adoption and MUST NOT clobber a concurrently rebound replacement row."""
+    from alpaca.trading.enums import QueryOrderStatus
+
+    sim, farm, lane = _holding(tmp_path, side=side)
+    old_guard = _adopt(sim, farm)
+    old_cid = old_guard.client_id
+    old_lid = old_guard.lifecycle_id
+    for st in tiers._resting_stops(sim, "NVDA"):
+        sim.external_cancel(st.id)
+    sim.open_position("NVDA", -1 if side == "LONG" else 1, "100.00")
+    assert sim.inspect_position("NVDA") is None
+
+    rebound_lid: list[str] = []
+    orig_get_orders = sim.get_orders
+    orig_get_pos = sim.get_open_position
+    injected = False
+
+    def _do_concurrent_rebind() -> None:
+        nonlocal injected
+        if injected:
+            return
+        injected = True
+        sim.open_position("NVDA", 3 if side == "LONG" else -3, "100.00")
+        with monkeypatch.context() as inner:
+            inner.setattr(sim, "get_orders", orig_get_orders)
+            inner.setattr(sim, "get_open_position", orig_get_pos)
+            # Rebind the existing open row onto the 3-share replacement and persist its trigger.
+            new_guards: dict[str, execution.Guard] = {}
+            execution.adopt_unmanaged_broker_positions(
+                farm,
+                new_guards,
+                positions=tiers._broker_positions(sim),
+                session="RTH",
+                readopt={f"{lane.account}:NVDA": old_cid},
+            )
+            new_g = new_guards["NVDA"]
+            assert new_g.client_id == old_cid and new_g.lifecycle_id != old_lid
+            new_g.triggered = True
+            new_g.save()
+            rebound_lid.append(new_g.lifecycle_id)
+
+    if write_kind == "close_flat":
+
+        def rebind_after_fill_read(req=None):
+            res = orig_get_orders(req)
+            if req is not None and getattr(req, "status", None) == QueryOrderStatus.ALL:
+                _do_concurrent_rebind()
+            return res
+
+        monkeypatch.setattr(sim, "get_orders", rebind_after_fill_read)
+
+        # Ensure direct 404 returns before rebind happens during fill history read.
+        def direct_404_before_rebind(sym_arg: str):
+            if not injected:
+                return orig_get_pos(sym_arg)
+            return orig_get_pos(sym_arg)
+
+        monkeypatch.setattr(sim, "get_open_position", direct_404_before_rebind)
+    else:
+
+        def rebind_on_direct_lookup(sym_arg: str):
+            _do_concurrent_rebind()
+            return orig_get_pos(sym_arg)
+
+        monkeypatch.setattr(sim, "get_open_position", rebind_on_direct_lookup)
+
+    restored = execution.restore_guards(farm, {lane.account: {}})
+    assert len(rebound_lid) == 1
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        row = db.execute(
+            "SELECT closed_at, held_flat_at, exit_triggered, lifecycle_id "
+            "FROM paper_entry_decisions WHERE client_order_id=?",
+            [old_cid],
+        ).fetchone()
+    assert row is not None
+    assert row[0] is None
+    assert row[1] is None
+    assert row[2] is True
+    assert row[3] == rebound_lid[0]
+    assert "NVDA" in restored and restored["NVDA"].lifecycle_id == rebound_lid[0]

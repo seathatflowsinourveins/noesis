@@ -1887,3 +1887,487 @@ def test_r8_p2_1_superseded_audit_generation_retention_bounded_with_watermark(tm
         is not None
     )
     assert lane.verify_live_coverage_for_entry(now_s=last_dt.timestamp()) is None
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize(
+    "case",
+    ["distant_exit_limit", "held_stop", "duplicate_stop", "after_hours_dormant_gtc"],
+)
+def test_r9_p1_4_cold_coverage_matches_canonical_audit_on_unusable_orders_and_offhours(
+    tmp_path: Path, monkeypatch, side: Literal["LONG", "SHORT"], case: str
+):
+    """R9 P1-4: Cold broker coverage rejects distant exit- limits, HELD stops, duplicate stop
+    representations, and dormant after-hours GTC stops, matching canonical gap=1."""
+    from alpaca.trading.enums import OrderSide, OrderStatus, OrderType, TimeInForce
+    from alpaca.trading.requests import LimitOrderRequest, StopOrderRequest
+
+    is_ah = case == "after_hours_dormant_gtc"
+    t1 = (
+        datetime(2026, 11, 30, 21, 5, 0, tzinfo=UTC)
+        if is_ah
+        else datetime(2026, 11, 30, 16, 5, 0, tzinfo=UTC)
+    )
+    sess = "AFTER_HOURS" if is_ah else "RTH"
+    sim = tiers._live_sim(session=sess, start=t1, auto_fill=False)
+    sim.set_price("NVDA", "100")
+    sim.set_price("AMD", "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    acct_uid = str(sim.get_account().id)
+    lane.broker_account_id = acct_uid
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+
+    # Capture an old genuine zero BEFORE AMD opens.
+    cov_zero = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session=sess, now_utc=t1, last_feed_trade={}
+    )
+    cov_zero["complete"] = True
+    (tmp_path / "lossless_coverage_manifest.json").write_text(json.dumps(cov_zero))
+
+    amd_qty = 2 if case == "duplicate_stop" else 1
+    sim.open_position("AMD", amd_qty if side == "LONG" else -amd_qty, "100")
+    exit_side = OrderSide.SELL if side == "LONG" else OrderSide.BUY
+
+    if case == "distant_exit_limit":
+        sim.submit_order(
+            LimitOrderRequest(
+                symbol="AMD",
+                qty=1,
+                side=exit_side,
+                time_in_force=TimeInForce.DAY,
+                limit_price=150.0 if side == "LONG" else 50.0,
+                client_order_id="exit-distant-limit",
+            )
+        )
+    elif case == "held_stop":
+        fake_held = SimpleNamespace(
+            id="held-stop-1",
+            client_order_id="stop-held-1",
+            symbol="AMD",
+            side=exit_side,
+            type=OrderType.STOP,
+            time_in_force=TimeInForce.GTC,
+            status=OrderStatus.HELD,
+            qty="1",
+            filled_qty="0",
+            stop_price="98.5" if side == "LONG" else "101.5",
+            legs=[],
+        )
+        monkeypatch.setattr(sim, "get_orders", lambda *_a, **_kw: [fake_held])
+    elif case == "duplicate_stop":
+        one_stop = sim.submit_order(
+            StopOrderRequest(
+                symbol="AMD",
+                qty=1,
+                side=exit_side,
+                time_in_force=TimeInForce.GTC,
+                stop_price=98.5 if side == "LONG" else 101.5,
+                client_order_id="stop-dup-1",
+            )
+        )
+        orig_get_orders = sim.get_orders
+
+        def dup_orders(req=None):
+            base_orders = orig_get_orders(req)
+            return [*base_orders, one_stop]
+
+        monkeypatch.setattr(sim, "get_orders", dup_orders)
+    elif case == "after_hours_dormant_gtc":
+        sim.submit_order(
+            StopOrderRequest(
+                symbol="AMD",
+                qty=1,
+                side=exit_side,
+                time_in_force=TimeInForce.GTC,
+                stop_price=98.5 if side == "LONG" else 101.5,
+                client_order_id="stop-ah-dormant",
+            )
+        )
+
+    # Canonical audit sees gap >= 1, and cold verifier MUST agree and block micro entry!
+    canon = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session=sess, now_utc=t1, last_feed_trade={}
+    )
+    assert canon["unprotected_shares_count"] >= 1
+
+    pf._LIVE_COVERAGE_EPOCHS.pop(acct_uid, None)
+    _, cold = tiers._live_farm(tmp_path, sim)
+    cold.broker_account_id = acct_uid
+    cold.equity_verified_at = t1.timestamp()
+    assert (
+        cold.verify_live_coverage_for_entry(
+            coverage_evidence=cov_zero, now_s=t1.timestamp(), session=sess
+        )
+        == "UNPROTECTED_SHARES_PRESENT"
+    )
+    sim.reset_call_log()
+    res = cold.submit_guarded_entry(
+        symbol="NVDA",
+        side=side,
+        ref_price=Decimal("100"),
+        session=sess,
+        origin=f"{pf.MICRO_LIVE_ORIGIN_PREFIX}TREND_ALIGNED_{side}",
+        now_s=t1.timestamp(),
+        entry_authority="OPERATOR_CONFIRMED",
+        max_qty=1,
+    )
+    assert res is None
+    assert not sim.calls("submit_order")
+
+
+@pytest.mark.parametrize("scaled", [False, True])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r9_p1_5_delayed_older_gap_never_rewinds_last_gap_sequence(
+    tmp_path: Path, monkeypatch, scaled: bool, side: Literal["LONG", "SHORT"]
+):
+    """R9 P1-5: Delivering A(zero)->G2(gap)->G1(older gap)->B(pre-G2 zero) at one timestamp
+    MUST NOT rewind last_gap_seq to G1 and MUST keep 4/4 micro/scaled x LONG/SHORT blocked."""
+    t1 = datetime(2026, 11, 30, 16, 5, 0, tzinfo=UTC)
+    sim = tiers._live_sim(session="RTH", start=t1)
+    sim.set_price("NVDA", "100")
+    sim.set_price("AMD", "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    acct_uid = str(sim.get_account().id)
+    lane.broker_account_id = acct_uid
+    lane.equity_verified_at = t1.timestamp()
+    pf._LIVE_COVERAGE_EPOCHS.pop(acct_uid, None)
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv(
+        "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true" if scaled else "false"
+    )
+
+    zero_a = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    zero_a["complete"] = True
+    sim.open_position("AMD", 1, "100")
+    gap_g1 = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    gap_g1["complete"] = True
+    sim.open_position("AMD", -1, "100")
+    zero_b = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    zero_b["complete"] = True
+    sim.open_position("AMD", 1, "100")
+    gap_g2 = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    gap_g2["complete"] = True
+
+    assert zero_a["audit_seq"] < gap_g1["audit_seq"] < zero_b["audit_seq"] < gap_g2["audit_seq"]
+
+    lane.record_verified_coverage_audit(zero_a)
+    lane.record_verified_coverage_audit(gap_g2)
+    lane.record_verified_coverage_audit(gap_g1)
+    assert lane._coverage_last_gap_seq == gap_g2["audit_seq"]
+    assert pf._LIVE_COVERAGE_EPOCHS[acct_uid].last_gap_seq == gap_g2["audit_seq"]
+
+    lane.record_verified_coverage_audit(zero_b)
+    assert lane.verified_coverage_audit is not None
+    assert lane.verified_coverage_audit["unprotected_shares_count"] == 1
+    assert lane.verify_live_coverage_for_entry(now_s=t1.timestamp()) is not None
+    assert (
+        lane.verify_live_coverage_for_entry(coverage_evidence=zero_b, now_s=t1.timestamp())
+        is not None
+    )
+    origin = (
+        pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX if scaled else pf.MICRO_LIVE_ORIGIN_PREFIX
+    ) + f"TREND_ALIGNED_{side}"
+    res = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side=side,
+        ref_price=Decimal("100"),
+        session="RTH",
+        origin=origin,
+        now_s=t1.timestamp(),
+        entry_authority="OPERATOR_CONFIRMED",
+        max_qty=None if scaled else 1,
+        confidence_risk_pct=Decimal("0.005") if scaled else None,
+        confidence_notional_pct=Decimal("0.18") if scaled else None,
+    )
+    assert res is None
+    assert not sim.calls("submit_order")
+
+
+@pytest.mark.parametrize("scaled", [False, True])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r9_p1_6_overlapping_and_stale_snapshot_zero_audit_never_clears_gap(
+    tmp_path: Path, monkeypatch, scaled: bool, side: Literal["LONG", "SHORT"]
+):
+    """R9 P1-6: Both an overlapping zero audit paused during open-order read AND a stale
+    pre-gap position snapshot MUST NOT obtain a higher sequence or clear a verified gap."""
+    t1 = datetime(2026, 11, 30, 16, 5, 0, tzinfo=UTC)
+    sim = tiers._live_sim(session="RTH", start=t1)
+    sim.set_price("NVDA", "100")
+    sim.set_price("AMD", "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    acct_uid = str(sim.get_account().id)
+    lane.broker_account_id = acct_uid
+    lane.equity_verified_at = t1.timestamp()
+    pf._LIVE_COVERAGE_EPOCHS.pop(acct_uid, None)
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv(
+        "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true" if scaled else "false"
+    )
+
+    # Case A: Pause older zero audit during open-order read, open uncovered AMD, finish gap audit.
+    stale_pre_gap_positions = tiers._broker_positions(sim)
+    gap_holder: list[dict[str, object]] = []
+    orig_read_orders = execution._read_open_order_book
+    paused_once = False
+
+    def interleave_gap_during_order_read(broker_arg):
+        nonlocal paused_once
+        if not paused_once:
+            paused_once = True
+            sim.open_position("AMD", 1, "100")
+            gap_rec = execution.build_lossless_coverage_record(
+                farm,
+                {},
+                tiers._broker_positions(sim),
+                session="RTH",
+                now_utc=t1,
+                last_feed_trade={},
+                open_orders={lane.account: []},
+            )
+            gap_rec["complete"] = True
+            gap_holder.append(gap_rec)
+            lane.record_verified_coverage_audit(gap_rec)
+        return orig_read_orders(broker_arg)
+
+    monkeypatch.setattr(execution, "_read_open_order_book", interleave_gap_during_order_read)
+    overlapped_zero = execution.build_lossless_coverage_record(
+        farm, {}, stale_pre_gap_positions, session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    overlapped_zero["complete"] = True
+    monkeypatch.setattr(execution, "_read_open_order_book", orig_read_orders)
+
+    assert len(gap_holder) == 1
+    assert overlapped_zero["audit_overlapped"] is True
+    assert overlapped_zero["audit_seq"] is None
+    lane.record_verified_coverage_audit(overlapped_zero)
+    assert lane.verified_coverage_audit is not None
+    assert lane.verified_coverage_audit["unprotected_shares_count"] == 1
+
+    # Case B: Non-overlapping audit built later from stale_pre_gap_positions while AMD still open.
+    stale_snap_zero = execution.build_lossless_coverage_record(
+        farm,
+        {},
+        stale_pre_gap_positions,
+        session="RTH",
+        now_utc=t1,
+        last_feed_trade={},
+        open_orders={lane.account: []},
+    )
+    stale_snap_zero["complete"] = True
+    lane.record_verified_coverage_audit(stale_snap_zero)
+    assert lane.verified_coverage_audit["unprotected_shares_count"] == 1
+    assert lane.verify_live_coverage_for_entry(now_s=t1.timestamp()) is not None
+
+    origin = (
+        pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX if scaled else pf.MICRO_LIVE_ORIGIN_PREFIX
+    ) + f"TREND_ALIGNED_{side}"
+    res = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side=side,
+        ref_price=Decimal("100"),
+        session="RTH",
+        origin=origin,
+        now_s=t1.timestamp(),
+        entry_authority="OPERATOR_CONFIRMED",
+        max_qty=None if scaled else 1,
+        confidence_risk_pct=Decimal("0.005") if scaled else None,
+        confidence_notional_pct=Decimal("0.18") if scaled else None,
+    )
+    assert res is None
+    assert not sim.calls("submit_order")
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r9_p1_7_cold_admission_rechecks_publication_state_after_unlocked_broker_reads(
+    tmp_path: Path, monkeypatch, side: Literal["LONG", "SHORT"]
+):
+    """R9 P1-7: Recording gap=1 on the lane between cold get_all_positions and get_orders
+    MUST be caught on post-I/O recheck and block submission on both LONG and SHORT."""
+    t1 = datetime(2026, 11, 30, 16, 5, 0, tzinfo=UTC)
+    sim = tiers._live_sim(session="RTH", start=t1)
+    sim.set_price("NVDA", "100")
+    sim.set_price("AMD", "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    acct_uid = str(sim.get_account().id)
+    lane.broker_account_id = acct_uid
+    lane.equity_verified_at = t1.timestamp()
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+
+    cov_zero = execution.build_lossless_coverage_record(
+        farm, {}, tiers._broker_positions(sim), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    cov_zero["complete"] = True
+    (tmp_path / "lossless_coverage_manifest.json").write_text(json.dumps(cov_zero))
+    pf._LIVE_COVERAGE_EPOCHS.pop(acct_uid, None)
+
+    orig_get_positions = sim.get_all_positions
+    injected = False
+
+    def inject_gap_after_pos_read():
+        nonlocal injected
+        res = orig_get_positions()
+        if not injected:
+            injected = True
+            sim.open_position("AMD", 1, "100")
+            gap_rec = execution.build_lossless_coverage_record(
+                farm,
+                {},
+                tiers._broker_positions(sim),
+                session="RTH",
+                now_utc=t1,
+                last_feed_trade={},
+                open_orders={lane.account: []},
+            )
+            gap_rec["complete"] = True
+            lane.record_verified_coverage_audit(gap_rec)
+        return res
+
+    monkeypatch.setattr(sim, "get_all_positions", inject_gap_after_pos_read)
+    res = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side=side,
+        ref_price=Decimal("100"),
+        session="RTH",
+        origin=f"{pf.MICRO_LIVE_ORIGIN_PREFIX}TREND_ALIGNED_{side}",
+        now_s=t1.timestamp(),
+        entry_authority="OPERATOR_CONFIRMED",
+        max_qty=1,
+        coverage_evidence=cov_zero,
+    )
+    assert injected is True
+    assert res is None
+    assert not sim.calls("submit_order")
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r9_p1_8_owner_pyramid_revalidates_coverage_after_stop_cancel_and_restores_stop(
+    tmp_path: Path, monkeypatch, side: Literal["LONG", "SHORT"]
+):
+    """R9 P1-8: Opening uncovered AMD and publishing gap=2 during protective-stop cancellation
+    MUST abort the owner pyramid tranche, restore protection on NVDA, and submit 0 IOC orders;
+    the no-gap positive control still succeeds on both LONG and SHORT."""
+    t1 = datetime(2026, 11, 30, 16, 5, 0, tzinfo=UTC)
+    quote_px = Decimal("103") if side == "LONG" else Decimal("97")
+
+    # 1. Adversarial gap during stop cancellation -> abort + restore stop.
+    dir_gap = tmp_path / "gap"
+    dir_gap.mkdir()
+    sim = tiers._live_sim(session="RTH", start=t1)
+    sim.set_price("NVDA", str(quote_px))
+    sim.set_price("AMD", "100")
+    sim.open_position("NVDA", 1 if side == "LONG" else -1, "100")
+    farm, lane = tiers._live_farm(dir_gap, sim)
+    acct_uid = str(sim.get_account().id)
+    lane.margin_snapshot = conviction.extract_broker_margin_snapshot(sim.get_account())
+    lane.broker_account_id = acct_uid
+    lane.equity_verified_at = t1.timestamp()
+    pf._LIVE_COVERAGE_EPOCHS.pop(acct_uid, None)
+    guards: dict[str, execution.Guard] = {}
+    execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH", now_utc=t1)
+    guard = guards["NVDA"]
+    guard.lock_tier = 1
+    guard.stop = Decimal("100.20") if side == "LONG" else Decimal("99.80")
+    guard.last_stop_replace_mono = 0.0
+
+    cov_zero = execution.build_lossless_coverage_record(
+        farm, guards, tiers._broker_positions(sim), session="RTH", now_utc=t1, last_feed_trade={}
+    )
+    cov_zero["complete"] = True
+    assert cov_zero["unprotected_shares_count"] == 0
+    lane.record_verified_coverage_audit(cov_zero)
+
+    orig_cancel = lane.broker_cancel
+    gap_injected = False
+
+    def publish_gap_during_cancel(order_id):
+        nonlocal gap_injected
+        out = orig_cancel(order_id)
+        if not gap_injected:
+            gap_injected = True
+            sim.open_position("AMD", 2, "100")
+            cov_gap = execution.build_lossless_coverage_record(
+                farm,
+                guards,
+                tiers._broker_positions(sim),
+                session="RTH",
+                now_utc=t1,
+                last_feed_trade={},
+            )
+            cov_gap["complete"] = True
+            assert cov_gap["unprotected_shares_count"] >= 2
+            lane.record_verified_coverage_audit(cov_gap)
+        return out
+
+    monkeypatch.setattr(lane, "broker_cancel", publish_gap_during_cancel)
+    res_abort = execution.execute_house_money_pyramid_tranche(
+        lane,
+        guard,
+        session="RTH",
+        now_utc=t1,
+        quote_price=quote_px,
+        spread_bps=Decimal("2"),
+        macro_regime=1 if side == "LONG" else -1,
+        conviction_score=Decimal("85"),
+        realized_vol_annual=Decimal("0.15"),
+        entry_authority="OWNER_LINEAGE",
+        coverage_evidence=cov_zero,
+    )
+    assert gap_injected is True
+    assert res_abort["ok"] is False
+    assert res_abort["reason"] == "UNPROTECTED_SHARES_PRESENT"
+    assert res_abort["add_qty"] == 0
+    assert abs(tiers._position_qty(sim, "NVDA")) == 1
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+
+    # 2. Positive control (no gap during cancel) -> pyramid succeeds cleanly.
+    dir_ok = tmp_path / "ok"
+    dir_ok.mkdir()
+    sim_ok = tiers._live_sim(session="RTH", start=t1)
+    sim_ok.set_price("NVDA", str(quote_px))
+    sim_ok.open_position("NVDA", 1 if side == "LONG" else -1, "100")
+    farm_ok, lane_ok = tiers._live_farm(dir_ok, sim_ok)
+    uid_ok = str(sim_ok.get_account().id)
+    lane_ok.margin_snapshot = conviction.extract_broker_margin_snapshot(sim_ok.get_account())
+    lane_ok.broker_account_id = uid_ok
+    lane_ok.equity_verified_at = t1.timestamp()
+    pf._LIVE_COVERAGE_EPOCHS.pop(uid_ok, None)
+    guards_ok: dict[str, execution.Guard] = {}
+    execution.adopt_unmanaged_broker_positions(farm_ok, guards_ok, session="RTH", now_utc=t1)
+    guard_ok = guards_ok["NVDA"]
+    guard_ok.lock_tier = 1
+    guard_ok.stop = Decimal("100.20") if side == "LONG" else Decimal("99.80")
+    guard_ok.last_stop_replace_mono = 0.0
+    cov_ok = execution.build_lossless_coverage_record(
+        farm_ok,
+        guards_ok,
+        tiers._broker_positions(sim_ok),
+        session="RTH",
+        now_utc=t1,
+        last_feed_trade={},
+    )
+    cov_ok["complete"] = True
+    lane_ok.record_verified_coverage_audit(cov_ok)
+    res_ok = execution.execute_house_money_pyramid_tranche(
+        lane_ok,
+        guard_ok,
+        session="RTH",
+        now_utc=t1,
+        quote_price=quote_px,
+        spread_bps=Decimal("2"),
+        macro_regime=1 if side == "LONG" else -1,
+        conviction_score=Decimal("85"),
+        realized_vol_annual=Decimal("0.15"),
+        entry_authority="OWNER_LINEAGE",
+        coverage_evidence=cov_ok,
+    )
+    assert res_ok["ok"] is True
+    assert res_ok["add_qty"] > 0
+    assert tiers._stop_cover_qty(sim_ok, "NVDA") == abs(tiers._position_qty(sim_ok, "NVDA"))
