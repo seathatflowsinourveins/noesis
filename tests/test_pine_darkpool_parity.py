@@ -4,12 +4,15 @@ import ast
 import re
 from decimal import Decimal
 from itertools import product
+from math import floor
 from pathlib import Path
 
 import pytest
+from tests.test_tv_pine_v6_and_bridge import _render_darkpool_rth_payload
 
 from tier0_sota.engine import get_session_protection_profile, select_pooled_trailing_schedule
 from tier0_sota.risk import Side, compute_capped_stop_price
+from tier0_sota.tv.bridge import validate_tv_alert_payload
 
 PINE = Path(__file__).resolve().parents[1] / "pine"
 DARKPOOL = (PINE / "tier0_darkpool_uv_buildup.pine").read_text(encoding="utf-8")
@@ -63,6 +66,76 @@ def test_decisive_distribution_and_peak_are_distinct_signals() -> None:
         assert flags["decisive_short_mover"] == (confirmed and gate and not peak)
         assert flags["decisive_short_rev"] == (confirmed and gate and peak)
         assert signal == ((-1 if peak else -2) if confirmed and gate else 0)
+
+
+def test_distribution_webhook_takes_precedence_over_first_hint() -> None:
+    # A green candle can reclaim VWAP but still close near its low (distribution).
+    branches = re.findall(
+        r'^    (?:else )?if (.+)\n        send_dp_alert\("(BUY|SELL)"', DARKPOOL, re.M
+    )
+    for distribution, expected in ((False, "BUY"), (True, "SELL")):
+        flags = dict(
+            first_hint_uv_ignition=True, dp_absorb_bull=False, dp_distrib_bear=distribution
+        )
+        side = next(
+            side for expr, side in branches if _predicate(ast.parse(expr, mode="eval").body, flags)
+        )
+        assert side == expected
+
+
+@pytest.mark.parametrize("emitter", ["emit_dp_alert_json", "emit_dp_grand_alert_json"])
+@pytest.mark.parametrize("raw", [0.0150005, 0.0300005])
+def test_live_intake_natr_halfway(
+    emitter: str, raw: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Pine math.round rounds positive ties up; formatting the raw float separately can round down.
+    assert _rhs("dp_natr") == "math.round(atr_pct_dp, 6)"
+    natr = floor(raw * 1_000_000 + 0.5) / 1_000_000
+    tiers = re.fullmatch(
+        r'dp_natr <= ([\d.]+) \? "(\w+)" : dp_natr <= ([\d.]+) \? "(\w+)" : "(\w+)"',
+        _rhs("dp_sched"),
+    )
+    assert tiers is not None
+    schedule = (
+        tiers[2] if natr <= float(tiers[1]) else tiers[4] if natr <= float(tiers[3]) else tiers[5]
+    )
+    cap = _pine_cap(schedule, "RTH")
+    entry = Decimal("100")
+    stop = _pine_stop(entry, cap, "LONG")
+    assert stop is not None
+    bar_ms = 1760542200000  # 2025-10-15 15:30 UTC, inside XNYS RTH
+    monkeypatch.setattr("tier0_sota.tv.bridge.time.time_ns", lambda: (bar_ms + 5_000) * 1_000_000)
+    subs = {
+        'str.tostring(time_close, "0")': str(bar_ms),
+        'str.tostring(trig_px, "0.####")': str(entry),
+        'str.tostring(stp_px, "0.####")': str(stop),
+        'str.tostring(stp_d, "0.######")': str((entry - stop) / entry),
+        "dp_sched": schedule,
+        'str.tostring(dp_natr, "0.######")': f"{natr:.6f}",
+    }
+    if emitter == "emit_dp_grand_alert_json":
+        subs.update(
+            {
+                "cal_cat": "EARLY_EXTREME_VOL_BREAKPOINT",
+                "rev_stage": "NONE",
+                "str.tostring(reconcile_rev_sig != 0)": "false",
+                'str.tostring(rec_px, "0.####")': "101",
+                'str.tostring(dp_vwap_dist_natr, "0.##")': "0.75",
+            }
+        )
+    payload = _render_darkpool_rth_payload(emitter, subs)
+    staged = validate_tv_alert_payload(payload, venue="IBKR", live_intake=True)
+    assert (staged["natr_pct"], staged["trailing_schedule"], staged["stop_price"]) == (
+        natr,
+        schedule,
+        float(stop),
+    )
+    if emitter == "emit_dp_grand_alert_json":
+        assert staged["momentum_trigger_reason"]["reconcile_target_price"] == 101
+    with pytest.raises(ValueError, match="mismatches NATR"):
+        validate_tv_alert_payload(
+            {**payload, "natr_pct": f"{raw:.6f}"}, venue="IBKR", live_intake=True
+        )
 
 
 def test_darkpool_uses_canonical_stop_for_both_payloads() -> None:

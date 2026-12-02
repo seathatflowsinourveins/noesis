@@ -277,7 +277,7 @@ emit_dp_alert_json(string sig_side, string setup_arch, string cal_cat, float tri
         ",\"stop_distance_pct\":" + str.tostring(stp_d, "0.######") +
         ",\"limit_collar_bps\":" + str.tostring(dp_collar, "0") +
         ",\"trailing_schedule\":\"" + dp_sched + "\"" +
-        ",\"natr_pct\":" + str.tostring(atr_pct_dp, "0.######") +
+        ",\"natr_pct\":" + str.tostring(dp_natr, "0.######") +
         ",\"auto_reverse\":true" +
         ",\"auto_reentry\":true" +
         ",\"reentry_cooldown_secs\":60" +
@@ -313,7 +313,7 @@ emit_dp_grand_alert_json(string sig_side, string setup_arch, string cal_cat, str
         ",\"stop_distance_pct\":" + str.tostring(stp_d, "0.######") +
         ",\"limit_collar_bps\":" + str.tostring(dp_collar, "0") +
         ",\"trailing_schedule\":\"" + dp_sched + "\"" +
-        ",\"natr_pct\":" + str.tostring(atr_pct_dp, "0.######") +
+        ",\"natr_pct\":" + str.tostring(dp_natr, "0.######") +
         ",\"auto_reverse\":true" +
         ",\"auto_reentry\":true" +
         ",\"reentry_cooldown_secs\":60" +
@@ -336,7 +336,7 @@ send_dp_alert(string sig_side, string setup_arch, string cal_cat, string rev_sta
         alert(payload, alert.freq_once_per_bar_close)
 
 if i_emit_fh_alert and barstate.isconfirmed and dp_disarm_pass
-    if first_hint_uv_ignition
+    if first_hint_uv_ignition and not dp_distrib_bear
         send_dp_alert("BUY", "EARLY_EP_MOMENTUM_BURST", "FIRST_HINT_UV_IGNITION")
     else if dp_absorb_bull
         send_dp_alert("BUY", "HIDDEN_VOL_ACCUM", "DARKPOOL_ACCUMULATION")
