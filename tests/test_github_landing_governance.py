@@ -7,6 +7,7 @@ Offline only: these tests read committed files (workflows, the ruleset snapshot,
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -235,6 +236,169 @@ def test_merge_groups_run_quality_security_and_docs() -> None:
             else:
                 assert proc.returncode == 0, proc.stderr
                 assert f"--log-opts=-m {expected}" in proc.stdout.splitlines()
+
+
+def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
+    workflows = _load_workflows()
+    file = "policy-gate.yml"
+    assert {name for name, doc in workflows.items() if "pull_request_target" in _triggers(doc)} == {
+        file
+    }
+    workflow = workflows[file]
+    assert set(workflow) == {"name", "on", "permissions", "concurrency", "jobs"}
+    assert workflow["name"] == "Live Surface Policy (base-anchored)"
+    # A constant group would let one pull request's run replace another's pending run.
+    assert workflow["concurrency"] == {
+        "group": "live-surface-policy-${{ github.run_id }}",
+        "cancel-in-progress": False,
+    }
+    assert _triggers(workflow) == {
+        "pull_request_target": {
+            "branches": ["main"],
+            "types": ["opened", "synchronize", "reopened", "ready_for_review"],
+        },
+    }
+    assert workflow["permissions"] == {}
+    assert "secrets" not in json.dumps(workflow).lower()
+    assert set(workflow["jobs"]) == {"policy"}
+    job = workflow["jobs"]["policy"]
+    assert set(job) == {"name", "runs-on", "timeout-minutes", "permissions", "steps"}
+    assert job["runs-on"] == "ubuntu-latest" and job["timeout-minutes"] == 10
+    assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert job["name"] == workflow["name"] and job["name"] not in REQUIRED_CHECKS
+    harden, checkout, setup, uv, policy_test, evaluate = job["steps"]
+    for step in (harden, checkout, setup, uv):
+        assert set(step) == {"name", "uses", "with"}
+    assert set(policy_test) == {"name", "run", "shell"} and policy_test["shell"] == "bash"
+    assert set(evaluate) == {"name", "run", "env", "shell"} and evaluate["shell"] == "bash"
+    # Each step keeps its owner/action at a full commit SHA, so a Dependabot bump stays green.
+    for step, action in zip(
+        (harden, checkout, setup, uv),
+        (
+            "step-security/harden-runner",
+            "actions/checkout",
+            "jdx/mise-action",
+            "astral-sh/setup-uv",
+        ),
+        strict=True,
+    ):
+        assert re.fullmatch(re.escape(action) + r"@[0-9a-f]{40}", step["uses"]), step["uses"]
+    assert harden["with"] == {"egress-policy": "audit"}
+    assert checkout["with"] == {
+        "ref": "${{ github.event.pull_request.base.sha }}",
+        "fetch-depth": 0,
+        "persist-credentials": False,
+    }
+    lock = tomllib.loads((REPO_ROOT / "mise.lock").read_text(encoding="utf-8"))
+    assert lock["tools"]["opa"][0]["backend"] == "aqua:open-policy-agent/opa"
+    assert set(setup["with"]) == {"version", "install_args", "cache"}
+    assert setup["with"]["install_args"] == "--locked opa" and setup["with"]["cache"] is False
+    assert set(uv["with"]) == {"version", "enable-cache"} and uv["with"]["enable-cache"] is False
+    # The tool versions follow ci.yml's own setup steps, so a lockstep toolchain bump stays green.
+    ci_steps = [
+        step for ci_job in workflows["ci.yml"]["jobs"].values() for step in ci_job.get("steps", [])
+    ]
+    for step, action in ((setup, "jdx/mise-action@"), (uv, "astral-sh/setup-uv@")):
+        ci_versions = {
+            str(ci["with"]["version"])
+            for ci in ci_steps
+            if str(ci.get("uses", "")).startswith(action)
+        }
+        assert ci_versions == {str(step["with"]["version"])}, (action, ci_versions)
+        # A released version, never `latest`, an empty value or a workflow expression.
+        assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(step["with"]["version"])), (
+            action,
+            step["with"]["version"],
+        )
+    # The base policy passes its Rego tests and real-file tests before it judges the head.
+    assert policy_test["run"] == (
+        "set -euo pipefail\n"
+        "opa test policy -v\n"
+        "uv run --frozen --only-group dev pytest policy/tests -p no:xdist -q\n"
+    )
+    assert evaluate["env"] == {
+        "PR_NUMBER": "${{ github.event.number }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+    }
+    script = evaluate["run"]
+    assert "set -euo pipefail" in script and "${{" not in script
+    assert (
+        'git fetch --no-tags --no-recurse-submodules origin "refs/pull/$PR_NUMBER/head"' in script
+    )
+    assert script.index('[[ "$(git rev-parse FETCH_HEAD)" == "$HEAD_SHA" ]]') < script.index(
+        'git show "$HEAD_SHA:'
+    )
+    for path in ("$unit", "justfile", "$manifest"):
+        assert f'git show "$HEAD_SHA:{path}"' in script
+    for text in ("git checkout", "git switch", "git merge ", "git restore", "uv sync", "just "):
+        assert text not in script
+    assert "jq -n -f policy/input.jq" in script
+    assert (REPO_ROOT / "policy/live_surface.rego").read_text().splitlines()[
+        0
+    ] == "package live_surface"
+    guard = (
+        'opa eval --fail --format raw --data policy/live_surface.rego --input "$tmp/input.json" '
+        "'is_set(data.live_surface.deny); true' >/dev/null"
+    )
+    query = "--input \"$tmp/input.json\" 'data.live_surface.deny[_]'"
+    assert guard in script and script.index(guard) < script.index(query)
+    # The base launchers are blobs of the event base, never the checkout's filtered text.
+    for path in ("$unit", "justfile"):
+        assert f'git show "$BASE_SHA:{path}"' in script
+    assert (
+        '--rawfile base_unit "$tmp/base-unit" --rawfile base_justfile "$tmp/base-justfile"'
+        in script
+    )
+    # Strict UTF-8 before jq, which would replace an undecodable byte with U+FFFD.
+    assert script.index("iconv -f UTF-8 -t UTF-32LE") < script.index("jq -n -f policy/input.jq")
+    assert "|| true" not in script
+    assert 'if [[ "$mode" != 100644 && "$mode" != 100755 ]]; then' in script
+    assert "git diff --no-ext-diff --no-textconv --no-renames --name-only -z" in script
+    # Pin the control flow around the individual trust-boundary assertions as well.
+    assert (
+        hashlib.sha256(script.encode()).hexdigest()
+        == "b88c9c08f8cf0e2724408588346b631a54ab766453da1189c284500dc9dba165"
+    )
+    assert "opa eval --strict-builtin-errors --fail-defined" in script
+    assert "--data policy/live_surface.rego" in script
+    assert 'tee -a "$GITHUB_STEP_SUMMARY"' in script
+
+
+def test_policy_input_reads_top_level_lines_every_live_up_recipe_and_nul_delimited_paths(
+    tmp_path: Path,
+) -> None:
+    jq = shutil.which("jq")
+    assert jq, "jq is required to test the live-surface workflow"
+    header = "[unix]\nlive-up *args:\n"
+    body = "    echo first\n\n    echo last"
+    recipe = header + body + "\n"
+    args = [jq, "-n", "-f", str(REPO_ROOT / "policy/input.jq")]
+    for name, value in {
+        "unit": "",
+        "previous_unit": "",
+        "previous_justfile": recipe,
+        "base_justfile": recipe,
+        "base_unit": "",
+        "base_manifest": "invalid JSON",
+        "previous_manifest": "null",
+        "head_manifest": "{}",
+    }.items():
+        args.extend(["--arg", name, value])
+    paths = tmp_path / "paths"
+    paths.write_bytes(b"justfile\x00name with spaces\x00line\nbreak\x00")
+    args.extend(["--rawfile", "paths", str(paths)])
+    other = "[windows]\nlive-up *args:\n    echo Windows\n"
+    justfile = "x := 'a'\n" + recipe + "\n# note\n" + other
+    ok = subprocess.run(
+        [*args, "--arg", "justfile", justfile], capture_output=True, text=True, check=True
+    )
+    parsed = json.loads(ok.stdout)
+    assert parsed["changed_paths"] == ["justfile", "name with spaces", "line\nbreak"]
+    # Lines outside recipe bodies, and every live-up recipe with its attribute lines.
+    launch = header + body + "\n" + other.rstrip("\n")
+    assert parsed["live_up"] == {"launch": launch, "fixed": ["x := 'a'"]}
+    assert parsed["unit"] == {"launch": "", "fixed": []} and parsed["base_manifest"] is None
 
 
 def test_pr_automation_tool_pins_and_parallel_gates() -> None:
