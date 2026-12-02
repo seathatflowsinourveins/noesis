@@ -195,11 +195,6 @@ def read_joined(
         return out, skipped
 
 
-def read_events(path: Path) -> list[dict[str, Any]]:
-    """Rows of a plain Table-2 FIT export with no enrichment."""
-    return read_joined(path)[0]
-
-
 def synthetic_events(samples: int = 48) -> list[dict[str, Any]]:
     rows = []
     base = int(datetime(2026, 9, 30, 12, tzinfo=NY).timestamp()) * 10**9

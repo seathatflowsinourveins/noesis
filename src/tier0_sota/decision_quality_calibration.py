@@ -163,49 +163,6 @@ def leverage_ceiling(
     return min(DEFAULT_REGT_OVERNIGHT_MULT, DEFAULT_MAX_MARGIN_LEVERAGE)
 
 
-class Bar(Strict):
-    close_ns: int
-    open: FiniteFloat = Field(gt=0)
-    high: FiniteFloat = Field(gt=0)
-    low: FiniteFloat = Field(gt=0)
-    close: FiniteFloat = Field(gt=0)
-    volume: FiniteFloat = Field(ge=0)
-
-    @model_validator(mode="after")
-    def bounds(self) -> Bar:
-        fit_ns(self.close_ns)
-        if self.low > min(self.open, self.close) or self.high < max(self.open, self.close):
-            raise ValueError("inverted OHLC")
-        return self
-
-
-def canonical_bars(rows: Sequence[Mapping[str, Any]]) -> list[Bar]:
-    for row in rows:
-        fit_ns(row["close_ns"])
-    bars: dict[int, Bar] = {}
-    for row in rows:
-        bar = Bar.model_validate(row)
-        if bars.setdefault(bar.close_ns, bar) != bar:
-            raise ValueError("conflicting duplicate bar")
-    return sorted(bars.values(), key=lambda bar: bar.close_ns)
-
-
-def natr_at_close(rows: Sequence[Mapping[str, Any]], period: int = 14) -> dict[int, float]:
-    """Trailing simple average true range divided by the current close (fraction)."""
-    if period < 1:
-        raise ValueError("positive NATR period required")
-    bars = canonical_bars(rows)
-    prev = bars[0].close if bars else 0.0
-    tr: list[float] = []
-    out: dict[int, float] = {}
-    for i, bar in enumerate(bars):
-        tr.append(max(bar.high - bar.low, abs(bar.high - prev), abs(bar.low - prev)))
-        if i + 1 >= period:
-            out[bar.close_ns] = sum(tr[-period:]) / period / bar.close
-        prev = bar.close
-    return out
-
-
 class Event(Strict):
     """One Table-2 playback event, optionally joined with its enrichment columns on `event_id`.
 
@@ -1516,58 +1473,6 @@ def build(
         presets=[calibrate_preset(part) for _, part in sorted(preset_groups.items())],
         situations=calibrate_situations(events),
     )
-
-
-def gauge_points(scorecard: Scorecard) -> list[tuple[str, dict[str, str], float]]:
-    """One point per fixed label tuple; arithmetic aggregation of slice gate outcomes."""
-    values: dict[tuple[Kind, Direction, Session, int], list[float]] = defaultdict(list)
-    for s in scorecard.slices:
-        for f in s.falsification:
-            values[s.kind, s.direction, s.session, f.cost_mult].append(float(f.promoted))
-    return [
-        (
-            "tier0_decision_quality_slice_pass_rate",
-            dict(kind=k, direction=d, session=s, cost_mult=str(c)),
-            sum(v) / len(v),
-        )
-        for (k, d, s, c), v in sorted(values.items())
-    ]
-
-
-def log_local_mlflow(path: Path, *, tracking_uri: str | None = None) -> str | None:
-    if tracking_uri is None:
-        return None
-    from urllib.parse import urlsplit
-
-    from mlflow.tracking import MlflowClient
-
-    uri = urlsplit(tracking_uri)
-    if (
-        uri.scheme != "file"
-        or uri.netloc
-        or not uri.path.startswith("/")
-        or uri.query
-        or uri.fragment
-    ):
-        raise ValueError("select an explicit local file:// MLflow store")
-    client = MlflowClient(tracking_uri=tracking_uri)
-    name = "tier0-decision-quality"
-    experiment = client.get_experiment_by_name(name)
-    experiment_id = (
-        experiment.experiment_id
-        if experiment
-        else client.create_experiment(
-            name, artifact_location=(Path(uri.path) / "artifacts").as_uri()
-        )
-    )
-    run = client.create_run(experiment_id)
-    try:
-        client.log_artifact(run.info.run_id, str(path))
-    except Exception:
-        client.set_terminated(run.info.run_id, status="FAILED")
-        raise
-    client.set_terminated(run.info.run_id)
-    return run.info.run_id
 
 
 SCHEMA_FILES: dict[str, tuple[type[Scorecard] | type[Presets], str]] = {

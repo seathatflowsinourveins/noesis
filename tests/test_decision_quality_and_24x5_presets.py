@@ -15,7 +15,6 @@ from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 from scripts.build_decision_quality_and_24x5_preset_manifest import (
     SCHEMAS,
-    read_events,
     read_joined,
     synthetic_events,
 )
@@ -38,26 +37,6 @@ def test_cutoff_before_access(bad: object) -> None:
     assert dq.fit_ns(dq.FIT_NS) == dq.FIT_NS
     with pytest.raises(ValueError, match="inside FIT"):
         dq.build([NoOutcome(signal_bar_close_ns=dq.FIT_NS - 1, label_end_ns=bad)], source="TABLE2")
-
-
-@pytest.mark.parametrize(
-    "field,bad",
-    [
-        ("high", None),
-        ("volume", float("nan")),
-        ("open", float("inf")),
-        ("high", 98.0),
-        ("close", 0.0),
-        ("volume", -1.0),
-    ],
-)
-def test_bad_bars(field: str, bad: object) -> None:
-    bar = dict(close_ns=dq.FIT_NS, open=100.0, high=102.0, low=99.0, close=101.0, volume=10.0)
-    assert dq.natr_at_close([bar, bar], 1) == dq.natr_at_close([bar], 1)
-    with pytest.raises(ValueError):
-        dq.canonical_bars([bar | {field: bad}])
-    with pytest.raises(ValueError, match="conflicting duplicate"):
-        dq.canonical_bars([bar, bar | {"volume": 20.0}])
 
 
 def test_metrics_direction_and_native_backbone(manifests: tuple[dq.Scorecard, dq.Presets]) -> None:
@@ -99,10 +78,6 @@ def test_metrics_direction_and_native_backbone(manifests: tuple[dq.Scorecard, dq
         assert cell.leverage.basis != "SIX_GATE_PROMOTED"
     assert {s.direction for s in score.slices if s.kind == "REVERSAL"} == {"LONG", "SHORT"}
     assert {s.direction for s in score.slices if s.kind == "REENTRY"} == {"LONG", "SHORT"}
-    assert all(
-        set(labels) == {"kind", "direction", "session", "cost_mult"}
-        for _, labels, _ in dq.gauge_points(score)
-    )
 
 
 def test_weak_or_late_features_cannot_trigger() -> None:
@@ -249,7 +224,7 @@ def test_table2_projection_and_absent_enrichment(tmp_path: Path) -> None:
     )
     path = tmp_path / "table2.parquet"
     pl.DataFrame([base | seal]).write_parquet(path)
-    s, p = dq.build(read_events(path), source="TABLE2")
+    s, p = dq.build(read_joined(path)[0], source="TABLE2")
     assert s.slices[0].metrics.status == dq.MISSING
     assert s.slices[0].metrics.mfe_capture_ratio is None
     # No daily NATR, so no schedule bucket: no preset at all, never a fallback bucket.
@@ -258,7 +233,7 @@ def test_table2_projection_and_absent_enrichment(tmp_path: Path) -> None:
         dq.Event.model_validate(base | {"hit_1r": None})
     pl.DataFrame([row | seal]).write_parquet(path)
     assert (
-        dq.build(read_events(path), source="TABLE2")[0].slices[0].metrics.edge_vs_control_bps_2x
+        dq.build(read_joined(path)[0], source="TABLE2")[0].slices[0].metrics.edge_vs_control_bps_2x
         is not None
     )
     # Deliberately omit all outcomes so date rejection must beat projection validation.
@@ -267,7 +242,7 @@ def test_table2_projection_and_absent_enrichment(tmp_path: Path) -> None:
             [seal | {"signal_bar_close_ns": dq.FIT_NS - 1, "label_end_ns": dq.FIT_NS} | patch]
         ).write_parquet(path)
         with pytest.raises(ValueError, match="inside FIT|non-FIT Table-2"):
-            read_events(path)
+            read_joined(path)[0]
 
 
 def test_manifest_schema_and_tamper(
@@ -356,12 +331,6 @@ def test_engine_cost_and_bucket_parity() -> None:
             select_pooled_trailing_schedule(dq._BUCKET_NATR[name])[0]
             == (select_pooled_trailing_schedule(Decimal(natr))[0])
         )
-
-
-def test_mlflow_explicit_local_only(tmp_path: Path) -> None:
-    assert dq.log_local_mlflow(tmp_path / "absent.json") is None
-    with pytest.raises(ValueError, match="explicit local"):
-        dq.log_local_mlflow(tmp_path / "absent.json", tracking_uri="http://127.0.0.1:5000")
 
 
 def test_schedule_bucket_reads_the_daily_natr_never_the_exporters_one_minute_natr() -> None:

@@ -102,7 +102,6 @@ ENRICHMENT_SCHEMA: dict[str, Any] = {
     "label_hit_depends_on_booking": pl.Boolean,
     "enrichment_code_commit": pl.String,
 }  # fmt: skip
-Booking = Literal["ADVERSE_FIRST", "FAVORABLE_FIRST"]
 # Outcome columns that can change with the same-bar booking. Winner-noise columns are left
 # out: they feed presets only, and presets are never built from the opposite booking.
 BOOKING_SENSITIVE = (
