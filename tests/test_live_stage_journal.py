@@ -692,28 +692,6 @@ def _open_marks(lane):
         )
 
 
-def test_rebind_of_a_held_alias_clears_its_sources_mark(tmp_path, monkeypatch):
-    """id-e4. A repaired pair held across a flat: the hold keeps both rows open and marks both.
-    Adoption's rebind of the alias ends that hold for the pair: the upsert's transaction clears
-    the source's mark with the alias's, so no open row keeps the mark of a hold that ended."""
-    sim, farm, lane = _holding(tmp_path)
-    alias = _repaired_pair(sim, farm, lane)
-    sim.close_all_positions(cancel_orders=True)
-    read = execution._read_open_orders
-    monkeypatch.setattr(execution, "_read_open_orders", lambda _broker: None)
-    guards, _ = _warm_pass(farm, {"NVDA": alias}, tiers._broker_positions(sim))
-    assert guards == {}
-    assert _open_marks(lane) == {alias.client_id: True, "scanner-parent": True}
-    monkeypatch.setattr(execution, "_read_open_orders", read)
-    sim.open_position("NVDA", 1, "100")
-    guards, adopted = _warm_pass(farm, guards, tiers._broker_positions(sim))
-    assert adopted == [alias.client_id]
-    assert _open_marks(lane) == {alias.client_id: False, "scanner-parent": False}
-    # The pair stays repaired and bound: the next pass rebuilds the alias from its row.
-    guards, adopted = _warm_pass(farm, guards, tiers._broker_positions(sim))
-    assert adopted == [] and guards["NVDA"].client_id == alias.client_id
-
-
 def _exit_orders(sim, since=0):
     return [
         str(call.payload.get("client_order_id"))
@@ -1562,6 +1540,81 @@ def test_pair_repair_asks_the_broker_once_per_pass_with_the_ledger_closed(
         lookups = sim.calls("get_order_by_client_id")
         assert len(lookups) == passes and all("src" in str(c.payload) for c in lookups)
     assert ledger_free == [True, True]
+
+
+@pytest.mark.parametrize("sequence", ["hold_rebind", "flat_read_first", "no_hold"])
+@pytest.mark.parametrize("marked", [True, False], ids=["marked", "unmarked"])
+def test_flagged_pair_source_keeps_its_mark_when_the_alias_rebinds(
+    tmp_path, monkeypatch, marked, sequence
+):
+    """A roll-forward journal: this branch's flagged scanner row (its old trigger and stop 99,
+    marked or not) beside main's alias of the owner's 5 shares at 98.50. A held flat marks both
+    rows of the repaired pair; the alias's rebind clears only its own mark. The source keeps
+    its mark, so when the alias's guard exits by itself and closes only its own row, and the
+    owner buys again before a restore reads that flat, the source's next position goes to
+    adoption, bound fresh at 98.50, with no exit. Clearing the source's mark at the rebind
+    rebuilt the source from its row and sold the 5 shares on its old trigger.
+
+    Controls, the same either way: a restore that reads the flat first closes the source and
+    the next buy is adopted fresh; with no hold, a marked source is handed off. One row still
+    sells: a flagged source never marked, with no hold, is rebuilt from its row. Main writes no
+    flagged scanner row, so only a rollback and then a roll-forward leave one beside main's
+    alias; the operator's roll-forward gate removes that row first.
+    """
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 5, "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    _open_row(lane, "scanner-parent", triggered=True, held=marked)
+    _owner_alias(lane, "2026-11-03", qty=5)
+    guards, _ = _warm_pass(farm, {}, tiers._broker_positions(sim))
+    marks_after_rebind = None
+    if sequence != "no_hold":
+        # The owner sells; a restore reads the flat while the order list is unreadable: the
+        # hold keeps both rows of the pair open and marks both.
+        sim.close_all_positions(cancel_orders=True)
+        read = execution._read_open_orders
+        monkeypatch.setattr(execution, "_read_open_orders", lambda _broker: None)
+        guards, _ = _warm_pass(farm, guards, tiers._broker_positions(sim))
+        monkeypatch.setattr(execution, "_read_open_orders", read)
+        assert guards == {}
+        assert _open_marks(lane) == {"scanner-parent": True, "adopted-alias": True}
+        # The owner buys 5 again: the alias is handed off, and adoption rebinds it.
+        sim.open_position("NVDA", 5, "100")
+        guards, adopted = _warm_pass(farm, guards, tiers._broker_positions(sim))
+        assert adopted == ["adopted-alias"]
+        marks_after_rebind = _open_marks(lane)
+    # The alias's guard exits by itself, an adverse cut at 99.00, then ends its own lifecycle:
+    # it closes its own row only.
+    guard = guards["NVDA"]
+    assert guard.client_id == "adopted-alias"
+    sim.set_price("NVDA", "99.00")
+    for _ in range(10):
+        tiers._tick(guard, "99.00", "RTH")
+        sim.advance(1)
+        if guard.lifecycle_closed:
+            break
+    assert guard.lifecycle_closed and tiers._position_qty(sim, "NVDA") == 0
+    if sequence == "flat_read_first":
+        guards, _ = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    # The owner buys 5 again at 100; one pass, then three prints at 100.
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 5, "100")
+    sent = len(sim.calls("submit_order"))
+    guards, _ = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    guard = guards["NVDA"]
+    for _ in range(3):
+        tiers._tick(guard, "100", "RTH")
+        sim.advance(1)
+    exits, held = _exit_orders(sim, sent), tiers._position_qty(sim, "NVDA")
+    if sequence == "no_hold" and not marked:
+        assert (guard.client_id, guard.triggered) == ("scanner-parent", True)
+        assert (exits, held) == (["exit-scanner-parent"], 0)
+        return
+    assert (exits, held) == ([], 5)
+    assert (guard.stop, guard.triggered, guard.lock_tier) == (Decimal("98.50"), False, 0)
+    if sequence == "hold_rebind":
+        assert marks_after_rebind == {"scanner-parent": True, "adopted-alias": False}
 
 
 @pytest.mark.parametrize(

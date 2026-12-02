@@ -7615,16 +7615,6 @@ def adopt_unmanaged_broker_positions(
                         anchor_px,
                     ),
                 )
-                if lane.environment == "LIVE":
-                    # The rebind ends the hold that kept the row open across a flat. That hold
-                    # also kept and marked the rest of a repaired pair on the symbol and side:
-                    # their marks clear in this transaction, with the bound row's.
-                    db.execute(
-                        "UPDATE paper_entry_decisions SET held_flat_at=NULL WHERE symbol=? "
-                        "AND side=? AND client_order_id<>? AND closed_at IS NULL "
-                        "AND held_flat_at IS NOT NULL",
-                        [sym, side, cid],
-                    )
                 db.commit()
             if active_session != "RTH":
                 stop_limit_px = engine.compute_collared_limit_price(
