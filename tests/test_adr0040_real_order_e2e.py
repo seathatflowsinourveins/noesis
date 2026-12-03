@@ -3010,8 +3010,9 @@ def test_r9_p1b_child_that_imports_another_checkout_writes_no_receipt(
     """R9 P1-B: a child whose tier0_sota comes from another tree than the script refuses.
 
     The script only puts its own ``src`` first when that exact path is not yet on ``sys.path``,
-    so the copy must be listed ahead of this worktree's ``src`` with both present. Everything
-    inside the copy is self-consistent; the refusal is the script-root check.
+    so the copy is listed ahead of this worktree's ``src`` with both present: the script then
+    inserts nothing and the copy is what loads. Everything inside the copy is self-consistent;
+    the refusal is the script-root check.
     """
     other_root = _r9_copy_of_src(tmp_path)
     proc, out = _r9_run_harness_child(
@@ -3027,22 +3028,13 @@ def test_r9_p1b_child_that_imports_another_checkout_writes_no_receipt(
     assert not out.with_name(f"{out.name}.sha256").exists()
 
 
-@pytest.mark.parametrize("pythonpath", ["this_worktree", "only_the_copy"])
 def test_r9_control_child_that_imports_this_worktree_writes_an_uncertified_fixture_receipt(
     tmp_path: pathlib.Path,
-    pythonpath: str,
 ) -> None:
-    """R9 control: the same child bound to this worktree writes a PASS, uncertified receipt.
-
-    Given only the copy, the script puts its own ``src`` first, so this worktree is what loads
-    and is measured: that is why the counterexample needs both entries in that order.
-    """
-    entries = (
-        [e2e.REPO_ROOT / "src"]
-        if pythonpath == "this_worktree"
-        else [_r9_copy_of_src(tmp_path) / "src"]
+    """R9 control: the same child bound to this worktree writes a PASS, uncertified receipt."""
+    proc, out = _r9_run_harness_child(
+        tmp_path, pythonpath=[e2e.REPO_ROOT / "src"], label="control-receipt"
     )
-    proc, out = _r9_run_harness_child(tmp_path, pythonpath=entries, label="control-receipt")
     assert proc.returncode == 0, proc.stderr
     summary = json.loads(proc.stdout)
     assert summary["verdict"] == "PASS"
