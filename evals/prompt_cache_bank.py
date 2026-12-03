@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Literal
@@ -284,6 +284,27 @@ _TEXT_DMY_MONTH_DATE_RE = re.compile(
     r"Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
     r"\.?,?(?:\s+|_)(?:19|20)\d{2}(?![0-9])",
     re.IGNORECASE,
+)
+_TEXT_HYPHEN_DMY_MONTH_DATE_RE = re.compile(
+    r"(?<![^\W_])(\d{1,2})-"
+    r"(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+    r"Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)-"
+    r"((?:19|20)\d{2})(?![0-9])",
+    re.IGNORECASE,
+)
+_TEXT_DOT_US_DATE_RE = re.compile(
+    r"(?<![^\W_]|\.)(0?[1-9]|1[0-2])\.(0?[1-9]|[12]\d|3[01])\.((?:19|20)\d{2})"
+    r"(?![0-9]|\.[0-9])"
+)
+_TEXT_US_SHORT_YEAR_DATE_RE = re.compile(
+    r"(?<![^\W_]|/)(0?[1-9]|1[0-2])/(0?[1-9]|[12]\d|3[01])/(\d{2})"
+    r"(?![0-9A-Za-z]|/|%|"
+    r"[-\u2010\u2011](?:days?|weeks?|months?|years?)(?![-\u2010\u2011]end|[^\W_]))",
+    re.IGNORECASE,
+)
+_TEXT_COMPACT_14DIGIT_DT_RE = re.compile(
+    r"(?<![0-9])((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])"
+    r"([01]\d|2[0-3])([0-5]\d)([0-5]\d)(?![0-9])"
 )
 _TEXT_FISCAL_YEAR_RE = re.compile(
     r"\b(?:Q[1-4]\s*(?:19|20)\d{2}|FY\s*(?:19|20)\d{2}|(?:19|20)\d{2}\s*Q[1-4])\b",
@@ -1780,6 +1801,11 @@ OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT: Mapping[str, Any] = _deep_freeze(
 OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256: str = canonical_json_sha256(
     OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT
 )
+_ALLOWED_SEC_FORMS: frozenset[str] = frozenset(
+    OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT["json_schema"]["schema"]["properties"][
+        "filing_form"
+    ]["enum"]
+)
 
 OPENAI_EVAL_GRADER_RESPONSE_FORMAT: Mapping[str, Any] = _deep_freeze(
     {
@@ -3106,6 +3132,458 @@ TRUSTED_PIT_POLICY_DECLARATION: str = (
 )
 ALLOWED_EVAL_FRAMEWORKS: frozenset[str] = frozenset({"inspect_ai", "dspy_gepa", "skillevaluator"})
 
+_CUTOFF_TZ_MAP: Mapping[str, timezone | ZoneInfo] = MappingProxyType(
+    {
+        "america/new_york": _NY_TZ,
+        "et": _NY_TZ,
+        "eastern time": _NY_TZ,
+        "eastern daylight time": timezone(timedelta(hours=-4)),
+        "eastern standard time": timezone(timedelta(hours=-5)),
+        "new york city time": _NY_TZ,
+        "new york time": _NY_TZ,
+        "edt": timezone(timedelta(hours=-4)),
+        "est": timezone(timedelta(hours=-5)),
+        "central time": ZoneInfo("America/Chicago"),
+        "cdt": timezone(timedelta(hours=-5)),
+        "cst": timezone(timedelta(hours=-6)),
+        "mountain time": ZoneInfo("America/Denver"),
+        "mdt": timezone(timedelta(hours=-6)),
+        "mst": timezone(timedelta(hours=-7)),
+        "pacific time": ZoneInfo("America/Los_Angeles"),
+        "pdt": timezone(timedelta(hours=-7)),
+        "pst": timezone(timedelta(hours=-8)),
+        "atlantic time": ZoneInfo("America/Halifax"),
+        "adt": timezone(timedelta(hours=-3)),
+        "ast": timezone(timedelta(hours=-4)),
+        "utc": UTC,
+        "gmt": UTC,
+        "ut": UTC,
+        "z": UTC,
+    }
+)
+_CUTOFF_NAMED_TZ_ALT = (
+    r"America/New_York|"
+    r"New\s+York\s+City\s+time|New\s+York\s+time|"
+    r"Eastern\s+Daylight\s+Time|Eastern\s+Standard\s+Time|Eastern\s+Time|"
+    r"Central\s+Time|Mountain\s+Time|Pacific\s+Time|Atlantic\s+Time|"
+    r"UTC|GMT|EDT|EST|CDT|CST|MDT|MST|PDT|PST|ADT|AST|UT|ET|Z"
+)
+_LINE_BREAK_SEPS: frozenset[str] = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+_CUTOFF_IMMED_DOT_FRAC_RE = re.compile(r"\.\d+")
+_CUTOFF_IMMED_COMMA_FRAC_RE = re.compile(r",\d+")
+_CUTOFF_IMMED_GLUED_OFFSET_RE = re.compile(r"[+-](\d{2})(?::?(\d{2}))?[A-Za-z]")
+_CUTOFF_MIXED_ISO_TIME_RE = re.compile(r"[Tt]\d{2}(?::\d{2}|\d{2})")
+_CUTOFF_RFC_GLUED_OFFSET_RE = re.compile(r"([+-])(\d{1,2})(?::?(\d{2}))?([0-9A-Za-z]?)")
+_CUTOFF_UNRESOLVED_WORD_RE = re.compile(
+    r"(?:,[^\S\r\n\x0b\x0c\x85\u2028\u2029]+|[^\S\r\n\x0b\x0c\x85\u2028\u2029]+)\(?[^\W\d_]"
+)
+_CUTOFF_TRAILING_COMPOUND_TZ_RE = re.compile(
+    r"(?:,[^\S\r\n]+|[^\S\r\n]+)(GMT|UTC|UT)([+-])(\d{1,2})(?::?(\d{2}))?([0-9A-Za-z]?)",
+    re.IGNORECASE,
+)
+_CUTOFF_TRAILING_NUM_OFFSET_RE = re.compile(
+    r"(?P<ws>(?:,[^\S\r\n]+|[^\S\r\n]+))"
+    r"(?:\(\s*([+-])(\d{2}):?(\d{2})\s*\)|([+-])(\d{2})(:?)(\d{2})([0-9A-Za-z]?))"
+)
+_CUTOFF_TRAILING_NAMED_TZ_RE = re.compile(
+    rf"(?:,[^\S\r\n]+|[^\S\r\n]+)"
+    rf"(?:\(\s*(?P<pz>{_CUTOFF_NAMED_TZ_ALT})\s*\)|"
+    rf"(?P<z>{_CUTOFF_NAMED_TZ_ALT})(?![0-9A-Za-z_]))",
+    re.IGNORECASE,
+)
+_CUTOFF_FOLLOWING_CLOCK_RE = re.compile(
+    r"(?:,?[^\S\r\n]+(?:at[^\S\r\n]+)?|[^\S\r\n]*\(\s*(?:(?:<=|>=|<|>|≤|≥)\s*)?)"
+    r"(?:"
+    r"(?P<h12>1[0-2]|0?[1-9]):(?P<m12>[0-5]\d)"
+    r"(?::(?P<s12>[0-5]\d)(?:[.,](?P<f12>\d+))?)?"
+    r"[^\S\r\n]*(?P<ampm>a\.?m\.?|p\.?m\.?)(?![A-Za-z0-9])"
+    r"|"
+    r"(?P<h24>[01]?\d|2[0-3]):(?P<m24>[0-5]\d)"
+    r"(?::(?P<s24>[0-5]\d)(?:[.,](?P<f24>\d+))?)?(?![0-9]|[:.][0-9])"
+    r")",
+    re.IGNORECASE,
+)
+_CUTOFF_PRECEDING_CLOCK_RE = re.compile(
+    r"(?<![0-9:])"
+    r"(?:"
+    r"(?P<h12>1[0-2]|0?[1-9]):(?P<m12>[0-5]\d)"
+    r"(?::(?P<s12>[0-5]\d)(?:[.,](?P<f12>\d+))?)?"
+    r"[^\S\r\n]*(?P<ampm>a\.?m\.?|p\.?m\.?)(?![A-Za-z0-9])"
+    r"|"
+    r"(?P<h24>[01]?\d|2[0-3]):(?P<m24>[0-5]\d)"
+    r"(?::(?P<s24>[0-5]\d)(?:[.,](?P<f24>\d+))?)?(?![0-9]|[:.][0-9])"
+    r")"
+    rf"(?P<tz_part>(?:,[^\S\r\n]+|[^\S\r\n]+)"
+    rf"(?:\(\s*(?:{_CUTOFF_NAMED_TZ_ALT}|[+-]\d{{2}}:?\d{{2}})\s*\)|"
+    rf"(?:{_CUTOFF_NAMED_TZ_ALT})(?![0-9A-Za-z_])|"
+    rf"[+-]\d{{2}}:?\d{{2}}(?![0-9A-Za-z])))?"
+    r",?[^\S\r\n]+(?-i:on|of|ON|OF)[^\S\r\n]+$",
+    re.IGNORECASE,
+)
+
+
+def _parse_short_year(yy: int) -> int:
+    return 2000 + yy if yy < 70 else 1900 + yy
+
+
+def _build_numeric_offset_tz(
+    sign: str, hh_str: str, mm_str: str | None, *, tok: str, context: str
+) -> timezone:
+    hh = int(hh_str)
+    mm = int(mm_str) if mm_str is not None else 0
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise SealedHoldoutViolationError(
+            f"Invalid timezone offset {sign}{hh_str}:{mm:02d} on cutoff-day timestamp "
+            f"{tok!r} ({context})"
+        )
+    delta = timedelta(hours=hh, minutes=mm)
+    return timezone(delta if sign == "+" else -delta)
+
+
+_CUTOFF_FIELD_PREFIX_RE = re.compile(r"[ \t]*(?:(?:Filing received|Open|Session)[ \t]+)?")
+_CUTOFF_FIELD_MAX_PREFIX = 40
+
+
+# The offset reading alone decides only for a stamp that opens a field: between the start of the
+# field and the stamp stand only blanks and one optional label, at most 40 characters. A text that
+# is scanned on its own is one field and starts at 0. In a prompt a builder rendered, the field is
+# the place where the builder itself put its free-text value; only the private
+# _assert_emitted_prompt_sealed passes that position. No text is read to find a field, so a line
+# inside a value that looks like a builder's key opens nothing.
+def _cutoff_stamp_opens_field(text: str, start: int, *, field_start: int) -> bool:
+    return (
+        0 <= start - field_start <= _CUTOFF_FIELD_MAX_PREFIX
+        and _CUTOFF_FIELD_PREFIX_RE.fullmatch(text, field_start, start) is not None
+    )
+
+
+def _parse_cutoff_trailing_tz(
+    text: str,
+    pos: int,
+    *,
+    tok: str,
+    context: str,
+    allow_leading_comma: bool,
+    clock_has_seconds: bool = False,
+) -> tuple[timezone | ZoneInfo, timezone | ZoneInfo | None, bool] | None:
+    """Resolve an offset or zone starting at `text[pos:]`.
+
+    Returns `(primary_tz, secondary_tz, is_standalone_numeric_offset)` or None.
+    """
+    if pos >= len(text):
+        return None
+    if not allow_leading_comma and text.startswith(",", pos):
+        return None
+    if m := _CUTOFF_TRAILING_COMPOUND_TZ_RE.match(text, pos):
+        if m.group(5):
+            raise SealedHoldoutViolationError(
+                f"Unsupported glued text after compound offset on cutoff-day timestamp "
+                f"{tok!r} ({context})"
+            )
+        alt_tz = _build_numeric_offset_tz(
+            m.group(2), m.group(3), m.group(4), tok=tok, context=context
+        )
+        return UTC, alt_tz, False
+    if m := _CUTOFF_TRAILING_NUM_OFFSET_RE.match(text, pos):
+        if m.group(2) is not None:
+            hh = int(m.group(3))
+            mm = int(m.group(4))
+            if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                return None
+            delta = timedelta(hours=hh, minutes=mm)
+            tz = timezone(delta if m.group(2) == "+" else -delta)
+            return tz, None, False
+        hh_str = m.group(6)
+        colon = m.group(7)
+        mm_str = m.group(8)
+        hh = int(hh_str)
+        mm = int(mm_str)
+        glued = m.group(9)
+        if glued.isdigit() or not (0 <= hh <= 23 and 0 <= mm <= 59):
+            return None
+        if glued:
+            raise SealedHoldoutViolationError(
+                f"Unsupported glued text after timezone offset on cutoff-day timestamp "
+                f"{tok!r} ({context})"
+            )
+        delta = timedelta(hours=hh, minutes=mm)
+        tz = timezone(delta if m.group(5) == "+" else -delta)
+        ws = m.group("ws")
+        no_line_sep = not any(ch in _LINE_BREAK_SEPS for ch in ws)
+        is_standalone_offset = (
+            (
+                (
+                    bool(colon)
+                    and hh_str.isascii()
+                    and mm_str.isascii()
+                    and (hh < 14 or (hh == 14 and mm == 0))
+                    and not (m.group(5) == "-" and hh == 0 and mm == 0)
+                )
+                or (
+                    not colon
+                    and clock_has_seconds
+                    and m.group(5) == "+"
+                    and hh_str == "00"
+                    and mm_str == "00"
+                )
+            )
+            and no_line_sep
+            and text.startswith(";", m.end())
+        )
+        return tz, None, is_standalone_offset
+    if m := _CUTOFF_TRAILING_NAMED_TZ_RE.match(text, pos):
+        raw_zone = m.group("pz") or m.group("z")
+        norm_zone = " ".join(raw_zone.lower().split())
+        resolved = _CUTOFF_TZ_MAP.get(norm_zone)
+        if resolved is not None:
+            return resolved, None, False
+    return None
+
+
+def _extract_clock_match_fields(m: re.Match[str]) -> tuple[int, int, int, int, bool]:
+    if m.group("h12") is not None:
+        hour = int(m.group("h12"))
+        minute = int(m.group("m12"))
+        second = int(m.group("s12")) if m.group("s12") is not None else 0
+        frac = m.group("f12")
+        ampm = m.group("ampm").lower().replace(".", "")
+        if ampm == "am":
+            if hour == 12:
+                hour = 0
+        elif hour != 12:
+            hour += 12
+    else:
+        hour = int(m.group("h24"))
+        minute = int(m.group("m24"))
+        second = int(m.group("s24")) if m.group("s24") is not None else 0
+        frac = m.group("f24")
+    microsecond = 0
+    has_sub_us = False
+    if frac:
+        microsecond = int(frac[:6].ljust(6, "0"))
+        has_sub_us = len(frac) > 6 and bool(frac[6:].strip("0"))
+    return hour, minute, second, microsecond, has_sub_us
+
+
+def _assert_cutoff_ny_with_unresolved_word_note(
+    dt: datetime,
+    *,
+    has_sub_us_remainder: bool,
+    allow_postwall_live: bool,
+    scan_text: str,
+    trailing_pos: int,
+) -> None:
+    try:
+        _assert_pit_aware_instant_seal(
+            dt,
+            has_sub_us_remainder=has_sub_us_remainder,
+            allow_postwall_live=allow_postwall_live,
+        )
+    except SealedHoldoutViolationError as exc:
+        if _CUTOFF_UNRESOLVED_WORD_RE.match(scan_text, trailing_pos):
+            trailing_snippet = scan_text[trailing_pos : trailing_pos + 20]
+            raise SealedHoldoutViolationError(
+                f"{exc} (no zone resolved; read as New York time; trailing={trailing_snippet!r})"
+            ) from exc
+        raise
+
+
+def _check_cutoff_day_attached_clock(
+    scan_text: str,
+    start: int,
+    end: int,
+    *,
+    allow_postwall_live: bool,
+    context: str,
+    is_iso_or_compact: bool = False,
+) -> None:
+    """Validate any clock/offset/zone attached immediately after or before a cutoff-day date."""
+    tok = scan_text[start:end]
+    if is_iso_or_compact and _CUTOFF_MIXED_ISO_TIME_RE.match(scan_text, end):
+        raise SealedHoldoutViolationError(
+            f"Unsupported mixed basic/extended ISO-8601 timestamp on cutoff day "
+            f"near {tok!r} ({context})"
+        )
+
+    if fm := _CUTOFF_FOLLOWING_CLOCK_RE.match(scan_text, end):
+        hour, minute, second, microsecond, has_sub_us = _extract_clock_match_fields(fm)
+        tz_pair = _parse_cutoff_trailing_tz(
+            scan_text,
+            fm.end(),
+            tok=f"{tok}{fm.group(0)}",
+            context=context,
+            allow_leading_comma=True,
+        )
+        if tz_pair is None:
+            dt = datetime(
+                FIT_END_DATE.year,
+                FIT_END_DATE.month,
+                FIT_END_DATE.day,
+                hour,
+                minute,
+                second,
+                microsecond,
+                tzinfo=_NY_TZ,
+            )
+            _assert_cutoff_ny_with_unresolved_word_note(
+                dt,
+                has_sub_us_remainder=has_sub_us,
+                allow_postwall_live=allow_postwall_live,
+                scan_text=scan_text,
+                trailing_pos=fm.end(),
+            )
+        else:
+            tz_list: tuple[timezone | ZoneInfo, ...] = (
+                (tz_pair[0], tz_pair[1]) if tz_pair[1] is not None else (tz_pair[0],)
+            )
+            for tz in tz_list:
+                dt = datetime(
+                    FIT_END_DATE.year,
+                    FIT_END_DATE.month,
+                    FIT_END_DATE.day,
+                    hour,
+                    minute,
+                    second,
+                    microsecond,
+                    tzinfo=tz,
+                )
+                _assert_pit_aware_instant_seal(
+                    dt,
+                    has_sub_us_remainder=has_sub_us,
+                    allow_postwall_live=allow_postwall_live,
+                )
+
+    if pm := _CUTOFF_PRECEDING_CLOCK_RE.search(scan_text, max(0, start - 100), start):
+        hour, minute, second, microsecond, has_sub_us = _extract_clock_match_fields(pm)
+        tz_part = pm.group("tz_part") or ""
+        tz_pair = _parse_cutoff_trailing_tz(
+            tz_part,
+            0,
+            tok=f"{pm.group(0)}{tok}",
+            context=context,
+            allow_leading_comma=True,
+        )
+        tz_list = (
+            (_NY_TZ,)
+            if tz_pair is None
+            else ((tz_pair[0], tz_pair[1]) if tz_pair[1] is not None else (tz_pair[0],))
+        )
+        for tz in tz_list:
+            dt = datetime(
+                FIT_END_DATE.year,
+                FIT_END_DATE.month,
+                FIT_END_DATE.day,
+                hour,
+                minute,
+                second,
+                microsecond,
+                tzinfo=tz,
+            )
+            _assert_pit_aware_instant_seal(
+                dt,
+                has_sub_us_remainder=has_sub_us,
+                allow_postwall_live=allow_postwall_live,
+            )
+
+
+def _find_recognized_date_in_text(
+    text: str,
+    target_dates: frozenset[date] | set[date],
+) -> str | None:
+    """Return the first date spelling recognized by PIT redaction whose calendar date is in
+    `target_dates`, or None if no whole recognized date matches."""
+    if not text or not target_dates:
+        return None
+    for m in _TEXT_ISO_DATE_RE.finditer(text):
+        parts = re.split(r"[-/_]", m.group(0))
+        try:
+            d = date(int(parts[0]), int(parts[1]), int(parts[2]))
+        except ValueError:
+            continue
+        if d in target_dates:
+            return m.group(0)
+    for m in _TEXT_COMPACT_ISO_DATE_RE.finditer(text):
+        if m.start() >= 7 and text[m.start() - 7 : m.start()] == "ISSUER_":
+            continue
+        raw = m.group(0)
+        try:
+            d = date(int(raw[0:4]), int(raw[4:6]), int(raw[6:8]))
+        except ValueError:
+            continue
+        if d in target_dates:
+            return raw
+    for m in _TEXT_US_DATE_RE.finditer(text):
+        parts = m.group(0).split("/")
+        try:
+            d = date(int(parts[2]), int(parts[0]), int(parts[1]))
+        except ValueError:
+            continue
+        if d in target_dates:
+            return m.group(0)
+    for m in _TEXT_MONTH_DATE_RE.finditer(text):
+        cleaned = re.sub(r"[.,]", "", m.group(0))
+        tokens = [t for t in re.split(r"[\s_]+", cleaned) if t]
+        if len(tokens) == 3:
+            month_num = _MONTH_NAME_TO_NUM.get(tokens[0].lower())
+            day_str = re.sub(r"(?:st|nd|rd|th)$", "", tokens[1], flags=re.IGNORECASE)
+            if month_num is not None and day_str.isdigit() and tokens[2].isdigit():
+                try:
+                    d = date(int(tokens[2]), month_num, int(day_str))
+                except ValueError:
+                    continue
+                if d in target_dates:
+                    return m.group(0)
+    for m in _TEXT_DMY_MONTH_DATE_RE.finditer(text):
+        cleaned = re.sub(r"[.,]", "", m.group(0))
+        tokens = [t for t in re.split(r"[\s_]+", cleaned) if t]
+        if len(tokens) == 3:
+            day_str = re.sub(r"(?:st|nd|rd|th)$", "", tokens[0], flags=re.IGNORECASE)
+            month_num = _MONTH_NAME_TO_NUM.get(tokens[1].lower())
+            if month_num is not None and day_str.isdigit() and tokens[2].isdigit():
+                try:
+                    d = date(int(tokens[2]), month_num, int(day_str))
+                except ValueError:
+                    continue
+                if d in target_dates:
+                    return m.group(0)
+    for m in _TEXT_HYPHEN_DMY_MONTH_DATE_RE.finditer(text):
+        month_num = _MONTH_NAME_TO_NUM.get(m.group(2).lower())
+        if month_num is not None:
+            try:
+                d = date(int(m.group(3)), month_num, int(m.group(1)))
+            except ValueError:
+                continue
+            if d in target_dates:
+                return m.group(0)
+    for m in _TEXT_DOT_US_DATE_RE.finditer(text):
+        try:
+            d = date(int(m.group(3)), int(m.group(1)), int(m.group(2)))
+        except ValueError:
+            continue
+        if d in target_dates:
+            return m.group(0)
+    for m in _TEXT_US_SHORT_YEAR_DATE_RE.finditer(text):
+        try:
+            d = date(_parse_short_year(int(m.group(3))), int(m.group(1)), int(m.group(2)))
+        except ValueError:
+            continue
+        if d in target_dates:
+            return m.group(0)
+    return None
+
+
+def _iter_visible_strings(obj: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, Mapping):
+        for val in obj.values():
+            out.extend(_iter_visible_strings(val))
+    elif isinstance(obj, (list, tuple)):
+        for elem in obj:
+            out.extend(_iter_visible_strings(elem))
+    return out
+
 
 def _parse_iso_datetime_exact(tok: str, *, context: str) -> tuple[datetime, bool]:
     """Parse an ISO-8601 datetime while preserving whether a nonzero sub-microsecond remainder
@@ -3303,6 +3781,7 @@ def _check_text_for_sealed_dates(
     allow_postwall_live: bool,
     allow_policy_cutoff_mentions: bool,
     context: str,
+    field_start: int = 0,
 ) -> None:
     """Inspect free text for ANY embedded sealed-holdout or disallowed post-FIT dates/instants.
 
@@ -3310,9 +3789,16 @@ def _check_text_for_sealed_dates(
     `allow_policy_cutoff_mentions=True`, only an exact verbatim `TRUSTED_PIT_POLICY_DECLARATION`
     system header is excluded from scanning so observed evidence cannot spoof policy headers.
     """
+    # Judge the characters themselves. A `str` subclass must not answer for them through an
+    # overridden method (`startswith`, `__len__`, `replace`, `__ne__`), and `str(text)` would ask
+    # its `__str__`: take an exact `str` of the same characters.
+    text = str.__str__(text)
     scan_text = (
         text.replace(TRUSTED_PIT_POLICY_DECLARATION, " ") if allow_policy_cutoff_mentions else text
     )
+    # The cutoff-day field exception is judged on the caller's own text. Once the declaration has
+    # been masked out, positions and joins in the scanned copy are not the caller's.
+    policy_masked = scan_text != text
 
     # 1. Embedded ISO-8601 datetimes (extended AND compact/basic; aware checked as exact NY
     # instants including sub-microsecond remainders, naive checked against civil date + NY 20:00
@@ -3332,16 +3818,64 @@ def _check_text_for_sealed_dates(
             return " " * len(tok)
         # Naive embedded timestamp: check both its civil date and NY-evening cutoff (incl. sub-us)
         assert_pit_holdout_seal(dt.date(), allow_postwall_live=allow_postwall_live)
-        if dt.date() == FIT_END_DATE and (
-            dt.hour,
-            dt.minute,
-            dt.second,
-            dt.microsecond,
-            1 if has_sub_us_remainder else 0,
-        ) > (20, 0, 0, 0, 0):
-            raise SealedHoldoutViolationError(
-                f"Sealed/post-cutoff timestamp {tok!r} detected in {context}"
+        if dt.date() == FIT_END_DATE:
+            end_pos = match.end()
+            has_no_seconds = (tok.count(":") == 1) if "-" in tok else (len(tok) == 13)
+            is_t_joined = ("T" in tok) or ("t" in tok)
+            if has_no_seconds and (
+                _CUTOFF_IMMED_DOT_FRAC_RE.match(match.string, end_pos)
+                or (is_t_joined and _CUTOFF_IMMED_COMMA_FRAC_RE.match(match.string, end_pos))
+            ):
+                raise SealedHoldoutViolationError(
+                    f"Unsupported fractional minute in cutoff-day timestamp {tok!r} ({context})"
+                )
+            if (
+                (glued_m := _CUTOFF_IMMED_GLUED_OFFSET_RE.match(match.string, end_pos))
+                and 0 <= int(glued_m.group(1)) <= 23
+                and (glued_m.group(2) is None or 0 <= int(glued_m.group(2)) <= 59)
+            ):
+                raise SealedHoldoutViolationError(
+                    f"Unsupported glued text after timezone offset on cutoff-day timestamp "
+                    f"{tok!r} ({context})"
+                )
+            tz_pair = _parse_cutoff_trailing_tz(
+                match.string,
+                end_pos,
+                tok=tok,
+                context=context,
+                allow_leading_comma=False,
+                clock_has_seconds=not has_no_seconds,
             )
+            is_standalone_offset = False
+            if tz_pair is not None:
+                is_standalone_offset = (
+                    tz_pair[2]
+                    and not policy_masked
+                    and _cutoff_stamp_opens_field(
+                        match.string, match.start(), field_start=field_start
+                    )
+                )
+                _assert_pit_aware_instant_seal(
+                    dt.replace(tzinfo=tz_pair[0]),
+                    has_sub_us_remainder=has_sub_us_remainder,
+                    allow_postwall_live=allow_postwall_live,
+                )
+                if tz_pair[1] is not None:
+                    _assert_pit_aware_instant_seal(
+                        dt.replace(tzinfo=tz_pair[1]),
+                        has_sub_us_remainder=has_sub_us_remainder,
+                        allow_postwall_live=allow_postwall_live,
+                    )
+            if not is_standalone_offset and (
+                dt.hour,
+                dt.minute,
+                dt.second,
+                dt.microsecond,
+                1 if has_sub_us_remainder else 0,
+            ) > (20, 0, 0, 0, 0):
+                raise SealedHoldoutViolationError(
+                    f"Sealed/post-cutoff timestamp {tok!r} detected in {context}"
+                )
         return " " * len(tok)
 
     scan_text = _ISO8601_TIMESTAMP_RE.sub(_check_and_mask_iso_dt, scan_text)
@@ -3358,6 +3892,66 @@ def _check_text_for_sealed_dates(
             has_sub_us_remainder=has_sub_us_remainder,
             allow_postwall_live=allow_postwall_live,
         )
+        rfc_zone = tok.rsplit(None, 1)[-1].upper()
+        if (
+            dt.date() == FIT_END_DATE
+            and rfc_zone in {"GMT", "UTC", "UT", "Z"}
+            and (glued := _CUTOFF_RFC_GLUED_OFFSET_RE.match(scan_text, m.end()))
+        ):
+            if glued.group(4):
+                raise SealedHoldoutViolationError(
+                    f"Unsupported glued text after RFC compound offset {tok!r} ({context})"
+                )
+            alt_tz = _build_numeric_offset_tz(
+                glued.group(1),
+                glued.group(2),
+                glued.group(3),
+                tok=tok,
+                context=context,
+            )
+            _assert_pit_aware_instant_seal(
+                dt.replace(tzinfo=alt_tz),
+                has_sub_us_remainder=has_sub_us_remainder,
+                allow_postwall_live=allow_postwall_live,
+            )
+
+    # 1c. Compact 14-digit YYYYMMDDhhmmss timestamps (e.g. EDGAR <ACCEPTANCE-DATETIME>)
+    for m in _TEXT_COMPACT_14DIGIT_DT_RE.finditer(scan_text):
+        try:
+            d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            hh, mm, ss = int(m.group(4)), int(m.group(5)), int(m.group(6))
+        except ValueError:
+            continue
+        assert_pit_holdout_seal(d, allow_postwall_live=allow_postwall_live)
+        if d == FIT_END_DATE:
+            dt_14 = datetime(d.year, d.month, d.day, hh, mm, ss, tzinfo=_NY_TZ)
+            tz_pair = _parse_cutoff_trailing_tz(
+                scan_text,
+                m.end(),
+                tok=m.group(0),
+                context=context,
+                allow_leading_comma=False,
+            )
+            if tz_pair is not None:
+                _assert_pit_aware_instant_seal(
+                    dt_14.replace(tzinfo=tz_pair[0]),
+                    has_sub_us_remainder=False,
+                    allow_postwall_live=allow_postwall_live,
+                )
+                if tz_pair[1] is not None:
+                    _assert_pit_aware_instant_seal(
+                        dt_14.replace(tzinfo=tz_pair[1]),
+                        has_sub_us_remainder=False,
+                        allow_postwall_live=allow_postwall_live,
+                    )
+            else:
+                _assert_cutoff_ny_with_unresolved_word_note(
+                    dt_14,
+                    has_sub_us_remainder=False,
+                    allow_postwall_live=allow_postwall_live,
+                    scan_text=scan_text,
+                    trailing_pos=m.end(),
+                )
 
     # 2. ISO / slash / underscore dates (YYYY-MM-DD, YYYY/MM/DD, YYYY_MM_DD incl. inside IDs)
     for m in _TEXT_ISO_DATE_RE.finditer(scan_text):
@@ -3367,6 +3961,15 @@ def _check_text_for_sealed_dates(
         except ValueError:
             continue
         assert_pit_holdout_seal(d, allow_postwall_live=allow_postwall_live)
+        if d == FIT_END_DATE:
+            _check_cutoff_day_attached_clock(
+                scan_text,
+                m.start(),
+                m.end(),
+                allow_postwall_live=allow_postwall_live,
+                context=context,
+                is_iso_or_compact=True,
+            )
 
     # 2b. Compact YYYYMMDD dates (e.g., EOD_20261008_FINAL)
     for m in _TEXT_COMPACT_ISO_DATE_RE.finditer(scan_text):
@@ -3376,6 +3979,15 @@ def _check_text_for_sealed_dates(
         except ValueError:
             continue
         assert_pit_holdout_seal(d, allow_postwall_live=allow_postwall_live)
+        if d == FIT_END_DATE:
+            _check_cutoff_day_attached_clock(
+                scan_text,
+                m.start(),
+                m.end(),
+                allow_postwall_live=allow_postwall_live,
+                context=context,
+                is_iso_or_compact=True,
+            )
 
     # 3. US numeric dates (MM/DD/YYYY)
     for m in _TEXT_US_DATE_RE.finditer(scan_text):
@@ -3385,6 +3997,14 @@ def _check_text_for_sealed_dates(
         except ValueError:
             continue
         assert_pit_holdout_seal(d, allow_postwall_live=allow_postwall_live)
+        if d == FIT_END_DATE:
+            _check_cutoff_day_attached_clock(
+                scan_text,
+                m.start(),
+                m.end(),
+                allow_postwall_live=allow_postwall_live,
+                context=context,
+            )
 
     # 4. Month-name dates (Oct 8, 2026 / October 8th, 2026 / Oct_8_2026)
     for m in _TEXT_MONTH_DATE_RE.finditer(scan_text):
@@ -3399,6 +4019,14 @@ def _check_text_for_sealed_dates(
                 except ValueError:
                     continue
                 assert_pit_holdout_seal(d, allow_postwall_live=allow_postwall_live)
+                if d == FIT_END_DATE:
+                    _check_cutoff_day_attached_clock(
+                        scan_text,
+                        m.start(),
+                        m.end(),
+                        allow_postwall_live=allow_postwall_live,
+                        context=context,
+                    )
 
     # 5. Day-Month-Year dates (8 Oct 2026 / 16 October 2026 / 8_Oct_2026)
     for m in _TEXT_DMY_MONTH_DATE_RE.finditer(scan_text):
@@ -3413,6 +4041,64 @@ def _check_text_for_sealed_dates(
                 except ValueError:
                     continue
                 assert_pit_holdout_seal(d, allow_postwall_live=allow_postwall_live)
+                if d == FIT_END_DATE:
+                    _check_cutoff_day_attached_clock(
+                        scan_text,
+                        m.start(),
+                        m.end(),
+                        allow_postwall_live=allow_postwall_live,
+                        context=context,
+                    )
+
+    # 6. Hyphenated Day-Month-Year dates (01-Oct-2026 / 5-Oct-2026)
+    for m in _TEXT_HYPHEN_DMY_MONTH_DATE_RE.finditer(scan_text):
+        month_num = _MONTH_NAME_TO_NUM.get(m.group(2).lower())
+        if month_num is not None:
+            try:
+                d = date(int(m.group(3)), month_num, int(m.group(1)))
+            except ValueError:
+                continue
+            assert_pit_holdout_seal(d, allow_postwall_live=allow_postwall_live)
+            if d == FIT_END_DATE:
+                _check_cutoff_day_attached_clock(
+                    scan_text,
+                    m.start(),
+                    m.end(),
+                    allow_postwall_live=allow_postwall_live,
+                    context=context,
+                )
+
+    # 7. Dotted US dates (10.01.2026 / 10.5.2026)
+    for m in _TEXT_DOT_US_DATE_RE.finditer(scan_text):
+        try:
+            d = date(int(m.group(3)), int(m.group(1)), int(m.group(2)))
+        except ValueError:
+            continue
+        assert_pit_holdout_seal(d, allow_postwall_live=allow_postwall_live)
+        if d == FIT_END_DATE:
+            _check_cutoff_day_attached_clock(
+                scan_text,
+                m.start(),
+                m.end(),
+                allow_postwall_live=allow_postwall_live,
+                context=context,
+            )
+
+    # 8. Two-digit-year US slash dates (10/1/26 / 10/05/26)
+    for m in _TEXT_US_SHORT_YEAR_DATE_RE.finditer(scan_text):
+        try:
+            d = date(_parse_short_year(int(m.group(3))), int(m.group(1)), int(m.group(2)))
+        except ValueError:
+            continue
+        assert_pit_holdout_seal(d, allow_postwall_live=allow_postwall_live)
+        if d == FIT_END_DATE:
+            _check_cutoff_day_attached_clock(
+                scan_text,
+                m.start(),
+                m.end(),
+                allow_postwall_live=allow_postwall_live,
+                context=context,
+            )
 
 
 def assert_no_sealed_holdout_evidence(
@@ -3467,6 +4153,38 @@ def assert_no_sealed_holdout_evidence(
         return
     raise SealedHoldoutViolationError(
         f"Unsupported provenance type {type(value).__name__} in {context}; refusing unverified data"
+    )
+
+
+def _assert_emitted_prompt_sealed(
+    custom_id: str,
+    dynamic_prompt: str,
+    *,
+    value_start: int,
+    allow_postwall_live: bool,
+    context: str,
+) -> None:
+    """Final fail-closed check of one prompt a workload builder rendered, and of its id.
+
+    Private to the three workload builders. `value_start` is the position in `dynamic_prompt` at
+    which the builder itself placed its free-text value (the excerpt, the candidate output, the
+    question). The cutoff-day field exception applies to a stamp that opens that value and nowhere
+    else in the prompt; every other stamp keeps both checks here, whatever was scanned before. The
+    public seal has no such mode: a caller's text, a nested value and a reply string are one field
+    that starts at 0.
+    """
+    assert_no_sealed_holdout_evidence(
+        {"custom_id": custom_id},
+        allow_postwall_live=allow_postwall_live,
+        allow_policy_cutoff_mentions=False,
+        context=context,
+    )
+    _check_text_for_sealed_dates(
+        dynamic_prompt,
+        allow_postwall_live=allow_postwall_live,
+        allow_policy_cutoff_mentions=False,
+        context=f"{context}.dynamic_prompt",
+        field_start=value_start,
     )
 
 
@@ -3540,6 +4258,34 @@ def anonymize_pit_text(
     out = _TEXT_US_DATE_RE.sub("[DATE_REDACTED]", out)
     out = _TEXT_MONTH_DATE_RE.sub("[DATE_REDACTED]", out)
     out = _TEXT_DMY_MONTH_DATE_RE.sub("[DATE_REDACTED]", out)
+
+    def _redact_hyphen_dmy(match: re.Match[str]) -> str:
+        month_num = _MONTH_NAME_TO_NUM.get(match.group(2).lower())
+        if month_num is None:
+            return match.group(0)
+        try:
+            date(int(match.group(3)), month_num, int(match.group(1)))
+        except ValueError:
+            return match.group(0)
+        return "[DATE_REDACTED]"
+
+    def _redact_dot_us(match: re.Match[str]) -> str:
+        try:
+            date(int(match.group(3)), int(match.group(1)), int(match.group(2)))
+        except ValueError:
+            return match.group(0)
+        return "[DATE_REDACTED]"
+
+    def _redact_us_short_year(match: re.Match[str]) -> str:
+        try:
+            date(_parse_short_year(int(match.group(3))), int(match.group(1)), int(match.group(2)))
+        except ValueError:
+            return match.group(0)
+        return "[DATE_REDACTED]"
+
+    out = _TEXT_HYPHEN_DMY_MONTH_DATE_RE.sub(_redact_hyphen_dmy, out)
+    out = _TEXT_DOT_US_DATE_RE.sub(_redact_dot_us, out)
+    out = _TEXT_US_SHORT_YEAR_DATE_RE.sub(_redact_us_short_year, out)
     out = _TEXT_FISCAL_YEAR_RE.sub("[PERIOD_REDACTED]", out)
     out = _TEXT_YEAR_RE.sub("[YEAR_REDACTED]", out)
 
@@ -3553,6 +4299,11 @@ def anonymize_pit_text(
         raise SealedHoldoutViolationError(
             f"PIT anonymization failed closed: raw filing date "
             f"{filing_date.isoformat()!r}/{compact_filing_date!r} still present"
+        )
+    if matched_date := _find_recognized_date_in_text(out, {filing_date}):
+        raise SealedHoldoutViolationError(
+            f"PIT anonymization failed closed: raw filing date spelling {matched_date!r} "
+            "still present"
         )
     for m in _TEXT_COMPACT_ISO_DATE_RE.finditer(out):
         raw_compact = m.group(0)
@@ -3929,6 +4680,12 @@ def build_sec_dilution_catalyst_workload(
             allow_policy_cutoff_mentions=False,
             context=f"filings[{idx}]",
         )
+        form_upper = form_clean.upper()
+        if form_upper not in _ALLOWED_SEC_FORMS:
+            raise ValueError(
+                f"Unsupported filings[{idx}].form_type {form_clean!r}; "
+                f"expected one of {sorted(_ALLOWED_SEC_FORMS)}"
+            )
 
         if not isinstance(filing.items, Sequence) or isinstance(
             filing.items, (str, bytes, bytearray)
@@ -3988,21 +4745,25 @@ def build_sec_dilution_catalyst_workload(
         }
 
         items_str = ", ".join(rendered_items) if rendered_items else "NONE"
-        dynamic_prompt = (
+        prompt_head = (
             f"DOC_REF: {doc_ref}\n"
             f"ISSUER_ALIAS: {issuer_alias}\n"
             f"FORM_TYPE: {form_clean.upper()}\n"
             f"FILING_DATE: {rendered_date_label}\n"
             f"FORM_ITEMS: {items_str}\n"
-            f"EXCERPT:\n{rendered_excerpt}\n\n"
+            "EXCERPT:\n"
+        )
+        dynamic_prompt = (
+            f"{prompt_head}{rendered_excerpt}\n\n"
             "Score this filing strictly per the static rubric and emit JSON only."
         )
 
         # Fail-closed final verification on every emitted input field before envelope creation.
-        assert_no_sealed_holdout_evidence(
-            {"custom_id": external_custom_id, "dynamic_prompt": dynamic_prompt},
+        _assert_emitted_prompt_sealed(
+            external_custom_id,
+            dynamic_prompt,
+            value_start=len(prompt_head),
             allow_postwall_live=allow_postwall_live,
-            allow_policy_cutoff_mentions=False,
             context=f"emitted filings[{idx}]",
         )
         if is_fit_prewall:
@@ -4015,7 +4776,11 @@ def build_sec_dilution_catalyst_workload(
                 raise SealedHoldoutViolationError(
                     "PIT anonymization failed closed: raw ticker leaked into dynamic_prompt"
                 )
-            if parsed_date.isoformat() in dynamic_prompt or compact_filing_date in dynamic_prompt:
+            if (
+                parsed_date.isoformat() in dynamic_prompt
+                or compact_filing_date in dynamic_prompt
+                or _find_recognized_date_in_text(dynamic_prompt, {parsed_date}) is not None
+            ):
                 raise SealedHoldoutViolationError(
                     "PIT anonymization failed closed: raw filing date leaked into dynamic_prompt"
                 )
@@ -4053,11 +4818,13 @@ def build_sec_dilution_catalyst_workload(
     anth_jsonl, anth_reqs = build_anthropic_message_batch_jsonl(anthropic_items)
     oai_jsonl, oai_reqs = build_openai_batch_jsonl(openai_items)
     fit_date_tokens: set[str] = set()
+    fit_dates: set[date] = set()
     fit_custom_ids: set[str] = set()
     for meta in anon_map.values():
         if meta["anonymized"] == "true":
             fit_custom_ids.add(meta["external_custom_id"])
             filing_d = date.fromisoformat(meta["filing_date"])
+            fit_dates.add(filing_d)
             fit_date_tokens.update(
                 {
                     filing_d.isoformat(),
@@ -4074,21 +4841,30 @@ def build_sec_dilution_catalyst_workload(
                 raise SealedHoldoutViolationError(
                     "PIT anonymization failed closed: raw filing date leaked into static rubric"
                 )
+        if _find_recognized_date_in_text(static_rubric, fit_dates) is not None:
+            raise SealedHoldoutViolationError(
+                "PIT anonymization failed closed: raw filing date leaked into static rubric"
+            )
         # Final fail-closed post-verification ONCE per FIT envelope across ALL model-visible parts
         # of both providers (excluding non-model-visible routing metadata like `model`).
         for anth_entry in anth_reqs:
             if anth_entry["custom_id"] not in fit_custom_ids:
                 continue
             anth_params = anth_entry["params"]
-            anth_visible_json = canonical_json_dumps(
-                {
-                    "tools": anth_params.get("tools", ()),
-                    "system": anth_params.get("system", ()),
-                    "messages": anth_params["messages"],
-                }
-            )
+            anth_visible = {
+                "tools": anth_params.get("tools", ()),
+                "system": anth_params.get("system", ()),
+                "messages": anth_params["messages"],
+            }
+            anth_visible_json = canonical_json_dumps(anth_visible)
             for tok in fit_date_tokens:
                 if tok in anth_visible_json:
+                    raise SealedHoldoutViolationError(
+                        "PIT anonymization failed closed: raw filing date leaked into Anthropic "
+                        "request body"
+                    )
+            for text_leaf in _iter_visible_strings(anth_visible):
+                if _find_recognized_date_in_text(text_leaf, fit_dates) is not None:
                     raise SealedHoldoutViolationError(
                         "PIT anonymization failed closed: raw filing date leaked into Anthropic "
                         "request body"
@@ -4097,18 +4873,23 @@ def build_sec_dilution_catalyst_workload(
             if oai_entry["custom_id"] not in fit_custom_ids:
                 continue
             oai_body = oai_entry["body"]
-            oai_visible_json = canonical_json_dumps(
-                {
-                    "messages": oai_body.get("messages", ()),
-                    "input": oai_body.get("input", ()),
-                    "instructions": oai_body.get("instructions"),
-                    "response_format": oai_body.get("response_format"),
-                    "text": oai_body.get("text"),
-                    "tools": oai_body.get("tools", ()),
-                }
-            )
+            oai_visible = {
+                "messages": oai_body.get("messages", ()),
+                "input": oai_body.get("input", ()),
+                "instructions": oai_body.get("instructions"),
+                "response_format": oai_body.get("response_format"),
+                "text": oai_body.get("text"),
+                "tools": oai_body.get("tools", ()),
+            }
+            oai_visible_json = canonical_json_dumps(oai_visible)
             for tok in fit_date_tokens:
                 if tok in oai_visible_json:
+                    raise SealedHoldoutViolationError(
+                        "PIT anonymization failed closed: raw filing date leaked into OpenAI "
+                        "request body"
+                    )
+            for text_leaf in _iter_visible_strings(oai_visible):
+                if _find_recognized_date_in_text(text_leaf, fit_dates) is not None:
                     raise SealedHoldoutViolationError(
                         "PIT anonymization failed closed: raw filing date leaked into OpenAI "
                         "request body"
@@ -4253,17 +5034,21 @@ def build_cross_family_eval_dspy_workload(
             allow_policy_cutoff_mentions=False,
             context=f"eval_items[{idx}]",
         )
-        dynamic_prompt = (
+        prompt_head = (
             f"ITEM_ID: {cid}\n"
             f"EVAL_FRAMEWORK: {item.eval_framework}\n"
             f"REFERENCE_METRICS:\n{ref_metrics}\n\n"
-            f"CANDIDATE_OUTPUT:\n{cand_payload}\n\n"
+            "CANDIDATE_OUTPUT:\n"
+        )
+        dynamic_prompt = (
+            f"{prompt_head}{cand_payload}\n\n"
             "Grade this candidate strictly per the pinned static rubric and emit JSON only."
         )
-        assert_no_sealed_holdout_evidence(
-            {"custom_id": cid, "dynamic_prompt": dynamic_prompt},
+        _assert_emitted_prompt_sealed(
+            cid,
+            dynamic_prompt,
+            value_start=len(prompt_head),
             allow_postwall_live=allow_postwall_live,
-            allow_policy_cutoff_mentions=False,
             context=f"emitted eval_items[{idx}]",
         )
         anth_bundle = build_cached_prefix_blocks(
@@ -4408,15 +5193,16 @@ def build_multi_breakpoint_corpus_audit_workload(
             allow_policy_cutoff_mentions=False,
             context=f"audit_questions[{q_idx}]",
         )
+        question_head = f"AUDIT_ANGLE_ID: {cid}\nQUESTION: "
         dynamic_question = (
-            f"AUDIT_ANGLE_ID: {cid}\n"
-            f"QUESTION: {question_text.strip()}\n"
+            f"{question_head}{question_text.strip()}\n"
             "Cite exact ADR IDs and dossier evidence. Emit JSON only."
         )
-        assert_no_sealed_holdout_evidence(
-            {"custom_id": cid, "dynamic_prompt": dynamic_question},
+        _assert_emitted_prompt_sealed(
+            cid,
+            dynamic_question,
+            value_start=len(question_head),
             allow_postwall_live=allow_postwall_live,
-            allow_policy_cutoff_mentions=False,
             context=f"emitted audit_questions[{q_idx}]",
         )
 

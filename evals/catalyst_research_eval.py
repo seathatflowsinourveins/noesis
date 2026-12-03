@@ -733,12 +733,16 @@ def verify_openai_sec_catalyst_structured_output(
     forbidden_raw_date: str | None = None,
     response_format: Mapping[str, Any] | None = None,
     expected_schema_sha256: str | None = None,
+    validated_source_text: str | None = None,
+    allow_postwall_live: bool = False,
 ) -> dict[str, Any]:
     """Fail-closed verifier for OpenAI 24h-cached immutable Structured Outputs SEC responses."""
     from evals.prompt_cache_bank import (
         OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
         OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
         SealedHoldoutViolationError,
+        _find_recognized_date_in_text,
+        assert_no_sealed_holdout_evidence,
         parse_pit_filing_date,
         verify_immutable_response_format,
     )
@@ -880,9 +884,56 @@ def verify_openai_sec_catalyst_structured_output(
                 f"PIT anonymization leak in structured output: raw date {forbidden_raw_date!r} "
                 "found"
             )
+        if parsed_forbidden is not None:
+            target_dates = frozenset({parsed_forbidden})
+            for text_field in (issuer_alias, *quotes, rationale):
+                matched_tok = _find_recognized_date_in_text(text_field, target_dates)
+                if matched_tok is not None:
+                    raise SealedHoldoutViolationError(
+                        f"PIT anonymization leak in structured output: raw date "
+                        f"{forbidden_raw_date!r} found ({matched_tok!r})"
+                    )
+
+    # Apply PIT/holdout seal across all parsed model-emitted text fields in the caller's mode.
+    for field_context, field_value in (
+        ("structured_output.issuer_alias", issuer_alias),
+        *(
+            (f"structured_output.evidence_quotes[{quote_idx}]", quote)
+            for quote_idx, quote in enumerate(quotes)
+        ),
+        ("structured_output.rationale", rationale),
+    ):
+        try:
+            assert_no_sealed_holdout_evidence(
+                field_value,
+                allow_postwall_live=allow_postwall_live,
+                allow_policy_cutoff_mentions=False,
+                context=field_context,
+            )
+        except OverflowError as exc:
+            raise SealedHoldoutViolationError(
+                f"Date value out of range in {field_context}: {exc}"
+            ) from exc
+
+    source_bound = False
+    if validated_source_text is not None:
+        if not isinstance(validated_source_text, str) or not validated_source_text.strip():
+            raise SealedHoldoutViolationError(
+                "validated_source_text must be a non-empty string when provided"
+            )
+        normalized_source = " ".join(validated_source_text.split())
+        for quote_idx, quote in enumerate(quotes):
+            normalized_quote = " ".join(quote.split())
+            if not normalized_quote or normalized_quote not in normalized_source:
+                raise SealedHoldoutViolationError(
+                    f"Unattributed evidence_quotes[{quote_idx}] not found in "
+                    f"validated_source_text: {quote!r}"
+                )
+        source_bound = bool(quotes)
 
     return {
         **parsed,
         "schema_sha256": schema_sha256,
+        "source_bound": source_bound,
         "verified": True,
     }

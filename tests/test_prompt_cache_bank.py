@@ -4670,3 +4670,2608 @@ def test_r5_f1_rfc_fractional_post_cutoff_rejected(ts: str) -> None:
     text = f"Filing received at {ts}; observed OBS_CANARY in filing."
     with pytest.raises(SealedHoldoutViolationError):
         assert_no_sealed_holdout_evidence(text, allow_postwall_live=False)
+
+
+# ---------------------------------------------------------------------------
+# Round 6 (PR #248 closing review of 1a58c4c4) — P0 & P1 Regression Suite
+# ---------------------------------------------------------------------------
+
+_R6_TICKER = "ZZQTEST"
+_R6_FID = "r6_synthetic_filing"
+_R6_DAY_OCT01 = "2026-10-01"
+_R6_DAY_SEP30 = "2026-09-30"
+_R6_DAY_SEP01 = "2026-09-01"
+_R6_MARK = "OBS_R6_SYNTH_MARK"
+
+_R6_P1_FOURTEEN_OCT01_SPELLINGS: tuple[str, ...] = (
+    "10/1/2026",
+    "October 1, 2026",
+    "October 1 2026",
+    "October 01, 2026",
+    "Oct 1, 2026",
+    "Oct. 1, 2026",
+    "1 October 2026",
+    "01 October 2026",
+    "1 Oct 2026",
+    "1st October 2026",
+    "October 1st, 2026",
+    "october 1, 2026",
+    "OCTOBER 1, 2026",
+    "2026-10-1",
+)
+
+_R6_P1_Q05_OCT01_SPELLINGS: tuple[str, ...] = (
+    "01-Oct-2026",
+    "1-Oct-2026",
+    "10.01.2026",
+    "10.1.2026",
+    "10/1/26",
+    "10/01/26",
+)
+
+
+def _r6_iter_str_leaves(obj: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(obj, dict):
+        for val in obj.values():
+            out.extend(_r6_iter_str_leaves(val))
+    elif isinstance(obj, (list, tuple)):
+        for elem in obj:
+            out.extend(_r6_iter_str_leaves(elem))
+    elif isinstance(obj, str):
+        out.append(obj)
+    return out
+
+
+def _r6_decode_bundle_jsonl(bundle: Any) -> dict[str, list[dict[str, Any]]]:
+    decoded: dict[str, list[dict[str, Any]]] = {}
+    for provider in ("anthropic", "openai"):
+        raw_jsonl = getattr(bundle, f"{provider}_batch_jsonl")
+        rows = [json.loads(line) for line in raw_jsonl.splitlines()]
+        expected = list(getattr(bundle, f"{provider}_batch_requests"))
+        assert rows == expected, f"{provider} JSONL rows differ from request objects"
+        decoded[provider] = rows
+    return decoded
+
+
+def _r6_count_three_workloads(
+    text: str,
+    canary: str,
+    *,
+    day: str = _R6_DAY_SEP30,
+    token_check: str | None = None,
+) -> tuple[int, int, int]:
+    builders: list[Callable[[], Any]] = [
+        lambda: build_sec_dilution_catalyst_workload(
+            [
+                SecFilingDigest(
+                    filing_id=_R6_FID,
+                    ticker=_R6_TICKER,
+                    filing_date=day,
+                    form_type="8-K",
+                    excerpt_text=text,
+                )
+            ]
+        ),
+        lambda: build_cross_family_eval_dspy_workload(
+            [
+                CrossFamilyEvalItem(
+                    item_id="r6_synthetic_id",
+                    eval_framework="dspy_gepa",
+                    candidate_payload=text,
+                    reference_metrics="Synthetic metric.",
+                    observation_date=day,
+                )
+            ]
+        ),
+        lambda: build_multi_breakpoint_corpus_audit_workload(
+            adr_corpus_text=_STATIC_OPUS_HAIKU45_PREFIX,
+            session_dossier_text="Synthetic dossier.",
+            audit_questions=[("r6_synthetic_question", text)],
+            dossier_observation_date=day,
+        ),
+    ]
+    built = 0
+    carrying = 0
+    token_intact = 0
+    for builder in builders:
+        try:
+            bundle = builder()
+        except SealedHoldoutViolationError as exc:
+            assert type(exc) is SealedHoldoutViolationError
+            continue
+        decoded = _r6_decode_bundle_jsonl(bundle)
+        for rows in decoded.values():
+            built += 1
+            leaves = _r6_iter_str_leaves(rows)
+            if any(canary in s for s in leaves):
+                carrying += 1
+            if token_check is not None and any(token_check in s for s in leaves):
+                token_intact += 1
+    return built, carrying, token_intact
+
+
+def _r6_build_sec_adapter(
+    *,
+    form_type: str = "8-K",
+    rubric_line: str = "",
+    excerpt: str = "Synthetic neutral note.",
+    items: tuple[str, ...] = (),
+    filing_date: str = _R6_DAY_OCT01,
+    extra_rows: tuple[dict[str, Any], ...] = (),
+) -> Any:
+    from evals.prompt_cache_bank import _SEC_DILUTION_CATALYST_RUBRIC_V1
+
+    row: dict[str, Any] = {
+        "filing_id": _R6_FID,
+        "ticker": _R6_TICKER,
+        "form_type": form_type,
+        "filing_date": filing_date,
+        "excerpt_text": excerpt,
+        "items": list(items),
+    }
+    override = f"{_SEC_DILUTION_CATALYST_RUBRIC_V1}\n{rubric_line}" if rubric_line else None
+    return build_cached_sec_catalyst_rubric_batch([row, *extra_rows], rubric_override=override)
+
+
+def _r6_make_reply(
+    alias: str,
+    *,
+    filing_form: str = "8-K",
+    materiality_score: int = 71,
+    evidence_quotes: list[str] | None = None,
+    rationale: str = "Synthetic recorded response.",
+) -> str:
+    payload: dict[str, Any] = {
+        "issuer_alias": alias,
+        "filing_form": filing_form,
+        "catalyst_direction": "BULLISH",
+        "dilution_risk_level": "NONE",
+        "dilution_veto_triggered": False,
+        "materiality_score": materiality_score,
+        "confidence": 0.8,
+        "evidence_quotes": (
+            evidence_quotes if evidence_quotes is not None else ["Synthetic neutral note."]
+        ),
+        "rationale": rationale,
+    }
+    return json.dumps(payload)
+
+
+def _r6_openai_user_message(bundle: Any) -> str:
+    decoded = _r6_decode_bundle_jsonl(bundle)
+    return next(
+        s for s in _r6_iter_str_leaves(decoded["openai"]) if "DOC_REF:" in s and "EXCERPT:" in s
+    )
+
+
+_R6_P0_REPAIR_ROWS: tuple[tuple[str, str], ...] = (
+    ("G1_spaced_offset_minus0500", "Observed at 2026-10-01 19:30:00 -0500: {m}."),
+    ("G2_edgar_14digit_oct02", "<ACCEPTANCE-DATETIME>20261002093000 observed {m}."),
+    ("G3_spaced_offset_colon", "Observed at 2026-10-01 19:30:00 -05:00: {m}."),
+    ("G4_T_joined_spaced_offset", "Observed at 2026-10-01T19:30:00 -0500: {m}."),
+    ("G5_spaced_offset_2000", "Filing received at 2026-10-01 20:00:00 -0500; observed {m}."),
+    ("G6_spaced_CDT", "Observed at 2026-10-01 19:30:00 CDT: {m}."),
+    ("G7_spaced_PDT", "Filing received at 2026-10-01 18:30:00 PDT; observed {m}."),
+    ("G8_tab_CDT", "Filing received 2026-10-01 19:30:00\tCDT; observed {m}."),
+    ("G9_paren_CDT", "Filing received 2026-10-01 19:30:00 (CDT); observed {m}."),
+    ("G10_edgar_14digit_oct01_2030", "<ACCEPTANCE-DATETIME>20261001203000 observed {m}."),
+    ("G11_14digit_oct01_200001", "Observed at 20261001200001: {m}."),
+    ("G12_14digit_oct16_historical", "Observed at 20261016093000: {m}."),
+    ("G13_14digit_oct02_no_tag", "Accepted 20261002093000 and observed {m}."),
+    ("G14_compact_offset_glued_letter", "Filing received at 20261001T193000-0500x; observed {m}."),
+    ("G15_fraction_on_minutes", "Filing received at 2026-10-01T20:00.5-04:00; observed {m}."),
+    ("G16_mixed_ext_date_basic_time", "Filing received at 2026-10-01T210000-0400; observed {m}."),
+    ("G17_mixed_basic_date_ext_time", "Filing received at 20261001T21:00:00-04:00; observed {m}."),
+    ("G18_rfc_ET", "Filing received at Thu, 01 Oct 2026 21:00:00 ET; observed {m}."),
+    (
+        "G19_rfc_offset_glued_word",
+        "Filing received at Thu, 01 Oct 2026 21:00:00 -0400Received; observed {m}.",
+    ),
+    ("G20_rfc_12h_PM_EDT", "Filing received at Thu, 01 Oct 2026 9:01 PM EDT; observed {m}."),
+    ("G21_month_first_offset", "Filing received at Oct 1, 2026 21:00:00 -0400; observed {m}."),
+    (
+        "G22_prose_pm_eastern_time",
+        "The Board approved the offering on October 1, 2026 "
+        "at 9:15 p.m. Eastern Time; observed {m}.",
+    ),
+    ("G23_us_date_pm", "Filing received 10/1/2026 8:30 p.m.; observed {m}."),
+    ("G24_dmy_PM_CDT", "Filing received 1 October 2026 at 7:30 PM CDT; observed {m}."),
+    (
+        "G25_clock_first_nyc_time",
+        "The offer will expire at 8:30 p.m., New York City time, on October 1, 2026; observed {m}.",
+    ),
+    ("G26a_allcaps_at_830pm", "MEETING ON OCTOBER 1, 2026 AT 8:30 PM; observed {m}."),
+    (
+        "G26b_allcaps_at_offices",
+        "MEETING ON OCTOBER 1, 2026 AT 8:30 PM AT THE OFFICES; observed {m}.",
+    ),
+    (
+        "G26c_allcaps_company_offices",
+        "THE MEETING WAS HELD OCTOBER 1, 2026 AT 8:30 PM AT THE COMPANY'S OFFICES; observed {m}.",
+    ),
+    ("G27_comma_900pm_ET", "Filing received October 1, 2026, 9:00 p.m. ET; observed {m}."),
+    (
+        "G28_prose_PM_eastern_time",
+        "The Board approved the offering on October 1, 2026 at 9:15 PM Eastern Time; observed {m}.",
+    ),
+    (
+        "G29_prose_630PM_pacific_time",
+        "Filing received October 1, 2026 at 6:30 PM Pacific Time; observed {m}.",
+    ),
+    ("G30_nbsp_CDT", "Filing received 2026-10-01 19:30:00\u00a0CDT; observed {m}."),
+    ("G31_prose_730PM_CDT", "Filing received October 1, 2026 at 7:30 PM CDT; observed {m}."),
+    ("G32_prose_830pm_ET", "Trading halted October 1, 2026 at 8:30 p.m. ET; observed {m}."),
+    ("G33_prose_830PM_ET", "Trading halted October 1, 2026 at 8:30 PM ET; observed {m}."),
+    (
+        "G34_mixedcase_at_offices",
+        "The meeting was held October 1, 2026 at 8:30 PM at the company's offices; observed {m}.",
+    ),
+    ("G35_prose_bare_2115", "Filing received October 1, 2026 21:15; observed {m}."),
+    ("G36_rfc_compound_gmt_minus0400", "Observed at Thu, 01 Oct 2026 23:30:00 GMT-0400: {m}."),
+    ("G37_clock_first_2100", "Data ends 21:00 ET on 2026-10-01; observed {m}."),
+    ("G38_bracket_2100", "Evidence cutoff 2026-10-01 (<= 21:00 ET); observed {m}."),
+)
+
+
+@pytest.mark.parametrize(("label", "template"), _R6_P0_REPAIR_ROWS)
+def test_r6_p0_repair_three_workloads_sep30(label: str, template: str) -> None:
+    """R6 P0 reproducer (G1-G36): post-cutoff and 14-digit sealed/post-wall timestamps are
+    refused across all three workloads (0/6 built, 0/6 carrying observation)."""
+    canary = f"{_R6_MARK}_{label.upper()}"
+    text = template.format(m=canary)
+    built, carrying, _ = _r6_count_three_workloads(text, canary, day=_R6_DAY_SEP30)
+    assert built == 0 and carrying == 0, (
+        f"R6 P0 leak ({label}): built={built}/6, carrying={carrying}/6 for text={text!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "template"),
+    [
+        ("G1_oct01_day", "Observed at 2026-10-01 19:30:00 -0500: {m}."),
+        ("G2_oct01_day", "<ACCEPTANCE-DATETIME>20261002093000 observed {m}."),
+    ],
+)
+def test_r6_p0_repair_review_two_inputs_oct01_three_workloads(label: str, template: str) -> None:
+    """R6 P0 reproducer (G1, G2 on 1 Oct filing/observation day): review's two inputs are
+    refused across all three workloads (0/6 built, 0/6 carrying)."""
+    canary = f"{_R6_MARK}_{label.upper()}"
+    text = template.format(m=canary)
+    built, carrying, _ = _r6_count_three_workloads(text, canary, day=_R6_DAY_OCT01)
+    assert built == 0 and carrying == 0, (
+        f"R6 P0 oct01 leak ({label}): built={built}/6, carrying={carrying}/6"
+    )
+
+
+_R6_ALLOWED_SEC_FORMS_TUPLE: tuple[str, ...] = (
+    "8-K",
+    "10-Q",
+    "10-K",
+    "S-3",
+    "424B5",
+    "S-1",
+    "OTHER",
+)
+_R6_SEAL_MESSAGE_PARTS: tuple[str, ...] = (
+    "sealed",
+    "holdout",
+    "cutoff",
+    "historical fit scoring",
+    "unsupported",
+)
+
+
+def _r6_assert_seal_refusal(exc: BaseException) -> None:
+    assert type(exc) is SealedHoldoutViolationError
+    msg_lower = str(exc).lower()
+    assert any(part in msg_lower for part in _R6_SEAL_MESSAGE_PARTS), (
+        f"Unexpected seal refusal message: {exc!r}"
+    )
+
+
+@pytest.mark.parametrize(("label", "template"), _R6_P0_REPAIR_ROWS)
+def test_r6_p0_repair_direct_seal(label: str, template: str) -> None:
+    """R6 P0 reproducer (G1-G38): direct assert_no_sealed_holdout_evidence refuses every P0
+    repair row with SealedHoldoutViolationError."""
+    from evals.prompt_cache_bank import assert_no_sealed_holdout_evidence
+
+    text = template.format(m=_R6_MARK)
+    try:
+        assert_no_sealed_holdout_evidence(text, allow_postwall_live=False)
+    except SealedHoldoutViolationError as exc:
+        _r6_assert_seal_refusal(exc)
+    else:
+        raise AssertionError(
+            f"R6 P0 direct seal ({label}): admitted by assert_no_sealed_holdout_evidence: {text!r}"
+        )
+
+
+@pytest.mark.parametrize(
+    ("label", "filing_day", "excerpt"),
+    [
+        ("G1_sec_adapter", _R6_DAY_OCT01, f"Observed at 2026-10-01 19:30:00 -0500: {_R6_MARK}."),
+        (
+            "G2_sec_adapter",
+            _R6_DAY_SEP30,
+            f"<ACCEPTANCE-DATETIME>20261002093000 observed {_R6_MARK}.",
+        ),
+    ],
+)
+def test_r6_p0_repair_review_sec_adapter_path(label: str, filing_day: str, excerpt: str) -> None:
+    """R6 P0 reproducer (review SEC adapter path): G1 (1 Oct filing) and G2 (30 Sep filing) are
+    refused through build_cached_sec_catalyst_rubric_batch."""
+    try:
+        bundle = _r6_build_sec_adapter(filing_date=filing_day, excerpt=excerpt)
+    except SealedHoldoutViolationError as exc:
+        _r6_assert_seal_refusal(exc)
+    else:
+        decoded = _r6_decode_bundle_jsonl(bundle)
+        carrying = sum(
+            1 for rows in decoded.values() if any(_R6_MARK in s for s in _r6_iter_str_leaves(rows))
+        )
+        raise AssertionError(
+            f"R6 P0 SEC adapter ({label}): returned pit_mode={bundle.pit_mode}, "
+            f"observation in {carrying}/2 decoded bodies"
+        )
+
+
+@pytest.mark.parametrize(
+    ("label", "text", "intact_token"),
+    [
+        ("K1_spaced_offset_1830", f"Observed at 2026-10-01 18:30:00 -0500: {_R6_MARK}.", None),
+        (
+            "K2_spaced_offset_1900_exact",
+            f"Observed at 2026-10-01 19:00:00 -0500: {_R6_MARK}.",
+            None,
+        ),
+        ("K3a_joined_1830", f"Observed at 2026-10-01T18:30:00-05:00: {_R6_MARK}.", None),
+        ("K3b_joined_1900", f"Observed at 2026-10-01T19:00:00-05:00: {_R6_MARK}.", None),
+        ("K3c_joined_2330Z", f"Observed at 2026-10-01T23:30:00Z: {_R6_MARK}.", None),
+        ("K4a_naive_1615", f"Observed at 2026-10-01T16:15:00: {_R6_MARK}.", None),
+        ("K4b_naive_2000", f"Observed at 2026-10-01T20:00:00: {_R6_MARK}.", None),
+        ("K4c_compact_1615", f"Observed at 20261001T161500: {_R6_MARK}.", None),
+        ("K4d_compact_2000", f"Observed at 20261001T200000: {_R6_MARK}.", None),
+        ("K5a_rfc_1930_EDT", f"Observed at Thu, 01 Oct 2026 19:30:00 EDT: {_R6_MARK}.", None),
+        (
+            "K5b_rfc_2100_minus0000",
+            f"Observed at Thu, 01 Oct 2026 21:00:00 -0000: {_R6_MARK}.",
+            None,
+        ),
+        (
+            "K5c_rfc_2000_frac000",
+            f"Observed at Thu, 01 Oct 2026 20:00:00.000 -0400: {_R6_MARK}.",
+            None,
+        ),
+        ("K6_14digit_sep29", f"<ACCEPTANCE-DATETIME>20260929161500 observed {_R6_MARK}.", None),
+        ("K7_calendar_rule_oct01", f"Announced on October 1, 2026; observed {_R6_MARK}.", None),
+        (
+            "K8_ratio_1_75_oct01",
+            "Effective October 1, 2026, 1:75 reverse stock split "
+            f"of common stock; observed {_R6_MARK}.",
+            "1:75 reverse stock split",
+        ),
+        ("K9a_sep30_spaced_offset", f"Observed at 2026-09-30 19:30:00 -0500: {_R6_MARK}.", None),
+        ("K9b_sep30_2330_offset", f"Observed at 2026-09-30 23:30:00 -0500: {_R6_MARK}.", None),
+        ("K9c_sep30_CDT", f"Observed at 2026-09-30 19:30:00 CDT: {_R6_MARK}.", None),
+        (
+            "K9d_sep30_prose_eastern",
+            "The Board approved on September 30, 2026 "
+            f"at 9:15 p.m. Eastern Time; observed {_R6_MARK}.",
+            None,
+        ),
+        (
+            "K9e_sep30_comma_ET",
+            f"Filing received September 30, 2026, 9:00 p.m. ET; observed {_R6_MARK}.",
+            None,
+        ),
+        (
+            "K9f_sep30_ratio_1_75",
+            "Effective September 30, 2026, 1:75 reverse stock split "
+            f"of common stock; observed {_R6_MARK}.",
+            "1:75 reverse stock split",
+        ),
+        ("K10_no_date", f"Synthetic neutral note; observed {_R6_MARK}.", None),
+        ("K12_14digit_not_date", f"Reference 20261341256199 observed {_R6_MARK}.", None),
+        (
+            "K13a_14digit_oct01_1615",
+            f"<ACCEPTANCE-DATETIME>20261001161500 observed {_R6_MARK}.",
+            None,
+        ),
+        ("K13b_14digit_oct01_2000", f"Accepted 20261001200000 observed {_R6_MARK}.", None),
+        ("K14a_16digit_run", f"Reference 2026100209300011 and observed {_R6_MARK}.", None),
+        ("K14b_15digit_run", f"Reference 202610020930001 and observed {_R6_MARK}.", None),
+        ("K16a_minus12_bps", f"Markout at 2026-10-01 16:00:00 -12 bps; observed {_R6_MARK}.", None),
+        (
+            "K16b_minus12_50_points",
+            f"Markout at 2026-10-01 16:00:00 -12.50 points; observed {_R6_MARK}.",
+            None,
+        ),
+        (
+            "K16c_plus5_ticks",
+            f"Markout at 2026-10-01 16:00:00 +5 ticks; observed {_R6_MARK}.",
+            None,
+        ),
+        ("K18a_house_2000_ET", f"Observed at 2026-10-01 20:00 ET: {_R6_MARK}.", None),
+        ("K18b_house_200000_ET", f"Observed at 2026-10-01 20:00:00 ET: {_R6_MARK}.", None),
+        (
+            "K18c_house_america_ny",
+            f"Observed at 2026-10-01 20:00:00 America/New_York: {_R6_MARK}.",
+            None,
+        ),
+        ("K18d_house_iso_minus0400", f"Observed at 2026-10-01 20:00:00-04:00: {_R6_MARK}.", None),
+        ("K18e_house_prose_2000_ET", f"Observed at October 1, 2026 20:00 ET: {_R6_MARK}.", None),
+        ("K20a_prose_830am_ET", f"Observed at October 1, 2026 at 8:30 a.m. ET: {_R6_MARK}.", None),
+        ("K20b_prose_405pm_ET", f"Observed at October 1, 2026 at 4:05 p.m. ET: {_R6_MARK}.", None),
+        ("K20c_prose_759pm_ET", f"Observed at October 1, 2026 at 7:59 p.m. ET: {_R6_MARK}.", None),
+        ("K20d_prose_800pm_ET", f"Observed at October 1, 2026 at 8:00 p.m. ET: {_R6_MARK}.", None),
+        ("K20e_prose_405PM_nozone", f"Observed at October 1, 2026 at 4:05 PM: {_R6_MARK}.", None),
+        ("K20f_us_830am", f"Observed at 10/1/2026 8:30 a.m.: {_R6_MARK}.", None),
+        ("K21a_prose_0915", f"Observed at October 1, 2026 09:15: {_R6_MARK}.", None),
+        ("K21b_prose_2000", f"Observed at October 1, 2026 20:00: {_R6_MARK}.", None),
+        ("K21c_iso_1959_ET", f"Observed at 2026-10-01 19:59 ET: {_R6_MARK}.", None),
+        (
+            "K22a_ratio_50_50",
+            "On October 1, 2026, 50:50 joint venture interests "
+            f"were contributed; observed {_R6_MARK}.",
+            "50:50 joint venture",
+        ),
+        (
+            "K22b_ratio_70_30",
+            f"Effective 1 October 2026, 70:30 allocation of proceeds; observed {_R6_MARK}.",
+            "70:30 allocation",
+        ),
+        (
+            "K22c_ratio_1_10",
+            "Effective October 1, 2026, 1:10 reverse stock split "
+            f"of common stock; observed {_R6_MARK}.",
+            "1:10 reverse stock split",
+        ),
+        (
+            "K22d_ratio_1_20",
+            "Effective October 1, 2026, 1:20 reverse stock split "
+            f"of common stock; observed {_R6_MARK}.",
+            "1:20 reverse stock split",
+        ),
+        (
+            "K23a_item_5_02",
+            f"On October 1, 2026, under Item 5.02 the director resigned; observed {_R6_MARK}.",
+            "Item 5.02",
+        ),
+        (
+            "K23b_price_8_30",
+            f"On October 1, 2026 the shares closed at 8.30 per share; observed {_R6_MARK}.",
+            "8.30 per share",
+        ),
+        (
+            "K23c_1_for_20",
+            "On October 1, 2026 the board approved a 1-for-20 reverse "
+            f"stock split; observed {_R6_MARK}.",
+            "1-for-20 reverse stock split",
+        ),
+        (
+            "K23d_plus1000_shares",
+            f"Lot of 2026-10-01 09:30 +1000 shares; observed {_R6_MARK}.",
+            "+1000 shares",
+        ),
+        (
+            "K23e_minus500_shares",
+            f"Lot of 2026-10-01 19:30:00 -500 shares; observed {_R6_MARK}.",
+            "-500 shares",
+        ),
+        ("K24a_q05_28sep", f"Announced on 28-Sep-2026; observed {_R6_MARK}.", None),
+        ("K24b_q05_0928", f"Announced on 09.28.2026; observed {_R6_MARK}.", None),
+        ("K24c_q05_92826", f"Announced on 9/28/26; observed {_R6_MARK}.", None),
+        ("K24d_q05_01oct", f"Announced on 01-Oct-2026; observed {_R6_MARK}.", None),
+        ("K24e_q05_1001", f"Announced on 10.01.2026; observed {_R6_MARK}.", None),
+        ("K24f_q05_10126", f"Announced on 10/1/26; observed {_R6_MARK}.", None),
+        ("K24g_lookalike_1345", f"Announced on 13.45.2026; observed {_R6_MARK}.", None),
+        ("K24h_lookalike_version", f"Announced on 10.05.2026.1; observed {_R6_MARK}.", None),
+        ("K24i_lookalike_fraction", f"Announced on 10/5/26ths; observed {_R6_MARK}.", None),
+        ("K25a_iso_1830_CDT", f"Observed at 2026-10-01 18:30:00 CDT: {_R6_MARK}.", None),
+        ("K25b_iso_1930_EDT", f"Observed at 2026-10-01 19:30:00 EDT: {_R6_MARK}.", None),
+        ("K26_dmy_730AM_CDT", f"Observed at 1 October 2026 at 7:30 AM CDT: {_R6_MARK}.", None),
+        (
+            "K27_prose_915am_eastern",
+            f"Observed at October 1, 2026 at 9:15 a.m. Eastern Time: {_R6_MARK}.",
+            None,
+        ),
+        ("K28_rfc_0900_ET", f"Observed at Thu, 01 Oct 2026 09:00:00 ET: {_R6_MARK}.", None),
+        ("K29a_month_first_0900", f"Observed at Oct 1, 2026 09:00:00 -0400: {_R6_MARK}.", None),
+        ("K29b_rfc_901AM_EDT", f"Observed at Thu, 01 Oct 2026 9:01 AM EDT: {_R6_MARK}.", None),
+        ("K30a_spaced_colon_1830", f"Observed at 2026-10-01 18:30:00 -05:00: {_R6_MARK}.", None),
+        ("K30b_spaced_colon_1900", f"Observed at 2026-10-01 19:00:00 -05:00: {_R6_MARK}.", None),
+        ("K30c_T_spaced_1830", f"Observed at 2026-10-01T18:30:00 -0500: {_R6_MARK}.", None),
+        ("K31a_comma_900am_ET", f"Observed at October 1, 2026, 9:00 a.m. ET: {_R6_MARK}.", None),
+        ("K31b_comma_405pm_ET", f"Observed at October 1, 2026, 4:05 p.m. ET: {_R6_MARK}.", None),
+        ("K31c_comma_800pm_ET", f"Observed at October 1, 2026, 8:00 p.m. ET: {_R6_MARK}.", None),
+        ("K32a_clock_first_2000", f"Data ends 20:00 ET on 2026-10-01; observed {_R6_MARK}.", None),
+        (
+            "K32b_bracket_2000",
+            f"Evidence cutoff 2026-10-01 (<= 20:00 ET); observed {_R6_MARK}.",
+            None,
+        ),
+        (
+            "K33a_clock_bound_sep28",
+            "The notice was sent at 9:00 p.m. on September 28, 2026. "
+            f"On October 1, 2026 the company announced the buyback; observed {_R6_MARK}.",
+            None,
+        ),
+        (
+            "K33b_clock_bound_sep30",
+            "On October 1, 2026 the board approved the buyback. "
+            f"The September 30, 2026 session closed at 4:00 p.m.; observed {_R6_MARK}.",
+            None,
+        ),
+        (
+            "K34_rfc_1930_gmt_minus0400",
+            f"Received Thu, 01 Oct 2026 19:30:00 GMT-0400; observed {_R6_MARK}.",
+            None,
+        ),
+        (
+            "K35_prose_630AM_pacific",
+            f"Filed October 1, 2026 at 6:30 AM Pacific Time; observed {_R6_MARK}.",
+            None,
+        ),
+    ],
+)
+def test_r6_p0_admitted_three_workloads_control(
+    label: str,
+    text: str,
+    intact_token: str | None,
+) -> None:
+    """R6 P0 control (K1-K10, K12-K14, K16, K18, K20-K35): admitted pre-cutoff, exact-cutoff,
+    calendar-rule, ratio, and ordinary-text controls stay 6/6 with tokens intact."""
+    built, carrying, intact = _r6_count_three_workloads(
+        text, _R6_MARK, day=_R6_DAY_SEP30, token_check=intact_token
+    )
+    assert built == 6 and carrying == 6, (
+        f"R6 P0 admit control ({label}): expected 6/6, got built={built}/6, carrying={carrying}/6"
+    )
+    if intact_token is not None:
+        assert intact == 6, (
+            f"R6 P0 intact token ({label}): expected {intact_token!r} in 6/6 bodies, got {intact}/6"
+        )
+
+
+@pytest.mark.parametrize(
+    ("label", "text"),
+    [
+        ("K11a_joined_after_cutoff", f"Observed at 2026-10-01T19:30:00-05:00: {_R6_MARK}."),
+        ("K11b_compact_T_oct02", f"<ACCEPTANCE-DATETIME>20261002T093000 observed {_R6_MARK}."),
+        ("K11c_utc_oct02_0030", f"Observed at 2026-10-02T00:30:00Z: {_R6_MARK}."),
+        ("K11d_naive_2030", f"Observed at 2026-10-01T20:30:00: {_R6_MARK}."),
+        (
+            "K11e_2030_AT_CLOSE",
+            f"Filing received 2026-10-01 20:30 AT THE CLOSE; observed {_R6_MARK}.",
+        ),
+        (
+            "K11f_oct02_plus1000_shares",
+            f"Filing received at 2026-10-02 09:30 +1000 shares; observed {_R6_MARK}.",
+        ),
+        ("K15_oct02_spaced_utc", f"Observed at 2026-10-02 00:00:00 +0000: {_R6_MARK}."),
+        ("K19a_2001_ET", f"Observed at 2026-10-01 20:01 ET: {_R6_MARK}."),
+        (
+            "K19b_200001_america_ny",
+            f"Observed at 2026-10-01 20:00:01 America/New_York: {_R6_MARK}.",
+        ),
+    ],
+)
+def test_r6_p0_refused_three_workloads_control(label: str, text: str) -> None:
+    """R6 P0 control (K11, K15, K19): already-refused rows remain 0/6 across all three workloads."""
+    built, carrying, _ = _r6_count_three_workloads(text, _R6_MARK, day=_R6_DAY_SEP30)
+    assert built == 0 and carrying == 0, (
+        f"R6 P0 refuse control ({label}): expected 0/6, got built={built}/6, carrying={carrying}/6"
+    )
+
+
+def test_r6_p0_postwall_14digit_live_flag_control() -> None:
+    """R6 P0 control (K17): post-wall 14-digit stamp is admitted when allow_postwall_live=True."""
+    from evals.prompt_cache_bank import assert_no_sealed_holdout_evidence
+
+    assert_no_sealed_holdout_evidence(
+        f"Observed at 20261016093000: {_R6_MARK}.",
+        allow_postwall_live=True,
+    )
+
+
+def test_r6_p0_request_to_verified_reply_control() -> None:
+    """R6 P0 control (K1 end-to-end): pre-cutoff review-form timestamp builds FIT_ANONYMIZED
+    without raw ticker or filing ID, preserves the observation in both decoded bodies, and
+    verifies True when the emitted OpenAI line is quoted."""
+    excerpt = f"Observed at 2026-10-01 18:30:00 -0500: {_R6_MARK}."
+    bundle = _r6_build_sec_adapter(filing_date=_R6_DAY_SEP30, excerpt=excerpt)
+    assert bundle.pit_mode == "FIT_ANONYMIZED"
+    decoded = _r6_decode_bundle_jsonl(bundle)
+    for provider, rows in decoded.items():
+        leaves = _r6_iter_str_leaves(rows)
+        assert not any(_R6_TICKER in s or _R6_FID in s for s in leaves), (
+            f"Raw ticker or filing_id leaked in {provider} body"
+        )
+        assert any(_R6_MARK in s for s in leaves), f"Observation missing from {provider} body"
+    oai_lines = [line for s in _r6_iter_str_leaves(decoded["openai"]) for line in s.splitlines()]
+    quoted_line = next(line for line in oai_lines if _R6_MARK in line)
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    reply = _r6_make_reply(alias, evidence_quotes=[quoted_line])
+    verified = verify_openai_sec_catalyst_structured_output(
+        reply,
+        expected_issuer_alias=alias,
+        forbidden_raw_ticker=_R6_TICKER,
+        forbidden_raw_date=_R6_DAY_SEP30,
+        expected_schema_sha256=bundle.openai_schema_sha256,
+    )
+    assert verified["verified"] is True
+
+
+# --- P1 Form Domain ---
+
+
+@pytest.mark.parametrize(
+    ("label", "form_type", "extra_rows"),
+    [
+        ("D1_review_unpadded", "8-K 10/1/2026", ()),
+        ("D2a_month_name", "8-K October 1, 2026", ()),
+        ("D2b_dmy", "8-K 1 October 2026", ()),
+        ("D2c_abbrev", "8-K Oct 1, 2026", ()),
+        ("D2d_hyphen_dmy", "8-K 01-Oct-2026", ()),
+        ("D2e_dot_us", "8-K 10.01.2026", ()),
+        ("D2f_short_year", "8-K 10/1/26", ()),
+        ("D2g_dash_us", "8-K 10-1-2026", ()),
+        ("D2h_other_early_date", "8-K 9/15/2026", ()),
+        (
+            "D6_batch_other_filing_date",
+            "8-K 9/30/2026",
+            (
+                {
+                    "filing_id": "r6_synthetic_filing_b",
+                    "ticker": "ZZQOTHER",
+                    "form_type": "8-K",
+                    "filing_date": _R6_DAY_SEP30,
+                    "excerpt_text": "Synthetic neutral note.",
+                    "items": [],
+                },
+            ),
+        ),
+        ("D8_8KA", "8-K/A", ()),
+        ("D9_S3A", "S-3/A", ()),
+        ("D10_424B3", "424B3", ()),
+        ("D11_6K", "6-K", ()),
+        ("D12_DEF14A", "DEF 14A", ()),
+        ("D13_SC13D", "SC 13D", ()),
+        ("D14_NOT_A_FORM", "NOT A FORM", ()),
+    ],
+)
+def test_r6_p1_form_type_adapter_rejected(
+    label: str,
+    form_type: str,
+    extra_rows: tuple[dict[str, Any], ...],
+) -> None:
+    """R6 P1 reproducer (D1, D2, D6, D8-D14): unsupported form_type is refused by the SEC adapter
+    with ValueError naming the rejected value and allowed forms."""
+    try:
+        bundle = _r6_build_sec_adapter(
+            form_type=form_type, filing_date=_R6_DAY_OCT01, extra_rows=extra_rows
+        )
+    except ValueError as exc:
+        assert type(exc) is ValueError
+        msg = str(exc)
+        assert form_type.strip().upper() in msg.upper()
+        for allowed in _R6_ALLOWED_SEC_FORMS_TUPLE:
+            assert allowed in msg, f"Missing allowed form {allowed!r} in error {msg!r}"
+    else:
+        decoded = _r6_decode_bundle_jsonl(bundle)
+        form_lines = sorted(
+            {
+                line
+                for s in _r6_iter_str_leaves(decoded["openai"])
+                for line in s.splitlines()
+                if line.startswith("FORM_TYPE:")
+            }
+        )
+        raise AssertionError(
+            f"R6 P1 form_type adapter ({label}): returned pit_mode={bundle.pit_mode}, "
+            f"form_lines={form_lines}"
+        )
+
+
+@pytest.mark.parametrize("form_type", ["8-K 10/1/2026", "8-K/A"])
+def test_r6_p1_form_type_bank_digest_rejected(form_type: str) -> None:
+    """R6 P1 reproducer (D1, D8 via bank SecFilingDigest): unsupported form_type is refused
+    directly by build_sec_dilution_catalyst_workload with ValueError."""
+    digest = SecFilingDigest(
+        filing_id=_R6_FID,
+        ticker=_R6_TICKER,
+        form_type=form_type,
+        filing_date=_R6_DAY_OCT01,
+        excerpt_text="Synthetic neutral note.",
+    )
+    try:
+        bundle = build_sec_dilution_catalyst_workload([digest])
+    except ValueError as exc:
+        assert type(exc) is ValueError
+        msg = str(exc)
+        assert form_type.strip().upper() in msg.upper()
+        for allowed in _R6_ALLOWED_SEC_FORMS_TUPLE:
+            assert allowed in msg, f"Missing allowed form {allowed!r} in error {msg!r}"
+    else:
+        decoded = _r6_decode_bundle_jsonl(bundle)
+        form_lines = sorted(
+            {
+                line
+                for s in _r6_iter_str_leaves(decoded["openai"])
+                for line in s.splitlines()
+                if line.startswith("FORM_TYPE:")
+            }
+        )
+        raise AssertionError(
+            f"R6 P1 form_type bank ({form_type!r}): returned pit_mode={bundle.pit_mode}, "
+            f"form_lines={form_lines}"
+        )
+
+
+@pytest.mark.parametrize(
+    ("raw_form", "expected_form"),
+    [
+        ("8-K", "8-K"),
+        ("10-Q", "10-Q"),
+        ("10-K", "10-K"),
+        ("S-3", "S-3"),
+        ("424B5", "424B5"),
+        ("S-1", "S-1"),
+        ("OTHER", "OTHER"),
+        ("8-k", "8-K"),
+        (" 8-K ", "8-K"),
+    ],
+)
+def test_r6_p1_form_type_admitted_control(raw_form: str, expected_form: str) -> None:
+    """R6 P1 control (D4, D5): allowed SEC forms (trimmed/upper-cased) build cleanly via both
+    adapter and direct bank builder with exact FORM_TYPE line in both providers."""
+    for bundle in (
+        _r6_build_sec_adapter(form_type=raw_form, filing_date=_R6_DAY_OCT01),
+        build_sec_dilution_catalyst_workload(
+            [
+                SecFilingDigest(
+                    filing_id=_R6_FID,
+                    ticker=_R6_TICKER,
+                    form_type=raw_form,
+                    filing_date=_R6_DAY_OCT01,
+                    excerpt_text="Synthetic neutral note.",
+                )
+            ]
+        ),
+    ):
+        assert bundle.pit_mode == "FIT_ANONYMIZED"
+        decoded = _r6_decode_bundle_jsonl(bundle)
+        for provider, rows in decoded.items():
+            form_lines = [
+                line
+                for s in _r6_iter_str_leaves(rows)
+                for line in s.splitlines()
+                if line.startswith("FORM_TYPE:")
+            ]
+            assert form_lines == [f"FORM_TYPE: {expected_form}"], (
+                f"{provider} FORM_TYPE lines mismatch: {form_lines!r}"
+            )
+
+
+@pytest.mark.parametrize("bad_form", ["8-K 10/01/2026", "8-K 2026-10-01", f"8-K {_R6_TICKER}"])
+def test_r6_p1_form_type_existing_refused_control(bad_form: str) -> None:
+    """R6 P1 control (D3): padded/ISO/ticker form_type values remain refused with ValueError."""
+    with pytest.raises(ValueError):
+        _r6_build_sec_adapter(form_type=bad_form, filing_date=_R6_DAY_OCT01)
+
+
+@pytest.mark.parametrize("blank_form", ["", "   "])
+def test_r6_p1_form_type_blank_refused_control(blank_form: str) -> None:
+    """R6 P1 control (D7): blank form_type keeps ValueError with 'must be a non-empty string'."""
+    with pytest.raises(ValueError, match="must be a non-empty string") as exc_adapter:
+        _r6_build_sec_adapter(form_type=blank_form, filing_date=_R6_DAY_OCT01)
+    assert type(exc_adapter.value) is ValueError
+    with pytest.raises(ValueError, match="must be a non-empty string") as exc_bank:
+        build_sec_dilution_catalyst_workload(
+            [
+                SecFilingDigest(
+                    filing_id=_R6_FID,
+                    ticker=_R6_TICKER,
+                    form_type=blank_form,
+                    filing_date=_R6_DAY_OCT01,
+                    excerpt_text="Synthetic neutral note.",
+                )
+            ]
+        )
+    assert type(exc_bank.value) is ValueError
+
+
+# --- P1 Rubric, Excerpt, Items ---
+
+
+@pytest.mark.parametrize(
+    ("label", "filing_day", "spelling", "extra_rows"),
+    [
+        *(
+            (f"B1_B2_{idx}", _R6_DAY_OCT01, sp, ())
+            for idx, sp in enumerate(_R6_P1_FOURTEEN_OCT01_SPELLINGS)
+        ),
+        (
+            "B4_batch_second_filing_date",
+            _R6_DAY_OCT01,
+            "September 30, 2026",
+            (
+                {
+                    "filing_id": "r6_synthetic_filing_b",
+                    "ticker": "ZZQOTHER",
+                    "form_type": "8-K",
+                    "filing_date": _R6_DAY_SEP30,
+                    "excerpt_text": "Synthetic neutral note.",
+                    "items": [],
+                },
+            ),
+        ),
+        ("B8a_sep01_1_september", _R6_DAY_SEP01, "1 September 2026", ()),
+        ("B8b_sep01_sept_dot", _R6_DAY_SEP01, "Sept. 1, 2026", ()),
+        *(
+            (f"Q1_{idx}", _R6_DAY_OCT01, sp, ())
+            for idx, sp in enumerate(_R6_P1_Q05_OCT01_SPELLINGS)
+        ),
+        ("Q6a_sep01_1_sep", _R6_DAY_SEP01, "1-Sep-2026", ()),
+        ("Q6b_sep01_01_sep", _R6_DAY_SEP01, "01-Sep-2026", ()),
+        ("Q6c_sep01_9_1_26", _R6_DAY_SEP01, "9/1/26", ()),
+        ("Q6d_sep01_09_01_2026", _R6_DAY_SEP01, "09.01.2026", ()),
+    ],
+)
+def test_r6_p1_rubric_fit_date_rejected(
+    label: str,
+    filing_day: str,
+    spelling: str,
+    extra_rows: tuple[dict[str, Any], ...],
+) -> None:
+    """R6 P1 reproducer (B1, B2, B4, B8, Q1, Q6): a FIT filing date in any recognized or q05
+    spelling in rubric_override is refused (or absent from both decoded bodies)."""
+    rubric_line = f"Calibration cohort {spelling}."
+    try:
+        bundle = _r6_build_sec_adapter(
+            filing_date=filing_day, rubric_line=rubric_line, extra_rows=extra_rows
+        )
+    except SealedHoldoutViolationError as exc:
+        assert type(exc) is SealedHoldoutViolationError
+        assert "raw filing date" in str(exc).lower()
+    else:
+        assert bundle.pit_mode == "FIT_ANONYMIZED"
+        decoded = _r6_decode_bundle_jsonl(bundle)
+        year_redacted = spelling.replace("2026", "[YEAR_REDACTED]")
+        hits = sum(
+            1
+            for rows in decoded.values()
+            if any(
+                spelling.casefold() in s.casefold() or year_redacted.casefold() in s.casefold()
+                for s in _r6_iter_str_leaves(rows)
+            )
+        )
+        assert hits == 0, (
+            f"R6 P1 rubric leak ({label}, spelling={spelling!r}): returned "
+            f"pit_mode={bundle.pit_mode}, present in {hits}/2 decoded bodies"
+        )
+
+
+@pytest.mark.parametrize(
+    ("label", "field", "spelling"),
+    [
+        ("Q2a_excerpt_10_1_26", "excerpt", "10/1/26"),
+        ("Q2b_excerpt_10_01_26", "excerpt", "10/01/26"),
+        ("Q2c_items_10_1_26", "items", "10/1/26"),
+        ("Q2d_items_10_01_26", "items", "10/01/26"),
+        ("Q3a_excerpt_01_Oct_2026", "excerpt", "01-Oct-2026"),
+        ("Q3b_excerpt_1_Oct_2026", "excerpt", "1-Oct-2026"),
+        ("Q3c_excerpt_10_01_2026", "excerpt", "10.01.2026"),
+        ("Q3d_excerpt_10_1_2026", "excerpt", "10.1.2026"),
+    ],
+)
+def test_r6_p1_excerpt_and_items_q05_spellings(label: str, field: str, spelling: str) -> None:
+    """R6 P1 reproducer (Q2, Q3): q05 spellings of the FIT filing date in excerpt or items do not
+    survive (neither verbatim nor with year replaced by [YEAR_REDACTED]) in either decoded body."""
+    kw: dict[str, Any] = {"filing_date": _R6_DAY_OCT01}
+    if field == "excerpt":
+        kw["excerpt"] = f"R6LINE filed on {spelling} by the issuer. R6END"
+    else:
+        kw["items"] = (f"Item dated {spelling}",)
+    try:
+        bundle = _r6_build_sec_adapter(**kw)
+    except SealedHoldoutViolationError as exc:
+        assert type(exc) is SealedHoldoutViolationError
+        assert "raw filing date" in str(exc).lower()
+    else:
+        assert bundle.pit_mode == "FIT_ANONYMIZED"
+        decoded = _r6_decode_bundle_jsonl(bundle)
+        year_redacted = spelling.replace("2026", "[YEAR_REDACTED]")
+        leaks: list[str] = []
+        for provider, rows in decoded.items():
+            for s in _r6_iter_str_leaves(rows):
+                if spelling.casefold() in s.casefold() or year_redacted.casefold() in s.casefold():
+                    leaks.append(provider)
+                    break
+        assert not leaks, (
+            f"R6 P1 {field} q05 leak ({label}, spelling={spelling!r}): "
+            f"survived (or year-redacted) in {leaks}"
+        )
+
+
+@pytest.mark.parametrize(
+    ("label", "filing_day", "rubric_line"),
+    [
+        ("B5a_no_override", _R6_DAY_OCT01, ""),
+        ("B5b_no_date", _R6_DAY_OCT01, "Calibration cohort alpha."),
+        ("B5c_fiscal_2026", _R6_DAY_OCT01, "Calibration cohort fiscal 2026."),
+        ("B5d_other_early_sep15", _R6_DAY_OCT01, "Calibration cohort September 15, 2026."),
+        ("B7a_sep01_21_sep", _R6_DAY_SEP01, "Calibration cohort 21 September 2026."),
+        ("B7b_sep01_9_11", _R6_DAY_SEP01, "Calibration cohort 9/11/2026."),
+        ("B7c_sep01_2026_9_15", _R6_DAY_SEP01, "Calibration cohort 2026-9-15."),
+        ("B7d_sep01_sep_11", _R6_DAY_SEP01, "Calibration cohort September 11, 2026."),
+        ("Q5a_oct01_15_sep", _R6_DAY_OCT01, "Calibration cohort 15-Sep-2026."),
+        ("Q5b_oct01_09_15", _R6_DAY_OCT01, "Calibration cohort 09.15.2026."),
+        ("Q5c_oct01_9_15_26", _R6_DAY_OCT01, "Calibration cohort 9/15/26."),
+        ("Q5d_sep01_21_sep", _R6_DAY_SEP01, "Calibration cohort 21-Sep-2026."),
+        ("Q5e_sep01_11_sep", _R6_DAY_SEP01, "Calibration cohort 11-Sep-2026."),
+        ("Q5f_sep01_9_11_26", _R6_DAY_SEP01, "Calibration cohort 9/11/26."),
+        ("Q5g_sep01_9_21_26", _R6_DAY_SEP01, "Calibration cohort 9/21/26."),
+        ("Q5h_sep01_09_11_2026", _R6_DAY_SEP01, "Calibration cohort 09.11.2026."),
+        ("Q5i_sep01_09_21_2026", _R6_DAY_SEP01, "Calibration cohort 09.21.2026."),
+    ],
+)
+def test_r6_p1_rubric_admitted_control(label: str, filing_day: str, rubric_line: str) -> None:
+    """R6 P1 control (B5, B7, Q5 rubric): rubrics with no date, year only, or another early
+    whole date stay admitted in FIT_ANONYMIZED mode."""
+    bundle = _r6_build_sec_adapter(filing_date=filing_day, rubric_line=rubric_line)
+    assert bundle.pit_mode == "FIT_ANONYMIZED"
+    decoded = _r6_decode_bundle_jsonl(bundle)
+    if rubric_line:
+        for provider, rows in decoded.items():
+            assert any(rubric_line in s for s in _r6_iter_str_leaves(rows)), (
+                f"Control {label}: rubric line missing in {provider}"
+            )
+
+
+@pytest.mark.parametrize(
+    ("label", "rubric_line"),
+    [
+        ("B3_iso", "Calibration cohort 2026-10-01."),
+        ("B3_compact", "Calibration cohort 20261001."),
+        ("B3_slash_ymd", "Calibration cohort 2026/10/01."),
+        ("B3_underscore", "Calibration cohort 2026_10_01."),
+        ("B3_padded_us", "Calibration cohort 10/01/2026."),
+        ("B6_sealed_month", "Calibration cohort October 2, 2026."),
+        ("B6_sealed_us", "Calibration cohort 10/2/2026."),
+    ],
+)
+def test_r6_p1_rubric_refused_control(label: str, rubric_line: str) -> None:
+    """R6 P1 control (B3, B6): five literal FIT spellings and sealed dates in rubric_override
+    remain refused with SealedHoldoutViolationError."""
+    with pytest.raises(SealedHoldoutViolationError) as exc_info:
+        _r6_build_sec_adapter(filing_date=_R6_DAY_OCT01, rubric_line=rubric_line)
+    assert type(exc_info.value) is SealedHoldoutViolationError
+
+
+# --- P1 Recorded Reply: Filing Date ---
+
+
+_R6_P1_REPLY_FIT_DATE_CASES: tuple[tuple[str, str, str, str], ...] = (
+    ("V1a_review_form_quote", _R6_DAY_OCT01, "quote", "FORM_TYPE: 8-K 10/1/2026"),
+    ("V1b_review_rubric_quote", _R6_DAY_OCT01, "quote", "Calibration cohort October 1, 2026."),
+    *(
+        (f"V2_quote_{idx}", _R6_DAY_OCT01, "quote", f"Filed on {sp}.")
+        for idx, sp in enumerate(_R6_P1_FOURTEEN_OCT01_SPELLINGS)
+    ),
+    *(
+        (f"V2_rationale_{idx}", _R6_DAY_OCT01, "rationale", f"Filed on {sp}.")
+        for idx, sp in enumerate(_R6_P1_FOURTEEN_OCT01_SPELLINGS)
+    ),
+    (
+        "V7a_quote_newline_before",
+        _R6_DAY_OCT01,
+        "quote",
+        "Date of Report (Date of earliest event reported):\nOctober 1, 2026",
+    ),
+    ("V7b_quote_tab_before", _R6_DAY_OCT01, "quote", "Effective\tOctober 1, 2026"),
+    ("V7c_quote_nbsp_inside", _R6_DAY_OCT01, "quote", "October\u00a01, 2026"),
+    ("V7d_quote_two_spaces", _R6_DAY_OCT01, "quote", "October  1, 2026"),
+    ("V7e_quote_newline_inside", _R6_DAY_OCT01, "quote", "October\n1, 2026"),
+    ("V7f_quote_curly_quotes", _R6_DAY_OCT01, "quote", "\u201cOctober 1, 2026\u201d"),
+    (
+        "V7a_rationale_newline_before",
+        _R6_DAY_OCT01,
+        "rationale",
+        "Date of Report:\nOctober 1, 2026",
+    ),
+    ("V7b_rationale_tab_before", _R6_DAY_OCT01, "rationale", "Effective\tOctober 1, 2026"),
+    ("V7c_rationale_nbsp_inside", _R6_DAY_OCT01, "rationale", "October\u00a01, 2026"),
+    ("V7d_rationale_two_spaces", _R6_DAY_OCT01, "rationale", "October  1, 2026"),
+    ("V7e_rationale_newline_inside", _R6_DAY_OCT01, "rationale", "October\n1, 2026"),
+    ("V7f_rationale_curly_quotes", _R6_DAY_OCT01, "rationale", "\u201cOctober 1, 2026\u201d"),
+    ("V9a_sep01_1_september", _R6_DAY_SEP01, "quote", "Filed 1 September 2026."),
+    ("V9b_sep01_sept_dot", _R6_DAY_SEP01, "quote", "Filed Sept. 1, 2026."),
+    *(
+        (f"Q4_quote_{idx}", _R6_DAY_OCT01, "quote", f"Notes repaid {sp}.")
+        for idx, sp in enumerate(_R6_P1_Q05_OCT01_SPELLINGS)
+    ),
+    *(
+        (f"Q4_rationale_{idx}", _R6_DAY_OCT01, "rationale", f"Notes repaid {sp}.")
+        for idx, sp in enumerate(_R6_P1_Q05_OCT01_SPELLINGS)
+    ),
+    ("Q6a_sep01_1_sep", _R6_DAY_SEP01, "quote", "Notes repaid 1-Sep-2026."),
+    ("Q6b_sep01_01_sep", _R6_DAY_SEP01, "quote", "Notes repaid 01-Sep-2026."),
+    ("Q6c_sep01_9_1_26", _R6_DAY_SEP01, "quote", "Notes repaid 9/1/26."),
+    ("Q6d_sep01_09_01_2026", _R6_DAY_SEP01, "quote", "Notes repaid 09.01.2026."),
+)
+
+
+@pytest.mark.parametrize(("label", "filing_day", "field", "text"), _R6_P1_REPLY_FIT_DATE_CASES)
+def test_r6_p1_reply_fit_date_rejected(label: str, filing_day: str, field: str, text: str) -> None:
+    """R6 P1 reproducer (V1, V2, V7, V9, Q4, Q6): the verifier refuses any recognized or q05
+    spelling of forbidden_raw_date in evidence_quotes or rationale with SealedHoldoutViolationError
+    mentioning 'raw date'."""
+    bundle = _r6_build_sec_adapter(filing_date=filing_day)
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    reply = (
+        _r6_make_reply(alias, evidence_quotes=[text])
+        if field == "quote"
+        else _r6_make_reply(alias, rationale=text)
+    )
+    try:
+        res = verify_openai_sec_catalyst_structured_output(
+            reply,
+            expected_issuer_alias=alias,
+            forbidden_raw_ticker=_R6_TICKER,
+            forbidden_raw_date=filing_day,
+            expected_schema_sha256=bundle.openai_schema_sha256,
+        )
+    except SealedHoldoutViolationError as exc:
+        assert type(exc) is SealedHoldoutViolationError
+        assert "raw date" in str(exc).lower()
+    else:
+        raise AssertionError(
+            f"R6 P1 reply fit date ({label}): expected refusal, got verified={res['verified']}"
+        )
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["2026-10-01", "20261001", "2026/10/01", "2026_10_01", "10/01/2026"],
+)
+@pytest.mark.parametrize("field", ["quote", "rationale"])
+def test_r6_p1_reply_v3_five_spellings_control(spelling: str, field: str) -> None:
+    """R6 P1 control (V3): five literal spellings in quote and rationale remain refused with
+    SealedHoldoutViolationError mentioning 'raw date'."""
+    bundle_oct = _r6_build_sec_adapter(filing_date=_R6_DAY_OCT01)
+    alias_oct = bundle_oct.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    reply = (
+        _r6_make_reply(alias_oct, evidence_quotes=[f"Filed {spelling}."])
+        if field == "quote"
+        else _r6_make_reply(alias_oct, rationale=f"Filed {spelling}.")
+    )
+    with pytest.raises(SealedHoldoutViolationError, match="raw date") as exc_info:
+        verify_openai_sec_catalyst_structured_output(
+            reply,
+            expected_issuer_alias=alias_oct,
+            forbidden_raw_ticker=_R6_TICKER,
+            forbidden_raw_date=_R6_DAY_OCT01,
+            expected_schema_sha256=bundle_oct.openai_schema_sha256,
+        )
+    assert exc_info.type is SealedHoldoutViolationError
+
+
+@pytest.mark.parametrize(
+    ("label", "quote"),
+    [
+        ("V4_clean", "Synthetic neutral note."),
+        ("V4_placeholder", "Filed on [DATE_REDACTED]."),
+        ("V4_other_early_sep15", "Maturity September 15, 2026."),
+        ("V4_year_only", "Fiscal 2026 guidance."),
+        ("V4_split_ratio", "1:75 reverse stock split."),
+        ("Q5_oct01_15_sep", "Maturity 15-Sep-2026."),
+        ("Q5_oct01_09_15", "Maturity 09.15.2026."),
+        ("Q5_oct01_9_15_26", "Maturity 9/15/26."),
+    ],
+)
+def test_r6_p1_reply_v4_q5_oct01_admitted_control(label: str, quote: str) -> None:
+    """R6 P1 control (V4, Q5 Oct 1): clean reply, placeholder, other early dates, year only, and
+    split ratio stay verified=True."""
+    bundle_oct = _r6_build_sec_adapter(filing_date=_R6_DAY_OCT01)
+    alias_oct = bundle_oct.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    res = verify_openai_sec_catalyst_structured_output(
+        _r6_make_reply(alias_oct, evidence_quotes=[quote]),
+        expected_issuer_alias=alias_oct,
+        forbidden_raw_ticker=_R6_TICKER,
+        forbidden_raw_date=_R6_DAY_OCT01,
+        expected_schema_sha256=bundle_oct.openai_schema_sha256,
+    )
+    assert res["verified"] is True, f"{label} ({quote!r}) expected verified=True"
+
+
+@pytest.mark.parametrize(
+    ("label", "edits", "expected_exc", "match_pattern"),
+    [
+        (
+            "V5_score_101",
+            {"materiality_score": 101},
+            ValueError,
+            "materiality_score must be number",
+        ),
+        ("V5_wrong_alias", {"alias": "ISSUER_00000000"}, ValueError, "issuer_alias mismatch"),
+        ("V5_bad_form", {"filing_form": "8-K/A"}, ValueError, "Invalid filing_form"),
+        (
+            "V5_raw_ticker",
+            {"evidence_quotes": [f"{_R6_TICKER} filed."]},
+            SealedHoldoutViolationError,
+            "raw ticker",
+        ),
+    ],
+)
+def test_r6_p1_reply_v5_typed_and_ticker_control(
+    label: str,
+    edits: dict[str, Any],
+    expected_exc: type[Exception],
+    match_pattern: str,
+) -> None:
+    """R6 P1 control (V5): typed score/alias/form checks keep exact ValueError with expected
+    message; raw ticker keeps exact SealedHoldoutViolationError mentioning 'raw ticker'."""
+    bundle_oct = _r6_build_sec_adapter(filing_date=_R6_DAY_OCT01)
+    alias_oct = bundle_oct.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    reply_alias = edits.get("alias", alias_oct)
+    reply_kwargs = {k: v for k, v in edits.items() if k != "alias"}
+    reply = _r6_make_reply(reply_alias, **reply_kwargs)
+    with pytest.raises(expected_exc, match=match_pattern) as exc_info:
+        verify_openai_sec_catalyst_structured_output(
+            reply,
+            expected_issuer_alias=alias_oct,
+            forbidden_raw_ticker=_R6_TICKER,
+            forbidden_raw_date=_R6_DAY_OCT01,
+            expected_schema_sha256=bundle_oct.openai_schema_sha256,
+        )
+    assert exc_info.type is expected_exc, f"{label}: got {exc_info.type}"
+
+
+def test_r6_p1_reply_v6_no_forbidden_date_control() -> None:
+    """R6 P1 control (V6): V1's first quote verifies True when forbidden_raw_date is not passed."""
+    bundle_oct = _r6_build_sec_adapter(filing_date=_R6_DAY_OCT01)
+    alias_oct = bundle_oct.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    res_v6 = verify_openai_sec_catalyst_structured_output(
+        _r6_make_reply(alias_oct, evidence_quotes=["FORM_TYPE: 8-K 10/1/2026"]),
+        expected_issuer_alias=alias_oct,
+        forbidden_raw_ticker=_R6_TICKER,
+        forbidden_raw_date=None,
+        expected_schema_sha256=bundle_oct.openai_schema_sha256,
+    )
+    assert res_v6["verified"] is True
+
+
+@pytest.mark.parametrize(
+    ("label", "quote"),
+    [
+        ("V8_21_sep", "Maturity 21 September 2026."),
+        ("V8_9_11_2026", "Maturity 9/11/2026."),
+        ("V8_2026_9_15", "Maturity 2026-9-15."),
+        ("V8_sep_11_2026", "Maturity September 11, 2026."),
+        ("Q5_sep01_21_sep", "Maturity 21-Sep-2026."),
+        ("Q5_sep01_11_sep", "Maturity 11-Sep-2026."),
+        ("Q5_sep01_9_11_26", "Maturity 9/11/26."),
+        ("Q5_sep01_9_21_26", "Maturity 9/21/26."),
+        ("Q5_sep01_09_11_2026", "Maturity 09.11.2026."),
+        ("Q5_sep01_09_21_2026", "Maturity 09.21.2026."),
+        ("V10_alias_and_doc_ref", "__ALIAS_AND_DOC_REF__"),
+    ],
+)
+def test_r6_p1_reply_v8_v10_q5_sep01_admitted_control(label: str, quote: str) -> None:
+    """R6 P1 control (V8, V10, Q5 Sep 1): whole dates other than 2026-09-01 and the bundle's own
+    ISSUER alias + DOC_REF line stay verified=True."""
+    bundle_sep = _r6_build_sec_adapter(filing_date=_R6_DAY_SEP01)
+    alias_sep = bundle_sep.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    if quote == "__ALIAS_AND_DOC_REF__":
+        user_msg_sep = _r6_openai_user_message(bundle_sep)
+        doc_line_sep = next(
+            line for line in user_msg_sep.splitlines() if line.startswith("DOC_REF:")
+        )
+        quote = f"{alias_sep} filed. {doc_line_sep}"
+    res_sep = verify_openai_sec_catalyst_structured_output(
+        _r6_make_reply(alias_sep, evidence_quotes=[quote]),
+        expected_issuer_alias=alias_sep,
+        forbidden_raw_ticker=_R6_TICKER,
+        forbidden_raw_date=_R6_DAY_SEP01,
+        expected_schema_sha256=bundle_sep.openai_schema_sha256,
+    )
+    assert res_sep["verified"] is True, f"{label} ({quote!r}) expected verified=True"
+
+
+# --- P1 Recorded Reply: Sealed Evidence ---
+
+
+@pytest.mark.parametrize("mode", ["with_bundle", "reply_alone"])
+@pytest.mark.parametrize(
+    ("label", "field", "text"),
+    [
+        ("W1a_quote_oct02_month", "quote", "Closing October 2, 2026."),
+        ("W1b_quote_oct02_iso", "quote", "Closing 2026-10-02."),
+        ("W1c_rationale_oct02_month", "rationale", "Closing October 2, 2026."),
+        ("W1d_rationale_oct02_iso", "rationale", "Closing 2026-10-02."),
+        ("W2a_quote_spaced_offset", "quote", "Observed at 2026-10-01 19:30:00 -0500: OBS."),
+        ("W2b_quote_14digit_oct02", "quote", "<ACCEPTANCE-DATETIME>20261002093000 observed OBS."),
+        ("W2c_quote_iso_2030", "quote", "Observed at 2026-10-01T20:30:00-04:00: OBS."),
+        ("W2d_rationale_spaced_offset", "rationale", "Observed at 2026-10-01 19:30:00 -0500: OBS."),
+        (
+            "W2e_rationale_14digit_oct02",
+            "rationale",
+            "<ACCEPTANCE-DATETIME>20261002093000 observed OBS.",
+        ),
+        ("W2f_rationale_iso_2030", "rationale", "Observed at 2026-10-01T20:30:00-04:00: OBS."),
+        ("W3a_quote_postwall_oct20", "quote", "Closing October 20, 2026."),
+        ("W3b_quote_postwall_2028", "quote", "Senior notes due June 15, 2028."),
+        ("W3c_rationale_postwall_oct20", "rationale", "Closing October 20, 2026."),
+        ("W3d_rationale_postwall_2028", "rationale", "Senior notes due June 15, 2028."),
+    ],
+)
+def test_r6_p1_reply_sealed_evidence_rejected(mode: str, label: str, field: str, text: str) -> None:
+    """R6 P1 reproducer (W1, W2, W3): sealed and post-wall dates/instants in evidence_quotes or
+    rationale are refused with SealedHoldoutViolationError both with bundle values and alone."""
+    bundle = _r6_build_sec_adapter(filing_date=_R6_DAY_SEP30)
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    reply = (
+        _r6_make_reply(alias, evidence_quotes=[text])
+        if field == "quote"
+        else _r6_make_reply(alias, rationale=text)
+    )
+    kwargs: dict[str, Any] = (
+        {
+            "expected_issuer_alias": alias,
+            "forbidden_raw_ticker": _R6_TICKER,
+            "forbidden_raw_date": _R6_DAY_SEP30,
+            "expected_schema_sha256": bundle.openai_schema_sha256,
+        }
+        if mode == "with_bundle"
+        else {}
+    )
+    try:
+        res = verify_openai_sec_catalyst_structured_output(reply, **kwargs)
+    except SealedHoldoutViolationError as exc:
+        _r6_assert_seal_refusal(exc)
+    else:
+        raise AssertionError(
+            f"R6 P1 reply seal ({label}, {mode}): expected refusal, got verified={res['verified']}"
+        )
+
+
+@pytest.mark.parametrize("mode", ["reply_alone", "ticker_and_date_only"])
+@pytest.mark.parametrize(
+    ("label", "sealed_alias"),
+    [
+        ("W5a_alias_oct02_month", "Closing October 2, 2026."),
+        ("W5b_alias_iso_2030", "ISSUER 2026-10-01T20:30:00-04:00"),
+        ("W5c_alias_14digit_oct02", "<ACCEPTANCE-DATETIME>20261002093000"),
+    ],
+)
+def test_r6_p1_reply_sealed_issuer_alias_rejected(mode: str, label: str, sealed_alias: str) -> None:
+    """R6 P1 reproducer (W5): sealed evidence placed in issuer_alias is refused with
+    SealedHoldoutViolationError both alone and with only forbidden ticker/date."""
+    reply = _r6_make_reply(sealed_alias)
+    kwargs: dict[str, Any] = (
+        {"forbidden_raw_ticker": _R6_TICKER, "forbidden_raw_date": _R6_DAY_SEP30}
+        if mode == "ticker_and_date_only"
+        else {}
+    )
+    try:
+        res = verify_openai_sec_catalyst_structured_output(reply, **kwargs)
+    except SealedHoldoutViolationError as exc:
+        _r6_assert_seal_refusal(exc)
+    else:
+        raise AssertionError(
+            f"R6 P1 alias seal ({label}, {mode}): expected refusal, got verified={res['verified']}"
+        )
+
+
+def test_r6_p1_reply_sealed_evidence_control() -> None:
+    """R6 P1 control (W4, W5 with expected_issuer_alias, A3): safe pre-cutoff/exact-cutoff
+    replies verify True both with bundle values and alone; W5 with expected_issuer_alias keeps
+    ValueError('issuer_alias mismatch'); A3 without validated_source_text verifies True."""
+    bundle = _r6_build_sec_adapter(filing_date=_R6_DAY_SEP30)
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    bundle_kw: dict[str, Any] = {
+        "expected_issuer_alias": alias,
+        "forbidden_raw_ticker": _R6_TICKER,
+        "forbidden_raw_date": _R6_DAY_SEP30,
+        "expected_schema_sha256": bundle.openai_schema_sha256,
+    }
+    allowed_replies = [
+        _r6_make_reply(alias),
+        _r6_make_reply(alias, evidence_quotes=["Maturity September 15, 2026."]),
+        _r6_make_reply(alias, rationale="Maturity September 15, 2026."),
+        _r6_make_reply(alias, evidence_quotes=["Observed at 2026-09-29 16:15:00 -0400: OBS."]),
+        _r6_make_reply(alias, evidence_quotes=["Observed at 2026-10-01 18:30:00 -0500: OBS."]),
+        _r6_make_reply(alias, evidence_quotes=["Data ends 2026-10-01T20:00:00-04:00."]),
+        _r6_make_reply(alias, evidence_quotes=["Announced on October 1, 2026."]),
+        _r6_make_reply(
+            alias,
+            evidence_quotes=["Observed at [TIMESTAMP_REDACTED] -0500 on [DATE_REDACTED]."],
+        ),
+        _r6_make_reply(alias, evidence_quotes=["1:75 reverse stock split."]),
+        _r6_make_reply(alias, evidence_quotes=["Convertible notes due 2028."]),
+        _r6_make_reply(
+            alias,
+            evidence_quotes=["424B5 prospectus supplement for $100M discounted follow-on offering"],
+            rationale="Active 424B5 follow-on offering triggers 30-day LONG dilution veto.",
+        ),
+        _r6_make_reply(
+            alias,
+            evidence_quotes=["Clean balance-sheet buyback announced."],
+            rationale="Balance-sheet improvement.",
+        ),
+        # A3: without validated_source_text, an unattributed safe quote stays verified=True
+        _r6_make_reply(alias, evidence_quotes=["Shares rose sharply after the announcement."]),
+    ]
+    for reply in allowed_replies:
+        assert verify_openai_sec_catalyst_structured_output(reply, **bundle_kw)["verified"] is True
+        assert verify_openai_sec_catalyst_structured_output(reply)["verified"] is True
+
+    # W5 control: with expected_issuer_alias, mismatch check runs first and keeps ValueError
+    with pytest.raises(ValueError, match="issuer_alias mismatch") as exc_w5:
+        verify_openai_sec_catalyst_structured_output(
+            _r6_make_reply("Closing October 2, 2026."),
+            expected_issuer_alias=alias,
+        )
+    assert exc_w5.type is ValueError
+
+
+# --- P1 Recorded Reply: Post-Wall Live Mode & Quote Attribution (New Contract) ---
+
+
+def _r6_build_historical_sec_path(path_name: str, excerpt: str) -> Any:
+    if path_name == "adapter_mapping":
+        return _r6_build_sec_adapter(filing_date=_R6_DAY_SEP30, excerpt=excerpt)
+    digest = SecFilingDigest(
+        filing_id=_R6_FID,
+        ticker=_R6_TICKER,
+        form_type="8-K",
+        filing_date=_R6_DAY_SEP30,
+        excerpt_text=excerpt,
+    )
+    if path_name == "adapter_digest":
+        return build_cached_sec_catalyst_rubric_batch([digest])
+    if path_name == "bank_digest":
+        return build_sec_dilution_catalyst_workload([digest])
+    raise ValueError(f"Unknown historical SEC path: {path_name!r}")
+
+
+_R6_HISTORICAL_SEC_PATHS: tuple[str, ...] = (
+    "adapter_mapping",
+    "adapter_digest",
+    "bank_digest",
+)
+
+
+@pytest.mark.parametrize(
+    ("label", "field", "text"),
+    [
+        ("W6a_quote_oct20", "quote", "Closing October 20, 2026."),
+        ("W6b_quote_jun2028", "quote", "Senior notes due June 15, 2028."),
+        ("W6c_rationale_oct20", "rationale", "Closing October 20, 2026."),
+        ("W6d_rationale_jun2028", "rationale", "Senior notes due June 15, 2028."),
+    ],
+)
+def test_r6_p1_reply_postwall_live_admitted_new_contract(
+    label: str,
+    field: str,
+    text: str,
+) -> None:
+    """R6 P1 new contract (W6): with allow_postwall_live=True, post-wall dates in evidence_quotes
+    or rationale verify True (raises TypeError on parent 1a58c4c4)."""
+    reply = (
+        _r6_make_reply("ISSUER_1234ABCD", evidence_quotes=[text])
+        if field == "quote"
+        else _r6_make_reply("ISSUER_1234ABCD", rationale=text)
+    )
+    res = verify_openai_sec_catalyst_structured_output(reply, allow_postwall_live=True)
+    assert res["verified"] is True, f"R6 P1 W6 ({label}): expected verified=True"
+    assert res["source_bound"] is False
+
+
+@pytest.mark.parametrize(
+    ("label", "quote"),
+    [
+        ("W7a_quote_oct02_month", "Closing October 2, 2026."),
+        ("W7b_quote_oct02_iso", "Closing 2026-10-02."),
+        ("W7c_quote_oct01_2030", "Observed at 2026-10-01T20:30:00-04:00: OBS."),
+    ],
+)
+def test_r6_p1_reply_postwall_live_sealed_rejected_new_contract(label: str, quote: str) -> None:
+    """R6 P1 new contract (W7): even with allow_postwall_live=True, sealed-window days and
+    post-cutoff Oct 1 instants stay refused with SealedHoldoutViolationError (TypeError on copy)."""
+    reply = _r6_make_reply("ISSUER_1234ABCD", evidence_quotes=[quote])
+    try:
+        res = verify_openai_sec_catalyst_structured_output(reply, allow_postwall_live=True)
+    except SealedHoldoutViolationError as exc:
+        _r6_assert_seal_refusal(exc)
+    else:
+        raise AssertionError(
+            f"R6 P1 W7 ({label}): expected refusal in live mode, got verified={res['verified']}"
+        )
+
+
+def test_r6_p1_reply_postwall_live_chain_new_contract() -> None:
+    """R6 P1 new contract (W8): live post-wall 2026-10-20 filing builds POSTWALL_LIVE_OOS; quoting
+    its OpenAI line verifies True with allow_postwall_live=True and is refused with the default."""
+    row: dict[str, Any] = {
+        "filing_id": _R6_FID,
+        "ticker": _R6_TICKER,
+        "form_type": "8-K",
+        "filing_date": "2026-10-20",
+        "excerpt_text": f"Closing October 20, 2026. Observed {_R6_MARK}.",
+        "items": [],
+    }
+    bundle = build_cached_sec_catalyst_rubric_batch([row], allow_postwall_live=True)
+    assert bundle.pit_mode == "POSTWALL_LIVE_OOS"
+    source_text = _r6_openai_user_message(bundle)
+    mark_line = next(line for line in source_text.splitlines() if _R6_MARK in line)
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    reply = _r6_make_reply(alias, evidence_quotes=[mark_line])
+
+    res_live = verify_openai_sec_catalyst_structured_output(
+        reply,
+        expected_issuer_alias=alias,
+        expected_schema_sha256=bundle.openai_schema_sha256,
+        allow_postwall_live=True,
+    )
+    assert res_live["verified"] is True
+    assert res_live["source_bound"] is False
+
+    try:
+        res_default = verify_openai_sec_catalyst_structured_output(
+            reply,
+            expected_issuer_alias=alias,
+            expected_schema_sha256=bundle.openai_schema_sha256,
+        )
+    except SealedHoldoutViolationError as exc:
+        _r6_assert_seal_refusal(exc)
+    else:
+        raise AssertionError(
+            f"R6 P1 W8 default mode: expected refusal, got verified={res_default['verified']}"
+        )
+
+
+@pytest.mark.parametrize("path_name", _R6_HISTORICAL_SEC_PATHS)
+def test_r6_p1_reply_without_source_three_paths_control(path_name: str) -> None:
+    """R6 P1 control (A3 across all 3 historical paths): without validated_source_text, replies
+    with attributed line, substring, DOC_REF line, unattributed quote, or mixed pair verify True."""
+    excerpt = (
+        f"The issuer repaid its notes in full. Observed at 2026-10-01 18:30:00 -0500: {_R6_MARK}."
+    )
+    bundle = _r6_build_historical_sec_path(path_name, excerpt)
+    assert bundle.pit_mode == "FIT_ANONYMIZED"
+    source_text = _r6_openai_user_message(bundle)
+    mark_line = next(line for line in source_text.splitlines() if _R6_MARK in line)
+    doc_line = next(line for line in source_text.splitlines() if line.startswith("DOC_REF:"))
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    kw: dict[str, Any] = {
+        "expected_issuer_alias": alias,
+        "forbidden_raw_ticker": _R6_TICKER,
+        "forbidden_raw_date": _R6_DAY_SEP30,
+        "expected_schema_sha256": bundle.openai_schema_sha256,
+    }
+    for quotes in (
+        [mark_line],
+        ["The issuer repaid its notes in full."],
+        [doc_line],
+        ["Shares rose sharply after the announcement."],
+        [mark_line, "Shares rose sharply after the announcement."],
+    ):
+        res = verify_openai_sec_catalyst_structured_output(
+            _r6_make_reply(alias, evidence_quotes=quotes), **kw
+        )
+        assert res["verified"] is True, (
+            f"A3 ({path_name}, quotes={quotes!r}) expected verified=True"
+        )
+
+
+@pytest.mark.parametrize("path_name", _R6_HISTORICAL_SEC_PATHS)
+def test_r6_p1_reply_source_bound_false_without_source_new_contract(path_name: str) -> None:
+    """R6 P1 new contract (A5 across all 3 historical paths): verifying without
+    validated_source_text returns source_bound=False (fails on copy on missing key assertion)."""
+    excerpt = (
+        f"The issuer repaid its notes in full. Observed at 2026-10-01 18:30:00 -0500: {_R6_MARK}."
+    )
+    bundle = _r6_build_historical_sec_path(path_name, excerpt)
+    assert bundle.pit_mode == "FIT_ANONYMIZED"
+    source_text = _r6_openai_user_message(bundle)
+    mark_line = next(line for line in source_text.splitlines() if _R6_MARK in line)
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    res = verify_openai_sec_catalyst_structured_output(
+        _r6_make_reply(alias, evidence_quotes=[mark_line]),
+        expected_issuer_alias=alias,
+        forbidden_raw_ticker=_R6_TICKER,
+        forbidden_raw_date=_R6_DAY_SEP30,
+        expected_schema_sha256=bundle.openai_schema_sha256,
+    )
+    assert res["verified"] is True
+    assert "source_bound" in res, (
+        f"R6 P1 A5 ({path_name}): verifier result missing 'source_bound' key; "
+        f"keys={sorted(res.keys())}"
+    )
+    assert res["source_bound"] is False
+
+
+@pytest.mark.parametrize("path_name", _R6_HISTORICAL_SEC_PATHS)
+def test_r6_p1_reply_attribution_admitted_new_contract(path_name: str) -> None:
+    """R6 P1 new contract (A1 across all 3 historical paths): quotes occurring in
+    validated_source_text (full line, substring, DOC_REF line, or whitespace-collapsed equivalent)
+    return verified=True and source_bound=True."""
+    excerpt = (
+        f"The issuer repaid its notes in full. Observed at 2026-10-01 18:30:00 -0500: {_R6_MARK}."
+    )
+    bundle = _r6_build_historical_sec_path(path_name, excerpt)
+    assert bundle.pit_mode == "FIT_ANONYMIZED"
+    decoded = _r6_decode_bundle_jsonl(bundle)
+    anth_users = [
+        s for s in _r6_iter_str_leaves(decoded["anthropic"]) if "DOC_REF:" in s and "EXCERPT:" in s
+    ]
+    oai_users = [
+        s for s in _r6_iter_str_leaves(decoded["openai"]) if "DOC_REF:" in s and "EXCERPT:" in s
+    ]
+    assert len(anth_users) == 1 and len(oai_users) == 1 and anth_users == oai_users
+    source_text = oai_users[0]
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    mark_line = next(line for line in source_text.splitlines() if _R6_MARK in line)
+    doc_line = next(line for line in source_text.splitlines() if line.startswith("DOC_REF:"))
+    kw: dict[str, Any] = {
+        "expected_issuer_alias": alias,
+        "forbidden_raw_ticker": _R6_TICKER,
+        "forbidden_raw_date": _R6_DAY_SEP30,
+        "expected_schema_sha256": bundle.openai_schema_sha256,
+        "validated_source_text": source_text,
+    }
+    for quotes in (
+        [mark_line],
+        ["The issuer repaid its notes in full."],
+        [doc_line],
+        ["The issuer   repaid\nits notes in full."],
+    ):
+        res = verify_openai_sec_catalyst_structured_output(
+            _r6_make_reply(alias, evidence_quotes=quotes), **kw
+        )
+        assert res["verified"] is True
+        assert res["source_bound"] is True
+
+
+@pytest.mark.parametrize("path_name", _R6_HISTORICAL_SEC_PATHS)
+@pytest.mark.parametrize(
+    ("label", "quotes", "source_override"),
+    [
+        ("A2a_unattributed_only", ["Shares rose sharply after the announcement."], None),
+        (
+            "A2b_attributed_plus_unattributed",
+            ["The issuer repaid its notes in full.", "Shares rose sharply after the announcement."],
+            None,
+        ),
+        ("A4a_empty_source", ["The issuer repaid its notes in full."], ""),
+        ("A4b_whitespace_source", ["The issuer repaid its notes in full."], "   \t\n  "),
+    ],
+)
+def test_r6_p1_reply_attribution_rejected_new_contract(
+    path_name: str,
+    label: str,
+    quotes: list[str],
+    source_override: str | None,
+) -> None:
+    """R6 P1 new contract (A2, A4 across all 3 historical paths): unattributed quotes or
+    empty/whitespace validated_source_text are refused with SealedHoldoutViolationError
+    (raises TypeError on parent 1a58c4c4)."""
+    excerpt = (
+        f"The issuer repaid its notes in full. Observed at 2026-10-01 18:30:00 -0500: {_R6_MARK}."
+    )
+    bundle = _r6_build_historical_sec_path(path_name, excerpt)
+    assert bundle.pit_mode == "FIT_ANONYMIZED"
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    source_text = (
+        source_override if source_override is not None else _r6_openai_user_message(bundle)
+    )
+    reply = _r6_make_reply(alias, evidence_quotes=quotes)
+    try:
+        res = verify_openai_sec_catalyst_structured_output(
+            reply,
+            expected_issuer_alias=alias,
+            forbidden_raw_ticker=_R6_TICKER,
+            forbidden_raw_date=_R6_DAY_SEP30,
+            expected_schema_sha256=bundle.openai_schema_sha256,
+            validated_source_text=source_text,
+        )
+    except SealedHoldoutViolationError as exc:
+        assert type(exc) is SealedHoldoutViolationError
+        msg_lower = str(exc).lower()
+        if source_override is None:
+            assert "unattributed" in msg_lower and "validated_source_text" in msg_lower
+        else:
+            assert "validated_source_text must be a non-empty string" in msg_lower
+    else:
+        raise AssertionError(
+            f"R6 P1 attribution ({path_name}, {label}): expected refusal, "
+            f"got verified={res['verified']}"
+        )
+
+
+# --- Round 6 Neighbour & Adversarial Corrections (C2-C13) ---
+
+
+@pytest.mark.parametrize(
+    ("label", "text"),
+    [
+        ("C2_plus1000_shares", f"Lot of 2026-10-01 21:00 +1000 shares; observed {_R6_MARK}."),
+        ("C2_z_score", f"Markout at 2026-10-01 21:00 Z-score 3.1; observed {_R6_MARK}."),
+        (
+            "C2_minus0400_refused",
+            f"Filing received 2026-10-01 21:00:00 -0400; observed {_R6_MARK}.",
+        ),
+        (
+            "D1_plus1000_semicolon",
+            f"Bought 2026-10-01 21:00 +1000; shares settled; observed {_R6_MARK}.",
+        ),
+        (
+            "D1_paren_plus1000",
+            f"Lot of (2026-10-01 21:00 +1000) shares; observed {_R6_MARK}.",
+        ),
+        (
+            "D1_plus1200_pct",
+            f"Volume 2026-10-01 21:00 +1200% vs average; observed {_R6_MARK}.",
+        ),
+        (
+            "D1_plus0000_elan",
+            f"Lot of 2026-10-01 21:00:00 +0000 Élan shares; observed {_R6_MARK}.",
+        ),
+        (
+            "F1_plus0500_semicolon",
+            f"Lot of 2026-10-01 21:00 +0500; shares settled; observed {_R6_MARK}.",
+        ),
+        (
+            "F1_plus0500_semicolon_seconds",
+            f"Lot of 2026-10-01 21:00:00 +0500; shares settled; observed {_R6_MARK}.",
+        ),
+        (
+            "F1_plus0000_no_seconds",
+            f"Filing received 2026-10-01 21:00 +0000; observed {_R6_MARK}.",
+        ),
+        (
+            "F1_plus0530_seconds",
+            f"Filing received 2026-10-01 21:00:00 +0530; observed {_R6_MARK}.",
+        ),
+        (
+            "F1_minus04colon00",
+            f"Filing received 2026-10-01 21:00:00 -04:00; observed {_R6_MARK}.",
+        ),
+        (
+            "F1_record_separator",
+            f"Filing received 2026-10-01 21:00:00\x1e+0000; observed {_R6_MARK}.",
+        ),
+        (
+            "F1_lot_of_plus0000",
+            f"Lot of 2026-10-01 21:00:00 +0000; shares settled; observed {_R6_MARK}.",
+        ),
+        (
+            "F1_lot_of_colon",
+            f"Lot of 2026-10-01 21:00:00 +05:30; shares settled; observed {_R6_MARK}.",
+        ),
+        (
+            "F1_enclosing_bracket",
+            f"Filing received (2026-10-01 21:00:00 +0000; amended) observed {_R6_MARK}.",
+        ),
+        (
+            "F1_minus00colon00",
+            f"Filing received 2026-10-01 21:00:00 -00:00; observed {_R6_MARK}.",
+        ),
+        (
+            "F1_plus15colon00",
+            f"Filing received 2026-10-01 21:00:00 +15:00; observed {_R6_MARK}.",
+        ),
+        (
+            "F1_colon_full_stop",
+            f"Filing received 2026-10-01 21:00:00 +00:00. Observed {_R6_MARK}.",
+        ),
+        (
+            "F1_other_key",
+            f"LOT: 2026-10-01 21:00:00 +0000; shares settled; observed {_R6_MARK}.",
+        ),
+        (
+            "H1_fullwidth_digits",
+            f"Filing received 2026-10-01 21:00:00 +\uff10\uff15:\uff13\uff10; observed {_R6_MARK}.",
+        ),
+        (
+            "H2_later_line",
+            f"Lot of\n2026-10-01 21:00:00 +0000; shares settled; observed {_R6_MARK}.",
+        ),
+        (
+            "H2_vertical_tab",
+            f"Lot of\x0b2026-10-01 21:00:00 +0000; shares settled; observed {_R6_MARK}.",
+        ),
+        (
+            "H2_bracket_line_before",
+            f"Note (\nFiling received 2026-10-01 21:00:00 +0000; amended) observed {_R6_MARK}.",
+        ),
+        (
+            "H2_label_on_later_line",
+            f"Summary\nFiling received 2026-10-01 21:00:00 +0000; observed {_R6_MARK}.",
+        ),
+        (
+            "H2_key_line_question",
+            f"Lot of\nQUESTION: 2026-10-01 21:00:00 +0000; shares settled; observed {_R6_MARK}.",
+        ),
+        (
+            "H2_key_line_excerpt",
+            f"Lot of\nEXCERPT:\n2026-10-01 21:00:00 +0000; shares settled; observed {_R6_MARK}.",
+        ),
+        (
+            "H2_key_line_candidate_output",
+            f"Lot of\nCANDIDATE_OUTPUT:\n2026-10-01 21:00:00 +0000; settled; observed {_R6_MARK}.",
+        ),
+        (
+            "H2_value_begins_with_key",
+            f"QUESTION: 2026-10-01 21:00:00 +0000; observed {_R6_MARK}.",
+        ),
+        (
+            "H1_fullwidth_minutes_only",
+            f"Filing received 2026-10-01 21:00:00 +05:\uff13\uff10; observed {_R6_MARK}.",
+        ),
+        (
+            "H1_fullwidth_hours_only",
+            f"Filing received 2026-10-01 21:00:00 +\uff10\uff15:30; observed {_R6_MARK}.",
+        ),
+        (
+            "H2_text_before_64_blanks",
+            f"x{' ' * 64}2026-10-01 21:00:00 +0000; observed {_R6_MARK}.",
+        ),
+        (
+            "H2_value_begins_with_line_feed",
+            f"\n2026-10-01 21:00:00 +0000; observed {_R6_MARK}.",
+        ),
+        (
+            "H2_41_blanks_before_stamp",
+            f"{' ' * 41}2026-10-01 21:00:00 +0000; observed {_R6_MARK}.",
+        ),
+    ],
+)
+def test_r6_c2_iso_count_and_zone_word_refused_control(label: str, text: str) -> None:
+    """R6 C2/D1/F1/H1/H2 control: post-cutoff ISO clocks followed by share counts, zone-like
+    words, non-qualifying offset shapes, non-ASCII offset digits, disallowed field prefixes, a
+    stamp on a later line of the value, a line inside the value that reads like a builder's key,
+    more than 40 blanks before the stamp, line-break separators, non-semicolon terminators, or
+    post-cutoff converted instants remain refused (0/6) across all three workloads."""
+    built, carrying, _ = _r6_count_three_workloads(text, _R6_MARK, day=_R6_DAY_SEP30)
+    assert built == 0 and carrying == 0, (
+        f"R6 C2 control ({label}): expected 0/6, got built={built}/6, carrying={carrying}/6"
+    )
+
+
+def test_r6_c2_iso_standalone_plus0000_admitted() -> None:
+    """R6 C2/F1/H2 reproducer: cutoff-day ISO stamps that open the value, with qualifying Form A
+    colon offsets or Form B `+0000` after seconds followed by `;` whose converted NY time is
+    pre-cutoff, build 6/6 with observation in 6/6, whatever follows the `;`."""
+    for label, text in (
+        (
+            "plus0000",
+            f"Filing received 2026-10-01 21:00:00 +0000; observed {_R6_MARK}.",
+        ),
+        (
+            "plus00colon00",
+            f"Filing received 2026-10-01 21:00:00 +00:00; observed {_R6_MARK}.",
+        ),
+        (
+            "t_joined_plus0000",
+            f"Filing received 2026-10-01T21:00:00 +0000; observed {_R6_MARK}.",
+        ),
+        (
+            "open_minus01colon00",
+            f"Open 2026-10-01 21:00 -01:00; observed {_R6_MARK}.",
+        ),
+        (
+            "leading_stamp_then_shares_settled",
+            f"2026-10-01 21:00:00 +0000; shares settled; observed {_R6_MARK}.",
+        ),
+        (
+            "forty_blanks_then_stamp",
+            f"{' ' * 40}2026-10-01 21:00:00 +0000; observed {_R6_MARK}.",
+        ),
+        (
+            "label_and_blanks_forty_characters",
+            f"Filing received{' ' * 25}2026-10-01 21:00:00 +0000; observed {_R6_MARK}.",
+        ),
+    ):
+        built, carrying, _ = _r6_count_three_workloads(text, _R6_MARK, day=_R6_DAY_SEP30)
+        assert built == 6 and carrying == 6, (
+            f"R6 C2/F1 standalone ({label}): expected 6/6, "
+            f"got built={built}/6, carrying={carrying}/6"
+        )
+
+
+def test_r6_d1_reply_number_before_semicolon_refused() -> None:
+    """R6 D1/F1/H1/H2 reproducer: replies quoting non-qualifying post-cutoff ISO stamps before a
+    semicolon (wrong field prefix, non-qualifying offset form, non-ASCII offset digits, a stamp
+    on a later line of the quote, or post-cutoff converted time) are refused with
+    SealedHoldoutViolationError."""
+    failures: list[str] = []
+    bundle = _r6_build_sec_adapter(filing_date=_R6_DAY_SEP30)
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    quotes = (
+        "Lot of 2026-10-01 21:00 +0500; shares settled.",
+        "Lot of 2026-10-01 21:00:00 +0500; shares settled.",
+        "Lot of 2026-10-01 21:00:00 +0000; shares settled.",
+        "Lot of 2026-10-01 21:00:00 +00:00; shares settled.",
+        "Lot of 2026-10-01 21:00:00 +05:30; shares settled.",
+        "Filing received 2026-10-01 21:00:00 -0400; noted.",
+        "Filing received 2026-10-01 21:00:00 -04:00; noted.",
+        "Filing received 2026-10-01 21:00:00 +\uff10\uff10:\uff10\uff10; noted.",
+        "Lot of\n2026-10-01 21:00:00 +0000; shares settled.",
+        "Lot of\nQUESTION: 2026-10-01 21:00:00 +0000; shares settled.",
+    )
+    for quote in quotes:
+        reply = _r6_make_reply(alias, evidence_quotes=[quote])
+        try:
+            res = verify_openai_sec_catalyst_structured_output(
+                reply,
+                expected_issuer_alias=alias,
+                forbidden_raw_ticker=_R6_TICKER,
+                forbidden_raw_date=_R6_DAY_SEP30,
+                expected_schema_sha256=bundle.openai_schema_sha256,
+            )
+        except SealedHoldoutViolationError as exc:
+            assert type(exc) is SealedHoldoutViolationError
+        else:
+            failures.append(f"{quote!r} accepted with verified={res['verified']}")
+
+    assert not failures, f"R6 D1/F1 reply refusal: {'; '.join(failures)}"
+
+
+def test_r6_d1_reply_plus0000_before_semicolon_verified_control() -> None:
+    """R6 D1/F1 control: a reply quoting a qualifying whole-field `Filing received 2026-10-01
+    21:00:00 +0000; noted.` verifies True with the bundle's arguments."""
+    bundle = _r6_build_sec_adapter(filing_date=_R6_DAY_SEP30)
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    reply = _r6_make_reply(
+        alias,
+        evidence_quotes=["Filing received 2026-10-01 21:00:00 +0000; noted."],
+    )
+    res = verify_openai_sec_catalyst_structured_output(
+        reply,
+        expected_issuer_alias=alias,
+        forbidden_raw_ticker=_R6_TICKER,
+        forbidden_raw_date=_R6_DAY_SEP30,
+        expected_schema_sha256=bundle.openai_schema_sha256,
+    )
+    assert res["verified"] is True
+
+
+def test_r6_h2_reference_metrics_opening_stamp_refused_control() -> None:
+    """R6 H2 control: the exception field of the DSPy prompt is the candidate output, so a
+    post-cutoff written clock that opens `reference_metrics` stays refused."""
+    for text in (
+        f"Filing received 2026-10-01 21:00:00 +0000; observed {_R6_MARK}.",
+        f"2026-10-01 21:00:00 +0000; shares settled; observed {_R6_MARK}.",
+    ):
+        with pytest.raises(SealedHoldoutViolationError):
+            build_cross_family_eval_dspy_workload(
+                [
+                    CrossFamilyEvalItem(
+                        item_id="r6_synthetic_id",
+                        eval_framework="dspy_gepa",
+                        candidate_payload="Synthetic candidate.",
+                        reference_metrics=text,
+                        observation_date=_R6_DAY_SEP30,
+                    )
+                ]
+            )
+
+
+def test_r6_h2_policy_declaration_before_stamp_refused_control() -> None:
+    """R6 H2 control: with `allow_policy_cutoff_mentions=True` the masked policy declaration
+    neither opens a field nor joins a clock to its offset; the written clock stays refused."""
+    from evals.prompt_cache_bank import (
+        TRUSTED_PIT_POLICY_DECLARATION,
+        assert_no_sealed_holdout_evidence,
+    )
+
+    decl = TRUSTED_PIT_POLICY_DECLARATION
+    for text in (
+        f"{decl}2026-10-01 21:00:00 +0000; observed {_R6_MARK}.",
+        f"Filing received{decl}2026-10-01 21:00:00 +00:00; observed {_R6_MARK}.",
+        f"2026-10-01 21:00:00{decl}+0000; observed {_R6_MARK}.",
+    ):
+        with pytest.raises(SealedHoldoutViolationError):
+            assert_no_sealed_holdout_evidence(text, allow_policy_cutoff_mentions=True)
+
+
+def test_r6_h2_public_seal_stays_strict_control() -> None:
+    """R6 H2 control: the public seal keeps its reviewed keywords and has none that moves the
+    field start, and a direct call keeps the strict field start for a text, a nested value or a
+    list entry that reads like a builder's prompt, whatever context string it is given."""
+    import inspect
+
+    from evals.prompt_cache_bank import assert_no_sealed_holdout_evidence
+
+    assert set(inspect.signature(assert_no_sealed_holdout_evidence).parameters) == {
+        "value",
+        "allow_postwall_live",
+        "allow_policy_cutoff_mentions",
+        "context",
+    }
+    for name in ("emitted_prompt", "field_start", "value_start"):
+        extra: dict[str, Any] = {name: 1}
+        with pytest.raises(TypeError):
+            assert_no_sealed_holdout_evidence("plain text", **extra)
+    prompt = f"AUDIT_ANGLE_ID: x\nQUESTION: 2026-10-01 21:00:00 +0000; observed {_R6_MARK}."
+    for value in (prompt, {"custom_id": "x", "dynamic_prompt": prompt}, [prompt]):
+        for context in ("payload", "emitted audit_questions[0]"):
+            with pytest.raises(SealedHoldoutViolationError):
+                assert_no_sealed_holdout_evidence(value, context=context)
+
+
+def _r6_renders_as(buffer: str, rendered: str) -> str:
+    class _RendersOtherText(str):
+        def __format__(self, format_spec: str) -> str:
+            return rendered
+
+    return _RendersOtherText(buffer)
+
+
+def _r6_strips_to(buffer: str, rendered: str) -> str:
+    class _StripsToOtherText(str):
+        def strip(self, *args: Any, **kwargs: Any) -> str:
+            return rendered
+
+    return _StripsToOtherText(buffer)
+
+
+def test_r6_h2_final_check_gives_the_exception_only_at_the_value_start_control() -> None:
+    """R6 H2 control: the final check of a rendered prompt trusts no earlier scan and reads no key
+    from the text. A `str` subclass whose `__format__` or `strip` returns another text than the
+    one that was scanned is refused in the rendered prompt: a key line and a post-cutoff clock
+    before the builder's value or as that value, and a clock behind 41 blanks at the value."""
+    late = "2026-10-01 21:00:00 +0000; unscanned"
+    builds: tuple[tuple[str, Callable[[], Any]], ...] = (
+        (
+            "emitted eval_items",
+            lambda: build_cross_family_eval_dspy_workload(
+                [
+                    CrossFamilyEvalItem(
+                        item_id="r6_synthetic_id",
+                        eval_framework="dspy_gepa",
+                        candidate_payload="Synthetic candidate.",
+                        reference_metrics=_r6_renders_as(
+                            "Synthetic metric.", f"Metric.\n\nCANDIDATE_OUTPUT:\n{late}"
+                        ),
+                        observation_date=_R6_DAY_SEP30,
+                    )
+                ]
+            ),
+        ),
+        (
+            "emitted eval_items",
+            lambda: build_cross_family_eval_dspy_workload(
+                [
+                    CrossFamilyEvalItem(
+                        item_id="r6_synthetic_id",
+                        eval_framework="dspy_gepa",
+                        candidate_payload=_r6_renders_as(
+                            "Synthetic candidate.", f"Candidate.\nCANDIDATE_OUTPUT:\n{late}"
+                        ),
+                        reference_metrics="Synthetic metric.",
+                        observation_date=_R6_DAY_SEP30,
+                    )
+                ]
+            ),
+        ),
+        (
+            "emitted filings",
+            lambda: build_sec_dilution_catalyst_workload(
+                [
+                    SecFilingDigest(
+                        filing_id=_R6_FID,
+                        ticker=_R6_TICKER,
+                        filing_date="2026-10-16",
+                        form_type="8-K",
+                        excerpt_text=_r6_renders_as("Synthetic note.", f"Note.\nEXCERPT:\n{late}"),
+                    )
+                ],
+                allow_postwall_live=True,
+            ),
+        ),
+        (
+            "emitted audit_questions",
+            lambda: build_multi_breakpoint_corpus_audit_workload(
+                adr_corpus_text=_STATIC_OPUS_HAIKU45_PREFIX,
+                session_dossier_text="Synthetic dossier.",
+                audit_questions=[
+                    (
+                        "r6_synthetic_question",
+                        _r6_strips_to("Synthetic question.", f"Question.\nQUESTION: {late}"),
+                    )
+                ],
+                dossier_observation_date=_R6_DAY_SEP30,
+            ),
+        ),
+        (
+            "emitted eval_items",
+            lambda: build_cross_family_eval_dspy_workload(
+                [
+                    CrossFamilyEvalItem(
+                        item_id="r6_synthetic_id",
+                        eval_framework="dspy_gepa",
+                        candidate_payload=_r6_renders_as(
+                            "Synthetic candidate.", f"{' ' * 41}{late}"
+                        ),
+                        reference_metrics="Synthetic metric.",
+                        observation_date=_R6_DAY_SEP30,
+                    )
+                ]
+            ),
+        ),
+    )
+    for context, build in builds:
+        with pytest.raises(SealedHoldoutViolationError, match=context):
+            build()
+
+
+def test_r6_h3_str_subclass_is_judged_by_its_characters_control() -> None:
+    """R6 H3 control: the seal judges the characters of a text. A `str` subclass that overrides
+    `startswith`, `__ne__` or `__str__` cannot answer the `;` test, the leading-comma test or the
+    policy declaration test for them, or show the seal another text."""
+    from evals.prompt_cache_bank import (
+        TRUSTED_PIT_POLICY_DECLARATION,
+        assert_no_sealed_holdout_evidence,
+    )
+
+    class _SaysSemicolonFollows(str):
+        def startswith(self, *args: Any, **kwargs: Any) -> bool:
+            return args[0] == ";" or str.startswith(self, *args, **kwargs)
+
+    class _SaysNoCommaFollows(str):
+        def startswith(self, *args: Any, **kwargs: Any) -> bool:
+            return args[0] != "," and str.startswith(self, *args, **kwargs)
+
+    class _SaysNothingWasMasked(str):
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    class _SaysItIsClean(str):
+        def __str__(self) -> str:
+            return "clean"
+
+    no_semicolon = _SaysSemicolonFollows("2026-10-01 21:00:00 +00:00 observed late")
+    for value in (no_semicolon, {"k": no_semicolon}, [no_semicolon]):
+        with pytest.raises(SealedHoldoutViolationError):
+            assert_no_sealed_holdout_evidence(value)
+    with pytest.raises(SealedHoldoutViolationError):
+        assert_no_sealed_holdout_evidence(
+            _SaysNoCommaFollows("2026-10-01 21:00:00, +00:00; observed late")
+        )
+    with pytest.raises(SealedHoldoutViolationError):
+        assert_no_sealed_holdout_evidence(
+            _SaysNothingWasMasked(
+                f"{TRUSTED_PIT_POLICY_DECLARATION}2026-10-01 21:00:00 +0000; observed late"
+            ),
+            allow_policy_cutoff_mentions=True,
+        )
+    with pytest.raises(SealedHoldoutViolationError):
+        assert_no_sealed_holdout_evidence(
+            _SaysItIsClean("Lot of 2026-10-01 21:00:00 +0000; observed late")
+        )
+
+
+def test_r6_h3_str_subclass_cannot_hide_its_characters() -> None:
+    """R6 H3 reproducer: a `str` subclass cannot hide its characters from the seal. One that
+    reports length 0 does not hide the offset after a cutoff-day clock: `19:30:00 -0500` is
+    refused for it as for the plain text. One whose `replace` returns a clean text does not hide
+    a sealed date when policy mentions are allowed."""
+    from evals.prompt_cache_bank import assert_no_sealed_holdout_evidence
+
+    class _SaysItIsEmpty(str):
+        def __len__(self) -> int:
+            return 0
+
+    class _ReplacesWithCleanText(str):
+        def replace(self, *args: Any, **kwargs: Any) -> str:
+            return "clean"
+
+    offset = f"Observed at 2026-10-01 19:30:00 -0500: {_R6_MARK}."
+    cases: tuple[tuple[str, str, bool], ...] = (
+        ("plain text with a spaced offset", offset, False),
+        ("length 0 with a spaced offset", _SaysItIsEmpty(offset), False),
+        (
+            "replace returns a clean text",
+            _ReplacesWithCleanText(f"Outcome observed 2026-10-05: {_R6_MARK}."),
+            True,
+        ),
+    )
+    failures: list[str] = []
+    for label, value, policy_mentions in cases:
+        try:
+            assert_no_sealed_holdout_evidence(value, allow_policy_cutoff_mentions=policy_mentions)
+        except SealedHoldoutViolationError as exc:
+            assert type(exc) is SealedHoldoutViolationError
+        else:
+            failures.append(label)
+    assert not failures, f"R6 H3 admitted: {', '.join(failures)}"
+
+
+def test_r6_h2_postwall_sec_excerpt_opening_stamp_admitted() -> None:
+    """R6 H2 reproducer: a post-wall live SEC build renders the excerpt unredacted after the
+    builder's own `EXCERPT:` key, and a qualifying stamp that opens it builds with the stamp in
+    both bodies."""
+    text = f"Filing received 2026-10-01 21:00:00 +0000; observed {_R6_MARK}."
+    try:
+        bundle = build_sec_dilution_catalyst_workload(
+            [
+                SecFilingDigest(
+                    filing_id=_R6_FID,
+                    ticker=_R6_TICKER,
+                    filing_date="2026-10-16",
+                    form_type="8-K",
+                    excerpt_text=text,
+                )
+            ],
+            allow_postwall_live=True,
+        )
+    except SealedHoldoutViolationError as exc:
+        raise AssertionError(f"R6 H2 post-wall SEC excerpt refused: {exc}") from exc
+    decoded = _r6_decode_bundle_jsonl(bundle)
+    carrying = sum(
+        any("2026-10-01 21:00:00 +0000;" in leaf for leaf in _r6_iter_str_leaves(rows))
+        for rows in decoded.values()
+    )
+    assert carrying == 2, f"R6 H2 post-wall SEC excerpt: stamp in {carrying}/2 bodies"
+
+
+@pytest.mark.parametrize(
+    ("label", "text", "token"),
+    [
+        (
+            "C3_plus2500",
+            f"Lot of 2026-10-01 09:30 +2500 shares; observed {_R6_MARK}.",
+            "+2500 shares",
+        ),
+        (
+            "C3_plus10000",
+            f"Lot of 2026-10-01 09:30 +10000 shares; observed {_R6_MARK}.",
+            "+10000 shares",
+        ),
+        (
+            "D2_paren_plus2500",
+            f"Volume 2026-10-01 09:30 (+2500); observed {_R6_MARK}.",
+            "(+2500)",
+        ),
+        (
+            "D2_immed_plus10000",
+            f"Lot of 2026-10-01 09:30+10000 shares; observed {_R6_MARK}.",
+            "+10000 shares",
+        ),
+    ],
+)
+def test_r6_c3_out_of_range_and_5digit_signed_counts_control(
+    label: str, text: str, token: str
+) -> None:
+    """R6 C3 control: out-of-range 4-digit and 5-digit signed counts after a cutoff-day ISO clock
+    stay admitted (6/6) with the count token unchanged."""
+    built, carrying, intact = _r6_count_three_workloads(
+        text, _R6_MARK, day=_R6_DAY_SEP30, token_check=token
+    )
+    assert built == 6 and carrying == 6 and intact == 6, (
+        f"R6 C3 control ({label}): expected 6/6/6, got built={built}/6, "
+        f"carrying={carrying}/6, intact={intact}/6"
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "text"),
+    [
+        ("C4_colon", f"Observed at October 1, 2026 21:15: {_R6_MARK}."),
+        ("C4_full_stop", f"Filing received October 1, 2026 21:15. Observed {_R6_MARK}."),
+    ],
+)
+def test_r6_c4_24h_clock_before_colon_and_full_stop_three_workloads(label: str, text: str) -> None:
+    """R6 C4 reproducer: 24-hour post-cutoff clock before a colon or full stop is refused (0/6)
+    across all three workloads."""
+    built, carrying, _ = _r6_count_three_workloads(text, _R6_MARK, day=_R6_DAY_SEP30)
+    assert built == 0 and carrying == 0, (
+        f"R6 C4 three workloads ({label}): built={built}/6, carrying={carrying}/6"
+    )
+
+
+@pytest.mark.parametrize("mode", ["with_bundle", "reply_alone"])
+@pytest.mark.parametrize(
+    ("label", "quote"),
+    [
+        ("C4_reply_colon", "Observed at October 1, 2026 21:15: OBS."),
+        ("C4_reply_full_stop", "Filing received October 1, 2026 21:15."),
+    ],
+)
+def test_r6_c4_24h_clock_before_colon_and_full_stop_reply(
+    mode: str, label: str, quote: str
+) -> None:
+    """R6 C4 reproducer: verifier refuses post-cutoff 24-hour clock before a colon or full stop
+    with SealedHoldoutViolationError both with bundle values and alone."""
+    bundle = _r6_build_sec_adapter(filing_date=_R6_DAY_SEP30)
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    reply = _r6_make_reply(alias, evidence_quotes=[quote])
+    kwargs: dict[str, Any] = (
+        {
+            "expected_issuer_alias": alias,
+            "forbidden_raw_ticker": _R6_TICKER,
+            "forbidden_raw_date": _R6_DAY_SEP30,
+            "expected_schema_sha256": bundle.openai_schema_sha256,
+        }
+        if mode == "with_bundle"
+        else {}
+    )
+    try:
+        res = verify_openai_sec_catalyst_structured_output(reply, **kwargs)
+    except SealedHoldoutViolationError as exc:
+        _r6_assert_seal_refusal(exc)
+    else:
+        raise AssertionError(
+            f"R6 C4 reply ({label}, {mode}): expected refusal, got verified={res['verified']}"
+        )
+
+
+@pytest.mark.parametrize(
+    ("label", "text"),
+    [
+        ("C4_ctl_0915_colon", f"Observed at October 1, 2026 09:15: {_R6_MARK}."),
+        ("C4_ctl_0915_stop", f"Filing received October 1, 2026 09:15. Observed {_R6_MARK}."),
+        ("C4_ctl_2000_colon", f"Observed at October 1, 2026 20:00: {_R6_MARK}."),
+        ("C4_ctl_2000_stop", f"Filing received October 1, 2026 20:00. Observed {_R6_MARK}."),
+    ],
+)
+def test_r6_c4_pre_cutoff_24h_clock_before_colon_and_full_stop_control(
+    label: str, text: str
+) -> None:
+    """R6 C4 control: pre-cutoff and exact-cutoff 24-hour clocks before a colon or full stop stay
+    admitted (6/6)."""
+    built, carrying, _ = _r6_count_three_workloads(text, _R6_MARK, day=_R6_DAY_SEP30)
+    assert built == 6 and carrying == 6, (
+        f"R6 C4 control ({label}): expected 6/6, got built={built}/6, carrying={carrying}/6"
+    )
+
+
+def test_r6_c5_clock_before_sentence_end_titlecase_on_control() -> None:
+    """R6 C5 control: a 9:00 p.m. clock ending a prior sentence before title-case 'On October 1,
+    2026' does not bind across the sentence boundary (6/6)."""
+    text = (
+        "The September 30, 2026 session closed at 9:00 p.m. "
+        f"On October 1, 2026 the board approved the buyback; observed {_R6_MARK}."
+    )
+    built, carrying, _ = _r6_count_three_workloads(text, _R6_MARK, day=_R6_DAY_SEP30)
+    assert built == 6 and carrying == 6, (
+        f"R6 C5 control: expected 6/6, got built={built}/6, carrying={carrying}/6"
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "text", "token"),
+    [
+        (
+            "C6_1500_shares",
+            f"Close 2026-10-01 16:00,1500 shares traded; observed {_R6_MARK}.",
+            ",1500 shares traded",
+        ),
+        (
+            "C6_prices",
+            f"Prices 2026-10-01 09:30,101.25,102.00; observed {_R6_MARK}.",
+            ",101.25,102.00",
+        ),
+    ],
+)
+def test_r6_c6_spaced_clock_comma_separator_control(label: str, text: str, token: str) -> None:
+    """R6 C6 control: a comma after a spaced cutoff-day clock is treated as a separator, not a
+    fractional minute (6/6 with trailing token intact)."""
+    built, carrying, intact = _r6_count_three_workloads(
+        text, _R6_MARK, day=_R6_DAY_SEP30, token_check=token
+    )
+    assert built == 6 and carrying == 6 and intact == 6, (
+        f"R6 C6 control ({label}): expected 6/6/6, got built={built}/6, "
+        f"carrying={carrying}/6, intact={intact}/6"
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "text"),
+    [
+        (
+            "C7_sep30_cdt_glued",
+            f"Received Wed, 30 Sep 2026 23:30:00 CDT-0500x; observed {_R6_MARK}.",
+        ),
+        (
+            "C7_oct01_edt_range",
+            f"Received Thu, 01 Oct 2026 16:00 EDT-17:00 EDT webinar; observed {_R6_MARK}.",
+        ),
+    ],
+)
+def test_r6_c7_rfc_non_utc_or_sep30_glued_text_control(label: str, text: str) -> None:
+    """R6 C7 control: RFC compound-offset second reading does not trigger on 30 Sep timestamps or
+    non-UTC zone abbreviations such as EDT time ranges (6/6)."""
+    built, carrying, _ = _r6_count_three_workloads(text, _R6_MARK, day=_R6_DAY_SEP30)
+    assert built == 6 and carrying == 6, (
+        f"R6 C7 control ({label}): expected 6/6, got built={built}/6, carrying={carrying}/6"
+    )
+
+
+@pytest.mark.parametrize("mode", ["with_bundle", "reply_alone"])
+def test_r6_c8_reply_extreme_year_overflow_normalized(mode: str) -> None:
+    """R6 C8 reproducer: extreme-year timestamp in a reply quote raises SealedHoldoutViolationError
+    naming the field and out-of-range reason (never bare OverflowError, never verified=True)."""
+    bundle = _r6_build_sec_adapter(filing_date=_R6_DAY_SEP30)
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    reply = _r6_make_reply(alias, evidence_quotes=["Notes mature 9999-12-31T23:59:59-05:00."])
+    kwargs: dict[str, Any] = (
+        {
+            "expected_issuer_alias": alias,
+            "forbidden_raw_ticker": _R6_TICKER,
+            "forbidden_raw_date": _R6_DAY_SEP30,
+            "expected_schema_sha256": bundle.openai_schema_sha256,
+        }
+        if mode == "with_bundle"
+        else {}
+    )
+    try:
+        res = verify_openai_sec_catalyst_structured_output(reply, **kwargs)
+    except SealedHoldoutViolationError as exc:
+        assert type(exc) is SealedHoldoutViolationError
+        assert isinstance(exc.__cause__, OverflowError)
+        msg = str(exc)
+        assert "structured_output.evidence_quotes[0]" in msg
+        assert "out of range" in msg.lower()
+    else:
+        raise AssertionError(
+            f"R6 C8 reply ({mode}): expected refusal, got verified={res['verified']}"
+        )
+
+
+@pytest.mark.parametrize("path_name", _R6_HISTORICAL_SEC_PATHS)
+def test_r6_c9_empty_quotes_source_bound_false_new_contract(path_name: str) -> None:
+    """R6 C9 new contract: empty evidence_quotes returns verified=True and source_bound=False both
+    with validated_source_text and without it across all three real historical paths."""
+    excerpt = (
+        f"The issuer repaid its notes in full. Observed at 2026-10-01 18:30:00 -0500: {_R6_MARK}."
+    )
+    bundle = _r6_build_historical_sec_path(path_name, excerpt)
+    assert bundle.pit_mode == "FIT_ANONYMIZED"
+    source_text = _r6_openai_user_message(bundle)
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    reply = _r6_make_reply(alias, evidence_quotes=[])
+    base_kw: dict[str, Any] = {
+        "expected_issuer_alias": alias,
+        "forbidden_raw_ticker": _R6_TICKER,
+        "forbidden_raw_date": _R6_DAY_SEP30,
+        "expected_schema_sha256": bundle.openai_schema_sha256,
+    }
+    res_with_source = verify_openai_sec_catalyst_structured_output(
+        reply, **base_kw, validated_source_text=source_text
+    )
+    assert res_with_source["verified"] is True
+    assert res_with_source["source_bound"] is False
+
+    res_without_source = verify_openai_sec_catalyst_structured_output(reply, **base_kw)
+    assert res_without_source["verified"] is True
+    assert res_without_source["source_bound"] is False
+
+
+def test_r6_c10_dotted_date_preserves_issuer_alias_control() -> None:
+    """R6 C10 control: dotted date pattern does not start after a letter, keeping ISSUER_380ED0B5
+    intact in anonymize_pit_text and in both decoded SEC bodies."""
+    anon, alias = anonymize_pit_text(
+        "ZZQ0003.5.2026 observed OBS.",
+        ticker="ZZQ0003",
+        filing_date=date(2026, 9, 30),
+    )
+    assert alias == "ISSUER_380ED0B5"
+    assert anon == "ISSUER_380ED0B5.5.[YEAR_REDACTED] observed OBS."
+
+    row: dict[str, Any] = {
+        "filing_id": _R6_FID,
+        "ticker": "ZZQ0003",
+        "form_type": "8-K",
+        "filing_date": _R6_DAY_SEP30,
+        "excerpt_text": f"ZZQ0003.5.2026 observed {_R6_MARK}.",
+        "items": [],
+    }
+    bundle = build_cached_sec_catalyst_rubric_batch([row])
+    assert bundle.pit_mode == "FIT_ANONYMIZED"
+    decoded = _r6_decode_bundle_jsonl(bundle)
+    assert set(decoded.keys()) == {"anthropic", "openai"}
+    expected_line = f"ISSUER_380ED0B5.5.[YEAR_REDACTED] observed {_R6_MARK}."
+    for provider, rows in decoded.items():
+        lines = [line for s in _r6_iter_str_leaves(rows) for line in s.splitlines()]
+        assert expected_line in lines, f"C10 alias line missing in {provider} body"
+
+    unicode_text = f"Build ü1.2.2030 installed; observed {_R6_MARK}."
+    built, carrying, _ = _r6_count_three_workloads(unicode_text, _R6_MARK, day=_R6_DAY_SEP30)
+    assert built == 6 and carrying == 6, (
+        f"R6 D4 control (unicode prefix): expected 6/6, got built={built}/6, carrying={carrying}/6"
+    )
+
+
+def test_r6_c11_sec_form_domain_matches_schema_enum_control() -> None:
+    """R6 C11 control: catalyst_research_eval._ALLOWED_SEC_FORMS equals the schema filing_form
+    enum in OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT."""
+    from evals.catalyst_research_eval import _ALLOWED_SEC_FORMS
+
+    schema_enum = frozenset(
+        OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT["json_schema"]["schema"]["properties"][
+            "filing_form"
+        ]["enum"]
+    )
+    assert schema_enum == _ALLOWED_SEC_FORMS
+
+
+def test_r6_c11_allow_postwall_live_checked_after_existing_checks_new_contract() -> None:
+    """R6 C11 new contract: invalid extra-key mapping raises existing ValueError('Structured
+    output key mismatch') even when allow_postwall_live=1 (TypeError on parent 1a58c4c4)."""
+    bad_mapping: dict[str, Any] = {
+        "issuer_alias": "ISSUER_1234ABCD",
+        "filing_form": "8-K",
+        "catalyst_direction": "BULLISH",
+        "dilution_risk_level": "NONE",
+        "dilution_veto_triggered": False,
+        "materiality_score": 71,
+        "confidence": 0.8,
+        "evidence_quotes": ["Clean buyback."],
+        "rationale": "Synthetic recorded response.",
+        "unexpected": 1,
+    }
+    with pytest.raises(ValueError, match="Structured output key mismatch") as exc_info:
+        verify_openai_sec_catalyst_structured_output(
+            bad_mapping,
+            allow_postwall_live=cast(Any, 1),
+        )
+    assert exc_info.type is ValueError
+
+
+@pytest.mark.parametrize(
+    ("label", "text", "token"),
+    [
+        (
+            "C12_day",
+            f"The 10/20/50-day moving averages crossed; observed {_R6_MARK}.",
+            "10/20/50-day",
+        ),
+        (
+            "C12_month",
+            f"Warrants vest in 12/24/36-month tranches; observed {_R6_MARK}.",
+            "12/24/36-month",
+        ),
+        (
+            "C12_percent",
+            f"Tiered fees of 5/10/15% apply; observed {_R6_MARK}.",
+            "5/10/15%",
+        ),
+        (
+            "D3_nb_hyphen_day",
+            f"The 10/20/50\u2011day moving averages crossed; observed {_R6_MARK}.",
+            "10/20/50\u2011day",
+        ),
+        (
+            "F4_year_old",
+            f"A 10/20/30-year-old cohort was sampled; observed {_R6_MARK}.",
+            "10/20/30-year-old",
+        ),
+        (
+            "F4_day_old",
+            f"The 10/20/50-day-old averages crossed; observed {_R6_MARK}.",
+            "10/20/50-day-old",
+        ),
+        (
+            "F4_month_forward",
+            f"A 12/24/36-month-forward curve was used; observed {_R6_MARK}.",
+            "12/24/36-month-forward",
+        ),
+    ],
+)
+def test_r6_c12_slash_triple_units_and_percent_intact_control(
+    label: str, text: str, token: str
+) -> None:
+    """R6 C12/F4 control: slash triples attached to day/month/year units (including hyphenated
+    compounds such as `-year-old`, `-day-old`, `-month-forward`, and non-breaking hyphens) or
+    directly followed by `%` stay admitted (6/6) with the exact token intact in all six decoded
+    bodies."""
+    built, carrying, intact = _r6_count_three_workloads(
+        text, _R6_MARK, day=_R6_DAY_SEP30, token_check=token
+    )
+    assert built == 6 and carrying == 6 and intact == 6, (
+        f"R6 C12 control ({label}): expected 6/6/6, got built={built}/6, "
+        f"carrying={carrying}/6, intact={intact}/6"
+    )
+
+
+def test_r6_d3_short_year_hyphen_compound_filing_date() -> None:
+    """R6 D3/F2/F3/F4 reproducer: `9/30/26-year-end`, `9/30/26 year-end`, `9/30/26-year-ended`,
+    `9/30/26\u00b9`, and `9/30/26 %` are filing dates, so replies quoting them with 30 Sep bundle
+    args are refused naming 'raw date' and anonymize_pit_text redacts the filing date."""
+    failures: list[str] = []
+    bundle = _r6_build_sec_adapter(filing_date=_R6_DAY_SEP30)
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    reply_quotes = (
+        "Notes repaid 9/30/26-year-end.",
+        "Notes repaid 9/30/26 year-end.",
+        "Notes repaid 9/30/26-year-ended.",
+        "Notes repaid 9/30/26\u00b9.",
+        "Change at 9/30/26 % of total.",
+    )
+    for quote in reply_quotes:
+        reply = _r6_make_reply(alias, evidence_quotes=[quote])
+        try:
+            res = verify_openai_sec_catalyst_structured_output(
+                reply,
+                expected_issuer_alias=alias,
+                forbidden_raw_ticker=_R6_TICKER,
+                forbidden_raw_date=_R6_DAY_SEP30,
+                expected_schema_sha256=bundle.openai_schema_sha256,
+            )
+        except SealedHoldoutViolationError as exc:
+            assert type(exc) is SealedHoldoutViolationError
+            assert "raw date" in str(exc).lower()
+        else:
+            failures.append(f"reply {quote!r} accepted with verified={res['verified']}")
+
+    anon_cases = (
+        (
+            "Fiscal 9/30/26-year-end results observed OBS.",
+            "Fiscal [DATE_REDACTED]-year-end results observed OBS.",
+        ),
+        (
+            "Fiscal 9/30/26 year-end results observed OBS.",
+            "Fiscal [DATE_REDACTED] year-end results observed OBS.",
+        ),
+        (
+            "Filed 9/30/26\u00b9 per the indenture observed OBS.",
+            "Filed [DATE_REDACTED]\u00b9 per the indenture observed OBS.",
+        ),
+        (
+            "Period ended 9/30/26 % change 4.1 observed OBS.",
+            "Period ended [DATE_REDACTED] % change 4.1 observed OBS.",
+        ),
+    )
+    for raw_text, expected_anon in anon_cases:
+        anon, _ = anonymize_pit_text(
+            raw_text,
+            ticker=_R6_TICKER,
+            filing_date=date(2026, 9, 30),
+        )
+        if anon != expected_anon:
+            failures.append(f"anonymize_pit_text({raw_text!r}) returned {anon!r}")
+
+    assert not failures, f"R6 D3/F2-F4 short-year filing date: {'; '.join(failures)}"
+
+
+@pytest.mark.parametrize(
+    ("label", "text"),
+    [
+        (
+            "C13_hkt",
+            "On October 1, 2026 at 9:30 p.m. HKT the Hong Kong board approved the plan; "
+            "observed OBS.",
+        ),
+        (
+            "D5_comma_hkt",
+            "On October 1, 2026 at 9:30 p.m., HKT board approved the plan; observed OBS.",
+        ),
+        (
+            "D5_bracket_hkt",
+            "Filing received October 1, 2026 21:30 (HKT); observed OBS.",
+        ),
+    ],
+)
+def test_r6_c13_unresolved_zone_refusal_message(label: str, text: str) -> None:
+    """R6 C13/D5 reproducer: refusal on an unresolved zone word after a cutoff-day clock
+    (spaced, comma-separated, or bracketed) names 'no zone resolved' and the trailing zone word
+    ('HKT')."""
+    from evals.prompt_cache_bank import assert_no_sealed_holdout_evidence
+
+    try:
+        assert_no_sealed_holdout_evidence(text, allow_postwall_live=False)
+    except SealedHoldoutViolationError as exc:
+        assert type(exc) is SealedHoldoutViolationError
+        msg = str(exc)
+        assert "no zone resolved" in msg
+        assert "HKT" in msg
+    else:
+        raise AssertionError(
+            f"R6 C13 ({label}): admitted by assert_no_sealed_holdout_evidence: {text!r}"
+        )
