@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -3058,3 +3058,651 @@ def test_r7_codex_r4_f8_and_f9_malformed_event_seq_and_pa1_exclusion_diagnostics
     agg_doc = agg_f9.aggregate(accounts=("ALPACA_PA1", "ALPACA_PA2"))
     assert agg_doc["per_lane"]["ALPACA_PA1"]["excluded_fills_count"] == 1
     assert agg_doc["per_lane"]["ALPACA_PA2"]["excluded_fills_count"] == 0
+
+
+# --------------------------------------------------------------------------------------------
+# R8 (Codex R5 findings 3, 4, 5): one invariant for fills that share a timestamp and carry no
+# ``event_seq`` -- publish only what is identical under EVERY causal ordering of those fills,
+# withhold the rest with the incompleteness signalling, and never withhold what all agree on.
+#
+# Oracle: the same fills are rebuilt with explicit unique ``event_seq`` values for every causal
+# ordering of each tied timestamp (forward and reverse are the first and last; a two-fill tie has
+# no others). A figure every explicit ordering agrees on must be published, unflagged, by the
+# no-sequence ledger; a figure they disagree on must not be published as a complete figure.
+# --------------------------------------------------------------------------------------------
+_R8_SCN = "SCANNER_AUTO"
+_R8_MAN = "OPERATOR_CONFIRMED"
+_R8_TCA_SQL = (
+    "INSERT INTO paper_tca_fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_R8_TRADE_FIGS: tuple[str, ...] = (
+    "roundtrips",
+    "win_count",
+    "loss_count",
+    "win_rate",
+    "profit_factor",
+    "avg_win_usd",
+    "avg_loss_usd",
+    "expectancy_usd",
+)
+_R8_ORIGIN_SUM_FIGS: tuple[str, ...] = (
+    "realized_pnl_usd",
+    "lifecycle_count",
+    "win_count",
+    "loss_count",
+    "breakeven_count",
+    "matched_slice_count",
+    "slice_win_count",
+    "slice_loss_count",
+    "execution_count",
+    "open_lifecycle_count",
+)
+_R8_ORIGIN_RATIO_FIGS: tuple[str, ...] = ("win_rate", "profit_factor")
+
+_R8Fill = tuple[int, str, float, float, str | None]  # (minute, side, qty, price, origin)
+
+
+def _r8_same(left: Any, right: Any) -> bool:
+    if left is None or right is None:
+        return left is None and right is None
+    return bool(left == pytest.approx(right))
+
+
+def _r8_live_manifest(
+    root: Path, fills: Sequence[_R8Fill], seqs: Sequence[int | None]
+) -> dict[str, Any]:
+    """Synthetic LIVE1 ledger under ``root`` (a tmp_path child) -> public performance manifest."""
+    m_dir = root / "manifests"
+    l_dir = root / "live" / "manifests"
+    m_dir.mkdir(parents=True)
+    l_dir.mkdir(parents=True)
+    with duckdb.connect(str(l_dir / "paper_lane_live1.duckdb"), config={"threads": "1"}) as conn:
+        _create_tca_table(conn)
+        conn.execute("ALTER TABLE paper_tca_fills ADD COLUMN origin VARCHAR")
+        conn.execute("ALTER TABLE paper_tca_fills ADD COLUMN event_seq BIGINT")
+        conn.executemany(
+            _R8_TCA_SQL,
+            [
+                (
+                    f"2026-10-15T14:{minute:02d}:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    f"ord-{idx}",
+                    "AMD",
+                    side,
+                    qty,
+                    price,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    f"ex-{idx}",
+                    origin,
+                    seqs[idx],
+                )
+                for idx, (minute, side, qty, price, origin) in enumerate(fills)
+            ],
+        )
+    return build_live_lane_performance_manifest(m_dir, live_manifest_dir=l_dir)
+
+
+def _r8_explicit_orderings(fills: Sequence[_R8Fill]) -> list[list[int]]:
+    """One unique ``event_seq`` assignment per causal ordering of every tied timestamp group."""
+    import itertools
+
+    groups: dict[int, list[int]] = {}
+    for idx, fill in enumerate(fills):
+        groups.setdefault(fill[0], []).append(idx)
+    per_group = [list(itertools.permutations(idxs)) for idxs in groups.values()]
+    orderings: list[list[int]] = []
+    for combo in itertools.product(*per_group):
+        seqs = [0] * len(fills)
+        nxt = 1
+        for perm in combo:
+            for idx in perm:
+                seqs[idx] = nxt
+                nxt += 1
+        orderings.append(seqs)
+    return orderings
+
+
+def _r8_assert_tie_oracle(
+    tmp_path: Path, label: str, fills: Sequence[_R8Fill]
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Shared Unit C oracle; returns ``(no_sequence_manifest, explicit_ordering_manifests)``."""
+    orderings = _r8_explicit_orderings(fills)
+    assert 1 <= len(orderings) <= 48
+    noseq = _r8_live_manifest(tmp_path / label / "noseq", fills, [None] * len(fills))
+    explicit = [
+        _r8_live_manifest(tmp_path / label / f"seq{n}", fills, seqs)
+        for n, seqs in enumerate(orderings)
+    ]
+    # A unique explicit event_seq is a proven causal order: always definite and complete.
+    for man in explicit:
+        e_ls = man["live_summary"]
+        assert e_ls["economics_complete"] is True
+        assert e_ls["unresolved_ambiguous_ties_count"] == 0
+        assert e_ls["indeterminate_trade_metrics"] == []
+        for e_rec in e_ls["results_by_origin"].values():
+            assert e_rec["economics_complete"] is True
+            assert e_rec.get("indeterminate_metrics", []) == []
+
+    n_ls = noseq["live_summary"]
+    n_fifo = noseq["fifo_attribution"]
+    n_rbo: dict[str, dict[str, Any]] = n_ls["results_by_origin"]
+    indet = set(n_fifo["indeterminate_trade_metrics"])
+    assert set(n_ls["indeterminate_trade_metrics"]) == indet
+    everything_agreed = True
+    realized_disagreed = False
+
+    # Total realized PnL.
+    totals = {m["fifo_attribution"]["realized_pnl_usd"] for m in explicit}
+    if len(totals) == 1:
+        want_total = next(iter(totals))
+        assert n_fifo["realized_pnl_usd"] == pytest.approx(want_total), label
+        assert n_ls["realized_pnl_usd"] == pytest.approx(want_total), label
+        assert n_fifo["economics_complete"] is True, label
+        assert n_fifo["unresolved_ambiguous_ties_count"] == 0, label
+    else:
+        everything_agreed = False
+        realized_disagreed = True
+        assert n_fifo["economics_complete"] is False, label
+
+    # Overall trade metrics.
+    for fig in _R8_TRADE_FIGS:
+        vals = {m["fifo_attribution"][fig] for m in explicit}
+        if len(vals) == 1:
+            want = next(iter(vals))
+            assert fig not in indet, (label, fig, "withheld although every ordering agrees")
+            assert _r8_same(n_fifo[fig], want), (label, fig, n_fifo[fig], want)
+            assert _r8_same(n_ls[fig], want), (label, fig, n_ls[fig], want)
+        else:
+            everything_agreed = False
+            assert fig in indet, (label, fig, sorted(map(str, vals)), "published as complete")
+
+    # Per-origin figures.
+    origins = set(n_rbo)
+    for man in explicit:
+        origins |= set(man["live_summary"]["results_by_origin"])
+
+    def _val(man: dict[str, Any], origin: str, fig: str) -> Any:
+        rec = man["live_summary"]["results_by_origin"].get(origin)
+        if rec is None:
+            return None if fig in _R8_ORIGIN_RATIO_FIGS else 0
+        return rec[fig]
+
+    def _flags(origin: str) -> set[str]:
+        return set((n_rbo.get(origin) or {}).get("indeterminate_metrics", []))
+
+    named_flagged: set[str] = set()
+    for origin in sorted(origins - {"UNKNOWN"}):
+        for fig in _R8_ORIGIN_SUM_FIGS + _R8_ORIGIN_RATIO_FIGS:
+            vals = {_val(m, origin, fig) for m in explicit}
+            if len(vals) == 1:
+                want = next(iter(vals))
+                assert fig not in _flags(origin), (label, origin, fig, "withheld although agreed")
+                assert _r8_same(_val(noseq, origin, fig), want), (
+                    label,
+                    origin,
+                    fig,
+                    _val(noseq, origin, fig),
+                    want,
+                )
+            else:
+                everything_agreed = False
+                named_flagged.add(fig)
+                assert fig in _flags(origin), (label, origin, fig, "published as complete")
+                if fig == "realized_pnl_usd":
+                    realized_disagreed = True
+                    assert n_rbo[origin]["economics_complete"] is False, (label, origin)
+
+    # UNKNOWN carries its own agreed figures plus the flagged residual of withheld named amounts.
+    for fig in _R8_ORIGIN_SUM_FIGS:
+        sums = {round(sum(_val(m, o, fig) for o in origins), 6) for m in explicit}
+        if len(sums) == 1:
+            got_sum = sum(_val(noseq, o, fig) for o in origins)
+            assert got_sum == pytest.approx(next(iter(sums))), (label, fig, "total not preserved")
+        unk_vals = {_val(m, "UNKNOWN", fig) for m in explicit}
+        n_unk = _val(noseq, "UNKNOWN", fig)
+        if len(unk_vals) == 1 and fig not in named_flagged:
+            assert fig not in _flags("UNKNOWN"), (label, "UNKNOWN", fig)
+            assert _r8_same(n_unk, next(iter(unk_vals))), (label, "UNKNOWN", fig, n_unk)
+        elif len(unk_vals) != 1 or not _r8_same(n_unk, next(iter(unk_vals))):
+            if len(unk_vals) != 1:
+                everything_agreed = False
+            assert fig in _flags("UNKNOWN"), (label, "UNKNOWN", fig, "residual not flagged")
+
+    if everything_agreed:
+        assert n_ls["economics_complete"] is True, (label, "complete under every ordering")
+        assert n_ls["unresolved_ambiguous_ties_count"] == 0, label
+        assert indet == set(), label
+        for origin, rec in n_rbo.items():
+            assert rec["economics_complete"] is True, (label, origin)
+            assert rec.get("indeterminate_metrics", []) == [], (label, origin)
+    if realized_disagreed:
+        assert n_ls["economics_complete"] is False, (label, "order-sensitive PnL flagged complete")
+    return noseq, explicit
+
+
+_R8_F3: tuple[_R8Fill, ...] = (
+    (0, "BUY", 1.0, 80.0, _R8_SCN),
+    (0, "BUY", 1.0, 90.0, _R8_SCN),
+    (1, "BUY", 1.0, 100.0, _R8_SCN),
+    (1, "BUY", 1.0, 110.0, _R8_SCN),
+    (2, "SELL", 4.0, 150.0, None),
+)
+_R8_F4_STEP1: tuple[_R8Fill, ...] = (
+    (0, "BUY", 10.0, 100.0, _R8_SCN),
+    (1, "BUY", 1.0, 200.0, _R8_MAN),
+    (1, "SELL", 1.0, 150.0, None),
+)
+_R8_F4_STEP2: tuple[_R8Fill, ...] = (*_R8_F4_STEP1, (2, "SELL", 10.0, 150.0, None))
+_R8_F5: tuple[_R8Fill, ...] = (
+    (0, "BUY", 1.0, 100.0, _R8_SCN),
+    (1, "BUY", 1.0, 120.0, _R8_MAN),
+    (2, "SELL", 1.0, 110.0, None),
+    (2, "SELL", 1.0, 115.0, None),
+)
+
+
+def test_r8_codex_r5_f3_one_sale_spanning_two_tied_groups_is_one_winning_trade(
+    tmp_path: Path,
+) -> None:
+    """R8 (Codex R5 F3): tied buys 80/90 then 100/110, one sale of 4 @150 = ONE win of +$220."""
+    noseq, explicit = _r8_assert_tie_oracle(tmp_path, "f3", _R8_F3)
+    for man in (noseq, *explicit):
+        for scope in (man["live_summary"], man["fifo_attribution"]):
+            assert scope["roundtrips"] == 1
+            assert scope["win_count"] == 1
+            assert scope["loss_count"] == 0
+            assert scope["realized_pnl_usd"] == pytest.approx(220.0)
+            assert scope["avg_win_usd"] == pytest.approx(220.0)
+            assert scope["expectancy_usd"] == pytest.approx(220.0)
+            assert scope["indeterminate_trade_metrics"] == []
+            assert scope["economics_complete"] is True
+        scn = man["live_summary"]["results_by_origin"][_R8_SCN]
+        assert scn["realized_pnl_usd"] == pytest.approx(220.0)
+        assert scn["lifecycle_count"] == 1
+        assert scn["win_count"] == 1
+        assert scn["matched_slice_count"] == 4
+
+
+def test_r8_codex_r5_f4_mixed_timestamp_keeps_the_already_known_fifo_owner(
+    tmp_path: Path,
+) -> None:
+    """R8 (Codex R5 F4): long 10 scanner@100, tied manual BUY 1@200 + SELL 1@150, then SELL 10."""
+    step1, explicit1 = _r8_assert_tie_oracle(tmp_path, "f4_step1", _R8_F4_STEP1)
+    for man in (step1, *explicit1):
+        ls = man["live_summary"]
+        assert ls["realized_pnl_usd"] == pytest.approx(50.0)
+        assert ls["unresolved_ambiguous_ties_count"] == 0
+        assert ls["economics_complete"] is True
+        rbo = ls["results_by_origin"]
+        assert rbo[_R8_SCN]["realized_pnl_usd"] == pytest.approx(50.0)
+        assert rbo[_R8_MAN]["realized_pnl_usd"] == pytest.approx(0.0)
+        assert rbo.get("UNKNOWN", {}).get("realized_pnl_usd", 0.0) == pytest.approx(0.0)
+
+    step2, explicit2 = _r8_assert_tie_oracle(tmp_path, "f4_step2", _R8_F4_STEP2)
+    for man in (step2, *explicit2):
+        ls = man["live_summary"]
+        assert ls["realized_pnl_usd"] == pytest.approx(450.0)
+        assert ls["roundtrips"] == 2
+        assert ls["win_count"] == 2
+        assert ls["unresolved_ambiguous_ties_count"] == 0
+        assert ls["economics_complete"] is True
+        rbo = ls["results_by_origin"]
+        assert rbo[_R8_SCN]["realized_pnl_usd"] == pytest.approx(500.0)
+        assert rbo[_R8_MAN]["realized_pnl_usd"] == pytest.approx(-50.0)
+        assert rbo.get("UNKNOWN", {}).get("realized_pnl_usd", 0.0) == pytest.approx(0.0)
+        assert rbo.get("UNKNOWN", {}).get("matched_slice_count", 0) == 0
+
+
+def test_r8_codex_r5_f5_tied_sales_ending_flat_withhold_owner_split_and_profit_factor(
+    tmp_path: Path,
+) -> None:
+    """R8 (Codex R5 F5): scanner@100 + manual@120, tied SELL 110 & SELL 115 -> only +$5 is sure."""
+    noseq, explicit = _r8_assert_tie_oracle(tmp_path, "f5", _R8_F5)
+    fwd, rev = explicit[0], explicit[-1]
+    # Each explicit ordering publishes its own definite split as complete economics.
+    for man, scn_pnl, man_pnl, pf in ((fwd, 10.0, -5.0, 2.0), (rev, 15.0, -10.0, 1.5)):
+        ls = man["live_summary"]
+        assert ls["economics_complete"] is True
+        assert ls["realized_pnl_usd"] == pytest.approx(5.0)
+        assert ls["profit_factor"] == pytest.approx(pf)
+        assert ls["results_by_origin"][_R8_SCN]["realized_pnl_usd"] == pytest.approx(scn_pnl)
+        assert ls["results_by_origin"][_R8_MAN]["realized_pnl_usd"] == pytest.approx(man_pnl)
+
+    ls = noseq["live_summary"]
+    fifo = noseq["fifo_attribution"]
+    # The certain total is preserved ...
+    assert ls["realized_pnl_usd"] == pytest.approx(5.0)
+    assert fifo["realized_pnl_usd"] == pytest.approx(5.0)
+    assert ls["roundtrips"] == 2
+    assert ls["win_count"] == 1
+    assert ls["loss_count"] == 1
+    assert ls["win_rate"] == pytest.approx(0.5)
+    # ... while the order-sensitive trade metrics are withheld and named.
+    assert ls["profit_factor"] is None
+    assert ls["avg_win_usd"] is None
+    assert ls["avg_loss_usd"] is None
+    assert {"profit_factor", "avg_win_usd", "avg_loss_usd"} <= set(
+        ls["indeterminate_trade_metrics"]
+    )
+    # Owner amounts are withheld, flagged incomplete, and the unattributed total is preserved.
+    rbo = ls["results_by_origin"]
+    for owner in (_R8_SCN, _R8_MAN):
+        assert rbo[owner]["realized_pnl_usd"] == pytest.approx(0.0)
+        assert "realized_pnl_usd" in rbo[owner]["indeterminate_metrics"]
+        assert rbo[owner]["economics_complete"] is False
+    assert rbo["UNKNOWN"]["realized_pnl_usd"] == pytest.approx(5.0)
+    assert sum(rec["realized_pnl_usd"] for rec in rbo.values()) == pytest.approx(5.0)
+    assert ls["economics_complete"] is False
+    assert noseq["entry_decision_lifecycle"]["economics_complete"] is False
+
+
+_R8_NEIGHBOURS: dict[str, tuple[_R8Fill, ...]] = {
+    # Tied sales at the SAME price ending flat: order cannot matter, so everything is complete.
+    "tied_same_price_sales_flat": (
+        (0, "BUY", 1.0, 100.0, _R8_SCN),
+        (1, "BUY", 1.0, 120.0, _R8_MAN),
+        (2, "SELL", 1.0, 110.0, None),
+        (2, "SELL", 1.0, 110.0, None),
+    ),
+    # A single closing sale spanning THREE tied opening groups is one trade.
+    "one_sale_spanning_three_tied_groups": (
+        (0, "BUY", 1.0, 80.0, _R8_SCN),
+        (0, "BUY", 1.0, 90.0, _R8_SCN),
+        (1, "BUY", 1.0, 100.0, _R8_SCN),
+        (1, "BUY", 1.0, 110.0, _R8_SCN),
+        (2, "BUY", 1.0, 120.0, _R8_SCN),
+        (2, "BUY", 1.0, 130.0, _R8_SCN),
+        (3, "SELL", 6.0, 150.0, None),
+    ),
+    # Short-side mirror of finding 4 (both steps).
+    "short_mirror_f4_step1": (
+        (0, "SELL", 10.0, 100.0, _R8_SCN),
+        (1, "SELL", 1.0, 50.0, _R8_MAN),
+        (1, "BUY", 1.0, 80.0, None),
+    ),
+    "short_mirror_f4_step2": (
+        (0, "SELL", 10.0, 100.0, _R8_SCN),
+        (1, "SELL", 1.0, 50.0, _R8_MAN),
+        (1, "BUY", 1.0, 80.0, None),
+        (2, "BUY", 10.0, 80.0, None),
+    ),
+    # Short-side mirror of finding 5.
+    "short_mirror_f5": (
+        (0, "SELL", 1.0, 120.0, _R8_SCN),
+        (1, "SELL", 1.0, 100.0, _R8_MAN),
+        (2, "BUY", 1.0, 110.0, None),
+        (2, "BUY", 1.0, 105.0, None),
+    ),
+    # One sale spanning an ordered lot, a whole two-owner tied group and a later lot.
+    "one_sale_spanning_lot_tied_group_lot": (
+        (0, "BUY", 1.0, 90.0, _R8_SCN),
+        (1, "BUY", 1.0, 100.0, _R8_SCN),
+        (1, "BUY", 1.0, 110.0, _R8_MAN),
+        (2, "BUY", 1.0, 120.0, _R8_MAN),
+        (3, "SELL", 4.0, 150.0, None),
+    ),
+    # Tied sales inside ONE opening lot: nothing can depend on their order.
+    "tied_sales_inside_single_lot": (
+        (0, "BUY", 3.0, 100.0, _R8_SCN),
+        (1, "SELL", 1.0, 110.0, None),
+        (1, "SELL", 1.0, 120.0, None),
+    ),
+    # Tied different-price sales over two lots of ONE owner: owner total is certain, the
+    # per-trade split (profit factor) is not.
+    "tied_sales_two_lots_one_owner_win_loss": (
+        (0, "BUY", 1.0, 100.0, _R8_SCN),
+        (1, "BUY", 1.0, 120.0, _R8_SCN),
+        (2, "SELL", 1.0, 110.0, None),
+        (2, "SELL", 1.0, 115.0, None),
+    ),
+    "tied_sales_two_lots_one_owner_both_win": (
+        (0, "BUY", 1.0, 100.0, _R8_SCN),
+        (1, "BUY", 1.0, 105.0, _R8_SCN),
+        (2, "SELL", 1.0, 110.0, None),
+        (2, "SELL", 1.0, 115.0, None),
+    ),
+    "r4_f7_tied_buys_two_uniform_closes": (
+        (0, "BUY", 1.0, 100.0, None),
+        (0, "BUY", 1.0, 120.0, None),
+        (1, "SELL", 1.0, 150.0, None),
+        (2, "SELL", 1.0, 150.0, None),
+    ),
+    "r4_f7_tied_buys_win_and_loss_closes": (
+        (0, "BUY", 1.0, 98.0, None),
+        (0, "BUY", 1.0, 102.0, None),
+        (1, "SELL", 1.0, 150.0, None),
+        (2, "SELL", 1.0, 50.0, None),
+    ),
+}
+
+
+@pytest.mark.parametrize("label", sorted(_R8_NEIGHBOURS))
+def test_r8_codex_r5_tied_fill_neighbours_obey_every_ordering_oracle(
+    tmp_path: Path, label: str
+) -> None:
+    """R8 (Codex R5 F3-F5 class): each neighbour publishes exactly what every ordering agrees on."""
+    _r8_assert_tie_oracle(tmp_path, label, _R8_NEIGHBOURS[label])
+
+
+def test_r8_codex_r5_tied_fill_neighbours_pin_definite_public_figures(tmp_path: Path) -> None:
+    """R8 (Codex R5 F3-F5 class): explicit public numbers for the named neighbour cases."""
+    # Tied same-price sales ending flat are complete: scanner +$10, manual -$10, PF 1.0.
+    same, _ = _r8_assert_tie_oracle(
+        tmp_path, "pin_same", _R8_NEIGHBOURS["tied_same_price_sales_flat"]
+    )
+    s_ls = same["live_summary"]
+    assert s_ls["economics_complete"] is True
+    assert s_ls["realized_pnl_usd"] == pytest.approx(0.0)
+    assert s_ls["profit_factor"] == pytest.approx(1.0)
+    assert s_ls["results_by_origin"][_R8_SCN]["realized_pnl_usd"] == pytest.approx(10.0)
+    assert s_ls["results_by_origin"][_R8_MAN]["realized_pnl_usd"] == pytest.approx(-10.0)
+
+    # One sale spanning three tied opening groups: one win of +$270.
+    three, _ = _r8_assert_tie_oracle(
+        tmp_path, "pin_three", _R8_NEIGHBOURS["one_sale_spanning_three_tied_groups"]
+    )
+    t_ls = three["live_summary"]
+    assert (t_ls["roundtrips"], t_ls["win_count"], t_ls["loss_count"]) == (1, 1, 0)
+    assert t_ls["realized_pnl_usd"] == pytest.approx(270.0)
+    assert t_ls["avg_win_usd"] == pytest.approx(270.0)
+    assert t_ls["economics_complete"] is True
+
+    # Short mirror of finding 4: scanner +$200, manual -$30, nothing in UNKNOWN.
+    short2, _ = _r8_assert_tie_oracle(
+        tmp_path, "pin_short", _R8_NEIGHBOURS["short_mirror_f4_step2"]
+    )
+    sh_rbo = short2["live_summary"]["results_by_origin"]
+    assert short2["live_summary"]["economics_complete"] is True
+    assert sh_rbo[_R8_SCN]["realized_pnl_usd"] == pytest.approx(200.0)
+    assert sh_rbo[_R8_MAN]["realized_pnl_usd"] == pytest.approx(-30.0)
+    assert sh_rbo.get("UNKNOWN", {}).get("realized_pnl_usd", 0.0) == pytest.approx(0.0)
+
+
+def test_r8_codex_r5_tied_fill_private_engines_agree_with_public_surface() -> None:
+    """R8 (Codex R5 F3-F5): the private FIFO + origin engines give the same answers directly."""
+    from tier0_sota.live.performance import _compute_origin_attributed_results
+
+    def _rows(fills: Sequence[_R8Fill], seq: bool) -> list[dict[str, Any]]:
+        return [
+            {
+                "account": "A",
+                "symbol": "AMD",
+                "side": side,
+                "filled_qty": Decimal(str(qty)),
+                "fill_price": Decimal(str(price)),
+                "ts_utc": f"2026-10-15T14:{minute:02d}:00Z",
+                "broker_order_id": f"o-{idx}",
+                "origin": origin,
+                **({"event_seq": idx} if seq else {}),
+            }
+            for idx, (minute, side, qty, price, origin) in enumerate(fills)
+        ]
+
+    f3 = compute_fifo_roundtrip_attribution(_rows(_R8_F3, seq=False))
+    assert (f3["roundtrips"], f3["win_count"], f3["loss_count"]) == (1, 1, 0)
+    assert f3["avg_win_usd"] == pytest.approx(220.0)
+    assert f3["economics_complete"] is True
+
+    f4 = _compute_origin_attributed_results((), _rows(_R8_F4_STEP2, seq=False))
+    assert f4[_R8_SCN]["realized_pnl_usd"] == pytest.approx(500.0)
+    assert f4[_R8_MAN]["realized_pnl_usd"] == pytest.approx(-50.0)
+    assert f4.get("UNKNOWN", {}).get("realized_pnl_usd", 0.0) == pytest.approx(0.0)
+
+    f5 = compute_fifo_roundtrip_attribution(_rows(_R8_F5, seq=False))
+    assert f5["realized_pnl_usd"] == pytest.approx(5.0)
+    assert f5["profit_factor"] is None
+    assert "profit_factor" in f5["indeterminate_trade_metrics"]
+    f5_seq = compute_fifo_roundtrip_attribution(_rows(_R8_F5, seq=True))
+    assert f5_seq["profit_factor"] == pytest.approx(2.0)
+    assert f5_seq["indeterminate_trade_metrics"] == []
+    f5_orig = _compute_origin_attributed_results((), _rows(_R8_F5, seq=False))
+    assert f5_orig[_R8_SCN]["economics_complete"] is False
+    assert f5_orig[_R8_MAN]["economics_complete"] is False
+    assert sum(rec["realized_pnl_usd"] for rec in f5_orig.values()) == pytest.approx(5.0)
+
+
+# --------------------------------------------------------------------------------------------
+# R8 (Codex R5 finding 6): a lane may only report complete economics after a successful ledger
+# snapshot read. Every ledger below is synthetic and lives under tmp_path.
+# --------------------------------------------------------------------------------------------
+_R8_FARM_ACCOUNTS: tuple[str, ...] = ("ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002")
+
+
+def _r8_synthetic_lane_factory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, account: str
+) -> tuple[Callable[[str], tuple[PaperPerformanceAggregator, Path]], list[Path]]:
+    """Lane factory whose ledger lookup provably cannot leave the synthetic ``tmp_path`` root."""
+    from tier0_sota.live import performance as perf_mod
+
+    root = tmp_path.resolve()
+    read_paths: list[Path] = []
+    real_reader = perf_mod._read_duckdb_counts
+
+    def _spy_reader(duck_path: Path, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        read_paths.append(Path(duck_path))
+        return real_reader(duck_path, *args, **kwargs)
+
+    def _refuse_default_dir() -> Path:
+        raise AssertionError("lane lookup escaped the synthetic tmp_path ledger root")
+
+    monkeypatch.setattr(perf_mod, "_read_duckdb_counts", _spy_reader)
+    monkeypatch.setattr(perf_mod, "default_manifest_dir", _refuse_default_dir)
+
+    def _lane(label: str) -> tuple[PaperPerformanceAggregator, Path]:
+        m_dir = tmp_path / label / "manifests"
+        m_dir.mkdir(parents=True)
+        agg = PaperPerformanceAggregator(manifest_dir=m_dir)
+        ledger = agg._resolve_duckdb_path(account)
+        assert ledger.resolve().is_relative_to(root)
+        assert ledger.parent == m_dir
+        assert ledger.name.startswith("paper_lane_") and ledger.suffix == ".duckdb"
+        return agg, ledger
+
+    return _lane, read_paths
+
+
+@pytest.mark.parametrize("account", _R8_FARM_ACCOUNTS)
+def test_r8_codex_r5_f6_lane_without_readable_ledger_never_reports_complete_economics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    account: str,
+) -> None:
+    """R8 (Codex R5 F6): missing or unreadable lane ledger -> economics_complete=False."""
+    _lane, read_paths = _r8_synthetic_lane_factory(tmp_path, monkeypatch, account)
+
+    # (a) No ledger file at all.
+    agg_a, ledger_a = _lane("missing")
+    assert not ledger_a.exists()
+    got_a = agg_a.collect_lane_metrics(account)
+    assert got_a["economics_complete"] is False
+    assert got_a["snapshot_available"] is False
+    assert isinstance(got_a["unavailable_reason"], str)
+    assert "LEDGER_MISSING" in got_a["unavailable_reason"]
+    assert ledger_a.name in got_a["unavailable_reason"]
+    assert got_a["realized_pnl_usd"] == pytest.approx(0.0)
+
+    # (b) A synthetic unreadable ledger (not a DuckDB database).
+    agg_b, ledger_b = _lane("unreadable")
+    ledger_b.write_bytes(b"synthetic-not-a-duckdb-database\x00" * 64)
+    got_b = agg_b.collect_lane_metrics(account)
+    assert got_b["economics_complete"] is False
+    assert got_b["snapshot_available"] is False
+    assert isinstance(got_b["unavailable_reason"], str)
+    assert "DUCKDB_SNAPSHOT_UNAVAILABLE" in got_b["unavailable_reason"]
+    assert got_b["realized_pnl_usd"] == pytest.approx(0.0)
+
+    # Every ledger the reader was handed is a synthetic path under tmp_path.
+    assert len(read_paths) == 2
+    assert all(p.resolve().is_relative_to(tmp_path.resolve()) for p in read_paths)
+
+
+@pytest.mark.parametrize("account", _R8_FARM_ACCOUNTS)
+def test_r8_codex_r5_f6_control_readable_ledgers_keep_their_meaning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    account: str,
+) -> None:
+    """R8 (Codex R5 F6) CONTROLS, green at 76df4e0d: zero-row ledger and R4 F9 null price."""
+    _lane, read_paths = _r8_synthetic_lane_factory(tmp_path, monkeypatch, account)
+
+    # A readable ledger with a valid schema and zero rows keeps its current meaning: a
+    # successful snapshot with nothing excluded is complete.
+    agg_c, ledger_c = _lane("empty")
+    with duckdb.connect(str(ledger_c), config={"threads": "1"}) as conn:
+        _create_tca_table(conn)
+    got_c = agg_c.collect_lane_metrics(account)
+    assert got_c["economics_complete"] is True
+    assert got_c["tca_fills_count"] == 0
+    assert got_c["excluded_fills_count"] == 0
+    assert got_c.get("snapshot_available", True) is True
+    assert got_c.get("unavailable_reason") is None
+
+    # The R4 F9 null-price ledger is still INVALID_PRICE and incomplete.
+    agg_d, ledger_d = _lane("nullpx")
+    with duckdb.connect(str(ledger_d), config={"threads": "1"}) as conn:
+        conn.execute(
+            "CREATE TABLE paper_tca_fills (account VARCHAR, symbol VARCHAR, side VARCHAR, "
+            "filled_qty DOUBLE, fill_price DOUBLE, ts_utc VARCHAR, broker_order_id VARCHAR, "
+            "implementation_shortfall_bps DOUBLE)"
+        )
+        conn.execute(
+            "INSERT INTO paper_tca_fills VALUES (?, 'NVDA', 'BUY', 1.0, NULL, "
+            "'2026-10-15T14:00:00Z', 'ord-null-px', 2.0)",
+            [account],
+        )
+    got_d = agg_d.collect_lane_metrics(account)
+    assert got_d["excluded_fill_reasons"] == {"INVALID_PRICE": 1}
+    assert got_d["economics_complete"] is False
+    assert got_d.get("snapshot_available", True) is True
+
+    assert len(read_paths) == 2
+    assert all(p.resolve().is_relative_to(tmp_path.resolve()) for p in read_paths)
+
+
+def test_r8_codex_r5_f6_aggregate_marks_each_unread_lane_incomplete(tmp_path: Path) -> None:
+    """R8 (Codex R5 F6 class): aggregate() never upgrades an unread lane to complete."""
+    m_dir = tmp_path / "manifests"
+    m_dir.mkdir(parents=True)
+    agg = PaperPerformanceAggregator(manifest_dir=m_dir)
+    with duckdb.connect(
+        str(agg._resolve_duckdb_path("ALPACA_PA1")), config={"threads": "1"}
+    ) as conn:
+        _create_tca_table(conn)
+    agg._resolve_duckdb_path("ALPACA_PA3").write_bytes(b"synthetic-not-a-duckdb-database" * 8)
+    for acct in _R8_FARM_ACCOUNTS:
+        assert agg._resolve_duckdb_path(acct).resolve().is_relative_to(tmp_path.resolve())
+    doc = agg.aggregate(accounts=_R8_FARM_ACCOUNTS)
+    lanes = doc["per_lane"]
+    assert lanes["ALPACA_PA1"]["economics_complete"] is True
+    for unread in ("ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002"):
+        assert lanes[unread]["economics_complete"] is False, unread
+        assert lanes[unread]["snapshot_available"] is False, unread
+        assert lanes[unread]["unavailable_reason"], unread

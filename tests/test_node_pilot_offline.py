@@ -745,3 +745,290 @@ def test_r7_codex_r4_f3_manifest_toctou_swap_cannot_bypass_validated_bytes(
         bars, stage="E2E", playback_manifest_path=manifest_path
     )
     assert rep["sized_candidates"][0]["scanner_score"] == base_score
+
+
+# --------------------------------------------------------------------------------------------
+# R8 (Codex R5 finding 2): no playback timestamp form may lose precision or be reinterpreted.
+# Each form is either parsed at exact integer-nanosecond precision or rejected fail-closed.
+# --------------------------------------------------------------------------------------------
+_R8_BOUNDARY = "2026-10-15T15:00:00"  # decision ceiling of the deterministic AMD fixture
+
+
+def _r8_native_manifest_doc(pub_ts: Any, *, key: str = "published_at_utc") -> dict[str, Any]:
+    return {
+        "prewall_cutoff_iso": "2026-10-15",
+        "strict_causal_pit": True,
+        "zero_postwall_data": True,
+        "generated_at_utc": "2026-10-15T14:52:00Z",
+        "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+        "per_symbol_profiles": {
+            "AMD": {
+                "symbol": "AMD",
+                "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+                "mtf_edge_bonus": 4.0,
+                "ignition_1r_hit_rate": 0.85,
+                "reconcile_reversal_hit_rate": 0.80,
+                "n_ignition_events": 25,
+                "n_reconcile_events": 15,
+                "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+                key: pub_ts,
+            }
+        },
+    }
+
+
+# (id, published_at_utc, outcome). "loaded": exactly at/before the ceiling -> profile scores.
+# "future": parsed exactly and strictly after the ceiling -> excluded once. "rejected": a form
+# the exact parser does not accept -> excluded once fail-closed with a diagnostic.
+_R8_TS_FORMS: tuple[tuple[str, str, str], ...] = (
+    # Controls the R5 reviewer pinned (both pass at 76df4e0d).
+    ("dot_plus_1ns", f"{_R8_BOUNDARY}.000000001Z", "future"),
+    ("exact_boundary", f"{_R8_BOUNDARY}Z", "loaded"),
+    # Finding 2: comma decimal separator one nanosecond past the boundary.
+    ("comma_plus_1ns", f"{_R8_BOUNDARY},000000001Z", "future"),
+    # Comma fraction one nanosecond BEFORE the boundary is exactly right, hence loaded.
+    ("comma_just_before", "2026-10-15T14:59:59,999999999Z", "loaded"),
+    ("dot_just_before", "2026-10-15T14:59:59.999999999Z", "loaded"),
+    # More than nine fractional digits: zero sub-nanosecond tail is exact, anything else is
+    # beyond integer-nanosecond precision and is rejected (never truncated).
+    ("dot_10_digits_zero_tail_boundary", f"{_R8_BOUNDARY}.0000000000Z", "loaded"),
+    ("dot_10_digits_zero_tail_plus_1ns", f"{_R8_BOUNDARY}.0000000010Z", "future"),
+    ("dot_10_digits_sub_ns", f"{_R8_BOUNDARY}.0000000001Z", "rejected"),
+    ("comma_10_digits_sub_ns", f"{_R8_BOUNDARY},0000000001Z", "rejected"),
+    ("comma_10_digits_zero_tail_plus_1ns", f"{_R8_BOUNDARY},0000000010Z", "future"),
+    ("dot_12_digits_before_boundary", "2026-10-15T14:59:59.999999999999Z", "rejected"),
+    # Explicit +00:00 offset carrying a fraction.
+    ("offset_dot_plus_1ns", f"{_R8_BOUNDARY}.000000001+00:00", "future"),
+    ("offset_comma_plus_1ns", f"{_R8_BOUNDARY},000000001+00:00", "future"),
+    ("offset_comma_boundary", f"{_R8_BOUNDARY},000000000+00:00", "loaded"),
+    ("offset_no_colon_comma_plus_1ns", f"{_R8_BOUNDARY},000000001+0000", "future"),
+    # Non-UTC offset with a comma fraction (11:00 -04:00 == 15:00Z).
+    ("edt_comma_plus_1ns", "2026-10-15T11:00:00,000000001-04:00", "future"),
+    ("edt_comma_boundary", "2026-10-15T11:00:00,000000000-04:00", "loaded"),
+    # Lowercase zulu designator.
+    ("lower_z_dot_plus_1ns", f"{_R8_BOUNDARY}.000000001z", "future"),
+    ("lower_z_comma_plus_1ns", f"{_R8_BOUNDARY},000000001z", "future"),
+    ("lower_z_boundary", f"{_R8_BOUNDARY}z", "loaded"),
+    # Microsecond-only comma fraction past the boundary (survives a microsecond truncation).
+    ("comma_plus_1us", f"{_R8_BOUNDARY},000001Z", "future"),
+    # Minute precision carries no fraction to lose, so it is exactly right on both sides.
+    ("no_seconds_boundary", "2026-10-15T15:00Z", "loaded"),
+    ("no_seconds_plus_1min", "2026-10-15T15:01Z", "future"),
+    # Forms outside the exact grammar are rejected, never routed through a lossy fallback.
+    ("no_seconds_with_fraction", "2026-10-15T15:00,5Z", "rejected"),
+    ("basic_format", "20261015T150000Z", "rejected"),
+    ("basic_format_comma_plus_1ns", "20261015T150000,000000001Z", "rejected"),
+    ("hour_only_offset_comma", f"{_R8_BOUNDARY},000000001+00", "rejected"),
+    ("naive_no_timezone", f"{_R8_BOUNDARY}", "rejected"),
+    ("double_separator", f"{_R8_BOUNDARY}.,000000001Z", "rejected"),
+    ("fraction_without_digits", f"{_R8_BOUNDARY},Z", "rejected"),
+)
+
+
+@pytest.mark.parametrize(
+    ("pub_ts", "outcome"),
+    [pytest.param(ts, outcome, id=case_id) for case_id, ts, outcome in _R8_TS_FORMS],
+)
+def test_r8_codex_r5_f2_timestamp_forms_are_exact_or_rejected_never_truncated(
+    tmp_path: Path,
+    pub_ts: str,
+    outcome: str,
+) -> None:
+    """R8 (Codex R5 F2): each timestamp form is exactly right or rejected, never truncated."""
+    import json
+
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    baseline = node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+    base_score = baseline["sized_candidates"][0]["scanner_score"]
+    # The table's boundary constant is the fixture's own decision ceiling, not an assumption.
+    assert baseline["playback_lookup_provenance"]["as_of_utc"] == f"{_R8_BOUNDARY}+00:00"
+
+    manifest_path = tmp_path / "native.json"
+    manifest_path.write_text(json.dumps(_r8_native_manifest_doc(pub_ts)), encoding="utf-8")
+    rep = node_pilot.replay_production_scan_and_sizer(
+        bars, stage="E2E", playback_manifest_path=manifest_path
+    )
+    prov = rep["playback_lookup_provenance"]
+    score = rep["sized_candidates"][0]["scanner_score"]
+    if outcome == "loaded":
+        assert prov["symbols_loaded"] == ["AMD"]
+        assert prov["future_profiles_excluded_count"] == 0
+        assert score > base_score
+    else:
+        assert prov["symbols_loaded"] == []
+        assert prov["future_profiles_excluded_count"] == 1
+        assert score == base_score
+
+    # The explicit ``playback_by_symbol`` path goes through the same exact gate.
+    explicit = dict(_r8_native_manifest_doc(pub_ts)["per_symbol_profiles"]["AMD"])
+    rep_x = node_pilot.replay_production_scan_and_sizer(
+        bars, stage="E2E", playback_by_symbol={"AMD": explicit}
+    )
+    prov_x = rep_x["playback_lookup_provenance"]
+    if outcome == "loaded":
+        assert prov_x["symbols_loaded"] == ["AMD"]
+        assert prov_x["future_profiles_excluded_count"] == 0
+    else:
+        assert prov_x["symbols_loaded"] == []
+        assert prov_x["future_profiles_excluded_count"] == 1
+        assert rep_x["sized_candidates"][0]["scanner_score"] == base_score
+
+
+def test_r8_codex_r5_f2_exact_parser_and_rejection_diagnostics(tmp_path: Path) -> None:
+    """R8 (Codex R5 F2): the parser is integer-exact and rejected forms leave a diagnostic."""
+    import json
+
+    parse = node_pilot._parse_iso_utc_ns
+    boundary_ns = 1792076400 * 1_000_000_000
+    assert parse(f"{_R8_BOUNDARY}Z") == boundary_ns
+    for exact_form, delta in (
+        (f"{_R8_BOUNDARY},000000001Z", 1),
+        (f"{_R8_BOUNDARY}.000000001Z", 1),
+        (f"{_R8_BOUNDARY},000000001+00:00", 1),
+        (f"{_R8_BOUNDARY},000000001z", 1),
+        ("2026-10-15T11:00:00,000000001-04:00", 1),
+        ("2026-10-15T14:59:59,999999999Z", -1),
+        (f"{_R8_BOUNDARY},5Z", 500_000_000),
+        (f"{_R8_BOUNDARY},0000000010Z", 1),
+        (f" {_R8_BOUNDARY},000000001Z ", 1),
+        ("2026-10-15T15:00Z", 0),
+        ("2026-10-15 15:00:00+0000", 0),
+    ):
+        assert parse(exact_form) == boundary_ns + delta, exact_form
+    for rejected_form in (
+        f"{_R8_BOUNDARY},0000000001Z",
+        f"{_R8_BOUNDARY}.0000000001Z",
+        "2026-10-15T15:00,5Z",
+        "20261015T150000Z",
+        "20261015T150000,000000001Z",
+        f"{_R8_BOUNDARY},000000001+00",
+        f"{_R8_BOUNDARY}",
+        f"{_R8_BOUNDARY},Z",
+        f"{_R8_BOUNDARY}.,1Z",
+        "2026-10-15T15:00:60Z",
+        "",
+        None,
+        1792076400,
+        1792076400.0,
+        datetime.fromisoformat("2026-10-15T15:00:00+00:00"),
+    ):
+        assert parse(rejected_form) is None, rejected_form
+
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    # A rejected row timestamp names the offending field; an exact future one does not.
+    for pub_ts, expected_fields in (
+        (f"{_R8_BOUNDARY},0000000001Z", ["AMD.published_at_utc"]),
+        ("20261015T150000Z", ["AMD.published_at_utc"]),
+        (1792076400, ["AMD.published_at_utc"]),
+        (f"{_R8_BOUNDARY},000000001Z", []),
+        (f"{_R8_BOUNDARY}Z", []),
+    ):
+        p = tmp_path / f"diag_{abs(hash(str(pub_ts)))}.json"
+        p.write_text(json.dumps(_r8_native_manifest_doc(pub_ts)), encoding="utf-8")
+        prov = node_pilot.replay_production_scan_and_sizer(
+            bars, stage="E2E", playback_manifest_path=p
+        )["playback_lookup_provenance"]
+        assert prov["unparseable_timestamp_fields"] == expected_fields, pub_ts
+
+    # A rejected MANIFEST-level timestamp excludes every profile and names the header field.
+    doc = _r8_native_manifest_doc(f"{_R8_BOUNDARY}Z")
+    doc["generated_at_utc"] = "2026-10-15T14:52:00,0000000001Z"
+    p_hdr = tmp_path / "diag_header.json"
+    p_hdr.write_text(json.dumps(doc), encoding="utf-8")
+    prov_hdr = node_pilot.replay_production_scan_and_sizer(
+        bars, stage="E2E", playback_manifest_path=p_hdr
+    )["playback_lookup_provenance"]
+    assert prov_hdr["symbols_loaded"] == []
+    assert prov_hdr["future_profiles_excluded_count"] == 1
+    assert prov_hdr["unparseable_timestamp_fields"] == ["<manifest>.generated_at_utc"]
+
+
+@pytest.mark.parametrize(
+    "ts_key",
+    [
+        "generated_at_utc",
+        "as_of_utc",
+        "manifest_generated_at_utc",
+        "playback_generated_at_utc",
+        "published_at_utc",
+        "end_utc",
+        "max_observed_bar_close_utc",
+        "max_bar_close_utc",
+        "last_included_close_utc",
+    ],
+)
+def test_r8_codex_r5_f2_comma_fraction_future_rejected_on_every_timestamp_key(
+    tmp_path: Path,
+    ts_key: str,
+) -> None:
+    """R8 (Codex R5 F2 class): the comma +1ns future stamp is excluded on every PIT key."""
+    import json
+
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    baseline = node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+    base_score = baseline["sized_candidates"][0]["scanner_score"]
+    assert baseline["playback_lookup_provenance"]["as_of_utc"] == f"{_R8_BOUNDARY}+00:00"
+    future = f"{_R8_BOUNDARY},000000001Z"
+    # Row-level key.
+    p_row = tmp_path / "row.json"
+    p_row.write_text(json.dumps(_r8_native_manifest_doc(future, key=ts_key)), encoding="utf-8")
+    rep_row = node_pilot.replay_production_scan_and_sizer(
+        bars, stage="E2E", playback_manifest_path=p_row
+    )
+    assert rep_row["playback_lookup_provenance"]["symbols_loaded"] == []
+    assert rep_row["sized_candidates"][0]["scanner_score"] == base_score
+    # Manifest header key.
+    doc = _r8_native_manifest_doc(f"{_R8_BOUNDARY}Z")
+    doc[ts_key] = future
+    p_hdr = tmp_path / "hdr.json"
+    p_hdr.write_text(json.dumps(doc), encoding="utf-8")
+    rep_hdr = node_pilot.replay_production_scan_and_sizer(
+        bars, stage="E2E", playback_manifest_path=p_hdr
+    )
+    assert rep_hdr["playback_lookup_provenance"]["symbols_loaded"] == []
+    assert rep_hdr["sized_candidates"][0]["scanner_score"] == base_score
+    # Legacy flat ``symbols`` map + explicit mapping.
+    flat = {
+        "generated_at_utc": "2026-10-15T14:52:00Z",
+        "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+        "symbols": {
+            "AMD": dict(_r8_native_manifest_doc(future, key=ts_key)["per_symbol_profiles"]["AMD"])
+        },
+    }
+    p_flat = tmp_path / "flat.json"
+    p_flat.write_text(json.dumps(flat), encoding="utf-8")
+    rep_flat = node_pilot.replay_production_scan_and_sizer(
+        bars, stage="E2E", playback_manifest_path=p_flat
+    )
+    assert rep_flat["playback_lookup_provenance"]["symbols_loaded"] == []
+    assert rep_flat["sized_candidates"][0]["scanner_score"] == base_score
+
+
+def test_r8_codex_r5_f1_replay_refuses_bar_source_contradicting_replayed_bars() -> None:
+    """R8 (Codex R5 F1 class): observed endpoints come from the bars, not caller metadata."""
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    _, source_meta = node_pilot.load_prewall_lake_bars(symbols=("AMD",), fixture_bars=bars)
+    # CONTROL: metadata describing the very same bars replays cleanly.
+    ok = node_pilot.replay_production_scan_and_sizer(bars, stage="E2E", bar_source=source_meta)
+    assert ok["bar_provenance"]["last_bar_open_ns"] == source_meta["last_bar_open_ns"]
+
+    late_ns = int(datetime.fromisoformat("2026-10-15T23:49:00+00:00").timestamp()) * 1_000_000_000
+    for key, bad_value in (
+        ("last_bar_open_ns", late_ns),
+        ("last_bar_open_ns_by_symbol", {"AMD": late_ns}),
+        ("max_bar_open_utc", "2026-10-15T23:49:00+00:00"),
+        ("first_bar_open_ns", int(source_meta["first_bar_open_ns"]) + 60_000_000_000),
+        ("bars_sha256", "0" * 64),
+        ("bars_count", int(source_meta["bars_count"]) + 1),
+        ("symbols", ["AMD", "NVDA"]),
+    ):
+        forged_meta = {**source_meta, key: bad_value}
+        with pytest.raises(ValueError, match="bar_source disagrees with replayed bars"):
+            node_pilot.replay_production_scan_and_sizer(bars, stage="E2E", bar_source=forged_meta)
+    # A first_bar_open_utc that contradicts its numeric twin is refused as well.
+    with pytest.raises(ValueError, match="bar_source disagrees with replayed bars"):
+        node_pilot.replay_production_scan_and_sizer(
+            bars,
+            stage="E2E",
+            bar_source={**source_meta, "first_bar_open_utc": "2026-10-14T13:31:00+00:00"},
+        )

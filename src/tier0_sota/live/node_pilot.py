@@ -300,6 +300,131 @@ def _validate_prewall_cutoff_iso(prewall_cutoff_iso: str) -> tuple[date, int]:
     return cutoff_date, _cutoff_utc_ns(cutoff_date)
 
 
+REPLAY_TIME_PROVENANCE_ERROR = "lake_bar_replay time provenance inconsistent"
+
+
+def _utc_iso_from_ns(ts_ns: int) -> str:
+    """UTC ISO string for a bar clock, the single source of every recorded ``*_utc`` twin."""
+    return datetime.fromtimestamp(int(ts_ns) / 1_000_000_000, UTC).isoformat()
+
+
+def validate_replay_time_provenance(
+    replay: Mapping[str, Any],
+    *,
+    prewall_cutoff_date: str,
+) -> None:
+    """Fail closed unless every observed replay endpoint agrees across all its recorded forms.
+
+    Cross-checks each numeric endpoint against its UTC twin, the global last open against the
+    per-symbol map, the partition date against the recorded opens, the playback decision clock
+    against the per-symbol bar closes, and every sized candidate against its symbol's last bar.
+    Raises ``ValueError`` naming the first disagreement. A receipt whose every form was rewritten
+    consistently is out of reach here: detecting that needs the bars behind ``bars_sha256``.
+    """
+
+    def _fail(reason: str) -> ValueError:
+        return ValueError(f"{REPLAY_TIME_PROVENANCE_ERROR}: {reason}")
+
+    def _strict_int(value: Any) -> int | None:
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    bp = replay.get("bar_provenance")
+    if not isinstance(bp, Mapping):
+        raise _fail("bar_provenance missing")
+    try:
+        cutoff_day, cutoff_ns = _validate_prewall_cutoff_iso(str(prewall_cutoff_date))
+    except ValueError as exc:
+        raise _fail("prewall_cutoff_date invalid") from exc
+    if (
+        bp.get("prewall_cutoff_date") != cutoff_day.isoformat()
+        or _strict_int(bp.get("prewall_cutoff_utc_ns")) != cutoff_ns
+    ):
+        raise _fail("prewall_cutoff_utc_ns disagrees with prewall_cutoff_date")
+
+    first_ns = _strict_int(bp.get("first_bar_open_ns"))
+    last_ns = _strict_int(bp.get("last_bar_open_ns"))
+    if first_ns is None or last_ns is None or first_ns <= 0 or last_ns < first_ns:
+        raise _fail("first_bar_open_ns/last_bar_open_ns are not an ordered integer span")
+    if last_ns + disc.BAR_DURATION_NS > cutoff_ns:
+        raise _fail("last bar close postdates prewall_cutoff_utc_ns")
+
+    # Numeric vs UTC twins of the global span.
+    if bp.get("max_bar_open_utc") != _utc_iso_from_ns(last_ns):
+        raise _fail("max_bar_open_utc disagrees with last_bar_open_ns")
+    if bp.get("first_bar_open_utc") != _utc_iso_from_ns(first_ns):
+        raise _fail("first_bar_open_utc disagrees with first_bar_open_ns")
+
+    # Global last open vs the per-symbol map (which must cover exactly the recorded symbols).
+    raw_syms = bp.get("symbols")
+    by_sym_raw = bp.get("last_bar_open_ns_by_symbol")
+    if (
+        not isinstance(raw_syms, list)
+        or not raw_syms
+        or not all(isinstance(s, str) and s and s == s.strip().upper() for s in raw_syms)
+        or len(set(raw_syms)) != len(raw_syms)
+        or not isinstance(by_sym_raw, Mapping)
+        or set(by_sym_raw) != set(raw_syms)
+    ):
+        raise _fail("last_bar_open_ns_by_symbol disagrees with symbols")
+    by_sym: dict[str, int] = {}
+    for sym_key, raw_open in by_sym_raw.items():
+        sym_open = _strict_int(raw_open)
+        if sym_open is None or sym_open < first_ns:
+            raise _fail("last_bar_open_ns disagrees with last_bar_open_ns_by_symbol")
+        by_sym[str(sym_key)] = sym_open
+    if max(by_sym.values()) != last_ns:
+        raise _fail("last_bar_open_ns disagrees with last_bar_open_ns_by_symbol")
+
+    # Partition date vs the Eastern date of the recorded opens (real lake tier only).
+    part_raw = bp.get("partition_date")
+    if part_raw is not None or bp.get("provenance_tier") == "REAL_PREWALL_SIP_LAKE":
+        try:
+            part_day = date.fromisoformat(str(part_raw))
+        except ValueError as exc:
+            raise _fail("partition_date disagrees with recorded bar opens") from exc
+        observed_days = {
+            datetime.fromtimestamp(ts_val // 1_000_000_000, UTC).astimezone(_NY_TZ).date()
+            for ts_val in (first_ns, last_ns, *by_sym.values())
+        }
+        if observed_days != {part_day} or part_day > cutoff_day:
+            raise _fail("partition_date disagrees with recorded bar opens")
+
+    # Playback decision clock vs the earliest per-symbol bar close.
+    pb = replay.get("playback_lookup_provenance")
+    if not isinstance(pb, Mapping):
+        raise _fail("playback_lookup_provenance missing")
+    pb_ns = _strict_int(pb.get("as_of_ns"))
+    expected_pb_ns = min(min(by_sym.values()) + disc.BAR_DURATION_NS, cutoff_ns)
+    if pb_ns is None or pb_ns != expected_pb_ns:
+        raise _fail("playback decision disagrees with per-symbol bar close times")
+    if pb.get("as_of_utc") != _utc_dt_floor_us(pb_ns).isoformat():
+        raise _fail("playback as_of_utc disagrees with as_of_ns")
+
+    # Every sized candidate (lead and non-lead) vs its own symbol's last bar.
+    cands = replay.get("sized_candidates")
+    if not isinstance(cands, list) or not cands:
+        raise _fail("sized_candidates missing")
+    seen_syms: set[str] = set()
+    for cand in cands:
+        if not isinstance(cand, Mapping):
+            raise _fail("sized candidate clock disagrees with per-symbol last open")
+        c_sym = str(cand.get("symbol") or "")
+        c_open = _strict_int(cand.get("last_bar_open_ns"))
+        c_as_of = _strict_int(cand.get("as_of_ns"))
+        if (
+            c_sym not in by_sym
+            or c_sym in seen_syms
+            or c_open is None
+            or c_as_of is None
+            or c_open != by_sym[c_sym]
+            or c_as_of != c_open + disc.BAR_DURATION_NS
+            or c_as_of > cutoff_ns
+            or cand.get("as_of_utc") != _utc_iso_from_ns(c_as_of)
+        ):
+            raise _fail("sized candidate clock disagrees with per-symbol last open")
+        seen_syms.add(c_sym)
+
+
 def enforce_prewall_bars(
     bars: pl.DataFrame,
     *,
@@ -394,7 +519,8 @@ def enforce_prewall_bars(
         "first_bar_open_ns": min_ts,
         "last_bar_open_ns": max_ts,
         "last_bar_open_ns_by_symbol": dict(sorted(last_bar_open_ns_by_symbol.items())),
-        "max_bar_open_utc": datetime.fromtimestamp(max_ts / 1_000_000_000, UTC).isoformat(),
+        "first_bar_open_utc": _utc_iso_from_ns(min_ts),
+        "max_bar_open_utc": _utc_iso_from_ns(max_ts),
         "zero_postwall_data": True,
         "bars_sha256": compute_canonical_sha256(canonical_rows),
     }
@@ -511,9 +637,6 @@ def load_prewall_lake_bars(
             "requested_symbols": clean_syms,
             "covered_symbols": covered,
             "missing_symbols": missing,
-            "first_bar_open_utc": datetime.fromtimestamp(
-                int(prov["first_bar_open_ns"]) / 1_000_000_000, UTC
-            ).isoformat(),
             **prov,
         }
 
@@ -624,9 +747,6 @@ def load_prewall_lake_bars(
                     "requested_symbols": clean_syms,
                     "covered_symbols": covered,
                     "missing_symbols": missing,
-                    "first_bar_open_utc": datetime.fromtimestamp(
-                        int(prov["first_bar_open_ns"]) / 1_000_000_000, UTC
-                    ).isoformat(),
                     "parquet_files_sha256": file_hashes,
                     **prov,
                 }
@@ -650,9 +770,6 @@ def load_prewall_lake_bars(
         "requested_symbols": clean_syms,
         "covered_symbols": covered,
         "missing_symbols": sorted(set(clean_syms) - set(covered)),
-        "first_bar_open_utc": datetime.fromtimestamp(
-            int(prov["first_bar_open_ns"]) / 1_000_000_000, UTC
-        ).isoformat(),
         **prov,
     }
 
@@ -792,50 +909,53 @@ def _derive_scanner_rows_from_prewall_bars(bars: pl.DataFrame) -> list[dict[str,
 
 
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+# The ONLY timestamp grammar the point-in-time gate accepts: extended ISO-8601 date-time with a
+# ``T``/space separator, ``HH:MM`` or ``HH:MM:SS``, an optional ``.``/``,`` decimal fraction of
+# the seconds, and a mandatory ``Z`` or ``+HH:MM``/``+HHMM`` designator. Every other form is
+# rejected (``None``) instead of being routed through a lossy or reinterpreting fallback parser.
 _ISO_UTC_NS_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|z|[+-]\d{2}:?\d{2})$"
+    r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2})(?::(\d{2})(?:[.,](\d+))?)?"
+    r"(Z|z|[+-]\d{2}:?\d{2})$"
 )
 
 
 def _parse_iso_utc_ns(raw: Any) -> int | None:
-    """Parse timezone-aware ISO-8601 timestamp with exact integer nanosecond precision."""
+    """Parse a timezone-aware ISO-8601 timestamp into exact integer UTC nanoseconds.
+
+    Never truncates or rounds: both decimal separators are read digit-for-digit, more than nine
+    fractional digits are accepted only when the sub-nanosecond tail is all zeros, and any form
+    outside ``_ISO_UTC_NS_RE`` returns ``None`` so callers fail closed.
+    """
     if raw is None or not isinstance(raw, str):
         return None
-    text = raw.strip()
-    if not text:
+    match = _ISO_UTC_NS_RE.match(raw.strip())
+    if match is None:
         return None
-    match = _ISO_UTC_NS_RE.match(text)
-    if match is not None:
-        base_part, frac_digits, tz_part = match.groups()
-        tz_norm = "+00:00" if tz_part.upper() == "Z" else tz_part
-        try:
-            dt = datetime.fromisoformat(f"{base_part}{tz_norm}")
-        except ValueError:
-            return None
-        if dt.tzinfo is None:
-            return None
-        sub_ns = 0
-        if frac_digits:
-            if len(frac_digits) > 9:
-                # Fail closed if sub-nanosecond precision has any non-zero trailing digits.
-                if frac_digits[9:].strip("0"):
-                    return None
-                frac_digits = frac_digits[:9]
-            sub_ns = int(frac_digits.ljust(9, "0"))
-        delta = dt.astimezone(UTC) - _EPOCH_UTC
-        whole_sec = delta.days * 86_400 + delta.seconds
-        return whole_sec * 1_000_000_000 + sub_ns
-    if "." in text:
-        # Unrecognized fractional format: fail closed rather than truncating precision.
-        return None
+    date_part, hm_part, sec_part, frac_digits, tz_part = match.groups()
+    tz_norm = "+00:00" if tz_part in {"Z", "z"} else tz_part
+    if ":" not in tz_norm:
+        tz_norm = f"{tz_norm[:3]}:{tz_norm[3:]}"
     try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(f"{date_part}T{hm_part}:{sec_part or '00'}{tz_norm}")
     except ValueError:
         return None
-    if dt.tzinfo is None:
+    if dt.tzinfo is None or dt.utcoffset() is None or dt.microsecond != 0:
         return None
+    sub_ns = 0
+    if frac_digits:
+        if len(frac_digits) > 9:
+            # Fail closed if sub-nanosecond precision has any non-zero trailing digits.
+            if frac_digits[9:].strip("0"):
+                return None
+            frac_digits = frac_digits[:9]
+        sub_ns = int(frac_digits.ljust(9, "0"))
     delta = dt.astimezone(UTC) - _EPOCH_UTC
-    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + sub_ns
+
+
+def _utc_dt_floor_us(ts_ns: int) -> datetime:
+    """Integer-only UTC datetime for ``ts_ns`` floored to microseconds (never rounds forward)."""
+    return _EPOCH_UTC + timedelta(microseconds=int(ts_ns) // 1_000)
 
 
 def _resolve_point_in_time_playback_lookup(
@@ -847,10 +967,13 @@ def _resolve_point_in_time_playback_lookup(
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Build a strictly point-in-time playback lookup; never read ambient mutable manifests."""
     ceiling_ns = min(int(as_of_ns), int(cutoff_ns))
-    as_of_dt = _EPOCH_UTC + timedelta(microseconds=ceiling_ns // 1_000)
+    as_of_dt = _utc_dt_floor_us(ceiling_ns)
     filtered: dict[str, dict[str, Any]] = {}
     excluded_future = 0
     mode = "POINT_IN_TIME_EMPTY"
+    # Diagnostic for fail-closed rejections: ``<scope>.<field>`` of every present timestamp the
+    # exact parser refused (unsupported form or sub-nanosecond precision). Values are not echoed.
+    unparseable_fields: set[str] = set()
 
     _pit_timestamp_keys: tuple[str, ...] = (
         "generated_at_utc",
@@ -871,22 +994,27 @@ def _resolve_point_in_time_playback_lookup(
         "manifest_max_observed_bar_close_utc",
     )
 
-    def _all_present_timestamps_within_ceiling(mapping: Mapping[str, Any]) -> bool:
+    def _all_present_timestamps_within_ceiling(mapping: Mapping[str, Any], scope: str) -> bool:
+        within = True
         for ts_key in _pit_timestamp_keys:
             raw_val = mapping.get(ts_key)
             if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
                 continue
             parsed_ns = _parse_iso_utc_ns(raw_val)
-            if parsed_ns is None or parsed_ns > ceiling_ns:
-                return False
-        return True
+            if parsed_ns is None:
+                unparseable_fields.add(f"{scope}.{ts_key}")
+                within = False
+            elif parsed_ns > ceiling_ns:
+                within = False
+        return within
 
     def _entry_is_causally_valid(
         entry: Mapping[str, Any],
+        scope: str,
         *,
         manifest_close_dt: datetime | None = None,
     ) -> bool:
-        if not _all_present_timestamps_within_ceiling(entry):
+        if not _all_present_timestamps_within_ceiling(entry, scope):
             return False
         return bool(
             scanner._is_playback_profile_available_as_of(
@@ -903,7 +1031,7 @@ def _resolve_point_in_time_playback_lookup(
             sym = str(raw_sym).strip().upper()
             if not sym or not isinstance(raw_prof, Mapping):
                 continue
-            if not _entry_is_causally_valid(raw_prof):
+            if not _entry_is_causally_valid(raw_prof, sym):
                 excluded_future += 1
                 continue
             filtered[sym] = dict(raw_prof)
@@ -921,7 +1049,7 @@ def _resolve_point_in_time_playback_lookup(
         # F8 + F4 + R3-5 + R4-F3: Validate captured doc, then pass immutable bytes to scanner.
         raw_native = doc.get("per_symbol_profiles")
         if isinstance(raw_native, Mapping):
-            if not _all_present_timestamps_within_ceiling(doc):
+            if not _all_present_timestamps_within_ceiling(doc, "<manifest>"):
                 excluded_future += len(raw_native)
             else:
                 native_close_dt: datetime | None = None
@@ -931,7 +1059,7 @@ def _resolve_point_in_time_playback_lookup(
                         continue
                     parsed_c = _parse_iso_utc_ns(raw_c)
                     if parsed_c is not None:
-                        c_dt = _EPOCH_UTC + timedelta(microseconds=parsed_c // 1_000)
+                        c_dt = _utc_dt_floor_us(parsed_c)
                         if native_close_dt is None or c_dt > native_close_dt:
                             native_close_dt = c_dt
                 raw_allowed_syms: set[str] = set()
@@ -940,7 +1068,7 @@ def _resolve_point_in_time_playback_lookup(
                     if (
                         sym
                         and isinstance(raw_prof, Mapping)
-                        and _all_present_timestamps_within_ceiling(raw_prof)
+                        and _all_present_timestamps_within_ceiling(raw_prof, sym)
                     ):
                         raw_allowed_syms.add(sym)
                 if raw_allowed_syms:
@@ -955,14 +1083,16 @@ def _resolve_point_in_time_playback_lookup(
                         if (
                             sym in raw_allowed_syms
                             and isinstance(prof_v, Mapping)
-                            and _entry_is_causally_valid(prof_v, manifest_close_dt=native_close_dt)
+                            and _entry_is_causally_valid(
+                                prof_v, sym, manifest_close_dt=native_close_dt
+                            )
                         ):
                             filtered[sym] = dict(prof_v)
                 excluded_future += max(0, len(raw_native) - len(filtered))
         else:
             raw_map = doc.get("symbols") or doc.get("per_symbol") or doc.get("profiles") or {}
             if isinstance(raw_map, Mapping):
-                top_pub_ok = _all_present_timestamps_within_ceiling(doc)
+                top_pub_ok = _all_present_timestamps_within_ceiling(doc, "<manifest>")
                 top_pub_ns: int | None = None
                 for pub_k in (
                     "generated_at_utc",
@@ -990,7 +1120,7 @@ def _resolve_point_in_time_playback_lookup(
                     if parsed_c is None or parsed_c > ceiling_ns:
                         top_pub_ok = False
                         break
-                    c_dt = datetime.fromtimestamp(parsed_c / 1_000_000_000, UTC)
+                    c_dt = _utc_dt_floor_us(parsed_c)
                     if manifest_close_dt is None or c_dt > manifest_close_dt:
                         manifest_close_dt = c_dt
 
@@ -1002,7 +1132,7 @@ def _resolve_point_in_time_playback_lookup(
                         if not sym or not isinstance(raw_prof, Mapping):
                             continue
                         if not _entry_is_causally_valid(
-                            raw_prof, manifest_close_dt=manifest_close_dt
+                            raw_prof, sym, manifest_close_dt=manifest_close_dt
                         ):
                             excluded_future += 1
                             continue
@@ -1014,6 +1144,7 @@ def _resolve_point_in_time_playback_lookup(
         "as_of_utc": as_of_dt.isoformat(),
         "symbols_loaded": sorted(filtered),
         "future_profiles_excluded_count": excluded_future,
+        "unparseable_timestamp_fields": sorted(unparseable_fields),
         "lookup_sha256": compute_canonical_sha256(filtered),
     }
     return filtered, prov
@@ -1214,7 +1345,7 @@ def replay_production_scan_and_sizer(
                 "last_close": float(close_px),
                 "last_bar_open_ns": int(src_row["last_bar_open_ns"]),
                 "as_of_ns": as_of_ns,
-                "as_of_utc": datetime.fromtimestamp(as_of_ns / 1_000_000_000, UTC).isoformat(),
+                "as_of_utc": _utc_iso_from_ns(as_of_ns),
                 "sessions": per_session,
             }
         )
@@ -1232,7 +1363,14 @@ def replay_production_scan_and_sizer(
         else True
     )
 
-    merged_prov = {**bar_prov, **dict(bar_source or {})}
+    # Observed endpoints are derived from the replayed bars only. Caller-supplied source metadata
+    # may add fields (tier, partition, parquet digests) but can never restate an observed fact
+    # differently: any overlapping key that disagrees is refused instead of being recorded.
+    source_meta = dict(bar_source or {})
+    for obs_key, obs_val in bar_prov.items():
+        if obs_key in source_meta and source_meta[obs_key] != obs_val:
+            raise ValueError(f"bar_source disagrees with replayed bars on {obs_key!r}")
+    merged_prov = {**source_meta, **bar_prov}
     provenance_tier = str(
         merged_prov.get("provenance_tier")
         or (

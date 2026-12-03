@@ -1916,3 +1916,357 @@ def test_r7_codex_r4_f1_lead_open_outside_recorded_bar_span_rejected(
     ).isoformat()
     with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
         e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(f1_stale))
+
+
+# --------------------------------------------------------------------------------------------
+# R8 (Codex R5 finding 1): every observed replay endpoint recorded in more than one form
+# (numeric vs UTC, global vs per-symbol, bars vs playback decision) must agree on readback.
+# --------------------------------------------------------------------------------------------
+_R8_NS = 1_000_000_000
+_R8_BAR_NS = 60 * _R8_NS
+_R8_OPEN_2349_NS = int(datetime.fromisoformat("2026-10-15T23:49:00+00:00").timestamp()) * _R8_NS
+_R8_TIME_ERR = "time provenance inconsistent"
+
+
+def _r8_iso(ns: int) -> str:
+    return datetime.fromtimestamp(ns // _R8_NS, UTC).isoformat()
+
+
+def _r8_rehash(doc: dict[str, Any]) -> dict[str, Any]:
+    """Recompute replay + receipt digests so a tampered receipt stays digest-consistent."""
+    rp = doc["lake_bar_replay"]
+    if "replay_sha256" in rp:
+        rp["replay_sha256"] = compute_canonical_sha256(
+            {k: v for k, v in rp.items() if k != "replay_sha256"}
+        )
+    body = {k: v for k, v in doc.items() if k != "receipt_sha256"}
+    body["receipt_sha256"] = compute_canonical_sha256(body)
+    # Prove internal digest consistency: any later rejection cannot be a digest mismatch.
+    if "replay_sha256" in body["lake_bar_replay"]:
+        assert body["lake_bar_replay"]["replay_sha256"] == compute_canonical_sha256(
+            {k: v for k, v in body["lake_bar_replay"].items() if k != "replay_sha256"}
+        )
+    assert body["receipt_sha256"] == compute_canonical_sha256(
+        {k: v for k, v in body.items() if k != "receipt_sha256"}
+    )
+    return body
+
+
+def _r8_certified_lake_receipt(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    symbols: tuple[str, ...],
+    label: str,
+    *,
+    drop_last_bar_of: str | None = None,
+) -> e2e.SimE2EPrewallLiveReceiptV1:
+    """Certified REAL_PREWALL_SIP_LAKE receipt from a synthetic 2026-10-15 parquet partition."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+    lake_root = tmp_path / f"{label}_lake"
+    part_dir = lake_root / "2026-10-15"
+    part_dir.mkdir(parents=True)
+    day_open_ns = int(datetime.fromisoformat("2026-10-15T00:00:00-04:00").timestamp()) * _R8_NS
+    day_bars = node_pilot.build_deterministic_prewall_fixture_bars(symbols).filter(
+        pl.col("t_ns") >= day_open_ns
+    )
+    assert day_bars.height == 180 * len(symbols)
+    if drop_last_bar_of is not None:
+        last_ns = int(cast(int, day_bars["t_ns"].max()))
+        day_bars = day_bars.filter(
+            ~((pl.col("symbol") == drop_last_bar_of) & (pl.col("t_ns") == last_ns))
+        )
+        assert day_bars.height == 180 * len(symbols) - 1
+    day_bars.write_parquet(part_dir / "bars.parquet")
+    receipt, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=symbols,
+        output_path=tmp_path / f"{label}.json",
+        lake_root=lake_root,
+        trading_date="2026-10-15",
+        require_real_lake=True,
+        check_ports=False,
+    )
+    assert receipt.verdict == "PASS"
+    assert receipt.lake_replay_certified is True
+    assert receipt.provenance_tier == "REAL_PREWALL_SIP_LAKE"
+    return receipt
+
+
+def _r8_assert_time_rejection(doc: dict[str, Any], reason: str) -> None:
+    """Readback must refuse on the named time cross-check, never on a digest mismatch."""
+    with pytest.raises(ValidationError) as exc_info:
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_r8_rehash(doc))
+    msgs = [str(err["msg"]) for err in exc_info.value.errors()]
+    assert len(msgs) == 1, msgs
+    assert _R8_TIME_ERR in msgs[0], msgs
+    assert reason in msgs[0], msgs
+    assert "mismatch" not in msgs[0]
+    assert "replay_sha256" not in msgs[0]
+
+
+def _r8_forge_reviewer_tamper(doc: dict[str, Any], lead_sym: str) -> dict[str, Any]:
+    """The reviewer's five-field tamper: lead (3 fields) + both numeric last-open fields."""
+    rp = doc["lake_bar_replay"]
+    rp["sized_candidates"][0]["last_bar_open_ns"] = _R8_OPEN_2349_NS
+    rp["sized_candidates"][0]["as_of_ns"] = _R8_OPEN_2349_NS + _R8_BAR_NS
+    rp["sized_candidates"][0]["as_of_utc"] = _r8_iso(_R8_OPEN_2349_NS + _R8_BAR_NS)
+    rp["bar_provenance"]["last_bar_open_ns"] = _R8_OPEN_2349_NS
+    rp["bar_provenance"]["last_bar_open_ns_by_symbol"][lead_sym] = _R8_OPEN_2349_NS
+    return doc
+
+
+def test_r8_codex_r5_f1_contradictory_observed_times_never_certify_a_replay(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R8 (Codex R5 F1): numeric last-open moved to 23:49 while UTC + playback stay at 14:59."""
+    receipt = _r8_certified_lake_receipt(tmp_path, monkeypatch, ("AMD",), "r8_f1")
+    prov = receipt.lake_bar_replay["bar_provenance"]
+    lead = receipt.lake_bar_replay["sized_candidates"][0]
+    assert prov["bars_count"] == 180
+    assert prov["symbols"] == ["AMD"]
+    assert prov["max_bar_open_utc"] == "2026-10-15T14:59:00+00:00"
+    assert lead["as_of_utc"] == "2026-10-15T15:00:00+00:00"
+    assert receipt.lake_bar_replay["playback_lookup_provenance"]["as_of_utc"] == (
+        "2026-10-15T15:00:00+00:00"
+    )
+
+    # CONTROL (passes at 76df4e0d): the untampered receipt still certifies after a rehash.
+    ok = e2e.SimE2EPrewallLiveReceiptV1.model_validate(_r8_rehash(receipt.model_dump(mode="json")))
+    assert ok.verdict == "PASS"
+    assert ok.lake_replay_certified is True
+
+    # CONTROL (passes at 76df4e0d): moving the lead alone is already refused.
+    lead_only = receipt.model_dump(mode="json")
+    lead_only["lake_bar_replay"]["sized_candidates"][0]["last_bar_open_ns"] = _R8_OPEN_2349_NS
+    lead_only["lake_bar_replay"]["sized_candidates"][0]["as_of_ns"] = _R8_OPEN_2349_NS + _R8_BAR_NS
+    lead_only["lake_bar_replay"]["sized_candidates"][0]["as_of_utc"] = _r8_iso(
+        _R8_OPEN_2349_NS + _R8_BAR_NS
+    )
+    with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_r8_rehash(lead_only))
+
+    # REGRESSION (finding 1): lead + both numeric last-open fields say 23:49, while the recorded
+    # max_bar_open_utc (14:59), playback decision (15:00), parquet and bar digests are kept.
+    forged = _r8_forge_reviewer_tamper(receipt.model_dump(mode="json"), "AMD")
+    f_rp = forged["lake_bar_replay"]
+    assert f_rp["bar_provenance"]["max_bar_open_utc"] == "2026-10-15T14:59:00+00:00"
+    assert f_rp["playback_lookup_provenance"]["as_of_utc"] == "2026-10-15T15:00:00+00:00"
+    assert f_rp["bar_provenance"]["bars_sha256"] == prov["bars_sha256"]
+    assert f_rp["bar_provenance"]["parquet_files_sha256"] == prov["parquet_files_sha256"]
+    _r8_assert_time_rejection(forged, "max_bar_open_utc disagrees with last_bar_open_ns")
+
+    # The same forged times with verdict flipped to FAIL must not keep lake_replay_certified=True.
+    forged_fail = json.loads(json.dumps(forged))
+    forged_fail["verdict"] = "FAIL"
+    forged_fail["errors"] = ["SYNTHETIC_FAIL_REASON"]
+    assert forged_fail["lake_replay_certified"] is True
+    _r8_assert_time_rejection(forged_fail, "max_bar_open_utc disagrees with last_bar_open_ns")
+
+    # ISOLATING NEIGHBOUR (A/N2): the forger also rewrites max_bar_open_utc, so every bar endpoint
+    # agrees on 23:49; only the recorded playback decision (15:00) contradicts the 23:50 close.
+    forged_utc = json.loads(json.dumps(forged))
+    forged_utc["lake_bar_replay"]["bar_provenance"]["max_bar_open_utc"] = _r8_iso(_R8_OPEN_2349_NS)
+    _r8_assert_time_rejection(
+        forged_utc, "playback decision disagrees with per-symbol bar close times"
+    )
+
+    # ISOLATING NEIGHBOUR (A/N3): the forger instead rewrites the playback decision to 23:50, so
+    # the playback check agrees; only the UTC twin of the last open (14:59) can catch it.
+    forged_pb = json.loads(json.dumps(forged))
+    forged_pb["lake_bar_replay"]["playback_lookup_provenance"]["as_of_ns"] = (
+        _R8_OPEN_2349_NS + _R8_BAR_NS
+    )
+    forged_pb["lake_bar_replay"]["playback_lookup_provenance"]["as_of_utc"] = _r8_iso(
+        _R8_OPEN_2349_NS + _R8_BAR_NS
+    )
+    _r8_assert_time_rejection(forged_pb, "max_bar_open_utc disagrees with last_bar_open_ns")
+
+    # NEIGHBOUR (A/N9): dropping the nested replay digest instead of recomputing it.
+    no_digest = json.loads(json.dumps(forged))
+    del no_digest["lake_bar_replay"]["replay_sha256"]
+    with pytest.raises(ValidationError) as exc_info:
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_r8_rehash(no_digest))
+    assert "replay_sha256 is required" in str(exc_info.value.errors()[0]["msg"])
+    clean_no_digest = receipt.model_dump(mode="json")
+    del clean_no_digest["lake_bar_replay"]["replay_sha256"]
+    with pytest.raises(ValidationError) as exc_info:
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_r8_rehash(clean_no_digest))
+    assert "replay_sha256 is required" in str(exc_info.value.errors()[0]["msg"])
+
+
+def test_r8_codex_r5_f1_single_form_time_disagreements_each_refuse_certification(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R8 (Codex R5 F1 class): one endpoint form changed at a time; each must refuse."""
+    receipt = _r8_certified_lake_receipt(tmp_path, monkeypatch, ("AMD",), "r8_f1_single")
+    base_doc = receipt.model_dump(mode="json")
+    bp0 = base_doc["lake_bar_replay"]["bar_provenance"]
+    orig_last = int(bp0["last_bar_open_ns"])
+
+    def _mut(path: tuple[str, ...], value: Any) -> dict[str, Any]:
+        doc = json.loads(json.dumps(base_doc))
+        node: Any = doc["lake_bar_replay"]
+        for key in path[:-1]:
+            node = node[key]
+        node[path[-1]] = value
+        return doc
+
+    # A/N1: only the GLOBAL numeric last open disagrees (per-symbol, lead and UTC untouched).
+    _r8_assert_time_rejection(
+        _mut(("bar_provenance", "last_bar_open_ns"), _R8_OPEN_2349_NS),
+        "max_bar_open_utc disagrees with last_bar_open_ns",
+    )
+    # A/N8: only the global UTC form disagrees, or is malformed.
+    for bad_utc in ("2026-10-15T23:49:00+00:00", "2026-10-15T14:59:00Z", "not-a-time", None):
+        _r8_assert_time_rejection(
+            _mut(("bar_provenance", "max_bar_open_utc"), bad_utc),
+            "max_bar_open_utc disagrees with last_bar_open_ns",
+        )
+    # A/N7: the first-bar twins disagree (UTC form moved, then numeric form moved).
+    _r8_assert_time_rejection(
+        _mut(("bar_provenance", "first_bar_open_utc"), "2026-10-15T12:01:00+00:00"),
+        "first_bar_open_utc disagrees with first_bar_open_ns",
+    )
+    _r8_assert_time_rejection(
+        _mut(("bar_provenance", "first_bar_open_ns"), orig_last),
+        "first_bar_open_utc disagrees with first_bar_open_ns",
+    )
+    # A/M3: only the playback decision clock disagrees (recorded after every bar close).
+    late_pb = _mut(("playback_lookup_provenance", "as_of_ns"), _R8_OPEN_2349_NS + _R8_BAR_NS)
+    late_pb["lake_bar_replay"]["playback_lookup_provenance"]["as_of_utc"] = _r8_iso(
+        _R8_OPEN_2349_NS + _R8_BAR_NS
+    )
+    _r8_assert_time_rejection(
+        late_pb, "playback decision disagrees with per-symbol bar close times"
+    )
+    # A/N8: only the playback UTC form disagrees with its numeric twin.
+    _r8_assert_time_rejection(
+        _mut(("playback_lookup_provenance", "as_of_utc"), "2026-10-15T15:01:00+00:00"),
+        "playback as_of_utc disagrees with as_of_ns",
+    )
+    # The numeric cutoff disagrees with the recorded cutoff date.
+    _r8_assert_time_rejection(
+        _mut(("bar_provenance", "prewall_cutoff_utc_ns"), orig_last + _R8_BAR_NS),
+        "prewall_cutoff_utc_ns disagrees with prewall_cutoff_date",
+    )
+    # A/N10: the partition date disagrees with the Eastern date of the recorded opens.
+    for bad_partition in ("2026-10-14", None, "not-a-date"):
+        _r8_assert_time_rejection(
+            _mut(("bar_provenance", "partition_date"), bad_partition),
+            "partition_date disagrees with recorded bar opens",
+        )
+    # A/M1: dropping the per-symbol map (and symbols) removes the per-symbol binding; with it
+    # gone a lead moved to an earlier open inside the span used to certify.
+    for dropped in (("last_bar_open_ns_by_symbol",), ("last_bar_open_ns_by_symbol", "symbols")):
+        unbound = json.loads(json.dumps(base_doc))
+        for key in dropped:
+            del unbound["lake_bar_replay"]["bar_provenance"][key]
+        early_open = orig_last - 59 * _R8_BAR_NS
+        lead_c = unbound["lake_bar_replay"]["sized_candidates"][0]
+        lead_c["last_bar_open_ns"] = early_open
+        lead_c["as_of_ns"] = early_open + _R8_BAR_NS
+        lead_c["as_of_utc"] = _r8_iso(early_open + _R8_BAR_NS)
+        if "symbols" in dropped:
+            _r8_assert_time_rejection(unbound, "last_bar_open_ns_by_symbol disagrees with symbols")
+        else:
+            # Single symbol + no map: the pre-existing global fallback already refuses the lead.
+            with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+                e2e.SimE2EPrewallLiveReceiptV1.model_validate(_r8_rehash(unbound))
+        # With the lead untouched, the missing map alone is refused by the new cross-check.
+        only_dropped = json.loads(json.dumps(base_doc))
+        for key in dropped:
+            del only_dropped["lake_bar_replay"]["bar_provenance"][key]
+        _r8_assert_time_rejection(only_dropped, "last_bar_open_ns_by_symbol disagrees with symbols")
+
+
+def test_r8_codex_r5_f1_per_symbol_only_disagreement_refuses_certification(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R8 (Codex R5 F1 class): a NON-lead symbol's per-symbol last open disagrees on its own."""
+    receipt = _r8_certified_lake_receipt(tmp_path, monkeypatch, ("AMD", "NVDA"), "r8_f1_two")
+    rp = receipt.lake_bar_replay
+    lead_sym = str(rp["sized_candidates"][0]["symbol"])
+    other_sym = next(s for s in rp["bar_provenance"]["symbols"] if s != lead_sym)
+    orig_last = int(rp["bar_provenance"]["last_bar_open_ns"])
+    assert rp["bar_provenance"]["last_bar_open_ns_by_symbol"][other_sym] == orig_last
+
+    # CONTROL: the untampered two-symbol receipt certifies.
+    ok = e2e.SimE2EPrewallLiveReceiptV1.model_validate(_r8_rehash(receipt.model_dump(mode="json")))
+    assert ok.lake_replay_certified is True
+
+    # A/N6: only the non-lead per-symbol entry moves 30 minutes earlier. Global last open, lead
+    # and UTC forms are untouched, yet the recorded 15:00 playback decision now postdates that
+    # symbol's close (14:30), i.e. the scan would have consumed profiles from its future.
+    stale = receipt.model_dump(mode="json")
+    stale["lake_bar_replay"]["bar_provenance"]["last_bar_open_ns_by_symbol"][other_sym] = (
+        orig_last - 30 * _R8_BAR_NS
+    )
+    _r8_assert_time_rejection(stale, "playback decision disagrees with per-symbol bar close times")
+
+    # A/N5: only the non-lead per-symbol entry moves LATER than the recorded global last open.
+    late = receipt.model_dump(mode="json")
+    late["lake_bar_replay"]["bar_provenance"]["last_bar_open_ns_by_symbol"][other_sym] = (
+        orig_last + 5 * _R8_BAR_NS
+    )
+    _r8_assert_time_rejection(late, "last_bar_open_ns disagrees with last_bar_open_ns_by_symbol")
+
+    # A per-symbol entry for a symbol the bars never covered.
+    ghost = receipt.model_dump(mode="json")
+    ghost["lake_bar_replay"]["bar_provenance"]["last_bar_open_ns_by_symbol"]["GHOST"] = orig_last
+    _r8_assert_time_rejection(ghost, "last_bar_open_ns_by_symbol disagrees with symbols")
+
+    # A/M1 (two symbols): with the per-symbol map dropped, the lead moved five minutes earlier
+    # inside the span has no binding left; the missing map itself must refuse.
+    unbound = receipt.model_dump(mode="json")
+    del unbound["lake_bar_replay"]["bar_provenance"]["last_bar_open_ns_by_symbol"]
+    lead_c = unbound["lake_bar_replay"]["sized_candidates"][0]
+    lead_c["last_bar_open_ns"] = orig_last - 5 * _R8_BAR_NS
+    lead_c["as_of_ns"] = orig_last - 4 * _R8_BAR_NS
+    lead_c["as_of_utc"] = _r8_iso(orig_last - 4 * _R8_BAR_NS)
+    _r8_assert_time_rejection(unbound, "last_bar_open_ns_by_symbol disagrees with symbols")
+
+    # A/M2: a non-lead sized candidate whose own clock disagrees with its per-symbol last open.
+    cands = rp["sized_candidates"]
+    assert len(cands) == 2
+    skew = receipt.model_dump(mode="json")
+    c1 = skew["lake_bar_replay"]["sized_candidates"][1]
+    c1["last_bar_open_ns"] = int(c1["last_bar_open_ns"]) - 5 * _R8_BAR_NS
+    c1["as_of_ns"] = int(c1["as_of_ns"]) - 5 * _R8_BAR_NS
+    c1["as_of_utc"] = _r8_iso(int(c1["as_of_ns"]))
+    _r8_assert_time_rejection(skew, "sized candidate clock disagrees with per-symbol last open")
+    skew_utc = receipt.model_dump(mode="json")
+    skew_utc["lake_bar_replay"]["sized_candidates"][1]["as_of_utc"] = "2026-10-15T23:50:00+00:00"
+    _r8_assert_time_rejection(skew_utc, "sized candidate clock disagrees with per-symbol last open")
+
+
+def test_r8_codex_r5_f1_staggered_last_bars_still_certify(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R8 control (A/N12): legitimate staggered last bars certify; playback = earliest close."""
+    probe = _r8_certified_lake_receipt(tmp_path, monkeypatch, ("AMD", "NVDA"), "r8_stagger_probe")
+    lead_sym = str(probe.lake_bar_replay["sized_candidates"][0]["symbol"])
+    other_sym = next(s for s in probe.lake_bar_replay["bar_provenance"]["symbols"] if s != lead_sym)
+    for label, dropped in (("other", other_sym), ("lead", lead_sym)):
+        receipt = _r8_certified_lake_receipt(
+            tmp_path, monkeypatch, ("AMD", "NVDA"), f"r8_stagger_{label}", drop_last_bar_of=dropped
+        )
+        rp = receipt.lake_bar_replay
+        by_sym = rp["bar_provenance"]["last_bar_open_ns_by_symbol"]
+        kept = next(s for s in by_sym if s != dropped)
+        assert by_sym[dropped] == by_sym[kept] - _R8_BAR_NS
+        assert rp["bar_provenance"]["last_bar_open_ns"] == by_sym[kept]
+        # The playback decision is the EARLIEST per-symbol close, not the lead's own close.
+        assert rp["playback_lookup_provenance"]["as_of_ns"] == by_sym[dropped] + _R8_BAR_NS
+        clocks = {str(c["symbol"]): int(c["as_of_ns"]) for c in rp["sized_candidates"]}
+        assert clocks[kept] == by_sym[kept] + _R8_BAR_NS
+        reread = e2e.SimE2EPrewallLiveReceiptV1.model_validate(
+            _r8_rehash(receipt.model_dump(mode="json"))
+        )
+        assert reread.verdict == "PASS"
+        assert reread.lake_replay_certified is True

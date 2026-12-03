@@ -614,6 +614,20 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
         elif not self.errors:
             raise ValueError("FAIL verdict must include at least one error reason")
 
+        # R8 (Codex R5 F1): a PASS verdict or a certified lake replay is only as good as its
+        # observed times. Every endpoint recorded in more than one form (numeric vs UTC, global
+        # vs per-symbol, bars vs playback decision, lead and non-lead candidates) must agree, and
+        # the nested replay digest must be present. Runs after the generic PASS raise above so a
+        # lead-only tamper keeps its existing diagnostic.
+        if self.verdict == "PASS" or self.lake_replay_certified:
+            if not isinstance(replay.get("replay_sha256"), str):
+                raise ValueError(
+                    "lake_bar_replay.replay_sha256 is required for a PASS or certified receipt"
+                )
+            node_pilot.validate_replay_time_provenance(
+                replay, prewall_cutoff_date=self.prewall_cutoff_date
+            )
+
         # Recompute canonical digest on readback so stale/all-zero digests fail closed.
         canonical_body = {
             k: v for k, v in self.model_dump(mode="json").items() if k != "receipt_sha256"
