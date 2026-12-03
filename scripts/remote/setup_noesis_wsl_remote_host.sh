@@ -627,6 +627,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 
@@ -1165,10 +1166,54 @@ perm_match = (not target_perm) or (actual_perm == target_perm)
 if mode == "precheck":
     if ws_match and perm_match:
         if overrides_out_file:
-            Path(overrides_out_file).write_text(
-                json.dumps(actual_overrides, separators=(",", ":"), sort_keys=True, allow_nan=False),
-                encoding="utf-8",
-            )
+            if (
+                overrides_out_file != overrides_out_file.strip()
+                or not os.path.isabs(overrides_out_file)
+            ):
+                fail_closed("override snapshot path must be an absolute path without whitespace")
+            snap_parent = os.path.dirname(overrides_out_file)
+            try:
+                p_st = os.lstat(snap_parent)
+            except OSError:
+                fail_closed("private override snapshot directory does not exist")
+            if (
+                not stat.S_ISDIR(p_st.st_mode)
+                or p_st.st_uid != os.geteuid()
+                or (p_st.st_mode & 0o077) != 0
+            ):
+                fail_closed(
+                    "override snapshot directory must be a target-user-owned 0700 private directory"
+                )
+            snap_payload = (
+                json.dumps(
+                    {"state": "existing", "overrides": actual_overrides},
+                    separators=(",", ":"),
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+                + "\n"
+            ).encode("utf-8")
+            snap_fd = -1
+            try:
+                snap_fd = os.open(
+                    overrides_out_file,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                )
+                os.fchmod(snap_fd, 0o600)
+                with os.fdopen(snap_fd, "wb") as snap_fh:
+                    snap_fd = -1
+                    snap_fh.write(snap_payload)
+            except OSError as exc:
+                fail_closed(
+                    f"unable to write private 0600 override snapshot ({type(exc).__name__})"
+                )
+            finally:
+                if snap_fd >= 0:
+                    try:
+                        os.close(snap_fd)
+                    except OSError:
+                        pass
         sys.exit(0)
     sys.exit(10)
 
@@ -1206,9 +1251,57 @@ converge_orca_workspace_dir() {
   local canonical_ws=""
   canonical_ws="$(resolve_and_validate_workspaces_root "$target_ws")" || exit 2
 
-  if [[ ! -e "$db_path" && ! -L "$db_path" ]]; then
+  if ! run_as_target test -e "$db_path" && ! run_as_target test -L "$db_path"; then
     if [[ -n "$overrides_out_file" ]]; then
-      rm -f "$overrides_out_file"
+      run_as_target python3 - "$overrides_out_file" <<'PY' || exit 2
+import json
+import os
+import stat
+import sys
+
+out_path = sys.argv[1]
+if not out_path or out_path != out_path.strip() or not os.path.isabs(out_path):
+    print(
+        "FAIL-CLOSED: override snapshot path must be an absolute path without whitespace",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+snap_parent = os.path.dirname(out_path)
+try:
+    p_st = os.lstat(snap_parent)
+except OSError:
+    print("FAIL-CLOSED: private override snapshot directory does not exist", file=sys.stderr)
+    sys.exit(2)
+if not stat.S_ISDIR(p_st.st_mode) or p_st.st_uid != os.geteuid() or (p_st.st_mode & 0o077) != 0:
+    print(
+        "FAIL-CLOSED: override snapshot directory must be a target-user-owned 0700 private directory",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+snap_payload = (
+    json.dumps({"state": "first_init"}, separators=(",", ":"), sort_keys=True, allow_nan=False)
+    + "\n"
+).encode("utf-8")
+snap_fd = -1
+try:
+    snap_fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    os.fchmod(snap_fd, 0o600)
+    with os.fdopen(snap_fd, "wb") as snap_fh:
+        snap_fd = -1
+        snap_fh.write(snap_payload)
+except OSError as exc:
+    print(
+        f"FAIL-CLOSED: unable to write private 0600 first-init snapshot ({type(exc).__name__})",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+finally:
+    if snap_fd >= 0:
+        try:
+            os.close(snap_fd)
+        except OSError:
+            pass
+PY
     fi
     return 0
   fi
@@ -1247,6 +1340,7 @@ import os
 import re
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -1867,10 +1961,54 @@ try:
         )
         con.commit()
         if overrides_out_file:
-            Path(overrides_out_file).write_text(
-                json.dumps(committed_overrides, separators=(",", ":"), sort_keys=True, allow_nan=False),
-                encoding="utf-8",
-            )
+            if (
+                overrides_out_file != overrides_out_file.strip()
+                or not os.path.isabs(overrides_out_file)
+            ):
+                fail_closed("override snapshot path must be an absolute path without whitespace")
+            snap_parent = os.path.dirname(overrides_out_file)
+            try:
+                p_st = os.lstat(snap_parent)
+            except OSError:
+                fail_closed("private override snapshot directory does not exist")
+            if (
+                not stat.S_ISDIR(p_st.st_mode)
+                or p_st.st_uid != os.geteuid()
+                or (p_st.st_mode & 0o077) != 0
+            ):
+                fail_closed(
+                    "override snapshot directory must be a target-user-owned 0700 private directory"
+                )
+            snap_payload = (
+                json.dumps(
+                    {"state": "existing", "overrides": committed_overrides},
+                    separators=(",", ":"),
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+                + "\n"
+            ).encode("utf-8")
+            snap_fd = -1
+            try:
+                snap_fd = os.open(
+                    overrides_out_file,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                )
+                os.fchmod(snap_fd, 0o600)
+                with os.fdopen(snap_fd, "wb") as snap_fh:
+                    snap_fd = -1
+                    snap_fh.write(snap_payload)
+            except OSError as exc:
+                fail_closed(
+                    f"unable to write private 0600 override snapshot ({type(exc).__name__})"
+                )
+            finally:
+                if snap_fd >= 0:
+                    try:
+                        os.close(snap_fd)
+                    except OSError:
+                        pass
     except sqlite3.Error as exc:
         con.rollback()
         fail_closed(f"SQLite error while converging {real_db} ({type(exc).__name__})")
@@ -1889,6 +2027,126 @@ finally:
                 os.unlink(lock_path)
         except OSError:
             pass
+PY
+}
+
+verify_offline_overrides_snapshot() {
+  local snap_path="$1"
+  local preexisted_flag="$2"
+  run_as_target python3 - "$snap_path" "$preexisted_flag" <<'PY'
+import json
+import math
+import os
+import stat
+import sys
+
+snap_path, preexisted_raw = sys.argv[1:3]
+ALLOWED_MODES = {"ask", "auto", "full-access"}
+REGISTERED_AGENTS = frozenset({
+    "aider", "amp", "ante", "antigravity", "aug", "autohand",
+    "claude", "claude-agent-teams", "cline", "codebuddy", "codebuff",
+    "codex", "command-code", "continue", "copilot", "crush", "cursor",
+    "devin", "droid", "dsh", "freebuff", "goose", "grok", "hermes",
+    "jcode", "kilo", "kimi", "kiro", "mimo-code", "mistral-vibe",
+    "muse", "omp", "openclaw", "openclaude", "opencode", "opencode2",
+    "pi", "prime-agent", "qoder", "qoder-cn", "qwen-code", "rovo",
+    "trae", "zcode",
+})
+
+
+def fail_closed(msg: str) -> None:
+    print(f"FAIL-CLOSED: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def _reject_non_finite_const(token: str) -> None:
+    raise ValueError(f"non_finite_json_constant:{token}")
+
+
+def _parse_finite_int(token: str) -> int:
+    val = int(token)
+    try:
+        as_float = float(val)
+    except OverflowError as exc:
+        raise ValueError("non_finite_json_int") from exc
+    if not math.isfinite(as_float):
+        raise ValueError("non_finite_json_int")
+    return val
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError("non_finite_json_number")
+    return val
+
+
+if preexisted_raw not in {"true", "false"}:
+    fail_closed("missing or invalid pre-existing DB state flag for override snapshot")
+if not snap_path or snap_path != snap_path.strip() or not os.path.isabs(snap_path):
+    fail_closed("missing or non-absolute private override snapshot path")
+
+snap_parent = os.path.dirname(snap_path)
+try:
+    p_st = os.lstat(snap_parent)
+except OSError:
+    fail_closed("private override snapshot directory is missing")
+euid = os.geteuid()
+if not stat.S_ISDIR(p_st.st_mode) or p_st.st_uid != euid or (p_st.st_mode & 0o077) != 0:
+    fail_closed("override snapshot directory must be a target-user-owned 0700 private directory")
+
+fd = -1
+try:
+    fd = os.open(snap_path, os.O_RDONLY | os.O_NOFOLLOW)
+    f_st = os.fstat(fd)
+    if (
+        not stat.S_ISREG(f_st.st_mode)
+        or f_st.st_uid != euid
+        or (f_st.st_mode & 0o777) != 0o600
+    ):
+        fail_closed("override snapshot file must be a target-user-owned 0600 regular file")
+    with os.fdopen(fd, "rb") as handle:
+        fd = -1
+        raw_bytes = handle.read(1024 * 1024)
+except OSError as exc:
+    fail_closed(f"missing or unreadable private 0600 override snapshot ({type(exc).__name__})")
+finally:
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+try:
+    doc = json.loads(
+        raw_bytes.decode("utf-8"),
+        parse_constant=_reject_non_finite_const,
+        parse_int=_parse_finite_int,
+        parse_float=_parse_finite_float,
+    )
+except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OverflowError):
+    fail_closed("invalid JSON in private override snapshot")
+
+if not isinstance(doc, dict):
+    fail_closed("private override snapshot must be a JSON object")
+
+state = doc.get("state")
+if preexisted_raw == "true":
+    if state != "existing" or set(doc.keys()) != {"state", "overrides"}:
+        fail_closed("pre-existing profile-state.db requires an explicit 'existing' override snapshot")
+    ovr = doc.get("overrides")
+    if not isinstance(ovr, dict):
+        fail_closed("pre-restart override snapshot 'overrides' is not a JSON object")
+    for k, v in ovr.items():
+        if not isinstance(k, str) or k not in REGISTERED_AGENTS:
+            fail_closed("pre-restart override snapshot contains unsupported agent key")
+        if not isinstance(v, str) or v not in ALLOWED_MODES:
+            fail_closed("pre-restart override snapshot contains unsupported permission mode")
+    sys.exit(0)
+
+if state != "first_init" or set(doc.keys()) != {"state"}:
+    fail_closed("first-init profile-state.db requires an explicit 'first_init' override snapshot")
+sys.exit(0)
 PY
 }
 
@@ -2304,11 +2562,11 @@ fi
 echo "[STEP] Writing hardened loopback-only ${SSH_DROPIN}..."
 SSHD_TMP="$(mktemp)"
 ORCA_TMP_DIR=""
-OFFLINE_OVERRIDES_FILE=""
+OFFLINE_OVERRIDES_DIR=""
 cleanup_tmp() {
   rm -f "$SSHD_TMP"
-  if [[ -n "$OFFLINE_OVERRIDES_FILE" ]]; then
-    rm -f "$OFFLINE_OVERRIDES_FILE"
+  if [[ -n "$OFFLINE_OVERRIDES_DIR" ]]; then
+    rm -rf "$OFFLINE_OVERRIDES_DIR"
   fi
   if [[ -n "$ORCA_TMP_DIR" ]]; then
     rm -rf "$ORCA_TMP_DIR"
@@ -2478,15 +2736,20 @@ if [[ "$UNIT_STOPPED" != "true" ]]; then
 fi
 
 # Converge global settings.workspaceDir & agentPermissionDefault offline under exclusive orcad.lock ownership,
-# capturing exact committed (or already-converged snapshot) per-agent overrides atomically BEFORE releasing orcad.lock.
-OFFLINE_OVERRIDES_FILE="$(mktemp)"
-rm -f "$OFFLINE_OVERRIDES_FILE"
-converge_orca_workspace_dir "$ORCA_PROFILE_DB" "$ORCA_LOCK_FILE" "$WORKSPACES_ROOT" "$ORCA_UNIT_NAME" "$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_SERVE_PROFILE" "$OFFLINE_OVERRIDES_FILE"
-OFFLINE_EXPECTED_OVERRIDES_JSON=""
-if [[ -f "$OFFLINE_OVERRIDES_FILE" ]]; then
-  OFFLINE_EXPECTED_OVERRIDES_JSON="$(cat "$OFFLINE_OVERRIDES_FILE")"
-  rm -f "$OFFLINE_OVERRIDES_FILE"
+# capturing exact committed (or already-converged snapshot) per-agent overrides atomically BEFORE releasing orcad.lock
+# into a target-user-owned 0700 private directory (strictly 0600 file; never unlinking-before-creating in /tmp),
+# explicitly distinguishing first-init from a pre-existing DB and failing closed if a valid snapshot is missing.
+OFFLINE_DB_PREEXISTED="false"
+if run_as_target test -e "$ORCA_PROFILE_DB" || run_as_target test -L "$ORCA_PROFILE_DB"; then
+  OFFLINE_DB_PREEXISTED="true"
 fi
+OFFLINE_OVERRIDES_DIR="$(run_as_target python3 -c 'import os, tempfile; os.umask(0o077); d = tempfile.mkdtemp(prefix="noesis-orca-overrides."); os.chmod(d, 0o700); print(d)')" || {
+  echo "FAIL-CLOSED: unable to create private 0700 override snapshot directory for ${TARGET_USER}" >&2
+  exit 2
+}
+OFFLINE_OVERRIDES_FILE="${OFFLINE_OVERRIDES_DIR}/overrides.json"
+converge_orca_workspace_dir "$ORCA_PROFILE_DB" "$ORCA_LOCK_FILE" "$WORKSPACES_ROOT" "$ORCA_UNIT_NAME" "$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_SERVE_PROFILE" "$OFFLINE_OVERRIDES_FILE"
+verify_offline_overrides_snapshot "$OFFLINE_OVERRIDES_FILE" "$OFFLINE_DB_PREEXISTED" || exit 2
 
 run_as_target systemctl --user daemon-reload
 run_as_target systemctl --user enable "${ORCA_UNIT_NAME}"
@@ -2607,8 +2870,8 @@ fi
 # Converge and verify owner-approved permissions across BOTH settings.get and settings.getAgentLaunch
 # against the validated profile-state.db (profile-bound sOg/knn Unix socket + SO_PEERCRED MainPID check,
 # strict typed agentPermission.{default,overrides}, exact ok===true + id, explicit & effective override parity,
-# plus pre-restart converged override preservation).
-run_as_target python3 - "${ORCA_SERVE_PROFILE}/orca-runtime.json" "$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$ORCA_SERVE_MAIN_PID" "$OFFLINE_EXPECTED_OVERRIDES_JSON" <<'PY'
+# plus pre-restart converged override preservation via private 0700/0600 snapshot).
+run_as_target python3 - "${ORCA_SERVE_PROFILE}/orca-runtime.json" "$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$ORCA_SERVE_MAIN_PID" "$OFFLINE_OVERRIDES_FILE" "$OFFLINE_DB_PREEXISTED" <<'PY'
 import hashlib
 import json
 import math
@@ -2627,7 +2890,8 @@ target_mode = sys.argv[2]
 db_path = sys.argv[3]
 profile_dir = sys.argv[4]
 expected_main_pid_raw = sys.argv[5] if len(sys.argv) > 5 else "0"
-offline_expected_overrides_raw = sys.argv[6] if len(sys.argv) > 6 else ""
+offline_snapshot_file = sys.argv[6] if len(sys.argv) > 6 else ""
+offline_db_preexisted_raw = sys.argv[7] if len(sys.argv) > 7 else ""
 
 ALLOWED_MODES = {"ask", "auto", "full-access"}
 EXPECTED_PROFILE_ID = "local-default"
@@ -3358,23 +3622,72 @@ def read_live_rpc_effective(tag: str) -> tuple[str, dict[str, str]]:
     return launch_mode, dict(launch_overrides)
 
 
-offline_expected_overrides: dict[str, str] | None = None
-if offline_expected_overrides_raw != "":
+def load_private_overrides_snapshot(snap_path: str, preexisted_raw: str) -> dict[str, str] | None:
+    if preexisted_raw not in {"true", "false"}:
+        raise RuntimeError("missing or invalid pre-existing DB state flag for override snapshot")
+    if not snap_path or snap_path != snap_path.strip() or not os.path.isabs(snap_path):
+        raise RuntimeError("missing or non-absolute private override snapshot path")
+    snap_parent = os.path.dirname(snap_path)
     try:
-        parsed_offline_ovr = strict_json_loads(offline_expected_overrides_raw)
-    except (json.JSONDecodeError, ValueError, OverflowError):
-        print(
-            "FAIL-CLOSED: invalid pre-restart explicit overrides snapshot argument",
-            file=sys.stderr,
+        p_st = os.lstat(snap_parent)
+    except OSError as exc:
+        raise RuntimeError("private override snapshot directory is missing") from exc
+    if not stat.S_ISDIR(p_st.st_mode) or p_st.st_uid != euid or (p_st.st_mode & 0o077) != 0:
+        raise RuntimeError(
+            "override snapshot directory must be a target-user-owned 0700 private directory"
         )
-        sys.exit(2)
+    fd = -1
     try:
-        offline_expected_overrides = validate_overrides_map(
-            parsed_offline_ovr, "agentPermissionOverrides", "pre-restart snapshot"
+        fd = os.open(snap_path, os.O_RDONLY | os.O_NOFOLLOW)
+        f_st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(f_st.st_mode)
+            or f_st.st_uid != euid
+            or (f_st.st_mode & 0o777) != 0o600
+        ):
+            raise RuntimeError("override snapshot file must be a target-user-owned 0600 regular file")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw_bytes = handle.read(1024 * 1024)
+    except OSError as exc:
+        raise RuntimeError(
+            f"missing or unreadable private 0600 override snapshot ({type(exc).__name__})"
+        ) from exc
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    try:
+        parsed_snap = strict_json_loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OverflowError) as exc:
+        raise RuntimeError("invalid pre-restart override snapshot JSON") from exc
+    if not isinstance(parsed_snap, dict):
+        raise RuntimeError("pre-restart override snapshot must be a JSON object")
+    snap_state = parsed_snap.get("state")
+    if preexisted_raw == "true":
+        if snap_state != "existing" or set(parsed_snap.keys()) != {"state", "overrides"}:
+            raise RuntimeError(
+                "pre-existing profile-state.db requires an explicit 'existing' override snapshot"
+            )
+        return validate_overrides_map(
+            parsed_snap.get("overrides"), "agentPermissionOverrides", "pre-restart snapshot"
         )
-    except RuntimeError as exc:
-        print(f"FAIL-CLOSED: {exc}", file=sys.stderr)
-        sys.exit(2)
+    if snap_state != "first_init" or set(parsed_snap.keys()) != {"state"}:
+        raise RuntimeError(
+            "first-init profile-state.db requires an explicit 'first_init' override snapshot"
+        )
+    return None
+
+
+try:
+    offline_expected_overrides = load_private_overrides_snapshot(
+        offline_snapshot_file, offline_db_preexisted_raw
+    )
+except RuntimeError as exc:
+    print(f"FAIL-CLOSED: {exc}", file=sys.stderr)
+    sys.exit(2)
 
 try:
     db_mode, db_overrides = read_verified_db_permissions()
@@ -3458,12 +3771,18 @@ except RuntimeError as exc:
     sys.exit(2)
 PY
 
+if [[ -n "$OFFLINE_OVERRIDES_DIR" ]]; then
+  rm -rf "$OFFLINE_OVERRIDES_DIR"
+  OFFLINE_OVERRIDES_DIR=""
+fi
+
 # Unconditional readback verification of profile-state.db (v1.4.285 schema + content_hash + absolute workspaceDir + agentPermissionDefault + ancestry).
 check_orca_profile_db_state "readback" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$WORKSPACES_ROOT" "$ORCA_AGENT_PERMISSION_DEFAULT" || exit 2
 
-# Sync ONLY canonical Noesis project setup(s) for this local/target host and verify exact (hostId, setupId) readback.
-SETUPS_JSON="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --environment local --json)" || {
-  echo "FAIL-CLOSED: 'orca project setups --environment local --json' failed" >&2
+# Sync ONLY canonical Noesis project setup(s) for this local/target host and verify exact (hostId, setupId) readback
+# strictly over the SO_PEERCRED-verified Unix-socket RPC peer (never an unverified CLI socket).
+SETUPS_JSON="$(call_verified_orca_rpc "$ORCA_SERVE_PROFILE" "$ORCA_SERVE_MAIN_PID" "setup-project-discover-1" "projectHostSetup.list" "{}")" || {
+  echo "FAIL-CLOSED: verified 'projectHostSetup.list' RPC failed during project discovery" >&2
   exit 2
 }
 
@@ -3546,8 +3865,8 @@ if not isinstance(doc, dict) or doc.get("ok") is not True:
     print(f"FAIL-CLOSED: orca repo add for '{repo_path}' returned ok!=true", file=sys.stderr)
     sys.exit(2)
 PY
-    SETUPS_JSON="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --environment local --json)" || {
-      echo "FAIL-CLOSED: 'orca project setups --environment local --json' failed after repo add" >&2
+    SETUPS_JSON="$(call_verified_orca_rpc "$ORCA_SERVE_PROFILE" "$ORCA_SERVE_MAIN_PID" "setup-project-discover-2" "projectHostSetup.list" "{}")" || {
+      echo "FAIL-CLOSED: verified 'projectHostSetup.list' RPC failed after repo add" >&2
       exit 2
     }
   fi
@@ -3694,9 +4013,10 @@ if isinstance(res, dict) and isinstance(res.get("setup"), dict):
 PY
 done <<<"$SETUPS_PLAN"
 
-# Mandatory readback of canonical Noesis project worktreeBasePath keyed by exact (hostId, setupId).
-SETUPS_AFTER_JSON="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --environment local --json)" || {
-  echo "FAIL-CLOSED: 'orca project setups --environment local --json' readback failed" >&2
+# Mandatory readback of canonical Noesis project worktreeBasePath keyed by exact (hostId, setupId)
+# strictly over the SO_PEERCRED-verified Unix-socket RPC peer.
+SETUPS_AFTER_JSON="$(call_verified_orca_rpc "$ORCA_SERVE_PROFILE" "$ORCA_SERVE_MAIN_PID" "setup-project-readback-1" "projectHostSetup.list" "{}")" || {
+  echo "FAIL-CLOSED: verified 'projectHostSetup.list' RPC failed during final readback" >&2
   exit 2
 }
 python3 - "$SETUPS_AFTER_JSON" "$WORKSPACES_ROOT" "$NOESIS_REPO_ROOT" "$NOESIS_ORCA_HOST_ID" "$SETUPS_PLAN" <<'PY'

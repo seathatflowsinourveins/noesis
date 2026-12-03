@@ -2762,6 +2762,9 @@ exit 0
     )
     orca_calls = c_peer_iso["orca_calls_log"].read_text(encoding="utf-8").splitlines()
     assert orca_calls, "expected logged orca calls"
+    assert not any(row.startswith(("status|", "project|setups|")) for row in orca_calls), (
+        f"setup must use verified RPC instead of CLI status/project setups: {orca_calls}"
+    )
     for call_row in orca_calls:
         cmd1, cmd2, env_flag, env_var, pair_var = call_row.split("|")
         assert env_var == "", f"ORCA_ENVIRONMENT leaked into {call_row}"
@@ -3140,6 +3143,71 @@ exit 0
         assert swap_received == [], f"foreign swapped socket must receive 0 bytes: {swap_received}"
         assert [c["method"] for c in swap_legit_calls] == ["status.get"], swap_legit_calls
 
+    # [R7 P1-1 E2E]: Verified mock empty inventory + seeded CLI inventory MUST fail closed on
+    # discovery/rediscovery AND on mandatory final readback with ZERO CLI `project setups` calls.
+    c_r7_empty_disc = _build_env(tmp_path / "r7-p1-1-verified-empty-discovery")
+    _create_db(
+        c_r7_empty_disc["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_r7_empty_disc["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        },
+    )
+    r_r7_empty_disc, r7_disc_calls = _run_e2e_setup(
+        c_r7_empty_disc,
+        setups_rpc_fn=lambda _req, _p: {"setups": []},
+    )
+    assert r_r7_empty_disc.returncode == 2, (
+        f"rc={r_r7_empty_disc.returncode} stdout={r_r7_empty_disc.stdout} "
+        f"stderr={r_r7_empty_disc.stderr}"
+    )
+    assert "FAIL-CLOSED" in r_r7_empty_disc.stderr
+    assert "REMOTE HOST READY" not in r_r7_empty_disc.stdout
+    r7_disc_cli = c_r7_empty_disc["orca_calls_log"].read_text(encoding="utf-8").splitlines()
+    assert not any(row.startswith(("status|", "project|setups|")) for row in r7_disc_cli), (
+        r7_disc_cli
+    )
+    assert sum(1 for c in r7_disc_calls if c.get("method") == "projectHostSetup.list") >= 2, (
+        r7_disc_calls
+    )
+
+    # Final readback regression: verified mock returns seeded setups for readiness + discovery,
+    # then returns empty inventory on mandatory final readback while CLI inventory is converged.
+    c_r7_empty_rb = _build_env(tmp_path / "r7-p1-1-verified-empty-final-readback")
+    _create_db(
+        c_r7_empty_rb["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_r7_empty_rb["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        },
+    )
+    rb_list_count = [0]
+
+    def _empty_on_final_readback(_req: dict[str, object], setups_p: Path) -> dict[str, object]:
+        rb_list_count[0] += 1
+        if rb_list_count[0] >= 3:
+            return {"setups": []}
+        s_doc = json.loads(setups_p.read_text(encoding="utf-8"))
+        res = s_doc.get("result")
+        return dict(res) if isinstance(res, dict) else {"setups": []}
+
+    r_r7_empty_rb, r7_rb_calls = _run_e2e_setup(
+        c_r7_empty_rb,
+        setups_rpc_fn=_empty_on_final_readback,
+    )
+    assert r_r7_empty_rb.returncode == 2, (
+        f"rc={r_r7_empty_rb.returncode} stdout={r_r7_empty_rb.stdout} stderr={r_r7_empty_rb.stderr}"
+    )
+    assert "FAIL-CLOSED" in r_r7_empty_rb.stderr
+    assert "REMOTE HOST READY" not in r_r7_empty_rb.stdout
+    r7_rb_cli = c_r7_empty_rb["orca_calls_log"].read_text(encoding="utf-8").splitlines()
+    assert not any(row.startswith(("status|", "project|setups|")) for row in r7_rb_cli), r7_rb_cli
+    assert sum(1 for c in r7_rb_calls if c.get("method") == "projectHostSetup.list") == 3, (
+        r7_rb_calls
+    )
+
     # [R6 P1-3 E2E]: Padded NOESIS_WORKSPACES_ROOT fails at initial preflight BEFORE directory
     # creation, service stop, or DB writes (DB remains byte-identical).
     c_pad_ws = _build_env(
@@ -3219,6 +3287,9 @@ exit 0
     assert after_add_by_id["home-only"] == "/mnt/z/home-workspaces"
     repo_add_calls = c_repo_add["orca_calls_log"].read_text(encoding="utf-8").splitlines()
     assert any(row.startswith("repo|add|local||") for row in repo_add_calls), repo_add_calls
+    assert not any(row.startswith(("status|", "project|setups|")) for row in repo_add_calls), (
+        repo_add_calls
+    )
     for call_row in repo_add_calls:
         cmd1, cmd2, env_flag, env_var, pair_var = call_row.split("|")
         assert env_var == "", f"ORCA_ENVIRONMENT leaked into {call_row}"
@@ -3477,7 +3548,7 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     rpc_marker = (
         'run_as_target python3 - "${ORCA_SERVE_PROFILE}/orca-runtime.json" '
         '"$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" '
-        '"$ORCA_SERVE_MAIN_PID" "$OFFLINE_EXPECTED_OVERRIDES_JSON" <<\'PY\'\n'
+        '"$ORCA_SERVE_MAIN_PID" "$OFFLINE_OVERRIDES_FILE" "$OFFLINE_DB_PREEXISTED" <<\'PY\'\n'
     )
     rpc_start = script_text.index(rpc_marker) + len(rpc_marker)
     rpc_end = script_text.index("\nPY\n", rpc_start)
@@ -3583,6 +3654,11 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         foreign_sock: bool = False,
         expected_main_pid: int | None = None,
         offline_expected_overrides: str = "",
+        offline_db_preexisted: str | None = None,
+        snapshot_override_path: str | None = None,
+        snapshot_dir_mode: int = 0o700,
+        snapshot_file_mode: int = 0o600,
+        snapshot_raw_content: str | None = None,
         raw_profile_str: str | None = None,
         db_extra_sql: str | None = None,
         db_raw_payload_override: str | None = None,
@@ -3785,6 +3861,45 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
                 )
                 t = threading.Thread(target=_serve, daemon=True)
                 t.start()
+                if snapshot_override_path is not None:
+                    snap_arg = snapshot_override_path
+                    preexisted_arg = (
+                        offline_db_preexisted if offline_db_preexisted is not None else "true"
+                    )
+                else:
+                    snap_dir = case_dir / "snap-private"
+                    snap_dir.mkdir(parents=True, exist_ok=True)
+                    snap_dir.chmod(snapshot_dir_mode)
+                    snap_file = snap_dir / "overrides.json"
+                    if snapshot_raw_content is not None:
+                        snap_text = snapshot_raw_content
+                        preexisted_arg = (
+                            offline_db_preexisted if offline_db_preexisted is not None else "true"
+                        )
+                    elif offline_expected_overrides != "":
+                        snap_text = json.dumps(
+                            {
+                                "state": "existing",
+                                "overrides": json.loads(offline_expected_overrides),
+                            },
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        )
+                        preexisted_arg = (
+                            offline_db_preexisted if offline_db_preexisted is not None else "true"
+                        )
+                    else:
+                        snap_text = json.dumps(
+                            {"state": "first_init"},
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        )
+                        preexisted_arg = (
+                            offline_db_preexisted if offline_db_preexisted is not None else "false"
+                        )
+                    snap_file.write_text(snap_text + "\n", encoding="utf-8")
+                    snap_file.chmod(snapshot_file_mode)
+                    snap_arg = snap_file.as_posix()
                 try:
                     proc = subprocess.run(
                         [
@@ -3795,7 +3910,8 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
                             str(rpc_db),
                             profile_arg,
                             main_pid_arg,
-                            offline_expected_overrides,
+                            snap_arg,
+                            preexisted_arg,
                         ],
                         capture_output=True,
                         text=True,
@@ -4080,6 +4196,87 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     )
     assert p_r5_wal.returncode == 0, p_r5_wal.stderr
 
+    # (b2) [R7 P1-2]: Private 0700/0600 override snapshot enforcement on live RPC block:
+    # missing file, empty path, empty preexisted flag, first_init for pre-existing DB,
+    # group-writable 0664 file, non-0700 parent dir, and symlinked snapshot ALL fail closed
+    # (exit 2) with ZERO live RPCs sent!
+    r7_snap_base = {
+        "agentPermissionDefault": "full-access",
+        "nativeChatPermissionMode": "full-access",
+        "agentPermissionOverrides": {"codex": "ask"},
+    }
+    p_r7_missing, calls_r7_missing, _ = _run_rpc_case(
+        "r7-p1-2-missing-snapshot",
+        r7_snap_base,
+        snapshot_override_path=(tmp_path / "does-not-exist" / "overrides.json").as_posix(),
+        offline_db_preexisted="true",
+    )
+    assert p_r7_missing.returncode == 2, p_r7_missing.stderr
+    assert "FAIL-CLOSED" in p_r7_missing.stderr
+    assert calls_r7_missing == [], calls_r7_missing
+
+    p_r7_empty_path, calls_r7_empty_path, _ = _run_rpc_case(
+        "r7-p1-2-empty-snapshot-path",
+        r7_snap_base,
+        snapshot_override_path="",
+        offline_db_preexisted="true",
+    )
+    assert p_r7_empty_path.returncode == 2, p_r7_empty_path.stderr
+    assert calls_r7_empty_path == [], calls_r7_empty_path
+
+    p_r7_empty_flag, calls_r7_empty_flag, _ = _run_rpc_case(
+        "r7-p1-2-empty-preexisted-flag",
+        r7_snap_base,
+        offline_expected_overrides='{"codex":"ask"}',
+        offline_db_preexisted="",
+    )
+    assert p_r7_empty_flag.returncode == 2, p_r7_empty_flag.stderr
+    assert calls_r7_empty_flag == [], calls_r7_empty_flag
+
+    p_r7_wrong_state, calls_r7_wrong_state, _ = _run_rpc_case(
+        "r7-p1-2-first-init-rejected-for-existing-db",
+        r7_snap_base,
+        snapshot_raw_content='{"state":"first_init"}',
+        offline_db_preexisted="true",
+    )
+    assert p_r7_wrong_state.returncode == 2, p_r7_wrong_state.stderr
+    assert calls_r7_wrong_state == [], calls_r7_wrong_state
+
+    p_r7_bad_mode, calls_r7_bad_mode, _ = _run_rpc_case(
+        "r7-p1-2-group-writable-0664-rejected",
+        r7_snap_base,
+        offline_expected_overrides='{"codex":"ask"}',
+        snapshot_file_mode=0o664,
+    )
+    assert p_r7_bad_mode.returncode == 2, p_r7_bad_mode.stderr
+    assert calls_r7_bad_mode == [], calls_r7_bad_mode
+
+    p_r7_bad_dir, calls_r7_bad_dir, _ = _run_rpc_case(
+        "r7-p1-2-non-private-0755-dir-rejected",
+        r7_snap_base,
+        offline_expected_overrides='{"codex":"ask"}',
+        snapshot_dir_mode=0o755,
+    )
+    assert p_r7_bad_dir.returncode == 2, p_r7_bad_dir.stderr
+    assert calls_r7_bad_dir == [], calls_r7_bad_dir
+
+    r7_sym_dir = tmp_path / "r7-p1-2-symlink-snap"
+    r7_sym_dir.mkdir(parents=True, exist_ok=True)
+    r7_sym_dir.chmod(0o700)
+    r7_sym_target = r7_sym_dir / "real.json"
+    r7_sym_target.write_text('{"overrides":{"codex":"ask"},"state":"existing"}\n', encoding="utf-8")
+    r7_sym_target.chmod(0o600)
+    r7_sym_link = r7_sym_dir / "overrides.json"
+    r7_sym_link.symlink_to(r7_sym_target)
+    p_r7_sym, calls_r7_sym, _ = _run_rpc_case(
+        "r7-p1-2-symlink-snapshot-rejected",
+        r7_snap_base,
+        snapshot_override_path=r7_sym_link.as_posix(),
+        offline_db_preexisted="true",
+    )
+    assert p_r7_sym.returncode == 2, p_r7_sym.stderr
+    assert calls_r7_sym == [], calls_r7_sym
+
     # (c) P1-4 + R6 P1-4: Extra NOT NULL DEFAULT ((NULL)), DEFAULT ((NULL /* default */)),
     #     and DEFAULT (NULLIF(1,1)) fail closed on live RPC DB check (zero RPCs), while usable
     #     DEFAULT 'ok' passes cleanly.
@@ -4278,6 +4475,12 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         )
         t_nr = threading.Thread(target=_serve_norm_rej, daemon=True)
         t_nr.start()
+        norm_snap_dir = tmp_path / "norm-rej-snap"
+        norm_snap_dir.mkdir(parents=True, exist_ok=True)
+        norm_snap_dir.chmod(0o700)
+        norm_snap_file = norm_snap_dir / "overrides.json"
+        norm_snap_file.write_text('{"state":"first_init"}\n', encoding="utf-8")
+        norm_snap_file.chmod(0o600)
         try:
             p_norm_rej = subprocess.run(
                 [
@@ -4288,7 +4491,8 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
                     str(norm_reject_db),
                     raw_doubled_profile,
                     str(os.getpid()),
-                    "",
+                    norm_snap_file.as_posix(),
+                    "false",
                 ],
                 capture_output=True,
                 text=True,
@@ -5479,9 +5683,10 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     for wal_mode_chk in ("precheck", "online_precheck", "readback"):
         assert _run_db_check(wal_mode_chk).returncode == 0, wal_mode_chk
 
-    # [R6 P1-2] Atomic override capture from committing transaction AND already-converged
-    # snapshot: even if a concurrent writer wipes codex=ask immediately after converge returns,
-    # the captured overrides file STILL retains {"codex":"ask"} and rejects post-restart drift!
+    # [R6 P1-2 + R7 P1-2] Atomic override capture from committing transaction, already-converged
+    # snapshot, AND first-init under ambient umask 0002: MUST require a 0700 private dir, emit
+    # strict 0600 file permissions (never 0664), explicitly distinguish existing vs first_init,
+    # and fail closed on missing/mismatched/group-writable snapshots!
     for cap_label, init_perm in (("committed-write", "ask"), ("already-converged", "full-access")):
         _seed_v3_db(
             {
@@ -5492,14 +5697,19 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
             },
             rev=10,
         )
-        ovr_out = tmp_path / f"r6-p1-2-{cap_label}.json"
+        priv_dir = tmp_path / f"r7-p1-2-priv-{cap_label}"
+        priv_dir.mkdir(parents=True, exist_ok=True)
+        priv_dir.chmod(0o700)
+        ovr_out = priv_dir / "overrides.json"
         if ovr_out.exists():
             ovr_out.unlink()
         p_cap = subprocess.run(
             [
                 bash,
+                "-c",
+                'umask 0002; "$1" converge_orca_workspace_dir "$2" "$3" "$4" "$5" "$6" "$7" "$8"',
+                "_",
                 str(harness),
-                "converge_orca_workspace_dir",
                 db_path.as_posix(),
                 lock_path.as_posix(),
                 target_ws,
@@ -5515,8 +5725,148 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         )
         assert p_cap.returncode == 0, (cap_label, p_cap.stderr)
         assert ovr_out.is_file(), cap_label
-        captured_ovr = ovr_out.read_text(encoding="utf-8").strip()
-        assert captured_ovr == '{"codex":"ask"}', (cap_label, captured_ovr)
+        assert not ovr_out.is_symlink(), cap_label
+        assert (ovr_out.stat().st_mode & 0o777) == 0o600, (
+            cap_label,
+            oct(ovr_out.stat().st_mode & 0o777),
+        )
+        captured_ovr = json.loads(ovr_out.read_text(encoding="utf-8"))
+        assert captured_ovr == {"state": "existing", "overrides": {"codex": "ask"}}, (
+            cap_label,
+            captured_ovr,
+        )
+        p_ver_ok = subprocess.run(
+            [
+                bash,
+                str(harness),
+                "verify_offline_overrides_snapshot",
+                ovr_out.as_posix(),
+                "true",
+            ],
+            env=db_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_ver_ok.returncode == 0, (cap_label, p_ver_ok.stderr)
+        p_ver_mismatch = subprocess.run(
+            [
+                bash,
+                str(harness),
+                "verify_offline_overrides_snapshot",
+                ovr_out.as_posix(),
+                "false",
+            ],
+            env=db_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_ver_mismatch.returncode == 2, (cap_label, p_ver_mismatch.stderr)
+
+    # Non-private 0755 parent dir MUST be rejected when writing override snapshot.
+    non_priv_dir = tmp_path / "r7-p1-2-non-priv-0755"
+    non_priv_dir.mkdir(parents=True, exist_ok=True)
+    non_priv_dir.chmod(0o755)
+    p_non_priv = subprocess.run(
+        [
+            bash,
+            str(harness),
+            "converge_orca_workspace_dir",
+            db_path.as_posix(),
+            lock_path.as_posix(),
+            target_ws,
+            "orca-serve.service",
+            "full-access",
+            profile_dir.as_posix(),
+            (non_priv_dir / "overrides.json").as_posix(),
+        ],
+        env=db_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_non_priv.returncode == 2, p_non_priv.stderr
+    assert not (non_priv_dir / "overrides.json").exists()
+
+    # First-init (no DB yet) under umask 0002 writes explicit 0600 {"state":"first_init"}
+    # which passes verify_offline_overrides_snapshot(..., false) and FAILS for pre-existing (true).
+    first_init_dir = tmp_path / "r7-p1-2-first-init-priv"
+    first_init_dir.mkdir(parents=True, exist_ok=True)
+    first_init_dir.chmod(0o700)
+    first_init_snap = first_init_dir / "overrides.json"
+    absent_db = profile_dir / "profiles" / "local-default" / "absent-profile-state.db"
+    p_fi = subprocess.run(
+        [
+            bash,
+            "-c",
+            'umask 0002; "$1" converge_orca_workspace_dir "$2" "$3" "$4" "$5" "$6" "$7" "$8"',
+            "_",
+            str(harness),
+            absent_db.as_posix(),
+            lock_path.as_posix(),
+            target_ws,
+            "orca-serve.service",
+            "full-access",
+            profile_dir.as_posix(),
+            first_init_snap.as_posix(),
+        ],
+        env=db_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_fi.returncode == 0, p_fi.stderr
+    assert (first_init_snap.stat().st_mode & 0o777) == 0o600
+    assert json.loads(first_init_snap.read_text(encoding="utf-8")) == {"state": "first_init"}
+    assert (
+        subprocess.run(
+            [
+                bash,
+                str(harness),
+                "verify_offline_overrides_snapshot",
+                first_init_snap.as_posix(),
+                "false",
+            ],
+            env=db_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    assert (
+        subprocess.run(
+            [
+                bash,
+                str(harness),
+                "verify_offline_overrides_snapshot",
+                first_init_snap.as_posix(),
+                "true",
+            ],
+            env=db_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        == 2
+    )
+    assert (
+        subprocess.run(
+            [
+                bash,
+                str(harness),
+                "verify_offline_overrides_snapshot",
+                (first_init_dir / "missing.json").as_posix(),
+                "true",
+            ],
+            env=db_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        == 2
+    )
 
     # [R6 P1-3] Padded or control-char NOESIS_WORKSPACES_ROOT rejected BEFORE any DB commit.
     _seed_v3_db(
