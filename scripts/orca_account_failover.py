@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Official-CLI wrapper for Orca native multi-account inspection & rate-limit failover."""
+"""Official-CLI wrapper for Orca native multi-account inspection, failover & Bifrost probe."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -24,14 +27,260 @@ _DEFAULT_DATA_ROOT = Path(
     or (r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data")
 )
 DEFAULT_MANIFEST_PATH = _DEFAULT_DATA_ROOT / "manifests" / "orca_account_failover_status.json"
-DEFAULT_OMNIROUTE_BASE_URL = (
-    os.environ.get("OMNIROUTE_BASE_URL", "").strip() or "http://127.0.0.1:20128"
-)
+_LITERAL_DEFAULT_BIFROST_BASE_URL = "http://127.0.0.1:20129"
+
+
+def _resolve_default_gateway_base_url() -> str:
+    """Resolve default gateway URL dynamically in strict env precedence before :20129 literal."""
+    for env_key in (
+        "BIFROST_BASE_URL",
+        "NOESIS_GATEWAY_BASE_URL",
+        "GATEWAY_BASE_URL",
+        "OMNIROUTE_BASE_URL",
+    ):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    return _LITERAL_DEFAULT_BIFROST_BASE_URL
+
+
+DEFAULT_BIFROST_BASE_URL = _resolve_default_gateway_base_url()
+DEFAULT_GATEWAY_BASE_URL = DEFAULT_BIFROST_BASE_URL
+# Backwards-compatible alias for legacy callers (defaults to Bifrost :20129 unless overridden).
+DEFAULT_OMNIROUTE_BASE_URL = DEFAULT_BIFROST_BASE_URL
+DEFAULT_THRESHOLD_PCT = 82.0
+DEFAULT_STRATEGY = "pre-reset-drain"
+DEFAULT_MAX_SNAPSHOT_AGE_S = 86400.0
+MAX_GATEWAY_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_OMNIROUTE_RESPONSE_BYTES = MAX_GATEWAY_RESPONSE_BYTES
+SUPPORTED_STRATEGIES: tuple[str, ...] = ("pre-reset-drain", "lowest-usage")
 FAILOVER_AGENTS = ("claude", "codex")
 SUPPORTED_AGENTS = ("claude", "codex", "antigravity")
+SOTA_STOCK_COMBOS: tuple[str, ...] = (
+    "auto/best-coding",
+    "auto/pro-coding",
+    "auto/best-reasoning",
+)
+_ALLOWLISTED_STOCK_COMBOS: frozenset[str] = frozenset(
+    {
+        *SOTA_STOCK_COMBOS,
+        "auto/best-free",
+        "auto/best-fast",
+        "auto/best-vision",
+    }
+)
+NOESIS_SOTA_COMBO_PREFIX = "noesis/"
+PLAYGROUND_FREE_PROVIDERS: frozenset[str] = frozenset(
+    {
+        "aihorde",
+        "cloudflare-playground",
+        "duckduckgo-web",
+        "uncloseai",
+        "veoaifree-web",
+    }
+)
+LOCAL_SELF_HOSTED_PROVIDERS: frozenset[str] = frozenset(
+    {
+        "llamacpp",
+        "lmstudio",
+        "ollama",
+        "vllm",
+    }
+)
+PAID_ELIGIBLE_PROVIDERS: frozenset[str] = frozenset(
+    {
+        "anthropic",
+        "azure",
+        "bedrock",
+        "deepseek",
+        "gemini",
+        "google",
+        "mistral",
+        "openai",
+        "openrouter",
+        "qwen",
+        "vertex",
+        "xai",
+    }
+)
+NATIVE_LOGIN_OR_OAUTH_IDENTITIES: frozenset[str] = frozenset(
+    {
+        "agy",
+        "antigravity",
+        "claude",
+        "codex",
+        "codex-app-server",
+        "copilot",
+        "cursor",
+        "devin-cli-agentic",
+        "github-copilot",
+        "iflow",
+        "kiro",
+    }
+)
+_PAID_MODEL_ID_PREFIXES: frozenset[str] = frozenset(
+    {
+        "agy",
+        "anthropic",
+        "antigravity",
+        "azure",
+        "bedrock",
+        "claude",
+        "codex",
+        "cx",
+        "gemini",
+        "google",
+        "openai",
+        "vertex",
+        "xai",
+    }
+)
+_AUTH_REFRESH_FAILURE_KINDS: frozenset[str] = frozenset(
+    {
+        "auth-error",
+        "delegated-refresh-required",
+        "expired-token",
+        "invalid-credentials",
+        "invalid-token",
+        "missing-credentials",
+        "needs-reauth",
+        "reauth-required",
+        "stale-token",
+        "token-expired",
+        "unauthorized",
+    }
+)
+_HEALTHY_AUTH_STATUSES: frozenset[str] = frozenset(
+    {
+        "active",
+        "authenticated",
+        "connected",
+        "ok",
+        "ready",
+        "valid",
+    }
+)
+_REFUSED_BASE_URL = "<refused>"
+_PINNED_WORKER_WARNING_REASON = (
+    "Active Orca workers/sessions started before account switch retain their "
+    "launch-time account profile; finish or respawn running sessions to pick up "
+    "the newly selected account."
+)
+_TASK_TIER_ROUTING_POLICY: dict[str, dict[str, Any]] = {
+    "trading-engine": {
+        "tier": "trading-engine",
+        "critical": True,
+        "primary_plane": "native-orca",
+        "native_orca_agents": ("claude", "codex", "antigravity"),
+        "primary_route": "orca-native/claude-codex",
+        "gateway_plane": "bifrost",
+        "gateway_route": "bifrost/anthropic-api",
+        "fallback_routes": (
+            "bifrost/anthropic-api",
+            "bifrost/openai-api",
+        ),
+        "routing_mode": "fill-first",
+        "allow_playground_fallback": False,
+        "allow_consumer_oauth_proxy": False,
+        "banked_api_fallback_allowed": True,
+        "local_self_hosted_fallback_allowed": False,
+    },
+    "backtest-falsification": {
+        "tier": "backtest-falsification",
+        "critical": True,
+        "primary_plane": "native-orca",
+        "native_orca_agents": ("codex", "claude", "antigravity"),
+        "primary_route": "orca-native/codex-claude",
+        "gateway_plane": "bifrost",
+        "gateway_route": "bifrost/openai-api",
+        "fallback_routes": (
+            "bifrost/openai-api",
+            "bifrost/anthropic-api",
+        ),
+        "routing_mode": "fill-first",
+        "allow_playground_fallback": False,
+        "allow_consumer_oauth_proxy": False,
+        "banked_api_fallback_allowed": True,
+        "local_self_hosted_fallback_allowed": False,
+    },
+    "live-protection": {
+        "tier": "live-protection",
+        "critical": True,
+        "primary_plane": "native-orca",
+        "native_orca_agents": ("claude", "codex"),
+        "primary_route": "orca-native/claude",
+        "gateway_plane": "bifrost",
+        "gateway_route": "bifrost/anthropic-api",
+        "fallback_routes": (
+            "bifrost/anthropic-api",
+            "bifrost/openai-api",
+        ),
+        "routing_mode": "fill-first",
+        "allow_playground_fallback": False,
+        "allow_consumer_oauth_proxy": False,
+        "banked_api_fallback_allowed": True,
+        "local_self_hosted_fallback_allowed": False,
+    },
+    "adr-architecture": {
+        "tier": "adr-architecture",
+        "critical": True,
+        "primary_plane": "native-orca",
+        "native_orca_agents": ("claude", "antigravity", "codex"),
+        "primary_route": "orca-native/claude-agy",
+        "gateway_plane": "bifrost",
+        "gateway_route": "bifrost/anthropic-api",
+        "fallback_routes": (
+            "bifrost/anthropic-api",
+            "bifrost/openai-api",
+        ),
+        "routing_mode": "fill-first",
+        "allow_playground_fallback": False,
+        "allow_consumer_oauth_proxy": False,
+        "banked_api_fallback_allowed": True,
+        "local_self_hosted_fallback_allowed": False,
+    },
+    "cross-family-eval": {
+        "tier": "cross-family-eval",
+        "critical": True,
+        "primary_plane": "bifrost-gateway",
+        "native_orca_agents": ("codex", "claude", "antigravity"),
+        "primary_route": "bifrost/cross-family-api",
+        "gateway_plane": "bifrost",
+        "gateway_route": "bifrost/cross-family-api",
+        "fallback_routes": (
+            "bifrost/anthropic-api",
+            "bifrost/openai-api",
+        ),
+        "routing_mode": "fill-first",
+        "allow_playground_fallback": False,
+        "allow_consumer_oauth_proxy": False,
+        "banked_api_fallback_allowed": True,
+        "local_self_hosted_fallback_allowed": False,
+    },
+    "routine-eval": {
+        "tier": "routine-eval",
+        "critical": False,
+        "primary_plane": "bifrost-gateway",
+        "native_orca_agents": ("antigravity", "codex"),
+        "primary_route": "bifrost/ollama-vllm",
+        "gateway_plane": "bifrost",
+        "gateway_route": "bifrost/ollama-vllm",
+        "fallback_routes": (
+            "bifrost/ollama",
+            "bifrost/vllm",
+            "bifrost/openai-api",
+        ),
+        "routing_mode": "fill-first",
+        "allow_playground_fallback": False,
+        "allow_consumer_oauth_proxy": False,
+        "banked_api_fallback_allowed": False,
+        "local_self_hosted_fallback_allowed": True,
+    },
+}
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _LINUX_GNOME_ORCA_PATH = Path("/usr/bin/orca")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PURE_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 _CRED_KEY_PATTERN = r"(?:token|secret|key|password|authorization|cookie|bearer)"
 _DOUBLE_QUOTED_CREDENTIAL_RE = re.compile(
     rf'(?i)("[^"]*{_CRED_KEY_PATTERN}[^"]*"\s*:\s*")((?:[^"\\]|\\.)*)(")'
@@ -40,31 +289,403 @@ _SINGLE_QUOTED_CREDENTIAL_RE = re.compile(
     rf"(?i)('[^']*{_CRED_KEY_PATTERN}[^']*'\s*:\s*')((?:[^'\\]|\\.)*)(')"
 )
 _SECRET_TOKEN_RE = re.compile(
-    r"(?:Bearer\s+[A-Za-z0-9._~+/=-]+|"
-    r"\b(?:sk|pk|ak|PK|AK)[-_A-Za-z0-9]{12,}\b|"
+    r"(?:(?i:Bearer)\s+[A-Za-z0-9._~+/=-]+|"
+    r"(?i:\b(?:sk|pk|ak)[-_A-Za-z0-9]{12,}\b)|"
     r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|"
-    r"(?i:(?:access_token|refresh_token|api_key|secret_key|authorization|token))\s*[:=]\s*[^\s,;\"']+)"
+    r"(?i:(?:authorization|x-api-key|set-cookie|cookie|access_token|refresh_token|"
+    r"api_key|api-key|secret_key|password|token))\s*[:=]\s*[^\r\n,;\"']+)"
 )
-_SAFE_ERROR_FIELDS = ("ok", "error", "code", "message")
-_SAFE_NESTED_ERROR_SUBKEYS = ("code", "type", "message")
+_SECRET_LIKE_IDENT_RE = re.compile(
+    r"(?i)(?:^|[-_/.])(?:sk|pk|ak|bearer|token|secret|apikey|api[-_]?key|"
+    r"password|passwd|cookie|authorization|jwt|eyj)(?:[-_/.]|$)"
+)
+_SAFE_NOESIS_COMBO_RE = re.compile(r"^noesis/[a-z0-9]+(?:-[a-z0-9]+)*$")
+_SAFE_PROVIDER_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,48}$")
+_SAFE_ENUM_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+_SAFE_LABEL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+_SAFE_MACHINE_ERR_RE = re.compile(r"^[a-z0-9_]+(?: [a-z0-9_]+=[A-Za-z0-9._-]+)*$")
+_MASKED_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{0,2}\*{1,3}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_CONTENT_LENGTH_DIGITS_RE = re.compile(r"^[0-9]{1,19}$")
+
+
+def _contains_secret_or_email(text: str) -> bool:
+    return bool(
+        _EMAIL_RE.search(text)
+        or _SECRET_TOKEN_RE.search(text)
+        or _SECRET_LIKE_IDENT_RE.search(text)
+    )
+
+
+def _sanitize_enum_token(raw: Any, *, max_len: int = 48) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val or len(val) > max_len:
+        return None
+    if not _SAFE_ENUM_TOKEN_RE.fullmatch(val):
+        return None
+    if _EMAIL_RE.search(val) or _SECRET_TOKEN_RE.search(val):
+        return None
+    return val
+
+
+def _is_safe_provider_key(val: str) -> bool:
+    if not val or not _SAFE_PROVIDER_KEY_RE.fullmatch(val):
+        return False
+    return not _contains_secret_or_email(val)
+
+
+def _is_safe_noesis_combo(combo_id: str) -> bool:
+    if len(combo_id) > 64 or not _SAFE_NOESIS_COMBO_RE.fullmatch(combo_id):
+        return False
+    if _contains_secret_or_email(combo_id):
+        return False
+    slug = combo_id[len(NOESIS_SOTA_COMBO_PREFIX) :]
+    for part in slug.split("-"):
+        if len(part) > 16:
+            return False
+        if (
+            len(part) >= 12
+            and any(ch.isdigit() for ch in part)
+            and any(ch.isalpha() for ch in part)
+        ):
+            return False
+    return True
+
+
+def _is_allowlisted_combo_id(combo_id: str) -> bool:
+    if combo_id in _ALLOWLISTED_STOCK_COMBOS:
+        return True
+    return _is_safe_noesis_combo(combo_id)
 
 
 def _mask_email(raw: str | None) -> str:
     value = str(raw or "").strip()
-    if not value or "@" not in value:
+    if not value:
+        return ""
+    if _PURE_EMAIL_RE.fullmatch(value):
+        local, domain = value.split("@", 1)
+        masked_local = "*" * len(local) if len(local) <= 2 else f"{local[:2]}***"
+        return f"{masked_local}@{domain}"
+    if _SAFE_LABEL_SLUG_RE.fullmatch(value) and not _contains_secret_or_email(value):
         return value
-    local, domain = value.split("@", 1)
-    masked_local = "*" * len(local) if len(local) <= 2 else f"{local[:2]}***"
-    return f"{masked_local}@{domain}"
+    return ""
 
 
-def _extract_pct(bucket: dict[str, Any] | None) -> float | None:
+def _extract_pct_strict(bucket: Any) -> tuple[float | None, bool]:
+    """Return (bounded_pct, is_invalid) enforcing finite non-bool float in [0.0, 100.0]."""
+    if bucket is None:
+        return (None, False)
     if not isinstance(bucket, dict):
-        return None
+        return (None, True)
+    if not bucket:
+        return (None, False)
+    if "usedPercent" not in bucket:
+        return (None, True)
     raw = bucket.get("usedPercent")
-    if isinstance(raw, (int, float)):
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return (None, True)
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0 or val > 100.0:
+        return (None, True)
+    return (val, False)
+
+
+def _opt_float(raw: Any) -> float | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)) and math.isfinite(raw):
         return float(raw)
     return None
+
+
+def _parse_strict_nonneg_int(raw: Any) -> tuple[int | None, bool]:
+    """Parse strict non-negative integer count; reject bool, strings, floats, NaN/Inf, negatives."""
+    if raw is None:
+        return (None, False)
+    if isinstance(raw, bool):
+        return (None, True)
+    if isinstance(raw, int):
+        return (raw, False) if raw >= 0 else (None, True)
+    if isinstance(raw, float):
+        if math.isfinite(raw) and raw >= 0.0 and raw.is_integer():
+            return (int(raw), False)
+        return (None, True)
+    return (None, True)
+
+
+def _parse_strict_bool(raw: Any) -> tuple[bool | None, bool]:
+    """Parse strict boolean without truthy string coercion (never coerce 'false' to True)."""
+    if raw is None:
+        return (None, False)
+    if isinstance(raw, bool):
+        return (raw, False)
+    return (None, True)
+
+
+def _parse_strict_finite_float(
+    raw: Any, *, allow_negative: bool = True
+) -> tuple[float | None, bool]:
+    if raw is None:
+        return (None, False)
+    if isinstance(raw, bool):
+        return (None, True)
+    if isinstance(raw, (int, float)) and math.isfinite(raw):
+        val = float(raw)
+        if not allow_negative and val < 0.0:
+            return (None, True)
+        return (val, False)
+    return (None, True)
+
+
+def _normalize_timestamp_ms(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        if not math.isfinite(raw) or raw <= 0:
+            return None
+        val = float(raw)
+        if val < 1e11:
+            val *= 1000.0
+        return round(val)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            numeric = float(text)
+        except ValueError:
+            pass
+        else:
+            if not math.isfinite(numeric) or numeric <= 0:
+                return None
+            if numeric < 1e11:
+                numeric *= 1000.0
+            return round(numeric)
+        iso_text = f"{text[:-1]}+00:00" if text.endswith("Z") else text
+        try:
+            dt = datetime.fromisoformat(iso_text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        ts_ms = round(dt.timestamp() * 1000.0)
+        return ts_ms if ts_ms > 0 else None
+    return None
+
+
+def _format_utc_ms(ts_ms: int | None) -> str | None:
+    if ts_ms is None:
+        return None
+    try:
+        return datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _extract_primary_reset_window(
+    rl: dict[str, Any],
+    *,
+    include_fable: bool,
+    now_ms: int,
+) -> tuple[int | None, int | None, str | None, bool]:
+    """Return (resets_at_ms, future_resets_at_ms, reset_bucket, reset_window_expired).
+
+    Only permits a bucket to supply a ranking reset timestamp if THAT SAME bucket has valid
+    finite bounded utilization (`0.0 <= u <= 100.0`). Never reads or echoes untrusted upstream
+    ``resetDescription`` free text.
+    """
+    bucket_order = (
+        ("weekly", "session", "fableWeekly", "monthly")
+        if include_fable
+        else ("weekly", "session", "monthly")
+    )
+    for bucket_name in bucket_order:
+        bucket = _as_dict(rl.get(bucket_name))
+        if not bucket:
+            continue
+        bucket_pct, bucket_invalid = _extract_pct_strict(bucket)
+        if bucket_invalid or bucket_pct is None:
+            continue
+        ts_ms = _normalize_timestamp_ms(bucket.get("resetsAt"))
+        if ts_ms is not None:
+            if ts_ms > now_ms:
+                return (ts_ms, ts_ms, bucket_name, False)
+            return (ts_ms, None, bucket_name, True)
+    return (None, None, None, False)
+
+
+def _parse_reset_credits(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        return {
+            "valid": False,
+            "invalid_fields": ["rateLimitResetCredits"],
+            "available_count": None,
+            "total_earned_count": None,
+            "next_expires_at_ms": None,
+            "next_expires_at_utc": None,
+        }
+    invalid_fields: list[str] = []
+    avail_val, avail_invalid = _parse_strict_nonneg_int(raw.get("availableCount"))
+    if avail_invalid or ("availableCount" in raw and avail_val is None):
+        invalid_fields.append("availableCount")
+    earned_val, earned_invalid = _parse_strict_nonneg_int(raw.get("totalEarnedCount"))
+    if earned_invalid or ("totalEarnedCount" in raw and earned_val is None):
+        invalid_fields.append("totalEarnedCount")
+
+    raw_next_exp = raw.get("nextExpiresAt")
+    next_expires_ms = _normalize_timestamp_ms(raw_next_exp)
+    if raw_next_exp is not None and next_expires_ms is None:
+        invalid_fields.append("nextExpiresAt")
+
+    if next_expires_ms is None and "credits" in raw and raw.get("credits") is not None:
+        raw_credits = raw.get("credits")
+        if not isinstance(raw_credits, list):
+            invalid_fields.append("credits")
+        else:
+            credit_expiries: list[int] = []
+            for item in raw_credits:
+                if not isinstance(item, dict):
+                    invalid_fields.append("credits")
+                    continue
+                if str(item.get("status") or "").lower() == "available":
+                    raw_exp = item.get("expiresAt")
+                    exp_ms = _normalize_timestamp_ms(raw_exp)
+                    if raw_exp is not None and exp_ms is None:
+                        invalid_fields.append("credits.expiresAt")
+                    elif exp_ms is not None:
+                        credit_expiries.append(exp_ms)
+            if credit_expiries:
+                next_expires_ms = min(credit_expiries)
+
+    dedup_invalid = sorted(set(invalid_fields))
+    valid = (len(dedup_invalid) == 0) and (avail_val is not None)
+    return {
+        "valid": valid,
+        "invalid_fields": dedup_invalid,
+        "available_count": avail_val if valid else None,
+        "total_earned_count": (
+            earned_val if (not earned_invalid and earned_val is not None) else None
+        ),
+        "next_expires_at_ms": next_expires_ms if valid else None,
+        "next_expires_at_utc": _format_utc_ms(next_expires_ms) if valid else None,
+    }
+
+
+def _parse_extra_usage(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        return {
+            "valid": False,
+            "invalid_fields": ["extraUsage"],
+            "enabled": None,
+            "balance": None,
+            "unit": None,
+            "currency_code": None,
+            "unlimited": None,
+            "disabled_reason": None,
+            "spent": None,
+            "spend_limit": None,
+            "spent_percent": None,
+            "resets_at_ms": None,
+            "resets_at_utc": None,
+        }
+    invalid_fields: list[str] = []
+    enabled_val, enabled_invalid = _parse_strict_bool(raw.get("enabled"))
+    if enabled_invalid or ("enabled" in raw and enabled_val is None):
+        invalid_fields.append("enabled")
+    unlimited_val, unlimited_invalid = _parse_strict_bool(raw.get("unlimited"))
+    if unlimited_invalid:
+        invalid_fields.append("unlimited")
+    balance_val, balance_invalid = _parse_strict_finite_float(raw.get("balance"))
+    if balance_invalid:
+        invalid_fields.append("balance")
+    spent_val, spent_invalid = _parse_strict_finite_float(raw.get("spent"), allow_negative=False)
+    if spent_invalid:
+        invalid_fields.append("spent")
+    spend_limit_val, spend_limit_invalid = _parse_strict_finite_float(
+        raw.get("spendLimit"), allow_negative=False
+    )
+    if spend_limit_invalid:
+        invalid_fields.append("spendLimit")
+    spent_pct_val, spent_pct_invalid = _parse_strict_finite_float(
+        raw.get("spentPercent"), allow_negative=False
+    )
+    if spent_pct_invalid:
+        invalid_fields.append("spentPercent")
+    raw_resets = raw.get("resetsAt")
+    resets_ms = _normalize_timestamp_ms(raw_resets)
+    if raw_resets is not None and resets_ms is None:
+        invalid_fields.append("resetsAt")
+
+    dedup_invalid = sorted(set(invalid_fields))
+    valid = (len(dedup_invalid) == 0) and isinstance(enabled_val, bool)
+    return {
+        "valid": valid,
+        "invalid_fields": dedup_invalid,
+        "enabled": enabled_val if isinstance(enabled_val, bool) else None,
+        "balance": balance_val,
+        "unit": _sanitize_enum_token(raw.get("unit")),
+        "currency_code": _sanitize_enum_token(raw.get("currencyCode")),
+        "unlimited": unlimited_val if isinstance(unlimited_val, bool) else None,
+        "disabled_reason": _sanitize_enum_token(raw.get("disabledReason")),
+        "spent": spent_val,
+        "spend_limit": spend_limit_val,
+        "spent_percent": spent_pct_val,
+        "resets_at_ms": resets_ms,
+        "resets_at_utc": _format_utc_ms(resets_ms),
+    }
+
+
+def _validate_strategy(strategy: str) -> str:
+    if not isinstance(strategy, str) or strategy not in SUPPORTED_STRATEGIES:
+        raise ValueError(
+            f"Unsupported failover strategy: {strategy!r}; "
+            f"expected one of {', '.join(SUPPORTED_STRATEGIES)}"
+        )
+    return strategy
+
+
+def _validate_threshold_pct(threshold_pct: float) -> float:
+    if isinstance(threshold_pct, bool) or not isinstance(threshold_pct, (int, float)):
+        raise ValueError(
+            f"threshold_pct must be a finite number in (0, 100], got {threshold_pct!r}"
+        )
+    val = float(threshold_pct)
+    if not math.isfinite(val) or val <= 0.0 or val > 100.0:
+        raise ValueError(f"threshold_pct must be in (0, 100], got {threshold_pct!r}")
+    return val
+
+
+def _validate_max_snapshot_age_s(max_snapshot_age_s: float) -> float:
+    if isinstance(max_snapshot_age_s, bool) or not isinstance(max_snapshot_age_s, (int, float)):
+        raise ValueError(
+            f"max_snapshot_age_s must be a positive finite number, got {max_snapshot_age_s!r}"
+        )
+    val = float(max_snapshot_age_s)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(
+            f"max_snapshot_age_s must be a positive finite number, got {max_snapshot_age_s!r}"
+        )
+    return val
+
+
+def _resolve_eval_now_ms(now_ms: int | None) -> int:
+    if now_ms is None:
+        return round(time.time() * 1000.0)
+    if isinstance(now_ms, bool) or not isinstance(now_ms, (int, float)):
+        raise ValueError(
+            f"now_ms must be a positive finite epoch millisecond timestamp, got {now_ms!r}"
+        )
+    val = float(now_ms)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(
+            f"now_ms must be a positive finite epoch millisecond timestamp, got {now_ms!r}"
+        )
+    return round(val)
 
 
 def _account_dedup_key(account: dict[str, Any]) -> str:
@@ -83,6 +704,234 @@ def _as_list(val: Any) -> list[Any]:
     return val if isinstance(val, list) else []
 
 
+def _has_truthy_reauth_flag(mapping: dict[str, Any]) -> bool:
+    for key in (
+        "needs_reauth",
+        "needsReauth",
+        "reauthRequired",
+        "reauth_required",
+        "requiresReauth",
+        "tokenExpired",
+        "isStale",
+        "stale",
+    ):
+        val = mapping.get(key)
+        if val is True:
+            return True
+    return False
+
+
+def _has_non_empty_error(mapping: dict[str, Any]) -> bool:
+    for key in ("error", "authError", "lastError"):
+        if key not in mapping:
+            continue
+        val = mapping.get(key)
+        if val is None or val is False:
+            continue
+        if isinstance(val, str):
+            if val.strip():
+                return True
+        elif isinstance(val, (dict, list)):
+            if len(val) > 0:
+                return True
+        else:
+            return True
+    return False
+
+
+def _extract_unhealthy_status_marker(
+    mapping: dict[str, Any], *, keys: tuple[str, ...]
+) -> str | None:
+    for key in keys:
+        raw = mapping.get(key)
+        if isinstance(raw, str):
+            val = raw.strip().lower()
+            if val and val not in _HEALTHY_AUTH_STATUSES:
+                return _sanitize_enum_token(val) or "unhealthy"
+    return None
+
+
+_OBSERVATION_TS_KEYS: tuple[str, ...] = ("updatedAt", "fetchedAt", "lastUpdatedAt", "observedAt")
+
+
+def _scan_timestamp_sources(sources: list[dict[str, Any]]) -> tuple[list[int], bool]:
+    valid_ts: list[int] = []
+    for src in sources:
+        for key in _OBSERVATION_TS_KEYS:
+            if key in src:
+                ts_ms = _normalize_timestamp_ms(src.get(key))
+                if ts_ms is None:
+                    return ([], True)
+                valid_ts.append(ts_ms)
+    return (valid_ts, False)
+
+
+def _extract_snapshot_freshness(
+    rl: dict[str, Any],
+    usage_meta: dict[str, Any],
+    account: dict[str, Any],
+    *,
+    now_ms: int,
+    max_snapshot_age_s: float,
+    include_fable: bool = False,
+    wrapper: dict[str, Any] | None = None,
+    root_context: dict[str, Any] | None = None,
+) -> tuple[int | None, bool, str | None]:
+    max_age_ms = round(max_snapshot_age_s * 1000.0)
+    bucket_names = (
+        ("weekly", "session", "monthly", "fableWeekly")
+        if include_fable
+        else ("weekly", "session", "monthly")
+    )
+    bucket_dicts = [b for name in bucket_names if isinstance((b := rl.get(name)), dict)]
+    usage_sources: list[dict[str, Any]] = [*bucket_dicts, rl, usage_meta]
+    if isinstance(wrapper, dict):
+        usage_sources.append(wrapper)
+        wrapper_meta = _as_dict(wrapper.get("usageMetadata"))
+        if wrapper_meta:
+            usage_sources.append(wrapper_meta)
+    metadata_sources: list[dict[str, Any]] = [account]
+    acc_meta = _as_dict(account.get("usageMetadata"))
+    if acc_meta:
+        metadata_sources.append(acc_meta)
+    if isinstance(root_context, dict):
+        metadata_sources.append(root_context)
+
+    # Check ALL usage-telemetry timestamps (applicable buckets, rateLimits, usageMetadata, wrapper)
+    # before accepting account-level or root-level metadata freshness.
+    usage_ts, usage_invalid = _scan_timestamp_sources(usage_sources)
+    if usage_invalid:
+        return (None, True, "invalid_updated_at")
+    if usage_ts:
+        oldest_usage_ts = min(usage_ts)
+        if (now_ms - oldest_usage_ts) > max_age_ms:
+            return (oldest_usage_ts, True, "snapshot_expired")
+        return (oldest_usage_ts, False, None)
+
+    meta_ts, meta_invalid = _scan_timestamp_sources(metadata_sources)
+    if meta_invalid:
+        return (None, True, "invalid_updated_at")
+    if meta_ts:
+        oldest_meta_ts = min(meta_ts)
+        if (now_ms - oldest_meta_ts) > max_age_ms:
+            return (oldest_meta_ts, True, "snapshot_expired")
+        return (oldest_meta_ts, False, None)
+    return (None, False, None)
+
+
+def _evaluate_bucket_watermarks(
+    rl: dict[str, Any],
+    usage_meta: dict[str, Any],
+    account: dict[str, Any],
+    *,
+    bucket_pcts: tuple[tuple[str, float | None], ...],
+    threshold_pct: float,
+    now_ms: int,
+    max_snapshot_age_s: float,
+    snapshot_staleness_reason: str | None,
+    wrapper: dict[str, Any] | None = None,
+    root_context: dict[str, Any] | None = None,
+) -> tuple[bool, bool, bool]:
+    """Evaluate per-bucket watermark validity against snapshot age and reset boundaries.
+
+    Returns ``(over_threshold, raw_over_threshold, any_bucket_reset_expired)``. A bucket's
+    watermark signal is withheld once its declared quota window has ended (``resetsAt <= now_ms``)
+    or its own/inherited observation timestamp is stale, while independently fresh current-period
+    buckets still trigger ``over_threshold``.
+
+    A bucket is dated by its own timestamp, else a shared usage timestamp (``rateLimits``,
+    ``usageMetadata``, wrapper), else account/root metadata. Once the snapshot is already known
+    stale, a bucket with no own or shared usage timestamp is withheld: a sibling bucket's own
+    timestamp and account/root metadata do not say when that bucket's percentage was read.
+    """
+    max_age_ms = round(max_snapshot_age_s * 1000.0)
+    shared_usage_sources: list[dict[str, Any]] = [rl, usage_meta]
+    if isinstance(wrapper, dict):
+        shared_usage_sources.append(wrapper)
+        wrapper_meta = _as_dict(wrapper.get("usageMetadata"))
+        if wrapper_meta:
+            shared_usage_sources.append(wrapper_meta)
+    metadata_sources: list[dict[str, Any]] = [account]
+    acc_meta = _as_dict(account.get("usageMetadata"))
+    if acc_meta:
+        metadata_sources.append(acc_meta)
+    if isinstance(root_context, dict):
+        metadata_sources.append(root_context)
+
+    shared_usage_ts, shared_usage_invalid = _scan_timestamp_sources(shared_usage_sources)
+    meta_ts, meta_invalid = _scan_timestamp_sources(metadata_sources)
+    any_ts_invalid = bool(
+        snapshot_staleness_reason == "invalid_updated_at" or shared_usage_invalid or meta_invalid
+    )
+
+    over_threshold = False
+    raw_over_threshold = False
+    any_bucket_reset_expired = False
+
+    for bucket_name, bucket_pct in bucket_pcts:
+        if bucket_pct is None:
+            continue
+        if bucket_pct >= threshold_pct:
+            raw_over_threshold = True
+        bucket_dict = _as_dict(rl.get(bucket_name))
+        bucket_resets_ms = _normalize_timestamp_ms(bucket_dict.get("resetsAt"))
+        bucket_reset_expired = bucket_resets_ms is not None and bucket_resets_ms <= now_ms
+        if bucket_reset_expired:
+            any_bucket_reset_expired = True
+
+        bucket_own_ts, bucket_own_invalid = _scan_timestamp_sources([bucket_dict])
+        if any_ts_invalid or bucket_own_invalid:
+            bucket_stale = True
+        elif bucket_own_ts:
+            bucket_stale = (now_ms - min(bucket_own_ts)) > max_age_ms
+        elif shared_usage_ts:
+            bucket_stale = (now_ms - min(shared_usage_ts)) > max_age_ms
+        elif snapshot_staleness_reason is not None:
+            # Known-old snapshot and no usage timestamp applies to this bucket: its percentage
+            # cannot be shown current, so it needs a refresh before it can trigger a switch.
+            bucket_stale = True
+        elif meta_ts:
+            bucket_stale = (now_ms - min(meta_ts)) > max_age_ms
+        else:
+            bucket_stale = False
+
+        if (not bucket_stale) and (not bucket_reset_expired) and bucket_pct >= threshold_pct:
+            over_threshold = True
+
+    return (over_threshold, raw_over_threshold, any_bucket_reset_expired)
+
+
+def _recovery_action_for_auth_failure(agent: str, failure_kind: str) -> str:
+    fk = failure_kind.lower()
+    if fk == "delegated-refresh-required":
+        return "codex_cli_refresh_or_reauth" if agent == "codex" else "delegated_cli_refresh"
+    if fk == "missing-credentials":
+        return "authenticate_in_orca"
+    return "reauthenticate_in_orca"
+
+
+def _extract_failure_kind(*mappings: dict[str, Any]) -> str:
+    """Return the first valid failure kind across every source, failing closed on malformed ones.
+
+    A populated (non-``None``) ``failureKind`` / ``failure_kind`` that is not a non-empty safe
+    enum string (a dict, list, number, bool, or blank string) at ANY source yields
+    ``invalid_failure_kind`` even when another source carries a valid marker, so a structured
+    marker such as ``{"code": "stale-token"}`` can never be skipped as "no failure".
+    """
+    first_valid = ""
+    for mapping in mappings:
+        for key in ("failureKind", "failure_kind"):
+            val = mapping.get(key)
+            if val is None:
+                continue
+            sanitized = _sanitize_enum_token(val)
+            if sanitized is None:
+                return "invalid_failure_kind"
+            if not first_valid:
+                first_valid = sanitized
+    return first_valid
+
+
 def _parse_candidate_health(
     account_id: str,
     *,
@@ -92,68 +941,558 @@ def _parse_candidate_health(
     is_active: bool,
     threshold_pct: float,
     include_fable: bool,
+    account: dict[str, Any] | None = None,
+    agent: str = "",
+    now_ms: int | None = None,
+    max_snapshot_age_s: float = DEFAULT_MAX_SNAPSHOT_AGE_S,
+    root_context: dict[str, Any] | None = None,
+    rate_limit_wrapper: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    eval_now_ms = _resolve_eval_now_ms(now_ms)
     rl = _as_dict(rate_limits)
-    status = str(rl.get("status") or "unknown")
+    acc = _as_dict(account)
+    wrapper = _as_dict(rate_limit_wrapper)
+    raw_status = str(rl.get("status") or wrapper.get("status") or "unknown").strip().lower()
+    status = _sanitize_enum_token(raw_status) or "unknown"
     usage_meta = _as_dict(rl.get("usageMetadata"))
-    failure_kind = str(usage_meta.get("failureKind") or "")
-    session_pct = _extract_pct(rl.get("session"))
-    weekly_pct = _extract_pct(rl.get("weekly"))
-    fable_pct = _extract_pct(rl.get("fableWeekly"))
+    wrapper_meta = _as_dict(wrapper.get("usageMetadata"))
+    acc_meta = _as_dict(acc.get("usageMetadata"))
 
-    is_rate_limited = status == "error" and failure_kind == "rate-limited"
-    over_threshold = any(
-        pct is not None and pct >= threshold_pct
-        for pct in (
-            session_pct,
-            weekly_pct,
-            fable_pct if include_fable else None,
-        )
+    failure_kind = _extract_failure_kind(
+        usage_meta,
+        rl,
+        wrapper_meta,
+        wrapper,
+        acc_meta,
+        acc,
     )
-    needs_switch = bool(is_rate_limited or over_threshold)
-    healthy = bool(status == "ok" and not needs_switch)
+    failure_kind_lower = failure_kind.lower()
+
+    session_pct, session_invalid = _extract_pct_strict(rl.get("session"))
+    weekly_pct, weekly_invalid = _extract_pct_strict(rl.get("weekly"))
+    fable_raw = rl.get("fableWeekly")
+    fable_pct, fable_invalid = _extract_pct_strict(fable_raw)
+    monthly_pct, monthly_invalid = _extract_pct_strict(rl.get("monthly"))
+
+    fable_explicitly_malformed = fable_invalid and (
+        include_fable
+        or (fable_raw is not None and not isinstance(fable_raw, dict))
+        or (isinstance(fable_raw, dict) and "usedPercent" in fable_raw)
+    )
+    has_invalid_usage = bool(
+        session_invalid or weekly_invalid or monthly_invalid or fable_explicitly_malformed
+    )
+    applicable_pcts: tuple[float | None, ...] = (
+        session_pct,
+        weekly_pct,
+        monthly_pct,
+        fable_pct if include_fable else None,
+    )
+    has_valid_usage = any(pct is not None for pct in applicable_pcts)
+    usage_telemetry_valid = (not has_invalid_usage) and has_valid_usage
+
+    resets_at_ms, future_resets_at_ms, reset_bucket, primary_reset_window_expired = (
+        _extract_primary_reset_window(rl, include_fable=include_fable, now_ms=eval_now_ms)
+    )
+    updated_at_ms, snapshot_stale, snapshot_staleness_reason = _extract_snapshot_freshness(
+        rl,
+        usage_meta,
+        acc,
+        now_ms=eval_now_ms,
+        max_snapshot_age_s=max_snapshot_age_s,
+        include_fable=include_fable,
+        wrapper=wrapper or None,
+        root_context=root_context,
+    )
+    applicable_buckets: tuple[tuple[str, float | None], ...] = (
+        ("session", session_pct),
+        ("weekly", weekly_pct),
+        ("monthly", monthly_pct),
+        ("fableWeekly", fable_pct if include_fable else None),
+    )
+    over_threshold, raw_over_threshold, any_bucket_reset_expired = _evaluate_bucket_watermarks(
+        rl,
+        usage_meta,
+        acc,
+        bucket_pcts=applicable_buckets,
+        threshold_pct=threshold_pct,
+        now_ms=eval_now_ms,
+        max_snapshot_age_s=max_snapshot_age_s,
+        snapshot_staleness_reason=snapshot_staleness_reason,
+        wrapper=wrapper or None,
+        root_context=root_context,
+    )
+    reset_window_expired = bool(primary_reset_window_expired or any_bucket_reset_expired)
+    reset_credits = _parse_reset_credits(rl.get("rateLimitResetCredits"))
+    extra_usage = _parse_extra_usage(rl.get("extraUsage"))
+
+    health_mappings = (acc, acc_meta, rl, usage_meta, wrapper, wrapper_meta)
+    has_reauth_marker = any(_has_truthy_reauth_flag(m) for m in health_mappings)
+    unhealthy_auth_status = next(
+        (
+            marker
+            for m in health_mappings
+            if (marker := _extract_unhealthy_status_marker(m, keys=("authStatus", "auth_status")))
+            is not None
+        ),
+        None,
+    )
+    unhealthy_acc_status = _extract_unhealthy_status_marker(
+        acc, keys=("status",)
+    ) or _extract_unhealthy_status_marker(wrapper, keys=("status",))
+    has_explicit_error = any(_has_non_empty_error(m) for m in health_mappings)
+    has_non_empty_failure_kind = bool(failure_kind)
+
+    is_rate_limited = failure_kind_lower == "rate-limited"
+    is_delegated_refresh = failure_kind_lower == "delegated-refresh-required"
+    is_stale_token = failure_kind_lower == "stale-token"
+    is_auth_failure = bool(
+        is_stale_token
+        or is_delegated_refresh
+        or failure_kind_lower in _AUTH_REFRESH_FAILURE_KINDS
+        or has_reauth_marker
+        or unhealthy_auth_status is not None
+    )
+    needs_switch = bool(is_rate_limited or is_auth_failure or over_threshold)
+    needs_refresh = bool(snapshot_stale or reset_window_expired)
+    healthy = bool(
+        status == "ok"
+        and not has_non_empty_failure_kind
+        and not has_explicit_error
+        and not has_reauth_marker
+        and unhealthy_auth_status is None
+        and unhealthy_acc_status is None
+        and not over_threshold
+        and not raw_over_threshold
+        and usage_telemetry_valid
+        and not snapshot_stale
+    )
+
+    telemetry_issues: list[str] = []
+    if has_invalid_usage:
+        telemetry_issues.append("invalid_usage_percent")
+    elif not has_valid_usage and status == "ok":
+        telemetry_issues.append("missing_usage_percent")
+    if snapshot_stale and snapshot_staleness_reason:
+        telemetry_issues.append(snapshot_staleness_reason)
+    if reset_window_expired:
+        telemetry_issues.append("expired_reset_window")
+    if failure_kind == "invalid_failure_kind":
+        telemetry_issues.append("invalid_failure_kind")
+    if status == "ok" and (
+        has_non_empty_failure_kind
+        or has_explicit_error
+        or has_reauth_marker
+        or unhealthy_auth_status is not None
+        or unhealthy_acc_status is not None
+    ):
+        telemetry_issues.append("contradictory_health_signals")
+
+    effective_auth_failure_kind = (
+        failure_kind
+        if failure_kind
+        else (unhealthy_auth_status or ("reauth-required" if has_reauth_marker else ""))
+    )
+    recovery_action = (
+        _recovery_action_for_auth_failure(agent, effective_auth_failure_kind)
+        if is_auth_failure
+        else None
+    )
+    resets_at_utc = _format_utc_ms(resets_at_ms)
 
     return {
         "account_id": account_id,
         "label": label,
-        "plan_type": str(plan_type or rl.get("planType") or ""),
+        "plan_type": _sanitize_enum_token(plan_type or rl.get("planType")) or "",
         "status": status,
         "failure_kind": failure_kind,
+        "is_stale_token": is_stale_token,
+        "is_auth_failure": is_auth_failure,
+        "needs_reauth": bool(has_reauth_marker or unhealthy_auth_status is not None),
+        "recovery_action": recovery_action,
         "session_used_pct": session_pct,
         "weekly_used_pct": weekly_pct,
+        "monthly_used_pct": monthly_pct,
         "fable_weekly_used_pct": fable_pct,
+        "usage_telemetry_valid": usage_telemetry_valid,
+        "resets_at_ms": resets_at_ms,
+        "resets_at_utc": resets_at_utc,
+        "future_resets_at_ms": future_resets_at_ms,
+        "reset_window_expired": reset_window_expired,
+        "reset_description": resets_at_utc,
+        "reset_bucket": reset_bucket,
+        "updated_at_ms": updated_at_ms,
+        "updated_at_utc": _format_utc_ms(updated_at_ms),
+        "snapshot_stale": snapshot_stale,
+        "needs_refresh": needs_refresh,
+        "telemetry_issues": telemetry_issues,
+        "rate_limit_reset_credits": reset_credits,
+        "extra_usage": extra_usage,
         "is_active": is_active,
         "needs_switch": needs_switch,
         "healthy": healthy,
     }
 
 
-def _candidate_sort_key(cand: dict[str, Any]) -> tuple[int, float, float, int]:
+def _candidate_sort_key(
+    cand: dict[str, Any],
+    *,
+    strategy: str = DEFAULT_STRATEGY,
+) -> tuple[Any, ...]:
+    _validate_strategy(strategy)
     healthy_rank = 0 if cand["healthy"] else 1
     weekly_rank = cand["weekly_used_pct"] if cand["weekly_used_pct"] is not None else 999.0
     session_rank = cand["session_used_pct"] if cand["session_used_pct"] is not None else 999.0
+    monthly_rank = cand["monthly_used_pct"] if cand.get("monthly_used_pct") is not None else 999.0
     default_rank = 1 if cand["account_id"] == "system" else 0
-    return (healthy_rank, weekly_rank, session_rank, default_rank)
+    future_resets_at_ms = cand.get("future_resets_at_ms")
+    has_future_reset_rank = 0 if future_resets_at_ms is not None else 1
+    expired_reset_rank = 1 if cand.get("reset_window_expired") else 0
+    reset_ts = float(future_resets_at_ms) if future_resets_at_ms is not None else float("inf")
+    account_id_key = str(cand.get("account_id") or "")
+    if strategy == "pre-reset-drain":
+        return (
+            healthy_rank,
+            has_future_reset_rank,
+            reset_ts,
+            expired_reset_rank,
+            weekly_rank,
+            session_rank,
+            monthly_rank,
+            default_rank,
+            account_id_key,
+        )
+    return (
+        healthy_rank,
+        weekly_rank,
+        session_rank,
+        monthly_rank,
+        default_rank,
+        has_future_reset_rank,
+        reset_ts,
+        expired_reset_rank,
+        account_id_key,
+    )
+
+
+def _resolve_switch_decision(
+    active_health: dict[str, Any] | None,
+    candidates: list[dict[str, Any]],
+    *,
+    strategy: str,
+) -> tuple[bool, str | None, str | None, list[dict[str, Any]]]:
+    alternates = sorted(
+        [c for c in candidates if not c["is_active"]],
+        key=lambda cand: _candidate_sort_key(cand, strategy=strategy),
+    )
+    healthy_alternates = [c for c in alternates if c["healthy"]]
+    best_alt = healthy_alternates[0] if healthy_alternates else None
+
+    if active_health is not None and active_health["needs_switch"]:
+        fk = str(active_health.get("failure_kind") or "").lower()
+        if fk == "rate-limited":
+            reason = "rate_limited"
+        elif fk == "delegated-refresh-required":
+            reason = "delegated_refresh_required"
+        elif active_health.get("is_stale_token"):
+            reason = "stale_token"
+        elif active_health.get("is_auth_failure"):
+            reason = "auth_refresh_required"
+        else:
+            reason = "watermark_threshold"
+        target = str(best_alt["account_id"]) if best_alt is not None else None
+        return (True, reason, target, healthy_alternates)
+
+    if (
+        strategy == "pre-reset-drain"
+        and active_health is not None
+        and active_health["healthy"]
+        and not active_health.get("reset_window_expired")
+        and best_alt is not None
+        and best_alt.get("future_resets_at_ms") is not None
+    ):
+        active_future_reset_ms = active_health.get("future_resets_at_ms")
+        alt_future_reset_ms = int(best_alt["future_resets_at_ms"])
+        if active_future_reset_ms is None or alt_future_reset_ms < int(active_future_reset_ms):
+            return (True, "pre_reset_drain", str(best_alt["account_id"]), healthy_alternates)
+
+    return (False, None, None, healthy_alternates)
+
+
+def _summarize_candidates_telemetry(candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    stale_accounts = [
+        {
+            "account_id": c["account_id"],
+            "label": c["label"],
+            "status": c["status"],
+            "failure_kind": (
+                c["failure_kind"] or ("reauth-required" if c.get("needs_reauth") else "auth-error")
+            ),
+            "recovery_action": c.get("recovery_action") or "reauthenticate_in_orca",
+        }
+        for c in candidates
+        if c.get("is_auth_failure")
+    ]
+    stale_snapshots = [
+        {
+            "account_id": c["account_id"],
+            "label": c["label"],
+            "updated_at_ms": c.get("updated_at_ms"),
+            "updated_at_utc": c.get("updated_at_utc"),
+            "issues": list(c.get("telemetry_issues") or []),
+        }
+        for c in candidates
+        if c.get("snapshot_stale") or c.get("reset_window_expired")
+    ]
+
+    credits_by_account: list[dict[str, Any]] = []
+    invalid_credits_accounts: list[dict[str, Any]] = []
+    total_available_credits = 0
+    credit_expiries: list[int] = []
+    for c in candidates:
+        credits_doc = c.get("rate_limit_reset_credits")
+        if not isinstance(credits_doc, dict):
+            continue
+        if not credits_doc.get("valid") or not isinstance(credits_doc.get("available_count"), int):
+            invalid_credits_accounts.append(
+                {
+                    "account_id": c["account_id"],
+                    "label": c["label"],
+                    "invalid_fields": list(credits_doc.get("invalid_fields") or ["unknown"]),
+                }
+            )
+            continue
+        avail = int(credits_doc["available_count"])
+        next_exp = credits_doc.get("next_expires_at_ms")
+        total_available_credits += avail
+        if isinstance(next_exp, int):
+            credit_expiries.append(next_exp)
+        credits_by_account.append(
+            {
+                "account_id": c["account_id"],
+                "label": c["label"],
+                "available_count": avail,
+                "next_expires_at_ms": next_exp,
+                "next_expires_at_utc": credits_doc.get("next_expires_at_utc"),
+            }
+        )
+    soonest_credit_expiry = min(credit_expiries) if credit_expiries else None
+
+    extra_by_account: list[dict[str, Any]] = []
+    invalid_extra_accounts: list[dict[str, Any]] = []
+    enabled_extra_count = 0
+    for c in candidates:
+        extra_doc = c.get("extra_usage")
+        if not isinstance(extra_doc, dict):
+            continue
+        if not extra_doc.get("valid") or not isinstance(extra_doc.get("enabled"), bool):
+            invalid_extra_accounts.append(
+                {
+                    "account_id": c["account_id"],
+                    "label": c["label"],
+                    "invalid_fields": list(extra_doc.get("invalid_fields") or ["unknown"]),
+                }
+            )
+            continue
+        is_enabled = bool(extra_doc["enabled"])
+        if is_enabled:
+            enabled_extra_count += 1
+        extra_by_account.append(
+            {
+                "account_id": c["account_id"],
+                "label": c["label"],
+                "enabled": is_enabled,
+                "balance": extra_doc.get("balance"),
+                "unit": extra_doc.get("unit"),
+                "currency_code": extra_doc.get("currency_code"),
+                "disabled_reason": extra_doc.get("disabled_reason"),
+                "spent": extra_doc.get("spent"),
+                "spend_limit": extra_doc.get("spend_limit"),
+            }
+        )
+
+    return {
+        "stale_accounts": stale_accounts,
+        "stale_accounts_count": len(stale_accounts),
+        "stale_snapshots": stale_snapshots,
+        "stale_snapshots_count": len(stale_snapshots),
+        "needs_refresh": len(stale_snapshots) > 0,
+        "reset_credits_summary": {
+            "total_available_count": total_available_credits,
+            "accounts_with_credits": sum(
+                1 for entry in credits_by_account if entry["available_count"] > 0
+            ),
+            "next_expires_at_ms": soonest_credit_expiry,
+            "next_expires_at_utc": _format_utc_ms(soonest_credit_expiry),
+            "by_account": credits_by_account,
+            "invalid_accounts": invalid_credits_accounts,
+            "invalid_accounts_count": len(invalid_credits_accounts),
+        },
+        "extra_usage_summary": {
+            "enabled_accounts_count": enabled_extra_count,
+            "accounts_reporting": len(extra_by_account),
+            "by_account": extra_by_account,
+            "invalid_accounts": invalid_extra_accounts,
+            "invalid_accounts_count": len(invalid_extra_accounts),
+        },
+    }
+
+
+def _build_pinned_worker_warning(
+    *,
+    active_account_id: str | None,
+    target_account_id: str | None,
+    applied: bool,
+) -> dict[str, Any]:
+    may_be_pinned = bool(
+        target_account_id and active_account_id and target_account_id != active_account_id
+    ) or bool(applied and target_account_id)
+    return {
+        "may_have_pinned_workers": may_be_pinned,
+        "previous_account_id": active_account_id,
+        "target_account_id": target_account_id if may_be_pinned else None,
+        "applied": bool(applied and may_be_pinned),
+        "reason": _PINNED_WORKER_WARNING_REASON if may_be_pinned else None,
+    }
+
+
+def select_sota_route_for_task_tier(tier: str) -> dict[str, Any]:
+    """Map a task tier deterministically to native Orca logins or loopback Bifrost :20129 routes.
+
+    Critical tiers target native Orca CLI logins (``claude``/``codex``/``antigravity``) with
+    optional loopback Bifrost ``:20129`` API-key / local Ollama / vLLM fallback routes. Enforces
+    a strict canonical lowercase tier spelling contract (rejecting non-strings, empty strings,
+    surrounding whitespace, mixed/uppercase spellings, and unknown tiers with ``ValueError``),
+    hard-bans consumer-OAuth proxying, and guarantees zero downgrade to free/playground providers.
+    """
+    if not isinstance(tier, str) or not tier:
+        raise ValueError("Task tier must be a non-empty canonical lowercase string")
+    if tier != tier.strip() or tier != tier.lower():
+        allowed = ", ".join(sorted(_TASK_TIER_ROUTING_POLICY))
+        raise ValueError(
+            f"Task tier must use canonical lowercase spelling without surrounding whitespace: "
+            f"{tier!r}; allowed tiers: {allowed}"
+        )
+    spec = _TASK_TIER_ROUTING_POLICY.get(tier)
+    if spec is None:
+        allowed = ", ".join(sorted(_TASK_TIER_ROUTING_POLICY))
+        raise ValueError(f"Unknown task tier: {tier!r}; allowed tiers: {allowed}")
+    forbidden = sorted(PLAYGROUND_FREE_PROVIDERS)
+    raw_default_url = _resolve_default_gateway_base_url()
+    normalized_origin, url_err = _validate_loopback_base_url(raw_default_url)
+    safe_gateway_url = (
+        normalized_origin
+        if (normalized_origin is not None and url_err is None)
+        else _REFUSED_BASE_URL
+    )
+    return {
+        "tier": spec["tier"],
+        "critical": bool(spec["critical"]),
+        "primary_plane": str(spec["primary_plane"]),
+        "native_orca_agents": list(spec["native_orca_agents"]),
+        "primary_route": str(spec["primary_route"]),
+        "gateway_plane": str(spec["gateway_plane"]),
+        "gateway_default_url": safe_gateway_url,
+        "gateway_route": str(spec["gateway_route"]),
+        "fallback_routes": list(spec["fallback_routes"]),
+        "routing_mode": str(spec["routing_mode"]),
+        "allow_playground_fallback": False,
+        "allow_consumer_oauth_proxy": False,
+        "banked_api_fallback_allowed": bool(spec["banked_api_fallback_allowed"]),
+        "local_self_hosted_fallback_allowed": bool(spec["local_self_hosted_fallback_allowed"]),
+        "forbidden_providers": forbidden,
+    }
+
+
+def _merge_wrapper_rate_limits(item: dict[str, Any]) -> dict[str, Any]:
+    """Merge outer wrapper fields into nested rateLimits without erasing negative markers."""
+    base_rl = dict(_as_dict(item.get("rateLimits")))
+    for ts_key in ("updatedAt", "fetchedAt", "lastUpdatedAt", "observedAt"):
+        if ts_key in item and ts_key not in base_rl:
+            base_rl[ts_key] = item[ts_key]
+    for err_key in ("error", "authError", "lastError"):
+        if (
+            err_key in item
+            and _has_non_empty_error({err_key: item.get(err_key)})
+            and not _has_non_empty_error({err_key: base_rl.get(err_key)})
+        ):
+            base_rl[err_key] = item[err_key]
+    for fk_key in ("failureKind", "failure_kind"):
+        raw_item_fk = item.get(fk_key)
+        raw_base_fk = base_rl.get(fk_key)
+        if raw_item_fk is not None and raw_base_fk is None:
+            base_rl[fk_key] = raw_item_fk
+    for flag_key in (
+        "needs_reauth",
+        "needsReauth",
+        "reauthRequired",
+        "reauth_required",
+        "requiresReauth",
+        "tokenExpired",
+        "isStale",
+        "stale",
+    ):
+        if item.get(flag_key) is True:
+            base_rl[flag_key] = True
+    for auth_key in ("authStatus", "auth_status"):
+        if (
+            _extract_unhealthy_status_marker(item, keys=(auth_key,)) is not None
+            and _extract_unhealthy_status_marker(base_rl, keys=(auth_key,)) is None
+        ):
+            base_rl[auth_key] = item[auth_key]
+    if _extract_unhealthy_status_marker(item, keys=("status",)) is not None:
+        base_rl["status"] = item["status"]
+    item_meta = _as_dict(item.get("usageMetadata"))
+    if item_meta:
+        merged_meta = dict(_as_dict(base_rl.get("usageMetadata")))
+        for k, v in item_meta.items():
+            if k in ("failureKind", "failure_kind"):
+                # Never let a wrapper value replace a populated nested marker, valid or not.
+                if v is not None and merged_meta.get(k) is None:
+                    merged_meta[k] = v
+            elif k not in merged_meta or merged_meta.get(k) in (None, "", False):
+                merged_meta[k] = v
+        base_rl["usageMetadata"] = merged_meta
+    return base_rl
 
 
 def evaluate_antigravity_health(
     orca_payload: dict[str, Any],
     *,
-    threshold_pct: float = 95.0,
+    threshold_pct: float = DEFAULT_THRESHOLD_PCT,
+    strategy: str = DEFAULT_STRATEGY,
+    now_ms: int | None = None,
+    max_snapshot_age_s: float = DEFAULT_MAX_SNAPSHOT_AGE_S,
 ) -> dict[str, Any]:
     """Evaluate Antigravity account readiness & rate-limit status from Orca JSON payload."""
+    threshold_pct = _validate_threshold_pct(threshold_pct)
+    strategy = _validate_strategy(strategy)
+    max_snapshot_age_s = _validate_max_snapshot_age_s(max_snapshot_age_s)
+    eval_now_ms = _resolve_eval_now_ms(now_ms)
+
     result = _as_dict(orca_payload.get("result"))
     section = _as_dict(result.get("antigravity"))
     rate_root = _as_dict(result.get("rateLimits"))
+    root_ctx: dict[str, Any] = {
+        k: v
+        for mapping in (result, section, rate_root)
+        for k in ("updatedAt", "fetchedAt", "lastUpdatedAt", "observedAt")
+        if k in mapping
+        for v in (mapping[k],)
+    }
     active_id = (
         str(section.get("activeAccountId") or section.get("selectedAccountId") or "").strip()
         or None
     )
     accounts = _as_list(section.get("accounts"))
-    rl_map: dict[str, dict[str, Any]] = {}
+    rl_map: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {}
     for item in _as_list(rate_root.get("antigravityAccounts")):
         if isinstance(item, dict) and item.get("accountId"):
-            rl_map[str(item["accountId"])] = _as_dict(item.get("rateLimits") or item)
+            acc_key = str(item["accountId"])
+            if isinstance(item.get("rateLimits"), dict):
+                rl_map[acc_key] = (_merge_wrapper_rate_limits(item), dict(item))
+            else:
+                rl_map[acc_key] = (dict(item), None)
 
     candidates: list[dict[str, Any]] = []
     seen_dedup_keys: set[str] = set()
@@ -168,15 +1507,22 @@ def evaluate_antigravity_health(
             continue
         if dedup_k:
             seen_dedup_keys.add(dedup_k)
+        rl_entry = rl_map.get(acc_id)
         candidates.append(
             _parse_candidate_health(
                 acc_id,
                 label=_mask_email(acc.get("email") or acc.get("label")),
                 plan_type=str(acc.get("planType") or ""),
-                rate_limits=rl_map.get(acc_id),
+                rate_limits=rl_entry[0] if rl_entry is not None else None,
                 is_active=(acc_id == active_id),
                 threshold_pct=threshold_pct,
                 include_fable=False,
+                account=acc,
+                agent="antigravity",
+                now_ms=eval_now_ms,
+                max_snapshot_age_s=max_snapshot_age_s,
+                root_context=root_ctx or None,
+                rate_limit_wrapper=rl_entry[1] if rl_entry is not None else None,
             )
         )
 
@@ -190,146 +1536,930 @@ def evaluate_antigravity_health(
     else:
         active_status = "configured"
 
-    needs_switch = bool(active_health["needs_switch"]) if active_health else False
-    alternates = sorted(
-        [c for c in candidates if not c["is_active"]],
-        key=_candidate_sort_key,
+    needs_switch, switch_reason, recommended_target, healthy_alternates = _resolve_switch_decision(
+        active_health, candidates, strategy=strategy
     )
-    healthy_alternates = [c for c in alternates if c["healthy"]]
-    recommended_target = healthy_alternates[0]["account_id"] if healthy_alternates else None
+    telemetry = _summarize_candidates_telemetry(candidates)
 
     return {
         "agent": "antigravity",
+        "strategy": strategy,
+        "threshold_pct": threshold_pct,
+        "evaluated_at_ms": eval_now_ms,
+        "evaluated_at_utc": _format_utc_ms(eval_now_ms),
         "active_account_id": active_id,
         "active_label": active_health["label"] if active_health else "",
         "active_status": active_status,
         "active_session_used_pct": active_health["session_used_pct"] if active_health else None,
         "active_weekly_used_pct": active_health["weekly_used_pct"] if active_health else None,
+        "active_monthly_used_pct": active_health["monthly_used_pct"] if active_health else None,
         "active_fable_weekly_used_pct": None,
+        "active_resets_at_ms": active_health["resets_at_ms"] if active_health else None,
+        "active_resets_at_utc": active_health["resets_at_utc"] if active_health else None,
+        "active_reset_description": active_health["resets_at_utc"] if active_health else None,
         "chat_uses_agy": chat_uses_agy,
         "chat_agy_signed_out": signed_out,
         "needs_switch": needs_switch,
+        "switch_reason": switch_reason,
         "recommended_target": recommended_target if needs_switch else None,
         "healthy_alternates_count": len(healthy_alternates),
+        "needs_refresh": telemetry["needs_refresh"],
+        "stale_snapshots": telemetry["stale_snapshots"],
+        "stale_snapshots_count": telemetry["stale_snapshots_count"],
+        "stale_accounts": telemetry["stale_accounts"],
+        "stale_accounts_count": telemetry["stale_accounts_count"],
+        "reset_credits_summary": telemetry["reset_credits_summary"],
+        "extra_usage_summary": telemetry["extra_usage_summary"],
+        "pinned_worker_warning": _build_pinned_worker_warning(
+            active_account_id=active_id,
+            target_account_id=recommended_target if needs_switch else None,
+            applied=False,
+        ),
         "candidates": candidates,
         "switched": False,
         "switch_result": None,
     }
 
 
-def probe_omniroute_health(
-    base_url: str = DEFAULT_OMNIROUTE_BASE_URL,
+class _RedirectRefusedError(Exception):
+    def __init__(self, status_code: int) -> None:
+        super().__init__("redirect_refused")
+        self.status_code = status_code
+
+
+class _NonFiniteJsonError(ValueError):
+    pass
+
+
+class _UnsupportedBoundedReadError(ValueError):
+    pass
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler that refuses all HTTP 3xx responses without follow-up."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise _RedirectRefusedError(int(code))
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        with contextlib.suppress(Exception):
+            fp.close()
+        raise _RedirectRefusedError(int(code))
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _build_gateway_opener() -> urllib.request.OpenerDirector:
+    """Build dedicated loopback gateway opener with env proxies and HTTP redirects disabled."""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+    )
+
+
+_build_omniroute_opener = _build_gateway_opener
+
+
+def _gateway_open(req: urllib.request.Request, *, timeout: float) -> Any:
+    """Open loopback gateway request unconditionally via the dedicated no-proxy/no-redirect opener.
+
+    Never inspects or delegates to global ``urllib.request.urlopen``; unit tests inject doubles
+    at this private transport seam or run a local loopback HTTP server.
+    """
+    opener = _build_gateway_opener()
+    return opener.open(req, timeout=timeout)
+
+
+_omniroute_open = _gateway_open
+
+
+def _reject_non_finite_json(token: str) -> Any:
+    raise _NonFiniteJsonError(token)
+
+
+def _extract_header_values(headers: Any, name: str) -> list[Any]:
+    """Return every raw value of one response header (case-insensitive, duplicates kept)."""
+    if headers is None:
+        return []
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        return list(get_all(name) or [])
+    if isinstance(headers, dict):
+        target = name.lower()
+        return [
+            v
+            for k, v in headers.items()
+            if isinstance(k, str) and k.lower() == target and v is not None
+        ]
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        val = getter(name)
+        return [val] if val is not None else []
+    return []
+
+
+def _parse_response_content_length(resp: Any) -> int | None:
+    """Return the declared fixed body length, or ``None`` when the response has none.
+
+    Parses ``Content-Length`` strictly (ASCII digits only; repeated values must all agree) and
+    raises ``http.client.HTTPException`` on malformed, conflicting, or ``Transfer-Encoding``-mixed
+    framing so the caller fails closed with a bounded protocol error.
+    """
+    if getattr(resp, "status", None) in (204, 304):
+        return 0  # bodiless by definition; mirrors http.client
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        info_fn = getattr(resp, "info", None)
+        if callable(info_fn):
+            headers = info_fn()
+    cl_values = _extract_header_values(headers, "Content-Length")
+    if not cl_values:
+        return None
+    te_values = _extract_header_values(headers, "Transfer-Encoding")
+    if any(not isinstance(v, str) or v.strip() for v in te_values):
+        raise http.client.HTTPException("conflicting_transfer_encoding_and_content_length")
+    parsed_lengths: set[int] = set()
+    for raw_val in cl_values:
+        if isinstance(raw_val, bool):
+            raise http.client.HTTPException("invalid_content_length")
+        if isinstance(raw_val, int):
+            if raw_val < 0:
+                raise http.client.HTTPException("invalid_content_length")
+            parsed_lengths.add(raw_val)
+        elif isinstance(raw_val, str):
+            for part in raw_val.split(","):
+                token = part.strip(" \t")
+                if not _CONTENT_LENGTH_DIGITS_RE.fullmatch(token):
+                    raise http.client.HTTPException("invalid_content_length")
+                parsed_lengths.add(int(token))
+        else:
+            raise http.client.HTTPException("invalid_content_length")
+    if len(parsed_lengths) != 1:
+        raise http.client.HTTPException("conflicting_content_length")
+    return next(iter(parsed_lengths))
+
+
+def _coerce_read_bytes(data: Any) -> bytes:
+    if isinstance(data, str):
+        return data.encode("utf-8", errors="replace")
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return bytes(data)
+    return b""
+
+
+def _read_bounded_bytes(resp: Any, max_bytes: int) -> tuple[bytes, bool]:
+    """Read a response body through sized ``resp.read(n)`` calls only, capped at ``max_bytes``.
+
+    Loops until EOF or ``max_bytes + 1`` bytes (never an unbounded ``read()``), then checks the
+    body against the declared ``Content-Length``: a sized ``HTTPResponse.read(n)`` returns short
+    without raising when the peer closes early, so a short fixed-length body is raised here as
+    ``http.client.IncompleteRead``. Returns ``(body, too_large)``.
+    """
+    expected_length = _parse_response_content_length(resp)
+    if expected_length is not None and expected_length > max_bytes:
+        return (b"", True)
+
+    limit = max_bytes + 1
+    chunks: list[bytes] = []
+    total = 0
+    while total < limit:
+        try:
+            data = resp.read(limit - total)
+        except TypeError as exc:
+            raise _UnsupportedBoundedReadError("bounded_read_unsupported") from exc
+        chunk = _coerce_read_bytes(data)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+
+    if total > max_bytes:
+        return (b"", True)
+    if expected_length is not None and total < expected_length:
+        raise http.client.IncompleteRead(b"", expected_length - total)
+    return (b"".join(chunks), False)
+
+
+def _validate_loopback_base_url(base_url: Any) -> tuple[str | None, str | None]:
+    """Validate and normalize a loopback gateway origin before any network I/O."""
+    if not isinstance(base_url, str):
+        return (None, "invalid_base_url")
+    raw = base_url.strip()
+    if not raw:
+        return (None, "invalid_base_url")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw) or "\\" in raw:
+        return (None, "invalid_base_url")
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return (None, "invalid_base_url")
+
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return (None, "non_loopback_base_url_refused")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return (None, "refused_url_components")
+    if parsed.query or parsed.fragment or "?" in raw or "#" in raw or ";" in parsed.path:
+        return (None, "refused_url_components")
+    if parsed.path not in {"", "/"}:
+        return (None, "refused_url_components")
+    if not parsed.netloc:
+        return (None, "invalid_base_url")
+
+    if parsed.netloc.startswith("["):
+        if "]" not in parsed.netloc:
+            return (None, "invalid_base_url")
+        after_bracket = parsed.netloc.split("]", 1)[1]
+        if after_bracket and (not after_bracket.startswith(":") or len(after_bracket) == 1):
+            return (None, "invalid_base_url")
+    elif parsed.netloc.endswith(":"):
+        return (None, "invalid_base_url")
+
+    try:
+        port = parsed.port
+    except ValueError:
+        return (None, "invalid_base_url")
+    if port is not None and not (1 <= port <= 65535):
+        return (None, "invalid_base_url")
+
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_HOSTS:
+        return (None, "non_loopback_base_url_refused")
+
+    host_fmt = f"[{host}]" if ":" in host else host
+    port_fmt = f":{port}" if port is not None else ""
+    return (f"{scheme}://{host_fmt}{port_fmt}", None)
+
+
+def _is_conflicting_owner_and_model_id(raw_owner: str, id_prefix: str) -> bool:
+    if not raw_owner or not id_prefix:
+        return False
+    eligible_owners = PAID_ELIGIBLE_PROVIDERS | LOCAL_SELF_HOSTED_PROVIDERS
+    protected_prefixes = (
+        _PAID_MODEL_ID_PREFIXES | PAID_ELIGIBLE_PROVIDERS | NATIVE_LOGIN_OR_OAUTH_IDENTITIES
+    )
+    if raw_owner in PLAYGROUND_FREE_PROVIDERS and (
+        id_prefix in protected_prefixes or id_prefix in eligible_owners
+    ):
+        return True
+    if raw_owner in NATIVE_LOGIN_OR_OAUTH_IDENTITIES:
+        if id_prefix == raw_owner:
+            return False
+        return bool(
+            id_prefix in eligible_owners
+            or id_prefix in PLAYGROUND_FREE_PROVIDERS
+            or id_prefix in _PAID_MODEL_ID_PREFIXES
+        )
+    if raw_owner not in eligible_owners and (
+        id_prefix in _PAID_MODEL_ID_PREFIXES or id_prefix in PAID_ELIGIBLE_PROVIDERS
+    ):
+        return True
+    if raw_owner in eligible_owners and id_prefix in PLAYGROUND_FREE_PROVIDERS:
+        return True
+    if raw_owner in {"anthropic", "openai"} and id_prefix in {"anthropic", "openai"}:
+        return raw_owner != id_prefix
+    return bool(raw_owner in LOCAL_SELF_HOSTED_PROVIDERS and id_prefix in {"anthropic", "openai"})
+
+
+def _gateway_error_report(
+    *,
+    base_url: str,
+    reachable: bool,
+    latency_ms: float | None,
+    error: str,
+    http_status: int | None = None,
+    health_endpoint_ok: bool | None = None,
+    health_http_status: int | None = None,
+) -> dict[str, Any]:
+    return {
+        "gateway_kind": "bifrost",
+        "base_url": base_url,
+        "reachable": reachable,
+        "healthy": False,
+        "http_status": http_status,
+        "health_endpoint_ok": health_endpoint_ok,
+        "health_http_status": health_http_status,
+        "availability_scope": "catalog_only",
+        "consumer_oauth_proxying_allowed": False,
+        "total_models": 0,
+        "invalid_model_rows": 0,
+        "conflicting_model_rows": 0,
+        "rejected_combo_ids_count": 0,
+        "combo_count": 0,
+        "combos": [],
+        "default_coding_combo_available": False,
+        "provider_model_counts": {},
+        "verified_paid_providers": [],
+        "local_self_hosted_providers": [],
+        "eligible_providers": [],
+        "banked_anthropic_ready": False,
+        "banked_openai_ready": False,
+        "local_ollama_ready": False,
+        "local_vllm_ready": False,
+        "sota_combos_present": [],
+        "noesis_combos_present": [],
+        "playground_only": False,
+        "warnings": [],
+        "latency_ms": latency_ms,
+        "error": error,
+    }
+
+
+def _fetch_loopback_response(
+    url: str,
+    *,
+    normalized_origin: str,
+    timeout_s: float,
+    started: float,
+    health_endpoint_ok: bool | None = None,
+    health_http_status: int | None = None,
+) -> tuple[int, bytes, dict[str, Any] | None]:
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})  # noqa: S310
+    status_code = 0
+    try:
+        with _gateway_open(req, timeout=timeout_s) as resp:
+            status_code = int(getattr(resp, "status", 200))
+            if 300 <= status_code < 400:
+                return (
+                    status_code,
+                    b"",
+                    _gateway_error_report(
+                        base_url=normalized_origin,
+                        reachable=True,
+                        latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                        error="redirect_refused",
+                        http_status=status_code,
+                        health_endpoint_ok=health_endpoint_ok,
+                        health_http_status=health_http_status,
+                    ),
+                )
+            if status_code >= 400:
+                return (
+                    status_code,
+                    b"",
+                    _gateway_error_report(
+                        base_url=normalized_origin,
+                        reachable=True,
+                        latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                        error=f"http_status_{status_code}",
+                        http_status=status_code,
+                        health_endpoint_ok=health_endpoint_ok,
+                        health_http_status=health_http_status,
+                    ),
+                )
+            raw_bytes, too_large = _read_bounded_bytes(resp, MAX_GATEWAY_RESPONSE_BYTES)
+    except _RedirectRefusedError as exc:
+        return (
+            exc.status_code,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=True,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="redirect_refused",
+                http_status=exc.status_code,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+    except _UnsupportedBoundedReadError:
+        return (
+            status_code,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=True,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="bounded_read_unsupported",
+                http_status=status_code or None,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+    except urllib.error.HTTPError as exc:
+        code = int(getattr(exc, "code", 0) or 0)
+        with contextlib.suppress(Exception):
+            exc.close()
+        if 300 <= code < 400:
+            return (
+                code,
+                b"",
+                _gateway_error_report(
+                    base_url=normalized_origin,
+                    reachable=True,
+                    latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                    error="redirect_refused",
+                    http_status=code,
+                    health_endpoint_ok=health_endpoint_ok,
+                    health_http_status=health_http_status,
+                ),
+            )
+        return (
+            code,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=True,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error=f"http_status_{code}" if code else "http_error",
+                http_status=code or None,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+    except http.client.IncompleteRead:
+        return (
+            status_code,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=True,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="incomplete_read",
+                http_status=status_code or None,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+    except http.client.HTTPException:
+        return (
+            status_code,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=True,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="http_protocol_error",
+                http_status=status_code or None,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+    except TimeoutError:
+        return (
+            0,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=False,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="request_timeout",
+                http_status=None,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+    except urllib.error.URLError as exc:
+        is_timeout = isinstance(getattr(exc, "reason", None), TimeoutError)
+        return (
+            0,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=False,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="request_timeout" if is_timeout else "connection_failed",
+                http_status=None,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+    except (OSError, ValueError):
+        return (
+            0,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=False,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="connection_failed",
+                http_status=None,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+
+    if too_large:
+        return (
+            status_code,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=True,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="response_too_large",
+                http_status=status_code,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+    return (status_code, raw_bytes, None)
+
+
+_POSITIVE_HEALTH_STATUSES: frozenset[str] = frozenset({"ok", "healthy", "ready", "up"})
+_POSITIVE_HEALTH_PLAINTEXT: frozenset[str] = frozenset({"ok", "healthy"})
+
+
+def probe_bifrost_health(
+    base_url: str | None = None,
     *,
     timeout_s: float = 3.0,
+    probe_health_endpoint: bool = True,
 ) -> dict[str, Any]:
-    """Probe loopback OmniRoute `/v1/models` for combo availability (read-only, fail-soft)."""
-    clean_base = str(base_url or DEFAULT_OMNIROUTE_BASE_URL).strip().rstrip("/")
-    parsed = urllib.parse.urlparse(clean_base)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme not in {"http", "https"} or host not in _LOOPBACK_HOSTS:
-        return {
-            "base_url": clean_base,
-            "reachable": False,
-            "healthy": False,
-            "total_models": 0,
-            "combo_count": 0,
-            "combos": [],
-            "default_coding_combo_available": False,
-            "latency_ms": None,
-            "error": "non_loopback_base_url_refused",
-        }
+    """Probe loopback Bifrost gateway (`/health` + `/v1/models`) for API-key/Ollama/vLLM readiness.
 
-    models_url = f"{clean_base}/v1/models"
-    req = urllib.request.Request(models_url, headers={"Accept": "application/json"})  # noqa: S310
+    Uses a dedicated no-proxy, no-redirect loopback-only opener with a 2 MiB response byte cap,
+    strict finite JSON parsing, conflicting owner/model-ID rejection, and zero secret echoing.
+    """
+    effective_base_url = _resolve_default_gateway_base_url() if base_url is None else base_url
+    normalized_origin, url_err = _validate_loopback_base_url(effective_base_url)
+    if normalized_origin is None or url_err is not None:
+        return _gateway_error_report(
+            base_url=_REFUSED_BASE_URL,
+            reachable=False,
+            latency_ms=None,
+            error=url_err or "invalid_base_url",
+            http_status=None,
+        )
+
     started = time.monotonic()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
-            raw_body = resp.read().decode("utf-8", errors="replace")
-            status_code = getattr(resp, "status", 200)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        return {
-            "base_url": clean_base,
-            "reachable": False,
-            "healthy": False,
-            "total_models": 0,
-            "combo_count": 0,
-            "combos": [],
-            "default_coding_combo_available": False,
-            "latency_ms": round((time.monotonic() - started) * 1000.0, 2),
-            "error": _redact_sensitive_text(str(exc)),
-        }
+    health_endpoint_ok: bool | None = None
+    health_http_status: int | None = None
+    health_diagnostic: str | None = None
+
+    if probe_health_endpoint:
+        h_status, h_bytes, h_err = _fetch_loopback_response(
+            f"{normalized_origin}/health",
+            normalized_origin=normalized_origin,
+            timeout_s=timeout_s,
+            started=started,
+        )
+        if h_err is not None:
+            if h_status == 404:
+                health_endpoint_ok = False
+                health_http_status = 404
+                health_diagnostic = "health_endpoint_not_found"
+            else:
+                h_err["health_endpoint_ok"] = False
+                h_err["health_http_status"] = h_status or None
+                return h_err
+        else:
+            health_http_status = h_status
+            h_text = h_bytes.decode("utf-8", errors="replace").strip()
+            if not h_text:
+                health_endpoint_ok = False
+                health_diagnostic = "health_endpoint_empty_body"
+            elif h_text.startswith("{") or h_text.startswith("["):
+                try:
+                    h_payload = json.loads(h_text, parse_constant=_reject_non_finite_json)
+                except _NonFiniteJsonError:
+                    return _gateway_error_report(
+                        base_url=normalized_origin,
+                        reachable=True,
+                        latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                        error="invalid_json_non_finite",
+                        http_status=h_status,
+                        health_endpoint_ok=False,
+                        health_http_status=h_status,
+                    )
+                except json.JSONDecodeError:
+                    return _gateway_error_report(
+                        base_url=normalized_origin,
+                        reachable=True,
+                        latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                        error="invalid_json",
+                        http_status=h_status,
+                        health_endpoint_ok=False,
+                        health_http_status=h_status,
+                    )
+                if isinstance(h_payload, dict):
+                    explicitly_false = (
+                        h_payload.get("ok") is False or h_payload.get("healthy") is False
+                    )
+                    if explicitly_false:
+                        health_endpoint_ok = False
+                        health_diagnostic = "health_endpoint_unhealthy"
+                    elif "status" in h_payload and h_payload.get("status") is not None:
+                        raw_status_field = h_payload.get("status")
+                        if (
+                            isinstance(raw_status_field, str)
+                            and raw_status_field.strip().lower() in _POSITIVE_HEALTH_STATUSES
+                        ):
+                            health_endpoint_ok = True
+                        else:
+                            health_endpoint_ok = False
+                            health_diagnostic = "health_endpoint_not_ready"
+                    elif h_payload.get("ok") is True or h_payload.get("healthy") is True:
+                        health_endpoint_ok = True
+                    else:
+                        health_endpoint_ok = False
+                        health_diagnostic = "health_endpoint_unrecognized_body"
+                else:
+                    health_endpoint_ok = False
+                    health_diagnostic = "health_endpoint_unrecognized_body"
+            elif h_text.lower() in _POSITIVE_HEALTH_PLAINTEXT:
+                health_endpoint_ok = True
+            else:
+                health_endpoint_ok = False
+                health_diagnostic = "health_endpoint_unrecognized_body"
+
+    status_code, raw_bytes, models_err = _fetch_loopback_response(
+        f"{normalized_origin}/v1/models",
+        normalized_origin=normalized_origin,
+        timeout_s=timeout_s,
+        started=started,
+        health_endpoint_ok=health_endpoint_ok,
+        health_http_status=health_http_status,
+    )
+    if models_err is not None:
+        return models_err
 
     latency_ms = round((time.monotonic() - started) * 1000.0, 2)
-    if int(status_code) >= 400:
-        return {
-            "base_url": clean_base,
-            "reachable": True,
-            "healthy": False,
-            "total_models": 0,
-            "combo_count": 0,
-            "combos": [],
-            "default_coding_combo_available": False,
-            "latency_ms": latency_ms,
-            "error": f"http_status={status_code}",
-        }
-
+    raw_body = raw_bytes.decode("utf-8", errors="replace")
     try:
-        payload = json.loads(raw_body)
-    except json.JSONDecodeError as exc:
-        return {
-            "base_url": clean_base,
-            "reachable": True,
-            "healthy": False,
-            "total_models": 0,
-            "combo_count": 0,
-            "combos": [],
-            "default_coding_combo_available": False,
-            "latency_ms": latency_ms,
-            "error": f"invalid_json: {exc.msg}",
-        }
+        payload = json.loads(raw_body, parse_constant=_reject_non_finite_json)
+    except _NonFiniteJsonError:
+        return _gateway_error_report(
+            base_url=normalized_origin,
+            reachable=True,
+            latency_ms=latency_ms,
+            error="invalid_json_non_finite",
+            http_status=status_code,
+            health_endpoint_ok=health_endpoint_ok,
+            health_http_status=health_http_status,
+        )
+    except json.JSONDecodeError:
+        return _gateway_error_report(
+            base_url=normalized_origin,
+            reachable=True,
+            latency_ms=latency_ms,
+            error="invalid_json",
+            http_status=status_code,
+            health_endpoint_ok=health_endpoint_ok,
+            health_http_status=health_http_status,
+        )
 
-    items = _as_list(_as_dict(payload).get("data"))
-    combos = sorted(
-        str(item["id"])
-        for item in items
-        if isinstance(item, dict) and item.get("owned_by") == "combo" and item.get("id")
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("data"), list)
+        or (
+            "object" in payload
+            and (not isinstance(payload["object"], str) or payload["object"] != "list")
+        )
+    ):
+        return _gateway_error_report(
+            base_url=normalized_origin,
+            reachable=True,
+            latency_ms=latency_ms,
+            error="invalid_catalog_shape",
+            http_status=status_code,
+            health_endpoint_ok=health_endpoint_ok,
+            health_http_status=health_http_status,
+        )
+
+    items = payload["data"]
+    combos: list[str] = []
+    raw_provider_counts: dict[str, int] = {}
+    banked_anthropic_ready = False
+    banked_openai_ready = False
+    local_ollama_ready = False
+    local_vllm_ready = False
+    valid_models = 0
+    invalid_model_rows = 0
+    conflicting_model_rows = 0
+    rejected_combo_ids_count = 0
+    native_login_rows_seen = 0
+
+    for item in items:
+        if not isinstance(item, dict):
+            invalid_model_rows += 1
+            continue
+        if "object" in item:
+            raw_obj = item["object"]
+            if not isinstance(raw_obj, str) or raw_obj != "model":
+                invalid_model_rows += 1
+                continue
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            invalid_model_rows += 1
+            continue
+        model_id = raw_id.strip()
+
+        raw_owner_field = item.get("owned_by")
+        if raw_owner_field is not None and not isinstance(raw_owner_field, str):
+            invalid_model_rows += 1
+            continue
+        raw_owner = (raw_owner_field or "").strip().lower()
+        id_prefix = model_id.split("/", 1)[0].strip().lower() if "/" in model_id else ""
+
+        if _is_conflicting_owner_and_model_id(raw_owner, id_prefix):
+            conflicting_model_rows += 1
+            continue
+
+        # Require explicit, positive, non-empty `owned_by` attribution; never infer paid/local
+        # API readiness from model ID prefix alone when `owned_by` is absent.
+        if not raw_owner:
+            provider_key = "unknown"
+        elif _is_safe_provider_key(raw_owner):
+            provider_key = raw_owner
+        else:
+            provider_key = "invalid_owner"
+
+        valid_models += 1
+        raw_provider_counts[provider_key] = raw_provider_counts.get(provider_key, 0) + 1
+
+        if raw_owner in NATIVE_LOGIN_OR_OAUTH_IDENTITIES:
+            native_login_rows_seen += 1
+        elif raw_owner == "combo":
+            if _is_allowlisted_combo_id(model_id):
+                combos.append(model_id)
+            else:
+                rejected_combo_ids_count += 1
+        elif raw_owner == "anthropic":
+            banked_anthropic_ready = True
+        elif raw_owner == "openai":
+            banked_openai_ready = True
+        elif raw_owner == "ollama":
+            local_ollama_ready = True
+        elif raw_owner == "vllm":
+            local_vllm_ready = True
+
+    combos = sorted(combos)
+    provider_model_counts = dict(sorted(raw_provider_counts.items()))
+    sota_combos_present = sorted(
+        c for c in combos if c in SOTA_STOCK_COMBOS or _is_safe_noesis_combo(c)
     )
-    total_models = len(items)
+    noesis_combos_present = sorted(c for c in combos if _is_safe_noesis_combo(c))
+
+    non_combo_providers = {
+        provider
+        for provider, count in provider_model_counts.items()
+        if provider != "combo" and count > 0
+    }
+    verified_paid_providers = sorted(
+        provider for provider in non_combo_providers if provider in PAID_ELIGIBLE_PROVIDERS
+    )
+    local_self_hosted_providers = sorted(
+        provider for provider in non_combo_providers if provider in LOCAL_SELF_HOSTED_PROVIDERS
+    )
+    eligible_providers = sorted(set(verified_paid_providers) | set(local_self_hosted_providers))
+    playground_only = bool(
+        non_combo_providers
+        and not eligible_providers
+        and all(
+            provider in PLAYGROUND_FREE_PROVIDERS or provider in {"unknown", "invalid_owner"}
+            for provider in non_combo_providers
+        )
+        and any(provider in PLAYGROUND_FREE_PROVIDERS for provider in non_combo_providers)
+    )
+
+    warnings: list[str] = []
+    if probe_health_endpoint and health_endpoint_ok is not True:
+        diag = health_diagnostic or "health_endpoint_unhealthy"
+        warnings.append(
+            f"gateway_health_endpoint_unhealthy ({diag}): "
+            "loopback /health did not confirm positive healthy status"
+        )
+    if playground_only:
+        warnings.append(
+            "only_free_playground_providers_remaining: "
+            "no paid API-key or local self-hosted providers loaded"
+        )
+    if native_login_rows_seen > 0 and not eligible_providers:
+        warnings.append(
+            "native_login_identity_excluded_from_gateway: "
+            "consumer OAuth/native CLI identities do not satisfy gateway API-key readiness"
+        )
+    if not eligible_providers:
+        warnings.append(
+            "no_verified_paid_provider: "
+            "catalog lacks any verified paid API-key or local Ollama/vLLM provider"
+        )
+    if conflicting_model_rows > 0:
+        warnings.append(f"conflicting_model_rows_rejected: count={conflicting_model_rows}")
+    if not banked_anthropic_ready:
+        warnings.append(
+            "banked_anthropic_provider_not_loaded: direct anthropic API fallback unavailable"
+        )
+    if not banked_openai_ready:
+        warnings.append("banked_openai_provider_not_loaded: direct openai API fallback unavailable")
+
     combo_count = len(combos)
+    health_gate_ok = (health_endpoint_ok is True) if probe_health_endpoint else True
+    healthy = bool(
+        valid_models > 0 and len(eligible_providers) > 0 and not playground_only and health_gate_ok
+    )
     return {
-        "base_url": clean_base,
+        "gateway_kind": "bifrost",
+        "base_url": normalized_origin,
         "reachable": True,
-        "healthy": bool(total_models > 0 and combo_count > 0),
-        "total_models": total_models,
+        "healthy": healthy,
+        "http_status": status_code,
+        "health_endpoint_ok": health_endpoint_ok,
+        "health_http_status": health_http_status,
+        "availability_scope": "catalog_only",
+        "consumer_oauth_proxying_allowed": False,
+        "total_models": valid_models,
+        "invalid_model_rows": invalid_model_rows,
+        "conflicting_model_rows": conflicting_model_rows,
+        "rejected_combo_ids_count": rejected_combo_ids_count,
         "combo_count": combo_count,
         "combos": combos,
         "default_coding_combo_available": "auto/best-coding" in combos,
+        "provider_model_counts": provider_model_counts,
+        "verified_paid_providers": verified_paid_providers,
+        "local_self_hosted_providers": local_self_hosted_providers,
+        "eligible_providers": eligible_providers,
+        "banked_anthropic_ready": banked_anthropic_ready,
+        "banked_openai_ready": banked_openai_ready,
+        "local_ollama_ready": local_ollama_ready,
+        "local_vllm_ready": local_vllm_ready,
+        "sota_combos_present": sota_combos_present,
+        "noesis_combos_present": noesis_combos_present,
+        "playground_only": playground_only,
+        "warnings": warnings,
         "latency_ms": latency_ms,
         "error": None,
     }
+
+
+probe_gateway_health = probe_bifrost_health
+_DEFAULT_PROBE_GATEWAY_HEALTH = probe_gateway_health
+
+
+def probe_omniroute_health(
+    base_url: str | None = None,
+    *,
+    timeout_s: float = 3.0,
+) -> dict[str, Any]:
+    """Backwards-compatible alias delegating to the hardened loopback Bifrost/gateway probe."""
+    return probe_bifrost_health(
+        base_url,
+        timeout_s=timeout_s,
+        probe_health_endpoint=False,
+    )
+
+
+_DEFAULT_PROBE_OMNIROUTE_HEALTH = probe_omniroute_health
 
 
 def evaluate_agent_failover(
     orca_payload: dict[str, Any],
     agent: str,
     *,
-    threshold_pct: float = 95.0,
+    threshold_pct: float = DEFAULT_THRESHOLD_PCT,
     include_fable: bool = False,
+    strategy: str = DEFAULT_STRATEGY,
+    now_ms: int | None = None,
+    max_snapshot_age_s: float = DEFAULT_MAX_SNAPSHOT_AGE_S,
 ) -> dict[str, Any]:
-    """Evaluate active account health and pick the healthiest failover target if needed."""
+    """Evaluate active account health and pick the optimal failover target if needed."""
+    threshold_pct = _validate_threshold_pct(threshold_pct)
+    strategy = _validate_strategy(strategy)
+    max_snapshot_age_s = _validate_max_snapshot_age_s(max_snapshot_age_s)
+    eval_now_ms = _resolve_eval_now_ms(now_ms)
+
     if agent == "antigravity":
-        return evaluate_antigravity_health(orca_payload, threshold_pct=threshold_pct)
+        return evaluate_antigravity_health(
+            orca_payload,
+            threshold_pct=threshold_pct,
+            strategy=strategy,
+            now_ms=eval_now_ms,
+            max_snapshot_age_s=max_snapshot_age_s,
+        )
     result = _as_dict(orca_payload.get("result"))
     section = _as_dict(result.get(agent))
     rate_root = _as_dict(result.get("rateLimits"))
+    root_ctx: dict[str, Any] = {
+        k: v
+        for mapping in (result, section, rate_root)
+        for k in ("updatedAt", "fetchedAt", "lastUpdatedAt", "observedAt")
+        if k in mapping
+        for v in (mapping[k],)
+    }
     active_id = str(section.get("activeAccountId") or "").strip() or None
     accounts = _as_list(section.get("accounts"))
 
     inactive_key = "inactiveClaudeAccounts" if agent == "claude" else "inactiveCodexAccounts"
-    inactive_map: dict[str, dict[str, Any]] = {}
+    inactive_map: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     for item in _as_list(rate_root.get(inactive_key)):
         if isinstance(item, dict) and item.get("accountId"):
-            inactive_map[str(item["accountId"])] = _as_dict(item.get("rateLimits"))
+            inactive_map[str(item["accountId"])] = (_merge_wrapper_rate_limits(item), dict(item))
 
     seen_dedup_keys: set[str] = set()
     active_entry: dict[str, Any] | None = None
@@ -344,9 +2474,11 @@ def evaluate_agent_failover(
             seen_dedup_keys.add(dedup_k)
 
     active_rl = _as_dict(rate_root.get(agent))
-    active_rl_status = str(active_rl.get("status") or "")
+    active_rl_status = str(active_rl.get("status") or "").strip().lower()
     active_rl_meta = _as_dict(active_rl.get("usageMetadata"))
-    active_rl_failure_kind = str(active_rl_meta.get("failureKind") or "")
+    active_rl_failure_kind = (
+        str(active_rl_meta.get("failureKind") or active_rl.get("failureKind") or "").strip().lower()
+    )
     active_rl_is_system = str(active_rl_meta.get("authProvenance") or "") == "system"
     active_rl_is_unauthenticated = (
         active_rl_status == "error" and active_rl_failure_kind == "missing-credentials"
@@ -354,7 +2486,10 @@ def evaluate_agent_failover(
     active_rl_is_live = active_rl_status == "ok" or (
         active_rl_status == "error"
         and not active_rl_is_unauthenticated
-        and (active_rl_failure_kind == "rate-limited" or active_rl_is_system)
+        and (
+            active_rl_failure_kind in {"rate-limited", "stale-token", "delegated-refresh-required"}
+            or active_rl_is_system
+        )
     )
 
     sys_rl_key = f"{agent}-system-default"
@@ -398,6 +2533,11 @@ def evaluate_agent_failover(
                 is_active=True,
                 threshold_pct=threshold_pct,
                 include_fable=include_fable,
+                account=active_entry,
+                agent=agent,
+                now_ms=eval_now_ms,
+                max_snapshot_age_s=max_snapshot_age_s,
+                root_context=root_ctx or None,
             )
         )
     elif system_is_active:
@@ -411,6 +2551,11 @@ def evaluate_agent_failover(
                 is_active=True,
                 threshold_pct=threshold_pct,
                 include_fable=include_fable,
+                account=sys_default_doc or None,
+                agent=agent,
+                now_ms=eval_now_ms,
+                max_snapshot_age_s=max_snapshot_age_s,
+                root_context=root_ctx or None,
             )
         )
 
@@ -438,15 +2583,22 @@ def evaluate_agent_failover(
             continue
         if dedup_k:
             seen_dedup_keys.add(dedup_k)
+        inactive_entry = inactive_map.get(acc_id)
         candidates.append(
             _parse_candidate_health(
                 acc_id,
                 label=_mask_email(acc.get("email")),
                 plan_type=None,
-                rate_limits=inactive_map.get(acc_id),
+                rate_limits=inactive_entry[0] if inactive_entry is not None else None,
                 is_active=False,
                 threshold_pct=threshold_pct,
                 include_fable=include_fable,
+                account=acc,
+                agent=agent,
+                now_ms=eval_now_ms,
+                max_snapshot_age_s=max_snapshot_age_s,
+                root_context=root_ctx or None,
+                rate_limit_wrapper=inactive_entry[1] if inactive_entry is not None else None,
             )
         )
 
@@ -468,40 +2620,67 @@ def evaluate_agent_failover(
         or (not sys_identity_ids and bool(norm_sys_email) and active_email == norm_sys_email)
     )
     if has_system and not system_is_active and not active_is_system_alias:
+        sys_inactive_entry = inactive_map.get(sys_rl_key)
         candidates.append(
             _parse_candidate_health(
                 "system",
                 label=_mask_email(sys_default_email) or "system-default",
                 plan_type=None,
-                rate_limits=inactive_map.get(sys_rl_key),
+                rate_limits=sys_inactive_entry[0] if sys_inactive_entry is not None else None,
                 is_active=False,
                 threshold_pct=threshold_pct,
                 include_fable=include_fable,
+                account=sys_default_doc or None,
+                agent=agent,
+                now_ms=eval_now_ms,
+                max_snapshot_age_s=max_snapshot_age_s,
+                root_context=root_ctx or None,
+                rate_limit_wrapper=(
+                    sys_inactive_entry[1] if sys_inactive_entry is not None else None
+                ),
             )
         )
 
     active_health = next((c for c in candidates if c["is_active"]), None)
-    needs_switch = bool(active_health["needs_switch"]) if active_health else False
-    alternates = sorted(
-        [c for c in candidates if not c["is_active"]],
-        key=_candidate_sort_key,
+    needs_switch, switch_reason, recommended_target, healthy_alternates = _resolve_switch_decision(
+        active_health, candidates, strategy=strategy
     )
-    healthy_alternates = [c for c in alternates if c["healthy"]]
-    recommended_target = healthy_alternates[0]["account_id"] if healthy_alternates else None
+    telemetry = _summarize_candidates_telemetry(candidates)
 
     return {
         "agent": agent,
+        "strategy": strategy,
+        "threshold_pct": threshold_pct,
+        "evaluated_at_ms": eval_now_ms,
+        "evaluated_at_utc": _format_utc_ms(eval_now_ms),
         "active_account_id": active_id,
         "active_label": active_health["label"] if active_health else "",
         "active_status": active_health["status"] if active_health else "unavailable",
         "active_session_used_pct": active_health["session_used_pct"] if active_health else None,
         "active_weekly_used_pct": active_health["weekly_used_pct"] if active_health else None,
+        "active_monthly_used_pct": active_health["monthly_used_pct"] if active_health else None,
         "active_fable_weekly_used_pct": (
             active_health["fable_weekly_used_pct"] if active_health else None
         ),
+        "active_resets_at_ms": active_health["resets_at_ms"] if active_health else None,
+        "active_resets_at_utc": active_health["resets_at_utc"] if active_health else None,
+        "active_reset_description": active_health["resets_at_utc"] if active_health else None,
         "needs_switch": needs_switch,
+        "switch_reason": switch_reason,
         "recommended_target": recommended_target if needs_switch else None,
         "healthy_alternates_count": len(healthy_alternates),
+        "needs_refresh": telemetry["needs_refresh"],
+        "stale_snapshots": telemetry["stale_snapshots"],
+        "stale_snapshots_count": telemetry["stale_snapshots_count"],
+        "stale_accounts": telemetry["stale_accounts"],
+        "stale_accounts_count": telemetry["stale_accounts_count"],
+        "reset_credits_summary": telemetry["reset_credits_summary"],
+        "extra_usage_summary": telemetry["extra_usage_summary"],
+        "pinned_worker_warning": _build_pinned_worker_warning(
+            active_account_id=active_id,
+            target_account_id=recommended_target if needs_switch else None,
+            applied=False,
+        ),
         "candidates": candidates,
         "switched": False,
         "switch_result": None,
@@ -517,25 +2696,38 @@ def _redact_sensitive_text(raw: str) -> str:
 
 
 def _format_safe_json_error(data: Any, *, exit_code: int) -> str:
-    """Format allowlisted JSON error metadata + exit code without dumping raw child stdout."""
+    """Emit strictly validated machine error/code fields + exit_code; never echo message text."""
+    parts: list[str] = [f"exit_code={int(exit_code)}"]
     if not isinstance(data, dict):
-        return f"exit={exit_code} non_object_json={type(data).__name__}"
-    parts: list[str] = [f"exit={exit_code}"]
-    for field in _SAFE_ERROR_FIELDS:
-        if field in data and data[field] is not None:
-            val = data[field]
-            if isinstance(val, dict):
-                subparts = [
-                    f"{sub}={_redact_sensitive_text(str(val[sub]))}"
-                    for sub in _SAFE_NESTED_ERROR_SUBKEYS
-                    if sub in val and isinstance(val[sub], (str, int, float, bool))
-                ]
-                safe_val = "{" + ", ".join(subparts) + "}" if subparts else "<dict>"
-            elif isinstance(val, (str, int, float, bool)):
-                safe_val = _redact_sensitive_text(str(val))
-            else:
-                safe_val = f"<{type(val).__name__}>"
-            parts.append(f"{field}={safe_val}")
+        parts.append("error=non_object_json")
+        return " ".join(parts)
+
+    raw_err = data.get("error")
+    err_code: str | None = None
+    nested_code: str | None = None
+    if isinstance(raw_err, str):
+        err_code = _sanitize_enum_token(raw_err, max_len=32)
+    elif isinstance(raw_err, dict):
+        err_code = _sanitize_enum_token(raw_err.get("type"), max_len=32)
+        raw_nested = raw_err.get("code")
+        if isinstance(raw_nested, int) and not isinstance(raw_nested, bool):
+            nested_code = str(raw_nested)
+        elif isinstance(raw_nested, str):
+            nested_code = _sanitize_enum_token(raw_nested, max_len=32)
+    if err_code:
+        parts.append(f"error={err_code}")
+
+    raw_code = data.get("code")
+    code_str: str | None = None
+    if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+        code_str = str(raw_code)
+    elif isinstance(raw_code, str):
+        code_str = _sanitize_enum_token(raw_code, max_len=32)
+    elif nested_code:
+        code_str = nested_code
+    if code_str:
+        parts.append(f"code={code_str}")
+
     return " ".join(parts)
 
 
@@ -578,29 +2770,35 @@ def _resolve_orca_executable() -> str:
 
 def _run_orca_json(args: list[str]) -> dict[str, Any]:
     orca_exe = _resolve_orca_executable()
-    proc = subprocess.run(  # noqa: S603
-        [orca_exe, *args, "--json"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=15,
-    )
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [orca_exe, *args, "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("orca_cli_timeout") from exc
     if proc.returncode != 0:
+        detail = f"exit_code={int(proc.returncode)}"
         raw_err = (proc.stderr or proc.stdout or "").strip()
         if raw_err:
             try:
-                parsed_err = json.loads(raw_err)
-            except json.JSONDecodeError:
-                detail = f"exit={proc.returncode} {_redact_sensitive_text(raw_err)}"
+                parsed_err = json.loads(raw_err, parse_constant=_reject_non_finite_json)
+            except (json.JSONDecodeError, _NonFiniteJsonError):
+                pass
             else:
-                detail = _format_safe_json_error(parsed_err, exit_code=proc.returncode)
-        else:
-            detail = f"exit={proc.returncode}"
-        raise RuntimeError(f"orca {' '.join(args)} failed: {detail}")
-    data = json.loads(proc.stdout)
+                if isinstance(parsed_err, dict):
+                    detail = _format_safe_json_error(parsed_err, exit_code=proc.returncode)
+        raise RuntimeError(f"orca_cli_failed {detail}")
+    try:
+        data = json.loads(proc.stdout, parse_constant=_reject_non_finite_json)
+    except (json.JSONDecodeError, _NonFiniteJsonError) as exc:
+        raise RuntimeError(f"orca_cli_invalid_json exit_code={int(proc.returncode)}") from exc
     if not isinstance(data, dict) or not data.get("ok"):
         detail = _format_safe_json_error(data, exit_code=proc.returncode)
-        raise RuntimeError(f"orca {' '.join(args)} returned not ok: {detail}")
+        raise RuntimeError(f"orca_cli_not_ok {detail}")
     return data
 
 
@@ -615,18 +2813,196 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def _sanitize_cached_label(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    val = raw.strip()
+    if not val:
+        return ""
+    if _PURE_EMAIL_RE.fullmatch(val):
+        return _mask_email(val)
+    if _contains_secret_or_email(val):
+        return ""
+    if _MASKED_EMAIL_RE.fullmatch(val):
+        return val
+    return _mask_email(val)
+
+
+def _scrub_cached_free_text(node: Any) -> Any:
+    """Deep-copy a cached JSON tree, re-applying the label policy to free text at every depth.
+
+    Every ``*label`` key goes through ``_sanitize_cached_label`` and every ``*description*`` key
+    is blanked (reset descriptions are rebuilt afterwards from validated timestamps), so summary
+    rows such as ``reset_credits_summary.by_account`` can never replay a raw cached label.
+    """
+    if isinstance(node, dict):
+        scrubbed: dict[str, Any] = {}
+        for key, val in node.items():
+            lowered = key.lower() if isinstance(key, str) else ""
+            if lowered.endswith("label"):
+                scrubbed[key] = _sanitize_cached_label(val)
+            elif "description" in lowered:
+                scrubbed[key] = None
+            else:
+                scrubbed[key] = _scrub_cached_free_text(val)
+        return scrubbed
+    if isinstance(node, list):
+        return [_scrub_cached_free_text(item) for item in node]
+    return node
+
+
+def _cached_object_rows(raw_rows: Any) -> list[dict[str, Any]]:
+    """Keep only the object rows of a cached collection; anything else is dropped fail-closed."""
+    return [row for row in _as_list(raw_rows) if isinstance(row, dict)]
+
+
+def _rebuild_cached_timestamp_pair(doc: dict[str, Any], ms_key: str, utc_key: str) -> None:
+    """Rebuild a cached ``*_ms`` / ``*_utc`` pair in place from one validated timestamp."""
+    if ms_key not in doc and utc_key not in doc:
+        return
+    ts_ms = _normalize_timestamp_ms(doc.get(ms_key))
+    if ts_ms is None:
+        ts_ms = _normalize_timestamp_ms(doc.get(utc_key))
+    doc[ms_key] = ts_ms
+    doc[utc_key] = _format_utc_ms(ts_ms)
+
+
+def _sanitize_cached_failure_kind(raw: Any) -> str:
+    if raw is None or raw == "":
+        return ""
+    return _sanitize_enum_token(raw) or "invalid_failure_kind"
+
+
+def _sanitize_cached_extra_usage_doc(doc: dict[str, Any]) -> None:
+    """Re-apply the live enum policy to cached extra-usage strings (legacy v1 stored them raw)."""
+    for enum_key in ("unit", "currency_code", "disabled_reason"):
+        if enum_key in doc:
+            doc[enum_key] = _sanitize_enum_token(doc[enum_key])
+    _rebuild_cached_timestamp_pair(doc, "resets_at_ms", "resets_at_utc")
+
+
+def _sanitize_cached_agent_decision(raw_dec: dict[str, Any]) -> dict[str, Any]:
+    """Re-apply the live label, enum and timestamp policy to one cached v1 agent decision.
+
+    Legacy v1 writers stored upstream strings verbatim (labels, statuses, plan types, failure
+    kinds, extra-usage units, reset descriptions), so replay re-validates each of them; labels
+    and descriptions are scrubbed at every depth, including both ``by_account`` summaries.
+    """
+    dec: dict[str, Any] = _scrub_cached_free_text(raw_dec)
+    active_ts_ms = _normalize_timestamp_ms(dec.get("active_resets_at_ms"))
+    if active_ts_ms is None:
+        active_ts_ms = _normalize_timestamp_ms(dec.get("active_resets_at_utc"))
+    if active_ts_ms is None:
+        active_ts_ms = _normalize_timestamp_ms(dec.get("activeResetsAt"))
+    active_ts_utc = _format_utc_ms(active_ts_ms)
+    if (
+        "active_resets_at_ms" in dec
+        or "active_resets_at_utc" in dec
+        or "active_reset_description" in dec
+        or "activeResetDescription" in dec
+        or "reset_description" in dec
+        or "resetDescription" in dec
+    ):
+        dec["active_resets_at_ms"] = active_ts_ms
+        dec["active_resets_at_utc"] = active_ts_utc
+        dec["active_reset_description"] = active_ts_utc
+    for alias_key in ("activeResetDescription", "reset_description", "resetDescription"):
+        if alias_key in dec:
+            dec[alias_key] = active_ts_utc
+    if "active_status" in dec:
+        dec["active_status"] = _sanitize_enum_token(dec["active_status"]) or "unknown"
+
+    if "candidates" in dec:
+        candidates = _cached_object_rows(dec["candidates"])
+        for cand in candidates:
+            cand_ts_ms = _normalize_timestamp_ms(cand.get("resets_at_ms"))
+            if cand_ts_ms is None:
+                cand_ts_ms = _normalize_timestamp_ms(cand.get("resets_at_utc"))
+            if cand_ts_ms is None:
+                cand_ts_ms = _normalize_timestamp_ms(cand.get("resetsAt"))
+            cand_ts_utc = _format_utc_ms(cand_ts_ms)
+            cand["resets_at_ms"] = cand_ts_ms
+            cand["resets_at_utc"] = cand_ts_utc
+            cand["reset_description"] = cand_ts_utc
+            if "resetDescription" in cand:
+                cand["resetDescription"] = cand_ts_utc
+            _rebuild_cached_timestamp_pair(cand, "updated_at_ms", "updated_at_utc")
+            if "status" in cand:
+                cand["status"] = _sanitize_enum_token(cand["status"]) or "unknown"
+            if "plan_type" in cand:
+                cand["plan_type"] = _sanitize_enum_token(cand["plan_type"]) or ""
+            if "failure_kind" in cand:
+                cand["failure_kind"] = _sanitize_cached_failure_kind(cand["failure_kind"])
+            credits_doc = cand.get("rate_limit_reset_credits")
+            if isinstance(credits_doc, dict):
+                _rebuild_cached_timestamp_pair(
+                    credits_doc, "next_expires_at_ms", "next_expires_at_utc"
+                )
+            extra_doc = cand.get("extra_usage")
+            if isinstance(extra_doc, dict):
+                _sanitize_cached_extra_usage_doc(extra_doc)
+        dec["candidates"] = candidates
+
+    if "stale_accounts" in dec:
+        stale_accounts = _cached_object_rows(dec["stale_accounts"])
+        for stale in stale_accounts:
+            if "status" in stale:
+                stale["status"] = _sanitize_enum_token(stale["status"]) or "unknown"
+            if "failure_kind" in stale:
+                stale["failure_kind"] = _sanitize_cached_failure_kind(stale["failure_kind"])
+            if stale.get("recovery_action") is not None:
+                stale["recovery_action"] = (
+                    _sanitize_enum_token(stale["recovery_action"]) or "reauthenticate_in_orca"
+                )
+        dec["stale_accounts"] = stale_accounts
+
+    if "stale_snapshots" in dec:
+        stale_snapshots = _cached_object_rows(dec["stale_snapshots"])
+        for snap in stale_snapshots:
+            _rebuild_cached_timestamp_pair(snap, "updated_at_ms", "updated_at_utc")
+        dec["stale_snapshots"] = stale_snapshots
+
+    for summary_key in ("reset_credits_summary", "extra_usage_summary"):
+        if summary_key not in dec:
+            continue
+        summary = dict(_as_dict(dec[summary_key]))
+        for rows_key in ("by_account", "invalid_accounts"):
+            if rows_key in summary:
+                summary[rows_key] = _cached_object_rows(summary[rows_key])
+        by_account = _as_list(summary.get("by_account"))
+        if summary_key == "reset_credits_summary":
+            for doc in (summary, *by_account):
+                _rebuild_cached_timestamp_pair(doc, "next_expires_at_ms", "next_expires_at_utc")
+        else:
+            for row in by_account:
+                _sanitize_cached_extra_usage_doc(row)
+        dec[summary_key] = summary
+
+    pinned = dec.get("pinned_worker_warning")
+    if isinstance(pinned, dict):
+        may_pin = bool(pinned.get("may_have_pinned_workers"))
+        pinned["may_have_pinned_workers"] = may_pin
+        pinned["reason"] = _PINNED_WORKER_WARNING_REASON if may_pin else None
+
+    return dec
+
+
 def _load_cached_manifest_readonly(
     manifest_path: Path,
     *,
     agents: list[str],
     threshold_pct: float,
     include_fable: bool,
+    strategy: str = DEFAULT_STRATEGY,
 ) -> dict[str, Any] | None:
     if not manifest_path.is_file():
         return None
     try:
-        cached = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        cached = json.loads(
+            manifest_path.read_text(encoding="utf-8"),
+            parse_constant=_reject_non_finite_json,
+        )
+    except (OSError, json.JSONDecodeError, _NonFiniteJsonError):
         return None
     if (
         not isinstance(cached, dict)
@@ -637,20 +3013,45 @@ def _load_cached_manifest_readonly(
     if not isinstance(cached_agents, dict):
         return None
     filtered_agents = {
-        agent: cached_agents[agent]
+        agent: _sanitize_cached_agent_decision(cached_agents[agent])
         for agent in agents
         if isinstance(cached_agents.get(agent), dict)
     }
     if not filtered_agents:
         return None
+
+    cached_threshold = _opt_float(cached.get("threshold_pct"))
+    effective_threshold = (
+        cached_threshold
+        if cached_threshold is not None and 0.0 < cached_threshold <= 100.0
+        else threshold_pct
+    )
+    raw_cached_strategy = cached.get("strategy")
+    if isinstance(raw_cached_strategy, str) and raw_cached_strategy.strip() in SUPPORTED_STRATEGIES:
+        effective_strategy = raw_cached_strategy.strip()
+    else:
+        effective_strategy = "legacy"
+    cached_include_fable = cached.get("include_fable")
+    effective_include_fable = (
+        cached_include_fable if isinstance(cached_include_fable, bool) else include_fable
+    )
+
+    stale_accounts = [
+        {"agent": agent_name, **entry}
+        for agent_name, dec in filtered_agents.items()
+        for entry in _as_list(dec.get("stale_accounts"))
+        if isinstance(entry, dict)
+    ]
     return {
         "schema_version": "tier0.orca-account-failover.v1",
         "generated_at_utc": str(cached.get("generated_at_utc") or ""),
         "apply_requested": False,
-        "threshold_pct": threshold_pct,
-        "include_fable": include_fable,
+        "threshold_pct": effective_threshold,
+        "strategy": effective_strategy,
+        "include_fable": effective_include_fable,
         "source": "cached_manifest_readonly",
         "manifest_path": str(manifest_path),
+        "stale_accounts": stale_accounts,
         "agents": filtered_agents,
     }
 
@@ -658,15 +3059,51 @@ def _load_cached_manifest_readonly(
 def run_failover_check(
     *,
     agents: list[str],
-    threshold_pct: float,
-    include_fable: bool,
-    apply: bool,
-    manifest_path: Path | None,
+    threshold_pct: float = DEFAULT_THRESHOLD_PCT,
+    include_fable: bool = False,
+    apply: bool = False,
+    manifest_path: Path | None = None,
+    probe_gateway: bool | None = None,
+    gateway_base_url: str | None = None,
     probe_omniroute: bool = True,
-    omniroute_base_url: str = DEFAULT_OMNIROUTE_BASE_URL,
+    omniroute_base_url: str | None = None,
+    strategy: str = DEFAULT_STRATEGY,
+    now_ms: int | None = None,
+    max_snapshot_age_s: float = DEFAULT_MAX_SNAPSHOT_AGE_S,
 ) -> dict[str, Any]:
-    """Query `orca account list --json`, probe OmniRoute combos, and optionally fail over."""
-    omniroute_status = probe_omniroute_health(omniroute_base_url) if probe_omniroute else None
+    """Query `orca account list --json`, probe loopback Bifrost :20129, and optionally fail over."""
+    threshold_pct = _validate_threshold_pct(threshold_pct)
+    strategy = _validate_strategy(strategy)
+    max_snapshot_age_s = _validate_max_snapshot_age_s(max_snapshot_age_s)
+    eval_now_ms = _resolve_eval_now_ms(now_ms)
+    should_probe_gateway = probe_gateway if probe_gateway is not None else probe_omniroute
+    effective_gateway_url = (
+        gateway_base_url
+        if gateway_base_url is not None
+        else (
+            omniroute_base_url
+            if omniroute_base_url is not None
+            else _resolve_default_gateway_base_url()
+        )
+    )
+    gateway_status: dict[str, Any] | None = None
+    if should_probe_gateway:
+        try:
+            if probe_gateway_health is not _DEFAULT_PROBE_GATEWAY_HEALTH:
+                gateway_status = probe_gateway_health(effective_gateway_url)
+            elif probe_omniroute_health is not _DEFAULT_PROBE_OMNIROUTE_HEALTH:
+                gateway_status = probe_omniroute_health(effective_gateway_url)
+            else:
+                gateway_status = probe_bifrost_health(effective_gateway_url)
+        except Exception:
+            norm_url, _ = _validate_loopback_base_url(effective_gateway_url)
+            gateway_status = _gateway_error_report(
+                base_url=norm_url if norm_url is not None else _REFUSED_BASE_URL,
+                reachable=False,
+                latency_ms=None,
+                error="gateway_probe_failed",
+                http_status=None,
+            )
     try:
         orca_data = _run_orca_json(["account", "list"])
     except FileNotFoundError:
@@ -677,10 +3114,12 @@ def run_failover_check(
                 agents=agents,
                 threshold_pct=threshold_pct,
                 include_fable=include_fable,
+                strategy=strategy,
             )
             if cached_report is not None:
-                if omniroute_status is not None:
-                    cached_report["omniroute"] = omniroute_status
+                if gateway_status is not None:
+                    cached_report["gateway"] = gateway_status
+                    cached_report["omniroute"] = gateway_status
                 return cached_report
         raise
     decisions: dict[str, dict[str, Any]] = {}
@@ -690,6 +3129,9 @@ def run_failover_check(
             agent,
             threshold_pct=threshold_pct,
             include_fable=include_fable,
+            strategy=strategy,
+            now_ms=eval_now_ms,
+            max_snapshot_age_s=max_snapshot_age_s,
         )
         if (
             apply
@@ -706,27 +3148,71 @@ def run_failover_check(
                 "target_account_id": target,
                 "ok": bool(select_res.get("ok")),
             }
+            decision["pinned_worker_warning"] = _build_pinned_worker_warning(
+                active_account_id=decision.get("active_account_id"),
+                target_account_id=target,
+                applied=True,
+            )
         decisions[agent] = decision
+
+    stale_accounts = [
+        {"agent": agent_name, **entry}
+        for agent_name, dec in decisions.items()
+        for entry in _as_list(dec.get("stale_accounts"))
+        if isinstance(entry, dict)
+    ]
+    reset_credits_total_available = sum(
+        int(_as_dict(dec.get("reset_credits_summary")).get("total_available_count") or 0)
+        for dec in decisions.values()
+    )
+    pinned_workers_affected_agents = [
+        agent_name
+        for agent_name, dec in decisions.items()
+        if bool(_as_dict(dec.get("pinned_worker_warning")).get("may_have_pinned_workers"))
+    ]
 
     report: dict[str, Any] = {
         "schema_version": "tier0.orca-account-failover.v1",
         "generated_at_utc": datetime.now(UTC).isoformat(),
+        "evaluated_at_ms": eval_now_ms,
+        "evaluated_at_utc": _format_utc_ms(eval_now_ms),
         "apply_requested": apply,
         "threshold_pct": threshold_pct,
+        "strategy": strategy,
         "include_fable": include_fable,
+        "stale_accounts": stale_accounts,
+        "reset_credits_total_available": reset_credits_total_available,
+        "pinned_workers_affected_agents": pinned_workers_affected_agents,
         "agents": decisions,
     }
-    if omniroute_status is not None:
-        report["omniroute"] = omniroute_status
+    if gateway_status is not None:
+        report["gateway"] = gateway_status
+        report["omniroute"] = gateway_status
     if manifest_path is not None:
         _atomic_write_json(manifest_path, report)
     return report
 
 
+def _format_cli_error_code(exc: Exception) -> str:
+    if isinstance(exc, FileNotFoundError):
+        return "orca_cli_not_found"
+    if isinstance(exc, ValueError):
+        return "invalid_arguments"
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).strip()
+        if msg.startswith("orca_cli_") and _SAFE_MACHINE_ERR_RE.fullmatch(msg):
+            return msg
+        return "runtime_error"
+    return "internal_error"
+
+
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for Orca native multi-account health, OmniRoute probe & failover."""
+    """CLI entrypoint for Orca native multi-account health, Bifrost :20129 probe & failover."""
     parser = argparse.ArgumentParser(
-        description="Inspect Orca native OAuth headroom, OmniRoute combos, and fail over."
+        description=(
+            "Inspect Orca native multi-account headroom, optional loopback Bifrost :20129 "
+            "API-key/Ollama/vLLM gateway readiness, and fail over."
+        )
     )
     parser.add_argument(
         "--agent",
@@ -737,8 +3223,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--threshold-pct",
         type=float,
-        default=95.0,
-        help="Used-percentage threshold to trigger failover (default: 95.0)",
+        default=DEFAULT_THRESHOLD_PCT,
+        help=(
+            f"Proactive used-percentage watermark to trigger rotation/failover "
+            f"(default: {DEFAULT_THRESHOLD_PCT})"
+        ),
+    )
+    parser.add_argument(
+        "--strategy",
+        choices=SUPPORTED_STRATEGIES,
+        default=DEFAULT_STRATEGY,
+        help=(
+            "Account selection strategy: pre-reset-drain (default, drain soonest-resetting "
+            "healthy account before long-horizon accounts) or lowest-usage"
+        ),
     )
     parser.add_argument(
         "--include-fable",
@@ -751,14 +3249,24 @@ def main(argv: list[str] | None = None) -> int:
         help="Call `orca account select` when active account needs failover (default: dry-run)",
     )
     parser.add_argument(
+        "--gateway-url",
+        "--bifrost-url",
         "--omniroute-url",
-        default=DEFAULT_OMNIROUTE_BASE_URL,
-        help="Loopback OmniRoute base URL to probe /v1/models (default: http://127.0.0.1:20128)",
+        dest="gateway_url",
+        default=None,
+        help=(
+            "Loopback Bifrost gateway base URL to probe /health and /v1/models "
+            "(default: BIFROST_BASE_URL -> NOESIS_GATEWAY_BASE_URL -> GATEWAY_BASE_URL -> "
+            "OMNIROUTE_BASE_URL -> http://127.0.0.1:20129; legacy alias: --omniroute-url)"
+        ),
     )
     parser.add_argument(
+        "--no-gateway",
+        "--no-bifrost",
         "--no-omniroute",
+        dest="no_gateway",
         action="store_true",
-        help="Skip probing local OmniRoute /v1/models",
+        help="Skip probing local loopback Bifrost gateway (/health and /v1/models)",
     )
     parser.add_argument(
         "--json",
@@ -782,11 +3290,12 @@ def main(argv: list[str] | None = None) -> int:
             include_fable=args.include_fable,
             apply=args.apply,
             manifest_path=manifest_path,
-            probe_omniroute=not args.no_omniroute,
-            omniroute_base_url=args.omniroute_url,
+            probe_gateway=not args.no_gateway,
+            gateway_base_url=args.gateway_url,
+            strategy=args.strategy,
         )
     except Exception as exc:
-        print(f"ORCA_ACCOUNT_FAILOVER_ERR: {_redact_sensitive_text(str(exc))}", file=sys.stderr)
+        print(f"ORCA_ACCOUNT_FAILOVER_ERR: {_format_cli_error_code(exc)}", file=sys.stderr)
         return 1
 
     if args.json:
@@ -800,30 +3309,61 @@ def main(argv: list[str] | None = None) -> int:
         for agent_name, dec in report["agents"].items():
             action = (
                 f"SWITCHED->{dec['switch_result']['target_account_id']}"
-                if dec["switched"]
+                if dec.get("switched")
                 else (
                     f"RECOMMEND->{dec['recommended_target']}"
-                    if dec["recommended_target"]
+                    if dec.get("recommended_target")
                     else "KEEP"
                 )
             )
+            reason_suffix = f" reason={dec['switch_reason']}" if dec.get("switch_reason") else ""
+            reset_desc = dec.get("active_resets_at_utc")
+            reset_suffix = f" resets={reset_desc}" if reset_desc else ""
+            stale_list = _as_list(dec.get("stale_accounts"))
+            credits_summary = _as_dict(dec.get("reset_credits_summary"))
+            extra_summary = _as_dict(dec.get("extra_usage_summary"))
             print(
-                f"[{agent_name}] active={dec['active_account_id']} ({dec['active_label']}) "
-                f"status={dec['active_status']} session={dec['active_session_used_pct']}% "
-                f"weekly={dec['active_weekly_used_pct']}% "
-                f"fable={dec['active_fable_weekly_used_pct']}% "
-                f"alternates_ok={dec['healthy_alternates_count']} action={action}"
-                f"{source_suffix}"
+                f"[{agent_name}] strategy={dec.get('strategy', report.get('strategy'))} "
+                f"active={dec.get('active_account_id')} ({dec.get('active_label')}) "
+                f"status={dec.get('active_status')} session={dec.get('active_session_used_pct')}% "
+                f"weekly={dec.get('active_weekly_used_pct')}% "
+                f"fable={dec.get('active_fable_weekly_used_pct')}%{reset_suffix} "
+                f"alternates_ok={dec.get('healthy_alternates_count')} "
+                f"stale={len(stale_list)} "
+                f"reset_credits={credits_summary.get('total_available_count', 0)} "
+                f"extra_enabled={extra_summary.get('enabled_accounts_count', 0)} "
+                f"action={action}{reason_suffix}{source_suffix}"
             )
-        omni = report.get("omniroute")
-        if isinstance(omni, dict):
+            if stale_list:
+                stale_ids = ", ".join(
+                    f"{entry.get('account_id')}({entry.get('label')})"
+                    for entry in stale_list
+                    if isinstance(entry, dict)
+                )
+                print(f"  [stale-token] {agent_name}: {stale_ids}")
+            pinned = _as_dict(dec.get("pinned_worker_warning"))
+            if pinned.get("may_have_pinned_workers"):
+                print(
+                    f"  [pinned-workers-warning] {agent_name}: "
+                    f"prev={pinned.get('previous_account_id')} -> "
+                    f"target={pinned.get('target_account_id')} "
+                    f"applied={pinned.get('applied')} ({pinned.get('reason')})"
+                )
+        gw = report.get("gateway") or report.get("omniroute")
+        if isinstance(gw, dict):
+            warnings = _as_list(gw.get("warnings"))
             print(
-                f"[omniroute] base={omni.get('base_url')} reachable={omni.get('reachable')} "
-                f"healthy={omni.get('healthy')} models={omni.get('total_models')} "
-                f"combos={omni.get('combo_count')} "
-                f"best_coding={omni.get('default_coding_combo_available')} "
-                f"error={omni.get('error')}"
+                f"[gateway] kind={gw.get('gateway_kind', 'bifrost')} base={gw.get('base_url')} "
+                f"reachable={gw.get('reachable')} health_ok={gw.get('health_endpoint_ok')} "
+                f"healthy={gw.get('healthy')} models={gw.get('total_models')} "
+                f"banked_anthropic={gw.get('banked_anthropic_ready')} "
+                f"banked_openai={gw.get('banked_openai_ready')} "
+                f"local_ollama={gw.get('local_ollama_ready')} "
+                f"local_vllm={gw.get('local_vllm_ready')} "
+                f"error={gw.get('error')}"
             )
+            for warning in warnings:
+                print(f"  [gateway-warning] {warning}")
     return 0
 
 

@@ -1312,12 +1312,12 @@ eod-audit-wsl:
     gitleaks git --redact --config .gitleaks.toml --log-opts="-m --since=24.hours.ago HEAD" .
     zizmor --offline --persona=pedantic .github/workflows
 
-# Run read-only Noesis WSL2 remote & Orca v1.4.281 readiness doctor (11/11 checks, ADR-0034)
+# Run read-only Noesis WSL2 remote & Orca readiness doctor (11/11 checks, ADR-0034)
 [unix]
 orca-doctor *args:
     bash scripts/remote/noesis_remote_doctor.sh {{args}}
 
-# Run read-only Noesis WSL2 remote & Orca v1.4.281 readiness doctor via WSL2 Noesis-SOTA (11/11 checks, ADR-0034)
+# Run read-only Noesis WSL2 remote & Orca readiness doctor via WSL2 Noesis-SOTA (11/11 checks, ADR-0034)
 [windows]
 orca-doctor *args:
     wsl.exe -d Noesis-SOTA -- bash -lc 'cd /mnt/z/noesis && bash scripts/remote/noesis_remote_doctor.sh {{args}}'
@@ -2782,6 +2782,35 @@ opencode-agent role prompt *args:
         ).returncode
     )
 
+# Run a mechanically read-only OMP review with zero MCP/extensions loaded (`--no-tools --tools read,grep,glob`, ADR-0033)
+[unix]
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+omp-review prompt *args:
+    prompt="$1"
+    shift 1
+    exec omp --no-tools --tools read,grep,glob --thinking xhigh -p "$@" < <(printf '%s' "$prompt")
+
+# Run a mechanically read-only OMP review with zero MCP/extensions loaded (`--no-tools --tools read,grep,glob`, ADR-0033)
+[windows]
+[positional-arguments]
+[script("uv", "run", "--no-sync", "python")]
+omp-review prompt *args:
+    import pathlib, shutil, subprocess, sys
+    exe = shutil.which("omp.exe") or shutil.which("omp")
+    if not exe or pathlib.Path(exe).suffix.lower() in {".cmd", ".bat"}:
+        raise SystemExit(f"Refusing missing or cmd.exe shim launcher: {exe!r}")
+    prompt, *extra = sys.argv[1:]
+    raise SystemExit(
+        subprocess.run(
+            [exe, "--no-tools", "--tools", "read,grep,glob", "--thinking", "xhigh", "-p", *extra],
+            input=prompt,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        ).returncode
+    )
+
 # Run Dual-Flywheel compounding self-reflection & strategy Optuna/Inspect/DSPy/MLflow loop
 reflect *args:
     {{uv_run}} python scripts/run_compounding_reflection.py {{args}}
@@ -2919,7 +2948,7 @@ stack-submit:
     fi
     exec git-spice stack submit --fill
 
-# Run full 6-runtime read-only parallel PR review (Codex, Claude, OpenCode, Pi, Gemini, Antigravity) + reviewdog
+# Run full 7-runtime read-only parallel PR review (Codex, Claude, OMP, OpenCode, Pi, Gemini, Antigravity) + reviewdog
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
 [unix]
@@ -2988,6 +3017,7 @@ pr-review-full base="origin/main":
     }
     launch codex bash -c 'just codex-review "$1/codex.md" "$2" --ephemeral >"$1/codex.log" 2>&1' _ "$out" "$prompt"
     launch claude bash -c 'claude -p --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob --add-dir "$1" --no-session-persistence -- "$2" >"$1/claude.md" 2>"$1/claude.log"' _ "$out" "$prompt"
+    launch omp bash -c 'just omp-review "$2" >"$1/omp.md" 2>"$1/omp.log"' _ "$out" "$prompt"
     launch opencode bash -c 'just opencode-agent paper-gatekeeper "$2" >"$1/opencode.md" 2>"$1/opencode.log"' _ "$out" "$prompt"
     launch pi bash -c 'just review-pi "$2" >"$1/pi.json" 2>"$1/pi.log"' _ "$out" "$prompt"
     launch gemini bash -c 'just review-gemini "$2" >"$1/gemini.md" 2>"$1/gemini.log"' _ "$out" "$prompt"
@@ -3002,7 +3032,7 @@ pr-review-full base="origin/main":
     done
     exit "$rc"
 
-# Read-only Orca 1.4.281 fleet inspection across worktrees, runs, workers, automations, accounts & memory
+# Read-only Orca 1.4.287 fleet inspection across worktrees, runs, workers, automations, accounts & memory
 [script("bash", "-euo", "pipefail")]
 [unix]
 orca-fleet-status:
@@ -3385,7 +3415,7 @@ agy-acp *args:
     fi
     exec agy acp --stdio --sandbox --process-per-session ${extra_args[@]+"${extra_args[@]}"}
 
-# Run local diagnostics across SOTA frameworks: Orca 1.4.281, Codex, OMX 0.22.29, OMC 5.8.9 & skill roots
+# Run local diagnostics across SOTA frameworks: Orca 1.4.287, Codex, OMX 0.22.29, OMC 5.8.9 & skill roots
 [script("bash", "-euo", "pipefail")]
 [unix]
 sota-frameworks-audit:
@@ -3976,7 +4006,7 @@ open-orca-wsl *args:
     fi
     if [[ "${ORCA_ALLOW_RETIRED_WSLG_GUI:-0}" != "1" ]]; then
       echo "open-orca-wsl FAIL: WSLg orca-wsl-gui ($gui_profile, orca-wsl-gui.service) is retired and masked (ADR-0034; 0.0.0.0:6771 closed)." >&2
-      echo "Use native Windows Orca (v1.4.285) paired to headless WSL orca-serve at 127.0.0.1:6768." >&2
+      echo "Use native Windows Orca (v1.4.287) paired to headless WSL orca-serve at 127.0.0.1:6768." >&2
       echo "For emergency non-serve recovery only, re-run with ORCA_ALLOW_RETIRED_WSLG_GUI=1." >&2
       exit 1
     fi

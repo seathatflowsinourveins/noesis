@@ -472,7 +472,6 @@ def test_single_instruction_source_no_forbidden_copies() -> None:
     forbidden = (
         "GEMINI.md",
         ".omp/AGENTS.md",
-        ".omp/agents",
         ".omp/mcp.json",
         "RULES.md",
         ".claude/CLAUDE.md",
@@ -655,7 +654,7 @@ def test_orca_config_bans_undocumented_workspaces_dir_env() -> None:
 
 
 def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Path) -> None:
-    """ADR-0033 Step 6: Codex and OpenCode agent copies match generator; retired .omp absent."""
+    """ADR-0033 Step 6: Codex, OMP, and OpenCode agent copies match sync_manifest generator."""
     from scripts.sync_manifest import render_generated_runtime_agent_files
 
     rendered = render_generated_runtime_agent_files(REPO_ROOT)
@@ -664,8 +663,10 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
     assert sorted(p.stem for p in (REPO_ROOT / ".codex" / "agents").glob("*.toml")) == (
         expected_claude_roles
     )
-    assert not (REPO_ROOT / ".omp" / "agents").exists()
-    assert len(rendered) == 10  # 9 Codex + opencode.json
+    assert sorted(p.stem for p in (REPO_ROOT / ".omp" / "agents").glob("*.md")) == (
+        expected_claude_roles
+    )
+    assert len(rendered) == 19  # 9 Codex + 9 OMP + opencode.json
 
     for target_path, expected_text in rendered.items():
         actual_text = target_path.read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -675,7 +676,7 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
         )
 
     # Verify round-trip parse of all generated files + mutation detection on a temp copy.
-    for rel in (".claude/agents", ".codex/agents"):
+    for rel in (".claude/agents", ".codex/agents", ".omp/agents"):
         shutil.copytree(REPO_ROOT / rel, tmp_path / rel)
     shutil.copy2(REPO_ROOT / ".codex" / "config.toml", tmp_path / ".codex" / "config.toml")
     shutil.copy2(REPO_ROOT / "opencode.json", tmp_path / "opencode.json")
@@ -798,7 +799,7 @@ def test_orca_account_failover_handles_wsl_system_default_live_limits() -> None:
 
 
 def test_owned_runtime_shell_scripts_are_executable_and_charter_6x6() -> None:
-    """POSIX shell entrypoints retain +x bit and preflight_resume.sh verifies 5/5 WSL2 charters."""
+    """POSIX shell entrypoints retain +x bit and preflight_resume.sh verifies 6/6 WSL2 charters."""
     preflight_sh = REPO_ROOT / "scripts" / "preflight_resume.sh"
     wsl_bootstrap_sh = REPO_ROOT / "scripts" / "grand_reset" / "01_wsl_bootstrap.sh"
     archive_sh = REPO_ROOT / "scripts" / "archive_worktree_env.sh"
@@ -808,10 +809,10 @@ def test_owned_runtime_shell_scripts_are_executable_and_charter_6x6() -> None:
         ".codex/AGENTS.md",
         ".gemini/GEMINI.md",
         ".config/opencode/AGENTS.md",
+        ".omp/agent/AGENTS.md",
         ".pi/agent/AGENTS.md",
     ):
         assert rel in text, f"scripts/preflight_resume.sh missing WSL2 charter {rel}"
-    assert ".omp/agent/AGENTS.md" not in text
     if os.name != "nt":
         for script_path in (preflight_sh, wsl_bootstrap_sh, archive_sh):
             assert os.access(script_path, os.X_OK), f"{script_path.name} must have executable bit"
@@ -961,19 +962,19 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         "review-gemini prompt *args:",
         "review-agy prompt *args:",
         "opencode-agent role prompt *args:",
+        "omp-review prompt *args:",
     ):
         assert just_text.count(recipe_sig) == 2, f"Expected [unix]+[windows] for {recipe_sig}"
-    assert "omp-review" not in just_text
     assert "alias review-codex := codex-review" in just_text
     assert '[script("uv", "run", "--no-sync", "python")]' in just_text
     assert '[script("bash", "-euo", "pipefail")]' in just_text
-    # Ensure zero shell string interpolation of user parameters in the 10 cross-runtime recipes.
+    # Ensure zero shell string interpolation of user parameters in the 12 cross-runtime recipes.
     section_start = just_text.index(
         "# Run a read-only cross-family OpenAI Codex conformance review"
     )
     section_end = just_text.index("# Run Dual-Flywheel compounding self-reflection")
     recipes_block = just_text[section_start:section_end]
-    assert recipes_block.count("[positional-arguments]") == 10
+    assert recipes_block.count("[positional-arguments]") == 12
     for forbidden_interp in ("{{out}}", "{{prompt}}", "{{role}}", "{{args}}"):
         assert forbidden_interp not in recipes_block, (
             f"Forbidden string interpolation {forbidden_interp} in cross-runtime just recipes"
@@ -995,7 +996,7 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         'pathlib.Path(os.environ["TIER0_STUB_OUT"]).write_text('
         'json.dumps({"argv": sys.argv[1:], "stdin": stdin_data, **extra}), encoding="utf-8")\n'
     )
-    for cli_name in ("codex", "opencode", "pi", "gemini", "agy", "claude"):
+    for cli_name in ("codex", "opencode", "omp", "pi", "gemini", "agy", "claude"):
         stub_path = stub_dir / cli_name
         stub_path.write_text(stub_code, encoding="utf-8")
         stub_path.chmod(0o755)
@@ -1014,7 +1015,7 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
     win_isolated_env["PATH"] = stub_dir.as_posix()
     win_isolated_env["TIER0_STUB_OUT"] = capture_file.as_posix()
 
-    # Extract all 5 [windows] Python recipe bodies directly from justfile.
+    # Extract all 6 [windows] Python recipe bodies directly from justfile.
     win_bodies: dict[str, str] = {}
     for sig, key in (
         ("codex-review out prompt *args:", "codex-review"),
@@ -1022,6 +1023,7 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         ("review-gemini prompt *args:", "review-gemini"),
         ("review-agy prompt *args:", "review-agy"),
         ("opencode-agent role prompt *args:", "opencode-agent"),
+        ("omp-review prompt *args:", "omp-review"),
     ):
         pattern = (
             r"\[windows\]\n\[positional-arguments\]\n"
@@ -1033,13 +1035,14 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         assert m is not None, f"Missing [windows] Python recipe body for {key}"
         win_bodies[key] = textwrap.dedent(m.group(1))
 
-    # Verify fail-closed refusal of .cmd/.bat shims on all 5 [windows] recipes (zero host PATH).
+    # Verify fail-closed refusal of .cmd/.bat shims on all 6 [windows] recipes (zero host PATH).
     for recipe_key, cli_name, sample_args in (
         ("codex-review", "codex", [out_path, "--help"]),
         ("review-pi", "pi", ["--help"]),
         ("review-gemini", "gemini", ["--help"]),
         ("review-agy", "agy", ["--help"]),
         ("opencode-agent", "opencode", ["paper-gatekeeper", "--help"]),
+        ("omp-review", "omp", ["--help"]),
     ):
         shim_guard_code = (
             "import shutil, subprocess, sys\n"
@@ -1165,6 +1168,22 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
             "--",
             prompt,
         ]
+        win_omp = _run_win_recipe(
+            "omp-review", "omp", [prompt, "--model", "omniroute/auto/best-reasoning"]
+        )
+        assert win_omp == {
+            "argv": [
+                "--no-tools",
+                "--tools",
+                "read,grep,glob",
+                "--thinking",
+                "xhigh",
+                "-p",
+                "--model",
+                "omniroute/auto/best-reasoning",
+            ],
+            "stdin": prompt,
+        }
 
     # Verify review-agy [windows] enforces typed allowlist & rejects policy/single-dash overrides.
     for bad_args in (
@@ -1347,6 +1366,28 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
             "--",
             prompt,
         ]
+
+        subprocess.run(  # noqa: S603
+            [just_bin, "omp-review", prompt, "--model", "omniroute/auto/best-reasoning"],
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert json.loads(capture_file.read_text(encoding="utf-8")) == {
+            "argv": [
+                "--no-tools",
+                "--tools",
+                "read,grep,glob",
+                "--thinking",
+                "xhigh",
+                "-p",
+                "--model",
+                "omniroute/auto/best-reasoning",
+            ],
+            "stdin": prompt,
+        }
 
 
 def test_normal_speed_runtime_worker_just_recipes(tmp_path: pathlib.Path) -> None:

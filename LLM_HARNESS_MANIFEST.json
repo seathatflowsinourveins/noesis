@@ -24,6 +24,7 @@
     "OpenCode",
     "Antigravity",
     "Orca",
+    "oh-my-pi",
     "pi"
   ],
   "source_of_truth_hierarchy": {
@@ -230,12 +231,14 @@
     "claude_agents": "9/9",
     "codex_agents": "9/9",
     "opencode_agents": "9/9",
+    "omp_agents": "9/9",
     "generated_from_claude_source": true,
     "paper_gatekeeper_read_only_enforced": true,
     "paper_gatekeeper_enforcement": {
       "claude": "explicit read-only tools allowlist (0 wildcards) + 20 disallowedTools + permissionMode=plan + effort=xhigh + maxTurns=25",
       "codex": "session --sandbox read-only --strict-config -c mcp_servers.edgartools.enabled=false + agent [features] shell_tool=false + model_reasoning_effort=xhigh + project .codex/config.toml disabled_tools (16 MCP write/off-node tools)",
       "opencode": "V2 agents.paper-gatekeeper.permissions default-deny (* -> deny) + explicit zero-wildcard read-only inspection allowlist (6 built-ins with .env, **/.config/fnox/**, and **/.config/tier0/** denied + 32 local read-only MCP tools; blocks generate_image, edit, shell, subagent, webfetch, websearch, edgartools_*, write/off-node MCP & unknown tools) + steps=25",
+      "omp": "isReadOnlyAgent=true (tools=read,find,grep,glob,ast_grep subset of READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; use `just omp-review` `--no-tools --tools read,grep,glob` for zero-MCP read-only reviews)",
       "pi": "just review-pi: pi -p --mode json --no-session --approve --exclude-tools blocking edit, write, bash, mcp__edgartools__*, and 16 MCP write/off-node tools",
       "gemini": "just review-gemini: gemini --approval-mode plan --sandbox --allowed-mcp-server-names codebase-memory,nautilus-engine,xerj",
       "antigravity": "just review-agy: agy --mode plan --sandbox --model gemini-pro-orchestrator-neon --settings '{\"orchestrator\":{\"planner\":\"gemini-4-neon-xhigh\",\"executor\":\"gemini-4-hydrogen-high\"}}' --output-format text -p=\"<prompt>\""
@@ -246,7 +249,7 @@
     "superpowers_disabled": true,
     "clean_legacy_hooks_script": "scripts/grand_reset/clean_legacy_hooks.sh",
     "orca": {
-      "version": "1.4.285",
+      "version": "1.4.287",
       "hook_root": "~/.orca/agent-hooks",
       "claude_hooks_count": 16,
       "codex_hooks_count": 9,
@@ -275,6 +278,12 @@
         ".codex/hooks.json"
       ]
     },
+    "omp": {
+      "version": "19.3.0",
+      "repo_hooks_banned": [
+        ".omp/hooks*"
+      ]
+    },
     "opencode": {
       "version": "2.4.2",
       "schema": "v2",
@@ -300,7 +309,7 @@
   "cross_session_messaging": {
     "tier1_cross_runtime": {
       "runtime": "orca",
-      "version": "1.4.285",
+      "version": "1.4.287",
       "endpoint": "127.0.0.1:6768",
       "cli": "orca orchestration",
       "primitives": [
@@ -343,6 +352,15 @@
         "default_model": "gemini-pro-orchestrator-neon",
         "acp_command": "agy acp --stdio --sandbox --process-per-session",
         "workflow_tool": "run_workflow"
+      },
+      "oh_my_pi": {
+        "version": "19.3.0",
+        "primitives": [
+          "task",
+          "wait",
+          "--from-claude",
+          "--from-codex"
+        ]
       },
       "opencode": {
         "version": "2.4.2",
@@ -854,6 +872,10 @@
         "schema": "v2",
         "version": "2.4.2"
       },
+      "omp": {
+        "version": "19.3.0",
+        "effort": "xhigh"
+      },
       "pi": {
         "version": "1.7.0"
       },
@@ -868,7 +890,7 @@
         "orchestrator_executor": "gemini-4-hydrogen (high)"
       },
       "orca": {
-        "version": "1.4.285",
+        "version": "1.4.287",
         "wsl_serve_profile": "~/.config/orca",
         "wsl_gui_retired": true
       }

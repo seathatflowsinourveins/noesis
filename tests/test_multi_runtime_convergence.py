@@ -20,14 +20,14 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 class _FakeHttpResponse:
-    """Minimal context-manager HTTP response stub for urllib.request.urlopen mocking."""
+    """Minimal context-manager HTTP response stub for private gateway transport mocking."""
 
     def __init__(self, body: bytes, status: int = 200) -> None:
         self._buf = io.BytesIO(body)
         self.status = status
 
-    def read(self) -> bytes:
-        return self._buf.read()
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
 
     def __enter__(self) -> _FakeHttpResponse:
         return self
@@ -55,7 +55,7 @@ def test_convergence_runner_offline_repo_audit_passes(tmp_path: pathlib.Path) ->
     assert report["checks"]["worker_and_egress_parity"]["ok"] is True
     assert report["checks"]["worker_and_egress_parity"]["claude_fnox_tier0_denies_ok"] is True
     assert report["checks"]["generated_runtime_copies"]["ok"] is True
-    assert report["checks"]["generated_runtime_copies"]["checked_files"] == 10
+    assert report["checks"]["generated_runtime_copies"]["checked_files"] == 19
     assert report["checks"]["cross_runtime_surfaces"]["ok"] is True
     assert report["checks"]["cross_runtime_surfaces"]["codex_review_surface_ok"] is True
     assert report["checks"]["cross_runtime_surfaces"]["pi_review_surface_ok"] is True
@@ -65,7 +65,7 @@ def test_convergence_runner_offline_repo_audit_passes(tmp_path: pathlib.Path) ->
     assert out_file.is_file()
     written = json.loads(out_file.read_text(encoding="utf-8"))
     assert written["ok"] is True
-    assert "omp_mcp_portability" not in written["host_probes"]
+    assert written["host_probes"]["omp_mcp_portability"] == {"skipped": True}
     assert written["host_probes"]["agy_cli_parity"] == {"skipped": True}
 
 
@@ -98,7 +98,7 @@ def test_convergence_runner_detects_live_port_and_agent_drift(tmp_path: pathlib.
         dst = tmp_path / rel_file
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / rel_file, dst)
-    for rel_dir in (".claude/agents", ".codex/agents"):
+    for rel_dir in (".claude/agents", ".codex/agents", ".omp/agents"):
         shutil.copytree(REPO_ROOT / rel_dir, tmp_path / rel_dir)
 
     drifted_codex = tmp_path / ".codex" / "agents" / "paper-gatekeeper.toml"
@@ -178,10 +178,10 @@ def test_omniroute_health_probe_mocked_http_and_loopback_guard(
     """probe_omniroute_health parses combos, handles outages, and refuses non-loopback."""
 
     # 1. Non-loopback host is refused before any network call.
-    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("urlopen must never be called for non-loopback OmniRoute URL")
+    def _forbid_open(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("transport must never be called for non-loopback OmniRoute URL")
 
-    monkeypatch.setattr(failover_mod.urllib.request, "urlopen", _forbid_urlopen)
+    monkeypatch.setattr(failover_mod, "_gateway_open", _forbid_open)
     refused = failover_mod.probe_omniroute_health("https://evil.example:20128")
     assert refused["reachable"] is False
     assert refused["healthy"] is False
@@ -199,9 +199,9 @@ def test_omniroute_health_probe_mocked_http_and_loopback_guard(
         }
     ).encode("utf-8")
     monkeypatch.setattr(
-        failover_mod.urllib.request,
-        "urlopen",
-        lambda _req, timeout=3.0: _FakeHttpResponse(models_payload, status=200),
+        failover_mod,
+        "_gateway_open",
+        lambda _req, *, timeout=3.0: _FakeHttpResponse(models_payload, status=200),
     )
     ok_res = failover_mod.probe_omniroute_health("http://127.0.0.1:20128")
     assert ok_res["reachable"] is True
@@ -213,10 +213,10 @@ def test_omniroute_health_probe_mocked_http_and_loopback_guard(
     assert ok_res["error"] is None
 
     # 3. Connection error degrades fail-soft without raising.
-    def _fail_urlopen(_req: Any, timeout: float = 3.0) -> Any:
+    def _fail_open(_req: Any, *, timeout: float = 3.0) -> Any:
         raise urllib.error.URLError("connection refused")
 
-    monkeypatch.setattr(failover_mod.urllib.request, "urlopen", _fail_urlopen)
+    monkeypatch.setattr(failover_mod, "_gateway_open", _fail_open)
     down_res = failover_mod.probe_omniroute_health("http://127.0.0.1:20128")
     assert down_res["reachable"] is False
     assert down_res["healthy"] is False
@@ -395,7 +395,70 @@ def test_probe_xerj_version_parity_and_pi_project_trust(
     assert ok_pi["global_worktree_safe"] is True
     assert ok_pi["parity_ok"] is True
     assert ok_pi["drift"] is None
-    assert ".omp/agents" in conv_mod.FORBIDDEN_SECONDARY_ARTIFACTS
+
+    # Stub ~/.omp/agent/mcp.json portability checks (missing, hardcoded prod, portable uv).
+    missing_omp = conv_mod.probe_omp_mcp_portability(tmp_path / "missing_omp_mcp.json")
+    assert missing_omp["config_present"] is False
+    assert missing_omp["parity_ok"] is True
+    assert missing_omp["drift"] is None
+
+    bad_omp_mcp = tmp_path / "omp_mcp_bad.json"
+    home_posix = pathlib.Path.home().as_posix()
+    bad_omp_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "nautilus-engine": {
+                        "command": f"{home_posix}/noesis/.venv/bin/python",
+                        "args": ["/mnt/z/noesis/scripts/nautilus_mcp_server.py"],
+                        "cwd": "/mnt/z/noesis",
+                        "env": {
+                            "PYTHONPATH": "/mnt/z/noesis/src:/mnt/z/noesis",
+                            "UV_PROJECT_ENVIRONMENT": f"{home_posix}/noesis/.venv",
+                            "CUSTOM_ENV_DO_NOT_LEAK": "sentinel-value",
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_omp = conv_mod.probe_omp_mcp_portability(bad_omp_mcp)
+    assert bad_omp["config_present"] is True
+    assert bad_omp["global_worktree_safe"] is False
+    assert bad_omp["parity_ok"] is False
+    assert bad_omp["drift"] == "omp_global_mcp_hardcodes_prod"
+    assert bad_omp["hardcoded_prod_fields"] == [
+        "PYTHONPATH",
+        "UV_PROJECT_ENVIRONMENT",
+        "args",
+        "command",
+        "cwd",
+    ]
+    assert "sentinel-value" not in json.dumps(bad_omp)
+    assert "CUSTOM_ENV_DO_NOT_LEAK" not in json.dumps(bad_omp)
+
+    clean_omp_mcp = tmp_path / "omp_mcp_ok.json"
+    clean_omp_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "nautilus-engine": {
+                        "command": "uv",
+                        "args": ["run", "--no-sync", "python", "scripts/nautilus_mcp_server.py"],
+                        "env": {},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_omp = conv_mod.probe_omp_mcp_portability(clean_omp_mcp)
+    assert ok_omp["config_present"] is True
+    assert ok_omp["global_worktree_safe"] is True
+    assert ok_omp["hardcoded_prod_fields"] == []
+    assert ok_omp["parity_ok"] is True
+    assert ok_omp["drift"] is None
 
 
 def test_convergence_runner_validates_github_governance_and_cli_lifecycle(
@@ -436,7 +499,7 @@ def test_convergence_runner_validates_github_governance_and_cli_lifecycle(
         dst = tmp_path / rel_file
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / rel_file, dst)
-    for rel_dir in (".claude/agents", ".claude/skills", ".codex/agents"):
+    for rel_dir in (".claude/agents", ".claude/skills", ".codex/agents", ".omp/agents"):
         shutil.copytree(REPO_ROOT / rel_dir, tmp_path / rel_dir)
 
     clean_audit = conv_mod.run_repo_parity_audit(tmp_path)
@@ -772,6 +835,9 @@ def test_convergence_runner_distinguishes_offline_and_fails_on_live_host_drift(
     )
     monkeypatch.setattr(
         conv_mod, "probe_pi_project_trust", lambda *_a, **_kw: {"parity_ok": True, "drift": None}
+    )
+    monkeypatch.setattr(
+        conv_mod, "probe_omp_mcp_portability", lambda *_a, **_kw: {"parity_ok": True, "drift": None}
     )
     monkeypatch.setattr(
         conv_mod, "_probe_orca_runtime", lambda: {"installed": True, "healthy": True, "error": None}

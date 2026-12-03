@@ -168,10 +168,10 @@ rejected_overlaps = ["deepeval"]
 
 [layers.L9]
 name = "Multi-Model Harness, Code Graph, OmniRoute & Upstream MCPs"
-# Retired overlap: oh-my-pi (can1357/oh-my-pi) retired 2026-12-02 (default task.maxRecursionDepth=1 breaks tier0-grand-central fan-out); native pi (v1.7.0, MIT, earendil-works/pi) is the sole Pi-family winner matching mac-sota-ecosystem.
-winners = ["orca", "omniroute", "codebase-memory-mcp", "xerj", "mcp", "pi"]
+# Non-overlapping roles: oh-my-pi (v19.3.0, MIT, can1357/oh-my-pi) = Rust+TS Pi-family declarative worker harness replacing broken OMX/OMC/Codex plugin hooks; pi (v1.7.0, MIT, earendil-works/pi) = minimalist headless/RPC Pi core.
+winners = ["orca", "omniroute", "codebase-memory-mcp", "xerj", "mcp", "oh-my-pi", "pi"]
 cross_layer_references = ["edgartools-mcp (canonical library edgartools owned in L1)"]
-rejected_overlaps = ["third-party-agent-wrappers", "custom-mcp-launchers", "self-built-agent-buses", "cdp-tradingview-mcp", "revanthpobala/pinescript-vscode-extension", "oh-my-pi"]
+rejected_overlaps = ["third-party-agent-wrappers", "custom-mcp-launchers", "self-built-agent-buses", "cdp-tradingview-mcp", "revanthpobala/pinescript-vscode-extension"]
 
 [layers.L10]
 name = "Institutional UI & Visual Analytics"
@@ -570,7 +570,7 @@ why = "Uses native OS systemd timers instead of custom background polling script
 [files."scripts/run_multi_runtime_convergence.py"]
 how = "integrate"
 upstream = "orca"
-secondary_upstreams = ["omniroute", "systemd", "mcp", "pi"]
+secondary_upstreams = ["omniroute", "systemd", "mcp", "pi", "oh-my-pi"]
 feature = "Tracked deterministic multi-runtime parity, egress, generated-agent drift & OmniRoute combo audit CLI retiring the 86.9 KB untracked off-repo Bash convergence scripts"
 why = "Delegates runtime verification, Orca status, and OmniRoute combo probes to official CLIs and sync_manifest SSOT under Git/ruff/ty/pytest governance"
 

@@ -85,6 +85,7 @@ def test_sota_tracking_manifest_offline_strict_passes(
         "antigravity",
         "gemini_cli",
         "opencode",
+        "omp",
         "pi",
         "orca",
     }
@@ -160,7 +161,7 @@ def test_sota_tracking_manifest_fails_closed_on_policy_violation(
         dst = tmp_path / rel_file
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / rel_file, dst)
-    for rel_dir in (".claude/agents", ".codex/agents", ".github/workflows"):
+    for rel_dir in (".claude/agents", ".codex/agents", ".omp/agents", ".github/workflows"):
         shutil.copytree(REPO_ROOT / rel_dir, tmp_path / rel_dir)
 
     codex_cfg = tmp_path / ".codex" / "config.toml"
@@ -1129,7 +1130,7 @@ def test_strict_cli_rejects_non_workflow_call_job_and_step_reusable_workflow(
                 dst = dest / rel_file
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(REPO_ROOT / rel_file, dst)
-            for rel_dir in (".claude/agents", ".codex/agents", ".github/workflows"):
+            for rel_dir in (".claude/agents", ".codex/agents", ".omp/agents", ".github/workflows"):
                 shutil.copytree(REPO_ROOT / rel_dir, dest / rel_dir)
             return False
 
@@ -1262,7 +1263,7 @@ def test_strict_cli_enforces_yaml12_on_key_and_workflow_call_event_schema(
             dst = repo_copy / rel_file
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(REPO_ROOT / rel_file, dst)
-        for rel_dir in (".claude/agents", ".codex/agents", ".github/workflows"):
+        for rel_dir in (".claude/agents", ".codex/agents", ".omp/agents", ".github/workflows"):
             shutil.copytree(REPO_ROOT / rel_dir, repo_copy / rel_dir)
 
     wf_dir = repo_copy / ".github" / "workflows"

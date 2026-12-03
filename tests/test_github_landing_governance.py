@@ -539,7 +539,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         assert shard_job["needs"] == ["change-scope"]
         assert shard_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
         assert shard_job["permissions"] == {"contents": "read"}
-        assert shard_job["uses"] == "$/.github/workflows/_pytest-shard.yml"
+        assert shard_job["uses"] == "./.github/workflows/_pytest-shard.yml"
         assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": 4}
         assert "strategy" not in shard_job
 
@@ -549,7 +549,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     assert wf_inputs["shard_index"]["required"] is True
     assert wf_inputs["shard_total"]["type"] == "number"
     assert wf_inputs["shard_total"]["required"] is True
-    assert wf_inputs["shard_total"]["default"] == 4
+    assert "default" not in wf_inputs["shard_total"]
 
     pytest_job = shard_wf["jobs"]["pytest-shard"]
     pytest_runs = "\n".join(str(s.get("run", "")) for s in pytest_job["steps"])
@@ -3090,13 +3090,13 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
         "Refusing protected credential path in review diff",
         "just codex-review",
         "claude -p --permission-mode plan --strict-mcp-config",
+        "just omp-review",
         "just opencode-agent paper-gatekeeper",
         "just review-pi",
         "just review-gemini",
         "reviewdog -f=rdjson",
     ):
         assert token in full_rev, f"pr-review-full missing {token!r}"
-    assert "just omp-review" not in full_rev
 
     fleet = _extract_just_os_recipe(just, "orca-fleet-status", "unix")
     assert "orca-ide" in fleet and "ORCA_CLI_COMMAND" in fleet

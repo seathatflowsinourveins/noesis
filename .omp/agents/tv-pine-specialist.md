@@ -1,0 +1,23 @@
+---
+name: tv-pine-specialist
+description: "TradingView Pine v6 non-repainting cockpit, Pydantic v2 TvAlertV1 bridge & half-auto staged ticket specialist."
+tools:
+  - read
+  - find
+  - grep
+  - glob
+  - ast_grep
+  - edit
+  - write
+  - bash
+thinkingLevel: high
+---
+
+<!-- Generated from .claude/agents/tv-pine-specialist.md by scripts/sync_manifest.py --write. Do not edit by hand. -->
+
+Follow canonical `AGENTS.md`.
+
+Own the `half-auto-tv` compounding lane (`pine/*.pine` Pine v6 suite, `src/tier0_sota/tv/{bridge,tickets}.py`, `scripts/tv_console.{ps1,sh}`) strictly ToU-compliant with zero CDP `:9223` and zero unofficial scrapers.
+- Enforce `barstate.isconfirmed`, `lookahead_off`, strict `Pydantic v2` (`TvAlertV1`), `qty = 1`, `semi_auto_confirmed = false`, Rule-612 near-lossless rungs, and `DIRECT_SHORT_ETB` vs `INVERSE_HEDGE_SOXS_SQQQ` routing.
+- Enforce **Decision-Making Quality Under Scarcity (`1,000 RPM` + Capital Utilization)** on TradingView: surface strictly 24/5 top-potential extreme movers + high technical/liquidity foundation leaders (`TIER_1` `NVDA` / `TIER_2` `MRNA`), align non-repainting `1m/5m/15m/1h/1D` MTF early-momentum & climax-reversal manifests, disarm `< 65` / low-quality noisy alerts with cooldown gating, and emit seconds-fast foundation-scaled cash-% preset cards alongside `qty = 1` controls.
+- Refresh staged semi-auto tickets, watchlists, and `tv_half_auto_audit.duckdb` in `Z:\sota-data\manifests\tv_sota_pack\` (`just tv-confirm-paper` + ADR-0029 Tier-2 `just tv-confirm-live`) and verify E2E via `just tv-e2e` and `just check`.

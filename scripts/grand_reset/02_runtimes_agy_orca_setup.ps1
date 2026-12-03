@@ -10,7 +10,7 @@
       - Claude Code (.claude/settings.json, agents, commands, mcp-lanes, skills, ~/.claude/skills)
       - Codex (.codex/config.toml, .codex/agents/*.toml, ~/.codex/skills)
       - OpenCode (workspace opencode.json V2 + .opencode/commands; global ~/.config/opencode/opencode.json preserved)
-      - pi (.pi/mcp.json -> ~/.pi/agent/mcp.json) CLI readiness
+      - oh-my-pi (.omp/agents/*.md) & pi (.pi/mcp.json -> ~/.pi/agent/mcp.json) CLI readiness
       - Clean purge of legacy OMC/OMX/codex@openai-codex hook caches
       - Orca (orca.yaml + clean lane launch readiness)
       - All 46 vetted skills synced from $RepoRoot\.claude\skills to Claude/Codex and zero-copy referenced by AGY
@@ -218,7 +218,7 @@ $SkillTargets = @(
 )
 
 $CliChecks = [ordered]@{}
-foreach ($cmd in @("claude", "codex", "gemini", "agy", "opencode", "pi", "orca", "uv", "codebase-memory-mcp", "xerj")) {
+foreach ($cmd in @("claude", "codex", "gemini", "agy", "opencode", "omp", "pi", "orca", "uv", "codebase-memory-mcp", "xerj")) {
     $CliChecks[$cmd] = ($null -ne (Get-Command $cmd -ErrorAction SilentlyContinue))
 }
 

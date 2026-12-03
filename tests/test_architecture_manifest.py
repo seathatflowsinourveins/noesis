@@ -155,7 +155,6 @@ def test_zero_hooks_and_native_uv_mcp_parity_across_5_configs() -> None:
 
     assert not (REPO_ROOT / ".codex/hooks.json").exists()
     assert not (REPO_ROOT / ".omp/mcp.json").exists()
-    assert not (REPO_ROOT / ".omp/agents").exists()
 
     root_cfg = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))
     claude_cfg = json.loads((REPO_ROOT / ".claude/settings.json").read_text(encoding="utf-8"))

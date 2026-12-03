@@ -3,7 +3,7 @@
 
 Generates and validates `sota_multi_runtime_tracking_manifest.json`
 (`tier0.sota-multi-runtime-tracking.v1`), unifying:
-- Canonical SOTA frontier model & upstream framework policy across all 7 runtimes
+- Canonical SOTA frontier model & upstream framework policy across all 8 runtimes
 - Canonical repo manifest inventory (`ARCHITECTURE_MANIFEST`, `LLM_HARNESS_MANIFEST`, etc.)
 - GitHub Actions workflow & `protect-main` ruleset audit
 - Multi-runtime convergence & parity audit (`scripts/run_multi_runtime_convergence.py`)
@@ -482,7 +482,7 @@ class SotaMultiRuntimeTrackingManifestV1(BaseModel):
 
 
 def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
-    """Return canonical SOTA frontier model & upstream framework policy for all 7 runtimes."""
+    """Return canonical SOTA frontier model & upstream framework policy for all 8 runtimes."""
     return {
         "claude_code": SotaModelPolicyEntryV1(
             runtime="claude_code",
@@ -534,6 +534,16 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
             framework="opencode-v2",
             framework_version="2.4.2",
         ),
+        "omp": SotaModelPolicyEntryV1(
+            runtime="omp",
+            family="multi-family-omniroute",
+            canonical_model="omniroute/auto/best-coding",
+            allowed_models=["omniroute/auto/best-coding", "omniroute/auto/best-reasoning"],
+            reasoning_effort="xhigh",
+            service_tier="loopback-omniroute",
+            framework="oh-my-pi",
+            framework_version="19.3.0",
+        ),
         "pi": SotaModelPolicyEntryV1(
             runtime="pi",
             family="multi-family-omniroute",
@@ -552,7 +562,7 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
             reasoning_effort="xhigh",
             service_tier="wsl-serve-6768-plus-windows-desktop",
             framework="orca",
-            framework_version="1.4.285",
+            framework_version="1.4.287",
         ),
     }
 

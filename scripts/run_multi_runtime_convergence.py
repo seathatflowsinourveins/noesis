@@ -11,9 +11,8 @@ All checks are strictly read-only and fail-closed on:
 - `AGENTS.md` byte budget (`<= 20,000 B` safe margin under Antigravity's `24,000 B` cap).
 - `6/6` exact stdio MCP parity (`.mcp.json`, `.claude/settings.json`, `.codex/config.toml`,
   `.gemini/settings.json`, `opencode.json`, `.pi/mcp.json`) & banned `.omp/mcp.json`.
-- Generated runtime agent copy drift (10/10 files from `.claude/agents/*.md`: 9 Codex +
-  `opencode.json`; retired `.omp/agents/` absent), Codex 16 `disabled_tools`, OpenCode V2
-  `paper-gatekeeper` default-deny + OmniRoute model alignment.
+- Generated runtime agent copy drift (19/19 files from `.claude/agents/*.md`), Codex 16
+  `disabled_tools`, OpenCode V2 19 `paper-gatekeeper` deny rules + OmniRoute model alignment.
 - Read-only CLI surface checks (`orca-ide`, `codex exec --sandbox read-only`,
   `claude --permission-mode plan --mcp-config .claude/mcp-lanes/gate.mcp.json --strict-mcp-config`,
   `pi --exclude-tools`) and loopback OmniRoute `:20128/v1/models` combo availability.
@@ -68,7 +67,6 @@ DEFAULT_OUTPUT_PATH = _DEFAULT_DATA_ROOT / "manifests" / "multi_runtime_converge
 FORBIDDEN_SECONDARY_ARTIFACTS: tuple[str, ...] = (
     "GEMINI.md",
     ".omp/AGENTS.md",
-    ".omp/agents",
     ".omp/mcp.json",
     "RULES.md",
     ".claude/CLAUDE.md",
@@ -408,6 +406,67 @@ def probe_pi_project_trust(
     }
 
 
+def _contains_hardcoded_prod_path(raw: str) -> bool:
+    norm = raw.replace("\\", "/")
+    return (
+        "/mnt/z/noesis" in norm
+        or "Z:/noesis" in norm
+        or norm.endswith("/noesis/.venv")
+        or "/noesis/.venv/" in norm
+    )
+
+
+def probe_omp_mcp_portability(
+    omp_agent_mcp_path: Path | None = None,
+) -> dict[str, Any]:
+    """Check whether `~/.omp/agent/mcp.json` avoids hardcoded prod repo/venv paths."""
+    global_mcp = omp_agent_mcp_path or (Path.home() / ".omp" / "agent" / "mcp.json")
+    if not global_mcp.is_file():
+        return {
+            "config_present": False,
+            "global_worktree_safe": True,
+            "hardcoded_prod_fields": [],
+            "parity_ok": True,
+            "drift": None,
+        }
+
+    hardcoded_prod_fields: list[str] = []
+    try:
+        gdoc = json.loads(global_mcp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        gdoc = {}
+
+    for spec in (gdoc.get("mcpServers") or {}).values():
+        if not isinstance(spec, Mapping):
+            continue
+        if _contains_hardcoded_prod_path(str(spec.get("command") or "")):
+            hardcoded_prod_fields.append("command")
+        raw_args = spec.get("args")
+        if (
+            isinstance(raw_args, Sequence)
+            and not isinstance(raw_args, str)
+            and any(_contains_hardcoded_prod_path(str(arg)) for arg in raw_args)
+        ):
+            hardcoded_prod_fields.append("args")
+        if _contains_hardcoded_prod_path(str(spec.get("cwd") or "")):
+            hardcoded_prod_fields.append("cwd")
+        env_map = spec.get("env") if isinstance(spec.get("env"), Mapping) else {}
+        for env_key in ("PYTHONPATH", "UV_PROJECT_ENVIRONMENT"):
+            if _contains_hardcoded_prod_path(str(env_map.get(env_key) or "")):
+                hardcoded_prod_fields.append(env_key)
+
+    unique_fields = sorted(set(hardcoded_prod_fields))
+    global_worktree_safe = len(unique_fields) == 0
+    return {
+        "config_present": True,
+        "path": str(global_mcp),
+        "global_worktree_safe": global_worktree_safe,
+        "hardcoded_prod_fields": unique_fields,
+        "parity_ok": global_worktree_safe,
+        "drift": "omp_global_mcp_hardcodes_prod" if unique_fields else None,
+    }
+
+
 _NEON_ORCHESTRATOR_MODEL_ALIASES: frozenset[str] = frozenset(
     {"gemini-pro-orchestrator-neon", "Orchestrator (Neon)"}
 )
@@ -693,7 +752,7 @@ def run_repo_parity_audit(
         checks["worker_and_egress_parity"] = {"ok": False, "error": str(exc)}
         errors.append(f"worker_parity_failed:{exc}")
 
-    # 6. Generated runtime agent copy byte-exact drift check (10 files: 9 Codex + opencode.json)
+    # 6. Generated runtime agent copy byte-exact drift check (19 files)
     try:
         rendered = render_generated_runtime_agent_files(repo_root)
         drifted: list[str] = []
@@ -895,6 +954,7 @@ def run_convergence_audit(
             "omniroute": {"skipped": True},
             "xerj_parity": {"skipped": True},
             "pi_project_trust": {"skipped": True},
+            "omp_mcp_portability": {"skipped": True},
             "agy_cli_parity": {"skipped": True},
             "runtimes": {},
             "lifecycle_clis": {},
@@ -906,12 +966,15 @@ def run_convergence_audit(
     else:
         xerj_parity = probe_xerj_version_parity(repo_root)
         pi_trust = probe_pi_project_trust(repo_root)
+        omp_mcp = probe_omp_mcp_portability()
         agy_cli_parity = probe_agy_cli_parity(home_dir=home_dir, repo_root=repo_root)
         drift_items: list[str] = []
         if xerj_parity.get("drift"):
             drift_items.append(str(xerj_parity["drift"]))
         if pi_trust.get("drift"):
             drift_items.append(str(pi_trust["drift"]))
+        if omp_mcp.get("drift"):
+            drift_items.append(str(omp_mcp["drift"]))
         if agy_cli_parity.get("drift"):
             drift_items.append(str(agy_cli_parity["drift"]))
         host_probes = {
@@ -920,10 +983,11 @@ def run_convergence_audit(
             "omniroute": probe_omniroute_health(omniroute_base_url),
             "xerj_parity": xerj_parity,
             "pi_project_trust": pi_trust,
+            "omp_mcp_portability": omp_mcp,
             "agy_cli_parity": agy_cli_parity,
             "runtimes": {
                 name: _probe_cli_version(name)
-                for name in ("claude", "codex", "pi", "opencode", "gemini", "agy", "xerj")
+                for name in ("claude", "codex", "pi", "omp", "opencode", "gemini", "agy", "xerj")
             },
             "lifecycle_clis": {name: _probe_cli_version(name) for name in LIFECYCLE_SECURITY_CLIS},
             "user_scope_harnesses": _probe_user_scope_harnesses(repo_root=repo_root),
@@ -994,6 +1058,7 @@ def _build_cli_json_summary(report: Mapping[str, Any], *, offline: bool) -> dict
     omni = _as_mapping(raw_hosts.get("omniroute"))
     xerj = _as_mapping(raw_hosts.get("xerj_parity"))
     pi_trust = _as_mapping(raw_hosts.get("pi_project_trust"))
+    omp_mcp = _as_mapping(raw_hosts.get("omp_mcp_portability"))
     agy_parity = _as_mapping(raw_hosts.get("agy_cli_parity"))
     drift_items = raw_hosts.get("drift_items")
     drift_count = (
@@ -1023,6 +1088,7 @@ def _build_cli_json_summary(report: Mapping[str, Any], *, offline: bool) -> dict
             "omniroute_combo_count": int(omni.get("combo_count") or 0) if not offline else 0,
             "xerj_parity_ok": bool(xerj.get("parity_ok")) if not offline else None,
             "pi_parity_ok": bool(pi_trust.get("parity_ok")) if not offline else None,
+            "omp_parity_ok": bool(omp_mcp.get("parity_ok")) if not offline else None,
             "agy_parity_ok": bool(agy_parity.get("parity_ok")) if not offline else None,
         },
     }

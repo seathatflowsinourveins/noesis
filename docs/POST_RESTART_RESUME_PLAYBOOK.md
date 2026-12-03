@@ -42,7 +42,7 @@ For read-only checks or cross-OS hook hygiene anytime without restarting service
 
 ```powershell
 just preflight
-just orca-doctor      # Read-only 11/11 WSL2 remote & Orca v1.4.281 readiness doctor
+just orca-doctor      # Read-only 11/11 WSL2 remote & Orca readiness doctor
 just account-status   # Read-only Orca native Claude/Codex OAuth headroom check
 just account-switch   # Optional: fail over active Orca account only when rate-limited/exhausted
 bash scripts/grand_reset/clean_legacy_hooks.sh --dry-run  # Cross-OS macOS/WSL2 legacy hook audit (preserves ~/.orca/agent-hooks/)
@@ -90,7 +90,7 @@ Once `workstation_preflight_resume_manifest.json` reports `verdict: "PASS"` and 
 
 ## 3. Fresh LLM Session Grounding Protocol
 
-Every newly opened session across all **7 supported runtimes** (`Orca`, `Codex` [`multi_agent_v2 = true`], `Claude Code`, `Antigravity`, `OpenCode`, `Gemini CLI`, `pi`; `oh-my-pi` retired `2026-12-02`) grounds immediately in four deterministic steps before editing any file:
+Every newly opened session across all **8 supported runtimes** (`Orca`, `Codex` [`multi_agent_v2 = true`], `Claude Code`, `Antigravity`, `OpenCode`, `Gemini CLI`, `oh-my-pi`, `pi`) grounds immediately in four deterministic steps before editing any file:
 
 1. **Read Canonical SSOT Charter:** `AGENTS.md` (`CLAUDE.md` -> `@AGENTS.md`, `0` custom runtime hooks).
 2. **Load Machine-Readable Manifests:**
