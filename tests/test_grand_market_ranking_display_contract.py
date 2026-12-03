@@ -9,7 +9,11 @@ against the real scanner, what that display is allowed to conclude from the two 
 * a mover that the ranking disarms, or whose scan is missing, stale or invalid, is never
   shown as eligible, whatever descriptive runtime state it has;
 * the two manifests are one scan: when either side is unavailable the ranking widget shows
-  one explicit UNAVAILABLE row instead of candidates;
+  one explicit UNAVAILABLE row instead of candidates, and envelopes that name different
+  scans (another UTC instant or another code digest) are unavailable on both widgets;
+* a mover has one canonical symbol, taken from ``symbol`` and/or ``id`` before anything is
+  looked up, and a row without one unambiguous symbol is never shown;
+* a symbol listed more than once keeps the safety evidence of every occurrence;
 * the scanner keeps emitting the envelope that the adapter validates strictly.
 
 The ``_display_*`` functions below are the reference form of that rule. They are executed
@@ -48,6 +52,7 @@ HARD_GATE_REASONS = ("PENNY_OR_INVALID_PRICE", "WIDE_SPREAD_NOISE", "ILLIQUID_DO
 # The 09:16:22.829719Z scan shape: 12,007 scanned, a 15-row ranking, and 36 distinct movers
 # that are all disarmed although 15 of them still carry a raw extreme_mover_eligible flag.
 GENERATED_AT = "2026-12-03T09:16:22.829719+00:00"
+SPLIT_AT = "2026-12-03T09:15:55+00:00"  # an earlier scan, still inside the freshness window
 NOW = datetime(2026, 12, 3, 9, 16, 58, tzinfo=UTC)
 SCAN_DIGEST = hashlib.sha256(b"item400-0916-generated-fixture").hexdigest()
 OTHER_DIGEST = hashlib.sha256(b"item400-other-release").hexdigest()
@@ -85,6 +90,46 @@ def _utc_ts(raw: Any) -> datetime | None:
     if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
         return None
     return parsed
+
+
+def _scan_identity(doc: Mapping[str, Any]) -> tuple[datetime | None, Any]:
+    """What makes two envelopes one scan: the UTC instant and the code digest.
+
+    The scanner reuses its code digest from scan to scan, so the digest alone does not tell
+    two scans apart. Instants are compared, not their spelling.
+    """
+    return _utc_ts(doc.get("generated_at_utc")), doc.get("scan_code_digest")
+
+
+def _mover_symbol(row: Mapping[str, Any]) -> str:
+    """ONE canonical key of a mover row, from ``symbol`` and/or ``id`` ("" rejects the row).
+
+    Each of the two that is present must be a non-blank string and both must name the same
+    symbol once stripped and upper-cased.
+    """
+    named: set[str] = set()
+    for key in ("symbol", "id"):
+        if key not in row:
+            continue
+        value = row[key]
+        if not isinstance(value, str) or not value.strip():
+            return ""
+        named.add(value.strip().upper())
+    return named.pop() if len(named) == 1 else ""
+
+
+def _reason_list(raw: Any) -> list[str]:
+    """Disarm reasons as clean strings: a list, a ", "-joined text, or one other value.
+
+    Blank parts say nothing and are dropped; any other value that is present counts.
+    """
+    if isinstance(raw, list):
+        parts = raw
+    elif isinstance(raw, str):
+        parts = raw.split(", ")
+    else:
+        parts = [raw] if raw else []
+    return [str(part).strip() for part in parts if str(part).strip()]
 
 
 def _envelope_status(doc: Mapping[str, Any], schema: str, now: datetime) -> str:
@@ -169,8 +214,9 @@ def _display_gate(
     """ONE fail-closed gate behind the ranking widget and every movers row.
 
     ``None`` is an absent manifest. The copy embedded in the movers manifest is read only
-    when the standalone ranking is absent; both present but disagreeing on generated_at_utc
-    or scan_code_digest is invalid.
+    when the standalone ranking is absent; both present but naming different scans is
+    invalid. So is a movers envelope that names another scan than the ranking it is shown
+    with, once each of the two is current on its own.
     """
     movers_doc: Mapping[str, Any] = movers if movers is not None else {}
     embedded = movers_doc.get("grand_market_ranking")
@@ -180,9 +226,7 @@ def _display_gate(
         ranking_status = _ranking_status(ranking, now)
     elif standalone is None:
         ranking_status = MISSING
-    elif isinstance(embedded, dict) and any(
-        embedded.get(key) != standalone.get(key) for key in ("generated_at_utc", "scan_code_digest")
-    ):
+    elif isinstance(embedded, dict) and _scan_identity(embedded) != _scan_identity(standalone):
         ranking_status = INVALID
     else:
         ranking_status = _ranking_status(ranking, now)
@@ -194,6 +238,8 @@ def _display_gate(
         reason = ranking_status
     elif movers_doc.get("scan_code_digest") != ranking.get("scan_code_digest"):
         reason = DIGEST_MISMATCH
+    elif _scan_identity(movers_doc) != _scan_identity(ranking):
+        reason = INVALID
     else:
         reason = ""
 
@@ -205,7 +251,7 @@ def _display_gate(
         for cand in ranking["disarmed_candidates"]:
             sym = str(cand["symbol"]).strip().upper()
             disarmed.add(sym)
-            reasons_by_sym[sym] = [str(r) for r in cand.get("disarm_reasons") or []]
+            reasons_by_sym[sym] = _reason_list(cand.get("disarm_reasons"))
         for group in (ranking["top_candidates"], *dict(ranking.get("tracks") or {}).values()):
             for cand in group:
                 rank_by_sym.setdefault(str(cand["symbol"]).strip().upper(), cand["grand_rank"])
@@ -261,17 +307,30 @@ def _display_mover_row(
     raw: Mapping[str, Any],
     gate: Mapping[str, Any],
     runtime: Mapping[str, Mapping[str, str]] | None = None,
+    *,
+    digest_veto: bool = False,
 ) -> dict[str, Any]:
-    """The eligibility rule: quarantine and availability first, the label afterwards."""
-    sym = str(raw.get("symbol") or "").upper()
-    reasons = [*gate["reasons_by_sym"].get(sym, []), *(raw.get("disarm_reasons") or [])]
+    """The eligibility rule: quarantine and availability first, the label afterwards.
+
+    Everything is looked up under the canonical ``_mover_symbol``; a row without one is
+    never eligible. ``digest_veto`` carries a digest disagreement found on another
+    occurrence of the same symbol, which this row's own stamp no longer shows.
+    """
+    sym = _mover_symbol(raw)
+    reasons: list[str] = []
+    for reason in (*gate["reasons_by_sym"].get(sym, []), *_reason_list(raw.get("disarm_reasons"))):
+        if reason not in reasons:
+            reasons.append(reason)
     is_disarmed = sym in gate["disarmed"] or bool(raw.get("disarmed")) or bool(reasons)
     unavailable_reason = str(gate["unavailable_reason"])
     stamp = raw.get("scan_code_digest")
-    if not unavailable_reason and stamp is not None and stamp != gate["scan_code_digest"]:
+    if not unavailable_reason and (
+        digest_veto or (stamp is not None and stamp != gate["scan_code_digest"])
+    ):
         unavailable_reason = DIGEST_MISMATCH
     effective_eligible = (
-        (not is_disarmed)
+        bool(sym)
+        and (not is_disarmed)
         and (not unavailable_reason)
         and (bool(raw.get("extreme_mover_eligible")) is True)
     )
@@ -303,23 +362,56 @@ def _row_list(value: Any) -> list[dict[str, Any]]:
     return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
 
 
+def _merged_movers(
+    movers: Mapping[str, Any] | None, gate: Mapping[str, Any]
+) -> dict[str, tuple[dict[str, Any], bool]]:
+    """Every distinct mover of the manifest in display order: (merged row, digest veto).
+
+    A symbol can be listed in several of the three lists. Its first occurrence supplies the
+    fields over its ``entries`` row (sweep fields win; fields only the entries row has, the
+    raw flag, stay). The safety evidence is not a matter of order: a ``disarmed`` flag,
+    every disarm reason and a digest disagreement survive from whichever occurrence carries
+    them. The veto is set when some occurrence is stamped with something other than the
+    gate's digest: a foreign or malformed stamp, or a null next to a real one. Stamps that
+    are null throughout are left to the row's own check.
+    """
+    doc: Mapping[str, Any] = movers if movers is not None else {}
+    lists = {key: _row_list(doc.get(key)) for key in MOVER_ROW_KEYS}
+    entries = {_mover_symbol(row): row for row in lists["entries"]}
+    occurrences: dict[str, list[dict[str, Any]]] = {}
+    for key in MOVER_ROW_KEYS:
+        for row in lists[key]:
+            sym = _mover_symbol(row)
+            if sym:
+                occurrences.setdefault(sym, []).append(row)
+    merged: dict[str, tuple[dict[str, Any], bool]] = {}
+    for sym, occs in occurrences.items():
+        reasons: list[str] = []
+        for occ in occs:
+            reasons.extend(r for r in _reason_list(occ.get("disarm_reasons")) if r not in reasons)
+        stamps = [occ["scan_code_digest"] for occ in occs if "scan_code_digest" in occ]
+        foreign = [stamp for stamp in stamps if stamp != gate["scan_code_digest"]]
+        row = {
+            **entries.get(sym, {}),
+            **occs[0],
+            "symbol": sym,
+            "disarmed": any(bool(occ.get("disarmed")) for occ in occs),
+            "disarm_reasons": reasons,
+        }
+        merged[sym] = (row, bool(foreign) and any(stamp is not None for stamp in stamps))
+    return merged
+
+
 def _display_mover_rows(
     movers: Mapping[str, Any] | None,
     gate: Mapping[str, Any],
     runtime: Mapping[str, Mapping[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Every distinct mover of the manifest, or one sentinel when an unavailable feed is empty."""
-    doc: Mapping[str, Any] = movers if movers is not None else {}
-    lists = {key: _row_list(doc.get(key)) for key in MOVER_ROW_KEYS}
-    entries = {str(r.get("symbol") or "").upper(): r for r in lists["entries"]}
-    merged: dict[str, dict[str, Any]] = {}
-    for key in MOVER_ROW_KEYS:
-        for row in lists[key]:
-            sym = str(row.get("symbol") or "").upper()
-            if sym and sym not in merged:
-                # Sweep fields win; fields only the entries row has (the raw flag) stay.
-                merged[sym] = {**entries.get(sym, {}), **row}
-    out = [_display_mover_row(row, gate, runtime) for row in merged.values()]
+    out = [
+        _display_mover_row(row, gate, runtime, digest_veto=veto)
+        for row, veto in _merged_movers(movers, gate).values()
+    ]
     if not out and gate["unavailable_reason"]:
         out = [
             {
@@ -741,6 +833,9 @@ def _unavailable_cases() -> list[Any]:
         case("bad_digest_null", _bad_digest(None)),
         case("embedded_digest_differs", _embedded_differs(SCAN_CODE_DIGEST_FIELD, OTHER_DIGEST)),
         case("embedded_generated_differs", _embedded_differs("generated_at_utc", "2026-12-03Z")),
+        case("embedded_instant_differs", _embedded_differs("generated_at_utc", SPLIT_AT)),
+        # Each envelope is current on its own and the digest is the same: two scans all the same.
+        case("movers_instant_differs", lambda r, m: (r, {**m, "generated_at_utc": SPLIT_AT})),
         case(
             "movers_digest_mismatch",
             lambda r, m: (r, {**m, SCAN_CODE_DIGEST_FIELD: OTHER_DIGEST}),
@@ -824,6 +919,364 @@ def test_freshness_window_boundaries(scan: dict[str, Any]) -> None:
     assert _states(generated + timedelta(seconds=600, microseconds=1)) == (STALE, STALE)
     assert _states(generated - timedelta(seconds=60)) == ("CURRENT", "ELIGIBLE")
     assert _states(generated - timedelta(seconds=60, microseconds=1)) == (INVALID, INVALID)
+
+
+# --------------------------------------------------------------------------------------
+# One canonical symbol, one scan identity, and vetoes that survive the merge
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {"symbol": " NVDA "},
+        {"symbol": "nvda"},
+        {"id": "NVDA"},
+        {"id": "\tnvda "},
+        {"symbol": "nvda", "id": " NVDA"},
+    ],
+)
+def test_one_canonical_symbol_reaches_the_quarantine(
+    scan: dict[str, Any], identity: dict[str, Any]
+) -> None:
+    gate = _display_gate(scan["ranking"], scan["movers"], NOW)
+    assert "NVDA" in gate["disarmed"]
+    claimed = {**identity, "extreme_mover_eligible": True, "execution_state": "ELIGIBLE"}
+    row = _display_mover_row(claimed, gate)
+    assert row["symbol"] == "NVDA"
+    assert (row["execution_state"], row["extreme_mover_eligible"]) == ("DISARMED", False)
+    assert row["disarm_reasons"] == gate["reasons_by_sym"]["NVDA"]
+    # The runtime state is found under the same key.
+    held = _display_mover_row(claimed, gate, {"active_positions": {"NVDA": "ALPACA_PA1"}})
+    assert (held["execution_state"], held["extreme_mover_eligible"]) == (
+        "ACTIVE_POSITION:ALPACA_PA1",
+        False,
+    )
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {},
+        {"symbol": ""},
+        {"symbol": "   "},
+        {"symbol": None},
+        {"symbol": 7},
+        {"symbol": "NVDA", "id": "CRWD"},
+        {"symbol": "NVDA", "id": ""},
+        {"symbol": "NVDA", "id": None},
+        {"symbol": "", "id": "NVDA"},
+        {"id": ["NVDA"]},
+    ],
+)
+def test_a_row_without_one_unambiguous_symbol_is_never_shown(
+    scan: dict[str, Any], identity: dict[str, Any]
+) -> None:
+    movers, positive, rank_one = _controls(scan)
+    gate = _display_gate(scan["ranking"], movers, NOW)
+    assert _mover_symbol(identity) == ""
+    unnamed = {**identity, "extreme_mover_eligible": True, SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST}
+    row = _display_mover_row(unnamed, gate)
+    assert (row["execution_state"], row["extreme_mover_eligible"]) == ("WATCH", False)
+    # In a manifest the row is dropped and no other mover is affected.
+    movers["entries"].append(unnamed)
+    movers["full_market_top_movers"].insert(0, dict(unnamed))
+    rows = _display_mover_rows(movers, gate)
+    assert [r["symbol"] for r in rows] == [*MOVERS, positive, rank_one]
+    assert [r["symbol"] for r in rows if r["execution_state"] == "ELIGIBLE"] == [positive]
+
+
+def test_respelled_manifest_rows_merge_under_one_symbol(scan: dict[str, Any]) -> None:
+    movers, positive, rank_one = _controls(scan)
+    # Every entries row is respelled (padded, lower-cased, or named by id); the sweep lists
+    # keep the plain symbol, so the two spellings of a mover must still be one row.
+    for idx, row in enumerate(movers["entries"]):
+        sym = row.pop("symbol")
+        if idx % 3 == 0:
+            row["symbol"] = f" {sym.lower()} "
+        elif idx % 3 == 1:
+            row["id"] = f"{sym.lower()}\t"
+        else:
+            row["symbol"], row["id"] = sym.lower(), f" {sym}"
+    gate = _display_gate(scan["ranking"], movers, NOW)
+    rows = _display_mover_rows(movers, gate)
+    by_sym = {r["symbol"]: r for r in rows}
+    assert list(by_sym) == [*MOVERS, positive, rank_one]
+    assert len(rows) == 38
+    for sym in MOVERS:
+        assert by_sym[sym]["execution_state"] == "DISARMED", sym
+        assert by_sym[sym]["extreme_mover_eligible"] is False, sym
+        assert by_sym[sym]["disarm_reasons"], sym
+    # The respelled positive control is still found by its rank and keeps its own flag.
+    assert (by_sym[positive]["execution_state"], by_sym[positive]["grand_rank"]) == ("ELIGIBLE", 8)
+    assert by_sym[positive]["extreme_mover_eligible"] is True
+    assert (by_sym[rank_one]["execution_state"], by_sym[rank_one]["grand_rank"]) == ("WATCH", 1)
+    assert [s for s, r in by_sym.items() if r["execution_state"] == "ELIGIBLE"] == [positive]
+
+
+def test_one_scan_is_one_instant_and_one_digest(scan: dict[str, Any]) -> None:
+    movers, positive, _rank_one = _controls(scan)
+
+    def _shown(standalone: dict[str, Any] | None, doc: dict[str, Any]) -> tuple[Any, ...]:
+        gate = _display_gate(standalone, doc, NOW)
+        rows = _display_mover_rows(doc, gate)
+        by_sym = {r["symbol"]: r for r in rows}
+        eligible = [r["symbol"] for r in rows if r["extreme_mover_eligible"]]
+        ranking_rows = _display_ranking_rows(gate)
+        return (
+            gate["ranking_status"],
+            gate["unavailable_reason"],
+            by_sym[positive]["execution_state"],
+            eligible,
+            len(ranking_rows),
+        )
+
+    current = ("CURRENT", "", "ELIGIBLE", [positive], 15)
+    unavailable = (INVALID, INVALID, INVALID, [], 1)
+    assert _shown(scan["ranking"], movers) == current
+
+    # The outer movers envelope is another scan: same code digest, inside the freshness window.
+    split = {**movers, "generated_at_utc": SPLIT_AT}
+    assert _movers_status(split, NOW) == ""
+    assert split[SCAN_CODE_DIGEST_FIELD] == scan["ranking"][SCAN_CODE_DIGEST_FIELD]
+    assert _shown(scan["ranking"], split) == unavailable
+    # The embedded copy is compared with its own outer envelope the same way.
+    assert _shown(None, split) == unavailable
+    gate = _display_gate(scan["ranking"], split, NOW)
+    assert {r["execution_state"] for r in _display_mover_rows(split, gate)} == {INVALID}
+    assert [r["status"] for r in _display_ranking_rows(gate)] == [INVALID]
+
+    # The embedded copy names another instant than the standalone file.
+    embedded_split = copy.deepcopy(movers)
+    embedded_split["grand_market_ranking"]["generated_at_utc"] = SPLIT_AT
+    assert _shown(scan["ranking"], embedded_split) == unavailable
+
+    # One instant spelled two ways is one scan: instants are compared, not strings.
+    zulu = GENERATED_AT.replace("+00:00", "Z")
+    assert _utc_ts(zulu) == _utc_ts(GENERATED_AT)
+    assert _shown(scan["ranking"], {**movers, "generated_at_utc": zulu}) == current
+    embedded_zulu = copy.deepcopy(movers)
+    embedded_zulu["grand_market_ranking"]["generated_at_utc"] = zulu
+    assert _shown(scan["ranking"], embedded_zulu) == current
+    assert _shown({**scan["ranking"], "generated_at_utc": zulu}, movers) == current
+
+
+def _duplicate_evidence_cases() -> list[Any]:
+    """(evidence carried by one occurrence, label of the merged row)."""
+    reason = "WIDE_SPREAD_NOISE(41.0bps)"
+    return [
+        pytest.param({"disarm_reasons": [reason]}, "DISARMED", id="reason"),
+        pytest.param({"disarmed": True}, "DISARMED", id="disarmed_flag"),
+        pytest.param({SCAN_CODE_DIGEST_FIELD: OTHER_DIGEST}, DIGEST_MISMATCH, id="foreign_digest"),
+        pytest.param({SCAN_CODE_DIGEST_FIELD: "not-a-digest"}, DIGEST_MISMATCH, id="bad_digest"),
+        pytest.param({SCAN_CODE_DIGEST_FIELD: None}, DIGEST_MISMATCH, id="null_digest"),
+    ]
+
+
+def _twice(
+    scan: dict[str, Any], first: dict[str, Any], last: dict[str, Any]
+) -> tuple[dict[str, dict[str, Any]], str, str]:
+    """The positive control listed twice: in the full-market list (``first``) and in entries."""
+    movers, positive, rank_one = _controls(scan)
+    entry = next(r for r in movers["entries"] if r["symbol"] == positive)
+    entry.update(last)
+    sweep = {"symbol": positive, "last_price": 142.5, SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST, **first}
+    movers["full_market_top_movers"].append(sweep)
+    gate = _display_gate(scan["ranking"], movers, NOW)
+    assert gate["unavailable_reason"] == ""
+    rows = _display_mover_rows(movers, gate)
+    by_sym = {r["symbol"]: r for r in rows}
+    assert len(rows) == len(by_sym) == 38
+    return by_sym, positive, rank_one
+
+
+@pytest.mark.parametrize("evidence_first", [True, False], ids=["first", "last"])
+@pytest.mark.parametrize(("evidence", "expected_state"), _duplicate_evidence_cases())
+def test_duplicate_rows_never_lose_a_veto(
+    scan: dict[str, Any], evidence: dict[str, Any], expected_state: str, evidence_first: bool
+) -> None:
+    # The other occurrence is explicitly clean: empty reasons and the current digest.
+    clean = {"disarmed": False, "disarm_reasons": [], SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST}
+    first, last = (evidence, clean) if evidence_first else (clean, evidence)
+    by_sym, positive, rank_one = _twice(scan, first, last)
+    row = by_sym[positive]
+    assert (row["execution_state"], row["extreme_mover_eligible"]) == (expected_state, False)
+    assert row["disarm_reasons"] == evidence.get("disarm_reasons", [])
+    assert row["grand_rank"] == 8
+    assert [s for s, r in by_sym.items() if r["execution_state"] == "ELIGIBLE"] == []
+    assert by_sym[rank_one]["execution_state"] == "WATCH"
+
+
+@pytest.mark.parametrize("evidence_first", [True, False], ids=["first", "last"])
+@pytest.mark.parametrize(
+    "stamp", [None, "not-a-digest", OTHER_DIGEST], ids=["null", "bad", "foreign"]
+)
+def test_a_null_or_invalid_digest_never_masks_disarm_evidence(
+    scan: dict[str, Any], stamp: Any, evidence_first: bool
+) -> None:
+    reasons = ["WIDE_SPREAD_NOISE(41.0bps)", "ROW_ONLY_VETO"]
+    disarmed = {"disarmed": True, "disarm_reasons": reasons}
+    stamped = {"disarmed": False, "disarm_reasons": [], SCAN_CODE_DIGEST_FIELD: stamp}
+    first, last = (disarmed, stamped) if evidence_first else (stamped, disarmed)
+    by_sym, positive, _rank_one = _twice(scan, first, last)
+    row = by_sym[positive]
+    # The digest disagreement takes the label; the disarm evidence stays on the row.
+    assert (row["execution_state"], row["extreme_mover_eligible"]) == (DIGEST_MISMATCH, False)
+    assert row["disarm_reasons"] == reasons
+    assert [s for s, r in by_sym.items() if r["extreme_mover_eligible"]] == []
+
+    # With the current digest on both occurrences the same evidence reads DISARMED.
+    stamped[SCAN_CODE_DIGEST_FIELD] = SCAN_DIGEST
+    by_sym, positive, _rank_one = _twice(scan, first, last)
+    row = by_sym[positive]
+    assert (row["execution_state"], row["extreme_mover_eligible"]) == ("DISARMED", False)
+    assert row["disarm_reasons"] == reasons
+
+
+def test_clean_duplicates_stay_eligible(scan: dict[str, Any]) -> None:
+    # The merge must not over-block: listed twice and clean both times is still tradable.
+    clean = {"disarmed": False, "disarm_reasons": [], SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST}
+    by_sym, positive, _rank_one = _twice(scan, dict(clean), dict(clean))
+    row = by_sym[positive]
+    assert (row["execution_state"], row["extreme_mover_eligible"]) == ("ELIGIBLE", True)
+    assert row["disarm_reasons"] == []
+    assert [s for s, r in by_sym.items() if r["execution_state"] == "ELIGIBLE"] == [positive]
+
+
+def _listed(
+    scan: dict[str, Any], rows: list[tuple[str, dict[str, Any]]]
+) -> tuple[dict[str, dict[str, Any]], str]:
+    """The positive control listed once more per (list, fields), next to its entries row."""
+    movers, positive, _rank_one = _controls(scan)
+    for key, fields in rows:
+        row = {"symbol": positive, SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST, **fields}
+        if key == "entries":
+            row.setdefault("extreme_mover_eligible", True)
+        movers[key].append(row)
+    gate = _display_gate(scan["ranking"], movers, NOW)
+    assert gate["unavailable_reason"] == ""
+    shown = _display_mover_rows(movers, gate)
+    by_sym = {r["symbol"]: r for r in shown}
+    assert len(shown) == len(by_sym) == 38
+    return by_sym, positive
+
+
+def _occurrence_layouts() -> list[Any]:
+    """Where the one occurrence that carries the evidence sits among clean ones."""
+    full, early, entries = MOVER_ROW_KEYS
+    return [
+        pytest.param([(full, False), (early, True)], id="middle_of_three"),
+        pytest.param([(full, False), (early, False), (early, True)], id="third_of_four"),
+        pytest.param([(full, False), (full, True)], id="same_list_later"),
+        pytest.param([(full, True), (full, False)], id="same_list_earlier"),
+        pytest.param([(early, True)], id="early_list_only"),
+        pytest.param([(entries, True)], id="second_entries_row"),
+        pytest.param([(full, False), (entries, False), (entries, True)], id="last_of_four"),
+    ]
+
+
+@pytest.mark.parametrize("layout", _occurrence_layouts())
+@pytest.mark.parametrize(("evidence", "expected_state"), _duplicate_evidence_cases())
+def test_a_veto_survives_from_any_occurrence(
+    scan: dict[str, Any],
+    evidence: dict[str, Any],
+    expected_state: str,
+    layout: list[tuple[str, bool]],
+) -> None:
+    clean = {"disarmed": False, "disarm_reasons": [], SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST}
+    # Clean in every position, the control stays tradable: the layout alone blocks nothing.
+    by_sym, positive = _listed(scan, [(key, clean) for key, _carries in layout])
+    assert by_sym[positive]["execution_state"] == "ELIGIBLE"
+    by_sym, positive = _listed(
+        scan, [(key, evidence if carries else clean) for key, carries in layout]
+    )
+    row = by_sym[positive]
+    assert (row["execution_state"], row["extreme_mover_eligible"]) == (expected_state, False)
+    assert row["disarm_reasons"] == evidence.get("disarm_reasons", [])
+    assert [s for s, r in by_sym.items() if r["extreme_mover_eligible"]] == []
+
+
+def test_reasons_of_all_occurrences_are_kept_in_order(scan: dict[str, Any]) -> None:
+    full, early, entries = MOVER_ROW_KEYS
+    by_sym, positive = _listed(
+        scan,
+        [
+            (full, {"disarm_reasons": ["WIDE_SPREAD_NOISE(41.0bps)"]}),
+            (early, {"disarm_reasons": "ILLIQUID_DOLLAR_VOL($0.6M), WIDE_SPREAD_NOISE(41.0bps)"}),
+            (entries, {"disarm_reasons": [" ROW_ONLY_VETO ", ""]}),
+        ],
+    )
+    row = by_sym[positive]
+    assert (row["execution_state"], row["extreme_mover_eligible"]) == ("DISARMED", False)
+    assert row["disarm_reasons"] == [
+        "WIDE_SPREAD_NOISE(41.0bps)",
+        "ILLIQUID_DOLLAR_VOL($0.6M)",
+        "ROW_ONLY_VETO",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("raw", "reasons"),
+    [
+        (None, []),
+        ([], []),
+        ("", []),
+        (" ", []),
+        (", ", []),
+        ([""], []),
+        ([" ", ""], []),
+        (["HALT_LULD"], ["HALT_LULD"]),
+        ([" HALT_LULD ", "HALT_LULD", "WIDE_SPREAD_NOISE"], ["HALT_LULD", "WIDE_SPREAD_NOISE"]),
+        ("HALT_LULD, WIDE_SPREAD_NOISE", ["HALT_LULD", "WIDE_SPREAD_NOISE"]),
+        ({"code": "HALT_LULD"}, ["{'code': 'HALT_LULD'}"]),
+        (True, ["True"]),
+        (7, ["7"]),
+    ],
+)
+@pytest.mark.parametrize("on_second_occurrence", [False, True], ids=["own_row", "other_row"])
+def test_disarm_reasons_are_read_one_way_whatever_their_shape(
+    scan: dict[str, Any], raw: Any, reasons: list[str], on_second_occurrence: bool
+) -> None:
+    """A blank reason says nothing; any other value that is present is disarm evidence."""
+    full, _early, entries = MOVER_ROW_KEYS
+    if on_second_occurrence:
+        by_sym, positive = _listed(scan, [(full, {"disarm_reasons": raw})])
+    else:
+        by_sym, positive = _listed(scan, [(entries, {"disarm_reasons": raw})])
+    row = by_sym[positive]
+    assert row["disarm_reasons"] == reasons
+    expected = ("DISARMED", False) if reasons else ("ELIGIBLE", True)
+    assert (row["execution_state"], row["extreme_mover_eligible"]) == expected
+
+
+def test_quarantine_is_matched_under_the_canonical_symbol_too(scan: dict[str, Any]) -> None:
+    movers, positive, _rank_one = _controls(scan)
+    ranking = copy.deepcopy(scan["ranking"])
+    # The ranking spells its quarantine differently from the movers rows, and NVDA is
+    # quarantined by its disarmed_candidates record alone, with no reasons.
+    ranking["disarmed_symbols"] = [
+        f" {sym.lower()} " if idx % 2 else sym.lower()
+        for idx, sym in enumerate(ranking["disarmed_symbols"])
+        if sym != "NVDA"
+    ]
+    for cand in ranking["disarmed_candidates"]:
+        if cand["symbol"] == "NVDA":
+            cand["disarm_reasons"] = []
+        cand["symbol"] = f"{cand['symbol'].lower()}\t"
+    movers["grand_market_ranking"] = copy.deepcopy(ranking)
+    gate = _display_gate(ranking, movers, NOW)
+    assert (gate["ranking_status"], gate["unavailable_reason"]) == ("CURRENT", "")
+    assert gate["disarmed"] == {*MOVERS, *QUARANTINE_ONLY}
+    by_sym = {r["symbol"]: r for r in _display_mover_rows(movers, gate)}
+    for sym in MOVERS:
+        row = by_sym[sym]
+        assert (row["execution_state"], row["extreme_mover_eligible"]) == ("DISARMED", False), sym
+    assert by_sym["NVDA"]["disarm_reasons"] == []
+    assert by_sym["CRWD"]["disarm_reasons"]
+    assert [s for s, r in by_sym.items() if r["execution_state"] == "ELIGIBLE"] == [positive]
+    for sym in QUARANTINE_ONLY:
+        row = _display_mover_row({"id": sym.lower(), "extreme_mover_eligible": True}, gate)
+        assert (row["execution_state"], row["extreme_mover_eligible"]) == ("DISARMED", False)
 
 
 def test_real_scan_writes_one_scan_identity_into_both_manifests(
