@@ -13,7 +13,12 @@ against the real scanner, what that display is allowed to conclude from the two 
   scans (another UTC instant or another code digest) are unavailable on both widgets;
 * a mover has one canonical symbol, taken from ``symbol`` and/or ``id`` before anything is
   looked up, and a row without one unambiguous symbol is never shown;
-* a symbol listed more than once keeps the safety evidence of every occurrence;
+* a symbol listed more than once keeps the safety evidence of every occurrence, in any
+  order, an explicit ``extreme_mover_eligible`` of False included;
+* a row, an envelope or an embedded ranking that states a scan time or digest is held to
+  the scan on disk where it enters the display, and a row that is refused for its scan time
+  keeps showing the time it was given;
+* what a row without one symbol says against a symbol closes every symbol it names;
 * the scanner keeps emitting the envelope that the adapter validates strictly.
 
 The ``_display_*`` functions below are the reference form of that rule. They are executed
@@ -47,12 +52,14 @@ STALE = "UNAVAILABLE_STALE"
 INVALID = "UNAVAILABLE_INVALID"
 DIGEST_MISMATCH = "UNAVAILABLE_DIGEST_MISMATCH"
 MOVER_ROW_KEYS = ("full_market_top_movers", "early_stage_ignition_movers", "entries")
+OTHER_SCAN_INSTANT = "OTHER_SCAN_INSTANT"  # internal: a scan time that is another scan's
 HARD_GATE_REASONS = ("PENNY_OR_INVALID_PRICE", "WIDE_SPREAD_NOISE", "ILLIQUID_DOLLAR_VOL")
 
 # The 09:16:22.829719Z scan shape: 12,007 scanned, a 15-row ranking, and 36 distinct movers
 # that are all disarmed although 15 of them still carry a raw extreme_mover_eligible flag.
 GENERATED_AT = "2026-12-03T09:16:22.829719+00:00"
 SPLIT_AT = "2026-12-03T09:15:55+00:00"  # an earlier scan, still inside the freshness window
+OLD_ROW_AT = "2026-12-03T09:15:55Z"  # the same earlier instant as a row would carry it
 NOW = datetime(2026, 12, 3, 9, 16, 58, tzinfo=UTC)
 SCAN_DIGEST = hashlib.sha256(b"item400-0916-generated-fixture").hexdigest()
 OTHER_DIGEST = hashlib.sha256(b"item400-other-release").hexdigest()
@@ -116,6 +123,19 @@ def _mover_symbol(row: Mapping[str, Any]) -> str:
             return ""
         named.add(value.strip().upper())
     return named.pop() if len(named) == 1 else ""
+
+
+def _named_symbols(row: Mapping[str, Any]) -> set[str]:
+    """Every symbol that ``symbol`` and ``id`` of a row name, agreeing or not."""
+    return {
+        value.strip().upper()
+        for value in (row.get("symbol"), row.get("id"))
+        if isinstance(value, str) and value.strip()
+    }
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
 
 
 def _reason_list(raw: Any) -> list[str]:
@@ -258,10 +278,16 @@ def _display_gate(
     # One scan: a movers-side failure takes the ranking widget down too. Its sentinel has
     # three statuses, so a digest mismatch reads as invalid there.
     widget_status = ranking_status or (INVALID if reason == DIGEST_MISMATCH else reason)
+    scan_generated = _text(movers_doc.get("generated_at_utc")) or _text(
+        ranking.get("generated_at_utc")
+    )
     return {
+        "now": now,
         "unavailable_reason": reason,
         "ranking_status": widget_status or "CURRENT",
         "ranking": ranking,
+        "scan_generated_at_utc": scan_generated,
+        "scan_instant": _utc_ts(scan_generated),
         "scan_code_digest": movers_doc.get("scan_code_digest") or ranking.get("scan_code_digest"),
         "disarmed": disarmed,
         "reasons_by_sym": reasons_by_sym,
@@ -303,18 +329,80 @@ def _display_ranking_rows(gate: Mapping[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _scan_time_status(raw: Any, gate: Mapping[str, Any]) -> str:
+    """How a supplied ``generated_at_utc`` relates to the scan on disk ("" is that scan).
+
+    Whatever states a scan time states a strict UTC instant that is the instant of the scan
+    on disk; two spellings of one instant are equal, and whether that scan is still current
+    is the gate's finding. Anything else is not this scan: unreadable or too far ahead is
+    invalid, expired is stale, any other instant is another scan.
+    """
+    generated = _utc_ts(raw)
+    if generated is None:
+        return INVALID
+    if generated == gate["scan_instant"]:
+        return ""
+    age_secs = (gate["now"] - generated).total_seconds()
+    if age_secs < -MAX_RANKING_FUTURE_SKEW_SECS:
+        return INVALID
+    return STALE if age_secs > MAX_RANKING_AGE_SECS else OTHER_SCAN_INSTANT
+
+
+def _row_scan_reason(raw: Mapping[str, Any], gate: Mapping[str, Any], veto: str = "") -> str:
+    """Why a row is not a view of the scan on disk ("" when it is one).
+
+    The row's own ``generated_at_utc`` and ``scan_code_digest`` are checked wherever they are
+    supplied. ``veto`` is a reason the row no longer shows: one found on another occurrence of
+    its symbol, or a symbol closed by a row without one key. The order is: invalid, digest
+    mismatch, stale, then another scan instant (invalid).
+    """
+    time_status = (
+        _scan_time_status(raw["generated_at_utc"], gate) if "generated_at_utc" in raw else ""
+    )
+    stamp = raw.get("scan_code_digest")
+    if INVALID in (veto, time_status):
+        return INVALID
+    if veto == DIGEST_MISMATCH or (stamp is not None and stamp != gate["scan_code_digest"]):
+        return DIGEST_MISMATCH
+    if STALE in (veto, time_status):
+        return STALE
+    return INVALID if time_status else ""
+
+
+def _veto_evidence(row: Mapping[str, Any], gate: Mapping[str, Any]) -> dict[str, Any]:
+    """What a row says against its symbol: the safety evidence that is never a matter of order.
+
+    A ``disarmed`` flag, a disarm reason, a literal ``extreme_mover_eligible`` of False, and a
+    digest or a scan time that is supplied and is not the scan's.
+    """
+    evidence: dict[str, Any] = {}
+    if row.get("disarmed"):
+        evidence["disarmed"] = True
+    if _reason_list(row.get("disarm_reasons")):
+        evidence["disarm_reasons"] = _reason_list(row.get("disarm_reasons"))
+    if row.get("extreme_mover_eligible") is False:
+        evidence["extreme_mover_eligible"] = False
+    if "scan_code_digest" in row and row["scan_code_digest"] != gate["scan_code_digest"]:
+        evidence["scan_code_digest"] = row["scan_code_digest"]
+    if "generated_at_utc" in row and _scan_time_status(row["generated_at_utc"], gate):
+        evidence["generated_at_utc"] = row["generated_at_utc"]
+    return evidence
+
+
 def _display_mover_row(
     raw: Mapping[str, Any],
     gate: Mapping[str, Any],
     runtime: Mapping[str, Mapping[str, str]] | None = None,
     *,
-    digest_veto: bool = False,
+    veto: str = "",
 ) -> dict[str, Any]:
     """The eligibility rule: quarantine and availability first, the label afterwards.
 
     Everything is looked up under the canonical ``_mover_symbol``; a row without one is
-    never eligible. ``digest_veto`` carries a digest disagreement found on another
-    occurrence of the same symbol, which this row's own stamp no longer shows.
+    never eligible. The scan time and digest a row supplies are checked here, where it enters
+    the display; ``veto`` carries a reason that this row's own fields no longer show. The row
+    shows the scan it was checked against, and a scan time of its own that is not that scan's
+    instead.
     """
     sym = _mover_symbol(raw)
     reasons: list[str] = []
@@ -322,12 +410,7 @@ def _display_mover_row(
         if reason not in reasons:
             reasons.append(reason)
     is_disarmed = sym in gate["disarmed"] or bool(raw.get("disarmed")) or bool(reasons)
-    unavailable_reason = str(gate["unavailable_reason"])
-    stamp = raw.get("scan_code_digest")
-    if not unavailable_reason and (
-        digest_veto or (stamp is not None and stamp != gate["scan_code_digest"])
-    ):
-        unavailable_reason = DIGEST_MISMATCH
+    unavailable_reason = str(gate["unavailable_reason"]) or _row_scan_reason(raw, gate, veto)
     effective_eligible = (
         bool(sym)
         and (not is_disarmed)
@@ -349,12 +432,18 @@ def _display_mover_row(
         execution_state = "ELIGIBLE"
     else:
         execution_state = "WATCH"
+    scan_generated = gate["scan_generated_at_utc"]
+    if "generated_at_utc" in raw and _scan_time_status(raw["generated_at_utc"], gate):
+        scan_generated = _text(raw["generated_at_utc"])
+    stamp = raw.get("scan_code_digest")
     return {
         "symbol": sym,
         "execution_state": execution_state,
         "extreme_mover_eligible": effective_eligible,
         "grand_rank": gate["rank_by_sym"].get(sym),
         "disarm_reasons": reasons,
+        "scan_generated_at_utc": scan_generated,
+        "scan_code_digest": stamp if isinstance(stamp, str) and stamp else gate["scan_code_digest"],
     }
 
 
@@ -364,27 +453,38 @@ def _row_list(value: Any) -> list[dict[str, Any]]:
 
 def _merged_movers(
     movers: Mapping[str, Any] | None, gate: Mapping[str, Any]
-) -> dict[str, tuple[dict[str, Any], bool]]:
-    """Every distinct mover of the manifest in display order: (merged row, digest veto).
+) -> dict[str, tuple[dict[str, Any], str]]:
+    """Every distinct mover of the manifest in display order: (merged row, veto).
 
     A symbol can be listed in several of the three lists. Its first occurrence supplies the
     fields over its ``entries`` row (sweep fields win; fields only the entries row has, the
-    raw flag, stay). The safety evidence is not a matter of order: a ``disarmed`` flag,
-    every disarm reason and a digest disagreement survive from whichever occurrence carries
-    them. The veto is set when some occurrence is stamped with something other than the
-    gate's digest: a foreign or malformed stamp, or a null next to a real one. Stamps that
-    are null throughout are left to the row's own check.
+    raw flag, stay). The safety evidence is not a matter of order: a ``disarmed`` flag, every
+    disarm reason, a literal ``extreme_mover_eligible`` of False, a scan time that is not the
+    scan's and a digest disagreement survive from whichever occurrence carries them, and the
+    row keeps the time and the stamp that disagree. The veto is a digest mismatch when some
+    occurrence is stamped with something other than the gate's digest: a foreign or malformed
+    stamp, or a null next to a real one. Stamps that are null throughout are left to the row's
+    own check.
+
+    A row without one ``_mover_symbol`` is not shown under any key, and whatever it claims in
+    favour of a symbol is dropped with it. What it says against one (``_veto_evidence``)
+    cannot be given to either symbol without guessing and is not discarded either: every
+    symbol it names is invalid, and nothing of that row is copied onto them.
     """
     doc: Mapping[str, Any] = movers if movers is not None else {}
     lists = {key: _row_list(doc.get(key)) for key in MOVER_ROW_KEYS}
     entries = {_mover_symbol(row): row for row in lists["entries"]}
     occurrences: dict[str, list[dict[str, Any]]] = {}
+    closed: set[str] = set()
     for key in MOVER_ROW_KEYS:
         for row in lists[key]:
             sym = _mover_symbol(row)
             if sym:
                 occurrences.setdefault(sym, []).append(row)
-    merged: dict[str, tuple[dict[str, Any], bool]] = {}
+            elif _veto_evidence(row, gate):
+                closed |= _named_symbols(row)
+    time_order = ("", OTHER_SCAN_INSTANT, STALE, INVALID)
+    merged: dict[str, tuple[dict[str, Any], str]] = {}
     for sym, occs in occurrences.items():
         reasons: list[str] = []
         for occ in occs:
@@ -398,7 +498,21 @@ def _merged_movers(
             "disarmed": any(bool(occ.get("disarmed")) for occ in occs),
             "disarm_reasons": reasons,
         }
-        merged[sym] = (row, bool(foreign) and any(stamp is not None for stamp in stamps))
+        if any(occ.get("extreme_mover_eligible") is False for occ in occs):
+            row["extreme_mover_eligible"] = False
+        shown = next((stamp for stamp in foreign if isinstance(stamp, str) and stamp), None)
+        if shown is not None:
+            row["scan_code_digest"] = shown
+        worst = ""
+        for occ in occs:
+            if "generated_at_utc" not in occ:
+                continue
+            status = _scan_time_status(occ["generated_at_utc"], gate)
+            if time_order.index(status) > time_order.index(worst):
+                worst = status
+                row["generated_at_utc"] = occ["generated_at_utc"]
+        veto = DIGEST_MISMATCH if foreign and any(stamp is not None for stamp in stamps) else ""
+        merged[sym] = (row, INVALID if sym in closed else veto)
     return merged
 
 
@@ -409,7 +523,7 @@ def _display_mover_rows(
 ) -> list[dict[str, Any]]:
     """Every distinct mover of the manifest, or one sentinel when an unavailable feed is empty."""
     out = [
-        _display_mover_row(row, gate, runtime, digest_veto=veto)
+        _display_mover_row(row, gate, runtime, veto=veto)
         for row, veto in _merged_movers(movers, gate).values()
     ]
     if not out and gate["unavailable_reason"]:
@@ -420,9 +534,46 @@ def _display_mover_rows(
                 "extreme_mover_eligible": False,
                 "grand_rank": None,
                 "disarm_reasons": [],
+                "scan_generated_at_utc": gate["scan_generated_at_utc"],
+                "scan_code_digest": _text(gate["scan_code_digest"]),
             }
         ]
     return out
+
+
+def _received_scan_reason(received: Mapping[str, Any], gate: Mapping[str, Any]) -> str:
+    """Why a movers document or envelope that arrives on another path is not the scan on disk.
+
+    Whatever it states is read when it arrives: its own ``generated_at_utc`` and
+    ``scan_code_digest``, and the ranking it embeds, which must be a valid ranking document
+    that names the same scan. "" means it is a view of the scan the gate read; otherwise none
+    of its rows is shown as eligible.
+    """
+
+    def stated(doc: Mapping[str, Any]) -> str:
+        time_status = (
+            _scan_time_status(doc["generated_at_utc"], gate) if "generated_at_utc" in doc else ""
+        )
+        if time_status == INVALID:
+            return INVALID
+        if "scan_code_digest" in doc:
+            if not is_valid_sha256_hex(doc["scan_code_digest"]):
+                return INVALID
+            if doc["scan_code_digest"] != gate["scan_code_digest"]:
+                return DIGEST_MISMATCH
+        if time_status == STALE:
+            return STALE
+        return INVALID if time_status else ""
+
+    if "schema_version" in received and received["schema_version"] != MOVERS_SCHEMA:
+        return INVALID
+    reason = stated(received)
+    if reason or "grand_market_ranking" not in received:
+        return reason
+    embedded = received["grand_market_ranking"]
+    if not isinstance(embedded, dict) or _ranking_status(embedded, gate["now"]) == INVALID:
+        return INVALID
+    return stated({key: embedded[key] for key in ("generated_at_utc", "scan_code_digest")})
 
 
 # --------------------------------------------------------------------------------------
@@ -1279,6 +1430,399 @@ def test_quarantine_is_matched_under_the_canonical_symbol_too(scan: dict[str, An
         assert (row["execution_state"], row["extreme_mover_eligible"]) == ("DISARMED", False)
 
 
+# --------------------------------------------------------------------------------------
+# Round 3: supplied scan time and digest, explicit False, vetoes on rows without one key
+# --------------------------------------------------------------------------------------
+
+
+def _two_positives(scan: dict[str, Any]) -> tuple[dict[str, Any], str, str, str]:
+    """``_controls`` plus a second clean positive (rank 9).
+
+    A check that closes the first positive shows on the second that it closes nothing else.
+    """
+    movers, positive, rank_one = _controls(scan)
+    second = scan["ranking"]["top_candidates"][8]["symbol"]
+    movers["entries"].append(
+        {"symbol": second, "extreme_mover_eligible": True, SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST}
+    )
+    return movers, positive, second, rank_one
+
+
+def _by_symbol(scan: dict[str, Any], movers: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    gate = _display_gate(scan["ranking"], movers, NOW)
+    assert (gate["ranking_status"], gate["unavailable_reason"]) == ("CURRENT", "")
+    rows = _display_mover_rows(movers, gate)
+    by_sym = {r["symbol"]: r for r in rows}
+    assert len(rows) == len(by_sym)
+    return by_sym
+
+
+def _label(row: dict[str, Any]) -> tuple[str, bool]:
+    return row["execution_state"], row["extreme_mover_eligible"]
+
+
+def test_mover_rows_show_the_scan_they_were_checked_against(scan: dict[str, Any]) -> None:
+    movers, positive, second, _rank_one = _two_positives(scan)
+    by_sym = _by_symbol(scan, movers)
+    assert len(by_sym) == 39
+    for sym, row in by_sym.items():
+        assert row["scan_generated_at_utc"] == GENERATED_AT, sym
+        assert row["scan_code_digest"] == SCAN_DIGEST, sym
+    # A row that is refused for its own stamp shows that stamp, not the scan's.
+    entry = next(r for r in movers["entries"] if r["symbol"] == positive)
+    entry[SCAN_CODE_DIGEST_FIELD] = OTHER_DIGEST
+    by_sym = _by_symbol(scan, movers)
+    assert _label(by_sym[positive]) == (DIGEST_MISMATCH, False)
+    assert by_sym[positive]["scan_code_digest"] == OTHER_DIGEST
+    assert by_sym[positive]["scan_generated_at_utc"] == GENERATED_AT
+    assert _label(by_sym[second]) == ("ELIGIBLE", True)
+    # The sentinel of an empty unavailable feed carries the last readable scan stamp too.
+    gate = _display_gate(scan["ranking"], None, NOW)
+    sentinel = _display_mover_rows(None, gate)
+    assert [(r["symbol"], r["execution_state"]) for r in sentinel] == [("UNAVAILABLE", MISSING)]
+    assert sentinel[0]["scan_generated_at_utc"] == GENERATED_AT
+    assert sentinel[0]["scan_code_digest"] == SCAN_DIGEST
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("2026-12-03T09:16:22.829719+00:00", ""),
+        ("2026-12-03T09:16:22.829719Z", ""),
+        ("2026-12-03T09:16:22.829719+0000", ""),
+        ("2026-12-03T09:16:22.829719-00:00", ""),
+        (OLD_ROW_AT, OTHER_SCAN_INSTANT),
+        ("2026-12-03T09:16:52.829719+00:00", OTHER_SCAN_INSTANT),
+        ("2026-12-03T09:06:57+00:00", STALE),
+        ("2026-12-03T09:18:00+00:00", INVALID),
+        # The same instant written with a local offset, and without one.
+        ("2026-12-03T04:16:22.829719-05:00", INVALID),
+        ("2026-12-03T09:16:22.829719", INVALID),
+        ("yesterday", INVALID),
+        ("", INVALID),
+        (None, INVALID),
+        (7, INVALID),
+    ],
+)
+def test_a_supplied_scan_time_is_the_scan_instant_or_a_reason(
+    scan: dict[str, Any], raw: Any, expected: str
+) -> None:
+    movers, positive, _rank_one = _controls(scan)
+    gate = _display_gate(scan["ranking"], movers, NOW)
+    assert gate["scan_instant"] == datetime.fromisoformat(GENERATED_AT)
+    assert _scan_time_status(raw, gate) == expected
+    # A row arriving from any path: only the scan's own instant leaves it eligible, and it
+    # keeps showing the time it was given whenever that is not the scan's.
+    row = _display_mover_row(
+        {"symbol": positive, "extreme_mover_eligible": True, "generated_at_utc": raw}, gate
+    )
+    if expected == "":
+        assert _label(row) == ("ELIGIBLE", True)
+        assert row["scan_generated_at_utc"] == GENERATED_AT
+    else:
+        assert _label(row) == (STALE if expected == STALE else INVALID, False)
+        assert row["scan_generated_at_utc"] == (raw if isinstance(raw, str) else "")
+    assert row["scan_code_digest"] == SCAN_DIGEST
+
+
+def _old_row_time_layouts() -> list[Any]:
+    """Where an occurrence of the positive control with another scan's row time is listed."""
+    full, early, entries = MOVER_ROW_KEYS
+    old, same = {"generated_at_utc": OLD_ROW_AT}, {"generated_at_utc": GENERATED_AT}
+    return [
+        pytest.param([(entries, old)], id="entries_row"),
+        pytest.param([(full, old)], id="sweep_row"),
+        pytest.param([(early, old)], id="early_list_row"),
+        pytest.param([(full, old), (entries, same)], id="sweep_row_over_matching_entry"),
+        pytest.param([(full, same), (entries, old)], id="entry_under_matching_sweep"),
+        pytest.param([(full, same), (early, old), (entries, same)], id="middle_of_three"),
+    ]
+
+
+@pytest.mark.parametrize("layout", _old_row_time_layouts())
+def test_a_row_time_of_another_scan_fails_closed_and_keeps_its_own_time(
+    scan: dict[str, Any], layout: list[tuple[str, dict[str, Any]]]
+) -> None:
+    movers, positive, second, rank_one = _two_positives(scan)
+    for key, fields in layout:
+        if key == "entries":
+            next(r for r in movers[key] if r["symbol"] == positive).update(fields)
+        else:
+            movers[key].append({"symbol": positive, SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST, **fields})
+    # Both manifests still name the 09:16:22.829719Z scan and the row carries its digest.
+    by_sym = _by_symbol(scan, movers)
+    assert len(by_sym) == 39
+    row = by_sym[positive]
+    assert _label(row) == (INVALID, False)
+    # The time the row was given, not the time of the scan it was refused for.
+    assert row["scan_generated_at_utc"] == OLD_ROW_AT
+    assert row["scan_code_digest"] == SCAN_DIGEST
+    assert row["grand_rank"] == 8
+    for sym, other in by_sym.items():
+        if sym != positive:
+            assert other["scan_generated_at_utc"] == GENERATED_AT, sym
+    assert _label(by_sym[second]) == ("ELIGIBLE", True)
+    assert _label(by_sym[rank_one]) == ("WATCH", False)
+    assert [s for s, r in by_sym.items() if r["extreme_mover_eligible"]] == [second]
+
+
+@pytest.mark.parametrize(
+    ("row_time", "state", "shown"),
+    [
+        ("2026-12-03T09:06:00+00:00", STALE, "2026-12-03T09:06:00+00:00"),
+        ("2026-12-03T09:18:30Z", INVALID, "2026-12-03T09:18:30Z"),
+        ("2026-12-03 09:16", INVALID, "2026-12-03 09:16"),
+        (None, INVALID, ""),
+        (1796289382, INVALID, ""),
+    ],
+)
+def test_a_stale_or_unreadable_row_time_keeps_its_own_reason_and_text(
+    scan: dict[str, Any], row_time: Any, state: str, shown: str
+) -> None:
+    movers, positive, second, _rank_one = _two_positives(scan)
+    next(r for r in movers["entries"] if r["symbol"] == positive)["generated_at_utc"] = row_time
+    by_sym = _by_symbol(scan, movers)
+    assert _label(by_sym[positive]) == (state, False)
+    assert by_sym[positive]["scan_generated_at_utc"] == shown
+    assert _label(by_sym[second]) == ("ELIGIBLE", True)
+    # A digest disagreement on another occurrence outranks stale and nothing else.
+    movers["full_market_top_movers"].append(
+        {"symbol": positive, SCAN_CODE_DIGEST_FIELD: OTHER_DIGEST}
+    )
+    row = _by_symbol(scan, movers)[positive]
+    assert _label(row) == (DIGEST_MISMATCH if state == STALE else state, False)
+    assert (row["scan_generated_at_utc"], row["scan_code_digest"]) == (shown, OTHER_DIGEST)
+
+
+@pytest.mark.parametrize("offset", ["+00:00", "Z", "+0000", "-00:00"])
+def test_one_instant_in_any_utc_spelling_is_the_scan(scan: dict[str, Any], offset: str) -> None:
+    stamp = GENERATED_AT.replace("+00:00", offset)
+    assert _utc_ts(stamp) == _utc_ts(GENERATED_AT)
+    movers, positive, second, _rank_one = _two_positives(scan)
+    # Every occurrence of the positive control names the scan instant in this spelling.
+    next(r for r in movers["entries"] if r["symbol"] == positive)["generated_at_utc"] = stamp
+    movers["full_market_top_movers"].append(
+        {"symbol": positive, SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST, "generated_at_utc": stamp}
+    )
+    by_sym = _by_symbol(scan, movers)
+    for sym in (positive, second):
+        assert _label(by_sym[sym]) == ("ELIGIBLE", True)
+        # The provenance shown is the scan's: its stamp as the manifest wrote it.
+        assert by_sym[sym]["scan_generated_at_utc"] == GENERATED_AT
+        assert by_sym[sym]["scan_code_digest"] == SCAN_DIGEST
+    # The envelopes spelled the same way are the same scan, and the rows then show that text.
+    respelled = copy.deepcopy(movers)
+    respelled["generated_at_utc"] = stamp
+    respelled["grand_market_ranking"]["generated_at_utc"] = stamp
+    by_sym = _by_symbol(scan, respelled)
+    assert _label(by_sym[positive]) == ("ELIGIBLE", True)
+    assert by_sym[positive]["scan_generated_at_utc"] == stamp
+    # Received on another path, in the same spelling, it is a view of the scan on disk.
+    gate = _display_gate(scan["ranking"], movers, NOW)
+    assert _received_scan_reason(respelled, gate) == ""
+    assert _received_scan_reason({"generated_at_utc": stamp, "rows": []}, gate) == ""
+
+
+@pytest.mark.parametrize(
+    ("entry_flag", "sweep_flag"),
+    [(False, True), (True, False)],
+    ids=["entries_false_sweep_true", "entries_true_sweep_false"],
+)
+def test_an_explicit_false_wins_in_either_order(
+    scan: dict[str, Any], entry_flag: bool, sweep_flag: bool
+) -> None:
+    movers, positive, second, _rank_one = _two_positives(scan)
+    next(r for r in movers["entries"] if r["symbol"] == positive)["extreme_mover_eligible"] = (
+        entry_flag
+    )
+    sweep = {"symbol": positive, SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST}
+    movers["full_market_top_movers"].append({**sweep, "extreme_mover_eligible": sweep_flag})
+    by_sym = _by_symbol(scan, movers)
+    assert _label(by_sym[positive]) == ("WATCH", False)
+    assert by_sym[positive]["grand_rank"] == 8
+    assert _label(by_sym[second]) == ("ELIGIBLE", True)
+    assert [s for s, r in by_sym.items() if r["extreme_mover_eligible"]] == [second]
+    # Only a literal False is an explicit negative. As the scanner writes its sweep rows,
+    # the flag is absent there, and that is not a statement.
+    for other in ("absent", None, 0, "", "false"):
+        movers, positive, second, _rank_one = _two_positives(scan)
+        extra = {} if other == "absent" else {"extreme_mover_eligible": other}
+        movers["full_market_top_movers"].append({**sweep, **extra})
+        merged, _veto = _merged_movers(movers, _display_gate(scan["ranking"], movers, NOW))[
+            positive
+        ]
+        assert merged.get("extreme_mover_eligible") is not False, other
+
+
+REJECTED_IDENTITIES = [
+    pytest.param({"id": "NVDA"}, ("NVDA",), id="contradictory"),
+    pytest.param({"id": ""}, (), id="blank_id"),
+    pytest.param({"id": "   "}, (), id="whitespace_id"),
+    pytest.param({"id": None}, (), id="null_id"),
+    pytest.param({"id": 7}, (), id="non_text_id"),
+]
+ROW_EVIDENCE = [
+    pytest.param({"disarmed": True}, id="disarm_flag"),
+    pytest.param({"disarm_reasons": ["REJECTED_ROW_VETO"]}, id="named_reason"),
+    pytest.param({SCAN_CODE_DIGEST_FIELD: OTHER_DIGEST}, id="foreign_digest"),
+    pytest.param({"extreme_mover_eligible": False}, id="explicit_false"),
+    pytest.param({"generated_at_utc": OLD_ROW_AT}, id="other_scan_time"),
+]
+
+
+@pytest.mark.parametrize("evidence", ROW_EVIDENCE)
+@pytest.mark.parametrize(("identity", "also_named"), REJECTED_IDENTITIES)
+def test_a_veto_on_a_row_without_one_symbol_closes_every_symbol_it_names(
+    scan: dict[str, Any],
+    identity: dict[str, Any],
+    also_named: tuple[str, ...],
+    evidence: dict[str, Any],
+) -> None:
+    movers, positive, second, rank_one = _two_positives(scan)
+    clean = _by_symbol(scan, movers)
+    assert _label(clean[positive]) == ("ELIGIBLE", True)
+    rejected = {
+        "symbol": positive,
+        "extreme_mover_eligible": True,
+        SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST,
+        **identity,
+        **evidence,
+    }
+    assert _mover_symbol(rejected) == ""
+    named = (positive, *also_named)
+    for key in MOVER_ROW_KEYS:
+        listed = copy.deepcopy(movers)
+        listed[key].insert(0, rejected)
+        by_sym = _by_symbol(scan, listed)
+        # No row under a guessed or new key, and every named symbol is closed.
+        assert list(by_sym) == list(clean), key
+        for sym in named:
+            assert _label(by_sym[sym]) == (INVALID, False), (key, sym)
+            # Nothing of the rejected row is copied onto the symbols it names.
+            for field in (
+                "grand_rank",
+                "disarm_reasons",
+                "scan_generated_at_utc",
+                "scan_code_digest",
+            ):
+                assert by_sym[sym][field] == clean[sym][field], (key, sym, field)
+        for sym in by_sym.keys() - set(named):
+            assert by_sym[sym] == clean[sym], (key, sym)
+        assert _label(by_sym[second]) == ("ELIGIBLE", True)
+        assert _label(by_sym[rank_one]) == ("WATCH", False)
+        assert [s for s, r in by_sym.items() if r["extreme_mover_eligible"]] == [second]
+
+
+@pytest.mark.parametrize(("identity", "also_named"), REJECTED_IDENTITIES)
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {},
+        {"disarmed": False, "disarm_reasons": []},
+        {"disarm_reasons": ["", "  "], "generated_at_utc": GENERATED_AT},
+    ],
+    ids=["bare", "explicitly_clean", "blank_reasons_and_the_scan_time"],
+)
+def test_a_row_without_one_symbol_and_without_a_veto_changes_nothing(
+    scan: dict[str, Any],
+    identity: dict[str, Any],
+    also_named: tuple[str, ...],
+    claims: dict[str, Any],
+) -> None:
+    """Negative control: what such a row claims in favour of a symbol is just dropped."""
+    movers, positive, _second, _rank_one = _two_positives(scan)
+    clean = _by_symbol(scan, movers)
+    rejected = {
+        "symbol": positive,
+        "extreme_mover_eligible": True,
+        SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST,
+        **identity,
+        **claims,
+    }
+    assert _mover_symbol(rejected) == ""
+    assert _veto_evidence(rejected, _display_gate(scan["ranking"], movers, NOW)) == {}
+    for key in MOVER_ROW_KEYS:
+        listed = copy.deepcopy(movers)
+        listed[key].insert(0, rejected)
+        assert _by_symbol(scan, listed) == clean, (key, also_named)
+
+
+def _received_conflicts() -> list[Any]:
+    """(defect of a received movers document, why it is not the scan on disk)."""
+
+    def embedded(mutate: Callable[[dict[str, Any]], Any]) -> Callable[[dict[str, Any]], Any]:
+        return lambda doc: mutate(doc["grand_market_ranking"])
+
+    def wrapped(doc: dict[str, Any]) -> None:
+        doc["grand_market_ranking"] = [doc["grand_market_ranking"]]
+
+    stale_at = "2026-12-03T09:06:00+00:00"
+    return [
+        pytest.param(
+            embedded(lambda d: d.update(generated_at_utc=OLD_ROW_AT)),
+            INVALID,
+            id="embedded_instant",
+        ),
+        pytest.param(
+            embedded(lambda d: d.update({SCAN_CODE_DIGEST_FIELD: OTHER_DIGEST})),
+            INVALID,
+            id="embedded_digest_on_the_envelope",
+        ),
+        pytest.param(
+            embedded(lambda d: _restamp(d, OTHER_DIGEST)),
+            DIGEST_MISMATCH,
+            id="embedded_digest_throughout",
+        ),
+        pytest.param(
+            embedded(lambda d: d.update(generated_at_utc=stale_at)), STALE, id="embedded_expired"
+        ),
+        pytest.param(
+            embedded(lambda d: d.update(risk_kernel_sha256="0" * 64)),
+            INVALID,
+            id="embedded_bad_risk_hash",
+        ),
+        pytest.param(
+            embedded(lambda d: d.pop("disarmed_symbols")), INVALID, id="embedded_incomplete"
+        ),
+        pytest.param(wrapped, INVALID, id="embedded_not_a_mapping"),
+        pytest.param(lambda d: d.update(generated_at_utc=SPLIT_AT), INVALID, id="outer_instant"),
+        pytest.param(
+            lambda d: d.update({SCAN_CODE_DIGEST_FIELD: OTHER_DIGEST}),
+            DIGEST_MISMATCH,
+            id="outer_digest",
+        ),
+        pytest.param(
+            lambda d: d.update({SCAN_CODE_DIGEST_FIELD: "bad"}), INVALID, id="outer_bad_digest"
+        ),
+        pytest.param(lambda d: d.update(generated_at_utc=stale_at), STALE, id="outer_expired"),
+        pytest.param(
+            lambda d: d.update(schema_version="tier0.other.v1"), INVALID, id="outer_schema"
+        ),
+    ]
+
+
+@pytest.mark.parametrize(("conflict", "reason"), _received_conflicts())
+def test_a_received_movers_document_is_held_to_the_scan_on_disk(
+    scan: dict[str, Any], conflict: Callable[[dict[str, Any]], Any], reason: str
+) -> None:
+    movers, positive, second, _rank_one = _two_positives(scan)
+    gate = _display_gate(scan["ranking"], movers, NOW)
+    assert gate["unavailable_reason"] == ""
+    # The same document, received again, is a view of the scan on disk.
+    assert _received_scan_reason(copy.deepcopy(movers), gate) == ""
+    received = copy.deepcopy(movers)
+    conflict(received)
+    assert _received_scan_reason(received, gate) == reason
+    # None of its rows is shown as eligible, the positive controls included.
+    rows = _display_mover_rows(received, {**gate, "unavailable_reason": reason})
+    assert {r["execution_state"] for r in rows} == {reason}
+    assert not any(r["extreme_mover_eligible"] for r in rows)
+    assert {positive, second} <= {r["symbol"] for r in rows}
+    # The scan on disk itself is unaffected by what was received.
+    by_sym = _by_symbol(scan, movers)
+    assert [s for s, r in by_sym.items() if r["extreme_mover_eligible"]] == [positive, second]
+
+
 def test_real_scan_writes_one_scan_identity_into_both_manifests(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1390,6 +1934,9 @@ def test_real_scan_writes_one_scan_identity_into_both_manifests(
     rows = [r for key in MOVER_ROW_KEYS for r in movers[key]]
     assert rows
     assert all(r[SCAN_CODE_DIGEST_FIELD] == movers[SCAN_CODE_DIGEST_FIELD] for r in rows)
+    # The scan time is stated once, on the envelope: a mover row carries none of its own,
+    # so the row-level check of a supplied scan time never applies to a row the scanner wrote.
+    assert not any("generated_at_utc" in r for r in rows)
     assert all("extreme_mover_eligible" in r for r in movers["entries"])
     for key in ("paper_only", "live_execution_enabled", "risk_kernel_sha256"):
         assert key not in movers
