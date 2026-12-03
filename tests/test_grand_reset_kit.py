@@ -8424,3 +8424,475 @@ def test_r5_p1_control_explicit_provider_failure_telemetry_still_switches(
     assert dec_no_alt["recommended_target"] is None
     assert dec_no_alt["switched"] is False
     assert _read_recorded_cli_calls(calls_no_alt) == [["account", "list", "--json"]]
+
+
+_S379_NOW_MS = _FIXED_DEC_2026_NOW_MS
+_S379_HOUR_MS = 3_600_000
+_S379_DAY_MS = 86_400_000
+_S379_CAPTURED_AT_MS = _S379_NOW_MS - 72 * _S379_HOUR_MS
+_S379_FRESH_MS = _S379_NOW_MS - 1_000
+_S379_LIST_CALL = ["account", "list", "--json"]
+_S379_SELECT_CALL = ["account", "select", "--agent", "codex", "--account", "second", "--json"]
+_S379_SWITCH = (True, True, "watermark_threshold", "second")
+_S379_HOLD = (True, False, None, None)
+
+_S379_UNDATED_WEEKLY_84: dict[str, Any] = {
+    "usedPercent": 84,
+    "resetsAt": _S379_NOW_MS + _S379_DAY_MS,
+}
+_S379_OLD_SESSION_RESET_ELAPSED: dict[str, Any] = {
+    "usedPercent": 4,
+    "resetsAt": _S379_CAPTURED_AT_MS + _S379_HOUR_MS,
+    "updatedAt": _S379_CAPTURED_AT_MS,
+}
+_S379_OLD_SESSION_RESET_AHEAD: dict[str, Any] = {
+    "usedPercent": 4,
+    "resetsAt": _S379_NOW_MS + _S379_HOUR_MS,
+    "updatedAt": _S379_CAPTURED_AT_MS,
+}
+_S379_RATE_LIMITED: dict[str, Any] = {
+    "status": "error",
+    "usageMetadata": {"failureKind": "rate-limited"},
+}
+
+
+def _s379_partial_quota_payload(
+    *,
+    weekly: dict[str, Any],
+    session: dict[str, Any],
+    active_extra: dict[str, Any] | None = None,
+    account_extra: dict[str, Any] | None = None,
+    rate_root_extra: dict[str, Any] | None = None,
+    alt_resets_at_ms: int = _S379_NOW_MS + 10 * _S379_DAY_MS,
+    with_alternate: bool = True,
+) -> dict[str, Any]:
+    """Codex list payload: partial active telemetry plus a freshly observed healthy alternate."""
+    payload = _r5_codex_reset_boundary_payload(
+        _S379_NOW_MS,
+        active_rl={
+            "status": "ok",
+            "weekly": dict(weekly),
+            "session": dict(session),
+            **(active_extra or {}),
+        },
+        alt_rl={
+            "status": "ok",
+            "updatedAt": _S379_FRESH_MS,
+            "weekly": {"usedPercent": 10, "resetsAt": alt_resets_at_ms},
+        },
+    )
+    result = payload["result"]
+    result["codex"]["accounts"][0].update(account_extra or {})
+    result["rateLimits"].update(rate_root_extra or {})
+    if not with_alternate:
+        result["codex"]["accounts"].pop()
+        result["rateLimits"]["inactiveCodexAccounts"].clear()
+    return payload
+
+
+def _s379_observe_all_paths(
+    failover: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    payload: dict[str, Any],
+    strategy: str,
+) -> tuple[
+    list[tuple[str, dict[str, Any], list[list[str]]]],
+    dict[str, tuple[str, list[list[str]]]],
+]:
+    """Drive the evaluator, run_failover_check and CLI main (dry-run and apply) at a fixed clock.
+
+    Returns ``(path, codex decision, recorded native argv calls)`` per JSON path, and the human
+    CLI output with its recorded calls per mode. Every native call goes to the synthetic adapter.
+    """
+    now_ms = _S379_NOW_MS
+    monkeypatch.setattr(failover.time, "time", lambda: now_ms / 1000.0)
+    observed: list[tuple[str, dict[str, Any], list[list[str]]]] = [
+        (
+            "evaluate",
+            failover.evaluate_agent_failover(payload, "codex", strategy=strategy, now_ms=now_ms),
+            [],
+        )
+    ]
+    human: dict[str, tuple[str, list[list[str]]]] = {}
+    for apply in (False, True):
+        mode = "apply" if apply else "dry_run"
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_s379_check_{mode}.py"
+        )
+        report = failover.run_failover_check(
+            agents=["codex"],
+            apply=apply,
+            manifest_path=tmp_path / f"s379_check_{mode}.json",
+            probe_gateway=False,
+            strategy=strategy,
+            now_ms=now_ms,
+        )
+        observed.append(
+            (f"check_{mode}", report["agents"]["codex"], _read_recorded_cli_calls(calls_log))
+        )
+
+        argv = ["--agent", "codex", "--no-gateway", "--strategy", strategy]
+        argv += ["--manifest", str(tmp_path / f"s379_main_{mode}.json")]
+        if apply:
+            argv.append("--apply")
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_s379_main_{mode}.py"
+        )
+        capsys.readouterr()
+        assert failover.main([*argv, "--json"]) == 0
+        json_run = capsys.readouterr()
+        assert json_run.err == ""
+        doc = json.loads(json_run.out)
+        assert doc["evaluated_at_ms"] == now_ms
+        assert doc["apply_requested"] is apply
+        observed.append(
+            (f"main_{mode}", doc["agents"]["codex"], _read_recorded_cli_calls(calls_log))
+        )
+
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_s379_human_{mode}.py"
+        )
+        assert failover.main(argv) == 0
+        human_run = capsys.readouterr()
+        assert human_run.err == ""
+        human[mode] = (human_run.out, _read_recorded_cli_calls(calls_log))
+    return observed, human
+
+
+def _s379_assert_all_paths(
+    observed: list[tuple[str, dict[str, Any], list[list[str]]]],
+    human: dict[str, tuple[str, list[list[str]]]],
+    *,
+    expect: tuple[bool, bool, str | None, str | None],
+) -> None:
+    """Every path agrees on the decision; only an applied positive decision selects, once."""
+    needs_refresh, needs_switch, switch_reason, target = expect
+    list_only = [_S379_LIST_CALL]
+    list_then_select = [_S379_LIST_CALL, _S379_SELECT_CALL]
+    for path, dec, calls in observed:
+        assert dec["needs_refresh"] is needs_refresh, path
+        assert dec["needs_switch"] is needs_switch, path
+        assert dec["switch_reason"] == switch_reason, path
+        assert dec["recommended_target"] == target, path
+        expect_select = path.endswith("apply") and target is not None
+        assert dec["switched"] is expect_select, path
+        assert dec["switch_result"] == (
+            {"target_account_id": "second", "ok": True} if expect_select else None
+        ), path
+        if path == "evaluate":
+            assert calls == [], path
+        else:
+            assert calls == (list_then_select if expect_select else list_only), path
+
+    reason_suffix = f" reason={switch_reason}" if switch_reason else ""
+    dry_out, dry_calls = human["dry_run"]
+    apply_out, apply_calls = human["apply"]
+    assert dry_calls == list_only
+    assert "SWITCHED->" not in dry_out
+    if target is None:
+        assert apply_calls == list_only
+        for out in (dry_out, apply_out):
+            assert f"action=KEEP{reason_suffix}" in out
+            assert "SWITCHED->" not in out
+            assert "RECOMMEND->" not in out
+    else:
+        assert apply_calls == list_then_select
+        assert f"action=RECOMMEND->{target}{reason_suffix}" in dry_out
+        assert f"action=SWITCHED->{target}{reason_suffix}" in apply_out
+
+
+@pytest.mark.parametrize(
+    ("strategy", "alt_resets_at_ms"),
+    [
+        pytest.param("pre-reset-drain", _S379_NOW_MS + _S379_HOUR_MS, id="drain_sooner_alt"),
+        pytest.param("lowest-usage", _S379_NOW_MS + 10 * _S379_DAY_MS, id="lowest_usage"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("shape", "expect_reset_window_expired"),
+    [
+        pytest.param(
+            {"weekly": _S379_UNDATED_WEEKLY_84, "session": _S379_OLD_SESSION_RESET_ELAPSED},
+            True,
+            id="session_reset_elapsed",
+        ),
+        pytest.param(
+            {"weekly": _S379_UNDATED_WEEKLY_84, "session": _S379_OLD_SESSION_RESET_AHEAD},
+            False,
+            id="both_resets_ahead",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": {
+                    "monthly": {
+                        "usedPercent": 10,
+                        "resetsAt": _S379_NOW_MS + 20 * _S379_DAY_MS,
+                        "updatedAt": _S379_FRESH_MS,
+                    }
+                },
+            },
+            False,
+            id="fresh_sibling_bucket_timestamp",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "account_extra": {"updatedAt": _S379_FRESH_MS},
+            },
+            False,
+            id="fresh_account_metadata_timestamp",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "rate_root_extra": {"updatedAt": _S379_FRESH_MS},
+            },
+            False,
+            id="fresh_root_metadata_timestamp",
+        ),
+        pytest.param(
+            {
+                "weekly": {
+                    "usedPercent": 4,
+                    "resetsAt": _S379_NOW_MS + _S379_DAY_MS,
+                    "updatedAt": _S379_CAPTURED_AT_MS,
+                },
+                "session": {"usedPercent": 84, "resetsAt": _S379_NOW_MS + _S379_HOUR_MS},
+            },
+            False,
+            id="mirrored_undated_high_session",
+        ),
+    ],
+)
+def test_r6_p1_sentinel_379_known_old_snapshot_undated_high_bucket_holds_for_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    shape: dict[str, Any],
+    expect_reset_window_expired: bool,
+    strategy: str,
+    alt_resets_at_ms: int,
+) -> None:
+    """Sentinel 379 e4544: a 72h-old snapshot cannot promote an undated 84% bucket to a select.
+
+    The only observation time is on a sibling bucket and is three times the 24h maximum age, so
+    the high bucket needs a refresh. A fresh sibling-bucket timestamp, or fresh account/root
+    metadata, does not date the high bucket either.
+    """
+    from scripts import orca_account_failover as failover
+
+    assert failover.DEFAULT_MAX_SNAPSHOT_AGE_S == 86_400.0
+    payload = _s379_partial_quota_payload(**shape, alt_resets_at_ms=alt_resets_at_ms)
+    observed, human = _s379_observe_all_paths(
+        failover, tmp_path, monkeypatch, capsys, payload=payload, strategy=strategy
+    )
+    _s379_assert_all_paths(observed, human, expect=_S379_HOLD)
+    for path, dec, _calls in observed:
+        active_cand = next(c for c in dec["candidates"] if c["account_id"] == "first")
+        alt_cand = next(c for c in dec["candidates"] if c["account_id"] == "second")
+        assert active_cand["snapshot_stale"] is True, path
+        assert active_cand["needs_refresh"] is True, path
+        assert active_cand["needs_switch"] is False, path
+        assert active_cand["healthy"] is False, path
+        assert "snapshot_expired" in active_cand["telemetry_issues"], path
+        assert active_cand["reset_window_expired"] is expect_reset_window_expired, path
+        assert (
+            "expired_reset_window" in active_cand["telemetry_issues"]
+        ) is expect_reset_window_expired, path
+        assert alt_cand["healthy"] is True, path
+        assert alt_cand["needs_refresh"] is False, path
+        assert dec["healthy_alternates_count"] == 1, path
+        assert dec["pinned_worker_warning"]["may_have_pinned_workers"] is False, path
+
+
+@pytest.mark.parametrize(
+    ("shape", "expect"),
+    [
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_ELAPSED,
+                "active_extra": {"updatedAt": _S379_CAPTURED_AT_MS},
+            },
+            _S379_HOLD,
+            id="stale_shared_timestamp_session_reset_elapsed",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": {"updatedAt": _S379_CAPTURED_AT_MS},
+            },
+            _S379_HOLD,
+            id="stale_shared_timestamp_both_resets_ahead",
+        ),
+        pytest.param(
+            {
+                "weekly": {**_S379_UNDATED_WEEKLY_84, "updatedAt": _S379_FRESH_MS},
+                "session": _S379_OLD_SESSION_RESET_ELAPSED,
+            },
+            _S379_SWITCH,
+            id="fresh_weekly_timestamp_session_reset_elapsed",
+        ),
+        pytest.param(
+            {
+                "weekly": {**_S379_UNDATED_WEEKLY_84, "updatedAt": _S379_FRESH_MS},
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+            },
+            _S379_SWITCH,
+            id="fresh_weekly_timestamp_both_resets_ahead",
+        ),
+        pytest.param(
+            {
+                "weekly": {
+                    **_S379_UNDATED_WEEKLY_84,
+                    "usedPercent": 82.0,
+                    "updatedAt": _S379_FRESH_MS,
+                },
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+            },
+            _S379_SWITCH,
+            id="fresh_weekly_timestamp_at_82",
+        ),
+        pytest.param(
+            {
+                "weekly": {
+                    **_S379_UNDATED_WEEKLY_84,
+                    "usedPercent": 81.9,
+                    "updatedAt": _S379_FRESH_MS,
+                },
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+            },
+            _S379_HOLD,
+            id="fresh_weekly_timestamp_below_82",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_ELAPSED,
+                "active_extra": {"updatedAt": _S379_FRESH_MS},
+            },
+            _S379_SWITCH,
+            id="fresh_shared_timestamp_session_reset_elapsed",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": {"updatedAt": _S379_FRESH_MS},
+            },
+            _S379_SWITCH,
+            id="fresh_shared_timestamp_both_resets_ahead",
+        ),
+        pytest.param(
+            {
+                "weekly": {**_S379_UNDATED_WEEKLY_84, "usedPercent": 82.0},
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": {"updatedAt": _S379_FRESH_MS},
+            },
+            _S379_SWITCH,
+            id="fresh_shared_timestamp_at_82",
+        ),
+        pytest.param(
+            {
+                "weekly": {**_S379_UNDATED_WEEKLY_84, "usedPercent": 81.9},
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": {"updatedAt": _S379_FRESH_MS},
+            },
+            _S379_HOLD,
+            id="fresh_shared_timestamp_below_82",
+        ),
+        pytest.param(
+            {
+                "weekly": {
+                    "usedPercent": 4,
+                    "resetsAt": _S379_NOW_MS + _S379_DAY_MS,
+                    "updatedAt": _S379_CAPTURED_AT_MS,
+                },
+                "session": {
+                    "usedPercent": 84,
+                    "resetsAt": _S379_NOW_MS + _S379_HOUR_MS,
+                    "updatedAt": _S379_FRESH_MS,
+                },
+            },
+            _S379_SWITCH,
+            id="mirrored_fresh_dated_high_session",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": {
+                    "usedPercent": 4,
+                    "resetsAt": _S379_NOW_MS + _S379_HOUR_MS,
+                    "updatedAt": _S379_FRESH_MS,
+                },
+            },
+            (False, True, "watermark_threshold", "second"),
+            id="no_old_timestamp_fresh_sibling_only",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": {"usedPercent": 4, "resetsAt": _S379_NOW_MS + _S379_HOUR_MS},
+            },
+            (False, True, "watermark_threshold", "second"),
+            id="no_timestamp_anywhere",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": _S379_RATE_LIMITED,
+            },
+            (True, True, "rate_limited", "second"),
+            id="native_failure_with_alternate",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": {**_S379_RATE_LIMITED, "updatedAt": _S379_FRESH_MS},
+            },
+            (True, True, "rate_limited", "second"),
+            id="native_failure_fresh_shared_timestamp_with_alternate",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": _S379_RATE_LIMITED,
+                "with_alternate": False,
+            },
+            (True, True, "rate_limited", None),
+            id="native_failure_without_alternate",
+        ),
+    ],
+)
+def test_r6_p1_sentinel_379_controls_dated_buckets_and_native_failures_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    shape: dict[str, Any],
+    expect: tuple[bool, bool, str | None, str | None],
+) -> None:
+    """Controls around the Sentinel 379 hold: every row keeps the frozen-head decision.
+
+    A stale shared timestamp holds. A fresh timestamp on the high bucket, or a fresh shared
+    usage timestamp covering it, still permits the threshold switch at and above 82%. With no
+    old timestamp anywhere an undated bucket is still read as current. An explicit native
+    failure switches when an alternate exists and never selects without one.
+    """
+    from scripts import orca_account_failover as failover
+
+    payload = _s379_partial_quota_payload(**shape)
+    observed, human = _s379_observe_all_paths(
+        failover, tmp_path, monkeypatch, capsys, payload=payload, strategy="pre-reset-drain"
+    )
+    _s379_assert_all_paths(observed, human, expect=expect)

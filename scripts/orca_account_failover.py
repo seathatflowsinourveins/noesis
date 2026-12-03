@@ -838,6 +838,11 @@ def _evaluate_bucket_watermarks(
     watermark signal is withheld once its declared quota window has ended (``resetsAt <= now_ms``)
     or its own/inherited observation timestamp is stale, while independently fresh current-period
     buckets still trigger ``over_threshold``.
+
+    A bucket is dated by its own timestamp, else a shared usage timestamp (``rateLimits``,
+    ``usageMetadata``, wrapper), else account/root metadata. Once the snapshot is already known
+    stale, a bucket with no own or shared usage timestamp is withheld: a sibling bucket's own
+    timestamp and account/root metadata do not say when that bucket's percentage was read.
     """
     max_age_ms = round(max_snapshot_age_s * 1000.0)
     shared_usage_sources: list[dict[str, Any]] = [rl, usage_meta]
@@ -881,6 +886,10 @@ def _evaluate_bucket_watermarks(
             bucket_stale = (now_ms - min(bucket_own_ts)) > max_age_ms
         elif shared_usage_ts:
             bucket_stale = (now_ms - min(shared_usage_ts)) > max_age_ms
+        elif snapshot_staleness_reason is not None:
+            # Known-old snapshot and no usage timestamp applies to this bucket: its percentage
+            # cannot be shown current, so it needs a refresh before it can trigger a switch.
+            bucket_stale = True
         elif meta_ts:
             bucket_stale = (now_ms - min(meta_ts)) > max_age_ms
         else:
