@@ -6194,20 +6194,35 @@ class AlpacaPaperLane:
                 ep_after = _LIVE_COVERAGE_EPOCHS.get(acct_uid)
                 ep_ver_after = ep_after.epoch_version if ep_after is not None else 0
                 lane_ver_after = self._coverage_epoch_version
-                if ep_ver_after != ep_ver_before or lane_ver_after != lane_ver_before:
-                    return "COVERAGE_STATE_CHANGED_DURING_VERIFY"
-                if self._coverage_invalidated or (ep_after is not None and ep_after.invalidated):
-                    return "COVERAGE_AUDIT_INVALIDATED"
-                if self._coverage_current_count not in (None, 0) or (
-                    ep_after is not None and ep_after.current_count not in (None, 0)
+                if (
+                    ep_ver_after != ep_ver_before
+                    or lane_ver_after != lane_ver_before
+                    or (ep_after is not None and ep_after.current_generation != ep_cur_gen)
                 ):
-                    return "COVERAGE_EVIDENCE_SUPERSEDED_BY_GAP"
+                    return "COVERAGE_STATE_CHANGED_DURING_VERIFY"
+                if (
+                    self._coverage_invalidated
+                    and (
+                        self._coverage_invalidated_at_utc is None
+                        or ev_dt is None
+                        or ev_dt <= self._coverage_invalidated_at_utc
+                    )
+                ) or (
+                    ep_after is not None
+                    and ep_after.invalidated
+                    and (
+                        ep_after.invalidated_at_utc is None
+                        or ev_dt is None
+                        or ev_dt <= ep_after.invalidated_at_utc
+                    )
+                ):
+                    return "COVERAGE_AUDIT_INVALIDATED"
                 if (
                     ep_after is not None
-                    and ep_after.current_generation is not None
-                    and ep_after.current_generation != ev_gen
+                    and ep_after.current_count not in (None, 0)
+                    and ep_after.current_count != ep_cur_cnt
                 ):
-                    return "COVERAGE_STATE_CHANGED_DURING_VERIFY"
+                    return "COVERAGE_EVIDENCE_SUPERSEDED_BY_GAP"
                 post_superseded = set(self._coverage_superseded_generations) | (
                     set(ep_after.superseded_generations) if ep_after is not None else set()
                 )

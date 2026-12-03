@@ -523,7 +523,7 @@ def test_repaired_pair_survives_missing_reading_and_closes_together_when_flat(tm
     sim, farm, lane = _holding(tmp_path)
     alias = _repaired_pair(sim, farm, lane)
     guards = execution.restore_guards(farm, {lane.account: {}}, existing_guards={"NVDA": alias})
-    assert guards == {} and tiers._open_ledger_rows(lane) == 2
+    assert guards == {"NVDA": alias} and tiers._open_ledger_rows(lane) == 2
     # The hold marked the pair: the next pass hands the alias to adoption, which rebinds it at
     # its own stop with the source's attribution (main closed its alias and adopts afresh).
     guards, adopted = _warm_pass(farm, guards, tiers._broker_positions(sim))
@@ -567,11 +567,12 @@ def test_retained_row_survives_missing_position_with_resting_stop(tmp_path):
     sim, farm, lane = _holding(tmp_path)
     _scanner_row(lane)
     guard = _adopt(sim, farm)
-    assert execution.restore_guards(farm, {lane.account: {}}, existing_guards={"NVDA": guard}) == {}
+    guards = execution.restore_guards(farm, {lane.account: {}}, existing_guards={"NVDA": guard})
+    assert guards == {"NVDA": guard}
     assert tiers._open_ledger_rows(lane) == 1
     # The hold marked the row: the next pass hands it to adoption, which rebinds it at its own
     # stop (main closed its alias on that reading and adopts afresh).
-    guards, adopted = _warm_pass(farm, {}, tiers._broker_positions(sim))
+    guards, adopted = _warm_pass(farm, guards, tiers._broker_positions(sim))
     assert adopted == ["scanner-parent"]
     assert (guards["NVDA"].client_id, guards["NVDA"].entry_authority) == (
         "scanner-parent",
@@ -652,7 +653,7 @@ def test_held_repaired_pair_rebinds_its_alias_after_a_drop_without_a_reset_loop(
     read = execution._read_open_orders
     monkeypatch.setattr(execution, "_read_open_orders", lambda _broker: None)
     guards = execution.restore_guards(farm, {lane.account: {}}, existing_guards={"NVDA": alias})
-    assert guards == {} and tiers._open_ledger_rows(lane) == 2
+    assert guards == {"NVDA": alias} and tiers._open_ledger_rows(lane) == 2
     monkeypatch.setattr(execution, "_read_open_orders", read)
     positions = tiers._broker_positions(sim)
     sent = len(sim.calls("submit_order"))
