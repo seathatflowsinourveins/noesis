@@ -255,9 +255,9 @@ def test_merge_groups_run_quality_security_and_docs() -> None:
 def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
     workflows = _load_workflows()
     file = "policy-gate.yml"
-    assert {name for name, doc in workflows.items() if "pull_request_target" in _triggers(doc)} == {
-        file
-    }
+    assert {
+        name for name, doc in workflows.items() if "pull_request_target" in _triggers(doc)
+    } == set()
     workflow = workflows[file]
     assert set(workflow) == {"name", "on", "permissions", "concurrency", "jobs"}
     assert workflow["name"] == "Live Surface Policy (base-anchored)"
@@ -267,7 +267,7 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
         "cancel-in-progress": False,
     }
     assert _triggers(workflow) == {
-        "pull_request_target": {
+        "pull_request": {
             "branches": ["main"],
             "types": ["opened", "synchronize", "reopened", "ready_for_review"],
         },

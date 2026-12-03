@@ -213,7 +213,7 @@ why = "Inspect proposed launch data without evaluating PR code"
 how = "integrate"
 upstream = "jdx/mise-action"
 secondary_upstreams = ["actions/checkout", "step-security/harden-runner", "astral-sh/setup-uv", "open-policy-agent/opa"]
-feature = "Read-only advisory policy check on pull_request_target; tests the base policy with OPA and pytest (uv) before it judges the head"
+feature = "Read-only advisory policy check on pull_request (workflow file from the merge commit, policy from the base commit); tests the base policy with OPA and pytest (uv) before it judges the head"
 why = "Keep policy and input extraction anchored to the base commit"
 
 [files."src/tier0_sota/risk.py"]
