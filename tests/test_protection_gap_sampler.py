@@ -5724,3 +5724,171 @@ def test_codex_r5_p2_2_c7_tracks_subsequent_explicit_exit_order_ids_within_trigg
     assert c7_ok["details"]["subsequent_exit_order_ids_observed"][0]["explained_by_wire"] is True
     assert c7_ok["details"]["unmatched_triggered_exits"] == []
     assert r_ok["certification_verdict"] == "PASS"
+
+
+# =============================================================================
+# SENTINEL-REVIEW Opposite-Family Codex R6 P1 Regression Suite (P1-1 & P1-2)
+# =============================================================================
+
+
+def test_codex_r6_p1_1_physical_db_plus_symlink_alias_preserved_for_sidecar_and_inode_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import shutil
+
+    real_dir = tmp_path / "real_store"
+    alias_dir = tmp_path / "alias_store"
+    alt_dir = tmp_path / "alt_store"
+    real_dir.mkdir()
+    alias_dir.mkdir()
+    alt_dir.mkdir()
+
+    trig_ts = (_BASE_TS + timedelta(seconds=12)).isoformat()
+    real_db = real_dir / "lane.duckdb"
+    _create_decisions_duckdb(
+        real_db,
+        [],
+        supervised_stops=[
+            (trig_ts, "ALPACA_LIVE1", "NVDA", "OVERNIGHT", "TRIGGERED", "stop-r6-phys-1")
+        ],
+        wire_orders=[],
+    )
+    assert not Path(f"{real_db}.wal").exists()
+
+    # Build a valid deletion WAL from a separate copy.
+    alt_db = alt_dir / "lane.duckdb"
+    shutil.copy2(real_db, alt_db)
+    conn_alt = duckdb.connect(str(alt_db), config={"wal_autocheckpoint": "1GB"})
+    try:
+        conn_alt.execute("DELETE FROM paper_supervised_stops")
+        alt_wal_bytes = Path(f"{alt_db}.wal").read_bytes()
+    finally:
+        conn_alt.close()
+
+    # 1. Supply (real_db, db_link); inject detached WAL beside db_link on first read of real_db.
+    db_link = alias_dir / "lane_link.duckdb"
+    db_link.symlink_to(real_db)
+    detached_wal = Path(f"{db_link}.wal")
+    injected = [False]
+    orig_read_bytes = Path.read_bytes
+
+    def _inject_detached(self: Path) -> bytes:
+        if not injected[0] and self.resolve() == real_db.resolve():
+            injected[0] = True
+            detached_wal.write_bytes(alt_wal_bytes)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _inject_detached)
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    r_wal, _ = evaluate_samples(samples, interval_sec=5.0, decisions_db_paths=(real_db, db_link))
+    assert injected[0] is True
+    assert r_wal["checks"]["C7"]["status"] == "UNVERIFIED"
+    assert any("AMBIGUOUS_DUCKDB_WAL_SIDECAR" in c for c in r_wal["duckdb_snapshot_caveats"])
+    assert r_wal["certification_verdict"] != "PASS"
+
+    # 2. Supply (clean_db, clean_link); replace clean_link with real_db (1 unmatched stop) mid-copy.
+    clean_db = tmp_path / "clean.duckdb"
+    _create_decisions_duckdb(clean_db, [], supervised_stops=[], wire_orders=[])
+    clean_link = alias_dir / "clean_link.duckdb"
+    clean_link.symlink_to(clean_db)
+    replacement_db = tmp_path / "replaced_target.duckdb"
+    shutil.copy2(real_db, replacement_db)
+
+    swapped = [False]
+
+    def _replace_symlink(self: Path) -> bytes:
+        if not swapped[0] and self.resolve() == clean_db.resolve():
+            swapped[0] = True
+            os.replace(replacement_db, clean_link)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _replace_symlink)
+    r_swap, _ = evaluate_samples(
+        samples, interval_sec=5.0, decisions_db_paths=(clean_db, clean_link)
+    )
+    assert swapped[0] is True
+    assert len(r_swap["origin_sources"]["duckdb"]) == 2
+    assert r_swap["checks"]["C7"]["status"] == "UNVERIFIED"
+    assert len(r_swap["checks"]["C7"]["details"]["unmatched_triggered_exits"]) == 1
+    assert r_swap["certification_verdict"] != "PASS"
+
+
+def test_codex_r6_p1_2_c1_qualified_key_inference_and_key_body_disagreement_rejected() -> None:
+    import copy
+
+    scanner = {"NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}}
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    as_of = "2026-12-03T01:05:00+00:00"
+
+    # 1. Eligible symbol-keyed NVDA (19:50) + halted qualified key ALPACA_LIVE1:NVDA omitting symbol
+    pre_omitted_sym = {
+        "NVDA": {
+            "account": "ALPACA_LIVE1",
+            "symbol": "NVDA",
+            "read_at_utc": "2026-12-03T00:50:00+00:00",
+            "tradable": True,
+            "overnight_tradable": True,
+            "overnight_halted": False,
+        },
+        "ALPACA_LIVE1:NVDA": {
+            "account": "ALPACA_LIVE1",
+            "read_at_utc": "2026-12-03T00:58:00+00:00",
+            "tradable": True,
+            "overnight_tradable": True,
+            "overnight_halted": True,
+        },
+    }
+    r_omit, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_omitted_sym,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    rec_qual = r_omit["checks"]["C1"]["details"]["pre_handover_1945_2000_records"][
+        "ALPACA_LIVE1:NVDA"
+    ]
+    assert rec_qual["symbol"] == "NVDA"
+    assert r_omit["checks"]["C1"]["status"] == "UNVERIFIED"
+    assert r_omit["certification_verdict"] != "PASS"
+
+    # 2. Key-vs-body disagreement (ALPACA_LIVE2:NVDA or ALPACA_LIVE1:AMD naming ALPACA_LIVE1:NVDA)
+    for bad_key in ("ALPACA_LIVE2:NVDA", "ALPACA_LIVE1:AMD"):
+        pre_bad = {
+            bad_key: {
+                "account": "ALPACA_LIVE1",
+                "symbol": "NVDA",
+                "read_at_utc": "2026-12-03T00:50:00+00:00",
+                "tradable": True,
+                "overnight_tradable": True,
+                "overnight_halted": False,
+            }
+        }
+        r_bad, _ = evaluate_samples(
+            samples,
+            interval_sec=5.0,
+            origin_map=scanner,
+            pre_handover_eligibility=pre_bad,
+            require_overnight_window=True,
+            durable_event_sequence_verified=True,
+        )
+        assert r_bad["checks"]["C1"]["status"] == "UNVERIFIED", bad_key
+        assert r_bad["certification_verdict"] != "PASS", bad_key
+
+        # Stage verifier MUST ALSO reject a digest-matched receipt carrying the mismatched key!
+        base = _build_certified_positive_receipt()
+        tampered = copy.deepcopy(base)
+        orig_rec = tampered["checks"]["C1"]["details"]["pre_handover_1945_2000_records"].pop(
+            "ALPACA_LIVE1:NVDA"
+        )
+        tampered["checks"]["C1"]["details"]["pre_handover_1945_2000_records"][bad_key] = orig_rec
+        tampered["receipt_sha256"] = canonical_receipt_sha256(tampered)
+        res_stage = verify_protection_observation_receipt(tampered, as_of_utc=as_of)
+        assert res_stage["accepted"] is False, bad_key
+        assert "GATE_C1_HANDOVER_DETAILS_CONTRADICTORY" in res_stage["reasons"], bad_key

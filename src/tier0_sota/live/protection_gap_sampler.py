@@ -280,6 +280,11 @@ def _resolve_db_and_wal_paths(db_path: Path) -> tuple[Path, Path, str | None]:
     return physical_db, physical_wal, None
 
 
+def _lexical_pathname(path: Path) -> str:
+    """Normalize a supplied pathname without following symlinks so symlink aliases stay distinct."""
+    return os.path.normpath(os.path.abspath(os.path.expanduser(str(path))))
+
+
 def _group_duckdb_paths_by_inode(
     db_paths: Sequence[Path],
 ) -> list[tuple[Path, Path, Path | None, str | None, tuple[Path, ...], tuple[Path, ...]]]:
@@ -309,14 +314,15 @@ def _group_duckdb_paths_by_inode(
     for grp in groups:
         rep_raw, rep_phys, rep_wal, _ = grp[0]
         alias_dbs_tuple = tuple(item[0] for item in grp)
-        # Collect ALL candidate WAL paths (existing or not) across every alias in this inode group.
+        # Collect ALL candidate WAL paths (existing or not) across every alias in this inode group,
+        # preserving distinct symlink pathnames without collapsing via resolve() (R6 P1-1).
         cand_wals: list[Path] = []
-        seen_cand_norm: set[Path] = set()
+        seen_cand_lex: set[str] = set()
         for raw_p, _phys_db, phys_wal, _ in grp:
             for cw in (phys_wal, Path(f"{raw_p.expanduser()}.wal")):
-                norm_cw = _normalize_collision_path(cw)
-                if norm_cw not in seen_cand_norm:
-                    seen_cand_norm.add(norm_cw)
+                lex_cw = _lexical_pathname(cw)
+                if lex_cw not in seen_cand_lex:
+                    seen_cand_lex.add(lex_cw)
                     cand_wals.append(cw)
         cand_wals_tuple = tuple(cand_wals)
 
@@ -771,21 +777,22 @@ def _duckdb_snapshot_tables_with_meta(
             "alias_inode_diverged": False,
             "error": f"DuckDB file not found: {db_path}",
         }
-    # R5 P1-1 & P1-3: Watch EVERY supplied alias path and EVERY candidate WAL across all aliases.
+    # R5 P1-1 & P1-3 / R6 P1-1: Watch EVERY supplied pathname (preserving symlink spellings without
+    # collapsing via resolve()) and EVERY candidate WAL across all aliases.
     watched_aliases: list[Path] = []
-    seen_a_norm: set[Path] = set()
+    seen_a_lex: set[str] = set()
     for ap in (*alias_db_paths, db_path):
-        norm_ap = _normalize_collision_path(ap)
-        if norm_ap not in seen_a_norm:
-            seen_a_norm.add(norm_ap)
+        lex_ap = _lexical_pathname(ap)
+        if lex_ap not in seen_a_lex:
+            seen_a_lex.add(lex_ap)
             watched_aliases.append(ap)
 
     watched_wals: list[Path] = []
-    seen_w_norm: set[Path] = set()
+    seen_w_lex: set[str] = set()
     for wp in (*candidate_wal_paths, wal_path, resolved_wal, Path(f"{db_path.expanduser()}.wal")):
-        norm_wp = _normalize_collision_path(wp)
-        if norm_wp not in seen_w_norm:
-            seen_w_norm.add(norm_wp)
+        lex_wp = _lexical_pathname(wp)
+        if lex_wp not in seen_w_lex:
+            seen_w_lex.add(lex_wp)
             watched_wals.append(wp)
 
     last_err: str | None = None
@@ -1044,6 +1051,35 @@ _EPOCH_FORGED_KEY_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 
+def _parse_pre_handover_identity(raw_key: Any, raw_rec: Mapping[str, Any]) -> tuple[str, str, bool]:
+    """Parse C1 pre-handover record identity once, inferring missing account/symbol independently
+    from a qualified ``ACCOUNT:SYMBOL`` key and flagging key-vs-body disagreement (R6 P1-2).
+
+    Returns ``(account, symbol, key_body_consistent)``.
+    """
+    rec_key_s = str(raw_key).strip()
+    body_acct = str(raw_rec.get("account") or "").strip()
+    body_sym = str(raw_rec.get("symbol") or "").strip().upper()
+    key_acct = ""
+    key_sym = ""
+    if ":" in rec_key_s:
+        k_acct, _, k_sym = rec_key_s.partition(":")
+        key_acct = k_acct.strip()
+        key_sym = k_sym.strip().upper()
+    elif rec_key_s:
+        key_sym = rec_key_s.upper()
+
+    consistent = True
+    if key_acct and body_acct and key_acct != body_acct:
+        consistent = False
+    if key_sym and body_sym and key_sym != body_sym:
+        consistent = False
+
+    acct = body_acct or key_acct
+    sym = body_sym or key_sym
+    return acct, sym, consistent
+
+
 def _evaluate_position_pre_handover_records(
     pre_records: Mapping[str, Any],
     *,
@@ -1053,32 +1089,31 @@ def _evaluate_position_pre_handover_records(
     expected_ny_date: str | None,
 ) -> bool:
     """Bind ALL applicable C1 pre-handover eligibility records to (account, symbol), resolve by
-    timestamp, and fail closed on same-timestamp contradictions or later halts (R5 P1-2).
+    timestamp, and fail closed on key-vs-body mismatches, ties, or later halts (R5/R6 P1-2).
     """
     bound_entries: list[tuple[datetime, bool, bool]] = []
     for raw_key, pre_entry in pre_records.items():
         if not isinstance(pre_entry, Mapping):
             continue
         rec_key_s = str(raw_key).strip()
-        pre_acct = str(pre_entry.get("account") or "").strip()
-        pre_sym = str(pre_entry.get("symbol") or "").strip().upper()
+        pre_acct, pre_sym, key_body_consistent = _parse_pre_handover_identity(rec_key_s, pre_entry)
+        key_acct = ""
+        key_sym = ""
         if ":" in rec_key_s:
-            k_acct, _, k_sym = rec_key_s.partition(":")
-            if not pre_acct:
-                pre_acct = k_acct.strip()
-            if not pre_sym:
-                pre_sym = k_sym.strip().upper()
-        elif not pre_sym:
-            pre_sym = rec_key_s.upper()
-        if pre_sym != target_sym:
+            ka, _, ks = rec_key_s.partition(":")
+            key_acct = ka.strip()
+            key_sym = ks.strip().upper()
+        elif rec_key_s:
+            key_sym = rec_key_s.upper()
+
+        body_matches_target = pre_sym == target_sym and (
+            not target_acct or (pre_acct == target_acct if pre_acct else rec_key_s == pos_key)
+        )
+        key_matches_target = key_sym == target_sym and (
+            not target_acct or (key_acct == target_acct if key_acct else rec_key_s == pos_key)
+        )
+        if not (body_matches_target or key_matches_target):
             continue
-        if target_acct:
-            if pre_acct:
-                if pre_acct != target_acct:
-                    continue
-            elif rec_key_s != pos_key:
-                # Require explicit account binding when position carries an account.
-                continue
 
         read_ts = _parse_iso_utc(pre_entry.get("read_at_utc"))
         if read_ts is None:
@@ -1089,7 +1124,9 @@ def _evaluate_position_pre_handover_records(
         in_window = (19 * 3600 + 45 * 60) <= hm_secs < (20 * 3600)
         on_handover_date = expected_ny_date is None or read_ny_date == expected_ny_date
         is_valid_eligible = bool(
-            pre_entry.get("verified") is True
+            key_body_consistent
+            and body_matches_target
+            and pre_entry.get("verified") is True
             and pre_entry.get("tradable") is True
             and pre_entry.get("overnight_tradable") is True
             and pre_entry.get("overnight_halted") is False
@@ -5654,20 +5691,13 @@ def evaluate_samples(
             date_matches = not expected_handover_dates or (
                 read_ny_date is not None and read_ny_date in expected_handover_dates
             )
-            rec_acct = str(raw_rec.get("account") or "").strip()
-            rec_sym = str(raw_rec.get("symbol") or "").strip().upper()
-            if not rec_acct and ":" in str(raw_key):
-                rec_acct, _, key_sym = str(raw_key).partition(":")
-                rec_acct = rec_acct.strip()
-                if not rec_sym:
-                    rec_sym = key_sym.strip().upper()
-            elif not rec_sym:
-                rec_sym = str(raw_key).strip().upper()
+            rec_acct, rec_sym, key_body_consistent = _parse_pre_handover_identity(raw_key, raw_rec)
             tradable_ok = raw_rec.get("tradable") is True
             overnight_ok = raw_rec.get("overnight_tradable") is True
             not_halted_ok = raw_rec.get("overnight_halted") is False
             verified_ok = bool(
-                read_ts is not None
+                key_body_consistent
+                and read_ts is not None
                 and in_1945_2000_et
                 and date_matches
                 and tradable_ok
