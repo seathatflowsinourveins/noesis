@@ -9340,6 +9340,423 @@ def test_supervisor_r11_f7_resize_ack_null_or_blank_stop_price_verifies_by_id_an
     assert [Decimal(str(c.payload["qty"])) for c in sim.calls("submit_order")] == [Decimal("100")]
 
 
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("ordering", ["event_first", "print_first"])
+def test_supervisor_r12_p1_1_interrupted_a_b_c_traversal_retains_sole_breach_on_rebound(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    ordering: str,
+) -> None:
+    # R12 P1-1: after clear cap and unlinked C fill (A->B withheld), deliver ONE 94/106 breach
+    # print where get_order_by_id returns A and B then raises OSError on C. Staged traversal must
+    # NOT publish intermediate B (status=replaced) while tracking names A; eight healthy rebounds
+    # at 100 must finish reconciling A->B->C, cancel the limit, and flatten 50 cleanly.
+    sign = 1 if side == "LONG" else -1
+
+    def px(raw: str) -> Decimal:
+        return _mirrored(raw, side)
+
+    manifest_dir = tmp_path / "live" / "manifests"
+    manifest_dir.mkdir(parents=True)
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 2 * sign, "100")
+    hist = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=1))
+    sim.fill(hist.id)
+    old_snapshot = sim.inspect_order(hist.id)
+    sim.open_position("NVDA", -sign, "100")
+
+    sim.open_position("NVDA", 100 * sign, "100")
+    order_a = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=50))
+    limit = sim.submit_order(_owner_limit(side, 50))
+    farm, _lane = _live_farm(manifest_dir, sim)
+    execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    sim.set_price("NVDA", px("100.05"))
+    out: dict[str, Any] = {}
+
+    def drive(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        _spend_to_the_exit_reserve(guard.lane)
+
+        def tick(raw: str) -> None:
+            target = px(raw)
+            sim.set_price("NVDA", target)
+            guard.last_exit_check = 0.0
+            ctx.sip.deliver("NVDA", target)
+
+        for idx in range(8):
+            fake_old = old_snapshot.model_copy(update={"id": uuid4()})
+            _emit_r7_trade_update(
+                ctx, "fill", fake_old, position_qty=sign, execution_id=f"r12-p11-{idx}"
+            )
+            tick("100.00")
+
+        order_b = sim.replace_order_by_id(
+            order_a.id, ReplaceOrderRequest(stop_price=float(px("99.92")))
+        )
+        sim.complete_replace(order_a.id)
+        order_c = sim.replace_order_by_id(
+            order_b.id, ReplaceOrderRequest(stop_price=float(px("99.95")))
+        )
+        sim.complete_replace(order_b.id)
+        real_get = sim.get_order_by_id
+        fail_c_once = [1]
+
+        def flaky_get(oid: Any, *args: Any, **kwargs: Any) -> Any:
+            if str(oid) == str(order_c.id) and fail_c_once[0] > 0:
+                fail_c_once[0] -= 1
+                raise OSError("mid-chain OSError on C")
+            return real_get(oid, *args, **kwargs)
+
+        monkeypatch.setattr(sim, "get_order_by_id", flaky_get)
+        sim.reset_call_log()
+        sim.set_price("NVDA", px("99.85"))
+        if ordering == "print_first":
+            tick("99.85")
+        _emit_r7_trade_update(ctx, "fill", sim.inspect_order(order_c.id), position_qty=50 * sign)
+        tick("99.85")
+        # Sole breach print: A -> B -> OSError on C.
+        tick("94.00")
+        out["child_id_after_mid_hop_err"] = str(getattr(guard.child, "id", "") or "")
+        out["expected_a_id"] = str(order_a.id)
+        out["attempts_after_err"] = guard.breach_reconcile_attempts
+        assert guard.triggered is False
+        # Eight healthy rebound prints at 100 must finish reconciling and exit 50!
+        for _ in range(8):
+            tick("100.00")
+        out["triggered"] = guard.triggered
+        out["limit_end"] = sim.inspect_order(limit.id).status.value
+        out["pos_end"] = _position_qty(sim, "NVDA")
+        out["exits"] = [Decimal(str(c.payload["qty"])) for c in sim.calls("submit_order")]
+
+    _run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=2,
+        cadence=3600.0,
+        trade_updates=True,
+        script={1: drive},
+    )
+    assert out["child_id_after_mid_hop_err"] == out["expected_a_id"]
+    assert out["attempts_after_err"] == 0
+    assert out["triggered"] is True
+    assert out["limit_end"] == "canceled"
+    assert out["pos_end"] == 0 and out["exits"] == [Decimal("50")]
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("ordering", ["event_first", "print_first"])
+@pytest.mark.parametrize("followup", ["rebound_100", "breach_94"])
+def test_supervisor_r12_p1_2_complete_book_successor_discovery_rebinds_and_checks_contradiction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    ordering: str,
+    followup: str,
+) -> None:
+    # R12 P1-2: fill C leaving 50 beside a 50-share limit. On breach 1, get_order_by_id(A) returns
+    # cached working A, while a short complete open-order page returns cached working C (50) and
+    # the limit (50). Book discovery installing C must rebind/promote pending tracking AND apply
+    # the whole-page contradiction check so rebounds at 100 and continued breaches both exit 50.
+    sign = 1 if side == "LONG" else -1
+
+    def px(raw: str) -> Decimal:
+        return _mirrored(raw, side)
+
+    manifest_dir = tmp_path / "live" / "manifests"
+    manifest_dir.mkdir(parents=True)
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 2 * sign, "100")
+    hist = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=1))
+    sim.fill(hist.id)
+    old_snapshot = sim.inspect_order(hist.id)
+    sim.open_position("NVDA", -sign, "100")
+
+    sim.open_position("NVDA", 100 * sign, "100")
+    order_a = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=50))
+    limit = sim.submit_order(_owner_limit(side, 50))
+    farm, _lane = _live_farm(manifest_dir, sim)
+    execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    sim.set_price("NVDA", px("100.05"))
+    out: dict[str, Any] = {}
+
+    def drive(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        _spend_to_the_exit_reserve(guard.lane)
+        stale_a = sim.inspect_order(order_a.id)
+
+        def tick(raw: str) -> None:
+            target = px(raw)
+            sim.set_price("NVDA", target)
+            guard.last_exit_check = 0.0
+            ctx.sip.deliver("NVDA", target)
+
+        for idx in range(8):
+            fake_old = old_snapshot.model_copy(update={"id": uuid4()})
+            _emit_r7_trade_update(
+                ctx, "fill", fake_old, position_qty=sign, execution_id=f"r12-p12-{idx}"
+            )
+            tick("100.00")
+
+        order_b = sim.replace_order_by_id(
+            order_a.id, ReplaceOrderRequest(stop_price=float(px("99.92")))
+        )
+        sim.complete_replace(order_a.id)
+        order_c = sim.replace_order_by_id(
+            order_b.id, ReplaceOrderRequest(stop_price=float(px("99.95")))
+        )
+        sim.complete_replace(order_b.id)
+        stale_c = sim.inspect_order(order_c.id)
+        real_get = sim.get_order_by_id
+        real_orders = sim.get_orders
+        stale_a_once = [1]
+        stale_c_book_once = [1]
+
+        def flaky_get(oid: Any, *args: Any, **kwargs: Any) -> Any:
+            if str(oid) == str(order_a.id) and stale_a_once[0] > 0:
+                stale_a_once[0] -= 1
+                return stale_a
+            return real_get(oid, *args, **kwargs)
+
+        def flaky_orders(*args: Any, **kwargs: Any) -> Any:
+            orders = list(real_orders(*args, **kwargs))
+            if stale_c_book_once[0] > 0:
+                stale_c_book_once[0] -= 1
+                orders = [o for o in orders if str(o.id) != str(order_a.id)]
+                if not any(str(o.id) == str(order_c.id) for o in orders):
+                    orders.append(stale_c)
+            return orders
+
+        monkeypatch.setattr(sim, "get_order_by_id", flaky_get)
+        monkeypatch.setattr(sim, "get_orders", flaky_orders)
+        sim.reset_call_log()
+        sim.set_price("NVDA", px("99.85"))
+        if ordering == "print_first":
+            tick("99.85")
+        _emit_r7_trade_update(ctx, "fill", sim.inspect_order(order_c.id), position_qty=50 * sign)
+        tick("99.85")
+        tick("94.00")
+        follow_raw = "100.00" if followup == "rebound_100" else "94.00"
+        for _ in range(8):
+            tick(follow_raw)
+        out["triggered"] = guard.triggered
+        out["limit_end"] = sim.inspect_order(limit.id).status.value
+        out["pos_end"] = _position_qty(sim, "NVDA")
+        out["exits"] = [Decimal(str(c.payload["qty"])) for c in sim.calls("submit_order")]
+
+    _run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=2,
+        cadence=3600.0,
+        trade_updates=True,
+        script={1: drive},
+    )
+    assert out["triggered"] is True
+    assert out["limit_end"] == "canceled"
+    assert out["pos_end"] == 0 and out["exits"] == [Decimal("50")]
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("ordering", ["event_first", "print_first"])
+def test_supervisor_r12_p1_3_saturated_page_with_weaker_visible_stop_never_cancels_owner_orders(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    ordering: str,
+) -> None:
+    # R12 P1-3: cancel A and place a 40-share stop at 99.90/100.10, a 10-share weaker stop at
+    # 90/110, and a 50-share limit. Returning a saturated open-order page that omits the 40-share
+    # stop while exposing the 10-share weaker stop must NOT accept the weaker stop or cancel owner
+    # orders; once a complete page arrives, the governing 40-share stop is selected with 0 exits.
+    sign = 1 if side == "LONG" else -1
+
+    def px(raw: str) -> Decimal:
+        return _mirrored(raw, side)
+
+    manifest_dir = tmp_path / "live" / "manifests"
+    manifest_dir.mkdir(parents=True)
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 2 * sign, "100")
+    hist = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=1))
+    sim.fill(hist.id)
+    old_snapshot = sim.inspect_order(hist.id)
+    sim.open_position("NVDA", -sign, "100")
+
+    sim.open_position("NVDA", 100 * sign, "100")
+    order_a = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=50))
+    limit = sim.submit_order(_owner_limit(side, 50))
+    farm, _lane = _live_farm(manifest_dir, sim)
+    execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    sim.set_price("NVDA", px("100.05"))
+    out: dict[str, Any] = {}
+
+    def drive(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        _spend_to_the_exit_reserve(guard.lane)
+
+        def tick(raw: str) -> None:
+            target = px(raw)
+            sim.set_price("NVDA", target)
+            guard.last_exit_check = 0.0
+            ctx.sip.deliver("NVDA", target)
+
+        for idx in range(8):
+            fake_old = old_snapshot.model_copy(update={"id": uuid4()})
+            _emit_r7_trade_update(
+                ctx, "fill", fake_old, position_qty=sign, execution_id=f"r12-p13-{idx}"
+            )
+            tick("100.00")
+
+        sim.cancel_order_by_id(order_a.id)
+        strong_40 = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=40))
+        weak_10 = sim.submit_order(_owner_stop("NVDA", side, px("90.00"), qty=10))
+        real_orders = sim.get_orders
+        saturated = [True]
+
+        def flaky_orders(*args: Any, **kwargs: Any) -> Any:
+            orders = list(real_orders(*args, **kwargs))
+            if saturated[0]:
+                # Omit strong 40-share stop while leaving weaker 10-share stop visible!
+                return _r11_saturated_open_orders(orders, omit_id=str(strong_40.id))
+            return orders
+
+        monkeypatch.setattr(sim, "get_orders", flaky_orders)
+        sim.auto_fill = False
+        sim.reset_call_log()
+        fake_arm = old_snapshot.model_copy(update={"id": uuid4(), "replaces": uuid4()})
+        if ordering == "print_first":
+            tick("100.00")
+        _emit_r7_trade_update(ctx, "fill", fake_arm, position_qty=sign, execution_id="r12-p13-arm")
+        tick("94.00")
+        out["triggered_sat"] = guard.triggered
+        out["strong_sat"] = sim.inspect_order(strong_40.id).status.value
+        out["weak_sat"] = sim.inspect_order(weak_10.id).status.value
+        out["limit_sat"] = sim.inspect_order(limit.id).status.value
+        out["exits_sat"] = len(sim.calls("submit_order"))
+
+        # Complete page exposes all three orders: must select strong_40 and submit 0 exits!
+        saturated[0] = False
+        tick("94.00")
+        out["child_id_complete"] = str(getattr(guard.child, "id", "") or "")
+        out["expected_strong_id"] = str(strong_40.id)
+        out["triggered_end"] = guard.triggered
+        out["strong_end"] = sim.inspect_order(strong_40.id).status.value
+        out["weak_end"] = sim.inspect_order(weak_10.id).status.value
+        out["limit_end"] = sim.inspect_order(limit.id).status.value
+        out["exits_end"] = len(sim.calls("submit_order"))
+
+    _run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=2,
+        cadence=3600.0,
+        trade_updates=True,
+        script={1: drive},
+    )
+    assert out["triggered_sat"] is False
+    assert out["strong_sat"] == "new"
+    assert out["weak_sat"] == "new"
+    assert out["limit_sat"] == "new"
+    assert out["exits_sat"] == 0
+    assert out["child_id_complete"] == out["expected_strong_id"]
+    assert out["triggered_end"] is False
+    assert out["strong_end"] == "new"
+    assert out["weak_end"] == "new"
+    assert out["limit_end"] == "new"
+    assert out["exits_end"] == 0
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("mask_mode", ["none", "blank", "unmasked_control"])
+@pytest.mark.parametrize("confirm_mode", ["confirmed_at_resize", "pending_until_ah"])
+def test_supervisor_r12_p1_4_verified_full_size_resize_exits_after_hours_without_rth_print(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    mask_mode: str,
+    confirm_mode: str,
+) -> None:
+    # R12 P1-4: coverage timer resizes a 50-share harness stop to full 100 at 99.90/100.10 while
+    # the acknowledgment masks stop_price as None or "" and by-ID lookup succeeds. Transitioning
+    # DIRECTLY into AFTER_HOURS without another clear RTH print must apply 99.90/100.10 to
+    # synthetic protection (both when confirmed at resize and when pending_new settles before AH)
+    # so 99.80/100.20 exits all 100 shares on the first breach.
+    sign = 1 if side == "LONG" else -1
+
+    def px(raw: str) -> Decimal:
+        return _mirrored(raw, side)
+
+    manifest_dir = tmp_path / "live" / "manifests"
+    manifest_dir.mkdir(parents=True)
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100.00")
+    sim.open_position("NVDA", 100 * sign, "100.00")
+    farm, lane = _live_farm(manifest_dir, sim)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    assert guard.child is not None
+    sim.cancel_order_by_id(guard.child.id)
+    half_stop = sim.submit_order(
+        StopOrderRequest(
+            symbol="NVDA",
+            qty=50,
+            side=OrderSide.SELL if side == "LONG" else OrderSide.BUY,
+            stop_price=float(px("99.90")),
+            time_in_force=TimeInForce.GTC,
+            client_order_id=guard._next_stop_client_id(),
+        )
+    )
+    guard.child = execution._normalize_broker_stop_child(
+        half_stop, symbol="NVDA", exit_side="sell" if side == "LONG" else "buy", stop_price=None
+    )
+    guard.last_stop_replace_mono = 0.0
+    sim.set_price("NVDA", px("100.05"))
+
+    real_replace = sim.replace_order_by_id
+
+    def masked_replace(*args: Any, **kwargs: Any) -> Any:
+        ack = real_replace(*args, **kwargs)
+        if confirm_mode == "confirmed_at_resize":
+            sim.complete_replace()
+        snap = sim.inspect_order(ack.id)
+        if mask_mode != "unmasked_control":
+            return snap.model_copy(update={"stop_price": None if mask_mode == "none" else ""})
+        return snap
+
+    monkeypatch.setattr(sim, "replace_order_by_id", masked_replace)
+    sim.reset_call_log()
+    actions = _cover(farm, guards, "RTH")
+    assert any("STOP_RESIZED" in act for act in actions)
+    assert execution.runner._positive_decimal(getattr(guard.child, "stop_price", None)) == px(
+        "99.90"
+    )
+    if confirm_mode == "confirmed_at_resize":
+        # Verified full-size stop MUST already be applied to guard.stop with ZERO extra RTH ticks!
+        assert guard.stop == px("99.90")
+    else:
+        sim.complete_replace()
+
+    # Move DIRECTLY into AFTER_HOURS without any intermediate clear RTH print!
+    sim.set_session("AFTER_HOURS")
+    sim.reset_call_log()
+    for _ in range(8):
+        sim.set_price("NVDA", px("99.80"))
+        guard.checked = 0.0
+        guard.last_exit_check = 0.0
+        guard.on_price(px("99.80"), "AFTER_HOURS")
+    assert guard.stop == px("99.90")
+    assert guard.triggered is True
+    assert _position_qty(sim, "NVDA") == 0
+    assert [Decimal(str(c.payload["qty"])) for c in sim.calls("submit_order")] == [Decimal("100")]
+
+
 def test_adoption_isolation_and_native_stop_upgrade(tmp_path: Path) -> None:
     # 1. Eligibility and isolation. Only US equities with a whole share and a tradable asset
     #    are adopted; the rest is reported. A refused stop costs no other position its guard.

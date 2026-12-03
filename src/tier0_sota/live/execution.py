@@ -2915,6 +2915,7 @@ class Guard:
                 str(getattr(order, "id", "") or "") == cur_child_id for order in exit_orders
             )
             if not still_open:
+                prev_book_child_id = cur_child_id
                 self.child = _find_open_broker_stop(
                     self.lane.trading_client,
                     self.symbol,
@@ -2923,7 +2924,35 @@ class Guard:
                 )
                 cur_child_id = str(getattr(self.child, "id", "") or "")
                 cur_status = _enum_text(getattr(self.child, "status", "")) if self.child else ""
-            else:
+                if cur_child_id and cur_child_id != prev_book_child_id:
+                    # R12 P1-2: Rebind/promote pending fill & breach identities whenever
+                    # complete-book discovery changes the tracked child (e.g. A -> C).
+                    self._record_child_fill_lineage(
+                        orig_child_id,
+                        prev_book_child_id,
+                        cur_child_id,
+                        getattr(self.child, "replaces", None),
+                    )
+                    if self.breach_reconcile_unlinked_child_id in {
+                        orig_child_id,
+                        prev_book_child_id,
+                    }:
+                        self.breach_reconcile_unlinked_child_id = cur_child_id
+                    if self.deferred_breach_child_id in {orig_child_id, prev_book_child_id}:
+                        self.deferred_breach_child_id = cur_child_id
+                    if self.child_fill_event_id in {orig_child_id, prev_book_child_id}:
+                        self.child_fill_event_id = cur_child_id
+                        if cur_child_id in {
+                            self.child_fill_event_source_id,
+                            self.child_fill_event_replaces,
+                        }:
+                            self.child_fill_event_confirmed_chain = True
+                            self.child_fill_event_chain_depth = 0
+                        elif self.child_fill_event_chain_depth > 0:
+                            self.child_fill_event_chain_depth -= 1
+                    else:
+                        self._promote_breach_candidate_if_matched(cur_child_id)
+            if self.child is not None and cur_status in {"new", "accepted"}:
                 open_exit_qty = sum(
                     (_order_remaining_qty(order) or Decimal("0")) for order in exit_orders
                 )
@@ -2934,13 +2963,13 @@ class Guard:
                     and meta[2].to_integral_value(rounding=ROUND_FLOOR) == cur_whole
                     for meta in self.breach_reconcile_candidate_sources.values()
                 )
-                if book_contradicts_position or (
-                    self.child_fill_event_position_dropped and candidate_matches_qty
+                if not self._confirmed_uncovered_fill_pending(cur_whole) and (
+                    book_contradicts_position
+                    or (self.child_fill_event_position_dropped and candidate_matches_qty)
                 ):
-                    # R11 F4: Stale complete book contradicts broker position truth (e.g. stale
-                    # stop + resting limit exceed held shares, or an unresolved position drop still
-                    # matches a candidate fill). Keep contradiction pending without verifying the
-                    # ancestor or exhausting attempts.
+                    # R11 F4 / R12 P1-2: Apply whole-page contradiction check both when the
+                    # original child is still open and when complete-book discovery installed a
+                    # stale working successor. Keep pending without verifying or exhausting checks.
                     self.last_exit_check = time.monotonic()
                     self._note_protection_fault(
                         "BREACH_OPEN_BOOK_CONTRADICTION",
@@ -2948,7 +2977,8 @@ class Guard:
                     )
                     return True, False
                 if (
-                    cur_filled_qty >= prev_filled_qty
+                    still_open
+                    and cur_filled_qty >= prev_filled_qty
                     and cur_child_id == orig_child_id
                     and not self.child_fill_event_position_dropped
                 ):
@@ -3264,18 +3294,18 @@ class Guard:
                 self._clear_child_fill_event()
                 return
             raw_qty = abs(Decimal(str(getattr(pos, "qty", "0") or "0")))
-            self.parent.filled_qty = str(raw_qty)
-            self.observed_position_qty = None
-            self.position_grew_since_fetch = False
             avg_px = getattr(pos, "avg_entry_price", None)
-            if avg_px not in (None, "", "0", 0):
-                self.parent.filled_avg_price = str(avg_px)
             exit_side_str = "sell" if self.side == "LONG" else "buy"
-            if self.child and getattr(self.child, "id", None):
+            # R12 P1-1: Stage child fetch and replacement-chain traversal locally before publishing
+            # self.child / filled_qty so a mid-chain transport error (e.g. A -> B -> OSError on C)
+            # never strands self.child on intermediate replaced order B while tracking names A.
+            staged_child = self.child
+            staged_visited: list[str] = []
+            if staged_child and getattr(staged_child, "id", None):
                 try:
-                    fetched_child = broker.get_order_by_id(self.child.id)
+                    fetched_child = broker.get_order_by_id(staged_child.id)
                     # R10 P1-9: Never fabricate a missing/blank broker stop_price from self.stop.
-                    self.child = _normalize_broker_stop_child(
+                    staged_child = _normalize_broker_stop_child(
                         fetched_child,
                         symbol=self.symbol,
                         exit_side=exit_side_str,
@@ -3284,26 +3314,29 @@ class Guard:
                 except APIError as exc:
                     if exc.status_code != 404:
                         raise
-                    self.child = None
+                    staged_child = None
             visited = set()
-            while self.child and getattr(self.child, "replaced_by", None):
-                if self.child.id in visited:
+            while staged_child and getattr(staged_child, "replaced_by", None):
+                if staged_child.id in visited:
                     raise RuntimeError("Cyclic broker replacement chain")
-                visited.add(self.child.id)
-                self._last_fetch_visited_child_ids.append(str(self.child.id))
-                fetched_rep = broker.get_order_by_id(self.child.replaced_by)
-                self.child = _normalize_broker_stop_child(
+                visited.add(staged_child.id)
+                staged_visited.append(str(staged_child.id))
+                fetched_rep = broker.get_order_by_id(staged_child.replaced_by)
+                staged_child = _normalize_broker_stop_child(
                     fetched_rep,
                     symbol=self.symbol,
                     exit_side=exit_side_str,
                     stop_price=None,
                 )
-            if (
-                self.child
-                and getattr(self.child, "id", None)
-                and self._last_fetch_visited_child_ids
-            ):
-                self._last_fetch_visited_child_ids.append(str(self.child.id))
+            if staged_child and getattr(staged_child, "id", None) and staged_visited:
+                staged_visited.append(str(staged_child.id))
+            self.parent.filled_qty = str(raw_qty)
+            self.observed_position_qty = None
+            self.position_grew_since_fetch = False
+            if avg_px not in (None, "", "0", 0):
+                self.parent.filled_avg_price = str(avg_px)
+            self._last_fetch_visited_child_ids = staged_visited
+            self.child = staged_child
             if self.child:
                 child_status = _enum_text(getattr(self.child, "status", ""))
                 if child_status in {"new", "accepted", "partially_filled", "filled"}:
@@ -3321,17 +3354,14 @@ class Guard:
                         better = max if self.side == "LONG" else min
                         self.stop = better(self.stop, child_px)
                 elif child_status in {"rejected", "canceled", "expired"}:
-                    # R11 F3: Propagate open-book completeness through canceled-child discovery so
-                    # an unreadable or saturated book is never treated as proof of zero protection.
+                    # R11 F3 / R12 P1-3: Propagate open-book completeness through canceled-child
+                    # discovery; never accept a partial/weaker visible stop on a saturated page.
                     found, book_complete = _find_open_broker_stop_with_completeness(
                         broker, self.symbol, exit_side_str
                     )
-                    if found is not None:
+                    if book_complete:
                         self._clear_child_fill_event()
                         self.child = found
-                    elif book_complete:
-                        self._clear_child_fill_event()
-                        self.child = None
                     else:
                         self._last_fetch_book_incomplete = True
                         if (
@@ -5129,7 +5159,7 @@ def _find_open_broker_stop_with_completeness(
         _normalize_broker_stop_child(
             best, symbol=symbol, exit_side=exit_side, stop_price=best_stop
         ),
-        True,
+        book_ok,
     )
 
 
@@ -5534,11 +5564,32 @@ def _ensure_guard_stop_coverage(
     lane.counters[counter] = lane.counters.get(counter, 0) + 1
     lane.record_rpm_activity("stop_ratchets")
     if guard._synthetic_parent:
-        # R11 F7: Never fabricate guard.stop when a resize/reprice acknowledgment omits or blanks
-        # stop_price; preserve unknown pricing and verify by order ID before confirming protection.
+        # R11 F7 / R12 P1-4: Never fabricate guard.stop when a resize/reprice acknowledgment omits
+        # or blanks stop_price; preserve unknown pricing and verify by order ID. Once a verified
+        # full-cover replacement stop is confirmed clear of current_price, apply its tighter price
+        # to synthetic protection immediately (preserving the partial-owner rule) so direct
+        # transition into after-hours triggers on the first breach without another clear RTH print.
         guard.child = _verify_normalized_stop_child(
             lane, replaced, symbol=guard.symbol, exit_side=exit_side
         )
+        verified_px = (
+            runner._positive_decimal(getattr(guard.child, "stop_price", None))
+            if guard.child is not None
+            else None
+        )
+        if (
+            guard.child is not None
+            and verified_px is not None
+            and _stop_covers_position(guard.child, whole)
+            and guard._may_take_stop_price(guard.child, whole)
+            and not guard._fill_event_needs_reconcile()
+            and not guard._has_breach_unresolved_fill_check()
+            and (
+                current_price is None
+                or not runner._at_or_through(current_price, verified_px, long=guard.side == "LONG")
+            )
+        ):
+            _retain_linked_stop(guard)
     return [tag + ("STOP_RESIZED" if new_qty != current_qty else "STOP_REPRICED")]
 
 
@@ -14012,14 +14063,15 @@ def run_execution(
                         )
                     )
                     if not can_probe_clear:
-                        # R8 P1-4 / P1-5 / R9 P1-4 / P1-6 / R10 P1-6: Speculative clear-side cap
-                        # or headroom floor reached. Spend zero clear-side reserve slots. Arm a
-                        # bounded breach-time check only if this working child has not already
-                        # been verified alive at breach OR materially unseen (order_id, replaces)
-                        # replacement evidence arrived; grant materially new replacement evidence
-                        # a bounded reconciliation allowance (capped at
-                        # _BREACH_SPECULATIVE_MAX_PROBES_PER_GUARD) while strictly preserving the
-                        # final six exit-reserve slots.
+                        # R8 P1-4 / P1-5 / R9 P1-4 / P1-6 / R10 P1-6 / R11 F5: Speculative
+                        # clear-side cap or headroom floor reached. Spend zero clear-side reserve
+                        # slots. Arm a bounded breach-time check only if this working child has
+                        # not already been verified alive at breach OR materially unseen
+                        # (order_id, replaces) replacement evidence arrived; replenish a paced
+                        # reconciliation opportunity bounded by 24 speculative probes per rolling
+                        # 60s window (_BREACH_SPECULATIVE_MAX_PROBES_PER_WINDOW /
+                        # _BREACH_SPECULATIVE_REPLAY_WINDOW_SECS) while strictly preserving the
+                        # separate final six exit-reserve slots.
                         already_verified = guard.breach_reconcile_verified_child_id == child_id
                         new_replacement = (
                             guard._record_breach_replacement_pair(ev.order_id, ev.replaces)
