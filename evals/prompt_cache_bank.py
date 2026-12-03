@@ -6,6 +6,7 @@ Uses Python standard library only (zero dependency bloat, zero secret reads at i
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -169,30 +170,42 @@ DEFAULT_OPENAI_24H_MODEL_PREFIXES: tuple[str, ...] = tuple(
 
 DEFAULT_ANTHROPIC_API_BASE: str = "https://api.anthropic.com"
 DEFAULT_OPENAI_API_BASE: str = "https://api.openai.com"
-DEFAULT_BIFROST_BASE: str = "http://127.0.0.1:8080"
+# Dedicated WSL loopback port for optional maximhq/bifrost (:8080 is Optuna Dashboard).
+DEFAULT_BIFROST_BASE: str = "http://127.0.0.1:20129"
 DEFAULT_OMNIROUTE_BASE: str = "http://127.0.0.1:20128"
 ANTHROPIC_API_VERSION: str = "2023-06-01"
 
 FORBIDDEN_LIVE_PORTS: frozenset[int] = frozenset({4001, 7496, 8796, 8798})
-_ALLOWED_OMNIROUTE_TARGETS: frozenset[tuple[str, str, int]] = frozenset(
+_ALLOWED_OMNIROUTE_GATEWAY_TARGETS: frozenset[tuple[str, str, int]] = frozenset(
     {
-        ("http", "127.0.0.1", 8080),
-        ("http", "localhost", 8080),
         ("http", "127.0.0.1", 20128),
         ("http", "localhost", 20128),
     }
 )
-_ALLOWED_ANTHROPIC_TARGETS: frozenset[tuple[str, str, int]] = frozenset(
+_ALLOWED_BIFROST_GATEWAY_TARGETS: frozenset[tuple[str, str, int]] = frozenset(
     {
-        ("https", "api.anthropic.com", 443),
-        *_ALLOWED_OMNIROUTE_TARGETS,
+        ("http", "127.0.0.1", 20129),
+        ("http", "localhost", 20129),
     }
 )
-_ALLOWED_OPENAI_TARGETS: frozenset[tuple[str, str, int]] = frozenset(
+_ALLOWED_OMNIROUTE_TARGETS: frozenset[tuple[str, str, int]] = (
+    _ALLOWED_OMNIROUTE_GATEWAY_TARGETS | _ALLOWED_BIFROST_GATEWAY_TARGETS
+)
+_DIRECT_ANTHROPIC_TARGETS: frozenset[tuple[str, str, int]] = frozenset(
+    {
+        ("https", "api.anthropic.com", 443),
+    }
+)
+_DIRECT_OPENAI_TARGETS: frozenset[tuple[str, str, int]] = frozenset(
     {
         ("https", "api.openai.com", 443),
-        *_ALLOWED_OMNIROUTE_TARGETS,
     }
+)
+_ALLOWED_ANTHROPIC_TARGETS: frozenset[tuple[str, str, int]] = (
+    _DIRECT_ANTHROPIC_TARGETS | _ALLOWED_OMNIROUTE_TARGETS
+)
+_ALLOWED_OPENAI_TARGETS: frozenset[tuple[str, str, int]] = (
+    _DIRECT_OPENAI_TARGETS | _ALLOWED_OMNIROUTE_TARGETS
 )
 
 # Item #111 Ruling & Glasserman & Lin (arXiv:2309.17322) PIT/Holdout Seal
@@ -209,14 +222,15 @@ DEFAULT_CACHE_READ_RATIO_ALERT_THRESHOLD: Decimal = Decimal("0.80")
 _ONE_MILLION: Decimal = Decimal("1000000")
 
 # Volatile patterns banned anywhere BEFORE a cache breakpoint
-# Matches ISO-8601 timestamps across ALL precisions (minute, second, fractional) and offsets.
+# Matches ISO-8601 timestamps across ALL precisions (minute, second, fractional) and offsets,
+# in both extended (`YYYY-MM-DDTHH:MM...`) and compact/basic (`YYYYMMDDTHHMM...`) forms.
 _ISO8601_TIMESTAMP_RE = re.compile(
     r"(?:"
     r"(?<![0-9])\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?"
     r"(?:[Zz]|[+-]\d{2}(?::?\d{2})?)?(?![0-9])"
     r"|"
     r"(?<![0-9A-Za-z])\d{8}[Tt]\d{4}(?:\d{2}(?:[.,]\d+)?)?"
-    r"(?:[Zz]|[+-]\d{2}(?::?\d{2})?)(?![0-9A-Za-z])"
+    r"(?:[Zz]|[+-]\d{2}(?::?\d{2})?)?(?![0-9A-Za-z])"
     r")"
 )
 _RFC2822_TIMESTAMP_RE = re.compile(
@@ -230,7 +244,11 @@ _UUID_RE = re.compile(
 _CUSTOM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ISO_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_DATETIME_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?$"
+    r"^(?:"
+    r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:[Zz]|[+-]\d{2}(?::?\d{2})?)?"
+    r"|"
+    r"\d{8}[Tt]\d{4}(?:\d{2}(?:[.,]\d+)?)?(?:[Zz]|[+-]\d{2}(?::?\d{2})?)?"
+    r")$"
 )
 _TEXT_ISO_DATE_RE = re.compile(
     r"(?<![0-9])(?:19|20)\d{2}([-/_])(?:0?[1-9]|1[0-2])\1(?:0?[1-9]|[12]\d|3[01])(?![0-9])"
@@ -424,6 +442,14 @@ def _validate_custom_id(custom_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def normalize_v1_api_base(base_url: str) -> str:
+    """Normalize an allowlisted origin/path to end with a single `/v1` API-version suffix."""
+    stripped = base_url.rstrip("/")
+    while stripped.endswith("/v1"):
+        stripped = stripped[:-3].rstrip("/")
+    return f"{stripped}/v1"
+
+
 @dataclass(frozen=True, slots=True)
 class ValidatedEndpoint:
     """Parsed and allowlist-verified provider endpoint."""
@@ -434,6 +460,12 @@ class ValidatedEndpoint:
     port: int
     base_url: str
     is_omniroute_loopback: bool
+    gateway_kind: Literal["direct", "omniroute", "bifrost"] = "direct"
+
+    @property
+    def v1_base_url(self) -> str:
+        """Return base_url normalized to terminate with exactly one `/v1` segment."""
+        return normalize_v1_api_base(self.base_url)
 
 
 def _sanitize_endpoint_authority(raw_url: str) -> str:
@@ -531,9 +563,9 @@ def validate_provider_endpoint_url(
 
     allowed: frozenset[tuple[str, str, int]]
     if provider == "anthropic":
-        allowed = _ALLOWED_ANTHROPIC_TARGETS
+        allowed = _DIRECT_ANTHROPIC_TARGETS | _ALLOWED_OMNIROUTE_TARGETS
     elif provider == "openai":
-        allowed = _ALLOWED_OPENAI_TARGETS
+        allowed = _DIRECT_OPENAI_TARGETS | _ALLOWED_OMNIROUTE_TARGETS
     elif provider == "omniroute":
         allowed = _ALLOWED_OMNIROUTE_TARGETS
     else:
@@ -552,6 +584,13 @@ def validate_provider_endpoint_url(
     is_default_https = scheme == "https" and port == 443
     authority = hostname if is_default_https else f"{hostname}:{port}"
     base_url = f"{scheme}://{authority}{normalized_path}"
+    gateway_kind: Literal["direct", "omniroute", "bifrost"]
+    if target in _ALLOWED_BIFROST_GATEWAY_TARGETS:
+        gateway_kind = "bifrost"
+    elif target in _ALLOWED_OMNIROUTE_TARGETS:
+        gateway_kind = "omniroute"
+    else:
+        gateway_kind = "direct"
     return ValidatedEndpoint(
         provider=provider,
         scheme=scheme,
@@ -559,6 +598,7 @@ def validate_provider_endpoint_url(
         port=port,
         base_url=base_url,
         is_omniroute_loopback=target in _ALLOWED_OMNIROUTE_TARGETS,
+        gateway_kind=gateway_kind,
     )
 
 
@@ -682,13 +722,19 @@ def urllib_http_transport(
     except EndpointAllowlistError as exc:
         allowlist_error_msg = str(exc)
     except urllib.error.HTTPError as exc:
-        status = int(exc.code)
-        if 300 <= status < 400:
-            redirect_status = status
-        else:
-            err_body = exc.read() if exc.fp is not None else b""
-            err_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-            result = HttpResponse(status=status, body=err_body, headers=err_headers)
+        try:
+            status = int(exc.code)
+            if 300 <= status < 400:
+                redirect_status = status
+            else:
+                err_body = exc.read() if exc.fp is not None else b""
+                err_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+                result = HttpResponse(status=status, body=err_body, headers=err_headers)
+        except Exception as read_exc:
+            transport_error_type = type(read_exc).__name__
+        finally:
+            with contextlib.suppress(Exception):
+                exc.close()
     except Exception as exc:
         transport_error_type = type(exc).__name__
 
@@ -1360,16 +1406,35 @@ def _resolve_provider_api_key(
     explicit_key: str | None,
     env_var: str,
     is_omniroute_loopback: bool,
+    gateway_kind: Literal["direct", "omniroute", "bifrost"] | None = None,
 ) -> str:
+    """Resolve API key strictly bound to validated target identity (direct, omniroute, or bifrost).
+
+    Never cross-binds BIFROST_API_KEY to OmniRoute (:20128) or OMNIROUTE_API_KEY to Bifrost
+    (:20129).
+    """
     if explicit_key is not None:
         if not explicit_key.strip():
             raise ValueError(f"Explicit API key for {env_var} must be non-empty")
         return explicit_key
-    if is_omniroute_loopback:
+    resolved_kind: Literal["direct", "omniroute", "bifrost"]
+    if gateway_kind is not None:
+        resolved_kind = gateway_kind
+    elif is_omniroute_loopback:
+        resolved_kind = "omniroute"
+    else:
+        resolved_kind = "direct"
+
+    if resolved_kind == "bifrost":
         return (
-            os.environ.get("BIFROST_API_KEY")
-            or os.environ.get("OMNIROUTE_API_KEY")
-            or os.environ.get(env_var)
+            os.environ.get("BIFROST_API_KEY", "").strip()
+            or os.environ.get(env_var, "").strip()
+            or "bifrost"
+        )
+    if resolved_kind == "omniroute":
+        return (
+            os.environ.get("OMNIROUTE_API_KEY", "").strip()
+            or os.environ.get(env_var, "").strip()
             or "omniroute"
         )
     val = os.environ.get(env_var, "").strip()
@@ -1431,7 +1496,7 @@ def _assert_projected_spend_within_budget(
 def _anthropic_bundle_preflight_tokens(bundle: CachedPrefixBundle) -> tuple[int, int, int]:
     """Return `(uncached_tail_tokens, write_1h_tokens, write_5m_tokens)` without double-counting
     or under-estimating (honors caller token_counter across full input, else strict UTF-8 upper
-    bound)."""
+    bound recomputed directly from frozen content whenever any budget component is absent)."""
     if (
         bundle.budget_prefix_1h_tokens is not None
         and bundle.budget_prefix_5m_tokens is not None
@@ -1441,22 +1506,71 @@ def _anthropic_bundle_preflight_tokens(bundle: CachedPrefixBundle) -> tuple[int,
         uncached_tail = bundle.budget_uncached_static_tokens + bundle.budget_dynamic_tokens
         return uncached_tail, bundle.budget_prefix_1h_tokens, bundle.budget_prefix_5m_tokens
 
-    dynamic_tokens = (
+    # Recompute every cached TTL slice and uncached segment directly from frozen content
+    # using the proven strict UTF-8 byte upper bound (fail closed on invalid breakpoints).
+    markers = _validate_anthropic_breakpoints(
+        tools=bundle.tools,
+        system=bundle.system,
+        messages=bundle.messages,
+        max_breakpoints=MAX_ANTHROPIC_CACHE_BREAKPOINTS,
+    )
+    cached_slice, uncached_static_rem = _slice_anthropic_prefix_through_breakpoint(
+        tools=bundle.tools,
+        system=bundle.system,
+        static_messages=bundle.static_messages,
+        target_ttl=None,
+    )
+    recomputed_cached_total = estimate_token_upper_bound(cached_slice)
+    has_1h = any(m_ttl == "1h" for _, m_ttl in markers)
+    has_5m = any(m_ttl == "5m" for _, m_ttl in markers)
+    if has_1h and not has_5m:
+        recomputed_1h = recomputed_cached_total
+        recomputed_5m = 0
+    elif has_5m and not has_1h:
+        recomputed_1h = 0
+        recomputed_5m = recomputed_cached_total
+    else:
+        slice_1h, _ = _slice_anthropic_prefix_through_breakpoint(
+            tools=bundle.tools,
+            system=bundle.system,
+            static_messages=bundle.static_messages,
+            target_ttl="1h",
+        )
+        recomputed_1h = min(recomputed_cached_total, estimate_token_upper_bound(slice_1h))
+        recomputed_5m = max(0, recomputed_cached_total - recomputed_1h)
+
+    has_uncached_static = bool(
+        uncached_static_rem["tools"]
+        or uncached_static_rem["system"]
+        or uncached_static_rem["static_messages"]
+    )
+    recomputed_uncached_static = (
+        estimate_token_upper_bound(uncached_static_rem) if has_uncached_static else 0
+    )
+    recomputed_dynamic = (
         estimate_token_upper_bound(bundle.dynamic_messages) if bundle.dynamic_messages else 0
     )
-    uncached_tail = bundle.estimated_uncached_static_tokens + dynamic_tokens
-    write_1h = bundle.estimated_prefix_1h_tokens
-    write_5m = bundle.estimated_prefix_5m_tokens
-    if write_1h == 0 and write_5m == 0 and bundle.estimated_prefix_tokens > 0:
-        fallback_prefix = max(
-            bundle.estimated_prefix_tokens,
-            estimate_token_upper_bound(bundle.canonical_prefix_json),
-        )
-        if bundle.ttl == "1h":
-            write_1h = fallback_prefix
-        else:
-            write_5m = fallback_prefix
-    return uncached_tail, write_1h, write_5m
+
+    # Once ANY budget component is absent the bundle shape is untrusted: every slice reserves the
+    # larger of its carried value and its recomputation, so a partial budget never under-reserves.
+    def _carried(budget: int | None, estimated: int) -> int:
+        return estimated if budget is None else max(budget, estimated)
+
+    write_1h = max(
+        _carried(bundle.budget_prefix_1h_tokens, bundle.estimated_prefix_1h_tokens), recomputed_1h
+    )
+    write_5m = max(
+        _carried(bundle.budget_prefix_5m_tokens, bundle.estimated_prefix_5m_tokens), recomputed_5m
+    )
+    uncached_static = max(
+        _carried(bundle.budget_uncached_static_tokens, bundle.estimated_uncached_static_tokens),
+        recomputed_uncached_static,
+    )
+    dynamic_tokens = max(
+        _carried(bundle.budget_dynamic_tokens, bundle.estimated_dynamic_tokens),
+        recomputed_dynamic,
+    )
+    return uncached_static + dynamic_tokens, write_1h, write_5m
 
 
 def send_anthropic_message(
@@ -1471,7 +1585,7 @@ def send_anthropic_message(
     prior_daily_spend_usd: Decimal = Decimal("0"),
     http_transport: HttpTransport | None = None,
 ) -> dict[str, Any]:
-    """Send a single cached Anthropic Messages request via direct API or loopback OmniRoute."""
+    """Send a single cached Anthropic Messages request via direct API or loopback gateway."""
     endpoint = validate_provider_endpoint_url(base_url, provider="anthropic")
     payload = bundle.to_anthropic_params(max_tokens=max_tokens, temperature=temperature)
     uncached_tail, write_1h, write_5m = _anthropic_bundle_preflight_tokens(bundle)
@@ -1490,6 +1604,7 @@ def send_anthropic_message(
         explicit_key=api_key,
         env_var="ANTHROPIC_API_KEY",
         is_omniroute_loopback=endpoint.is_omniroute_loopback,
+        gateway_kind=endpoint.gateway_kind,
     )
     headers: dict[str, str] = {
         "content-type": "application/json",
@@ -1501,7 +1616,7 @@ def send_anthropic_message(
     else:
         headers["x-api-key"] = resolved_key
 
-    url = f"{endpoint.base_url}/v1/messages"
+    url = f"{endpoint.v1_base_url}/messages"
     transport = http_transport if http_transport is not None else urllib_http_transport
     resp = transport("POST", url, headers, canonical_json_dumps(payload).encode("utf-8"), timeout)
     if not (200 <= resp.status < 300):
@@ -1549,6 +1664,7 @@ def submit_anthropic_message_batch(
         explicit_key=api_key,
         env_var="ANTHROPIC_API_KEY",
         is_omniroute_loopback=endpoint.is_omniroute_loopback,
+        gateway_kind=endpoint.gateway_kind,
     )
     # Derive deterministic batch sticky session ID from sorted prefix hashes in the batch.
     sorted_hashes = sorted({item.prefix_bundle.prefix_sha256 for item in items})
@@ -1565,7 +1681,7 @@ def submit_anthropic_message_batch(
     else:
         headers["x-api-key"] = resolved_key
 
-    url = f"{endpoint.base_url}/v1/messages/batches"
+    url = f"{endpoint.v1_base_url}/messages/batches"
     transport = http_transport if http_transport is not None else urllib_http_transport
     body = canonical_json_dumps({"requests": requests}).encode("utf-8")
     resp = transport("POST", url, headers, body, timeout)
@@ -2043,7 +2159,12 @@ def send_openai_cached_request(
             if request.budget_prefix_tokens is not None
             else max(
                 request.estimated_prefix_tokens,
-                estimate_token_upper_bound(msgs[:-1]) if isinstance(msgs, Sequence) else 0,
+                estimate_token_upper_bound(
+                    {
+                        "messages": msgs[:-1] if isinstance(msgs, Sequence) else (),
+                        "response_format": request.payload.get("response_format"),
+                    }
+                ),
             )
         )
         preflight_input_tokens = prefix_tokens + dynamic_tokens
@@ -2060,13 +2181,14 @@ def send_openai_cached_request(
         explicit_key=api_key,
         env_var="OPENAI_API_KEY",
         is_omniroute_loopback=endpoint.is_omniroute_loopback,
+        gateway_kind=endpoint.gateway_kind,
     )
     headers = {
         "content-type": "application/json",
         "authorization": f"Bearer {resolved_key}",
         "X-Session-Id": request.sticky_session_id,
     }
-    url = f"{endpoint.base_url}/v1/chat/completions"
+    url = f"{endpoint.v1_base_url}/chat/completions"
     transport = http_transport if http_transport is not None else urllib_http_transport
     body = canonical_json_dumps(request.payload).encode("utf-8")
     resp = transport("POST", url, headers, body, timeout)
@@ -2102,6 +2224,7 @@ def submit_openai_batch(
         explicit_key=api_key,
         env_var="OPENAI_API_KEY",
         is_omniroute_loopback=endpoint.is_omniroute_loopback,
+        gateway_kind=endpoint.gateway_kind,
     )
     resolved_sid = session_id or derive_sticky_session_id(
         canonical_json_sha256({"input_file_id": input_file_id, "endpoint": endpoint_path}),
@@ -2112,7 +2235,7 @@ def submit_openai_batch(
         "authorization": f"Bearer {resolved_key}",
         "X-Session-Id": resolved_sid,
     }
-    url = f"{endpoint.base_url}/v1/batches"
+    url = f"{endpoint.v1_base_url}/batches"
     payload = {
         "input_file_id": input_file_id,
         "endpoint": endpoint_path,
@@ -2151,6 +2274,8 @@ class ModelPricing:
     long_context_cache_read_multiplier: Decimal | None = None
     long_context_batch_discount_multiplier: Decimal | None = None
     max_input_tokens: int | None = None
+    batch_cache_read_usd_per_1m: Decimal | None = None
+    long_context_batch_cache_read_usd_per_1m: Decimal | None = None
 
     def __post_init__(self) -> None:
         _validate_finite_non_negative_decimal(self.input_usd_per_1m, name="input_usd_per_1m")
@@ -2191,6 +2316,16 @@ class ModelPricing:
             )
         if self.max_input_tokens is not None:
             _validate_positive_int(self.max_input_tokens, name="max_input_tokens")
+        if self.batch_cache_read_usd_per_1m is not None:
+            _validate_finite_non_negative_decimal(
+                self.batch_cache_read_usd_per_1m,
+                name="batch_cache_read_usd_per_1m",
+            )
+        if self.long_context_batch_cache_read_usd_per_1m is not None:
+            _validate_finite_non_negative_decimal(
+                self.long_context_batch_cache_read_usd_per_1m,
+                name="long_context_batch_cache_read_usd_per_1m",
+            )
 
     def for_input_tokens(self, total_input_tokens: int, *, model_label: str = "") -> ModelPricing:
         """Select applicable context-window pricing tier and enforce max_input_tokens ceiling."""
@@ -2235,6 +2370,10 @@ class ModelPricing:
                 long_context_cache_read_multiplier=self.long_context_cache_read_multiplier,
                 long_context_batch_discount_multiplier=self.long_context_batch_discount_multiplier,
                 max_input_tokens=self.max_input_tokens,
+                batch_cache_read_usd_per_1m=self.long_context_batch_cache_read_usd_per_1m,
+                long_context_batch_cache_read_usd_per_1m=(
+                    self.long_context_batch_cache_read_usd_per_1m
+                ),
             )
         return self
 
@@ -2245,11 +2384,13 @@ def _oai_pricing(
     cr_mult: str,
     *,
     max_input_tokens: int,
+    batch_cache_read_1m: str | None = None,
     long_threshold: int | None = None,
     long_in_1m: str | None = None,
     long_out_1m: str | None = None,
     long_cr_mult: str | None = None,
     long_batch_mult: str | None = None,
+    long_batch_cache_read_1m: str | None = None,
 ) -> ModelPricing:
     return ModelPricing(
         input_usd_per_1m=Decimal(in_1m),
@@ -2268,10 +2409,18 @@ def _oai_pricing(
             Decimal(long_batch_mult) if long_batch_mult is not None else None
         ),
         max_input_tokens=max_input_tokens,
+        batch_cache_read_usd_per_1m=(
+            Decimal(batch_cache_read_1m) if batch_cache_read_1m is not None else None
+        ),
+        long_context_batch_cache_read_usd_per_1m=(
+            Decimal(long_batch_cache_read_1m) if long_batch_cache_read_1m is not None else None
+        ),
     )
 
 
-def _anth_pricing(in_1m: str, out_1m: str, *, max_input_tokens: int) -> ModelPricing:
+def _anth_pricing(
+    in_1m: str, out_1m: str, *, max_input_tokens: int, batch_cache_read_1m: str
+) -> ModelPricing:
     return ModelPricing(
         input_usd_per_1m=Decimal(in_1m),
         output_usd_per_1m=Decimal(out_1m),
@@ -2280,15 +2429,25 @@ def _anth_pricing(in_1m: str, out_1m: str, *, max_input_tokens: int) -> ModelPri
         cache_write_1h_multiplier=Decimal("2.00"),
         batch_discount_multiplier=Decimal("0.50"),
         max_input_tokens=max_input_tokens,
+        batch_cache_read_usd_per_1m=Decimal(batch_cache_read_1m),
     )
 
 
 # Exact pinned model-specific pricing & context tiers matching installed LiteLLM 1.111.1 snapshot.
-_ANTH_OPUS_45 = _anth_pricing("5.00", "25.00", max_input_tokens=200_000)
-_ANTH_OPUS_1M = _anth_pricing("5.00", "25.00", max_input_tokens=1_000_000)
-_ANTH_SONNET_45 = _anth_pricing("3.00", "15.00", max_input_tokens=200_000)
-_ANTH_SONNET_1M = _anth_pricing("3.00", "15.00", max_input_tokens=1_000_000)
-_ANTH_HAIKU_45 = _anth_pricing("1.00", "5.00", max_input_tokens=200_000)
+# `batch_cache_read_1m` / `long_batch_cache_read_1m` pin the catalog's explicit per-model
+# `cache_read_input_token_cost[_above_272k_tokens]_batches` wherever it lists one; models without
+# an explicit cached-batch rate fall back to cache_read_multiplier x batch_discount_multiplier.
+_ANTH_OPUS_45 = _anth_pricing("5.00", "25.00", max_input_tokens=200_000, batch_cache_read_1m="0.25")
+_ANTH_OPUS_1M = _anth_pricing(
+    "5.00", "25.00", max_input_tokens=1_000_000, batch_cache_read_1m="0.25"
+)
+_ANTH_SONNET_45 = _anth_pricing(
+    "3.00", "15.00", max_input_tokens=200_000, batch_cache_read_1m="0.15"
+)
+_ANTH_SONNET_1M = _anth_pricing(
+    "3.00", "15.00", max_input_tokens=1_000_000, batch_cache_read_1m="0.15"
+)
+_ANTH_HAIKU_45 = _anth_pricing("1.00", "5.00", max_input_tokens=200_000, batch_cache_read_1m="0.05")
 
 DEFAULT_ANTHROPIC_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
     {
@@ -2307,33 +2466,49 @@ DEFAULT_ANTHROPIC_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyTyp
     }
 )
 
-_OAI_GPT5 = _oai_pricing("1.25", "10.00", "0.10", max_input_tokens=272_000)
-_OAI_GPT5_MINI = _oai_pricing("0.25", "2.00", "0.10", max_input_tokens=272_000)
-_OAI_GPT5_NANO = _oai_pricing("0.05", "0.40", "0.10", max_input_tokens=272_000)
-_OAI_GPT5_2 = _oai_pricing("1.75", "14.00", "0.10", max_input_tokens=272_000)
+_OAI_GPT5 = _oai_pricing(
+    "1.25", "10.00", "0.10", max_input_tokens=272_000, batch_cache_read_1m="0.0625"
+)
+_OAI_GPT5_MINI = _oai_pricing(
+    "0.25", "2.00", "0.10", max_input_tokens=272_000, batch_cache_read_1m="0.0125"
+)
+_OAI_GPT5_NANO = _oai_pricing(
+    "0.05", "0.40", "0.10", max_input_tokens=272_000, batch_cache_read_1m="0.0025"
+)
+_OAI_GPT5_2 = _oai_pricing(
+    "1.75", "14.00", "0.10", max_input_tokens=272_000, batch_cache_read_1m="0.0875"
+)
 _OAI_GPT5_4 = _oai_pricing(
     "2.50",
     "15.00",
     "0.10",
     max_input_tokens=1_050_000,
+    batch_cache_read_1m="0.13",
     long_threshold=272_000,
     long_in_1m="5.00",
     long_out_1m="22.50",
     long_cr_mult="0.10",
     long_batch_mult="0.50",
+    long_batch_cache_read_1m="0.25",
 )
-_OAI_GPT5_4_MINI = _oai_pricing("0.75", "4.50", "0.10", max_input_tokens=272_000)
-_OAI_GPT5_4_NANO = _oai_pricing("0.20", "1.25", "0.10", max_input_tokens=272_000)
+_OAI_GPT5_4_MINI = _oai_pricing(
+    "0.75", "4.50", "0.10", max_input_tokens=272_000, batch_cache_read_1m="0.0375"
+)
+_OAI_GPT5_4_NANO = _oai_pricing(
+    "0.20", "1.25", "0.10", max_input_tokens=272_000, batch_cache_read_1m="0.01"
+)
 _OAI_GPT5_5 = _oai_pricing(
     "5.00",
     "30.00",
     "0.10",
     max_input_tokens=1_050_000,
+    batch_cache_read_1m="0.25",
     long_threshold=272_000,
     long_in_1m="10.00",
     long_out_1m="45.00",
     long_cr_mult="0.10",
     long_batch_mult="0.50",
+    long_batch_cache_read_1m="0.50",
 )
 _OAI_GPT4_1 = _oai_pricing("2.00", "8.00", "0.25", max_input_tokens=1_047_576)
 _OAI_GPT4_1_MINI = _oai_pricing("0.40", "1.60", "0.25", max_input_tokens=1_047_576)
@@ -2779,14 +2954,37 @@ def compute_prompt_cache_telemetry(
 
     if total_input > 0:
         cache_read_ratio = Decimal(cache_read) / Decimal(total_input)
-        weighted_input_units = (
-            Decimal(uncached_input)
-            + weighted_write_units
-            + Decimal(cache_read) * pricing.cache_read_multiplier
-        )
-        effective_input_cost_multiplier = (weighted_input_units * batch_mult) / Decimal(total_input)
-        input_savings_pct = (Decimal("1") - effective_input_cost_multiplier) * Decimal("100")
-        est_input_cost = weighted_input_units * batch_mult * pricing.input_usd_per_1m / _ONE_MILLION
+        if is_batch and pricing.batch_cache_read_usd_per_1m is not None:
+            non_cache_read_cost = (
+                (Decimal(uncached_input) + weighted_write_units)
+                * batch_mult
+                * pricing.input_usd_per_1m
+                / _ONE_MILLION
+            )
+            cache_read_cost = (
+                Decimal(cache_read) * pricing.batch_cache_read_usd_per_1m / _ONE_MILLION
+            )
+            est_input_cost = non_cache_read_cost + cache_read_cost
+            full_uncached_cost = Decimal(total_input) * pricing.input_usd_per_1m / _ONE_MILLION
+            effective_input_cost_multiplier = (
+                est_input_cost / full_uncached_cost
+                if full_uncached_cost > Decimal("0")
+                else Decimal("0")
+            )
+            input_savings_pct = (Decimal("1") - effective_input_cost_multiplier) * Decimal("100")
+        else:
+            weighted_input_units = (
+                Decimal(uncached_input)
+                + weighted_write_units
+                + Decimal(cache_read) * pricing.cache_read_multiplier
+            )
+            effective_input_cost_multiplier = (weighted_input_units * batch_mult) / Decimal(
+                total_input
+            )
+            input_savings_pct = (Decimal("1") - effective_input_cost_multiplier) * Decimal("100")
+            est_input_cost = (
+                weighted_input_units * batch_mult * pricing.input_usd_per_1m / _ONE_MILLION
+            )
     else:
         cache_read_ratio = Decimal("0")
         effective_input_cost_multiplier = Decimal("0")
@@ -2996,29 +3194,36 @@ def _check_text_for_sealed_dates(
         text.replace(TRUSTED_PIT_POLICY_DECLARATION, " ") if allow_policy_cutoff_mentions else text
     )
 
-    # 1. Embedded ISO-8601 datetimes (aware checked as instants; naive rejected if >= Oct 1 20:00).
+    # 1. Embedded ISO-8601 datetimes (extended AND compact/basic; aware checked as NY instants,
+    # naive checked against civil date + NY 20:00 cutoff; ANY unparseable matched timestamp fails
+    # closed instead of falling through to bare-date parsing).
     # Mask validated ISO-8601 datetime spans before bare-date scanning so UTC-equivalent FIT
-    # instants such as `2026-10-02T00:00:00Z` (= 2026-10-01 20:00:00 ET) are not re-parsed as
-    # bare civil date `2026-10-02`.
+    # instants such as `2026-10-02T00:00:00Z` / `20261002T000000Z` (= 2026-10-01 20:00:00 ET)
+    # are not re-parsed as bare civil date `2026-10-02`.
     def _check_and_mask_iso_dt(match: re.Match[str]) -> str:
         tok = match.group(0)
-        if _ISO_DATETIME_RE.fullmatch(tok):
-            iso_norm = tok[:-1] + "+00:00" if tok[-1] in {"Z", "z"} else tok
-            try:
-                dt = datetime.fromisoformat(iso_norm)
-            except ValueError:
-                return tok
-            if dt.tzinfo is not None and dt.utcoffset() is not None:
-                assert_pit_holdout_seal(dt, allow_postwall_live=allow_postwall_live)
-                return " " * len(tok)
-            # Naive embedded timestamp: check both its civil date and NY-evening cutoff
-            assert_pit_holdout_seal(dt.date(), allow_postwall_live=allow_postwall_live)
-            if dt.date() == FIT_END_DATE and (dt.hour, dt.minute, dt.second) > (20, 0, 0):
-                raise SealedHoldoutViolationError(
-                    f"Sealed/post-cutoff timestamp {tok!r} detected in {context}"
-                )
+        iso_norm = tok[:-1] + "+00:00" if tok[-1] in {"Z", "z"} else tok
+        try:
+            dt = datetime.fromisoformat(iso_norm)
+        except ValueError:
+            raise SealedHoldoutViolationError(
+                f"Unparseable ISO-8601 timestamp {tok!r} detected in {context}"
+            ) from None
+        if dt.tzinfo is not None and dt.utcoffset() is not None:
+            assert_pit_holdout_seal(dt, allow_postwall_live=allow_postwall_live)
             return " " * len(tok)
-        return tok
+        # Naive embedded timestamp: check both its civil date and NY-evening cutoff
+        assert_pit_holdout_seal(dt.date(), allow_postwall_live=allow_postwall_live)
+        if dt.date() == FIT_END_DATE and (dt.hour, dt.minute, dt.second, dt.microsecond) > (
+            20,
+            0,
+            0,
+            0,
+        ):
+            raise SealedHoldoutViolationError(
+                f"Sealed/post-cutoff timestamp {tok!r} detected in {context}"
+            )
+        return " " * len(tok)
 
     scan_text = _ISO8601_TIMESTAMP_RE.sub(_check_and_mask_iso_dt, scan_text)
 
@@ -3182,23 +3387,51 @@ def anonymize_pit_text(
         cik_stripped = cik_clean.lstrip("0") or cik_clean
         out = re.sub(rf"\b0*{re.escape(cik_stripped)}\b", "[CIK_REDACTED]", out)
 
-    # Redact calendar dates and explicit years to eliminate historical narrative anchoring
+    # Redact calendar dates (both hyphenated/delimited AND compact YYYYMMDD), timestamps, and
+    # explicit years to eliminate historical narrative anchoring.
+    out = _ISO8601_TIMESTAMP_RE.sub("[TIMESTAMP_REDACTED]", out)
+    out = _RFC2822_TIMESTAMP_RE.sub("[TIMESTAMP_REDACTED]", out)
     out = _TEXT_ISO_DATE_RE.sub("[DATE_REDACTED]", out)
+
+    def _redact_compact_iso_date(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        start = match.start()
+        if start >= 7 and out[start - 7 : start] == "ISSUER_":
+            return raw
+        try:
+            date(int(raw[0:4]), int(raw[4:6]), int(raw[6:8]))
+        except ValueError:
+            return raw
+        return "[DATE_REDACTED]"
+
+    out = _TEXT_COMPACT_ISO_DATE_RE.sub(_redact_compact_iso_date, out)
     out = _TEXT_US_DATE_RE.sub("[DATE_REDACTED]", out)
     out = _TEXT_MONTH_DATE_RE.sub("[DATE_REDACTED]", out)
     out = _TEXT_DMY_MONTH_DATE_RE.sub("[DATE_REDACTED]", out)
     out = _TEXT_FISCAL_YEAR_RE.sub("[PERIOD_REDACTED]", out)
     out = _TEXT_YEAR_RE.sub("[YEAR_REDACTED]", out)
 
-    # Fail-closed leak verification
+    # Fail-closed leak verification (ticker + both hyphenated and compact filing date forms)
     if re.search(rf"(?i)\b{re.escape(ticker_norm)}\b", out):
         raise SealedHoldoutViolationError(
             f"PIT anonymization failed closed: raw ticker {ticker_norm!r} still present in text"
         )
-    if filing_date.isoformat() in out:
+    compact_filing_date = filing_date.strftime("%Y%m%d")
+    if filing_date.isoformat() in out or compact_filing_date in out:
         raise SealedHoldoutViolationError(
-            f"PIT anonymization failed closed: raw filing date {filing_date.isoformat()!r} "
-            "still present"
+            f"PIT anonymization failed closed: raw filing date "
+            f"{filing_date.isoformat()!r}/{compact_filing_date!r} still present"
+        )
+    for m in _TEXT_COMPACT_ISO_DATE_RE.finditer(out):
+        raw_compact = m.group(0)
+        if m.start() >= 7 and out[m.start() - 7 : m.start()] == "ISSUER_":
+            continue
+        try:
+            date(int(raw_compact[0:4]), int(raw_compact[4:6]), int(raw_compact[6:8]))
+        except ValueError:
+            continue
+        raise SealedHoldoutViolationError(
+            f"PIT anonymization failed closed: unredacted compact date {raw_compact!r} remains"
         )
     return out, alias
 
@@ -3641,6 +3874,7 @@ def build_sec_dilution_catalyst_workload(
             context=f"emitted filings[{idx}]",
         )
         if is_fit_prewall:
+            compact_filing_date = parsed_date.strftime("%Y%m%d")
             if cid in external_custom_id or cid in dynamic_prompt:
                 raise SealedHoldoutViolationError(
                     "PIT anonymization failed closed: raw filing_id leaked into provider envelope"
@@ -3648,6 +3882,10 @@ def build_sec_dilution_catalyst_workload(
             if re.search(rf"(?i)\b{re.escape(ticker_clean.upper())}\b", dynamic_prompt):
                 raise SealedHoldoutViolationError(
                     "PIT anonymization failed closed: raw ticker leaked into dynamic_prompt"
+                )
+            if parsed_date.isoformat() in dynamic_prompt or compact_filing_date in dynamic_prompt:
+                raise SealedHoldoutViolationError(
+                    "PIT anonymization failed closed: raw filing date leaked into dynamic_prompt"
                 )
 
         anth_bundle = build_cached_prefix_blocks(
@@ -3682,6 +3920,25 @@ def build_sec_dilution_catalyst_workload(
 
     anth_jsonl, anth_reqs = build_anthropic_message_batch_jsonl(anthropic_items)
     oai_jsonl, oai_reqs = build_openai_batch_jsonl(openai_items)
+    if not any_postwall:
+        # Final fail-closed post-verification on BOTH emitted provider dynamic request bodies.
+        for meta in anon_map.values():
+            raw_iso = meta["filing_date"]
+            raw_compact = raw_iso.replace("-", "")
+            for anth_entry in anth_reqs:
+                anth_msgs_json = canonical_json_dumps(anth_entry["params"]["messages"])
+                if raw_iso in anth_msgs_json or raw_compact in anth_msgs_json:
+                    raise SealedHoldoutViolationError(
+                        "PIT anonymization failed closed: raw filing date leaked into Anthropic "
+                        "request body"
+                    )
+            for oai_entry in oai_reqs:
+                oai_msgs_json = canonical_json_dumps(oai_entry["body"]["messages"][1:])
+                if raw_iso in oai_msgs_json or raw_compact in oai_msgs_json:
+                    raise SealedHoldoutViolationError(
+                        "PIT anonymization failed closed: raw filing date leaked into OpenAI "
+                        "request body"
+                    )
     first_anth = anthropic_items[0].prefix_bundle
     first_oai = openai_items[0][1]
 
@@ -4142,6 +4399,7 @@ __all__ = [
     "estimate_token_upper_bound",
     "make_anthropic_cache_control",
     "min_cacheable_tokens_for_model",
+    "normalize_v1_api_base",
     "parse_pit_filing_date",
     "resolve_model_pricing",
     "resolve_openai_model_capability",

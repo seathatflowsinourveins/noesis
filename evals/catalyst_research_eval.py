@@ -824,10 +824,18 @@ def verify_openai_sec_catalyst_structured_output(
             f"PIT anonymization leak in structured output: raw ticker {forbidden_raw_ticker!r} "
             "found"
         )
-    if forbidden_raw_date and forbidden_raw_date.strip() in serialized_text:
-        raise SealedHoldoutViolationError(
-            f"PIT anonymization leak in structured output: raw date {forbidden_raw_date!r} found"
-        )
+    if forbidden_raw_date:
+        raw_date_str = forbidden_raw_date.strip()
+        compact_date_str = raw_date_str.replace("-", "")
+        if raw_date_str in serialized_text or (
+            len(compact_date_str) == 8
+            and compact_date_str.isdigit()
+            and compact_date_str in serialized_text
+        ):
+            raise SealedHoldoutViolationError(
+                f"PIT anonymization leak in structured output: raw date {forbidden_raw_date!r} "
+                "found"
+            )
 
     return {
         **parsed,

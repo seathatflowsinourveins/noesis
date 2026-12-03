@@ -36,6 +36,7 @@ from evals.prompt_cache_bank import (
     SEALED_HOLDOUT_END_DATE,
     SEALED_HOLDOUT_START_DATE,
     AnthropicBatchItem,
+    CachedPrefixBundle,
     CrossFamilyEvalItem,
     DailyBudgetExceededError,
     EndpointAllowlistError,
@@ -54,6 +55,7 @@ from evals.prompt_cache_bank import (
     build_openai_batch_jsonl,
     build_openai_cached_request,
     build_sec_dilution_catalyst_workload,
+    canonical_json_dumps,
     compute_prompt_cache_telemetry,
     derive_issuer_alias,
     make_anthropic_cache_control,
@@ -350,19 +352,19 @@ def test_endpoint_allowlist_fail_closed() -> None:
     )
     assert (
         validate_provider_endpoint_url(
-            "http://127.0.0.1:8080/v1", provider="omniroute"
+            "http://127.0.0.1:20129/v1", provider="omniroute"
         ).is_omniroute_loopback
         is True
     )
     assert (
         validate_provider_endpoint_url(
-            "http://localhost:8080", provider="anthropic"
+            "http://localhost:20129", provider="anthropic"
         ).is_omniroute_loopback
         is True
     )
     assert (
         validate_provider_endpoint_url(
-            "http://127.0.0.1:8080/v1", provider="openai"
+            "http://127.0.0.1:20129/v1", provider="openai"
         ).is_omniroute_loopback
         is True
     )
@@ -379,9 +381,12 @@ def test_endpoint_allowlist_fail_closed() -> None:
         ("http://127.0.0.1:7496", "openai"),  # forbidden live broker port
         ("http://127.0.0.1:8796", "omniroute"),  # forbidden live broker port
         ("http://127.0.0.1:8798", "omniroute"),  # forbidden live broker port
+        ("http://127.0.0.1:8080", "omniroute"),  # Optuna Dashboard port collision (F8)
+        ("http://localhost:8080", "anthropic"),  # Optuna Dashboard port collision (F8)
+        ("http://127.0.0.1:8080/v1", "openai"),  # Optuna Dashboard port collision (F8)
         ("http://127.0.0.1:9999", "omniroute"),  # unapproved loopback port
         ("https://127.0.0.1:20128", "omniroute"),  # wrong loopback scheme
-        ("https://127.0.0.1:8080", "omniroute"),  # wrong loopback scheme
+        ("https://127.0.0.1:20129", "omniroute"),  # wrong loopback scheme
         ("file:///etc/passwd", "anthropic"),  # non-HTTP scheme
         ("https://api.openai.com?foo=bar", "openai"),  # query injection
     ]
@@ -1701,7 +1706,8 @@ def test_p1_13_dspy_35_native_request_prefix_injection_and_capture() -> None:
     req_plain = build_request(lm_oai, "Evaluate optuna trial #7.")
     assert req_plain.system == _STATIC_SONNET_PREFIX
     assert req_plain.config.cache is not None
-    assert req_plain.config.cache.prefix == "stable"
+    # gpt-5-mini uses automatic prefix caching with key + 24h retention (no explicit breakpoint)
+    assert req_plain.config.cache.prefix is None
     assert req_plain.config.cache.retention == "long"
     assert req_plain.config.cache.key is not None
     assert meta_oai["sticky_headers"] == {"X-Session-Id": meta_oai["sticky_session_id"]}
@@ -2063,6 +2069,8 @@ def test_r3_p1_1_dspy_35_unmodified_loopback_http_both_providers(
     assert oai_body.get("prompt_cache_retention") == "24h"
     assert str(oai_body.get("prompt_cache_key", "")).startswith("tier0-oai-")
     assert "Policy" in json.dumps(oai_body)
+    assert "prompt_cache_breakpoint" not in json.dumps(oai_body)
+    assert "prompt_cache_options" not in oai_body
 
     anth_path, anth_headers, anth_body = captured[1]
     assert anth_path == "/v1/messages"
@@ -2350,31 +2358,1151 @@ def test_r3_p2_2_dspy_structured_textpart_tuple_preserved() -> None:
     assert req_idem.system == req.system
 
 
-def test_r3_bifrost_8080_loopback_gateway_alignment() -> None:
-    """R3 Gateway Alignment: Optional loopback Bifrost :8080 is accepted alongside :20128 and
-    direct vendor endpoints while preserving all existing exported symbol names."""
+def test_r3_bifrost_loopback_gateway_alignment_port_20129_and_reject_8080() -> None:
+    """R4 F8 Gateway Alignment: Dedicated non-colliding WSL Bifrost :20129 is accepted alongside
+    OmniRoute :20128 while Optuna Dashboard's :8080 is rejected fail-closed."""
     from evals.prompt_cache_bank import DEFAULT_BIFROST_BASE, DEFAULT_OMNIROUTE_BASE
 
-    assert DEFAULT_BIFROST_BASE == "http://127.0.0.1:8080"
+    assert DEFAULT_BIFROST_BASE == "http://127.0.0.1:20129"
     assert DEFAULT_OMNIROUTE_BASE == "http://127.0.0.1:20128"
     for url in (
+        "http://127.0.0.1:20129",
+        "http://127.0.0.1:20129/v1",
+        "http://localhost:20129",
+        "http://localhost:20129/v1",
+    ):
+        for prov in ("omniroute", "anthropic", "openai"):
+            ep = validate_provider_endpoint_url(url, provider=cast(Any, prov))
+            assert ep.port == 20129
+            assert ep.is_omniroute_loopback is True
+            assert ep.gateway_kind == "bifrost"
+
+    # Optuna Dashboard's :8080 MUST be rejected fail-closed across every provider & DSPy
+    for bad_8080 in (
         "http://127.0.0.1:8080",
         "http://127.0.0.1:8080/v1",
         "http://localhost:8080",
         "http://localhost:8080/v1",
     ):
         for prov in ("omniroute", "anthropic", "openai"):
-            ep = validate_provider_endpoint_url(url, provider=cast(Any, prov))
-            assert ep.port == 8080
-            assert ep.is_omniroute_loopback is True
+            with pytest.raises(EndpointAllowlistError, match="ERR_NOT_ALLOWLISTED"):
+                validate_provider_endpoint_url(bad_8080, provider=cast(Any, prov))
+        with pytest.raises(EndpointAllowlistError, match="ERR_NOT_ALLOWLISTED"):
+            build_omniroute_dspy_lm(model="openai/gpt-5-mini", api_base=bad_8080)
 
-    # DSPy LM accepts Bifrost :8080 loopback gateway natively
+    # DSPy LM accepts Bifrost :20129 loopback gateway natively (both unversioned & /v1)
+    for bifrost_base in ("http://127.0.0.1:20129", "http://127.0.0.1:20129/v1"):
+        lm_bifrost = build_omniroute_dspy_lm(
+            model="openai/gpt-5-mini",
+            api_base=bifrost_base,
+            cached_system_prefix="Policy",
+            session_id="bifrost-session",
+        )
+        meta = get_dspy_lm_cache_metadata(lm_bifrost)
+        assert meta["sticky_session_id"] == "bifrost-session"
+        assert meta["has_cached_prefix"] is True
+
+
+# ---------------------------------------------------------------------------
+# Round 4 Final Closure Regression Tests (F1 P0 + F2-F8 P1 + F9-F10 P2)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_f1_compact_and_unparseable_iso_timestamps_all_three_presets() -> None:
+    """R4 F1 (P0): Equivalent extended & compact/basic ISO timestamps are evaluated as aware NY
+    instants on both sides of the 20:00 ET cutoff across ALL 3 presets, and ANY unparseable
+    matched timestamp fails closed without falling through to civil-date parsing."""
+    # Direct seal checks on both sides of 2026-10-01 20:00:00-04:00 cutoff
+    assert assert_pit_holdout_seal("20261001T200000-0400") == date(2026, 10, 1)
+    assert assert_pit_holdout_seal("20261002T000000Z") == date(2026, 10, 1)
+    for sealed_ts in (
+        "20261001T210000-0400",
+        "2026-10-01T21:00:00-04:00",
+        "20261002T000001Z",
+        "20261001T210000",  # naive post-cutoff
+        "20261001T259900-0400",  # unparseable compact
+        "2026-10-01T25:00:00-04:00",  # unparseable extended
+    ):
+        with pytest.raises(SealedHoldoutViolationError):
+            assert_pit_holdout_seal(sealed_ts)
+
+    # All 3 presets MUST reject BOTH post-cutoff compact/extended timestamps AND unparseable
+    # matched timestamps before emitting either provider envelope.
+    for bad_ts in (
+        "20261001T210000-0400",
+        "2026-10-01T21:00:00-04:00",
+        "20261001T259900-0400",
+        "2026-10-01T25:00:00-04:00",
+    ):
+        # Preset 1: SEC dilution/catalyst workload
+        with pytest.raises(SealedHoldoutViolationError):
+            build_sec_dilution_catalyst_workload(
+                [
+                    SecFilingDigest(
+                        filing_id="f1_sec_bad",
+                        ticker="ACME",
+                        form_type="8-K",
+                        filing_date="2026-10-01",
+                        excerpt_text=f"Filing received at {bad_ts} announcing results.",
+                    )
+                ]
+            )
+        # Preset 2: Cross-family DSPy/eval workload
+        with pytest.raises(SealedHoldoutViolationError):
+            build_cross_family_eval_dspy_workload(
+                [
+                    CrossFamilyEvalItem(
+                        item_id="f1_eval_bad",
+                        eval_framework="dspy_gepa",
+                        candidate_payload=f"Candidate timestamped {bad_ts}.",
+                        reference_metrics="mean_bps=12.4",
+                        observation_date="2026-10-01",
+                    )
+                ]
+            )
+        # Preset 3: Multi-breakpoint corpus audit workload (dynamic question tail)
+        with pytest.raises(SealedHoldoutViolationError):
+            build_multi_breakpoint_corpus_audit_workload(
+                adr_corpus_text=_STATIC_OPUS_HAIKU45_PREFIX,
+                session_dossier_text="Immutable pre-wall dossier summary.",
+                audit_questions=[("f1_q_bad", f"Inspect observation {bad_ts}.")],
+                dossier_observation_date="2026-10-01",
+            )
+
+    # Equivalent FIT-side instants (<= 20:00 ET) in both compact and extended forms MUST succeed
+    for ok_ts in ("20261001T195900-0400", "2026-10-01T19:59:00-04:00", "20261002T000000Z"):
+        sec_ok = build_sec_dilution_catalyst_workload(
+            [
+                SecFilingDigest(
+                    filing_id="f1_sec_ok",
+                    ticker="ACME",
+                    form_type="8-K",
+                    filing_date="2026-10-01",
+                    excerpt_text=f"Filing timestamped {ok_ts} announcing buyback.",
+                )
+            ]
+        )
+        assert sec_ok.pit_mode == "FIT_ANONYMIZED"
+        assert ok_ts not in sec_ok.anthropic_batch_jsonl
+        assert ok_ts not in sec_ok.openai_batch_jsonl
+
+        eval_ok = build_cross_family_eval_dspy_workload(
+            [
+                CrossFamilyEvalItem(
+                    item_id="f1_eval_ok",
+                    eval_framework="dspy_gepa",
+                    candidate_payload=f"Pre-cutoff metric logged at {ok_ts}.",
+                    reference_metrics="mean_bps=12.4",
+                    observation_date="2026-10-01",
+                )
+            ]
+        )
+        assert len(eval_ok.anthropic_batch_requests) == 1
+
+        audit_ok = build_multi_breakpoint_corpus_audit_workload(
+            adr_corpus_text=_STATIC_OPUS_HAIKU45_PREFIX,
+            session_dossier_text="Immutable pre-wall dossier summary.",
+            audit_questions=[("f1_q_ok", f"Inspect observation {ok_ts}.")],
+            dossier_observation_date="2026-10-01",
+        )
+        assert len(audit_ok.openai_batch_requests) == 1
+
+
+def test_r4_f2_openai_explicit_breakpoint_gated_on_gpt56_plus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 F2 (P1): gpt-5-mini uses automatic prefix caching (key + 24h retention, ZERO explicit
+    prompt_cache_breakpoint) so strict model-aware OpenAI responders succeed, while GPT-5.6+
+    emits explicit prompt_cache_breakpoint."""
+    import http.server
+    import threading
+
+    import evals.prompt_cache_bank as pcb
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    class _StrictOpenAIResponder(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            captured.append((self.path, body))
+            model_name = str(body.get("model", ""))
+            raw_json = json.dumps(body)
+            # Enforce OpenAI 3.61.0 schema: explicit breakpoint is GPT-5.6+ ONLY!
+            if not model_name.startswith("gpt-5.6") and (
+                "prompt_cache_breakpoint" in raw_json or "prompt_cache_options" in body
+            ):
+                err = json.dumps(
+                    {
+                        "error": {
+                            "message": "prompt_cache_breakpoint unsupported on pre-5.6 model",
+                            "type": "invalid_request_error",
+                        }
+                    }
+                ).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+
+            resp_payload = {
+                "id": "resp_f2",
+                "object": "response",
+                "status": "completed",
+                "model": model_name,
+                "output": [
+                    {
+                        "id": "msg_f2",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": f"ok:{model_name}"}],
+                    }
+                ],
+                "usage": {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15},
+            }
+            raw = json.dumps(resp_payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _StrictOpenAIResponder)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setattr(
+            pcb,
+            "_ALLOWED_OMNIROUTE_TARGETS",
+            pcb._ALLOWED_OMNIROUTE_TARGETS | {("http", "127.0.0.1", port)},
+        )
+        base = f"http://127.0.0.1:{port}"  # also proves unversioned base normalizes to /v1
+
+        lm_5mini = build_omniroute_dspy_lm(
+            model="openai/gpt-5-mini",
+            api_base=base,
+            api_key="test-key",
+            cached_system_prefix="Policy",
+            session_id="f2-5mini",
+        )
+        assert lm_5mini("Check.", cache=False) == ["ok:gpt-5-mini"]
+
+        lm_56 = build_omniroute_dspy_lm(
+            model="openai/gpt-5.6",
+            api_base=base,
+            api_key="test-key",
+            cached_system_prefix="Policy",
+            session_id="f2-56",
+        )
+        assert lm_56("Check.", cache=False) == ["ok:gpt-5.6"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert len(captured) == 2
+    path_5mini, body_5mini = captured[0]
+    assert path_5mini == "/v1/responses"
+    assert "prompt_cache_breakpoint" not in json.dumps(body_5mini)
+    assert "prompt_cache_options" not in body_5mini
+    assert body_5mini.get("prompt_cache_retention") == "24h"
+    assert str(body_5mini.get("prompt_cache_key", "")).startswith("tier0-oai-")
+    assert body_5mini.get("instructions") == "Policy"
+
+    path_56, body_56 = captured[1]
+    assert path_56 == "/v1/responses"
+    assert "prompt_cache_breakpoint" in json.dumps(body_56)
+    assert body_56.get("prompt_cache_options") == {"mode": "explicit"}
+
+
+def test_r4_f3_r2_shaped_cached_prefix_bundle_recomputes_budget_from_frozen_content() -> None:
+    """R4 F3 (P1): An R2-shaped CachedPrefixBundle (all 4 budget_* fields None while R2 heuristic
+    estimated_prefix_1h_tokens is non-zero) MUST recompute TTL/uncached budget units from frozen
+    content and block over-cap sends before invoking transport."""
+    adversarial_text = "1+2-" * 1500  # 6,000 bytes / ~6,000 BPE tokens; R2 heuristic ~1,500
+    r3_bundle = build_cached_prefix_blocks(
+        model="claude-sonnet-4-5-20250929",
+        system_blocks=[adversarial_text],
+        dynamic_messages=[{"role": "user", "content": "Evaluate."}],
+        ttl="1h",
+        enforce_min_tokens=False,
+    )
+    # Reconstruct exact R2 16-field shape (omitting all 4 R3 budget_* fields -> default None)
+    r2_shaped = CachedPrefixBundle(
+        model=r3_bundle.model,
+        ttl=r3_bundle.ttl,
+        tools=r3_bundle.tools,
+        system=r3_bundle.system,
+        static_messages=r3_bundle.static_messages,
+        dynamic_messages=r3_bundle.dynamic_messages,
+        messages=r3_bundle.messages,
+        prefix_sha256=r3_bundle.prefix_sha256,
+        sticky_session_id=r3_bundle.sticky_session_id,
+        breakpoint_count=r3_bundle.breakpoint_count,
+        estimated_prefix_tokens=r3_bundle.estimated_prefix_tokens,
+        min_cacheable_tokens=r3_bundle.min_cacheable_tokens,
+        canonical_prefix_json=r3_bundle.canonical_prefix_json,
+        estimated_prefix_1h_tokens=r3_bundle.estimated_prefix_1h_tokens,
+        estimated_prefix_5m_tokens=r3_bundle.estimated_prefix_5m_tokens,
+        estimated_uncached_static_tokens=r3_bundle.estimated_uncached_static_tokens,
+        estimated_dynamic_tokens=r3_bundle.estimated_dynamic_tokens,
+    )
+    assert r2_shaped.budget_prefix_1h_tokens is None
+    assert r2_shaped.estimated_prefix_1h_tokens < 2000  # R2 heuristic under-estimate
+
+    called = 0
+
+    def _mock_transport(
+        method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float
+    ) -> HttpResponse:
+        nonlocal called
+        del method, url, headers, body, timeout
+        called += 1
+        return HttpResponse(status=200, body=b'{"id":"ok"}', headers={})
+
+    # Sonnet 1h write: ~6,118 * 2.0 * $3/1M ~= $0.0367 > $0.020 cap -> MUST block!
+    with pytest.raises(DailyBudgetExceededError):
+        send_anthropic_message(
+            r2_shaped,
+            max_tokens=1,
+            api_key="test-key",
+            daily_budget_usd=Decimal("0.020"),
+            http_transport=_mock_transport,
+        )
+    assert called == 0
+
+    # Batch path MUST ALSO block the R2-shaped bundle!
+    with pytest.raises(DailyBudgetExceededError):
+        submit_anthropic_message_batch(
+            [AnthropicBatchItem(custom_id="f3_batch_1", prefix_bundle=r2_shaped, max_tokens=1)],
+            api_key="test-key",
+            daily_budget_usd=Decimal("0.010"),
+            http_transport=_mock_transport,
+        )
+    assert called == 0
+
+
+def test_r4_f4_http_error_body_read_failure_sanitized_closed_and_unchained(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 F4 (P1): Timeout or IncompleteRead while reading an HTTPError body MUST close the
+    response cleanly and raise a sanitized allowlisted diagnostic OUTSIDE all except scopes with
+    BOTH __cause__ is None AND __context__ is None and zero leaked partial body bytes."""
+    import http.client
+    import urllib.error
+
+    for failure_exc in (
+        http.client.IncompleteRead(b"SYNTHETIC_PARTIAL_BODY_SECRET_TOKEN", 256),
+        TimeoutError("SYNTHETIC_SOCKET_TIMEOUT_SECRET"),
+        ConnectionResetError(104, "SYNTHETIC_SOCKET_RESET_SECRET"),
+    ):
+        closed_flag = False
+
+        class _ExplodingErrorFP:
+            def __init__(self, exc_to_raise: Exception) -> None:
+                self._exc_to_raise = exc_to_raise
+
+            def read(self) -> bytes:
+                raise self._exc_to_raise
+
+            def close(self) -> None:
+                nonlocal closed_flag
+                closed_flag = True
+
+        class _FailingBodyHTTPErrorOpener:
+            def __init__(self, exc_to_raise: Exception) -> None:
+                self._exc_to_raise = exc_to_raise
+
+            def open(self, req: Any, timeout: float = 5.0) -> Any:
+                del req, timeout
+                fp = _ExplodingErrorFP(self._exc_to_raise)
+                raise urllib.error.HTTPError(
+                    url="https://api.openai.com/v1/chat/completions",
+                    code=502,
+                    msg="Bad Gateway SYNTHETIC_HEADER_SECRET",
+                    hdrs=http.client.HTTPMessage(),
+                    fp=cast(Any, fp),
+                )
+
+        opener_instance = _FailingBodyHTTPErrorOpener(failure_exc)
+        monkeypatch.setattr(
+            "evals.prompt_cache_bank._build_strict_no_redirect_opener",
+            lambda _opener=opener_instance: _opener,
+        )
+        with pytest.raises(RuntimeError, match="HTTP transport error") as exc_info:
+            urllib_http_transport(
+                "POST", "https://api.openai.com/v1/chat/completions", {}, b"{}", 5.0
+            )
+        err = exc_info.value
+        assert closed_flag is True
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert err.__traceback__ is not None
+        # Marker absent from the exception's text, repr, args, attributes and notes.
+        surfaces = [
+            str(err),
+            repr(err),
+            *(repr(a) for a in err.args),
+            *(repr(v) for v in vars(err).values()),
+            *(str(n) for n in getattr(err, "__notes__", [])),
+        ]
+        for marker in (
+            "SYNTHETIC_PARTIAL_BODY_SECRET_TOKEN",
+            "SYNTHETIC_SOCKET_TIMEOUT_SECRET",
+            "SYNTHETIC_SOCKET_RESET_SECRET",
+            "SYNTHETIC_HEADER_SECRET",
+        ):
+            assert all(marker not in s for s in surfaces), marker
+        assert err.args == (
+            f"HTTP transport error ({type(failure_exc).__name__}) "
+            "for authority=https://api.openai.com:443",
+        )
+        assert type(failure_exc).__name__ in str(err)
+
+
+def test_r4_f5_sec_fit_anonymizer_redacts_and_verifies_compact_and_hyphenated_dates() -> None:
+    """R4 F5 (P1): SEC FIT_ANONYMIZED redacts AND post-verifies BOTH hyphenated (2026-10-01) and
+    compact (20261001) dates across BOTH emitted Anthropic and OpenAI request envelopes."""
+    bundle = build_sec_dilution_catalyst_workload(
+        [
+            SecFilingDigest(
+                filing_id="sec_f5_compact_01",
+                ticker="ACME",
+                form_type="8-K",
+                filing_date="2026-10-01",
+                excerpt_text=(
+                    "EDGAR archive_date=20261001 ref=ACME_2026-10-01_8K: "
+                    "announced debt reduction on 20261001 with no equity dilution."
+                ),
+            )
+        ]
+    )
+    assert bundle.pit_mode == "FIT_ANONYMIZED"
+    # Verify BOTH emitted provider dynamic bodies contain NEITHER 20261001 NOR 2026-10-01
+    anth_dyn = canonical_json_dumps(bundle.anthropic_batch_requests[0]["params"]["messages"])
+    oai_dyn = canonical_json_dumps(bundle.openai_batch_requests[0]["body"]["messages"][1:])
+    for dyn_body in (anth_dyn, oai_dyn):
+        assert "20261001" not in dyn_body
+        assert "2026-10-01" not in dyn_body
+        assert "[DATE_REDACTED]" in dyn_body
+
+    # Also verify structured-output verifier catches compact YYYYMMDD date leaks
+    raw_out = json.dumps(
+        {
+            "issuer_alias": bundle.anonymized_issuer_map["sec_f5_compact_01"]["issuer_alias"],
+            "filing_form": "8-K",
+            "catalyst_direction": "BULLISH",
+            "dilution_risk_level": "NONE",
+            "dilution_veto_triggered": False,
+            "materiality_score": 72,
+            "confidence": 0.9,
+            "evidence_quotes": ["archive 20261001"],
+            "rationale": "Debt reduction.",
+        }
+    )
+    with pytest.raises(SealedHoldoutViolationError, match="raw date"):
+        verify_openai_sec_catalyst_structured_output(
+            raw_out,
+            forbidden_raw_date="2026-10-01",
+        )
+
+
+def test_r4_f6_dspy_rejects_unbound_providers_and_transport_verifies_destination() -> None:
+    """R4 F6 (P1): DSPy gateway builder restricts BOTH sync and async engines strictly to
+    gateway-bound providers (rejecting gemini/xai/etc.), and BOTH transports verify destination
+    origin BEFORE attaching sticky X-Session-Id."""
+    from dspy._vendor.lm15.transports._types import TransportRequest
+    from dspy.clients.engines.lm15_engine import AsyncLM15Engine, LM15Engine
+    from evals.dspy_self_reflect import _StickySessionAsyncTransport, _StickySessionSyncTransport
+
+    # 1. Unbound external provider rejected fail-closed at construction (both cached & uncached)
+    for bad_model in ("gemini/gemini-2.5-pro", "xai/grok-3"):
+        with pytest.raises(EndpointAllowlistError, match="ERR_UNBOUND_GATEWAY_PROVIDER"):
+            build_omniroute_dspy_lm(
+                model=bad_model,
+                api_base="http://127.0.0.1:20128/v1",
+                cached_system_prefix="Policy",
+                session_id="f6-sid",
+            )
+        with pytest.raises(EndpointAllowlistError, match="ERR_UNBOUND_GATEWAY_PROVIDER"):
+            build_omniroute_dspy_lm(
+                model=bad_model,
+                api_base="http://127.0.0.1:20128/v1",
+            )
+
+    # 2. Both engines reject unbound provider even if resolve() is called directly post-build
+    lm = build_omniroute_dspy_lm(
+        model="openai/gpt-5-mini",
+        api_base="http://127.0.0.1:20128/v1",
+        cached_system_prefix="Policy",
+        session_id="f6-sid",
+    )
+    assert isinstance(lm.engine, LM15Engine)
+    assert isinstance(lm.async_engine, AsyncLM15Engine)
+    with pytest.raises(EndpointAllowlistError, match="ERR_UNBOUND_GATEWAY_PROVIDER"):
+        lm.engine.resolve("gemini/gemini-2.5-pro")
+    with pytest.raises(EndpointAllowlistError, match="ERR_UNBOUND_GATEWAY_PROVIDER"):
+        lm.async_engine.resolve("xai/grok-3")
+
+    # 3. Both sync and async transports refuse non-gateway AND cross-port origins before send
+    sync_t = _StickySessionSyncTransport(
+        expected_origin=("http", "127.0.0.1", 20128),
+        session_id="f6-secret-sid",
+        trust_env=False,
+    )
+    async_t = _StickySessionAsyncTransport(
+        expected_origin=("http", "127.0.0.1", 20128),
+        session_id="f6-secret-sid",
+        trust_env=False,
+    )
+    for bad_url in (
+        "https://api.openai.com/v1/responses",
+        "https://generativelanguage.googleapis.com/v1/models",
+        "http://127.0.0.1:20129/v1/responses",  # wrong bound port!
+        "http://127.0.0.1:8080/v1/responses",  # Optuna port!
+    ):
+        req = TransportRequest(method="POST", url=bad_url, headers=[], body=b"{}")
+        with pytest.raises(EndpointAllowlistError):
+            sync_t.stream(req)
+        with pytest.raises(EndpointAllowlistError):
+            async_t.stream(req)
+        # Copy preserves destination guard
+        with pytest.raises(EndpointAllowlistError):
+            sync_t.copy().stream(req)
+        with pytest.raises(EndpointAllowlistError):
+            async_t.copy().stream(req)
+
+
+def test_r4_f7_and_f9_credential_gateway_binding_and_v1_url_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 F7 (P1) + F9 (P2): Credentials bind strictly to validated gateway identity
+    (OMNIROUTE_API_KEY -> :20128, BIFROST_API_KEY -> :20129, NEVER cross-sent), and /v1 is
+    normalized once per protocol across BOTH raw senders and DSPy."""
+    monkeypatch.setenv("OMNIROUTE_API_KEY", "synth-omniroute-only-key")
+    monkeypatch.setenv("BIFROST_API_KEY", "synth-bifrost-only-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "synth-openai-direct-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synth-anthropic-direct-key")
+
+    captured_raw: list[tuple[str, dict[str, str]]] = []
+
+    def _capture_transport(
+        method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float
+    ) -> HttpResponse:
+        del method, body, timeout
+        captured_raw.append((url, {k.lower(): v for k, v in headers.items()}))
+        return HttpResponse(status=200, body=b'{"id":"ok"}', headers={})
+
+    anth_bundle = build_cached_prefix_blocks(
+        model="claude-sonnet-4-5-20250929",
+        system_blocks=["Policy"],
+        dynamic_messages=[{"role": "user", "content": "Hi"}],
+        enforce_min_tokens=False,
+    )
+    oai_req = build_openai_cached_request(
+        model="gpt-5-mini",
+        static_system_prompt="Policy",
+        dynamic_user_content="Hi",
+        response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        enforce_min_tokens=False,
+    )
+
+    # Raw senders: both unversioned AND /v1 bases -> single /v1 + strict gateway-bound key!
+    send_anthropic_message(
+        anth_bundle, base_url="http://127.0.0.1:20128/v1", http_transport=_capture_transport
+    )
+    send_anthropic_message(
+        anth_bundle, base_url="http://127.0.0.1:20129/v1", http_transport=_capture_transport
+    )
+    send_openai_cached_request(
+        oai_req, base_url="http://127.0.0.1:20128", http_transport=_capture_transport
+    )
+    send_openai_cached_request(
+        oai_req, base_url="http://127.0.0.1:20129/v1", http_transport=_capture_transport
+    )
+    submit_anthropic_message_batch(
+        [AnthropicBatchItem(custom_id="f9_1", prefix_bundle=anth_bundle)],
+        base_url="http://127.0.0.1:20129/v1",
+        http_transport=_capture_transport,
+    )
+    submit_openai_batch(
+        input_file_id="file_f9_1",
+        base_url="http://127.0.0.1:20129/v1",
+        http_transport=_capture_transport,
+    )
+
+    assert captured_raw[0][0] == "http://127.0.0.1:20128/v1/messages"
+    assert captured_raw[0][1]["authorization"] == "Bearer synth-omniroute-only-key"
+    assert captured_raw[1][0] == "http://127.0.0.1:20129/v1/messages"
+    assert captured_raw[1][1]["authorization"] == "Bearer synth-bifrost-only-key"
+    assert captured_raw[2][0] == "http://127.0.0.1:20128/v1/chat/completions"
+    assert captured_raw[2][1]["authorization"] == "Bearer synth-omniroute-only-key"
+    assert captured_raw[3][0] == "http://127.0.0.1:20129/v1/chat/completions"
+    assert captured_raw[3][1]["authorization"] == "Bearer synth-bifrost-only-key"
+    assert captured_raw[4][0] == "http://127.0.0.1:20129/v1/messages/batches"
+    assert captured_raw[4][1]["authorization"] == "Bearer synth-bifrost-only-key"
+    assert captured_raw[5][0] == "http://127.0.0.1:20129/v1/batches"
+    assert captured_raw[5][1]["authorization"] == "Bearer synth-bifrost-only-key"
+
+    # DSPy: both unversioned DEFAULT_BIFROST_BASE (:20129) AND :20128 bind exact keys & /v1 base
+    from dspy.clients.engines.lm15_engine import LM15Engine
+    from evals.prompt_cache_bank import DEFAULT_BIFROST_BASE, DEFAULT_OMNIROUTE_BASE
+
+    lm_omni = build_omniroute_dspy_lm(
+        model="openai/gpt-5-mini",
+        api_base=DEFAULT_OMNIROUTE_BASE,
+        cached_system_prefix="Policy",
+    )
+    assert isinstance(lm_omni.engine, LM15Engine)
+    assert lm_omni.engine.config.base_urls is not None
+    assert lm_omni.engine.config.api_keys is not None
+    assert lm_omni.engine.config.base_urls["openai"] == "http://127.0.0.1:20128/v1"
+    assert lm_omni.engine.config.api_keys["openai"] == "synth-omniroute-only-key"
+
     lm_bifrost = build_omniroute_dspy_lm(
         model="openai/gpt-5-mini",
-        api_base="http://127.0.0.1:8080/v1",
+        api_base=DEFAULT_BIFROST_BASE,
         cached_system_prefix="Policy",
-        session_id="bifrost-session",
     )
-    meta = get_dspy_lm_cache_metadata(lm_bifrost)
-    assert meta["sticky_session_id"] == "bifrost-session"
-    assert meta["has_cached_prefix"] is True
+    assert isinstance(lm_bifrost.engine, LM15Engine)
+    assert lm_bifrost.engine.config.base_urls is not None
+    assert lm_bifrost.engine.config.api_keys is not None
+    assert lm_bifrost.engine.config.base_urls["openai"] == "http://127.0.0.1:20129/v1"
+    assert lm_bifrost.engine.config.api_keys["openai"] == "synth-bifrost-only-key"
+
+    # Uncached DSPy path ALSO binds credentials & normalizes /v1 strictly after endpoint validation
+    lm_uncached_omni = build_omniroute_dspy_lm(
+        model="openai/gpt-5-mini", api_base="http://127.0.0.1:20128"
+    )
+    assert isinstance(lm_uncached_omni.engine, LM15Engine)
+    assert lm_uncached_omni.engine.config.base_urls is not None
+    assert lm_uncached_omni.engine.config.api_keys is not None
+    assert lm_uncached_omni.engine.config.base_urls["openai"] == "http://127.0.0.1:20128/v1"
+    assert lm_uncached_omni.engine.config.api_keys["openai"] == "synth-omniroute-only-key"
+
+    lm_uncached_bifrost = build_omniroute_dspy_lm(
+        model="openai/gpt-5-mini", api_base="http://127.0.0.1:20129/v1"
+    )
+    assert isinstance(lm_uncached_bifrost.engine, LM15Engine)
+    assert lm_uncached_bifrost.engine.config.base_urls is not None
+    assert lm_uncached_bifrost.engine.config.api_keys is not None
+    assert lm_uncached_bifrost.engine.config.base_urls["openai"] == "http://127.0.0.1:20129/v1"
+    assert lm_uncached_bifrost.engine.config.api_keys["openai"] == "synth-bifrost-only-key"
+
+    # Cross-check: unsetting BIFROST_API_KEY when targeting :20129 MUST NOT steal OMNIROUTE_API_KEY
+    monkeypatch.delenv("BIFROST_API_KEY")
+    monkeypatch.delenv("OPENAI_API_KEY")
+    lm_bifrost_no_key = build_omniroute_dspy_lm(
+        model="openai/gpt-5-mini", api_base=DEFAULT_BIFROST_BASE
+    )
+    assert isinstance(lm_bifrost_no_key.engine, LM15Engine)
+    assert lm_bifrost_no_key.engine.config.api_keys is not None
+    assert lm_bifrost_no_key.engine.config.api_keys["openai"] == "bifrost"
+    assert lm_bifrost_no_key.engine.config.api_keys["openai"] != "synth-omniroute-only-key"
+
+
+def test_r4_f10_gpt54_exact_litellm_cached_batch_rates_standard_and_long_context() -> None:
+    """R4 F10 (P2): GPT-5.4 / gpt-5.4-2026-03-05 use LiteLLM 1.111.1's exact rounded standard
+    cached-batch rate ($0.13/1M -> $0.026 for 200k tokens) and long-context (>272k) cached-batch
+    rate ($0.25/1M -> $0.075 for 300k tokens)."""
+    for model_id in ("gpt-5.4", "gpt-5.4-2026-03-05"):
+        # Standard context: 200,000 cached batch input + 0 output -> exact $0.026 (NOT $0.025)
+        tel_std = compute_prompt_cache_telemetry(
+            {
+                "prompt_tokens": 200_000,
+                "prompt_tokens_details": {"cached_tokens": 200_000},
+                "completion_tokens": 0,
+            },
+            provider="openai",
+            model=model_id,
+            is_batch=True,
+            cache_ttl="24h",
+        )
+        assert tel_std.estimated_input_cost_usd == Decimal("0.026")
+        assert tel_std.estimated_total_cost_usd == Decimal("0.026")
+        assert tel_std.effective_input_cost_multiplier == Decimal("0.052")
+
+        # Non-batch standard context remains exact $0.25/1M -> $0.050 for 200k cached tokens
+        tel_std_live = compute_prompt_cache_telemetry(
+            {
+                "prompt_tokens": 200_000,
+                "prompt_tokens_details": {"cached_tokens": 200_000},
+                "completion_tokens": 0,
+            },
+            provider="openai",
+            model=model_id,
+            is_batch=False,
+            cache_ttl="24h",
+        )
+        assert tel_std_live.estimated_input_cost_usd == Decimal("0.050")
+
+        # Long context (>272k): 300,000 cached batch input + 0 output -> exact $0.25/1M = $0.075
+        tel_long = compute_prompt_cache_telemetry(
+            {
+                "prompt_tokens": 300_000,
+                "prompt_tokens_details": {"cached_tokens": 300_000},
+                "completion_tokens": 0,
+            },
+            provider="openai",
+            model=model_id,
+            is_batch=True,
+            cache_ttl="24h",
+        )
+        assert tel_long.estimated_input_cost_usd == Decimal("0.075")
+        assert tel_long.estimated_total_cost_usd == Decimal("0.075")
+        assert tel_long.effective_input_cost_multiplier == Decimal("0.05")
+
+
+_GATEWAY_KEY_ENV_VARS: tuple[str, ...] = (
+    "OMNIROUTE_API_KEY",
+    "BIFROST_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+)
+
+
+def _r4_raw_gateway_keys(base_url: str) -> dict[str, str]:
+    """Send one raw Anthropic and one raw OpenAI request to `base_url` through a capturing fake
+    transport and return the credential each envelope carried (no socket is ever opened)."""
+    captured: dict[str, str] = {}
+
+    def _capture(
+        method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float
+    ) -> HttpResponse:
+        del method, body, timeout
+        lowered = {k.lower(): v for k, v in headers.items()}
+        captured[url] = lowered["authorization"].removeprefix("Bearer ")
+        return HttpResponse(status=200, body=b'{"id":"ok"}', headers={})
+
+    send_anthropic_message(
+        build_cached_prefix_blocks(
+            model="claude-sonnet-4-5-20250929",
+            system_blocks=["Policy"],
+            dynamic_messages=[{"role": "user", "content": "Hi"}],
+            enforce_min_tokens=False,
+        ),
+        base_url=base_url,
+        http_transport=_capture,
+    )
+    send_openai_cached_request(
+        build_openai_cached_request(
+            model="gpt-5-mini",
+            static_system_prompt="Policy",
+            dynamic_user_content="Hi",
+            response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+            expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+            enforce_min_tokens=False,
+        ),
+        base_url=base_url,
+        http_transport=_capture,
+    )
+    return {
+        "anthropic": next(v for k, v in captured.items() if k.endswith("/v1/messages")),
+        "openai": next(v for k, v in captured.items() if k.endswith("/v1/chat/completions")),
+    }
+
+
+def _r4_dspy_gateway_key(model: str, api_base: str) -> str:
+    """Return the credential DSPy binds for `model` at `api_base` (offline: no request is sent)."""
+    from dspy.clients.engines.lm15_engine import AsyncLM15Engine, LM15Engine
+
+    lm = build_omniroute_dspy_lm(model=model, api_base=api_base)
+    assert isinstance(lm.engine, LM15Engine)
+    assert isinstance(lm.async_engine, AsyncLM15Engine)
+    api_keys = lm.engine.config.api_keys
+    assert api_keys is not None
+    async_keys = lm.async_engine.config.api_keys
+    assert async_keys == api_keys
+    provider = "anthropic" if model.startswith("anthropic/") else "openai"
+    bound_key = api_keys[provider]
+    assert isinstance(bound_key, str)
+    return bound_key
+
+
+def test_r4_f7_bifrost_credential_never_changes_omniroute_20128_key_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 F7 (P1): Setting BIFROST_API_KEY leaves the :20128 credential exactly as it is with no
+    Bifrost key set (at 09c9bd72 :20128 received the Bifrost key), BIFROST_API_KEY only reaches
+    the configured :20129 Bifrost endpoint, and OMNIROUTE_API_KEY never reaches :20129. Two
+    distinct synthetic gateway keys are set at once; every capture uses a fake transport."""
+    omni_key = "synth-omniroute-gateway-cred"
+    bifrost_key = "synth-bifrost-gateway-cred"
+    omni_base = "http://127.0.0.1:20128"
+    bifrost_base = "http://127.0.0.1:20129"
+    dspy_models = ("openai/gpt-5-mini", "anthropic/claude-sonnet-4-5-20250929")
+
+    for omni_set in (True, False):
+        for name in _GATEWAY_KEY_ENV_VARS:
+            monkeypatch.delenv(name, raising=False)
+        if omni_set:
+            monkeypatch.setenv("OMNIROUTE_API_KEY", omni_key)
+        raw_without_bifrost = _r4_raw_gateway_keys(omni_base)
+        dspy_without_bifrost = {m: _r4_dspy_gateway_key(m, omni_base) for m in dspy_models}
+
+        monkeypatch.setenv("BIFROST_API_KEY", bifrost_key)
+        raw_with_bifrost = _r4_raw_gateway_keys(omni_base)
+        dspy_with_bifrost = {m: _r4_dspy_gateway_key(m, omni_base) for m in dspy_models}
+
+        # :20128 selection is identical with and without a Bifrost credential present.
+        assert raw_with_bifrost == raw_without_bifrost
+        assert dspy_with_bifrost == dspy_without_bifrost
+        assert bifrost_key not in raw_with_bifrost.values()
+        assert bifrost_key not in dspy_with_bifrost.values()
+        expected_omni = omni_key if omni_set else "omniroute"
+        assert set(raw_with_bifrost.values()) == {expected_omni}
+        assert set(dspy_with_bifrost.values()) == {expected_omni}
+
+        # The Bifrost credential goes to the configured Bifrost endpoint (both spellings).
+        for spelling in (bifrost_base, f"{bifrost_base}/v1", "http://localhost:20129"):
+            assert set(_r4_raw_gateway_keys(spelling).values()) == {bifrost_key}
+            assert {_r4_dspy_gateway_key(m, spelling) for m in dspy_models} == {bifrost_key}
+
+    # With both gateway keys set and BIFROST_API_KEY then removed, :20129 never falls back to
+    # the :20128 OmniRoute credential, in the raw sender or DSPy.
+    for name in _GATEWAY_KEY_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OMNIROUTE_API_KEY", omni_key)
+    monkeypatch.setenv("BIFROST_API_KEY", bifrost_key)
+    monkeypatch.delenv("BIFROST_API_KEY")
+    raw_bifrost_only_omni = _r4_raw_gateway_keys(bifrost_base)
+    assert omni_key not in raw_bifrost_only_omni.values()
+    assert set(raw_bifrost_only_omni.values()) == {"bifrost"}
+    for m in dspy_models:
+        assert _r4_dspy_gateway_key(m, bifrost_base) == "bifrost"
+
+
+def test_r4_f8_optuna_8080_rejected_before_any_transport_call_everywhere(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 F8 (P1): Optuna Dashboard's :8080 (bare, `/v1`, trailing `/`) is rejected before any
+    transport call through every way a gateway base is supplied: raw Anthropic/OpenAI senders,
+    batch submitters, the urllib transport itself, and the DSPy builder (cached and uncached).
+    The only Bifrost default/allowlist entries are 127.0.0.1:20129 and localhost:20129."""
+    import evals.prompt_cache_bank as pcb
+
+    assert pcb.DEFAULT_BIFROST_BASE == "http://127.0.0.1:20129"
+    assert frozenset({("http", "127.0.0.1", 20129), ("http", "localhost", 20129)}) == (
+        pcb._ALLOWED_BIFROST_GATEWAY_TARGETS
+    )
+    for targets in (
+        pcb._ALLOWED_OMNIROUTE_TARGETS,
+        pcb._ALLOWED_ANTHROPIC_TARGETS,
+        pcb._ALLOWED_OPENAI_TARGETS,
+    ):
+        assert all(port != 8080 for _scheme, _host, port in targets)
+
+    for name in _GATEWAY_KEY_ENV_VARS:
+        monkeypatch.setenv(name, f"synth-{name.lower().replace('_', '-')}")
+
+    transport_calls = 0
+
+    def _counting_transport(
+        method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float
+    ) -> HttpResponse:
+        nonlocal transport_calls
+        del method, url, headers, body, timeout
+        transport_calls += 1
+        return HttpResponse(status=200, body=b'{"id":"ok"}', headers={})
+
+    opener_builds = 0
+
+    def _counting_opener() -> Any:
+        nonlocal opener_builds
+        opener_builds += 1
+        raise AssertionError("urllib opener must never be built for a rejected :8080 target")
+
+    monkeypatch.setattr(pcb, "_build_strict_no_redirect_opener", _counting_opener)
+
+    anth_bundle = build_cached_prefix_blocks(
+        model="claude-sonnet-4-5-20250929",
+        system_blocks=["Policy"],
+        dynamic_messages=[{"role": "user", "content": "Hi"}],
+        enforce_min_tokens=False,
+    )
+    oai_req = build_openai_cached_request(
+        model="gpt-5-mini",
+        static_system_prompt="Policy",
+        dynamic_user_content="Hi",
+        response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        enforce_min_tokens=False,
+    )
+    bad_bases = tuple(
+        f"http://{host}:8080{suffix}"
+        for host in ("127.0.0.1", "localhost")
+        for suffix in ("", "/", "/v1", "/v1/")
+    )
+    for bad in bad_bases:
+        for api_key in (None, "synth-explicit-cred"):
+            with pytest.raises(EndpointAllowlistError, match="ERR_NOT_ALLOWLISTED"):
+                send_anthropic_message(
+                    anth_bundle, base_url=bad, api_key=api_key, http_transport=_counting_transport
+                )
+            with pytest.raises(EndpointAllowlistError, match="ERR_NOT_ALLOWLISTED"):
+                send_openai_cached_request(
+                    oai_req, base_url=bad, api_key=api_key, http_transport=_counting_transport
+                )
+            with pytest.raises(EndpointAllowlistError, match="ERR_NOT_ALLOWLISTED"):
+                submit_anthropic_message_batch(
+                    [AnthropicBatchItem(custom_id="f8_1", prefix_bundle=anth_bundle)],
+                    base_url=bad,
+                    api_key=api_key,
+                    http_transport=_counting_transport,
+                )
+            with pytest.raises(EndpointAllowlistError, match="ERR_NOT_ALLOWLISTED"):
+                submit_openai_batch(
+                    input_file_id="file_f8_1",
+                    base_url=bad,
+                    api_key=api_key,
+                    http_transport=_counting_transport,
+                )
+            with pytest.raises(EndpointAllowlistError, match="ERR_NOT_ALLOWLISTED"):
+                build_omniroute_dspy_lm(model="openai/gpt-5-mini", api_base=bad, api_key=api_key)
+            with pytest.raises(EndpointAllowlistError, match="ERR_NOT_ALLOWLISTED"):
+                build_omniroute_dspy_lm(
+                    model="anthropic/claude-sonnet-4-5-20250929",
+                    api_base=bad,
+                    api_key=api_key,
+                    cached_system_prefix="Policy",
+                    session_id="f8-sid",
+                )
+        for path in ("/v1/chat/completions", "/v1/messages"):
+            with pytest.raises(EndpointAllowlistError, match="ERR_NOT_ALLOWLISTED"):
+                urllib_http_transport("POST", f"{bad.rstrip('/')}{path}", {}, b"{}", 5.0)
+    assert transport_calls == 0
+    assert opener_builds == 0
+
+
+def test_r4_f9_v1_suffix_normalized_once_at_the_wire_for_every_builder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 F9 (P2): Both accepted Bifrost spellings (`http://127.0.0.1:20129` and `.../v1`) give
+    exactly `/v1/chat/completions` (raw OpenAI), `/v1/messages` (raw Anthropic) and
+    `/v1/responses` (DSPy, including the exported DEFAULT_BIFROST_BASE) on the wire. Raw senders
+    use a capturing fake transport; DSPy's real lm15 transport stack runs up to the socket, where
+    a fake `StdlibTransport.stream` captures the request and returns a synthetic response."""
+    from dspy._vendor.lm15.transports import StdlibTransport
+    from dspy._vendor.lm15.transports._types import TransportRequest, TransportResponse
+    from evals.prompt_cache_bank import DEFAULT_BIFROST_BASE
+
+    for name in _GATEWAY_KEY_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    spellings = ("http://127.0.0.1:20129", "http://127.0.0.1:20129/v1")
+
+    raw_urls: list[str] = []
+
+    def _capture(
+        method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float
+    ) -> HttpResponse:
+        del method, headers, body, timeout
+        raw_urls.append(url)
+        return HttpResponse(status=200, body=b'{"id":"ok"}', headers={})
+
+    anth_bundle = build_cached_prefix_blocks(
+        model="claude-sonnet-4-5-20250929",
+        system_blocks=["Policy"],
+        dynamic_messages=[{"role": "user", "content": "Hi"}],
+        enforce_min_tokens=False,
+    )
+    oai_req = build_openai_cached_request(
+        model="gpt-5-mini",
+        static_system_prompt="Policy",
+        dynamic_user_content="Hi",
+        response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        enforce_min_tokens=False,
+    )
+    for base in (*spellings, f"{spellings[1]}/"):
+        raw_urls.clear()
+        send_openai_cached_request(oai_req, base_url=base, http_transport=_capture)
+        send_anthropic_message(anth_bundle, base_url=base, http_transport=_capture)
+        assert raw_urls == [
+            "http://127.0.0.1:20129/v1/chat/completions",
+            "http://127.0.0.1:20129/v1/messages",
+        ]
+
+    wire: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+
+    def _fake_stream(self: Any, request: TransportRequest) -> TransportResponse:
+        del self
+        body = json.loads(request.body.decode("utf-8"))
+        wire.append((request.url, {k.lower(): v for k, v in request.headers}, body))
+        payload = json.dumps(
+            {
+                "id": "resp_f9",
+                "object": "response",
+                "status": "completed",
+                "model": body.get("model", "gpt-5-mini"),
+                "output": [
+                    {
+                        "id": "msg_f9",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "f9-ok"}],
+                    }
+                ],
+                "usage": {"input_tokens": 8, "output_tokens": 2, "total_tokens": 10},
+            }
+        ).encode("utf-8")
+        return TransportResponse(
+            status=200,
+            reason="OK",
+            headers=[("content-type", "application/json")],
+            http_version="HTTP/1.1",
+            chunks=iter([payload]),
+            release=lambda body_consumed: None,
+        )
+
+    monkeypatch.setattr(StdlibTransport, "stream", _fake_stream)
+
+    for dspy_base in (DEFAULT_BIFROST_BASE, *spellings):
+        wire.clear()
+        lm = build_omniroute_dspy_lm(
+            model="openai/gpt-5-mini",
+            api_base=dspy_base,
+            cached_system_prefix="Policy",
+            session_id="f9-sid",
+        )
+        assert lm("Check.", cache=False) == ["f9-ok"]
+        assert len(wire) == 1
+        url, headers, body = wire[0]
+        assert url == "http://127.0.0.1:20129/v1/responses"
+        assert "/v1/v1/" not in url
+        assert headers.get("x-session-id") == "f9-sid"
+        assert headers.get("authorization") == "Bearer bifrost"
+        assert "prompt_cache_breakpoint" not in json.dumps(body)
+
+
+# LiteLLM 1.111.1 `model_prices_and_context_window_backup.json` explicit per-model
+# `cache_read_input_token_cost_batches` (USD per 1M tokens) for every pinned table entry that lists
+# one, plus `cache_read_input_token_cost_above_272k_tokens_batches` where listed. Entries absent
+# here (gpt-4.1*, gpt-4o*, o3*, o4-mini*) list no cached-batch rate and use the derived rate.
+_R4_CATALOG_CACHED_BATCH_USD_PER_1M: dict[str, tuple[str, str | None]] = {
+    "claude-opus-4-5": ("0.25", None),
+    "claude-opus-4-5-20251101": ("0.25", None),
+    "claude-opus-4-6": ("0.25", None),
+    "claude-opus-4-6-20260205": ("0.25", None),
+    "claude-opus-4-7": ("0.25", None),
+    "claude-opus-4-7-20260416": ("0.25", None),
+    "claude-opus-4-8": ("0.25", None),
+    "claude-sonnet-4-5": ("0.15", None),
+    "claude-sonnet-4-5-20250929": ("0.15", None),
+    "claude-sonnet-4-6": ("0.15", None),
+    "claude-haiku-4-5": ("0.05", None),
+    "claude-haiku-4-5-20251001": ("0.05", None),
+    "gpt-5": ("0.0625", None),
+    "gpt-5-2025-08-07": ("0.0625", None),
+    "gpt-5-mini": ("0.0125", None),
+    "gpt-5-mini-2025-08-07": ("0.0125", None),
+    "gpt-5-nano": ("0.0025", None),
+    "gpt-5-nano-2025-08-07": ("0.0025", None),
+    "gpt-5.1": ("0.0625", None),
+    "gpt-5.1-2025-11-13": ("0.0625", None),
+    "gpt-5.2": ("0.0875", None),
+    "gpt-5.2-2025-12-11": ("0.0875", None),
+    "gpt-5.4": ("0.13", "0.25"),
+    "gpt-5.4-2026-03-05": ("0.13", "0.25"),
+    "gpt-5.4-mini": ("0.0375", None),
+    "gpt-5.4-mini-2026-03-17": ("0.0375", None),
+    "gpt-5.4-nano": ("0.01", None),
+    "gpt-5.4-nano-2026-03-17": ("0.01", None),
+    "gpt-5.5": ("0.25", "0.50"),
+    "gpt-5.5-2026-04-23": ("0.25", "0.50"),
+}
+
+
+def test_r4_f10_every_catalog_cached_batch_rate_is_pinned_and_used() -> None:
+    """R4 F10 (P2): Cached batch input uses the catalog's explicit per-model cached-batch rate
+    for EVERY pinned model that lists one (standard and long context separately), and the
+    derived cache rate x batch discount only for models that list none."""
+    from evals.prompt_cache_bank import (
+        DEFAULT_ANTHROPIC_PRICING_BY_MODEL,
+        DEFAULT_OPENAI_PRICING_BY_MODEL,
+    )
+
+    tables: dict[str, Mapping[str, ModelPricing]] = {
+        "anthropic": DEFAULT_ANTHROPIC_PRICING_BY_MODEL,
+        "openai": DEFAULT_OPENAI_PRICING_BY_MODEL,
+    }
+    seen: set[str] = set()
+    for provider, table in tables.items():
+        for model_id, pricing in table.items():
+            seen.add(model_id)
+            pinned = _R4_CATALOG_CACHED_BATCH_USD_PER_1M.get(model_id)
+            if pinned is None:
+                assert pricing.batch_cache_read_usd_per_1m is None, model_id
+                assert pricing.long_context_batch_cache_read_usd_per_1m is None, model_id
+                expected_rate = (
+                    pricing.cache_read_multiplier
+                    * pricing.batch_discount_multiplier
+                    * pricing.input_usd_per_1m
+                )
+            else:
+                std_rate, long_rate = pinned
+                assert pricing.batch_cache_read_usd_per_1m == Decimal(std_rate), model_id
+                assert pricing.long_context_batch_cache_read_usd_per_1m == (
+                    None if long_rate is None else Decimal(long_rate)
+                ), model_id
+                expected_rate = Decimal(std_rate)
+
+            # Standard context: 100,000 cached batch input tokens and zero output.
+            usage: dict[str, Any] = (
+                {"input_tokens": 0, "cache_read_input_tokens": 100_000, "output_tokens": 0}
+                if provider == "anthropic"
+                else {
+                    "prompt_tokens": 100_000,
+                    "prompt_tokens_details": {"cached_tokens": 100_000},
+                    "completion_tokens": 0,
+                }
+            )
+            tel = compute_prompt_cache_telemetry(
+                usage,
+                provider=cast(Any, provider),
+                model=model_id,
+                is_batch=True,
+                cache_ttl="1h" if provider == "anthropic" else "24h",
+            )
+            assert tel.estimated_input_cost_usd == expected_rate / Decimal(10), model_id
+
+    assert set(_R4_CATALOG_CACHED_BATCH_USD_PER_1M) <= seen
+
+    # Long context (>272k) for every model with a pinned long-context cached-batch rate.
+    for model_id, (_std, long_rate) in _R4_CATALOG_CACHED_BATCH_USD_PER_1M.items():
+        if long_rate is None:
+            continue
+        tel_long = compute_prompt_cache_telemetry(
+            {
+                "prompt_tokens": 400_000,
+                "prompt_tokens_details": {"cached_tokens": 400_000},
+                "completion_tokens": 0,
+            },
+            provider="openai",
+            model=model_id,
+            is_batch=True,
+            cache_ttl="24h",
+        )
+        assert tel_long.estimated_input_cost_usd == Decimal(long_rate) * Decimal("0.4"), model_id
+
+    # GPT-5.4 headline case from the review: 200,000 cached batch tokens, zero output -> $0.026.
+    tel_review = compute_prompt_cache_telemetry(
+        {
+            "prompt_tokens": 200_000,
+            "prompt_tokens_details": {"cached_tokens": 200_000},
+            "completion_tokens": 0,
+        },
+        provider="openai",
+        model="gpt-5.4",
+        is_batch=True,
+        cache_ttl="24h",
+    )
+    assert tel_review.estimated_total_cost_usd == Decimal("0.026")
+    assert tel_review.estimated_total_cost_usd != Decimal("0.025")
