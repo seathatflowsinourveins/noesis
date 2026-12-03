@@ -7,12 +7,13 @@ import itertools
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import threading
 from collections import deque
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -266,17 +267,41 @@ def _validate_economic_fill_row(
     return symbol, side, qty_d, price_d, None
 
 
-def _proven_causal_seq(fill: Mapping[str, Any]) -> int | None:
-    """Return a proven integer causal sequence when explicitly recorded on a fill."""
+_CAUSAL_SEQ_INT_RE = re.compile(r"^[+-]?\d+$")
+
+
+def _parse_proven_causal_seq(fill: Mapping[str, Any]) -> tuple[int | None, bool]:
+    """Return ``(seq_int, malformed)`` for an explicit causal sequence on a fill.
+
+    Never raises ``ValueError`` on malformed text such as ``'--1'``; instead marks
+    ``malformed=True`` and treats ordering as unproven.
+    """
+    malformed = False
     for key in ("sequence_id", "event_seq", "seq_no", "fill_seq"):
         val = fill.get(key)
-        if val is None or isinstance(val, bool):
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            malformed = True
             continue
         if isinstance(val, int):
-            return val
-        if isinstance(val, str) and val.strip().lstrip("-").isdigit():
-            return int(val.strip())
-    return None
+            return val, False
+        if isinstance(val, str):
+            tok = val.strip()
+            if not tok:
+                continue
+            if _CAUSAL_SEQ_INT_RE.match(tok):
+                return int(tok), False
+            malformed = True
+            continue
+        malformed = True
+    return None, malformed
+
+
+def _proven_causal_seq(fill: Mapping[str, Any]) -> int | None:
+    """Return a proven integer causal sequence when explicitly recorded on a fill."""
+    seq_val, _malformed = _parse_proven_causal_seq(fill)
+    return seq_val
 
 
 def _tie_group_has_unresolved_pnl(entry: Mapping[str, Any]) -> bool:
@@ -290,6 +315,127 @@ def _tie_group_has_unresolved_pnl(entry: Mapping[str, Any]) -> bool:
     return len(partial_bookings) < len(closes)
 
 
+def _unique_multiset_permutations(
+    items: Sequence[Any],
+    *,
+    key_fn: Callable[[Any], Any],
+    max_perms: int = 1000,
+) -> tuple[list[list[Any]], bool]:
+    """Generate up to ``max_perms`` unique permutations grouped by ``key_fn``."""
+    buckets: dict[Any, list[Any]] = {}
+    for item in items:
+        buckets.setdefault(key_fn(item), []).append(item)
+    keys = list(buckets.keys())
+    counts = [len(buckets[k]) for k in keys]
+    n_total = len(items)
+    out: list[list[Any]] = []
+    truncated = False
+    buf: list[Any] = []
+
+    def _bt() -> None:
+        nonlocal truncated
+        if truncated:
+            return
+        if len(buf) == n_total:
+            if len(out) >= max_perms:
+                truncated = True
+                return
+            out.append(list(buf))
+            return
+        for idx, k in enumerate(keys):
+            if counts[idx] > 0:
+                counts[idx] -= 1
+                buf.append(buckets[k][counts[idx]])
+                _bt()
+                buf.pop()
+                counts[idx] += 1
+                if truncated:
+                    return
+
+    _bt()
+    return out, truncated
+
+
+def _evaluate_tie_group_settlement(
+    grp_side: int,
+    grp_lots: Sequence[Mapping[str, Any]],
+    closes: Sequence[tuple[Decimal, Decimal, Decimal]],
+    *,
+    final_close_extra_pnl: Decimal = _DEC_ZERO,
+    max_perms: int = 1000,
+) -> tuple[set[tuple[int, int, Decimal, Decimal]], bool]:
+    """Evaluate achievable ``(wins, losses, gross_win, gross_loss)`` across valid FIFO orderings.
+
+    Preserves each closing fill's boundary in ``closes`` so separate closing trades are never
+    collapsed into a single synthetic round-trip when a deferred tie group settles.
+    """
+    if not grp_lots or not closes:
+        return {(0, 0, _DEC_ZERO, _DEC_ZERO)}, False
+    perms, truncated = _unique_multiset_permutations(
+        grp_lots,
+        key_fn=lambda lot: (lot["qty"], lot["price"], lot["fee_per_unit"]),
+        max_perms=max_perms,
+    )
+    if truncated:
+        return set(), True
+    outcomes: set[tuple[int, int, Decimal, Decimal]] = set()
+    last_close_idx = len(closes) - 1
+    for perm in perms:
+        rem_qtys: list[Decimal] = [_to_dec(lot["qty"]) for lot in perm]
+        lot_meta: list[tuple[Decimal, Decimal]] = [
+            (_to_dec(lot["price"]), _to_dec(lot["fee_per_unit"])) for lot in perm
+        ]
+        lot_idx = 0
+        w_cnt = 0
+        l_cnt = 0
+        gw = _DEC_ZERO
+        gl = _DEC_ZERO
+        for c_idx, (c_qty, c_px, c_fee) in enumerate(closes):
+            rem_c = c_qty
+            close_pnl = final_close_extra_pnl if c_idx == last_close_idx else _DEC_ZERO
+            while rem_c > _DEC_ZERO and lot_idx < len(rem_qtys):
+                l_qty = rem_qtys[lot_idx]
+                l_px, l_fee = lot_meta[lot_idx]
+                sq = rem_c if rem_c <= l_qty else l_qty
+                gross = (c_px - l_px) * sq if grp_side == 1 else (l_px - c_px) * sq
+                close_pnl += gross - (l_fee + c_fee) * sq
+                rem_c -= sq
+                if l_qty - sq <= _DEC_ZERO:
+                    lot_idx += 1
+                else:
+                    rem_qtys[lot_idx] = l_qty - sq
+            if close_pnl > _DEC_ZERO:
+                w_cnt += 1
+                gw += close_pnl
+            elif close_pnl < _DEC_ZERO:
+                l_cnt += 1
+                gl += abs(close_pnl)
+        outcomes.add((w_cnt, l_cnt, gw, gl))
+    return outcomes, False
+
+
+def _combine_settlement_outcomes(
+    base_win: int,
+    base_loss: int,
+    base_gw: Decimal,
+    base_gl: Decimal,
+    outcome_groups: Sequence[set[tuple[int, int, Decimal, Decimal]]],
+    *,
+    max_states: int = 2048,
+) -> tuple[set[tuple[int, int, Decimal, Decimal]], bool]:
+    """Combine deterministic totals with ambiguous settled tie-group outcome sets."""
+    states: set[tuple[int, int, Decimal, Decimal]] = {(base_win, base_loss, base_gw, base_gl)}
+    for grp in outcome_groups:
+        next_states: set[tuple[int, int, Decimal, Decimal]] = set()
+        for bw, bl, bgw, bgl in states:
+            for gw_c, gl_c, gw_v, gl_v in grp:
+                next_states.add((bw + gw_c, bl + gl_c, bgw + gw_v, bgl + gl_v))
+                if len(next_states) > max_states:
+                    return set(), True
+        states = next_states
+    return states, False
+
+
 def compute_fifo_roundtrip_attribution(
     fill_details: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
@@ -298,15 +444,20 @@ def compute_fifo_roundtrip_attribution(
     Lots are matched chronologically per ``(account, symbol)`` using normalized UTC instants.
     Open unmatched inventory never invents unrealized PnL. Simultaneous fills lacking a proven
     causal sequence never let insertion order or opaque IDs govern realized PnL: order-dependent
-    partial PnL is withheld inside a tie group until flat (flagging ``economics_complete=False``
-    while unresolved). Non-finite, invalid, or unparseable-timestamp rows are excluded cleanly
-    with explicit diagnostics instead of raising ``decimal.InvalidOperation``.
+    partial PnL (including tied fills crossing flat against existing inventory) is withheld inside
+    a tie group until flat (flagging ``economics_complete=False`` while unresolved). When a
+    deferred tie group settles, closing-fill boundaries are preserved so only order-invariant
+    trade metrics are published and indeterminate metrics are identified explicitly.
     """
     valid_fills: list[tuple[datetime, str, str, tuple[str, ...], Mapping[str, Any]]] = []
     excluded_fills_count = 0
     excluded_fill_reasons: dict[str, int] = {}
+    malformed_sequence_fills_count = 0
 
     for fill in fill_details:
+        _seq_probe, seq_malformed = _parse_proven_causal_seq(fill)
+        if seq_malformed:
+            malformed_sequence_fills_count += 1
         symbol, side, qty, price, reason = _validate_economic_fill_row(fill)
         if reason is not None or symbol is None or side is None or qty is None or price is None:
             excluded_fills_count += 1
@@ -345,18 +496,17 @@ def compute_fifo_roundtrip_attribution(
 
     open_lots: dict[tuple[str, str], deque[dict[str, Any]]] = {}
     roundtrips = 0
-    win_count = 0
-    loss_count = 0
+    det_win_count = 0
+    det_loss_count = 0
     total_pnl = _DEC_ZERO
-    gross_win = _DEC_ZERO
-    gross_loss = _DEC_ZERO
+    det_gross_win = _DEC_ZERO
+    det_gross_loss = _DEC_ZERO
+    ambiguous_settled_groups: list[set[tuple[int, int, Decimal, Decimal]]] = []
+    has_intractable_group = False
     by_symbol: dict[str, dict[str, Any]] = {}
 
-    def _record_matched_roundtrip(symbol: str, matched_pnl: Decimal) -> None:
-        nonlocal roundtrips, win_count, loss_count, total_pnl, gross_win, gross_loss
-        roundtrips += 1
-        total_pnl += matched_pnl
-        sym_rec = by_symbol.setdefault(
+    def _sym_bucket(symbol: str) -> dict[str, Any]:
+        return by_symbol.setdefault(
             symbol,
             {
                 "symbol": symbol,
@@ -364,18 +514,128 @@ def compute_fifo_roundtrip_attribution(
                 "win_count": 0,
                 "loss_count": 0,
                 "_pnl": _DEC_ZERO,
+                "_gross_win": _DEC_ZERO,
+                "_gross_loss": _DEC_ZERO,
+                "_ambiguous_groups": [],
+                "_intractable": False,
             },
         )
+
+    def _record_matched_roundtrip(symbol: str, matched_pnl: Decimal) -> None:
+        nonlocal roundtrips, det_win_count, det_loss_count, total_pnl, det_gross_win, det_gross_loss
+        roundtrips += 1
+        total_pnl += matched_pnl
+        sym_rec = _sym_bucket(symbol)
         sym_rec["roundtrips"] += 1
         sym_rec["_pnl"] += matched_pnl
         if matched_pnl > _DEC_ZERO:
-            win_count += 1
-            gross_win += matched_pnl
+            det_win_count += 1
+            det_gross_win += matched_pnl
             sym_rec["win_count"] += 1
+            sym_rec["_gross_win"] += matched_pnl
         elif matched_pnl < _DEC_ZERO:
-            loss_count += 1
-            gross_loss += abs(matched_pnl)
+            det_loss_count += 1
+            det_gross_loss += abs(matched_pnl)
             sym_rec["loss_count"] += 1
+            sym_rec["_gross_loss"] += abs(matched_pnl)
+
+    def _record_settled_tie_group(
+        symbol: str,
+        grp_side: int,
+        grp_lots: Sequence[Mapping[str, Any]],
+        closes: Sequence[tuple[Decimal, Decimal, Decimal]],
+        *,
+        final_close_extra_pnl: Decimal = _DEC_ZERO,
+    ) -> None:
+        nonlocal roundtrips, det_win_count, det_loss_count, total_pnl
+        nonlocal det_gross_win, det_gross_loss, has_intractable_group
+        total_open_cost = sum(
+            (_to_dec(gl["price"]) * _to_dec(gl["qty"]) for gl in grp_lots), _DEC_ZERO
+        )
+        total_close_val = sum((cp * cq for cq, cp, _cf in closes), _DEC_ZERO)
+        total_fees = sum(
+            (_to_dec(gl["fee_per_unit"]) * _to_dec(gl["qty"]) for gl in grp_lots), _DEC_ZERO
+        ) + sum((cf * cq for cq, _cp, cf in closes), _DEC_ZERO)
+        group_pnl = (
+            (
+                (total_close_val - total_open_cost)
+                if grp_side == 1
+                else (total_open_cost - total_close_val)
+            )
+            - total_fees
+            + final_close_extra_pnl
+        )
+
+        n_trades = max(1, len(closes))
+        roundtrips += n_trades
+        total_pnl += group_pnl
+        sym_rec = _sym_bucket(symbol)
+        sym_rec["roundtrips"] += n_trades
+        sym_rec["_pnl"] += group_pnl
+
+        outcomes, truncated = _evaluate_tie_group_settlement(
+            grp_side, grp_lots, closes, final_close_extra_pnl=final_close_extra_pnl
+        )
+        if truncated or not outcomes:
+            has_intractable_group = True
+            sym_rec["_intractable"] = True
+            return
+        if len(outcomes) == 1:
+            w_c, l_c, gw_v, gl_v = next(iter(outcomes))
+            det_win_count += w_c
+            det_loss_count += l_c
+            det_gross_win += gw_v
+            det_gross_loss += gl_v
+            sym_rec["win_count"] += w_c
+            sym_rec["loss_count"] += l_c
+            sym_rec["_gross_win"] += gw_v
+            sym_rec["_gross_loss"] += gl_v
+        else:
+            ambiguous_settled_groups.append(outcomes)
+            sym_rec["_ambiguous_groups"].append(outcomes)
+
+    def _drain_dq_sides(
+        dq: deque[dict[str, Any]],
+        open_side: int,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Extract all open-side and opposing-side legs from existing open entries in ``dq``."""
+        prior_open_legs: list[dict[str, Any]] = []
+        prior_opp_legs: list[dict[str, Any]] = []
+        while dq:
+            entry = dq.popleft()
+            if entry["kind"] == "lot":
+                prior_open_legs.append(
+                    {
+                        "qty": entry["qty"],
+                        "price": entry["price"],
+                        "fee_per_unit": entry["fee_per_unit"],
+                    }
+                )
+            else:
+                # Reverse any uniform-cost partial bookings? Only non-partial groups carry closes
+                # without partial bookings; if uniform-cost partial bookings already settled some
+                # shares, carry only remaining net qty at uniform open cost.
+                p_books = entry.get("partial_bookings") or []
+                if p_books and len(p_books) == len(entry.get("closes") or []):
+                    open_terms = {(gl["price"], gl["fee_per_unit"]) for gl in entry["lots"]}
+                    o_px, o_fee = next(iter(open_terms))
+                    if entry["qty"] > _DEC_ZERO:
+                        prior_open_legs.append(
+                            {"qty": entry["qty"], "price": o_px, "fee_per_unit": o_fee}
+                        )
+                else:
+                    for gl in entry["lots"]:
+                        prior_open_legs.append(
+                            {
+                                "qty": gl["qty"],
+                                "price": gl["price"],
+                                "fee_per_unit": gl["fee_per_unit"],
+                            }
+                        )
+                    for cq, cp, cf in entry.get("closes") or []:
+                        prior_opp_legs.append({"qty": cq, "price": cp, "fee_per_unit": cf})
+        _ = open_side
+        return prior_open_legs, prior_opp_legs
 
     def _process_single_fill(account: str, symbol: str, fill: Mapping[str, Any]) -> None:
         side = str(fill.get("side") or "").strip().upper()
@@ -390,6 +650,9 @@ def compute_fifo_roundtrip_attribution(
         rem_qty = qty
         matched_qty = _DEC_ZERO
         matched_pnl = _DEC_ZERO
+        settled_groups: list[
+            tuple[int, list[dict[str, Any]], list[tuple[Decimal, Decimal, Decimal]]]
+        ] = []
 
         while rem_qty > _DEC_ZERO and dq and int(dq[0]["side"]) != signed_side:
             head = dq[0]
@@ -438,21 +701,15 @@ def compute_fifo_roundtrip_attribution(
                         dq.popleft()
                 elif head["qty"] <= _DEC_ZERO:
                     dq.popleft()
-                    closes: list[tuple[Decimal, Decimal, Decimal]] = head["closes"]
-                    total_open_cost = sum((gl["price"] * gl["qty"] for gl in grp_lots), _DEC_ZERO)
-                    total_close_val = sum((cp * cq for cq, cp, _cf in closes), _DEC_ZERO)
-                    total_fees = sum(
-                        (gl["fee_per_unit"] * gl["qty"] for gl in grp_lots), _DEC_ZERO
-                    ) + sum((cf * cq for cq, _cp, cf in closes), _DEC_ZERO)
-                    group_pnl = (
-                        (total_close_val - total_open_cost)
-                        if grp_side == 1
-                        else (total_open_cost - total_close_val)
-                    ) - total_fees
-                    matched_pnl += group_pnl
-                    matched_qty += sum((gl["qty"] for gl in grp_lots), _DEC_ZERO)
+                    settled_groups.append((grp_side, grp_lots, list(head["closes"])))
 
-        if matched_qty > _DEC_ZERO:
+        if settled_groups:
+            for idx_sg, (sg_side, sg_lots, sg_closes) in enumerate(settled_groups):
+                extra = matched_pnl if (idx_sg == 0 and matched_qty > _DEC_ZERO) else _DEC_ZERO
+                _record_settled_tie_group(
+                    symbol, sg_side, sg_lots, sg_closes, final_close_extra_pnl=extra
+                )
+        elif matched_qty > _DEC_ZERO:
             _record_matched_roundtrip(symbol, matched_pnl)
 
         if rem_qty > _DEC_ZERO:
@@ -596,20 +853,119 @@ def compute_fifo_roundtrip_attribution(
                         }
                     )
         else:
+            # R4 F4: Handle simultaneous opposing/mixed fills against existing open inventory
+            # without letting content/insertion order fabricate FIFO PnL across a flat crossing.
+            open_side = int(dq[0]["side"]) if dq else 1
+            open_qty = sum((_to_dec(entry["qty"]) for entry in dq), _DEC_ZERO)
+            same_items: list[dict[str, Any]] = []
+            opp_items: list[dict[str, Any]] = []
             for fill in group:
-                _process_single_fill(account, symbol, fill)
+                f_side = str(fill.get("side") or "").strip().upper()
+                f_signed = 1 if f_side in _FIFO_BUY_SIDES else -1
+                qty = _to_dec(fill.get("filled_qty"))
+                price = _to_dec(fill.get("fill_price"))
+                comm_d = _opt_dec(fill.get("commission_usd")) or _DEC_ZERO
+                borrow_d = _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO
+                fee_per_unit = (comm_d + borrow_d) / qty
+                leg = {"qty": qty, "price": price, "fee_per_unit": fee_per_unit}
+                if f_signed == open_side:
+                    same_items.append(leg)
+                else:
+                    opp_items.append(leg)
+            q_opp = sum((x["qty"] for x in opp_items), _DEC_ZERO)
+            opp_terms = {(x["price"], x["fee_per_unit"]) for x in opp_items}
+            crosses_flat_ambiguously = (
+                bool(dq) and not same_items and q_opp > open_qty and len(opp_terms) > 1
+            )
+            mixed_with_open = bool(dq) and bool(same_items) and bool(opp_items)
+            if crosses_flat_ambiguously or mixed_with_open:
+                prior_open, prior_opp = _drain_dq_sides(dq, open_side)
+                all_open_side = prior_open + same_items
+                all_opp_side = prior_opp + opp_items
+                q_open_tot = sum((x["qty"] for x in all_open_side), _DEC_ZERO)
+                q_opp_tot = sum((x["qty"] for x in all_opp_side), _DEC_ZERO)
+                if q_open_tot == q_opp_tot:
+                    open_cost = sum((x["price"] * x["qty"] for x in all_open_side), _DEC_ZERO)
+                    opp_val = sum((x["price"] * x["qty"] for x in all_opp_side), _DEC_ZERO)
+                    tot_fees = sum(
+                        (x["fee_per_unit"] * x["qty"] for x in all_open_side), _DEC_ZERO
+                    ) + sum((x["fee_per_unit"] * x["qty"] for x in all_opp_side), _DEC_ZERO)
+                    cash_pnl = (
+                        (opp_val - open_cost) if open_side == 1 else (open_cost - opp_val)
+                    ) - tot_fees
+                    _record_matched_roundtrip(symbol, cash_pnl)
+                else:
+                    if q_opp_tot > q_open_tot:
+                        net_side = -open_side
+                        larger_legs = all_opp_side
+                        smaller_legs = all_open_side
+                    else:
+                        net_side = open_side
+                        larger_legs = all_open_side
+                        smaller_legs = all_opp_side
+                    canonical_larger = sorted(
+                        larger_legs,
+                        key=lambda item: (item["price"], item["fee_per_unit"], item["qty"]),
+                    )
+                    carried_closes = [
+                        (x["qty"], x["price"], x["fee_per_unit"]) for x in smaller_legs
+                    ]
+                    dq.append(
+                        {
+                            "kind": "tie_group",
+                            "side": net_side,
+                            "qty": abs(q_opp_tot - q_open_tot),
+                            "lots": canonical_larger,
+                            "closes": carried_closes,
+                            "partial_bookings": [],
+                            "mixed_simultaneous_open": True,
+                        }
+                    )
+            else:
+                for fill in group:
+                    _process_single_fill(account, symbol, fill)
 
     per_symbol_pnl: dict[str, dict[str, Any]] = {}
     for sym in sorted(by_symbol):
         rec = by_symbol[sym]
         rts_s = int(rec["roundtrips"])
-        wins_s = int(rec["win_count"])
+        sym_ambig: list[set[tuple[int, int, Decimal, Decimal]]] = rec["_ambiguous_groups"]
+        if rec["_intractable"]:
+            sym_wins: int | None = None
+            sym_losses: int | None = None
+            sym_wr: float | None = None
+        elif sym_ambig:
+            s_states, s_trunc = _combine_settlement_outcomes(
+                int(rec["win_count"]),
+                int(rec["loss_count"]),
+                rec["_gross_win"],
+                rec["_gross_loss"],
+                sym_ambig,
+            )
+            if s_trunc or not s_states:
+                sym_wins = None
+                sym_losses = None
+                sym_wr = None
+            else:
+                ws_set = {st[0] for st in s_states}
+                ls_set = {st[1] for st in s_states}
+                sym_wins = next(iter(ws_set)) if len(ws_set) == 1 else None
+                sym_losses = next(iter(ls_set)) if len(ls_set) == 1 else None
+                sym_wr = (
+                    round(sym_wins / rts_s, 6)
+                    if (sym_wins is not None and rts_s > 0)
+                    else (0.0 if rts_s == 0 else None)
+                )
+        else:
+            sym_wins = int(rec["win_count"])
+            sym_losses = int(rec["loss_count"])
+            sym_wr = round(sym_wins / rts_s, 6) if rts_s > 0 else 0.0
         per_symbol_pnl[sym] = {
             "symbol": sym,
             "roundtrips": rts_s,
-            "win_count": wins_s,
-            "loss_count": int(rec["loss_count"]),
-            "win_rate": round(wins_s / rts_s, 6) if rts_s > 0 else 0.0,
+            "win_count": sym_wins,
+            "loss_count": sym_losses,
+            "win_rate": sym_wr,
             "realized_pnl_usd": round(float(rec["_pnl"]), 2),
         }
 
@@ -617,20 +973,107 @@ def compute_fifo_roundtrip_attribution(
     unresolved_ambiguous_ties_count = sum(
         1 for dq in open_lots.values() for entry in dq if _tie_group_has_unresolved_pnl(entry)
     )
-    win_rate = round(win_count / roundtrips, 6) if roundtrips > 0 else 0.0
-    profit_factor = round(float(gross_win / gross_loss), 4) if gross_loss > _DEC_ZERO else None
-    avg_win_usd = round(float(gross_win / win_count), 4) if win_count > 0 else 0.0
-    avg_loss_usd = round(float(-gross_loss / loss_count), 4) if loss_count > 0 else 0.0
     expectancy_usd = round(float(total_pnl / roundtrips), 4) if roundtrips > 0 else 0.0
+    indeterminate_trade_metrics: list[str] = []
+
+    if has_intractable_group:
+        win_count_out: int | None = None
+        loss_count_out: int | None = None
+        win_rate_out: float | None = None
+        profit_factor_out: float | None = None
+        avg_win_out: float | None = None
+        avg_loss_out: float | None = None
+        indeterminate_trade_metrics = [
+            "avg_loss_usd",
+            "avg_win_usd",
+            "loss_count",
+            "profit_factor",
+            "win_count",
+            "win_rate",
+        ]
+    elif ambiguous_settled_groups:
+        states, truncated_comb = _combine_settlement_outcomes(
+            det_win_count,
+            det_loss_count,
+            det_gross_win,
+            det_gross_loss,
+            ambiguous_settled_groups,
+        )
+        if truncated_comb or not states:
+            win_count_out = None
+            loss_count_out = None
+            win_rate_out = None
+            profit_factor_out = None
+            avg_win_out = None
+            avg_loss_out = None
+            indeterminate_trade_metrics = [
+                "avg_loss_usd",
+                "avg_win_usd",
+                "loss_count",
+                "profit_factor",
+                "win_count",
+                "win_rate",
+            ]
+        else:
+            wc_set = {st[0] for st in states}
+            lc_set = {st[1] for st in states}
+            wr_set = {round(st[0] / roundtrips, 6) if roundtrips > 0 else 0.0 for st in states}
+            pf_set = {
+                round(float(st[2] / st[3]), 4) if st[3] > _DEC_ZERO else None for st in states
+            }
+            aw_set = {round(float(st[2] / st[0]), 4) if st[0] > 0 else 0.0 for st in states}
+            al_set = {round(float(-st[3] / st[1]), 4) if st[1] > 0 else 0.0 for st in states}
+            if len(wc_set) == 1:
+                win_count_out = next(iter(wc_set))
+            else:
+                win_count_out = None
+                indeterminate_trade_metrics.append("win_count")
+            if len(lc_set) == 1:
+                loss_count_out = next(iter(lc_set))
+            else:
+                loss_count_out = None
+                indeterminate_trade_metrics.append("loss_count")
+            if len(wr_set) == 1:
+                win_rate_out = next(iter(wr_set))
+            else:
+                win_rate_out = None
+                indeterminate_trade_metrics.append("win_rate")
+            if len(pf_set) == 1:
+                profit_factor_out = next(iter(pf_set))
+            else:
+                profit_factor_out = None
+                indeterminate_trade_metrics.append("profit_factor")
+            if len(aw_set) == 1:
+                avg_win_out = next(iter(aw_set))
+            else:
+                avg_win_out = None
+                indeterminate_trade_metrics.append("avg_win_usd")
+            if len(al_set) == 1:
+                avg_loss_out = next(iter(al_set))
+            else:
+                avg_loss_out = None
+                indeterminate_trade_metrics.append("avg_loss_usd")
+            indeterminate_trade_metrics.sort()
+    else:
+        win_count_out = det_win_count
+        loss_count_out = det_loss_count
+        win_rate_out = round(det_win_count / roundtrips, 6) if roundtrips > 0 else 0.0
+        profit_factor_out = (
+            round(float(det_gross_win / det_gross_loss), 4) if det_gross_loss > _DEC_ZERO else None
+        )
+        avg_win_out = round(float(det_gross_win / det_win_count), 4) if det_win_count > 0 else 0.0
+        avg_loss_out = (
+            round(float(-det_gross_loss / det_loss_count), 4) if det_loss_count > 0 else 0.0
+        )
 
     return {
         "roundtrips": roundtrips,
-        "win_count": win_count,
-        "loss_count": loss_count,
-        "win_rate": win_rate,
-        "profit_factor": profit_factor,
-        "avg_win_usd": avg_win_usd,
-        "avg_loss_usd": avg_loss_usd,
+        "win_count": win_count_out,
+        "loss_count": loss_count_out,
+        "win_rate": win_rate_out,
+        "profit_factor": profit_factor_out,
+        "avg_win_usd": avg_win_out,
+        "avg_loss_usd": avg_loss_out,
         "expectancy_usd": expectancy_usd,
         "realized_pnl_usd": round(float(total_pnl), 2),
         "open_inventory_lots": open_inventory_lots,
@@ -638,6 +1081,8 @@ def compute_fifo_roundtrip_attribution(
         "excluded_fills_count": excluded_fills_count,
         "excluded_fill_reasons": dict(sorted(excluded_fill_reasons.items())),
         "unresolved_ambiguous_ties_count": unresolved_ambiguous_ties_count,
+        "malformed_sequence_fills_count": malformed_sequence_fills_count,
+        "indeterminate_trade_metrics": indeterminate_trade_metrics,
         "economics_complete": (excluded_fills_count == 0 and unresolved_ambiguous_ties_count == 0),
     }
 
@@ -910,13 +1355,14 @@ def _populate_duckdb_counts(
             exec_v = _col(row, "execution_bps")
             delay_v = _col(row, "delay_bps")
             comm_v = _col(row, "commission_usd")
+            # R4 F6: Never synthesize qty=1 or price=0 when legacy columns are absent.
             qty_clean: Any = (
-                Decimal("1")
+                None
                 if "filled_qty" not in col_idx
                 else (_opt_dec(qty_v) if not _is_raw_non_finite(qty_v) else qty_v)
             )
             fpx_clean: Any = (
-                _DEC_ZERO
+                None
                 if "fill_price" not in col_idx
                 else (_opt_dec(fpx_v) if not _is_raw_non_finite(fpx_v) else fpx_v)
             )
@@ -1801,13 +2247,19 @@ class PaperPerformanceAggregator:
             pnl_usd = float(lane_fifo["realized_pnl_usd"])
 
         if db_rts > 0 and lane_fifo["roundtrips"] == 0:
-            lane_win_count = int(duck["wins"] or 0)
-            lane_loss_count = max(0, db_rts - lane_win_count)
-            lane_win_rate = round(lane_win_count / db_rts, 6)
+            lane_win_count: int | None = int(duck["wins"] or 0)
+            lane_loss_count: int | None = max(0, db_rts - lane_win_count)
+            lane_win_rate: float | None = round(lane_win_count / db_rts, 6)
         else:
-            lane_win_count = int(lane_fifo["win_count"])
-            lane_loss_count = int(lane_fifo["loss_count"])
-            lane_win_rate = float(lane_fifo["win_rate"])
+            lane_win_count = (
+                int(lane_fifo["win_count"]) if lane_fifo["win_count"] is not None else None
+            )
+            lane_loss_count = (
+                int(lane_fifo["loss_count"]) if lane_fifo["loss_count"] is not None else None
+            )
+            lane_win_rate = (
+                float(lane_fifo["win_rate"]) if lane_fifo["win_rate"] is not None else None
+            )
 
         is_vals: list[Decimal] = duck["tca_is_bps"]
         net_vals: list[Decimal] = duck["tca_total_net_cost_bps"]
@@ -1959,6 +2411,12 @@ class PaperPerformanceAggregator:
             "avg_loss_usd": lane_fifo["avg_loss_usd"],
             "expectancy_usd": lane_fifo["expectancy_usd"],
             "per_symbol_roundtrip_pnl": lane_fifo["per_symbol_roundtrip_pnl"],
+            "excluded_fills_count": int(lane_fifo["excluded_fills_count"]),
+            "excluded_fill_reasons": dict(lane_fifo["excluded_fill_reasons"]),
+            "unresolved_ambiguous_ties_count": int(lane_fifo["unresolved_ambiguous_ties_count"]),
+            "malformed_sequence_fills_count": int(lane_fifo["malformed_sequence_fills_count"]),
+            "indeterminate_trade_metrics": list(lane_fifo["indeterminate_trade_metrics"]),
+            "economics_complete": bool(lane_fifo["economics_complete"]),
             "duckdb_orders": duck["duckdb_orders"],
             "duckdb_entries": duck["duckdb_entries"],
             "status_present": bool(status),
@@ -2027,7 +2485,21 @@ class PaperPerformanceAggregator:
             if isinstance(b_u, Decimal):
                 total_borrow_usd += b_u
 
-        df = pl.DataFrame(list(lanes.values()))
+        _agg_cols = (
+            "orders_submitted",
+            "fills",
+            "extended_hours_orders",
+            "extended_hours_protected",
+            "entries",
+            "auto_shorts",
+            "reverses",
+            "reentries",
+            "stop_replaces",
+            "fast_sells",
+            "roundtrips",
+            "realized_pnl_usd",
+        )
+        df = pl.DataFrame([{col: m[col] for col in _agg_cols} for m in lanes.values()])
         max_dd = max((float(m["drawdown_pct"]) for m in lanes.values()), default=0.0)
         total_submitted = int(df["orders_submitted"].sum())
         total_fills = int(df["fills"].sum())
@@ -4174,33 +4646,97 @@ def _per_origin_uniform_close_slices(
     grp_side: int,
     grp_lots: Sequence[Mapping[str, Any]],
     closes: Sequence[tuple[Decimal, Decimal, Decimal]],
-) -> dict[str, tuple[int, int, int]]:
-    """Compute per-origin (matched_slices, slice_wins, slice_losses) on a uniform full close."""
+) -> tuple[dict[str, tuple[int, int, int]], set[str]]:
+    """Compute per-origin ``(matched_slices, slice_wins, slice_losses)`` and indeterminate origins.
+
+    Uses exact closed-form boundary arithmetic whenever close sizes divide every opening lot
+    (or opening lot sizes divide every close), eliminating arbitrary lot-count cutoffs (F5).
+    Falls back to deduplicated multiset permutations and flags any remaining uncertainty explicitly.
+    """
     origins = sorted({str(lot["origin"]) for lot in grp_lots})
     if not grp_lots or not closes:
-        return {o: (0, 0, 0) for o in origins}
-    if len(grp_lots) > 6:
-        close_px, close_fee = closes[0][1], closes[0][2]
+        return {o: (0, 0, 0) for o in origins}, set()
+
+    close_px, close_fee = closes[0][1], closes[0][2]
+    close_qtys = [cq for cq, _cp, _cf in closes]
+    lot_qtys = [_to_dec(lot["qty"]) for lot in grp_lots]
+    distinct_close_qtys = set(close_qtys)
+    distinct_lot_qtys = set(lot_qtys)
+
+    # Exact O(N) closed-form #1: uniform close size `c_q` dividing every opening lot's qty.
+    if len(distinct_close_qtys) == 1:
+        c_q = next(iter(distinct_close_qtys))
+        if c_q > _DEC_ZERO and all(lq % c_q == _DEC_ZERO for lq in lot_qtys):
+            exact_out: dict[str, list[int]] = {o: [0, 0, 0] for o in origins}
+            for lot in grp_lots:
+                o = str(lot["origin"])
+                l_qty = _to_dec(lot["qty"])
+                n_slices = int(l_qty // c_q)
+                gross = (
+                    (close_px - _to_dec(lot["price"])) * c_q
+                    if grp_side == 1
+                    else (_to_dec(lot["price"]) - close_px) * c_q
+                )
+                pnl_unit = gross - (_to_dec(lot["fee_per_unit"]) + close_fee) * c_q
+                exact_out[o][0] += n_slices
+                if pnl_unit > _DEC_ZERO:
+                    exact_out[o][1] += n_slices
+                elif pnl_unit < _DEC_ZERO:
+                    exact_out[o][2] += n_slices
+            return {o: (v[0], v[1], v[2]) for o, v in exact_out.items()}, set()
+
+    # Exact O(N) closed-form #2: uniform lot size `l_q` dividing every close size (incl. 1 close).
+    if len(distinct_lot_qtys) == 1:
+        l_q = next(iter(distinct_lot_qtys))
+        if l_q > _DEC_ZERO and all(cq % l_q == _DEC_ZERO for cq in close_qtys):
+            exact_out2: dict[str, list[int]] = {o: [0, 0, 0] for o in origins}
+            for lot in grp_lots:
+                o = str(lot["origin"])
+                gross = (
+                    (close_px - _to_dec(lot["price"])) * l_q
+                    if grp_side == 1
+                    else (_to_dec(lot["price"]) - close_px) * l_q
+                )
+                pnl_lot = gross - (_to_dec(lot["fee_per_unit"]) + close_fee) * l_q
+                exact_out2[o][0] += 1
+                if pnl_lot > _DEC_ZERO:
+                    exact_out2[o][1] += 1
+                elif pnl_lot < _DEC_ZERO:
+                    exact_out2[o][2] += 1
+            return {o: (v[0], v[1], v[2]) for o, v in exact_out2.items()}, set()
+
+    perms, truncated = _unique_multiset_permutations(
+        grp_lots,
+        key_fn=lambda lot: (
+            _to_dec(lot["qty"]),
+            _to_dec(lot["price"]),
+            _to_dec(lot["fee_per_unit"]),
+            str(lot["origin"]),
+        ),
+        max_perms=1000,
+    )
+    if truncated or not perms:
         out_fb: dict[str, list[int]] = {o: [0, 0, 0] for o in origins}
         for lot in grp_lots:
             o = str(lot["origin"])
+            l_qty = _to_dec(lot["qty"])
             gross = (
-                (close_px - lot["price"]) * lot["qty"]
+                (close_px - _to_dec(lot["price"])) * l_qty
                 if grp_side == 1
-                else (lot["price"] - close_px) * lot["qty"]
+                else (_to_dec(lot["price"]) - close_px) * l_qty
             )
-            pnl = gross - (lot["fee_per_unit"] + close_fee) * lot["qty"]
+            pnl = gross - (_to_dec(lot["fee_per_unit"]) + close_fee) * l_qty
             out_fb[o][0] += 1
             if pnl > _DEC_ZERO:
                 out_fb[o][1] += 1
             elif pnl < _DEC_ZERO:
                 out_fb[o][2] += 1
-        return {o: (v[0], v[1], v[2]) for o, v in out_fb.items()}
+        return {o: (v[0], v[1], v[2]) for o, v in out_fb.items()}, set(origins)
 
     per_orig_slices: dict[str, set[int]] = {o: set() for o in origins}
     per_orig_wins: dict[str, set[int]] = {o: set() for o in origins}
     per_orig_losses: dict[str, set[int]] = {o: set() for o in origins}
-    for perm in itertools.permutations(grp_lots):
+    for perm in perms:
         rem_qtys: list[Decimal] = [_to_dec(lot["qty"]) for lot in perm]
         lot_meta: list[tuple[Decimal, Decimal, str]] = [
             (_to_dec(lot["price"]), _to_dec(lot["fee_per_unit"]), str(lot["origin"]))
@@ -4234,15 +4770,18 @@ def _per_origin_uniform_close_slices(
             per_orig_losses[o].add(l_map[o])
 
     result: dict[str, tuple[int, int, int]] = {}
+    indeterminate_origins: set[str] = set()
     for o in origins:
         sc = per_orig_slices[o]
         wc = per_orig_wins[o]
         lc = per_orig_losses[o]
+        if len(sc) > 1 or len(wc) > 1 or len(lc) > 1:
+            indeterminate_origins.add(o)
         eff_s = next(iter(sc)) if len(sc) == 1 else min(sc)
         eff_w = next(iter(wc)) if len(wc) == 1 else min(wc)
         eff_l = next(iter(lc)) if len(lc) == 1 else min(lc)
         result[o] = (eff_s, eff_w, eff_l)
-    return result
+    return result, indeterminate_origins
 
 
 def _compute_origin_attributed_results(
@@ -4275,6 +4814,8 @@ def _compute_origin_attributed_results(
                 "_is_bps": [],
                 "ambiguous_timestamp_ties_count": 0,
                 "unresolved_ambiguous_ties_count": 0,
+                "indeterminate_slice_groups_count": 0,
+                "malformed_sequence_fills_count": 0,
                 "unparseable_timestamp_fills_count": 0,
                 "invalid_economic_fills_count": 0,
                 "excluded_fills_count": 0,
@@ -4620,12 +5161,16 @@ def _compute_origin_attributed_results(
                     partial_bookings.clear()
 
                     close_px, close_fee = closes[0][1], closes[0][2]
-                    per_orig_slices = _per_origin_uniform_close_slices(grp_side, grp_lots, closes)
+                    per_orig_slices, indet_origs = _per_origin_uniform_close_slices(
+                        grp_side, grp_lots, closes
+                    )
                     for g_origin, (o_slices, o_wins, o_losses) in per_orig_slices.items():
                         rec = _bucket(g_origin)
                         rec["matched_slice_count"] += o_slices
                         rec["slice_win_count"] += o_wins
                         rec["slice_loss_count"] += o_losses
+                        if g_origin in indet_origs:
+                            rec["indeterminate_slice_groups_count"] += 1
                     for glot in grp_lots:
                         g_qty: Decimal = glot["qty"]
                         g_px: Decimal = glot["price"]
@@ -4944,8 +5489,150 @@ def _compute_origin_attributed_results(
                         }
                     )
         else:
+            # R4 F4: Handle simultaneous opposing/mixed fills against existing open inventory
+            # without letting content/insertion order fabricate FIFO PnL across a flat crossing.
+            open_side = int(dq[0]["side"]) if dq else 1
+            open_qty = sum((_to_dec(entry["qty"]) for entry in dq), _DEC_ZERO)
+            pre_same: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+            pre_opp: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
             for fill in group:
-                _process_single_fill(account, symbol, fill_ts, fill, ambiguous_tie=True)
+                f_side = str(fill.get("side") or "").strip().upper()
+                f_signed = 1 if f_side in _FIFO_BUY_SIDES else -1
+                qty = _to_dec(fill.get("filled_qty"))
+                price = _to_dec(fill.get("fill_price"))
+                comm_d = _opt_dec(fill.get("commission_usd")) or _DEC_ZERO
+                borrow_d = _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO
+                fee_per_unit = (comm_d + borrow_d) / qty
+                explicit_origin, explicit_attempted = _explicit_fill_origin(account, fill)
+                fill_origin = (
+                    (explicit_origin or "UNKNOWN")
+                    if explicit_attempted
+                    else _window_fill_origin(account, symbol, f_signed, fill_ts)
+                )
+                leg = {
+                    "qty": qty,
+                    "price": price,
+                    "fee_per_unit": fee_per_unit,
+                    "origin": fill_origin,
+                }
+                if f_signed == open_side:
+                    pre_same.append((fill, leg))
+                else:
+                    pre_opp.append((fill, leg))
+            q_opp = sum((leg["qty"] for _f, leg in pre_opp), _DEC_ZERO)
+            opp_terms = {(leg["price"], leg["fee_per_unit"]) for _f, leg in pre_opp}
+            opp_origins = {str(leg["origin"]) for _f, leg in pre_opp}
+            crosses_flat_ambiguously = (
+                bool(dq)
+                and not pre_same
+                and q_opp > open_qty
+                and (len(opp_terms) > 1 or len(opp_origins) > 1)
+            )
+            mixed_with_open = bool(dq) and bool(pre_same) and bool(pre_opp)
+            if crosses_flat_ambiguously or mixed_with_open:
+                for fill_raw, leg in pre_same + pre_opp:
+                    exec_rec = _bucket(str(leg["origin"]))
+                    exec_rec["execution_count"] += 1
+                    exec_rec["ambiguous_timestamp_ties_count"] += 1
+                    _record_is_bps(exec_rec, fill_raw)
+                prior_open_legs: list[dict[str, Any]] = []
+                prior_opp_legs: list[dict[str, Any]] = []
+                while dq:
+                    entry = dq.popleft()
+                    if entry["kind"] == "lot":
+                        prior_open_legs.append(
+                            {
+                                "qty": entry["qty"],
+                                "price": entry["price"],
+                                "fee_per_unit": entry["fee_per_unit"],
+                                "origin": str(entry["origin"]),
+                            }
+                        )
+                    else:
+                        p_books = entry.get("partial_bookings") or []
+                        for p_orig, p_pnl, p_win, p_loss in p_books:
+                            p_rec = _bucket(p_orig)
+                            p_rec["matched_slice_count"] -= 1
+                            p_rec["_pnl"] -= p_pnl
+                            p_rec["slice_win_count"] -= p_win
+                            p_rec["slice_loss_count"] -= p_loss
+                            p_lc_key = (account, symbol, p_orig)
+                            if p_lc_key in active_lifecycle_pnl:
+                                active_lifecycle_pnl[p_lc_key] -= p_pnl
+                                if active_lifecycle_pnl[p_lc_key] == _DEC_ZERO:
+                                    active_lifecycle_pnl.pop(p_lc_key, None)
+                        for gl in entry["lots"]:
+                            prior_open_legs.append(
+                                {
+                                    "qty": gl["qty"],
+                                    "price": gl["price"],
+                                    "fee_per_unit": gl["fee_per_unit"],
+                                    "origin": str(gl["origin"]),
+                                }
+                            )
+                        for cq, cp, cf in entry.get("closes") or []:
+                            prior_opp_legs.append(
+                                {"qty": cq, "price": cp, "fee_per_unit": cf, "origin": "UNKNOWN"}
+                            )
+                all_open_side = prior_open_legs + [leg for _f, leg in pre_same]
+                all_opp_side = prior_opp_legs + [leg for _f, leg in pre_opp]
+                all_origins = {str(x["origin"]) for x in all_open_side + all_opp_side}
+                net_owner = next(iter(all_origins)) if len(all_origins) == 1 else "UNKNOWN"
+                q_open_tot = sum((x["qty"] for x in all_open_side), _DEC_ZERO)
+                q_opp_tot = sum((x["qty"] for x in all_opp_side), _DEC_ZERO)
+                if q_open_tot == q_opp_tot:
+                    open_cost = sum((x["price"] * x["qty"] for x in all_open_side), _DEC_ZERO)
+                    opp_val = sum((x["price"] * x["qty"] for x in all_opp_side), _DEC_ZERO)
+                    tot_fees = sum(
+                        (x["fee_per_unit"] * x["qty"] for x in all_open_side), _DEC_ZERO
+                    ) + sum((x["fee_per_unit"] * x["qty"] for x in all_opp_side), _DEC_ZERO)
+                    cash_pnl = (
+                        (opp_val - open_cost) if open_side == 1 else (open_cost - opp_val)
+                    ) - tot_fees
+                    rec = _bucket(net_owner)
+                    rec["matched_slice_count"] += max(1, min(len(all_open_side), len(all_opp_side)))
+                    rec["_pnl"] += cash_pnl
+                    if cash_pnl > _DEC_ZERO:
+                        rec["slice_win_count"] += 1
+                    elif cash_pnl < _DEC_ZERO:
+                        rec["slice_loss_count"] += 1
+                    _finalize_closed_lifecycles(account, symbol, dq, {net_owner: cash_pnl})
+                else:
+                    if q_opp_tot > q_open_tot:
+                        net_side = -open_side
+                        larger_legs = all_opp_side
+                        smaller_legs = all_open_side
+                    else:
+                        net_side = open_side
+                        larger_legs = all_open_side
+                        smaller_legs = all_opp_side
+                    canonical_larger = sorted(
+                        larger_legs,
+                        key=lambda item: (
+                            str(item["origin"]),
+                            item["price"],
+                            item["fee_per_unit"],
+                            item["qty"],
+                        ),
+                    )
+                    carried_closes = [
+                        (x["qty"], x["price"], x["fee_per_unit"]) for x in smaller_legs
+                    ]
+                    dq.append(
+                        {
+                            "kind": "tie_group",
+                            "side": net_side,
+                            "qty": abs(q_opp_tot - q_open_tot),
+                            "lots": canonical_larger,
+                            "closes": carried_closes,
+                            "partial_bookings": [],
+                            "force_unknown_owner": net_owner == "UNKNOWN",
+                            "mixed_simultaneous_open": True,
+                        }
+                    )
+            else:
+                for fill in group:
+                    _process_single_fill(account, symbol, fill_ts, fill, ambiguous_tie=True)
 
     # Count open lifecycles (non-flat open inventory) and unresolved ambiguous ties per origin.
     open_lc_keys: set[tuple[str, str, str]] = set()
@@ -4981,6 +5668,7 @@ def _compute_origin_attributed_results(
         tca_n = len(is_vals)
         excluded_n = int(rec["excluded_fills_count"])
         unresolved_n = int(rec["unresolved_ambiguous_ties_count"])
+        indet_slices_n = int(rec["indeterminate_slice_groups_count"])
         results[bucket_name] = {
             "origin": bucket_name,
             "raw_origins": sorted(rec["raw_origins"]),
@@ -4993,6 +5681,8 @@ def _compute_origin_attributed_results(
             "matched_slice_count": int(rec["matched_slice_count"]),
             "slice_win_count": int(rec["slice_win_count"]),
             "slice_loss_count": int(rec["slice_loss_count"]),
+            "slice_counts_indeterminate": indet_slices_n > 0,
+            "indeterminate_slice_groups_count": indet_slices_n,
             "trade_count": lifecycles,
             "roundtrips": lifecycles,
             "win_count": wins,
@@ -5514,6 +6204,12 @@ def build_live_lane_performance_manifest(
         int(live_fifo.get("unresolved_ambiguous_ties_count", 0) or 0),
         int(decision_stats.get("unresolved_ambiguous_ties_count", 0) or 0),
     )
+    raw_indet_metrics = live_fifo.get("indeterminate_trade_metrics")
+    indet_metrics_list: list[str] = (
+        [str(item) for item in raw_indet_metrics]
+        if isinstance(raw_indet_metrics, (list, tuple))
+        else []
+    )
     live_summary = {
         "present": economic_snapshot_available,
         "telemetry_present": bool(live_t1 or live_exec),
@@ -5545,14 +6241,23 @@ def build_live_lane_performance_manifest(
         "unrealized_pl_usd": unrealized_pl_usd if isinstance(positions_raw, list) else None,
         "realized_pnl_usd": live_fifo.get("realized_pnl_usd"),
         "roundtrips": live_fifo.get("roundtrips"),
+        "win_count": live_fifo.get("win_count"),
+        "loss_count": live_fifo.get("loss_count"),
         "win_rate": live_fifo.get("win_rate"),
         "profit_factor": live_fifo.get("profit_factor"),
+        "avg_win_usd": live_fifo.get("avg_win_usd"),
+        "avg_loss_usd": live_fifo.get("avg_loss_usd"),
+        "expectancy_usd": live_fifo.get("expectancy_usd"),
         "tca_fills_count": live_fifo.get("tca_fills_count"),
         "tca_reference_fills_count": live_fifo.get("tca_reference_fills_count"),
         "mean_is_bps": live_fifo.get("mean_is_bps"),
         "excluded_fills_count": merged_excl_count,
         "excluded_fill_reasons": dict(sorted(merged_excl_reasons.items())),
         "unresolved_ambiguous_ties_count": merged_unres_ties,
+        "malformed_sequence_fills_count": int(
+            live_fifo.get("malformed_sequence_fills_count", 0) or 0
+        ),
+        "indeterminate_trade_metrics": indet_metrics_list,
         "economics_complete": bool(
             economic_snapshot_available
             and live_fifo.get("economics_complete") is True

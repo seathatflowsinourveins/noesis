@@ -2647,3 +2647,414 @@ def test_r6_codex_r3_finding_11_p2_missing_shortfall_references_return_null(
     assert man["live_summary"]["mean_is_bps"] is None
     assert man["fifo_attribution"]["mean_is_bps"] is None
     assert man["live_summary"]["results_by_origin"]["UNKNOWN"]["mean_is_bps"] is None
+
+
+def test_r7_codex_r4_f4_tied_sales_crossing_flat_withhold_ambiguous_pnl_and_reconcile(
+    tmp_path: Path,
+) -> None:
+    """R7 (Codex R4 F4): Long 1@$100 + tied sells @$90 & @$130 withhold PnL until flat."""
+    buy_open = (
+        "2026-10-15T14:00:00Z",
+        "ALPACA_LIVE1",
+        "LV1",
+        "ord-b1",
+        "NVDA",
+        "BUY",
+        1.0,
+        100.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        "ex-b1",
+    )
+    sell_90 = (
+        "2026-10-15T14:01:00Z",
+        "ALPACA_LIVE1",
+        "LV1",
+        "ord-s1",
+        "NVDA",
+        "SELL",
+        1.0,
+        90.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        "ex-s1",
+    )
+    sell_130 = (
+        "2026-10-15T14:01:00Z",
+        "ALPACA_LIVE1",
+        "LV1",
+        "ord-s2",
+        "NVDA",
+        "SELL",
+        1.0,
+        130.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        "ex-s2",
+    )
+    cover_110 = (
+        "2026-10-15T14:02:00Z",
+        "ALPACA_LIVE1",
+        "LV1",
+        "ord-c1",
+        "NVDA",
+        "BUY",
+        1.0,
+        110.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        "ex-c1",
+    )
+    tca_sql = (
+        "INSERT INTO paper_tca_fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+
+    # (a) Unresolved crossing across both insertion orders: $0 realized, incomplete, 1 unresolved.
+    for label, rows in (
+        ("fwd", [buy_open, sell_90, sell_130]),
+        ("rev", [buy_open, sell_130, sell_90]),
+    ):
+        m_dir = tmp_path / f"open_{label}" / "manifests"
+        l_dir = tmp_path / f"open_{label}" / "live" / "manifests"
+        m_dir.mkdir(parents=True)
+        l_dir.mkdir(parents=True)
+        with duckdb.connect(
+            str(l_dir / "paper_lane_live1.duckdb"), config={"threads": "1"}
+        ) as conn:
+            _create_tca_table(conn)
+            conn.executemany(tca_sql, rows)
+        man = build_live_lane_performance_manifest(m_dir, live_manifest_dir=l_dir)
+        assert man["live_summary"]["realized_pnl_usd"] == pytest.approx(0.0)
+        assert man["live_summary"]["unresolved_ambiguous_ties_count"] == 1
+        assert man["live_summary"]["economics_complete"] is False
+        assert man["fifo_attribution"]["realized_pnl_usd"] == pytest.approx(0.0)
+        assert man["fifo_attribution"]["unresolved_ambiguous_ties_count"] == 1
+        assert man["fifo_attribution"]["economics_complete"] is False
+        unk = man["live_summary"]["results_by_origin"]["UNKNOWN"]
+        assert unk["realized_pnl_usd"] == pytest.approx(0.0)
+        assert unk["unresolved_ambiguous_ties_count"] == 1
+        assert unk["economics_complete"] is False
+
+    # (b) Subsequent cover at $110 reconciles exact +$10 total PnL in both insertion orders.
+    for label, rows in (
+        ("fwd", [buy_open, sell_90, sell_130, cover_110]),
+        ("rev", [buy_open, sell_130, sell_90, cover_110]),
+    ):
+        m_dir = tmp_path / f"flat_{label}" / "manifests"
+        l_dir = tmp_path / f"flat_{label}" / "live" / "manifests"
+        m_dir.mkdir(parents=True)
+        l_dir.mkdir(parents=True)
+        with duckdb.connect(
+            str(l_dir / "paper_lane_live1.duckdb"), config={"threads": "1"}
+        ) as conn:
+            _create_tca_table(conn)
+            conn.executemany(tca_sql, rows)
+        man = build_live_lane_performance_manifest(m_dir, live_manifest_dir=l_dir)
+        assert man["live_summary"]["realized_pnl_usd"] == pytest.approx(10.0)
+        assert man["live_summary"]["unresolved_ambiguous_ties_count"] == 0
+        assert man["live_summary"]["economics_complete"] is True
+        assert man["live_summary"]["results_by_origin"]["UNKNOWN"]["realized_pnl_usd"] == (
+            pytest.approx(10.0)
+        )
+
+
+def test_r7_codex_r4_f5_seven_lot_uniform_close_preserves_exact_slices_and_uncertainty() -> None:
+    """R7 (Codex R4 F5): 7 tied 2-sh buys + 14 1-sh sells -> 8 & 6 exact winning slices."""
+    from tier0_sota.live.performance import _compute_origin_attributed_results
+
+    t0 = "2026-10-15T14:00:00Z"
+    buys = [
+        {
+            "account": "A",
+            "symbol": "NVDA",
+            "side": "BUY",
+            "filled_qty": Decimal("2"),
+            "fill_price": Decimal("100"),
+            "ts_utc": t0,
+            "broker_order_id": f"b-{idx}",
+            "origin": "SCANNER_AUTO" if idx % 2 == 0 else "OWNER_MANUAL",
+        }
+        for idx in range(7)
+    ]
+    sells = [
+        {
+            "account": "A",
+            "symbol": "NVDA",
+            "side": "SELL",
+            "filled_qty": Decimal("1"),
+            "fill_price": Decimal("115"),
+            "ts_utc": f"2026-10-15T14:{idx + 1:02d}:00Z",
+            "broker_order_id": f"s-{idx}",
+            "origin": None,
+        }
+        for idx in range(14)
+    ]
+    res = _compute_origin_attributed_results((), buys + sells)
+    assert res["SCANNER_AUTO"]["realized_pnl_usd"] == pytest.approx(120.0)
+    assert res["SCANNER_AUTO"]["matched_slice_count"] == 8
+    assert res["SCANNER_AUTO"]["slice_win_count"] == 8
+    assert res["SCANNER_AUTO"]["slice_counts_indeterminate"] is False
+    assert res["OWNER_MANUAL"]["realized_pnl_usd"] == pytest.approx(90.0)
+    assert res["OWNER_MANUAL"]["matched_slice_count"] == 6
+    assert res["OWNER_MANUAL"]["slice_win_count"] == 6
+    assert res["OWNER_MANUAL"]["slice_counts_indeterminate"] is False
+    assert res["UNKNOWN"]["realized_pnl_usd"] == pytest.approx(0.0)
+    assert res["UNKNOWN"]["matched_slice_count"] == 0
+    assert res["UNKNOWN"]["lifecycle_count"] == 0
+
+    # Non-invariant lot/close boundary (2-sh + 1-sh closed by 1-sh + 2-sh) flags uncertainty.
+    unc = _compute_origin_attributed_results(
+        (),
+        [
+            {
+                "account": "A",
+                "symbol": "AMD",
+                "side": "BUY",
+                "filled_qty": Decimal("2"),
+                "fill_price": Decimal("100"),
+                "ts_utc": t0,
+                "broker_order_id": "u-b1",
+                "origin": "SCANNER_AUTO",
+            },
+            {
+                "account": "A",
+                "symbol": "AMD",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("100"),
+                "ts_utc": t0,
+                "broker_order_id": "u-b2",
+                "origin": "OWNER_MANUAL",
+            },
+            {
+                "account": "A",
+                "symbol": "AMD",
+                "side": "SELL",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("115"),
+                "ts_utc": "2026-10-15T14:01:00Z",
+                "broker_order_id": "u-s1",
+                "origin": None,
+            },
+            {
+                "account": "A",
+                "symbol": "AMD",
+                "side": "SELL",
+                "filled_qty": Decimal("2"),
+                "fill_price": Decimal("115"),
+                "ts_utc": "2026-10-15T14:02:00Z",
+                "broker_order_id": "u-s2",
+                "origin": None,
+            },
+        ],
+    )
+    assert unc["SCANNER_AUTO"]["slice_counts_indeterminate"] is True
+    assert unc["SCANNER_AUTO"]["indeterminate_slice_groups_count"] == 1
+
+
+def test_r7_codex_r4_f6_missing_legacy_qty_column_excluded_consistently(tmp_path: Path) -> None:
+    """R7 (Codex R4 F6): Legacy paper_tca_fills without filled_qty never fabricates qty=1 PnL."""
+    m_dir = tmp_path / "manifests"
+    l_dir = tmp_path / "live" / "manifests"
+    m_dir.mkdir(parents=True)
+    l_dir.mkdir(parents=True)
+    with duckdb.connect(str(l_dir / "paper_lane_live1.duckdb"), config={"threads": "1"}) as conn:
+        conn.execute(
+            "CREATE TABLE paper_tca_fills "
+            "(symbol VARCHAR, side VARCHAR, fill_price DOUBLE, ts_utc VARCHAR)"
+        )
+        conn.executemany(
+            "INSERT INTO paper_tca_fills VALUES (?, ?, ?, ?)",
+            [
+                ("NVDA", "BUY", 100.0, "2026-10-15T14:00:00Z"),
+                ("NVDA", "SELL", 160.0, "2026-10-15T14:01:00Z"),
+            ],
+        )
+
+    man = build_live_lane_performance_manifest(m_dir, live_manifest_dir=l_dir)
+    assert man["fifo_attribution"]["realized_pnl_usd"] == pytest.approx(0.0)
+    assert man["fifo_attribution"]["excluded_fills_count"] == 2
+    assert man["fifo_attribution"]["excluded_fill_reasons"] == {"INVALID_QTY": 2}
+    assert man["fifo_attribution"]["economics_complete"] is False
+    assert man["live_summary"]["realized_pnl_usd"] == pytest.approx(0.0)
+    assert man["live_summary"]["excluded_fills_count"] == 2
+    assert man["live_summary"]["excluded_fill_reasons"] == {"INVALID_QTY": 2}
+    assert man["live_summary"]["economics_complete"] is False
+    unk = man["live_summary"]["results_by_origin"]["UNKNOWN"]
+    assert unk["realized_pnl_usd"] == pytest.approx(0.0)
+    assert unk["excluded_fills_count"] == 2
+    assert unk["excluded_fill_reasons"] == {"INVALID_QTY": 2}
+
+
+def test_r7_codex_r4_f7_settled_tie_group_preserves_closing_boundaries_and_indeterminate() -> None:
+    """R7 (Codex R4 F7): Deferred tie settlement keeps closing boundaries & invariant stats."""
+    t0 = "2026-10-15T14:00:00Z"
+    # (a) Simultaneous $100/$120 buys + two $150 closes -> 2 wins averaging $40, complete.
+    rep_a = compute_fifo_roundtrip_attribution(
+        [
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("100"),
+                "ts_utc": t0,
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("120"),
+                "ts_utc": t0,
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "SELL",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("150"),
+                "ts_utc": "2026-10-15T14:01:00Z",
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "SELL",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("150"),
+                "ts_utc": "2026-10-15T14:02:00Z",
+            },
+        ]
+    )
+    assert rep_a["roundtrips"] == 2
+    assert rep_a["win_count"] == 2
+    assert rep_a["loss_count"] == 0
+    assert rep_a["win_rate"] == pytest.approx(1.0)
+    assert rep_a["realized_pnl_usd"] == pytest.approx(80.0)
+    assert rep_a["avg_win_usd"] == pytest.approx(40.0)
+    assert rep_a["expectancy_usd"] == pytest.approx(40.0)
+    assert rep_a["indeterminate_trade_metrics"] == []
+    assert rep_a["economics_complete"] is True
+
+    # (b) Simultaneous $98/$102 buys + $150/$50 closes -> 1 win, 1 loss, PF=1.0, avg_win/loss None.
+    rep_b = compute_fifo_roundtrip_attribution(
+        [
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("98"),
+                "ts_utc": t0,
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("102"),
+                "ts_utc": t0,
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "SELL",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("150"),
+                "ts_utc": "2026-10-15T14:01:00Z",
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "SELL",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("50"),
+                "ts_utc": "2026-10-15T14:02:00Z",
+            },
+        ]
+    )
+    assert rep_b["roundtrips"] == 2
+    assert rep_b["win_count"] == 1
+    assert rep_b["loss_count"] == 1
+    assert rep_b["win_rate"] == pytest.approx(0.5)
+    assert rep_b["profit_factor"] == pytest.approx(1.0)
+    assert rep_b["realized_pnl_usd"] == pytest.approx(0.0)
+    assert rep_b["avg_win_usd"] is None
+    assert rep_b["avg_loss_usd"] is None
+    assert rep_b["indeterminate_trade_metrics"] == ["avg_loss_usd", "avg_win_usd"]
+
+
+def test_r7_codex_r4_f8_and_f9_malformed_event_seq_and_pa1_exclusion_diagnostics(
+    tmp_path: Path,
+) -> None:
+    """R7 (Codex R4 F8 & F9): '--1' event_seq never raises & PA1 exposes exclusion diagnostics."""
+    # F8: Simultaneous valid PA1 buys with malformed event_seq "--1" and "2".
+    m1 = tmp_path / "f8" / "manifests"
+    m1.mkdir(parents=True)
+    with duckdb.connect(str(m1 / "paper_lane_pa1.duckdb"), config={"threads": "1"}) as conn:
+        conn.execute(
+            "CREATE TABLE paper_tca_fills (account VARCHAR, symbol VARCHAR, side VARCHAR, "
+            "filled_qty DOUBLE, fill_price DOUBLE, ts_utc VARCHAR, broker_order_id VARCHAR, "
+            "event_seq VARCHAR, implementation_shortfall_bps DOUBLE)"
+        )
+        conn.executemany(
+            "INSERT INTO paper_tca_fills VALUES ('ALPACA_PA1','NVDA','BUY',1.0,?,?,?, ?,1.0)",
+            [
+                (100.0, "2026-10-15T14:00:00Z", "ord-1", "--1"),
+                (110.0, "2026-10-15T14:00:00Z", "ord-2", "2"),
+            ],
+        )
+    agg_f8 = PaperPerformanceAggregator(manifest_dir=m1)
+    pa1_f8 = agg_f8.collect_lane_metrics("ALPACA_PA1")
+    assert pa1_f8["tca_fills_count"] == 2
+    assert pa1_f8["malformed_sequence_fills_count"] == 1
+    assert pa1_f8["economics_complete"] is True
+
+    # F9: PA1 NULL fill_price exposes excluded_fills_count, reasons, and economics_complete=False.
+    m2 = tmp_path / "f9" / "manifests"
+    m2.mkdir(parents=True)
+    with duckdb.connect(str(m2 / "paper_lane_pa1.duckdb"), config={"threads": "1"}) as conn:
+        conn.execute(
+            "CREATE TABLE paper_tca_fills (account VARCHAR, symbol VARCHAR, side VARCHAR, "
+            "filled_qty DOUBLE, fill_price DOUBLE, ts_utc VARCHAR, broker_order_id VARCHAR, "
+            "implementation_shortfall_bps DOUBLE)"
+        )
+        conn.execute(
+            "INSERT INTO paper_tca_fills VALUES ('ALPACA_PA1','NVDA','BUY',1.0,NULL,"
+            "'2026-10-15T14:00:00Z','ord-null-px',2.0)"
+        )
+    agg_f9 = PaperPerformanceAggregator(manifest_dir=m2)
+    pa1_f9 = agg_f9.collect_lane_metrics("ALPACA_PA1")
+    assert pa1_f9["tca_fills_count"] == 1
+    assert pa1_f9["mean_is_bps"] == pytest.approx(2.0)
+    assert pa1_f9["excluded_fills_count"] == 1
+    assert pa1_f9["excluded_fill_reasons"] == {"INVALID_PRICE": 1}
+    assert pa1_f9["economics_complete"] is False
+    # Also confirm multi-lane aggregate() succeeds cleanly with heterogeneous exclusion dicts.
+    agg_doc = agg_f9.aggregate(accounts=("ALPACA_PA1", "ALPACA_PA2"))
+    assert agg_doc["per_lane"]["ALPACA_PA1"]["excluded_fills_count"] == 1
+    assert agg_doc["per_lane"]["ALPACA_PA2"]["excluded_fills_count"] == 0

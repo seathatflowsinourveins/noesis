@@ -619,3 +619,129 @@ def test_r6_codex_r3_finding_5_native_playback_rejects_future_header_and_row_tim
         assert rep["sized_candidates"][0]["scanner_score"] == base_score
         assert rep["playback_lookup_provenance"]["symbols_loaded"] == []
         assert rep["playback_lookup_provenance"]["future_profiles_excluded_count"] == 1
+
+
+def test_r7_codex_r4_f2_nanosecond_future_timestamp_rejected_at_decision_boundary(
+    tmp_path: Path,
+) -> None:
+    """R7 (Codex R4 F2): 1ns past decision boundary (15:00:00.000000001Z) is excluded."""
+    import json
+
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    baseline = node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+    base_score = baseline["sized_candidates"][0]["scanner_score"]
+    as_of_iso = baseline["playback_lookup_provenance"]["as_of_utc"]
+    as_of_base = as_of_iso.replace("+00:00", "")
+    future_1ns = f"{as_of_base}.000000001Z"
+    exact_0ns = f"{as_of_base}.000000000Z"
+
+    def _manifest_doc(pub_ts: str) -> dict[str, Any]:
+        return {
+            "prewall_cutoff_iso": "2026-10-15",
+            "strict_causal_pit": True,
+            "zero_postwall_data": True,
+            "generated_at_utc": "2026-10-15T14:52:00Z",
+            "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+            "per_symbol_profiles": {
+                "AMD": {
+                    "symbol": "AMD",
+                    "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+                    "mtf_edge_bonus": 4.0,
+                    "ignition_1r_hit_rate": 0.85,
+                    "reconcile_reversal_hit_rate": 0.80,
+                    "n_ignition_events": 25,
+                    "n_reconcile_events": 15,
+                    "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+                    "published_at_utc": pub_ts,
+                }
+            },
+        }
+
+    p_future = tmp_path / "future_1ns.json"
+    p_future.write_text(json.dumps(_manifest_doc(future_1ns)), encoding="utf-8")
+    rep_fut = node_pilot.replay_production_scan_and_sizer(
+        bars, stage="E2E", playback_manifest_path=p_future
+    )
+    assert rep_fut["sized_candidates"][0]["scanner_score"] == base_score
+    assert rep_fut["playback_lookup_provenance"]["symbols_loaded"] == []
+    assert rep_fut["playback_lookup_provenance"]["future_profiles_excluded_count"] == 1
+
+    p_exact = tmp_path / "exact_0ns.json"
+    p_exact.write_text(json.dumps(_manifest_doc(exact_0ns)), encoding="utf-8")
+    rep_ok = node_pilot.replay_production_scan_and_sizer(
+        bars, stage="E2E", playback_manifest_path=p_exact
+    )
+    assert rep_ok["playback_lookup_provenance"]["symbols_loaded"] == ["AMD"]
+    assert rep_ok["playback_lookup_provenance"]["future_profiles_excluded_count"] == 0
+    assert rep_ok["sized_candidates"][0]["scanner_score"] > base_score
+
+
+def test_r7_codex_r4_f3_manifest_toctou_swap_cannot_bypass_validated_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R7 (Codex R4 F3): Atomic swap after validation cannot leak future manifest into scanner."""
+    import json
+
+    from tier0_sota.live import scanner as prod_scanner
+
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    baseline = node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+    base_score = baseline["sized_candidates"][0]["scanner_score"]
+
+    causal_zero_bonus = {
+        "prewall_cutoff_iso": "2026-10-15",
+        "strict_causal_pit": True,
+        "zero_postwall_data": True,
+        "generated_at_utc": "2026-10-15T14:52:00Z",
+        "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+        "per_symbol_profiles": {
+            "AMD": {
+                "symbol": "AMD",
+                "historical_edge_tier": "NEUTRAL_EDGE",
+                "mtf_edge_bonus": 0.0,
+                "ignition_1r_hit_rate": 0.50,
+                "reconcile_reversal_hit_rate": 0.50,
+                "n_ignition_events": 10,
+                "n_reconcile_events": 10,
+                "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+            }
+        },
+    }
+    future_positive = {
+        "prewall_cutoff_iso": "2026-10-15",
+        "strict_causal_pit": True,
+        "zero_postwall_data": True,
+        "generated_at_utc": "2026-10-15T14:52:00Z",
+        "manifest_generated_at_utc": "2026-10-15T23:50:00Z",
+        "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+        "per_symbol_profiles": {
+            "AMD": {
+                "symbol": "AMD",
+                "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+                "mtf_edge_bonus": 4.0,
+                "ignition_1r_hit_rate": 0.85,
+                "reconcile_reversal_hit_rate": 0.80,
+                "n_ignition_events": 25,
+                "n_reconcile_events": 15,
+                "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+            }
+        },
+    }
+
+    manifest_path = tmp_path / "custom_toctou.json"
+    manifest_path.write_text(json.dumps(causal_zero_bonus), encoding="utf-8")
+
+    real_loader = prod_scanner._load_persymbol_mtf_playback_lookup
+
+    def _swap_before_load(manifest_dir: Path | None = None, *, as_of_utc: Any = None) -> Any:
+        swap_tmp = tmp_path / "swap.tmp"
+        swap_tmp.write_text(json.dumps(future_positive), encoding="utf-8")
+        swap_tmp.replace(manifest_path)
+        return real_loader(manifest_dir, as_of_utc=as_of_utc)
+
+    monkeypatch.setattr(prod_scanner, "_load_persymbol_mtf_playback_lookup", _swap_before_load)
+    rep = node_pilot.replay_production_scan_and_sizer(
+        bars, stage="E2E", playback_manifest_path=manifest_path
+    )
+    assert rep["sized_candidates"][0]["scanner_score"] == base_score

@@ -374,7 +374,8 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
             def _is_exact_int(val: Any, target: int) -> bool:
                 return isinstance(val, int) and not isinstance(val, bool) and val == target
 
-            # F3 + R3-4: Require typed lead candidate bound to causal bar close, cutoff, & entry.
+            # F3 + R3-4 + R4-F1: Bind lead candidate strictly to recorded bar span, symbol's last
+            # bar open (when known), pre-wall cutoff, and quantized lifecycle entry price.
             lead_sym = str(lead_cand.get("symbol") or "").strip().upper()
             lead_side = str(lead_cand.get("side") or "").strip().upper()
             lead_close = _pos_finite_num(lead_cand.get("last_close"))
@@ -384,11 +385,54 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
             prov_cutoff_ns = (
                 bar_prov.get("prewall_cutoff_utc_ns") if isinstance(bar_prov, Mapping) else None
             )
+            prov_first_open_ns = (
+                bar_prov.get("first_bar_open_ns") if isinstance(bar_prov, Mapping) else None
+            )
+            prov_last_open_ns = (
+                bar_prov.get("last_bar_open_ns") if isinstance(bar_prov, Mapping) else None
+            )
+            prov_last_by_sym = (
+                bar_prov.get("last_bar_open_ns_by_symbol")
+                if isinstance(bar_prov, Mapping)
+                else None
+            )
+            prov_syms = bar_prov.get("symbols") if isinstance(bar_prov, Mapping) else None
             eff_cutoff_ns = (
                 min(node_pilot.PREWALL_CUTOFF_UTC_NS, prov_cutoff_ns)
                 if isinstance(prov_cutoff_ns, int) and not isinstance(prov_cutoff_ns, bool)
                 else node_pilot.PREWALL_CUTOFF_UTC_NS
             )
+            span_bounds_ok = (
+                isinstance(prov_first_open_ns, int)
+                and not isinstance(prov_first_open_ns, bool)
+                and prov_first_open_ns > 0
+                and isinstance(prov_last_open_ns, int)
+                and not isinstance(prov_last_open_ns, bool)
+                and prov_last_open_ns >= prov_first_open_ns
+                and prov_last_open_ns + disc.BAR_DURATION_NS <= eff_cutoff_ns
+                and isinstance(lead_open_ns, int)
+                and not isinstance(lead_open_ns, bool)
+                and prov_first_open_ns <= lead_open_ns <= prov_last_open_ns
+            )
+            sym_last_open_ok = True
+            if isinstance(prov_syms, list) and prov_syms:
+                sym_last_open_ok = lead_sym in {str(s or "").strip().upper() for s in prov_syms}
+            if sym_last_open_ok and isinstance(prov_last_by_sym, Mapping) and prov_last_by_sym:
+                sym_last_open_ok = (
+                    lead_sym in prov_last_by_sym
+                    and isinstance(lead_open_ns, int)
+                    and not isinstance(lead_open_ns, bool)
+                    and _is_exact_int(prov_last_by_sym[lead_sym], int(lead_open_ns))
+                )
+            elif (
+                sym_last_open_ok
+                and isinstance(prov_syms, list)
+                and len(prov_syms) == 1
+                and str(prov_syms[0] or "").strip().upper() == lead_sym
+                and isinstance(prov_last_open_ns, int)
+                and not isinstance(prov_last_open_ns, bool)
+            ):
+                sym_last_open_ok = _is_exact_int(lead_open_ns, prov_last_open_ns)
             lead_ts_ok = (
                 isinstance(lead_as_of_ns, int)
                 and not isinstance(lead_as_of_ns, bool)
@@ -397,6 +441,8 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
                 and isinstance(lead_open_ns, int)
                 and not isinstance(lead_open_ns, bool)
                 and lead_open_ns > 0
+                and span_bounds_ok
+                and sym_last_open_ok
                 and lead_as_of_ns == lead_open_ns + disc.BAR_DURATION_NS
                 and lead_as_of_utc
                 == datetime.fromtimestamp(lead_as_of_ns / 1_000_000_000, UTC).isoformat()

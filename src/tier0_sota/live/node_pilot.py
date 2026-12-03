@@ -8,11 +8,10 @@ import hashlib
 import json
 import math
 import re
-import shutil
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -380,6 +379,13 @@ def enforce_prewall_bars(
         for sym, t_ns, o, h, lo, c, v in ordered.iter_rows()
     ]
     symbols = sorted({row[0] for row in canonical_rows})
+    last_bar_open_ns_by_symbol: dict[str, int] = {}
+    for row in canonical_rows:
+        sym_r = str(row[0])
+        ts_r = int(row[1])
+        prev_ts = last_bar_open_ns_by_symbol.get(sym_r)
+        if prev_ts is None or ts_r > prev_ts:
+            last_bar_open_ns_by_symbol[sym_r] = ts_r
     return {
         "prewall_cutoff_date": cutoff_date.isoformat(),
         "prewall_cutoff_utc_ns": cutoff_ns,
@@ -387,6 +393,7 @@ def enforce_prewall_bars(
         "symbols": symbols,
         "first_bar_open_ns": min_ts,
         "last_bar_open_ns": max_ts,
+        "last_bar_open_ns_by_symbol": dict(sorted(last_bar_open_ns_by_symbol.items())),
         "max_bar_open_utc": datetime.fromtimestamp(max_ts / 1_000_000_000, UTC).isoformat(),
         "zero_postwall_data": True,
         "bars_sha256": compute_canonical_sha256(canonical_rows),
@@ -784,11 +791,42 @@ def _derive_scanner_rows_from_prewall_bars(bars: pl.DataFrame) -> list[dict[str,
     return rows
 
 
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+_ISO_UTC_NS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|z|[+-]\d{2}:?\d{2})$"
+)
+
+
 def _parse_iso_utc_ns(raw: Any) -> int | None:
+    """Parse timezone-aware ISO-8601 timestamp with exact integer nanosecond precision."""
     if raw is None or not isinstance(raw, str):
         return None
     text = raw.strip()
     if not text:
+        return None
+    match = _ISO_UTC_NS_RE.match(text)
+    if match is not None:
+        base_part, frac_digits, tz_part = match.groups()
+        tz_norm = "+00:00" if tz_part.upper() == "Z" else tz_part
+        try:
+            dt = datetime.fromisoformat(f"{base_part}{tz_norm}")
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            return None
+        sub_ns = 0
+        if frac_digits:
+            if len(frac_digits) > 9:
+                # Fail closed if sub-nanosecond precision has any non-zero trailing digits.
+                if frac_digits[9:].strip("0"):
+                    return None
+                frac_digits = frac_digits[:9]
+            sub_ns = int(frac_digits.ljust(9, "0"))
+        delta = dt.astimezone(UTC) - _EPOCH_UTC
+        whole_sec = delta.days * 86_400 + delta.seconds
+        return whole_sec * 1_000_000_000 + sub_ns
+    if "." in text:
+        # Unrecognized fractional format: fail closed rather than truncating precision.
         return None
     try:
         dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
@@ -796,7 +834,8 @@ def _parse_iso_utc_ns(raw: Any) -> int | None:
         return None
     if dt.tzinfo is None:
         return None
-    return int(dt.astimezone(UTC).timestamp() * 1_000_000_000)
+    delta = dt.astimezone(UTC) - _EPOCH_UTC
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
 
 
 def _resolve_point_in_time_playback_lookup(
@@ -808,7 +847,7 @@ def _resolve_point_in_time_playback_lookup(
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Build a strictly point-in-time playback lookup; never read ambient mutable manifests."""
     ceiling_ns = min(int(as_of_ns), int(cutoff_ns))
-    as_of_dt = datetime.fromtimestamp(ceiling_ns / 1_000_000_000, UTC)
+    as_of_dt = _EPOCH_UTC + timedelta(microseconds=ceiling_ns // 1_000)
     filtered: dict[str, dict[str, Any]] = {}
     excluded_future = 0
     mode = "POINT_IN_TIME_EMPTY"
@@ -873,12 +912,13 @@ def _resolve_point_in_time_playback_lookup(
         p = Path(playback_manifest_path)
         if not p.is_file():
             raise FileNotFoundError(f"Playback manifest missing: {p}")
-        doc = json.loads(p.read_text(encoding="utf-8"))
+        # R4 F3: Capture raw bytes ONCE and never re-read the mutable path (eliminates TOCTOU).
+        raw_bytes = p.read_bytes()
+        doc = json.loads(raw_bytes.decode("utf-8"))
         if not isinstance(doc, Mapping):
             raise ValueError(f"Invalid playback manifest payload: {p}")
 
-        # F8 + F4 + R3-5: Support native `per_symbol_profiles` via scanner's production PIT loader,
-        # while enforcing ALL header and raw row publication/close timestamps strictly <= ceiling.
+        # F8 + F4 + R3-5 + R4-F3: Validate captured doc, then pass immutable bytes to scanner.
         raw_native = doc.get("per_symbol_profiles")
         if isinstance(raw_native, Mapping):
             if not _all_present_timestamps_within_ceiling(doc):
@@ -891,7 +931,7 @@ def _resolve_point_in_time_playback_lookup(
                         continue
                     parsed_c = _parse_iso_utc_ns(raw_c)
                     if parsed_c is not None:
-                        c_dt = datetime.fromtimestamp(parsed_c / 1_000_000_000, UTC)
+                        c_dt = _EPOCH_UTC + timedelta(microseconds=parsed_c // 1_000)
                         if native_close_dt is None or c_dt > native_close_dt:
                             native_close_dt = c_dt
                 raw_allowed_syms: set[str] = set()
@@ -904,18 +944,12 @@ def _resolve_point_in_time_playback_lookup(
                     ):
                         raw_allowed_syms.add(sym)
                 if raw_allowed_syms:
-                    if p.name == scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME:
+                    with tempfile.TemporaryDirectory(prefix="tier0_pb_manifest_") as tmp_dir:
+                        snap_path = Path(tmp_dir) / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
+                        snap_path.write_bytes(raw_bytes)
                         loaded = scanner._load_persymbol_mtf_playback_lookup(
-                            p.parent, as_of_utc=as_of_dt
+                            Path(tmp_dir), as_of_utc=as_of_dt
                         )
-                    else:
-                        with tempfile.TemporaryDirectory(prefix="tier0_pb_manifest_") as tmp_dir:
-                            shutil.copy2(
-                                p, Path(tmp_dir) / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
-                            )
-                            loaded = scanner._load_persymbol_mtf_playback_lookup(
-                                Path(tmp_dir), as_of_utc=as_of_dt
-                            )
                     for sym_k, prof_v in loaded.items():
                         sym = str(sym_k).strip().upper()
                         if (

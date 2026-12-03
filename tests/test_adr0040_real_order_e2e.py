@@ -1860,3 +1860,59 @@ def test_r6_codex_r3_findings_1_to_4_receipt_readback_hardening(
     d4b["lake_bar_replay"]["sized_candidates"][0]["last_close"] = 999.0
     with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
         e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(d4b))
+
+
+def test_r7_codex_r4_f1_lead_open_outside_recorded_bar_span_rejected(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R7 (Codex R4 F1): Receipt rejects lead open outside recorded bar span or != symbol last."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+
+    receipt, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=tmp_path / "r7_f1_base.json",
+        lake_root=tmp_path / "no-lake",
+        check_ports=False,
+    )
+    assert receipt.verdict == "PASS"
+    bar_prov = receipt.lake_bar_replay["bar_provenance"]
+    lead_sym = receipt.lake_bar_replay["sized_candidates"][0]["symbol"]
+    assert (
+        bar_prov["last_bar_open_ns_by_symbol"][lead_sym]
+        == (receipt.lake_bar_replay["sized_candidates"][0]["last_bar_open_ns"])
+    )
+
+    def _rehash(doc: dict[str, Any]) -> dict[str, Any]:
+        rp = doc["lake_bar_replay"]
+        rp_body = {k: v for k, v in rp.items() if k != "replay_sha256"}
+        rp["replay_sha256"] = compute_canonical_sha256(rp_body)
+        body = {k: v for k, v in doc.items() if k != "receipt_sha256"}
+        body["receipt_sha256"] = compute_canonical_sha256(body)
+        return body
+
+    # (a) Move lead open to 23:49 UTC and close to 23:50 UTC on 2026-10-15 (in-wall, outside span).
+    f1_beyond = receipt.model_dump(mode="json")
+    open_2349 = int(datetime.fromisoformat("2026-10-15T23:49:00+00:00").timestamp()) * 1_000_000_000
+    close_2350 = open_2349 + 60_000_000_000
+    f1_beyond["lake_bar_replay"]["sized_candidates"][0]["last_bar_open_ns"] = open_2349
+    f1_beyond["lake_bar_replay"]["sized_candidates"][0]["as_of_ns"] = close_2350
+    f1_beyond["lake_bar_replay"]["sized_candidates"][0]["as_of_utc"] = "2026-10-15T23:50:00+00:00"
+    with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(f1_beyond))
+
+    # (b) Move lead open 5 minutes earlier (inside overall span but != symbol's recorded last open).
+    f1_stale = receipt.model_dump(mode="json")
+    orig_open = int(f1_stale["lake_bar_replay"]["sized_candidates"][0]["last_bar_open_ns"])
+    earlier_open = orig_open - 5 * 60_000_000_000
+    earlier_close = earlier_open + 60_000_000_000
+    f1_stale["lake_bar_replay"]["sized_candidates"][0]["last_bar_open_ns"] = earlier_open
+    f1_stale["lake_bar_replay"]["sized_candidates"][0]["as_of_ns"] = earlier_close
+    f1_stale["lake_bar_replay"]["sized_candidates"][0]["as_of_utc"] = datetime.fromtimestamp(
+        earlier_close / 1_000_000_000, UTC
+    ).isoformat()
+    with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(f1_stale))
