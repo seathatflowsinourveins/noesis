@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import pathlib
+import shutil
+import subprocess
+import sys
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, Literal, cast
+from unittest.mock import patch
 
 import polars as pl
 import pytest
@@ -24,6 +30,7 @@ from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tier0_sota import conviction as conv
 from tier0_sota import definitions as defs
 from tier0_sota import engine as eng
+from tier0_sota import release_digest
 from tier0_sota.live import execution, node_pilot, scanner, stage_manifest, workflow_manifest
 from tier0_sota.live import paper_farm as pf
 from tier0_sota.provenance import compute_canonical_sha256
@@ -2270,3 +2277,787 @@ def test_r8_codex_r5_f1_staggered_last_bars_still_certify(
         )
         assert reread.verdict == "PASS"
         assert reread.lake_replay_certified is True
+
+
+# --------------------------------------------------------------------------------------------
+# R9 (independent review of bf4b1a9e, P1-A and P1-B): a receipt states where its evidence came
+# from. One certification rule is derived from bar_provenance and must hold at the receipt, the
+# replay and bar_provenance; code digests are measured or the run aborts; the digest match is
+# derived on write and on read-back. Every receipt below is written by the real writer first.
+# --------------------------------------------------------------------------------------------
+_R9_CERT_ERR = "lake replay certification inconsistent"
+_R9_DIGEST_ERR = "replay code digest inconsistent"
+_R9_UNAVAILABLE = "replay code digest unavailable"
+_R9_REAL = "REAL_PREWALL_SIP_LAKE"
+_R9_FIXTURE = "DETERMINISTIC_CI_FIXTURE"
+# What the removed fallback recorded when source hashing failed (evidence/head-followup.log:26).
+_R9_LEGACY_PLACEHOLDER = "3b785d23c5f916f21e6b6f5dc6b0dcc76ccf20f20ab524506a56f6aca6427d1a"
+
+
+def _r9_offline_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+
+
+@pytest.fixture(scope="module")
+def r9_receipts(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
+    """Two honest receipts, written once by the real writer; tests tamper with parsed copies."""
+    root = tmp_path_factory.mktemp("r9_receipts")
+    with pytest.MonkeyPatch.context() as mp:
+        _r9_offline_env(mp)
+        fixture, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+            symbols=("NVDA", "AAPL"),
+            output_path=root / "fixture.json",
+            lake_root=root / "no-lake",
+            check_ports=False,
+        )
+        certified = _r8_certified_lake_receipt(root, mp, ("AMD",), "r9_certified")
+    assert fixture.verdict == "PASS"
+    assert fixture.provenance_tier == _R9_FIXTURE
+    assert fixture.lake_replay_certified is False
+    return {
+        "fixture": json.dumps(fixture.model_dump(mode="json")),
+        "certified": json.dumps(certified.model_dump(mode="json")),
+    }
+
+
+def _r9_doc(r9_receipts: dict[str, str], name: str) -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads(r9_receipts[name]))
+
+
+def _r9_as_fail(doc: dict[str, Any]) -> dict[str, Any]:
+    doc["verdict"] = "FAIL"
+    doc["errors"] = ["R9_SYNTHETIC_FAIL_REASON"]
+    return doc
+
+
+def _r9_as_uncovered_lake(doc: dict[str, Any]) -> dict[str, Any]:
+    """The honest shape of a lake load that missed a requested symbol: real tier, uncertified."""
+    rp = doc["lake_bar_replay"]
+    bp = rp["bar_provenance"]
+    assert bp["requested_symbols"] == ["AMD"]
+    bp["requested_symbols"] = ["AMD", "MSFT"]
+    bp["missing_symbols"] = ["MSFT"]
+    for layer in (doc, rp, bp):
+        layer["lake_replay_certified"] = False
+    return doc
+
+
+def _r9_read_back(doc: dict[str, Any]) -> e2e.SimE2EPrewallLiveReceiptV1:
+    return e2e.SimE2EPrewallLiveReceiptV1.model_validate(_r8_rehash(doc))
+
+
+def _r9_assert_single_refusal(doc: dict[str, Any], marker: str) -> str:
+    """Readback refuses a digest-consistent receipt with exactly one message naming ``marker``."""
+    with pytest.raises(ValidationError) as exc_info:
+        _r9_read_back(doc)
+    msgs = [str(err["msg"]) for err in exc_info.value.errors()]
+    assert len(msgs) == 1, msgs
+    assert marker in msgs[0], msgs
+    assert "receipt_sha256" not in msgs[0], msgs
+    return msgs[0]
+
+
+def _r9_lake_partition(root: pathlib.Path, symbols: tuple[str, ...]) -> pathlib.Path:
+    """A synthetic 2026-10-15 parquet partition, as _r8_certified_lake_receipt builds it."""
+    lake_root = root / "lake"
+    part_dir = lake_root / "2026-10-15"
+    part_dir.mkdir(parents=True)
+    day_open_ns = int(datetime.fromisoformat("2026-10-15T00:00:00-04:00").timestamp()) * _R8_NS
+    node_pilot.build_deterministic_prewall_fixture_bars(symbols).filter(
+        pl.col("t_ns") >= day_open_ns
+    ).write_parquet(part_dir / "bars.parquet")
+    return lake_root
+
+
+def _r9_published_files(folder: pathlib.Path) -> list[str]:
+    return sorted(p.name for p in folder.iterdir() if p.is_file())
+
+
+# ---- P1-A, reader -----------------------------------------------------------------------------
+
+
+def test_r9_control_untouched_fixture_receipt_reads_back_uncertified(
+    r9_receipts: dict[str, str],
+) -> None:
+    """R9 control: an honest fixture receipt is PASS, fixture tier and explicitly uncertified."""
+    doc = _r9_doc(r9_receipts, "fixture")
+    bp = doc["lake_bar_replay"]["bar_provenance"]
+    assert bp["source"] == "deterministic_prewall_fixture"
+    assert "parquet_files_sha256" not in bp
+    reread = _r9_read_back(doc)
+    assert reread.verdict == "PASS"
+    assert reread.provenance_tier == _R9_FIXTURE
+    assert reread.lake_replay_certified is False
+    for layer in (reread.lake_bar_replay, reread.lake_bar_replay["bar_provenance"]):
+        assert layer["provenance_tier"] == _R9_FIXTURE
+        assert layer["lake_replay_certified"] is False
+
+
+def test_r9_control_untouched_certified_receipt_reads_back_certified(
+    r9_receipts: dict[str, str],
+) -> None:
+    """R9 control: an honest, fully covered parquet load is PASS, real tier and certified."""
+    doc = _r9_doc(r9_receipts, "certified")
+    bp = doc["lake_bar_replay"]["bar_provenance"]
+    assert bp["source"] == "sip_parquet_lake"
+    assert bp["partition_date"] == "2026-10-15"
+    assert bp["partition_path"] == "r9_certified_lake/2026-10-15"
+    assert list(bp["parquet_files_sha256"]) == ["bars.parquet"]
+    assert bp["requested_symbols"] == bp["covered_symbols"] == bp["symbols"] == ["AMD"]
+    assert bp["missing_symbols"] == []
+    reread = _r9_read_back(doc)
+    assert reread.verdict == "PASS"
+    assert reread.provenance_tier == _R9_REAL
+    assert reread.lake_replay_certified is True
+    for layer in (reread.lake_bar_replay, reread.lake_bar_replay["bar_provenance"]):
+        assert layer["provenance_tier"] == _R9_REAL
+        assert layer["lake_replay_certified"] is True
+
+
+def test_r9_control_honest_uncovered_lake_receipt_reads_back_real_uncertified(
+    r9_receipts: dict[str, str],
+) -> None:
+    """R9 control: a lake load that missed a requested symbol stays readable, uncertified."""
+    reread = _r9_read_back(_r9_as_uncovered_lake(_r9_doc(r9_receipts, "certified")))
+    assert reread.verdict == "PASS"
+    assert reread.provenance_tier == _R9_REAL
+    assert reread.lake_replay_certified is False
+
+
+def test_r9_control_outer_only_tier_or_flag_flip_stays_refused(
+    r9_receipts: dict[str, str],
+) -> None:
+    """R9 control: the outer-vs-replay disagreement refused before the repair is still refused."""
+    for key, value in (("lake_replay_certified", False), ("provenance_tier", _R9_FIXTURE)):
+        doc = _r9_doc(r9_receipts, "certified")
+        doc[key] = value
+        with pytest.raises(ValidationError):
+            _r9_read_back(doc)
+
+
+@pytest.mark.parametrize("claim", ["flag_only", "flag_and_tier", "flag_at_all_three_layers"])
+def test_r9_p1a_fixture_receipt_claiming_certification_is_refused(
+    r9_receipts: dict[str, str],
+    claim: str,
+) -> None:
+    """R9 P1-A: a fixture source never reads back as certified, whatever the flags or tier say."""
+    doc = _r9_doc(r9_receipts, "fixture")
+    rp = doc["lake_bar_replay"]
+    bp = rp["bar_provenance"]
+    assert bp["source"] == "deterministic_prewall_fixture"
+    assert bp["lake_replay_certified"] is False
+    assert bp.get("parquet_files_sha256") is None
+    layers = (doc, rp, bp) if claim == "flag_at_all_three_layers" else (doc, rp)
+    for layer in layers:
+        layer["lake_replay_certified"] = True
+        if claim == "flag_and_tier":
+            layer["provenance_tier"] = _R9_REAL
+    _r9_assert_single_refusal(doc, _R9_CERT_ERR)
+
+
+_R9_BROKEN_EVIDENCE: tuple[str, ...] = (
+    "file_digests_removed",
+    "file_digests_empty",
+    "file_digest_not_hex",
+    "file_digest_uppercase",
+    "file_digests_a_list",
+    "file_digest_value_a_list",
+    "source_deterministic_fixture",
+    "source_fixture_bars",
+    "source_removed",
+    "source_unknown",
+    "partition_path_other_date",
+    "partition_date_compact",
+    "requested_symbol_missing",
+    "missing_symbols_only",
+    "covered_symbols_differ",
+    "requested_symbols_duplicated",
+    "requested_symbols_nested_list",
+    "requested_symbols_not_a_list",
+    "bar_provenance_flag_false",
+    "bar_provenance_flag_removed",
+    "bar_provenance_tier_fixture",
+    "bar_provenance_tier_removed",
+    "replay_flag_string_false",
+    "replay_flag_int_one",
+    "replay_tier_removed",
+)
+
+
+def _r9_break_certified_evidence(doc: dict[str, Any], variant: str) -> None:
+    rp = doc["lake_bar_replay"]
+    bp = rp["bar_provenance"]
+    file_digest = bp["parquet_files_sha256"]["bars.parquet"]
+    if variant == "file_digests_removed":
+        del bp["parquet_files_sha256"]
+    elif variant == "file_digests_empty":
+        bp["parquet_files_sha256"] = {}
+    elif variant == "file_digest_not_hex":
+        bp["parquet_files_sha256"] = {"bars.parquet": "x"}
+    elif variant == "file_digest_uppercase":
+        bp["parquet_files_sha256"] = {"bars.parquet": file_digest.upper()}
+    elif variant == "file_digests_a_list":
+        bp["parquet_files_sha256"] = [file_digest]
+    elif variant == "file_digest_value_a_list":
+        bp["parquet_files_sha256"] = {"bars.parquet": [file_digest]}
+    elif variant == "source_deterministic_fixture":
+        bp["source"] = "deterministic_prewall_fixture"
+    elif variant == "source_fixture_bars":
+        bp["source"] = "fixture_bars"
+    elif variant == "source_removed":
+        del bp["source"]
+    elif variant == "source_unknown":
+        bp["source"] = "sip_parquet_lake_v2"
+    elif variant == "partition_path_other_date":
+        bp["partition_path"] = "r9_certified_lake/2026-10-14"
+    elif variant == "partition_date_compact":
+        bp["partition_date"] = "20261015"
+    elif variant == "requested_symbol_missing":
+        bp["requested_symbols"] = ["AMD", "MSFT"]
+        bp["missing_symbols"] = ["MSFT"]
+    elif variant == "missing_symbols_only":
+        bp["missing_symbols"] = ["MSFT"]
+    elif variant == "covered_symbols_differ":
+        bp["covered_symbols"] = ["AMD", "MSFT"]
+    elif variant == "requested_symbols_duplicated":
+        bp["requested_symbols"] = ["AMD", "AMD"]
+    elif variant == "requested_symbols_nested_list":
+        bp["requested_symbols"] = [["AMD"]]
+    elif variant == "requested_symbols_not_a_list":
+        bp["requested_symbols"] = "AMD"
+    elif variant == "bar_provenance_flag_false":
+        bp["lake_replay_certified"] = False
+    elif variant == "bar_provenance_flag_removed":
+        del bp["lake_replay_certified"]
+    elif variant == "bar_provenance_tier_fixture":
+        bp["provenance_tier"] = _R9_FIXTURE
+    elif variant == "bar_provenance_tier_removed":
+        del bp["provenance_tier"]
+    elif variant == "replay_flag_string_false":
+        rp["lake_replay_certified"] = "false"
+    elif variant == "replay_flag_int_one":
+        rp["lake_replay_certified"] = 1
+    elif variant == "replay_tier_removed":
+        del rp["provenance_tier"]
+    else:
+        raise AssertionError(f"unknown variant {variant}")
+
+
+@pytest.mark.parametrize("variant", _R9_BROKEN_EVIDENCE)
+def test_r9_p1a_certified_receipt_with_broken_evidence_is_refused(
+    r9_receipts: dict[str, str],
+    variant: str,
+) -> None:
+    """R9 P1-A: one broken piece of real-data evidence refuses the certified receipt."""
+    doc = _r9_doc(r9_receipts, "certified")
+    assert doc["lake_replay_certified"] is True
+    _r9_break_certified_evidence(doc, variant)
+    _r9_assert_single_refusal(doc, _R9_CERT_ERR)
+
+
+@pytest.mark.parametrize(
+    ("base", "raw_flag"),
+    [("certified", "true"), ("certified", 1), ("fixture", "false"), ("fixture", 0)],
+)
+def test_r9_p1a_receipt_flag_must_be_a_real_boolean(
+    r9_receipts: dict[str, str],
+    base: str,
+    raw_flag: Any,
+) -> None:
+    """R9 P1-A: the outer flag is a real boolean; a coercible stand-in is a field error.
+
+    The digest is computed over the honest boolean first, as lax coercion would have dumped it,
+    so nothing but the type of the outer flag can refuse this receipt. It is refused by the
+    strict field itself (pydantic ``bool_type``), before the cross-layer rule runs.
+    """
+    doc = _r8_rehash(_r9_doc(r9_receipts, base))
+    doc["lake_replay_certified"] = raw_flag
+    with pytest.raises(ValidationError) as exc_info:
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(doc)
+    errors = exc_info.value.errors()
+    assert [(err["type"], err["loc"]) for err in errors] == [
+        ("bool_type", ("lake_replay_certified",))
+    ]
+
+
+@pytest.mark.parametrize("base", ["fixture", "uncovered_lake"])
+@pytest.mark.parametrize(
+    "deleted",
+    [
+        "lake_bar_replay.provenance_tier",
+        "lake_bar_replay.lake_replay_certified",
+        "bar_provenance.provenance_tier",
+        "bar_provenance.lake_replay_certified",
+        "bar_provenance.symbols",
+    ],
+)
+def test_r9_p1a_fail_uncertified_receipt_with_a_missing_layer_key_is_refused(
+    r9_receipts: dict[str, str],
+    base: str,
+    deleted: str,
+) -> None:
+    """R9 P1-A: the rule runs for a FAIL, uncertified receipt too; a missing key disagrees."""
+
+    def _fail_uncertified() -> dict[str, Any]:
+        if base == "fixture":
+            return _r9_as_fail(_r9_doc(r9_receipts, "fixture"))
+        return _r9_as_fail(_r9_as_uncovered_lake(_r9_doc(r9_receipts, "certified")))
+
+    # CONTROL: the untouched FAIL, uncertified receipt reads back.
+    ok = _r9_read_back(_fail_uncertified())
+    assert ok.verdict == "FAIL"
+    assert ok.lake_replay_certified is False
+
+    doc = _fail_uncertified()
+    layer_name, key = deleted.split(".")
+    rp = doc["lake_bar_replay"]
+    del (rp if layer_name == "lake_bar_replay" else rp["bar_provenance"])[key]
+    _r9_assert_single_refusal(doc, _R9_CERT_ERR)
+
+
+def test_r9_control_readback_of_junk_provenance_is_a_validation_error_or_a_clean_read(
+    r9_receipts: dict[str, str],
+) -> None:
+    """R9 control: arbitrary JSON in the fields the new rules read never escapes as a crash.
+
+    Totality only: each of the 704 tampered receipts is either refused with a ValidationError
+    or read back; no other exception type may leave the model. Which ones are refused is pinned
+    by the parametrized regressions above.
+    """
+    junk_values: tuple[Any, ...] = (None, True, 0, 1.5, "", "x", [], {}, [[]], [{}], {"a": []})
+    replay_keys = (
+        "provenance_tier",
+        "lake_replay_certified",
+        "scan_code_digest",
+        "release_code_digest",
+        "scan_release_digest_match",
+        "bar_provenance",
+    )
+    evidence_keys = (
+        "source",
+        "provenance_tier",
+        "lake_replay_certified",
+        "symbols",
+        "partition_date",
+        "partition_path",
+        "parquet_files_sha256",
+        "requested_symbols",
+        "covered_symbols",
+        "missing_symbols",
+    )
+    bases = (
+        lambda: _r9_doc(r9_receipts, "fixture"),
+        lambda: _r9_doc(r9_receipts, "certified"),
+        lambda: _r9_as_fail(_r9_doc(r9_receipts, "fixture")),
+        lambda: _r9_as_fail(_r9_as_uncovered_lake(_r9_doc(r9_receipts, "certified"))),
+    )
+    outcomes = 0
+    for make in bases:
+        for layer_name, keys in (("replay", replay_keys), ("evidence", evidence_keys)):
+            for key in keys:
+                for junk in junk_values:
+                    doc = make()
+                    rp = doc["lake_bar_replay"]
+                    (rp if layer_name == "replay" else rp["bar_provenance"])[key] = junk
+                    with contextlib.suppress(ValidationError):
+                        _r9_read_back(doc)
+                    outcomes += 1
+    assert outcomes == len(bases) * (len(replay_keys) + len(evidence_keys)) * len(junk_values)
+    assert outcomes == 704
+
+
+# ---- P1-B, reader -----------------------------------------------------------------------------
+
+_R9_DIGEST_CONTRADICTIONS: tuple[str, ...] = (
+    "pass_scan_digest_zeroed",
+    "pass_release_digest_changed",
+    "pass_both_removed_flag_true",
+    "pass_both_null",
+    "pass_both_empty",
+    "pass_both_not_hex",
+    "pass_both_uppercased",
+    "pass_both_all_zero",
+    "pass_both_legacy_placeholder",
+    "certified_release_digest_changed",
+    "fail_both_removed_flag_true",
+    "fail_flag_removed",
+    "fail_flag_string_true",
+    "fail_both_all_zero",
+    "fail_both_legacy_placeholder",
+)
+
+
+@pytest.mark.parametrize("variant", _R9_DIGEST_CONTRADICTIONS)
+def test_r9_p1b_code_digest_contradiction_is_refused(
+    r9_receipts: dict[str, str],
+    variant: str,
+) -> None:
+    """R9 P1-B: the match is recomputed from the two digests for every verdict."""
+    doc = _r9_doc(r9_receipts, "certified" if variant.startswith("certified_") else "fixture")
+    if variant.startswith("fail_"):
+        _r9_as_fail(doc)
+    rp = doc["lake_bar_replay"]
+    honest = rp["scan_code_digest"]
+    assert rp["release_code_digest"] == honest
+    assert rp["scan_release_digest_match"] is True
+    shape = variant.split("_", 1)[1]
+    if shape == "scan_digest_zeroed":
+        rp["scan_code_digest"] = "0" * 64
+    elif shape == "release_digest_changed":
+        rp["release_code_digest"] = "f" * 64
+    elif shape == "both_removed_flag_true":
+        del rp["scan_code_digest"], rp["release_code_digest"]
+    elif shape == "both_null":
+        rp["scan_code_digest"] = rp["release_code_digest"] = None
+    elif shape == "both_empty":
+        rp["scan_code_digest"] = rp["release_code_digest"] = ""
+    elif shape == "both_not_hex":
+        rp["scan_code_digest"] = rp["release_code_digest"] = "x"
+    elif shape == "both_uppercased":
+        rp["scan_code_digest"] = rp["release_code_digest"] = honest.upper()
+    elif shape == "both_all_zero":
+        rp["scan_code_digest"] = rp["release_code_digest"] = "0" * 64
+    elif shape == "both_legacy_placeholder":
+        rp["scan_code_digest"] = rp["release_code_digest"] = _R9_LEGACY_PLACEHOLDER
+    elif shape == "flag_removed":
+        del rp["scan_release_digest_match"]
+    elif shape == "flag_string_true":
+        rp["scan_release_digest_match"] = "true"
+    else:
+        raise AssertionError(f"unknown variant {variant}")
+    _r9_assert_single_refusal(doc, _R9_DIGEST_ERR)
+
+
+def test_r9_control_code_digest_readback_controls(r9_receipts: dict[str, str]) -> None:
+    """R9 controls: an honest record with no digest claim reads back; PASS needs the flag."""
+    # Honest receipts record one measurement twice: equal, valid, the running tree's digest.
+    measured = stage_manifest.resolve_running_code_digest()
+    for name in ("fixture", "certified"):
+        rp = _r9_doc(r9_receipts, name)["lake_bar_replay"]
+        assert rp["scan_code_digest"] == rp["release_code_digest"] == measured
+        assert stage_manifest.is_valid_sha256_hex(rp["scan_code_digest"])
+        assert rp["scan_release_digest_match"] is True
+
+    # A FAIL receipt that records no digests and says so (flag False) still reads back.
+    no_claim = _r9_as_fail(_r9_doc(r9_receipts, "fixture"))
+    rp = no_claim["lake_bar_replay"]
+    del rp["scan_code_digest"], rp["release_code_digest"]
+    rp["scan_release_digest_match"] = False
+    assert _r9_read_back(no_claim).verdict == "FAIL"
+
+    # A PASS receipt whose flag is False keeps its existing diagnostic.
+    unflagged = _r9_doc(r9_receipts, "fixture")
+    unflagged["lake_bar_replay"]["scan_release_digest_match"] = False
+    with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+        _r9_read_back(unflagged)
+
+
+# ---- P1-B, writer: a failed measurement aborts the run ------------------------------------------
+
+
+@pytest.mark.parametrize("allow_fail_receipt", [False, True])
+@pytest.mark.parametrize("bars", ["fixture", "lake"])
+@pytest.mark.parametrize("exc_type", [OSError, ValueError, FileNotFoundError])
+def test_r9_p1b_unmeasurable_source_digest_aborts_the_run(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exc_type: type[Exception],
+    bars: str,
+    allow_fail_receipt: bool,
+) -> None:
+    """R9 P1-B: no measured source digest means no receipt, with allow_fail_receipt as well.
+
+    The fault is injected into the file walk under the hashing function, so the repository's own
+    resolver runs and raises what it really raises. (Decided by MASTER: the reviewer's probe
+    expected a receipt back; an unmeasured run aborts instead.)
+    """
+    _r9_offline_env(monkeypatch)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    out = out_dir / "receipt.json"
+    kwargs: dict[str, Any] = (
+        {"symbols": ("NVDA", "AAPL"), "lake_root": tmp_path / "no-lake"}
+        if bars == "fixture"
+        else {
+            "symbols": ("AMD",),
+            "lake_root": _r9_lake_partition(tmp_path, ("AMD",)),
+            "trading_date": "2026-10-15",
+            "require_real_lake": True,
+        }
+    )
+    with (
+        patch.object(
+            release_digest, "_source_files", side_effect=exc_type("r9 synthetic unreadable source")
+        ),
+        pytest.raises(RuntimeError, match=_R9_UNAVAILABLE) as exc_info,
+    ):
+        e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+            output_path=out,
+            check_ports=False,
+            allow_fail_receipt=allow_fail_receipt,
+            **kwargs,
+        )
+    message = str(exc_info.value)
+    assert "source digest measurement failed" in message
+    assert exc_type.__name__ in message
+    assert "r9 synthetic unreadable source" in message
+    assert _r9_published_files(out_dir) == []
+
+
+def test_r9_p1b_unresolvable_code_root_aborts_the_run(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R9 P1-B: a code root the resolver cannot find aborts, naming that measurement."""
+    _r9_offline_env(monkeypatch)
+    with (
+        patch.object(
+            stage_manifest,
+            "resolve_running_code_root",
+            side_effect=FileNotFoundError("r9 synthetic: no code root"),
+        ),
+        pytest.raises(RuntimeError, match=_R9_UNAVAILABLE) as exc_info,
+    ):
+        e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+            symbols=("NVDA", "AAPL"),
+            output_path=tmp_path / "receipt.json",
+            lake_root=tmp_path / "no-lake",
+            check_ports=False,
+        )
+    assert "code root resolution failed" in str(exc_info.value)
+    assert "FileNotFoundError" in str(exc_info.value)
+    assert _r9_published_files(tmp_path) == []
+
+
+def test_r9_p1b_script_outside_the_measured_root_aborts_the_run(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R9 P1-B: the script refuses when tier0_sota is measured in another tree than its own."""
+    _r9_offline_env(monkeypatch)
+    monkeypatch.setattr(e2e, "REPO_ROOT", tmp_path / "another-checkout")
+    with pytest.raises(RuntimeError, match=_R9_UNAVAILABLE) as exc_info:
+        e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+            symbols=("NVDA", "AAPL"),
+            output_path=tmp_path / "receipt.json",
+            lake_root=tmp_path / "no-lake",
+            check_ports=False,
+        )
+    assert "script root check failed" in str(exc_info.value)
+    assert str(tmp_path / "another-checkout") in str(exc_info.value)
+    assert _r9_published_files(tmp_path) == []
+
+
+# ---- A previous receipt is never the result of a failed run ------------------------------------
+
+_R9_ABORTS: tuple[str, ...] = (
+    "unmeasurable_source_digest",
+    "unmeasurable_source_digest_allow_fail_receipt",
+    "script_outside_the_measured_root",
+    "lifecycle_errors_without_allow_fail_receipt",
+    "exception_during_the_lifecycle",
+    "refused_max_qty",
+    "refused_live_execution_flag",
+)
+
+
+@pytest.mark.parametrize("abort", _R9_ABORTS)
+def test_r9_aborted_run_leaves_no_receipt_from_an_earlier_run(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    abort: str,
+) -> None:
+    """R9: whatever aborts a run, the output path holds no receipt or .sha256 afterwards."""
+    _r9_offline_env(monkeypatch)
+    out = tmp_path / "receipt.json"
+    sidecar = tmp_path / "receipt.json.sha256"
+    base: dict[str, Any] = {
+        "symbols": ("NVDA", "AAPL"),
+        "output_path": out,
+        "lake_root": tmp_path / "no-lake",
+        "check_ports": False,
+    }
+    earlier, earlier_sha = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(**base)
+    assert earlier.verdict == "PASS"
+    assert sidecar.read_text().split()[0] == earlier_sha
+    assert earlier_sha == hashlib.sha256(out.read_bytes()).hexdigest()
+
+    def _crash(_sim: Any) -> None:
+        raise ZeroDivisionError("r9 synthetic lifecycle crash")
+
+    expected: type[BaseException] = RuntimeError
+    extra: dict[str, Any] = {}
+    unreadable_source = patch.object(
+        release_digest, "_source_files", side_effect=OSError("r9 synthetic unreadable source")
+    )
+    patches: list[Any] = []
+    if abort == "unmeasurable_source_digest":
+        patches.append(unreadable_source)
+    elif abort == "unmeasurable_source_digest_allow_fail_receipt":
+        patches.append(unreadable_source)
+        extra = {"allow_fail_receipt": True}
+    elif abort == "script_outside_the_measured_root":
+        monkeypatch.setattr(e2e, "REPO_ROOT", tmp_path / "another-checkout")
+    elif abort == "lifecycle_errors_without_allow_fail_receipt":
+        expected = AssertionError
+        extra = {"before_replace_fault_hook": lambda sim: sim.clear_faults()}
+    elif abort == "exception_during_the_lifecycle":
+        expected = ZeroDivisionError
+        extra = {"pre_entry_hook": _crash}
+    elif abort == "refused_max_qty":
+        expected = ValueError
+        extra = {"max_qty": 2}
+    elif abort == "refused_live_execution_flag":
+        expected = PermissionError
+        monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "true")
+    else:
+        raise AssertionError(f"unknown abort {abort}")
+    with contextlib.ExitStack() as stack:
+        for active in patches:
+            stack.enter_context(active)
+        stack.enter_context(pytest.raises(expected))
+        e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(**base, **extra)
+    assert not out.exists()
+    assert not sidecar.exists()
+    assert _r9_published_files(tmp_path) == []
+
+
+def test_r9_control_cli_argument_rejection_never_reaches_the_output_path(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R9 control: argparse rejects before the run starts, so an earlier receipt is untouched."""
+    _r9_offline_env(monkeypatch)
+    out = tmp_path / "receipt.json"
+    sidecar = tmp_path / "receipt.json.sha256"
+    e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=out,
+        lake_root=tmp_path / "no-lake",
+        check_ports=False,
+    )
+    before = out.read_bytes()
+    with pytest.raises(SystemExit) as exc_info:
+        e2e.main(["--mode", "sim-e2e-live", "--max-qty", "0", "--output", str(out)])
+    assert exc_info.value.code != 0
+    assert out.read_bytes() == before
+    assert sidecar.read_text().split()[0] == hashlib.sha256(before).hexdigest()
+
+
+# ---- Child processes: which tree ran is which tree was measured ---------------------------------
+
+
+def _r9_run_harness_child(
+    tmp_path: pathlib.Path,
+    *,
+    pythonpath: list[pathlib.Path],
+    label: str,
+) -> tuple[subprocess.CompletedProcess[str], pathlib.Path]:
+    """Start this worktree's harness script as a child with an explicit import path."""
+    out = tmp_path / f"{label}.json"
+    env = dict(os.environ)
+    for key in (
+        "ALPACA_LIVE_API_KEY",
+        "APCA_API_BASE_URL",
+        "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED",
+        "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED",
+        "TIER0_LIVE_MICRO_1SHARE_ENABLED",
+        "TIER0_MARKET_DATA_ROOT",
+        "SOTA_DATA_ROOT",
+        "TIER0_STATE_ROOT",
+    ):
+        env.pop(key, None)
+    env["PYTHONPATH"] = os.pathsep.join(str(entry) for entry in pythonpath)
+    env["LIVE_EXECUTION_ENABLED"] = "false"
+    env["TIER0_DATA_ROOT"] = str(tmp_path / "data-root")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(e2e.REPO_ROOT / "scripts" / "run_adr0040_real_order_e2e.py"),
+            "--mode",
+            "sim-e2e-live",
+            "--lake-root",
+            str(tmp_path / "absent-lake"),
+            "--output",
+            str(out),
+        ],
+        env=env,
+        cwd=e2e.REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    return proc, out
+
+
+def _r9_copy_of_src(tmp_path: pathlib.Path) -> pathlib.Path:
+    """Another checkout in miniature: a byte copy of this worktree's src/ under a new root."""
+    other_root = tmp_path / "other-checkout"
+    shutil.copytree(
+        e2e.REPO_ROOT / "src", other_root / "src", ignore=shutil.ignore_patterns("__pycache__")
+    )
+    return other_root
+
+
+def test_r9_p1b_child_that_imports_another_checkout_writes_no_receipt(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R9 P1-B: a child whose tier0_sota comes from another tree than the script refuses.
+
+    The script only puts its own ``src`` first when that exact path is not yet on ``sys.path``,
+    so the copy must be listed ahead of this worktree's ``src`` with both present. Everything
+    inside the copy is self-consistent; the refusal is the script-root check.
+    """
+    other_root = _r9_copy_of_src(tmp_path)
+    proc, out = _r9_run_harness_child(
+        tmp_path,
+        pythonpath=[other_root / "src", e2e.REPO_ROOT / "src"],
+        label="other-checkout-receipt",
+    )
+    assert proc.returncode != 0, proc.stdout
+    assert _R9_UNAVAILABLE in proc.stderr, proc.stderr
+    assert "script root check failed" in proc.stderr, proc.stderr
+    assert f"tier0_sota is measured at {other_root.resolve()}" in proc.stderr, proc.stderr
+    assert not out.exists()
+    assert not out.with_name(f"{out.name}.sha256").exists()
+
+
+@pytest.mark.parametrize("pythonpath", ["this_worktree", "only_the_copy"])
+def test_r9_control_child_that_imports_this_worktree_writes_an_uncertified_fixture_receipt(
+    tmp_path: pathlib.Path,
+    pythonpath: str,
+) -> None:
+    """R9 control: the same child bound to this worktree writes a PASS, uncertified receipt.
+
+    Given only the copy, the script puts its own ``src`` first, so this worktree is what loads
+    and is measured: that is why the counterexample needs both entries in that order.
+    """
+    entries = (
+        [e2e.REPO_ROOT / "src"]
+        if pythonpath == "this_worktree"
+        else [_r9_copy_of_src(tmp_path) / "src"]
+    )
+    proc, out = _r9_run_harness_child(tmp_path, pythonpath=entries, label="control-receipt")
+    assert proc.returncode == 0, proc.stderr
+    summary = json.loads(proc.stdout)
+    assert summary["verdict"] == "PASS"
+    assert summary["provenance_tier"] == _R9_FIXTURE
+    assert summary["lake_replay_certified"] is False
+    receipt = e2e.SimE2EPrewallLiveReceiptV1.model_validate_json(out.read_bytes())
+    rp = receipt.lake_bar_replay
+    assert receipt.verdict == "PASS"
+    assert receipt.broker_calls_real == 0
+    assert rp["bar_provenance"]["source"] == "deterministic_prewall_fixture"
+    for layer in (receipt.model_dump(mode="json"), rp, rp["bar_provenance"]):
+        assert layer["provenance_tier"] == _R9_FIXTURE
+        assert layer["lake_replay_certified"] is False
+    assert rp["scan_code_digest"] == rp["release_code_digest"]
+    assert rp["scan_code_digest"] == stage_manifest.resolve_running_code_digest()
+    assert rp["scan_release_digest_match"] is True
+    sidecar = out.with_name(f"{out.name}.sha256")
+    assert sidecar.read_text().split()[0] == hashlib.sha256(out.read_bytes()).hexdigest()

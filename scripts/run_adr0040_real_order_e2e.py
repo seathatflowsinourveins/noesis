@@ -57,7 +57,7 @@ from alpaca.trading.requests import (
     ReplaceOrderRequest,
     StopOrderRequest,
 )
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
@@ -137,7 +137,16 @@ def _is_replace_422_checkpoint_recovered(patch_cp: Any) -> bool:
 
 
 class SimE2EPrewallLiveReceiptV1(BaseModel):
-    """Fail-closed deterministic receipt for pre-wall lake-bar replay + LIVE-branch lifecycle."""
+    """Fail-closed deterministic receipt for pre-wall lake-bar replay + LIVE-branch lifecycle.
+
+    Read-back attests that a receipt is internally consistent and records the writer's
+    measurements. It does not re-hash parquet files, does not identify which lake root was read,
+    and cannot detect a receipt whose JSON was rewritten consistently with its digests
+    recomputed, since the digests are unkeyed. ``lake_replay_certified`` means a consistent,
+    digest-recorded parquet load from the recorded partition. ``scan_release_digest_match`` is
+    one measurement of the running source tree recorded twice, not a comparison with a
+    separately published release.
+    """
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -148,7 +157,8 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
     live_execution_enabled: Literal[False] = False
     broker_calls_real: Literal[0] = 0
     provenance_tier: Literal["REAL_PREWALL_SIP_LAKE", "DETERMINISTIC_CI_FIXTURE"]
-    lake_replay_certified: bool
+    # A real boolean only: a string such as "false" must never be coerced into a flag.
+    lake_replay_certified: StrictBool
     risk_kernel_sha256: str
     risk_kernel_sha256_ok: Literal[True] = True
     forbidden_live_ports_open: list[int] = Field(default_factory=list)
@@ -271,11 +281,6 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
         ):
             if lc.get(key) != expected:
                 raise ValueError(f"live_branch_lifecycle.{key} disagrees with checkpoints")
-
-        if replay.get("provenance_tier") != self.provenance_tier:
-            raise ValueError("provenance_tier disagrees with lake_bar_replay.provenance_tier")
-        if bool(replay.get("lake_replay_certified")) is not self.lake_replay_certified:
-            raise ValueError("lake_replay_certified disagrees with lake_bar_replay")
 
         # Validate nested isolation invariants unconditionally (cannot disagree with outer fields).
         if lc.get("broker_calls_real") != 0:
@@ -627,6 +632,20 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
             node_pilot.validate_replay_time_provenance(
                 replay, prewall_cutoff_date=self.prewall_cutoff_date
             )
+
+        # R9 (P1-A): one certification rule for every verdict. The tier and the certified flag
+        # at this receipt, at the replay and at bar_provenance must all equal what the evidence
+        # in bar_provenance derives; a fixture source can never read back as certified.
+        node_pilot.validate_lake_replay_certification(
+            replay,
+            receipt_tier=self.provenance_tier,
+            receipt_certified=self.lake_replay_certified,
+        )
+        # R9 (P1-B): scan_release_digest_match is recomputed from the two recorded digests for
+        # every verdict, and a PASS or certified receipt needs it to be true.
+        node_pilot.validate_replay_code_digests(
+            replay, require_match=self.verdict == "PASS" or self.lake_replay_certified
+        )
 
         # Recompute canonical digest on readback so stale/all-zero digests fail closed.
         canonical_body = {
@@ -2736,6 +2755,21 @@ def run_live_branch_fault_injected_lifecycle(
         return result
 
 
+def _require_script_in_measured_code_root() -> None:
+    """Refuse a replay when this script is not part of the code tree the replay digest measures.
+
+    The digest covers the ``src`` tree ``tier0_sota`` was imported from. If that tree is another
+    checkout than the one this script runs from, the lifecycle, the verdict and the validator
+    would come from one tree and the recorded digest from another.
+    """
+    measured_root = node_pilot.resolve_replay_code_root()
+    if measured_root != REPO_ROOT:
+        raise RuntimeError(
+            f"{node_pilot.REPLAY_CODE_DIGEST_UNAVAILABLE}: script root check failed: this script "
+            f"runs from {REPO_ROOT}, but tier0_sota is measured at {measured_root}"
+        )
+
+
 def run_sim_e2e_prewall_replay_and_live_lifecycle(
     *,
     symbols: Sequence[str] = ("NVDA", "AAPL"),
@@ -2753,11 +2787,21 @@ def run_sim_e2e_prewall_replay_and_live_lifecycle(
     post_flatten_hook: Callable[[Any], None] | None = None,
     allow_fail_receipt: bool = False,
 ) -> tuple[SimE2EPrewallLiveReceiptV1, str]:
-    """Run pre-wall lake-bar replay + LIVE-branch lifecycle sim and write atomic receipt."""
+    """Run pre-wall lake-bar replay + LIVE-branch lifecycle sim and write atomic receipt.
+
+    The output path is cleared first, so a run that aborts for any reason leaves neither a
+    receipt nor a ``.sha256`` there from an earlier run. A source digest that cannot be measured,
+    or modules that did not run from the measured tree, abort the run with
+    ``RuntimeError("replay code digest unavailable: ...")`` before anything is published;
+    ``allow_fail_receipt`` does not turn that into a FAIL receipt.
+    """
+    out_path = Path(output_path)
+    node_pilot.discard_previous_receipt(out_path)
     if max_qty != 1:
         raise ValueError(
             f"Refused sim-e2e-live with max_qty={max_qty}; E2E stage strictly requires max_qty=1."
         )
+    _require_script_in_measured_code_root()
     safety = verify_paper_safety_invariants(check_ports=check_ports)
     bars, source_meta = node_pilot.load_prewall_lake_bars(
         symbols=symbols,
@@ -2807,7 +2851,7 @@ def run_sim_e2e_prewall_replay_and_live_lifecycle(
         "live_execution_enabled": False,
         "broker_calls_real": 0,
         "provenance_tier": replay["provenance_tier"],
-        "lake_replay_certified": bool(replay["lake_replay_certified"]),
+        "lake_replay_certified": replay["lake_replay_certified"],
         "risk_kernel_sha256": str(safety["risk_kernel_sha256"]),
         "risk_kernel_sha256_ok": True,
         "forbidden_live_ports_open": list(safety["forbidden_live_ports_open"]),
@@ -2825,7 +2869,6 @@ def run_sim_e2e_prewall_replay_and_live_lifecycle(
     receipt_digest = compute_canonical_sha256(body)
     receipt = SimE2EPrewallLiveReceiptV1(**body, receipt_sha256=receipt_digest)
 
-    out_path = Path(output_path)
     _atomic_write_json(out_path, receipt.model_dump(mode="json"))
     file_sha256 = hashlib.sha256(out_path.read_bytes()).hexdigest()
     _atomic_write_text(

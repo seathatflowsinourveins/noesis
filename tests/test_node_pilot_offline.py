@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import configparser
+import contextlib
 import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
+import types
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -26,8 +30,8 @@ from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.common import Environment
 from nautilus_trader.live import InstrumentProvider, LiveNodeBuilder, NodeState
 
-from tier0_sota import sizing
-from tier0_sota.live import node_data, node_pilot, scanner
+from tier0_sota import release_digest, sizing
+from tier0_sota.live import node_data, node_pilot, scanner, stage_manifest
 from tier0_sota.live.node_data import RecordedBarClient, RecordedFeed
 from tier0_sota.live.node_pilot import (
     backtest_reference,
@@ -1032,3 +1036,488 @@ def test_r8_codex_r5_f1_replay_refuses_bar_source_contradicting_replayed_bars() 
             stage="E2E",
             bar_source={**source_meta, "first_bar_open_utc": "2026-10-14T13:31:00+00:00"},
         )
+
+
+# --------------------------------------------------------------------------------------------
+# R9 (independent review of bf4b1a9e, P1-A and P1-B): the replay writer derives the tier and
+# the certified flag from its evidence, measures its code digest or raises, and derives the
+# digest match. New node_pilot names are only touched inside test bodies.
+# --------------------------------------------------------------------------------------------
+_R9_REAL = "REAL_PREWALL_SIP_LAKE"
+_R9_FIXTURE = "DETERMINISTIC_CI_FIXTURE"
+_R9_UNAVAILABLE = "replay code digest unavailable"
+# What the removed fallback recorded when source hashing failed (evidence/head-followup.log:26).
+_R9_LEGACY_PLACEHOLDER = "3b785d23c5f916f21e6b6f5dc6b0dcc76ccf20f20ab524506a56f6aca6427d1a"
+_R9_JUNK: tuple[Any, ...] = (None, True, False, 0, 1, 1.5, "", "x", [], {}, [[]], [{}], {"a": []})
+
+
+def _r9_lake_meta(tmp_path: Path, symbols: tuple[str, ...], requested: tuple[str, ...]) -> Any:
+    """Bars and honest loader metadata from a synthetic 2026-10-15 parquet partition."""
+    lake_root = tmp_path / "sip-lake"
+    part_dir = lake_root / "2026-10-15"
+    part_dir.mkdir(parents=True, exist_ok=True)
+    day_open_ns = int(datetime.fromisoformat("2026-10-15T00:00:00-04:00").timestamp()) * 10**9
+    node_pilot.build_deterministic_prewall_fixture_bars(symbols).filter(
+        pl.col("t_ns") >= day_open_ns
+    ).write_parquet(part_dir / "chunk-000.parquet")
+    return node_pilot.load_prewall_lake_bars(
+        symbols=requested, lake_root=lake_root, trading_date="2026-10-15"
+    )
+
+
+def test_r9_control_honest_loader_flags_already_follow_the_evidence(tmp_path: Path) -> None:
+    """R9 control: the loader's own tier and flag are what its evidence supports."""
+    fx_bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    _, fixture_bars_meta = node_pilot.load_prewall_lake_bars(symbols=("AMD",), fixture_bars=fx_bars)
+    _, fallback_meta = node_pilot.load_prewall_lake_bars(
+        symbols=("AMD",), lake_root=tmp_path / "absent-lake"
+    )
+    _, lake_meta = _r9_lake_meta(tmp_path, ("AMD",), ("AMD",))
+    _, partial_meta = _r9_lake_meta(tmp_path, ("AMD",), ("AMD", "MSFT"))
+    assert (fixture_bars_meta["source"], fixture_bars_meta["lake_replay_certified"]) == (
+        "fixture_bars",
+        False,
+    )
+    assert (fallback_meta["source"], fallback_meta["lake_replay_certified"]) == (
+        "deterministic_prewall_fixture",
+        False,
+    )
+    assert fixture_bars_meta["provenance_tier"] == fallback_meta["provenance_tier"] == _R9_FIXTURE
+    assert (lake_meta["provenance_tier"], lake_meta["lake_replay_certified"]) == (_R9_REAL, True)
+    assert (partial_meta["provenance_tier"], partial_meta["lake_replay_certified"]) == (
+        _R9_REAL,
+        False,
+    )
+    assert partial_meta["missing_symbols"] == ["MSFT"]
+    assert lake_meta["partition_path"] == "sip-lake/2026-10-15"
+    assert list(lake_meta["parquet_files_sha256"]) == ["chunk-000.parquet"]
+
+
+def test_r9_p1a_one_rule_derives_tier_and_flag_from_the_evidence(tmp_path: Path) -> None:
+    """R9 P1-A: derive_lake_replay_certification is the single rule, total on arbitrary JSON."""
+    derive = node_pilot.derive_lake_replay_certification
+    fx_bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    _, fixture_bars_meta = node_pilot.load_prewall_lake_bars(symbols=("AMD",), fixture_bars=fx_bars)
+    _, fallback_meta = node_pilot.load_prewall_lake_bars(
+        symbols=("AMD",), lake_root=tmp_path / "absent-lake"
+    )
+    _, lake_meta = _r9_lake_meta(tmp_path, ("AMD",), ("AMD",))
+    _, partial_meta = _r9_lake_meta(tmp_path, ("AMD",), ("AMD", "MSFT"))
+
+    # Honest loader output derives exactly the pair the loader recorded.
+    for meta in (fixture_bars_meta, fallback_meta, lake_meta, partial_meta):
+        assert derive(meta) == (meta["provenance_tier"], meta["lake_replay_certified"])
+    assert derive(lake_meta) == (_R9_REAL, True)
+    assert derive(partial_meta) == (_R9_REAL, False)
+
+    # Fixtures stay uncertified whatever any other field says; so does a record with no source.
+    for source in ("deterministic_prewall_fixture", "fixture_bars", None):
+        claimed = {**lake_meta, "source": source, "lake_replay_certified": True}
+        assert derive(claimed) == (_R9_FIXTURE, False)
+    assert derive({}) == (_R9_FIXTURE, False)
+
+    # Any other source is refused.
+    unknown_sources: tuple[Any, ...] = ("sip_parquet_lake_v2", "", 0, ["sip_parquet_lake"], {})
+    for source in unknown_sources:
+        with pytest.raises(ValueError, match="lake replay certification inconsistent"):
+            derive({**lake_meta, "source": source})
+
+    # Each clause of the certified rule, broken one at a time, leaves the real tier uncertified.
+    digest = lake_meta["parquet_files_sha256"]["chunk-000.parquet"]
+    for key, broken in (
+        ("partition_date", None),
+        ("partition_date", "not-a-date"),
+        ("partition_date", "20261015"),
+        ("partition_date", "2026-13-45"),
+        ("partition_path", None),
+        ("partition_path", "sip-lake/2026-10-14"),
+        ("partition_path", "2026-10-15"),
+        ("parquet_files_sha256", {}),
+        ("parquet_files_sha256", {"chunk-000.parquet": "x"}),
+        ("parquet_files_sha256", {"chunk-000.parquet": digest.upper()}),
+        ("parquet_files_sha256", {"chunk-000.parquet": digest[:-1]}),
+        ("parquet_files_sha256", {"": digest}),
+        ("requested_symbols", []),
+        ("requested_symbols", ["AMD", "AMD"]),
+        ("requested_symbols", ["MSFT", "AMD"]),
+        ("requested_symbols", ["AMD", "MSFT"]),
+        ("covered_symbols", ["AMD", "MSFT"]),
+        ("covered_symbols", []),
+        ("symbols", ["MSFT"]),
+        ("missing_symbols", ["MSFT"]),
+        ("missing_symbols", None),
+    ):
+        assert derive({**lake_meta, key: broken}) == (_R9_REAL, False), (key, broken)
+    for key in (
+        "partition_date",
+        "partition_path",
+        "parquet_files_sha256",
+        "requested_symbols",
+        "covered_symbols",
+        "symbols",
+        "missing_symbols",
+    ):
+        absent = {k: v for k, v in lake_meta.items() if k != key}
+        assert derive(absent) == (_R9_REAL, False), key
+        # Totality: a mistyped evidence field fails its clause and never raises.
+        for junk in _R9_JUNK:
+            if key == "missing_symbols" and junk == []:
+                continue  # the honest value, not junk
+            assert derive({**lake_meta, key: junk}) == (_R9_REAL, False), (key, junk)
+
+
+def test_r9_p1a_readback_rules_only_ever_raise_value_error() -> None:
+    """R9: both read-back rules return or raise ValueError on arbitrary JSON, nothing else."""
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    honest = node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+    node_pilot.validate_lake_replay_certification(
+        honest, receipt_tier=_R9_FIXTURE, receipt_certified=False
+    )
+    node_pilot.validate_replay_code_digests(honest, require_match=True)
+
+    def _calls(replay: Any, tier: Any, flag: Any) -> None:
+        for call in (
+            lambda: node_pilot.validate_lake_replay_certification(
+                replay, receipt_tier=tier, receipt_certified=flag
+            ),
+            lambda: node_pilot.validate_replay_code_digests(replay, require_match=True),
+            lambda: node_pilot.validate_replay_code_digests(replay, require_match=False),
+        ):
+            with contextlib.suppress(ValueError):
+                call()
+
+    for junk in _R9_JUNK:
+        _calls(honest, junk, junk)
+        _calls({**honest, "bar_provenance": junk}, _R9_FIXTURE, False)
+        for key in (
+            "provenance_tier",
+            "lake_replay_certified",
+            "scan_code_digest",
+            "release_code_digest",
+            "scan_release_digest_match",
+        ):
+            _calls({**honest, key: junk}, _R9_FIXTURE, False)
+        for key in (
+            "source",
+            "provenance_tier",
+            "lake_replay_certified",
+            "symbols",
+            "partition_date",
+            "partition_path",
+            "parquet_files_sha256",
+            "requested_symbols",
+            "covered_symbols",
+            "missing_symbols",
+        ):
+            for source in ("sip_parquet_lake", "fixture_bars", junk):
+                bp = {**honest["bar_provenance"], "source": source, key: junk}
+                _calls({**honest, "bar_provenance": bp}, _R9_FIXTURE, False)
+                _calls({**honest, "bar_provenance": bp}, _R9_REAL, True)
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "fixture_meta_claims_real_and_certified",
+        "fixture_meta_claims_certified",
+        "fixture_meta_claims_real_tier",
+        "no_source_claims_real_and_certified",
+        "lake_meta_without_file_digests_stays_certified",
+        "partial_lake_meta_claims_certified",
+        "full_lake_meta_claims_fixture_tier",
+        "full_lake_meta_disclaims_certification",
+    ],
+)
+def test_r9_p1a_replay_refuses_a_caller_tier_or_flag_that_contradicts_the_evidence(
+    tmp_path: Path,
+    claim: str,
+) -> None:
+    """R9 P1-A: the writer cannot be told a tier or a flag its evidence does not derive."""
+    fx_bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    _, fixture_meta = node_pilot.load_prewall_lake_bars(symbols=("AMD",), fixture_bars=fx_bars)
+    lake_bars, lake_meta = _r9_lake_meta(tmp_path, ("AMD",), ("AMD",))
+    _, partial_meta = _r9_lake_meta(tmp_path, ("AMD",), ("AMD", "MSFT"))
+    bars = fx_bars
+    if claim == "fixture_meta_claims_real_and_certified":
+        source = {**fixture_meta, "provenance_tier": _R9_REAL, "lake_replay_certified": True}
+    elif claim == "fixture_meta_claims_certified":
+        source = {**fixture_meta, "lake_replay_certified": True}
+    elif claim == "fixture_meta_claims_real_tier":
+        source = {**fixture_meta, "provenance_tier": _R9_REAL}
+    elif claim == "no_source_claims_real_and_certified":
+        source = {"provenance_tier": _R9_REAL, "lake_replay_certified": True}
+    elif claim == "lake_meta_without_file_digests_stays_certified":
+        bars = lake_bars
+        source = {k: v for k, v in lake_meta.items() if k != "parquet_files_sha256"}
+        assert source["lake_replay_certified"] is True
+    elif claim == "partial_lake_meta_claims_certified":
+        bars = lake_bars
+        source = {**partial_meta, "lake_replay_certified": True}
+    elif claim == "full_lake_meta_claims_fixture_tier":
+        bars = lake_bars
+        source = {**lake_meta, "provenance_tier": _R9_FIXTURE}
+    else:
+        bars = lake_bars
+        source = {**lake_meta, "lake_replay_certified": False}
+    with pytest.raises(ValueError, match="contradicts its lake evidence") as exc_info:
+        node_pilot.replay_production_scan_and_sizer(bars, stage="E2E", bar_source=source)
+    assert "bar_source disagrees with replayed bars" not in str(exc_info.value)
+
+
+def test_r9_p1a_honest_replay_records_the_derived_pair_in_bar_provenance(tmp_path: Path) -> None:
+    """R9 P1-A: the replay and bar_provenance always carry the same derived tier and flag."""
+    fx_bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    _, fixture_meta = node_pilot.load_prewall_lake_bars(symbols=("AMD",), fixture_bars=fx_bars)
+    lake_bars, lake_meta = _r9_lake_meta(tmp_path, ("AMD",), ("AMD",))
+    _, partial_meta = _r9_lake_meta(tmp_path, ("AMD",), ("AMD", "MSFT"))
+    for bars, source, tier, certified in (
+        (fx_bars, None, _R9_FIXTURE, False),
+        (fx_bars, fixture_meta, _R9_FIXTURE, False),
+        (lake_bars, lake_meta, _R9_REAL, True),
+        (lake_bars, partial_meta, _R9_REAL, False),
+    ):
+        rep = node_pilot.replay_production_scan_and_sizer(bars, stage="E2E", bar_source=source)
+        assert rep["bar_provenance"]["provenance_tier"] == rep["provenance_tier"] == tier
+        assert rep["bar_provenance"]["lake_replay_certified"] is certified
+        assert rep["lake_replay_certified"] is certified
+
+
+def test_r9_control_honest_replay_records_one_measured_digest_twice() -> None:
+    """R9 control: both digests are the running tree's digest and the match is true."""
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    rep = node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+    measured = stage_manifest.resolve_running_code_digest()
+    assert rep["scan_code_digest"] == rep["release_code_digest"] == measured
+    assert stage_manifest.is_valid_sha256_hex(rep["scan_code_digest"])
+    assert rep["scan_code_digest"] not in ("0" * 64, _R9_LEGACY_PLACEHOLDER)
+    assert rep["scan_release_digest_match"] is True
+
+
+def test_r9_p1b_digest_match_is_derived_and_known_placeholders_are_refused() -> None:
+    """R9 P1-B: the match is 'both valid lowercase hex and equal'; non-measurements are named."""
+    assert node_pilot._legacy_placeholder_code_digest() == _R9_LEGACY_PLACEHOLDER
+    good = "a" * 64
+    match = node_pilot.replay_code_digests_match
+    assert match(good, good) is True
+    for scan, release in (
+        (good, "b" * 64),
+        (good, None),
+        (None, None),
+        ("", ""),
+        ("x", "x"),
+        (good.upper(), good.upper()),
+        (good[:-1], good[:-1]),
+        (good + "a", good + "a"),
+        (1, 1),
+        ([good], [good]),
+    ):
+        assert match(scan, release) is False, (scan, release)
+
+    def _replay(scan: Any, release: Any, flag: Any) -> dict[str, Any]:
+        return {
+            "scan_code_digest": scan,
+            "release_code_digest": release,
+            "scan_release_digest_match": flag,
+        }
+
+    check = node_pilot.validate_replay_code_digests
+    check(_replay(good, good, True), require_match=True)
+    check(_replay(good, "b" * 64, False), require_match=False)
+    check({"scan_release_digest_match": False}, require_match=False)
+    for replay, required in (
+        (_replay(good, "b" * 64, True), False),
+        (_replay(good, good, False), False),
+        (_replay(good, good, None), False),
+        (_replay(good, good, "true"), False),
+        (_replay(good, good, 1), False),
+        ({"scan_code_digest": good, "release_code_digest": good}, False),
+        (_replay(None, None, True), False),
+        ({"scan_release_digest_match": False}, True),
+        (_replay(good, "b" * 64, False), True),
+        (_replay("0" * 64, "0" * 64, True), False),
+        (_replay(_R9_LEGACY_PLACEHOLDER, _R9_LEGACY_PLACEHOLDER, True), False),
+        (_replay("0" * 64, good, False), False),
+        (_replay(good, _R9_LEGACY_PLACEHOLDER, False), False),
+    ):
+        with pytest.raises(ValueError, match="replay code digest inconsistent"):
+            check(replay, require_match=required)
+
+
+@pytest.mark.parametrize("exc_type", [OSError, ValueError, FileNotFoundError])
+def test_r9_p1b_unmeasurable_source_digest_refuses_the_replay(exc_type: type[Exception]) -> None:
+    """R9 P1-B: the writer raises instead of recording a digest it did not measure."""
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    with (
+        patch.object(
+            release_digest, "_source_files", side_effect=exc_type("r9 synthetic unreadable source")
+        ),
+        pytest.raises(RuntimeError, match=_R9_UNAVAILABLE) as exc_info,
+    ):
+        node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+    assert "source digest measurement failed" in str(exc_info.value)
+    assert exc_type.__name__ in str(exc_info.value)
+
+
+@pytest.mark.parametrize("unusable", ["0" * 64, _R9_LEGACY_PLACEHOLDER, "x", "", None, "A" * 64])
+def test_r9_p1b_unusable_measured_digest_refuses_the_replay(unusable: Any) -> None:
+    """R9 P1-B: a measurement that returns no usable digest is not recorded either."""
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    with (
+        patch.object(stage_manifest, "release_code_digest", return_value=unusable),
+        pytest.raises(RuntimeError, match=_R9_UNAVAILABLE) as exc_info,
+    ):
+        node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+    assert "returned no usable digest" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "origin", ["file_in_another_tree", "namespace_path_in_another_tree", "no_file_and_no_path"]
+)
+def test_r9_p1b_module_loaded_outside_the_measured_tree_refuses_the_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+) -> None:
+    """R9 P1-B: a tier0_sota module from outside the measured tree means no digest."""
+    name = "tier0_sota._r9_foreign_probe"
+    foreign = types.ModuleType(name)
+    other_pkg = tmp_path / "other-checkout" / "src" / "tier0_sota"
+    if origin == "file_in_another_tree":
+        foreign.__file__ = str(other_pkg / "_r9_foreign_probe.py")
+    elif origin == "namespace_path_in_another_tree":
+        foreign.__path__ = [str(other_pkg / "_r9_foreign_probe")]
+    monkeypatch.setitem(sys.modules, name, foreign)
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    with pytest.raises(RuntimeError, match=_R9_UNAVAILABLE) as exc_info:
+        node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+    assert "module binding failed" in str(exc_info.value)
+    assert name in str(exc_info.value)
+
+
+def test_r9_control_blocked_import_entry_does_not_refuse_the_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R9 control: a None entry in sys.modules is a blocked import, not code that ran."""
+    monkeypatch.setitem(sys.modules, "tier0_sota._r9_blocked_probe", None)
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    rep = node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+    assert rep["scan_release_digest_match"] is True
+
+
+def test_r9_p1b_node_pilot_outside_the_measured_tree_refuses_the_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R9 P1-B: node_pilot's own file must be inside the tree stage_manifest measured."""
+    elsewhere = tmp_path / "other-checkout" / "src" / "tier0_sota" / "live" / "node_pilot.py"
+    monkeypatch.setattr(node_pilot, "__file__", str(elsewhere))
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    with pytest.raises(RuntimeError, match=_R9_UNAVAILABLE) as exc_info:
+        node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+    assert "module binding failed" in str(exc_info.value)
+    assert "node_pilot" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("abort", ["unmeasurable_source_digest", "missing_real_lake"])
+def test_r9_replay_only_receipt_writer_abort_leaves_no_earlier_receipt(
+    tmp_path: Path,
+    abort: str,
+) -> None:
+    """R9: the replay-only writer owns its output path the same way the harness does."""
+    out = tmp_path / "replay.json"
+    sidecar = tmp_path / "replay.json.sha256"
+    _, earlier = node_pilot.write_prewall_replay_receipt(
+        out, symbols=("AMD",), lake_root=tmp_path / "absent-lake"
+    )
+    assert sidecar.read_text().split()[0] == earlier["file_sha256"]
+    assert earlier["file_sha256"] == hashlib.sha256(out.read_bytes()).hexdigest()
+    if abort == "unmeasurable_source_digest":
+        with (
+            patch.object(
+                release_digest, "_source_files", side_effect=OSError("r9 synthetic unreadable")
+            ),
+            pytest.raises(RuntimeError, match=_R9_UNAVAILABLE),
+        ):
+            node_pilot.write_prewall_replay_receipt(
+                out, symbols=("AMD",), lake_root=tmp_path / "absent-lake"
+            )
+    else:
+        with pytest.raises(FileNotFoundError, match="Pre-wall SIP partition missing"):
+            (tmp_path / "empty-lake").mkdir()
+            node_pilot.write_prewall_replay_receipt(
+                out, symbols=("AMD",), lake_root=tmp_path / "empty-lake", trading_date="2026-10-15"
+            )
+    assert not out.exists()
+    assert not sidecar.exists()
+    assert sorted(p.name for p in tmp_path.iterdir() if p.is_file()) == []
+
+
+def _r9_run_node_pilot_file_child(
+    tmp_path: Path, *, pythonpath: Path
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Run this worktree's node_pilot.py by file path with tier0_sota importable from one tree."""
+    out = tmp_path / "replay.json"
+    env = dict(os.environ)
+    for key in ("TIER0_MARKET_DATA_ROOT", "SOTA_DATA_ROOT", "TIER0_STATE_ROOT"):
+        env.pop(key, None)
+    env["PYTHONPATH"] = str(pythonpath)
+    env["TIER0_DATA_ROOT"] = str(tmp_path / "data-root")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(Path(node_pilot.__file__).resolve()),
+            "--mode",
+            "prewall-replay",
+            "--lake-root",
+            str(tmp_path / "absent-lake"),
+            "--output-path",
+            str(out),
+        ],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    return proc, out
+
+
+def test_r9_p1b_node_pilot_file_run_against_another_checkout_writes_no_receipt(
+    tmp_path: Path,
+) -> None:
+    """R9 P1-B: node_pilot run by file path with tier0_sota from another tree refuses.
+
+    The reviewer's direct-file case: ``__main__`` is this worktree's file while every
+    ``tier0_sota`` module, the measuring one included, comes from the copy.
+    """
+    this_src = Path(node_pilot.__file__).resolve().parents[2]
+    other_root = tmp_path / "other-checkout"
+    shutil.copytree(this_src, other_root / "src", ignore=shutil.ignore_patterns("__pycache__"))
+    proc, out = _r9_run_node_pilot_file_child(tmp_path, pythonpath=other_root / "src")
+    assert proc.returncode != 0, proc.stdout
+    assert _R9_UNAVAILABLE in proc.stderr, proc.stderr
+    assert "module binding failed: node_pilot ran from" in proc.stderr, proc.stderr
+    assert f"outside the measured tree {(other_root / 'src').resolve()}" in proc.stderr, proc.stderr
+    assert not out.exists()
+    assert not out.with_name(f"{out.name}.sha256").exists()
+
+
+def test_r9_control_node_pilot_file_run_against_its_own_checkout_writes_a_fixture_receipt(
+    tmp_path: Path,
+) -> None:
+    """R9 control: the same child with tier0_sota from this worktree writes its receipt."""
+    this_src = Path(node_pilot.__file__).resolve().parents[2]
+    proc, out = _r9_run_node_pilot_file_child(tmp_path, pythonpath=this_src)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == str(out)
+    rep = json.loads(out.read_text())
+    assert rep["provenance_tier"] == rep["bar_provenance"]["provenance_tier"] == _R9_FIXTURE
+    assert rep["lake_replay_certified"] is False
+    assert rep["bar_provenance"]["lake_replay_certified"] is False
+    assert rep["scan_code_digest"] == rep["release_code_digest"]
+    assert rep["scan_code_digest"] == stage_manifest.resolve_running_code_digest()
+    assert rep["scan_release_digest_match"] is True
+    sidecar = out.with_name(f"{out.name}.sha256")
+    assert sidecar.read_text().split()[0] == hashlib.sha256(out.read_bytes()).hexdigest()

@@ -8,11 +8,13 @@ import hashlib
 import json
 import math
 import re
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -34,11 +36,10 @@ from tier0_sota import discovery as disc
 from tier0_sota import engine as eng
 from tier0_sota import risk, sizing
 from tier0_sota.engine import build_sota_venue_config
-from tier0_sota.live import scanner
+from tier0_sota.live import scanner, stage_manifest
 from tier0_sota.live.compounding_feedback import atomic_write_json, atomic_write_text
 from tier0_sota.live.node_data import RecordedBarFactory, RecordedFeed, ReplayConfig
 from tier0_sota.provenance import compute_canonical_sha256
-from tier0_sota.release_digest import release_code_digest
 
 DEFAULT_RECEIPT_DIR = Path("/mnt/z/sota-data/manifests/node_pilot")
 DEFAULT_SIP_LAKE_ROOT = Path("/mnt/z/sota-data/prewall-lake/alpaca-sip/raw/bars-1min")
@@ -425,6 +426,215 @@ def validate_replay_time_provenance(
         seen_syms.add(c_sym)
 
 
+PROVENANCE_TIER_REAL_LAKE = "REAL_PREWALL_SIP_LAKE"
+PROVENANCE_TIER_FIXTURE = "DETERMINISTIC_CI_FIXTURE"
+LAKE_CERTIFICATION_ERROR = "lake replay certification inconsistent"
+REPLAY_CODE_DIGEST_ERROR = "replay code digest inconsistent"
+REPLAY_CODE_DIGEST_UNAVAILABLE = "replay code digest unavailable"
+_LAKE_BAR_SOURCE = "sip_parquet_lake"
+_FIXTURE_BAR_SOURCES: tuple[str, ...] = ("deterministic_prewall_fixture", "fixture_bars")
+_ALL_ZERO_CODE_DIGEST = "0" * 64
+
+
+def _is_sorted_unique_symbol_list(value: Any) -> bool:
+    """True for a non-empty list of non-empty strings in strictly increasing order."""
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(isinstance(sym, str) and bool(sym) for sym in value)
+        and all(left < right for left, right in pairwise(value))
+    )
+
+
+def _lake_evidence_supports_certification(bar_provenance: Mapping[str, Any]) -> bool:
+    """Every clause holds for what ``load_prewall_lake_bars`` records on a fully covered load."""
+    partition_date = bar_provenance.get("partition_date")
+    if not isinstance(partition_date, str) or _DATE_DIR_RE.fullmatch(partition_date) is None:
+        return False
+    try:
+        date.fromisoformat(partition_date)
+    except ValueError:
+        return False
+    partition_path = bar_provenance.get("partition_path")
+    if not isinstance(partition_path, str) or not partition_path.endswith(f"/{partition_date}"):
+        return False
+    file_digests = bar_provenance.get("parquet_files_sha256")
+    if (
+        not isinstance(file_digests, Mapping)
+        or not file_digests
+        or not all(
+            isinstance(name, str) and bool(name) and stage_manifest.is_valid_sha256_hex(digest)
+            for name, digest in file_digests.items()
+        )
+    ):
+        return False
+    requested = bar_provenance.get("requested_symbols")
+    if not _is_sorted_unique_symbol_list(requested):
+        return False
+    covered = bar_provenance.get("covered_symbols")
+    observed = bar_provenance.get("symbols")
+    missing = bar_provenance.get("missing_symbols")
+    return (
+        isinstance(covered, list)
+        and isinstance(observed, list)
+        and covered == requested
+        and observed == requested
+        and isinstance(missing, list)
+        and not missing
+    )
+
+
+def derive_lake_replay_certification(bar_provenance: Mapping[str, Any]) -> tuple[str, bool]:
+    """The one certification rule: ``(provenance_tier, lake_replay_certified)`` from the evidence.
+
+    The replay writer and the receipt reader both go through this function, so neither can state
+    a tier or a flag the evidence in ``bar_provenance`` does not carry.
+
+    * A ``source`` of ``deterministic_prewall_fixture``, ``fixture_bars`` or none is the fixture
+      tier and is never certified, whatever any other field says.
+    * Only a ``source`` of ``sip_parquet_lake`` is the real tier. It is certified only when
+      ``partition_date`` is a ``YYYY-MM-DD`` date, ``partition_path`` ends with that date,
+      ``parquet_files_sha256`` is a non-empty mapping of 64-character lowercase hex digests,
+      ``requested_symbols`` is a non-empty, sorted, unique list, ``covered_symbols`` equals
+      ``symbols`` equals ``requested_symbols`` and ``missing_symbols`` is empty. A missing or
+      mistyped field fails its clause; it never raises anything but ``ValueError``.
+    * Any other ``source`` is refused with ``ValueError``.
+
+    "Certified" therefore means a consistent, digest-recorded parquet load from the recorded
+    partition. It does not say which lake root was read: only the root's directory name is kept.
+    """
+    source = bar_provenance.get("source")
+    if source is None or any(source == name for name in _FIXTURE_BAR_SOURCES):
+        return PROVENANCE_TIER_FIXTURE, False
+    if source != _LAKE_BAR_SOURCE:
+        raise ValueError(
+            f"{LAKE_CERTIFICATION_ERROR}: unknown bar_provenance.source {repr(source)[:80]}"
+        )
+    return PROVENANCE_TIER_REAL_LAKE, _lake_evidence_supports_certification(bar_provenance)
+
+
+def validate_lake_replay_certification(
+    replay: Mapping[str, Any],
+    *,
+    receipt_tier: Any,
+    receipt_certified: Any,
+) -> None:
+    """Fail closed unless the receipt, the replay and ``bar_provenance`` all carry the derived pair.
+
+    ``bar_provenance`` must name the replayed ``symbols``, and ``provenance_tier`` and
+    ``lake_replay_certified`` must be present at all three layers, equal to what
+    :func:`derive_lake_replay_certification` derives from the evidence, with the flag a real
+    ``bool`` at each layer. A missing key is a disagreement. Runs for every verdict and raises
+    only ``ValueError``.
+
+    This attests that a receipt is internally consistent and records the writer's measurements.
+    It does not re-hash parquet files, does not identify which lake root was read, and cannot
+    detect a receipt whose JSON was rewritten consistently with its digests recomputed: the
+    digests are unkeyed.
+    """
+
+    def _fail(reason: str) -> ValueError:
+        return ValueError(f"{LAKE_CERTIFICATION_ERROR}: {reason}")
+
+    bar_provenance = replay.get("bar_provenance")
+    if not isinstance(bar_provenance, Mapping):
+        raise _fail("bar_provenance missing")
+    if not _is_sorted_unique_symbol_list(bar_provenance.get("symbols")):
+        raise _fail("bar_provenance.symbols is not a sorted list of the replayed symbols")
+    tier, certified = derive_lake_replay_certification(bar_provenance)
+    for layer, layer_tier in (
+        ("receipt", receipt_tier),
+        ("lake_bar_replay", replay.get("provenance_tier")),
+        ("bar_provenance", bar_provenance.get("provenance_tier")),
+    ):
+        if not isinstance(layer_tier, str) or layer_tier != tier:
+            raise _fail(f"{layer}.provenance_tier is not the tier its evidence derives ({tier})")
+    for layer, layer_flag in (
+        ("receipt", receipt_certified),
+        ("lake_bar_replay", replay.get("lake_replay_certified")),
+        ("bar_provenance", bar_provenance.get("lake_replay_certified")),
+    ):
+        if not isinstance(layer_flag, bool) or layer_flag is not certified:
+            raise _fail(
+                f"{layer}.lake_replay_certified is not the boolean its evidence derives "
+                f"({certified})"
+            )
+
+
+def _legacy_placeholder_code_digest() -> str:
+    """The value the removed fallback recorded when source hashing failed: never a measurement."""
+    return compute_canonical_sha256(
+        {
+            "scanner_file": Path(scanner.__file__).name,
+            "sizing_version": sizing.SIZER_VERSION,
+            "tier_map_version": sizing.TIER_MAP_VERSION,
+        }
+    )
+
+
+def _known_unmeasured_code_digests() -> dict[str, str]:
+    return {
+        _ALL_ZERO_CODE_DIGEST: "all-zero",
+        _legacy_placeholder_code_digest(): "the removed fallback placeholder",
+    }
+
+
+def replay_code_digests_match(scan_code_digest: Any, release_code_digest: Any) -> bool:
+    """True only when both digests are valid 64-character lowercase hex and equal."""
+    return (
+        stage_manifest.is_valid_sha256_hex(scan_code_digest)
+        and stage_manifest.is_valid_sha256_hex(release_code_digest)
+        and scan_code_digest == release_code_digest
+    )
+
+
+def validate_replay_code_digests(replay: Mapping[str, Any], *, require_match: bool) -> None:
+    """Fail closed unless ``scan_release_digest_match`` is what the two recorded digests derive.
+
+    The flag must be a real ``bool`` equal to :func:`replay_code_digests_match` for every
+    verdict; a missing flag is a disagreement. A digest that is a known non-measurement (all
+    zero, or the placeholder the removed fallback recorded) is refused. ``require_match`` is set
+    for a PASS or certified receipt, which needs the match to be true. Raises only ``ValueError``.
+
+    ``scan_code_digest`` and ``release_code_digest`` are one measurement of the running source
+    tree recorded twice, not a comparison with a separately published release. Read-back cannot
+    re-measure that tree; it only refuses a record that contradicts itself.
+    """
+
+    def _fail(reason: str) -> ValueError:
+        return ValueError(f"{REPLAY_CODE_DIGEST_ERROR}: {reason}")
+
+    scan_digest = replay.get("scan_code_digest")
+    release_digest = replay.get("release_code_digest")
+    flag = replay.get("scan_release_digest_match")
+    derived = replay_code_digests_match(scan_digest, release_digest)
+    if not isinstance(flag, bool) or flag is not derived:
+        raise _fail(
+            "scan_release_digest_match is missing or disagrees with "
+            "scan_code_digest/release_code_digest"
+        )
+    unmeasured = _known_unmeasured_code_digests()
+    for field, value in (
+        ("scan_code_digest", scan_digest),
+        ("release_code_digest", release_digest),
+    ):
+        if isinstance(value, str) and value in unmeasured:
+            raise _fail(f"{field} is a known non-measurement ({unmeasured[value]})")
+    if require_match and not derived:
+        raise _fail("a PASS or certified receipt needs two equal, measured code digests")
+
+
+def discard_previous_receipt(output_path: Path) -> None:
+    """Remove an earlier receipt and its ``.sha256`` so a run that aborts leaves neither behind.
+
+    A run owns its output path from its first statement: whatever an earlier run published
+    there can never be read back as the result of this one.
+    """
+    out = Path(output_path)
+    out.unlink(missing_ok=True)
+    out.with_name(f"{out.name}.sha256").unlink(missing_ok=True)
+
+
 def enforce_prewall_bars(
     bars: pl.DataFrame,
     *,
@@ -774,18 +984,80 @@ def load_prewall_lake_bars(
     }
 
 
-def _resolve_replay_code_digest() -> str:
+def resolve_replay_code_root() -> Path:
+    """The code root ``stage_manifest`` measures for this process, or ``RuntimeError``."""
     try:
-        repo_root = Path(__file__).resolve().parents[3]
-        return release_code_digest(repo_root)
-    except (OSError, ValueError, RuntimeError):
-        return compute_canonical_sha256(
-            {
-                "scanner_file": Path(scanner.__file__).name,
-                "sizing_version": sizing.SIZER_VERSION,
-                "tier_map_version": sizing.TIER_MAP_VERSION,
-            }
+        return stage_manifest.resolve_running_code_root()
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"{REPLAY_CODE_DIGEST_UNAVAILABLE}: code root resolution failed "
+            f"({type(exc).__name__}: {exc})"
+        ) from exc
+
+
+def _resolve_replay_code_digest() -> str:
+    """Measure the running source tree and bind it to the modules that ran, or raise.
+
+    The digest is ``stage_manifest.resolve_running_code_digest`` over the root that
+    ``stage_manifest.resolve_running_code_root`` resolves (checkout, frozen release or installed
+    package). It is returned only when this module's own file and every loaded ``tier0_sota``
+    module resolve inside the measured tree, so a process that imported another checkout cannot
+    record this tree's digest. Any failure raises
+    ``RuntimeError("replay code digest unavailable: ...")`` naming the measurement that failed;
+    there is no fallback value. The binding is by path: bytes edited between import and this
+    call are out of its reach.
+    """
+    code_root = resolve_replay_code_root()
+    try:
+        digest = stage_manifest.resolve_running_code_digest(code_root)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"{REPLAY_CODE_DIGEST_UNAVAILABLE}: source digest measurement failed "
+            f"({type(exc).__name__}: {exc})"
+        ) from exc
+    if not stage_manifest.is_valid_sha256_hex(digest) or digest in _known_unmeasured_code_digests():
+        raise RuntimeError(
+            f"{REPLAY_CODE_DIGEST_UNAVAILABLE}: source digest measurement returned no usable digest"
         )
+
+    src_dir = code_root / "src"
+    measured_tree = src_dir if src_dir.is_dir() else code_root
+
+    def _inside_measured_tree(origin: Any) -> bool:
+        if not isinstance(origin, str) or not origin:
+            return False
+        try:
+            return Path(origin).resolve().is_relative_to(measured_tree)
+        except (OSError, ValueError):
+            return False
+
+    if not _inside_measured_tree(__file__):
+        raise RuntimeError(
+            f"{REPLAY_CODE_DIGEST_UNAVAILABLE}: module binding failed: node_pilot ran from "
+            f"{__file__}, outside the measured tree {measured_tree}"
+        )
+    loaded = sorted(
+        (
+            (name, module)
+            for name, module in tuple(sys.modules.items())
+            if name == "tier0_sota" or name.startswith("tier0_sota.")
+        ),
+        key=lambda item: item[0],
+    )
+    for name, module in loaded:
+        if module is None:
+            continue
+        module_file = getattr(module, "__file__", None)
+        # A namespace package has no file; its search path entries stand in for it.
+        origins: list[Any] = (
+            [module_file] if module_file is not None else list(getattr(module, "__path__", []))
+        )
+        if not origins or not all(_inside_measured_tree(origin) for origin in origins):
+            raise RuntimeError(
+                f"{REPLAY_CODE_DIGEST_UNAVAILABLE}: module binding failed: {name} loaded from "
+                f"{origins or 'no file'}, outside the measured tree {measured_tree}"
+            )
+    return digest
 
 
 def _build_sizer_entry_prices(
@@ -1371,18 +1643,19 @@ def replay_production_scan_and_sizer(
         if obs_key in source_meta and source_meta[obs_key] != obs_val:
             raise ValueError(f"bar_source disagrees with replayed bars on {obs_key!r}")
     merged_prov = {**source_meta, **bar_prov}
-    provenance_tier = str(
-        merged_prov.get("provenance_tier")
-        or (
-            "REAL_PREWALL_SIP_LAKE"
-            if merged_prov.get("source") == "sip_parquet_lake"
-            else "DETERMINISTIC_CI_FIXTURE"
-        )
-    )
-    lake_replay_certified = bool(
-        merged_prov.get("lake_replay_certified") is True
-        and provenance_tier == "REAL_PREWALL_SIP_LAKE"
-    )
+    # The tier and the certified flag are derived from the merged evidence by the same rule the
+    # receipt reader applies. A caller-supplied value may repeat the derived one but can neither
+    # promote nor demote it, and the derived pair is what bar_provenance records.
+    provenance_tier, lake_replay_certified = derive_lake_replay_certification(merged_prov)
+    if "provenance_tier" in source_meta and source_meta["provenance_tier"] != provenance_tier:
+        raise ValueError("bar_source provenance_tier contradicts its lake evidence")
+    if (
+        "lake_replay_certified" in source_meta
+        and source_meta["lake_replay_certified"] is not lake_replay_certified
+    ):
+        raise ValueError("bar_source lake_replay_certified contradicts its lake evidence")
+    merged_prov["provenance_tier"] = provenance_tier
+    merged_prov["lake_replay_certified"] = lake_replay_certified
     summary_core: dict[str, Any] = {
         "schema_version": SIM_E2E_REPLAY_SCHEMA_VERSION,
         "prewall_cutoff_date": bar_prov["prewall_cutoff_date"],
@@ -1397,7 +1670,8 @@ def replay_production_scan_and_sizer(
         "sizer_function": "tier0_sota.sizing.size_entry",
         "scan_code_digest": code_digest,
         "release_code_digest": code_digest,
-        "scan_release_digest_match": True,
+        # One measurement of the running tree recorded twice, not a release comparison.
+        "scan_release_digest_match": replay_code_digests_match(code_digest, code_digest),
         "scanner_candidates_count": len(first_hint),
         "scanner_anomalies_count": len(anomalies),
         "scanner_meta_keys": sorted(str(k) for k in scan_meta),
@@ -1419,7 +1693,15 @@ def write_prewall_replay_receipt(
     stage: Literal["E2E", "AUTOMATIC_SIZING"] = "E2E",
     prewall_cutoff_iso: str = PREWALL_CUTOFF_ISO,
 ) -> tuple[Path, dict[str, Any]]:
-    """Run strictly pre-wall lake-bar replay and atomically write JSON + .sha256 receipt."""
+    """Run strictly pre-wall lake-bar replay and atomically write JSON + .sha256 receipt.
+
+    The output path is cleared first, so a run that aborts (for example on an unavailable code
+    digest) leaves no receipt there from an earlier run. Nothing reads this replay-only receipt
+    back: ``validate_lake_replay_certification`` and ``validate_replay_code_digests`` are the
+    read-back rules for a consumer that does.
+    """
+    out = Path(output_path)
+    discard_previous_receipt(out)
     bars, source_meta = load_prewall_lake_bars(
         symbols=symbols,
         lake_root=lake_root,
@@ -1433,7 +1715,6 @@ def write_prewall_replay_receipt(
         prewall_cutoff_iso=prewall_cutoff_iso,
         bar_source=source_meta,
     )
-    out = Path(output_path)
     atomic_write_json(out, receipt, allow_nan=False, fsync=True)
     file_sha = hashlib.sha256(out.read_bytes()).hexdigest()
     atomic_write_text(out.with_name(f"{out.name}.sha256"), f"{file_sha}  {out.name}\n")
