@@ -739,6 +739,7 @@ def verify_openai_sec_catalyst_structured_output(
         OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
         OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
         SealedHoldoutViolationError,
+        parse_pit_filing_date,
         verify_immutable_response_format,
     )
 
@@ -826,12 +827,55 @@ def verify_openai_sec_catalyst_structured_output(
         )
     if forbidden_raw_date:
         raw_date_str = forbidden_raw_date.strip()
-        compact_date_str = raw_date_str.replace("-", "")
-        if raw_date_str in serialized_text or (
-            len(compact_date_str) == 8
-            and compact_date_str.isdigit()
-            and compact_date_str in serialized_text
-        ):
+        if not raw_date_str:
+            raise SealedHoldoutViolationError(
+                f"PIT anonymization leak in structured output: raw date {forbidden_raw_date!r} "
+                "found"
+            )
+        forbidden_spellings: set[str] = {raw_date_str}
+        # Preserve dash-stripped 8-digit matching (e.g. `10-01-2026` -> `10012026`,
+        # `2026-02-30` -> `20260230`) so verification is at least as strict as parent.
+        compact_no_dash = raw_date_str.replace("-", "")
+        if len(compact_no_dash) == 8 and compact_no_dash.isdigit():
+            forbidden_spellings.add(compact_no_dash)
+
+        parsed_forbidden: date | None = None
+        compact_candidate = raw_date_str.replace("-", "").replace("/", "").replace("_", "")
+        if re.fullmatch(r"\d{8}", compact_candidate):
+            if re.fullmatch(r"\d{2}/\d{2}/\d{4}", raw_date_str):
+                try:
+                    parsed_forbidden = date(
+                        int(raw_date_str[6:10]),
+                        int(raw_date_str[0:2]),
+                        int(raw_date_str[3:5]),
+                    )
+                except ValueError:
+                    parsed_forbidden = None
+            if parsed_forbidden is None:
+                try:
+                    parsed_forbidden = date(
+                        int(compact_candidate[0:4]),
+                        int(compact_candidate[4:6]),
+                        int(compact_candidate[6:8]),
+                    )
+                except ValueError:
+                    parsed_forbidden = None
+        if parsed_forbidden is None:
+            try:
+                parsed_forbidden = parse_pit_filing_date(raw_date_str)
+            except (SealedHoldoutViolationError, OverflowError):
+                parsed_forbidden = None
+        if parsed_forbidden is not None:
+            forbidden_spellings.update(
+                {
+                    parsed_forbidden.isoformat(),
+                    parsed_forbidden.strftime("%Y%m%d"),
+                    parsed_forbidden.strftime("%Y/%m/%d"),
+                    parsed_forbidden.strftime("%Y_%m_%d"),
+                    parsed_forbidden.strftime("%m/%d/%Y"),
+                }
+            )
+        if any(spelling in serialized_text for spelling in forbidden_spellings):
             raise SealedHoldoutViolationError(
                 f"PIT anonymization leak in structured output: raw date {forbidden_raw_date!r} "
                 "found"

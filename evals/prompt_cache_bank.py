@@ -7,6 +7,7 @@ Uses Python standard library only (zero dependency bloat, zero secret reads at i
 from __future__ import annotations
 
 import contextlib
+import email.utils
 import hashlib
 import json
 import math
@@ -17,7 +18,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Literal
@@ -227,17 +228,27 @@ _ONE_MILLION: Decimal = Decimal("1000000")
 _ISO8601_TIMESTAMP_RE = re.compile(
     r"(?:"
     r"(?<![0-9])\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?"
-    r"(?:[Zz]|[+-]\d{2}(?::?\d{2})?)?(?![0-9])"
+    r"(?:[Zz]|[+-]\d{2}(?::?\d{2}(?::?\d{2}(?:[.,]\d+)?)?)?)?(?![0-9])"
     r"|"
     r"(?<![0-9A-Za-z])\d{8}[Tt]\d{4}(?:\d{2}(?:[.,]\d+)?)?"
-    r"(?:[Zz]|[+-]\d{2}(?::?\d{2})?)?(?![0-9A-Za-z])"
+    r"(?:[Zz]|[+-]\d{2}(?::?\d{2}(?::?\d{2}(?:[.,]\d+)?)?)?)?(?![0-9A-Za-z])"
     r")"
 )
+_ISO_TIME_FRAC_RE = re.compile(r"(?:[Tt ]\d{2}:\d{2}:\d{2}|[Tt]\d{6})[.,](\d+)(?:[Zz]|[+-]|$)")
+_ISO_FRAC_OFFSET_RE = re.compile(r"[+-]\d{2}:?\d{2}:?\d{2}[.,]\d+$")
 _RFC2822_TIMESTAMP_RE = re.compile(
-    r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+\d{1,2}\s+"
-    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{4}\s+"
-    r"\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4})\b"
+    r"(?<![0-9A-Za-z])"
+    r"(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+)?"
+    r"\d{1,2}\s+"
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
+    r"\d{4}\s+"
+    r"\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?\s+"
+    r"(?:GMT|UTC|UT|Z|AST|ADT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|[+-]\d{4})"
+    r"(?![0-9A-Za-z])",
+    re.IGNORECASE,
 )
+_RFC2822_NUM_TZ_RE = re.compile(r"([+-])(\d{2})(\d{2})\s*$")
+_RFC2822_FRAC_RE = re.compile(r"(\d{1,2}:\d{2}:\d{2})[.,](\d+)(?=\s)")
 _UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
@@ -245,9 +256,11 @@ _CUSTOM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ISO_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_DATETIME_RE = re.compile(
     r"^(?:"
-    r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:[Zz]|[+-]\d{2}(?::?\d{2})?)?"
+    r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?"
+    r"(?:[Zz]|[+-]\d{2}(?::?\d{2}(?::?\d{2}(?:[.,]\d+)?)?)?)?"
     r"|"
-    r"\d{8}[Tt]\d{4}(?:\d{2}(?:[.,]\d+)?)?(?:[Zz]|[+-]\d{2}(?::?\d{2})?)?"
+    r"\d{8}[Tt]\d{4}(?:\d{2}(?:[.,]\d+)?)?"
+    r"(?:[Zz]|[+-]\d{2}(?::?\d{2}(?::?\d{2}(?:[.,]\d+)?)?)?)?"
     r")$"
 )
 _TEXT_ISO_DATE_RE = re.compile(
@@ -1552,9 +1565,11 @@ def _anthropic_bundle_preflight_tokens(bundle: CachedPrefixBundle) -> tuple[int,
     )
 
     # Once ANY budget component is absent the bundle shape is untrusted: every slice reserves the
-    # larger of its carried value and its recomputation, so a partial budget never under-reserves.
+    # larger of its carried value and its recomputation, and legacy aggregate-only shapes (e.g.
+    # 13-field bundles carrying only `estimated_prefix_tokens`) preserve the stored aggregate.
     def _carried(budget: int | None, estimated: int) -> int:
-        return estimated if budget is None else max(budget, estimated)
+        est = max(0, estimated)
+        return est if budget is None else max(max(0, budget), est)
 
     write_1h = max(
         _carried(bundle.budget_prefix_1h_tokens, bundle.estimated_prefix_1h_tokens), recomputed_1h
@@ -1570,6 +1585,22 @@ def _anthropic_bundle_preflight_tokens(bundle: CachedPrefixBundle) -> tuple[int,
         _carried(bundle.budget_dynamic_tokens, bundle.estimated_dynamic_tokens),
         recomputed_dynamic,
     )
+
+    stored_aggregate = max(0, bundle.estimated_prefix_tokens)
+    if has_1h and not has_5m:
+        write_1h = max(write_1h, stored_aggregate)
+    elif has_5m and not has_1h:
+        write_5m = max(write_5m, stored_aggregate)
+    else:
+        # Mixed 1h + 5m breakpoints: when the 1h breakdown is absent or the stored aggregate exceeds
+        # the combined per-TTL slices, the TTL split is ambiguous -> reserve conservatively at the
+        # higher 1h (2.0x) write tier.
+        has_stored_1h_breakdown = (
+            bundle.budget_prefix_1h_tokens is not None or bundle.estimated_prefix_1h_tokens > 0
+        )
+        if not has_stored_1h_breakdown or stored_aggregate > (write_1h + write_5m):
+            write_1h = max(write_1h, stored_aggregate)
+
     return uncached_static + dynamic_tokens, write_1h, write_5m
 
 
@@ -3076,7 +3107,109 @@ TRUSTED_PIT_POLICY_DECLARATION: str = (
 ALLOWED_EVAL_FRAMEWORKS: frozenset[str] = frozenset({"inspect_ai", "dspy_gepa", "skillevaluator"})
 
 
-def _parse_pit_temporal(raw_date: date | datetime | str) -> tuple[date, datetime | None]:
+def _parse_iso_datetime_exact(tok: str, *, context: str) -> tuple[datetime, bool]:
+    """Parse an ISO-8601 datetime while preserving whether a nonzero sub-microsecond remainder
+    exists (Python's microsecond datetime truncates digits past 6 places)."""
+    if _ISO_FRAC_OFFSET_RE.search(tok):
+        raise SealedHoldoutViolationError(
+            f"Unrepresentable fractional timezone offset in ISO-8601 timestamp {tok!r} ({context})"
+        )
+    iso_norm = tok[:-1] + "+00:00" if tok[-1] in {"Z", "z"} else tok
+    try:
+        dt = datetime.fromisoformat(iso_norm)
+    except ValueError as exc:
+        raise SealedHoldoutViolationError(
+            f"Unparseable ISO-8601 timestamp {tok!r} detected in {context}"
+        ) from exc
+    frac_match = _ISO_TIME_FRAC_RE.search(tok)
+    has_sub_us_remainder = False
+    if frac_match is not None:
+        frac_digits = frac_match.group(1)
+        if len(frac_digits) > 6 and frac_digits[6:].strip("0"):
+            has_sub_us_remainder = True
+    return dt, has_sub_us_remainder
+
+
+def _parse_rfc2822_datetime(tok: str, *, context: str) -> tuple[datetime, bool]:
+    """Strictly parse an RFC-2822/5322 timestamp, supporting RFC 5322 §3.3 `-0000` (Universal
+    Time with unknown local zone) and fractional seconds (preserving nonzero sub-microsecond
+    remainders); fail closed on invalid offsets or unparseable fields."""
+    num_tz = _RFC2822_NUM_TZ_RE.search(tok)
+    is_minus_zero = False
+    if num_tz is not None:
+        tz_hh = int(num_tz.group(2))
+        tz_mm = int(num_tz.group(3))
+        if not (0 <= tz_hh <= 23 and 0 <= tz_mm <= 59):
+            raise SealedHoldoutViolationError(
+                f"Invalid RFC-2822 timezone offset in timestamp {tok!r} ({context})"
+            )
+        is_minus_zero = num_tz.group(1) == "-" and tz_hh == 0 and tz_mm == 0
+
+    microsecond = 0
+    has_sub_us_remainder = False
+    tok_whole = tok
+    frac_match = _RFC2822_FRAC_RE.search(tok)
+    if frac_match is not None:
+        frac_digits = frac_match.group(2)
+        microsecond = int(frac_digits[:6].ljust(6, "0"))
+        has_sub_us_remainder = len(frac_digits) > 6 and bool(frac_digits[6:].strip("0"))
+        tok_whole = tok[: frac_match.start()] + frac_match.group(1) + tok[frac_match.end() :]
+
+    try:
+        dt = email.utils.parsedate_to_datetime(tok_whole)
+    except (ValueError, TypeError, IndexError, OverflowError) as exc:
+        raise SealedHoldoutViolationError(
+            f"Unparseable RFC-2822 timestamp {tok!r} detected in {context}"
+        ) from exc
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        if is_minus_zero:
+            # Per RFC 5322 §3.3 and email._parseaddr._parsedate_tz, `-0000` denotes UTC with
+            # unknown source local zone; attach UTC so the instant is compared accurately.
+            dt = dt.replace(tzinfo=UTC)
+        else:
+            raise SealedHoldoutViolationError(
+                f"Ambiguous naive RFC-2822 timestamp {tok!r} detected in {context}"
+            )
+    if microsecond:
+        dt = dt.replace(microsecond=microsecond)
+    return dt, has_sub_us_remainder
+
+
+def _assert_pit_aware_instant_seal(
+    aware_dt: datetime,
+    *,
+    has_sub_us_remainder: bool,
+    allow_postwall_live: bool,
+) -> date:
+    """Enforce Item #111 aware instant cutoff against exact (dt_ny, sub_us_flag) tuples.
+
+    Because FIT_END_CUTOFF_NY and POSTWALL_START_NY are whole seconds and `datetime.fromisoformat`
+    truncates toward zero, `(aware_ny, 1 if has_sub_us_remainder else 0)` compares every
+    sub-microsecond precision (ns, ps, etc.) exactly without losing nonzero remainders.
+    """
+    aware_ny = aware_dt.astimezone(_NY_TZ)
+    instant_key = (aware_ny, 1 if has_sub_us_remainder else 0)
+    fit_cutoff_key = (FIT_END_CUTOFF_NY, 0)
+    postwall_start_key = (POSTWALL_START_NY, 0)
+    suffix = "+sub_us" if has_sub_us_remainder else ""
+    if fit_cutoff_key < instant_key < postwall_start_key:
+        raise SealedHoldoutViolationError(
+            f"Refusing sealed holdout instant {aware_ny.isoformat()}{suffix} inside sealed window "
+            f"({FIT_END_CUTOFF_NY.isoformat()} .. {POSTWALL_START_NY.isoformat()}) "
+            "(Item #111 holdout seal)"
+        )
+    if not allow_postwall_live and instant_key > fit_cutoff_key:
+        raise SealedHoldoutViolationError(
+            f"Historical FIT scoring admits only instants <= {FIT_END_CUTOFF_NY.isoformat()}; "
+            f"refusing {aware_ny.isoformat()}{suffix} "
+            "(set allow_postwall_live=True only for post-wall live OOS)"
+        )
+    return aware_ny.date()
+
+
+def _parse_pit_temporal(
+    raw_date: date | datetime | str,
+) -> tuple[date, datetime | None, bool]:
     """Parse a PIT date or timezone-aware datetime; fail closed on naive/ambiguous datetimes."""
     if isinstance(raw_date, bool) or raw_date is None:
         raise SealedHoldoutViolationError(f"Invalid PIT date value: {raw_date!r}")
@@ -3086,9 +3219,9 @@ def _parse_pit_temporal(raw_date: date | datetime | str) -> tuple[date, datetime
                 "Ambiguous naive PIT datetime without timezone offset is forbidden"
             )
         dt_ny = raw_date.astimezone(_NY_TZ)
-        return dt_ny.date(), dt_ny
+        return dt_ny.date(), dt_ny, False
     if isinstance(raw_date, date):
-        return raw_date, None
+        return raw_date, None, False
     if not isinstance(raw_date, str):
         raise SealedHoldoutViolationError(
             f"PIT date must be date, datetime, or ISO str, got {type(raw_date).__name__}"
@@ -3098,25 +3231,19 @@ def _parse_pit_temporal(raw_date: date | datetime | str) -> tuple[date, datetime
         raise SealedHoldoutViolationError("PIT date string must be non-empty")
     if _ISO_DATE_ONLY_RE.fullmatch(cleaned):
         try:
-            return date.fromisoformat(cleaned), None
+            return date.fromisoformat(cleaned), None, False
         except ValueError as exc:
             raise SealedHoldoutViolationError(
                 f"Unparseable calendar PIT date: {raw_date!r}"
             ) from exc
     if _ISO_DATETIME_RE.fullmatch(cleaned):
-        iso_norm = cleaned[:-1] + "+00:00" if cleaned[-1] in {"Z", "z"} else cleaned
-        try:
-            dt = datetime.fromisoformat(iso_norm)
-        except ValueError as exc:
-            raise SealedHoldoutViolationError(
-                f"Unparseable ISO PIT datetime: {raw_date!r}"
-            ) from exc
+        dt, has_sub_us_remainder = _parse_iso_datetime_exact(cleaned, context="PIT filing_date")
         if dt.tzinfo is None or dt.utcoffset() is None:
             raise SealedHoldoutViolationError(
                 f"Ambiguous naive PIT datetime without timezone offset is forbidden: {raw_date!r}"
             )
         dt_ny = dt.astimezone(_NY_TZ)
-        return dt_ny.date(), dt_ny
+        return dt_ny.date(), dt_ny, has_sub_us_remainder
     raise SealedHoldoutViolationError(
         f"Unparseable PIT date format (expected YYYY-MM-DD or aware ISO-8601): {raw_date!r}"
     )
@@ -3124,7 +3251,7 @@ def _parse_pit_temporal(raw_date: date | datetime | str) -> tuple[date, datetime
 
 def parse_pit_filing_date(raw_date: date | datetime | str) -> date:
     """Strictly parse a PIT filing date; fail closed on naive/ambiguous, bool, or invalid inputs."""
-    civil_date, _ = _parse_pit_temporal(raw_date)
+    civil_date, _, _ = _parse_pit_temporal(raw_date)
     return civil_date
 
 
@@ -3138,7 +3265,8 @@ def assert_pit_holdout_seal(
     - Rejects naive/ambiguous datetimes lacking timezone offset.
     - For aware datetimes: FIT cutoff is <= 2026-10-01 20:00:00 America/New_York
       (matching src/tier0_sota/discovery.py:68); sealed holdout is strictly between
-      2026-10-01 20:00:00 America/New_York and 2026-10-16 00:00:00 America/New_York.
+      2026-10-01 20:00:00 America/New_York and 2026-10-16 00:00:00 America/New_York,
+      preserving nonzero sub-microsecond remainders.
     - For date-only inputs: FIT is <= 2026-10-01; sealed holdout is 2026-10-02..2026-10-15.
     """
     _validate_strict_bool(
@@ -3146,21 +3274,13 @@ def assert_pit_holdout_seal(
         name="allow_postwall_live",
         error_cls=SealedHoldoutViolationError,
     )
-    civil_date, aware_ny = _parse_pit_temporal(filing_date)
+    civil_date, aware_ny, has_sub_us_remainder = _parse_pit_temporal(filing_date)
     if aware_ny is not None:
-        if FIT_END_CUTOFF_NY < aware_ny < POSTWALL_START_NY:
-            raise SealedHoldoutViolationError(
-                f"Refusing sealed holdout instant {aware_ny.isoformat()} inside sealed window "
-                f"({FIT_END_CUTOFF_NY.isoformat()} .. {POSTWALL_START_NY.isoformat()}) "
-                "(Item #111 holdout seal)"
-            )
-        if not allow_postwall_live and aware_ny > FIT_END_CUTOFF_NY:
-            raise SealedHoldoutViolationError(
-                f"Historical FIT scoring admits only instants <= {FIT_END_CUTOFF_NY.isoformat()}; "
-                f"refusing {aware_ny.isoformat()} "
-                "(set allow_postwall_live=True only for post-wall live OOS)"
-            )
-        return civil_date
+        return _assert_pit_aware_instant_seal(
+            aware_ny,
+            has_sub_us_remainder=has_sub_us_remainder,
+            allow_postwall_live=allow_postwall_live,
+        )
 
     if SEALED_HOLDOUT_START_DATE <= civil_date <= SEALED_HOLDOUT_END_DATE:
         raise SealedHoldoutViolationError(
@@ -3194,38 +3314,50 @@ def _check_text_for_sealed_dates(
         text.replace(TRUSTED_PIT_POLICY_DECLARATION, " ") if allow_policy_cutoff_mentions else text
     )
 
-    # 1. Embedded ISO-8601 datetimes (extended AND compact/basic; aware checked as NY instants,
-    # naive checked against civil date + NY 20:00 cutoff; ANY unparseable matched timestamp fails
-    # closed instead of falling through to bare-date parsing).
-    # Mask validated ISO-8601 datetime spans before bare-date scanning so UTC-equivalent FIT
-    # instants such as `2026-10-02T00:00:00Z` / `20261002T000000Z` (= 2026-10-01 20:00:00 ET)
-    # are not re-parsed as bare civil date `2026-10-02`.
+    # 1. Embedded ISO-8601 datetimes (extended AND compact/basic; aware checked as exact NY
+    # instants including sub-microsecond remainders, naive checked against civil date + NY 20:00
+    # cutoff; ANY unparseable matched timestamp fails closed instead of falling through).
+    # Mask validated spans before bare-date scanning so UTC-equivalent FIT instants such as
+    # `2026-10-02T00:00:00Z` / `20261002T000000Z` (= 2026-10-01 20:00:00 ET) are not re-parsed
+    # as bare civil date `2026-10-02`.
     def _check_and_mask_iso_dt(match: re.Match[str]) -> str:
         tok = match.group(0)
-        iso_norm = tok[:-1] + "+00:00" if tok[-1] in {"Z", "z"} else tok
-        try:
-            dt = datetime.fromisoformat(iso_norm)
-        except ValueError:
-            raise SealedHoldoutViolationError(
-                f"Unparseable ISO-8601 timestamp {tok!r} detected in {context}"
-            ) from None
+        dt, has_sub_us_remainder = _parse_iso_datetime_exact(tok, context=context)
         if dt.tzinfo is not None and dt.utcoffset() is not None:
-            assert_pit_holdout_seal(dt, allow_postwall_live=allow_postwall_live)
+            _assert_pit_aware_instant_seal(
+                dt,
+                has_sub_us_remainder=has_sub_us_remainder,
+                allow_postwall_live=allow_postwall_live,
+            )
             return " " * len(tok)
-        # Naive embedded timestamp: check both its civil date and NY-evening cutoff
+        # Naive embedded timestamp: check both its civil date and NY-evening cutoff (incl. sub-us)
         assert_pit_holdout_seal(dt.date(), allow_postwall_live=allow_postwall_live)
-        if dt.date() == FIT_END_DATE and (dt.hour, dt.minute, dt.second, dt.microsecond) > (
-            20,
-            0,
-            0,
-            0,
-        ):
+        if dt.date() == FIT_END_DATE and (
+            dt.hour,
+            dt.minute,
+            dt.second,
+            dt.microsecond,
+            1 if has_sub_us_remainder else 0,
+        ) > (20, 0, 0, 0, 0):
             raise SealedHoldoutViolationError(
                 f"Sealed/post-cutoff timestamp {tok!r} detected in {context}"
             )
         return " " * len(tok)
 
     scan_text = _ISO8601_TIMESTAMP_RE.sub(_check_and_mask_iso_dt, scan_text)
+
+    # 1b. Embedded RFC-2822/5322 datetimes: parse and check as complete aware NY instants BEFORE
+    # bare civil-date regexes or any anonymization/redaction; fail closed on invalid or `-0000`.
+    # Intentionally do NOT mask RFC spans so bare-date checks remain at least as strict as parent
+    # (never newly admitting sealed civil dates such as `02 Oct 2026` under GMT/compound offsets).
+    for m in _RFC2822_TIMESTAMP_RE.finditer(scan_text):
+        tok = m.group(0)
+        dt, has_sub_us_remainder = _parse_rfc2822_datetime(tok, context=context)
+        _assert_pit_aware_instant_seal(
+            dt,
+            has_sub_us_remainder=has_sub_us_remainder,
+            allow_postwall_live=allow_postwall_live,
+        )
 
     # 2. ISO / slash / underscore dates (YYYY-MM-DD, YYYY/MM/DD, YYYY_MM_DD incl. inside IDs)
     for m in _TEXT_ISO_DATE_RE.finditer(scan_text):
@@ -3920,21 +4052,63 @@ def build_sec_dilution_catalyst_workload(
 
     anth_jsonl, anth_reqs = build_anthropic_message_batch_jsonl(anthropic_items)
     oai_jsonl, oai_reqs = build_openai_batch_jsonl(openai_items)
-    if not any_postwall:
-        # Final fail-closed post-verification on BOTH emitted provider dynamic request bodies.
-        for meta in anon_map.values():
-            raw_iso = meta["filing_date"]
-            raw_compact = raw_iso.replace("-", "")
-            for anth_entry in anth_reqs:
-                anth_msgs_json = canonical_json_dumps(anth_entry["params"]["messages"])
-                if raw_iso in anth_msgs_json or raw_compact in anth_msgs_json:
+    fit_date_tokens: set[str] = set()
+    fit_custom_ids: set[str] = set()
+    for meta in anon_map.values():
+        if meta["anonymized"] == "true":
+            fit_custom_ids.add(meta["external_custom_id"])
+            filing_d = date.fromisoformat(meta["filing_date"])
+            fit_date_tokens.update(
+                {
+                    filing_d.isoformat(),
+                    filing_d.strftime("%Y%m%d"),
+                    filing_d.strftime("%Y/%m/%d"),
+                    filing_d.strftime("%Y_%m_%d"),
+                    filing_d.strftime("%m/%d/%Y"),
+                }
+            )
+    if fit_date_tokens:
+        # Check static input (system prompt / custom rubric override) ONCE against FIT dates.
+        for tok in fit_date_tokens:
+            if tok in static_rubric:
+                raise SealedHoldoutViolationError(
+                    "PIT anonymization failed closed: raw filing date leaked into static rubric"
+                )
+        # Final fail-closed post-verification ONCE per FIT envelope across ALL model-visible parts
+        # of both providers (excluding non-model-visible routing metadata like `model`).
+        for anth_entry in anth_reqs:
+            if anth_entry["custom_id"] not in fit_custom_ids:
+                continue
+            anth_params = anth_entry["params"]
+            anth_visible_json = canonical_json_dumps(
+                {
+                    "tools": anth_params.get("tools", ()),
+                    "system": anth_params.get("system", ()),
+                    "messages": anth_params["messages"],
+                }
+            )
+            for tok in fit_date_tokens:
+                if tok in anth_visible_json:
                     raise SealedHoldoutViolationError(
                         "PIT anonymization failed closed: raw filing date leaked into Anthropic "
                         "request body"
                     )
-            for oai_entry in oai_reqs:
-                oai_msgs_json = canonical_json_dumps(oai_entry["body"]["messages"][1:])
-                if raw_iso in oai_msgs_json or raw_compact in oai_msgs_json:
+        for oai_entry in oai_reqs:
+            if oai_entry["custom_id"] not in fit_custom_ids:
+                continue
+            oai_body = oai_entry["body"]
+            oai_visible_json = canonical_json_dumps(
+                {
+                    "messages": oai_body.get("messages", ()),
+                    "input": oai_body.get("input", ()),
+                    "instructions": oai_body.get("instructions"),
+                    "response_format": oai_body.get("response_format"),
+                    "text": oai_body.get("text"),
+                    "tools": oai_body.get("tools", ()),
+                }
+            )
+            for tok in fit_date_tokens:
+                if tok in oai_visible_json:
                     raise SealedHoldoutViolationError(
                         "PIT anonymization failed closed: raw filing date leaked into OpenAI "
                         "request body"

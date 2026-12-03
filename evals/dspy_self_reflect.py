@@ -515,6 +515,7 @@ def build_omniroute_dspy_lm(
             engine=sync_engine,
             async_engine=async_engine,
             temperature=resolved_temp,
+            num_retries=0,
             prompt_cache=prompt_cache_cfg,
             _cached_system_prefix=cached_system_prefix,
             _prefix_bundle=prefix_bundle,
@@ -526,6 +527,7 @@ def build_omniroute_dspy_lm(
             engine=sync_engine,
             async_engine=async_engine,
             temperature=resolved_temp,
+            num_retries=0,
         )
 
     if prefix_bundle is not None or resolved_session_id is not None:

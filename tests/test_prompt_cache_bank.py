@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -3506,3 +3507,1166 @@ def test_r4_f10_every_catalog_cached_batch_rate_is_pinned_and_used() -> None:
     )
     assert tel_review.estimated_total_cost_usd == Decimal("0.026")
     assert tel_review.estimated_total_cost_usd != Decimal("0.025")
+
+
+# ---------------------------------------------------------------------------
+# Round 5 Closure Regression Tests (F1 P0, F3 P1, F5 P1, Retry P1)
+# ---------------------------------------------------------------------------
+
+
+def _r5_build_all_three_presets_with_timestamp(
+    ts: str,
+    observation_canary: str,
+) -> list[tuple[str, Callable[[], Any]]]:
+    """Return the three preset builders embedding `ts` and `observation_canary`."""
+    return [
+        (
+            "sec",
+            lambda: build_sec_dilution_catalyst_workload(
+                [
+                    SecFilingDigest(
+                        filing_id="r5_f1_sec",
+                        ticker="ACME",
+                        form_type="8-K",
+                        filing_date="2026-10-01",
+                        excerpt_text=(
+                            f"Filing received at {ts}; observed {observation_canary} in filing."
+                        ),
+                    )
+                ]
+            ),
+        ),
+        (
+            "dspy",
+            lambda: build_cross_family_eval_dspy_workload(
+                [
+                    CrossFamilyEvalItem(
+                        item_id="r5_f1_dspy",
+                        eval_framework="dspy_gepa",
+                        candidate_payload=(
+                            f"Candidate logged at {ts}; observed {observation_canary} in eval."
+                        ),
+                        reference_metrics="mean_bps=12.4",
+                        observation_date="2026-10-01",
+                    )
+                ]
+            ),
+        ),
+        (
+            "audit",
+            lambda: build_multi_breakpoint_corpus_audit_workload(
+                adr_corpus_text=_STATIC_OPUS_HAIKU45_PREFIX,
+                session_dossier_text="Immutable pre-wall dossier summary.",
+                audit_questions=[
+                    ("r5_f1_q", f"Inspect {ts} event {observation_canary} in audit tail.")
+                ],
+                dossier_observation_date="2026-10-01",
+            ),
+        ),
+    ]
+
+
+def _r5_count_envelopes_across_three_presets(
+    ts: str,
+    observation_canary: str,
+) -> tuple[int, int]:
+    """Run all 3 presets; return `(admitted_envelopes, envelopes_containing_canary)` out of 6."""
+    admitted_envelopes = 0
+    leaked_envelopes = 0
+    for _preset_name, builder_call in _r5_build_all_three_presets_with_timestamp(
+        ts, observation_canary
+    ):
+        try:
+            bundle = builder_call()
+        except SealedHoldoutViolationError:
+            continue
+        for body in (
+            canonical_json_dumps(bundle.anthropic_batch_requests),
+            canonical_json_dumps(bundle.openai_batch_requests),
+        ):
+            admitted_envelopes += 1
+            if observation_canary in body:
+                leaked_envelopes += 1
+    return admitted_envelopes, leaked_envelopes
+
+
+@pytest.mark.parametrize(
+    ("label", "ts"),
+    [
+        ("compact_ny_plus_1ns", "20261001T200000.000000001-0400"),
+        ("extended_ny_plus_1ns", "2026-10-01T20:00:00.000000001-04:00"),
+        ("compact_comma_ny_plus_1ns", "20261001T200000,000000001-0400"),
+        ("compact_utc_plus_1ns", "20261002T000000.000000001Z"),
+        ("extended_naive_plus_1ns", "2026-10-01T20:00:00.000000001"),
+    ],
+)
+def test_r5_f1_plus_1ns_rejected_all_three_presets(label: str, ts: str) -> None:
+    """R5 F1 (P0) reproducer: +1 ns past 20:00:00 America/New_York is rejected across all three
+    presets so the observation itself appears in 0/6 Anthropic and OpenAI request envelopes."""
+    canary = f"OBS_CANARY_F1_NS_{label.upper()}"
+    admitted, leaked = _r5_count_envelopes_across_three_presets(ts, canary)
+    assert admitted == 0 and leaked == 0, (
+        f"F1 +1ns leak ({label}, ts={ts!r}): admitted {admitted}/6 envelopes, "
+        f"observation {canary!r} present in {leaked}/6 envelopes"
+    )
+
+
+@pytest.mark.parametrize(
+    "ts",
+    [
+        "20261001T200000.000000001-0400",
+        "2026-10-01T20:00:00.000000001-04:00",
+        "20261001T200000,000000001-0400",
+        "20261002T000000.000000001Z",
+        "2026-10-01T20:00:00.000000000001-04:00",
+    ],
+)
+def test_r5_f1_plus_1ns_direct_seal_rejected(ts: str) -> None:
+    """R5 F1 (P0) reproducer: direct assert_pit_holdout_seal rejects sub-microsecond instants
+    strictly after 20:00:00 America/New_York (including even with allow_postwall_live=True)."""
+    with pytest.raises(SealedHoldoutViolationError):
+        assert_pit_holdout_seal(ts, allow_postwall_live=False)
+    with pytest.raises(SealedHoldoutViolationError):
+        assert_pit_holdout_seal(ts, allow_postwall_live=True)
+
+
+@pytest.mark.parametrize(
+    ("label", "ts"),
+    [
+        ("rfc_weekday_num_tz", "Thu, 01 Oct 2026 21:00:00 -0400"),
+        ("rfc_no_weekday_num_tz", "01 Oct 2026 21:00:00 -0400"),
+        ("rfc_no_seconds_num_tz", "Thu, 01 Oct 2026 21:00 -0400"),
+        ("rfc_named_edt_tz", "Thu, 01 Oct 2026 21:00:00 EDT"),
+        ("rfc_invalid_hour_25", "Thu, 01 Oct 2026 25:00:00 -0400"),
+        ("rfc_invalid_offset_minutes", "Thu, 01 Oct 2026 20:00:00 -0499"),
+    ],
+)
+def test_r5_f1_rfc2822_post_cutoff_rejected_all_three_presets(label: str, ts: str) -> None:
+    """R5 F1 (P0) reproducer: recognized post-cutoff and malformed RFC-2822 timestamps are
+    rejected before redaction across all three presets (observation in 0/6 envelopes)."""
+    canary = f"OBS_CANARY_F1_RFC_{label.upper()}"
+    admitted, leaked = _r5_count_envelopes_across_three_presets(ts, canary)
+    assert admitted == 0 and leaked == 0, (
+        f"F1 RFC leak ({label}, ts={ts!r}): admitted {admitted}/6 envelopes, "
+        f"observation {canary!r} present in {leaked}/6 envelopes"
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "ts"),
+    [
+        ("rfc_oct02_gmt", "Fri, 02 Oct 2026 00:00:00 GMT"),
+        ("rfc_oct02_gmt_minus_0400", "Fri, 02 Oct 2026 00:00:00 GMT-0400"),
+        ("rfc_oct02_utc_minus_0400", "Fri, 02 Oct 2026 00:00:00 UTC-04:00"),
+        ("rfc_oct02_ut_minus_4", "Fri, 02 Oct 2026 00:00:00 UT-4"),
+    ],
+)
+def test_r5_f1_rfc_sealed_oct02_gmt_and_compound_offsets_rejected_control(
+    label: str,
+    ts: str,
+) -> None:
+    """R5 F1 (P0) control (A1): RFC timestamps carrying sealed civil date `02 Oct 2026` under GMT
+    or compound GMT/UTC/UT offsets remain rejected (at least as strict as parent) before redaction
+    and across all 3 presets (0/6 envelopes)."""
+    from evals.prompt_cache_bank import assert_no_sealed_holdout_evidence
+
+    canary = f"OBS_CANARY_F1_A1_{label.upper()}"
+    text = f"Filing received at {ts}; observed {canary} in filing."
+    with pytest.raises(SealedHoldoutViolationError):
+        assert_no_sealed_holdout_evidence(text, allow_postwall_live=False)
+    with pytest.raises(SealedHoldoutViolationError):
+        anonymize_pit_text(text, ticker="ACME", filing_date=date(2026, 10, 1))
+    admitted, leaked = _r5_count_envelopes_across_three_presets(ts, canary)
+    assert admitted == 0 and leaked == 0, (
+        f"A1 control ({label}, ts={ts!r}): admitted {admitted}/6, canary={leaked}/6"
+    )
+
+
+def test_r5_f1_iso_post_cutoff_followed_by_uppercase_at_rejected_control() -> None:
+    """R5 F1 (P0) control: post-cutoff ISO timestamps followed by uppercase prose `AT` remain
+    rejected as naive post-cutoff instants (never misread as Atlantic Time)."""
+    from evals.prompt_cache_bank import assert_no_sealed_holdout_evidence
+
+    for prose in (
+        "Filing received 2026-10-01 20:30 AT THE CLOSE; observed OBS_CANARY in filing.",
+        "Trading halted 2026-10-01 20:30 AT NASDAQ; observed OBS_CANARY.",
+    ):
+        with pytest.raises(SealedHoldoutViolationError):
+            assert_no_sealed_holdout_evidence(prose, allow_postwall_live=False)
+
+
+def test_r5_f1_pre_cutoff_date_with_stock_split_ratio_admitted_control() -> None:
+    """R5 F1 (P0) control: pre-cutoff prose dates followed by a stock-split ratio (`1:75`) remain
+    admitted (never misread as an invalid clock time)."""
+    from evals.prompt_cache_bank import assert_no_sealed_holdout_evidence
+
+    assert_no_sealed_holdout_evidence(
+        "Effective September 30, 2026, 1:75 reverse stock split of common stock.",
+        allow_postwall_live=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "ts"),
+    [
+        ("extended_ny_exact_2000", "2026-10-01T20:00:00-04:00"),
+        ("compact_ny_exact_2000", "20261001T200000-0400"),
+        ("compact_ny_exact_2000_zero_ns", "20261001T200000.000000000-0400"),
+        ("extended_utc_exact_2000", "2026-10-02T00:00:00Z"),
+        ("rfc_ny_exact_2000", "Thu, 01 Oct 2026 20:00:00 -0400"),
+    ],
+)
+def test_r5_f1_exact_2000_boundary_admitted_all_three_presets_control(
+    label: str,
+    ts: str,
+) -> None:
+    """R5 F1 (P0) control: exact 20:00:00 America/New_York cutoff passes all 3 presets (6/6
+    envelopes emitted with observation present)."""
+    canary = f"OBS_CANARY_F1_EXACT_{label.upper()}"
+    admitted, leaked = _r5_count_envelopes_across_three_presets(ts, canary)
+    assert admitted == 6 and leaked == 6, (
+        f"Control exact 20:00 ({label}, ts={ts!r}): expected 6/6, got admitted={admitted}/6, "
+        f"canary={leaked}/6"
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "ts"),
+    [
+        ("extended_ny_plus_1us", "2026-10-01T20:00:00.000001-04:00"),
+        ("compact_ny_plus_1us", "20261001T200000.000001-0400"),
+        ("extended_utc_plus_1us", "2026-10-02T00:00:00.000001Z"),
+        ("rfc_gmt_plus_1s", "Fri, 02 Oct 2026 00:00:01 GMT"),
+    ],
+)
+def test_r5_f1_plus_1us_rejected_all_three_presets_control(label: str, ts: str) -> None:
+    """R5 F1 (P0) control: +1 us past 20:00:00 NY (and RFC GMT +1s) is already rejected across all
+    3 presets (0/6 envelopes)."""
+    canary = f"OBS_CANARY_F1_US_{label.upper()}"
+    admitted, leaked = _r5_count_envelopes_across_three_presets(ts, canary)
+    assert admitted == 0 and leaked == 0, (
+        f"Control +1us ({label}, ts={ts!r}): admitted {admitted}/6, canary={leaked}/6"
+    )
+
+
+def _r5_probe_anthropic_caps(
+    bundle: CachedPrefixBundle,
+    *,
+    single_cap_usd: Decimal,
+    batch_cap_usd: Decimal,
+) -> tuple[tuple[int, int, int], bool, bool, int, int]:
+    """Return `(preflight_tokens, single_blocked, batch_blocked, single_sends, batch_sends)`."""
+    from evals.prompt_cache_bank import _anthropic_bundle_preflight_tokens
+
+    reserved = _anthropic_bundle_preflight_tokens(bundle)
+    single_sends = 0
+    batch_sends = 0
+
+    def _single_transport(
+        method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float
+    ) -> HttpResponse:
+        nonlocal single_sends
+        del method, url, headers, body, timeout
+        single_sends += 1
+        return HttpResponse(status=200, body=b'{"id":"ok"}', headers={})
+
+    def _batch_transport(
+        method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float
+    ) -> HttpResponse:
+        nonlocal batch_sends
+        del method, url, headers, body, timeout
+        batch_sends += 1
+        return HttpResponse(status=200, body=b'{"id":"batch_ok"}', headers={})
+
+    single_blocked = False
+    try:
+        send_anthropic_message(
+            bundle,
+            max_tokens=1,
+            api_key="test-key",
+            daily_budget_usd=single_cap_usd,
+            http_transport=_single_transport,
+        )
+    except DailyBudgetExceededError:
+        single_blocked = True
+
+    batch_blocked = False
+    try:
+        submit_anthropic_message_batch(
+            [AnthropicBatchItem(custom_id="r5_f3_batch", prefix_bundle=bundle, max_tokens=1)],
+            api_key="test-key",
+            daily_budget_usd=batch_cap_usd,
+            http_transport=_batch_transport,
+        )
+    except DailyBudgetExceededError:
+        batch_blocked = True
+
+    return reserved, single_blocked, batch_blocked, single_sends, batch_sends
+
+
+def test_r5_f3_legacy_13field_90f9e18_preserves_10k_aggregate_single_and_batch() -> None:
+    """R5 F3 (P1) reproducer: exact 13-field bundle produced by commit `90f9e18` with caller
+    aggregate `estimated_prefix_tokens=10000` (adversarial 1h prefix) reserves >= 10,000 1h units
+    + >= 64 tail units and blocks single ($0.050) and batch ($0.025) with 0 and 0 sends."""
+    from evals.prompt_cache_bank import _deep_freeze
+
+    adv_text = "1+2-" * 1500
+    bundle_13_adv = CachedPrefixBundle(
+        model="claude-sonnet-4-5-20250929",
+        ttl="1h",
+        tools=(),
+        system=(
+            _deep_freeze(
+                {
+                    "type": "text",
+                    "text": adv_text,
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                }
+            ),
+        ),
+        static_messages=(),
+        dynamic_messages=(
+            _deep_freeze({"role": "user", "content": [{"type": "text", "text": "Evaluate."}]}),
+        ),
+        messages=(
+            _deep_freeze({"role": "user", "content": [{"type": "text", "text": "Evaluate."}]}),
+        ),
+        prefix_sha256="80ac42b11fa6181df8e7331c3bb87665f7061fd7ffd152ffb8750c790cec05af",
+        sticky_session_id="tier0-cache-80ac42b11fa6181df8e7331c",
+        breakpoint_count=1,
+        estimated_prefix_tokens=10_000,
+        min_cacheable_tokens=1024,
+        canonical_prefix_json=(
+            '{"static_messages":[],"system":[{"cache_control":{"ttl":"1h","type":"ephemeral"},'
+            f'"text":"{adv_text}","type":"text"}}],"tools":[]}}'
+        ),
+    )
+    reserved, single_blocked, batch_blocked, single_sends, batch_sends = _r5_probe_anthropic_caps(
+        bundle_13_adv,
+        single_cap_usd=Decimal("0.050"),
+        batch_cap_usd=Decimal("0.025"),
+    )
+    uncached_tail, write_1h, write_5m = reserved
+    assert (
+        uncached_tail >= 64
+        and write_1h >= 10_000
+        and write_5m == 0
+        and single_blocked
+        and batch_blocked
+        and single_sends == 0
+        and batch_sends == 0
+    ), (
+        f"13-field 90f9e18 adv 10k: reserved={reserved}, "
+        f"single_blocked={single_blocked} single_sends={single_sends}, "
+        f"batch_blocked={batch_blocked} batch_sends={batch_sends}"
+    )
+
+
+def test_r5_f3_legacy_13field_small_prefix_90f9e18_preserves_10k_aggregate() -> None:
+    """R5 F3 (P1) reproducer: exact 13-field bundle from commit `90f9e18` whose prefix recomputes
+    small (`Policy.`, 125 bytes) still preserves caller `estimated_prefix_tokens=10000` and blocks
+    single ($0.050) and batch ($0.025) with 0 and 0 sends."""
+    from evals.prompt_cache_bank import _deep_freeze
+
+    bundle_13_small = CachedPrefixBundle(
+        model="claude-sonnet-4-5-20250929",
+        ttl="1h",
+        tools=(),
+        system=(
+            _deep_freeze(
+                {
+                    "type": "text",
+                    "text": "Policy.",
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                }
+            ),
+        ),
+        static_messages=(),
+        dynamic_messages=(
+            _deep_freeze({"role": "user", "content": [{"type": "text", "text": "Evaluate."}]}),
+        ),
+        messages=(
+            _deep_freeze({"role": "user", "content": [{"type": "text", "text": "Evaluate."}]}),
+        ),
+        prefix_sha256="12a844c4d7d04235c14571d22e9b8dcbfcd14ade1e7ded5a32dd8d7e9e49716b",
+        sticky_session_id="tier0-cache-12a844c4d7d04235c14571d2",
+        breakpoint_count=1,
+        estimated_prefix_tokens=10_000,
+        min_cacheable_tokens=1024,
+        canonical_prefix_json=(
+            '{"static_messages":[],"system":[{"cache_control":{"ttl":"1h","type":"ephemeral"},'
+            '"text":"Policy.","type":"text"}],"tools":[]}'
+        ),
+    )
+    reserved, single_blocked, batch_blocked, single_sends, batch_sends = _r5_probe_anthropic_caps(
+        bundle_13_small,
+        single_cap_usd=Decimal("0.050"),
+        batch_cap_usd=Decimal("0.025"),
+    )
+    uncached_tail, write_1h, write_5m = reserved
+    assert (
+        uncached_tail >= 64
+        and write_1h >= 10_000
+        and write_5m == 0
+        and single_blocked
+        and batch_blocked
+        and single_sends == 0
+        and batch_sends == 0
+    ), (
+        f"13-field 90f9e18 small 10k: reserved={reserved}, "
+        f"single_blocked={single_blocked} single_sends={single_sends}, "
+        f"batch_blocked={batch_blocked} batch_sends={batch_sends}"
+    )
+
+
+def test_r5_f3_legacy_13field_5m_and_mixed_ttl_preserves_10k_aggregate() -> None:
+    """R5 F3 (P1) reproducer: legacy 13-field bundles with 5m-only TTL or ambiguous mixed 1h+5m
+    TTL preserve stored `estimated_prefix_tokens=10000` conservatively (5m for 5m-only; higher 1h
+    write tier for ambiguous mixed TTL) and block capped single and batch sends."""
+    from evals.prompt_cache_bank import _deep_freeze
+
+    # 1. 5m-only 13-field bundle: 10,000 * 1.25 * $3/1M = $0.0375 single / $0.01875 batch
+    canon_5m = (
+        '{"static_messages":[],"system":[{"cache_control":{"ttl":"5m","type":"ephemeral"},'
+        '"text":"Policy.","type":"text"}],"tools":[]}'
+    )
+    sha_5m = hashlib.sha256(canon_5m.encode("utf-8")).hexdigest()
+    bundle_13_5m = CachedPrefixBundle(
+        model="claude-sonnet-4-5-20250929",
+        ttl="5m",
+        tools=(),
+        system=(
+            _deep_freeze(
+                {
+                    "type": "text",
+                    "text": "Policy.",
+                    "cache_control": {"type": "ephemeral", "ttl": "5m"},
+                }
+            ),
+        ),
+        static_messages=(),
+        dynamic_messages=(
+            _deep_freeze({"role": "user", "content": [{"type": "text", "text": "Evaluate."}]}),
+        ),
+        messages=(
+            _deep_freeze({"role": "user", "content": [{"type": "text", "text": "Evaluate."}]}),
+        ),
+        prefix_sha256=sha_5m,
+        sticky_session_id=f"tier0-cache-{sha_5m[:24]}",
+        breakpoint_count=1,
+        estimated_prefix_tokens=10_000,
+        min_cacheable_tokens=1024,
+        canonical_prefix_json=canon_5m,
+    )
+    res_5m, sb_5m, bb_5m, ss_5m, bs_5m = _r5_probe_anthropic_caps(
+        bundle_13_5m,
+        single_cap_usd=Decimal("0.030"),
+        batch_cap_usd=Decimal("0.015"),
+    )
+    assert (
+        res_5m[1] == 0 and res_5m[2] >= 10_000 and sb_5m and bb_5m and ss_5m == 0 and bs_5m == 0
+    ), f"13-field 5m 10k: reserved={res_5m}, single=({sb_5m},{ss_5m}), batch=({bb_5m},{bs_5m})"
+
+    # 2. Mixed 1h + 5m 13-field bundle (ambiguous TTL split): must reserve >= 10,000 at 1h tier
+    sys_1h = _deep_freeze(
+        {
+            "type": "text",
+            "text": "Policy.",
+            "cache_control": {"type": "ephemeral", "ttl": "1h"},
+        }
+    )
+    static_5m = _deep_freeze(
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "Static context.",
+                    "cache_control": {"type": "ephemeral", "ttl": "5m"},
+                }
+            ],
+        }
+    )
+    dyn_msg = _deep_freeze({"role": "user", "content": [{"type": "text", "text": "Evaluate."}]})
+    canon_mixed = canonical_json_dumps(
+        {"tools": (), "system": (sys_1h,), "static_messages": (static_5m,)}
+    )
+    sha_mixed = hashlib.sha256(canon_mixed.encode("utf-8")).hexdigest()
+    bundle_13_mixed = CachedPrefixBundle(
+        model="claude-sonnet-4-5-20250929",
+        ttl="1h",
+        tools=(),
+        system=(sys_1h,),
+        static_messages=(static_5m,),
+        dynamic_messages=(dyn_msg,),
+        messages=(static_5m, dyn_msg),
+        prefix_sha256=sha_mixed,
+        sticky_session_id=f"tier0-cache-{sha_mixed[:24]}",
+        breakpoint_count=2,
+        estimated_prefix_tokens=10_000,
+        min_cacheable_tokens=1024,
+        canonical_prefix_json=canon_mixed,
+    )
+    res_mix, sb_mix, bb_mix, ss_mix, bs_mix = _r5_probe_anthropic_caps(
+        bundle_13_mixed,
+        single_cap_usd=Decimal("0.050"),
+        batch_cap_usd=Decimal("0.025"),
+    )
+    assert res_mix[1] >= 10_000 and sb_mix and bb_mix and ss_mix == 0 and bs_mix == 0, (
+        f"13-field mixed 1h+5m 10k: reserved={res_mix}, "
+        f"single=({sb_mix},{ss_mix}), batch=({bb_mix},{bs_mix})"
+    )
+
+
+def test_r5_f3_exact_16field_f3ebe3b_without_dynamic_field_control() -> None:
+    """R5 F3 (P1) control: exact 16-field bundle from commit `f3ebe3b` (no
+    `estimated_dynamic_tokens` and no `budget_*` fields) reserves >= 6,118 1h units + >= 64 tail
+    units and blocks single ($0.020) and batch ($0.010) with 0 and 0 sends."""
+    from evals.prompt_cache_bank import _deep_freeze
+
+    adv_text = "1+2-" * 1500
+    bundle_16_exact = CachedPrefixBundle(
+        model="claude-sonnet-4-5-20250929",
+        ttl="1h",
+        tools=(),
+        system=(
+            _deep_freeze(
+                {
+                    "type": "text",
+                    "text": adv_text,
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                }
+            ),
+        ),
+        static_messages=(),
+        dynamic_messages=(
+            _deep_freeze({"role": "user", "content": [{"type": "text", "text": "Evaluate."}]}),
+        ),
+        messages=(
+            _deep_freeze({"role": "user", "content": [{"type": "text", "text": "Evaluate."}]}),
+        ),
+        prefix_sha256="80ac42b11fa6181df8e7331c3bb87665f7061fd7ffd152ffb8750c790cec05af",
+        sticky_session_id="tier0-cache-80ac42b11fa6181df8e7331c",
+        breakpoint_count=1,
+        estimated_prefix_tokens=1529,
+        min_cacheable_tokens=1024,
+        canonical_prefix_json=(
+            '{"static_messages":[],"system":[{"cache_control":{"ttl":"1h","type":"ephemeral"},'
+            f'"text":"{adv_text}","type":"text"}}],"tools":[]}}'
+        ),
+        estimated_prefix_1h_tokens=1529,
+        estimated_prefix_5m_tokens=0,
+        estimated_uncached_static_tokens=0,
+    )
+    reserved, single_blocked, batch_blocked, single_sends, batch_sends = _r5_probe_anthropic_caps(
+        bundle_16_exact,
+        single_cap_usd=Decimal("0.020"),
+        batch_cap_usd=Decimal("0.010"),
+    )
+    uncached_tail, write_1h, write_5m = reserved
+    assert (
+        uncached_tail >= 64
+        and write_1h >= 6118
+        and write_5m == 0
+        and single_blocked
+        and batch_blocked
+        and single_sends == 0
+        and batch_sends == 0
+    ), (
+        f"Exact 16-field f3ebe3b: reserved={reserved}, "
+        f"single=({single_blocked},{single_sends}), batch=({batch_blocked},{batch_sends})"
+    )
+
+
+def test_r5_f3_partial_budget_shapes_keep_per_slice_maxima_control() -> None:
+    """R5 F3 (P1) control: partial budget shapes (1..3 of 4 budget_* fields populated) preserve
+    per-slice max(budget, estimated, recomputed) across all four slices."""
+    from dataclasses import replace
+
+    from evals.prompt_cache_bank import _anthropic_bundle_preflight_tokens
+
+    base = build_cached_prefix_blocks(
+        model="claude-sonnet-4-5-20250929",
+        system_blocks=[
+            {"type": "text", "text": "Policy.", "cache_breakpoint": True},
+        ],
+        static_messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Static 5m.",
+                        "cache_control": {"type": "ephemeral", "ttl": "5m"},
+                    }
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Uncached static tail."}],
+            },
+        ],
+        dynamic_messages=[{"role": "user", "content": "Dynamic user tail."}],
+        ttl="1h",
+        cache_static_messages=False,
+        enforce_min_tokens=False,
+    )
+    # 1. Higher carried budget_prefix_1h with missing budget_dynamic keeps budget_1h & recomputed
+    # dynamic tail.
+    p1 = replace(
+        base,
+        budget_prefix_1h_tokens=4000,
+        budget_prefix_5m_tokens=None,
+        budget_uncached_static_tokens=None,
+        budget_dynamic_tokens=None,
+    )
+    tail_1, w1h_1, w5m_1 = _anthropic_bundle_preflight_tokens(p1)
+    assert w1h_1 == 4000
+    assert w5m_1 == base.budget_prefix_5m_tokens
+    assert tail_1 == (base.budget_uncached_static_tokens or 0) + (base.budget_dynamic_tokens or 0)
+
+    # 2. Higher estimated_prefix_5m and budget_uncached_static with missing budget_prefix_1h
+    p2 = replace(
+        base,
+        budget_prefix_1h_tokens=None,
+        budget_prefix_5m_tokens=2500,
+        estimated_prefix_5m_tokens=3000,
+        budget_uncached_static_tokens=900,
+        budget_dynamic_tokens=None,
+        estimated_dynamic_tokens=700,
+    )
+    tail_2, w1h_2, w5m_2 = _anthropic_bundle_preflight_tokens(p2)
+    assert w1h_2 == base.budget_prefix_1h_tokens
+    assert w5m_2 == 3000
+    assert tail_2 == 900 + 700
+
+    # 3. Low budget_prefix_1h=10 with missing budget_dynamic falls back to recomputed 1h upper bound
+    p3 = replace(
+        base,
+        budget_prefix_1h_tokens=10,
+        budget_prefix_5m_tokens=10,
+        budget_uncached_static_tokens=10,
+        budget_dynamic_tokens=None,
+    )
+    tail_3, w1h_3, w5m_3 = _anthropic_bundle_preflight_tokens(p3)
+    assert w1h_3 == base.budget_prefix_1h_tokens
+    assert w5m_3 == base.budget_prefix_5m_tokens
+    assert tail_3 == (base.budget_uncached_static_tokens or 0) + (base.budget_dynamic_tokens or 0)
+
+
+@pytest.mark.parametrize("date_spelling", ["20261001", "2026-10-01"])
+def test_r5_f5_static_rubric_override_with_filing_date_rejected(date_spelling: str) -> None:
+    """R5 F5 (P1) reproducer: a valid FIT filing paired with a static rubric override containing
+    its filing date (compact `20261001` or hyphenated `2026-10-01`) never emits a `FIT_ANONYMIZED`
+    batch with either spelling anywhere in Anthropic (`system`/`tools`/`messages`) or OpenAI
+    (`messages[0:]`/`response_format`/`tools`)."""
+    custom_rubric = f"{_STATIC_SONNET_PREFIX}\nCalibration note for {date_spelling} filing cohort."
+    try:
+        bundle = build_sec_dilution_catalyst_workload(
+            [
+                SecFilingDigest(
+                    filing_id="r5_f5_sec_override",
+                    ticker="ACME",
+                    form_type="8-K",
+                    filing_date="2026-10-01",
+                    excerpt_text="Announced debt paydown with zero equity dilution.",
+                )
+            ],
+            rubric_override=custom_rubric,
+        )
+    except SealedHoldoutViolationError:
+        return
+
+    anth_params = bundle.anthropic_batch_requests[0]["params"]
+    anth_complete = canonical_json_dumps(
+        {
+            "tools": anth_params.get("tools", ()),
+            "system": anth_params.get("system", ()),
+            "messages": anth_params["messages"],
+        }
+    )
+    oai_body = bundle.openai_batch_requests[0]["body"]
+    oai_complete = canonical_json_dumps(
+        {
+            "messages": oai_body.get("messages", ()),
+            "input": oai_body.get("input", ()),
+            "instructions": oai_body.get("instructions"),
+            "response_format": oai_body.get("response_format"),
+            "text": oai_body.get("text"),
+            "tools": oai_body.get("tools", ()),
+        }
+    )
+    leaked_providers = [
+        prov
+        for prov, payload in (("anthropic", anth_complete), ("openai", oai_complete))
+        if "20261001" in payload or "2026-10-01" in payload
+    ]
+    assert not (bundle.pit_mode == "FIT_ANONYMIZED" and leaked_providers), (
+        f"F5 static rubric leak ({date_spelling!r}): returned pit_mode={bundle.pit_mode!r} "
+        f"with raw date still present in complete request for {leaked_providers}"
+    )
+
+
+def _r5_sec_structured_output_with_quote(quote: str) -> str:
+    return json.dumps(
+        {
+            "issuer_alias": "ISSUER_1234ABCD",
+            "filing_form": "8-K",
+            "catalyst_direction": "BULLISH",
+            "dilution_risk_level": "NONE",
+            "dilution_veto_triggered": False,
+            "materiality_score": 75,
+            "confidence": 0.9,
+            "evidence_quotes": [quote],
+            "rationale": "Balance-sheet improvement.",
+        }
+    )
+
+
+def test_r5_f5_structured_output_compact_forbidden_date_rejects_hyphenated() -> None:
+    """R5 F5 (P1) reproducer: `forbidden_raw_date='20261001'` MUST reject a structured output
+    quote containing the hyphenated spelling `'2026-10-01'`."""
+    raw_out = _r5_sec_structured_output_with_quote("Announced on 2026-10-01 with zero dilution.")
+    with pytest.raises(SealedHoldoutViolationError, match="raw date"):
+        verify_openai_sec_catalyst_structured_output(
+            raw_out,
+            forbidden_raw_date="20261001",
+        )
+
+
+@pytest.mark.parametrize(
+    ("arg_date", "quote_date"),
+    [
+        ("2026-10-01", "2026-10-01"),
+        ("2026-10-01", "20261001"),
+        ("20261001", "20261001"),
+    ],
+)
+def test_r5_f5_structured_output_other_date_spelling_pairs_control(
+    arg_date: str,
+    quote_date: str,
+) -> None:
+    """R5 F5 (P1) control: the remaining three forbidden_raw_date vs output-quote spelling pairs
+    all reject with SealedHoldoutViolationError."""
+    raw_out = _r5_sec_structured_output_with_quote(f"Filed {quote_date} cleanly.")
+    with pytest.raises(SealedHoldoutViolationError, match="raw date"):
+        verify_openai_sec_catalyst_structured_output(
+            raw_out,
+            forbidden_raw_date=arg_date,
+        )
+
+
+def test_r5_f5_dated_model_id_does_not_false_positive_fit_date_control() -> None:
+    """R5 F5 (P1) control: a valid FIT filing dated `2025-09-29` paired with dated model ID
+    `claude-sonnet-4-5-20250929` succeeds (`FIT_ANONYMIZED`) without false-positiving on model
+    routing metadata while redacting the date from model-visible prompt content."""
+    bundle = build_sec_dilution_catalyst_workload(
+        [
+            SecFilingDigest(
+                filing_id="r5_f5_dated_model",
+                ticker="ACME",
+                form_type="8-K",
+                filing_date="2025-09-29",
+                excerpt_text="Reported clean debt paydown on 2025-09-29 (ref 20250929).",
+            )
+        ],
+        anthropic_model="claude-sonnet-4-5-20250929",
+        openai_model="gpt-5-2025-08-07",
+    )
+    assert bundle.pit_mode == "FIT_ANONYMIZED"
+    anth_params = bundle.anthropic_batch_requests[0]["params"]
+    anth_visible = canonical_json_dumps(
+        {
+            "tools": anth_params.get("tools", ()),
+            "system": anth_params.get("system", ()),
+            "messages": anth_params["messages"],
+        }
+    )
+    assert "2025-09-29" not in anth_visible
+    assert "20250929" not in anth_visible
+
+
+@pytest.mark.parametrize("cached", [True, False], ids=["cached", "uncached"])
+@pytest.mark.parametrize("failure_mode", ["504", "read_timeout", "connection_reset"])
+def test_r5_retry_dspy_sync_ambiguous_outcomes_sent_once(
+    monkeypatch: pytest.MonkeyPatch,
+    cached: bool,
+    failure_mode: str,
+) -> None:
+    """R5 Retry (P1) reproducer: constructed sync DSPy LM (cached and uncached) sends exactly 1
+    POST at the StdlibTransport.stream boundary and raises on gateway 504, read timeout, and
+    post-send connection reset (0 automatic retries)."""
+    import dspy.clients.execution as dspy_exec
+    from dspy._vendor.lm15.transports import StdlibTransport
+    from dspy._vendor.lm15.transports._exceptions import ReadError, ReadTimeout
+    from dspy._vendor.lm15.transports._types import TransportRequest, TransportResponse
+
+    monkeypatch.setattr(dspy_exec, "_delay", lambda _exc, _attempt: 0.0)
+    posts: list[TransportRequest] = []
+
+    def _fake_stream(self: Any, request: TransportRequest) -> TransportResponse:
+        del self
+        posts.append(request)
+        if failure_mode == "504":
+            return TransportResponse(
+                status=504,
+                reason="Gateway Timeout",
+                headers=[("content-type", "application/json")],
+                http_version="HTTP/1.1",
+                chunks=iter([b'{"error":{"message":"synthetic gateway timeout"}}']),
+                release=lambda _body_consumed: None,
+            )
+        if failure_mode == "read_timeout":
+            raise ReadTimeout("synthetic read timeout after request sent")
+        raise ReadError("synthetic connection reset after request received") from (
+            ConnectionResetError(104, "Connection reset by peer")
+        )
+
+    monkeypatch.setattr(StdlibTransport, "stream", _fake_stream)
+
+    lm = build_omniroute_dspy_lm(
+        model="openai/gpt-5-mini",
+        api_base="http://127.0.0.1:20128/v1",
+        api_key="synth-r5-key",
+        cached_system_prefix="Policy" if cached else None,
+        session_id="r5-sync-sid" if cached else None,
+    )
+    raised: Exception | None = None
+    try:
+        lm("Check ambiguous sync outcome.", cache=False)
+    except Exception as exc:
+        raised = exc
+
+    assert raised is not None, f"Expected failure for sync cached={cached} mode={failure_mode}"
+    assert len(posts) == 1, (
+        f"Sync DSPy retry leak (cached={cached}, mode={failure_mode}): "
+        f"expected 1 POST, observed {len(posts)} POSTs (raised={type(raised).__name__})"
+    )
+
+
+@pytest.mark.parametrize("cached", [True, False], ids=["cached", "uncached"])
+@pytest.mark.parametrize("failure_mode", ["504", "read_timeout", "connection_reset"])
+def test_r5_retry_dspy_async_ambiguous_outcomes_sent_once(
+    monkeypatch: pytest.MonkeyPatch,
+    cached: bool,
+    failure_mode: str,
+) -> None:
+    """R5 Retry (P1) reproducer: constructed async DSPy LM (cached and uncached) sends exactly 1
+    POST at the StdlibAsyncTransport.stream boundary and raises on gateway 504, read timeout, and
+    post-send connection reset (0 automatic retries)."""
+    import dspy.clients.execution as dspy_exec
+    from dspy._vendor.lm15.transports import StdlibAsyncTransport
+    from dspy._vendor.lm15.transports._exceptions import ReadError, ReadTimeout
+    from dspy._vendor.lm15.transports._types import AsyncTransportResponse, TransportRequest
+
+    monkeypatch.setattr(dspy_exec, "_delay", lambda _exc, _attempt: 0.0)
+    posts: list[TransportRequest] = []
+
+    async def _one_chunk(data: bytes) -> AsyncIterator[bytes]:
+        yield data
+
+    async def _noop_release(_consumed: bool) -> None:
+        return None
+
+    class _FakeAsyncStreamCM:
+        def __init__(self, req: TransportRequest) -> None:
+            self._req = req
+
+        async def __aenter__(self) -> AsyncTransportResponse:
+            posts.append(self._req)
+            if failure_mode == "504":
+                return AsyncTransportResponse(
+                    status=504,
+                    reason="Gateway Timeout",
+                    headers=[("content-type", "application/json")],
+                    http_version="HTTP/1.1",
+                    chunks=_one_chunk(b'{"error":{"message":"synthetic gateway timeout"}}'),
+                    release=_noop_release,
+                )
+            if failure_mode == "read_timeout":
+                raise ReadTimeout("synthetic async read timeout after request sent")
+            raise ReadError("synthetic async connection reset after request received") from (
+                ConnectionResetError(104, "Connection reset by peer")
+            )
+
+        async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            del exc_type, exc, tb
+
+    def _fake_async_stream(self: Any, request: TransportRequest) -> _FakeAsyncStreamCM:
+        del self
+        return _FakeAsyncStreamCM(request)
+
+    monkeypatch.setattr(StdlibAsyncTransport, "stream", _fake_async_stream)
+
+    lm = build_omniroute_dspy_lm(
+        model="openai/gpt-5-mini",
+        api_base="http://127.0.0.1:20128/v1",
+        api_key="synth-r5-key",
+        cached_system_prefix="Policy" if cached else None,
+        session_id="r5-async-sid" if cached else None,
+    )
+    raised: Exception | None = None
+    try:
+        asyncio.run(lm.acall("Check ambiguous async outcome.", cache=False))
+    except Exception as exc:
+        raised = exc
+
+    assert raised is not None, f"Expected failure for async cached={cached} mode={failure_mode}"
+    assert len(posts) == 1, (
+        f"Async DSPy retry leak (cached={cached}, mode={failure_mode}): "
+        f"expected 1 POST, observed {len(posts)} POSTs (raised={type(raised).__name__})"
+    )
+
+
+@pytest.mark.parametrize("failure_mode", ["timeout", "504"])
+def test_r5_retry_raw_senders_and_batches_single_attempt_control(failure_mode: str) -> None:
+    """R5 Retry (P1) control: raw single-send and batch-creation functions each make exactly 1
+    transport attempt and raise on both a timeout and an HTTP 5xx (504)."""
+    anth_bundle = build_cached_prefix_blocks(
+        model="claude-sonnet-4-5-20250929",
+        system_blocks=["Policy"],
+        dynamic_messages=[{"role": "user", "content": "Evaluate."}],
+        enforce_min_tokens=False,
+    )
+    oai_req = build_openai_cached_request(
+        model="gpt-5-mini",
+        static_system_prompt="Policy",
+        dynamic_user_content="Evaluate.",
+        response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        enforce_min_tokens=False,
+    )
+
+    def _make_failing_transport() -> tuple[list[str], Callable[..., HttpResponse]]:
+        urls: list[str] = []
+
+        def _transport(
+            method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float
+        ) -> HttpResponse:
+            del method, headers, body, timeout
+            urls.append(url)
+            if failure_mode == "timeout":
+                raise TimeoutError("synthetic raw transport timeout")
+            return HttpResponse(status=504, body=b'{"error":"gateway timeout"}', headers={})
+
+        return urls, _transport
+
+    expected_exc: type[Exception] = TimeoutError if failure_mode == "timeout" else RuntimeError
+
+    for name, call_builder in (
+        (
+            "send_anthropic_message",
+            lambda t: send_anthropic_message(
+                anth_bundle,
+                base_url="http://127.0.0.1:20128/v1",
+                api_key="synth-r5-key",
+                http_transport=t,
+            ),
+        ),
+        (
+            "send_openai_cached_request",
+            lambda t: send_openai_cached_request(
+                oai_req,
+                base_url="http://127.0.0.1:20128/v1",
+                api_key="synth-r5-key",
+                http_transport=t,
+            ),
+        ),
+        (
+            "submit_anthropic_message_batch",
+            lambda t: submit_anthropic_message_batch(
+                [AnthropicBatchItem(custom_id="r5_raw_b", prefix_bundle=anth_bundle)],
+                base_url="http://127.0.0.1:20128/v1",
+                api_key="synth-r5-key",
+                http_transport=t,
+            ),
+        ),
+        (
+            "submit_openai_batch",
+            lambda t: submit_openai_batch(
+                input_file_id="file_r5_raw_001",
+                base_url="http://127.0.0.1:20128/v1",
+                api_key="synth-r5-key",
+                http_transport=t,
+            ),
+        ),
+    ):
+        attempts, transport = _make_failing_transport()
+        with pytest.raises(expected_exc):
+            call_builder(transport)
+        assert len(attempts) == 1, f"{name} ({failure_mode}) made {len(attempts)} attempts"
+
+
+@pytest.mark.parametrize(
+    ("arg_date", "quote"),
+    [
+        ("10-01-2026", "Filed 10012026 cleanly."),
+        ("2026-02-30", "Filed 20260230 cleanly."),
+    ],
+)
+def test_r5_f5_structured_output_dash_stripped_non_iso_forbidden_date_rejected_control(
+    arg_date: str,
+    quote: str,
+) -> None:
+    """R5 F5 (P1) control (A2): dash-stripped 8-digit non-ISO/invalid forbidden_raw_date values
+    remain rejected (at least as strict as parent)."""
+    raw_out = _r5_sec_structured_output_with_quote(quote)
+    with pytest.raises(SealedHoldoutViolationError):
+        verify_openai_sec_catalyst_structured_output(raw_out, forbidden_raw_date=arg_date)
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "Filed cleanly with no date.",
+        "Filed 2026-10-01 cleanly.",
+    ],
+)
+def test_r5_f5_structured_output_blank_forbidden_date_rejected_control(quote: str) -> None:
+    """R5 F5 (P1) control (A3): whitespace-only forbidden_raw_date remains fail-closed."""
+    raw_out = _r5_sec_structured_output_with_quote(quote)
+    with pytest.raises(SealedHoldoutViolationError):
+        verify_openai_sec_catalyst_structured_output(raw_out, forbidden_raw_date="   ")
+
+
+@pytest.mark.parametrize(
+    "arg_date",
+    [
+        "9999-12-31T23:59:59-05:00",
+        "0001-01-01T00:00:00+05:00",
+    ],
+)
+def test_r5_f5_structured_output_extreme_year_forbidden_date_no_overflow_control(
+    arg_date: str,
+) -> None:
+    """R5 F5 (P1) control (q06): extreme-year ISO forbidden_raw_date does not raise OverflowError
+    on clean structured output."""
+    raw_out = _r5_sec_structured_output_with_quote("Clean balance-sheet buyback announced.")
+    verified = verify_openai_sec_catalyst_structured_output(raw_out, forbidden_raw_date=arg_date)
+    assert verified["verified"] is True
+
+
+def test_r5_f1_rfc_compound_offset_volatile_prefix_and_anonymize_control() -> None:
+    """R5 F1 (P0) control (r00): RFC timestamps with an offset glued to a zone name remain
+    rejected by assert_no_volatile_prefix_tokens and redacted identically to parent in
+    anonymize_pit_text."""
+    from evals.prompt_cache_bank import assert_no_volatile_prefix_tokens
+
+    for volatile_ts in (
+        "Fri, 02 Oct 2026 00:00:00 GMT-0400",
+        "Fri, 02 Oct 2026 00:00:00 UTC-04:00",
+        "Wed, 30 Sep 2026 16:05:00 GMT-0400",
+    ):
+        with pytest.raises(PrefixStabilityError):
+            assert_no_volatile_prefix_tokens(volatile_ts)
+
+    anon_text, _ = anonymize_pit_text(
+        "Filing at Wed, 30 Sep 2026 16:05:00 GMT-0400 noted.",
+        ticker="ACME",
+        filing_date=date(2026, 9, 30),
+    )
+    assert anon_text == "Filing at [TIMESTAMP_REDACTED]-0400 noted."
+
+
+@pytest.mark.parametrize(
+    ("ts", "allow_postwall_live"),
+    [
+        ("Wed, 30 Sep 2026 16:05:00 -0000", False),
+        ("Thu, 01 Oct 2026 21:00:00 -0000", False),
+        ("Thu, 01 Oct 2026 23:59:59 -0000", False),
+        ("Wed, 30 Sep 2026 16:05:00.5 -0400", False),
+        ("Wed, 30 Sep 2026 16:05:00,5 -0400", False),
+        ("Wed, 30 Sep 2026 16:05:00.5 GMT", False),
+        ("Thu, 01 Oct 2026 19:59:59.999 -0400", False),
+        ("Thu, 01 Oct 2026 19:59:59.9999999999 -0400", False),
+        ("Thu, 01 Oct 2026 20:00:00.000 -0400", False),
+        ("Thu, 01 Oct 2026 20:00:00.000000 -0400", False),
+        ("Thu, 01 Oct 2026 23:59:59.999999 -0000", False),
+        ("Fri, 16 Oct 2026 12:00:00 -0000", True),
+        ("Fri, 16 Oct 2026 12:00:00.5 -0400", True),
+    ],
+)
+def test_r5_f1_rfc_minus_0000_and_fraction_pre_cutoff_and_postwall_admitted_control(
+    ts: str,
+    allow_postwall_live: bool,
+) -> None:
+    """R5 F1 (P0) control (s00/s01): pre-cutoff, exact-cutoff, and live post-wall RFC-2822
+    timestamps with `-0000` (UTC per RFC 5322 s3.3) or fractional seconds remain admitted."""
+    from evals.prompt_cache_bank import assert_no_sealed_holdout_evidence
+
+    text = f"Filing received at {ts}; observed OBS_CANARY in filing."
+    assert_no_sealed_holdout_evidence(text, allow_postwall_live=allow_postwall_live)
+
+
+@pytest.mark.parametrize(
+    "ts",
+    [
+        "Fri, 02 Oct 2026 00:00:00 -0000",
+        "Fri, 02 Oct 2026 00:30:00 -0000",
+        "Thu, 08 Oct 2026 12:00:00 -0000",
+        "Fri, 16 Oct 2026 12:00:00 -0000",
+        "Fri, 02 Oct 2026 00:00:00.000 +0000",
+        "Fri, 02 Oct 2026 00:00:00.5 -0000",
+        "Thu, 08 Oct 2026 12:00:00.5 -0400",
+        "Fri, 16 Oct 2026 12:00:00.5 -0400",
+    ],
+)
+def test_r5_f1_rfc_minus_0000_and_fraction_sealed_and_postwall_nonlive_rejected_control(
+    ts: str,
+) -> None:
+    """R5 F1 (P0) control (s00/s01): sealed-window and non-live post-wall RFC-2822 timestamps
+    with `-0000` or fractional seconds remain rejected (including Oct 02 midnight rows)."""
+    from evals.prompt_cache_bank import assert_no_sealed_holdout_evidence
+
+    text = f"Filing received at {ts}; observed OBS_CANARY in filing."
+    with pytest.raises(SealedHoldoutViolationError):
+        assert_no_sealed_holdout_evidence(text, allow_postwall_live=False)
+
+
+def test_r5_f1_rfc_minus_0000_and_fraction_anonymize_control() -> None:
+    """R5 F1 (P0) control (s02): anonymize_pit_text redacts pre-cutoff `-0000` RFC timestamps
+    identically to parent and redacts pre-cutoff fractional RFC timestamps without raising."""
+    anon_sep, _ = anonymize_pit_text(
+        "Filing at Wed, 30 Sep 2026 16:05:00 -0000 noted.",
+        ticker="ACME",
+        filing_date=date(2026, 9, 30),
+    )
+    assert anon_sep == "Filing at [TIMESTAMP_REDACTED] noted."
+
+    anon_oct, _ = anonymize_pit_text(
+        "Filing at Thu, 01 Oct 2026 21:00:00 -0000 noted.",
+        ticker="ACME",
+        filing_date=date(2026, 10, 1),
+    )
+    assert anon_oct == "Filing at [TIMESTAMP_REDACTED] noted."
+
+    anon_frac, _ = anonymize_pit_text(
+        "Filing at Wed, 30 Sep 2026 16:05:00.5 -0400 noted.",
+        ticker="ACME",
+        filing_date=date(2026, 9, 30),
+    )
+    assert "30 Sep 2026" not in anon_frac
+    assert anon_frac in (
+        "Filing at [TIMESTAMP_REDACTED] noted.",
+        "Filing at Wed, [DATE_REDACTED] 16:05:00.5 -0400 noted.",
+    )
+
+
+@pytest.mark.parametrize(
+    "ts",
+    [
+        "Thu, 01 Oct 2026 20:00:00.000001 -0400",
+        "Thu, 01 Oct 2026 20:00:00.0000000001 -0400",
+        "Thu, 01 Oct 2026 20:00:00.5 -0400",
+        "Thu, 01 Oct 2026 20:00:00,5 -0400",
+        "Thu, 01 Oct 2026 21:00:00.25 -0400",
+    ],
+)
+def test_r5_f1_rfc_fractional_post_cutoff_rejected(ts: str) -> None:
+    """R5 F1 (P0) reproducer (s00/s01): fractional RFC-2822 instants strictly past 20:00:00
+    America/New_York (including +1 us, +0.1 ns, +0.5 s dot/comma, +1 h 0.25 s) are rejected."""
+    from evals.prompt_cache_bank import assert_no_sealed_holdout_evidence
+
+    text = f"Filing received at {ts}; observed OBS_CANARY in filing."
+    with pytest.raises(SealedHoldoutViolationError):
+        assert_no_sealed_holdout_evidence(text, allow_postwall_live=False)
