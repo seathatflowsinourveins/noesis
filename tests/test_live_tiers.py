@@ -9563,17 +9563,24 @@ def test_supervisor_r12_p1_2_complete_book_successor_discovery_rebinds_and_check
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 @pytest.mark.parametrize("ordering", ["event_first", "print_first"])
+@pytest.mark.parametrize("by_id_read", ["canceled_snapshot", "missing_404", "missing_404_twice"])
 def test_supervisor_r12_p1_3_saturated_page_with_weaker_visible_stop_never_cancels_owner_orders(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     side: str,
     ordering: str,
+    by_id_read: str,
 ) -> None:
     # R12 P1-3: cancel A and place a 40-share stop at 99.90/100.10, a 10-share weaker stop at
     # 90/110, and a 50-share limit. Returning a saturated open-order page that omits the 40-share
     # stop while exposing the 10-share weaker stop must NOT accept the weaker stop or cancel owner
     # orders; once a complete page arrives, the governing 40-share stop is selected with 0 exits.
+    # R13 P1: the same holds when the by-ID read of canceled A answers 404 instead of its canceled
+    # snapshot, on the first breach print or on both. A lone 404 is no terminal evidence: the
+    # saturated page cannot corroborate it, so the guard keeps A and the pending breach. Only the
+    # complete page, which does not list A, ends A and selects the governing 40-share stop.
     sign = 1 if side == "LONG" else -1
+    by_id_faults = {"canceled_snapshot": 0, "missing_404": 1, "missing_404_twice": 2}[by_id_read]
 
     def px(raw: str) -> Decimal:
         return _mirrored(raw, side)
@@ -9633,7 +9640,10 @@ def test_supervisor_r12_p1_3_saturated_page_with_weaker_visible_stop_never_cance
         if ordering == "print_first":
             tick("100.00")
         _emit_r7_trade_update(ctx, "fill", fake_arm, position_qty=sign, execution_id="r12-p13-arm")
+        if by_id_faults:
+            sim.fail_next("get_order_by_id", 404, times=by_id_faults)
         tick("94.00")
+        out["by_id_reads_sat"] = [c.outcome for c in sim.calls("get_order_by_id")]
         out["triggered_sat"] = guard.triggered
         out["strong_sat"] = sim.inspect_order(strong_40.id).status.value
         out["weak_sat"] = sim.inspect_order(weak_10.id).status.value
@@ -9650,6 +9660,8 @@ def test_supervisor_r12_p1_3_saturated_page_with_weaker_visible_stop_never_cance
         out["weak_end"] = sim.inspect_order(weak_10.id).status.value
         out["limit_end"] = sim.inspect_order(limit.id).status.value
         out["exits_end"] = len(sim.calls("submit_order"))
+        out["by_id_reads_end"] = [c.outcome for c in sim.calls("get_order_by_id")]
+        out["cancels_end"] = len(sim.calls("cancel_order_by_id"))
 
     _run_p3_supervisor(
         tmp_path,
@@ -9660,6 +9672,9 @@ def test_supervisor_r12_p1_3_saturated_page_with_weaker_visible_stop_never_cance
         trade_updates=True,
         script={1: drive},
     )
+    assert out["by_id_reads_sat"] == (["fault:404"] if by_id_faults else ["ok"])
+    assert out["by_id_reads_end"] == ["fault:404"] * by_id_faults + ["ok"] * (2 - by_id_faults)
+    assert out["cancels_end"] == 0
     assert out["triggered_sat"] is False
     assert out["strong_sat"] == "new"
     assert out["weak_sat"] == "new"
@@ -9671,6 +9686,101 @@ def test_supervisor_r12_p1_3_saturated_page_with_weaker_visible_stop_never_cance
     assert out["weak_end"] == "new"
     assert out["limit_end"] == "new"
     assert out["exits_end"] == 0
+
+
+def _r13_adopted_under_whole_owner_stop(
+    tmp_path: Path, side: str
+) -> tuple[FaultInjectingAlpacaSim, execution.Guard, Any]:
+    """Adopt 100 shares at 100 under an owner GTC stop for all 100 at 99.90 (100.10 short)."""
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 100 if side == "LONG" else -100, "100")
+    owner = sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), qty=100))
+    farm, _lane = _live_farm(tmp_path, sim)
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    assert guard.child is not None and str(guard.child.id) == str(owner.id)
+    assert guard.stop == _mirrored("99.90", side)
+    return sim, guard, owner
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r13_by_id_404_with_the_stop_still_listed_keeps_the_stop_and_its_pending_fill(
+    tmp_path: Path, side: str
+) -> None:
+    # R13 P1: a by-ID 404 while the open-order page still lists the stop is a failed lookup.
+    # The page stands in for the by-ID answer: the stop stays tracked as working, and the pending
+    # fill event and deferred breach that name it are kept.
+    sim, guard, owner = _r13_adopted_under_whole_owner_stop(tmp_path, side)
+    owner_id = str(owner.id)
+    guard._record_child_fill_event(
+        child_id=owner_id,
+        terminal=False,
+        confirmed_chain=True,
+        post_qty=Decimal("60"),
+        post_remaining=Decimal("60"),
+    )
+    guard.deferred_breach_child_id = owner_id
+    guard.deferred_breach_price = _mirrored("99.85", side)
+    sim.reset_call_log()
+    sim.fail_next("get_order_by_id", 404)
+    guard.fetch()
+    assert [c.outcome for c in sim.calls("get_order_by_id")] == ["fault:404"]
+    assert [c.outcome for c in sim.calls("get_orders")] == ["ok"]
+    assert guard.child is not None and str(guard.child.id) == owner_id
+    assert guard.child.status.value == "new"
+    assert Decimal(guard.child.stop_price) == _mirrored("99.90", side)
+    assert guard._last_fetch_book_incomplete is False
+    assert guard.child_fill_event_id == owner_id and guard._has_pending_child_fill_event()
+    assert guard.deferred_breach_child_id == owner_id
+    assert guard.deferred_breach_price == _mirrored("99.85", side)
+    assert guard.stop == _mirrored("99.90", side) and not guard.triggered
+    assert sim.inspect_order(owner.id).status is OrderStatus.NEW
+    assert not sim.calls(kind="mutating")
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r13_by_id_404_with_a_complete_page_without_the_stop_exits_at_the_breach(
+    tmp_path: Path, side: str
+) -> None:
+    # R13 P1 control (legitimate exit): the owner cancelled the stop, its by-ID read answers 404
+    # and a complete open-order page does not list it. That corroborates the stop is gone, so the
+    # breach print that asks for it triggers and sells all 100 shares in the same callback.
+    sim, guard, owner = _r13_adopted_under_whole_owner_stop(tmp_path, side)
+    sim.cancel_order_by_id(owner.id)
+    guard.breach_reconcile_unlinked_child_id = str(owner.id)
+    sim.reset_call_log()
+    sim.fail_next("get_order_by_id", 404)
+    below = _mirrored("99.80", side)
+    sim.set_price("NVDA", below)
+    _tick(guard, below, "RTH")
+    assert guard.child is None
+    assert guard.triggered and guard.trigger_cause == "STOP_BREACH"
+    assert [Decimal(str(c.payload["qty"])) for c in sim.calls("submit_order")] == [Decimal("100")]
+    assert _position_qty(sim, "NVDA") == 0
+    # The one page read is the corroboration: with no order left, the exit ladder reads none.
+    assert [c.outcome for c in sim.calls("get_order_by_id")] == ["fault:404"]
+    assert [c.outcome for c in sim.calls("get_orders")] == ["ok"]
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r13_by_id_404_on_a_triggered_guard_still_exits_in_the_same_callback(
+    tmp_path: Path, side: str
+) -> None:
+    # R13 P1 control (protected exit path): once the guard has triggered, a by-ID 404 leaves the
+    # child unset as before. The exit ladder then frees the shares the still-listed owner stop
+    # reserves and submits the exit in that same callback, with the release as its only page read.
+    sim, guard, owner = _r13_adopted_under_whole_owner_stop(tmp_path, side)
+    sim.set_session("AFTER_HOURS")
+    sim.reset_call_log()
+    sim.fail_next("get_order_by_id", 404)
+    through = _mirrored("99.80", side)
+    sim.set_price("NVDA", through)
+    _tick(guard, through, "AFTER_HOURS")
+    assert guard.triggered and guard.trigger_cause == "STOP_BREACH"
+    assert [c.outcome for c in sim.calls("get_order_by_id")] == ["fault:404"]
+    assert [c.outcome for c in sim.calls("get_orders")] == ["ok"]
+    assert sim.inspect_order(owner.id).status is OrderStatus.CANCELED
+    assert [Decimal(str(c.payload["qty"])) for c in sim.calls("submit_order")] == [Decimal("100")]
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])

@@ -3301,6 +3301,8 @@ class Guard:
             # never strands self.child on intermediate replaced order B while tracking names A.
             staged_child = self.child
             staged_visited: list[str] = []
+            unlisted_child_page: list[Any] | None = None
+            unlisted_child_page_complete = False
             if staged_child and getattr(staged_child, "id", None):
                 try:
                     fetched_child = broker.get_order_by_id(staged_child.id)
@@ -3315,6 +3317,31 @@ class Guard:
                     if exc.status_code != 404:
                         raise
                     staged_child = None
+                    if not self.triggered:
+                        # R13 P1: One by-ID 404 is a failed lookup, not terminal evidence. The
+                        # open-order page is a second read of the same order: listed there, it
+                        # still works and stands in for the by-ID answer. Absent from the page, it
+                        # is resolved below with the canceled child, where only a complete page
+                        # corroborates that it is gone. A triggered guard keeps the child unset,
+                        # so its exit ladder releases shares and submits in the same callback.
+                        page, unlisted_child_page_complete = _read_open_order_book(broker)
+                        unlisted_child_page = page or []
+                        listed_child = next(
+                            (
+                                order
+                                for order in unlisted_child_page
+                                if str(getattr(order, "id", "") or "") == prev_child_snapshot_id
+                            ),
+                            None,
+                        )
+                        if listed_child is not None:
+                            unlisted_child_page = None
+                            staged_child = _normalize_broker_stop_child(
+                                listed_child,
+                                symbol=self.symbol,
+                                exit_side=exit_side_str,
+                                stop_price=None,
+                            )
             visited = set()
             while staged_child and getattr(staged_child, "replaced_by", None):
                 if staged_child.id in visited:
@@ -3337,7 +3364,7 @@ class Guard:
                 self.parent.filled_avg_price = str(avg_px)
             self._last_fetch_visited_child_ids = staged_visited
             self.child = staged_child
-            if self.child:
+            if self.child or unlisted_child_page is not None:
                 child_status = _enum_text(getattr(self.child, "status", ""))
                 if child_status in {"new", "accepted", "partially_filled", "filled"}:
                     child_px = runner._positive_decimal(getattr(self.child, "stop_price", None))
@@ -3353,11 +3380,20 @@ class Guard:
                     ):
                         better = max if self.side == "LONG" else min
                         self.stop = better(self.stop, child_px)
-                elif child_status in {"rejected", "canceled", "expired"}:
+                elif unlisted_child_page is not None or child_status in {
+                    "rejected",
+                    "canceled",
+                    "expired",
+                }:
                     # R11 F3 / R12 P1-3: Propagate open-book completeness through canceled-child
                     # discovery; never accept a partial/weaker visible stop on a saturated page.
+                    # R13 P1: A child missing by ID is resolved from the page that did not list it.
                     found, book_complete = _find_open_broker_stop_with_completeness(
-                        broker, self.symbol, exit_side_str
+                        broker,
+                        self.symbol,
+                        exit_side_str,
+                        open_orders=unlisted_child_page,
+                        complete_book=unlisted_child_page_complete,
                     )
                     if book_complete:
                         self._clear_child_fill_event()
