@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import signal
 import sys
 import tempfile
@@ -281,13 +282,13 @@ def _resolve_db_and_wal_paths(db_path: Path) -> tuple[Path, Path, str | None]:
 
 def _group_duckdb_paths_by_inode(
     db_paths: Sequence[Path],
-) -> list[tuple[Path, Path, Path | None, str | None, tuple[Path, ...]]]:
-    """Group supplied DuckDB paths by underlying inode and reconcile sibling WALs (R3-03 / P1-4).
+) -> list[tuple[Path, Path, Path | None, str | None, tuple[Path, ...], tuple[Path, ...]]]:
+    """Group supplied DuckDB paths by underlying inode and reconcile sibling WALs (R3-03/R5 P1-3).
 
     Returns one ``(selected_db_path, physical_db, reconciled_wal_path, sidecar_error,
-    candidate_wal_paths)`` tuple per distinct database inode, preserving EVERY alias's candidate
-    WAL path across acquisition so mid-copy WAL creation on another alias is always detected.
-    Ambiguous or conflicting sibling WAL sidecars fail closed with ``AMBIGUOUS_DUCKDB_WAL_SIDECAR``.
+    candidate_wal_paths, alias_db_paths)`` tuple per distinct database inode, preserving EVERY
+    supplied DB alias and candidate WAL path across acquisition so mid-copy WAL creation, detached
+    symlink WAL appearance, or atomic replacement of any alias is always detected.
     """
     groups: list[list[tuple[Path, Path, Path, str | None]]] = []
     for raw_p in db_paths:
@@ -302,9 +303,12 @@ def _group_duckdb_paths_by_inode(
         else:
             groups.append([(raw_p, phys_db, phys_wal, err)])
 
-    reconciled: list[tuple[Path, Path, Path | None, str | None, tuple[Path, ...]]] = []
+    reconciled: list[
+        tuple[Path, Path, Path | None, str | None, tuple[Path, ...], tuple[Path, ...]]
+    ] = []
     for grp in groups:
         rep_raw, rep_phys, rep_wal, _ = grp[0]
+        alias_dbs_tuple = tuple(item[0] for item in grp)
         # Collect ALL candidate WAL paths (existing or not) across every alias in this inode group.
         cand_wals: list[Path] = []
         seen_cand_norm: set[Path] = set()
@@ -319,7 +323,9 @@ def _group_duckdb_paths_by_inode(
         # 1. Surface any per-alias symlink detached/dual WAL ambiguity first.
         alias_errors = [item[3] for item in grp if item[3] is not None]
         if alias_errors:
-            reconciled.append((rep_raw, rep_phys, rep_wal, alias_errors[0], cand_wals_tuple))
+            reconciled.append(
+                (rep_raw, rep_phys, rep_wal, alias_errors[0], cand_wals_tuple, alias_dbs_tuple)
+            )
             continue
         # 2. Collect all distinct existing sibling WAL files across every alias in this inode group.
         distinct_wals: list[tuple[Path, Path, Path]] = []  # (wal_path, owner_raw, owner_phys)
@@ -339,13 +345,16 @@ def _group_duckdb_paths_by_inode(
                     f"AMBIGUOUS_DUCKDB_WAL_SIDECAR: distinct WAL files across aliased DB paths: "
                     f"{wal_list}",
                     cand_wals_tuple,
+                    alias_dbs_tuple,
                 )
             )
         elif len(distinct_wals) == 1:
             chosen_wal, owner_raw, owner_phys = distinct_wals[0]
-            reconciled.append((owner_raw, owner_phys, chosen_wal, None, cand_wals_tuple))
+            reconciled.append(
+                (owner_raw, owner_phys, chosen_wal, None, cand_wals_tuple, alias_dbs_tuple)
+            )
         else:
-            reconciled.append((rep_raw, rep_phys, None, None, cand_wals_tuple))
+            reconciled.append((rep_raw, rep_phys, None, None, cand_wals_tuple, alias_dbs_tuple))
     return reconciled
 
 
@@ -727,12 +736,14 @@ def _duckdb_snapshot_tables_with_meta(
     wal_path_override: Path | None = None,
     wal_error_override: str | None = None,
     candidate_wal_paths: Sequence[Path] = (),
+    alias_db_paths: Sequence[Path] = (),
 ) -> dict[str, Any]:
     """Read DuckDB tables via isolated temp copy (.duckdb + sibling .wal) outside lane folder.
 
     Carries main .duckdb SHA-256, sibling .wal SHA-256, combined generation fingerprint, and
-    before/after acquisition stat consistency across ALL aliased candidate WAL paths (P1-4).
-    Mid-write copy open errors or WAL-set mutations retry cleanly and fail closed as UNVERIFIED.
+    before/after acquisition stat consistency across ALL aliased DB paths and candidate WALs
+    (R5 P1-1 & P1-3). Revalidates physical/alias WAL sidecar relationships and alias inode
+    identity inside every retry attempt and before accepting any snapshot.
     """
     physical_db, resolved_wal, sidecar_err = _resolve_db_and_wal_paths(db_path)
     if wal_error_override is not None:
@@ -746,6 +757,7 @@ def _duckdb_snapshot_tables_with_meta(
             "combined_fingerprint": None,
             "wal_copied": False,
             "source_mutated_during_copy": False,
+            "alias_inode_diverged": False,
             "error": sidecar_err,
         }
     if not physical_db.is_file():
@@ -756,9 +768,18 @@ def _duckdb_snapshot_tables_with_meta(
             "combined_fingerprint": None,
             "wal_copied": False,
             "source_mutated_during_copy": False,
+            "alias_inode_diverged": False,
             "error": f"DuckDB file not found: {db_path}",
         }
-    # P1-4: Watch every candidate WAL path across all aliases of this DB inode.
+    # R5 P1-1 & P1-3: Watch EVERY supplied alias path and EVERY candidate WAL across all aliases.
+    watched_aliases: list[Path] = []
+    seen_a_norm: set[Path] = set()
+    for ap in (*alias_db_paths, db_path):
+        norm_ap = _normalize_collision_path(ap)
+        if norm_ap not in seen_a_norm:
+            seen_a_norm.add(norm_ap)
+            watched_aliases.append(ap)
+
     watched_wals: list[Path] = []
     seen_w_norm: set[Path] = set()
     for wp in (*candidate_wal_paths, wal_path, resolved_wal, Path(f"{db_path.expanduser()}.wal")):
@@ -781,6 +802,9 @@ def _duckdb_snapshot_tables_with_meta(
             return None
         return int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)
 
+    def _watched_alias_snapshot() -> tuple[tuple[int, int, int, int] | None, ...]:
+        return tuple(_stat_identity(ap) for ap in watched_aliases)
+
     def _watched_wal_snapshot() -> tuple[tuple[int, int, int, int] | None, ...]:
         return tuple(_stat_identity(wp) for wp in watched_wals)
 
@@ -793,28 +817,52 @@ def _duckdb_snapshot_tables_with_meta(
                 found.append(wp)
         return found
 
+    def _validate_alias_sidecars_and_inodes(
+        ref_db_stat: tuple[int, int, int, int] | None,
+    ) -> tuple[str | None, bool]:
+        """Revalidate symlink/physical WAL sidecars and shared inode across all watched aliases."""
+        for ap in watched_aliases:
+            ap_phys, _, ap_err = _resolve_db_and_wal_paths(ap)
+            if ap_err is not None:
+                return ap_err, False
+            ap_stat = _stat_identity(ap_phys)
+            if ref_db_stat is None or ap_stat is None or ap_stat[:2] != ref_db_stat[:2]:
+                return (
+                    f"DUCKDB_ALIAS_INODE_DIVERGED: alias {ap} no longer shares inode with "
+                    f"{physical_db}",
+                    True,
+                )
+        existing_wals = _distinct_existing_wals()
+        if len(existing_wals) > 1:
+            wal_list = ", ".join(str(p) for p in existing_wals)
+            return f"AMBIGUOUS_DUCKDB_WAL_SIDECAR: distinct WAL files at {wal_list}", False
+        return None, False
+
     total_attempts = max(1, attempts)
     for attempt_idx in range(total_attempts):
         try:
             db_stat_before = _stat_identity(physical_db)
+            pre_err, pre_div = _validate_alias_sidecars_and_inodes(db_stat_before)
+            if pre_err is not None:
+                return {
+                    "tables": None,
+                    "db_sha256": last_db_sha,
+                    "wal_sha256": last_wal_sha,
+                    "combined_fingerprint": last_combined,
+                    "wal_copied": False,
+                    "source_mutated_during_copy": True,
+                    "alias_inode_diverged": pre_div,
+                    "error": pre_err,
+                }
+            aliases_before = _watched_alias_snapshot()
             wals_before = _watched_wal_snapshot()
             active_wals_before = _distinct_existing_wals()
-            if len(active_wals_before) > 1:
-                wal_list = ", ".join(str(p) for p in active_wals_before)
-                return {
-                    "tables": None,
-                    "db_sha256": last_db_sha,
-                    "wal_sha256": last_wal_sha,
-                    "combined_fingerprint": last_combined,
-                    "wal_copied": False,
-                    "source_mutated_during_copy": True,
-                    "error": f"AMBIGUOUS_DUCKDB_WAL_SIDECAR: distinct WAL files at {wal_list}",
-                }
+
             raw_bytes = physical_db.read_bytes()
             last_db_sha = hashlib.sha256(raw_bytes).hexdigest()
-            active_wals_mid = _distinct_existing_wals()
-            if len(active_wals_mid) > 1:
-                wal_list = ", ".join(str(p) for p in active_wals_mid)
+
+            mid_err, mid_div = _validate_alias_sidecars_and_inodes(db_stat_before)
+            if mid_err is not None:
                 return {
                     "tables": None,
                     "db_sha256": last_db_sha,
@@ -822,8 +870,10 @@ def _duckdb_snapshot_tables_with_meta(
                     "combined_fingerprint": last_combined,
                     "wal_copied": False,
                     "source_mutated_during_copy": True,
-                    "error": f"AMBIGUOUS_DUCKDB_WAL_SIDECAR: distinct WAL files at {wal_list}",
+                    "alias_inode_diverged": mid_div,
+                    "error": mid_err,
                 }
+            active_wals_mid = _distinct_existing_wals()
             chosen_wal = (
                 active_wals_mid[0]
                 if active_wals_mid
@@ -832,11 +882,12 @@ def _duckdb_snapshot_tables_with_meta(
             wal_bytes = chosen_wal.read_bytes() if chosen_wal.is_file() else None
             last_wal_copied = wal_bytes is not None
             last_wal_sha = hashlib.sha256(wal_bytes).hexdigest() if wal_bytes is not None else None
+
             db_stat_after = _stat_identity(physical_db)
+            aliases_after = _watched_alias_snapshot()
             wals_after = _watched_wal_snapshot()
-            active_wals_after = _distinct_existing_wals()
-            if len(active_wals_after) > 1:
-                wal_list = ", ".join(str(p) for p in active_wals_after)
+            post_err, post_div = _validate_alias_sidecars_and_inodes(db_stat_after)
+            if post_err is not None:
                 return {
                     "tables": None,
                     "db_sha256": last_db_sha,
@@ -844,9 +895,29 @@ def _duckdb_snapshot_tables_with_meta(
                     "combined_fingerprint": last_combined,
                     "wal_copied": last_wal_copied,
                     "source_mutated_during_copy": True,
-                    "error": f"AMBIGUOUS_DUCKDB_WAL_SIDECAR: distinct WAL files at {wal_list}",
+                    "alias_inode_diverged": post_div,
+                    "error": post_err,
                 }
-            last_mutated = (db_stat_before != db_stat_after) or (wals_before != wals_after)
+            if (
+                db_stat_before is None
+                or db_stat_after is None
+                or (db_stat_before[:2] != db_stat_after[:2])
+            ):
+                return {
+                    "tables": None,
+                    "db_sha256": last_db_sha,
+                    "wal_sha256": last_wal_sha,
+                    "combined_fingerprint": last_combined,
+                    "wal_copied": last_wal_copied,
+                    "source_mutated_during_copy": True,
+                    "alias_inode_diverged": True,
+                    "error": f"DUCKDB_ALIAS_INODE_DIVERGED: {physical_db} changed inode mid-copy",
+                }
+            last_mutated = (
+                (db_stat_before != db_stat_after)
+                or (aliases_before != aliases_after)
+                or (wals_before != wals_after)
+            )
             last_combined = hashlib.sha256(
                 f"db:{last_db_sha}|wal:{last_wal_sha or 'NONE'}".encode()
             ).hexdigest()
@@ -965,6 +1036,81 @@ def _duckdb_snapshot_tables(
     return meta["tables"], meta["combined_fingerprint"], meta["error"]
 
 
+_EPOCH_KEY_SPLIT_RE: Final[re.Pattern[str]] = re.compile(
+    r"\|(?=(?:process_epoch|started_at_utc|boot_id|pid|process_id)=)"
+)
+_EPOCH_FORGED_KEY_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:^|\|)(?:process_epoch|started_at_utc|boot_id|pid|process_id)="
+)
+
+
+def _evaluate_position_pre_handover_records(
+    pre_records: Mapping[str, Any],
+    *,
+    pos_key: str,
+    target_acct: str,
+    target_sym: str,
+    expected_ny_date: str | None,
+) -> bool:
+    """Bind ALL applicable C1 pre-handover eligibility records to (account, symbol), resolve by
+    timestamp, and fail closed on same-timestamp contradictions or later halts (R5 P1-2).
+    """
+    bound_entries: list[tuple[datetime, bool, bool]] = []
+    for raw_key, pre_entry in pre_records.items():
+        if not isinstance(pre_entry, Mapping):
+            continue
+        rec_key_s = str(raw_key).strip()
+        pre_acct = str(pre_entry.get("account") or "").strip()
+        pre_sym = str(pre_entry.get("symbol") or "").strip().upper()
+        if ":" in rec_key_s:
+            k_acct, _, k_sym = rec_key_s.partition(":")
+            if not pre_acct:
+                pre_acct = k_acct.strip()
+            if not pre_sym:
+                pre_sym = k_sym.strip().upper()
+        elif not pre_sym:
+            pre_sym = rec_key_s.upper()
+        if pre_sym != target_sym:
+            continue
+        if target_acct:
+            if pre_acct:
+                if pre_acct != target_acct:
+                    continue
+            elif rec_key_s != pos_key:
+                # Require explicit account binding when position carries an account.
+                continue
+
+        read_ts = _parse_iso_utc(pre_entry.get("read_at_utc"))
+        if read_ts is None:
+            return False
+        read_ny_dt = read_ts.astimezone(_NY_TZ)
+        read_ny_date = read_ny_dt.date().isoformat()
+        hm_secs = read_ny_dt.hour * 3600 + read_ny_dt.minute * 60 + read_ny_dt.second
+        in_window = (19 * 3600 + 45 * 60) <= hm_secs < (20 * 3600)
+        on_handover_date = expected_ny_date is None or read_ny_date == expected_ny_date
+        is_valid_eligible = bool(
+            pre_entry.get("verified") is True
+            and pre_entry.get("tradable") is True
+            and pre_entry.get("overnight_tradable") is True
+            and pre_entry.get("overnight_halted") is False
+            and pre_entry.get("in_1945_2000_et") is True
+            and pre_entry.get("date_matches_handover") is True
+            and in_window
+            and pre_entry.get("read_at_ny_date") == read_ny_date
+            and on_handover_date
+        )
+        bound_entries.append((read_ts, is_valid_eligible, on_handover_date))
+
+    eligible_ts = [ts for ts, ok, _ in bound_entries if ok]
+    if not eligible_ts:
+        return False
+    latest_eligible_ts = max(eligible_ts)
+    for ts, ok, on_handover_date in bound_entries:
+        if not ok and on_handover_date and ts >= latest_eligible_ts:
+            return False
+    return True
+
+
 def _strict_nonempty_str(value: Any) -> str | None:
     """Return stripped non-empty string strictly rejecting bool/int/non-string values."""
     if not isinstance(value, str):
@@ -1021,80 +1167,99 @@ def _load_duckdb_snapshot_bundle(
     cached_tables: list[tuple[Path, dict[str, list[dict[str, Any]]]]] = []
     caveats: list[str] = []
 
-    # F15 / R3-03 / P1-4: Group supplied DB paths by inode and preserve all alias WAL candidates.
-    for (
-        db_path,
-        _phys_db,
-        reconciled_wal,
-        sidecar_err,
-        candidate_wals,
-    ) in _group_duckdb_paths_by_inode(db_paths):
-        meta = _duckdb_snapshot_tables_with_meta(
+    # F15 / R3-03 / R5 P1-1 & P1-3: Group supplied DB paths by inode, preserve all alias DB &
+    # candidate WAL paths, and regroup cleanly if any supplied path changes inode mid-copy.
+    max_regroup_attempts = 3
+    for regroup_idx in range(max_regroup_attempts):
+        by_cid = {}
+        by_symbol_candidates = {}
+        sources = []
+        cached_tables = []
+        caveats = []
+        needs_regroup = False
+        for (
             db_path,
-            wal_path_override=reconciled_wal,
-            wal_error_override=sidecar_err,
-            candidate_wal_paths=candidate_wals,
-        )
-        tables = meta["tables"]
-        wal_copied = bool(meta["wal_copied"])
-        err = meta["error"]
-        source_entry: dict[str, Any] = {
-            "path": str(db_path),
-            "ok": tables is not None,
-            "status": "OK" if tables is not None else "UNVERIFIED",
-            "opened_via_temp_copy": True,
-            "wal_copied": wal_copied,
-            "sha256": meta["db_sha256"],
-            "db_sha256": meta["db_sha256"],
-            "wal_sha256": meta["wal_sha256"],
-            "combined_fingerprint": meta["combined_fingerprint"],
-            "source_mutated_during_copy": bool(meta["source_mutated_during_copy"]),
-            "error": err,
-            "copy_caveat": None,
-            "decisions_rows": 0,
-            "supervised_stops_rows": 0,
-            "wire_orders_rows": 0,
-        }
-        if tables is None:
-            caveat_msg = (
-                f"Isolated temp-copy snapshot of {db_path.name} (wal_copied={wal_copied}) "
-                f"failed to open fail-closed (UNVERIFIED; possible mid-write copy race): {err}"
+            _phys_db,
+            reconciled_wal,
+            sidecar_err,
+            candidate_wals,
+            alias_dbs,
+        ) in _group_duckdb_paths_by_inode(db_paths):
+            meta = _duckdb_snapshot_tables_with_meta(
+                db_path,
+                wal_path_override=reconciled_wal,
+                wal_error_override=sidecar_err,
+                candidate_wal_paths=candidate_wals,
+                alias_db_paths=alias_dbs,
             )
-            source_entry["copy_caveat"] = caveat_msg
-            caveats.append(caveat_msg)
+            if (
+                meta.get("alias_inode_diverged") is True
+                and (regroup_idx + 1) < max_regroup_attempts
+            ):
+                needs_regroup = True
+                break
+            tables = meta["tables"]
+            wal_copied = bool(meta["wal_copied"])
+            err = meta["error"]
+            source_entry: dict[str, Any] = {
+                "path": str(db_path),
+                "ok": tables is not None,
+                "status": "OK" if tables is not None else "UNVERIFIED",
+                "opened_via_temp_copy": True,
+                "wal_copied": wal_copied,
+                "sha256": meta["db_sha256"],
+                "db_sha256": meta["db_sha256"],
+                "wal_sha256": meta["wal_sha256"],
+                "combined_fingerprint": meta["combined_fingerprint"],
+                "source_mutated_during_copy": bool(meta["source_mutated_during_copy"]),
+                "error": err,
+                "copy_caveat": None,
+                "decisions_rows": 0,
+                "supervised_stops_rows": 0,
+                "wire_orders_rows": 0,
+            }
+            if tables is None:
+                caveat_msg = (
+                    f"Isolated temp-copy snapshot of {db_path.name} (wal_copied={wal_copied}) "
+                    f"failed to open fail-closed (UNVERIFIED; possible mid-write copy race): {err}"
+                )
+                source_entry["copy_caveat"] = caveat_msg
+                caveats.append(caveat_msg)
+                sources.append(source_entry)
+                continue
+            if meta["source_mutated_during_copy"]:
+                caveat_msg = (
+                    f"Source {db_path.name} or sibling .wal changed during snapshot copy; "
+                    f"combined_fingerprint={meta['combined_fingerprint']} marked UNVERIFIED."
+                )
+                source_entry["status"] = "UNVERIFIED"
+                source_entry["copy_caveat"] = caveat_msg
+                caveats.append(caveat_msg)
+            cached_tables.append((db_path, tables))
+            decisions = tables.get("paper_entry_decisions") or []
+            source_entry["decisions_rows"] = len(decisions)
+            source_entry["supervised_stops_rows"] = len(tables.get("paper_supervised_stops") or [])
+            source_entry["wire_orders_rows"] = len(tables.get("paper_wire_orders") or [])
             sources.append(source_entry)
-            continue
-        if meta["source_mutated_during_copy"]:
-            caveat_msg = (
-                f"Source {db_path.name} or sibling .wal changed during snapshot copy; "
-                f"combined_fingerprint={meta['combined_fingerprint']} marked UNVERIFIED."
-            )
-            source_entry["status"] = "UNVERIFIED"
-            source_entry["copy_caveat"] = caveat_msg
-            caveats.append(caveat_msg)
-        cached_tables.append((db_path, tables))
-        decisions = tables.get("paper_entry_decisions") or []
-        source_entry["decisions_rows"] = len(decisions)
-        source_entry["supervised_stops_rows"] = len(tables.get("paper_supervised_stops") or [])
-        source_entry["wire_orders_rows"] = len(tables.get("paper_wire_orders") or [])
-        sources.append(source_entry)
 
-        for row in decisions:
-            cid = str(row.get("client_order_id") or "").strip()
-            sym = str(row.get("symbol") or "").strip().upper()
-            attr = classify_origin_attribution(
-                origin=row.get("origin"),
-                entry_authority=row.get("entry_authority"),
-                adopted_external=row.get("adopted_external"),
-                source=f"duckdb:{db_path.name}",
-                client_order_id=cid or None,
-            )
-            if cid:
-                by_cid[cid] = attr
-            if sym:
-                is_open = 1 if row.get("closed_at") is None else 0
-                decided_key = str(row.get("decided_at") or "")
-                by_symbol_candidates.setdefault(sym, []).append((is_open, decided_key, attr))
+            for row in decisions:
+                cid = str(row.get("client_order_id") or "").strip()
+                sym = str(row.get("symbol") or "").strip().upper()
+                attr = classify_origin_attribution(
+                    origin=row.get("origin"),
+                    entry_authority=row.get("entry_authority"),
+                    adopted_external=row.get("adopted_external"),
+                    source=f"duckdb:{db_path.name}",
+                    client_order_id=cid or None,
+                )
+                if cid:
+                    by_cid[cid] = attr
+                if sym:
+                    is_open = 1 if row.get("closed_at") is None else 0
+                    decided_key = str(row.get("decided_at") or "")
+                    by_symbol_candidates.setdefault(sym, []).append((is_open, decided_key, attr))
+        if not needs_regroup:
+            break
 
     by_symbol: dict[str, dict[str, Any]] = {}
     for sym, candidates in by_symbol_candidates.items():
@@ -1130,24 +1295,36 @@ def _resolve_duckdb_table_pairs(
             continue
         seen_physical_dbs.append(phys_db)
         resolved.append((item_path, tables))
-    for (
-        db_path,
-        phys_db,
-        reconciled_wal,
-        sidecar_err,
-        candidate_wals,
-    ) in _group_duckdb_paths_by_inode(raw_paths):
-        if any(_same_physical_path(phys_db, prev_db) for prev_db in seen_physical_dbs):
-            continue
-        seen_physical_dbs.append(phys_db)
-        meta = _duckdb_snapshot_tables_with_meta(
+    for regroup_idx in range(3):
+        raw_resolved: list[tuple[Path, dict[str, list[dict[str, Any]]]]] = []
+        raw_seen = list(seen_physical_dbs)
+        needs_regroup = False
+        for (
             db_path,
-            wal_path_override=reconciled_wal,
-            wal_error_override=sidecar_err,
-            candidate_wal_paths=candidate_wals,
-        )
-        if meta["tables"]:
-            resolved.append((db_path, meta["tables"]))
+            phys_db,
+            reconciled_wal,
+            sidecar_err,
+            candidate_wals,
+            alias_dbs,
+        ) in _group_duckdb_paths_by_inode(raw_paths):
+            if any(_same_physical_path(phys_db, prev_db) for prev_db in raw_seen):
+                continue
+            raw_seen.append(phys_db)
+            meta = _duckdb_snapshot_tables_with_meta(
+                db_path,
+                wal_path_override=reconciled_wal,
+                wal_error_override=sidecar_err,
+                candidate_wal_paths=candidate_wals,
+                alias_db_paths=alias_dbs,
+            )
+            if meta.get("alias_inode_diverged") is True and regroup_idx < 2:
+                needs_regroup = True
+                break
+            if meta["tables"]:
+                raw_resolved.append((db_path, meta["tables"]))
+        if not needs_regroup:
+            resolved.extend(raw_resolved)
+            break
     return resolved
 
 
@@ -2721,7 +2898,11 @@ def evaluate_samples(
             raw_pe = status_doc.get("process_epoch")
             if raw_pe not in (None, ""):
                 pe_str = _strict_nonempty_str(raw_pe)
-                if pe_str is not None:
+                if (
+                    pe_str is not None
+                    and pe_str not in {"True", "False", "None"}
+                    and _EPOCH_FORGED_KEY_RE.search(pe_str) is None
+                ):
                     strong_epoch_parts.append(f"process_epoch={pe_str}")
                 else:
                     poll_identity_invalid = True
@@ -2756,7 +2937,7 @@ def evaluate_samples(
             raw_bid = status_doc.get("boot_id")
             if raw_bid not in (None, ""):
                 bid_str = _strict_nonempty_str(raw_bid)
-                if bid_str is not None:
+                if bid_str is not None and _EPOCH_FORGED_KEY_RE.search(bid_str) is None:
                     host_boot_parts.append(f"boot_id={bid_str}")
                 else:
                     poll_identity_invalid = True
@@ -4055,6 +4236,9 @@ def evaluate_samples(
                         "lifecycle_id": spos_lifecycle_id,
                         "broker_order_id": spos_broker_oid,
                         "exit_order_id": spos_exit_oid,
+                        "observed_exit_order_ids": (
+                            [(spos_exit_oid, sampled_at_str, dt_now)] if spos_exit_oid else []
+                        ),
                         "first_triggered_sample_index": idx,
                         "first_triggered_utc": sampled_at_str,
                         "first_triggered_dt": dt_now,
@@ -4073,12 +4257,13 @@ def evaluate_samples(
                         c7_triggered_positions_observed[trig_event_key][
                             "exit_in_flight_observed"
                         ] = True
-                    if spos_exit_oid and not c7_triggered_positions_observed[trig_event_key].get(
-                        "exit_order_id"
-                    ):
-                        c7_triggered_positions_observed[trig_event_key]["exit_order_id"] = (
-                            spos_exit_oid
-                        )
+                    if spos_exit_oid:
+                        trig_rec = c7_triggered_positions_observed[trig_event_key]
+                        if not trig_rec.get("exit_order_id"):
+                            trig_rec["exit_order_id"] = spos_exit_oid
+                        obs_oids = trig_rec.setdefault("observed_exit_order_ids", [])
+                        if not any(item[0] == spos_exit_oid for item in obs_oids):
+                            obs_oids.append((spos_exit_oid, sampled_at_str, dt_now))
                 if row_exit_in_flight and trig_event_key in c7_triggered_since:
                     trig_t, trig_utc = c7_triggered_since.pop(trig_event_key)
                     c7_trigger_to_accepted.append(
@@ -5125,6 +5310,9 @@ def evaluate_samples(
                                     spos.get("broker_order_id")
                                 ),
                                 "exit_order_id": sp_exit_oid,
+                                "observed_exit_order_ids": (
+                                    [(sp_exit_oid, sampled_at_str, dt_now)] if sp_exit_oid else []
+                                ),
                                 "first_triggered_sample_index": idx,
                                 "first_triggered_utc": sampled_at_str,
                                 "first_triggered_dt": dt_now,
@@ -5136,16 +5324,13 @@ def evaluate_samples(
                                 "exit_in_flight_observed": False,
                             }
                             c7_pos_prev_triggered_state[sp_key] = (sp_gen_id, True, sp_trig_key)
-                        elif (
-                            sp_exit_oid
-                            and active_trig_key is not None
-                            and not c7_triggered_positions_observed[active_trig_key].get(
-                                "exit_order_id"
-                            )
-                        ):
-                            c7_triggered_positions_observed[active_trig_key]["exit_order_id"] = (
-                                sp_exit_oid
-                            )
+                        elif sp_exit_oid and active_trig_key is not None:
+                            trig_rec = c7_triggered_positions_observed[active_trig_key]
+                            if not trig_rec.get("exit_order_id"):
+                                trig_rec["exit_order_id"] = sp_exit_oid
+                            obs_oids = trig_rec.setdefault("observed_exit_order_ids", [])
+                            if not any(item[0] == sp_exit_oid for item in obs_oids):
+                                obs_oids.append((sp_exit_oid, sampled_at_str, dt_now))
 
                     # P1 #16 / F16: Require two valid integer counters AND an explicit string
                     # guard generation (reject bool/int like client_order_id=True) AND bind
@@ -5505,21 +5690,16 @@ def evaluate_samples(
     def _pre_handover_matches_position(pos_key: str, rec: Mapping[str, Any]) -> bool:
         target_acct = str(rec.get("account") or "").strip()
         target_sym = str(rec.get("symbol") or "").strip().upper()
-        for key_candidate in (pos_key, target_sym):
-            pre_entry = pre_handover_records.get(key_candidate)
-            if not isinstance(pre_entry, Mapping) or pre_entry.get("verified") is not True:
-                continue
-            pre_acct = str(pre_entry.get("account") or "").strip()
-            pre_sym = str(pre_entry.get("symbol") or "").strip().upper()
-            if pre_sym and pre_sym != target_sym:
-                continue
-            if target_acct and pre_acct and pre_acct != target_acct:
-                continue
-            if target_acct and not pre_acct and key_candidate != pos_key:
-                # Require explicit account binding when position carries an account.
-                continue
-            return True
-        return False
+        expected_date = handover_ny_date_iso
+        if expected_date is None and len(expected_handover_dates) == 1:
+            expected_date = next(iter(expected_handover_dates))
+        return _evaluate_position_pre_handover_records(
+            pre_handover_records,
+            pos_key=pos_key,
+            target_acct=target_acct,
+            target_sym=target_sym,
+            expected_ny_date=expected_date,
+        )
 
     all_held_pre_verified = bool(c1_symbols) and all(
         _pre_handover_matches_position(pos_key, rec) for pos_key, rec in c1_symbols.items()
@@ -5951,6 +6131,7 @@ def evaluate_samples(
     ]
     c7_rejected_earlier_lifecycle_wires: list[dict[str, Any]] = []
     c7_unmatched_triggered_exits: list[dict[str, Any]] = []
+    c7_subsequent_exit_order_transitions: list[dict[str, Any]] = []
     consumed_status_wire_indices: set[int] = set()
     reconciled_ledger_indices: set[int] = set()
     for trig_key, trig_info in sorted(c7_triggered_positions_observed.items()):
@@ -5961,6 +6142,10 @@ def evaluate_samples(
         trig_ids = _extract_lifecycle_ids(trig_info)
         trig_exit_oid = _strict_nonempty_str(trig_info.get("exit_order_id"))
         trig_cid = _strict_nonempty_str(trig_info.get("client_order_id"))
+        obs_exit_entries: list[tuple[str, str | None, datetime | None]] = list(
+            trig_info.get("observed_exit_order_ids") or []
+        )
+        matched_initial_exit_oids: set[str] = {trig_exit_oid} if trig_exit_oid else set()
 
         # Check 1-to-1 reconciliation with an already-evaluated ledger trigger of the SAME event.
         reconciled_same_event = False
@@ -6000,71 +6185,158 @@ def evaluate_samples(
                     continue
                 reconciled_ledger_indices.add(l_idx)
                 reconciled_same_event = True
+                matched_initial_exit_oids.update(lmeta.get("matched_wire_exit_oids") or set())
                 break
-        if reconciled_same_event:
-            continue
 
-        (
-            _matched_idx,
-            matched_wire,
-            matched_state,
-            _matched_lat,
-            match_reason,
-            rejected_cands,
-            discarded_wires,
-        ) = _match_wire_order_for_trigger(
-            account=t_acct,
-            symbol=t_sym,
-            trigger_ids=trig_ids,
-            trigger_dt=t_first_dt if isinstance(t_first_dt, datetime) else None,
-            last_pre_trigger_dt=t_pre_dt if isinstance(t_pre_dt, datetime) else None,
-            exact_trigger=False,
-            interval_sec=float(interval_sec),
-            window_start_utc=window_start_dt,
-            window_end_utc=window_end_dt,
-            wire_orders=wire_exit_orders_observed,
-            consumed_wire_indices=consumed_status_wire_indices,
-            trigger_exit_order_id=trig_exit_oid,
-            consumed_order_keys=shared_c7_consumed_order_keys,
-        )
-        for d_item in discarded_wires:
-            c7_rejected_earlier_lifecycle_wires.append({"position_key": trig_key, **d_item})
-        if matched_state == "rejected" and rejected_cands:
-            c7_rejected_wire_exits.append(
+        if not reconciled_same_event:
+            (
+                _matched_idx,
+                matched_wire,
+                matched_state,
+                _matched_lat,
+                match_reason,
+                rejected_cands,
+                discarded_wires,
+            ) = _match_wire_order_for_trigger(
+                account=t_acct,
+                symbol=t_sym,
+                trigger_ids=trig_ids,
+                trigger_dt=t_first_dt if isinstance(t_first_dt, datetime) else None,
+                last_pre_trigger_dt=t_pre_dt if isinstance(t_pre_dt, datetime) else None,
+                exact_trigger=False,
+                interval_sec=float(interval_sec),
+                window_start_utc=window_start_dt,
+                window_end_utc=window_end_dt,
+                wire_orders=wire_exit_orders_observed,
+                consumed_wire_indices=consumed_status_wire_indices,
+                trigger_exit_order_id=trig_exit_oid,
+                consumed_order_keys=shared_c7_consumed_order_keys,
+            )
+            for d_item in discarded_wires:
+                c7_rejected_earlier_lifecycle_wires.append({"position_key": trig_key, **d_item})
+            if matched_state == "rejected" and rejected_cands:
+                c7_rejected_wire_exits.append(
+                    {
+                        "source": "status_trigger_vs_wire_order",
+                        "position_key": trig_key,
+                        "account": trig_info.get("account"),
+                        "symbol": t_sym,
+                        "generation_id": trig_info.get("generation_id"),
+                        "triggered_at_utc": trig_info.get("first_triggered_utc"),
+                        "exit_lifecycle_state": "rejected",
+                        "rejected_same_account_orders": rejected_cands,
+                        "trigger_to_accepted_secs": None,
+                    }
+                )
+            elif matched_wire is None or matched_state not in {
+                "broker_accepted",
+                "venue_executable",
+                "filled",
+            }:
+                c7_unmatched_triggered_exits.append(
+                    {
+                        "position_key": trig_key,
+                        "account": trig_info.get("account"),
+                        "symbol": t_sym,
+                        "generation_id": trig_info.get("generation_id"),
+                        "event_sequence": trig_info.get("event_sequence"),
+                        "client_order_id": trig_info.get("client_order_id"),
+                        "lifecycle_id": trig_info.get("lifecycle_id"),
+                        "first_triggered_utc": trig_info.get("first_triggered_utc"),
+                        "exit_in_flight_observed": trig_info.get("exit_in_flight_observed"),
+                        "exit_lifecycle_state": matched_state,
+                        "reason": match_reason or "MISSING_EXIT_EVIDENCE",
+                    }
+                )
+            elif matched_wire is not None:
+                for ef in ("exit_order_id", "broker_order_id"):
+                    ev_oid = _strict_nonempty_str(matched_wire.get(ef))
+                    if ev_oid:
+                        matched_initial_exit_oids.add(ev_oid)
+
+        # R5 P2-2: Check EVERY distinct later explicit exit_order_id observed on subsequent polls
+        # within this continuously triggered guard and require a separate wire or mark unexplained.
+        for sub_oid, sub_utc, sub_dt in obs_exit_entries:
+            if sub_oid in matched_initial_exit_oids:
+                continue
+            sub_trig_ids = set(trig_ids) | {sub_oid}
+            (
+                _sub_idx,
+                sub_wire,
+                sub_state,
+                _sub_lat,
+                sub_reason,
+                sub_rejected,
+                sub_discarded,
+            ) = _match_wire_order_for_trigger(
+                account=t_acct,
+                symbol=t_sym,
+                trigger_ids=sub_trig_ids,
+                trigger_dt=sub_dt if isinstance(sub_dt, datetime) else None,
+                last_pre_trigger_dt=(t_first_dt if isinstance(t_first_dt, datetime) else t_pre_dt),
+                exact_trigger=False,
+                interval_sec=float(interval_sec),
+                window_start_utc=window_start_dt,
+                window_end_utc=window_end_dt,
+                wire_orders=wire_exit_orders_observed,
+                consumed_wire_indices=consumed_status_wire_indices,
+                trigger_exit_order_id=sub_oid,
+                consumed_order_keys=shared_c7_consumed_order_keys,
+            )
+            for d_item in sub_discarded:
+                c7_rejected_earlier_lifecycle_wires.append({"position_key": trig_key, **d_item})
+            explained = bool(
+                sub_wire is not None
+                and sub_state in {"broker_accepted", "venue_executable", "filled"}
+            )
+            c7_subsequent_exit_order_transitions.append(
                 {
-                    "source": "status_trigger_vs_wire_order",
                     "position_key": trig_key,
                     "account": trig_info.get("account"),
                     "symbol": t_sym,
                     "generation_id": trig_info.get("generation_id"),
-                    "triggered_at_utc": trig_info.get("first_triggered_utc"),
-                    "exit_lifecycle_state": "rejected",
-                    "rejected_same_account_orders": rejected_cands,
-                    "trigger_to_accepted_secs": None,
+                    "initial_exit_order_id": trig_exit_oid,
+                    "subsequent_exit_order_id": sub_oid,
+                    "first_observed_utc": sub_utc,
+                    "explained_by_wire": explained,
+                    "exit_lifecycle_state": sub_state,
+                    "reason": sub_reason
+                    if explained
+                    else (sub_reason or "SUBSEQUENT_EXIT_ORDER_ID_UNEXPLAINED"),
                 }
             )
-            continue
-
-        if matched_wire is None or matched_state not in {
-            "broker_accepted",
-            "venue_executable",
-            "filled",
-        }:
-            c7_unmatched_triggered_exits.append(
-                {
-                    "position_key": trig_key,
-                    "account": trig_info.get("account"),
-                    "symbol": t_sym,
-                    "generation_id": trig_info.get("generation_id"),
-                    "event_sequence": trig_info.get("event_sequence"),
-                    "client_order_id": trig_info.get("client_order_id"),
-                    "lifecycle_id": trig_info.get("lifecycle_id"),
-                    "first_triggered_utc": trig_info.get("first_triggered_utc"),
-                    "exit_in_flight_observed": trig_info.get("exit_in_flight_observed"),
-                    "exit_lifecycle_state": matched_state,
-                    "reason": match_reason or "MISSING_EXIT_EVIDENCE",
-                }
-            )
+            if sub_state == "rejected" and sub_rejected:
+                c7_rejected_wire_exits.append(
+                    {
+                        "source": "status_subsequent_exit_id_vs_wire_order",
+                        "position_key": trig_key,
+                        "account": trig_info.get("account"),
+                        "symbol": t_sym,
+                        "generation_id": trig_info.get("generation_id"),
+                        "triggered_at_utc": sub_utc,
+                        "exit_order_id": sub_oid,
+                        "exit_lifecycle_state": "rejected",
+                        "rejected_same_account_orders": sub_rejected,
+                        "trigger_to_accepted_secs": None,
+                    }
+                )
+            elif not explained:
+                c7_unmatched_triggered_exits.append(
+                    {
+                        "position_key": trig_key,
+                        "account": trig_info.get("account"),
+                        "symbol": t_sym,
+                        "generation_id": trig_info.get("generation_id"),
+                        "event_sequence": trig_info.get("event_sequence"),
+                        "client_order_id": trig_info.get("client_order_id"),
+                        "lifecycle_id": trig_info.get("lifecycle_id"),
+                        "exit_order_id": sub_oid,
+                        "first_triggered_utc": sub_utc or trig_info.get("first_triggered_utc"),
+                        "exit_in_flight_observed": trig_info.get("exit_in_flight_observed"),
+                        "exit_lifecycle_state": sub_state,
+                        "reason": "SUBSEQUENT_EXIT_ORDER_ID_UNEXPLAINED",
+                    }
+                )
     for ev in duckdb_trigger_events:
         if ev.get("exit_lifecycle_state") in {"unknown", "waiting_rate_slot", "requested"}:
             c7_unmatched_triggered_exits.append(
@@ -6295,6 +6567,7 @@ def evaluate_samples(
                 "rejected_wire_exits": c7_rejected_wire_exits,
                 "rejected_earlier_lifecycle_wires": c7_rejected_earlier_lifecycle_wires,
                 "unmatched_triggered_exits": c7_unmatched_triggered_exits,
+                "subsequent_exit_order_ids_observed": c7_subsequent_exit_order_transitions,
                 "wire_exit_orders_observed": wire_exit_orders_observed,
                 "duckdb_snapshot_caveats": duckdb_snapshot_caveats,
                 "account_exit_counters": c7_last_account_counters,
@@ -6714,48 +6987,8 @@ def verify_protection_observation_receipt(
     win_end_dt = _parse_iso_utc(receipt.get("window_end_utc"))
     win_dur_val = _parse_nonneg_float(receipt.get("window_duration_secs"))
 
-    def _c1_pre_record_valid(
-        pre_entry: Any,
-        *,
-        target_acct: str,
-        target_sym: str,
-        key_candidate: str,
-        pos_key: str,
-        expected_ny_date: str | None,
-    ) -> bool:
-        if not isinstance(pre_entry, Mapping):
-            return False
-        if (
-            pre_entry.get("verified") is not True
-            or pre_entry.get("tradable") is not True
-            or pre_entry.get("overnight_tradable") is not True
-            or pre_entry.get("overnight_halted") is not False
-            or pre_entry.get("in_1945_2000_et") is not True
-            or pre_entry.get("date_matches_handover") is not True
-        ):
-            return False
-        read_ts = _parse_iso_utc(pre_entry.get("read_at_utc"))
-        if read_ts is None:
-            return False
-        read_ny_dt = read_ts.astimezone(_NY_TZ)
-        hm_secs = read_ny_dt.hour * 3600 + read_ny_dt.minute * 60 + read_ny_dt.second
-        if not ((19 * 3600 + 45 * 60) <= hm_secs < (20 * 3600)):
-            return False
-        read_ny_date = read_ny_dt.date().isoformat()
-        if pre_entry.get("read_at_ny_date") != read_ny_date:
-            return False
-        if expected_ny_date is not None and read_ny_date != expected_ny_date:
-            return False
-        pre_acct = str(pre_entry.get("account") or "").strip()
-        pre_sym = str(pre_entry.get("symbol") or "").strip().upper()
-        if pre_sym and pre_sym != target_sym:
-            return False
-        if target_acct and pre_acct and pre_acct != target_acct:
-            return False
-        return not (target_acct and not pre_acct and key_candidate != pos_key)
-
     def _c6_epoch_tokens_valid(strong_tok: str, obs_tok: str) -> bool:
-        strong_parts = strong_tok.split("|")
+        strong_parts = _EPOCH_KEY_SPLIT_RE.split(strong_tok)
         if not strong_parts:
             return False
         strong_map: dict[str, str] = {}
@@ -6780,7 +7013,7 @@ def verify_protection_observation_receipt(
             if sa_dt > (win_start_dt + max_allowed) or sa_dt > (win_end_dt + max_allowed):
                 return False
 
-        obs_parts = obs_tok.split("|")
+        obs_parts = _EPOCH_KEY_SPLIT_RE.split(obs_tok)
         if not obs_parts:
             return False
         obs_map: dict[str, str] = {}
@@ -6849,38 +7082,24 @@ def verify_protection_observation_receipt(
                         for srec in c1_syms.values()
                     )
                 )
-                # P1-3: Bind every held account/symbol to its pre_handover_1945_2000_records entry
-                # and verify 19:45-20:00 ET time/date, tradability, not halted, and verified.
+                # P1-3 / R5 P1-2: Bind ALL applicable pre_handover_1945_2000_records entries to
+                # every held account/symbol, resolve by timestamp, and reject contradictions/halts.
                 c1_pre_records_bound = False
                 if (
                     c1_syms_valid
                     and isinstance(c1_syms, Mapping)
                     and isinstance(c1_pre_records, Mapping)
                 ):
-                    c1_pre_records_bound = True
-                    for pos_key, srec in c1_syms.items():
-                        target_acct = str(srec.get("account") or "").strip()
-                        target_sym = str(srec.get("symbol") or "").strip().upper()
-                        matched_valid = False
-                        for key_cand in (str(pos_key), target_sym):
-                            if key_cand not in c1_pre_records:
-                                continue
-                            pre_entry = c1_pre_records[key_cand]
-                            if not _c1_pre_record_valid(
-                                pre_entry,
-                                target_acct=target_acct,
-                                target_sym=target_sym,
-                                key_candidate=key_cand,
-                                pos_key=str(pos_key),
-                                expected_ny_date=c1_handover_date,
-                            ):
-                                matched_valid = False
-                                break
-                            matched_valid = True
-                            break
-                        if not matched_valid:
-                            c1_pre_records_bound = False
-                            break
+                    c1_pre_records_bound = all(
+                        _evaluate_position_pre_handover_records(
+                            c1_pre_records,
+                            pos_key=str(pos_key),
+                            target_acct=str(srec.get("account") or "").strip(),
+                            target_sym=str(srec.get("symbol") or "").strip().upper(),
+                            expected_ny_date=c1_handover_date,
+                        )
+                        for pos_key, srec in c1_syms.items()
+                    )
                 c1_pre_ok = (
                     details.get("pre_handover_1945_2000_status")
                     == "VERIFIED_SEPARATE_PRE_HANDOVER_READ"
@@ -7069,6 +7288,15 @@ def verify_protection_observation_receipt(
                     if not isinstance(v7, list) or len(v7) > 0:
                         _reject("GATE_C7_DETAILS_CONTRADICTORY")
                         break
+                sub_exits = details.get("subsequent_exit_order_ids_observed")
+                if sub_exits is not None and (
+                    not isinstance(sub_exits, list)
+                    or any(
+                        not isinstance(item, Mapping) or item.get("explained_by_wire") is not True
+                        for item in sub_exits
+                    )
+                ):
+                    _reject("GATE_C7_DETAILS_CONTRADICTORY")
             elif cid in {"C8", "R13"}:
                 viols = details.get("violations")
                 if not isinstance(viols, list) or len(viols) > 0:

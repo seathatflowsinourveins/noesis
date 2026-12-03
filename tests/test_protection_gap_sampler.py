@@ -5325,3 +5325,402 @@ def test_codex_r4_p2_c8_rejects_preceding_0200_et_overnight_repeg_on_same_ny_dat
     receipt, _ = evaluate_samples(samples, interval_sec=5.0)
     assert receipt["checks"]["C8"]["details"]["cross_session_repeg_observed"] is False
     assert receipt["checks"]["C8"]["details"]["cross_session_repeg_events"] == []
+
+
+# =============================================================================
+# SENTINEL-REVIEW Opposite-Family Codex R5 Regression Suite (P1-1..P1-3 & P2-1..P2-2)
+# =============================================================================
+
+
+def test_codex_r5_p1_1_detached_wal_appearing_beside_symlink_mid_copy_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    real_dir = tmp_path / "real_store"
+    alias_dir = tmp_path / "alias_store"
+    alt_dir = tmp_path / "alt_store"
+    real_dir.mkdir()
+    alias_dir.mkdir()
+    alt_dir.mkdir()
+
+    # 1. Checkpointed physical ledger holding 1 unmatched TRIGGERED stop (no WAL).
+    trig_ts = (_BASE_TS + timedelta(seconds=12)).isoformat()
+    real_db = real_dir / "lane.duckdb"
+    conn_real = duckdb.connect(str(real_db))
+    try:
+        conn_real.execute(
+            "CREATE TABLE paper_entry_decisions ("
+            "client_order_id VARCHAR PRIMARY KEY, symbol VARCHAR, side VARCHAR, "
+            "origin VARCHAR, entry_authority VARCHAR, adopted_external BOOLEAN, "
+            "closed_at TIMESTAMPTZ, decided_at TIMESTAMPTZ DEFAULT current_timestamp)"
+        )
+        conn_real.execute(
+            "CREATE TABLE paper_supervised_stops ("
+            "ts_utc VARCHAR, account VARCHAR, symbol VARCHAR, session VARCHAR, "
+            "status VARCHAR, broker_order_id VARCHAR)"
+        )
+        conn_real.execute(
+            "CREATE TABLE paper_wire_orders ("
+            "ts_utc VARCHAR, account VARCHAR, broker_order_id VARCHAR, symbol VARCHAR, "
+            "order_type VARCHAR, status VARCHAR, client_order_id VARCHAR)"
+        )
+        conn_real.execute(
+            "INSERT INTO paper_supervised_stops VALUES (?, ?, ?, ?, ?, ?)",
+            [trig_ts, "ALPACA_LIVE1", "NVDA", "OVERNIGHT", "TRIGGERED", "stop-phys-1"],
+        )
+        conn_real.execute("CHECKPOINT")
+    finally:
+        conn_real.close()
+    assert not Path(f"{real_db}.wal").exists()
+
+    # 2. Separate copy with a valid WAL deleting that stop row (never checkpointed!).
+    alt_db = alt_dir / "lane.duckdb"
+    shutil.copy2(real_db, alt_db)
+    conn_alt = duckdb.connect(str(alt_db), config={"wal_autocheckpoint": "1GB"})
+    try:
+        conn_alt.execute("DELETE FROM paper_supervised_stops")
+        alt_wal_bytes = Path(f"{alt_db}.wal").read_bytes()
+        assert len(alt_wal_bytes) > 0
+    finally:
+        conn_alt.close()
+
+    # 3. Symlink in alias_dir pointing to real_db; inject rogue detached WAL at alias_dir/link.wal
+    # right on the first read_bytes() of real_db!
+    db_link = alias_dir / "lane_link.duckdb"
+    db_link.symlink_to(real_db)
+    detached_wal = Path(f"{db_link}.wal")
+    assert not detached_wal.exists()
+
+    injected = [False]
+    orig_read_bytes = Path.read_bytes
+
+    def _inject_detached_wal(self: Path) -> bytes:
+        if not injected[0] and self.resolve() == real_db.resolve():
+            injected[0] = True
+            detached_wal.write_bytes(alt_wal_bytes)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _inject_detached_wal)
+
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(samples, interval_sec=5.0, decisions_db_paths=(db_link,))
+    assert injected[0] is True
+    assert receipt["checks"]["C7"]["status"] == "UNVERIFIED"
+    assert any("AMBIGUOUS_DUCKDB_WAL_SIDECAR" in c for c in receipt["duckdb_snapshot_caveats"])
+    assert receipt["certification_verdict"] != "PASS"
+
+
+def test_codex_r5_p1_2_c1_binds_all_applicable_eligibility_records_and_rejects_contradictions() -> (
+    None
+):
+    import copy
+
+    scanner = {"NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}}
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    as_of = "2026-12-03T01:05:00+00:00"
+
+    # 1. Account-qualified 19:50 eligible + symbol-only key naming same account halted at 19:58
+    pre_later_halt = {
+        "ALPACA_LIVE1:NVDA": {
+            "account": "ALPACA_LIVE1",
+            "symbol": "NVDA",
+            "read_at_utc": "2026-12-03T00:50:00+00:00",  # 19:50 ET
+            "tradable": True,
+            "overnight_tradable": True,
+            "overnight_halted": False,
+        },
+        "NVDA": {
+            "account": "ALPACA_LIVE1",
+            "symbol": "NVDA",
+            "read_at_utc": "2026-12-03T00:58:00+00:00",  # 19:58 ET — later halt!
+            "tradable": True,
+            "overnight_tradable": True,
+            "overnight_halted": True,
+        },
+    }
+    r_halt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_later_halt,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    assert r_halt["checks"]["C1"]["status"] == "UNVERIFIED"
+    assert r_halt["certification_verdict"] != "PASS"
+
+    # 2. Same-timestamp (19:50 ET) opposite eligibility reads -> REJECTED!
+    pre_tie = copy.deepcopy(pre_later_halt)
+    pre_tie["NVDA"]["read_at_utc"] = "2026-12-03T00:50:00+00:00"
+    r_tie, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_tie,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    assert r_tie["checks"]["C1"]["status"] == "UNVERIFIED"
+    assert r_tie["certification_verdict"] != "PASS"
+
+    # 3. Stage consumer ALSO rejects a digest-matched receipt carrying the later/tie halted record!
+    base = _build_certified_positive_receipt()
+    tampered = copy.deepcopy(base)
+    tampered["checks"]["C1"]["details"]["pre_handover_1945_2000_records"]["NVDA"] = {
+        "account": "ALPACA_LIVE1",
+        "symbol": "NVDA",
+        "read_at_utc": "2026-12-03T00:58:00+00:00",
+        "read_at_ny_date": "2026-12-02",
+        "in_1945_2000_et": True,
+        "date_matches_handover": True,
+        "tradable": True,
+        "overnight_tradable": True,
+        "overnight_halted": True,
+        "verified": False,
+    }
+    tampered["receipt_sha256"] = canonical_receipt_sha256(tampered)
+    res_stage = verify_protection_observation_receipt(tampered, as_of_utc=as_of)
+    assert res_stage["accepted"] is False
+    assert "GATE_C1_HANDOVER_DETAILS_CONTRADICTORY" in res_stage["reasons"]
+
+    # 4. Positive control: two eligible records (19:50 & 19:58 ET) -> PASS in producer & stage!
+    pre_both_ok = copy.deepcopy(pre_later_halt)
+    pre_both_ok["NVDA"]["overnight_halted"] = False
+    r_ok, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_both_ok,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    assert r_ok["checks"]["C1"]["status"] == "PASS"
+    assert r_ok["certification_verdict"] == "PASS"
+    cert_ok = dict(r_ok)
+    cert_ok["stage_manifest_protection_gate_passed"] = True
+    cert_ok["receipt_sha256"] = canonical_receipt_sha256(cert_ok)
+    assert verify_protection_observation_receipt(cert_ok, as_of_utc=as_of)["accepted"] is True
+
+
+def test_codex_r5_p1_3_atomic_replacement_of_second_alias_mid_copy_regroups_and_captures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    writer_db = tmp_path / "writer.duckdb"
+    hard_link = tmp_path / "hardlink.duckdb"
+    replacement_db = tmp_path / "replacement.duckdb"
+    trig_ts = (_BASE_TS + timedelta(seconds=12)).isoformat()
+
+    # 1. Clean checkpointed initial DB shared by hard_link and writer_db (zero WALs).
+    _create_decisions_duckdb(writer_db, [], supervised_stops=[], wire_orders=[])
+    os.link(writer_db, hard_link)
+
+    # 2. Separate checkpointed DB holding 1 unmatched TRIGGERED stop (zero WALs).
+    _create_decisions_duckdb(
+        replacement_db,
+        [],
+        supervised_stops=[
+            (trig_ts, "ALPACA_LIVE1", "NVDA", "OVERNIGHT", "TRIGGERED", "stop-replaced-9")
+        ],
+        wire_orders=[],
+    )
+
+    # 3. Atomically replace writer_db with replacement_db right on the first read_bytes()!
+    swapped = [False]
+    orig_read_bytes = Path.read_bytes
+
+    def _swap_writer(self: Path) -> bytes:
+        if not swapped[0] and self.resolve() == hard_link.resolve():
+            swapped[0] = True
+            os.replace(replacement_db, writer_db)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _swap_writer)
+
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        decisions_db_paths=(hard_link, writer_db),
+    )
+    assert swapped[0] is True
+    assert len(receipt["origin_sources"]["duckdb"]) == 2
+    assert receipt["checks"]["C7"]["status"] == "UNVERIFIED"
+    assert len(receipt["checks"]["C7"]["details"]["unmatched_triggered_exits"]) == 1
+    assert receipt["certification_verdict"] != "PASS"
+
+
+def test_codex_r5_p2_1_process_epoch_with_vertical_bar_accepted_by_producer_and_stage() -> None:
+    scanner = {"NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}}
+    pre_elig = {
+        "ALPACA_LIVE1:NVDA": {
+            "account": "ALPACA_LIVE1",
+            "symbol": "NVDA",
+            "read_at_utc": "2026-12-03T00:50:00+00:00",
+            "tradable": True,
+            "overnight_tradable": True,
+            "overnight_halted": False,
+        }
+    }
+    as_of = "2026-12-03T01:05:00+00:00"
+
+    # 1. Opaque process_epoch containing '|' MUST pass BOTH producer and stage consumer!
+    samples_bar = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="nodeA|worker17"
+    )
+    receipt, _ = evaluate_samples(
+        samples_bar,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    assert receipt["checks"]["C6"]["status"] == "PASS"
+    assert receipt["certification_verdict"] == "PASS"
+    certified = dict(receipt)
+    certified["stage_manifest_protection_gate_passed"] = True
+    certified["receipt_sha256"] = canonical_receipt_sha256(certified)
+    res = verify_protection_observation_receipt(certified, as_of_utc=as_of)
+    assert res["accepted"] is True, res
+
+    # 2. Forged key-prefix injection inside process_epoch MUST be rejected by producer!
+    samples_forged = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="nodeA|started_at_utc=2030-01-01T00:00:00Z"
+    )
+    r_forged, _ = evaluate_samples(samples_forged, interval_sec=5.0)
+    assert r_forged["checks"]["C6"]["status"] == "UNVERIFIED"
+    assert r_forged["checks"]["C6"]["details"]["process_continuity"] == "invalid_process_identity"
+
+
+def test_codex_r5_p2_2_c7_tracks_subsequent_explicit_exit_order_ids_within_triggered_guard(
+    tmp_path: Path,
+) -> None:
+    scanner = {"NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}}
+    pre_elig = {
+        "ALPACA_LIVE1:NVDA": {
+            "account": "ALPACA_LIVE1",
+            "symbol": "NVDA",
+            "read_at_utc": "2026-12-03T00:50:00+00:00",
+            "tradable": True,
+            "overnight_tradable": True,
+            "overnight_halted": False,
+        }
+    }
+    # 1. Initial real-exit wire matches +10s trigger, then +15s/+20s polls name different-exit
+    # with NO replacement wire -> preserved and flagged UNVERIFIED!
+    db_one_wire = _create_decisions_duckdb(
+        tmp_path / "r5_p2_2_one_wire.duckdb",
+        [],
+        supervised_stops=[
+            (
+                (_BASE_TS + timedelta(seconds=9)).isoformat(),
+                "ALPACA_LIVE1",
+                "NVDA",
+                "AFTER_HOURS",
+                "TRIGGERED",
+                "noesis-scanner-nvda-001",
+            )
+        ],
+        wire_orders=[
+            (
+                (_BASE_TS + timedelta(seconds=11)).isoformat(),
+                "ALPACA_LIVE1",
+                "real-exit",
+                "NVDA",
+                "STOP_LIMIT_SUPERVISED_EXIT_R0",
+                "ACCEPTED",
+                "noesis-scanner-nvda-001",
+            )
+        ],
+    )
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    for idx, s in enumerate(samples):
+        s["status"]["active_positions"][0]["exit_triggered"] = idx >= 2
+        if idx == 2:
+            s["status"]["active_positions"][0]["exit_order_id"] = "real-exit"
+        elif idx >= 3:
+            s["status"]["active_positions"][0]["exit_order_id"] = "different-exit"
+
+    r_unexp, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+        decisions_db_paths=(db_one_wire,),
+    )
+    c7_unexp = r_unexp["checks"]["C7"]
+    assert c7_unexp["status"] == "UNVERIFIED"
+    assert len(c7_unexp["details"]["subsequent_exit_order_ids_observed"]) == 1
+    assert (
+        c7_unexp["details"]["subsequent_exit_order_ids_observed"][0]["explained_by_wire"] is False
+    )
+    assert (
+        c7_unexp["details"]["subsequent_exit_order_ids_observed"][0]["subsequent_exit_order_id"]
+        == "different-exit"
+    )
+    assert len(c7_unexp["details"]["unmatched_triggered_exits"]) == 1
+    assert r_unexp["certification_verdict"] != "PASS"
+
+    # 2. Positive control: a separate accepted replacement wire for different-exit at +16s -> PASS!
+    db_two_wires = _create_decisions_duckdb(
+        tmp_path / "r5_p2_2_two_wires.duckdb",
+        [],
+        supervised_stops=[
+            (
+                (_BASE_TS + timedelta(seconds=9)).isoformat(),
+                "ALPACA_LIVE1",
+                "NVDA",
+                "AFTER_HOURS",
+                "TRIGGERED",
+                "noesis-scanner-nvda-001",
+            )
+        ],
+        wire_orders=[
+            (
+                (_BASE_TS + timedelta(seconds=11)).isoformat(),
+                "ALPACA_LIVE1",
+                "real-exit",
+                "NVDA",
+                "STOP_LIMIT_SUPERVISED_EXIT_R0",
+                "ACCEPTED",
+                "noesis-scanner-nvda-001",
+            ),
+            (
+                (_BASE_TS + timedelta(seconds=16)).isoformat(),
+                "ALPACA_LIVE1",
+                "different-exit",
+                "NVDA",
+                "STOP_LIMIT_SUPERVISED_EXIT_R1",
+                "ACCEPTED",
+                "noesis-scanner-nvda-001",
+            ),
+        ],
+    )
+    r_ok, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+        decisions_db_paths=(db_two_wires,),
+    )
+    c7_ok = r_ok["checks"]["C7"]
+    assert c7_ok["status"] == "PASS"
+    assert len(c7_ok["details"]["subsequent_exit_order_ids_observed"]) == 1
+    assert c7_ok["details"]["subsequent_exit_order_ids_observed"][0]["explained_by_wire"] is True
+    assert c7_ok["details"]["unmatched_triggered_exits"] == []
+    assert r_ok["certification_verdict"] == "PASS"
