@@ -6,8 +6,11 @@ check that the enrichment lines up with what the exporter emits.
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -18,6 +21,7 @@ import polars as pl
 import pytest
 from scripts import build_persymbol_mtf_playback_manifest as exporter
 from scripts import enrich_table2_playback_events as script
+from tests.test_decision_quality_and_24x5_presets import damage_pages
 
 from tier0_sota import decision_quality_calibration as dq
 from tier0_sota import discovery as disc
@@ -591,27 +595,38 @@ def test_enrichment_of_a_real_exporter_run_reads_nothing_after_fit(tmp_path: Pat
     frame.write_parquet(added)
     from scripts.build_decision_quality_and_24x5_preset_manifest import (
         read_joined,
-        same_bar_booking,
         sensitivity_evidence,
     )
 
-    assert same_bar_booking(added) == "ADVERSE_FIRST" and same_bar_booking(None) == "ADVERSE_FIRST"
+    assert read_joined(out, added).same_bar_booking == "ADVERSE_FIRST"
+    assert read_joined(out).same_bar_booking == "ADVERSE_FIRST"
     other = tmp_path / "sensitivity.parquet"
     opposite.write_parquet(other)
-    assert same_bar_booking(other) == "FAVORABLE_FIRST"
-    pl.concat([frame, opposite]).write_parquet(tmp_path / "mixed.parquet")
+    flipped = read_joined(out, other)
+    assert flipped.same_bar_booking == "FAVORABLE_FIRST"
+    # A file whose rows name both bookings is refused.
+    every_other = pl.int_range(pl.len()) % 2 == 0
+    frame.with_columns(
+        pl.when(every_other & pl.col("same_bar_booking").is_not_null())
+        .then(pl.lit("FAVORABLE_FIRST"))
+        .otherwise(pl.col("same_bar_booking"))
+        .alias("same_bar_booking")
+    ).write_parquet(tmp_path / "mixed.parquet")
     with pytest.raises(ValueError, match="mixes or misnames"):
-        same_bar_booking(tmp_path / "mixed.parquet")
-    rebooked, _ = dq.build(read_joined(out, other)[0], source="TABLE2", n_trials_total=4)
-    summary = sensitivity_evidence(rebooked, None, {})
+        read_joined(out, tmp_path / "mixed.parquet")
+    rebooked, _ = dq.build(flipped.rows, source="TABLE2", n_trials_total=4)
+    summary = sensitivity_evidence(rebooked, None, flipped)
     assert summary["sensitivity_only"] is True and summary["same_bar_booking"] == "FAVORABLE_FIRST"
     assert "presets" not in summary and "situations" not in summary
     assert not any({"leverage", "prior_hit_rate"} & set(cell) for cell in summary["cohorts"])
-    rows, skipped = read_joined(out, added)
+    assert summary["guard_counts"]["rows_checked"] == events.height
+    assert not any(n for name, n in summary["guard_counts"].items() if name != "rows_checked")
+    assert sum(summary["control_pair_counts"].values()) == summary["triggered"]
+    rows, skipped, guards, *_ = read_joined(out, added)
     assert len(rows) == len(busy) and sum(skipped.values()) == len(early)
-    assert set(skipped) <= {"THIN_HISTORY"}
+    assert set(skipped) <= {"THIN_HISTORY"} and guards["rows_checked"] == events.height
     few.write_parquet(added)
-    none, left_out = read_joined(out, added)
+    none, left_out, *_ = read_joined(out, added)
     assert none == [] and sum(left_out.values()) == events.height
     # An enrichment that renames an exporter column or misses an event is refused.
     frame.with_columns(pl.lit(1.0).alias("natr_pit")).write_parquet(added)
@@ -733,16 +748,19 @@ def test_a_prewall_export_is_refused_on_metadata_before_any_row_is_decoded(
         script.read_fit_export(late)
     assert decoded == []
 
-    # A FIT export: the exporter's own verification, then clocks, then inputs, outcomes last.
-    events, outcomes, sidecar, checked = script.read_fit_export(fit)
+    # A FIT export: the row clocks first and alone, then the exporter's own verification
+    # (which decodes every column), then the inputs, and the exporter's outcomes last.
+    events, outcomes, sidecar, checked, named = script.read_fit_export(fit)
     assert sidecar["window"] == "FIT" and events.height == outcomes.height > 0
     assert checked == dict(rows_checked=events.height, rows_outside_fit=0)
-    assert events.columns == list(script.INPUT_COLUMNS)
+    assert events.columns == list(script.INPUT_COLUMNS) and named == str(fit.resolve())
     assert outcomes.columns == list(script.OUTCOME_COLUMNS)
-    assert [name for name, _ in decoded] == ["iter_batches"] + ["read_parquet"] * 3
-    assert [columns for _, columns in decoded[1:]] == [
-        script.CLOCK_COLUMNS, script.INPUT_COLUMNS, script.OUTCOME_COLUMNS,
-    ]  # fmt: skip
+    assert decoded == [
+        ("read_parquet", script.CLOCK_COLUMNS),
+        ("iter_batches", ()),
+        ("read_parquet", script.INPUT_COLUMNS),
+        ("read_parquet", script.OUTCOME_COLUMNS),
+    ]
     outcome_names = {"mfe_r", "reversal_hit", "hit_1r", "mae_r"}
     assert not outcome_names & {*script.CLOCK_COLUMNS, *script.INPUT_COLUMNS}
 
@@ -770,18 +788,24 @@ def test_a_prewall_export_is_refused_on_metadata_before_any_row_is_decoded(
     assert script.rows_outside_fit(no_date) == clocks.height
 
 
+def _bars(opens: list[int], price: float = 100.0) -> pl.DataFrame:
+    n = len(opens)
+    return pl.DataFrame(
+        dict(symbol=["SYNTH"] * n, t_ns=opens, o=[price] * n, h=[price + 1.0] * n)
+        | dict(l=[price - 1.0] * n, c=[price + 0.5] * n, v=[1000.0] * n)
+    )
+
+
+def partition(root: Path, day: date, opens: list[int]) -> Path:
+    folder = root / script.BARS / day.isoformat()
+    folder.mkdir(parents=True)
+    _bars(opens).write_parquet(folder / "chunk-000.parquet")
+    return folder / "chunk-000.parquet"
+
+
 def test_a_partition_holding_another_day_or_a_bar_after_fit_is_rejected_on_its_clocks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def partition(root: Path, day: date, opens: list[int]) -> None:
-        folder = root / script.BARS / day.isoformat()
-        folder.mkdir(parents=True)
-        n = len(opens)
-        pl.DataFrame(
-            dict(symbol=["SYNTH"] * n, t_ns=opens, o=[100.0] * n, h=[101.0] * n)
-            | dict(l=[99.0] * n, c=[100.5] * n, v=[1000.0] * n)
-        ).write_parquet(folder / "chunk-000.parquet")
-
     clean, mixed, last = date(2026, 9, 29), date(2026, 9, 30), dq.FIT_DAY
     partition(tmp_path, clean, [_open_ns(clean, 330), _open_ns(clean, 959)])
     partition(tmp_path, mixed, [_open_ns(mixed, 330), _open_ns(clean, 331)])  # yesterday's bar
@@ -889,3 +913,289 @@ def test_the_two_minute_control_enters_on_the_bar_at_that_minute_or_has_no_price
         assert kept
     parsed = _event(e | again[e["event_id"]])
     assert dq.returns(parsed, 2) is not None and dq.returns(parsed, 2, delayed=True) is None
+
+
+def test_a_missing_control_never_unscores_a_decision_that_has_a_forward_bar(
+    cases: dict[str, Case],
+) -> None:
+    frame, ctx, events, added = cases["UP"]
+    e = events[0]
+    signal = e["signal_bar_close_ns"]
+    at = signal + en.CONTROL_DELAY_BARS * dq.MINUTE
+    assert added[0]["enrichment_status"] == "OK" and added[0]["delayed_entry_ns"] == at
+
+    def enriched(minutes: float, bars: pl.DataFrame = frame) -> list[dict[str, Any]]:
+        short = e | {"label_end_ns": signal + int(minutes * dq.MINUTE)}
+        first, second = en.enrich_symbol_day_both_bookings([short], bars, ctx=ctx)
+        return [short | first[0], short | second[0]]
+
+    # The reviewer's first case: a four-minute label horizon with only the exact +2 minute
+    # bar deleted. Three forward bars are left; the decision is scored and has no control.
+    gapped = frame.filter(pl.col("t_ns") != at)
+    inside = gapped.filter(pl.col("t_ns").is_between(signal, signal + 3 * dq.MINUTE))
+    assert inside.height == 3
+    for row in enriched(4, gapped):
+        assert row["enrichment_status"] == "OK" and row["exit_price"] > 0
+        assert signal <= row["exit_ns"] <= row["label_end_ns"]
+        assert (row["delayed_entry_ns"], row["delayed_entry_price"]) == (None, None)
+        assert dq.control_state(_event(row)) == "NO_CONTROL_BAR"
+        assert dq.returns(_event(row), 2) is not None
+
+    # The reviewer's second case: a three-minute horizon whose last bar is the exact control
+    # bar. The decision is scored, the control is recorded at that bar's open, and the shared
+    # predicate decides the pair from the two clocks.
+    control_bar = frame.filter(pl.col("t_ns") == at)
+    for row in enriched(3):
+        assert row["enrichment_status"] == "OK" and row["exit_price"] > 0
+        assert (row["delayed_entry_ns"], row["delayed_entry_price"]) == (at, control_bar["o"][0])
+        state = dq.control_state(_event(row))
+        if row["exit_ns"] > at:
+            assert state == "EXECUTABLE" and dq.returns(_event(row), 2, delayed=True) is not None
+        else:
+            assert state == ("AT_EXIT" if row["exit_ns"] == at else "AFTER_EXIT")
+    held = enriched(3)[0]
+    assert (held["exit_cause"], held["exit_ns"]) == ("LABEL_END", held["label_end_ns"])
+    assert dq.control_state(_event(held)) == "EXECUTABLE"
+
+    # A two-minute horizon ends before the control bar closes: scored, and no control, because
+    # that bar is outside the decision's own label window.
+    for row in enriched(2):
+        assert row["enrichment_status"] == "OK" and row["exit_ns"] <= row["label_end_ns"]
+        assert (row["delayed_entry_ns"], row["delayed_entry_price"]) == (None, None)
+    # One forward bar is enough for the replay, by its own requirement.
+    assert enriched(1)[0]["enrichment_status"] == "OK"
+    # No bar after the signal bar closes inside the window: nothing to replay. The status says
+    # that, not that a control is missing, and no outcome column is filled.
+    for row in enriched(0.5):
+        assert row["enrichment_status"] == "NO_REPLAY_PATH"
+        assert all(row[name] is None for name in (*OUTCOME, "delayed_entry_ns"))
+    # Whether a decision is scored is the replay's call alone: with every bar present and with
+    # its control bar deleted, this decision is held to the same label-end exit.
+    exit_columns = ("exit_price", "exit_ns", "exit_cause", "realized_r")
+    for whole, holed in zip(enriched(4), enriched(4, gapped), strict=True):
+        assert {k: whole[k] for k in exit_columns} == {k: holed[k] for k in exit_columns}
+        assert whole["delayed_entry_ns"] == at and whole["delayed_entry_price"] > 0
+
+
+def _fit_export(root: Path, name: str = "fit") -> tuple[Path, Path, dict[str, Any]]:
+    """A FIT export written by the exporter itself, its sidecar path and its sidecar."""
+    path = root / "studies" / f"{name}.parquet"
+    exporter.export_table2_playback_events(
+        events_parquet=path, mode="smoke", data_root=root, max_symbols=1
+    )
+    sidecar = exporter.table2_events_sidecar_path(path)
+    return path, sidecar, json.loads(sidecar.read_text())
+
+
+def _republish(table: Any, path: Path, stated: dict[str, Any], *, damage: bool) -> list[str]:
+    """Write `table` as an export whose sidecar matches its bytes; optionally damage it.
+
+    With `damage`, only the clock columns stay decodable. The footer keeps statistics for
+    the three clocks the reader demands them of, and for nothing else.
+    """
+    import pyarrow.parquet as pq
+
+    footer_clocks = ("trade_date", "signal_bar_close_ns", "label_end_ns")
+    pq.write_table(table, path)
+    damaged = (
+        damage_pages(path, frozenset(script.CLOCK_COLUMNS), statistics=footer_clocks)
+        if damage
+        else []
+    )
+    refreshed = stated | dict(
+        events_parquet_bytes=path.stat().st_size,
+        events_parquet_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+    exporter.table2_events_sidecar_path(path).write_text(json.dumps(refreshed))
+    return damaged
+
+
+def test_the_export_row_clocks_are_checked_before_the_verifier_decodes_any_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pyarrow.parquet as pq
+
+    fit, _, stated = _fit_export(tmp_path)
+    table = pq.read_table(fit)
+    assert table.num_rows > 1 and stated["window"] == "FIT"
+    signal = table.schema.get_field_index("signal_bar_close_ns")
+    ends = pl.from_arrow(table["label_end_ns"]).to_numpy()
+    moved = pl.from_arrow(table["signal_bar_close_ns"]).to_numpy().copy()
+    # The reviewer's row: a signal clock equal to its own label end. Every footer extreme is
+    # still admissible, and the sidecar's byte count and SHA-256 match the forged file.
+    moved[0] = ends[0]
+    assert moved.max() <= dq.FIT_NS
+    forged_table = table.set_column(signal, table.schema.field(signal), [moved])
+
+    decoded: list[tuple[str, tuple[str, ...]]] = []
+
+    def spy(owner: Any, name: str) -> None:
+        real = getattr(owner, name)
+
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            decoded.append((name, tuple(kwargs.get("columns") or ())))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, wrapped)
+
+    forged = tmp_path / "studies" / "forged.parquet"
+    _republish(forged_table, forged, stated, damage=False)
+    for owner, name in ((pq.ParquetFile, "iter_batches"), (pq.ParquetFile, "read")):
+        spy(owner, name)
+    for owner, name in ((pq, "read_table"), (pl, "read_parquet"), (pl, "scan_parquet")):
+        spy(owner, name)
+    with pytest.raises(ValueError, match="1 Table-2 rows carry a clock outside FIT"):
+        script.read_fit_export(forged)
+    # One read happened, it projected the clock columns, and no outcome column is among them.
+    assert decoded == [("read_parquet", script.CLOCK_COLUMNS)]
+    assert not {"mfe_r", "reversal_hit", "hit_1r", "hit_2r", "survived"} & set(script.CLOCK_COLUMNS)
+    monkeypatch.undo()
+
+    # The same refusal when nothing but the clock columns can be decoded at all: the data
+    # pages of the other eighteen columns are unreadable.
+    blind = tmp_path / "studies" / "blind.parquet"
+    damaged = _republish(forged_table, blind, stated, damage=True)
+    assert len(damaged) == len(exporter.TABLE2_EVENTS_COLUMNS) - len(script.CLOCK_COLUMNS)
+    assert {"mfe_r", "reversal_hit", "entry_price", "event_id"} <= set(damaged)
+    with pytest.raises(ValueError, match="1 Table-2 rows carry a clock outside FIT"):
+        script.read_fit_export(blind)
+    # A null clock, and a label end past the cutoff the export itself declares, are refused
+    # the same way: by the reader, before any damaged page is met.
+    nulled = pl.Series([None, *moved[1:].tolist()], dtype=pl.Int64)
+    no_clock = table.set_column(signal, table.schema.field(signal), nulled.to_arrow())
+    _republish(no_clock, blind, stated, damage=True)
+    with pytest.raises(ValueError, match="1 Table-2 rows carry a clock outside FIT"):
+        script.read_fit_export(blind)
+    earlier = stated | {"cutoff_close_utc_ns": int(ends.max()) - 1}
+    _republish(table, blind, earlier, damage=True)
+    with pytest.raises(ValueError, match="Table-2 rows carry a clock outside FIT"):
+        script.read_fit_export(blind)
+
+    # The control: the same damage with every clock valid. The clock pass succeeds, and the
+    # exporter's verifier then fails on the damaged pages, so the damage is real.
+    _republish(table, blind, stated, damage=True)
+    with pytest.raises(Exception, match="(?i)zstd|decompress|corrupt|page") as broken:
+        script.read_fit_export(blind)
+    assert not isinstance(broken.value, ValueError)
+    # Undamaged, the same table is read whole.
+    _republish(table, blind, stated, damage=False)
+    assert script.read_fit_export(blind).events.height == table.num_rows
+
+    # A writer that ignores the lock puts another valid generation at the path after the
+    # clock check. The verifier accepts that file; the reader refuses, because it is not the
+    # file whose clocks were checked.
+    other, other_sidecar, _ = _fit_export(tmp_path, "other")
+    verified = exporter.open_verified_table2_export
+
+    @contextmanager
+    def swapped_in(path: Path) -> Generator[tuple[Path, dict[str, Any]]]:
+        os.replace(other, path)
+        os.replace(other_sidecar, exporter.table2_events_sidecar_path(path))
+        with verified(path) as found:
+            yield found
+
+    monkeypatch.setattr(exporter, "open_verified_table2_export", swapped_in)
+    with pytest.raises(ValueError, match="changed between its clock check and its seal"):
+        script.read_fit_export(fit)
+
+
+@pytest.mark.parametrize("after_release", ["replaced", "removed"])
+def test_the_receipt_names_the_generation_that_was_read_under_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_release: str
+) -> None:
+    fit, sidecar_path, original = _fit_export(tmp_path)
+    taken = script.read_fit_export(fit)
+    assert original["window"] == "FIT" and taken.sidecar == original
+    hashed: list[Path] = []
+    real_digest = script._sha256
+
+    def digest(path: Path) -> str:
+        hashed.append(path)
+        return real_digest(path)
+
+    def enrich(
+        lake: script.Lake, events: pl.DataFrame, *, code_commit: str
+    ) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, Any]]:
+        # Enrichment runs after the reader has released the export's lock. Right now another
+        # process changes what the path names.
+        if after_release == "replaced":
+            # A valid PREWALL generation, published by the exporter itself. Its publisher
+            # takes the exclusive lock, so it could not finish if the reader still held its own.
+            exporter.export_table2_playback_events(
+                events_parquet=fit,
+                mode="smoke",
+                data_root=tmp_path,
+                max_symbols=1,
+                cutoff_date="2026-10-15",
+                allow_holdout=True,
+            )
+            now = json.loads(sidecar_path.read_text())
+            assert now["window"] == "PREWALL"
+            assert now["events_parquet_sha256"] != original["events_parquet_sha256"]
+        else:
+            # Nothing is left to open: a later read of the path could only fail.
+            fit.unlink()
+            sidecar_path.unlink()
+        rows = [en.unenriched(e, "NO_BARS", code_commit) for e in events["event_id"]]
+        frame = pl.DataFrame(rows, schema=en.ENRICHMENT_SCHEMA).sort("event_id")
+        return frame, frame, dict(days_read=0, event_days=0, symbol_days=0)
+
+    monkeypatch.setattr(script, "_sha256", digest)
+    monkeypatch.setattr(script, "build_enrichment", enrich)
+    monkeypatch.setattr(pl, "thread_pool_size", lambda: 1)
+    dest = tmp_path / "out"
+    argv = ["enrich", "--data-root", str(tmp_path), "--output-dir", str(dest)]
+    monkeypatch.setattr("sys.argv", [*argv, "--events-parquet", str(fit)])
+    assert script.main() == 0
+    receipt = json.loads((dest / "table2_event_enrichment.receipt.json").read_text())
+    # The receipt describes the generation that was read: its digest, sidecar and clocks.
+    assert receipt["events_parquet_sha256"] == original["events_parquet_sha256"]
+    assert receipt["events_parquet"] == str(fit.resolve())
+    for key, value in receipt["exporter_sidecar"].items():
+        assert value == original[key], key
+    assert receipt["exporter_sidecar"]["window"] == "FIT"
+    assert receipt["exporter_sidecar"]["generation_id"] == original["generation_id"]
+    assert receipt["events_rows"] == taken.events.height
+    assert receipt["events_clock_check"] == taken.clock_check
+    assert receipt["events_first_trade_date"] == str(taken.events["trade_date"].min())
+    assert receipt["events_last_trade_date"] == str(taken.events["trade_date"].max())
+    latest = int(taken.events.select(pl.col("label_end_ns").max()).item())
+    assert receipt["events_latest_label_end_ns"] == latest <= dq.FIT_NS
+    # After the release only this run's own outputs and code files were hashed: nothing in
+    # the export's folder, so neither the export nor its sidecar.
+    outputs = [path for path in hashed if path.parent == dest.resolve()]
+    assert len(outputs) == 2 and not any(path.is_relative_to(fit.parent) for path in hashed)
+    assert all(path.suffix == ".py" for path in hashed if path not in outputs)
+    # The code that ran is named by content, file by file.
+    named = receipt["code_files_sha256"]
+    for file in ("scripts/enrich_table2_playback_events.py", "src/tier0_sota/discovery.py"):
+        assert named[file] == hashlib.sha256((script.REPO / file).read_bytes()).hexdigest()
+    assert "src/tier0_sota/table2_event_enrichment.py" in named
+
+
+def test_bars_are_priced_from_the_very_files_whose_clocks_were_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    day = date(2026, 9, 29)
+    chunk = partition(tmp_path, day, [_open_ns(day, 330), _open_ns(day, 331)])
+    checked = script.Lake.clocks_hold
+
+    def swap_after_the_check(self: script.Lake, on: date, files: Any) -> bool:
+        held = checked(self, on, files)
+        # Right after the clock check the path is given other bars, one of them after FIT.
+        other = chunk.with_name("incoming")
+        _bars([_open_ns(day, 330), _open_ns(date(2026, 10, 2), 330)], price=999.0).write_parquet(
+            other
+        )
+        os.replace(other, chunk)
+        return held
+
+    monkeypatch.setattr(script.Lake, "clocks_hold", swap_after_the_check)
+    lake = script.Lake(tmp_path)
+    kept = lake.bars(day, ["SYNTH"])
+    # The bars returned are the two whose clocks were checked, at their own prices.
+    assert kept is not None and kept["o"].to_list() == [100.0, 100.0]
+    assert kept["t_ns"].to_list() == [_open_ns(day, 330), _open_ns(day, 331)]
+    assert pl.read_parquet(chunk)["o"].to_list() == [999.0, 999.0]  # what the path names now
+    check = lake.receipt[str(tmp_path / script.BARS)]["partition_clock_check"]
+    assert (check["rows_checked"], check["partitions_rejected"]) == (2, 0)

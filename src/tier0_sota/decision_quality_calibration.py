@@ -121,8 +121,11 @@ def seal(rows: Sequence[Mapping[str, Any]]) -> None:
                 raise ValueError(f"{key} after signal")
         if (ts := row.get("delayed_entry_ns")) is not None and not signal < fit_ns(ts) < end:
             raise ValueError("delayed entry outside paired label horizon")
-        if (ts := row.get("exit_ns")) is not None and not signal <= fit_ns(ts) <= end:
-            raise ValueError("managed exit outside its label window")
+        if (ts := row.get("exit_ns")) is not None:
+            if type(ts) is not int or not 0 < ts <= FIT_NS:
+                raise ValueError("managed exit is not a clock inside FIT")
+            if not signal <= ts <= end:
+                raise ValueError("managed exit outside its label window")
     for row in rows:
         if row.get("exit_ns") is None and any(row.get(k) is not None for k in MANAGED_OUTCOMES):
             raise ValueError("managed outcome without its exit clock")
@@ -254,20 +257,99 @@ def holdout_outcome_reads(events: Sequence[Event]) -> int:
     )
 
 
+ControlState = Literal["EXECUTABLE", "AT_EXIT", "AFTER_EXIT", "NO_CONTROL_BAR", "REFUSED"]
+CONTROL_DELAY_NS = 2 * MINUTE  # the control enters two minutes after the signal bar's close
+
+
+def control_state(e: Event) -> ControlState:
+    """Whether a decision has a paired control. Every control number is decided here.
+
+    The control is the same decision entered two minutes late. `delayed_entry_ns` is the
+    open instant of the 1-minute bar that opens exactly two minutes after the signal bar's
+    close, and `delayed_entry_price` is that bar's open. `exit_ns` is the managed exit's
+    time: the open instant of a bar that opens beyond the stop, otherwise the close instant
+    of the bar in which the exit happened (a stop touched inside it, an exit on its close,
+    or the label end).
+
+    An exit stamped at the control's own clock has therefore happened no later than the
+    control could enter: it is either that same opening print, where the exit rule already
+    holds at the entry, or it lies inside the bar that closes at that instant. So the late
+    entry is executable only when its clock is strictly before the exit's:
+    `delayed_entry_ns < exit_ns`. That is the pair every headline control number uses.
+
+    - NO_CONTROL_BAR: no clock and no price; no bar opens at the control minute.
+    - REFUSED: a price without its clock, a clock without its price, a price that is not
+      finite and positive, a clock that is not exactly two minutes after the signal, or no
+      managed exit to pair with. Never priced.
+    - AFTER_EXIT, AT_EXIT: a valid control whose entry is after, or at, the exit's time.
+    - EXECUTABLE: a valid control that enters strictly before the exit's time.
+
+    Executable pairs are those whose early entry was still open at the control's clock. That
+    is known only afterwards, so their numbers describe late entry against early entry
+    among surviving decisions and are not an estimate of what entering late would earn.
+    """
+    clock, price = e.delayed_entry_ns, e.delayed_entry_price
+    if clock is None and price is None:
+        return "NO_CONTROL_BAR"
+    if (
+        clock is None
+        or price is None
+        or not isfinite(price)
+        or price <= 0
+        or clock != e.signal_bar_close_ns + CONTROL_DELAY_NS
+        or e.exit_ns is None
+        or e.exit_price is None
+    ):
+        return "REFUSED"
+    if clock < e.exit_ns:
+        return "EXECUTABLE"
+    return "AT_EXIT" if clock == e.exit_ns else "AFTER_EXIT"
+
+
+class Pairing(Strict):
+    """Early entry against the two-minute control, over one set of pairs."""
+
+    pairs: int = Field(ge=0)
+    control_mean_bps_2x: Metric
+    edge_vs_control_bps_2x: Metric
+    edge_vs_control_hac_t: Metric
+
+
+class TimingSensitivity(Strict):
+    """The control numbers under three rules for which pairs count. A sensitivity only.
+
+    `exit_after_control_entry` is the committed rule of `control_state` and equals the
+    headline. `exit_at_or_after_control_entry` also counts an exit stamped at the control's
+    own clock. `all_pairs` counts every valid control, whenever its decision exited.
+    """
+
+    all_pairs: Pairing
+    exit_at_or_after_control_entry: Pairing
+    exit_after_control_entry: Pairing
+
+
 class Metrics(Strict):
     """Decision metrics of one slice or cell.
 
     The control is the same decision entered two minutes late, at the open of the bar that
     opens at exactly that minute. The three control numbers cover the triggered decisions
-    that have such a bar; `triggered_without_control` counts those that do not. They stay in
-    every other number.
+    whose control is executable, as `control_state` defines it: the control enters strictly
+    before the managed exit's time. The five counts place every triggered decision in one
+    state: `control_pairs` executable, `control_at_exit`, `control_after_exit`,
+    `triggered_without_control` (no bar at the control minute) and `control_refused`. A
+    decision in any state stays in every number that is not a control number.
     """
 
     status: Literal["CALIBRATED", "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"]
     control_mean_bps_2x: Metric
     edge_vs_control_bps_2x: Metric
     edge_vs_control_hac_t: Metric
+    control_pairs: int = Field(ge=0)
+    control_at_exit: int = Field(ge=0)
+    control_after_exit: int = Field(ge=0)
     triggered_without_control: int = Field(ge=0)
+    control_refused: int = Field(ge=0)
+    control_timing_sensitivity: TimingSensitivity
     trigger_precision: Metric
     lead_time_p05_bars: Metric
     lead_time_p50_bars: Metric
@@ -345,10 +427,11 @@ def qualifies(e: Event) -> bool | None:
 
 
 def returns(e: Event, cost: int, *, delayed: bool = False) -> float | None:
+    """Net return in bps of the decision, or of its two-minute control when `delayed`."""
+    if delayed and control_state(e) in ("NO_CONTROL_BAR", "REFUSED"):
+        return None
     entry = e.delayed_entry_price if delayed else e.entry_price
     if entry is None or e.exit_price is None:
-        return None
-    if delayed and (e.delayed_entry_ns != e.signal_bar_close_ns + 2 * MINUTE):
         return None
     return (1 if e.direction == "LONG" else -1) * (e.exit_price / entry - 1) * 10_000 - float(
         cost * COST_BPS
@@ -373,30 +456,47 @@ def _conditional(rows: Sequence[Event], condition: str, outcome: str) -> float |
     return _mean([float(getattr(e, outcome)) for e in rows if getattr(e, condition)])
 
 
-def metrics(rows: Sequence[Event]) -> Metrics:
+def _pairing(pairs: Sequence[Event]) -> Pairing:
+    """Control mean, early-minus-late edge and its HAC t over `pairs`, each a valid control."""
     import statsmodels.api as sm
 
-    states = [qualifies(e) for e in rows]
-    triggered = (
-        [e for e, flag in zip(rows, states, strict=True) if flag] if None not in states else []
-    )
-    # Early and late entry are compared on the same decisions: those that have a control.
-    with_control = [e for e in triggered if e.delayed_entry_price is not None]
-    control = _mean([returns(e, 2, delayed=True) for e in with_control])
-    primary = _mean([returns(e, 2) for e in with_control])
+    early = [returns(e, 2) for e in pairs]
+    late = [returns(e, 2, delayed=True) for e in pairs]
     paired = []
-    if primary is not None and control is not None:
-        for e in with_control:
-            early, late = returns(e, 2), returns(e, 2, delayed=True)
-            if early is None or late is None:
-                raise ValueError("incomplete paired return")
-            paired.append(early - late)
+    for a, b in zip(early, late, strict=True):
+        if a is None or b is None:
+            raise ValueError("incomplete paired return")
+        paired.append(a - b)
+    primary, control = _mean(early), _mean(late)
     hac = None
     if len(paired) >= 3 and np.std(paired) > 1e-12:
         fit = sm.OLS(paired, np.ones((len(paired), 1))).fit(
             cov_type="HAC", cov_kwds={"maxlags": max(1, int(4 * (len(paired) / 100) ** (2 / 9)))}
         )
         hac = float(fit.tvalues[0]) if isfinite(fit.tvalues[0]) else None
+    return Pairing(
+        pairs=len(paired),
+        control_mean_bps_2x=control,
+        edge_vs_control_bps_2x=primary - control
+        if primary is not None and control is not None
+        else None,
+        edge_vs_control_hac_t=hac,
+    )
+
+
+def metrics(rows: Sequence[Event]) -> Metrics:
+    states = [qualifies(e) for e in rows]
+    triggered = (
+        [e for e, flag in zip(rows, states, strict=True) if flag] if None not in states else []
+    )
+    # Early and late entry are compared on the same decisions. `control_state` alone says
+    # which of them have a control and which of those controls is executable.
+    controls = [control_state(e) for e in triggered]
+
+    def over(*kept: ControlState) -> Pairing:
+        return _pairing([e for e, state in zip(triggered, controls, strict=True) if state in kept])
+
+    headline = over("EXECUTABLE")
     leads = [e.lead_bars for e in triggered]
     quantiles = (
         [float(x) for x in np.percentile([x for x in leads if x is not None], [5, 50])]
@@ -404,12 +504,9 @@ def metrics(rows: Sequence[Event]) -> Metrics:
         else [None, None]
     )
     values = dict(
-        control_mean_bps_2x=control,
-        edge_vs_control_bps_2x=primary - control
-        if primary is not None and control is not None
-        else None,
-        edge_vs_control_hac_t=hac,
-        triggered_without_control=len(triggered) - len(with_control),
+        control_mean_bps_2x=headline.control_mean_bps_2x,
+        edge_vs_control_bps_2x=headline.edge_vs_control_bps_2x,
+        edge_vs_control_hac_t=headline.edge_vs_control_hac_t,
         trigger_precision=_mean([float(e.won) for e in triggered]),
         lead_time_p05_bars=quantiles[0],
         lead_time_p50_bars=quantiles[1],
@@ -433,8 +530,23 @@ def metrics(rows: Sequence[Event]) -> Metrics:
             [None if e.stop_first is None else float(e.stop_first) for e in rows]
         ),
     )
+    counts = dict(
+        control_pairs=headline.pairs,
+        control_at_exit=controls.count("AT_EXIT"),
+        control_after_exit=controls.count("AFTER_EXIT"),
+        triggered_without_control=controls.count("NO_CONTROL_BAR"),
+        control_refused=controls.count("REFUSED"),
+    )
+    sensitivity = TimingSensitivity(
+        all_pairs=over("EXECUTABLE", "AT_EXIT", "AFTER_EXIT"),
+        exit_at_or_after_control_entry=over("EXECUTABLE", "AT_EXIT"),
+        exit_after_control_entry=headline,
+    )
     return Metrics.model_validate(
-        {"status": MISSING if None in values.values() else "CALIBRATED", **values}
+        {"status": MISSING if None in values.values() else "CALIBRATED"}
+        | values
+        | counts
+        | {"control_timing_sensitivity": sensitivity}
     )
 
 

@@ -70,7 +70,9 @@ Status = Literal[
     "NO_SIGNAL_BAR",
     "ENTRY_PRICE_MISMATCH",
     "SESSION_CLOSED",
-    "NO_DELAYED_CONTROL_BAR",
+    # Nothing to replay: no bar after the signal bar closes inside the label window, or the
+    # row states no positive risk unit. `replay_exit` alone decides it.
+    "NO_REPLAY_PATH",
 ]
 TRADABLE_SESSIONS = ("PRE_MARKET", "RTH", "AFTER_HOURS")
 MIN_PRIOR_SESSIONS = 20  # sessions behind the 20-day volume baseline
@@ -560,15 +562,6 @@ def enrich_symbol_day_both_bookings(
             skip(event_id, "ENTRY_PRICE_MISMATCH")
             continue
         end_excl = int(np.searchsorted(t_close, label_end, "right"))
-        delayed_ns = signal_ns + CONTROL_DELAY_BARS * MINUTE
-        delayed = int(np.searchsorted(t_open, delayed_ns, "left"))
-        if delayed >= end_excl - 1:
-            skip(event_id, "NO_DELAYED_CONTROL_BAR")
-            continue
-        # The control enters at the open of the bar that opens exactly at the delay. When no
-        # bar opens at that minute the decision is kept and has no control: a later bar's
-        # open is not a price at that clock.
-        at_delay = int(t_open[delayed]) == delayed_ns
         dvol = e.get("dvol_20d_pit")
         tier = quality_tier(symbol=ctx.symbol, price=entry, dvol_20d_pit=dvol)
         booked = [
@@ -589,8 +582,15 @@ def enrich_symbol_day_both_bookings(
         ]
         fields, other = booked
         if fields is None or other is None:
-            skip(event_id, "NO_DELAYED_CONTROL_BAR")
+            skip(event_id, "NO_REPLAY_PATH")
             continue
+        # Whether the decision is scored was the replay's call alone. The control is priced
+        # separately: it enters at the open of the bar that opens exactly at the delay and
+        # closes inside the label window. When there is no such bar the decision is kept and
+        # has no control: a later bar's open is not a price at that clock.
+        delayed_ns = signal_ns + CONTROL_DELAY_BARS * MINUTE
+        delayed = int(np.searchsorted(t_open, delayed_ns, "left"))
+        at_delay = delayed < end_excl and int(t_open[delayed]) == delayed_ns
         flags = dict(
             same_bar_rule_dependent=any(fields[key] != other[key] for key in BOOKING_SENSITIVE),
             exit_depends_on_booking=any(

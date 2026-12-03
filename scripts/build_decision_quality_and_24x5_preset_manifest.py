@@ -11,13 +11,15 @@ The events are a Table-2 export of `scripts/build_persymbol_mtf_playback_manifes
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import duckdb
 
@@ -66,9 +68,19 @@ def _stable(fd: Any) -> tuple[int, int, int]:
     return now.st_size, now.st_mtime_ns, now.st_ctime_ns
 
 
+class Joined(NamedTuple):
+    """What `read_joined` hands on: the usable rows and what it counted on the way."""
+
+    rows: list[dict[str, Any]]
+    left_out: dict[str, int]  # rows not scored, by reason
+    guards: dict[str, int]  # refusals counted before any value was read; each is 0 here
+    same_bar_booking: str
+    inputs_sha256: dict[str, str]  # of the very bytes that were read
+
+
 def read_joined(
-    path: Path, enrichment: Path | None = None
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    path: Path, enrichment: Path | None = None, *, receipt: Mapping[str, Any] | None = None
+) -> Joined:
     """Rows of one Table-2 FIT export, joined with its enrichment on `event_id` when given.
 
     The enrichment may share only `event_id` with the export and must cover exactly its
@@ -76,6 +88,19 @@ def read_joined(
     Returns the usable rows and a count of the rows left out, by reason: a `CLOSED` session
     has no session preset, a symbol outside the event model's pattern has no slice, and an
     event the enrichment could not complete carries its reason in `enrichment_status`.
+
+    Read order. Both files are opened once and every query reads those open files. Until
+    the clock pass has succeeded, a query touches only the footer, `event_id`, the clock
+    columns, the sealed dates and `enrichment_status`: no value or outcome column is in any
+    projection, predicate, join condition, null test or count before it. The clock pass
+    reads every row. `enrichment_status` says which rows carry a managed outcome: such a row
+    needs an exit clock inside its label window and inside FIT, and any other row may have
+    none. Without that column a file that has managed outcome columns must give every row
+    an exit clock. Only then are the outcome columns asked whether they agree with the
+    status, and a row that disagrees refuses the file.
+
+    With a `receipt`, the two files must be the ones the enrichment receipt names, by
+    SHA-256 of the bytes read here.
     """
     from tier0_sota.decision_quality_calibration import seal
 
@@ -93,9 +118,19 @@ def read_joined(
                 },
             )
         )
-        # Pin the inodes across the clock-only pass and the bounded outcome projection.
+        # Pin the inodes across the clock pass and the bounded outcome projection.
         names = [f"/proc/self/fd/{fd.fileno()}" for fd in fds]
         stamps = [_stable(fd) for fd in fds]
+        # Raw bytes only: a digest decodes no column.
+        digests = [hashlib.file_digest(fd, "sha256").hexdigest() for fd in fds]
+        kinds = ("events_parquet_sha256", "enrichment_parquet_sha256")
+        inputs = dict(zip(kinds[: len(digests)], digests, strict=True))
+
+        def one(query: str, parameters: Sequence[Any]) -> tuple[Any, ...]:
+            found = db.execute(query, list(parameters)).fetchone()
+            if found is None:
+                raise ValueError("FIT input query returned no row")
+            return found
 
         def describe(name: str) -> dict[str, str]:
             rows = db.execute("DESCRIBE SELECT * FROM read_parquet(?)", [name]).fetchall()
@@ -108,15 +143,15 @@ def read_joined(
             if set(schema) & set(added) != {"event_id"} or "enrichment_status" not in added:
                 raise ValueError("enrichment may share only event_id with the Table-2 export")
             source = "read_parquet(?) AS e JOIN read_parquet(?) AS x USING (event_id)"
-            counts = db.execute(
+            counts = one(
                 "SELECT (SELECT count(*) FROM read_parquet(?)),"
                 " (SELECT count(*) FROM read_parquet(?)),"
                 " (SELECT count(DISTINCT event_id) FROM read_parquet(?)),"
                 " (SELECT count(*) FROM read_parquet(?) AS e"
                 " JOIN read_parquet(?) AS x USING (event_id))",
                 [names[0], names[1], names[1], *names],
-            ).fetchone()
-            if counts is None or len(set(counts)) != 1:
+            )
+            if len(set(counts)) != 1:
                 raise ValueError("enrichment must cover exactly the export's event ids")
             schema |= added
         expected = {
@@ -129,42 +164,111 @@ def read_joined(
             "label_truncated_at_wall": "BOOLEAN",
         }
         expected.update({col: "BIGINT" for col in CLOCKS if col in schema})
+        if "enrichment_status" in schema:
+            expected["enrichment_status"] = "VARCHAR"
         if any(schema.get(col) != typ for col, typ in expected.items()):
             raise ValueError("invalid Table-2 FIT seal column types")
-        clocks = [c for c in CLOCKS if c in schema] + list(SEAL_COLS)
-        # Whether a row carries a managed outcome, read as null or not: never its value.
-        managed = " OR ".join(f'"{c}" IS NOT NULL' for c in MANAGED_OUTCOMES if c in schema)
+
+        # The clock pass, first over the nanosecond clocks and the status of every row.
+        scored_by_status = "enrichment_status" in schema
+        managed = [c for c in MANAGED_OUTCOMES if c in schema]  # names from the footer only
+        clocks = [c for c in CLOCKS if c in schema]
+        projected = clocks + ["enrichment_status"] * scored_by_status
         cursor = db.execute(
-            f"SELECT {', '.join(f'"{c}"' for c in clocks)}, {managed or 'FALSE'} FROM {source}",  # noqa: S608 - model-defined projection names
+            f"SELECT {', '.join(f'"{c}"' for c in projected)} FROM {source}",  # noqa: S608 - model-defined projection names
             names,
         )
-        count = 0
+
+        def refusal(row: dict[str, Any]) -> str | None:
+            try:
+                seal([row])
+            except ValueError as why:
+                return str(why)
+            has_exit = row.get("exit_ns") is not None
+            if scored_by_status and row["enrichment_status"] == "OK" and not has_exit:
+                return "managed outcome without its exit clock"
+            if scored_by_status and row["enrichment_status"] != "OK" and has_exit:
+                return "exit clock on a row whose status carries no managed outcome"
+            if managed and not scored_by_status and not has_exit:
+                return "managed outcome columns without a status or an exit clock"
+            return None
+
+        count, refused = 0, Counter[str]()
         while batch := cursor.fetchmany(BATCH):
             count += len(batch)
-            rows = [dict(zip(clocks, row, strict=False)) for row in batch]
-            seal(rows)
-            for row, (*_, has_managed_outcome) in zip(rows, batch, strict=True):
-                if has_managed_outcome and row.get("exit_ns") is None:
-                    raise ValueError("managed outcome without its exit clock")
-                if (
-                    not isinstance(row["trade_date"], date)
-                    or row["trade_date"] > FIT_DAY
-                    or row["window"] != "FIT"
-                    or row["wall_date"] != date.fromisoformat(WALL)
-                    or row["fit_end_date"] != FIT_DAY
-                    or row["label_truncated_at_wall"] is not False
-                ):
-                    raise ValueError("non-FIT Table-2 row; outcome projection not permitted")
+            for values in batch:
+                why = refusal(dict(zip(projected, values, strict=True)))
+                if why is not None:
+                    refused[why] += 1
         if count == 0:
             raise ValueError("empty FIT export")
+        guards = dict(
+            rows_checked=count,
+            rows_refused_on_a_clock=sum(refused.values()),
+            exits_after_fit_or_outside_their_label_window=sum(
+                n for why, n in refused.items() if why.startswith("managed exit ")
+            ),
+        )
+        if refused:
+            listed = "; ".join(f"{why} ({n} rows)" for why, n in sorted(refused.items()))
+            raise ValueError(f"FIT clock rules refuse the input: {listed}")
+        # Then the sealed dates of every export row.
+        (guards["rows_outside_fit"],) = one(
+            'SELECT count(*) FROM read_parquet(?) WHERE "trade_date" IS NULL'
+            ' OR "trade_date" > ? OR "window" IS DISTINCT FROM \'FIT\''
+            ' OR "wall_date" IS DISTINCT FROM ? OR "fit_end_date" IS DISTINCT FROM ?'
+            ' OR "label_truncated_at_wall" IS DISTINCT FROM FALSE',
+            [names[0], FIT_DAY, date.fromisoformat(WALL), FIT_DAY],
+        )
+        if guards["rows_outside_fit"]:
+            raise ValueError(
+                f"non-FIT Table-2 row; outcome projection not permitted "
+                f"({guards['rows_outside_fit']} rows)"
+            )
+        if stamps != [_stable(fd) for fd in fds]:
+            raise ValueError("FIT input changed during clock scan")
+
+        # The clock pass has succeeded. From here on a value column may be read.
+        carries = "\"enrichment_status\" = 'OK'" if scored_by_status else '"exit_ns" IS NOT NULL'
+        present = [f'"{c}" IS NOT NULL' for c in managed]
+        guards["rows_whose_status_and_outcome_disagree"] = (
+            one(
+                f"SELECT count(*) FROM {source} WHERE CASE WHEN {carries} "  # noqa: S608 - fixed text
+                f"THEN NOT ({' AND '.join(present)}) ELSE ({' OR '.join(present)}) END",
+                names,
+            )[0]
+            if present
+            else 0
+        )
+        if guards["rows_whose_status_and_outcome_disagree"]:
+            raise ValueError(
+                f"{guards['rows_whose_status_and_outcome_disagree']} rows whose status and "
+                "managed outcomes disagree"
+            )
+        booking = "ADVERSE_FIRST"
+        if "same_bar_booking" in schema:
+            said = db.execute(
+                "SELECT DISTINCT same_bar_booking FROM read_parquet(?)"
+                " WHERE same_bar_booking IS NOT NULL",
+                [names[-1]],
+            ).fetchall()
+            if len(said) > 1 or (said and said[0][0] not in ("ADVERSE_FIRST", "FAVORABLE_FIRST")):
+                raise ValueError("enrichment mixes or misnames its same-bar booking")
+            booking = str(said[0][0]) if said else booking
+        if receipt is not None:
+            named = (
+                "enrichment_parquet_sha256"
+                if booking == "ADVERSE_FIRST"
+                else "favorable_first_sensitivity_parquet_sha256"
+            )
+            if digests != [receipt.get("events_parquet_sha256"), receipt.get(named)][: len(fds)]:
+                raise ValueError("the inputs are not the files the enrichment receipt names")
         columns = [
             c for c, field in Event.model_fields.items() if c in schema or field.is_required()
         ]
         if any(c not in schema for c in columns):
             raise ValueError("missing required Table-2 event columns")
-        if stamps != [_stable(fd) for fd in fds]:
-            raise ValueError("FIT input changed during clock scan")
-        status = '"enrichment_status"' if "enrichment_status" in schema else "'OK'"
+        status = '"enrichment_status"' if scored_by_status else "'OK'"
         reason = (
             f"CASE WHEN \"session\" = 'CLOSED' THEN 'SESSION_CLOSED' "
             f"WHEN NOT regexp_full_match(\"symbol\", '{SYMBOL_PATTERN}') THEN 'UNSUPPORTED_SYMBOL' "
@@ -192,7 +296,7 @@ def read_joined(
                 raise ValueError("FIT export changed during projection")
         if len(out) != kept or stamps != [_stable(fd) for fd in fds]:
             raise ValueError("FIT input changed during outcome projection")
-        return out, skipped
+        return Joined(out, skipped, guards, booking, inputs)
 
 
 def synthetic_events(samples: int = 48) -> list[dict[str, Any]]:
@@ -278,23 +382,28 @@ SAME_BAR_CAVEAT = (
 )
 
 
-def same_bar_booking(enrichment: Path | None) -> str:
-    """The booking an enrichment file was built under; adverse first when it does not say."""
-    if enrichment is None:
-        return "ADVERSE_FIRST"
-    with duckdb.connect(":memory:", config={"threads": "1"}) as db:
-        names = db.execute(
-            "SELECT DISTINCT same_bar_booking FROM read_parquet(?)"
-            " WHERE same_bar_booking IS NOT NULL",
-            [str(enrichment.resolve(strict=True))],
-        ).fetchall()
-    if len(names) > 1 or (names and names[0][0] not in ("ADVERSE_FIRST", "FAVORABLE_FIRST")):
-        raise ValueError("enrichment mixes or misnames its same-bar booking")
-    return str(names[0][0]) if names else "ADVERSE_FIRST"
+PAIR_COUNTS = (
+    "control_pairs", "control_at_exit", "control_after_exit", "triggered_without_control",
+    "control_refused",
+)  # fmt: skip
+
+
+def checked(score: Scorecard, joined: Joined | None) -> dict[str, Any]:
+    """What was counted on the way to these numbers: guards, input digests, control pairs."""
+    pairs = {name: sum(getattr(s.metrics, name) for s in score.slices) for name in PAIR_COUNTS}
+    return dict(
+        guard_counts=None
+        if joined is None
+        # The predicate's refusals are counted over the triggered decisions it judged.
+        else joined.guards | {"control_pairs_refused_by_the_predicate": pairs["control_refused"]},
+        inputs_sha256=None if joined is None else joined.inputs_sha256,
+        triggered=sum(s.triggered for s in score.slices),
+        control_pair_counts=pairs,
+    )
 
 
 def sensitivity_evidence(
-    score: Scorecard, receipt: dict[str, Any] | None, skipped: dict[str, int]
+    score: Scorecard, receipt: dict[str, Any] | None, joined: Joined
 ) -> dict[str, Any]:
     """Headline cells under the opposite booking. No preset, leverage or prior is carried."""
     keep = ("kind", "direction", "session", "quality_tier", "samples", "symbols", "triggered")
@@ -316,7 +425,8 @@ def sensitivity_evidence(
         n_trials_total=score.n_trials_total,
         receipt=receipt,
         decisions=sum(s.samples for s in score.slices),
-        rows_left_out_by_reason=skipped,
+        rows_left_out_by_reason=joined.left_out,
+        **checked(score, joined),
         cohorts=[c.model_dump(mode="json", include={*keep, *numbers}) for c in score.cohorts],
     )
 
@@ -325,7 +435,7 @@ def evidence(
     score: Scorecard,
     presets: Presets,
     receipt: dict[str, Any] | None,
-    skipped: dict[str, int] | None = None,
+    joined: Joined | None = None,
 ) -> dict[str, Any]:
     """Per-tier cells and situation presets; the per-symbol detail stays in the manifests."""
     calibrated = [p for p in presets.presets if p.status == "CALIBRATED_SHADOW"]
@@ -344,7 +454,8 @@ def evidence(
         n_trials_total=score.n_trials_total,
         receipt=receipt,
         decisions=sum(s.samples for s in score.slices),
-        rows_left_out_by_reason=skipped or {},
+        rows_left_out_by_reason={} if joined is None else joined.left_out,
+        **checked(score, joined),
         symbol_slices=len(score.slices),
         symbol_slices_by_status=dict(Counter(s.metrics.status for s in score.slices)),
         symbol_presets=len(presets.presets),
@@ -387,25 +498,28 @@ def main() -> int:
         or any(dest.is_relative_to(p) or p.is_relative_to(dest) for p in protected)
     ):
         parser.error("use a dedicated directory under /tmp, outside scanner roots")
-    if args.synthetic_smoke:
-        rows, skipped, booking = synthetic_events(), {}, "ADVERSE_FIRST"
-    else:
-        booking = same_bar_booking(args.enrichment_parquet)
-        if booking != "ADVERSE_FIRST" and args.evidence_json is None:
+    receipt = json.loads(args.receipt_json.read_text()) if args.receipt_json else None
+    joined = None
+    if not args.synthetic_smoke:
+        joined = read_joined(args.events_parquet, args.enrichment_parquet, receipt=receipt)
+        if joined.same_bar_booking != "ADVERSE_FIRST" and args.evidence_json is None:
             parser.error("a favorable-first sensitivity run needs --evidence-json; nothing else")
-        rows, skipped = read_joined(args.events_parquet, args.enrichment_parquet)
+    rows = synthetic_events() if joined is None else joined.rows
+    skipped = {} if joined is None else joined.left_out
     manifests = build(
         rows,
         source="SYNTHETIC" if args.synthetic_smoke else "TABLE2",
         n_trials_total=args.n_trials_total,
     )
     dest.mkdir(mode=0o700, parents=True, exist_ok=True)
-    receipt = json.loads(args.receipt_json.read_text()) if args.receipt_json else None
-    if booking != "ADVERSE_FIRST":
+    if joined is not None and joined.same_bar_booking != "ADVERSE_FIRST":
         # Sensitivity only: no scorecard or preset manifest is published from this booking.
-        summary = sensitivity_evidence(manifests[0], receipt, skipped)
+        summary = sensitivity_evidence(manifests[0], receipt, joined)
         args.evidence_json.write_text(json.dumps(summary, indent=1, sort_keys=True) + "\n")
-        print(f"sensitivity evidence ({booking}): {args.evidence_json}; no manifest published")
+        print(
+            f"sensitivity evidence ({joined.same_bar_booking}): {args.evidence_json}; "
+            "no manifest published"
+        )
         print(f"rows used={len(rows)} left out={json.dumps(skipped, sort_keys=True)}")
         return 0
     for name, manifest in zip(
@@ -419,7 +533,7 @@ def main() -> int:
             raise ValueError("manifest readback does not match source")
         print(f"{name}: schema errors=0 SHA-256={digest}")
     if args.evidence_json is not None:
-        summary = evidence(manifests[0], manifests[1], receipt, skipped)
+        summary = evidence(manifests[0], manifests[1], receipt, joined)
         args.evidence_json.write_text(json.dumps(summary, indent=1, sort_keys=True) + "\n")
         print(f"evidence: {args.evidence_json}")
     print(f"rows used={len(rows)} left out={json.dumps(skipped, sort_keys=True)}")

@@ -9,7 +9,10 @@ from it. No event is created, dropped or re-timed, and no exporter column is rew
 
 The export is refused unless its sidecar and its Parquet footer both say FIT and the footer's
 clock statistics end inside FIT; that is decided before a row of it is decoded. Row clocks are
-then counted on a clock-only projection, and the exporter's outcome columns are read last.
+then checked on a clock-only projection, before the exporter's verifier decodes anything else,
+and the exporter's outcome columns are read last. All of it is read from one open file under
+the exporter's shared lock and kept in memory: after the lock is released the export's path
+is not opened, read or hashed again, and the receipt names the generation that was read.
 
 Only day partitions dated at or before the latest event date are opened, and that date must
 be at or before the FIT end (2026-10-01). Each partition's bar clocks are read first, alone:
@@ -33,9 +36,10 @@ import json
 import os
 import re
 import sys
+from contextlib import ExitStack
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import polars as pl
 import pyarrow.parquet as pq
@@ -105,55 +109,88 @@ def _refuse_late_footer_clocks(footer: pq.FileMetaData) -> None:
                 raise ValueError("the Table-2 export states a clock after the FIT cutoff")
 
 
-def rows_outside_fit(clocks: pl.DataFrame) -> int:
-    """Rows of a clock-only projection that do not sit inside FIT. A null clock is outside."""
+def rows_outside_fit(
+    clocks: pl.DataFrame, *, cutoff_ns: int = FIT_NS, cutoff_day: date = FIT_DAY
+) -> int:
+    """Rows of a clock-only projection that do not sit inside FIT. A null clock is outside.
+
+    `cutoff_ns` and `cutoff_day` are the cutoff the export itself declares, when that is
+    earlier than the FIT end: a row past its own export's cutoff is outside too.
+    """
     c = pl.col
     inside = (
         (c("window") == "FIT")
-        & (c("trade_date") <= FIT_DAY)
+        & (c("trade_date") <= min(cutoff_day, FIT_DAY))
         & (c("signal_bar_close_ns") < c("label_end_ns"))
-        & (c("label_end_ns") <= FIT_NS)
+        & (c("label_end_ns") <= min(cutoff_ns, FIT_NS))
         & (c("wall_date") == date.fromisoformat(WALL))
         & (c("fit_end_date") == FIT_DAY)
     )
     return clocks.height - int(clocks.select(inside.fill_null(False).sum()).item())
 
 
-def read_fit_export(
-    path: Path,
-) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, Any], dict[str, int]]:
+class FitExport(NamedTuple):
+    """One verified FIT generation, taken whole while its shared lock was held."""
+
+    events: pl.DataFrame  # the input columns
+    outcomes: pl.DataFrame  # the exporter's own outcomes, for the after-the-fact cross-check
+    sidecar: dict[str, Any]  # as the exporter's verifier returned it, digest included
+    clock_check: dict[str, int]
+    path: str  # where it was read: a name for the receipt, never opened again
+
+
+def read_fit_export(path: Path) -> FitExport:
     """Inputs, the exporter's outcomes, the verified sidecar and the clock count of a FIT export.
 
-    All of it happens under the exporter's shared generation lock, in this order. The sidecar
-    and the Parquet footer must both say FIT, and the footer's clock statistics must end
-    inside FIT, before a row is decoded: the exporter's verifier accepts a PREWALL export and
-    decodes every column of it, so it runs only after that. Then every row clock is checked
-    on a clock-only projection, the input columns are read, and the outcome columns last.
+    All of it happens under the exporter's shared generation lock, on one open file, in this
+    order. The sidecar and the Parquet footer must both say FIT, and the footer's clock
+    statistics must end inside FIT, before a row is decoded. Then every row clock is checked
+    on a clock-only projection: no null, the signal before its label end, the sealed dates,
+    and nothing past the cutoff the export declares. Only then does the exporter's verifier
+    run, which decodes every column and accepts a PREWALL export. It must have verified the
+    very file whose clocks were checked. The input columns are read after that, and the
+    exporter's outcome columns last.
+
+    Everything a caller needs is returned in memory. The lock is not held past this call, so
+    a caller must not go back to the path: another generation may be published there.
     """
     from scripts import build_persymbol_mtf_playback_manifest as exporter
 
     resolved = path.resolve()
-    with exporter._table2_export_lock(resolved, exclusive=False):
+    with exporter._table2_export_lock(resolved, exclusive=False), resolved.open("rb") as held:
+        opened = os.fstat(held.fileno())
+        pinned = f"/proc/self/fd/{held.fileno()}"  # every read below is of this open file
         sidecar = exporter.table2_events_sidecar_path(resolved)
-        _refuse_unless_fit(json.loads(sidecar.read_text(encoding="utf-8")))
-        footer = pq.read_metadata(resolved)
-        _refuse_unless_fit(
-            json.loads((footer.metadata or {}).get(exporter._TABLE2_SEAL_KEY, b"null"))
-        )
+        stated = json.loads(sidecar.read_text(encoding="utf-8"))
+        _refuse_unless_fit(stated)
+        footer = pq.read_metadata(pinned)
+        seal = json.loads((footer.metadata or {}).get(exporter._TABLE2_SEAL_KEY, b"null"))
+        _refuse_unless_fit(seal)
         _refuse_late_footer_clocks(footer)
+        clocks = pl.read_parquet(pinned, columns=list(CLOCK_COLUMNS))
+        outside = rows_outside_fit(
+            clocks,
+            cutoff_ns=min(stated["cutoff_close_utc_ns"], seal["cutoff_close_utc_ns"]),
+            cutoff_day=min(date.fromisoformat(d["cutoff_date"]) for d in (stated, seal)),
+        )
+        checked = dict(rows_checked=clocks.height, rows_outside_fit=outside)
+        if outside:
+            raise ValueError(f"{outside} Table-2 rows carry a clock outside FIT")
         with exporter.open_verified_table2_export(resolved) as (verified, payload):
             _refuse_unless_fit(payload)
             if payload.get("fit_end_date") != FIT_DAY.isoformat():
                 raise ValueError("the Table-2 export is not a FIT export")
-            clocks = pl.read_parquet(verified, columns=list(CLOCK_COLUMNS))
-            checked = dict(rows_checked=clocks.height, rows_outside_fit=rows_outside_fit(clocks))
-            if checked["rows_outside_fit"]:
-                raise ValueError(
-                    f"{checked['rows_outside_fit']} Table-2 rows carry a clock outside FIT"
-                )
-            inputs = pl.read_parquet(verified, columns=list(INPUT_COLUMNS))
-            outcomes = pl.read_parquet(verified, columns=list(OUTCOME_COLUMNS))
-    return inputs, outcomes, payload, checked
+            now = os.stat(verified)
+            if (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns) != (
+                opened.st_dev,
+                opened.st_ino,
+                opened.st_size,
+                opened.st_mtime_ns,
+            ):
+                raise ValueError("the Table-2 export changed between its clock check and its seal")
+            inputs = pl.read_parquet(pinned, columns=list(INPUT_COLUMNS))
+            outcomes = pl.read_parquet(pinned, columns=list(OUTCOME_COLUMNS))
+    return FitExport(inputs, outcomes, payload, checked, str(resolved))
 
 
 class Lake:
@@ -183,11 +220,12 @@ class Lake:
             names = [e.name for e in entries if DAY_DIR.match(e.name)]
         return sorted(d for d in map(date.fromisoformat, names) if d <= last)
 
-    def clocks_hold(self, day: date, files: list[Path]) -> bool:
+    def clocks_hold(self, day: date, files: list[str]) -> bool:
         """Whether a partition holds only bars of its own New York day that close inside FIT.
 
         Only `t_ns` is read. A partition that fails is rejected whole and counted in the
-        receipt; none of its price or volume columns is ever read.
+        receipt; none of its price or volume columns is ever read. `files` name the
+        partition's files as `bars` holds them open.
         """
         check = self._entry(BARS).setdefault(
             "partition_clock_check",
@@ -227,16 +265,22 @@ class Lake:
         if not folder.is_dir():
             return None
         files = sorted(folder.glob("*.parquet"))
-        if not self.clocks_hold(day, files):
-            self.rejected.add(day)
-            return None
-        frame = (
-            pl.read_parquet(files, columns=["symbol", "t_ns", "o", "h", "l", "c", "v"])
-            .with_columns(pl.col("symbol").cast(pl.String).str.strip_chars().str.to_uppercase())
-            .filter(pl.col("symbol").is_in(symbols))
-            .filter(pl.col("t_ns") + MINUTE <= FIT_NS)
-            .filter((pl.col("t_ns") >= _ns(day, 4)) & (pl.col("t_ns") < _ns(day, 20)))
-        )
+        with ExitStack() as stack:
+            # Each file is opened once. The clock check and the price read both go through
+            # these open files, so the bars that are priced are the bars that were checked,
+            # whatever the paths name by then.
+            held = [stack.enter_context(file.open("rb")) for file in files]
+            pinned = [f"/proc/self/fd/{handle.fileno()}" for handle in held]
+            if not self.clocks_hold(day, pinned):
+                self.rejected.add(day)
+                return None
+            frame = (
+                pl.read_parquet(pinned, columns=["symbol", "t_ns", "o", "h", "l", "c", "v"])
+                .with_columns(pl.col("symbol").cast(pl.String).str.strip_chars().str.to_uppercase())
+                .filter(pl.col("symbol").is_in(symbols))
+                .filter(pl.col("t_ns") + MINUTE <= FIT_NS)
+                .filter((pl.col("t_ns") >= _ns(day, 4)) & (pl.col("t_ns") < _ns(day, 20)))
+            )
         if frame.height:
             last_close = int(frame.select(pl.col("t_ns").max()).item()) + MINUTE
             stamp = datetime.fromtimestamp(last_close // 10**9, NY).isoformat()
@@ -473,6 +517,24 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def code_files_sha256() -> dict[str, str]:
+    """SHA-256 of every repository file this process loaded as a module, by repository path.
+
+    This names the code that ran by its content. A commit hash alone does not: the checkout
+    may hold uncommitted changes, and a local commit may not survive being regrouped.
+    """
+    loaded = {
+        Path(file).resolve()
+        for module in list(sys.modules.values())
+        if (file := getattr(module, "__file__", None)) and file.endswith(".py")
+    }
+    return {
+        str(file.relative_to(REPO)): _sha256(file)
+        for file in sorted(loaded)
+        if file.is_relative_to(REPO) and file.is_file()
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--events-parquet", required=True, type=Path)
@@ -489,9 +551,12 @@ def main() -> int:
     if dest == scratch or not dest.is_relative_to(scratch):
         parser.error("use a dedicated directory under /tmp")
     try:
-        events, outcomes, sidecar, clock_check = read_fit_export(args.events_parquet)
+        export = read_fit_export(args.events_parquet)
     except ValueError as refused:
         parser.error(str(refused))
+    # The export's lock is released. From here on the run works from what was read under it
+    # and never goes back to the path, where another generation may be published meanwhile.
+    events, outcomes, sidecar = export.events, export.outcomes, export.sidecar
     commit, dirty = detect_git_provenance(REPO)
     lake = Lake(args.data_root.resolve())
     frame, opposite, stats = build_enrichment(lake, events, code_commit=commit)
@@ -503,19 +568,23 @@ def main() -> int:
     receipt = dict(
         schema_version="tier0.table2-event-enrichment-receipt.v1",
         source_under_test=str(source),
+        # The commit checked out when this ran. With `git_dirty` the code is that commit plus
+        # uncommitted changes; `code_files_sha256` names the files that were loaded either way.
         git_sha=commit,
         git_dirty=dirty,
+        code_files_sha256=code_files_sha256(),
         fit_cutoff_ns=FIT_NS,
         wall_date=WALL,
-        events_parquet=str(args.events_parquet.resolve()),
-        events_parquet_sha256=_sha256(args.events_parquet.resolve()),
+        events_parquet=export.path,
+        # The digest the exporter's verifier matched against the bytes, under the lock.
+        events_parquet_sha256=sidecar["events_parquet_sha256"],
         events_rows=events.height,
         events_first_trade_date=str(events["trade_date"].min()),
         events_last_trade_date=str(events["trade_date"].max()),
         events_latest_label_end_ns=int(events.select(pl.col("label_end_ns").max()).item()),
         # Counted on a clock-only projection before any other column was read. The reader
         # refuses the whole export on one row outside FIT.
-        events_clock_check=clock_check,
+        events_clock_check=export.clock_check,
         # What the exporter says it read; it refuses any bar closing after its cutoff.
         exporter_sidecar={
             key: sidecar.get(key)
@@ -529,6 +598,8 @@ def main() -> int:
                 "symbol_count",
                 "row_count",
                 "null_counts",
+                "generation_id",
+                "events_parquet_bytes",
             )
         },  # fmt: skip
         enrichment_parquet=str(out),

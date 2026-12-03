@@ -9,10 +9,13 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import polars as pl
+import pyarrow.parquet as pq
 import pytest
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
+from scripts import build_decision_quality_and_24x5_preset_manifest as builder
 from scripts.build_decision_quality_and_24x5_preset_manifest import (
     SCHEMAS,
     read_joined,
@@ -561,8 +564,18 @@ def test_a_managed_exit_needs_a_clock_inside_its_label_window_before_any_outcome
 ) -> None:
     rows = [r for r in synthetic_events(16) if r["direction"] == "LONG" and r["session"] == "RTH"]
     assert len(rows) == 16 and all(r["exit_ns"] == r["label_end_ns"] for r in rows)
-    good, skipped = read_joined(*_write_pair(tmp_path / "good", rows))
-    assert len(good) == 16 and skipped == {}
+    good, skipped, guards, booking, digests = read_joined(*_write_pair(tmp_path / "good", rows))
+    assert len(good) == 16 and skipped == {} and booking == "ADVERSE_FIRST"
+    # Every guard is counted over the rows the clock pass read, and a file is scored only
+    # when each of them is zero.
+    assert guards == dict(
+        rows_checked=16,
+        rows_refused_on_a_clock=0,
+        exits_after_fit_or_outside_their_label_window=0,
+        rows_outside_fit=0,
+        rows_whose_status_and_outcome_disagree=0,
+    )
+    assert set(digests) == {"events_parquet_sha256", "enrichment_parquet_sha256"}
     score, presets = dq.build(good, source="TABLE2")
     # The count is computed from the decisions that were scored, and only 0 can be published.
     assert score.holdout_outcome_reads == presets.holdout_outcome_reads == 0
@@ -606,6 +619,191 @@ def test_a_managed_exit_needs_a_clock_inside_its_label_window_before_any_outcome
     unchecked = [dq.Event.model_validate(r).model_copy(update={"exit_ns": late}) for r in good]
     assert dq.holdout_outcome_reads(unchecked) == 16
     assert dq.holdout_outcome_reads([dq.Event.model_validate(r) for r in good]) == 0
+
+
+ZSTD_FRAME = bytes.fromhex("28b52ffd")
+# What the joined reader's first pass may decode: the join key, the clocks, the sealed dates
+# and the enrichment's own status. Every other column is an input value or an outcome.
+READABLE = frozenset({"event_id", "enrichment_status", *builder.CLOCKS, *builder.SEAL_COLS})
+
+
+def damage_pages(
+    path: Path, readable: frozenset[str], *, statistics: tuple[str, ...] = ()
+) -> list[str]:
+    """Rewrite `path` so only the `readable` columns can be decoded; return the others.
+
+    The file is written with Zstandard, without dictionary encoding and without statistics
+    (except for the `statistics` columns, when a reader demands them of its clocks), so
+    nothing but a data page can answer for a damaged column: not a null count, not a
+    minimum, not a dictionary. Each damaged column chunk keeps its page header and loses the
+    compressed frame behind it.
+    """
+    table = pq.read_table(path)
+    pq.write_table(
+        table,
+        path,
+        compression="zstd",
+        use_dictionary=False,
+        write_statistics=list(statistics) or False,
+    )
+    footer = pq.read_metadata(path)
+    data = bytearray(path.read_bytes())
+    damaged: set[str] = set()
+    for g in range(footer.num_row_groups):
+        for c in range(footer.num_columns):
+            chunk = footer.row_group(g).column(c)
+            if chunk.path_in_schema in readable:
+                continue
+            assert chunk.compression == "ZSTD" and not chunk.has_dictionary_page
+            assert chunk.statistics is None
+            start, stop = chunk.data_page_offset, chunk.data_page_offset
+            stop += chunk.total_compressed_size
+            frame = data.find(ZSTD_FRAME, start, stop)
+            assert frame >= 0
+            data[frame:stop] = b"\xff" * (stop - frame)
+            damaged.add(chunk.path_in_schema)
+    path.write_bytes(bytes(data))
+    return sorted(damaged)
+
+
+def test_the_joined_reader_checks_every_clock_before_it_decodes_any_other_column(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = _long_rth()
+    booked = [{"same_bar_booking": "ADVERSE_FIRST"}] * 16
+    late = dq.FIT_NS + 12 * 60 * dq.MINUTE
+    monkeypatch.setenv("TIER0_DUCKDB_THREADS", "1")
+    for name in ("TIER0_DATA_ROOT", "TIER0_MANIFEST_DIR"):
+        monkeypatch.delenv(name, raising=False)
+
+    def unreadable(name: str, patches: list[dict[str, Any]], seal: dict[str, Any]) -> list[Path]:
+        folder = tmp_path / name
+        pair = _write_pair(
+            folder, rows, [b | patch for b, patch in zip(booked, patches, strict=True)]
+        )
+        if seal:
+            pl.read_parquet(pair[0]).with_columns(
+                [pl.lit(v).alias(k) for k, v in seal.items()]
+            ).write_parquet(pair[0])
+        damaged = [damage_pages(path, READABLE) for path in pair]
+        # Every exporter value, every outcome and every price is behind a damaged page.
+        assert {"entry_price", "hit_1r", "mfe_r", "symbol", "session"} <= set(damaged[0])
+        assert {*dq.MANAGED_OUTCOMES, "delayed_entry_price", "same_bar_booking"} <= set(damaged[1])
+        assert not READABLE & {*damaged[0], *damaged[1]}
+        return list(pair)
+
+    same = [{}] * 16
+    violations: dict[str, tuple[list[dict[str, Any]], dict[str, Any], str]] = {
+        # The reviewer's probe: sixteen exits twelve hours after the FIT cutoff.
+        "exit-after-fit": ([{"exit_ns": late}] * 16, {}, "managed exit is not a clock inside FIT"),
+        "exit-before-signal": (
+            [{"exit_ns": r["signal_bar_close_ns"] - 1} for r in rows],
+            {},
+            "managed exit outside its label window",
+        ),
+        "exit-after-label-end": (
+            [{"exit_ns": r["label_end_ns"] + 1} if i == 9 else {} for i, r in enumerate(rows)],
+            {},
+            "managed exit outside its label window",
+        ),
+        "scored-without-exit-clock": (
+            [{"exit_ns": None} if i == 4 else {} for i in range(16)],
+            {},
+            "managed outcome without its exit clock",
+        ),
+        "unscored-with-exit-clock": (
+            [{"enrichment_status": "THIN_HISTORY"} if i == 4 else {} for i in range(16)],
+            {},
+            "exit clock on a row whose status carries no managed outcome",
+        ),
+        "label-end-after-fit": (same, {"label_end_ns": dq.FIT_NS + 1}, "inside FIT"),
+        "trade-date-after-fit": (same, {"trade_date": date(2026, 10, 2)}, "non-FIT Table-2 row"),
+        "prewall-window": (same, {"window": "PREWALL"}, "non-FIT Table-2 row"),
+    }
+    for name, (patches, seal, message) in violations.items():
+        pair = unreadable(name, patches, seal)
+        # The reader's own refusal, never a decompression or an I/O error.
+        with pytest.raises(ValueError, match=message):
+            read_joined(*pair)
+        # The command line reads nothing of the enrichment before that either.
+        argv = ["build", "--events-parquet", str(pair[0]), "--enrichment-parquet", str(pair[1])]
+        monkeypatch.setattr("sys.argv", [*argv, "--output-dir", "/tmp/noesis-never-made"])  # noqa: S108
+        with pytest.raises(ValueError, match=message):
+            builder.main()
+
+    # The control: the same damage with every clock valid. The clock pass succeeds and the
+    # first query that needs a value fails on the damaged pages, so the damage is real.
+    with pytest.raises(duckdb.Error) as broken:
+        read_joined(*unreadable("valid-clocks", same, {}))
+    assert not isinstance(broken.value, ValueError)
+    # The same pair undamaged is read whole.
+    assert len(read_joined(*_write_pair(tmp_path / "whole", rows, booked)).rows) == 16
+
+
+def test_a_row_whose_status_and_managed_outcomes_disagree_is_refused(tmp_path: Path) -> None:
+    rows = _long_rth()
+    same: dict[str, Any] = {}
+    nothing = dict.fromkeys(("exit_ns", *dq.MANAGED_OUTCOMES))
+    disagreements = {
+        # Scored by its status, with a valid exit clock, and no exit price.
+        "scored-without-a-price": {"exit_price": None},
+        "scored-with-half-an-outcome": {"realized_r": None, "mae_r": None},
+        # Not scored by its status, no exit clock, and an outcome all the same.
+        "unscored-with-an-outcome": nothing | {"enrichment_status": "NO_BARS", "realized_r": 0.6},
+    }
+    for name, patch in disagreements.items():
+        patches = [patch if i == 11 else same for i in range(16)]
+        with pytest.raises(ValueError, match="1 rows whose status and managed outcomes disagree"):
+            read_joined(*_write_pair(tmp_path / name, rows, patches))
+    # A row the enrichment could not score carries neither a clock nor an outcome: it is
+    # counted and left out, and the rest is read.
+    unscored = nothing | {"enrichment_status": "NO_BARS"}
+    found = read_joined(
+        *_write_pair(
+            tmp_path / "unscored", rows, [unscored if i == 11 else same for i in range(16)]
+        )
+    )
+    assert len(found.rows) == 15 and found.left_out == {"NO_BARS": 1}
+    assert found.guards["rows_whose_status_and_outcome_disagree"] == 0
+
+    # One file with managed outcome columns and no status column cannot say which rows were
+    # scored. A row of it with no exit clock is refused; the outcome column is not asked.
+    single = tmp_path / "single.parquet"
+    whole = pl.DataFrame([r | SEAL for r in rows], infer_schema_length=None)
+    whole.write_parquet(single)
+    assert len(read_joined(single).rows) == 16
+    blank = pl.when(pl.col("event_id") == rows[11]["event_id"]).then(None)
+    whole.with_columns(blank.otherwise(pl.col("exit_ns")).alias("exit_ns")).write_parquet(single)
+    with pytest.raises(ValueError, match="without a status or an exit clock"):
+        read_joined(single)
+
+
+def test_the_scored_files_are_the_ones_the_receipt_names(tmp_path: Path) -> None:
+    rows = _long_rth()
+    export, added = _write_pair(
+        tmp_path / "first", rows, [{"same_bar_booking": "ADVERSE_FIRST"}] * 16
+    )
+    digests = read_joined(export, added).inputs_sha256
+    receipt = dict(
+        events_parquet_sha256=digests["events_parquet_sha256"],
+        enrichment_parquet_sha256=digests["enrichment_parquet_sha256"],
+        favorable_first_sensitivity_parquet_sha256="0" * 64,
+    )
+    assert read_joined(export, added, receipt=receipt).inputs_sha256 == digests
+    # Another generation of the export at the same path: same event ids, another price.
+    moved = [r | {"entry_price": 101.0} for r in rows]
+    _write_pair(tmp_path / "second", moved)[0].replace(export)
+    with pytest.raises(ValueError, match="not the files the enrichment receipt names"):
+        read_joined(export, added, receipt=receipt)
+    assert len(read_joined(export, added).rows) == 16  # without a receipt nothing is claimed
+    # The enrichment file must be the one the receipt names for its own booking.
+    rebooked = receipt | {
+        "enrichment_parquet_sha256": "0" * 64,
+        "favorable_first_sensitivity_parquet_sha256": digests["enrichment_parquet_sha256"],
+        "events_parquet_sha256": read_joined(export, added).inputs_sha256["events_parquet_sha256"],
+    }
+    with pytest.raises(ValueError, match="not the files the enrichment receipt names"):
+        read_joined(export, added, receipt=rebooked)
 
 
 def test_only_a_fully_eligible_cell_earns_leverage_and_a_non_finite_mean_is_refused() -> None:
@@ -709,25 +907,48 @@ def test_the_l1_gate_replays_exactly_the_triggered_decisions() -> None:
     assert part.l1 is None and not any(f.gates.hftbacktest_l1_markout for f in part.falsification)
 
 
+def _long_rth(count: int = 16) -> list[dict[str, Any]]:
+    rows = [
+        r for r in synthetic_events(count) if r["direction"] == "LONG" and r["session"] == "RTH"
+    ]
+    assert len(rows) == count
+    return rows
+
+
+def _measured(found: list[dict[str, Any]]) -> dq.Metrics:
+    return dq.metrics([dq.Event.model_validate(r) for r in found])
+
+
+CONTROL = ("control_mean_bps_2x", "edge_vs_control_bps_2x", "edge_vs_control_hac_t")
+PAIR_COUNTS = (
+    "control_pairs", "control_at_exit", "control_after_exit", "triggered_without_control",
+    "control_refused",
+)  # fmt: skip
+
+
+def _pair_counts(m: dq.Metrics) -> tuple[int, ...]:
+    return tuple(getattr(m, name) for name in PAIR_COUNTS)
+
+
+def _headline(m: dq.Metrics) -> dq.Pairing:
+    return dq.Pairing(pairs=m.control_pairs, **{name: getattr(m, name) for name in CONTROL})
+
+
 def test_a_decision_without_its_control_is_counted_and_stays_in_every_other_number() -> None:
-    rows = [r for r in synthetic_events(16) if r["direction"] == "LONG" and r["session"] == "RTH"]
+    rows = _long_rth()
     no_control = {"delayed_entry_ns": None, "delayed_entry_price": None}
     gap = [r | (no_control if i == 5 else {}) for i, r in enumerate(rows)]
 
-    def measured(found: list[dict[str, Any]]) -> dq.Metrics:
-        return dq.metrics([dq.Event.model_validate(r) for r in found])
-
-    full, part, rest = measured(rows), measured(gap), measured(rows[:5] + rows[6:])
-    control = ("control_mean_bps_2x", "edge_vs_control_bps_2x", "edge_vs_control_hac_t")
+    full, part, rest = _measured(rows), _measured(gap), _measured(rows[:5] + rows[6:])
     # The control numbers are those of the fifteen decisions that have a control.
-    for name in control:
+    for name in CONTROL:
         assert getattr(part, name) == getattr(rest, name) is not None
         assert getattr(part, name) != getattr(full, name)
-    assert (full.triggered_without_control, part.triggered_without_control) == (0, 1)
+    assert _pair_counts(full) == (16, 0, 0, 0, 0) and _pair_counts(part) == (15, 0, 0, 1, 0)
     assert part.status == full.status == "CALIBRATED"
     # Every other number is still the sixteen's.
     for name in dq.Metrics.model_fields:
-        if name not in (*control, "triggered_without_control"):
+        if name not in (*CONTROL, *PAIR_COUNTS, "control_timing_sensitivity"):
             assert getattr(part, name) == getattr(full, name), name
     scored, holed = (dq.build(found, source="TABLE2")[0] for found in (rows, gap))
     for a, b in zip(scored.cohorts, holed.cohorts, strict=True):
@@ -738,6 +959,90 @@ def test_a_decision_without_its_control_is_counted_and_stays_in_every_other_numb
         )
     assert sum(c.metrics.triggered_without_control for c in holed.cohorts) == 1
     # With no control at all there is no control number, and the count says why.
-    none = measured([r | no_control for r in rows])
-    assert [getattr(none, name) for name in control] == [None] * 3
-    assert none.triggered_without_control == 16 and none.status != "CALIBRATED"
+    none = _measured([r | no_control for r in rows])
+    assert [getattr(none, name) for name in CONTROL] == [None] * 3
+    assert _pair_counts(none) == (0, 0, 0, 16, 0) and none.status != "CALIBRATED"
+
+
+def test_a_late_entry_is_paired_only_when_it_is_strictly_before_the_managed_exit() -> None:
+    rows = _long_rth()
+    # As generated: the control enters at +2 minutes and the exit is stamped at +3 minutes.
+    assert all(r["delayed_entry_ns"] + dq.MINUTE == r["exit_ns"] for r in rows)
+    assert {dq.control_state(dq.Event.model_validate(r)) for r in rows} == {"EXECUTABLE"}
+
+    def exit_at(row: dict[str, Any], minutes: int) -> dict[str, Any]:
+        return row | {"exit_ns": row["signal_bar_close_ns"] + minutes * dq.MINUTE}
+
+    # One decision exits at the control's own clock, one a minute before it. Prices are
+    # untouched, so only the timestamps decide which pairs count.
+    at, after = 3, 7
+    moved = [
+        exit_at(r, 2) if i == at else exit_at(r, 1) if i == after else r for i, r in enumerate(rows)
+    ]
+    states = [dq.control_state(dq.Event.model_validate(r)) for r in moved]
+    assert states[at] == "AT_EXIT" and states[after] == "AFTER_EXIT"
+    assert states.count("EXECUTABLE") == 14
+    # A control one minute before the exit is executable; the exit instant itself is not.
+    assert dq.control_state(dq.Event.model_validate(exit_at(rows[0], 3))) == "EXECUTABLE"
+    assert dq.control_state(dq.Event.model_validate(exit_at(rows[0], 2))) == "AT_EXIT"
+    assert dq.control_state(dq.Event.model_validate(exit_at(rows[0], 0))) == "AFTER_EXIT"
+
+    found = _measured(moved)
+    assert _pair_counts(found) == (14, 1, 1, 0, 0)
+    without = lambda *dropped: [r for i, r in enumerate(rows) if i not in dropped]  # noqa: E731
+    # The headline is the fourteen executable pairs, and it differs from all sixteen.
+    assert _headline(found) == _headline(_measured(without(at, after)))
+    assert _headline(found) != _headline(_measured(rows))
+    # The three specifications side by side: all pairs as before this rule, an exit at the
+    # control's clock allowed, and the committed rule.
+    spec = found.control_timing_sensitivity
+    assert spec.all_pairs == _headline(_measured(rows)) and spec.all_pairs.pairs == 16
+    assert spec.exit_at_or_after_control_entry == _headline(_measured(without(after)))
+    assert spec.exit_at_or_after_control_entry.pairs == 15
+    assert spec.exit_after_control_entry == _headline(found)
+    # The mean of all sixteen, by hand, is what the all-pairs specification states.
+    cost = 2 * float(dq.COST_BPS)
+    early = [(r["exit_price"] / r["entry_price"] - 1) * 10_000 - cost for r in rows]
+    late = [(r["exit_price"] / r["delayed_entry_price"] - 1) * 10_000 - cost for r in rows]
+    assert spec.all_pairs.control_mean_bps_2x == pytest.approx(sum(late) / 16)
+    assert spec.all_pairs.edge_vs_control_bps_2x == pytest.approx((sum(early) - sum(late)) / 16)
+    # Nothing but the control numbers moves: the decision itself is scored either way.
+    for name in dq.Metrics.model_fields:
+        if name not in (*CONTROL, *PAIR_COUNTS, "control_timing_sensitivity"):
+            assert getattr(found, name) == getattr(_measured(rows), name), name
+    # A late entry is never priced on a pair the rule does not count as a control at all.
+    gone = dq.Event.model_validate(rows[0] | {"delayed_entry_ns": None})
+    assert dq.returns(gone, 2, delayed=True) is None and dq.returns(gone, 2) is not None
+
+
+def test_a_control_needs_its_clock_and_its_price_or_the_pair_is_not_counted() -> None:
+    rows = _long_rth()
+    rest = _measured(rows[:5] + rows[6:])
+    assert _pair_counts(rest) == (15, 0, 0, 0, 0)
+    # The reviewer's case, its mirror, and a clock inside the window at the wrong minute.
+    broken = {
+        "a price without its clock": {"delayed_entry_ns": None},
+        "a clock without its price": {"delayed_entry_price": None},
+        "a clock one minute early": {
+            "delayed_entry_ns": rows[5]["signal_bar_close_ns"] + dq.MINUTE
+        },
+    }
+    for name, patch in broken.items():
+        odd = dq.Event.model_validate(rows[5] | patch)
+        assert dq.control_state(odd) == "REFUSED", name
+        assert dq.returns(odd, 2, delayed=True) is None, name
+        found = _measured([r | (patch if i == 5 else {}) for i, r in enumerate(rows)])
+        # The pair is not counted, it is not mistaken for a missing bar, and the other
+        # fifteen still give a mean and a t statistic.
+        assert _pair_counts(found) == (15, 0, 0, 0, 1), name
+        for number in CONTROL:
+            assert getattr(found, number) == getattr(rest, number) is not None, (name, number)
+        assert found.control_timing_sensitivity.all_pairs.pairs == 15, name
+    # A control with no managed exit to pair with is refused too, never priced.
+    alone = dq.Event.model_validate(rows[5]).model_copy(update={"exit_ns": None})
+    assert dq.control_state(alone) == "REFUSED"
+    # No clock and no price is a decision without a control bar: counted, not refused.
+    bare = dq.Event.model_validate(
+        rows[5] | {"delayed_entry_ns": None, "delayed_entry_price": None}
+    )
+    assert dq.control_state(bare) == "NO_CONTROL_BAR"
