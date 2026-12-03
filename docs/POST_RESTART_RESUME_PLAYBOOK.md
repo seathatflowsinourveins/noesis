@@ -42,7 +42,7 @@ For read-only checks or cross-OS hook hygiene anytime without restarting service
 
 ```powershell
 just preflight
-just orca-doctor      # Read-only 11/11 WSL2 remote & Orca v1.4.281 readiness doctor
+just orca-doctor      # Read-only 11/11 WSL2 remote & Orca readiness doctor
 just account-status   # Read-only Orca native Claude/Codex OAuth headroom check
 just account-switch   # Optional: fail over active Orca account only when rate-limited/exhausted
 bash scripts/grand_reset/clean_legacy_hooks.sh --dry-run  # Cross-OS macOS/WSL2 legacy hook audit (preserves ~/.orca/agent-hooks/)
