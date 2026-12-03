@@ -1,11 +1,11 @@
 {
   "schema_version": "tier0.prewall-early-entry-data-wall-receipt.v1",
-  "how_this_file_was_made": "Assembled by hand by the PR's author on 2026-12-02 from the machine receipts embedded below, after the third run. The entries under 'incidental_reads_inside_2026-10-02_to_2026-10-15' are a hand-written disclosure about the first run's session, carried over from the first receipt; they are not machine output. The second and the third run displayed and listed nothing inside that window.",
+  "how_this_file_was_made": "Assembled by the PR's author from the machine receipts embedded below: by hand on 2026-12-02 after the third run, and brought up to date by a script on 2026-12-03 after the scorecard was built again for the Gate 1 block. The enrichment was not run again: steps 1 and 2 and their receipts are the third run's, unchanged. Step 3, the code section and the path digests are the rescore's. The entries under 'incidental_reads_inside_2026-10-02_to_2026-10-15' are a hand-written disclosure about the first run's session, carried over from the first receipt; they are not machine output. The second run, the third run and the rescore displayed and listed nothing inside that window.",
   "path_redaction": {
-    "what": "The repository forbids home-directory paths in committed files. In every JSON file of this folder two local path prefixes are replaced by the placeholders <repo> (the worktree root) and <scratch> (the session's scratch directory). Nothing else differs from the build outputs; putting the prefixes back reproduces them byte for byte.",
+    "what": "The repository forbids home-directory paths in committed files. In every JSON file of this folder two local path prefixes are replaced by the placeholders <repo> (the worktree root) and <scratch> (the scratch directory of the session that made the export and the enrichment). Nothing else differs from the build outputs; putting the prefixes back reproduces them byte for byte.",
     "sha256_of_the_build_outputs_before_replacement": {
-      "evidence.json": "b981b84141fc5787d6127617bbd410061be8657c225279feefa865454ee38d5c",
-      "favorable_first_sensitivity.json": "357451a9175cdffe69ea5a796e607626e1fd0c648553d7f512934f3876aa044b"
+      "evidence.json": "1b29153ec86772bf2900fd46e2e3892ec8e383d0bf95737999743de4e37dbd39",
+      "favorable_first_sensitivity.json": "938e8734800920de9d3ee9854dad92447fff9f2561119f1fca1f1488010414fb"
     }
   },
   "fit_cutoff": {
@@ -14,14 +14,157 @@
     "rule": "The runs that produced this evidence opened no day partition and returned no row dated after 2026-10-01."
   },
   "code_that_produced_this_evidence": {
-    "checkout": "The third run was made from the working tree before this change was committed: the parent commit 29a3105f3e0b8d88f4a83a1c06b701107795c56c with the change's files uncommitted. The enrichment receipt therefore says git_dirty true, and names the code by content.",
-    "parent_commit": "29a3105f3e0b8d88f4a83a1c06b701107795c56c",
+    "checkout": "Two working trees. The enrichment (step 2) ran on 2026-12-02 from the third run's working tree: the parent commit 29a3105f3e0b8d88f4a83a1c06b701107795c56c with that round's files uncommitted, so its receipt says git_dirty true and names the code by content. The scorecard builds (step 3) ran again on 2026-12-03 for the Gate 1 block, from the working tree before that change was committed: the parent commit 25b1747f22f002070e31a03380ca87763c3f15b9 with the change's files uncommitted. The enrichment ran before the Gate 1 block changed any file and was not run again.",
+    "enrichment_parent_commit": "29a3105f3e0b8d88f4a83a1c06b701107795c56c",
+    "rescore_parent_commit": "25b1747f22f002070e31a03380ca87763c3f15b9",
     "enrichment_code_files_named_by_sha256_in_its_receipt": 20,
-    "of_them_identical_to_the_files_committed_with_this_receipt": 20,
-    "scorecard_builder_sha256": {
-      "scripts/build_decision_quality_and_24x5_preset_manifest.py": "c7d56b35b643262a9932d455ff16165a9b6ea52f2e285d5f72b8e2abe1c6979c"
+    "of_them_identical_to_the_files_committed_with_this_receipt": 19,
+    "the_one_that_differs": {
+      "file": "src/tier0_sota/decision_quality_calibration.py",
+      "sha256_as_the_enrichment_loaded_it": "d2c7383d27fc9825a603b6bb85b3e7c335bc98d6a8ef8da84313cd66a697c778",
+      "that_is": "the file of commit 25b1747f22f002070e31a03380ca87763c3f15b9, and the value in the enrichment receipt",
+      "sha256_committed_with_this_receipt": "d5f4eee3cf64d2a784c55ba9fcd1deb4868199230e4d0559f186675e3cba542e",
+      "why": "The Gate 1 block changed this module after the enrichment had run. It added the shared-eligibility type and function, the Gate 1 record, the function holding the nine conditions and two validators, and it changed how the L1 gate is decided. The enrichment receipt is left as the enrichment wrote it."
     },
-    "note": "The scorecard builder is not loaded by the enrichment, so its SHA-256 is given here. The module it scores with, src/tier0_sota/decision_quality_calibration.py, is among the files the enrichment receipt names."
+    "check_that_the_enrichment_does_not_depend_on_the_change": {
+      "method": [
+        "Parsed all 20 files the receipt names, as they are in the parent commit and in the working tree, for every 'from ... import' of the changed module, every import of the module itself and every attribute read on it, and listed every other line that mentions the module.",
+        "Loaded the module twice, from the parent commit's blob and from the working tree, and compared each name taken: type and value for a constant; bytecode, constants and names read for a function.",
+        "Compared, between the two versions, the syntax tree of every top-level statement that binds one of those names or anything in the module it depends on.",
+        "Compared every top-level statement of the two versions: all that are not a class or function definition must be identical and in the same order, and every added or changed one must be a class or function definition whose class body holds only fields, a config assignment, a docstring and methods."
+      ],
+      "result": "PASS",
+      "files_that_take_names_from_the_module": {
+        "scripts/enrich_table2_playback_events.py": [
+          "FIT_DAY",
+          "FIT_NS",
+          "MINUTE",
+          "NY",
+          "WALL"
+        ],
+        "src/tier0_sota/table2_event_enrichment.py": [
+          "CLIMAX_BVR_MIN",
+          "CLIMAX_EXTENSION_NATR_MIN",
+          "CLIMAX_WICK_MIN",
+          "DISARM_BELOW",
+          "Direction",
+          "FIT_DAY",
+          "FIT_NS",
+          "MINUTE",
+          "T3",
+          "TIERS",
+          "TIER_SPREAD_LIMIT_BPS",
+          "Tier",
+          "WALL",
+          "fit_ns"
+        ]
+      },
+      "every_line_in_the_other_19_files_that_mentions_the_module": {
+        "scripts/enrich_table2_playback_events.py": [
+          "from tier0_sota.decision_quality_calibration import FIT_DAY, FIT_NS, MINUTE, NY, WALL"
+        ],
+        "src/tier0_sota/table2_event_enrichment.py": [
+          "from tier0_sota.decision_quality_calibration import ("
+        ]
+      },
+      "names_taken": [
+        "CLIMAX_BVR_MIN",
+        "CLIMAX_EXTENSION_NATR_MIN",
+        "CLIMAX_WICK_MIN",
+        "DISARM_BELOW",
+        "Direction",
+        "FIT_DAY",
+        "FIT_NS",
+        "MINUTE",
+        "NY",
+        "T3",
+        "TIERS",
+        "TIER_SPREAD_LIMIT_BPS",
+        "Tier",
+        "WALL",
+        "fit_ns"
+      ],
+      "names_taken_count": 15,
+      "each_name_same_value_or_definition": true,
+      "module_names_in_the_dependency_closure": [
+        "CLIMAX_BVR_MIN",
+        "CLIMAX_EXTENSION_NATR_MIN",
+        "CLIMAX_WICK_MIN",
+        "DEFAULT_CLIMAX_EXTENSION_NATR_MIN",
+        "DEFAULT_CLIMAX_VOL_RATIO_MIN",
+        "DEFAULT_CLIMAX_WICK_REJECTION_MIN",
+        "DISARM_BELOW",
+        "Decimal",
+        "Direction",
+        "FIT_DAY",
+        "FIT_NS",
+        "Literal",
+        "MINUTE",
+        "Mapping",
+        "NY",
+        "T1",
+        "T2",
+        "T3",
+        "TIERS",
+        "TIER_SPREAD_LIMIT_BPS",
+        "Tier",
+        "WALL",
+        "ZoneInfo",
+        "date",
+        "fit_ns"
+      ],
+      "dependency_closure_statements_identical": true,
+      "top_level_statements": {
+        "base": 123,
+        "working_tree": 127
+      },
+      "top_level_added": [
+        "ClassDef SharedGate1Eligibility",
+        "FunctionDef shared_gate1_eligibility",
+        "FunctionDef own_gate1_conditions",
+        "ClassDef Gate1"
+      ],
+      "top_level_changed": [
+        "ClassDef Falsification",
+        "FunctionDef falsification",
+        "ClassDef Cohort"
+      ],
+      "top_level_removed": [],
+      "top_level_statements_that_are_not_a_class_or_function_definition": {
+        "base": 59,
+        "identical_and_in_the_same_order": true,
+        "working_tree": 59
+      },
+      "statement_kinds_in_the_bodies_of_added_or_changed_classes": {
+        "Cohort": [
+          "AnnAssign",
+          "Expr",
+          "FunctionDef"
+        ],
+        "Falsification": [
+          "AnnAssign",
+          "FunctionDef"
+        ],
+        "Gate1": [
+          "AnnAssign",
+          "Assign",
+          "Expr",
+          "FunctionDef"
+        ],
+        "SharedGate1Eligibility": [
+          "AnnAssign",
+          "Assign",
+          "Expr"
+        ]
+      },
+      "what_it_does_not_show": "It compares what the enrichment reads from this one module. It does not rerun the enrichment, so it rests on the other 19 files being byte-identical to the receipt, which is checked, and on the enrichment reading the module only through the imports found by parsing.",
+      "guard": "tests/test_decision_quality_and_24x5_presets.py::test_what_the_enrichment_takes_from_the_calibration_module_is_as_it_was_when_it_ran fails when the set of names, a value or the definition of fit_ns changes."
+    },
+    "scorecard_code_sha256": {
+      "scripts/build_decision_quality_and_24x5_preset_manifest.py": "c7d56b35b643262a9932d455ff16165a9b6ea52f2e285d5f72b8e2abe1c6979c",
+      "src/tier0_sota/decision_quality_calibration.py": "d5f4eee3cf64d2a784c55ba9fcd1deb4868199230e4d0559f186675e3cba542e"
+    },
+    "note": "The scorecard builder is not loaded by the enrichment and did not change in the Gate 1 block. The module it scores with is the one file above."
   },
   "guard_counts_on_the_real_data": {
     "export_window": "FIT",
@@ -419,23 +562,23 @@
     },
     {
       "step": 3,
-      "what": "Scorecard and preset build (adverse-first) and the favourable-first sensitivity build. They read only the two parquet files written by steps 1 and 2, checked against the receipt by SHA-256; they open no lake file.",
+      "what": "Scorecard and preset build (adverse-first) and the favourable-first sensitivity build, run again on 2026-12-03 for the Gate 1 block. They read only the two parquet files written by steps 1 and 2, checked against the receipt by SHA-256; they open no lake file. The third run's outputs of this step are replaced by these.",
       "commands": [
-        "scripts/build_decision_quality_and_24x5_preset_manifest.py --events-parquet <events> --enrichment-parquet <enrichment> --output-dir <scratch>/r3/score --n-trials-total 8 --receipt-json <enrichment receipt> --evidence-json <scratch>/r3/evidence.build.json",
-        "the same with --enrichment-parquet <favourable-first sensitivity parquet> and --evidence-json <scratch>/r3/sensitivity.build.json; this run publishes no manifest"
+        "scripts/build_decision_quality_and_24x5_preset_manifest.py --events-parquet <events> --enrichment-parquet <enrichment> --output-dir <rescore scratch>/score --n-trials-total 11 --receipt-json <enrichment receipt> --evidence-json <rescore scratch>/evidence.build.json",
+        "the same with --enrichment-parquet <favourable-first sensitivity parquet> and --evidence-json <rescore scratch>/sensitivity.build.json; this run publishes no manifest"
       ],
       "exit_status": [
         0,
         0
       ],
       "elapsed": [
-        "1:18.42",
-        "1:15.36"
+        "1:14.28",
+        "1:12.34"
       ],
       "outputs_sha256": {
-        "evidence.json as committed": "5b3c7233d53bd6ef5a4958223f8ddf0e69934061a34e66096a0f9dd8c839b21f",
-        "favorable_first_sensitivity.json as committed": "e6f0a4ea0130b2f5ca3427ade77028441d6fa865dcab6a48a7ae7de2c02b948c",
-        "decision_quality_scorecard.json (not committed, 5,097,490 bytes)": "f53ee18198990e9b94e49e02e3133e540169b68fa5aa2adb82d14e196246fa1e",
+        "evidence.json as committed": "00b89a7187845f86eccab601c41623264056ce3b7ddb8f4446b967a298fd4772",
+        "favorable_first_sensitivity.json as committed": "d60efcbcd1d221d4da336b966261e14352aebeb8b3d8bb212b9f843435257b83",
+        "decision_quality_scorecard.json (not committed, 5,715,851 bytes)": "88f1adab16c618f6b49b851462d30a2a78ffe91e43d8fb11bdd09f910cd4c972",
         "lossless_24x5_preset_calibration.json (not committed, 864,578 bytes)": "8389a286e08a76bc35e19cfe8c5fb5ad2f94ac944f4a489967c333e8192ec233"
       }
     }
@@ -448,7 +591,9 @@
     "Before the second run, the partition clock check alone over the same 690 FIT partitions: it read the t_ns column only and returned counts (0 partitions rejected, 0 bars after the cutoff). No price or volume column was read by it.",
     "The second evidence run: the enrichment and both scorecard builds on the same export, at commit d1fa420 with --n-trials-total 5. Its evidence was committed at 106f3a6 and is replaced by the third run's. It is counted as one trial.",
     "Before the third run, a check that the new read path works on this host: the FIT export's row clocks through the PR's reader (211,134 rows, 0 outside FIT), and the earliest FIT partition, 2024-01-02: its t_ns column (1,547,333 bar clocks, 0 rejected) and one symbol's bars (821 rows). Only those counts were displayed. No outcome was computed and no rule was changed after it.",
-    "After the third run, scratch scripts read the FIT export through the PR's reader and the enrichment files of the second and third runs to derive the counts this note states. They opened no lake file."
+    "After the third run, scratch scripts read the FIT export through the PR's reader and the enrichment files of the second and third runs to derive the counts this note states. They opened no lake file.",
+    "The third evidence run: the enrichment and both scorecard builds on the same export, from the working tree on the parent commit 29a3105 with --n-trials-total 8. Its evidence was committed at 25b1747. Its enrichment files and receipt are the ones this evidence rests on; its two scorecard builds are replaced by the rescore's. It is counted as three trials.",
+    "The rescore for the Gate 1 block (step 3 above), on 2026-12-03: both scorecard builds again, on the same export and the third run's two enrichment files, each checked against the enrichment receipt by SHA-256, with --n-trials-total 11. No lake file was opened and the enrichment was not run. It is counted as three trials. Nothing else read real data in that session: its probes and tests used generated rows."
   ],
   "single_file_tables_read_through_bounded_scans": [
     {

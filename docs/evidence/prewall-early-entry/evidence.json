@@ -14,6 +14,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -25,7 +32,7 @@
      "hac_t": -9.172,
      "mean_bps": -42.96672233492824,
      "n_trades": 1346,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.2367,
@@ -38,6 +45,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -49,7 +63,7 @@
      "hac_t": -12.105,
      "mean_bps": -56.706722334928244,
      "n_trades": 1346,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.1867,
@@ -133,6 +147,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -144,7 +165,7 @@
      "hac_t": -3.9887,
      "mean_bps": -32.03698856542601,
      "n_trades": 271,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.4667,
@@ -157,6 +178,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -168,7 +196,7 @@
      "hac_t": -5.6993,
      "mean_bps": -45.776988565426,
      "n_trades": 271,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.46,
@@ -252,6 +280,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -263,7 +298,7 @@
      "hac_t": -11.1949,
      "mean_bps": -73.50756628772201,
      "n_trades": 523,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.5333,
@@ -276,6 +311,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -287,7 +329,7 @@
      "hac_t": -13.2874,
      "mean_bps": -87.24756628772202,
      "n_trades": 523,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.5167,
@@ -371,6 +413,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -382,7 +431,7 @@
      "hac_t": -2.4805,
      "mean_bps": -26.01009584794787,
      "n_trades": 229,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.43,
@@ -395,6 +444,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -406,7 +462,7 @@
      "hac_t": -3.7908,
      "mean_bps": -39.75009584794787,
      "n_trades": 229,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.4267,
@@ -490,6 +546,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -501,7 +564,7 @@
      "hac_t": -1.8296,
      "mean_bps": -24.854132804129613,
      "n_trades": 98,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.5033,
@@ -514,6 +577,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -525,7 +595,7 @@
      "hac_t": -2.841,
      "mean_bps": -38.594132804129615,
      "n_trades": 98,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.49,
@@ -609,6 +679,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -620,7 +697,7 @@
      "hac_t": -2.4363,
      "mean_bps": -29.990467444718398,
      "n_trades": 238,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.4367,
@@ -633,6 +710,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -644,7 +728,7 @@
      "hac_t": -3.5525,
      "mean_bps": -43.730467444718386,
      "n_trades": 238,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.44,
@@ -728,6 +812,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -739,7 +830,7 @@
      "hac_t": -11.4115,
      "mean_bps": -52.651770202784206,
      "n_trades": 1463,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.17,
@@ -752,6 +843,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -763,7 +861,7 @@
      "hac_t": -14.3894,
      "mean_bps": -66.3917702027842,
      "n_trades": 1463,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.1367,
@@ -847,6 +945,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -858,7 +963,7 @@
      "hac_t": -4.7537,
      "mean_bps": -37.79449985101945,
      "n_trades": 336,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.46,
@@ -871,6 +976,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -882,7 +994,7 @@
      "hac_t": -6.4819,
      "mean_bps": -51.53449985101945,
      "n_trades": 336,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.4433,
@@ -966,6 +1078,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -977,7 +1096,7 @@
      "hac_t": -10.2801,
      "mean_bps": -69.88359341515464,
      "n_trades": 792,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.3433,
@@ -990,6 +1109,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1001,7 +1127,7 @@
      "hac_t": -12.3013,
      "mean_bps": -83.62359341515463,
      "n_trades": 792,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.3133,
@@ -1085,6 +1211,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1096,7 +1229,7 @@
      "hac_t": -3.8693,
      "mean_bps": -36.22823888657533,
      "n_trades": 246,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.4933,
@@ -1109,6 +1242,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1120,7 +1260,7 @@
      "hac_t": -5.3368,
      "mean_bps": -49.96823888657534,
      "n_trades": 246,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.4867,
@@ -1204,6 +1344,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1215,7 +1362,7 @@
      "hac_t": -1.5675,
      "mean_bps": -27.630887535204778,
      "n_trades": 66,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.95,
@@ -1228,6 +1375,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1239,7 +1393,7 @@
      "hac_t": -2.347,
      "mean_bps": -41.37088753520477,
      "n_trades": 66,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.4933,
@@ -1323,6 +1477,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1334,7 +1495,7 @@
      "hac_t": -2.1131,
      "mean_bps": -23.53274110807286,
      "n_trades": 320,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.48,
@@ -1347,6 +1508,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1358,7 +1526,7 @@
      "hac_t": -3.3469,
      "mean_bps": -37.272741108072864,
      "n_trades": 320,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.4667,
@@ -1442,6 +1610,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1453,7 +1628,7 @@
      "hac_t": -16.5087,
      "mean_bps": -20.16316684744063,
      "n_trades": 3291,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.0767,
@@ -1466,6 +1641,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1477,7 +1659,7 @@
      "hac_t": -27.7584,
      "mean_bps": -33.90316684744063,
      "n_trades": 3291,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.0267,
@@ -1561,6 +1743,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1572,7 +1761,7 @@
      "hac_t": -6.8165,
      "mean_bps": -26.4818431317056,
      "n_trades": 493,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.36,
@@ -1585,6 +1774,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1596,7 +1792,7 @@
      "hac_t": -10.3532,
      "mean_bps": -40.221843131705604,
      "n_trades": 493,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.3267,
@@ -1680,6 +1876,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1691,7 +1894,7 @@
      "hac_t": -6.6251,
      "mean_bps": -32.884862204274945,
      "n_trades": 945,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.47,
@@ -1704,6 +1907,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1715,7 +1925,7 @@
      "hac_t": -9.3932,
      "mean_bps": -46.62486220427494,
      "n_trades": 945,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.4833,
@@ -1799,6 +2009,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1810,7 +2027,7 @@
      "hac_t": -14.776,
      "mean_bps": -22.44063892148053,
      "n_trades": 6575,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.18,
@@ -1823,6 +2040,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1834,7 +2058,7 @@
      "hac_t": -23.8232,
      "mean_bps": -36.18063892148053,
      "n_trades": 6575,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.0933,
@@ -1918,6 +2142,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1929,7 +2160,7 @@
      "hac_t": -5.0551,
      "mean_bps": -23.29193322781184,
      "n_trades": 705,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.4567,
@@ -1942,6 +2173,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -1953,7 +2191,7 @@
      "hac_t": -8.0372,
      "mean_bps": -37.03193322781184,
      "n_trades": 705,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.4467,
@@ -2037,6 +2275,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2048,7 +2293,7 @@
      "hac_t": -9.9146,
      "mean_bps": -40.76880343539311,
      "n_trades": 950,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.46,
@@ -2061,6 +2306,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2072,7 +2324,7 @@
      "hac_t": -13.256,
      "mean_bps": -54.508803435393126,
      "n_trades": 950,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.4367,
@@ -2156,6 +2408,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2167,7 +2426,7 @@
      "hac_t": -11.0113,
      "mean_bps": -15.132912385773924,
      "n_trades": 8204,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.3067,
@@ -2180,6 +2439,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2191,7 +2457,7 @@
      "hac_t": -21.0091,
      "mean_bps": -28.87291238577393,
      "n_trades": 8204,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.21,
@@ -2275,6 +2541,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2286,7 +2559,7 @@
      "hac_t": -10.6505,
      "mean_bps": -15.593974174758335,
      "n_trades": 6032,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.3833,
@@ -2299,6 +2572,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2310,7 +2590,7 @@
      "hac_t": -20.0348,
      "mean_bps": -29.33397417475834,
      "n_trades": 6032,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.3133,
@@ -2394,6 +2674,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2405,7 +2692,7 @@
      "hac_t": -17.8053,
      "mean_bps": -23.61167688172082,
      "n_trades": 12212,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.2767,
@@ -2418,6 +2705,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2429,7 +2723,7 @@
      "hac_t": -28.1665,
      "mean_bps": -37.35167688172083,
      "n_trades": 12212,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.21,
@@ -2513,6 +2807,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2524,7 +2825,7 @@
      "hac_t": -18.054,
      "mean_bps": -19.94577044840433,
      "n_trades": 3628,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.16,
@@ -2537,6 +2838,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2548,7 +2856,7 @@
      "hac_t": -30.4908,
      "mean_bps": -33.685770448404334,
      "n_trades": 3628,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.1067,
@@ -2632,6 +2940,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2643,7 +2958,7 @@
      "hac_t": -7.5967,
      "mean_bps": -30.376218006388914,
      "n_trades": 435,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.3967,
@@ -2656,6 +2971,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2667,7 +2989,7 @@
      "hac_t": -11.0329,
      "mean_bps": -44.11621800638891,
      "n_trades": 435,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.37,
@@ -2751,6 +3073,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2762,7 +3091,7 @@
      "hac_t": -10.4381,
      "mean_bps": -60.246682875854596,
      "n_trades": 685,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.4333,
@@ -2775,6 +3104,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2786,7 +3122,7 @@
      "hac_t": -12.8186,
      "mean_bps": -73.98668287585458,
      "n_trades": 685,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.4233,
@@ -2870,6 +3206,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2881,7 +3224,7 @@
      "hac_t": -15.6247,
      "mean_bps": -23.06930499939878,
      "n_trades": 6768,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.1633,
@@ -2894,6 +3237,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -2905,7 +3255,7 @@
      "hac_t": -24.9308,
      "mean_bps": -36.80930499939878,
      "n_trades": 6768,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.0767,
@@ -2989,6 +3339,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -3000,7 +3357,7 @@
      "hac_t": -5.2763,
      "mean_bps": -23.507144705310424,
      "n_trades": 743,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.48,
@@ -3013,6 +3370,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -3024,7 +3388,7 @@
      "hac_t": -8.3603,
      "mean_bps": -37.247144705310426,
      "n_trades": 743,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.46,
@@ -3108,6 +3472,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -3119,7 +3490,7 @@
      "hac_t": -6.2856,
      "mean_bps": -38.531682905387385,
      "n_trades": 1082,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.5067,
@@ -3132,6 +3503,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -3143,7 +3521,7 @@
      "hac_t": -8.527,
      "mean_bps": -52.27168290538739,
      "n_trades": 1082,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.5067,
@@ -3227,6 +3605,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -3238,7 +3623,7 @@
      "hac_t": -10.9169,
      "mean_bps": -13.523500253156453,
      "n_trades": 8248,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.3033,
@@ -3251,6 +3636,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -3262,7 +3654,7 @@
      "hac_t": -22.0085,
      "mean_bps": -27.26350025315645,
      "n_trades": 8248,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.1433,
@@ -3346,6 +3738,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -3357,7 +3756,7 @@
      "hac_t": -12.029,
      "mean_bps": -18.997268579232845,
      "n_trades": 6191,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.33,
@@ -3370,6 +3769,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -3381,7 +3787,7 @@
      "hac_t": -20.729,
      "mean_bps": -32.73726857923285,
      "n_trades": 6191,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.2867,
@@ -3465,6 +3871,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -3476,7 +3889,7 @@
      "hac_t": -19.9787,
      "mean_bps": -27.717902767467095,
      "n_trades": 10313,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "13.74",
      "spa_p": 0.3533,
@@ -3489,6 +3902,13 @@
      "cpcv_oos_paths": 21,
      "cpcv_splits": 56,
      "dsr": 0.0,
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
      "gates": {
       "cpcv_oos_positive": false,
       "dsr_pbo_credible": false,
@@ -3500,7 +3920,7 @@
      "hac_t": -29.8822,
      "mean_bps": -41.4579027674671,
      "n_trades": 10313,
-     "n_trials_total": 8,
+     "n_trials_total": 11,
      "promoted": false,
      "round_trip_cost_bps": "27.48",
      "spa_p": 0.29,
@@ -3582,7 +4002,7 @@
  },
  "decisions": 205033,
  "fit_cutoff_ns": 1790899200000000000,
- "generated_utc": "2026-12-03T01:04:10+00:00",
+ "generated_utc": "2026-12-03T05:21:38+00:00",
  "guard_counts": {
   "control_pairs_refused_by_the_predicate": 0,
   "exits_after_fit_or_outside_their_label_window": 0,
@@ -3596,7 +4016,7 @@
   "enrichment_parquet_sha256": "1e2c9393088481f44f1194334dba0c99c429e90a19390b806004404feacc5c26",
   "events_parquet_sha256": "a5f7bf7a2f6e7cb63d32f457712d6f307d05128f4b07e20030e9f9ca27e6d907"
  },
- "n_trials_total": 8,
+ "n_trials_total": 11,
  "promotion_eligible": false,
  "receipt": {
   "added_columns": [

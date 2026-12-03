@@ -209,6 +209,9 @@
           ],
           "title": "Dsr"
         },
+        "gate1": {
+          "$ref": "#/$defs/Gate1"
+        },
         "gates": {
           "$ref": "#/$defs/Gates"
         },
@@ -276,6 +279,7 @@
         "cpcv_oos_paths",
         "cpcv_splits",
         "dsr",
+        "gate1",
         "gates",
         "hac_t",
         "mean_bps",
@@ -287,6 +291,32 @@
         "verdict"
       ],
       "title": "Falsification",
+      "type": "object"
+    },
+    "Gate1": {
+      "additionalProperties": false,
+      "description": "How the L1 markout gate was decided for one set of triggered decisions.",
+      "properties": {
+        "own_conditions": {
+          "description": "Diagnostic: the nine conditions the scorecard's own code puts on the L1 replay. NO_L1_REPLAY: there is no replay, because no L1 data was supplied for these decisions or the replay refused it. NOT_MET or MET: every order replayed and submitted, at least 16 full passive fills and no partial one, the order side of the decisions, and a finite mean markout of at least -20 bps. MET alone never opens the gate.",
+          "enum": [
+            "NO_L1_REPLAY",
+            "NOT_MET",
+            "MET"
+          ],
+          "title": "Own Conditions",
+          "type": "string"
+        },
+        "shared_eligibility": {
+          "$ref": "#/$defs/SharedGate1Eligibility",
+          "description": "The shared Gate 1 eligibility check's answer for the same replay."
+        }
+      },
+      "required": [
+        "own_conditions",
+        "shared_eligibility"
+      ],
+      "title": "Gate1",
       "type": "object"
     },
     "Gates": {
@@ -809,6 +839,30 @@
         "threshold"
       ],
       "title": "Shadow",
+      "type": "object"
+    },
+    "SharedGate1Eligibility": {
+      "additionalProperties": false,
+      "description": "The shared Gate 1 eligibility check's answer for one L1 replay. Today: unavailable.\n\nAn L1 markout counts as promotion evidence only when the shared eligibility check\npasses its replay. That check belongs to `tier0_sota.research` and does not exist there\nyet. Until it does this type holds one value, and no input, argument or setting\nproduces another.",
+      "properties": {
+        "eligible": {
+          "const": false,
+          "description": "Whether the shared Gate 1 eligibility check passed this L1 replay. Always false: the check does not exist in tier0_sota.research yet, so nothing can pass it.",
+          "title": "Eligible",
+          "type": "boolean"
+        },
+        "reason": {
+          "const": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE",
+          "description": "Why not eligible. SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE: the shared check is missing, whatever the L1 data. It says nothing about whether L1 data was supplied; own_conditions says that.",
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "eligible",
+        "reason"
+      ],
+      "title": "SharedGate1Eligibility",
       "type": "object"
     },
     "Slice": {

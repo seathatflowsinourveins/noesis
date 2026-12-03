@@ -707,6 +707,87 @@ def replay_l1(rows: Sequence[Event], feeds: Mapping[str, tuple[Any, Any]]) -> L1
     )
 
 
+class SharedGate1Eligibility(Strict):
+    """The shared Gate 1 eligibility check's answer for one L1 replay. Today: unavailable.
+
+    An L1 markout counts as promotion evidence only when the shared eligibility check
+    passes its replay. That check belongs to `tier0_sota.research` and does not exist there
+    yet. Until it does this type holds one value, and no input, argument or setting
+    produces another.
+    """
+
+    model_config = ConfigDict(revalidate_instances="always")
+
+    eligible: Literal[False] = Field(
+        description=(
+            "Whether the shared Gate 1 eligibility check passed this L1 replay. Always false: "
+            "the check does not exist in tier0_sota.research yet, so nothing can pass it."
+        )
+    )
+    reason: Literal["SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"] = Field(
+        description=(
+            "Why not eligible. SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE: the shared check "
+            "is missing, whatever the L1 data. It says nothing about whether L1 data was "
+            "supplied; own_conditions says that."
+        )
+    )
+
+
+def shared_gate1_eligibility() -> SharedGate1Eligibility:
+    """The one place this module decides shared Gate 1 eligibility. It takes no input.
+
+    Until `tier0_sota.research` has the shared check, Gate 1 is closed for every L1 feed.
+    The change that reopens it replaces this body with a call to that check and widens the
+    type above to what the check reports.
+    """
+    return SharedGate1Eligibility(
+        eligible=False, reason="SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+    )
+
+
+def own_gate1_conditions(
+    rows: Sequence[Event], l1: L1 | None
+) -> Literal["NO_L1_REPLAY", "NOT_MET", "MET"]:
+    """This module's nine conditions on an L1 replay: necessary for Gate 1, never sufficient."""
+    if l1 is None:
+        return "NO_L1_REPLAY"
+    met = (
+        bool(rows)
+        and l1.orders_evaluated == len(rows)
+        and l1.passive_fills >= 16
+        and l1.partial_fills == 0
+        and l1.passive_fills <= l1.passive_orders_submitted == len(rows)
+        and l1.side == ("BUY" if rows[0].direction == "LONG" else "SELL")
+        and isfinite(l1.markout_bps)
+        and l1.markout_bps >= -20.0
+    )
+    return "MET" if met else "NOT_MET"
+
+
+class Gate1(Strict):
+    """How the L1 markout gate was decided for one set of triggered decisions."""
+
+    model_config = ConfigDict(revalidate_instances="always")
+
+    own_conditions: Literal["NO_L1_REPLAY", "NOT_MET", "MET"] = Field(
+        description=(
+            "Diagnostic: the nine conditions the scorecard's own code puts on the L1 replay. "
+            "NO_L1_REPLAY: there is no replay, because no L1 data was supplied for these "
+            "decisions or the replay refused it. NOT_MET or MET: every order replayed and "
+            "submitted, at least 16 full passive fills and no partial one, the order side of "
+            "the decisions, and a finite mean markout of at least -20 bps. MET alone never "
+            "opens the gate."
+        )
+    )
+    shared_eligibility: SharedGate1Eligibility = Field(
+        description="The shared Gate 1 eligibility check's answer for the same replay."
+    )
+
+    @property
+    def open(self) -> bool:
+        return self.own_conditions == "MET" and self.shared_eligibility.eligible
+
+
 class Gates(Strict):
     hftbacktest_l1_markout: bool
     return_positive: bool
@@ -718,7 +799,7 @@ class Gates(Strict):
 
 # The only place this module names a gate key or an L1 result key of `tier0_sota.research`.
 # Gates 2 to 6 come from `falsify_trade_returns(...)["gate_checks"]`; Gate 1 is decided here
-# from the L1 replay and never taken from research's optional-L1 wrapper. The statistics
+# (`Gate1.open`) and never taken from research's optional-L1 wrapper. The statistics
 # reported beside the gates (CPCV, DSR, HAC t, SPA p, verdict) are read in `falsification`
 # and decide nothing.
 RESEARCH_GATE_KEYS: Mapping[str, str] = {
@@ -780,8 +861,17 @@ class Falsification(Strict):
     cpcv_splits: int
     cpcv_oos_paths: int
     cpcv_min_samples: Literal[48]
+    gate1: Gate1
     gates: Gates
     promoted: bool
+
+    @model_validator(mode="after")
+    def gates_agree(self) -> Falsification:
+        if self.gates.hftbacktest_l1_markout != self.gate1.open:
+            raise ValueError("Gate 1 needs its own conditions met and shared eligibility")
+        if self.promoted != all(self.gates.model_dump().values()):
+            raise ValueError("promoted must say exactly whether all six gates are open")
+        return self
 
 
 def falsification(
@@ -793,18 +883,11 @@ def falsification(
         raise ValueError("unexpected upstream CPCV contract")
     result = falsify_trade_returns(np.asarray(sample), n_trials_total=n_trials_total)
     # The upstream optional-L1 wrapper treats None as passing. Never use it here.
-    gate1 = (
-        l1 is not None
-        and bool(rows)
-        and l1.orders_evaluated == len(rows)
-        and l1.passive_fills >= 16
-        and l1.partial_fills == 0
-        and l1.passive_fills <= l1.passive_orders_submitted == len(rows)
-        and l1.side == ("BUY" if rows[0].direction == "LONG" else "SELL")
-        and isfinite(l1.markout_bps)
-        and l1.markout_bps >= -20.0
+    gate1 = Gate1(
+        own_conditions=own_gate1_conditions(rows, l1),
+        shared_eligibility=shared_gate1_eligibility(),
     )
-    gates = Gates(hftbacktest_l1_markout=gate1, **research_gates(result))
+    gates = Gates(hftbacktest_l1_markout=gate1.open, **research_gates(result))
     # No honest PBO estimate from one predeclared rule. Upstream Gate 4 stays closed.
     return Falsification(
         cost_mult=cost,
@@ -820,6 +903,7 @@ def falsification(
         cpcv_min_samples=48,
         cpcv_splits=int(result["cpcv_splits"]),
         cpcv_oos_paths=int(result["cpcv_oos_paths"]),
+        gate1=gate1,
         gates=gates,
         promoted=all(gates.model_dump().values()),
     )
@@ -918,6 +1002,13 @@ class Cohort(Strict):
     prior_hit_rate: EB
     falsification: list[Falsification]
     leverage: Leverage
+
+    @model_validator(mode="after")
+    def promoted_basis_has_its_gates(self) -> Cohort:
+        promoted = {f.cost_mult for f in self.falsification if f.promoted}
+        if self.leverage.basis == "SIX_GATE_PROMOTED" and promoted != {1, 2}:
+            raise ValueError("leverage basis claims a promotion the gates do not show")
+        return self
 
 
 def _doc(text: str, default: Any = ...) -> Any:

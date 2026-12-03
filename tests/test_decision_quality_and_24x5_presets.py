@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import ast
+import hashlib
+import inspect
 import json
 import os
 import subprocess
@@ -7,7 +10,8 @@ import sys
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, get_args
+from zoneinfo import ZoneInfo
 
 import duckdb
 import polars as pl
@@ -28,6 +32,21 @@ from tier0_sota import decision_quality_calibration as dq
 @pytest.fixture(scope="module")
 def manifests() -> tuple[dq.Scorecard, dq.Presets]:
     return dq.build(synthetic_events(), source="SYNTHETIC")
+
+
+REPO = SCHEMAS.parent
+BLOCKED = "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+
+
+def _blocked(f: dq.Falsification, own: str) -> None:
+    """Gate 1 closed and nothing promoted, with the block's reason beside the diagnostic."""
+    assert not f.gates.hftbacktest_l1_markout and not f.promoted
+    assert f.gate1.own_conditions == own
+    assert f.gate1.shared_eligibility == dq.shared_gate1_eligibility()
+    assert (f.gate1.shared_eligibility.eligible, f.gate1.shared_eligibility.reason) == (
+        False,
+        BLOCKED,
+    )
 
 
 @pytest.mark.parametrize("bad", [dq.FIT_NS + 1, dq.FIT_NS + dq.MINUTE, "2026-10-02", True])
@@ -147,19 +166,31 @@ def test_l1_rust_and_fail_closed(direction: str) -> None:
         feeds[e.event_id] = (q, trades)
     actual = dq.replay_l1(rows, feeds)
     assert actual is not None and actual.passive_fills == len(rows)
-    assert dq.falsification(rows, actual, 1).gates.hftbacktest_l1_markout
+    # The replay meets this module's nine conditions. They are necessary, not sufficient:
+    # the gate stays closed until the shared eligibility check exists.
+    _blocked(dq.falsification(rows, actual, 1), "MET")
     assert dq.replay_l1(rows, {}) is None
     first = rows[0].event_id
     q, t = feeds[first]
     for bad in (q.head(0), q.drop("bp"), q.with_columns(pl.lit(float("nan")).alias("bp"))):
         assert dq.replay_l1(rows, feeds | {first: (bad, t)}) is None
     assert dq.replay_l1(rows, {first: (q, t)}) is None
-    for evidence in (
-        None,
-        actual.model_copy(update={"partial_fills": 1}),
-        actual.model_copy(update={"markout_bps": float("nan")}),
+    # Each of the nine conditions still decides the diagnostic, one at a time.
+    side = "SELL" if actual.side == "BUY" else "BUY"
+    for evidence, own in (
+        (None, "NO_L1_REPLAY"),
+        (actual.model_copy(update={"orders_evaluated": len(rows) + 1}), "NOT_MET"),
+        (actual.model_copy(update={"passive_fills": 15}), "NOT_MET"),
+        (actual.model_copy(update={"partial_fills": 1}), "NOT_MET"),
+        (actual.model_copy(update={"passive_orders_submitted": len(rows) - 1}), "NOT_MET"),
+        (actual.model_copy(update={"passive_fills": len(rows) + 1}), "NOT_MET"),
+        (actual.model_copy(update={"side": side}), "NOT_MET"),
+        (actual.model_copy(update={"markout_bps": float("nan")}), "NOT_MET"),
+        (actual.model_copy(update={"markout_bps": -20.01}), "NOT_MET"),
+        (actual.model_copy(update={"markout_bps": -20.0}), "MET"),
     ):
-        assert not dq.falsification(rows, evidence, 2).gates.hftbacktest_l1_markout
+        _blocked(dq.falsification(rows, evidence, 2), own)
+    assert dq.own_gate1_conditions([], actual) == "NOT_MET"
 
 
 def test_real_stage_contract_and_selector(manifests: tuple[dq.Scorecard, dq.Presets]) -> None:
@@ -900,11 +931,16 @@ def test_the_l1_gate_replays_exactly_the_triggered_decisions() -> None:
         (part,) = dq.build(rows, source="TABLE2", l1_feeds=supplied)[0].slices
         assert (part.samples, part.triggered) == (17, 16)
         assert part.l1 is not None and part.l1.orders_evaluated == part.l1.passive_fills == 16
-        assert all(f.gates.hftbacktest_l1_markout for f in part.falsification)
-    # A triggered decision without its feed still closes the gate.
+        # Sixteen of the seventeen ids were replayed and the nine conditions hold on them.
+        # The gate is blocked all the same, for want of the shared eligibility check.
+        for f in part.falsification:
+            _blocked(f, "MET")
+    # A triggered decision without its feed leaves no replay at all.
     short = {k: v for k, v in feeds.items() if k != base[3]["event_id"]}
     (part,) = dq.build(rows, source="TABLE2", l1_feeds=short)[0].slices
-    assert part.l1 is None and not any(f.gates.hftbacktest_l1_markout for f in part.falsification)
+    assert part.l1 is None
+    for f in part.falsification:
+        _blocked(f, "NO_L1_REPLAY")
 
 
 def _long_rth(count: int = 16) -> list[dict[str, Any]]:
@@ -1046,3 +1082,357 @@ def test_a_control_needs_its_clock_and_its_price_or_the_pair_is_not_counted() ->
         rows[5] | {"delayed_entry_ns": None, "delayed_entry_price": None}
     )
     assert dq.control_state(bare) == "NO_CONTROL_BAR"
+
+
+def _feed(e: dq.Event, *, last_quote_ns: int | None = None) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Quotes and one trade on which a passive buy sent at the signal fills in full."""
+    t = e.signal_bar_close_ns
+    last = e.label_end_ns if last_quote_ns is None else last_quote_ns
+    quotes = pl.DataFrame(
+        {"t_ns": [t - 1_000_000, t + 10_000_000, last]}
+        | {"bp": [99.99] * 3, "ap": [100.01] * 3, "bs": [1.0] * 3, "as": [1.0] * 3}
+    )
+    return quotes, pl.DataFrame({"t_ns": [t + 20_000_000], "p": [99.99], "s": [20.0]})
+
+
+def _earning() -> tuple[list[dict[str, Any]], list[dq.Event]]:
+    """Sixteen triggered LONG decisions with a positive mean after 2x cost.
+
+    The one tier cell they fill has enough triggers and a positive edge, so the only basis
+    left for its leverage is whether it was promoted.
+    """
+    rows = [r | {"exit_price": r["entry_price"] * 1.02} for r in _long_rth()]
+    return rows, [dq.Event.model_validate(r) for r in rows]
+
+
+def _unpromoted(cell: dq.Cohort) -> None:
+    assert cell.triggered == 16
+    mean = cell.falsification[1].mean_bps
+    assert mean is not None and mean > 0
+    assert (cell.leverage.basis, cell.leverage.calibrated_multiple) == (
+        "NOT_SIX_GATE_PROMOTED",
+        "0.0000",
+    )
+
+
+def test_a_feed_that_meets_all_nine_conditions_leaves_gate_1_closed_and_earns_nothing() -> None:
+    rows, events = _earning()
+    feeds = {e.event_id: _feed(e) for e in events}
+    score, _ = dq.build(rows, source="TABLE2", l1_feeds=feeds)
+    (part,) = score.slices
+    (cell,) = score.cohorts
+    # The replay is complete: sixteen orders, sixteen full fills, a markout near +1 bps.
+    assert part.l1 is not None and part.l1.side == "BUY"
+    assert (part.l1.orders_evaluated, part.l1.passive_orders_submitted) == (16, 16)
+    assert (part.l1.passive_fills, part.l1.partial_fills) == (16, 0)
+    assert part.l1.markout_bps >= -20.0
+    for f in part.falsification:
+        _blocked(f, "MET")
+    # A tier cell is never replayed against L1, with or without feeds.
+    for f in cell.falsification:
+        _blocked(f, "NO_L1_REPLAY")
+    _unpromoted(cell)
+    # The published document names the missing shared check apart from a missing replay.
+    doc = score.model_dump(mode="json")
+    answer = {"eligible": False, "reason": BLOCKED}
+    assert [f["gate1"] for f in doc["slices"][0]["falsification"]] == [
+        {"own_conditions": "MET", "shared_eligibility": answer}
+    ] * 2
+    assert [f["gate1"] for f in doc["cohorts"][0]["falsification"]] == [
+        {"own_conditions": "NO_L1_REPLAY", "shared_eligibility": answer}
+    ] * 2
+    # The same record handed straight to the gate, and one that only claims the nine.
+    claimed = dq.L1(
+        side="BUY",
+        orders_evaluated=16,
+        passive_orders_submitted=16,
+        passive_fills=16,
+        partial_fills=0,
+        markout_bps=1.0,
+    )
+    for record in (part.l1, claimed):
+        for cost in (1, 2):
+            _blocked(dq.falsification(events, record, cost), "MET")
+
+
+def test_a_tape_that_ends_before_the_markout_horizon_leaves_gate_1_closed() -> None:
+    from tier0_sota.research import evaluate_hftbacktest_queue_markout
+
+    rows, events = _earning()
+    # Quotes stop one second after the signal. The markout horizon asked for is the label
+    # window, three minutes.
+    second = 10**9
+    short = {e.event_id: _feed(e, last_quote_ns=e.signal_bar_close_ns + second) for e in events}
+    assert all(e.label_end_ns - e.signal_bar_close_ns == 3 * dq.MINUTE for e in events)
+    # Straight to research, past this module's own tape check, with the full horizon asked
+    # for. Whatever research reports for such a tape, the gate stays closed and the reason
+    # is the missing shared check: this module does not judge the horizon itself.
+    fills = [
+        dq.research_l1_fill(
+            evaluate_hftbacktest_queue_markout(
+                *short[e.event_id],
+                symbol=e.symbol,
+                side="BUY",
+                entry_ts_ns=e.signal_bar_close_ns,
+                horizon_ns=e.label_end_ns - e.signal_bar_close_ns,
+            )
+        )
+        for e in events
+    ]
+    marks = [mark for _, _, mark in fills if mark is not None]
+    record = (
+        dq.L1(
+            side="BUY",
+            orders_evaluated=len(events),
+            passive_orders_submitted=sum(sent for sent, _, _ in fills),
+            partial_fills=sum(partial for _, partial, _ in fills),
+            passive_fills=len(marks),
+            markout_bps=sum(marks) / len(marks),
+        )
+        if marks
+        else None
+    )
+    for cost in (1, 2):
+        f = dq.falsification(events, record, cost)
+        assert not f.gates.hftbacktest_l1_markout and not f.promoted
+        assert f.gate1.shared_eligibility.reason == BLOCKED
+    # Through the build, this module's existing tape check refuses the feed: no replay.
+    score, _ = dq.build(rows, source="TABLE2", l1_feeds=short)
+    (part,) = score.slices
+    (cell,) = score.cohorts
+    assert part.l1 is None
+    for f in (*part.falsification, *cell.falsification):
+        _blocked(f, "NO_L1_REPLAY")
+    _unpromoted(cell)
+
+
+def test_no_open_gate_1_and_no_promotion_can_be_validated_published_or_read_back(
+    tmp_path: Path,
+) -> None:
+    rows, _ = _earning()
+    score, _ = dq.build(rows, source="TABLE2")
+    doc = score.model_dump(mode="json")
+    cell = doc["cohorts"][0]
+    block = cell["falsification"][0]
+    six = dict.fromkeys(block["gates"], True)
+    assert len(six) == 6
+    # A falsification block that says more than the shared check allows is not a document.
+    for patch in (
+        {"gates": six, "promoted": True},
+        {"promoted": True},
+        {"gates": block["gates"] | {"hftbacktest_l1_markout": True}},
+    ):
+        with pytest.raises(ValidationError):
+            dq.Falsification.model_validate(block | patch)
+    met = {"own_conditions": "MET", "shared_eligibility": block["gate1"]["shared_eligibility"]}
+    eligible = {
+        "own_conditions": "MET",
+        "shared_eligibility": {"eligible": True, "reason": BLOCKED},
+    }
+    for gate1, message in ((met, "Gate 1"), (eligible, "eligible")):
+        with pytest.raises(ValidationError, match=message):
+            dq.Falsification.model_validate(
+                block | {"gates": six, "promoted": True, "gate1": gate1}
+            )
+    # All six open but not promoted, or promoted without them, is refused as well.
+    assert dq.Falsification.model_validate(block | {"gate1": met}).gate1.own_conditions == "MET"
+    # A cell that claims the promoted basis, with or without a multiple, or without gates.
+    earned = {"basis": "SIX_GATE_PROMOTED", "calibrated_multiple": "0.2581"}
+    for patch in (
+        {"leverage": cell["leverage"] | {"basis": "SIX_GATE_PROMOTED"}},
+        {"leverage": cell["leverage"] | earned},
+        {"leverage": cell["leverage"] | earned, "falsification": []},
+        {"leverage": cell["leverage"] | earned, "falsification": cell["falsification"][:1]},
+        {"leverage": cell["leverage"] | {"calibrated_multiple": "0.2581"}},
+    ):
+        with pytest.raises(ValidationError):
+            dq.Cohort.model_validate(cell | patch)
+    assert dq.Cohort.model_validate(cell) == score.cohorts[0]
+
+    # publish: a scorecard altered in memory, past the constructors, is refused and no
+    # file appears. The promoted leverage itself comes from the arithmetic's own function.
+    promoted = dq.calibrate_leverage(
+        tier=dq.T2, session="RTH", triggered=16, mean_bps_2x=172.52, promoted=True
+    )
+    assert (promoted.basis, promoted.calibrated_multiple) == ("SIX_GATE_PROMOTED", "1.0323")
+    open_block = (
+        score.cohorts[0]
+        .falsification[0]
+        .model_copy(update={"gates": dq.Gates.model_validate(six), "promoted": True})
+    )
+    for altered in (
+        score.cohorts[0].model_copy(update={"leverage": promoted}),
+        score.cohorts[0].model_copy(update={"falsification": [open_block, open_block]}),
+    ):
+        forged = score.model_copy(update={"cohorts": [altered]})
+        with pytest.raises(ValidationError):
+            dq.publish(tmp_path / "forged.json", forged, schema_dir=SCHEMAS)
+        assert not (tmp_path / "forged.json").exists()
+
+    # verify: a published scorecard edited by hand, its SHA-256 sidecar made to match.
+    path = tmp_path / "scorecard.json"
+    dq.publish(path, score, schema_dir=SCHEMAS)
+    assert dq.verify(path, schema_dir=SCHEMAS, expected_schema=score.schema_version) == score
+    for edit in (
+        {"falsification": [block | {"gates": six, "promoted": True}] * 2},
+        {"leverage": cell["leverage"] | earned},
+    ):
+        payload = json.dumps(doc | {"cohorts": [cell | edit]}).encode()
+        path.write_bytes(payload)
+        path.with_name(path.name + ".sha256").write_text(hashlib.sha256(payload).hexdigest())
+        with pytest.raises(ValidationError):
+            dq.verify(path, schema_dir=SCHEMAS, expected_schema=score.schema_version)
+
+
+def test_nothing_but_a_change_of_code_at_the_seam_reopens_gate_1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows, events = _earning()
+    feeds = {e.event_id: _feed(e) for e in events}
+    (part,) = dq.build(rows, source="TABLE2", l1_feeds=feeds)[0].slices
+    for f in part.falsification:
+        _blocked(f, "MET")
+
+    # No input reaches the answer: the seam takes no argument and reads no name but its
+    # own answer type, and that type holds one value.
+    assert not inspect.signature(dq.shared_gate1_eligibility).parameters
+    for name, value in (("eligible", False), ("reason", BLOCKED)):
+        assert get_args(dq.SharedGate1Eligibility.model_fields[name].annotation) == (value,)
+    for claim in ({"eligible": True, "reason": BLOCKED}, {"eligible": False, "reason": "OK"}):
+        with pytest.raises(ValidationError):
+            dq.SharedGate1Eligibility.model_validate(claim)
+    published = dq.canonical_schema(dq.Scorecard.model_fields["schema_version"].default)
+    answer = published["$defs"]["SharedGate1Eligibility"]["properties"]
+    assert answer["eligible"]["const"] is False and answer["reason"]["const"] == BLOCKED
+    tree = ast.parse(Path(dq.__file__).read_text())
+    functions = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+    (seam,) = [n for n in tree.body if getattr(n, "name", "") == "shared_gate1_eligibility"]
+    assert {n.id for n in ast.walk(seam) if isinstance(n, ast.Name)} == {"SharedGate1Eligibility"}
+    branching = (ast.If, ast.IfExp, ast.Attribute, ast.Subscript, ast.Compare, ast.BoolOp)
+    assert not [n for n in ast.walk(seam) if isinstance(n, branching)]
+
+    # No parameter: the entry points take what they took before the block.
+    for function, names in (
+        (dq.build, ["rows", "source", "l1_feeds", "n_trials_total"]),
+        (dq.falsification, ["rows", "l1", "cost", "n_trials_total"]),
+        (dq.own_gate1_conditions, ["rows", "l1"]),
+        (dq.replay_l1, ["rows", "feeds"]),
+    ):
+        assert list(inspect.signature(function).parameters) == names
+    # No environment variable is read anywhere in the module.
+    assert not [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Attribute) and n.attr in {"environ", "getenv"}
+    ]
+
+    # One caller each: the seam is asked by `falsification` alone, and the promoted leverage
+    # arithmetic is reached from `_cohort` alone, with the two blocks' own `promoted`.
+    def callers(name: str) -> list[tuple[str, ast.Call]]:
+        return [
+            (function.name, node)
+            for function in functions
+            for node in ast.walk(function)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == name
+        ]
+
+    assert [function for function, _ in callers("shared_gate1_eligibility")] == ["falsification"]
+    ((function, call),) = callers("calibrate_leverage")
+    (flag,) = [k.value for k in call.keywords if k.arg == "promoted"]
+    assert function == "_cohort"
+    assert ast.unparse(flag) == "gates[0].promoted and gates[1].promoted"
+    for folder in ("src", "scripts"):
+        for file in (REPO / folder).rglob("*.py"):
+            if file != Path(dq.__file__):
+                assert "calibrate_leverage" not in file.read_text(), file
+
+    # A seam patched to hand back an answer made past validation opens nothing: the answer
+    # is validated again where it is recorded.
+    forged = dq.SharedGate1Eligibility.model_construct(eligible=True, reason=BLOCKED)
+    monkeypatch.setattr(dq, "shared_gate1_eligibility", lambda: forged)
+    with pytest.raises(ValidationError):
+        dq.build(rows, source="TABLE2", l1_feeds=feeds)
+
+
+# What the enrichment takes from `decision_quality_calibration`, by name and value. The
+# enrichment receipt names that module by the SHA-256 it had when the enrichment ran. The
+# module was changed afterwards (the Gate 1 block) and the enrichment was not run again.
+# That holds only while every name the enrichment reads from it is what it was then.
+ENRICHMENT_TAKES: dict[str, Any] = {
+    "CLIMAX_BVR_MIN": 3.5,
+    "CLIMAX_EXTENSION_NATR_MIN": 2.0,
+    "CLIMAX_WICK_MIN": 0.35,
+    "DISARM_BELOW": 65.0,
+    "FIT_DAY": date(2026, 10, 1),
+    "FIT_NS": 1790899200000000000,
+    "MINUTE": 60_000_000_000,
+    "NY": ZoneInfo("America/New_York"),
+    "T3": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+    "TIERS": {
+        "TIER_1_MEGA_FLAGSHIP_LIQUID": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+        "TIER_2_MID_INSTITUTIONAL_LIQUID": "TIER_2_MID_INSTITUTIONAL_LIQUID",
+        "TIER_3_SMALL_CAP_OR_WIDE_SPREAD": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+    },
+    "TIER_SPREAD_LIMIT_BPS": {
+        "TIER_1_MEGA_FLAGSHIP_LIQUID": Decimal("8"),
+        "TIER_2_MID_INSTITUTIONAL_LIQUID": Decimal("18"),
+        "TIER_3_SMALL_CAP_OR_WIDE_SPREAD": Decimal("35"),
+    },
+    "WALL": "2026-10-15",
+    "Direction": Literal["LONG", "SHORT"],
+    "Tier": Literal[
+        "TIER_1_MEGA_FLAGSHIP_LIQUID",
+        "TIER_2_MID_INSTITUTIONAL_LIQUID",
+        "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+    ],
+}
+ENRICHMENT_TAKES_FIT_NS = """
+def fit_ns(value: object) -> int:
+    if type(value) is not int or not 0 < value <= FIT_NS:
+        raise ValueError("expected UTC int64 epoch nanoseconds inside FIT")
+    return value
+"""
+
+
+def test_what_the_enrichment_takes_from_the_calibration_module_is_as_it_was_when_it_ran() -> None:
+    rerun = (
+        "the enrichment must be rerun and its receipt replaced: the committed receipt names "
+        "decision_quality_calibration.py by the SHA-256 it had when the enrichment ran, and "
+        "what the enrichment reads from that module is no longer what it read then"
+    )
+    leaf = "decision_quality_calibration"
+    module = f"tier0_sota.{leaf}"
+    path = f"src/tier0_sota/{leaf}.py"
+    evidence = REPO / "docs/evidence/prewall-early-entry/evidence.json"
+    loaded = json.loads(evidence.read_text())["receipt"]["code_files_sha256"]
+    assert path in loaded and len(loaded) == 20
+    # Every name any file the enrichment loaded takes from the module, by import or by
+    # attribute on the module.
+    taken: set[str] = set()
+    for file in sorted(set(loaded) - {path}):
+        tree = ast.parse((REPO / file).read_text())
+        aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == module:
+                taken |= {name.name for name in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module == "tier0_sota":
+                aliases |= {n.asname or n.name for n in node.names if n.name == leaf}
+            elif isinstance(node, ast.Import):
+                aliases |= {n.asname or n.name for n in node.names if n.name == module}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and ast.unparse(node.value) in aliases:
+                taken.add(node.attr)
+    assert "*" not in taken
+    assert taken == {*ENRICHMENT_TAKES, "fit_ns"}, rerun
+    for name, was in ENRICHMENT_TAKES.items():
+        now = getattr(dq, name)
+        assert (type(now), now) == (type(was), was), f"{name}: {rerun}"
+    # `fit_ns` reads one module name, `FIT_NS`, whose value is pinned above.
+    now, was = (
+        ast.parse(source.strip()).body[0]
+        for source in (inspect.getsource(dq.fit_ns), ENRICHMENT_TAKES_FIT_NS)
+    )
+    assert ast.dump(now) == ast.dump(was), f"fit_ns: {rerun}"
+    assert dq.fit_ns.__code__.co_names == ("type", "int", "FIT_NS", "ValueError"), rerun
