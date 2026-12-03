@@ -145,13 +145,13 @@ For a public repository without an applicable Actions event policy, GitHub block
 
 One repository Actions policy allows it (Settings, Actions, Policies; id 19876, named "Allow pull_request_target for the live-surface policy gate only"): enforcement active, workflow path `.github/workflows/policy-gate.yml` only, allowed event `pull_request_target` only. Since it went active the gate runs again, for example [run 47021705289](https://github.com/seathatflowsinourveins/noesis/actions/runs/47021705289).
 
-The path and the event list govern later changes. The first point below was observed here; the others follow from GitHub's documentation and have not been tried here.
+The path and the event list govern later changes. Each point below says what it rests on.
 
-- For this file every event other than `pull_request_target` is refused. A copy of the workflow triggered by `pull_request` ended as `startup_failure` with "Event 'pull_request' is not allowed to trigger Actions workflows. Workflow file: '.github/workflows/policy-gate.yml'." ([run 47018916801](https://github.com/seathatflowsinourveins/noesis/actions/runs/47018916801)).
-- A renamed file falls outside the policy's path. Unless a policy allows the event at the new path, expect GitHub's default to block it. Add the new path to the policy before the rename.
-- Another trigger added to this file leaves `pull_request_target` allowed. Runs for the new event are refused until the policy allows that event too.
-- If the policy is disabled or deleted and no other applicable policy allows `pull_request_target`, expect the gate to be blocked again.
-- A change of path or trigger also needs the pins in `tests/test_github_landing_governance.py` updated.
+- Observed here: GitHub refused `pull_request` for this file. A copy of the workflow triggered by `pull_request` ended as `startup_failure` with "Event 'pull_request' is not allowed to trigger Actions workflows. Workflow file: '.github/workflows/policy-gate.yml'." ([run 47018916801](https://github.com/seathatflowsinourveins/noesis/actions/runs/47018916801)). That every other event is refused too follows from the policy's event list, which names `pull_request_target` alone.
+- From GitHub's documentation, not tried here: a renamed file falls outside the policy's path. Unless a policy allows the event at the new path, expect GitHub's default to block it. Add the new path to the policy before the rename.
+- From GitHub's documentation, not tried here: another trigger added to this file leaves `pull_request_target` allowed. Runs for the new event are refused until the policy allows that event too.
+- From GitHub's documentation, not tried here: if the policy is disabled or deleted and no other applicable policy allows `pull_request_target`, expect the gate to be blocked again.
+- Established by this repository's own test: a change of path or trigger needs the pins in `tests/test_github_landing_governance.py` updated. `test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout` requires `policy-gate.yml` to be the only workflow triggered by `pull_request_target`, and pins that trigger's `branches` and `types`. When #249 changed the trigger to `pull_request`, that test failed until its pins were updated.
 
 The governance tests check the workflow file and its trigger. Required CI does not verify the live policy. The gate is advisory under `protect-main`, so a missing result does not block a merge.
 
@@ -159,5 +159,5 @@ If a gate run reports `startup_failure` with no job:
 
 - Read the error annotation on the run's web page. `gh run view` shows only "This run likely failed because of a workflow file issue".
 - "GitHub restricts `pull_request_target` on public repositories by default" means no applicable policy allows the event. "Event '<name>' is not allowed to trigger Actions workflows" means a policy applies to the file and does not list that event.
-- Read the policies with `gh api repos/{owner}/{repo}/actions/policies` (or Settings, Actions, Policies, and its Policy insights page) and check enforcement, path and allowed events. If the id has changed, check the policy that now applies.
-- A run that failed at startup cannot be re-run: GitHub answers "This workflow run cannot be retried". A new pull request event starts the gate: a push, or converting the pull request to a draft and marking it ready again, which raises `ready_for_review` and leaves the head unchanged.
+- List the policies with `gh api repos/{owner}/{repo}/actions/policies`. It returns each policy's id, name and enforcement, not its path or its events. Read one with `gh api repos/{owner}/{repo}/actions/policies/<id>` (19876 today) for its path and allowed events, or look in Settings, Actions, Policies; the Policy insights page there shows blocked runs. If the id has changed, check the policy that now applies.
+- Two runs that failed at startup here could not be re-run: GitHub answered "This workflow run cannot be retried" ([run 47006952343](https://github.com/seathatflowsinourveins/noesis/actions/runs/47006952343), [run 47018553673](https://github.com/seathatflowsinourveins/noesis/actions/runs/47018553673)). A new pull request event starts the gate: a push, or converting the pull request to a draft and marking it ready again. On #231 and #247 that raised `ready_for_review`, started the gate and left the head unchanged ([run 47021705289](https://github.com/seathatflowsinourveins/noesis/actions/runs/47021705289), [run 47022276346](https://github.com/seathatflowsinourveins/noesis/actions/runs/47022276346)).
