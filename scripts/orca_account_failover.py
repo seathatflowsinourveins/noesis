@@ -751,6 +751,21 @@ def _extract_unhealthy_status_marker(
     return None
 
 
+_OBSERVATION_TS_KEYS: tuple[str, ...] = ("updatedAt", "fetchedAt", "lastUpdatedAt", "observedAt")
+
+
+def _scan_timestamp_sources(sources: list[dict[str, Any]]) -> tuple[list[int], bool]:
+    valid_ts: list[int] = []
+    for src in sources:
+        for key in _OBSERVATION_TS_KEYS:
+            if key in src:
+                ts_ms = _normalize_timestamp_ms(src.get(key))
+                if ts_ms is None:
+                    return ([], True)
+                valid_ts.append(ts_ms)
+    return (valid_ts, False)
+
+
 def _extract_snapshot_freshness(
     rl: dict[str, Any],
     usage_meta: dict[str, Any],
@@ -782,22 +797,9 @@ def _extract_snapshot_freshness(
     if isinstance(root_context, dict):
         metadata_sources.append(root_context)
 
-    ts_keys = ("updatedAt", "fetchedAt", "lastUpdatedAt", "observedAt")
-
-    def _scan_sources(sources: list[dict[str, Any]]) -> tuple[list[int], bool]:
-        valid_ts: list[int] = []
-        for src in sources:
-            for key in ts_keys:
-                if key in src:
-                    ts_ms = _normalize_timestamp_ms(src.get(key))
-                    if ts_ms is None:
-                        return ([], True)
-                    valid_ts.append(ts_ms)
-        return (valid_ts, False)
-
     # Check ALL usage-telemetry timestamps (applicable buckets, rateLimits, usageMetadata, wrapper)
     # before accepting account-level or root-level metadata freshness.
-    usage_ts, usage_invalid = _scan_sources(usage_sources)
+    usage_ts, usage_invalid = _scan_timestamp_sources(usage_sources)
     if usage_invalid:
         return (None, True, "invalid_updated_at")
     if usage_ts:
@@ -806,7 +808,7 @@ def _extract_snapshot_freshness(
             return (oldest_usage_ts, True, "snapshot_expired")
         return (oldest_usage_ts, False, None)
 
-    meta_ts, meta_invalid = _scan_sources(metadata_sources)
+    meta_ts, meta_invalid = _scan_timestamp_sources(metadata_sources)
     if meta_invalid:
         return (None, True, "invalid_updated_at")
     if meta_ts:
@@ -815,6 +817,79 @@ def _extract_snapshot_freshness(
             return (oldest_meta_ts, True, "snapshot_expired")
         return (oldest_meta_ts, False, None)
     return (None, False, None)
+
+
+def _evaluate_bucket_watermarks(
+    rl: dict[str, Any],
+    usage_meta: dict[str, Any],
+    account: dict[str, Any],
+    *,
+    bucket_pcts: tuple[tuple[str, float | None], ...],
+    threshold_pct: float,
+    now_ms: int,
+    max_snapshot_age_s: float,
+    snapshot_staleness_reason: str | None,
+    wrapper: dict[str, Any] | None = None,
+    root_context: dict[str, Any] | None = None,
+) -> tuple[bool, bool, bool]:
+    """Evaluate per-bucket watermark validity against snapshot age and reset boundaries.
+
+    Returns ``(over_threshold, raw_over_threshold, any_bucket_reset_expired)``. A bucket's
+    watermark signal is withheld once its declared quota window has ended (``resetsAt <= now_ms``)
+    or its own/inherited observation timestamp is stale, while independently fresh current-period
+    buckets still trigger ``over_threshold``.
+    """
+    max_age_ms = round(max_snapshot_age_s * 1000.0)
+    shared_usage_sources: list[dict[str, Any]] = [rl, usage_meta]
+    if isinstance(wrapper, dict):
+        shared_usage_sources.append(wrapper)
+        wrapper_meta = _as_dict(wrapper.get("usageMetadata"))
+        if wrapper_meta:
+            shared_usage_sources.append(wrapper_meta)
+    metadata_sources: list[dict[str, Any]] = [account]
+    acc_meta = _as_dict(account.get("usageMetadata"))
+    if acc_meta:
+        metadata_sources.append(acc_meta)
+    if isinstance(root_context, dict):
+        metadata_sources.append(root_context)
+
+    shared_usage_ts, shared_usage_invalid = _scan_timestamp_sources(shared_usage_sources)
+    meta_ts, meta_invalid = _scan_timestamp_sources(metadata_sources)
+    any_ts_invalid = bool(
+        snapshot_staleness_reason == "invalid_updated_at" or shared_usage_invalid or meta_invalid
+    )
+
+    over_threshold = False
+    raw_over_threshold = False
+    any_bucket_reset_expired = False
+
+    for bucket_name, bucket_pct in bucket_pcts:
+        if bucket_pct is None:
+            continue
+        if bucket_pct >= threshold_pct:
+            raw_over_threshold = True
+        bucket_dict = _as_dict(rl.get(bucket_name))
+        bucket_resets_ms = _normalize_timestamp_ms(bucket_dict.get("resetsAt"))
+        bucket_reset_expired = bucket_resets_ms is not None and bucket_resets_ms <= now_ms
+        if bucket_reset_expired:
+            any_bucket_reset_expired = True
+
+        bucket_own_ts, bucket_own_invalid = _scan_timestamp_sources([bucket_dict])
+        if any_ts_invalid or bucket_own_invalid:
+            bucket_stale = True
+        elif bucket_own_ts:
+            bucket_stale = (now_ms - min(bucket_own_ts)) > max_age_ms
+        elif shared_usage_ts:
+            bucket_stale = (now_ms - min(shared_usage_ts)) > max_age_ms
+        elif meta_ts:
+            bucket_stale = (now_ms - min(meta_ts)) > max_age_ms
+        else:
+            bucket_stale = False
+
+        if (not bucket_stale) and (not bucket_reset_expired) and bucket_pct >= threshold_pct:
+            over_threshold = True
+
+    return (over_threshold, raw_over_threshold, any_bucket_reset_expired)
 
 
 def _recovery_action_for_auth_failure(agent: str, failure_kind: str) -> str:
@@ -907,7 +982,7 @@ def _parse_candidate_health(
     has_valid_usage = any(pct is not None for pct in applicable_pcts)
     usage_telemetry_valid = (not has_invalid_usage) and has_valid_usage
 
-    resets_at_ms, future_resets_at_ms, reset_bucket, reset_window_expired = (
+    resets_at_ms, future_resets_at_ms, reset_bucket, primary_reset_window_expired = (
         _extract_primary_reset_window(rl, include_fable=include_fable, now_ms=eval_now_ms)
     )
     updated_at_ms, snapshot_stale, snapshot_staleness_reason = _extract_snapshot_freshness(
@@ -920,6 +995,25 @@ def _parse_candidate_health(
         wrapper=wrapper or None,
         root_context=root_context,
     )
+    applicable_buckets: tuple[tuple[str, float | None], ...] = (
+        ("session", session_pct),
+        ("weekly", weekly_pct),
+        ("monthly", monthly_pct),
+        ("fableWeekly", fable_pct if include_fable else None),
+    )
+    over_threshold, raw_over_threshold, any_bucket_reset_expired = _evaluate_bucket_watermarks(
+        rl,
+        usage_meta,
+        acc,
+        bucket_pcts=applicable_buckets,
+        threshold_pct=threshold_pct,
+        now_ms=eval_now_ms,
+        max_snapshot_age_s=max_snapshot_age_s,
+        snapshot_staleness_reason=snapshot_staleness_reason,
+        wrapper=wrapper or None,
+        root_context=root_context,
+    )
+    reset_window_expired = bool(primary_reset_window_expired or any_bucket_reset_expired)
     reset_credits = _parse_reset_credits(rl.get("rateLimitResetCredits"))
     extra_usage = _parse_extra_usage(rl.get("extraUsage"))
 
@@ -950,9 +1044,6 @@ def _parse_candidate_health(
         or has_reauth_marker
         or unhealthy_auth_status is not None
     )
-    over_threshold = (not snapshot_stale) and any(
-        pct is not None and pct >= threshold_pct for pct in applicable_pcts
-    )
     needs_switch = bool(is_rate_limited or is_auth_failure or over_threshold)
     needs_refresh = bool(snapshot_stale or reset_window_expired)
     healthy = bool(
@@ -963,6 +1054,7 @@ def _parse_candidate_health(
         and unhealthy_auth_status is None
         and unhealthy_acc_status is None
         and not over_threshold
+        and not raw_over_threshold
         and usage_telemetry_valid
         and not snapshot_stale
     )
@@ -1106,6 +1198,7 @@ def _resolve_switch_decision(
         strategy == "pre-reset-drain"
         and active_health is not None
         and active_health["healthy"]
+        and not active_health.get("reset_window_expired")
         and best_alt is not None
         and best_alt.get("future_resets_at_ms") is not None
     ):

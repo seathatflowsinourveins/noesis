@@ -7763,3 +7763,664 @@ def test_r4_p2_explicit_null_object_discriminator_rejected_omitted_object_still_
     assert mixed["verified_paid_providers"] == ["openai"]
     assert mixed["banked_anthropic_ready"] is False
     assert mixed["healthy"] is True
+
+
+def _install_synthetic_orca_cli_adapter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    list_payload: dict[str, Any],
+    name: str = "fake_orca_cli.py",
+) -> Path:
+    """Write a native-CLI test double that serves list/select JSON and logs exact argv calls."""
+    payload_file = tmp_path / f"{name}.list.json"
+    calls_log = tmp_path / f"{name}.calls.jsonl"
+    payload_file.write_text(json.dumps(list_payload), encoding="utf-8")
+    calls_log.unlink(missing_ok=True)
+
+    stub = tmp_path / name
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"payload_path = Path({str(payload_file)!r})\n"
+        f"log_path = Path({str(calls_log)!r})\n"
+        "argv = sys.argv[1:]\n"
+        "with log_path.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(argv) + '\\n')\n"
+        "if argv[:2] == ['account', 'list']:\n"
+        "    print(payload_path.read_text(encoding='utf-8'))\n"
+        "    raise SystemExit(0)\n"
+        "if argv[:2] == ['account', 'select']:\n"
+        "    print(json.dumps({'ok': True, 'result': {'selected': True}}))\n"
+        "    raise SystemExit(0)\n"
+        "print(json.dumps({'ok': False, 'error': 'unexpected_command'}))\n"
+        "raise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    monkeypatch.setenv("ORCA_CLI_COMMAND", str(stub))
+    return calls_log
+
+
+def _read_recorded_cli_calls(calls_log: Path) -> list[list[str]]:
+    if not calls_log.is_file():
+        return []
+    return [
+        cast(list[str], json.loads(line))
+        for line in calls_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _r5_codex_reset_boundary_payload(
+    now_ms: int,
+    *,
+    active_rl: dict[str, Any],
+    alt_rl: dict[str, Any] | None = None,
+    alt_resets_at_ms: int | None = None,
+) -> dict[str, Any]:
+    effective_alt_rl = (
+        dict(alt_rl)
+        if alt_rl is not None
+        else {
+            "status": "ok",
+            "updatedAt": now_ms - 30_000,
+            "weekly": {
+                "usedPercent": 10,
+                "resetsAt": (
+                    alt_resets_at_ms if alt_resets_at_ms is not None else now_ms + 10 * 86_400_000
+                ),
+            },
+        }
+    )
+    return {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "first",
+                "accounts": [
+                    {"id": "first", "email": "first@example.com", "providerAccountId": "p1"},
+                    {"id": "second", "email": "second@example.com", "providerAccountId": "p2"},
+                ],
+            },
+            "rateLimits": {
+                "codex": dict(active_rl),
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "second",
+                        "rateLimits": effective_alt_rl,
+                    }
+                ],
+            },
+        },
+    }
+
+
+def test_r5_p1_sentinel_367_expired_weekly_withholds_select_and_requires_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Sentinel 367 e4195: 84% weekly (-90s sample, -60s reset) must keep active & skip select."""
+    import time
+
+    from scripts import orca_account_failover as failover
+
+    now_ms = _FIXED_DEC_2026_NOW_MS
+    # Test both pre-reset-drain (even with a sooner-resetting healthy alternate!) and lowest-usage.
+    for strategy, alt_reset_ms in (
+        ("pre-reset-drain", now_ms + 3_600_000),
+        ("pre-reset-drain", now_ms + 10 * 86_400_000),
+        ("lowest-usage", now_ms + 3_600_000),
+    ):
+        payload = _r5_codex_reset_boundary_payload(
+            now_ms,
+            active_rl={
+                "status": "ok",
+                "updatedAt": now_ms - 90_000,
+                "weekly": {
+                    "usedPercent": 84,
+                    "resetsAt": now_ms - 60_000,
+                },
+            },
+            alt_resets_at_ms=alt_reset_ms,
+        )
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path,
+            monkeypatch,
+            list_payload=payload,
+            name=f"orca_sentinel_{strategy}_{alt_reset_ms}.py",
+        )
+        manifest_path = tmp_path / f"manifest_{strategy}_{alt_reset_ms}.json"
+        report = failover.run_failover_check(
+            agents=["codex"],
+            apply=True,
+            manifest_path=manifest_path,
+            probe_gateway=False,
+            strategy=strategy,
+            now_ms=now_ms,
+        )
+        dec = report["agents"]["codex"]
+        active_cand = next(c for c in dec["candidates"] if c["account_id"] == "first")
+        alt_cand = next(c for c in dec["candidates"] if c["account_id"] == "second")
+
+        assert active_cand["reset_window_expired"] is True
+        assert active_cand["needs_refresh"] is True
+        assert active_cand["needs_switch"] is False
+        assert "expired_reset_window" in active_cand["telemetry_issues"]
+        assert alt_cand["healthy"] is True
+        assert dec["healthy_alternates_count"] == 1
+        assert dec["needs_refresh"] is True
+        assert dec["needs_switch"] is False
+        assert dec["switch_reason"] is None
+        assert dec["recommended_target"] is None
+        assert dec["switched"] is False
+        assert dec["switch_result"] is None
+        assert dec["pinned_worker_warning"]["may_have_pinned_workers"] is False
+        assert _read_recorded_cli_calls(calls_log) == [["account", "list", "--json"]]
+
+    # End-to-end CLI main() entry point in --apply mode (JSON + human output) via native CLI double.
+    wall_now_ms = round(time.time() * 1000.0)
+    cli_payload = _r5_codex_reset_boundary_payload(
+        wall_now_ms,
+        active_rl={
+            "status": "ok",
+            "updatedAt": wall_now_ms - 90_000,
+            "weekly": {
+                "usedPercent": 84,
+                "resetsAt": wall_now_ms - 60_000,
+            },
+        },
+        alt_resets_at_ms=wall_now_ms + 3_600_000,
+    )
+    cli_calls_log = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=cli_payload, name="orca_sentinel_main.py"
+    )
+    cli_manifest = tmp_path / "cli_sentinel_manifest.json"
+    rc_json = failover.main(
+        [
+            "--agent",
+            "codex",
+            "--apply",
+            "--no-gateway",
+            "--json",
+            "--manifest",
+            str(cli_manifest),
+        ]
+    )
+    assert rc_json == 0
+    json_out = json.loads(capsys.readouterr().out)
+    cli_dec = json_out["agents"]["codex"]
+    assert cli_dec["needs_refresh"] is True
+    assert cli_dec["needs_switch"] is False
+    assert cli_dec["switch_reason"] is None
+    assert cli_dec["recommended_target"] is None
+    assert cli_dec["switched"] is False
+    assert _read_recorded_cli_calls(cli_calls_log) == [["account", "list", "--json"]]
+
+    cli_calls_log.unlink()
+    rc_human = failover.main(
+        [
+            "--agent",
+            "codex",
+            "--apply",
+            "--no-gateway",
+            "--manifest",
+            str(cli_manifest),
+        ]
+    )
+    assert rc_human == 0
+    human_out = capsys.readouterr().out
+    assert "action=KEEP" in human_out
+    assert "SWITCHED->" not in human_out
+    assert "RECOMMEND->" not in human_out
+    assert _read_recorded_cli_calls(cli_calls_log) == [["account", "list", "--json"]]
+
+
+def test_r5_p1_reset_boundary_exact_at_and_just_after_withhold_same_old_sample(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the same -90s 84% sample, exact-at-reset and just-after-reset withhold selection."""
+    from scripts import orca_account_failover as failover
+
+    now_ms = _FIXED_DEC_2026_NOW_MS
+    old_obs_ms = now_ms - 90_000
+
+    for label, resets_at_ms in (
+        ("exact_at_reset", now_ms),
+        ("just_after_1ms", now_ms - 1),
+        ("just_after_1s", now_ms - 1_000),
+        ("sentinel_60s_after", now_ms - 60_000),
+    ):
+        payload = _r5_codex_reset_boundary_payload(
+            now_ms,
+            active_rl={
+                "status": "ok",
+                "updatedAt": old_obs_ms,
+                "weekly": {
+                    "usedPercent": 84,
+                    "resetsAt": resets_at_ms,
+                },
+            },
+            alt_resets_at_ms=now_ms + 3_600_000,
+        )
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_boundary_{label}.py"
+        )
+        report = failover.run_failover_check(
+            agents=["codex"],
+            apply=True,
+            probe_gateway=False,
+            now_ms=now_ms,
+        )
+        dec = report["agents"]["codex"]
+        active_cand = next(c for c in dec["candidates"] if c["account_id"] == "first")
+        assert active_cand["reset_window_expired"] is True, label
+        assert active_cand["needs_refresh"] is True, label
+        assert dec["needs_refresh"] is True, label
+        assert dec["needs_switch"] is False, label
+        assert dec["switch_reason"] is None, label
+        assert dec["recommended_target"] is None, label
+        assert dec["switched"] is False, label
+        assert dec["healthy_alternates_count"] == 1, label
+        assert _read_recorded_cli_calls(calls_log) == [["account", "list", "--json"]], label
+
+
+def test_r5_p1_per_bucket_expired_watermark_withheld_and_no_pre_reset_drain_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Per-bucket validity withholds expired buckets, blocks pre-reset leak, keeps eligibility."""
+    from scripts import orca_account_failover as failover
+
+    now_ms = _FIXED_DEC_2026_NOW_MS
+
+    # 1. Expired weekly 84% + fresh current-period session at 81.9% (<82% threshold) -> KEEP.
+    sub_threshold_session = _r5_codex_reset_boundary_payload(
+        now_ms,
+        active_rl={
+            "status": "ok",
+            "weekly": {
+                "usedPercent": 84,
+                "resetsAt": now_ms - 60_000,
+                "updatedAt": now_ms - 90_000,
+            },
+            "session": {
+                "usedPercent": 81.9,
+                "resetsAt": now_ms + 3_600_000,
+                "updatedAt": now_ms - 15_000,
+            },
+        },
+        alt_resets_at_ms=now_ms + 3_600_000,
+    )
+    calls_sub = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=sub_threshold_session, name="orca_sub_session.py"
+    )
+    rep_sub = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    dec_sub = rep_sub["agents"]["codex"]
+    assert dec_sub["needs_refresh"] is True
+    assert dec_sub["needs_switch"] is False
+    assert dec_sub["switch_reason"] is None
+    assert dec_sub["recommended_target"] is None
+    assert dec_sub["switched"] is False
+    assert _read_recorded_cli_calls(calls_sub) == [["account", "list", "--json"]]
+
+    # 2. Fresh future low weekly (20%) + expired high session (84%) -> per-bucket expiry catches
+    #    session, sets reset_window_expired/needs_refresh, and withholds select.
+    expired_session_only = _r5_codex_reset_boundary_payload(
+        now_ms,
+        active_rl={
+            "status": "ok",
+            "weekly": {
+                "usedPercent": 20,
+                "resetsAt": now_ms + 7 * 86_400_000,
+                "updatedAt": now_ms - 15_000,
+            },
+            "session": {
+                "usedPercent": 84,
+                "resetsAt": now_ms - 60_000,
+                "updatedAt": now_ms - 90_000,
+            },
+        },
+        alt_resets_at_ms=now_ms + 10 * 86_400_000,
+    )
+    calls_exp_sess = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=expired_session_only, name="orca_exp_sess.py"
+    )
+    rep_exp_sess = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    dec_exp_sess = rep_exp_sess["agents"]["codex"]
+    act_exp_sess = next(c for c in dec_exp_sess["candidates"] if c["account_id"] == "first")
+    assert act_exp_sess["reset_window_expired"] is True
+    assert "expired_reset_window" in act_exp_sess["telemetry_issues"]
+    assert dec_exp_sess["needs_refresh"] is True
+    assert dec_exp_sess["needs_switch"] is False
+    assert dec_exp_sess["switch_reason"] is None
+    assert dec_exp_sess["recommended_target"] is None
+    assert dec_exp_sess["switched"] is False
+    assert _read_recorded_cli_calls(calls_exp_sess) == [["account", "list", "--json"]]
+
+    # 3. Expired low weekly (4%) with sooner-resetting healthy alternate MUST NOT trigger
+    #    pre_reset_drain before the expired active window is refreshed.
+    expired_low_active = _r5_codex_reset_boundary_payload(
+        now_ms,
+        active_rl={
+            "status": "ok",
+            "updatedAt": now_ms - 90_000,
+            "weekly": {
+                "usedPercent": 4,
+                "resetsAt": now_ms - 60_000,
+            },
+        },
+        alt_resets_at_ms=now_ms + 3_600_000,
+    )
+    calls_low = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=expired_low_active, name="orca_exp_low.py"
+    )
+    rep_low = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    dec_low = rep_low["agents"]["codex"]
+    assert dec_low["needs_refresh"] is True
+    assert dec_low["needs_switch"] is False
+    assert dec_low["switch_reason"] is None
+    assert dec_low["recommended_target"] is None
+    assert dec_low["switched"] is False
+    assert _read_recorded_cli_calls(calls_low) == [["account", "list", "--json"]]
+
+    # 4. 30d-stale + expired weekly paired with an independently fresh high session (84%) STILL
+    #    triggers watermark_threshold from the fresh session bucket.
+    stale_weekly_fresh_session = _r5_codex_reset_boundary_payload(
+        now_ms,
+        active_rl={
+            "status": "ok",
+            "weekly": {
+                "usedPercent": 84,
+                "resetsAt": now_ms - 60_000,
+                "updatedAt": now_ms - 30 * 86_400_000,
+            },
+            "session": {
+                "usedPercent": 84,
+                "resetsAt": now_ms + 3_600_000,
+                "updatedAt": now_ms - 15_000,
+            },
+        },
+        alt_resets_at_ms=now_ms + 10 * 86_400_000,
+    )
+    calls_stale_mix = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=stale_weekly_fresh_session, name="orca_stale_mix.py"
+    )
+    rep_stale_mix = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    dec_stale_mix = rep_stale_mix["agents"]["codex"]
+    assert dec_stale_mix["needs_refresh"] is True
+    assert dec_stale_mix["needs_switch"] is True
+    assert dec_stale_mix["switch_reason"] == "watermark_threshold"
+    assert dec_stale_mix["recommended_target"] == "second"
+    assert dec_stale_mix["switched"] is True
+    assert _read_recorded_cli_calls(calls_stale_mix) == [
+        ["account", "list", "--json"],
+        ["account", "select", "--agent", "codex", "--account", "second", "--json"],
+    ]
+
+    # 5. Eligibility preserved: an alternate whose only observation is an expired 84% weekly bucket
+    #    stays healthy=False and is never selected when active genuinely fails.
+    expired_over_alt = _r5_codex_reset_boundary_payload(
+        now_ms,
+        active_rl={
+            "status": "error",
+            "usageMetadata": {"failureKind": "rate-limited"},
+        },
+        alt_rl={
+            "status": "ok",
+            "updatedAt": now_ms - 90_000,
+            "weekly": {
+                "usedPercent": 84,
+                "resetsAt": now_ms - 60_000,
+            },
+        },
+    )
+    calls_alt_exp = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=expired_over_alt, name="orca_alt_exp.py"
+    )
+    rep_alt_exp = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    dec_alt_exp = rep_alt_exp["agents"]["codex"]
+    alt_cand = next(c for c in dec_alt_exp["candidates"] if c["account_id"] == "second")
+    assert alt_cand["healthy"] is False
+    assert alt_cand["reset_window_expired"] is True
+    assert dec_alt_exp["healthy_alternates_count"] == 0
+    assert dec_alt_exp["needs_switch"] is True
+    assert dec_alt_exp["switch_reason"] == "rate_limited"
+    assert dec_alt_exp["recommended_target"] is None
+    assert dec_alt_exp["switched"] is False
+    assert _read_recorded_cli_calls(calls_alt_exp) == [["account", "list", "--json"]]
+
+
+def test_r5_p1_control_just_before_reset_current_period_high_and_post_reset_4pct(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Controls: pre-reset & current-period >=82% switch; post-reset 4% & 81.9% keep active."""
+    from scripts import orca_account_failover as failover
+
+    now_ms = _FIXED_DEC_2026_NOW_MS
+    old_obs_ms = now_ms - 90_000
+
+    # 1. Just before reset (+1s and +1ms) with the exact same -90s 84% observation -> SWITCH.
+    for label, resets_at_ms in (
+        ("just_before_1s", now_ms + 1_000),
+        ("just_before_1ms", now_ms + 1),
+    ):
+        payload = _r5_codex_reset_boundary_payload(
+            now_ms,
+            active_rl={
+                "status": "ok",
+                "updatedAt": old_obs_ms,
+                "weekly": {"usedPercent": 84, "resetsAt": resets_at_ms},
+            },
+            alt_resets_at_ms=now_ms + 10 * 86_400_000,
+        )
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_{label}.py"
+        )
+        rep = failover.run_failover_check(
+            agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+        )
+        dec = rep["agents"]["codex"]
+        active_cand = next(c for c in dec["candidates"] if c["account_id"] == "first")
+        assert active_cand["reset_window_expired"] is False, label
+        assert dec["needs_refresh"] is False, label
+        assert dec["needs_switch"] is True, label
+        assert dec["switch_reason"] == "watermark_threshold", label
+        assert dec["recommended_target"] == "second", label
+        assert dec["switched"] is True, label
+        assert _read_recorded_cli_calls(calls_log) == [
+            ["account", "list", "--json"],
+            ["account", "select", "--agent", "codex", "--account", "second", "--json"],
+        ], label
+
+    # 2. Fresh post-reset 4% reading -> KEEP active account, no refresh, list-only.
+    post_reset_4 = _r5_codex_reset_boundary_payload(
+        now_ms,
+        active_rl={
+            "status": "ok",
+            "updatedAt": now_ms - 5_000,
+            "weekly": {"usedPercent": 4, "resetsAt": now_ms + 7 * 86_400_000},
+        },
+        alt_resets_at_ms=now_ms + 10 * 86_400_000,
+    )
+    calls_4 = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=post_reset_4, name="orca_post_reset_4.py"
+    )
+    rep_4 = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    dec_4 = rep_4["agents"]["codex"]
+    assert dec_4["needs_refresh"] is False
+    assert dec_4["needs_switch"] is False
+    assert dec_4["switch_reason"] is None
+    assert dec_4["recommended_target"] is None
+    assert dec_4["switched"] is False
+    assert _read_recorded_cli_calls(calls_4) == [["account", "list", "--json"]]
+
+    # 3. Current-period high observations (84% and exact 82.0% threshold) -> SWITCH; 81.9% -> KEEP.
+    for pct, expect_switch in ((84.0, True), (82.0, True), (81.9, False)):
+        payload = _r5_codex_reset_boundary_payload(
+            now_ms,
+            active_rl={
+                "status": "ok",
+                "updatedAt": now_ms - 30_000,
+                "weekly": {"usedPercent": pct, "resetsAt": now_ms + 7 * 86_400_000},
+            },
+            alt_resets_at_ms=now_ms + 10 * 86_400_000,
+        )
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_curr_{pct}.py"
+        )
+        rep = failover.run_failover_check(
+            agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+        )
+        dec = rep["agents"]["codex"]
+        assert dec["needs_refresh"] is False, pct
+        assert dec["needs_switch"] is expect_switch, pct
+        assert dec["switch_reason"] == ("watermark_threshold" if expect_switch else None), pct
+        assert dec["recommended_target"] == ("second" if expect_switch else None), pct
+        assert dec["switched"] is expect_switch, pct
+        expected_calls = (
+            [
+                ["account", "list", "--json"],
+                ["account", "select", "--agent", "codex", "--account", "second", "--json"],
+            ]
+            if expect_switch
+            else [["account", "list", "--json"]]
+        )
+        assert _read_recorded_cli_calls(calls_log) == expected_calls, pct
+
+
+def test_r5_p1_control_independent_fresh_other_bucket_threshold_still_switches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Control: expired weekly 84% does not suppress an independently fresh >=82% session bucket."""
+    from scripts import orca_account_failover as failover
+
+    now_ms = _FIXED_DEC_2026_NOW_MS
+    for session_pct in (82.0, 84.0):
+        payload = _r5_codex_reset_boundary_payload(
+            now_ms,
+            active_rl={
+                "status": "ok",
+                "weekly": {
+                    "usedPercent": 84,
+                    "resetsAt": now_ms - 60_000,
+                    "updatedAt": now_ms - 90_000,
+                },
+                "session": {
+                    "usedPercent": session_pct,
+                    "resetsAt": now_ms + 3_600_000,
+                    "updatedAt": now_ms - 15_000,
+                },
+            },
+            alt_resets_at_ms=now_ms + 10 * 86_400_000,
+        )
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_other_bucket_{session_pct}.py"
+        )
+        rep = failover.run_failover_check(
+            agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+        )
+        dec = rep["agents"]["codex"]
+        active_cand = next(c for c in dec["candidates"] if c["account_id"] == "first")
+        assert active_cand["reset_window_expired"] is True, session_pct
+        assert dec["needs_refresh"] is True, session_pct
+        assert dec["needs_switch"] is True, session_pct
+        assert dec["switch_reason"] == "watermark_threshold", session_pct
+        assert dec["recommended_target"] == "second", session_pct
+        assert dec["switched"] is True, session_pct
+        assert _read_recorded_cli_calls(calls_log) == [
+            ["account", "list", "--json"],
+            ["account", "select", "--agent", "codex", "--account", "second", "--json"],
+        ], session_pct
+
+
+def test_r5_p1_control_explicit_provider_failure_telemetry_still_switches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Control: explicit provider-declared failure telemetry still switches to healthy alt."""
+    from scripts import orca_account_failover as failover
+
+    now_ms = _FIXED_DEC_2026_NOW_MS
+
+    for failure_kind, expected_reason in (
+        ("rate-limited", "rate_limited"),
+        ("stale-token", "stale_token"),
+        ("delegated-refresh-required", "delegated_refresh_required"),
+    ):
+        # Synthetic payload through the real CLI adapter carrying both an expired weekly bucket
+        # and explicit provider-declared failure telemetry in its supported production shape.
+        payload = _r5_codex_reset_boundary_payload(
+            now_ms,
+            active_rl={
+                "status": "error",
+                "updatedAt": now_ms - 90_000,
+                "usageMetadata": {"failureKind": failure_kind},
+                "weekly": {
+                    "usedPercent": 84,
+                    "resetsAt": now_ms - 60_000,
+                },
+            },
+            alt_resets_at_ms=now_ms + 10 * 86_400_000,
+        )
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_fail_{failure_kind}.py"
+        )
+        rep = failover.run_failover_check(
+            agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+        )
+        dec = rep["agents"]["codex"]
+        assert dec["needs_refresh"] is True, failure_kind
+        assert dec["needs_switch"] is True, failure_kind
+        assert dec["switch_reason"] == expected_reason, failure_kind
+        assert dec["recommended_target"] == "second", failure_kind
+        assert dec["switched"] is True, failure_kind
+        assert dec["switch_result"] == {"target_account_id": "second", "ok": True}, failure_kind
+        assert _read_recorded_cli_calls(calls_log) == [
+            ["account", "list", "--json"],
+            ["account", "select", "--agent", "codex", "--account", "second", "--json"],
+        ], failure_kind
+
+    # Without any healthy eligible alternate, explicit failure records the reason and never selects.
+    no_healthy_alt_payload = _r5_codex_reset_boundary_payload(
+        now_ms,
+        active_rl={
+            "status": "error",
+            "usageMetadata": {"failureKind": "rate-limited"},
+        },
+        alt_rl={
+            "status": "ok",
+            "updatedAt": now_ms - 30_000,
+            "weekly": {"usedPercent": 95, "resetsAt": now_ms + 10 * 86_400_000},
+        },
+    )
+    calls_no_alt = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=no_healthy_alt_payload, name="orca_fail_no_alt.py"
+    )
+    rep_no_alt = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    dec_no_alt = rep_no_alt["agents"]["codex"]
+    assert dec_no_alt["needs_switch"] is True
+    assert dec_no_alt["switch_reason"] == "rate_limited"
+    assert dec_no_alt["healthy_alternates_count"] == 0
+    assert dec_no_alt["recommended_target"] is None
+    assert dec_no_alt["switched"] is False
+    assert _read_recorded_cli_calls(calls_no_alt) == [["account", "list", "--json"]]
