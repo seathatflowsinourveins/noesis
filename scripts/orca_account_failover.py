@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
 import json
 import math
 import os
@@ -26,16 +27,27 @@ _DEFAULT_DATA_ROOT = Path(
     or (r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data")
 )
 DEFAULT_MANIFEST_PATH = _DEFAULT_DATA_ROOT / "manifests" / "orca_account_failover_status.json"
-DEFAULT_BIFROST_BASE_URL = (
-    os.environ.get("BIFROST_BASE_URL", "").strip()
-    or os.environ.get("GATEWAY_BASE_URL", "").strip()
-    or "http://127.0.0.1:8080"
-)
+_LITERAL_DEFAULT_BIFROST_BASE_URL = "http://127.0.0.1:8080"
+
+
+def _resolve_default_gateway_base_url() -> str:
+    """Resolve default gateway URL dynamically in strict env precedence before :8080 literal."""
+    for env_key in (
+        "BIFROST_BASE_URL",
+        "NOESIS_GATEWAY_BASE_URL",
+        "GATEWAY_BASE_URL",
+        "OMNIROUTE_BASE_URL",
+    ):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    return _LITERAL_DEFAULT_BIFROST_BASE_URL
+
+
+DEFAULT_BIFROST_BASE_URL = _resolve_default_gateway_base_url()
 DEFAULT_GATEWAY_BASE_URL = DEFAULT_BIFROST_BASE_URL
 # Backwards-compatible alias for legacy callers (defaults to Bifrost :8080 unless overridden).
-DEFAULT_OMNIROUTE_BASE_URL = (
-    os.environ.get("OMNIROUTE_BASE_URL", "").strip() or DEFAULT_BIFROST_BASE_URL
-)
+DEFAULT_OMNIROUTE_BASE_URL = DEFAULT_BIFROST_BASE_URL
 DEFAULT_THRESHOLD_PCT = 82.0
 DEFAULT_STRATEGY = "pre-reset-drain"
 DEFAULT_MAX_SNAPSHOT_AGE_S = 86400.0
@@ -77,27 +89,33 @@ LOCAL_SELF_HOSTED_PROVIDERS: frozenset[str] = frozenset(
 )
 PAID_ELIGIBLE_PROVIDERS: frozenset[str] = frozenset(
     {
-        "agy",
         "anthropic",
-        "antigravity",
         "azure",
         "bedrock",
-        "claude",
-        "codex",
-        "copilot",
-        "cursor",
         "deepseek",
         "gemini",
-        "github-copilot",
         "google",
-        "iflow",
-        "kiro",
         "mistral",
         "openai",
         "openrouter",
         "qwen",
         "vertex",
         "xai",
+    }
+)
+NATIVE_LOGIN_OR_OAUTH_IDENTITIES: frozenset[str] = frozenset(
+    {
+        "agy",
+        "antigravity",
+        "claude",
+        "codex",
+        "codex-app-server",
+        "copilot",
+        "cursor",
+        "devin-cli-agentic",
+        "github-copilot",
+        "iflow",
+        "kiro",
     }
 )
 _PAID_MODEL_ID_PREFIXES: frozenset[str] = frozenset(
@@ -286,7 +304,7 @@ _SAFE_PROVIDER_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,48}$")
 _SAFE_ENUM_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 _SAFE_LABEL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 _SAFE_MACHINE_ERR_RE = re.compile(r"^[a-z0-9_]+(?: [a-z0-9_]+=[A-Za-z0-9._-]+)*$")
-_DEFAULT_URLOPEN = urllib.request.urlopen
+_MASKED_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{0,2}\*{1,3}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
 
 def _contains_secret_or_email(text: str) -> bool:
@@ -359,8 +377,10 @@ def _extract_pct_strict(bucket: Any) -> tuple[float | None, bool]:
         return (None, False)
     if not isinstance(bucket, dict):
         return (None, True)
-    if "usedPercent" not in bucket:
+    if not bucket:
         return (None, False)
+    if "usedPercent" not in bucket:
+        return (None, True)
     raw = bucket.get("usedPercent")
     if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return (None, True)
@@ -470,7 +490,9 @@ def _extract_primary_reset_window(
 ) -> tuple[int | None, int | None, str | None, bool]:
     """Return (resets_at_ms, future_resets_at_ms, reset_bucket, reset_window_expired).
 
-    Never reads or echoes untrusted upstream ``resetDescription`` free text.
+    Only permits a bucket to supply a ranking reset timestamp if THAT SAME bucket has valid
+    finite bounded utilization (`0.0 <= u <= 100.0`). Never reads or echoes untrusted upstream
+    ``resetDescription`` free text.
     """
     bucket_order = (
         ("weekly", "session", "fableWeekly", "monthly")
@@ -480,6 +502,9 @@ def _extract_primary_reset_window(
     for bucket_name in bucket_order:
         bucket = _as_dict(rl.get(bucket_name))
         if not bucket:
+            continue
+        bucket_pct, bucket_invalid = _extract_pct_strict(bucket)
+        if bucket_invalid or bucket_pct is None:
             continue
         ts_ms = _normalize_timestamp_ms(bucket.get("resetsAt"))
         if ts_ms is not None:
@@ -732,27 +757,62 @@ def _extract_snapshot_freshness(
     *,
     now_ms: int,
     max_snapshot_age_s: float,
+    include_fable: bool = False,
+    wrapper: dict[str, Any] | None = None,
     root_context: dict[str, Any] | None = None,
 ) -> tuple[int | None, bool, str | None]:
     max_age_ms = round(max_snapshot_age_s * 1000.0)
-    bucket_dicts = [
-        b
-        for name in ("weekly", "session", "monthly", "fableWeekly")
-        if isinstance((b := rl.get(name)), dict)
-    ]
-    sources: list[dict[str, Any]] = [rl, usage_meta, account, *bucket_dicts]
+    bucket_names = (
+        ("weekly", "session", "monthly", "fableWeekly")
+        if include_fable
+        else ("weekly", "session", "monthly")
+    )
+    bucket_dicts = [b for name in bucket_names if isinstance((b := rl.get(name)), dict)]
+    usage_sources: list[dict[str, Any]] = [*bucket_dicts, rl, usage_meta]
+    if isinstance(wrapper, dict):
+        usage_sources.append(wrapper)
+        wrapper_meta = _as_dict(wrapper.get("usageMetadata"))
+        if wrapper_meta:
+            usage_sources.append(wrapper_meta)
+    metadata_sources: list[dict[str, Any]] = [account]
+    acc_meta = _as_dict(account.get("usageMetadata"))
+    if acc_meta:
+        metadata_sources.append(acc_meta)
     if isinstance(root_context, dict):
-        sources.append(root_context)
+        metadata_sources.append(root_context)
+
     ts_keys = ("updatedAt", "fetchedAt", "lastUpdatedAt", "observedAt")
-    for src in sources:
-        for key in ts_keys:
-            if key in src:
-                ts_ms = _normalize_timestamp_ms(src.get(key))
-                if ts_ms is None:
-                    return (None, True, "invalid_updated_at")
-                if (now_ms - ts_ms) > max_age_ms:
-                    return (ts_ms, True, "snapshot_expired")
-                return (ts_ms, False, None)
+
+    def _scan_sources(sources: list[dict[str, Any]]) -> tuple[list[int], bool]:
+        valid_ts: list[int] = []
+        for src in sources:
+            for key in ts_keys:
+                if key in src:
+                    ts_ms = _normalize_timestamp_ms(src.get(key))
+                    if ts_ms is None:
+                        return ([], True)
+                    valid_ts.append(ts_ms)
+        return (valid_ts, False)
+
+    # Check ALL usage-telemetry timestamps (applicable buckets, rateLimits, usageMetadata, wrapper)
+    # before accepting account-level or root-level metadata freshness.
+    usage_ts, usage_invalid = _scan_sources(usage_sources)
+    if usage_invalid:
+        return (None, True, "invalid_updated_at")
+    if usage_ts:
+        oldest_usage_ts = min(usage_ts)
+        if (now_ms - oldest_usage_ts) > max_age_ms:
+            return (oldest_usage_ts, True, "snapshot_expired")
+        return (oldest_usage_ts, False, None)
+
+    meta_ts, meta_invalid = _scan_sources(metadata_sources)
+    if meta_invalid:
+        return (None, True, "invalid_updated_at")
+    if meta_ts:
+        oldest_meta_ts = min(meta_ts)
+        if (now_ms - oldest_meta_ts) > max_age_ms:
+            return (oldest_meta_ts, True, "snapshot_expired")
+        return (oldest_meta_ts, False, None)
     return (None, False, None)
 
 
@@ -779,23 +839,36 @@ def _parse_candidate_health(
     now_ms: int | None = None,
     max_snapshot_age_s: float = DEFAULT_MAX_SNAPSHOT_AGE_S,
     root_context: dict[str, Any] | None = None,
+    rate_limit_wrapper: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     eval_now_ms = _resolve_eval_now_ms(now_ms)
     rl = _as_dict(rate_limits)
     acc = _as_dict(account)
-    raw_status = str(rl.get("status") or "unknown").strip().lower()
+    wrapper = _as_dict(rate_limit_wrapper)
+    raw_status = str(rl.get("status") or wrapper.get("status") or "unknown").strip().lower()
     status = _sanitize_enum_token(raw_status) or "unknown"
     usage_meta = _as_dict(rl.get("usageMetadata"))
+    wrapper_meta = _as_dict(wrapper.get("usageMetadata"))
     acc_meta = _as_dict(acc.get("usageMetadata"))
 
-    raw_failure_kind = str(
-        usage_meta.get("failureKind")
-        or rl.get("failureKind")
-        or acc.get("failureKind")
-        or acc.get("failure_kind")
-        or acc_meta.get("failureKind")
-        or ""
-    ).strip()
+    raw_failure_kind = next(
+        (
+            str(candidate_fk).strip()
+            for candidate_fk in (
+                usage_meta.get("failureKind"),
+                rl.get("failureKind"),
+                rl.get("failure_kind"),
+                wrapper_meta.get("failureKind"),
+                wrapper.get("failureKind"),
+                wrapper.get("failure_kind"),
+                acc_meta.get("failureKind"),
+                acc.get("failureKind"),
+                acc.get("failure_kind"),
+            )
+            if isinstance(candidate_fk, str) and candidate_fk.strip()
+        ),
+        "",
+    )
     failure_kind = _sanitize_enum_token(raw_failure_kind) or (
         "invalid_failure_kind" if raw_failure_kind else ""
     )
@@ -803,10 +876,18 @@ def _parse_candidate_health(
 
     session_pct, session_invalid = _extract_pct_strict(rl.get("session"))
     weekly_pct, weekly_invalid = _extract_pct_strict(rl.get("weekly"))
-    fable_pct, fable_invalid = _extract_pct_strict(rl.get("fableWeekly"))
+    fable_raw = rl.get("fableWeekly")
+    fable_pct, fable_invalid = _extract_pct_strict(fable_raw)
     monthly_pct, monthly_invalid = _extract_pct_strict(rl.get("monthly"))
 
-    has_invalid_usage = bool(session_invalid or weekly_invalid or monthly_invalid or fable_invalid)
+    fable_explicitly_malformed = fable_invalid and (
+        include_fable
+        or (fable_raw is not None and not isinstance(fable_raw, dict))
+        or (isinstance(fable_raw, dict) and "usedPercent" in fable_raw)
+    )
+    has_invalid_usage = bool(
+        session_invalid or weekly_invalid or monthly_invalid or fable_explicitly_malformed
+    )
     applicable_pcts: tuple[float | None, ...] = (
         session_pct,
         weekly_pct,
@@ -825,23 +906,28 @@ def _parse_candidate_health(
         acc,
         now_ms=eval_now_ms,
         max_snapshot_age_s=max_snapshot_age_s,
+        include_fable=include_fable,
+        wrapper=wrapper or None,
         root_context=root_context,
     )
     reset_credits = _parse_reset_credits(rl.get("rateLimitResetCredits"))
     extra_usage = _parse_extra_usage(rl.get("extraUsage"))
 
-    has_reauth_marker = bool(
-        _has_truthy_reauth_flag(acc)
-        or _has_truthy_reauth_flag(rl)
-        or _has_truthy_reauth_flag(usage_meta)
+    health_mappings = (acc, acc_meta, rl, usage_meta, wrapper, wrapper_meta)
+    has_reauth_marker = any(_has_truthy_reauth_flag(m) for m in health_mappings)
+    unhealthy_auth_status = next(
+        (
+            marker
+            for m in health_mappings
+            if (marker := _extract_unhealthy_status_marker(m, keys=("authStatus", "auth_status")))
+            is not None
+        ),
+        None,
     )
-    unhealthy_auth_status = (
-        _extract_unhealthy_status_marker(acc, keys=("authStatus", "auth_status"))
-        or _extract_unhealthy_status_marker(rl, keys=("authStatus", "auth_status"))
-        or (_extract_unhealthy_status_marker(usage_meta, keys=("authStatus", "auth_status")))
-    )
-    unhealthy_acc_status = _extract_unhealthy_status_marker(acc, keys=("status",))
-    has_explicit_error = bool(_has_non_empty_error(rl) or _has_non_empty_error(acc))
+    unhealthy_acc_status = _extract_unhealthy_status_marker(
+        acc, keys=("status",)
+    ) or _extract_unhealthy_status_marker(wrapper, keys=("status",))
+    has_explicit_error = any(_has_non_empty_error(m) for m in health_mappings)
     has_non_empty_failure_kind = bool(failure_kind)
 
     is_rate_limited = failure_kind_lower == "rate-limited"
@@ -1178,6 +1264,13 @@ def select_sota_route_for_task_tier(tier: str) -> dict[str, Any]:
         allowed = ", ".join(sorted(_TASK_TIER_ROUTING_POLICY))
         raise ValueError(f"Unknown task tier: {tier!r}; allowed tiers: {allowed}")
     forbidden = sorted(PLAYGROUND_FREE_PROVIDERS)
+    raw_default_url = _resolve_default_gateway_base_url()
+    normalized_origin, url_err = _validate_loopback_base_url(raw_default_url)
+    safe_gateway_url = (
+        normalized_origin
+        if (normalized_origin is not None and url_err is None)
+        else _REFUSED_BASE_URL
+    )
     return {
         "tier": spec["tier"],
         "critical": bool(spec["critical"]),
@@ -1185,7 +1278,7 @@ def select_sota_route_for_task_tier(tier: str) -> dict[str, Any]:
         "native_orca_agents": list(spec["native_orca_agents"]),
         "primary_route": str(spec["primary_route"]),
         "gateway_plane": str(spec["gateway_plane"]),
-        "gateway_default_url": DEFAULT_BIFROST_BASE_URL,
+        "gateway_default_url": safe_gateway_url,
         "gateway_route": str(spec["gateway_route"]),
         "fallback_routes": list(spec["fallback_routes"]),
         "routing_mode": str(spec["routing_mode"]),
@@ -1198,22 +1291,54 @@ def select_sota_route_for_task_tier(tier: str) -> dict[str, Any]:
 
 
 def _merge_wrapper_rate_limits(item: dict[str, Any]) -> dict[str, Any]:
+    """Merge outer wrapper fields into nested rateLimits without erasing negative markers."""
     base_rl = dict(_as_dict(item.get("rateLimits")))
-    for key in (
-        "updatedAt",
-        "fetchedAt",
-        "lastUpdatedAt",
-        "observedAt",
-        "error",
-        "failureKind",
+    for ts_key in ("updatedAt", "fetchedAt", "lastUpdatedAt", "observedAt"):
+        if ts_key in item and ts_key not in base_rl:
+            base_rl[ts_key] = item[ts_key]
+    for err_key in ("error", "authError", "lastError"):
+        if (
+            err_key in item
+            and _has_non_empty_error({err_key: item.get(err_key)})
+            and not _has_non_empty_error({err_key: base_rl.get(err_key)})
+        ):
+            base_rl[err_key] = item[err_key]
+    for fk_key in ("failureKind", "failure_kind"):
+        raw_item_fk = item.get(fk_key)
+        raw_base_fk = base_rl.get(fk_key)
+        if (
+            isinstance(raw_item_fk, str)
+            and raw_item_fk.strip()
+            and not (isinstance(raw_base_fk, str) and raw_base_fk.strip())
+        ):
+            base_rl[fk_key] = raw_item_fk
+    for flag_key in (
         "needs_reauth",
         "needsReauth",
         "reauthRequired",
-        "authStatus",
-        "auth_status",
+        "reauth_required",
+        "requiresReauth",
+        "tokenExpired",
+        "isStale",
+        "stale",
     ):
-        if key in item and key not in base_rl:
-            base_rl[key] = item[key]
+        if item.get(flag_key) is True:
+            base_rl[flag_key] = True
+    for auth_key in ("authStatus", "auth_status"):
+        if (
+            _extract_unhealthy_status_marker(item, keys=(auth_key,)) is not None
+            and _extract_unhealthy_status_marker(base_rl, keys=(auth_key,)) is None
+        ):
+            base_rl[auth_key] = item[auth_key]
+    if _extract_unhealthy_status_marker(item, keys=("status",)) is not None:
+        base_rl["status"] = item["status"]
+    item_meta = _as_dict(item.get("usageMetadata"))
+    if item_meta:
+        merged_meta = dict(_as_dict(base_rl.get("usageMetadata")))
+        for k, v in item_meta.items():
+            if k not in merged_meta or merged_meta.get(k) in (None, "", False):
+                merged_meta[k] = v
+        base_rl["usageMetadata"] = merged_meta
     return base_rl
 
 
@@ -1246,14 +1371,14 @@ def evaluate_antigravity_health(
         or None
     )
     accounts = _as_list(section.get("accounts"))
-    rl_map: dict[str, dict[str, Any]] = {}
+    rl_map: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {}
     for item in _as_list(rate_root.get("antigravityAccounts")):
         if isinstance(item, dict) and item.get("accountId"):
-            rl_map[str(item["accountId"])] = (
-                _merge_wrapper_rate_limits(item)
-                if isinstance(item.get("rateLimits"), dict)
-                else dict(item)
-            )
+            acc_key = str(item["accountId"])
+            if isinstance(item.get("rateLimits"), dict):
+                rl_map[acc_key] = (_merge_wrapper_rate_limits(item), dict(item))
+            else:
+                rl_map[acc_key] = (dict(item), None)
 
     candidates: list[dict[str, Any]] = []
     seen_dedup_keys: set[str] = set()
@@ -1268,12 +1393,13 @@ def evaluate_antigravity_health(
             continue
         if dedup_k:
             seen_dedup_keys.add(dedup_k)
+        rl_entry = rl_map.get(acc_id)
         candidates.append(
             _parse_candidate_health(
                 acc_id,
                 label=_mask_email(acc.get("email") or acc.get("label")),
                 plan_type=str(acc.get("planType") or ""),
-                rate_limits=rl_map.get(acc_id),
+                rate_limits=rl_entry[0] if rl_entry is not None else None,
                 is_active=(acc_id == active_id),
                 threshold_pct=threshold_pct,
                 include_fable=False,
@@ -1282,6 +1408,7 @@ def evaluate_antigravity_health(
                 now_ms=eval_now_ms,
                 max_snapshot_age_s=max_snapshot_age_s,
                 root_context=root_ctx or None,
+                rate_limit_wrapper=rl_entry[1] if rl_entry is not None else None,
             )
         )
 
@@ -1350,6 +1477,10 @@ class _NonFiniteJsonError(ValueError):
     pass
 
 
+class _UnsupportedBoundedReadError(ValueError):
+    pass
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Fail-closed redirect handler that refuses all HTTP 3xx responses without follow-up."""
 
@@ -1391,8 +1522,11 @@ _build_omniroute_opener = _build_gateway_opener
 
 
 def _gateway_open(req: urllib.request.Request, *, timeout: float) -> Any:
-    if urllib.request.urlopen is not _DEFAULT_URLOPEN:
-        return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310
+    """Open loopback gateway request unconditionally via the dedicated no-proxy/no-redirect opener.
+
+    Never inspects or delegates to global ``urllib.request.urlopen``; unit tests inject doubles
+    at this private transport seam or run a local loopback HTTP server.
+    """
     opener = _build_gateway_opener()
     return opener.open(req, timeout=timeout)
 
@@ -1405,10 +1539,11 @@ def _reject_non_finite_json(token: str) -> Any:
 
 
 def _read_bounded_bytes(resp: Any, max_bytes: int) -> tuple[bytes, bool]:
+    """Read at most ``max_bytes + 1`` bytes via sized ``resp.read(n)`` with zero unbounded retry."""
     try:
         data = resp.read(max_bytes + 1)
-    except TypeError:
-        data = resp.read()
+    except TypeError as exc:
+        raise _UnsupportedBoundedReadError("bounded_read_unsupported") from exc
     if isinstance(data, str):
         raw = data.encode("utf-8", errors="replace")
     elif isinstance(data, (bytes, bytearray)):
@@ -1475,10 +1610,21 @@ def _is_conflicting_owner_and_model_id(raw_owner: str, id_prefix: str) -> bool:
     if not raw_owner or not id_prefix:
         return False
     eligible_owners = PAID_ELIGIBLE_PROVIDERS | LOCAL_SELF_HOSTED_PROVIDERS
+    protected_prefixes = (
+        _PAID_MODEL_ID_PREFIXES | PAID_ELIGIBLE_PROVIDERS | NATIVE_LOGIN_OR_OAUTH_IDENTITIES
+    )
     if raw_owner in PLAYGROUND_FREE_PROVIDERS and (
-        id_prefix in _PAID_MODEL_ID_PREFIXES or id_prefix in eligible_owners
+        id_prefix in protected_prefixes or id_prefix in eligible_owners
     ):
         return True
+    if raw_owner in NATIVE_LOGIN_OR_OAUTH_IDENTITIES:
+        if id_prefix == raw_owner:
+            return False
+        return bool(
+            id_prefix in eligible_owners
+            or id_prefix in PLAYGROUND_FREE_PROVIDERS
+            or id_prefix in _PAID_MODEL_ID_PREFIXES
+        )
     if raw_owner not in eligible_owners and (
         id_prefix in _PAID_MODEL_ID_PREFIXES or id_prefix in PAID_ELIGIBLE_PROVIDERS
     ):
@@ -1544,6 +1690,7 @@ def _fetch_loopback_response(
     health_http_status: int | None = None,
 ) -> tuple[int, bytes, dict[str, Any] | None]:
     req = urllib.request.Request(url, headers={"Accept": "application/json"})  # noqa: S310
+    status_code = 0
     try:
         with _gateway_open(req, timeout=timeout_s) as resp:
             status_code = int(getattr(resp, "status", 200))
@@ -1590,6 +1737,20 @@ def _fetch_loopback_response(
                 health_http_status=health_http_status,
             ),
         )
+    except _UnsupportedBoundedReadError:
+        return (
+            status_code,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=True,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="bounded_read_unsupported",
+                http_status=status_code or None,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
     except urllib.error.HTTPError as exc:
         code = int(getattr(exc, "code", 0) or 0)
         with contextlib.suppress(Exception):
@@ -1617,6 +1778,34 @@ def _fetch_loopback_response(
                 latency_ms=round((time.monotonic() - started) * 1000.0, 2),
                 error=f"http_status_{code}" if code else "http_error",
                 http_status=code or None,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+    except http.client.IncompleteRead:
+        return (
+            status_code,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=True,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="incomplete_read",
+                http_status=status_code or None,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+    except http.client.HTTPException:
+        return (
+            status_code,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=True,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="http_protocol_error",
+                http_status=status_code or None,
                 health_endpoint_ok=health_endpoint_ok,
                 health_http_status=health_http_status,
             ),
@@ -1682,8 +1871,12 @@ def _fetch_loopback_response(
     return (status_code, raw_bytes, None)
 
 
+_POSITIVE_HEALTH_STATUSES: frozenset[str] = frozenset({"ok", "healthy", "ready", "up"})
+_POSITIVE_HEALTH_PLAINTEXT: frozenset[str] = frozenset({"ok", "healthy"})
+
+
 def probe_bifrost_health(
-    base_url: str = DEFAULT_BIFROST_BASE_URL,
+    base_url: str | None = None,
     *,
     timeout_s: float = 3.0,
     probe_health_endpoint: bool = True,
@@ -1693,7 +1886,8 @@ def probe_bifrost_health(
     Uses a dedicated no-proxy, no-redirect loopback-only opener with a 2 MiB response byte cap,
     strict finite JSON parsing, conflicting owner/model-ID rejection, and zero secret echoing.
     """
-    normalized_origin, url_err = _validate_loopback_base_url(base_url)
+    effective_base_url = _resolve_default_gateway_base_url() if base_url is None else base_url
+    normalized_origin, url_err = _validate_loopback_base_url(effective_base_url)
     if normalized_origin is None or url_err is not None:
         return _gateway_error_report(
             base_url=_REFUSED_BASE_URL,
@@ -1706,6 +1900,7 @@ def probe_bifrost_health(
     started = time.monotonic()
     health_endpoint_ok: bool | None = None
     health_http_status: int | None = None
+    health_diagnostic: str | None = None
 
     if probe_health_endpoint:
         h_status, h_bytes, h_err = _fetch_loopback_response(
@@ -1718,6 +1913,7 @@ def probe_bifrost_health(
             if h_status == 404:
                 health_endpoint_ok = False
                 health_http_status = 404
+                health_diagnostic = "health_endpoint_not_found"
             else:
                 h_err["health_endpoint_ok"] = False
                 h_err["health_http_status"] = h_status or None
@@ -1725,7 +1921,10 @@ def probe_bifrost_health(
         else:
             health_http_status = h_status
             h_text = h_bytes.decode("utf-8", errors="replace").strip()
-            if h_text.startswith("{") or h_text.startswith("["):
+            if not h_text:
+                health_endpoint_ok = False
+                health_diagnostic = "health_endpoint_empty_body"
+            elif h_text.startswith("{") or h_text.startswith("["):
                 try:
                     h_payload = json.loads(h_text, parse_constant=_reject_non_finite_json)
                 except _NonFiniteJsonError:
@@ -1749,24 +1948,35 @@ def probe_bifrost_health(
                         health_http_status=h_status,
                     )
                 if isinstance(h_payload, dict):
-                    raw_h_status = str(h_payload.get("status") or "").strip().lower()
-                    health_endpoint_ok = not (
-                        h_payload.get("ok") is False
-                        or h_payload.get("healthy") is False
-                        or raw_h_status
-                        in {"error", "unhealthy", "down", "degraded", "fail", "failed"}
+                    explicitly_false = (
+                        h_payload.get("ok") is False or h_payload.get("healthy") is False
                     )
+                    if explicitly_false:
+                        health_endpoint_ok = False
+                        health_diagnostic = "health_endpoint_unhealthy"
+                    elif "status" in h_payload and h_payload.get("status") is not None:
+                        raw_status_field = h_payload.get("status")
+                        if (
+                            isinstance(raw_status_field, str)
+                            and raw_status_field.strip().lower() in _POSITIVE_HEALTH_STATUSES
+                        ):
+                            health_endpoint_ok = True
+                        else:
+                            health_endpoint_ok = False
+                            health_diagnostic = "health_endpoint_not_ready"
+                    elif h_payload.get("ok") is True or h_payload.get("healthy") is True:
+                        health_endpoint_ok = True
+                    else:
+                        health_endpoint_ok = False
+                        health_diagnostic = "health_endpoint_unrecognized_body"
                 else:
                     health_endpoint_ok = False
+                    health_diagnostic = "health_endpoint_unrecognized_body"
+            elif h_text.lower() in _POSITIVE_HEALTH_PLAINTEXT:
+                health_endpoint_ok = True
             else:
-                health_endpoint_ok = h_text.lower() not in {
-                    "error",
-                    "unhealthy",
-                    "down",
-                    "degraded",
-                    "fail",
-                    "failed",
-                }
+                health_endpoint_ok = False
+                health_diagnostic = "health_endpoint_unrecognized_body"
 
     status_code, raw_bytes, models_err = _fetch_loopback_response(
         f"{normalized_origin}/v1/models",
@@ -1804,7 +2014,15 @@ def probe_bifrost_health(
             health_http_status=health_http_status,
         )
 
-    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("data"), list)
+        or (
+            "object" in payload
+            and payload["object"] is not None
+            and (not isinstance(payload["object"], str) or payload["object"] != "list")
+        )
+    ):
         return _gateway_error_report(
             base_url=normalized_origin,
             reachable=True,
@@ -1826,11 +2044,17 @@ def probe_bifrost_health(
     invalid_model_rows = 0
     conflicting_model_rows = 0
     rejected_combo_ids_count = 0
+    native_login_rows_seen = 0
 
     for item in items:
         if not isinstance(item, dict):
             invalid_model_rows += 1
             continue
+        if "object" in item and item["object"] is not None:
+            raw_obj = item["object"]
+            if not isinstance(raw_obj, str) or raw_obj != "model":
+                invalid_model_rows += 1
+                continue
         raw_id = item.get("id")
         if not isinstance(raw_id, str) or not raw_id.strip():
             invalid_model_rows += 1
@@ -1848,29 +2072,32 @@ def probe_bifrost_health(
             conflicting_model_rows += 1
             continue
 
-        inferred_owner = raw_owner or id_prefix
-        if not inferred_owner:
+        # Require explicit, positive, non-empty `owned_by` attribution; never infer paid/local
+        # API readiness from model ID prefix alone when `owned_by` is absent.
+        if not raw_owner:
             provider_key = "unknown"
-        elif _is_safe_provider_key(inferred_owner):
-            provider_key = inferred_owner
+        elif _is_safe_provider_key(raw_owner):
+            provider_key = raw_owner
         else:
             provider_key = "invalid_owner"
 
         valid_models += 1
         raw_provider_counts[provider_key] = raw_provider_counts.get(provider_key, 0) + 1
 
-        if provider_key == "combo":
+        if raw_owner in NATIVE_LOGIN_OR_OAUTH_IDENTITIES:
+            native_login_rows_seen += 1
+        elif raw_owner == "combo":
             if _is_allowlisted_combo_id(model_id):
                 combos.append(model_id)
             else:
                 rejected_combo_ids_count += 1
-        elif provider_key == "anthropic" and (not raw_owner or raw_owner == "anthropic"):
+        elif raw_owner == "anthropic":
             banked_anthropic_ready = True
-        elif provider_key == "openai" and (not raw_owner or raw_owner == "openai"):
+        elif raw_owner == "openai":
             banked_openai_ready = True
-        elif provider_key == "ollama" and (not raw_owner or raw_owner == "ollama"):
+        elif raw_owner == "ollama":
             local_ollama_ready = True
-        elif provider_key == "vllm" and (not raw_owner or raw_owner == "vllm"):
+        elif raw_owner == "vllm":
             local_vllm_ready = True
 
     combos = sorted(combos)
@@ -1904,13 +2131,20 @@ def probe_bifrost_health(
 
     warnings: list[str] = []
     if probe_health_endpoint and health_endpoint_ok is not True:
+        diag = health_diagnostic or "health_endpoint_unhealthy"
         warnings.append(
-            "gateway_health_endpoint_unhealthy: loopback /health did not confirm healthy status"
+            f"gateway_health_endpoint_unhealthy ({diag}): "
+            "loopback /health did not confirm positive healthy status"
         )
     if playground_only:
         warnings.append(
             "only_free_playground_providers_remaining: "
             "no paid API-key or local self-hosted providers loaded"
+        )
+    if native_login_rows_seen > 0 and not eligible_providers:
+        warnings.append(
+            "native_login_identity_excluded_from_gateway: "
+            "consumer OAuth/native CLI identities do not satisfy gateway API-key readiness"
         )
     if not eligible_providers:
         warnings.append(
@@ -1970,7 +2204,7 @@ _DEFAULT_PROBE_GATEWAY_HEALTH = probe_gateway_health
 
 
 def probe_omniroute_health(
-    base_url: str = DEFAULT_OMNIROUTE_BASE_URL,
+    base_url: str | None = None,
     *,
     timeout_s: float = 3.0,
 ) -> dict[str, Any]:
@@ -2023,10 +2257,10 @@ def evaluate_agent_failover(
     accounts = _as_list(section.get("accounts"))
 
     inactive_key = "inactiveClaudeAccounts" if agent == "claude" else "inactiveCodexAccounts"
-    inactive_map: dict[str, dict[str, Any]] = {}
+    inactive_map: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     for item in _as_list(rate_root.get(inactive_key)):
         if isinstance(item, dict) and item.get("accountId"):
-            inactive_map[str(item["accountId"])] = _merge_wrapper_rate_limits(item)
+            inactive_map[str(item["accountId"])] = (_merge_wrapper_rate_limits(item), dict(item))
 
     seen_dedup_keys: set[str] = set()
     active_entry: dict[str, Any] | None = None
@@ -2150,12 +2384,13 @@ def evaluate_agent_failover(
             continue
         if dedup_k:
             seen_dedup_keys.add(dedup_k)
+        inactive_entry = inactive_map.get(acc_id)
         candidates.append(
             _parse_candidate_health(
                 acc_id,
                 label=_mask_email(acc.get("email")),
                 plan_type=None,
-                rate_limits=inactive_map.get(acc_id),
+                rate_limits=inactive_entry[0] if inactive_entry is not None else None,
                 is_active=False,
                 threshold_pct=threshold_pct,
                 include_fable=include_fable,
@@ -2164,6 +2399,7 @@ def evaluate_agent_failover(
                 now_ms=eval_now_ms,
                 max_snapshot_age_s=max_snapshot_age_s,
                 root_context=root_ctx or None,
+                rate_limit_wrapper=inactive_entry[1] if inactive_entry is not None else None,
             )
         )
 
@@ -2185,12 +2421,13 @@ def evaluate_agent_failover(
         or (not sys_identity_ids and bool(norm_sys_email) and active_email == norm_sys_email)
     )
     if has_system and not system_is_active and not active_is_system_alias:
+        sys_inactive_entry = inactive_map.get(sys_rl_key)
         candidates.append(
             _parse_candidate_health(
                 "system",
                 label=_mask_email(sys_default_email) or "system-default",
                 plan_type=None,
-                rate_limits=inactive_map.get(sys_rl_key),
+                rate_limits=sys_inactive_entry[0] if sys_inactive_entry is not None else None,
                 is_active=False,
                 threshold_pct=threshold_pct,
                 include_fable=include_fable,
@@ -2199,6 +2436,9 @@ def evaluate_agent_failover(
                 now_ms=eval_now_ms,
                 max_snapshot_age_s=max_snapshot_age_s,
                 root_context=root_ctx or None,
+                rate_limit_wrapper=(
+                    sys_inactive_entry[1] if sys_inactive_entry is not None else None
+                ),
             )
         )
 
@@ -2374,6 +2614,86 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def _sanitize_cached_label(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    val = raw.strip()
+    if not val:
+        return ""
+    if _PURE_EMAIL_RE.fullmatch(val):
+        return _mask_email(val)
+    if _contains_secret_or_email(val):
+        return ""
+    if _MASKED_EMAIL_RE.fullmatch(val):
+        return val
+    return _mask_email(val)
+
+
+def _sanitize_cached_agent_decision(raw_dec: dict[str, Any]) -> dict[str, Any]:
+    """Rebuild untrusted reset description fields from validated timestamps on v1 cache replay."""
+    dec = dict(raw_dec)
+    active_ts_ms = _normalize_timestamp_ms(dec.get("active_resets_at_ms"))
+    if active_ts_ms is None:
+        active_ts_ms = _normalize_timestamp_ms(dec.get("active_resets_at_utc"))
+    if active_ts_ms is None:
+        active_ts_ms = _normalize_timestamp_ms(dec.get("activeResetsAt"))
+    active_ts_utc = _format_utc_ms(active_ts_ms)
+    if (
+        "active_resets_at_ms" in dec
+        or "active_resets_at_utc" in dec
+        or "active_reset_description" in dec
+        or "activeResetDescription" in dec
+        or "reset_description" in dec
+        or "resetDescription" in dec
+    ):
+        dec["active_resets_at_ms"] = active_ts_ms
+        dec["active_resets_at_utc"] = active_ts_utc
+        dec["active_reset_description"] = active_ts_utc
+    for alias_key in ("activeResetDescription", "reset_description", "resetDescription"):
+        if alias_key in dec:
+            dec[alias_key] = active_ts_utc
+
+    if "active_label" in dec:
+        dec["active_label"] = _sanitize_cached_label(dec.get("active_label"))
+
+    raw_candidates = dec.get("candidates")
+    if isinstance(raw_candidates, list):
+        sanitized_candidates: list[dict[str, Any]] = []
+        for raw_cand in raw_candidates:
+            if not isinstance(raw_cand, dict):
+                continue
+            cand = dict(raw_cand)
+            cand_ts_ms = _normalize_timestamp_ms(cand.get("resets_at_ms"))
+            if cand_ts_ms is None:
+                cand_ts_ms = _normalize_timestamp_ms(cand.get("resets_at_utc"))
+            if cand_ts_ms is None:
+                cand_ts_ms = _normalize_timestamp_ms(cand.get("resetsAt"))
+            cand_ts_utc = _format_utc_ms(cand_ts_ms)
+            cand["resets_at_ms"] = cand_ts_ms
+            cand["resets_at_utc"] = cand_ts_utc
+            cand["reset_description"] = cand_ts_utc
+            if "resetDescription" in cand:
+                cand["resetDescription"] = cand_ts_utc
+            if "label" in cand:
+                cand["label"] = _sanitize_cached_label(cand.get("label"))
+            sanitized_candidates.append(cand)
+        dec["candidates"] = sanitized_candidates
+
+    raw_stale = dec.get("stale_accounts")
+    if isinstance(raw_stale, list):
+        sanitized_stale: list[dict[str, Any]] = []
+        for entry in raw_stale:
+            if not isinstance(entry, dict):
+                continue
+            st = dict(entry)
+            if "label" in st:
+                st["label"] = _sanitize_cached_label(st.get("label"))
+            sanitized_stale.append(st)
+        dec["stale_accounts"] = sanitized_stale
+
+    return dec
+
+
 def _load_cached_manifest_readonly(
     manifest_path: Path,
     *,
@@ -2385,8 +2705,11 @@ def _load_cached_manifest_readonly(
     if not manifest_path.is_file():
         return None
     try:
-        cached = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        cached = json.loads(
+            manifest_path.read_text(encoding="utf-8"),
+            parse_constant=_reject_non_finite_json,
+        )
+    except (OSError, json.JSONDecodeError, _NonFiniteJsonError):
         return None
     if (
         not isinstance(cached, dict)
@@ -2397,7 +2720,7 @@ def _load_cached_manifest_readonly(
     if not isinstance(cached_agents, dict):
         return None
     filtered_agents = {
-        agent: cached_agents[agent]
+        agent: _sanitize_cached_agent_decision(cached_agents[agent])
         for agent in agents
         if isinstance(cached_agents.get(agent), dict)
     }
@@ -2464,16 +2787,30 @@ def run_failover_check(
     effective_gateway_url = (
         gateway_base_url
         if gateway_base_url is not None
-        else (omniroute_base_url if omniroute_base_url is not None else DEFAULT_BIFROST_BASE_URL)
+        else (
+            omniroute_base_url
+            if omniroute_base_url is not None
+            else _resolve_default_gateway_base_url()
+        )
     )
     gateway_status: dict[str, Any] | None = None
     if should_probe_gateway:
-        if probe_gateway_health is not _DEFAULT_PROBE_GATEWAY_HEALTH:
-            gateway_status = probe_gateway_health(effective_gateway_url)
-        elif probe_omniroute_health is not _DEFAULT_PROBE_OMNIROUTE_HEALTH:
-            gateway_status = probe_omniroute_health(effective_gateway_url)
-        else:
-            gateway_status = probe_bifrost_health(effective_gateway_url)
+        try:
+            if probe_gateway_health is not _DEFAULT_PROBE_GATEWAY_HEALTH:
+                gateway_status = probe_gateway_health(effective_gateway_url)
+            elif probe_omniroute_health is not _DEFAULT_PROBE_OMNIROUTE_HEALTH:
+                gateway_status = probe_omniroute_health(effective_gateway_url)
+            else:
+                gateway_status = probe_bifrost_health(effective_gateway_url)
+        except Exception:
+            norm_url, _ = _validate_loopback_base_url(effective_gateway_url)
+            gateway_status = _gateway_error_report(
+                base_url=norm_url if norm_url is not None else _REFUSED_BASE_URL,
+                reachable=False,
+                latency_ms=None,
+                error="gateway_probe_failed",
+                http_status=None,
+            )
     try:
         orca_data = _run_orca_json(["account", "list"])
     except FileNotFoundError:
@@ -2623,10 +2960,11 @@ def main(argv: list[str] | None = None) -> int:
         "--bifrost-url",
         "--omniroute-url",
         dest="gateway_url",
-        default=DEFAULT_BIFROST_BASE_URL,
+        default=None,
         help=(
             "Loopback Bifrost gateway base URL to probe /health and /v1/models "
-            "(default: http://127.0.0.1:8080; legacy alias: --omniroute-url)"
+            "(default: BIFROST_BASE_URL -> NOESIS_GATEWAY_BASE_URL -> GATEWAY_BASE_URL -> "
+            "OMNIROUTE_BASE_URL -> http://127.0.0.1:8080; legacy alias: --omniroute-url)"
         ),
     )
     parser.add_argument(
