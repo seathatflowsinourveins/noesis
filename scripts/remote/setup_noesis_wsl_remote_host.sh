@@ -3,9 +3,9 @@ set -euo pipefail
 
 # Idempotent Noesis WSL2 dual-machine remote host bootstrap (ADR-0034).
 # Installs loopback-only OpenSSH (127.0.0.1:2222), enables systemd lingering,
-# verifies & installs SHA-256-pinned stablyai/orca v1.4.285 Linux server binary
+# verifies & installs SHA-256-pinned stablyai/orca v1.4.287 Linux server binary
 # into $HOME/.local/opt/orca-server (ext4 on Disk-Z VHDX) plus the SHA-256-pinned
-# orca-ide_1.4.285_amd64.deb Electron browser provider (/opt/Orca/orca-ide) and xvfb,
+# orca-ide_1.4.287_amd64.deb Electron browser provider (/opt/Orca/orca-ide) and xvfb,
 # configures user-systemd `orca-ide serve` on 127.0.0.1:6768 with pinned
 # ORCA_USER_DATA_PATH ($HOME/.config/orca via 05-orca-profile.conf), cgroup v2 memory
 # limits (16G), 20-browser-provider.conf (DISPLAY=:0), native Linux ext4
@@ -17,14 +17,14 @@ set -euo pipefail
 # Never binds 0.0.0.0, never opens live broker ports (4001/7496/8798/8796/9223),
 # never modifies /mnt/z/noesis, and never prints secrets or private keys.
 
-ORCA_VERSION="1.4.285"
+ORCA_VERSION="1.4.287"
 ORCA_ASSET="orca-server-linux-x64.tar.gz"
 ORCA_URL="https://github.com/stablyai/orca/releases/download/v${ORCA_VERSION}/${ORCA_ASSET}"
-ORCA_SHA256="30dc50246643550d3a9c1790df678f22116a651d341eb75da44569c8e73a8326"
+ORCA_SHA256="a3a0240109ff4d968b5916eb83ae33b7bac2922179357e68fcfe3556b6ab1e15"
 
 ORCA_DESKTOP_DEB="orca-ide_${ORCA_VERSION}_amd64.deb"
 ORCA_DESKTOP_URL="https://github.com/stablyai/orca/releases/download/v${ORCA_VERSION}/${ORCA_DESKTOP_DEB}"
-ORCA_DESKTOP_SHA256="27552e3a2852c7663b7b174713e36a8a60d29d225e5b2b253b4c3aad394dcc4b"
+ORCA_DESKTOP_SHA256="82c32d52a48053d8fa4f9e6572ffc7215ec5e686893d071c345f0b803fe8a99a"
 ORCA_DESKTOP_BIN="${NOESIS_ORCA_DESKTOP_BIN:-/opt/Orca/orca-ide}"
 
 SSH_PORT="2222"
@@ -48,9 +48,9 @@ usage() {
 Usage: scripts/remote/setup_noesis_wsl_remote_host.sh [--dry-run] [--pubkey-file <path>] [--tailscale-host <fqdn>]
 
 Idempotently configures Noesis WSL2 for Tailscale-proxied SSH (127.0.0.1:2222)
-and headless Linux Orca Server (127.0.0.1:6768, stablyai/orca v1.4.285) with
+and headless Linux Orca Server (127.0.0.1:6768, stablyai/orca v1.4.287) with
 pinned ORCA_USER_DATA_PATH ($HOME/.config/orca), pinned Electron browser provider
-(orca-ide_1.4.285_amd64.deb + xvfb + DISPLAY=:0), native Linux ext4
+(orca-ide_1.4.287_amd64.deb + xvfb + DISPLAY=:0), native Linux ext4
 $HOME/workspaces worktreeBasePath (ADR-0033), and owner-approved
 agentPermissionDefault=full-access WSL unattended-worker posture (ADR-0034).
 EOF
@@ -1376,7 +1376,7 @@ PY
   done
 
   # Acquire exclusive O_CREAT|O_EXCL orcad.lock ownership across the entire BEGIN IMMEDIATE transaction.
-  run_as_target python3 - "$db_path" "$lock_path" "$profile_dir" "$canonical_ws" "$unit_name" "$target_perm" "${ORCA_VERSION:-1.4.285}" "$overrides_out_file" <<'PY'
+  run_as_target python3 - "$db_path" "$lock_path" "$profile_dir" "$canonical_ws" "$unit_name" "$target_perm" "${ORCA_VERSION:-1.4.287}" "$overrides_out_file" <<'PY'
 import datetime
 import hashlib
 import json
@@ -2692,7 +2692,7 @@ if [[ -n "$PUBKEY_FILE" ]]; then
   fi
 fi
 
-# 6. Verify/install SHA-256-pinned stablyai/orca v1.4.285 Linux server binary on ext4.
+# 6. Verify/install SHA-256-pinned stablyai/orca v1.4.287 Linux server binary on ext4.
 NEED_ORCA_INSTALL=true
 if [[ -x "$ORCA_BIN" ]]; then
   INSTALLED_VER="$(env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "$ORCA_BIN" --version 2>/dev/null || true)"
@@ -2717,7 +2717,7 @@ if [[ "$NEED_ORCA_INSTALL" == "true" ]]; then
   mv "${ORCA_INSTALL_DIR}.new" "${ORCA_INSTALL_DIR}"
 fi
 
-# 6b. Verify/install SHA-256-pinned orca-ide_1.4.285_amd64.deb Electron browser provider.
+# 6b. Verify/install SHA-256-pinned orca-ide_1.4.287_amd64.deb Electron browser provider.
 NEED_DESKTOP_DEB=true
 if [[ -x "$ORCA_DESKTOP_BIN" ]]; then
   INSTALLED_DEB_VER="$(dpkg-query -W -f='${Version}' orca-ide 2>/dev/null || true)"

@@ -2766,7 +2766,7 @@ def build_llm_harness_manifest(
             "superpowers_disabled": True,
             "clean_legacy_hooks_script": "scripts/grand_reset/clean_legacy_hooks.sh",
             "orca": {
-                "version": "1.4.285",
+                "version": "1.4.287",
                 "hook_root": "~/.orca/agent-hooks",
                 "claude_hooks_count": 16,
                 "codex_hooks_count": 9,
@@ -2818,7 +2818,7 @@ def build_llm_harness_manifest(
         "cross_session_messaging": {
             "tier1_cross_runtime": {
                 "runtime": "orca",
-                "version": "1.4.285",
+                "version": "1.4.287",
                 "endpoint": "127.0.0.1:6768",
                 "cli": "orca orchestration",
                 "primitives": [
@@ -3016,7 +3016,7 @@ def build_llm_harness_manifest(
                     "orchestrator_executor": "gemini-4-hydrogen (high)",
                 },
                 "orca": {
-                    "version": "1.4.285",
+                    "version": "1.4.287",
                     "wsl_serve_profile": "~/.config/orca",
                     "wsl_gui_retired": True,
                 },

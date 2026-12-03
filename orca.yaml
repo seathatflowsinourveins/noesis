@@ -1,16 +1,16 @@
-# Official Stably AI Orca workspace configuration (verified against WSL2 Orca CLI 1.4.285; Windows Desktop 1.4.285)
+# Official Stably AI Orca workspace configuration (pinned to WSL2 Orca CLI 1.4.287; Windows Desktop 1.4.287)
 # Storage split (100% physically on Disk Z, zero 9p SQLite/socket corruption):
 #   - Runtime, SQLite profile DBs & Unix sockets stay on WSL2 ext4 (Z:\WSL\Noesis-SOTA\ext4.vhdx -> ~/.config/orca, ~/.orca).
 #   - New linked worktrees live on native Linux ext4 under ~/workspaces ($HOME/workspaces; configured via:
 #     orca project setup-update --setup <setup-id> --worktree-base-path "$HOME/workspaces" — 15.86x faster git status vs /mnt/z 9p per ADR-0033);
 #     /mnt/z/noesis remains the canonical primary repo mount and legacy /mnt/z/workspaces/* trees remain drainable.
-# WSL2 binary & daemon layout (ADR-0034; strict v1.4.285 pin):
+# WSL2 binary & daemon layout (ADR-0034; strict v1.4.287 pin):
 #   - ~/.local/bin/orca -> ~/.config/orca/cli/bin/orca (CLI); GNOME /usr/bin/orca is always refused.
 #   - ~/.local/bin/orca-ide -> ~/.local/opt/orca-server/bin/orca-ide (ahead of /usr/bin/orca-ide on PATH).
-#   - /opt/Orca/orca-ide (orca-ide_1.4.285_amd64.deb + xvfb + DISPLAY=:0) provides browser.headless.v1.
+#   - /opt/Orca/orca-ide (orca-ide_1.4.287_amd64.deb + xvfb + DISPLAY=:0) provides browser.headless.v1.
 #   - Headless WSL2 orca-serve.service binds 127.0.0.1:6768 (ORCA_USER_DATA_PATH=~/.config/orca pinned), hosting all 7 WSL bots +
 #     GitHub wake + Phone Cloud Relay (`orca pair --mobile --relay`) + Mac pairing via Windows Tailscale Serve :6768;
-#     native Windows Orca Desktop (v1.4.285) pairs directly to 127.0.0.1:6768; WSLg orca-wsl-gui (0.0.0.0:6771) is retired.
+#     native Windows Orca Desktop (v1.4.287) pairs directly to 127.0.0.1:6768; WSLg orca-wsl-gui (0.0.0.0:6771) is retired.
 setupAgentStartupPolicy: wait-for-setup
 scripts:
   setup: bash scripts/bootstrap_env.sh
