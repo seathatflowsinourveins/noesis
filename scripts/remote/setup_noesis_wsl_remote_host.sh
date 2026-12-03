@@ -1239,6 +1239,42 @@ sys.exit(0)
 PY
 }
 
+classify_orca_profile_db_existence() {
+  run_as_target python3 - "$1" "$2" <<'PY'
+import os
+import stat
+import sys
+
+db_path, profile_dir = sys.argv[1:3]
+if not os.path.isabs(profile_dir) or db_path != os.path.join(
+    profile_dir, "profiles", "local-default", "profile-state.db"
+):
+    sys.exit("FAIL-CLOSED: expected the canonical local-default profile database path")
+
+# O_PATH permits search-only directories. Anchor each lookup to the directory
+# just checked so missing entries and lookup failures have distinct outcomes.
+flags = os.O_PATH | os.O_DIRECTORY
+try:
+    parent = os.open(profile_dir, flags)
+    try:
+        for name in ("profiles", "local-default"):
+            child = os.open(name, flags | os.O_NOFOLLOW, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        db = os.stat("profile-state.db", dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISREG(db.st_mode):
+            sys.exit("FAIL-CLOSED: expected a regular local-default profile database")
+    except FileNotFoundError:
+        print("false")
+    else:
+        print("true")
+    finally:
+        os.close(parent)
+except OSError as exc:
+    sys.exit(f"FAIL-CLOSED: unable to inspect Orca profile database (errno={exc.errno})")
+PY
+}
+
 converge_orca_workspace_dir() {
   local db_path="$1"
   local lock_path="$2"
@@ -1247,11 +1283,20 @@ converge_orca_workspace_dir() {
   local target_perm="${5:-}"
   local profile_dir="${6:-$(dirname "$lock_path")}"
   local overrides_out_file="${7:-}"
+  local db_preexisted="${8:-}"
 
   local canonical_ws=""
   canonical_ws="$(resolve_and_validate_workspaces_root "$target_ws")" || exit 2
 
-  if ! run_as_target test -e "$db_path" && ! run_as_target test -L "$db_path"; then
+  if [[ $# -lt 8 ]]; then
+    db_preexisted="$(classify_orca_profile_db_existence "$db_path" "$profile_dir")" || exit 2
+  fi
+  if [[ "$db_preexisted" != "true" && "$db_preexisted" != "false" ]]; then
+    echo "FAIL-CLOSED: invalid profile-state.db existence classification '${db_preexisted}'" >&2
+    exit 2
+  fi
+
+  if [[ "$db_preexisted" == "false" ]]; then
     if [[ -n "$overrides_out_file" ]]; then
       run_as_target python3 - "$overrides_out_file" <<'PY' || exit 2
 import json
@@ -2150,6 +2195,33 @@ sys.exit(0)
 PY
 }
 
+cleanup_offline_overrides_snapshot() {
+  local snap_dir="$1"
+  if [[ "$snap_dir" != /* || "${snap_dir##*/}" != noesis-orca-overrides.* ]]; then
+    echo "WARNING: invalid override snapshot directory, leaving it in place" >&2
+    return 0
+  fi
+  # Pin the working directory before unlinking the known file. rmdir can only
+  # remove the empty snapshot directory. Both operations need the target UID.
+  run_as_target bash -s -- "$snap_dir" <<'SH'
+set -eu
+dir="$1"
+if [[ -L "$dir" ]] || ! cd -P -- "$dir" ||
+   [[ ! -O . || "$(stat -c %a .)" != 700 || -L overrides.json ]]; then
+  echo "FAIL-CLOSED: unable to verify private override snapshot directory for cleanup" >&2
+  exit 2
+fi
+if [[ -e overrides.json && ( ! -f overrides.json || ! -O overrides.json ) ]]; then
+  echo "FAIL-CLOSED: unexpected override snapshot file, leaving it in place" >&2
+  exit 2
+fi
+rm -f -- overrides.json
+if ! rmdir -- "$dir"; then
+  echo "WARNING: override snapshot directory left in place: $dir" >&2
+fi
+SH
+}
+
 resolve_orca_extracted_root() {
   local extract_dir="$1"
   local expected_ver="$2"
@@ -2566,7 +2638,8 @@ OFFLINE_OVERRIDES_DIR=""
 cleanup_tmp() {
   rm -f "$SSHD_TMP"
   if [[ -n "$OFFLINE_OVERRIDES_DIR" ]]; then
-    rm -rf "$OFFLINE_OVERRIDES_DIR"
+    cleanup_offline_overrides_snapshot "$OFFLINE_OVERRIDES_DIR"
+    OFFLINE_OVERRIDES_DIR=""
   fi
   if [[ -n "$ORCA_TMP_DIR" ]]; then
     rm -rf "$ORCA_TMP_DIR"
@@ -2738,17 +2811,19 @@ fi
 # Converge global settings.workspaceDir & agentPermissionDefault offline under exclusive orcad.lock ownership,
 # capturing exact committed (or already-converged snapshot) per-agent overrides atomically BEFORE releasing orcad.lock
 # into a target-user-owned 0700 private directory (strictly 0600 file; never unlinking-before-creating in /tmp),
-# explicitly distinguishing first-init from a pre-existing DB and failing closed if a valid snapshot is missing.
-OFFLINE_DB_PREEXISTED="false"
-if run_as_target test -e "$ORCA_PROFILE_DB" || run_as_target test -L "$ORCA_PROFILE_DB"; then
-  OFFLINE_DB_PREEXISTED="true"
-fi
+# using the same target-user DB lookup for offline convergence and both snapshot readers.
+OFFLINE_DB_PREEXISTED="$(classify_orca_profile_db_existence "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE")" || exit 2
 OFFLINE_OVERRIDES_DIR="$(run_as_target python3 -c 'import os, tempfile; os.umask(0o077); d = tempfile.mkdtemp(prefix="noesis-orca-overrides."); os.chmod(d, 0o700); print(d)')" || {
   echo "FAIL-CLOSED: unable to create private 0700 override snapshot directory for ${TARGET_USER}" >&2
   exit 2
 }
+if [[ -z "$OFFLINE_OVERRIDES_DIR" || "$OFFLINE_OVERRIDES_DIR" != /* || "$OFFLINE_OVERRIDES_DIR" == *$'\n'* || "$(basename "$OFFLINE_OVERRIDES_DIR")" != noesis-orca-overrides.* ]]; then
+  OFFLINE_OVERRIDES_DIR=""
+  echo "FAIL-CLOSED: invalid private override snapshot directory returned for ${TARGET_USER}" >&2
+  exit 2
+fi
 OFFLINE_OVERRIDES_FILE="${OFFLINE_OVERRIDES_DIR}/overrides.json"
-converge_orca_workspace_dir "$ORCA_PROFILE_DB" "$ORCA_LOCK_FILE" "$WORKSPACES_ROOT" "$ORCA_UNIT_NAME" "$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_SERVE_PROFILE" "$OFFLINE_OVERRIDES_FILE"
+converge_orca_workspace_dir "$ORCA_PROFILE_DB" "$ORCA_LOCK_FILE" "$WORKSPACES_ROOT" "$ORCA_UNIT_NAME" "$ORCA_AGENT_PERMISSION_DEFAULT" "$ORCA_SERVE_PROFILE" "$OFFLINE_OVERRIDES_FILE" "$OFFLINE_DB_PREEXISTED"
 verify_offline_overrides_snapshot "$OFFLINE_OVERRIDES_FILE" "$OFFLINE_DB_PREEXISTED" || exit 2
 
 run_as_target systemctl --user daemon-reload
@@ -3772,7 +3847,7 @@ except RuntimeError as exc:
 PY
 
 if [[ -n "$OFFLINE_OVERRIDES_DIR" ]]; then
-  rm -rf "$OFFLINE_OVERRIDES_DIR"
+  cleanup_offline_overrides_snapshot "$OFFLINE_OVERRIDES_DIR"
   OFFLINE_OVERRIDES_DIR=""
 fi
 

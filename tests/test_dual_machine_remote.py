@@ -8,12 +8,14 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import pytest
 import yaml
 
 if TYPE_CHECKING:
@@ -1397,12 +1399,7 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
     assert "/mnt/z/peer-stale" not in checks_peer_ok["orca_worktree_base_path"]["detail"]
 
 
-def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
-    tmp_path: Path,
-) -> None:
-    """End-to-end regressions for P1-1..P1-4, P2-1..P2-3, P2-5, and P2-6 on setup script."""
-    if os.name == "nt":
-        return
+def _wsl_setup_e2e_helpers():
     import hashlib
     import io
     import socket as sock_mod
@@ -2012,6 +2009,7 @@ exit 0
         env = dict(
             os.environ,
             PATH=run_path,
+            TMPDIR=str(case_dir),
             NOESIS_REMOTE_USER=os.environ.get("USER") or "sota",
             NOESIS_REMOTE_HOME=home.as_posix(),
             NOESIS_ORCA_DESKTOP_BIN=desktop_bin.as_posix(),
@@ -2299,6 +2297,172 @@ exit 0
                     srv_sock.close()
                     t_rpc.join(timeout=2.0)
         return proc, rpc_calls
+
+    return _build_env, _create_db, _run_e2e_setup
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.geteuid() == 0, reason="requires an unprivileged Linux user"
+)
+@pytest.mark.parametrize(
+    "case",
+    ["inaccessible", "first-init", "existing", "cleanup-success", "cleanup-exit", "cleanup-extra"],
+)
+def test_wsl_setup_override_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    build_env, create_db, run_setup = _wsl_setup_e2e_helpers()
+    monkeypatch.chdir(tmp_path)
+    snapshot_tmp = tmp_path / "tmp"
+    snapshot_tmp.mkdir()
+    settings = {
+        "workspaceDir": str(tmp_path / "home" / "workspaces"),
+        "agentPermissionDefault": "full-access",
+        "nativeChatPermissionMode": "full-access",
+        "agentPermissionOverrides": {"codex": "ask"},
+    }
+    # This short spelling keeps even a long pytest tmp_path's Unix socket in the
+    # case directory. Both the mock listener and the setup process run there.
+    home = Path("/proc/self/cwd/home")
+    sandbox = build_env(
+        tmp_path,
+        create_db_on_restart_payload=settings if case == "first-init" else None,
+        extra_env={
+            "NOESIS_REMOTE_USER": "noesis-target-sim",
+            "NOESIS_REMOTE_HOME": str(home),
+            "NOESIS_ORCA_READY_WAIT_SECS": "1",
+            "TMPDIR": str(snapshot_tmp),
+            "FIXTURE_ROOT": str(tmp_path),
+            "FIXTURE_ROLE": "caller",
+            "FIXTURE_CASE": case,
+        },
+    )
+    sandbox["home"] = home
+    fake_bin = tmp_path / "stub-bin"
+    (fake_bin / "sudo").write_text(
+        "#!/bin/bash\n"
+        'if [[ "$1" == -u && "$2" == noesis-target-sim && "$3" == -H ]]; then\n'
+        '  shift 3\n  export FIXTURE_ROLE=target\n  exec "$@"\n'
+        "fi\nexit 0\n",
+        encoding="utf-8",
+    )
+    # Model only the two single-path removal operations. Record every call,
+    # including frozen recursive cleanup, before refusing unsupported arguments.
+    rm_recorder = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+root = Path(os.environ["FIXTURE_ROOT"])
+command = Path(sys.argv[0]).name
+args = sys.argv[1:]
+path = Path(args[-1]).absolute()
+with (root / "removals.jsonl").open("a") as log:
+    log.write(json.dumps([os.environ["FIXTURE_ROLE"], command, args[:-1], str(path)]) + "\\n")
+if not path.resolve().is_relative_to(root) or os.geteuid() == 0:
+    sys.exit(2)
+if command == "rm" and args[:-1] == ["-rf"]:
+    pass  # Record frozen cleanup without performing it.
+elif command == "rm" and args[:-1] in (["-f"], ["-f", "--"]):
+    path.unlink(missing_ok=True)
+elif command == "rmdir" and args[:-1] == ["--"]:
+    path.rmdir()
+else:
+    sys.exit(2)
+"""
+    for command in ("rm", "rmdir"):
+        recorder = fake_bin / command
+        recorder.write_text(rm_recorder, encoding="utf-8")
+        recorder.chmod(0o755)
+
+    service = fake_bin / "systemctl"
+    service.rename(fake_bin / "mock-service")
+    service.write_text(
+        "#!/bin/bash\nset -eu\n"
+        'if [[ "$1 $2" == "--user restart" ]]; then\n'
+        '  echo "$FIXTURE_ROLE" >> "$FIXTURE_ROOT/restarts"\n'
+        '  for file in "$TMPDIR"/noesis-orca-overrides.*/overrides.json; do\n'
+        '    cat "$file" >> "$FIXTURE_ROOT/markers"\n'
+        '    if [[ "$FIXTURE_CASE" == cleanup-extra ]]; then touch "$(dirname "$file")/keep"; fi\n'
+        "  done\n"
+        'fi\nexec "$(dirname "$0")/mock-service" "$@"\n',
+        encoding="utf-8",
+    )
+    service.chmod(0o755)
+
+    db = sandbox["db_path"]
+    if case != "first-init":
+        create_db(db, settings)
+    if case == "inaccessible":
+        original = db.stat()
+        original_bytes = db.read_bytes()
+        db.parent.chmod(0o600)
+    try:
+        if case == "inaccessible":
+            with pytest.raises(PermissionError) as denied:
+                db.stat()
+        result, calls = run_setup(sandbox, live_rpc=case != "cleanup-exit")
+    finally:
+        if case == "inaccessible":
+            db.parent.chmod(0o700)
+
+    restart_log = tmp_path / "restarts"
+    restarts = restart_log.read_text().splitlines() if restart_log.exists() else []
+    markers = tmp_path / "markers"
+    if case == "inaccessible":
+        assert restarts == [], "inaccessible DB reached the mock restart"
+        assert calls == []
+        assert not markers.exists()
+        assert result.returncode == 2 and "FAIL-CLOSED" in result.stderr
+        assert f"errno={denied.value.errno}" in result.stderr
+        assert "REMOTE HOST READY" not in result.stdout
+        assert os.path.samestat(original, db.stat())
+        assert db.read_bytes() == original_bytes
+        return
+
+    assert restarts == ["target"], result.stderr
+    marker = json.loads(markers.read_text())
+    expected_marker = (
+        {"state": "first_init"}
+        if case == "first-init"
+        else {"state": "existing", "overrides": {"codex": "ask"}}
+    )
+    assert marker == expected_marker
+    if case == "cleanup-exit":
+        assert result.returncode == 2 and "FAIL-CLOSED" in result.stderr
+        assert "REMOTE HOST READY" not in result.stdout
+    else:
+        assert result.returncode == 0, result.stderr
+        assert "REMOTE HOST READY" in result.stdout
+    if case in {"first-init", "existing"}:
+        return
+
+    removals = [json.loads(line) for line in (tmp_path / "removals.jsonl").read_text().splitlines()]
+    snapshot_ops = [row for row in removals if "noesis-orca-overrides." in row[3]]
+    assert snapshot_ops, removals
+    directory = Path(snapshot_ops[-1][3])
+    assert snapshot_ops == [
+        ["target", "rm", ["-f", "--"], str(directory / "overrides.json")],
+        ["target", "rmdir", ["--"], str(directory)],
+    ]
+    assert directory.parent == snapshot_tmp
+    if case == "cleanup-extra":
+        assert list(directory.iterdir()) == [directory / "keep"]
+        assert "override snapshot directory left in place" in result.stderr
+    else:
+        assert not directory.exists()
+
+
+def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
+    tmp_path: Path,
+) -> None:
+    """End-to-end regressions for P1-1..P1-4, P2-1..P2-3, P2-5, and P2-6 on setup script."""
+    if os.name == "nt":
+        return
+    import socket as sock_mod
+
+    bash = shutil.which("bash")
+    assert bash is not None
+    _build_env, _create_db, _run_e2e_setup = _wsl_setup_e2e_helpers()
 
     # --- [P1-1] + [P2-3] + [P2-5]: serve service install activates unit + stale workspaceDir +
     # relative/tmp PATH sanitization + canonical-only project update ---
@@ -5789,13 +5953,38 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     assert p_non_priv.returncode == 2, p_non_priv.stderr
     assert not (non_priv_dir / "overrides.json").exists()
 
-    # First-init (no DB yet) under umask 0002 writes explicit 0600 {"state":"first_init"}
-    # which passes verify_offline_overrides_snapshot(..., false) and FAILS for pre-existing (true).
+    # First-init (no DB yet in canonical ancestry) under umask 0002 writes explicit 0600
+    # {"state":"first_init"} which passes verify_offline_overrides_snapshot(..., false) and
+    # fails for a pre-existing DB (true).
     first_init_dir = tmp_path / "r7-p1-2-first-init-priv"
     first_init_dir.mkdir(parents=True, exist_ok=True)
     first_init_dir.chmod(0o700)
     first_init_snap = first_init_dir / "overrides.json"
-    absent_db = profile_dir / "profiles" / "local-default" / "absent-profile-state.db"
+    first_init_profile = tmp_path / "r8-first-init-profile"
+    (first_init_profile / "profiles" / "local-default").mkdir(parents=True, exist_ok=True)
+    absent_db = first_init_profile / "profiles" / "local-default" / "profile-state.db"
+    # A first-init marker is only valid for the canonical database in this profile.
+    wrong_name = subprocess.run(
+        [
+            bash,
+            str(harness),
+            "converge_orca_workspace_dir",
+            str(absent_db.with_name("other.db")),
+            str(first_init_profile / "orcad.lock"),
+            target_ws,
+            "orca-serve.service",
+            "full-access",
+            str(first_init_profile),
+            str(first_init_snap),
+        ],
+        env=db_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert wrong_name.returncode == 2
+    assert not first_init_snap.exists()
+
     p_fi = subprocess.run(
         [
             bash,
@@ -5804,11 +5993,11 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
             "_",
             str(harness),
             absent_db.as_posix(),
-            lock_path.as_posix(),
+            (first_init_profile / "orcad.lock").as_posix(),
             target_ws,
             "orca-serve.service",
             "full-access",
-            profile_dir.as_posix(),
+            first_init_profile.as_posix(),
             first_init_snap.as_posix(),
         ],
         env=db_env,
@@ -5867,6 +6056,25 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         ).returncode
         == 2
     )
+
+    # Arbitrary dir name without noesis-orca-overrides. prefix -> completely untouched!
+    victim_dir = tmp_path / "not-an-override-dir"
+    victim_dir.mkdir(parents=True, exist_ok=True)
+    victim_dir.chmod(0o700)
+    victim_file = victim_dir / "overrides.json"
+    victim_file.write_text("untouched\n", encoding="utf-8")
+    victim_file.chmod(0o600)
+    assert (
+        subprocess.run(
+            [bash, str(harness), "cleanup_offline_overrides_snapshot", victim_dir.as_posix()],
+            env=db_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    assert victim_file.is_file()
 
     # [R6 P1-3] Padded or control-char NOESIS_WORKSPACES_ROOT rejected BEFORE any DB commit.
     _seed_v3_db(
