@@ -1312,12 +1312,12 @@ eod-audit-wsl:
     gitleaks git --redact --config .gitleaks.toml --log-opts="-m --since=24.hours.ago HEAD" .
     zizmor --offline --persona=pedantic .github/workflows
 
-# Run read-only Noesis WSL2 remote & Orca v1.4.281 readiness doctor (11/11 checks, ADR-0034)
+# Run read-only Noesis WSL2 remote & Orca readiness doctor (11/11 checks, ADR-0034)
 [unix]
 orca-doctor *args:
     bash scripts/remote/noesis_remote_doctor.sh {{args}}
 
-# Run read-only Noesis WSL2 remote & Orca v1.4.281 readiness doctor via WSL2 Noesis-SOTA (11/11 checks, ADR-0034)
+# Run read-only Noesis WSL2 remote & Orca readiness doctor via WSL2 Noesis-SOTA (11/11 checks, ADR-0034)
 [windows]
 orca-doctor *args:
     wsl.exe -d Noesis-SOTA -- bash -lc 'cd /mnt/z/noesis && bash scripts/remote/noesis_remote_doctor.sh {{args}}'
@@ -3032,7 +3032,7 @@ pr-review-full base="origin/main":
     done
     exit "$rc"
 
-# Read-only Orca 1.4.281 fleet inspection across worktrees, runs, workers, automations, accounts & memory
+# Read-only Orca 1.4.287 fleet inspection across worktrees, runs, workers, automations, accounts & memory
 [script("bash", "-euo", "pipefail")]
 [unix]
 orca-fleet-status:
@@ -3415,7 +3415,7 @@ agy-acp *args:
     fi
     exec agy acp --stdio --sandbox --process-per-session ${extra_args[@]+"${extra_args[@]}"}
 
-# Run local diagnostics across SOTA frameworks: Orca 1.4.281, Codex, OMX 0.22.29, OMC 5.8.9 & skill roots
+# Run local diagnostics across SOTA frameworks: Orca 1.4.287, Codex, OMX 0.22.29, OMC 5.8.9 & skill roots
 [script("bash", "-euo", "pipefail")]
 [unix]
 sota-frameworks-audit:
@@ -4006,7 +4006,7 @@ open-orca-wsl *args:
     fi
     if [[ "${ORCA_ALLOW_RETIRED_WSLG_GUI:-0}" != "1" ]]; then
       echo "open-orca-wsl FAIL: WSLg orca-wsl-gui ($gui_profile, orca-wsl-gui.service) is retired and masked (ADR-0034; 0.0.0.0:6771 closed)." >&2
-      echo "Use native Windows Orca (v1.4.285) paired to headless WSL orca-serve at 127.0.0.1:6768." >&2
+      echo "Use native Windows Orca (v1.4.287) paired to headless WSL orca-serve at 127.0.0.1:6768." >&2
       echo "For emergency non-serve recovery only, re-run with ORCA_ALLOW_RETIRED_WSLG_GUI=1." >&2
       exit 1
     fi
