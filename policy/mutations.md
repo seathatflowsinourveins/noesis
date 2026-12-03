@@ -134,7 +134,30 @@ Skipping the stale rule would not help: the head still lacks main's new line, so
 - Enforcing this comparison would create a standing approval step for legitimate launcher restructures. The owner decides whether to adopt that process and how to authorize a new template.
 - J1 widens that step to every top-level justfile line. Of the last 20 merged PRs that touched the justfile, 3 changed a top-level line (measured for this round, outside the repository). Each such change also marks every open branch as behind (see Branches behind main). A required check would need the update token, or would judge each surface the pull request did not change by the base's own text.
 - Coordinate any required producer with the ruleset snapshot and offline governance pins. The current check is advisory.
-- GitHub blocks `pull_request_target` in a public repository that has no Actions event policy allowing it, and the gate then ends as `startup_failure` with no job ([GitHub Docs](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)). This repository allows it with one repository Actions policy (Settings, Actions, Policies; id 19876, named "Allow pull_request_target for the live-surface policy gate only"): enforcement active, workflow path `.github/workflows/policy-gate.yml` only, allowed event `pull_request_target` only. For that file every other event is refused. Renaming the workflow file stops the gate, and a trigger added to it ends as `startup_failure` on its own events, until the policy is changed first. Disabling or deleting the policy stops the gate too. Nothing in the repository or in required CI checks that the policy exists, because the check is advisory, so a gate that shows `startup_failure` is the sign to look there.
+- The gate depends on a repository Actions policy that allows `pull_request_target` for its workflow file; see The Actions policy the gate depends on.
 - The workflow tests the base checkout's policy only. A PR that edits `policy/` is tested by its own run only after it merges, or locally.
 - The runner's jq is the image's package (1.7.1 on ubuntu-24.04), not a pinned tool, and so is iconv (glibc). Pin jq before the result is required. The UTF-8 check runs before jq, and `test_utf8_check_matches_strict_decoding` checks the runner's iconv on each run.
 - `tests/test_github_landing_governance.py` checks each action's owner/action and a 40-hex commit SHA, and requires the uv and mise-action versions to equal those of `ci.yml`'s own setup steps. A Dependabot SHA bump or a lockstep toolchain bump therefore needs no edit to it.
+
+## The Actions policy the gate depends on
+
+For a public repository without an applicable Actions event policy, GitHub blocks `pull_request_target` by default ([GitHub Docs](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)). When that block applied here, from 22:55 UTC on 2 December 2026 to 02:17 UTC on 3 December 2026, all 22 `pull_request_target` runs of this gate reported `startup_failure` with no job. The first was [run 46989738171](https://github.com/seathatflowsinourveins/noesis/actions/runs/46989738171).
+
+One repository Actions policy allows it (Settings, Actions, Policies; id 19876, named "Allow pull_request_target for the live-surface policy gate only"): enforcement active, workflow path `.github/workflows/policy-gate.yml` only, allowed event `pull_request_target` only. Since it went active the gate runs again, for example [run 47021705289](https://github.com/seathatflowsinourveins/noesis/actions/runs/47021705289).
+
+The path and the event list govern later changes. The first point below was observed here; the others follow from GitHub's documentation and have not been tried here.
+
+- For this file every event other than `pull_request_target` is refused. A copy of the workflow triggered by `pull_request` ended as `startup_failure` with "Event 'pull_request' is not allowed to trigger Actions workflows. Workflow file: '.github/workflows/policy-gate.yml'." ([run 47018916801](https://github.com/seathatflowsinourveins/noesis/actions/runs/47018916801)).
+- A renamed file falls outside the policy's path. Unless a policy allows the event at the new path, expect GitHub's default to block it. Add the new path to the policy before the rename.
+- Another trigger added to this file leaves `pull_request_target` allowed. Runs for the new event are refused until the policy allows that event too.
+- If the policy is disabled or deleted and no other applicable policy allows `pull_request_target`, expect the gate to be blocked again.
+- A change of path or trigger also needs the pins in `tests/test_github_landing_governance.py` updated.
+
+The governance tests check the workflow file and its trigger. Required CI does not verify the live policy. The gate is advisory under `protect-main`, so a missing result does not block a merge.
+
+If a gate run reports `startup_failure` with no job:
+
+- Read the error annotation on the run's web page. `gh run view` shows only "This run likely failed because of a workflow file issue".
+- "GitHub restricts `pull_request_target` on public repositories by default" means no applicable policy allows the event. "Event '<name>' is not allowed to trigger Actions workflows" means a policy applies to the file and does not list that event.
+- Read the policies with `gh api repos/{owner}/{repo}/actions/policies` (or Settings, Actions, Policies, and its Policy insights page) and check enforcement, path and allowed events. If the id has changed, check the policy that now applies.
+- A run that failed at startup cannot be re-run: GitHub answers "This workflow run cannot be retried". A new pull request event starts the gate: a push, or converting the pull request to a draft and marking it ready again, which raises `ready_for_review` and leaves the head unchanged.

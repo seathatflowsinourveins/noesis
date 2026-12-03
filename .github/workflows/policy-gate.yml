@@ -2,8 +2,9 @@ name: Live Surface Policy (base-anchored)
 
 on:
   # Evaluate only the base checkout. The head contributes Git blobs and path names.
-  # A repository Actions policy allows this event for this file path only. Change that
-  # policy first before renaming this file or adding a trigger (policy/mutations.md).
+  # A repository Actions policy allows this event for this file path only (see
+  # policy/mutations.md). Before renaming this file, add the new path to that policy;
+  # before adding another event here, allow that event there too.
   pull_request_target: # zizmor: ignore[dangerous-triggers]
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
