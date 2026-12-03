@@ -27,11 +27,11 @@ _DEFAULT_DATA_ROOT = Path(
     or (r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data")
 )
 DEFAULT_MANIFEST_PATH = _DEFAULT_DATA_ROOT / "manifests" / "orca_account_failover_status.json"
-_LITERAL_DEFAULT_BIFROST_BASE_URL = "http://127.0.0.1:8080"
+_LITERAL_DEFAULT_BIFROST_BASE_URL = "http://127.0.0.1:20129"
 
 
 def _resolve_default_gateway_base_url() -> str:
-    """Resolve default gateway URL dynamically in strict env precedence before :8080 literal."""
+    """Resolve default gateway URL dynamically in strict env precedence before :20129 literal."""
     for env_key in (
         "BIFROST_BASE_URL",
         "NOESIS_GATEWAY_BASE_URL",
@@ -46,7 +46,7 @@ def _resolve_default_gateway_base_url() -> str:
 
 DEFAULT_BIFROST_BASE_URL = _resolve_default_gateway_base_url()
 DEFAULT_GATEWAY_BASE_URL = DEFAULT_BIFROST_BASE_URL
-# Backwards-compatible alias for legacy callers (defaults to Bifrost :8080 unless overridden).
+# Backwards-compatible alias for legacy callers (defaults to Bifrost :20129 unless overridden).
 DEFAULT_OMNIROUTE_BASE_URL = DEFAULT_BIFROST_BASE_URL
 DEFAULT_THRESHOLD_PCT = 82.0
 DEFAULT_STRATEGY = "pre-reset-drain"
@@ -305,6 +305,7 @@ _SAFE_ENUM_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 _SAFE_LABEL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 _SAFE_MACHINE_ERR_RE = re.compile(r"^[a-z0-9_]+(?: [a-z0-9_]+=[A-Za-z0-9._-]+)*$")
 _MASKED_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{0,2}\*{1,3}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_CONTENT_LENGTH_DIGITS_RE = re.compile(r"^[0-9]{1,19}$")
 
 
 def _contains_secret_or_email(text: str) -> bool:
@@ -825,6 +826,28 @@ def _recovery_action_for_auth_failure(agent: str, failure_kind: str) -> str:
     return "reauthenticate_in_orca"
 
 
+def _extract_failure_kind(*mappings: dict[str, Any]) -> str:
+    """Return the first valid failure kind across every source, failing closed on malformed ones.
+
+    A populated (non-``None``) ``failureKind`` / ``failure_kind`` that is not a non-empty safe
+    enum string (a dict, list, number, bool, or blank string) at ANY source yields
+    ``invalid_failure_kind`` even when another source carries a valid marker, so a structured
+    marker such as ``{"code": "stale-token"}`` can never be skipped as "no failure".
+    """
+    first_valid = ""
+    for mapping in mappings:
+        for key in ("failureKind", "failure_kind"):
+            val = mapping.get(key)
+            if val is None:
+                continue
+            sanitized = _sanitize_enum_token(val)
+            if sanitized is None:
+                return "invalid_failure_kind"
+            if not first_valid:
+                first_valid = sanitized
+    return first_valid
+
+
 def _parse_candidate_health(
     account_id: str,
     *,
@@ -851,26 +874,13 @@ def _parse_candidate_health(
     wrapper_meta = _as_dict(wrapper.get("usageMetadata"))
     acc_meta = _as_dict(acc.get("usageMetadata"))
 
-    raw_failure_kind = next(
-        (
-            str(candidate_fk).strip()
-            for candidate_fk in (
-                usage_meta.get("failureKind"),
-                rl.get("failureKind"),
-                rl.get("failure_kind"),
-                wrapper_meta.get("failureKind"),
-                wrapper.get("failureKind"),
-                wrapper.get("failure_kind"),
-                acc_meta.get("failureKind"),
-                acc.get("failureKind"),
-                acc.get("failure_kind"),
-            )
-            if isinstance(candidate_fk, str) and candidate_fk.strip()
-        ),
-        "",
-    )
-    failure_kind = _sanitize_enum_token(raw_failure_kind) or (
-        "invalid_failure_kind" if raw_failure_kind else ""
+    failure_kind = _extract_failure_kind(
+        usage_meta,
+        rl,
+        wrapper_meta,
+        wrapper,
+        acc_meta,
+        acc,
     )
     failure_kind_lower = failure_kind.lower()
 
@@ -966,6 +976,8 @@ def _parse_candidate_health(
         telemetry_issues.append(snapshot_staleness_reason)
     if reset_window_expired:
         telemetry_issues.append("expired_reset_window")
+    if failure_kind == "invalid_failure_kind":
+        telemetry_issues.append("invalid_failure_kind")
     if status == "ok" and (
         has_non_empty_failure_kind
         or has_explicit_error
@@ -1243,10 +1255,10 @@ def _build_pinned_worker_warning(
 
 
 def select_sota_route_for_task_tier(tier: str) -> dict[str, Any]:
-    """Map a task tier deterministically to native Orca logins or loopback Bifrost :8080 routes.
+    """Map a task tier deterministically to native Orca logins or loopback Bifrost :20129 routes.
 
     Critical tiers target native Orca CLI logins (``claude``/``codex``/``antigravity``) with
-    optional loopback Bifrost ``:8080`` API-key / local Ollama / vLLM fallback routes. Enforces
+    optional loopback Bifrost ``:20129`` API-key / local Ollama / vLLM fallback routes. Enforces
     a strict canonical lowercase tier spelling contract (rejecting non-strings, empty strings,
     surrounding whitespace, mixed/uppercase spellings, and unknown tiers with ``ValueError``),
     hard-bans consumer-OAuth proxying, and guarantees zero downgrade to free/playground providers.
@@ -1306,11 +1318,7 @@ def _merge_wrapper_rate_limits(item: dict[str, Any]) -> dict[str, Any]:
     for fk_key in ("failureKind", "failure_kind"):
         raw_item_fk = item.get(fk_key)
         raw_base_fk = base_rl.get(fk_key)
-        if (
-            isinstance(raw_item_fk, str)
-            and raw_item_fk.strip()
-            and not (isinstance(raw_base_fk, str) and raw_base_fk.strip())
-        ):
+        if raw_item_fk is not None and raw_base_fk is None:
             base_rl[fk_key] = raw_item_fk
     for flag_key in (
         "needs_reauth",
@@ -1336,7 +1344,11 @@ def _merge_wrapper_rate_limits(item: dict[str, Any]) -> dict[str, Any]:
     if item_meta:
         merged_meta = dict(_as_dict(base_rl.get("usageMetadata")))
         for k, v in item_meta.items():
-            if k not in merged_meta or merged_meta.get(k) in (None, "", False):
+            if k in ("failureKind", "failure_kind"):
+                # Never let a wrapper value replace a populated nested marker, valid or not.
+                if v is not None and merged_meta.get(k) is None:
+                    merged_meta[k] = v
+            elif k not in merged_meta or merged_meta.get(k) in (None, "", False):
                 merged_meta[k] = v
         base_rl["usageMetadata"] = merged_meta
     return base_rl
@@ -1538,21 +1550,107 @@ def _reject_non_finite_json(token: str) -> Any:
     raise _NonFiniteJsonError(token)
 
 
-def _read_bounded_bytes(resp: Any, max_bytes: int) -> tuple[bytes, bool]:
-    """Read at most ``max_bytes + 1`` bytes via sized ``resp.read(n)`` with zero unbounded retry."""
-    try:
-        data = resp.read(max_bytes + 1)
-    except TypeError as exc:
-        raise _UnsupportedBoundedReadError("bounded_read_unsupported") from exc
+def _extract_header_values(headers: Any, name: str) -> list[Any]:
+    """Return every raw value of one response header (case-insensitive, duplicates kept)."""
+    if headers is None:
+        return []
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        return list(get_all(name) or [])
+    if isinstance(headers, dict):
+        target = name.lower()
+        return [
+            v
+            for k, v in headers.items()
+            if isinstance(k, str) and k.lower() == target and v is not None
+        ]
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        val = getter(name)
+        return [val] if val is not None else []
+    return []
+
+
+def _parse_response_content_length(resp: Any) -> int | None:
+    """Return the declared fixed body length, or ``None`` when the response has none.
+
+    Parses ``Content-Length`` strictly (ASCII digits only; repeated values must all agree) and
+    raises ``http.client.HTTPException`` on malformed, conflicting, or ``Transfer-Encoding``-mixed
+    framing so the caller fails closed with a bounded protocol error.
+    """
+    if getattr(resp, "status", None) in (204, 304):
+        return 0  # bodiless by definition; mirrors http.client
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        info_fn = getattr(resp, "info", None)
+        if callable(info_fn):
+            headers = info_fn()
+    cl_values = _extract_header_values(headers, "Content-Length")
+    if not cl_values:
+        return None
+    te_values = _extract_header_values(headers, "Transfer-Encoding")
+    if any(not isinstance(v, str) or v.strip() for v in te_values):
+        raise http.client.HTTPException("conflicting_transfer_encoding_and_content_length")
+    parsed_lengths: set[int] = set()
+    for raw_val in cl_values:
+        if isinstance(raw_val, bool):
+            raise http.client.HTTPException("invalid_content_length")
+        if isinstance(raw_val, int):
+            if raw_val < 0:
+                raise http.client.HTTPException("invalid_content_length")
+            parsed_lengths.add(raw_val)
+        elif isinstance(raw_val, str):
+            for part in raw_val.split(","):
+                token = part.strip(" \t")
+                if not _CONTENT_LENGTH_DIGITS_RE.fullmatch(token):
+                    raise http.client.HTTPException("invalid_content_length")
+                parsed_lengths.add(int(token))
+        else:
+            raise http.client.HTTPException("invalid_content_length")
+    if len(parsed_lengths) != 1:
+        raise http.client.HTTPException("conflicting_content_length")
+    return next(iter(parsed_lengths))
+
+
+def _coerce_read_bytes(data: Any) -> bytes:
     if isinstance(data, str):
-        raw = data.encode("utf-8", errors="replace")
-    elif isinstance(data, (bytes, bytearray)):
-        raw = bytes(data)
-    else:
-        raw = b""
-    if len(raw) > max_bytes:
+        return data.encode("utf-8", errors="replace")
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return bytes(data)
+    return b""
+
+
+def _read_bounded_bytes(resp: Any, max_bytes: int) -> tuple[bytes, bool]:
+    """Read a response body through sized ``resp.read(n)`` calls only, capped at ``max_bytes``.
+
+    Loops until EOF or ``max_bytes + 1`` bytes (never an unbounded ``read()``), then checks the
+    body against the declared ``Content-Length``: a sized ``HTTPResponse.read(n)`` returns short
+    without raising when the peer closes early, so a short fixed-length body is raised here as
+    ``http.client.IncompleteRead``. Returns ``(body, too_large)``.
+    """
+    expected_length = _parse_response_content_length(resp)
+    if expected_length is not None and expected_length > max_bytes:
         return (b"", True)
-    return (raw, False)
+
+    limit = max_bytes + 1
+    chunks: list[bytes] = []
+    total = 0
+    while total < limit:
+        try:
+            data = resp.read(limit - total)
+        except TypeError as exc:
+            raise _UnsupportedBoundedReadError("bounded_read_unsupported") from exc
+        chunk = _coerce_read_bytes(data)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+
+    if total > max_bytes:
+        return (b"", True)
+    if expected_length is not None and total < expected_length:
+        raise http.client.IncompleteRead(b"", expected_length - total)
+    return (b"".join(chunks), False)
 
 
 def _validate_loopback_base_url(base_url: Any) -> tuple[str | None, str | None]:
@@ -2019,7 +2117,6 @@ def probe_bifrost_health(
         or not isinstance(payload.get("data"), list)
         or (
             "object" in payload
-            and payload["object"] is not None
             and (not isinstance(payload["object"], str) or payload["object"] != "list")
         )
     ):
@@ -2050,7 +2147,7 @@ def probe_bifrost_health(
         if not isinstance(item, dict):
             invalid_model_rows += 1
             continue
-        if "object" in item and item["object"] is not None:
+        if "object" in item:
             raw_obj = item["object"]
             if not isinstance(raw_obj, str) or raw_obj != "model":
                 invalid_model_rows += 1
@@ -2629,9 +2726,67 @@ def _sanitize_cached_label(raw: Any) -> str:
     return _mask_email(val)
 
 
+def _scrub_cached_free_text(node: Any) -> Any:
+    """Deep-copy a cached JSON tree, re-applying the label policy to free text at every depth.
+
+    Every ``*label`` key goes through ``_sanitize_cached_label`` and every ``*description*`` key
+    is blanked (reset descriptions are rebuilt afterwards from validated timestamps), so summary
+    rows such as ``reset_credits_summary.by_account`` can never replay a raw cached label.
+    """
+    if isinstance(node, dict):
+        scrubbed: dict[str, Any] = {}
+        for key, val in node.items():
+            lowered = key.lower() if isinstance(key, str) else ""
+            if lowered.endswith("label"):
+                scrubbed[key] = _sanitize_cached_label(val)
+            elif "description" in lowered:
+                scrubbed[key] = None
+            else:
+                scrubbed[key] = _scrub_cached_free_text(val)
+        return scrubbed
+    if isinstance(node, list):
+        return [_scrub_cached_free_text(item) for item in node]
+    return node
+
+
+def _cached_object_rows(raw_rows: Any) -> list[dict[str, Any]]:
+    """Keep only the object rows of a cached collection; anything else is dropped fail-closed."""
+    return [row for row in _as_list(raw_rows) if isinstance(row, dict)]
+
+
+def _rebuild_cached_timestamp_pair(doc: dict[str, Any], ms_key: str, utc_key: str) -> None:
+    """Rebuild a cached ``*_ms`` / ``*_utc`` pair in place from one validated timestamp."""
+    if ms_key not in doc and utc_key not in doc:
+        return
+    ts_ms = _normalize_timestamp_ms(doc.get(ms_key))
+    if ts_ms is None:
+        ts_ms = _normalize_timestamp_ms(doc.get(utc_key))
+    doc[ms_key] = ts_ms
+    doc[utc_key] = _format_utc_ms(ts_ms)
+
+
+def _sanitize_cached_failure_kind(raw: Any) -> str:
+    if raw is None or raw == "":
+        return ""
+    return _sanitize_enum_token(raw) or "invalid_failure_kind"
+
+
+def _sanitize_cached_extra_usage_doc(doc: dict[str, Any]) -> None:
+    """Re-apply the live enum policy to cached extra-usage strings (legacy v1 stored them raw)."""
+    for enum_key in ("unit", "currency_code", "disabled_reason"):
+        if enum_key in doc:
+            doc[enum_key] = _sanitize_enum_token(doc[enum_key])
+    _rebuild_cached_timestamp_pair(doc, "resets_at_ms", "resets_at_utc")
+
+
 def _sanitize_cached_agent_decision(raw_dec: dict[str, Any]) -> dict[str, Any]:
-    """Rebuild untrusted reset description fields from validated timestamps on v1 cache replay."""
-    dec = dict(raw_dec)
+    """Re-apply the live label, enum and timestamp policy to one cached v1 agent decision.
+
+    Legacy v1 writers stored upstream strings verbatim (labels, statuses, plan types, failure
+    kinds, extra-usage units, reset descriptions), so replay re-validates each of them; labels
+    and descriptions are scrubbed at every depth, including both ``by_account`` summaries.
+    """
+    dec: dict[str, Any] = _scrub_cached_free_text(raw_dec)
     active_ts_ms = _normalize_timestamp_ms(dec.get("active_resets_at_ms"))
     if active_ts_ms is None:
         active_ts_ms = _normalize_timestamp_ms(dec.get("active_resets_at_utc"))
@@ -2652,17 +2807,12 @@ def _sanitize_cached_agent_decision(raw_dec: dict[str, Any]) -> dict[str, Any]:
     for alias_key in ("activeResetDescription", "reset_description", "resetDescription"):
         if alias_key in dec:
             dec[alias_key] = active_ts_utc
+    if "active_status" in dec:
+        dec["active_status"] = _sanitize_enum_token(dec["active_status"]) or "unknown"
 
-    if "active_label" in dec:
-        dec["active_label"] = _sanitize_cached_label(dec.get("active_label"))
-
-    raw_candidates = dec.get("candidates")
-    if isinstance(raw_candidates, list):
-        sanitized_candidates: list[dict[str, Any]] = []
-        for raw_cand in raw_candidates:
-            if not isinstance(raw_cand, dict):
-                continue
-            cand = dict(raw_cand)
+    if "candidates" in dec:
+        candidates = _cached_object_rows(dec["candidates"])
+        for cand in candidates:
             cand_ts_ms = _normalize_timestamp_ms(cand.get("resets_at_ms"))
             if cand_ts_ms is None:
                 cand_ts_ms = _normalize_timestamp_ms(cand.get("resets_at_utc"))
@@ -2674,22 +2824,63 @@ def _sanitize_cached_agent_decision(raw_dec: dict[str, Any]) -> dict[str, Any]:
             cand["reset_description"] = cand_ts_utc
             if "resetDescription" in cand:
                 cand["resetDescription"] = cand_ts_utc
-            if "label" in cand:
-                cand["label"] = _sanitize_cached_label(cand.get("label"))
-            sanitized_candidates.append(cand)
-        dec["candidates"] = sanitized_candidates
+            _rebuild_cached_timestamp_pair(cand, "updated_at_ms", "updated_at_utc")
+            if "status" in cand:
+                cand["status"] = _sanitize_enum_token(cand["status"]) or "unknown"
+            if "plan_type" in cand:
+                cand["plan_type"] = _sanitize_enum_token(cand["plan_type"]) or ""
+            if "failure_kind" in cand:
+                cand["failure_kind"] = _sanitize_cached_failure_kind(cand["failure_kind"])
+            credits_doc = cand.get("rate_limit_reset_credits")
+            if isinstance(credits_doc, dict):
+                _rebuild_cached_timestamp_pair(
+                    credits_doc, "next_expires_at_ms", "next_expires_at_utc"
+                )
+            extra_doc = cand.get("extra_usage")
+            if isinstance(extra_doc, dict):
+                _sanitize_cached_extra_usage_doc(extra_doc)
+        dec["candidates"] = candidates
 
-    raw_stale = dec.get("stale_accounts")
-    if isinstance(raw_stale, list):
-        sanitized_stale: list[dict[str, Any]] = []
-        for entry in raw_stale:
-            if not isinstance(entry, dict):
-                continue
-            st = dict(entry)
-            if "label" in st:
-                st["label"] = _sanitize_cached_label(st.get("label"))
-            sanitized_stale.append(st)
-        dec["stale_accounts"] = sanitized_stale
+    if "stale_accounts" in dec:
+        stale_accounts = _cached_object_rows(dec["stale_accounts"])
+        for stale in stale_accounts:
+            if "status" in stale:
+                stale["status"] = _sanitize_enum_token(stale["status"]) or "unknown"
+            if "failure_kind" in stale:
+                stale["failure_kind"] = _sanitize_cached_failure_kind(stale["failure_kind"])
+            if stale.get("recovery_action") is not None:
+                stale["recovery_action"] = (
+                    _sanitize_enum_token(stale["recovery_action"]) or "reauthenticate_in_orca"
+                )
+        dec["stale_accounts"] = stale_accounts
+
+    if "stale_snapshots" in dec:
+        stale_snapshots = _cached_object_rows(dec["stale_snapshots"])
+        for snap in stale_snapshots:
+            _rebuild_cached_timestamp_pair(snap, "updated_at_ms", "updated_at_utc")
+        dec["stale_snapshots"] = stale_snapshots
+
+    for summary_key in ("reset_credits_summary", "extra_usage_summary"):
+        if summary_key not in dec:
+            continue
+        summary = dict(_as_dict(dec[summary_key]))
+        for rows_key in ("by_account", "invalid_accounts"):
+            if rows_key in summary:
+                summary[rows_key] = _cached_object_rows(summary[rows_key])
+        by_account = _as_list(summary.get("by_account"))
+        if summary_key == "reset_credits_summary":
+            for doc in (summary, *by_account):
+                _rebuild_cached_timestamp_pair(doc, "next_expires_at_ms", "next_expires_at_utc")
+        else:
+            for row in by_account:
+                _sanitize_cached_extra_usage_doc(row)
+        dec[summary_key] = summary
+
+    pinned = dec.get("pinned_worker_warning")
+    if isinstance(pinned, dict):
+        may_pin = bool(pinned.get("may_have_pinned_workers"))
+        pinned["may_have_pinned_workers"] = may_pin
+        pinned["reason"] = _PINNED_WORKER_WARNING_REASON if may_pin else None
 
     return dec
 
@@ -2778,7 +2969,7 @@ def run_failover_check(
     now_ms: int | None = None,
     max_snapshot_age_s: float = DEFAULT_MAX_SNAPSHOT_AGE_S,
 ) -> dict[str, Any]:
-    """Query `orca account list --json`, probe loopback Bifrost :8080, and optionally fail over."""
+    """Query `orca account list --json`, probe loopback Bifrost :20129, and optionally fail over."""
     threshold_pct = _validate_threshold_pct(threshold_pct)
     strategy = _validate_strategy(strategy)
     max_snapshot_age_s = _validate_max_snapshot_age_s(max_snapshot_age_s)
@@ -2914,10 +3105,10 @@ def _format_cli_error_code(exc: Exception) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for Orca native multi-account health, Bifrost :8080 probe & failover."""
+    """CLI entrypoint for Orca native multi-account health, Bifrost :20129 probe & failover."""
     parser = argparse.ArgumentParser(
         description=(
-            "Inspect Orca native multi-account headroom, optional loopback Bifrost :8080 "
+            "Inspect Orca native multi-account headroom, optional loopback Bifrost :20129 "
             "API-key/Ollama/vLLM gateway readiness, and fail over."
         )
     )
@@ -2964,7 +3155,7 @@ def main(argv: list[str] | None = None) -> int:
         help=(
             "Loopback Bifrost gateway base URL to probe /health and /v1/models "
             "(default: BIFROST_BASE_URL -> NOESIS_GATEWAY_BASE_URL -> GATEWAY_BASE_URL -> "
-            "OMNIROUTE_BASE_URL -> http://127.0.0.1:8080; legacy alias: --omniroute-url)"
+            "OMNIROUTE_BASE_URL -> http://127.0.0.1:20129; legacy alias: --omniroute-url)"
         ),
     )
     parser.add_argument(

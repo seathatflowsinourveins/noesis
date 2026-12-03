@@ -4151,14 +4151,28 @@ def test_check_sh_and_precommit_worktree_venv_and_thread_cap_parity(tmp_path: Pa
 
 
 class _FakeOmniRouteHttpResponse:
-    def __init__(self, body: bytes, status: int = 200) -> None:
+    def __init__(
+        self,
+        body: bytes,
+        status: int = 200,
+        headers: dict[str, Any] | None = None,
+    ) -> None:
         self._body = body
+        self._offset = 0
         self.status = status
+        if headers is not None:
+            self.headers = headers
 
     def read(self, amt: int = -1) -> bytes:
+        if self._offset >= len(self._body):
+            return b""
         if amt is not None and amt >= 0:
-            return self._body[:amt]
-        return self._body
+            chunk = self._body[self._offset : self._offset + amt]
+            self._offset += len(chunk)
+            return chunk
+        chunk = self._body[self._offset :]
+        self._offset = len(self._body)
+        return chunk
 
     def __enter__(self) -> _FakeOmniRouteHttpResponse:
         return self
@@ -4612,7 +4626,7 @@ def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playgroun
     from scripts import orca_account_failover as failover
 
     _clear_gateway_env(monkeypatch)
-    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:8080"
+    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:20129"
     assert failover.probe_gateway_health is failover.probe_bifrost_health
 
     def _forbid_open(*_args: Any, **_kwargs: Any) -> Any:
@@ -4620,7 +4634,7 @@ def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playgroun
 
     monkeypatch.setattr(failover, "_gateway_open", _forbid_open)
     for probe_fn in (failover.probe_bifrost_health, failover.probe_omniroute_health):
-        refused = probe_fn("https://remote.example:8080")
+        refused = probe_fn("https://remote.example:20129")
         assert refused["reachable"] is False
         assert refused["healthy"] is False
         assert refused["base_url"] == "<refused>"
@@ -4633,7 +4647,7 @@ def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playgroun
         assert refused["sota_combos_present"] == []
         assert refused["playground_only"] is False
 
-    # Bifrost :8080 with local Ollama/vLLM + banked API-key models (no combo rows needed).
+    # Bifrost :20129 with local Ollama/vLLM + banked API-key models (no combo rows needed).
     bifrost_body = json.dumps(
         {
             "object": "list",
@@ -4653,7 +4667,7 @@ def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playgroun
         return _FakeOmniRouteHttpResponse(bifrost_body, status=200)
 
     monkeypatch.setattr(failover, "_gateway_open", _bifrost_mock_open)
-    res_bifrost = failover.probe_bifrost_health("http://127.0.0.1:8080")
+    res_bifrost = failover.probe_bifrost_health("http://127.0.0.1:20129")
     assert res_bifrost["gateway_kind"] == "bifrost"
     assert res_bifrost["reachable"] is True
     assert res_bifrost["health_endpoint_ok"] is True
@@ -4688,7 +4702,7 @@ def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playgroun
         "_gateway_open",
         lambda _req, *, timeout=3.0: _FakeOmniRouteHttpResponse(full_body, status=200),
     )
-    res_full = failover.probe_omniroute_health("http://127.0.0.1:8080")
+    res_full = failover.probe_omniroute_health("http://127.0.0.1:20129")
     assert res_full["healthy"] is True
     assert res_full["banked_anthropic_ready"] is True
     assert res_full["banked_openai_ready"] is True
@@ -4725,7 +4739,7 @@ def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playgroun
         return _FakeOmniRouteHttpResponse(playground_only_body, status=200)
 
     monkeypatch.setattr(failover, "_gateway_open", _pg_mock_open)
-    res_pg = failover.probe_bifrost_health("http://127.0.0.1:8080")
+    res_pg = failover.probe_bifrost_health("http://127.0.0.1:20129")
     assert res_pg["reachable"] is True
     assert res_pg["playground_only"] is True
     assert res_pg["healthy"] is False
@@ -4737,7 +4751,7 @@ def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playgroun
         raise urllib.error.URLError(f"refused with {fake_secret}")
 
     monkeypatch.setattr(failover, "_gateway_open", _err_open)
-    res_err = failover.probe_bifrost_health("http://127.0.0.1:8080")
+    res_err = failover.probe_bifrost_health("http://127.0.0.1:20129")
     assert res_err["reachable"] is False
     assert res_err["error"] == "connection_failed"
     assert fake_secret not in res_err["error"]
@@ -4773,7 +4787,7 @@ def test_select_sota_route_for_task_tier_quality_guards_and_fail_closed(
         assert policy["primary_plane"] == exp_plane
         assert policy["primary_route"] == exp_primary
         assert policy["gateway_plane"] == "bifrost"
-        assert policy["gateway_default_url"] == "http://127.0.0.1:8080"
+        assert policy["gateway_default_url"] == "http://127.0.0.1:20129"
         assert policy["gateway_route"] == exp_gw_route
         assert policy["routing_mode"] == "fill-first"
         assert policy["allow_playground_fallback"] is False
@@ -4876,7 +4890,7 @@ def test_cli_pre_reset_apply_and_human_summary_telemetry(
         ]
     )
     assert rc == 0
-    assert probed_urls == ["http://127.0.0.1:8080"]
+    assert probed_urls == ["http://127.0.0.1:20129"]
     assert ["account", "select", "--agent", "codex", "--account", "codex-soonest"] in orca_calls
     out = capsys.readouterr().out
     assert "strategy=pre-reset-drain" in out
@@ -4885,7 +4899,7 @@ def test_cli_pre_reset_apply_and_human_summary_telemetry(
     assert "f178506a-stale" in out
     assert "[pinned-workers-warning] codex:" in out
     assert "applied=True" in out
-    assert "[gateway] kind=bifrost base=http://127.0.0.1:8080" in out
+    assert "[gateway] kind=bifrost base=http://127.0.0.1:20129" in out
     assert "banked_anthropic=False" in out
     assert "local_ollama=True" in out
     assert "[gateway-warning] banked_anthropic_provider_not_loaded: missing" in out
@@ -4900,7 +4914,7 @@ def test_cli_pre_reset_apply_and_human_summary_telemetry(
     assert written["agents"]["codex"]["pinned_worker_warning"]["applied"] is True
     assert written["agents"]["claude"]["switched"] is False
     assert written["gateway"]["gateway_kind"] == "bifrost"
-    assert written["omniroute"]["base_url"] == "http://127.0.0.1:8080"
+    assert written["omniroute"]["base_url"] == "http://127.0.0.1:20129"
 
     orca_calls.clear()
     rc_json = failover.main(
@@ -6023,21 +6037,21 @@ def test_p2_1_to_5_size_cap_http_status_ipv6_v1_cache_and_strict_tiers(
             failover.select_sota_route_for_task_tier(rejected_tier)
 
 
-def test_bifrost_8080_health_and_models_loopback_contract(
+def test_bifrost_20129_health_and_models_loopback_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear_gateway_env(monkeypatch)
     fresh_unset = _load_script_module(
         "orca_account_failover_unset_env", "scripts/orca_account_failover.py"
     )
-    assert fresh_unset.DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:8080"
-    assert fresh_unset.DEFAULT_GATEWAY_BASE_URL == "http://127.0.0.1:8080"
-    assert fresh_unset.DEFAULT_OMNIROUTE_BASE_URL == "http://127.0.0.1:8080"
-    assert fresh_unset._resolve_default_gateway_base_url() == "http://127.0.0.1:8080"
+    assert fresh_unset.DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:20129"
+    assert fresh_unset.DEFAULT_GATEWAY_BASE_URL == "http://127.0.0.1:20129"
+    assert fresh_unset.DEFAULT_OMNIROUTE_BASE_URL == "http://127.0.0.1:20129"
+    assert fresh_unset._resolve_default_gateway_base_url() == "http://127.0.0.1:20129"
 
     from scripts import orca_account_failover as failover
 
-    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:8080"
+    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:20129"
 
     # Supported env overrides: BIFROST_BASE_URL and legacy OMNIROUTE_BASE_URL fallback.
     monkeypatch.setenv("BIFROST_BASE_URL", "http://127.0.0.1:8123")
@@ -6750,9 +6764,9 @@ def test_r3_p2_1_to_4_sized_reads_positive_health_env_fallback_and_sanitized_rou
         assert res_ok["healthy"] is True, f"body {good_body!r} unhealthy"
 
     # P2-3: Strict env fallback precedence:
-    # CLI > BIFROST > NOESIS_GATEWAY > GATEWAY > OMNIROUTE > :8080.
+    # CLI > BIFROST > NOESIS_GATEWAY > GATEWAY > OMNIROUTE > :20129.
     _clear_gateway_env(monkeypatch)
-    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:8080"
+    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:20129"
     monkeypatch.setenv("OMNIROUTE_BASE_URL", "http://127.0.0.1:8123")
     assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:8123"
     monkeypatch.setenv("GATEWAY_BASE_URL", "http://127.0.0.1:8124")
@@ -6811,3 +6825,941 @@ def test_r3_p2_1_to_4_sized_reads_positive_health_env_fallback_and_sanitized_rou
     pol_norm = failover.select_sota_route_for_task_tier("trading-engine")
     assert pol_norm["gateway_default_url"] == "http://127.0.0.1:8123"
     _clear_gateway_env(monkeypatch)
+
+
+# --- PR #247 R4: Codex R3 closure (WSL Bifrost :20129, P1-1, P1-2, P1-3, P2) ---
+
+
+def test_r4_wsl_bifrost_20129_default_port_loopback_contract_unset_env_and_override(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wsl_default = "http://127.0.0.1:20129"
+    override = "http://127.0.0.1:8123"
+
+    # Unset-env isolation: passes even when the outer process exports BIFROST_BASE_URL.
+    _clear_gateway_env(monkeypatch)
+    fresh = _load_script_module("orca_account_failover_r4_port", "scripts/orca_account_failover.py")
+    for default_attr in (
+        "_LITERAL_DEFAULT_BIFROST_BASE_URL",
+        "DEFAULT_BIFROST_BASE_URL",
+        "DEFAULT_GATEWAY_BASE_URL",
+        "DEFAULT_OMNIROUTE_BASE_URL",
+    ):
+        assert getattr(fresh, default_attr) == wsl_default, default_attr
+    assert fresh._resolve_default_gateway_base_url() == wsl_default
+    route = fresh.select_sota_route_for_task_tier("trading-engine")
+    assert route["gateway_default_url"] == wsl_default
+
+    # The WSL default must not collide with Optuna Dashboard :8080 or the OmniRoute daemon port.
+    source = (REPO_ROOT / "scripts" / "orca_account_failover.py").read_text(encoding="utf-8")
+    assert ":8080" not in source
+    assert ":20128" not in source
+
+    with pytest.raises(SystemExit) as help_exit:
+        fresh.main(["--help"])
+    assert help_exit.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert f"OMNIROUTE_BASE_URL -> {wsl_default}" in help_text
+    assert "Bifrost :20129" in help_text
+
+    probed: list[str] = []
+
+    def _capture_probe(url: str) -> dict[str, Any]:
+        probed.append(url)
+        return fresh._gateway_error_report(
+            base_url=url, reachable=False, latency_ms=None, error="connection_failed"
+        )
+
+    monkeypatch.setattr(fresh, "probe_bifrost_health", _capture_probe)
+    monkeypatch.setattr(
+        fresh,
+        "_run_orca_json",
+        lambda _args: {
+            "ok": True,
+            "result": {
+                "codex": {
+                    "activeAccountId": "c1",
+                    "accounts": [{"id": "c1", "email": "ok@example.com"}],
+                },
+                "rateLimits": {"codex": {"status": "ok", "weekly": {"usedPercent": 10}}},
+            },
+        },
+    )
+    cli_args = ["--agent", "codex", "--json", "--manifest", ""]
+    assert fresh.main(cli_args) == 0
+    assert probed == [wsl_default]
+    assert json.loads(capsys.readouterr().out)["gateway"]["base_url"] == wsl_default
+
+    # BIFROST_BASE_URL overrides the literal default, and outranks every legacy env fallback.
+    monkeypatch.setenv("OMNIROUTE_BASE_URL", "http://127.0.0.1:8124")
+    monkeypatch.setenv("BIFROST_BASE_URL", override)
+    overridden = _load_script_module(
+        "orca_account_failover_r4_port_override", "scripts/orca_account_failover.py"
+    )
+    assert overridden.DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:8123"
+    assert overridden._LITERAL_DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:20129"
+    assert fresh._resolve_default_gateway_base_url() == override
+    probed.clear()
+    assert fresh.main(cli_args) == 0
+    assert probed == [override]
+    capsys.readouterr()
+
+    # An explicit CLI URL still wins over BIFROST_BASE_URL.
+    probed.clear()
+    assert fresh.main([*cli_args, "--gateway-url", "http://127.0.0.1:8125"]) == 0
+    assert probed == ["http://127.0.0.1:8125"]
+    capsys.readouterr()
+    _clear_gateway_env(monkeypatch)
+    assert fresh._resolve_default_gateway_base_url() == wsl_default
+
+
+def _r4_codex_sooner_alternate_payload(
+    now_ms: int,
+    *,
+    wrapper_fields: dict[str, Any] | None = None,
+    nested_fields: dict[str, Any] | None = None,
+    account_fields: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Healthy active ``first`` plus an inactive ``second`` that resets sooner."""
+    return {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "first",
+                "accounts": [
+                    {"id": "first", "email": "first@example.com", "providerAccountId": "p1"},
+                    {
+                        "id": "second",
+                        "email": "second@example.com",
+                        "providerAccountId": "p2",
+                        **(account_fields or {}),
+                    },
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "weekly": {"usedPercent": 15, "resetsAt": now_ms + 86_400_000},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "second",
+                        **(wrapper_fields or {}),
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": 5, "resetsAt": now_ms + 3_600_000},
+                            **(nested_fields or {}),
+                        },
+                    }
+                ],
+            },
+        },
+    }
+
+
+def _r4_nest(path: tuple[str, ...], value: Any) -> dict[str, Any]:
+    doc: Any = value
+    for key in reversed(path):
+        doc = {key: doc}
+    return cast(dict[str, Any], doc)
+
+
+def test_r4_p1_1_populated_malformed_failure_kind_at_any_source_excludes_alternate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    now_ms = _FIXED_DEC_2026_NOW_MS
+
+    # Control: without a failure marker the sooner-resetting alternate IS the drain target, so
+    # every rejection below is caused by the malformed marker alone.
+    control = failover.evaluate_agent_failover(
+        _r4_codex_sooner_alternate_payload(now_ms), "codex", now_ms=now_ms
+    )
+    assert control["needs_switch"] is True
+    assert control["switch_reason"] == "pre_reset_drain"
+    assert control["recommended_target"] == "second"
+
+    marker_sites: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("wrapper_fields", ("failureKind",)),
+        ("wrapper_fields", ("failure_kind",)),
+        ("wrapper_fields", ("usageMetadata", "failureKind")),
+        ("wrapper_fields", ("usageMetadata", "failure_kind")),
+        ("nested_fields", ("failureKind",)),
+        ("nested_fields", ("failure_kind",)),
+        ("nested_fields", ("usageMetadata", "failureKind")),
+        ("nested_fields", ("usageMetadata", "failure_kind")),
+        ("account_fields", ("failureKind",)),
+        ("account_fields", ("failure_kind",)),
+        ("account_fields", ("usageMetadata", "failureKind")),
+        ("account_fields", ("usageMetadata", "failure_kind")),
+    )
+    malformed_values: tuple[Any, ...] = (
+        {"code": "stale-token"},
+        ["stale-token"],
+        {},
+        [],
+        7,
+        0,
+        1.5,
+        True,
+        False,
+        "",
+        "   ",
+        "\t\n",
+        "stale token with spaces",
+    )
+
+    def _evaluate(**fields: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        dec = failover.evaluate_agent_failover(
+            _r4_codex_sooner_alternate_payload(now_ms, **fields), "codex", now_ms=now_ms
+        )
+        alt = next(c for c in dec["candidates"] if c["account_id"] == "second")
+        return dec, alt
+
+    def _assert_alternate_rejected(dec: dict[str, Any], alt: dict[str, Any], ctx: str) -> None:
+        assert alt["failure_kind"] == "invalid_failure_kind", ctx
+        assert alt["healthy"] is False, ctx
+        assert "invalid_failure_kind" in alt["telemetry_issues"], ctx
+        assert dec["healthy_alternates_count"] == 0, ctx
+        assert dec["needs_switch"] is False, ctx
+        assert dec["switch_reason"] is None, ctx
+        assert dec["recommended_target"] is None, ctx
+
+    for slot, path in marker_sites:
+        # An explicit null is "not populated": the alternate stays eligible.
+        null_dec, null_alt = _evaluate(**{slot: _r4_nest(path, None)})
+        assert null_alt["failure_kind"] == "", f"{slot}:{path} null"
+        assert null_dec["recommended_target"] == "second", f"{slot}:{path} null"
+        for value in malformed_values:
+            dec, alt = _evaluate(**{slot: _r4_nest(path, value)})
+            _assert_alternate_rejected(dec, alt, f"{slot}:{'.'.join(path)}={value!r}")
+
+    # Codex R3 P1-1 exact case: structured usageMetadata.failureKind on the sooner alternate.
+    structured = {"usageMetadata": {"failureKind": {"code": "stale-token"}}}
+    exact_dec, exact_alt = _evaluate(nested_fields=structured)
+    _assert_alternate_rejected(exact_dec, exact_alt, "codex_r3_exact")
+    assert exact_alt["is_stale_token"] is False
+    assert "stale-token" not in json.dumps(exact_alt)
+
+    # A valid marker at one source never hides a malformed marker at another source.
+    mixed_dec, mixed_alt = _evaluate(
+        wrapper_fields={"failureKind": "rate-limited"}, nested_fields=structured
+    )
+    _assert_alternate_rejected(mixed_dec, mixed_alt, "valid_wrapper_plus_structured_nested")
+
+    # A null wrapper marker never erases a populated blank nested marker during the merge.
+    erased_dec, erased_alt = _evaluate(
+        wrapper_fields={"usageMetadata": {"failureKind": None}},
+        nested_fields={"usageMetadata": {"failureKind": ""}},
+    )
+    _assert_alternate_rejected(erased_dec, erased_alt, "null_wrapper_meta_plus_blank_nested_meta")
+
+    # --apply never selects the malformed alternate: only the read-only account list call runs.
+    orca_calls: list[list[str]] = []
+    exact_payload = _r4_codex_sooner_alternate_payload(now_ms, nested_fields=structured)
+
+    def _fake_orca(args: list[str]) -> dict[str, Any]:
+        orca_calls.append(list(args))
+        return exact_payload
+
+    monkeypatch.setattr(failover, "_run_orca_json", _fake_orca)
+    applied = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    assert orca_calls == [["account", "list"]]
+    assert applied["agents"]["codex"]["switched"] is False
+    assert applied["agents"]["codex"]["recommended_target"] is None
+
+    # Antigravity shares the parser: nested and flat rate-limit rows both fail closed.
+    def _agy_payload(second_row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "result": {
+                "antigravity": {
+                    "activeAccountId": "agy-first",
+                    "accounts": [
+                        {"id": "agy-first", "email": "agy1@example.com"},
+                        {"id": "agy-second", "email": "agy2@example.com"},
+                    ],
+                },
+                "rateLimits": {
+                    "antigravityAccounts": [
+                        {
+                            "accountId": "agy-first",
+                            "rateLimits": {
+                                "status": "ok",
+                                "weekly": {"usedPercent": 15, "resetsAt": now_ms + 86_400_000},
+                            },
+                        },
+                        {"accountId": "agy-second", **second_row},
+                    ]
+                },
+            },
+        }
+
+    agy_usage: dict[str, Any] = {
+        "status": "ok",
+        "weekly": {"usedPercent": 5, "resetsAt": now_ms + 3_600_000},
+    }
+    agy_control = failover.evaluate_antigravity_health(
+        _agy_payload({"rateLimits": agy_usage}), now_ms=now_ms
+    )
+    assert agy_control["recommended_target"] == "agy-second"
+    agy_flat_control = failover.evaluate_antigravity_health(
+        _agy_payload(dict(agy_usage)), now_ms=now_ms
+    )
+    assert agy_flat_control["recommended_target"] == "agy-second"
+    for agy_case, second_row in (
+        ("nested", {"rateLimits": {**agy_usage, **structured}}),
+        ("flat", {**agy_usage, **structured}),
+    ):
+        agy_dec = failover.evaluate_antigravity_health(_agy_payload(second_row), now_ms=now_ms)
+        agy_alt = next(c for c in agy_dec["candidates"] if c["account_id"] == "agy-second")
+        _assert_alternate_rejected(agy_dec, agy_alt, f"antigravity_{agy_case}")
+
+
+def _legacy_535c7eb_antigravity_v1_manifest(
+    *,
+    key_label: str,
+    stale_label: str,
+    raw_plan_type: str,
+    raw_unit: str,
+) -> dict[str, Any]:
+    """Manifest exactly as the historical 535c7eb v1 writer stored two Antigravity accounts.
+
+    That writer masked only ``@`` emails, so an account ``label`` without one was copied verbatim
+    into ``active_label``, the candidate, ``stale_accounts`` and BOTH ``by_account`` summaries;
+    ``plan_type`` and extra-usage ``unit`` were copied raw as well.
+    """
+    credits_ms = 1_800_090_000_000
+    credits_utc = "2027-01-16T09:00:00+00:00"
+    resets_ms = 1_800_003_600_000
+    resets_utc = "2027-01-15T09:00:00+00:00"
+    stale_entry = {
+        "account_id": "agy-legacy-2",
+        "label": stale_label,
+        "status": "error",
+        "failure_kind": "stale-token",
+    }
+    return {
+        "schema_version": "tier0.orca-account-failover.v1",
+        "generated_at_utc": "2026-04-01T00:00:00+00:00",
+        "apply_requested": False,
+        "threshold_pct": 82.0,
+        "strategy": "pre-reset-drain",
+        "include_fable": False,
+        "stale_accounts": [{"agent": "antigravity", **stale_entry}],
+        "reset_credits_total_available": 1,
+        "pinned_workers_affected_agents": [],
+        "agents": {
+            "antigravity": {
+                "agent": "antigravity",
+                "strategy": "pre-reset-drain",
+                "threshold_pct": 82.0,
+                "active_account_id": "agy-legacy-1",
+                "active_label": key_label,
+                "active_status": "ok",
+                "active_session_used_pct": None,
+                "active_weekly_used_pct": 12.0,
+                "active_fable_weekly_used_pct": None,
+                "active_resets_at_ms": resets_ms,
+                "active_resets_at_utc": resets_utc,
+                "active_reset_description": None,
+                "chat_uses_agy": False,
+                "chat_agy_signed_out": False,
+                "needs_switch": False,
+                "switch_reason": None,
+                "recommended_target": None,
+                "healthy_alternates_count": 0,
+                "stale_accounts": [dict(stale_entry)],
+                "stale_accounts_count": 1,
+                "reset_credits_summary": {
+                    "total_available_count": 1,
+                    "accounts_with_credits": 1,
+                    "next_expires_at_ms": credits_ms,
+                    "next_expires_at_utc": credits_utc,
+                    "by_account": [
+                        {
+                            "account_id": "agy-legacy-1",
+                            "label": key_label,
+                            "available_count": 1,
+                            "next_expires_at_ms": credits_ms,
+                            "next_expires_at_utc": credits_utc,
+                        }
+                    ],
+                },
+                "extra_usage_summary": {
+                    "enabled_accounts_count": 1,
+                    "accounts_reporting": 2,
+                    "by_account": [
+                        {
+                            "account_id": "agy-legacy-1",
+                            "label": key_label,
+                            "enabled": True,
+                            "balance": 5.0,
+                            "unit": "credits",
+                            "currency_code": "USD",
+                            "disabled_reason": None,
+                            "spent": 1.0,
+                            "spend_limit": 10.0,
+                        },
+                        {
+                            "account_id": "agy-legacy-2",
+                            "label": stale_label,
+                            "enabled": False,
+                            "balance": None,
+                            "unit": raw_unit,
+                            "currency_code": None,
+                            "disabled_reason": None,
+                            "spent": None,
+                            "spend_limit": None,
+                        },
+                    ],
+                },
+                "pinned_worker_warning": {
+                    "may_have_pinned_workers": False,
+                    "previous_account_id": "agy-legacy-1",
+                    "target_account_id": None,
+                    "applied": False,
+                    "reason": None,
+                },
+                "candidates": [
+                    {
+                        "account_id": "agy-legacy-1",
+                        "label": key_label,
+                        "plan_type": "pro",
+                        "status": "ok",
+                        "failure_kind": "",
+                        "is_stale_token": False,
+                        "session_used_pct": None,
+                        "weekly_used_pct": 12.0,
+                        "fable_weekly_used_pct": None,
+                        "resets_at_ms": resets_ms,
+                        "resets_at_utc": resets_utc,
+                        "reset_description": None,
+                        "reset_bucket": "weekly",
+                        "rate_limit_reset_credits": {
+                            "available_count": 1,
+                            "total_earned_count": 1,
+                            "next_expires_at_ms": credits_ms,
+                            "next_expires_at_utc": credits_utc,
+                        },
+                        "extra_usage": {
+                            "enabled": True,
+                            "balance": 5.0,
+                            "unit": "credits",
+                            "currency_code": "USD",
+                            "unlimited": False,
+                            "disabled_reason": None,
+                            "spent": 1.0,
+                            "spend_limit": 10.0,
+                            "spent_percent": None,
+                            "resets_at_ms": None,
+                            "resets_at_utc": None,
+                        },
+                        "is_active": True,
+                        "needs_switch": False,
+                        "healthy": True,
+                    },
+                    {
+                        "account_id": "agy-legacy-2",
+                        "label": stale_label,
+                        "plan_type": raw_plan_type,
+                        "status": "error",
+                        "failure_kind": "stale-token",
+                        "is_stale_token": True,
+                        "session_used_pct": None,
+                        "weekly_used_pct": None,
+                        "fable_weekly_used_pct": None,
+                        "resets_at_ms": None,
+                        "resets_at_utc": None,
+                        "reset_description": None,
+                        "reset_bucket": None,
+                        "rate_limit_reset_credits": None,
+                        "extra_usage": {
+                            "enabled": False,
+                            "balance": None,
+                            "unit": raw_unit,
+                            "currency_code": None,
+                            "unlimited": False,
+                            "disabled_reason": None,
+                            "spent": None,
+                            "spend_limit": None,
+                            "spent_percent": None,
+                            "resets_at_ms": None,
+                            "resets_at_utc": None,
+                        },
+                        "is_active": False,
+                        "needs_switch": True,
+                        "healthy": False,
+                    },
+                ],
+                "switched": False,
+                "switch_result": None,
+            }
+        },
+    }
+
+
+def test_r4_p1_2_legacy_535c7eb_v1_replay_scrubs_by_account_labels_in_both_summaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    key_label = "-".join(["sk", "synthetic", "LEGACYLABELCANARY2468"])
+    stale_label = " ".join(["Shared", "Seat", "STALELABELCANARY1357"])
+    raw_plan_type = "-".join(["sk", "synthetic", "PLANTYPECANARY8642"])
+    raw_unit = " ".join(["credits", "UNITCANARY9753"])
+    canaries = (
+        key_label,
+        "LEGACYLABELCANARY2468",
+        "STALELABELCANARY1357",
+        "PLANTYPECANARY8642",
+        "UNITCANARY9753",
+    )
+
+    manifest_path = tmp_path / "legacy_535c7eb_v1_manifest.json"
+    legacy_text = (
+        json.dumps(
+            _legacy_535c7eb_antigravity_v1_manifest(
+                key_label=key_label,
+                stale_label=stale_label,
+                raw_plan_type=raw_plan_type,
+                raw_unit=raw_unit,
+            ),
+            indent=2,
+        )
+        + "\n"
+    )
+    manifest_path.write_text(legacy_text, encoding="utf-8")
+    # The fixture really carries the label at every legacy leak site, twice per summary pair.
+    assert legacy_text.count(key_label) == 4
+    assert legacy_text.count(stale_label) == 4
+
+    def _missing_orca(_args: list[str]) -> dict[str, Any]:
+        raise FileNotFoundError("orca-ide unavailable")
+
+    monkeypatch.setattr(failover, "_run_orca_json", _missing_orca)
+    replay_args = ["--agent", "antigravity", "--no-gateway", "--manifest", str(manifest_path)]
+
+    # Missing-CLI --json replay.
+    assert failover.main([*replay_args, "--json"]) == 0
+    json_capture = capsys.readouterr()
+    parsed = json.loads(json_capture.out)
+    assert parsed["source"] == "cached_manifest_readonly"
+    dec = parsed["agents"]["antigravity"]
+    credit_rows = dec["reset_credits_summary"]["by_account"]
+    extra_rows = dec["extra_usage_summary"]["by_account"]
+    assert credit_rows[0]["label"] == ""
+    assert extra_rows[0]["label"] == ""
+    assert extra_rows[1]["label"] == ""
+    assert dec["active_label"] == ""
+    assert [cand["label"] for cand in dec["candidates"]] == ["", ""]
+    assert dec["stale_accounts"][0]["label"] == ""
+    assert parsed["stale_accounts"][0]["label"] == ""
+    # Legacy raw enum-like strings get the live enum policy; safe values survive untouched.
+    assert dec["candidates"][1]["plan_type"] == ""
+    assert dec["candidates"][1]["extra_usage"]["unit"] is None
+    assert extra_rows[1]["unit"] is None
+    assert dec["candidates"][0]["plan_type"] == "pro"
+    assert dec["candidates"][1]["failure_kind"] == "stale-token"
+    assert dec["stale_accounts"][0]["failure_kind"] == "stale-token"
+    assert dec["active_status"] == "ok"
+    assert credit_rows[0]["account_id"] == "agy-legacy-1"
+    assert credit_rows[0]["available_count"] == 1
+    assert credit_rows[0]["next_expires_at_ms"] == 1_800_090_000_000
+    assert credit_rows[0]["next_expires_at_utc"] == "2027-01-16T09:00:00+00:00"
+    assert dec["reset_credits_summary"]["total_available_count"] == 1
+    assert extra_rows[0]["enabled"] is True
+    assert extra_rows[0]["unit"] == "credits"
+    assert extra_rows[0]["currency_code"] == "USD"
+    assert extra_rows[0]["balance"] == 5.0
+    assert dec["extra_usage_summary"]["enabled_accounts_count"] == 1
+    for canary in canaries:
+        assert canary not in json_capture.out
+        assert canary not in json_capture.err
+
+    # Missing-CLI human replay.
+    assert failover.main(replay_args) == 0
+    human_capture = capsys.readouterr()
+    assert "[antigravity]" in human_capture.out
+    assert "source=cached_manifest_readonly(2026-04-01T00:00:00+00:00)" in human_capture.out
+    assert "active=agy-legacy-1 ()" in human_capture.out
+    assert "reset_credits=1 extra_enabled=1" in human_capture.out
+    assert "[stale-token] antigravity: agy-legacy-2()" in human_capture.out
+    for canary in canaries:
+        assert canary not in human_capture.out
+        assert canary not in human_capture.err
+
+    # Replay is read-only: the legacy manifest on disk is never rewritten.
+    assert manifest_path.read_text(encoding="utf-8") == legacy_text
+
+    # The same label policy holds for every cached summary collection and nesting depth, keeps a
+    # raw email masked exactly like active/candidate labels, and never mutates its input.
+    poisoned: dict[str, Any] = {
+        "active_label": key_label,
+        "reset_credits_summary": {
+            "label": key_label,
+            "by_account": [
+                {
+                    "account_id": "a1",
+                    "label": key_label,
+                    "description": stale_label,
+                    "nested": {"label": key_label, "rows": [{"label": stale_label}]},
+                },
+                key_label,
+            ],
+            "invalid_accounts": [
+                {"account_id": "a1", "label": key_label, "invalid_fields": ["availableCount"]},
+                [stale_label],
+            ],
+        },
+        "extra_usage_summary": {
+            "by_account": [
+                {
+                    "account_id": "a1",
+                    "label": "legacy.owner@example.com",
+                    "unit": raw_unit,
+                    "currency_code": "USD",
+                    "disabled_reason": raw_plan_type,
+                    "resetDescription": stale_label,
+                }
+            ],
+            "invalid_accounts": [{"account_id": "a1", "label": stale_label}],
+        },
+        "stale_snapshots": [{"account_id": "a1", "label": key_label, "updated_at_utc": raw_unit}],
+        "stale_accounts": [
+            {"account_id": "a1", "label": stale_label, "status": raw_plan_type},
+            stale_label,
+        ],
+        "candidates": [
+            {"account_id": "a1", "label": key_label, "status": raw_unit, "failure_kind": raw_unit}
+        ],
+    }
+    poisoned_snapshot = json.dumps(poisoned, sort_keys=True)
+    cleaned = failover._sanitize_cached_agent_decision(poisoned)
+    cleaned_text = json.dumps(cleaned)
+    for canary in canaries:
+        assert canary not in cleaned_text
+    assert "legacy.owner@example.com" not in cleaned_text
+    assert json.dumps(poisoned, sort_keys=True) == poisoned_snapshot
+    cleaned_credits = cleaned["reset_credits_summary"]
+    assert cleaned_credits["label"] == ""
+    assert len(cleaned_credits["by_account"]) == 1
+    assert cleaned_credits["by_account"][0]["label"] == ""
+    assert cleaned_credits["by_account"][0]["description"] is None
+    assert cleaned_credits["by_account"][0]["nested"] == {"label": "", "rows": [{"label": ""}]}
+    assert cleaned_credits["invalid_accounts"] == [
+        {"account_id": "a1", "label": "", "invalid_fields": ["availableCount"]}
+    ]
+    cleaned_extra_row = cleaned["extra_usage_summary"]["by_account"][0]
+    assert cleaned_extra_row["label"] == "le***@example.com"
+    assert cleaned_extra_row["unit"] is None
+    assert cleaned_extra_row["currency_code"] == "USD"
+    assert cleaned_extra_row["disabled_reason"] is None
+    assert cleaned_extra_row["resetDescription"] is None
+    assert cleaned["extra_usage_summary"]["invalid_accounts"][0]["label"] == ""
+    assert cleaned["stale_snapshots"] == [
+        {"account_id": "a1", "label": "", "updated_at_utc": None, "updated_at_ms": None}
+    ]
+    assert cleaned["stale_accounts"] == [{"account_id": "a1", "label": "", "status": "unknown"}]
+    assert cleaned["candidates"][0]["status"] == "unknown"
+    assert cleaned["candidates"][0]["failure_kind"] == "invalid_failure_kind"
+    assert cleaned["active_label"] == ""
+
+
+def test_r4_p1_3_short_fixed_length_body_is_incomplete_read_and_never_certifies_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    assert failover.MAX_GATEWAY_RESPONSE_BYTES == 2 * 1024 * 1024
+    cap = failover.MAX_GATEWAY_RESPONSE_BYTES
+
+    ok_health = json.dumps({"status": "ok"}).encode("utf-8")
+    models_80 = json.dumps(
+        {"object": "list", "data": [{"id": "openai/gpt-5.4-truncated", "owned_by": "openai"}]},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    # 80 bytes of complete, decodable JSON that would certify a paid provider if accepted.
+    assert len(models_80) == 80
+    assert json.loads(models_80)["data"][0]["owned_by"] == "openai"
+
+    def _with_loopback_server(
+        *,
+        health_advertised: int,
+        models_advertised: int,
+        action: Any,
+    ) -> tuple[Any, list[str]]:
+        seen_paths: list[str] = []
+
+        class _FixedLengthHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                seen_paths.append(self.path)
+                if self.path == "/health":
+                    body, advertised = ok_health, health_advertised
+                else:
+                    body, advertised = models_80, models_advertised
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(advertised))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                self.close_connection = True
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return None
+
+        srv, base_url, thread = _start_loopback_http_server(_FixedLengthHandler)
+        try:
+            return action(base_url), seen_paths
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2.0)
+
+    # Control: the very same 80 bytes with honest framing DO certify the gateway.
+    honest, honest_paths = _with_loopback_server(
+        health_advertised=len(ok_health),
+        models_advertised=80,
+        action=lambda url: failover.probe_bifrost_health(url, timeout_s=2.0),
+    )
+    assert honest_paths == ["/health", "/v1/models"]
+    assert honest["healthy"] is True
+    assert honest["verified_paid_providers"] == ["openai"]
+    assert honest["error"] is None
+
+    # Codex R3 P1-3: Content-Length 88 on /v1/models, 80 bytes sent, connection closed.
+    short_models, short_models_paths = _with_loopback_server(
+        health_advertised=len(ok_health),
+        models_advertised=88,
+        action=lambda url: failover.probe_bifrost_health(url, timeout_s=2.0),
+    )
+    assert short_models_paths == ["/health", "/v1/models"]
+    assert short_models["reachable"] is True
+    assert short_models["healthy"] is False
+    assert short_models["error"] == "incomplete_read"
+    assert short_models["http_status"] == 200
+    assert short_models["health_endpoint_ok"] is True
+    assert short_models["verified_paid_providers"] == []
+    assert short_models["eligible_providers"] == []
+    assert short_models["banked_openai_ready"] is False
+    assert short_models["total_models"] == 0
+
+    # The same framing check guards /health, and a truncated /health stops before /v1/models.
+    short_health, short_health_paths = _with_loopback_server(
+        health_advertised=len(ok_health) + 8,
+        models_advertised=80,
+        action=lambda url: failover.probe_bifrost_health(url, timeout_s=2.0),
+    )
+    assert short_health_paths == ["/health"]
+    assert short_health["reachable"] is True
+    assert short_health["healthy"] is False
+    assert short_health["error"] == "incomplete_read"
+    assert short_health["health_endpoint_ok"] is False
+    assert short_health["verified_paid_providers"] == []
+
+    # Native failover still completes cleanly while the truncated gateway is reported unhealthy.
+    now_ms = _FIXED_DEC_2026_NOW_MS
+    orca_calls: list[list[str]] = []
+    native_payload = _r4_codex_sooner_alternate_payload(now_ms)
+
+    def _fake_orca(args: list[str]) -> dict[str, Any]:
+        orca_calls.append(list(args))
+        return native_payload
+
+    monkeypatch.setattr(failover, "_run_orca_json", _fake_orca)
+    report, report_paths = _with_loopback_server(
+        health_advertised=len(ok_health),
+        models_advertised=88,
+        action=lambda url: failover.run_failover_check(
+            agents=["codex"], probe_gateway=True, gateway_base_url=url, now_ms=now_ms
+        ),
+    )
+    assert report_paths == ["/health", "/v1/models"]
+    assert orca_calls == [["account", "list"]]
+    assert report["gateway"]["reachable"] is True
+    assert report["gateway"]["healthy"] is False
+    assert report["gateway"]["error"] == "incomplete_read"
+    assert report["gateway"]["verified_paid_providers"] == []
+    assert report["omniroute"] == report["gateway"]
+    native = report["agents"]["codex"]
+    assert native["active_account_id"] == "first"
+    assert native["active_status"] == "ok"
+    assert native["needs_switch"] is True
+    assert native["switch_reason"] == "pre_reset_drain"
+    assert native["recommended_target"] == "second"
+    assert native["switched"] is False
+
+    # Header-level framing matrix through the private transport seam.
+    class _DribbleResponse(_FakeOmniRouteHttpResponse):
+        """Returns at most 7 bytes per sized read, like a slow socket."""
+
+        def __init__(self, body: bytes, headers: Any) -> None:
+            super().__init__(body, status=200, headers=headers)
+            self.read_sizes: list[int] = []
+
+        def read(self, amt: int = -1) -> bytes:
+            self.read_sizes.append(amt)
+            return super().read(min(amt, 7) if amt >= 0 else amt)
+
+    opened: list[_DribbleResponse] = []
+
+    def _probe_models_framing(headers: Any, body: bytes = models_80) -> dict[str, Any]:
+        opened.clear()
+
+        def _open(req: Any, *, timeout: float = 3.0) -> _FakeOmniRouteHttpResponse:
+            if req.full_url.endswith("/health"):
+                return _FakeOmniRouteHttpResponse(ok_health, status=200)
+            resp = _DribbleResponse(body, headers)
+            opened.append(resp)
+            return resp
+
+        monkeypatch.setattr(failover, "_gateway_open", _open)
+        return failover.probe_bifrost_health("http://127.0.0.1:20129")
+
+    def _http_message(*content_lengths: str) -> http.client.HTTPMessage:
+        msg = http.client.HTTPMessage()
+        for value in content_lengths:
+            msg.add_header("Content-Length", value)
+        return msg
+
+    # Complete bodies are assembled across many short sized reads, each bounded by the cap.
+    for good_headers in (
+        {"Content-Length": "80"},
+        {"content-length": 80},
+        {"Content-Length": "80, 80"},
+        _http_message("80"),
+        _http_message("80", "80"),
+        {},
+    ):
+        res_good = _probe_models_framing(good_headers)
+        assert res_good["healthy"] is True, f"{good_headers!r} rejected"
+        assert res_good["verified_paid_providers"] == ["openai"]
+        assert len(opened) == 1
+        assert len(opened[0].read_sizes) > 2
+        assert all(0 < size <= cap + 1 for size in opened[0].read_sizes)
+
+    for short_headers in ({"Content-Length": "88"}, {"content-length": 81}, _http_message("88")):
+        res_short = _probe_models_framing(short_headers)
+        assert res_short["reachable"] is True
+        assert res_short["healthy"] is False
+        assert res_short["error"] == "incomplete_read", f"{short_headers!r}"
+        assert res_short["verified_paid_providers"] == []
+
+    for bad_headers in (
+        _http_message("80", "88"),
+        {"Content-Length": "80, 88"},
+        {"Content-Length": "80,"},
+        {"Content-Length": ["80", "88"]},
+        {"Content-Length": "abc"},
+        {"Content-Length": "-1"},
+        {"Content-Length": "+80"},
+        {"Content-Length": "80.0"},
+        {"Content-Length": "0x50"},
+        {"Content-Length": "8_0"},
+        {"Content-Length": ""},
+        {"Content-Length": "٨٠"},
+        {"Content-Length": -80},
+        {"Content-Length": True},
+        {"Content-Length": 80.0},
+        {"Content-Length": "9" * 20},
+        {"Content-Length": "9" * 5000},
+        {"Content-Length": "80", "Transfer-Encoding": "chunked"},
+    ):
+        res_bad = _probe_models_framing(bad_headers)
+        assert res_bad["reachable"] is True, f"{bad_headers!r}"
+        assert res_bad["healthy"] is False, f"{bad_headers!r}"
+        assert res_bad["error"] == "http_protocol_error", f"{bad_headers!r}"
+        assert res_bad["verified_paid_providers"] == []
+        assert opened[0].read_sizes == [], f"{bad_headers!r} read a body despite bad framing"
+
+    # A declared length above the 2 MiB cap is refused before a single body byte is read.
+    res_over = _probe_models_framing({"Content-Length": str(cap + 1)})
+    assert res_over["reachable"] is True
+    assert res_over["healthy"] is False
+    assert res_over["error"] == "response_too_large"
+    assert opened[0].read_sizes == []
+
+    # An undeclared oversized body still stops at cap + 1 bytes through sized reads only.
+    oversized = _FakeOmniRouteHttpResponse(b"x" * (cap + 64), status=200)
+    assert failover._read_bounded_bytes(oversized, cap) == (b"", True)
+    assert oversized._offset == cap + 1
+    with pytest.raises(http.client.IncompleteRead):
+        failover._read_bounded_bytes(
+            _FakeOmniRouteHttpResponse(models_80, headers={"Content-Length": "88"}), cap
+        )
+
+
+def test_r4_p2_explicit_null_object_discriminator_rejected_omitted_object_still_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    health_ok = json.dumps({"status": "ok"}).encode("utf-8")
+
+    def _probe_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
+        body = json.dumps(catalog).encode("utf-8")
+
+        def _mock_open(req: Any, *, timeout: float = 3.0) -> _FakeOmniRouteHttpResponse:
+            if req.full_url.endswith("/health"):
+                return _FakeOmniRouteHttpResponse(health_ok, status=200)
+            return _FakeOmniRouteHttpResponse(body, status=200)
+
+        monkeypatch.setattr(failover, "_gateway_open", _mock_open)
+        return failover.probe_bifrost_health("http://127.0.0.1:20129")
+
+    paid_row = {"id": "openai/gpt-5.4", "owned_by": "openai"}
+
+    # Explicit null on a paid-owner model row: rejected before counting or certifying.
+    null_row = _probe_catalog({"object": "list", "data": [{**paid_row, "object": None}]})
+    assert null_row["reachable"] is True
+    assert null_row["total_models"] == 0
+    assert null_row["invalid_model_rows"] == 1
+    assert null_row["healthy"] is False
+    assert null_row["verified_paid_providers"] == []
+    assert null_row["eligible_providers"] == []
+    assert null_row["banked_openai_ready"] is False
+    assert null_row["provider_model_counts"] == {}
+
+    # Explicit null on the top-level catalog envelope: rejected cleanly as an invalid shape.
+    null_envelope = _probe_catalog({"object": None, "data": [paid_row]})
+    assert null_envelope["reachable"] is True
+    assert null_envelope["healthy"] is False
+    assert null_envelope["error"] == "invalid_catalog_shape"
+    assert null_envelope["total_models"] == 0
+    assert null_envelope["verified_paid_providers"] == []
+
+    # Omitted discriminators stay compatible on the envelope, on the row, and on both.
+    for compat_catalog in (
+        {"object": "list", "data": [paid_row]},
+        {"data": [{**paid_row, "object": "model"}]},
+        {"data": [paid_row]},
+    ):
+        compat = _probe_catalog(compat_catalog)
+        assert compat["error"] is None, f"{compat_catalog!r}"
+        assert compat["total_models"] == 1, f"{compat_catalog!r}"
+        assert compat["invalid_model_rows"] == 0, f"{compat_catalog!r}"
+        assert compat["healthy"] is True, f"{compat_catalog!r}"
+        assert compat["verified_paid_providers"] == ["openai"], f"{compat_catalog!r}"
+
+    # A null row never poisons or hides a valid sibling row.
+    mixed = _probe_catalog(
+        {
+            "object": "list",
+            "data": [
+                {"id": "anthropic/claude-opus-4-6", "owned_by": "anthropic", "object": None},
+                paid_row,
+            ],
+        }
+    )
+    assert mixed["total_models"] == 1
+    assert mixed["invalid_model_rows"] == 1
+    assert mixed["verified_paid_providers"] == ["openai"]
+    assert mixed["banked_anthropic_ready"] is False
+    assert mixed["healthy"] is True
