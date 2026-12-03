@@ -2,8 +2,10 @@ name: Live Surface Policy (base-anchored)
 
 on:
   # This file runs from the pull request's merge commit, so a pull request that edits
-  # it runs its edited copy. The policy and its tests still come from the base commit
-  # checked out below; the head contributes Git blobs and path names only.
+  # it runs its edited copy. Its steps run code from the base commit only: the job stops
+  # before the checkout unless the event names the pull request and its base and head
+  # commits, the checkout is the base commit, which supplies the policy and its tests,
+  # and the head is read as Git blobs and path names, never checked out or run.
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -27,6 +29,21 @@ jobs:
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+
+      # Without a base commit, actions/checkout would fall back to the merge commit and
+      # the next steps would test the pull request's own policy. Stop before the checkout.
+      - name: Require the pull request and its base and head commits
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ || ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ || ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'The event lacks the pull request number or its base and head commits; nothing is checked out.' >&2
+            exit 1
+          fi
 
       - name: Check out the trusted policy
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -280,7 +280,19 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
     assert job["runs-on"] == "ubuntu-latest" and job["timeout-minutes"] == 10
     assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert job["name"] == workflow["name"] and job["name"] not in REQUIRED_CHECKS
-    harden, checkout, setup, uv, policy_test, evaluate = job["steps"]
+    harden, event, checkout, setup, uv, policy_test, evaluate = job["steps"]
+    # Without a base SHA, actions/checkout falls back to the merge commit; stop before it.
+    assert set(event) == {"name", "run", "env", "shell"} and event["shell"] == "bash"
+    assert event["env"] == evaluate["env"]
+    assert event["run"] == (
+        "set -euo pipefail\n"
+        'if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ || ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$'
+        ' || ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then\n'
+        "  echo 'The event lacks the pull request number or its base and head commits;"
+        " nothing is checked out.' >&2\n"
+        "  exit 1\n"
+        "fi\n"
+    )
     for step in (harden, checkout, setup, uv):
         assert set(step) == {"name", "uses", "with"}
     assert set(policy_test) == {"name", "run", "shell"} and policy_test["shell"] == "bash"
