@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import threading
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -34,7 +37,9 @@ from tier0_sota.live.compounding_feedback import atomic_write_text
 from tier0_sota.live.paper_farm import (
     _NY_TZ,
     ALPACA_LANE_PROFILES,
+    CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX,
     IBKR_PAPER_ACCOUNT,
+    MICRO_LIVE_ORIGIN_PREFIX,
     _duckdb_filename,
     daily_fuse_tripped,
     default_manifest_dir,
@@ -120,31 +125,57 @@ def _summarize_tca_fill_details(details: list[dict[str, Any]]) -> dict[str, Any]
         by_order: dict[tuple[str, str], list[dict[str, Any]]] = {}
         notional_sum = _DEC_ZERO
         notional_is_num = _DEC_ZERO
+        all_is_vals: list[Decimal] = []
         for idx, row in enumerate(sub):
             oid = str(row.get("broker_order_id") or f"row-{idx}")
             acct = str(row.get("account") or "")
             by_order.setdefault((acct, oid), []).append(row)
-            qty_d: Decimal = row["filled_qty"]
-            px_d: Decimal = row["fill_price"]
-            is_d: Decimal = row["is_bps"]
-            if qty_d > _DEC_ZERO and px_d > _DEC_ZERO:
+            qty_d = _opt_dec(row.get("filled_qty"))
+            px_d = _opt_dec(row.get("fill_price"))
+            is_d = _opt_dec(row.get("is_bps"))
+            if is_d is not None:
+                all_is_vals.append(is_d)
+            if (
+                qty_d is not None
+                and px_d is not None
+                and is_d is not None
+                and qty_d > _DEC_ZERO
+                and px_d > _DEC_ZERO
+            ):
                 notional = qty_d * px_d
                 notional_sum += notional
                 notional_is_num += is_d * notional
         ord_is_vals: list[Decimal] = []
         ord_exec_vals: list[Decimal] = []
         for rows_o in by_order.values():
-            q_tot = sum((r["filled_qty"] for r in rows_o if r["filled_qty"] > _DEC_ZERO), _DEC_ZERO)
-            if q_tot > _DEC_ZERO:
-                w_is = sum((r["is_bps"] * r["filled_qty"] for r in rows_o), _DEC_ZERO) / q_tot
-                w_ex = (
-                    sum((r["execution_bps"] * r["filled_qty"] for r in rows_o), _DEC_ZERO) / q_tot
-                )
-            else:
-                w_is = _mean_decimal([r["is_bps"] for r in rows_o])
-                w_ex = _mean_decimal([r["execution_bps"] for r in rows_o])
-            ord_is_vals.append(w_is)
-            ord_exec_vals.append(w_ex)
+            is_w_num = _DEC_ZERO
+            is_w_den = _DEC_ZERO
+            is_unw: list[Decimal] = []
+            ex_w_num = _DEC_ZERO
+            ex_w_den = _DEC_ZERO
+            ex_unw: list[Decimal] = []
+            for r in rows_o:
+                q_r = _opt_dec(r.get("filled_qty"))
+                is_r = _opt_dec(r.get("is_bps"))
+                ex_r = _opt_dec(r.get("execution_bps"))
+                if is_r is not None:
+                    is_unw.append(is_r)
+                    if q_r is not None and q_r > _DEC_ZERO:
+                        is_w_num += is_r * q_r
+                        is_w_den += q_r
+                if ex_r is not None:
+                    ex_unw.append(ex_r)
+                    if q_r is not None and q_r > _DEC_ZERO:
+                        ex_w_num += ex_r * q_r
+                        ex_w_den += q_r
+            if is_w_den > _DEC_ZERO:
+                ord_is_vals.append(is_w_num / is_w_den)
+            elif is_unw:
+                ord_is_vals.append(_mean_decimal(is_unw))
+            if ex_w_den > _DEC_ZERO:
+                ord_exec_vals.append(ex_w_num / ex_w_den)
+            elif ex_unw:
+                ord_exec_vals.append(_mean_decimal(ex_unw))
         nw_is = (
             (notional_is_num / notional_sum)
             if notional_sum > _DEC_ZERO
@@ -156,20 +187,26 @@ def _summarize_tca_fill_details(details: list[dict[str, Any]]) -> dict[str, Any]
             _percentile_decimal(ord_is_vals, Decimal("0.50")),
             nw_is,
             _mean_decimal(ord_exec_vals),
-            _mean_decimal([r["is_bps"] for r in sub]),
+            _mean_decimal(all_is_vals),
         )
 
     ord_n, ord_mean_is, ord_med_is, nw_is, ord_mean_exec, _ = _agg(details)
-    liq_rows = [r for r in details if r["fill_price"] >= Decimal("10")]
+    liq_rows = [
+        r
+        for r in details
+        if (px_r := _opt_dec(r.get("fill_price"))) is not None and px_r >= Decimal("10")
+    ]
     liq_ord_n, liq_ord_is, _, liq_nw_is, _, liq_row_is = _agg(liq_rows)
+    exec_vals = [v for r in details if (v := _opt_dec(r.get("execution_bps"))) is not None]
+    delay_vals = [v for r in details if (v := _opt_dec(r.get("delay_bps"))) is not None]
     return {
         "unique_orders_count": ord_n,
         "order_mean_is_bps": round(float(ord_mean_is), 6),
         "order_median_is_bps": round(float(ord_med_is), 6),
         "notional_weighted_is_bps": round(float(nw_is), 6),
-        "mean_execution_bps": round(float(_mean_decimal([r["execution_bps"] for r in details])), 6),
+        "mean_execution_bps": round(float(_mean_decimal(exec_vals)), 6),
         "order_mean_execution_bps": round(float(ord_mean_exec), 6),
-        "mean_delay_bps": round(float(_mean_decimal([r["delay_bps"] for r in details])), 6),
+        "mean_delay_bps": round(float(_mean_decimal(delay_vals)), 6),
         "liquid_ge10_fills_count": len(liq_rows),
         "liquid_ge10_orders_count": liq_ord_n,
         "liquid_ge10_mean_is_bps": round(float(liq_row_is), 6),
@@ -182,128 +219,1032 @@ _FIFO_BUY_SIDES = frozenset({"BUY", "BUY_TO_COVER", "COVER", "LONG"})
 _FIFO_SELL_SIDES = frozenset({"SELL", "SELL_SHORT", "SHORT", "SELL_TO_CLOSE"})
 
 
+def _is_raw_non_finite(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, Decimal):
+        return not value.is_finite()
+    if isinstance(value, str):
+        tok = value.strip().lower()
+        return tok in {
+            "nan",
+            "+nan",
+            "-nan",
+            "inf",
+            "+inf",
+            "-inf",
+            "infinity",
+            "+infinity",
+            "-infinity",
+        }
+    return False
+
+
+def _validate_economic_fill_row(
+    fill: Mapping[str, Any],
+) -> tuple[str | None, str | None, Decimal | None, Decimal | None, str | None]:
+    """Shared finite-economic validator for overall FIFO and per-origin attribution."""
+    symbol = str(fill.get("symbol") or "").strip().upper()
+    if not symbol:
+        return None, None, None, None, "MISSING_SYMBOL"
+    side = str(fill.get("side") or "").strip().upper()
+    if side not in _FIFO_BUY_SIDES and side not in _FIFO_SELL_SIDES:
+        return symbol, None, None, None, "INVALID_SIDE"
+    raw_qty = fill.get("filled_qty")
+    if _is_raw_non_finite(raw_qty):
+        return symbol, side, None, None, "NON_FINITE_QTY"
+    qty_d = _opt_dec(raw_qty)
+    if qty_d is None or qty_d <= _DEC_ZERO:
+        return symbol, side, None, None, "INVALID_QTY"
+    raw_price = fill.get("fill_price")
+    if _is_raw_non_finite(raw_price):
+        return symbol, side, qty_d, None, "NON_FINITE_PRICE"
+    price_d = _opt_dec(raw_price)
+    if price_d is None or price_d <= _DEC_ZERO:
+        return symbol, side, qty_d, None, "INVALID_PRICE"
+    return symbol, side, qty_d, price_d, None
+
+
+_CAUSAL_SEQ_INT_RE = re.compile(r"^[+-]?\d+$")
+
+
+def _parse_proven_causal_seq(fill: Mapping[str, Any]) -> tuple[int | None, bool]:
+    """Return ``(seq_int, malformed)`` for an explicit causal sequence on a fill.
+
+    Never raises ``ValueError`` on malformed text such as ``'--1'``; instead marks
+    ``malformed=True`` and treats ordering as unproven.
+    """
+    malformed = False
+    for key in ("sequence_id", "event_seq", "seq_no", "fill_seq"):
+        val = fill.get(key)
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            malformed = True
+            continue
+        if isinstance(val, int):
+            return val, False
+        if isinstance(val, str):
+            tok = val.strip()
+            if not tok:
+                continue
+            if _CAUSAL_SEQ_INT_RE.match(tok):
+                return int(tok), False
+            malformed = True
+            continue
+        malformed = True
+    return None, malformed
+
+
+def _proven_causal_seq(fill: Mapping[str, Any]) -> int | None:
+    """Return a proven integer causal sequence when explicitly recorded on a fill."""
+    seq_val, _malformed = _parse_proven_causal_seq(fill)
+    return seq_val
+
+
+def _tie_group_has_unresolved_pnl(entry: Mapping[str, Any]) -> bool:
+    """True when an open tie group has withheld order-dependent realized PnL."""
+    if entry.get("kind") != "tie_group":
+        return False
+    closes = entry.get("closes") or []
+    if not closes:
+        return False
+    partial_bookings = entry.get("partial_bookings") or []
+    return len(partial_bookings) < len(closes)
+
+
+def _unique_multiset_permutations(
+    items: Sequence[Any],
+    *,
+    key_fn: Callable[[Any], Any],
+    max_perms: int = 1000,
+) -> tuple[list[list[Any]], bool]:
+    """Generate up to ``max_perms`` unique permutations grouped by ``key_fn``."""
+    buckets: dict[Any, list[Any]] = {}
+    for item in items:
+        buckets.setdefault(key_fn(item), []).append(item)
+    keys = list(buckets.keys())
+    counts = [len(buckets[k]) for k in keys]
+    n_total = len(items)
+    out: list[list[Any]] = []
+    truncated = False
+    buf: list[Any] = []
+
+    def _bt() -> None:
+        nonlocal truncated
+        if truncated:
+            return
+        if len(buf) == n_total:
+            if len(out) >= max_perms:
+                truncated = True
+                return
+            out.append(list(buf))
+            return
+        for idx, k in enumerate(keys):
+            if counts[idx] > 0:
+                counts[idx] -= 1
+                buf.append(buckets[k][counts[idx]])
+                _bt()
+                buf.pop()
+                counts[idx] += 1
+                if truncated:
+                    return
+
+    _bt()
+    return out, truncated
+
+
+def _evaluate_tie_group_closes(
+    grp_side: int,
+    grp_lots: Sequence[Mapping[str, Any]],
+    closes: Sequence[tuple[Decimal, Decimal, Decimal]],
+    *,
+    max_perms: int = 1000,
+) -> tuple[set[tuple[int, int, Decimal, Decimal, Decimal]], bool]:
+    """Evaluate ``(wins, losses, gross_win, gross_loss, final_close_pnl)`` across FIFO orderings.
+
+    Every close except the last is an earlier, separate closing fill and is classified on its
+    own. The last close is the slice of the fill that settles the group; its PnL is returned
+    unclassified so the caller can add that same fill's slices in other lots/groups before it
+    is counted as ONE trade.
+    """
+    if not grp_lots or not closes:
+        return {(0, 0, _DEC_ZERO, _DEC_ZERO, _DEC_ZERO)}, False
+    perms, truncated = _unique_multiset_permutations(
+        grp_lots,
+        key_fn=lambda lot: (lot["qty"], lot["price"], lot["fee_per_unit"]),
+        max_perms=max_perms,
+    )
+    if truncated:
+        return set(), True
+    outcomes: set[tuple[int, int, Decimal, Decimal, Decimal]] = set()
+    last_close_idx = len(closes) - 1
+    for perm in perms:
+        rem_qtys: list[Decimal] = [_to_dec(lot["qty"]) for lot in perm]
+        lot_meta: list[tuple[Decimal, Decimal]] = [
+            (_to_dec(lot["price"]), _to_dec(lot["fee_per_unit"])) for lot in perm
+        ]
+        lot_idx = 0
+        w_cnt = 0
+        l_cnt = 0
+        gw = _DEC_ZERO
+        gl = _DEC_ZERO
+        final_pnl = _DEC_ZERO
+        for c_idx, (c_qty, c_px, c_fee) in enumerate(closes):
+            rem_c = c_qty
+            close_pnl = _DEC_ZERO
+            while rem_c > _DEC_ZERO and lot_idx < len(rem_qtys):
+                l_qty = rem_qtys[lot_idx]
+                l_px, l_fee = lot_meta[lot_idx]
+                sq = rem_c if rem_c <= l_qty else l_qty
+                gross = (c_px - l_px) * sq if grp_side == 1 else (l_px - c_px) * sq
+                close_pnl += gross - (l_fee + c_fee) * sq
+                rem_c -= sq
+                if l_qty - sq <= _DEC_ZERO:
+                    lot_idx += 1
+                else:
+                    rem_qtys[lot_idx] = l_qty - sq
+            if c_idx == last_close_idx:
+                final_pnl = close_pnl
+            elif close_pnl > _DEC_ZERO:
+                w_cnt += 1
+                gw += close_pnl
+            elif close_pnl < _DEC_ZERO:
+                l_cnt += 1
+                gl += abs(close_pnl)
+        outcomes.add((w_cnt, l_cnt, gw, gl, final_pnl))
+    return outcomes, False
+
+
+def _plain_lot_prefix(dq: Sequence[Mapping[str, Any]], qty: Decimal) -> list[dict[str, Any]] | None:
+    """Slices of the first ``qty`` open shares when they are all plain (ordered) lots.
+
+    Returns ``None`` when ``qty`` exceeds the open quantity or reaches an unordered tie group,
+    i.e. whenever the earlier inventory a closing fill would hit is not strictly FIFO-known.
+    """
+    rem = qty
+    out: list[dict[str, Any]] = []
+    for entry in dq:
+        if rem <= _DEC_ZERO:
+            break
+        if entry.get("kind") != "lot":
+            return None
+        lot_qty = _to_dec(entry["qty"])
+        take = rem if rem <= lot_qty else lot_qty
+        out.append({**entry, "qty": take})
+        rem -= take
+    return out if rem <= _DEC_ZERO else None
+
+
+def _tied_close_trade_pnls(
+    prefix: Sequence[Mapping[str, Any]],
+    open_side: int,
+    closes: Sequence[tuple[Decimal, Decimal, Decimal]],
+) -> list[Decimal]:
+    """Per-closing-fill PnL when ``closes`` hit the plain FIFO ``prefix`` in the given order."""
+    rem_qtys: list[Decimal] = [_to_dec(lot["qty"]) for lot in prefix]
+    lot_idx = 0
+    pnls: list[Decimal] = []
+    for c_qty, c_px, c_fee in closes:
+        rem_c = c_qty
+        close_pnl = _DEC_ZERO
+        while rem_c > _DEC_ZERO and lot_idx < len(rem_qtys):
+            l_qty = rem_qtys[lot_idx]
+            l_px = _to_dec(prefix[lot_idx]["price"])
+            l_fee = _to_dec(prefix[lot_idx]["fee_per_unit"])
+            sq = rem_c if rem_c <= l_qty else l_qty
+            gross = (c_px - l_px) * sq if open_side == 1 else (l_px - c_px) * sq
+            close_pnl += gross - (l_fee + c_fee) * sq
+            rem_c -= sq
+            if l_qty - sq <= _DEC_ZERO:
+                lot_idx += 1
+            else:
+                rem_qtys[lot_idx] = l_qty - sq
+        pnls.append(close_pnl)
+    return pnls
+
+
+def _combine_settlement_outcomes(
+    base_win: int,
+    base_loss: int,
+    base_gw: Decimal,
+    base_gl: Decimal,
+    outcome_groups: Sequence[set[tuple[int, int, Decimal, Decimal]]],
+    *,
+    max_states: int = 2048,
+) -> tuple[set[tuple[int, int, Decimal, Decimal]], bool]:
+    """Combine deterministic totals with ambiguous settled tie-group outcome sets."""
+    states: set[tuple[int, int, Decimal, Decimal]] = {(base_win, base_loss, base_gw, base_gl)}
+    for grp in outcome_groups:
+        next_states: set[tuple[int, int, Decimal, Decimal]] = set()
+        for bw, bl, bgw, bgl in states:
+            for gw_c, gl_c, gw_v, gl_v in grp:
+                next_states.add((bw + gw_c, bl + gl_c, bgw + gw_v, bgl + gl_v))
+                if len(next_states) > max_states:
+                    return set(), True
+        states = next_states
+    return states, False
+
+
 def compute_fifo_roundtrip_attribution(
     fill_details: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Compute exact FIFO matched round-trip PnL, win/loss stats & profit factor in Decimal.
 
-    Lots are matched chronologically per ``(account, symbol)``. Open unmatched inventory
-    never invents unrealized PnL.
+    Lots are matched chronologically per ``(account, symbol)`` using normalized UTC instants.
+    Open unmatched inventory never invents unrealized PnL. Simultaneous fills lacking a proven
+    causal sequence never let insertion order or opaque IDs govern realized PnL: order-dependent
+    partial PnL (including tied fills crossing flat against existing inventory) is withheld inside
+    a tie group until flat (flagging ``economics_complete=False`` while unresolved). When a
+    deferred tie group settles, closing-fill boundaries are preserved so only order-invariant
+    trade metrics are published and indeterminate metrics are identified explicitly.
     """
-    ordered = sorted(
-        enumerate(fill_details),
-        key=lambda pair: (str(pair[1].get("ts_utc") or ""), pair[0]),
-    )
-    open_lots: dict[tuple[str, str], deque[list[Any]]] = {}
+    valid_fills: list[tuple[datetime, str, str, tuple[str, ...], Mapping[str, Any]]] = []
+    excluded_fills_count = 0
+    excluded_fill_reasons: dict[str, int] = {}
+    malformed_sequence_fills_count = 0
+
+    for fill in fill_details:
+        _seq_probe, seq_malformed = _parse_proven_causal_seq(fill)
+        if seq_malformed:
+            malformed_sequence_fills_count += 1
+        symbol, side, qty, price, reason = _validate_economic_fill_row(fill)
+        if reason is not None or symbol is None or side is None or qty is None or price is None:
+            excluded_fills_count += 1
+            eff_reason = reason or "INVALID_FILL"
+            excluded_fill_reasons[eff_reason] = excluded_fill_reasons.get(eff_reason, 0) + 1
+            continue
+        fill_ts = _parse_ts_utc(fill.get("ts_utc"))
+        if fill_ts is None:
+            excluded_fills_count += 1
+            excluded_fill_reasons["UNPARSEABLE_TIMESTAMP"] = (
+                excluded_fill_reasons.get("UNPARSEABLE_TIMESTAMP", 0) + 1
+            )
+            continue
+        account = str(fill.get("account") or "").strip().upper()
+        tie_key = (
+            side,
+            str(qty.normalize()),
+            str(price.normalize()),
+            str(fill.get("execution_id") or "").strip(),
+            str(fill.get("broker_order_id") or "").strip(),
+        )
+        valid_fills.append((fill_ts, account, symbol, tie_key, fill))
+
+    valid_fills.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    grouped_fills: list[tuple[datetime, str, str, list[Mapping[str, Any]]]] = []
+    for fill_ts, account, symbol, _tie_key, fill in valid_fills:
+        if (
+            grouped_fills
+            and grouped_fills[-1][0] == fill_ts
+            and grouped_fills[-1][1] == account
+            and grouped_fills[-1][2] == symbol
+        ):
+            grouped_fills[-1][3].append(fill)
+        else:
+            grouped_fills.append((fill_ts, account, symbol, [fill]))
+
+    open_lots: dict[tuple[str, str], deque[dict[str, Any]]] = {}
     roundtrips = 0
-    win_count = 0
-    loss_count = 0
+    det_win_count = 0
+    det_loss_count = 0
     total_pnl = _DEC_ZERO
-    gross_win = _DEC_ZERO
-    gross_loss = _DEC_ZERO
+    det_gross_win = _DEC_ZERO
+    det_gross_loss = _DEC_ZERO
+    ambiguous_settled_groups: list[set[tuple[int, int, Decimal, Decimal]]] = []
+    has_intractable_group = False
     by_symbol: dict[str, dict[str, Any]] = {}
 
-    for _idx, fill in ordered:
-        symbol = str(fill.get("symbol") or "").strip().upper()
+    def _sym_bucket(symbol: str) -> dict[str, Any]:
+        return by_symbol.setdefault(
+            symbol,
+            {
+                "symbol": symbol,
+                "roundtrips": 0,
+                "win_count": 0,
+                "loss_count": 0,
+                "_pnl": _DEC_ZERO,
+                "_gross_win": _DEC_ZERO,
+                "_gross_loss": _DEC_ZERO,
+                "_ambiguous_groups": [],
+                "_intractable": False,
+            },
+        )
+
+    def _record_matched_roundtrip(symbol: str, matched_pnl: Decimal) -> None:
+        nonlocal roundtrips, det_win_count, det_loss_count, total_pnl, det_gross_win, det_gross_loss
+        roundtrips += 1
+        total_pnl += matched_pnl
+        sym_rec = _sym_bucket(symbol)
+        sym_rec["roundtrips"] += 1
+        sym_rec["_pnl"] += matched_pnl
+        if matched_pnl > _DEC_ZERO:
+            det_win_count += 1
+            det_gross_win += matched_pnl
+            sym_rec["win_count"] += 1
+            sym_rec["_gross_win"] += matched_pnl
+        elif matched_pnl < _DEC_ZERO:
+            det_loss_count += 1
+            det_gross_loss += abs(matched_pnl)
+            sym_rec["loss_count"] += 1
+            sym_rec["_gross_loss"] += abs(matched_pnl)
+
+    def _record_settled_tie_groups(
+        symbol: str,
+        groups: Sequence[
+            tuple[int, Sequence[Mapping[str, Any]], Sequence[tuple[Decimal, Decimal, Decimal]]]
+        ],
+        *,
+        final_close_extra_pnl: Decimal = _DEC_ZERO,
+    ) -> None:
+        """Book every tie group ONE closing fill just settled, keyed by closing-fill identity.
+
+        Each group's earlier closes are separate trades. The settling fill's slices in all of
+        the groups, plus whatever it matched in plain lots (``final_close_extra_pnl``), are
+        accumulated into a single trade before round trips, wins or averages are counted.
+        """
+        nonlocal roundtrips, det_win_count, det_loss_count, total_pnl
+        nonlocal det_gross_win, det_gross_loss, has_intractable_group
+        group_pnl = final_close_extra_pnl
+        n_trades = 1
+        for grp_side, grp_lots, closes in groups:
+            total_open_cost = sum(
+                (_to_dec(gl["price"]) * _to_dec(gl["qty"]) for gl in grp_lots), _DEC_ZERO
+            )
+            total_close_val = sum((cp * cq for cq, cp, _cf in closes), _DEC_ZERO)
+            total_fees = sum(
+                (_to_dec(gl["fee_per_unit"]) * _to_dec(gl["qty"]) for gl in grp_lots), _DEC_ZERO
+            ) + sum((cf * cq for cq, _cp, cf in closes), _DEC_ZERO)
+            group_pnl += (
+                (total_close_val - total_open_cost)
+                if grp_side == 1
+                else (total_open_cost - total_close_val)
+            ) - total_fees
+            n_trades += max(0, len(closes) - 1)
+
+        roundtrips += n_trades
+        total_pnl += group_pnl
+        sym_rec = _sym_bucket(symbol)
+        sym_rec["roundtrips"] += n_trades
+        sym_rec["_pnl"] += group_pnl
+
+        states: set[tuple[int, int, Decimal, Decimal, Decimal]] = {
+            (0, 0, _DEC_ZERO, _DEC_ZERO, final_close_extra_pnl)
+        }
+        for grp_side, grp_lots, closes in groups:
+            grp_outcomes, truncated = _evaluate_tie_group_closes(grp_side, grp_lots, closes)
+            if truncated or not grp_outcomes:
+                states = set()
+                break
+            merged: set[tuple[int, int, Decimal, Decimal, Decimal]] = set()
+            for s_w, s_l, s_gw, s_gl, s_fin in states:
+                for g_w, g_l, g_gw, g_gl, g_fin in grp_outcomes:
+                    merged.add((s_w + g_w, s_l + g_l, s_gw + g_gw, s_gl + g_gl, s_fin + g_fin))
+            if len(merged) > 2048:
+                states = set()
+                break
+            states = merged
+        if not states:
+            has_intractable_group = True
+            sym_rec["_intractable"] = True
+            return
+        outcomes: set[tuple[int, int, Decimal, Decimal]] = set()
+        for s_w, s_l, s_gw, s_gl, s_fin in states:
+            if s_fin > _DEC_ZERO:
+                outcomes.add((s_w + 1, s_l, s_gw + s_fin, s_gl))
+            elif s_fin < _DEC_ZERO:
+                outcomes.add((s_w, s_l + 1, s_gw, s_gl + abs(s_fin)))
+            else:
+                outcomes.add((s_w, s_l, s_gw, s_gl))
+        if len(outcomes) == 1:
+            w_c, l_c, gw_v, gl_v = next(iter(outcomes))
+            det_win_count += w_c
+            det_loss_count += l_c
+            det_gross_win += gw_v
+            det_gross_loss += gl_v
+            sym_rec["win_count"] += w_c
+            sym_rec["loss_count"] += l_c
+            sym_rec["_gross_win"] += gw_v
+            sym_rec["_gross_loss"] += gl_v
+        else:
+            ambiguous_settled_groups.append(outcomes)
+            sym_rec["_ambiguous_groups"].append(outcomes)
+
+    def _drain_dq_sides(
+        dq: deque[dict[str, Any]],
+        open_side: int,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Extract all open-side and opposing-side legs from existing open entries in ``dq``."""
+        prior_open_legs: list[dict[str, Any]] = []
+        prior_opp_legs: list[dict[str, Any]] = []
+        while dq:
+            entry = dq.popleft()
+            if entry["kind"] == "lot":
+                prior_open_legs.append(
+                    {
+                        "qty": entry["qty"],
+                        "price": entry["price"],
+                        "fee_per_unit": entry["fee_per_unit"],
+                    }
+                )
+            else:
+                # Reverse any uniform-cost partial bookings? Only non-partial groups carry closes
+                # without partial bookings; if uniform-cost partial bookings already settled some
+                # shares, carry only remaining net qty at uniform open cost.
+                p_books = entry.get("partial_bookings") or []
+                if p_books and len(p_books) == len(entry.get("closes") or []):
+                    open_terms = {(gl["price"], gl["fee_per_unit"]) for gl in entry["lots"]}
+                    o_px, o_fee = next(iter(open_terms))
+                    if entry["qty"] > _DEC_ZERO:
+                        prior_open_legs.append(
+                            {"qty": entry["qty"], "price": o_px, "fee_per_unit": o_fee}
+                        )
+                else:
+                    for gl in entry["lots"]:
+                        prior_open_legs.append(
+                            {
+                                "qty": gl["qty"],
+                                "price": gl["price"],
+                                "fee_per_unit": gl["fee_per_unit"],
+                            }
+                        )
+                    for cq, cp, cf in entry.get("closes") or []:
+                        prior_opp_legs.append({"qty": cq, "price": cp, "fee_per_unit": cf})
+        _ = open_side
+        return prior_open_legs, prior_opp_legs
+
+    def _process_single_fill(account: str, symbol: str, fill: Mapping[str, Any]) -> None:
         side = str(fill.get("side") or "").strip().upper()
-        if not symbol or (side not in _FIFO_BUY_SIDES and side not in _FIFO_SELL_SIDES):
-            continue
         qty = _to_dec(fill.get("filled_qty"))
         price = _to_dec(fill.get("fill_price"))
-        if qty <= _DEC_ZERO or price <= _DEC_ZERO:
-            continue
-
-        account = str(fill.get("account") or "").strip().upper()
         signed_side = 1 if side in _FIFO_BUY_SIDES else -1
-        total_fee = _to_dec(fill.get("commission_usd")) + _to_dec(fill.get("borrow_fee_usd"))
-        fee_per_unit = total_fee / qty
+        comm_d = _opt_dec(fill.get("commission_usd")) or _DEC_ZERO
+        borrow_d = _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO
+        fee_per_unit = (comm_d + borrow_d) / qty
 
         dq = open_lots.setdefault((account, symbol), deque())
         rem_qty = qty
         matched_qty = _DEC_ZERO
         matched_pnl = _DEC_ZERO
+        settled_groups: list[
+            tuple[int, list[dict[str, Any]], list[tuple[Decimal, Decimal, Decimal]]]
+        ] = []
 
-        while rem_qty > _DEC_ZERO and dq and dq[0][0] != signed_side:
-            lot = dq[0]
-            lot_side = int(lot[0])
-            lot_qty: Decimal = lot[1]
-            lot_price: Decimal = lot[2]
-            lot_fee_per_unit: Decimal = lot[3]
-            slice_qty = rem_qty if rem_qty <= lot_qty else lot_qty
-            gross_slice = (
-                (price - lot_price) * slice_qty
-                if lot_side == 1
-                else (lot_price - price) * slice_qty
-            )
-            fee_slice = (lot_fee_per_unit + fee_per_unit) * slice_qty
-            matched_pnl += gross_slice - fee_slice
-            matched_qty += slice_qty
-            rem_qty -= slice_qty
-            if lot_qty - slice_qty <= _DEC_ZERO:
-                dq.popleft()
+        while rem_qty > _DEC_ZERO and dq and int(dq[0]["side"]) != signed_side:
+            head = dq[0]
+            if head["kind"] == "lot":
+                lot_side = int(head["side"])
+                lot_qty: Decimal = head["qty"]
+                lot_price: Decimal = head["price"]
+                lot_fee_per_unit: Decimal = head["fee_per_unit"]
+                slice_qty = rem_qty if rem_qty <= lot_qty else lot_qty
+                gross_slice = (
+                    (price - lot_price) * slice_qty
+                    if lot_side == 1
+                    else (lot_price - price) * slice_qty
+                )
+                fee_slice = (lot_fee_per_unit + fee_per_unit) * slice_qty
+                matched_pnl += gross_slice - fee_slice
+                matched_qty += slice_qty
+                rem_qty -= slice_qty
+                if lot_qty - slice_qty <= _DEC_ZERO:
+                    dq.popleft()
+                else:
+                    head["qty"] = lot_qty - slice_qty
             else:
-                lot[1] = lot_qty - slice_qty
+                group_qty: Decimal = head["qty"]
+                slice_qty = rem_qty if rem_qty <= group_qty else group_qty
+                grp_side = int(head["side"])
+                grp_lots: list[dict[str, Any]] = head["lots"]
+                distinct_open_terms = {(gl["price"], gl["fee_per_unit"]) for gl in grp_lots}
+                head["closes"].append((slice_qty, price, fee_per_unit))
+                rem_qty -= slice_qty
+                head["qty"] = group_qty - slice_qty
+                partial_bookings: list[Decimal] = head.setdefault("partial_bookings", [])
 
-        if matched_qty > _DEC_ZERO:
-            roundtrips += 1
-            total_pnl += matched_pnl
-            sym_rec = by_symbol.setdefault(
+                if len(distinct_open_terms) == 1 and not head.get("mixed_simultaneous_open"):
+                    open_px, open_fee = next(iter(distinct_open_terms))
+                    gross_slice = (
+                        (price - open_px) * slice_qty
+                        if grp_side == 1
+                        else (open_px - price) * slice_qty
+                    )
+                    slice_pnl = gross_slice - (open_fee + fee_per_unit) * slice_qty
+                    matched_pnl += slice_pnl
+                    matched_qty += slice_qty
+                    partial_bookings.append(slice_pnl)
+                    if head["qty"] <= _DEC_ZERO:
+                        dq.popleft()
+                elif head["qty"] <= _DEC_ZERO:
+                    dq.popleft()
+                    settled_groups.append((grp_side, grp_lots, list(head["closes"])))
+
+        if settled_groups:
+            # R8 (Codex R5 F3): this ONE closing fill settled every group in ``settled_groups``;
+            # all of its contributions are accumulated before it is counted as a single trade.
+            _record_settled_tie_groups(
                 symbol,
-                {
-                    "symbol": symbol,
-                    "roundtrips": 0,
-                    "win_count": 0,
-                    "loss_count": 0,
-                    "_pnl": _DEC_ZERO,
-                },
+                settled_groups,
+                final_close_extra_pnl=matched_pnl if matched_qty > _DEC_ZERO else _DEC_ZERO,
             )
-            sym_rec["roundtrips"] += 1
-            sym_rec["_pnl"] += matched_pnl
-            if matched_pnl > _DEC_ZERO:
-                win_count += 1
-                gross_win += matched_pnl
-                sym_rec["win_count"] += 1
-            elif matched_pnl < _DEC_ZERO:
-                loss_count += 1
-                gross_loss += abs(matched_pnl)
-                sym_rec["loss_count"] += 1
+        elif matched_qty > _DEC_ZERO:
+            _record_matched_roundtrip(symbol, matched_pnl)
 
         if rem_qty > _DEC_ZERO:
-            dq.append([signed_side, rem_qty, price, fee_per_unit])
+            dq.append(
+                {
+                    "kind": "lot",
+                    "side": signed_side,
+                    "qty": rem_qty,
+                    "price": price,
+                    "fee_per_unit": fee_per_unit,
+                }
+            )
+
+    def _fill_leg(fill: Mapping[str, Any]) -> tuple[Decimal, Decimal, Decimal]:
+        qty = _to_dec(fill.get("filled_qty"))
+        comm_d = _opt_dec(fill.get("commission_usd")) or _DEC_ZERO
+        borrow_d = _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO
+        return qty, _to_dec(fill.get("fill_price")), (comm_d + borrow_d) / qty
+
+    def _append_tied_opens(
+        dq: deque[dict[str, Any]], fills: Sequence[Mapping[str, Any]], signed_side: int
+    ) -> None:
+        """Append simultaneous same-side opening fills behind the existing inventory."""
+        prepared_lots: list[dict[str, Any]] = []
+        for fill in fills:
+            qty, price, fee_per_unit = _fill_leg(fill)
+            prepared_lots.append({"qty": qty, "price": price, "fee_per_unit": fee_per_unit})
+        distinct_terms = {(lot["price"], lot["fee_per_unit"]) for lot in prepared_lots}
+        if len(distinct_terms) == 1:
+            for lot in prepared_lots:
+                dq.append(
+                    {
+                        "kind": "lot",
+                        "side": signed_side,
+                        "qty": lot["qty"],
+                        "price": lot["price"],
+                        "fee_per_unit": lot["fee_per_unit"],
+                    }
+                )
+        else:
+            canonical_lots = sorted(
+                prepared_lots,
+                key=lambda item: (item["price"], item["fee_per_unit"], item["qty"]),
+            )
+            dq.append(
+                {
+                    "kind": "tie_group",
+                    "side": signed_side,
+                    "qty": sum((lot["qty"] for lot in canonical_lots), _DEC_ZERO),
+                    "lots": canonical_lots,
+                    "closes": [],
+                    "partial_bookings": [],
+                }
+            )
+
+    def _process_tied_closes(account: str, symbol: str, fills: Sequence[Mapping[str, Any]]) -> None:
+        """Book simultaneous closing fills (no proven sequence) against earlier FIFO inventory.
+
+        R8 (Codex R5 F5): the certain total and trade count are always booked. Win/loss counts
+        and gross amounts are booked as definite only when every causal ordering of the tied
+        closes yields the same values; otherwise the achievable outcomes are kept as an
+        ambiguous set so order-sensitive metrics (profit factor, averages) are withheld.
+        """
+        nonlocal roundtrips, total_pnl, has_intractable_group
+        dq = open_lots.setdefault((account, symbol), deque())
+        legs = [_fill_leg(fill) for fill in fills]
+        q_tot = sum((leg[0] for leg in legs), _DEC_ZERO)
+        prefix = _plain_lot_prefix(dq, q_tot) if len(fills) > 1 else None
+        if prefix is None or len(set(legs)) == 1:
+            # Single fill, identical fills, or inventory that is not plain FIFO lots: the
+            # pre-existing sequential handling applies unchanged.
+            for fill in fills:
+                _process_single_fill(account, symbol, fill)
+            return
+        open_side = int(dq[0]["side"])
+        perms, truncated = _unique_multiset_permutations(
+            legs, key_fn=lambda leg: leg, max_perms=720
+        )
+        outcomes: set[tuple[int, int, Decimal, Decimal]] = set()
+        for perm in perms:
+            w_cnt = 0
+            l_cnt = 0
+            gw = _DEC_ZERO
+            gl = _DEC_ZERO
+            for trade_pnl in _tied_close_trade_pnls(prefix, open_side, perm):
+                if trade_pnl > _DEC_ZERO:
+                    w_cnt += 1
+                    gw += trade_pnl
+                elif trade_pnl < _DEC_ZERO:
+                    l_cnt += 1
+                    gl += abs(trade_pnl)
+            outcomes.add((w_cnt, l_cnt, gw, gl))
+        if not truncated and len(outcomes) == 1:
+            for fill in fills:
+                _process_single_fill(account, symbol, fill)
+            return
+        # Order-sensitive split: consume the earlier inventory once (the remaining queue and
+        # the total are identical under every ordering) and defer only the per-trade split.
+        group_pnl = sum(_tied_close_trade_pnls(prefix, open_side, legs), _DEC_ZERO)
+        rem_q = q_tot
+        while rem_q > _DEC_ZERO and dq:
+            head_qty: Decimal = dq[0]["qty"]
+            if head_qty <= rem_q:
+                rem_q -= head_qty
+                dq.popleft()
+            else:
+                dq[0]["qty"] = head_qty - rem_q
+                rem_q = _DEC_ZERO
+        roundtrips += len(fills)
+        total_pnl += group_pnl
+        sym_rec = _sym_bucket(symbol)
+        sym_rec["roundtrips"] += len(fills)
+        sym_rec["_pnl"] += group_pnl
+        if truncated:
+            has_intractable_group = True
+            sym_rec["_intractable"] = True
+        else:
+            ambiguous_settled_groups.append(outcomes)
+            sym_rec["_ambiguous_groups"].append(outcomes)
+
+    for _fill_ts, account, symbol, group in grouped_fills:
+        if len(group) == 1:
+            _process_single_fill(account, symbol, group[0])
+            continue
+
+        seqs = [_proven_causal_seq(f) for f in group]
+        if all(s is not None for s in seqs) and len(set(seqs)) == len(group):
+            ordered = [
+                f
+                for _s, f in sorted(
+                    zip(seqs, group, strict=True), key=lambda pair: int(pair[0] or 0)
+                )
+            ]
+            for fill in ordered:
+                _process_single_fill(account, symbol, fill)
+            continue
+
+        dq = open_lots.setdefault((account, symbol), deque())
+        group_sides = {
+            1 if str(f.get("side") or "").strip().upper() in _FIFO_BUY_SIDES else -1 for f in group
+        }
+        all_same_opening_side = len(group_sides) == 1 and (
+            not dq or int(dq[0]["side"]) == next(iter(group_sides))
+        )
+        if all_same_opening_side:
+            _append_tied_opens(dq, group, next(iter(group_sides)))
+        elif len(group_sides) > 1 and not dq:
+            buys: list[dict[str, Any]] = []
+            sells: list[dict[str, Any]] = []
+            for fill in group:
+                f_side = str(fill.get("side") or "").strip().upper()
+                f_signed = 1 if f_side in _FIFO_BUY_SIDES else -1
+                qty = _to_dec(fill.get("filled_qty"))
+                price = _to_dec(fill.get("fill_price"))
+                comm_d = _opt_dec(fill.get("commission_usd")) or _DEC_ZERO
+                borrow_d = _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO
+                fee_per_unit = (comm_d + borrow_d) / qty
+                item = {"qty": qty, "price": price, "fee_per_unit": fee_per_unit}
+                if f_signed == 1:
+                    buys.append(item)
+                else:
+                    sells.append(item)
+            q_buy = sum((b["qty"] for b in buys), _DEC_ZERO)
+            q_sell = sum((s["qty"] for s in sells), _DEC_ZERO)
+            if q_buy == q_sell:
+                buy_cost = sum((b["price"] * b["qty"] for b in buys), _DEC_ZERO)
+                sell_val = sum((s["price"] * s["qty"] for s in sells), _DEC_ZERO)
+                tot_fees = sum((b["fee_per_unit"] * b["qty"] for b in buys), _DEC_ZERO) + sum(
+                    (s["fee_per_unit"] * s["qty"] for s in sells), _DEC_ZERO
+                )
+                _record_matched_roundtrip(symbol, sell_val - buy_cost - tot_fees)
+            else:
+                larger = buys if q_buy > q_sell else sells
+                smaller = sells if q_buy > q_sell else buys
+                larger_side = 1 if q_buy > q_sell else -1
+                q_matched = min(q_buy, q_sell)
+                q_rem = abs(q_buy - q_sell)
+                larger_terms = {(x["price"], x["fee_per_unit"]) for x in larger}
+                if len(larger_terms) == 1:
+                    l_px, l_fee = next(iter(larger_terms))
+                    s_val = sum((x["price"] * x["qty"] for x in smaller), _DEC_ZERO)
+                    s_fees = sum((x["fee_per_unit"] * x["qty"] for x in smaller), _DEC_ZERO)
+                    l_val = l_px * q_matched
+                    l_fees = l_fee * q_matched
+                    cash_pnl = ((s_val - l_val) if larger_side == 1 else (l_val - s_val)) - (
+                        s_fees + l_fees
+                    )
+                    _record_matched_roundtrip(symbol, cash_pnl)
+                    dq.append(
+                        {
+                            "kind": "lot",
+                            "side": larger_side,
+                            "qty": q_rem,
+                            "price": l_px,
+                            "fee_per_unit": l_fee,
+                        }
+                    )
+                else:
+                    canonical_larger = sorted(
+                        larger,
+                        key=lambda item: (item["price"], item["fee_per_unit"], item["qty"]),
+                    )
+                    carried_closes = [(x["qty"], x["price"], x["fee_per_unit"]) for x in smaller]
+                    dq.append(
+                        {
+                            "kind": "tie_group",
+                            "side": larger_side,
+                            "qty": q_rem,
+                            "lots": canonical_larger,
+                            "closes": carried_closes,
+                            "partial_bookings": [],
+                            "mixed_simultaneous_open": True,
+                        }
+                    )
+        else:
+            # R4 F4: Handle simultaneous opposing/mixed fills against existing open inventory
+            # without letting content/insertion order fabricate FIFO PnL across a flat crossing.
+            open_side = int(dq[0]["side"]) if dq else 1
+            open_qty = sum((_to_dec(entry["qty"]) for entry in dq), _DEC_ZERO)
+            same_items: list[dict[str, Any]] = []
+            opp_items: list[dict[str, Any]] = []
+            same_fills: list[Mapping[str, Any]] = []
+            opp_fills: list[Mapping[str, Any]] = []
+            for fill in group:
+                f_side = str(fill.get("side") or "").strip().upper()
+                f_signed = 1 if f_side in _FIFO_BUY_SIDES else -1
+                qty = _to_dec(fill.get("filled_qty"))
+                price = _to_dec(fill.get("fill_price"))
+                comm_d = _opt_dec(fill.get("commission_usd")) or _DEC_ZERO
+                borrow_d = _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO
+                fee_per_unit = (comm_d + borrow_d) / qty
+                leg = {"qty": qty, "price": price, "fee_per_unit": fee_per_unit}
+                if f_signed == open_side:
+                    same_items.append(leg)
+                    same_fills.append(fill)
+                else:
+                    opp_items.append(leg)
+                    opp_fills.append(fill)
+            q_opp = sum((x["qty"] for x in opp_items), _DEC_ZERO)
+            opp_terms = {(x["price"], x["fee_per_unit"]) for x in opp_items}
+            crosses_flat_ambiguously = (
+                bool(dq) and not same_items and q_opp > open_qty and len(opp_terms) > 1
+            )
+            mixed_with_open = bool(dq) and bool(same_items) and bool(opp_items)
+            if mixed_with_open and q_opp <= open_qty and _plain_lot_prefix(dq, q_opp) is not None:
+                # R8 (Codex R5 F4): the tied closing fills are fully covered by inventory that
+                # is FIFO-older than every tied opening fill, so under every causal ordering
+                # they match that earlier inventory first. Only the tied opens stay unordered.
+                _process_tied_closes(account, symbol, opp_fills)
+                _append_tied_opens(dq, same_fills, open_side)
+            elif crosses_flat_ambiguously or mixed_with_open:
+                prior_open, prior_opp = _drain_dq_sides(dq, open_side)
+                all_open_side = prior_open + same_items
+                all_opp_side = prior_opp + opp_items
+                q_open_tot = sum((x["qty"] for x in all_open_side), _DEC_ZERO)
+                q_opp_tot = sum((x["qty"] for x in all_opp_side), _DEC_ZERO)
+                if q_open_tot == q_opp_tot:
+                    open_cost = sum((x["price"] * x["qty"] for x in all_open_side), _DEC_ZERO)
+                    opp_val = sum((x["price"] * x["qty"] for x in all_opp_side), _DEC_ZERO)
+                    tot_fees = sum(
+                        (x["fee_per_unit"] * x["qty"] for x in all_open_side), _DEC_ZERO
+                    ) + sum((x["fee_per_unit"] * x["qty"] for x in all_opp_side), _DEC_ZERO)
+                    cash_pnl = (
+                        (opp_val - open_cost) if open_side == 1 else (open_cost - opp_val)
+                    ) - tot_fees
+                    _record_matched_roundtrip(symbol, cash_pnl)
+                else:
+                    if q_opp_tot > q_open_tot:
+                        net_side = -open_side
+                        larger_legs = all_opp_side
+                        smaller_legs = all_open_side
+                    else:
+                        net_side = open_side
+                        larger_legs = all_open_side
+                        smaller_legs = all_opp_side
+                    canonical_larger = sorted(
+                        larger_legs,
+                        key=lambda item: (item["price"], item["fee_per_unit"], item["qty"]),
+                    )
+                    carried_closes = [
+                        (x["qty"], x["price"], x["fee_per_unit"]) for x in smaller_legs
+                    ]
+                    dq.append(
+                        {
+                            "kind": "tie_group",
+                            "side": net_side,
+                            "qty": abs(q_opp_tot - q_open_tot),
+                            "lots": canonical_larger,
+                            "closes": carried_closes,
+                            "partial_bookings": [],
+                            "mixed_simultaneous_open": True,
+                        }
+                    )
+            else:
+                _process_tied_closes(account, symbol, group)
 
     per_symbol_pnl: dict[str, dict[str, Any]] = {}
     for sym in sorted(by_symbol):
         rec = by_symbol[sym]
         rts_s = int(rec["roundtrips"])
-        wins_s = int(rec["win_count"])
+        sym_ambig: list[set[tuple[int, int, Decimal, Decimal]]] = rec["_ambiguous_groups"]
+        if rec["_intractable"]:
+            sym_wins: int | None = None
+            sym_losses: int | None = None
+            sym_wr: float | None = None
+        elif sym_ambig:
+            s_states, s_trunc = _combine_settlement_outcomes(
+                int(rec["win_count"]),
+                int(rec["loss_count"]),
+                rec["_gross_win"],
+                rec["_gross_loss"],
+                sym_ambig,
+            )
+            if s_trunc or not s_states:
+                sym_wins = None
+                sym_losses = None
+                sym_wr = None
+            else:
+                ws_set = {st[0] for st in s_states}
+                ls_set = {st[1] for st in s_states}
+                sym_wins = next(iter(ws_set)) if len(ws_set) == 1 else None
+                sym_losses = next(iter(ls_set)) if len(ls_set) == 1 else None
+                sym_wr = (
+                    round(sym_wins / rts_s, 6)
+                    if (sym_wins is not None and rts_s > 0)
+                    else (0.0 if rts_s == 0 else None)
+                )
+        else:
+            sym_wins = int(rec["win_count"])
+            sym_losses = int(rec["loss_count"])
+            sym_wr = round(sym_wins / rts_s, 6) if rts_s > 0 else 0.0
         per_symbol_pnl[sym] = {
             "symbol": sym,
             "roundtrips": rts_s,
-            "win_count": wins_s,
-            "loss_count": int(rec["loss_count"]),
-            "win_rate": round(wins_s / rts_s, 6) if rts_s > 0 else 0.0,
+            "win_count": sym_wins,
+            "loss_count": sym_losses,
+            "win_rate": sym_wr,
             "realized_pnl_usd": round(float(rec["_pnl"]), 2),
         }
 
     open_inventory_lots = sum(len(q) for q in open_lots.values())
-    win_rate = round(win_count / roundtrips, 6) if roundtrips > 0 else 0.0
-    profit_factor = round(float(gross_win / gross_loss), 4) if gross_loss > _DEC_ZERO else None
-    avg_win_usd = round(float(gross_win / win_count), 4) if win_count > 0 else 0.0
-    avg_loss_usd = round(float(-gross_loss / loss_count), 4) if loss_count > 0 else 0.0
+    unresolved_ambiguous_ties_count = sum(
+        1 for dq in open_lots.values() for entry in dq if _tie_group_has_unresolved_pnl(entry)
+    )
     expectancy_usd = round(float(total_pnl / roundtrips), 4) if roundtrips > 0 else 0.0
+    indeterminate_trade_metrics: list[str] = []
+
+    if has_intractable_group:
+        win_count_out: int | None = None
+        loss_count_out: int | None = None
+        win_rate_out: float | None = None
+        profit_factor_out: float | None = None
+        avg_win_out: float | None = None
+        avg_loss_out: float | None = None
+        indeterminate_trade_metrics = [
+            "avg_loss_usd",
+            "avg_win_usd",
+            "loss_count",
+            "profit_factor",
+            "win_count",
+            "win_rate",
+        ]
+    elif ambiguous_settled_groups:
+        states, truncated_comb = _combine_settlement_outcomes(
+            det_win_count,
+            det_loss_count,
+            det_gross_win,
+            det_gross_loss,
+            ambiguous_settled_groups,
+        )
+        if truncated_comb or not states:
+            win_count_out = None
+            loss_count_out = None
+            win_rate_out = None
+            profit_factor_out = None
+            avg_win_out = None
+            avg_loss_out = None
+            indeterminate_trade_metrics = [
+                "avg_loss_usd",
+                "avg_win_usd",
+                "loss_count",
+                "profit_factor",
+                "win_count",
+                "win_rate",
+            ]
+        else:
+            wc_set = {st[0] for st in states}
+            lc_set = {st[1] for st in states}
+            wr_set = {round(st[0] / roundtrips, 6) if roundtrips > 0 else 0.0 for st in states}
+            pf_set = {
+                round(float(st[2] / st[3]), 4) if st[3] > _DEC_ZERO else None for st in states
+            }
+            aw_set = {round(float(st[2] / st[0]), 4) if st[0] > 0 else 0.0 for st in states}
+            al_set = {round(float(-st[3] / st[1]), 4) if st[1] > 0 else 0.0 for st in states}
+            if len(wc_set) == 1:
+                win_count_out = next(iter(wc_set))
+            else:
+                win_count_out = None
+                indeterminate_trade_metrics.append("win_count")
+            if len(lc_set) == 1:
+                loss_count_out = next(iter(lc_set))
+            else:
+                loss_count_out = None
+                indeterminate_trade_metrics.append("loss_count")
+            if len(wr_set) == 1:
+                win_rate_out = next(iter(wr_set))
+            else:
+                win_rate_out = None
+                indeterminate_trade_metrics.append("win_rate")
+            if len(pf_set) == 1:
+                profit_factor_out = next(iter(pf_set))
+            else:
+                profit_factor_out = None
+                indeterminate_trade_metrics.append("profit_factor")
+            if len(aw_set) == 1:
+                avg_win_out = next(iter(aw_set))
+            else:
+                avg_win_out = None
+                indeterminate_trade_metrics.append("avg_win_usd")
+            if len(al_set) == 1:
+                avg_loss_out = next(iter(al_set))
+            else:
+                avg_loss_out = None
+                indeterminate_trade_metrics.append("avg_loss_usd")
+            indeterminate_trade_metrics.sort()
+    else:
+        win_count_out = det_win_count
+        loss_count_out = det_loss_count
+        win_rate_out = round(det_win_count / roundtrips, 6) if roundtrips > 0 else 0.0
+        profit_factor_out = (
+            round(float(det_gross_win / det_gross_loss), 4) if det_gross_loss > _DEC_ZERO else None
+        )
+        avg_win_out = round(float(det_gross_win / det_win_count), 4) if det_win_count > 0 else 0.0
+        avg_loss_out = (
+            round(float(-det_gross_loss / det_loss_count), 4) if det_loss_count > 0 else 0.0
+        )
 
     return {
         "roundtrips": roundtrips,
-        "win_count": win_count,
-        "loss_count": loss_count,
-        "win_rate": win_rate,
-        "profit_factor": profit_factor,
-        "avg_win_usd": avg_win_usd,
-        "avg_loss_usd": avg_loss_usd,
+        "win_count": win_count_out,
+        "loss_count": loss_count_out,
+        "win_rate": win_rate_out,
+        "profit_factor": profit_factor_out,
+        "avg_win_usd": avg_win_out,
+        "avg_loss_usd": avg_loss_out,
         "expectancy_usd": expectancy_usd,
         "realized_pnl_usd": round(float(total_pnl), 2),
         "open_inventory_lots": open_inventory_lots,
         "per_symbol_roundtrip_pnl": per_symbol_pnl,
+        "excluded_fills_count": excluded_fills_count,
+        "excluded_fill_reasons": dict(sorted(excluded_fill_reasons.items())),
+        "unresolved_ambiguous_ties_count": unresolved_ambiguous_ties_count,
+        "malformed_sequence_fills_count": malformed_sequence_fills_count,
+        "indeterminate_trade_metrics": indeterminate_trade_metrics,
+        "economics_complete": (excluded_fills_count == 0 and unresolved_ambiguous_ties_count == 0),
     }
 
 
@@ -321,20 +1262,39 @@ def _collect_live_1share_performance(manifest_dir: Path) -> dict[str, Any]:
     if not live_duck.is_file():
         empty_fifo = compute_fifo_roundtrip_attribution(())
         return {
+            **empty_fifo,
             "present": False,
+            "snapshot_available": False,
+            "unavailable_reason": f"LIVE_LEDGER_MISSING: {live_duck}",
             "account": "ALPACA_LIVE1",
             "tca_fills_count": 0,
-            "mean_is_bps": 0.0,
-            **empty_fifo,
+            "tca_reference_fills_count": 0,
+            "mean_is_bps": None,
+            "economics_complete": False,
         }
     duck = _read_duckdb_counts(live_duck)
+    if not duck.get("snapshot_available", True):
+        empty_fifo = compute_fifo_roundtrip_attribution(())
+        return {
+            **empty_fifo,
+            "present": False,
+            "snapshot_available": False,
+            "unavailable_reason": duck.get("unavailable_reason") or "LIVE_LEDGER_UNAVAILABLE",
+            "account": "ALPACA_LIVE1",
+            "tca_fills_count": 0,
+            "tca_reference_fills_count": 0,
+            "mean_is_bps": None,
+            "economics_complete": False,
+        }
     fifo = compute_fifo_roundtrip_attribution(duck["tca_fill_details"])
     is_vals: list[Decimal] = duck["tca_is_bps"]
     return {
         "present": True,
+        "snapshot_available": True,
         "account": "ALPACA_LIVE1",
         "tca_fills_count": int(duck["tca_fills_count"]),
-        "mean_is_bps": round(float(_mean_decimal(is_vals)), 6),
+        "tca_reference_fills_count": len(is_vals),
+        "mean_is_bps": round(float(_mean_decimal(is_vals)), 6) if is_vals else None,
         **fifo,
     }
 
@@ -431,6 +1391,58 @@ def summarize_multi_interval_decision_manifest(manifest_dir: Path) -> dict[str, 
     }
 
 
+def _file_sig(path: Path) -> tuple[bool, int, int]:
+    try:
+        st = path.stat()
+        return (True, int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return (False, -1, -1)
+
+
+@contextlib.contextmanager
+def _open_consistent_duckdb_snapshot(duck_path: Path) -> Generator[duckdb.DuckDBPyConnection]:
+    """Open a consistent read snapshot, replaying any active writer WAL in an isolated temp dir."""
+    wal_path = duck_path.with_name(f"{duck_path.name}.wal")
+    wal_exists, wal_size, _ = _file_sig(wal_path)
+
+    # Fast path ONLY when no non-empty WAL exists and read-only direct open succeeds cleanly.
+    if not (wal_exists and wal_size > 0):
+        try:
+            with open_bounded_duckdb(duck_path, read_only=True) as conn:
+                wal_after_exists, wal_after_size, _ = _file_sig(wal_path)
+                if not (wal_after_exists and wal_after_size > 0):
+                    yield conn
+                    return
+        except (OSError, duckdb.Error):
+            pass
+
+    # Active writer or uncheckpointed WAL: copy .duckdb + .wal into a disposable temp dir with
+    # double-stat consistency verification, and open the disposable copy RW so DuckDB replays WAL
+    # safely without ever acquiring a write lock on the live database file.
+    last_exc: Exception | None = None
+    for _attempt in range(3):
+        with tempfile.TemporaryDirectory(prefix="tier0_duck_snap_") as snap_dir:
+            sig_before = (_file_sig(duck_path), _file_sig(wal_path))
+            if not sig_before[0][0]:
+                raise FileNotFoundError(f"DuckDB file vanished during snapshot: {duck_path}")
+            snap_db = Path(snap_dir) / duck_path.name
+            try:
+                shutil.copy2(duck_path, snap_db)
+                if sig_before[1][0]:
+                    shutil.copy2(wal_path, Path(snap_dir) / wal_path.name)
+                sig_after = (_file_sig(duck_path), _file_sig(wal_path))
+                if sig_after != sig_before:
+                    last_exc = RuntimeError("DUCKDB_MUTATED_DURING_SNAPSHOT")
+                    continue
+                with open_bounded_duckdb(snap_db, read_only=False) as conn:
+                    yield conn
+                    return
+            except (OSError, duckdb.Error) as exc:
+                last_exc = exc
+                continue
+    raise RuntimeError(f"DUCKDB_SNAPSHOT_UNAVAILABLE: {last_exc or 'inconsistent snapshot'}")
+
+
 def _populate_duckdb_counts(
     conn: duckdb.DuckDBPyConnection, out: dict[str, Any], today_et: date
 ) -> None:
@@ -492,44 +1504,75 @@ def _populate_duckdb_counts(
             return row[idx] if idx is not None else default
 
         for row in tca_rows:
-            is_d = _to_dec(_col(row, "implementation_shortfall_bps"))
-            is_vals.append(is_d)
-            net_v = _col(row, "total_net_cost_bps")
-            net_vals.append(_to_dec(net_v) if net_v is not None else is_d)
+            is_raw = _col(row, "implementation_shortfall_bps")
+            is_opt = _opt_dec(is_raw)
+            net_raw = _col(row, "total_net_cost_bps")
+            net_opt = _opt_dec(net_raw) if net_raw is not None else is_opt
             borrow_v = _col(row, "borrow_fee_usd")
-            borrow_sum += _to_dec(borrow_v) if borrow_v is not None else _DEC_ZERO
             borrow_bps_v = _col(row, "borrow_bps")
-            borrow_bps_vals.append(_to_dec(borrow_bps_v) if borrow_bps_v is not None else _DEC_ZERO)
             mk60 = _col(row, "markout_60s_bps")
-            if mk60 is not None:
-                mk60_vals.append(_to_dec(mk60))
             qty_v = _col(row, "filled_qty")
             fpx_v = _col(row, "fill_price")
             exec_v = _col(row, "execution_bps")
             delay_v = _col(row, "delay_bps")
             comm_v = _col(row, "commission_usd")
-            fill_details.append(
-                {
-                    "ts_utc": str(_col(row, "ts_utc") or ""),
-                    "account": str(_col(row, "account", "") or ""),
-                    "broker_order_id": str(_col(row, "broker_order_id") or ""),
-                    "symbol": str(_col(row, "symbol") or "").strip().upper(),
-                    "side": str(_col(row, "side") or "").strip().upper(),
-                    "filled_qty": _to_dec(qty_v) if qty_v is not None else Decimal("1"),
-                    "fill_price": _to_dec(fpx_v) if fpx_v is not None else _DEC_ZERO,
-                    "execution_bps": _to_dec(exec_v) if exec_v is not None else _DEC_ZERO,
-                    "delay_bps": _to_dec(delay_v) if delay_v is not None else _DEC_ZERO,
-                    "commission_usd": _to_dec(comm_v) if comm_v is not None else _DEC_ZERO,
-                    "borrow_fee_usd": _to_dec(borrow_v) if borrow_v is not None else _DEC_ZERO,
-                    "is_bps": is_d,
-                }
+            # R4 F6: Never synthesize qty=1 or price=0 when legacy columns are absent.
+            qty_clean: Any = (
+                None
+                if "filled_qty" not in col_idx
+                else (_opt_dec(qty_v) if not _is_raw_non_finite(qty_v) else qty_v)
             )
+            fpx_clean: Any = (
+                None
+                if "fill_price" not in col_idx
+                else (_opt_dec(fpx_v) if not _is_raw_non_finite(fpx_v) else fpx_v)
+            )
+            detail_row: dict[str, Any] = {
+                "ts_utc": str(_col(row, "ts_utc") or ""),
+                "account": str(_col(row, "account", "") or ""),
+                "broker_order_id": str(_col(row, "broker_order_id") or ""),
+                "execution_id": str(_col(row, "execution_id") or ""),
+                "symbol": str(_col(row, "symbol") or "").strip().upper(),
+                "side": str(_col(row, "side") or "").strip().upper(),
+                "filled_qty": qty_clean,
+                "fill_price": fpx_clean,
+                "execution_bps": _opt_dec(exec_v) or _DEC_ZERO,
+                "delay_bps": _opt_dec(delay_v) or _DEC_ZERO,
+                "commission_usd": _opt_dec(comm_v) or _DEC_ZERO,
+                "borrow_fee_usd": _opt_dec(borrow_v) or _DEC_ZERO,
+                "borrow_bps": _opt_dec(borrow_bps_v) or _DEC_ZERO,
+                "is_bps": is_opt,
+                "total_net_cost_bps": net_opt,
+                "markout_60s_bps": _opt_dec(mk60),
+            }
+            for seq_key in ("sequence_id", "event_seq", "seq_no", "fill_seq"):
+                if seq_key in col_idx:
+                    detail_row[seq_key] = _col(row, seq_key)
+            fill_details.append(detail_row)
+        canonical_details = _dedupe_canonical_tca_fills(fill_details)
+        for cfill in canonical_details:
+            c_is = cfill.get("is_bps")
+            if isinstance(c_is, Decimal) and c_is.is_finite():
+                is_vals.append(c_is)
+            c_net = cfill.get("total_net_cost_bps")
+            if isinstance(c_net, Decimal) and c_net.is_finite():
+                net_vals.append(c_net)
+            c_bfee = cfill.get("borrow_fee_usd")
+            if isinstance(c_bfee, Decimal) and c_bfee.is_finite():
+                borrow_sum += c_bfee
+            c_bbps = cfill.get("borrow_bps")
+            if isinstance(c_bbps, Decimal) and c_bbps.is_finite():
+                borrow_bps_vals.append(c_bbps)
+            c_mk60 = cfill.get("markout_60s_bps")
+            if isinstance(c_mk60, Decimal) and c_mk60.is_finite():
+                mk60_vals.append(c_mk60)
+        out["tca_fills_count"] = len(canonical_details)
         out["tca_is_bps"] = is_vals
         out["tca_total_net_cost_bps"] = net_vals
         out["tca_borrow_fee_usd"] = borrow_sum
         out["tca_borrow_bps"] = borrow_bps_vals
         out["tca_markout_60s_bps"] = mk60_vals
-        out["tca_fill_details"] = fill_details
+        out["tca_fill_details"] = canonical_details
     if "paper_supervised_stops" in tables:
         sup_row = conn.execute(
             "SELECT COUNT(DISTINCT broker_order_id) FROM paper_supervised_stops "
@@ -559,29 +1602,25 @@ def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[s
         "ext_orders_db": 0,
         "ext_protected_db": 0,
         "breaker_latched_db": False,
+        "snapshot_available": False,
+        "unavailable_reason": None,
     }
     if not duck_path.is_file():
+        out["unavailable_reason"] = (
+            f"LEDGER_NOT_A_REGULAR_FILE: {duck_path}"
+            if duck_path.exists()
+            else f"LEDGER_MISSING: {duck_path}"
+        )
         return out
     try:
-        with open_bounded_duckdb(duck_path, read_only=True) as conn:
+        with _open_consistent_duckdb_snapshot(duck_path) as conn:
             _populate_duckdb_counts(conn, out, today_et)
+        out["snapshot_available"] = True
         return out
-    except (OSError, duckdb.Error):
-        pass
-    # Fall back to a temporary snapshot when an active writer holds a Windows file lock.
-    tmp: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".duckdb", delete=False) as tf:
-            tmp = Path(tf.name)
-        shutil.copy2(duck_path, tmp)
-        with open_bounded_duckdb(tmp, read_only=True) as conn:
-            _populate_duckdb_counts(conn, out, today_et)
-    except (OSError, duckdb.Error):
-        pass
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
-    return out
+    except (OSError, RuntimeError, duckdb.Error) as exc:
+        out["snapshot_available"] = False
+        out["unavailable_reason"] = str(exc)
+        return out
 
 
 _IGNITION_CATEGORIES = frozenset(
@@ -1337,7 +2376,16 @@ class PaperPerformanceAggregator:
         slug = account.lower()
         status = _read_json_safe(self.manifest_dir / f"{slug}_live_automation_status.json")
         today_et = datetime.now(_NY_TZ).date()
-        duck = _read_duckdb_counts(self._resolve_duckdb_path(account), today_et)
+        duck_path = self._resolve_duckdb_path(account)
+        duck = _read_duckdb_counts(duck_path, today_et)
+        # R8 (Codex R5 F6): a lane's economics are only complete after a successful ledger
+        # snapshot read. A missing or unreadable ledger keeps its zero defaults but is flagged.
+        snapshot_ok = duck.get("snapshot_available") is True
+        snapshot_reason: str | None = (
+            None
+            if snapshot_ok
+            else str(duck.get("unavailable_reason") or f"LEDGER_UNAVAILABLE: {duck_path}")
+        )
         default_lane = (
             ALPACA_LANE_PROFILES[account]["lane_id"]
             if account in ALPACA_LANE_PROFILES
@@ -1374,13 +2422,19 @@ class PaperPerformanceAggregator:
             pnl_usd = float(lane_fifo["realized_pnl_usd"])
 
         if db_rts > 0 and lane_fifo["roundtrips"] == 0:
-            lane_win_count = int(duck["wins"] or 0)
-            lane_loss_count = max(0, db_rts - lane_win_count)
-            lane_win_rate = round(lane_win_count / db_rts, 6)
+            lane_win_count: int | None = int(duck["wins"] or 0)
+            lane_loss_count: int | None = max(0, db_rts - lane_win_count)
+            lane_win_rate: float | None = round(lane_win_count / db_rts, 6)
         else:
-            lane_win_count = int(lane_fifo["win_count"])
-            lane_loss_count = int(lane_fifo["loss_count"])
-            lane_win_rate = float(lane_fifo["win_rate"])
+            lane_win_count = (
+                int(lane_fifo["win_count"]) if lane_fifo["win_count"] is not None else None
+            )
+            lane_loss_count = (
+                int(lane_fifo["loss_count"]) if lane_fifo["loss_count"] is not None else None
+            )
+            lane_win_rate = (
+                float(lane_fifo["win_rate"]) if lane_fifo["win_rate"] is not None else None
+            )
 
         is_vals: list[Decimal] = duck["tca_is_bps"]
         net_vals: list[Decimal] = duck["tca_total_net_cost_bps"]
@@ -1532,6 +2586,14 @@ class PaperPerformanceAggregator:
             "avg_loss_usd": lane_fifo["avg_loss_usd"],
             "expectancy_usd": lane_fifo["expectancy_usd"],
             "per_symbol_roundtrip_pnl": lane_fifo["per_symbol_roundtrip_pnl"],
+            "excluded_fills_count": int(lane_fifo["excluded_fills_count"]),
+            "excluded_fill_reasons": dict(lane_fifo["excluded_fill_reasons"]),
+            "unresolved_ambiguous_ties_count": int(lane_fifo["unresolved_ambiguous_ties_count"]),
+            "malformed_sequence_fills_count": int(lane_fifo["malformed_sequence_fills_count"]),
+            "indeterminate_trade_metrics": list(lane_fifo["indeterminate_trade_metrics"]),
+            "economics_complete": bool(snapshot_ok and lane_fifo["economics_complete"]),
+            "snapshot_available": snapshot_ok,
+            "unavailable_reason": snapshot_reason,
             "duckdb_orders": duck["duckdb_orders"],
             "duckdb_entries": duck["duckdb_entries"],
             "status_present": bool(status),
@@ -1600,7 +2662,21 @@ class PaperPerformanceAggregator:
             if isinstance(b_u, Decimal):
                 total_borrow_usd += b_u
 
-        df = pl.DataFrame(list(lanes.values()))
+        _agg_cols = (
+            "orders_submitted",
+            "fills",
+            "extended_hours_orders",
+            "extended_hours_protected",
+            "entries",
+            "auto_shorts",
+            "reverses",
+            "reentries",
+            "stop_replaces",
+            "fast_sells",
+            "roundtrips",
+            "realized_pnl_usd",
+        )
+        df = pl.DataFrame([{col: m[col] for col in _agg_cols} for m in lanes.values()])
         max_dd = max((float(m["drawdown_pct"]) for m in lanes.values()), default=0.0)
         total_submitted = int(df["orders_submitted"].sum())
         total_fills = int(df["fills"].sum())
@@ -3536,36 +4612,1594 @@ def _resolve_live_manifest_file(
     return manifest_dir.parent / "live" / "manifests" / filename
 
 
-def _collect_live_entry_decision_stats(live_duck: Path) -> dict[str, Any]:
-    """Read entry decision lifecycle & close_cause breakdown from live DuckDB read-only."""
-    out: dict[str, Any] = {
-        "present": live_duck.is_file(),
-        "total_decisions": 0,
-        "open_decisions": 0,
-        "closed_decisions": 0,
-        "close_causes": {},
-        "entry_authorities": {},
+_CANONICAL_ORIGIN_ORDER: tuple[str, ...] = (
+    "SCANNER_AUTO",
+    "OPERATOR_CONFIRMED",
+    "OWNER_ADOPTED",
+)
+_OWNER_ADOPTED_ORIGINS: frozenset[str] = frozenset(
+    {
+        "OWNER_ADOPTED",
+        "ADOPTED_EXTERNAL_POSITION",
+        "ADOPTED_EXTERNAL",
+        "OWNER_LINEAGE",
     }
-    if not live_duck.is_file():
-        return out
-    with open_bounded_duckdb(live_duck, read_only=True) as conn:
-        tables = {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
-        if "paper_entry_decisions" not in tables:
-            return out
+)
+_SCANNER_AUTO_ORIGINS: frozenset[str] = frozenset(
+    {
+        "SCANNER_AUTO",
+        "AUTO_ENTRY",
+        "FIRST_HINT",
+        "DIRECT_SHORT_ETB",
+        "CONVICTION_LEVERAGED_ENTRY",
+    }
+)
+
+
+def normalize_entry_origin(
+    origin: str | None,
+    *,
+    adopted_external: bool = False,
+) -> str:
+    """Normalize raw entry origins into canonical attribution buckets (fail-closed to UNKNOWN)."""
+    if adopted_external:
+        return "OWNER_ADOPTED"
+    raw = str(origin or "").strip().upper()
+    if not raw:
+        return "UNKNOWN"
+    if raw in _OWNER_ADOPTED_ORIGINS or raw.startswith(("OWNER_ADOPTED_", "ADOPTED_")):
+        return "OWNER_ADOPTED"
+    if raw in _SCANNER_AUTO_ORIGINS or raw.startswith(
+        (
+            "SCANNER_",
+            MICRO_LIVE_ORIGIN_PREFIX,
+            CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX,
+            "INVERSE_HEDGE_",
+            "CONVICTION_INVERSE_HEDGE",
+        )
+    ):
+        return "SCANNER_AUTO"
+    if raw == "OPERATOR_CONFIRMED" or raw.startswith(
+        ("OPERATOR_", "TV_HALF_AUTO", "TV_ALERT", "TV_PRESET", "MANUAL_")
+    ):
+        return "OPERATOR_CONFIRMED"
+    return raw
+
+
+def _parse_ts_utc(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _origin_sort_key(bucket: str) -> tuple[int, str]:
+    if bucket in _CANONICAL_ORIGIN_ORDER:
+        return (0, str(_CANONICAL_ORIGIN_ORDER.index(bucket)))
+    if bucket == "UNKNOWN":
+        return (2, bucket)
+    return (1, bucket)
+
+
+def _opt_dec(value: Any) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    except Exception:  # noqa: BLE001
+        return None
+    return dec if dec.is_finite() else None
+
+
+def _dedupe_canonical_tca_fills(
+    fills: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Reconcile summary vs execution_id detail rows per (account, broker_order_id).
+
+    Exclude summary rows (blank execution_id) ONLY when detail rows reconcile in both
+    aggregate quantity and notional value. If detail rows are incomplete relative to an
+    authoritative summary (summary qty > detail qty), keep the summary and exclude the
+    partial detail rows so neither overall nor per-origin views under- or double-count.
+    """
+    details_by_order: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    summaries_by_order: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    for fill in fills:
+        exec_id = str(fill.get("execution_id") or "").strip()
+        broker_oid = str(fill.get("broker_order_id") or "").strip()
+        if not broker_oid:
+            continue
+        acct = str(fill.get("account") or "").strip().upper()
+        key = (acct, broker_oid)
+        if exec_id:
+            details_by_order.setdefault(key, []).append(fill)
+        else:
+            summaries_by_order.setdefault(key, []).append(fill)
+
+    def _agg_qty_val(rows: Sequence[Mapping[str, Any]]) -> tuple[Decimal | None, Decimal | None]:
+        tot_q = _DEC_ZERO
+        tot_v = _DEC_ZERO
+        for r in rows:
+            q = _opt_dec(r.get("filled_qty"))
+            p = _opt_dec(r.get("fill_price"))
+            if q is None or p is None or q <= _DEC_ZERO or p <= _DEC_ZERO:
+                return None, None
+            tot_q += q
+            tot_v += q * p
+        return tot_q, tot_v
+
+    # Mode per (acct, broker_order_id) that has BOTH details and summaries:
+    # "details" -> drop summaries; "summaries" -> drop incomplete details; "both" -> keep all.
+    keep_mode: dict[tuple[str, str], str] = {}
+    for key in set(details_by_order) & set(summaries_by_order):
+        d_qty, d_val = _agg_qty_val(details_by_order[key])
+        s_qty, s_val = _agg_qty_val(summaries_by_order[key])
+        if d_qty is not None and d_val is not None and s_qty is not None and s_val is not None:
+            if d_qty == s_qty and abs(d_val - s_val) <= Decimal("0.01"):
+                keep_mode[key] = "details"
+            elif s_qty > d_qty:
+                keep_mode[key] = "summaries"
+            elif d_qty > s_qty:
+                keep_mode[key] = "details"
+            else:
+                keep_mode[key] = "summaries"
+        elif s_qty is not None and s_val is not None:
+            keep_mode[key] = "summaries"
+        elif d_qty is not None and d_val is not None:
+            keep_mode[key] = "details"
+        else:
+            keep_mode[key] = "both"
+
+    out: list[Mapping[str, Any]] = []
+    for fill in fills:
+        exec_id = str(fill.get("execution_id") or "").strip()
+        broker_oid = str(fill.get("broker_order_id") or "").strip()
+        if broker_oid:
+            acct = str(fill.get("account") or "").strip().upper()
+            mode = keep_mode.get((acct, broker_oid))
+            if mode == "details" and not exec_id:
+                continue
+            if mode == "summaries" and exec_id:
+                continue
+        out.append(fill)
+    return out
+
+
+def _order_independent_tie_group_slices(
+    grp_side: int,
+    grp_lots: Sequence[Mapping[str, Any]],
+    closes: Sequence[tuple[Decimal, Decimal, Decimal]],
+) -> tuple[int, int, int]:
+    """Return (matched_slice_count, guaranteed_wins, guaranteed_losses) across FIFO orderings."""
+    if not grp_lots or not closes:
+        return 0, 0, 0
+    if len(grp_lots) > 6:
+        return len(closes), 0, 0
+
+    slice_counts: set[int] = set()
+    win_counts: set[int] = set()
+    loss_counts: set[int] = set()
+    for perm in itertools.permutations(grp_lots):
+        rem_lots = [[lot["qty"], lot["price"], lot["fee_per_unit"]] for lot in perm]
+        lot_idx = 0
+        s_cnt = 0
+        w_cnt = 0
+        l_cnt = 0
+        for c_qty, c_px, c_fee in closes:
+            rem_c = c_qty
+            while rem_c > _DEC_ZERO and lot_idx < len(rem_lots):
+                l_qty, l_px, l_fee = rem_lots[lot_idx]
+                sq = rem_c if rem_c <= l_qty else l_qty
+                gross = (c_px - l_px) * sq if grp_side == 1 else (l_px - c_px) * sq
+                pnl = gross - (l_fee + c_fee) * sq
+                s_cnt += 1
+                if pnl > _DEC_ZERO:
+                    w_cnt += 1
+                elif pnl < _DEC_ZERO:
+                    l_cnt += 1
+                rem_c -= sq
+                if l_qty - sq <= _DEC_ZERO:
+                    lot_idx += 1
+                else:
+                    rem_lots[lot_idx][0] = l_qty - sq
+        slice_counts.add(s_cnt)
+        win_counts.add(w_cnt)
+        loss_counts.add(l_cnt)
+
+    eff_slices = next(iter(slice_counts)) if len(slice_counts) == 1 else min(slice_counts)
+    eff_wins = next(iter(win_counts)) if len(win_counts) == 1 else 0
+    eff_losses = next(iter(loss_counts)) if len(loss_counts) == 1 else 0
+    return eff_slices, eff_wins, eff_losses
+
+
+def _per_origin_uniform_close_slices(
+    grp_side: int,
+    grp_lots: Sequence[Mapping[str, Any]],
+    closes: Sequence[tuple[Decimal, Decimal, Decimal]],
+) -> tuple[dict[str, tuple[int, int, int]], set[str]]:
+    """Compute per-origin ``(matched_slices, slice_wins, slice_losses)`` and indeterminate origins.
+
+    Uses exact closed-form boundary arithmetic whenever close sizes divide every opening lot
+    (or opening lot sizes divide every close), eliminating arbitrary lot-count cutoffs (F5).
+    Falls back to deduplicated multiset permutations and flags any remaining uncertainty explicitly.
+    """
+    origins = sorted({str(lot["origin"]) for lot in grp_lots})
+    if not grp_lots or not closes:
+        return {o: (0, 0, 0) for o in origins}, set()
+
+    close_px, close_fee = closes[0][1], closes[0][2]
+    close_qtys = [cq for cq, _cp, _cf in closes]
+    lot_qtys = [_to_dec(lot["qty"]) for lot in grp_lots]
+    distinct_close_qtys = set(close_qtys)
+    distinct_lot_qtys = set(lot_qtys)
+
+    # Exact O(N) closed-form #1: uniform close size `c_q` dividing every opening lot's qty.
+    if len(distinct_close_qtys) == 1:
+        c_q = next(iter(distinct_close_qtys))
+        if c_q > _DEC_ZERO and all(lq % c_q == _DEC_ZERO for lq in lot_qtys):
+            exact_out: dict[str, list[int]] = {o: [0, 0, 0] for o in origins}
+            for lot in grp_lots:
+                o = str(lot["origin"])
+                l_qty = _to_dec(lot["qty"])
+                n_slices = int(l_qty // c_q)
+                gross = (
+                    (close_px - _to_dec(lot["price"])) * c_q
+                    if grp_side == 1
+                    else (_to_dec(lot["price"]) - close_px) * c_q
+                )
+                pnl_unit = gross - (_to_dec(lot["fee_per_unit"]) + close_fee) * c_q
+                exact_out[o][0] += n_slices
+                if pnl_unit > _DEC_ZERO:
+                    exact_out[o][1] += n_slices
+                elif pnl_unit < _DEC_ZERO:
+                    exact_out[o][2] += n_slices
+            return {o: (v[0], v[1], v[2]) for o, v in exact_out.items()}, set()
+
+    # Exact O(N) closed-form #2: uniform lot size `l_q` dividing every close size (incl. 1 close).
+    if len(distinct_lot_qtys) == 1:
+        l_q = next(iter(distinct_lot_qtys))
+        if l_q > _DEC_ZERO and all(cq % l_q == _DEC_ZERO for cq in close_qtys):
+            exact_out2: dict[str, list[int]] = {o: [0, 0, 0] for o in origins}
+            for lot in grp_lots:
+                o = str(lot["origin"])
+                gross = (
+                    (close_px - _to_dec(lot["price"])) * l_q
+                    if grp_side == 1
+                    else (_to_dec(lot["price"]) - close_px) * l_q
+                )
+                pnl_lot = gross - (_to_dec(lot["fee_per_unit"]) + close_fee) * l_q
+                exact_out2[o][0] += 1
+                if pnl_lot > _DEC_ZERO:
+                    exact_out2[o][1] += 1
+                elif pnl_lot < _DEC_ZERO:
+                    exact_out2[o][2] += 1
+            return {o: (v[0], v[1], v[2]) for o, v in exact_out2.items()}, set()
+
+    perms, truncated = _unique_multiset_permutations(
+        grp_lots,
+        key_fn=lambda lot: (
+            _to_dec(lot["qty"]),
+            _to_dec(lot["price"]),
+            _to_dec(lot["fee_per_unit"]),
+            str(lot["origin"]),
+        ),
+        max_perms=1000,
+    )
+    if truncated or not perms:
+        out_fb: dict[str, list[int]] = {o: [0, 0, 0] for o in origins}
+        for lot in grp_lots:
+            o = str(lot["origin"])
+            l_qty = _to_dec(lot["qty"])
+            gross = (
+                (close_px - _to_dec(lot["price"])) * l_qty
+                if grp_side == 1
+                else (_to_dec(lot["price"]) - close_px) * l_qty
+            )
+            pnl = gross - (_to_dec(lot["fee_per_unit"]) + close_fee) * l_qty
+            out_fb[o][0] += 1
+            if pnl > _DEC_ZERO:
+                out_fb[o][1] += 1
+            elif pnl < _DEC_ZERO:
+                out_fb[o][2] += 1
+        return {o: (v[0], v[1], v[2]) for o, v in out_fb.items()}, set(origins)
+
+    per_orig_slices: dict[str, set[int]] = {o: set() for o in origins}
+    per_orig_wins: dict[str, set[int]] = {o: set() for o in origins}
+    per_orig_losses: dict[str, set[int]] = {o: set() for o in origins}
+    for perm in perms:
+        rem_qtys: list[Decimal] = [_to_dec(lot["qty"]) for lot in perm]
+        lot_meta: list[tuple[Decimal, Decimal, str]] = [
+            (_to_dec(lot["price"]), _to_dec(lot["fee_per_unit"]), str(lot["origin"]))
+            for lot in perm
+        ]
+        lot_idx = 0
+        s_map = {o: 0 for o in origins}
+        w_map = {o: 0 for o in origins}
+        l_map = {o: 0 for o in origins}
+        for c_qty, c_px, c_fee in closes:
+            rem_c = c_qty
+            while rem_c > _DEC_ZERO and lot_idx < len(rem_qtys):
+                l_qty = rem_qtys[lot_idx]
+                l_px, l_fee, l_orig = lot_meta[lot_idx]
+                sq = rem_c if rem_c <= l_qty else l_qty
+                gross = (c_px - l_px) * sq if grp_side == 1 else (l_px - c_px) * sq
+                pnl = gross - (l_fee + c_fee) * sq
+                s_map[l_orig] += 1
+                if pnl > _DEC_ZERO:
+                    w_map[l_orig] += 1
+                elif pnl < _DEC_ZERO:
+                    l_map[l_orig] += 1
+                rem_c -= sq
+                if l_qty - sq <= _DEC_ZERO:
+                    lot_idx += 1
+                else:
+                    rem_qtys[lot_idx] = l_qty - sq
+        for o in origins:
+            per_orig_slices[o].add(s_map[o])
+            per_orig_wins[o].add(w_map[o])
+            per_orig_losses[o].add(l_map[o])
+
+    result: dict[str, tuple[int, int, int]] = {}
+    indeterminate_origins: set[str] = set()
+    for o in origins:
+        sc = per_orig_slices[o]
+        wc = per_orig_wins[o]
+        lc = per_orig_losses[o]
+        if len(sc) > 1 or len(wc) > 1 or len(lc) > 1:
+            indeterminate_origins.add(o)
+        eff_s = next(iter(sc)) if len(sc) == 1 else min(sc)
+        eff_w = next(iter(wc)) if len(wc) == 1 else min(wc)
+        eff_l = next(iter(lc)) if len(lc) == 1 else min(lc)
+        result[o] = (eff_s, eff_w, eff_l)
+    return result, indeterminate_origins
+
+
+def _compute_origin_attributed_results(
+    decisions: Sequence[Mapping[str, Any]],
+    fills: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Aggregate account/window-scoped per-origin decision, lifecycle FIFO, slice, and TCA stats."""
+    buckets: dict[str, dict[str, Any]] = {}
+
+    def _bucket(name: str) -> dict[str, Any]:
+        return buckets.setdefault(
+            name,
+            {
+                "raw_origins": set(),
+                "decisions_count": 0,
+                "open_decisions": 0,
+                "closed_decisions": 0,
+                "lifecycle_count": 0,
+                "open_lifecycle_count": 0,
+                "matched_slice_count": 0,
+                "slice_win_count": 0,
+                "slice_loss_count": 0,
+                "win_count": 0,
+                "loss_count": 0,
+                "breakeven_count": 0,
+                "_pnl": _DEC_ZERO,
+                "_gross_win": _DEC_ZERO,
+                "_gross_loss": _DEC_ZERO,
+                "_ambiguous_gross": [],
+                "_indeterminate": set(),
+                "execution_count": 0,
+                "_is_bps": [],
+                "ambiguous_timestamp_ties_count": 0,
+                "unresolved_ambiguous_ties_count": 0,
+                "indeterminate_slice_groups_count": 0,
+                "malformed_sequence_fills_count": 0,
+                "unparseable_timestamp_fills_count": 0,
+                "invalid_economic_fills_count": 0,
+                "excluded_fills_count": 0,
+                "excluded_fill_reasons": {},
+            },
+        )
+
+    canonical_fills = _dedupe_canonical_tca_fills(fills)
+    fill_accounts = {
+        str(f.get("account") or "").strip().upper()
+        for f in canonical_fills
+        if str(f.get("account") or "").strip()
+    }
+    inferred_single_account: str | None = (
+        next(iter(fill_accounts))
+        if len(fill_accounts) == 1
+        else ("" if not fill_accounts else None)
+    )
+
+    # Strictly account-scoped indexes: (account, client_order_id) and (account, symbol).
+    by_cid: dict[tuple[str, str], str | None] = {}
+    by_symbol: dict[
+        tuple[str, str], list[tuple[datetime | None, datetime | None, bool, str, str]]
+    ] = {}
+
+    for dec in decisions:
+        raw_origin_val = dec.get("origin")
+        raw_token = str(raw_origin_val or "").strip().upper() or "NULL"
+        adopted = bool(dec.get("adopted_external") is True)
+        bucket_name = normalize_entry_origin(
+            str(raw_origin_val) if raw_origin_val is not None else None,
+            adopted_external=adopted,
+        )
+        rec = _bucket(bucket_name)
+        rec["raw_origins"].add(raw_token)
+        rec["decisions_count"] += 1
+        raw_closed = dec.get("closed_at")
+        has_raw_closed = raw_closed is not None and str(raw_closed).strip() != ""
+        if not has_raw_closed:
+            rec["open_decisions"] += 1
+        else:
+            rec["closed_decisions"] += 1
+
+        raw_dec_acct = str(dec.get("account") or "").strip().upper()
+        dec_acct: str | None = raw_dec_acct if raw_dec_acct else inferred_single_account
+        if dec_acct is None:
+            # Multi-account fills with an account-less decision row cannot be safely attributed.
+            continue
+
+        cid = str(dec.get("client_order_id") or "").strip()
+        if cid:
+            cid_key = (dec_acct, cid)
+            if cid_key in by_cid and by_cid[cid_key] != bucket_name:
+                by_cid[cid_key] = None  # Conflicting owners for same (account, client_order_id)
+            else:
+                by_cid[cid_key] = bucket_name
+
+        sym = str(dec.get("symbol") or "").strip().upper()
+        if sym:
+            raw_side = str(dec.get("side") or "").strip().upper()
+            if raw_side in {"LONG", "BUY"}:
+                side_norm = "LONG"
+            elif raw_side in {"SHORT", "SELL", "SELL_SHORT"}:
+                side_norm = "SHORT"
+            else:
+                side_norm = ""
+            parsed_closed = _parse_ts_utc(raw_closed)
+            close_bound_invalid = has_raw_closed and parsed_closed is None
+            by_symbol.setdefault((dec_acct, sym), []).append(
+                (
+                    _parse_ts_utc(dec.get("decided_at")),
+                    parsed_closed,
+                    close_bound_invalid,
+                    side_norm,
+                    bucket_name,
+                )
+            )
+
+    epoch_min = datetime.min.replace(tzinfo=UTC)
+    for sym_rows in by_symbol.values():
+        sym_rows.sort(key=lambda item: item[0] or epoch_min)
+
+    def _explicit_fill_origin(account: str, fill: Mapping[str, Any]) -> tuple[str | None, bool]:
+        """Return (resolved_origin, explicit_link_attempted) strictly within account."""
+        direct_origin = fill.get("origin")
+        if isinstance(direct_origin, str) and direct_origin.strip():
+            return normalize_entry_origin(direct_origin), True
+        entry_cid = str(fill.get("entry_client_order_id") or "").strip()
+        if entry_cid:
+            # Explicit entry link present: resolve only inside same account; never cross-account
+            # or fall back to another owner's window when the explicit link is missing/ambiguous.
+            return by_cid.get((account, entry_cid)), True
+        for key in ("client_order_id", "broker_order_id"):
+            cid_val = str(fill.get(key) or "").strip()
+            if cid_val and (account, cid_val) in by_cid:
+                return by_cid[(account, cid_val)], True
+        return None, False
+
+    def _window_fill_origin(
+        account: str,
+        symbol: str,
+        signed_side: int,
+        fill_ts: datetime | None,
+    ) -> str:
+        """Require a unique compatible active lifecycle covering fill_ts within account."""
+        if fill_ts is None:
+            return "UNKNOWN"
+        candidates = by_symbol.get((account, symbol))
+        if not candidates:
+            return "UNKNOWN"
+        want_side = "LONG" if signed_side == 1 else "SHORT"
+        matched_buckets: set[str] = set()
+        for dec_ts, close_ts, close_invalid, dec_side, bucket_name in candidates:
+            if dec_ts is None or fill_ts < dec_ts:
+                continue
+            if close_invalid:
+                # Non-null malformed closed_at cannot be treated as open; fail closed on overlap.
+                return "UNKNOWN"
+            if close_ts is not None and fill_ts > close_ts:
+                continue
+            if dec_side not in {"LONG", "SHORT"}:
+                # Missing/unparseable decision side cannot claim fills; fail closed on overlap.
+                return "UNKNOWN"
+            if dec_side != want_side:
+                continue
+            matched_buckets.add(bucket_name)
+        if len(matched_buckets) == 1:
+            return next(iter(matched_buckets))
+        return "UNKNOWN"
+
+    # Separate parseable UTC fills from invalid/non-finite/unparseable rows before FIFO sorting.
+    valid_fills: list[tuple[datetime, str, str, tuple[str, ...], Mapping[str, Any]]] = []
+    excluded_fills: list[tuple[str, Mapping[str, Any]]] = []
+    for fill in canonical_fills:
+        symbol, side, qty_d, price_d, invalid_reason = _validate_economic_fill_row(fill)
+        if (
+            invalid_reason is not None
+            or symbol is None
+            or side is None
+            or qty_d is None
+            or price_d is None
+        ):
+            excluded_fills.append((invalid_reason or "INVALID_FILL", fill))
+            continue
+        fill_ts = _parse_ts_utc(fill.get("ts_utc"))
+        if fill_ts is None:
+            excluded_fills.append(("UNPARSEABLE_TIMESTAMP", fill))
+            continue
+        account = str(fill.get("account") or "").strip().upper()
+        # Deterministic content-based tie key (does not let opaque IDs govern financial order).
+        tie_key = (
+            side,
+            str(qty_d.normalize()),
+            str(price_d.normalize()),
+            str(fill.get("origin") or "").strip().upper(),
+            str(fill.get("entry_client_order_id") or "").strip(),
+            str(fill.get("execution_id") or "").strip(),
+            str(fill.get("broker_order_id") or "").strip(),
+        )
+        valid_fills.append((fill_ts, account, symbol, tie_key, fill))
+
+    # Never drop or misattribute invalid/non-finite/unparseable rows; expose under UNKNOWN.
+    for reason, bad_fill in excluded_fills:
+        unk = _bucket("UNKNOWN")
+        unk["execution_count"] += 1
+        unk["excluded_fills_count"] += 1
+        reasons_map: dict[str, int] = unk["excluded_fill_reasons"]
+        reasons_map[reason] = reasons_map.get(reason, 0) + 1
+        if reason == "UNPARSEABLE_TIMESTAMP":
+            unk["unparseable_timestamp_fills_count"] += 1
+        else:
+            unk["invalid_economic_fills_count"] += 1
+        is_raw = bad_fill.get("implementation_shortfall_bps")
+        if is_raw is None:
+            is_raw = bad_fill.get("is_bps")
+        is_dec = _opt_dec(is_raw)
+        if is_dec is not None:
+            unk["_is_bps"].append(is_dec)
+
+    # Sort strictly by normalized UTC instant, then account/symbol and deterministic tie key.
+    valid_fills.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+
+    # Group fills sharing the exact same (account, symbol, fill_ts) in chronological order.
+    grouped_fills: list[tuple[datetime, str, str, list[Mapping[str, Any]]]] = []
+    for fill_ts, account, symbol, _tie_key, fill in valid_fills:
+        if (
+            grouped_fills
+            and grouped_fills[-1][0] == fill_ts
+            and grouped_fills[-1][1] == account
+            and grouped_fills[-1][2] == symbol
+        ):
+            grouped_fills[-1][3].append(fill)
+        else:
+            grouped_fills.append((fill_ts, account, symbol, [fill]))
+
+    open_lots: dict[tuple[str, str], deque[dict[str, Any]]] = {}
+    active_lifecycle_pnl: dict[tuple[str, str, str], Decimal] = {}
+    # Open lifecycles whose accumulated PnL depends on an unproven fill order (R8 / Codex R5 F5).
+    disputed_open_lifecycles: set[tuple[str, str, str]] = set()
+
+    def _origin_still_open(dq: deque[dict[str, Any]], origin: str) -> bool:
+        for entry in dq:
+            if entry["kind"] == "lot":
+                if str(entry["origin"]) == origin:
+                    return True
+            else:
+                if any(str(lot["origin"]) == origin for lot in entry["lots"]):
+                    return True
+                # Keep provisional UNKNOWN lifecycle open while any multi-origin or forced-UNKNOWN
+                # tie group still holds open shares so partial closes never emit phantom lifecycles.
+                if origin == "UNKNOWN" and (
+                    len({str(lot["origin"]) for lot in entry["lots"]}) > 1
+                    or bool(entry.get("force_unknown_owner"))
+                ):
+                    return True
+        return False
+
+    def _record_is_bps(rec: dict[str, Any], fill: Mapping[str, Any]) -> None:
+        is_raw = fill.get("implementation_shortfall_bps")
+        if is_raw is None:
+            is_raw = fill.get("is_bps")
+        is_dec = _opt_dec(is_raw)
+        if is_dec is not None:
+            rec["_is_bps"].append(is_dec)
+
+    def _finalize_closed_lifecycles(
+        account: str,
+        symbol: str,
+        dq: deque[dict[str, Any]],
+        matched_pnl_by_origin: Mapping[str, Decimal],
+    ) -> None:
+        for lot_origin, origin_pnl in matched_pnl_by_origin.items():
+            rec = _bucket(lot_origin)
+            lc_key = (account, symbol, lot_origin)
+            active_lifecycle_pnl[lc_key] = active_lifecycle_pnl.get(lc_key, _DEC_ZERO) + origin_pnl
+            if not _origin_still_open(dq, lot_origin):
+                lc_pnl = active_lifecycle_pnl.pop(lc_key)
+                rec["lifecycle_count"] += 1
+                if lc_key in disputed_open_lifecycles:
+                    disputed_open_lifecycles.discard(lc_key)
+                    rec["_indeterminate"].update(
+                        ("win_count", "loss_count", "breakeven_count", "profit_factor")
+                    )
+                elif lc_pnl > _DEC_ZERO:
+                    rec["win_count"] += 1
+                    rec["_gross_win"] += lc_pnl
+                elif lc_pnl < _DEC_ZERO:
+                    rec["loss_count"] += 1
+                    rec["_gross_loss"] += abs(lc_pnl)
+                else:
+                    rec["breakeven_count"] += 1
+
+    def _process_single_fill(
+        account: str,
+        symbol: str,
+        fill_ts: datetime,
+        fill: Mapping[str, Any],
+        *,
+        ambiguous_tie: bool,
+    ) -> None:
+        side = str(fill.get("side") or "").strip().upper()
+        qty = _to_dec(fill.get("filled_qty"))
+        price = _to_dec(fill.get("fill_price"))
+        signed_side = 1 if side in _FIFO_BUY_SIDES else -1
+        comm_d = _opt_dec(fill.get("commission_usd")) or _DEC_ZERO
+        borrow_d = _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO
+        fee_per_unit = (comm_d + borrow_d) / qty
+        explicit_origin, explicit_attempted = _explicit_fill_origin(account, fill)
+
+        dq = open_lots.setdefault((account, symbol), deque())
+        rem_qty = qty
+        matched_pnl_by_origin: dict[str, Decimal] = {}
+
+        while rem_qty > _DEC_ZERO and dq and int(dq[0]["side"]) != signed_side:
+            head = dq[0]
+            if head["kind"] == "lot":
+                lot_side = int(head["side"])
+                lot_qty: Decimal = head["qty"]
+                lot_price: Decimal = head["price"]
+                lot_fee_per_unit: Decimal = head["fee_per_unit"]
+                lot_origin: str = str(head["origin"])
+                slice_qty = rem_qty if rem_qty <= lot_qty else lot_qty
+                gross_slice = (
+                    (price - lot_price) * slice_qty
+                    if lot_side == 1
+                    else (lot_price - price) * slice_qty
+                )
+                fee_slice = (lot_fee_per_unit + fee_per_unit) * slice_qty
+                slice_pnl = gross_slice - fee_slice
+                rec = _bucket(lot_origin)
+                rec["matched_slice_count"] += 1
+                rec["_pnl"] += slice_pnl
+                if slice_pnl > _DEC_ZERO:
+                    rec["slice_win_count"] += 1
+                elif slice_pnl < _DEC_ZERO:
+                    rec["slice_loss_count"] += 1
+                matched_pnl_by_origin[lot_origin] = (
+                    matched_pnl_by_origin.get(lot_origin, _DEC_ZERO) + slice_pnl
+                )
+                rem_qty -= slice_qty
+                if lot_qty - slice_qty <= _DEC_ZERO:
+                    dq.popleft()
+                else:
+                    head["qty"] = lot_qty - slice_qty
+            else:
+                # Ambiguous simultaneous opening group:
+                # - F6: When the entire tied group closes at a single uniform price (and ownership
+                #   is not mixed-side forced UNKNOWN), allocate exact per-lot economics & slices to
+                #   each opening lot's origin (reversing any provisional partial UNKNOWN booking).
+                # - R1-11a: On a partial close of uniform-cost lots, immediately recognize the
+                #   order-independent slice PnL under target_origin (single origin or UNKNOWN).
+                # - F5 / R1-11b: On full close across multiple close prices, reconcile total group
+                #   cash PnL (including any carried simultaneous closes) & order-independent slices.
+                group_qty: Decimal = head["qty"]
+                slice_qty = rem_qty if rem_qty <= group_qty else group_qty
+                grp_side = int(head["side"])
+                grp_lots: list[dict[str, Any]] = head["lots"]
+                distinct_open_terms = {(gl["price"], gl["fee_per_unit"]) for gl in grp_lots}
+                distinct_origins = {str(gl["origin"]) for gl in grp_lots}
+                force_unknown = bool(head.get("force_unknown_owner"))
+                target_origin = (
+                    next(iter(distinct_origins))
+                    if (len(distinct_origins) == 1 and not force_unknown)
+                    else "UNKNOWN"
+                )
+                head["closes"].append((slice_qty, price, fee_per_unit))
+                rem_qty -= slice_qty
+                head["qty"] = group_qty - slice_qty
+
+                closes: list[tuple[Decimal, Decimal, Decimal]] = head["closes"]
+                uniform_close = len({(cp, cf) for _cq, cp, cf in closes}) == 1
+                partial_bookings: list[tuple[str, Decimal, int, int]] = head.setdefault(
+                    "partial_bookings", []
+                )
+
+                if head["qty"] <= _DEC_ZERO and uniform_close and not force_unknown:
+                    dq.popleft()
+                    # Reverse any provisional partial booking before exact per-lot allocation.
+                    for p_orig, p_pnl, p_win, p_loss in partial_bookings:
+                        p_rec = _bucket(p_orig)
+                        p_rec["matched_slice_count"] -= 1
+                        p_rec["_pnl"] -= p_pnl
+                        p_rec["slice_win_count"] -= p_win
+                        p_rec["slice_loss_count"] -= p_loss
+                        p_lc_key = (account, symbol, p_orig)
+                        if p_lc_key in active_lifecycle_pnl:
+                            active_lifecycle_pnl[p_lc_key] -= p_pnl
+                            if active_lifecycle_pnl[p_lc_key] == _DEC_ZERO:
+                                active_lifecycle_pnl.pop(p_lc_key, None)
+                    partial_bookings.clear()
+
+                    close_px, close_fee = closes[0][1], closes[0][2]
+                    per_orig_slices, indet_origs = _per_origin_uniform_close_slices(
+                        grp_side, grp_lots, closes
+                    )
+                    for g_origin, (o_slices, o_wins, o_losses) in per_orig_slices.items():
+                        rec = _bucket(g_origin)
+                        rec["matched_slice_count"] += o_slices
+                        rec["slice_win_count"] += o_wins
+                        rec["slice_loss_count"] += o_losses
+                        if g_origin in indet_origs:
+                            rec["indeterminate_slice_groups_count"] += 1
+                    for glot in grp_lots:
+                        g_qty: Decimal = glot["qty"]
+                        g_px: Decimal = glot["price"]
+                        g_fee: Decimal = glot["fee_per_unit"]
+                        g_origin = str(glot["origin"])
+                        g_gross = (
+                            (close_px - g_px) * g_qty
+                            if grp_side == 1
+                            else (g_px - close_px) * g_qty
+                        )
+                        g_pnl = g_gross - (g_fee + close_fee) * g_qty
+                        rec = _bucket(g_origin)
+                        rec["_pnl"] += g_pnl
+                        matched_pnl_by_origin[g_origin] = (
+                            matched_pnl_by_origin.get(g_origin, _DEC_ZERO) + g_pnl
+                        )
+                elif len(distinct_open_terms) == 1 and not head.get("mixed_simultaneous_open"):
+                    open_px, open_fee = next(iter(distinct_open_terms))
+                    gross_slice = (
+                        (price - open_px) * slice_qty
+                        if grp_side == 1
+                        else (open_px - price) * slice_qty
+                    )
+                    slice_pnl = gross_slice - (open_fee + fee_per_unit) * slice_qty
+                    rec = _bucket(target_origin)
+                    rec["matched_slice_count"] += 1
+                    rec["_pnl"] += slice_pnl
+                    s_win = 1 if slice_pnl > _DEC_ZERO else 0
+                    s_loss = 1 if slice_pnl < _DEC_ZERO else 0
+                    rec["slice_win_count"] += s_win
+                    rec["slice_loss_count"] += s_loss
+                    partial_bookings.append((target_origin, slice_pnl, s_win, s_loss))
+                    matched_pnl_by_origin[target_origin] = (
+                        matched_pnl_by_origin.get(target_origin, _DEC_ZERO) + slice_pnl
+                    )
+                    if head["qty"] <= _DEC_ZERO:
+                        dq.popleft()
+                elif head["qty"] <= _DEC_ZERO:
+                    dq.popleft()
+                    total_open_cost = sum((gl["price"] * gl["qty"] for gl in grp_lots), _DEC_ZERO)
+                    total_close_val = sum((cp * cq for cq, cp, _cf in closes), _DEC_ZERO)
+                    total_fees = sum(
+                        (gl["fee_per_unit"] * gl["qty"] for gl in grp_lots), _DEC_ZERO
+                    ) + sum((cf * cq for cq, _cp, cf in closes), _DEC_ZERO)
+                    group_pnl = (
+                        (total_close_val - total_open_cost)
+                        if grp_side == 1
+                        else (total_open_cost - total_close_val)
+                    ) - total_fees
+                    inv_slices, inv_wins, inv_losses = _order_independent_tie_group_slices(
+                        grp_side, grp_lots, closes
+                    )
+                    rec = _bucket(target_origin)
+                    rec["matched_slice_count"] += inv_slices
+                    rec["slice_win_count"] += inv_wins
+                    rec["slice_loss_count"] += inv_losses
+                    rec["_pnl"] += group_pnl
+                    matched_pnl_by_origin[target_origin] = (
+                        matched_pnl_by_origin.get(target_origin, _DEC_ZERO) + group_pnl
+                    )
+
+        _finalize_closed_lifecycles(account, symbol, dq, matched_pnl_by_origin)
+
+        open_origin: str | None = None
+        if rem_qty > _DEC_ZERO:
+            if explicit_attempted:
+                open_origin = explicit_origin or "UNKNOWN"
+            else:
+                open_origin = _window_fill_origin(account, symbol, signed_side, fill_ts)
+            dq.append(
+                {
+                    "kind": "lot",
+                    "side": signed_side,
+                    "qty": rem_qty,
+                    "price": price,
+                    "fee_per_unit": fee_per_unit,
+                    "origin": open_origin,
+                }
+            )
+
+        if explicit_origin is not None:
+            exec_origin = explicit_origin
+        elif len(matched_pnl_by_origin) == 1:
+            exec_origin = next(iter(matched_pnl_by_origin))
+        elif open_origin is not None:
+            exec_origin = open_origin
+        else:
+            exec_origin = "UNKNOWN"
+
+        exec_rec = _bucket(exec_origin)
+        exec_rec["execution_count"] += 1
+        if ambiguous_tie:
+            exec_rec["ambiguous_timestamp_ties_count"] += 1
+        _record_is_bps(exec_rec, fill)
+
+    def _open_tied_same_side(
+        account: str,
+        symbol: str,
+        fill_ts: datetime,
+        fills: Sequence[Mapping[str, Any]],
+        signed_side: int,
+    ) -> None:
+        """Append simultaneous same-side opening fills behind the existing inventory."""
+        dq = open_lots.setdefault((account, symbol), deque())
+        prepared_lots: list[dict[str, Any]] = []
+        for fill in fills:
+            qty = _to_dec(fill.get("filled_qty"))
+            price = _to_dec(fill.get("fill_price"))
+            comm_d = _opt_dec(fill.get("commission_usd")) or _DEC_ZERO
+            borrow_d = _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO
+            fee_per_unit = (comm_d + borrow_d) / qty
+            explicit_origin, explicit_attempted = _explicit_fill_origin(account, fill)
+            open_origin = (
+                (explicit_origin or "UNKNOWN")
+                if explicit_attempted
+                else _window_fill_origin(account, symbol, signed_side, fill_ts)
+            )
+            prepared_lots.append(
+                {
+                    "qty": qty,
+                    "price": price,
+                    "fee_per_unit": fee_per_unit,
+                    "origin": open_origin,
+                    "fill": fill,
+                }
+            )
+            exec_rec = _bucket(open_origin)
+            exec_rec["execution_count"] += 1
+            exec_rec["ambiguous_timestamp_ties_count"] += 1
+            _record_is_bps(exec_rec, fill)
+
+        distinct_terms = {
+            (lot["origin"], lot["price"], lot["fee_per_unit"]) for lot in prepared_lots
+        }
+        if len(distinct_terms) == 1:
+            for lot in prepared_lots:
+                dq.append(
+                    {
+                        "kind": "lot",
+                        "side": signed_side,
+                        "qty": lot["qty"],
+                        "price": lot["price"],
+                        "fee_per_unit": lot["fee_per_unit"],
+                        "origin": lot["origin"],
+                    }
+                )
+        else:
+            # Order-sensitive simultaneous opening lots: store as an unordered tie group
+            # so opaque order IDs can never decide realized P&L attribution.
+            canonical_lots = sorted(
+                (
+                    {
+                        "qty": lot["qty"],
+                        "price": lot["price"],
+                        "fee_per_unit": lot["fee_per_unit"],
+                        "origin": lot["origin"],
+                    }
+                    for lot in prepared_lots
+                ),
+                key=lambda item: (
+                    str(item["origin"]),
+                    item["price"],
+                    item["fee_per_unit"],
+                    item["qty"],
+                ),
+            )
+            dq.append(
+                {
+                    "kind": "tie_group",
+                    "side": signed_side,
+                    "qty": sum((lot["qty"] for lot in canonical_lots), _DEC_ZERO),
+                    "lots": canonical_lots,
+                    "closes": [],
+                }
+            )
+
+    _tied_additive_fields: tuple[tuple[str, str], ...] = (
+        ("matched_slice_count", "matched_slice_count"),
+        ("slice_win_count", "slice_win_count"),
+        ("slice_loss_count", "slice_loss_count"),
+        ("lifecycle_count", "lifecycle_count"),
+        ("win_count", "win_count"),
+        ("loss_count", "loss_count"),
+        ("breakeven_count", "breakeven_count"),
+        ("_pnl", "realized_pnl_usd"),
+    )
+    _tied_slice_fields = frozenset({"matched_slice_count", "slice_win_count", "slice_loss_count"})
+
+    def _process_tied_closes(
+        account: str,
+        symbol: str,
+        fill_ts: datetime,
+        fills: Sequence[Mapping[str, Any]],
+    ) -> None:
+        """Attribute simultaneous closing fills (no proven sequence) against earlier inventory.
+
+        R8 (Codex R5 F4/F5): every causal ordering of the tied closes is replayed against the
+        same plain FIFO inventory. A per-origin figure that is identical under every ordering
+        stays with its owner. A figure that differs is withheld from that owner, named in the
+        owner's ``indeterminate_metrics``, and (when the total is certain) the unattributed
+        remainder is kept in ``UNKNOWN`` so the sum over owners still equals the certain total.
+        """
+        key = (account, symbol)
+        dq = open_lots.setdefault(key, deque())
+        q_tot = sum((_to_dec(f.get("filled_qty")) for f in fills), _DEC_ZERO)
+
+        def _content(fill: Mapping[str, Any]) -> tuple[Any, ...]:
+            is_raw = fill.get("implementation_shortfall_bps")
+            if is_raw is None:
+                is_raw = fill.get("is_bps")
+            return (
+                _to_dec(fill.get("filled_qty")),
+                _to_dec(fill.get("fill_price")),
+                _opt_dec(fill.get("commission_usd")) or _DEC_ZERO,
+                _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO,
+                _explicit_fill_origin(account, fill),
+                _opt_dec(is_raw),
+            )
+
+        perms: list[list[Mapping[str, Any]]] = []
+        truncated = False
+        if (
+            len(fills) > 1
+            and _plain_lot_prefix(dq, q_tot) is not None
+            and len({_content(f) for f in fills}) > 1
+        ):
+            perms, truncated = _unique_multiset_permutations(fills, key_fn=_content, max_perms=720)
+        if len(perms) < 2 and not truncated:
+            # Single fill, identical fills, or inventory that is not plain FIFO lots: the
+            # pre-existing sequential handling applies unchanged.
+            for fill in fills:
+                _process_single_fill(account, symbol, fill_ts, fill, ambiguous_tie=True)
+            return
+
+        # Replay each ordering on scratch state: ``buckets`` is emptied so every trial leaves
+        # pure per-origin deltas, while the inventory and open-lifecycle PnL restart from the
+        # same baseline.
+        saved_buckets = dict(buckets)
+        base_active = dict(active_lifecycle_pnl)
+        base_disputed = set(disputed_open_lifecycles)
+        base_dq = [dict(entry) for entry in dq]
+        trials: list[
+            tuple[
+                dict[str, dict[str, Any]],
+                dict[tuple[str, str, str], Decimal],
+                list[dict[str, Any]],
+            ]
+        ] = []
+        for perm in perms:
+            buckets.clear()
+            active_lifecycle_pnl.clear()
+            active_lifecycle_pnl.update(base_active)
+            disputed_open_lifecycles.clear()
+            disputed_open_lifecycles.update(base_disputed)
+            open_lots[key] = deque(dict(entry) for entry in base_dq)
+            for fill in perm:
+                _process_single_fill(account, symbol, fill_ts, fill, ambiguous_tie=True)
+            trials.append(
+                (
+                    dict(buckets),
+                    {k: v for k, v in active_lifecycle_pnl.items() if k[:2] == key},
+                    [dict(entry) for entry in open_lots[key]],
+                )
+            )
+        buckets.clear()
+        buckets.update(saved_buckets)
+        active_lifecycle_pnl.clear()
+        active_lifecycle_pnl.update(base_active)
+        disputed_open_lifecycles.clear()
+        disputed_open_lifecycles.update(base_disputed)
+        # The remaining inventory is the same under every ordering of non-crossing closes.
+        open_lots[key] = deque(dict(entry) for entry in trials[0][2])
+        dq = open_lots[key]
+
+        zero_rec: dict[str, Any] = {
+            **{fld: 0 for fld, _name in _tied_additive_fields},
+            "_pnl": _DEC_ZERO,
+            "_gross_win": _DEC_ZERO,
+            "_gross_loss": _DEC_ZERO,
+            "execution_count": 0,
+            "ambiguous_timestamp_ties_count": 0,
+            "_is_bps": [],
+        }
+        origins = sorted({o for delta, _a, _q in trials for o in delta})
+
+        def _d(trial_idx: int, origin: str) -> Mapping[str, Any]:
+            return trials[trial_idx][0].get(origin, zero_rec)
+
+        n_trials = len(trials)
+        same_queue = all(t[2] == trials[0][2] for t in trials)
+        if truncated or not same_queue:
+            # Fail closed: too many orderings to enumerate (or an unexpected divergence). Keep
+            # the certain total unattributed and name every touched owner as indeterminate.
+            total_pnl_fc = sum((_d(0, o)["_pnl"] for o in origins), _DEC_ZERO)
+            unk = _bucket("UNKNOWN")
+            unk["_pnl"] += total_pnl_fc
+            unk["_indeterminate"].add("realized_pnl_usd")
+            unk["execution_count"] += len(fills)
+            unk["ambiguous_timestamp_ties_count"] += len(fills)
+            for fill in fills:
+                _record_is_bps(unk, fill)
+            for origin in origins:
+                _bucket(origin)["_indeterminate"].update(
+                    name for _fld, name in _tied_additive_fields
+                )
+                _bucket(origin)["_indeterminate"].update(("profit_factor", "execution_count"))
+                lc_key = (account, symbol, origin)
+                if _origin_still_open(dq, origin):
+                    disputed_open_lifecycles.add(lc_key)
+                else:
+                    active_lifecycle_pnl.pop(lc_key, None)
+                    disputed_open_lifecycles.discard(lc_key)
+            return
+
+        booked: dict[str, dict[str, Any]] = {o: {} for o in origins}
+        for origin in origins:
+            rec = _bucket(origin)
+            for fld, name in _tied_additive_fields:
+                vals = {_d(i, origin)[fld] for i in range(n_trials)}
+                if len(vals) == 1:
+                    val = next(iter(vals))
+                elif fld in _tied_slice_fields:
+                    # Slice counts keep the existing lower-bound convention, flagged.
+                    val = min(vals)
+                    rec["_indeterminate"].add(name)
+                    if fld == "matched_slice_count":
+                        rec["indeterminate_slice_groups_count"] += 1
+                else:
+                    val = _DEC_ZERO if fld == "_pnl" else 0
+                    rec["_indeterminate"].add(name)
+                rec[fld] += val
+                booked[origin][fld] = val
+            gross_vals = {
+                (_d(i, origin)["_gross_win"], _d(i, origin)["_gross_loss"]) for i in range(n_trials)
+            }
+            if len(gross_vals) == 1:
+                g_win, g_loss = next(iter(gross_vals))
+                rec["_gross_win"] += g_win
+                rec["_gross_loss"] += g_loss
+            else:
+                # Lifecycle gross amounts differ by ordering: keep every achievable pair so the
+                # profit factor is published only if all of them agree.
+                rec["_ambiguous_gross"].append(gross_vals)
+
+        # Certain totals: whatever no named owner could keep stays unattributed in UNKNOWN.
+        for fld, name in _tied_additive_fields:
+            totals = {
+                sum((_d(i, o)[fld] for o in origins), _DEC_ZERO if fld == "_pnl" else 0)
+                for i in range(n_trials)
+            }
+            if len(totals) != 1:
+                continue
+            residual = next(iter(totals)) - sum(
+                (booked[o][fld] for o in origins), _DEC_ZERO if fld == "_pnl" else 0
+            )
+            if residual != 0:
+                unk = _bucket("UNKNOWN")
+                unk[fld] += residual
+                unk["_indeterminate"].add(name)
+                if fld in {"lifecycle_count", "win_count", "loss_count", "breakeven_count"}:
+                    unk["_indeterminate"].update(("win_rate", "profit_factor"))
+        for origin in origins:
+            for trial_delta, _act, _queue in trials:
+                trial_rec = trial_delta.get(origin)
+                if trial_rec is not None:
+                    _bucket(origin)["_indeterminate"].update(trial_rec["_indeterminate"])
+
+        # Execution / TCA attribution follows the matched owner, which may depend on order.
+        def _exec_view(trial_idx: int) -> dict[str, tuple[int, int, tuple[Decimal, ...]]]:
+            return {
+                o: (
+                    int(_d(trial_idx, o)["execution_count"]),
+                    int(_d(trial_idx, o)["ambiguous_timestamp_ties_count"]),
+                    tuple(sorted(_d(trial_idx, o)["_is_bps"])),
+                )
+                for o in origins
+            }
+
+        exec_views = [_exec_view(i) for i in range(n_trials)]
+        if all(view == exec_views[0] for view in exec_views):
+            for origin, (exec_n, ties_n, is_vals) in exec_views[0].items():
+                rec = _bucket(origin)
+                rec["execution_count"] += exec_n
+                rec["ambiguous_timestamp_ties_count"] += ties_n
+                rec["_is_bps"].extend(is_vals)
+        else:
+            unk = _bucket("UNKNOWN")
+            unk["execution_count"] += len(fills)
+            unk["ambiguous_timestamp_ties_count"] += len(fills)
+            unk["_indeterminate"].add("execution_count")
+            for fill in fills:
+                _record_is_bps(unk, fill)
+            for origin in origins:
+                _bucket(origin)["_indeterminate"].add("execution_count")
+
+        # Open-lifecycle PnL carried forward: keep it only when every ordering agrees.
+        lc_keys = {k for _d0, act, _q in trials for k in act} | {
+            k for k in base_active if k[:2] == key
+        }
+        for lc_key in lc_keys:
+            carried = {trials[i][1].get(lc_key) for i in range(n_trials)}
+            if len(carried) == 1:
+                only = next(iter(carried))
+                if only is None:
+                    active_lifecycle_pnl.pop(lc_key, None)
+                    disputed_open_lifecycles.discard(lc_key)
+                else:
+                    active_lifecycle_pnl[lc_key] = only
+            elif None in carried:
+                active_lifecycle_pnl.pop(lc_key, None)
+                disputed_open_lifecycles.discard(lc_key)
+            else:
+                disputed_open_lifecycles.add(lc_key)
+
+    for fill_ts, account, symbol, group in grouped_fills:
+        if len(group) == 1:
+            _process_single_fill(account, symbol, fill_ts, group[0], ambiguous_tie=False)
+            continue
+
+        # Check for a proven unique causal sequence across all fills in this timestamp group.
+        seqs = [_proven_causal_seq(f) for f in group]
+        if all(s is not None for s in seqs) and len(set(seqs)) == len(group):
+            ordered = [
+                f
+                for _s, f in sorted(
+                    zip(seqs, group, strict=True), key=lambda pair: int(pair[0] or 0)
+                )
+            ]
+            for fill in ordered:
+                _process_single_fill(account, symbol, fill_ts, fill, ambiguous_tie=False)
+            continue
+
+        # No proven causal sequence for simultaneous fills at the exact same instant.
+        dq = open_lots.setdefault((account, symbol), deque())
+        group_sides = {
+            1 if str(f.get("side") or "").strip().upper() in _FIFO_BUY_SIDES else -1 for f in group
+        }
+        all_same_opening_side = len(group_sides) == 1 and (
+            not dq or int(dq[0]["side"]) == next(iter(group_sides))
+        )
+        if all_same_opening_side:
+            _open_tied_same_side(account, symbol, fill_ts, group, next(iter(group_sides)))
+        elif len(group_sides) > 1 and not dq:
+            # Simultaneous opposite-side fills starting from flat without causal sequence:
+            # matched cash P&L is order-independent, but which origin opened the trade is unknown.
+            buys: list[dict[str, Any]] = []
+            sells: list[dict[str, Any]] = []
+            resolved_origins: set[str] = set()
+            for fill in group:
+                f_side = str(fill.get("side") or "").strip().upper()
+                f_signed = 1 if f_side in _FIFO_BUY_SIDES else -1
+                qty = _to_dec(fill.get("filled_qty"))
+                price = _to_dec(fill.get("fill_price"))
+                comm_d = _opt_dec(fill.get("commission_usd")) or _DEC_ZERO
+                borrow_d = _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO
+                fee_per_unit = (comm_d + borrow_d) / qty
+                explicit_origin, explicit_attempted = _explicit_fill_origin(account, fill)
+                fill_origin = (
+                    (explicit_origin or "UNKNOWN")
+                    if explicit_attempted
+                    else _window_fill_origin(account, symbol, f_signed, fill_ts)
+                )
+                resolved_origins.add(fill_origin)
+                exec_rec = _bucket(fill_origin)
+                exec_rec["execution_count"] += 1
+                exec_rec["ambiguous_timestamp_ties_count"] += 1
+                _record_is_bps(exec_rec, fill)
+                item = {
+                    "qty": qty,
+                    "price": price,
+                    "fee_per_unit": fee_per_unit,
+                    "origin": fill_origin,
+                }
+                if f_signed == 1:
+                    buys.append(item)
+                else:
+                    sells.append(item)
+
+            q_buy = sum((b["qty"] for b in buys), _DEC_ZERO)
+            q_sell = sum((s["qty"] for s in sells), _DEC_ZERO)
+            owner = next(iter(resolved_origins)) if len(resolved_origins) == 1 else "UNKNOWN"
+            if q_buy == q_sell:
+                buy_cost = sum((b["price"] * b["qty"] for b in buys), _DEC_ZERO)
+                sell_val = sum((s["price"] * s["qty"] for s in sells), _DEC_ZERO)
+                tot_fees = sum((b["fee_per_unit"] * b["qty"] for b in buys), _DEC_ZERO) + sum(
+                    (s["fee_per_unit"] * s["qty"] for s in sells), _DEC_ZERO
+                )
+                cash_pnl = sell_val - buy_cost - tot_fees
+                rec = _bucket(owner)
+                rec["matched_slice_count"] += max(1, min(len(buys), len(sells)))
+                rec["_pnl"] += cash_pnl
+                if cash_pnl > _DEC_ZERO:
+                    rec["slice_win_count"] += 1
+                elif cash_pnl < _DEC_ZERO:
+                    rec["slice_loss_count"] += 1
+                _finalize_closed_lifecycles(account, symbol, dq, {owner: cash_pnl})
+            else:
+                larger = buys if q_buy > q_sell else sells
+                smaller = sells if q_buy > q_sell else buys
+                larger_side = 1 if q_buy > q_sell else -1
+                q_matched = min(q_buy, q_sell)
+                q_rem = abs(q_buy - q_sell)
+                larger_terms = {(x["price"], x["fee_per_unit"]) for x in larger}
+                if len(larger_terms) == 1:
+                    l_px, l_fee = next(iter(larger_terms))
+                    s_val = sum((x["price"] * x["qty"] for x in smaller), _DEC_ZERO)
+                    s_fees = sum((x["fee_per_unit"] * x["qty"] for x in smaller), _DEC_ZERO)
+                    l_val = l_px * q_matched
+                    l_fees = l_fee * q_matched
+                    cash_pnl = ((s_val - l_val) if larger_side == 1 else (l_val - s_val)) - (
+                        s_fees + l_fees
+                    )
+                    rec = _bucket(owner)
+                    rec["matched_slice_count"] += max(1, len(smaller))
+                    rec["_pnl"] += cash_pnl
+                    if cash_pnl > _DEC_ZERO:
+                        rec["slice_win_count"] += 1
+                    elif cash_pnl < _DEC_ZERO:
+                        rec["slice_loss_count"] += 1
+                    lc_key = (account, symbol, owner)
+                    active_lifecycle_pnl[lc_key] = (
+                        active_lifecycle_pnl.get(lc_key, _DEC_ZERO) + cash_pnl
+                    )
+                    dq.append(
+                        {
+                            "kind": "lot",
+                            "side": larger_side,
+                            "qty": q_rem,
+                            "price": l_px,
+                            "fee_per_unit": l_fee,
+                            "origin": owner,
+                        }
+                    )
+                else:
+                    # F5: Carry all original larger-side lots AND smaller-side closes (cash/fees)
+                    # inside the tie group so returning to flat reconciles exact total realized PnL.
+                    canonical_larger = sorted(
+                        (
+                            {
+                                "qty": x["qty"],
+                                "price": x["price"],
+                                "fee_per_unit": x["fee_per_unit"],
+                                "origin": x["origin"],
+                            }
+                            for x in larger
+                        ),
+                        key=lambda item: (
+                            str(item["origin"]),
+                            item["price"],
+                            item["fee_per_unit"],
+                            item["qty"],
+                        ),
+                    )
+                    carried_closes = [(x["qty"], x["price"], x["fee_per_unit"]) for x in smaller]
+                    dq.append(
+                        {
+                            "kind": "tie_group",
+                            "side": larger_side,
+                            "qty": q_rem,
+                            "lots": canonical_larger,
+                            "closes": carried_closes,
+                            "force_unknown_owner": owner == "UNKNOWN",
+                            "mixed_simultaneous_open": True,
+                        }
+                    )
+        else:
+            # R4 F4: Handle simultaneous opposing/mixed fills against existing open inventory
+            # without letting content/insertion order fabricate FIFO PnL across a flat crossing.
+            open_side = int(dq[0]["side"]) if dq else 1
+            open_qty = sum((_to_dec(entry["qty"]) for entry in dq), _DEC_ZERO)
+            pre_same: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+            pre_opp: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+            for fill in group:
+                f_side = str(fill.get("side") or "").strip().upper()
+                f_signed = 1 if f_side in _FIFO_BUY_SIDES else -1
+                qty = _to_dec(fill.get("filled_qty"))
+                price = _to_dec(fill.get("fill_price"))
+                comm_d = _opt_dec(fill.get("commission_usd")) or _DEC_ZERO
+                borrow_d = _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO
+                fee_per_unit = (comm_d + borrow_d) / qty
+                explicit_origin, explicit_attempted = _explicit_fill_origin(account, fill)
+                fill_origin = (
+                    (explicit_origin or "UNKNOWN")
+                    if explicit_attempted
+                    else _window_fill_origin(account, symbol, f_signed, fill_ts)
+                )
+                leg = {
+                    "qty": qty,
+                    "price": price,
+                    "fee_per_unit": fee_per_unit,
+                    "origin": fill_origin,
+                }
+                if f_signed == open_side:
+                    pre_same.append((fill, leg))
+                else:
+                    pre_opp.append((fill, leg))
+            q_opp = sum((leg["qty"] for _f, leg in pre_opp), _DEC_ZERO)
+            opp_terms = {(leg["price"], leg["fee_per_unit"]) for _f, leg in pre_opp}
+            opp_origins = {str(leg["origin"]) for _f, leg in pre_opp}
+            crosses_flat_ambiguously = (
+                bool(dq)
+                and not pre_same
+                and q_opp > open_qty
+                and (len(opp_terms) > 1 or len(opp_origins) > 1)
+            )
+            mixed_with_open = bool(dq) and bool(pre_same) and bool(pre_opp)
+            if mixed_with_open and q_opp <= open_qty and _plain_lot_prefix(dq, q_opp) is not None:
+                # R8 (Codex R5 F4): the tied closing fills are fully covered by inventory that
+                # is FIFO-older than every tied opening fill, so under every causal ordering
+                # they match that earlier inventory (and its known owner) first. Only the tied
+                # opening fills remain unordered among themselves.
+                _process_tied_closes(account, symbol, fill_ts, [f for f, _leg in pre_opp])
+                _open_tied_same_side(
+                    account, symbol, fill_ts, [f for f, _leg in pre_same], open_side
+                )
+            elif crosses_flat_ambiguously or mixed_with_open:
+                for fill_raw, leg in pre_same + pre_opp:
+                    exec_rec = _bucket(str(leg["origin"]))
+                    exec_rec["execution_count"] += 1
+                    exec_rec["ambiguous_timestamp_ties_count"] += 1
+                    _record_is_bps(exec_rec, fill_raw)
+                prior_open_legs: list[dict[str, Any]] = []
+                prior_opp_legs: list[dict[str, Any]] = []
+                while dq:
+                    entry = dq.popleft()
+                    if entry["kind"] == "lot":
+                        prior_open_legs.append(
+                            {
+                                "qty": entry["qty"],
+                                "price": entry["price"],
+                                "fee_per_unit": entry["fee_per_unit"],
+                                "origin": str(entry["origin"]),
+                            }
+                        )
+                    else:
+                        p_books = entry.get("partial_bookings") or []
+                        for p_orig, p_pnl, p_win, p_loss in p_books:
+                            p_rec = _bucket(p_orig)
+                            p_rec["matched_slice_count"] -= 1
+                            p_rec["_pnl"] -= p_pnl
+                            p_rec["slice_win_count"] -= p_win
+                            p_rec["slice_loss_count"] -= p_loss
+                            p_lc_key = (account, symbol, p_orig)
+                            if p_lc_key in active_lifecycle_pnl:
+                                active_lifecycle_pnl[p_lc_key] -= p_pnl
+                                if active_lifecycle_pnl[p_lc_key] == _DEC_ZERO:
+                                    active_lifecycle_pnl.pop(p_lc_key, None)
+                        for gl in entry["lots"]:
+                            prior_open_legs.append(
+                                {
+                                    "qty": gl["qty"],
+                                    "price": gl["price"],
+                                    "fee_per_unit": gl["fee_per_unit"],
+                                    "origin": str(gl["origin"]),
+                                }
+                            )
+                        for cq, cp, cf in entry.get("closes") or []:
+                            prior_opp_legs.append(
+                                {"qty": cq, "price": cp, "fee_per_unit": cf, "origin": "UNKNOWN"}
+                            )
+                all_open_side = prior_open_legs + [leg for _f, leg in pre_same]
+                all_opp_side = prior_opp_legs + [leg for _f, leg in pre_opp]
+                all_origins = {str(x["origin"]) for x in all_open_side + all_opp_side}
+                net_owner = next(iter(all_origins)) if len(all_origins) == 1 else "UNKNOWN"
+                q_open_tot = sum((x["qty"] for x in all_open_side), _DEC_ZERO)
+                q_opp_tot = sum((x["qty"] for x in all_opp_side), _DEC_ZERO)
+                if q_open_tot == q_opp_tot:
+                    open_cost = sum((x["price"] * x["qty"] for x in all_open_side), _DEC_ZERO)
+                    opp_val = sum((x["price"] * x["qty"] for x in all_opp_side), _DEC_ZERO)
+                    tot_fees = sum(
+                        (x["fee_per_unit"] * x["qty"] for x in all_open_side), _DEC_ZERO
+                    ) + sum((x["fee_per_unit"] * x["qty"] for x in all_opp_side), _DEC_ZERO)
+                    cash_pnl = (
+                        (opp_val - open_cost) if open_side == 1 else (open_cost - opp_val)
+                    ) - tot_fees
+                    rec = _bucket(net_owner)
+                    rec["matched_slice_count"] += max(1, min(len(all_open_side), len(all_opp_side)))
+                    rec["_pnl"] += cash_pnl
+                    if cash_pnl > _DEC_ZERO:
+                        rec["slice_win_count"] += 1
+                    elif cash_pnl < _DEC_ZERO:
+                        rec["slice_loss_count"] += 1
+                    _finalize_closed_lifecycles(account, symbol, dq, {net_owner: cash_pnl})
+                else:
+                    if q_opp_tot > q_open_tot:
+                        net_side = -open_side
+                        larger_legs = all_opp_side
+                        smaller_legs = all_open_side
+                    else:
+                        net_side = open_side
+                        larger_legs = all_open_side
+                        smaller_legs = all_opp_side
+                    canonical_larger = sorted(
+                        larger_legs,
+                        key=lambda item: (
+                            str(item["origin"]),
+                            item["price"],
+                            item["fee_per_unit"],
+                            item["qty"],
+                        ),
+                    )
+                    carried_closes = [
+                        (x["qty"], x["price"], x["fee_per_unit"]) for x in smaller_legs
+                    ]
+                    dq.append(
+                        {
+                            "kind": "tie_group",
+                            "side": net_side,
+                            "qty": abs(q_opp_tot - q_open_tot),
+                            "lots": canonical_larger,
+                            "closes": carried_closes,
+                            "partial_bookings": [],
+                            "force_unknown_owner": net_owner == "UNKNOWN",
+                            "mixed_simultaneous_open": True,
+                        }
+                    )
+            else:
+                _process_tied_closes(account, symbol, fill_ts, group)
+
+    # Count open lifecycles (non-flat open inventory) and unresolved ambiguous ties per origin.
+    open_lc_keys: set[tuple[str, str, str]] = set()
+    for (acct, sym), dq in open_lots.items():
+        for entry in dq:
+            if entry["kind"] == "lot":
+                open_lc_keys.add((acct, sym, str(entry["origin"])))
+            else:
+                for lot in entry["lots"]:
+                    open_lc_keys.add((acct, sym, str(lot["origin"])))
+                if _tie_group_has_unresolved_pnl(entry):
+                    grp_origins = {str(lot["origin"]) for lot in entry["lots"]}
+                    unres_owner = (
+                        next(iter(grp_origins))
+                        if (len(grp_origins) == 1 and not bool(entry.get("force_unknown_owner")))
+                        else "UNKNOWN"
+                    )
+                    _bucket(unres_owner)["unresolved_ambiguous_ties_count"] += 1
+    for _acct, _sym, lot_origin in open_lc_keys:
+        _bucket(lot_origin)["open_lifecycle_count"] += 1
+
+    results: dict[str, dict[str, Any]] = {}
+    for bucket_name in sorted(buckets, key=_origin_sort_key):
+        rec = buckets[bucket_name]
+        lifecycles = int(rec["lifecycle_count"])
+        wins = int(rec["win_count"])
+        losses = int(rec["loss_count"])
+        breakevens = int(rec["breakeven_count"])
+        gross_win: Decimal = rec["_gross_win"]
+        gross_loss: Decimal = rec["_gross_loss"]
+        is_vals: list[Decimal] = rec["_is_bps"]
+        exec_n = int(rec["execution_count"])
+        tca_n = len(is_vals)
+        excluded_n = int(rec["excluded_fills_count"])
+        unresolved_n = int(rec["unresolved_ambiguous_ties_count"])
+        indet_slices_n = int(rec["indeterminate_slice_groups_count"])
+        # R8 (Codex R5 F5): figures withheld because they depend on an unproven fill order.
+        indet_metrics: set[str] = set(rec["_indeterminate"])
+        amb_gross: list[set[tuple[Decimal, Decimal]]] = rec["_ambiguous_gross"]
+        pf_states: set[tuple[Decimal, Decimal]] = {(gross_win, gross_loss)}
+        for gross_group in amb_gross:
+            pf_states = {(gw + g_w, gl + g_l) for gw, gl in pf_states for g_w, g_l in gross_group}
+            if len(pf_states) > 2048:
+                pf_states = set()
+                break
+        pf_values = {(round(float(gw / gl), 4) if gl > _DEC_ZERO else None) for gw, gl in pf_states}
+        if len(pf_values) == 1 and "profit_factor" not in indet_metrics:
+            origin_pf: float | None = next(iter(pf_values))
+        else:
+            origin_pf = None
+            indet_metrics.add("profit_factor")
+        if indet_metrics & {"lifecycle_count", "win_count", "win_rate"}:
+            indet_metrics.add("win_rate")
+            origin_wr: float | None = None
+        else:
+            origin_wr = round(wins / lifecycles, 6) if lifecycles > 0 else None
+        results[bucket_name] = {
+            "origin": bucket_name,
+            "raw_origins": sorted(rec["raw_origins"]),
+            "reporting_unit": "CLOSED_LIFECYCLE",
+            "decisions_count": int(rec["decisions_count"]),
+            "open_decisions": int(rec["open_decisions"]),
+            "closed_decisions": int(rec["closed_decisions"]),
+            "lifecycle_count": lifecycles,
+            "open_lifecycle_count": int(rec["open_lifecycle_count"]),
+            "matched_slice_count": int(rec["matched_slice_count"]),
+            "slice_win_count": int(rec["slice_win_count"]),
+            "slice_loss_count": int(rec["slice_loss_count"]),
+            "slice_counts_indeterminate": indet_slices_n > 0,
+            "indeterminate_slice_groups_count": indet_slices_n,
+            "indeterminate_metrics": sorted(indet_metrics),
+            "trade_count": lifecycles,
+            "roundtrips": lifecycles,
+            "win_count": wins,
+            "loss_count": losses,
+            "breakeven_count": breakevens,
+            "realized_pnl_usd": round(float(rec["_pnl"]), 2),
+            "win_rate": origin_wr,
+            "profit_factor": origin_pf,
+            "execution_count": exec_n,
+            "tca_fills_count": tca_n,
+            "tca_missing_reference_count": exec_n - tca_n,
+            "tca_coverage_ratio": round(tca_n / exec_n, 6) if exec_n > 0 else None,
+            "mean_is_bps": round(float(_mean_decimal(is_vals)), 6) if is_vals else None,
+            "ambiguous_timestamp_ties_count": int(rec["ambiguous_timestamp_ties_count"]),
+            "unresolved_ambiguous_ties_count": unresolved_n,
+            "unparseable_timestamp_fills_count": int(rec["unparseable_timestamp_fills_count"]),
+            "invalid_economic_fills_count": int(rec["invalid_economic_fills_count"]),
+            "excluded_fills_count": excluded_n,
+            "excluded_fill_reasons": dict(sorted(rec["excluded_fill_reasons"].items())),
+            "economics_complete": (
+                excluded_n == 0 and unresolved_n == 0 and "realized_pnl_usd" not in indet_metrics
+            ),
+        }
+    return results
+
+
+def _read_entry_decision_stats_from_conn(
+    conn: duckdb.DuckDBPyConnection,
+    out: dict[str, Any],
+) -> None:
+    tables = {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
+    decision_rows: list[dict[str, Any]] = []
+    if "paper_entry_decisions" in tables:
         cols = {
             row[1] for row in conn.execute("PRAGMA table_info('paper_entry_decisions')").fetchall()
         }
-        cnt_row = conn.execute(
-            "SELECT COUNT(*), "
-            "SUM(CASE WHEN closed_at IS NULL THEN 1 ELSE 0 END), "
-            "SUM(CASE WHEN closed_at IS NOT NULL THEN 1 ELSE 0 END) "
-            "FROM paper_entry_decisions"
-        ).fetchone()
-        if cnt_row:
-            out["total_decisions"] = int(cnt_row[0] or 0)
-            out["open_decisions"] = int(cnt_row[1] or 0)
-            out["closed_decisions"] = int(cnt_row[2] or 0)
-        if "close_cause" in cols:
+        has_closed_at = "closed_at" in cols
+        if has_closed_at:
+            cnt_row = conn.execute(
+                "SELECT COUNT(*), "
+                "SUM(CASE WHEN closed_at IS NULL THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN closed_at IS NOT NULL THEN 1 ELSE 0 END) "
+                "FROM paper_entry_decisions"
+            ).fetchone()
+            if cnt_row:
+                out["total_decisions"] = int(cnt_row[0] or 0)
+                out["open_decisions"] = int(cnt_row[1] or 0)
+                out["closed_decisions"] = int(cnt_row[2] or 0)
+        else:
+            cnt_row = conn.execute("SELECT COUNT(*) FROM paper_entry_decisions").fetchone()
+            if cnt_row:
+                out["total_decisions"] = int(cnt_row[0] or 0)
+                out["open_decisions"] = int(cnt_row[0] or 0)
+        if "close_cause" in cols and has_closed_at:
             causes: dict[str, int] = {}
             for raw_c, n in conn.execute(
                 "SELECT coalesce(close_cause, 'NULL'), COUNT(*) "
@@ -3582,7 +6216,84 @@ def _collect_live_entry_decision_stats(live_duck: Path) -> dict[str, Any]:
             ).fetchall():
                 auths[str(raw_a)] = int(n or 0)
             out["entry_authorities"] = auths
-    return out
+        if "origin" in cols:
+            raw_origins: dict[str, int] = {}
+            for raw_o, n in conn.execute(
+                "SELECT coalesce(nullif(trim(origin), ''), 'NULL'), COUNT(*) "
+                "FROM paper_entry_decisions GROUP BY 1 ORDER BY 2 DESC, 1 ASC"
+            ).fetchall():
+                raw_origins[str(raw_o)] = int(n or 0)
+            out["raw_origins"] = raw_origins
+
+        dec_cursor = conn.execute("SELECT * FROM paper_entry_decisions")
+        dec_names = [desc[0] for desc in (dec_cursor.description or ())]
+        for row in dec_cursor.fetchall():
+            decision_rows.append(dict(zip(dec_names, row, strict=True)))
+
+    fill_rows: list[dict[str, Any]] = []
+    if "paper_tca_fills" in tables:
+        fill_cursor = conn.execute("SELECT * FROM paper_tca_fills")
+        fill_names = [desc[0] for desc in (fill_cursor.description or ())]
+        for row in fill_cursor.fetchall():
+            fill_rows.append(dict(zip(fill_names, row, strict=True)))
+
+    if decision_rows or fill_rows:
+        res_by_origin = _compute_origin_attributed_results(decision_rows, fill_rows)
+        out["results_by_origin"] = res_by_origin
+        excluded_total = sum(int(v.get("excluded_fills_count", 0)) for v in res_by_origin.values())
+        unresolved_total = sum(
+            int(v.get("unresolved_ambiguous_ties_count", 0)) for v in res_by_origin.values()
+        )
+        merged_reasons: dict[str, int] = {}
+        for v in res_by_origin.values():
+            for r_key, r_cnt in (v.get("excluded_fill_reasons") or {}).items():
+                merged_reasons[str(r_key)] = merged_reasons.get(str(r_key), 0) + int(r_cnt)
+        out["excluded_fills_count"] = excluded_total
+        out["excluded_fill_reasons"] = dict(sorted(merged_reasons.items()))
+        out["unresolved_ambiguous_ties_count"] = unresolved_total
+        out["economics_complete"] = (
+            excluded_total == 0
+            and unresolved_total == 0
+            and all(v.get("economics_complete") is True for v in res_by_origin.values())
+        )
+    else:
+        out["unresolved_ambiguous_ties_count"] = 0
+        out["economics_complete"] = True
+
+
+def _collect_live_entry_decision_stats(live_duck: Path) -> dict[str, Any]:
+    """Read entry decision lifecycle, close_cause & results_by_origin from a consistent snapshot."""
+    out: dict[str, Any] = {
+        "present": False,
+        "snapshot_available": False,
+        "unavailable_reason": None,
+        "total_decisions": 0,
+        "open_decisions": 0,
+        "closed_decisions": 0,
+        "close_causes": {},
+        "entry_authorities": {},
+        "raw_origins": {},
+        "excluded_fills_count": 0,
+        "excluded_fill_reasons": {},
+        "unresolved_ambiguous_ties_count": 0,
+        "economics_complete": False,
+        "results_by_origin": {},
+    }
+    if not live_duck.is_file():
+        out["unavailable_reason"] = f"LIVE_LEDGER_MISSING: {live_duck}"
+        return out
+    try:
+        with _open_consistent_duckdb_snapshot(live_duck) as conn:
+            _read_entry_decision_stats_from_conn(conn, out)
+        out["present"] = True
+        out["snapshot_available"] = True
+        return out
+    except (OSError, RuntimeError, duckdb.Error) as exc:
+        out["present"] = False
+        out["snapshot_available"] = False
+        out["unavailable_reason"] = str(exc)
+        out["economics_complete"] = False
+        return out
 
 
 def _as_mapping(value: Any) -> Mapping[str, Any]:
@@ -3617,8 +6328,30 @@ def build_unified_performance_scoreboard(
     ibkr_doc = _read_json_safe(manifest_dir / "ibkr_du_4002_live_automation_status.json")
 
     lp = dict(live_perf) if isinstance(live_perf, Mapping) else {}
+    if isinstance(lp.get("results_by_origin"), Mapping):
+        live_results_by_origin: dict[str, Any] = dict(lp["results_by_origin"])
+    else:
+        live_duck = _resolve_live_lane_duckdb_path(manifest_dir)
+        live_results_by_origin = (
+            _collect_live_entry_decision_stats(live_duck)["results_by_origin"]
+            if live_duck.is_file()
+            else {}
+        )
+    live_has_snapshot_flag = "snapshot_available" in lp
     live_sec = {
-        "present": bool(lp.get("present") or live_t1),
+        "present": (
+            bool(lp.get("present"))
+            if live_has_snapshot_flag
+            else bool(lp.get("present") or live_t1)
+        ),
+        "telemetry_present": bool(lp.get("telemetry_present") or live_t1),
+        "snapshot_available": (
+            bool(lp.get("snapshot_available")) if live_has_snapshot_flag else None
+        ),
+        "unavailable_reason": lp.get("unavailable_reason"),
+        "economics_complete": (
+            bool(lp.get("economics_complete")) if "economics_complete" in lp else None
+        ),
         "account": "ALPACA_LIVE1",
         "equity_usd": lp.get("equity_usd"),
         "cash_usd": lp.get("cash_usd"),
@@ -3631,7 +6364,9 @@ def build_unified_performance_scoreboard(
         "win_rate": lp.get("win_rate"),
         "profit_factor": lp.get("profit_factor"),
         "tca_fills_count": lp.get("tca_fills_count"),
+        "tca_reference_fills_count": lp.get("tca_reference_fills_count"),
         "mean_is_bps": lp.get("mean_is_bps"),
+        "results_by_origin": live_results_by_origin,
         "unprotected_shares_count": lp.get("unprotected_shares_count"),
         "all_shares_protected": lp.get("all_shares_protected"),
         "broker_ratelimit_limit": lp.get("broker_ratelimit_limit"),
@@ -3787,22 +6522,94 @@ def build_live_lane_performance_manifest(
         if live_manifest_dir is not None
         else _resolve_live_lane_duckdb_path(m_dir)
     )
-    live_fifo = _collect_live_1share_performance(
-        Path(live_manifest_dir)
-        if live_manifest_dir is not None
-        and (Path(live_manifest_dir) / "paper_lane_live1.duckdb").is_file()
-        else m_dir
-    )
-    if live_manifest_dir is not None and live_duck.is_file():
-        duck_counts = _read_duckdb_counts(live_duck)
-        live_fifo = {
-            "present": True,
-            "account": "ALPACA_LIVE1",
-            "tca_fills_count": int(duck_counts["tca_fills_count"]),
-            "mean_is_bps": round(float(_mean_decimal(duck_counts["tca_is_bps"])), 6),
-            **compute_fifo_roundtrip_attribution(duck_counts["tca_fill_details"]),
+    decision_stats: dict[str, Any] = {
+        "present": False,
+        "snapshot_available": False,
+        "unavailable_reason": None,
+        "total_decisions": 0,
+        "open_decisions": 0,
+        "closed_decisions": 0,
+        "close_causes": {},
+        "entry_authorities": {},
+        "raw_origins": {},
+        "excluded_fills_count": 0,
+        "excluded_fill_reasons": {},
+        "unresolved_ambiguous_ties_count": 0,
+        "economics_complete": False,
+        "results_by_origin": {},
+    }
+    if live_duck.is_file():
+        today_et = now.astimezone(_NY_TZ).date()
+        duck_counts: dict[str, Any] = {
+            "duckdb_orders": 0,
+            "duckdb_entries": 0,
+            "roundtrips": 0,
+            "wins": 0,
+            "realized_pnl_usd": 0.0,
+            "tca_fills_count": 0,
+            "tca_is_bps": [],
+            "worker_fills": 0,
+            "tca_total_net_cost_bps": [],
+            "tca_borrow_fee_usd": _DEC_ZERO,
+            "tca_borrow_bps": [],
+            "tca_markout_60s_bps": [],
+            "tca_fill_details": [],
+            "ext_orders_db": 0,
+            "ext_protected_db": 0,
+            "breaker_latched_db": False,
         }
-    decision_stats = _collect_live_entry_decision_stats(live_duck)
+        try:
+            with _open_consistent_duckdb_snapshot(live_duck) as conn:
+                _populate_duckdb_counts(conn, duck_counts, today_et)
+                _read_entry_decision_stats_from_conn(conn, decision_stats)
+            decision_stats["present"] = True
+            decision_stats["snapshot_available"] = True
+            is_vals_live: list[Decimal] = duck_counts["tca_is_bps"]
+            live_fifo = {
+                "present": True,
+                "snapshot_available": True,
+                "unavailable_reason": None,
+                "account": "ALPACA_LIVE1",
+                "tca_fills_count": int(duck_counts["tca_fills_count"]),
+                "tca_reference_fills_count": len(is_vals_live),
+                "mean_is_bps": (
+                    round(float(_mean_decimal(is_vals_live)), 6) if is_vals_live else None
+                ),
+                **compute_fifo_roundtrip_attribution(duck_counts["tca_fill_details"]),
+            }
+        except (OSError, RuntimeError, duckdb.Error) as exc:
+            decision_stats["present"] = False
+            decision_stats["snapshot_available"] = False
+            decision_stats["unavailable_reason"] = str(exc)
+            decision_stats["economics_complete"] = False
+            live_fifo = {
+                **compute_fifo_roundtrip_attribution(()),
+                "present": False,
+                "snapshot_available": False,
+                "unavailable_reason": str(exc),
+                "account": "ALPACA_LIVE1",
+                "tca_fills_count": 0,
+                "tca_reference_fills_count": 0,
+                "mean_is_bps": None,
+                "economics_complete": False,
+            }
+    else:
+        missing_reason = f"LIVE_LEDGER_MISSING: {live_duck}"
+        decision_stats["present"] = False
+        decision_stats["snapshot_available"] = False
+        decision_stats["unavailable_reason"] = missing_reason
+        decision_stats["economics_complete"] = False
+        live_fifo = {
+            **compute_fifo_roundtrip_attribution(()),
+            "present": False,
+            "snapshot_available": False,
+            "unavailable_reason": missing_reason,
+            "account": "ALPACA_LIVE1",
+            "tca_fills_count": 0,
+            "tca_reference_fills_count": 0,
+            "mean_is_bps": None,
+            "economics_complete": False,
+        }
 
     acct_map = _as_mapping(live_t1.get("account"))
     equity_usd = _opt_num_float(acct_map.get("equity", live_t1.get("equity")))
@@ -3843,8 +6650,46 @@ def build_live_lane_performance_manifest(
     )
     counters = _as_mapping(rb_live_acct.get("counters"))
 
+    economic_snapshot_available = bool(
+        live_fifo.get("snapshot_available") is True
+        and decision_stats.get("snapshot_available") is True
+    )
+    merged_excl_reasons: dict[str, int] = {}
+    for r_src in (
+        _as_mapping(live_fifo.get("excluded_fill_reasons")),
+        _as_mapping(decision_stats.get("excluded_fill_reasons")),
+    ):
+        for r_key, r_cnt in r_src.items():
+            merged_excl_reasons[str(r_key)] = max(
+                merged_excl_reasons.get(str(r_key), 0), int(r_cnt or 0)
+            )
+    merged_excl_count = max(
+        int(live_fifo.get("excluded_fills_count", 0) or 0),
+        int(decision_stats.get("excluded_fills_count", 0) or 0),
+    )
+    merged_unres_ties = max(
+        int(live_fifo.get("unresolved_ambiguous_ties_count", 0) or 0),
+        int(decision_stats.get("unresolved_ambiguous_ties_count", 0) or 0),
+    )
+    raw_indet_metrics = live_fifo.get("indeterminate_trade_metrics")
+    indet_metrics_list: list[str] = (
+        [str(item) for item in raw_indet_metrics]
+        if isinstance(raw_indet_metrics, (list, tuple))
+        else []
+    )
     live_summary = {
-        "present": bool(live_t1 or live_exec or live_fifo.get("present")),
+        "present": economic_snapshot_available,
+        "telemetry_present": bool(live_t1 or live_exec),
+        "snapshot_available": economic_snapshot_available,
+        "unavailable_reason": (
+            None
+            if economic_snapshot_available
+            else (
+                live_fifo.get("unavailable_reason")
+                or decision_stats.get("unavailable_reason")
+                or "LIVE_LEDGER_UNAVAILABLE"
+            )
+        ),
         "account": "ALPACA_LIVE1",
         "execution_status": live_exec.get("status"),
         "active_session": live_exec.get("active_session") or live_t1.get("active_session"),
@@ -3863,10 +6708,29 @@ def build_live_lane_performance_manifest(
         "unrealized_pl_usd": unrealized_pl_usd if isinstance(positions_raw, list) else None,
         "realized_pnl_usd": live_fifo.get("realized_pnl_usd"),
         "roundtrips": live_fifo.get("roundtrips"),
+        "win_count": live_fifo.get("win_count"),
+        "loss_count": live_fifo.get("loss_count"),
         "win_rate": live_fifo.get("win_rate"),
         "profit_factor": live_fifo.get("profit_factor"),
+        "avg_win_usd": live_fifo.get("avg_win_usd"),
+        "avg_loss_usd": live_fifo.get("avg_loss_usd"),
+        "expectancy_usd": live_fifo.get("expectancy_usd"),
         "tca_fills_count": live_fifo.get("tca_fills_count"),
+        "tca_reference_fills_count": live_fifo.get("tca_reference_fills_count"),
         "mean_is_bps": live_fifo.get("mean_is_bps"),
+        "excluded_fills_count": merged_excl_count,
+        "excluded_fill_reasons": dict(sorted(merged_excl_reasons.items())),
+        "unresolved_ambiguous_ties_count": merged_unres_ties,
+        "malformed_sequence_fills_count": int(
+            live_fifo.get("malformed_sequence_fills_count", 0) or 0
+        ),
+        "indeterminate_trade_metrics": indet_metrics_list,
+        "economics_complete": bool(
+            economic_snapshot_available
+            and live_fifo.get("economics_complete") is True
+            and decision_stats.get("economics_complete") is True
+        ),
+        "results_by_origin": decision_stats["results_by_origin"],
         "unprotected_shares_count": live_cov.get("unprotected_shares_count"),
         "all_shares_protected": live_cov.get("all_shares_protected"),
         "broker_ratelimit_limit": broker_limit,
