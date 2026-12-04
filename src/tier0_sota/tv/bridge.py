@@ -39,6 +39,8 @@ from pydantic import (
 
 from tier0_sota import engine as _eng
 from tier0_sota import risk as _risk
+from tier0_sota.live import ranking_contract as _rc
+from tier0_sota.live.stage_manifest import is_valid_sha256_hex as _is_valid_sha256_hex
 
 DEFAULT_MANIFEST_DIR = (
     Path(
@@ -3156,6 +3158,867 @@ def stage_first_hint_top_candidates(
         "semi_auto_confirmed": False,
         "paper_only": True,
         "presets": staged,
+    }
+
+
+DECISION11_INTAKE_SCHEMA_VERSION = "tier0.tv-decision11-intake.v1"
+DECISION11_INTAKE_DB_FILENAME = "tv_decision11_intake.duckdb"
+DECISION11_OUTCOME_ACCEPTED = "ACCEPTED_FIRST_RECEIPT"
+DECISION11_OUTCOME_DUPLICATE = "DUPLICATE_IDEMPOTENT_RETRY"
+DECISION11_OUTCOME_ID_CONFLICT = "REJECTED_ID_CONFLICT"
+DECISION11_OUTCOME_CALIBRATION_ABSTAIN = "REJECTED_CALIBRATION_ABSTAIN"
+DECISION11_OUTCOME_UNANIMITY_NOT_SATISFIED = "REJECTED_UNANIMITY_NOT_SATISFIED"
+DECISION11_OUTCOME_UNENTITLED_ENTRY = "REJECTED_UNENTITLED_ENTRY_SOURCE"
+DECISION11_OUTCOME_INVALID_ENVELOPE = "REJECTED_INVALID_ENVELOPE"
+
+_Decision11SourceKind = Literal["LICENSED_LOCAL", "ORIGINAL_SYNTHETIC"]
+_Decision11TransferMode = Literal["MANUAL", "UNATTENDED"]
+_Decision11EventDisposition = Literal["ENTRY", "DIAGNOSTIC"]
+_Decision11Side = Literal["LONG", "SHORT"]
+_Decision11Timeframe = Literal["1m", "5m", "15m", "1h", "1D"]
+_Decision11PaperRoute = Literal["ALPACA_PAPER_1000", "ALPACA_PAPER_200", "IBKR_PAPER_4002"]
+
+_DECISION11_SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.-]{0,15}$")
+_DECISION11_PROHIBITED_ORIGIN_RE = re.compile(
+    r"(?:tradingview|tv_|tv:|scrape|scraped|scraping|browser_dom|chrome_dom|"
+    r"playwright|selenium|yfinance|yahoo|(?<![a-z0-9])cdp(?![a-z0-9]))",
+    re.IGNORECASE,
+)
+
+_DUCKDB_INTAKE_RECEIPTS_SCHEMA_SQL = (
+    "CREATE TABLE IF NOT EXISTS tv_intake_receipts ("
+    "event_id VARCHAR PRIMARY KEY, "
+    "payload_sha256 VARCHAR NOT NULL, "
+    "event_disposition VARCHAR NOT NULL, "
+    "source_kind VARCHAR NOT NULL, "
+    "transfer_mode VARCHAR NOT NULL, "
+    "scan_id VARCHAR NOT NULL, "
+    "symbol VARCHAR NOT NULL, "
+    "side VARCHAR NOT NULL, "
+    "alert_type VARCHAR NOT NULL, "
+    "bar_timeframe VARCHAR NOT NULL, "
+    "bar_close_utc_ms BIGINT NOT NULL, "
+    "paper_route VARCHAR NOT NULL, "
+    "lane_profile VARCHAR NOT NULL, "
+    "calibration_status_by_side VARCHAR NOT NULL, "
+    "actionable_preset_emitted BOOLEAN NOT NULL, "
+    "received_at_utc VARCHAR NOT NULL)"
+)
+_DUCKDB_INTAKE_ATTEMPTS_SCHEMA_SQL = (
+    "CREATE TABLE IF NOT EXISTS tv_intake_attempts ("
+    "attempt_seq BIGINT PRIMARY KEY, "
+    "event_id VARCHAR, "
+    "payload_sha256 VARCHAR NOT NULL, "
+    "outcome VARCHAR NOT NULL, "
+    "is_duplicate BOOLEAN NOT NULL, "
+    "actionable_preset_emitted BOOLEAN NOT NULL, "
+    "reason VARCHAR, "
+    "attempted_at_utc VARCHAR NOT NULL)"
+)
+_DUCKDB_INTAKE_RECEIPT_INSERT_SQL = (
+    "INSERT INTO tv_intake_receipts ("
+    "event_id, payload_sha256, event_disposition, source_kind, transfer_mode, "
+    "scan_id, symbol, side, alert_type, bar_timeframe, bar_close_utc_ms, "
+    "paper_route, lane_profile, calibration_status_by_side, "
+    "actionable_preset_emitted, received_at_utc"
+    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_DUCKDB_INTAKE_ATTEMPT_INSERT_SQL = (
+    "INSERT INTO tv_intake_attempts ("
+    "attempt_seq, event_id, payload_sha256, outcome, is_duplicate, "
+    "actionable_preset_emitted, reason, attempted_at_utc"
+    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+
+def _contains_prohibited_origin_mark(value: Any) -> bool:
+    """Return True if any nested text carries TradingView/scrape/browser-DOM origin marks."""
+    stack: list[Any] = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if _DECISION11_PROHIBITED_ORIGIN_RE.search(cur):
+                return True
+        elif isinstance(cur, Mapping):
+            for k, v in cur.items():
+                if isinstance(k, str) and _DECISION11_PROHIBITED_ORIGIN_RE.search(k):
+                    return True
+                stack.append(v)
+        elif isinstance(cur, (list, tuple, set, frozenset)):
+            stack.extend(cur)
+    return False
+
+
+def _canonical_json_sha256(obj: Any) -> str:
+    """Deterministic SHA-256 over canonical JSON (fallback to repr if non-JSON)."""
+    try:
+        serialized = json.dumps(
+            obj,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError):
+        serialized = repr(obj)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _authorized_lane_profiles_for_route(paper_route: str) -> frozenset[str]:
+    """Return authorized paper-only lane profiles for a paper_route from paper_farm SSOT."""
+    from tier0_sota.live.paper_farm import ALPACA_LANE_PROFILES, IBKR_PAPER_ACCOUNT
+
+    if paper_route in {"ALPACA_PAPER_1000", "ALPACA_PAPER_200"}:
+        return frozenset(ALPACA_LANE_PROFILES.keys())
+    if paper_route == "IBKR_PAPER_4002":
+        return frozenset({IBKR_PAPER_ACCOUNT})
+    return frozenset()
+
+
+class Decision11AcquisitionEvidence(BaseModel):
+    """Strict fail-closed acquisition provenance for Decision-11 local bridge intake."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    market_data_feed: str
+    feed_sources: list[str]
+    entitled_source_present: bool = False
+    synthetic_generator_id: str | None = None
+    synthetic_seed: int | None = None
+    universe_scanned: int | None = None
+
+    @field_validator("market_data_feed")
+    @classmethod
+    def _nonblank_feed(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("acquisition_evidence.market_data_feed must be non-blank")
+        if _contains_prohibited_origin_mark(cleaned):
+            raise ValueError(f"Prohibited origin mark in market_data_feed: {value!r}")
+        return cleaned
+
+    @field_validator("feed_sources")
+    @classmethod
+    def _nonempty_sources(cls, value: list[str]) -> list[str]:
+        if not value:
+            raise ValueError("acquisition_evidence.feed_sources must be non-empty")
+        cleaned: list[str] = []
+        for item in value:
+            tok = item.strip()
+            if not tok:
+                raise ValueError("acquisition_evidence.feed_sources must not contain blanks")
+            if _contains_prohibited_origin_mark(tok):
+                raise ValueError(f"Prohibited origin mark in feed_sources: {item!r}")
+            cleaned.append(tok)
+        return cleaned
+
+    @field_validator("synthetic_generator_id")
+    @classmethod
+    def _clean_generator_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("acquisition_evidence.synthetic_generator_id must be non-blank")
+        if _contains_prohibited_origin_mark(cleaned):
+            raise ValueError(f"Prohibited origin mark in synthetic_generator_id: {value!r}")
+        return cleaned
+
+    @field_validator("universe_scanned")
+    @classmethod
+    def _nonneg_universe(cls, value: int | None) -> int | None:
+        if value is not None and value < 0:
+            raise ValueError("acquisition_evidence.universe_scanned must be >= 0")
+        return value
+
+
+class Decision11IntakeEnvelope(BaseModel):
+    """Strict Pydantic v2 permitted-source envelope for Decision-11 local bridge intake."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    schema_version: Literal["tier0.tv-decision11-intake.v1"] = DECISION11_INTAKE_SCHEMA_VERSION
+    source_kind: _Decision11SourceKind
+    transfer_mode: _Decision11TransferMode
+    acquisition_evidence: Decision11AcquisitionEvidence
+    generated_at_utc: str
+    scan_code_digest: str
+    scan_id: str
+    symbol: str
+    id: str | None = None
+    side: _Decision11Side
+    event_disposition: _Decision11EventDisposition
+    alert_type: str
+    bar_timeframe: _Decision11Timeframe
+    bar_close_utc_ms: StrictInt = Field(ge=0)
+    bar_slot: dict[str, Any]
+    one_minute_bar_slot: dict[str, Any] | None = None
+    mtf_bar_slots: dict[str, dict[str, Any]] | None = None
+    event_id: str
+    paper_route: _Decision11PaperRoute
+    lane_profile: str
+    paper_only: Literal[True]
+    live_execution_enabled: Literal[False]
+
+    @field_validator("paper_only", "live_execution_enabled", mode="before")
+    @classmethod
+    def _require_literal_bool_flag(cls, value: Any) -> Any:
+        if type(value) is not bool:
+            raise ValueError(f"Boolean safety flag must be literal bool, got {value!r}")
+        return value
+
+    @field_validator("generated_at_utc")
+    @classmethod
+    def _validate_generated_at(cls, value: str) -> str:
+        if _rc._parse_utc_instant(value) is None:
+            raise ValueError(f"generated_at_utc must be strict UTC ISO-8601, got {value!r}")
+        return value
+
+    @field_validator("scan_code_digest")
+    @classmethod
+    def _validate_scan_digest(cls, value: str) -> str:
+        if not _is_valid_sha256_hex(value):
+            raise ValueError("scan_code_digest must be a 64-char lowercase SHA-256 hex digest")
+        return value
+
+    @field_validator("alert_type")
+    @classmethod
+    def _validate_alert_type(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or cleaned != value or len(cleaned) > 128 or "|" in cleaned:
+            raise ValueError(f"Invalid alert_type: {value!r}")
+        if _contains_prohibited_origin_mark(cleaned):
+            raise ValueError(f"Prohibited origin mark in alert_type: {value!r}")
+        return cleaned
+
+    @field_validator("event_id")
+    @classmethod
+    def _validate_event_id_hex(cls, value: str) -> str:
+        if not _is_valid_sha256_hex(value):
+            raise ValueError("event_id must be a 64-char lowercase SHA-256 hex digest")
+        return value
+
+    @field_validator("lane_profile")
+    @classmethod
+    def _validate_lane_profile_nonblank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or cleaned != value:
+            raise ValueError(f"Invalid lane_profile: {value!r}")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_cross_field_invariants(self) -> Decision11IntakeEnvelope:
+        # 1. Scan identity binding via ranking_contract.build_scan_id
+        expected_scan_id = _rc.build_scan_id(self.generated_at_utc, self.scan_code_digest)
+        if self.scan_id != expected_scan_id:
+            raise ValueError(
+                f"scan_id {self.scan_id!r} does not match expected {expected_scan_id!r}"
+            )
+
+        # 2. Canonical symbol identity via ranking_contract.resolve_canonical_symbol_identity
+        sym_row: dict[str, Any] = {"symbol": self.symbol}
+        if self.id is not None:
+            sym_row["id"] = self.id
+        sym_res = _rc.resolve_canonical_symbol_identity(sym_row)
+        canonical_symbol = sym_res.canonical_symbol
+        if canonical_symbol is None or not _DECISION11_SYMBOL_RE.fullmatch(canonical_symbol):
+            raise ValueError(
+                f"Malformed canonical symbol identity: {sym_res.malformed_reason or self.symbol!r}"
+            )
+        self.symbol = canonical_symbol
+
+        # 3. Acquisition entitlement & source_kind verification
+        acq = self.acquisition_evidence
+        if self.source_kind == "LICENSED_LOCAL":
+            if acq.entitled_source_present is not True:
+                raise ValueError(
+                    "LICENSED_LOCAL intake requires "
+                    "acquisition_evidence.entitled_source_present=True"
+                )
+            rc_acq = _rc._acquisition_evidence(
+                {
+                    "market_data_feed": acq.market_data_feed,
+                    "feed_sources": acq.feed_sources,
+                    "universe_scanned": acq.universe_scanned,
+                    "generated_at_utc": self.generated_at_utc,
+                    "scan_code_digest": self.scan_code_digest,
+                }
+            )
+            if rc_acq["entitled_source_present"] is not True:
+                raise ValueError(
+                    "LICENSED_LOCAL acquisition_evidence failed ranking_contract entitlement "
+                    f"(feed={acq.market_data_feed!r}, sources={acq.feed_sources!r})"
+                )
+        else:
+            if acq.entitled_source_present is not False:
+                raise ValueError(
+                    "ORIGINAL_SYNTHETIC intake must not assert entitled_source_present=True"
+                )
+            if acq.market_data_feed.lower() != "original_synthetic":
+                raise ValueError(
+                    "ORIGINAL_SYNTHETIC intake requires market_data_feed='original_synthetic', "
+                    f"got {acq.market_data_feed!r}"
+                )
+            if not all(src.lower().startswith("original_synthetic") for src in acq.feed_sources):
+                raise ValueError(
+                    "ORIGINAL_SYNTHETIC feed_sources must start with 'original_synthetic'"
+                )
+            if not acq.synthetic_generator_id:
+                raise ValueError(
+                    "ORIGINAL_SYNTHETIC intake requires explicit non-blank synthetic_generator_id"
+                )
+
+        # 4. Authorized paper-only route & lane_profile pairing
+        if self.paper_route not in _PAPER_VENUE_PROFILES:
+            raise ValueError(f"Unauthorized paper_route: {self.paper_route!r}")
+        authorized_lanes = _authorized_lane_profiles_for_route(self.paper_route)
+        if self.lane_profile not in authorized_lanes:
+            raise ValueError(
+                f"Unauthorized or mismatched lane_profile {self.lane_profile!r} "
+                f"for paper_route {self.paper_route!r}"
+            )
+
+        # 5. Exact six-part event_id verification via ranking_contract.compute_tv_alert_event_id
+        expected_event_id = _rc.compute_tv_alert_event_id(
+            alert_type=self.alert_type,
+            symbol=canonical_symbol,
+            side=self.side,
+            bar_timeframe=self.bar_timeframe,
+            bar_close_utc_ms=self.bar_close_utc_ms,
+            event_disposition=self.event_disposition,
+        )
+        if self.event_id != expected_event_id:
+            raise ValueError(
+                f"event_id {self.event_id!r} mismatches computed six-part digest "
+                f"{expected_event_id!r}"
+            )
+
+        # 6. Bar slot prohibited origin marks check
+        if _contains_prohibited_origin_mark(self.bar_slot):
+            raise ValueError("Prohibited TradingView or scrape origin mark in bar_slot")
+        if self.one_minute_bar_slot is not None and _contains_prohibited_origin_mark(
+            self.one_minute_bar_slot
+        ):
+            raise ValueError("Prohibited TradingView or scrape origin mark in one_minute_bar_slot")
+        if self.mtf_bar_slots is not None and _contains_prohibited_origin_mark(self.mtf_bar_slots):
+            raise ValueError("Prohibited TradingView or scrape origin mark in mtf_bar_slots")
+
+        return self
+
+
+def _evaluate_decision11_bar_finality(
+    envelope: Decision11IntakeEnvelope,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Verify closed-bar finality via ranking_contract and optional 5-slot MTF inventory."""
+    if _rc._is_placeholder_slot(envelope.bar_slot):
+        raise ValueError("Placeholder bar_slot is rejected on Decision-11 intake")
+
+    if envelope.bar_timeframe in _rc.INTRADAY_TIMEFRAME_SLOTS:
+        bar_eval = _rc.evaluate_bar_finality(
+            envelope.bar_slot,
+            expected_symbol=envelope.symbol,
+            expected_interval=envelope.bar_timeframe,
+            expected_scan_id=envelope.scan_id,
+            as_of_utc=envelope.generated_at_utc,
+        )
+        if (
+            bar_eval["bar_state"] != _rc.BAR_STATE_CLOSED
+            or bar_eval["bar_complete"] is not True
+            or bar_eval["finality_attested"] is not True
+            or bar_eval["reason"] is not None
+            or bar_eval["vote"] is None
+        ):
+            raise ValueError(
+                "Bar finality check failed closed: "
+                f"bar_state={bar_eval['bar_state']!r}, reason={bar_eval['reason']!r}"
+            )
+        attested_close = _rc._parse_utc_instant(bar_eval["bar_close_utc"])
+    else:
+        if envelope.one_minute_bar_slot is None or _rc._is_placeholder_slot(
+            envelope.one_minute_bar_slot
+        ):
+            raise ValueError("1D Decision-11 intake requires attested closed one_minute_bar_slot")
+        one_m_eval = _rc.evaluate_bar_finality(
+            envelope.one_minute_bar_slot,
+            expected_symbol=envelope.symbol,
+            expected_interval="1m",
+            expected_scan_id=envelope.scan_id,
+            as_of_utc=envelope.generated_at_utc,
+        )
+        if (
+            one_m_eval["bar_state"] != _rc.BAR_STATE_CLOSED
+            or one_m_eval["bar_complete"] is not True
+            or one_m_eval["finality_attested"] is not True
+            or one_m_eval["reason"] is not None
+            or one_m_eval["vote"] is None
+        ):
+            raise ValueError(
+                "1D intake 1m dependency failed closed: "
+                f"bar_state={one_m_eval['bar_state']!r}, reason={one_m_eval['reason']!r}"
+            )
+        bar_eval = _rc.evaluate_daily_bar_finality(
+            envelope.bar_slot,
+            expected_symbol=envelope.symbol,
+            expected_scan_id=envelope.scan_id,
+            as_of_utc=envelope.generated_at_utc,
+            one_minute_slot=one_m_eval,
+        )
+        if (
+            bar_eval["prior_bar_state"] != _rc.BAR_STATE_CLOSED
+            or bar_eval["reason"] is not None
+            or bar_eval["vote"] is None
+            or bar_eval["source_ref"] is None
+        ):
+            raise ValueError(
+                "Daily bar finality check failed closed: "
+                f"prior_bar_state={bar_eval['prior_bar_state']!r}, reason={bar_eval['reason']!r}"
+            )
+        attested_close = _rc._parse_utc_instant(bar_eval["prior_close_utc"])
+
+    if attested_close is None:
+        raise ValueError("Attested bar close instant missing or malformed")
+    attested_us = _rc._instant_us(attested_close)
+    if attested_us % 1000 != 0 or attested_us // 1000 != envelope.bar_close_utc_ms:
+        raise ValueError(
+            f"bar_close_utc_ms {envelope.bar_close_utc_ms} disagrees with attested bar close "
+            f"{attested_close.isoformat()} ({attested_us // 1000} ms)"
+        )
+
+    mtf_inventory: dict[str, Any] | None = None
+    if envelope.mtf_bar_slots is not None:
+        mtf_inventory = _rc.evaluate_mtf_bar_inventory(
+            envelope.mtf_bar_slots,
+            symbol=envelope.symbol,
+            scan_id=envelope.scan_id,
+            as_of_utc=envelope.generated_at_utc,
+        )
+        slot_in_mtf = mtf_inventory["slots"].get(envelope.bar_timeframe)
+        if isinstance(slot_in_mtf, Mapping):
+            close_key = (
+                "prior_close_utc"
+                if envelope.bar_timeframe == _rc.DAILY_TIMEFRAME_SLOT
+                else "bar_close_utc"
+            )
+            mtf_close = _rc._parse_utc_instant(slot_in_mtf.get(close_key))
+            if mtf_close is not None and mtf_close != attested_close:
+                raise ValueError(
+                    f"mtf_bar_slots[{envelope.bar_timeframe!r}] close {mtf_close.isoformat()} "
+                    f"disagrees with attested bar_slot close {attested_close.isoformat()}"
+                )
+    return bar_eval, mtf_inventory
+
+
+def validate_decision11_intake_envelope(
+    payload: Mapping[str, Any],
+) -> tuple[Decision11IntakeEnvelope, dict[str, Any], dict[str, Any] | None, str]:
+    """Validate a Decision-11 intake envelope fail-closed; return (model, bar_eval, mtf, sha256)."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("Decision-11 intake payload must be a mapping")
+    raw_dict = dict(payload)
+    try:
+        canonical_json = json.dumps(
+            raw_dict,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Decision-11 intake payload must be strict finite JSON: {exc}") from exc
+    refuse_live_endpoints(raw_dict)
+    try:
+        envelope = Decision11IntakeEnvelope.model_validate(raw_dict)
+    except ValidationError as exc:
+        raise ValueError(f"Invalid Decision-11 intake envelope: {exc}") from exc
+    bar_eval, mtf_inventory = _evaluate_decision11_bar_finality(envelope)
+    payload_sha256 = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+    return envelope, bar_eval, mtf_inventory, payload_sha256
+
+
+def resolve_decision11_intake_db_path(
+    intake_db_path: Path | None = None,
+    *,
+    data_root: Path | None = None,
+) -> Path:
+    """Resolve isolated local DuckDB path for Decision-11 intake tables from TIER0_DATA_ROOT."""
+    if intake_db_path is not None:
+        return Path(intake_db_path)
+    if data_root is not None:
+        return Path(data_root) / "manifests" / DECISION11_INTAKE_DB_FILENAME
+    env_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
+    if not env_root:
+        raise ValueError(
+            "Decision-11 local bridge intake requires explicit intake_db_path, data_root, "
+            "or TIER0_DATA_ROOT to stay isolated from production DuckDB files"
+        )
+    return Path(env_root) / "manifests" / DECISION11_INTAKE_DB_FILENAME
+
+
+def _format_calibration_status_by_side(calibration: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    sides = calibration["sides"]
+    qualified_by_side = calibration["qualified_by_side"]
+    abstain_by_side = calibration["abstain_by_side"]
+    return {
+        side: {
+            "status": sides[side]["status"],
+            "reason": sides[side]["reason"],
+            "evidence_id": sides[side]["evidence_id"],
+            "evidence_sha256": sides[side]["evidence_sha256"],
+            "data_cutoff_date": sides[side]["data_cutoff_date"],
+            "qualified_count": sides[side]["qualified_count"],
+            "cohort_count": sides[side]["cohort_count"],
+            "qualified": bool(qualified_by_side[side]),
+            "abstain": bool(abstain_by_side[side]),
+        }
+        for side in _rc.CALIBRATION_SIDES
+    }
+
+
+def _receipt_tuple_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
+    return {
+        "event_id": str(row[0]),
+        "payload_sha256": str(row[1]),
+        "event_disposition": str(row[2]),
+        "source_kind": str(row[3]),
+        "transfer_mode": str(row[4]),
+        "scan_id": str(row[5]),
+        "symbol": str(row[6]),
+        "side": str(row[7]),
+        "alert_type": str(row[8]),
+        "bar_timeframe": str(row[9]),
+        "bar_close_utc_ms": int(row[10]),
+        "paper_route": str(row[11]),
+        "lane_profile": str(row[12]),
+        "calibration_status_by_side": json.loads(str(row[13])),
+        "actionable_preset_emitted": bool(row[14]),
+        "received_at_utc": str(row[15]),
+    }
+
+
+def _attempt_tuple_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
+    return {
+        "attempt_seq": int(row[0]),
+        "event_id": str(row[1]) if row[1] is not None else None,
+        "payload_sha256": str(row[2]),
+        "outcome": str(row[3]),
+        "is_duplicate": bool(row[4]),
+        "actionable_preset_emitted": bool(row[5]),
+        "reason": str(row[6]) if row[6] is not None else None,
+        "attempted_at_utc": str(row[7]),
+    }
+
+
+def load_decision11_intake_receipts(
+    intake_db_path: Path | None = None,
+    *,
+    data_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Read back all durable tv_intake_receipts rows from a fresh read-only DuckDB connection."""
+    db_path = resolve_decision11_intake_db_path(intake_db_path, data_root=data_root)
+    if not db_path.is_file():
+        return []
+    from tier0_sota.live.paper_farm import open_bounded_duckdb
+
+    with open_bounded_duckdb(db_path, read_only=True) as conn:
+        tables = {str(r[0]) for r in conn.execute("SHOW TABLES").fetchall()}
+        if "tv_intake_receipts" not in tables:
+            return []
+        rows = conn.execute(
+            "SELECT event_id, payload_sha256, event_disposition, source_kind, transfer_mode, "
+            "scan_id, symbol, side, alert_type, bar_timeframe, bar_close_utc_ms, paper_route, "
+            "lane_profile, calibration_status_by_side, actionable_preset_emitted, received_at_utc "
+            "FROM tv_intake_receipts ORDER BY received_at_utc, event_id"
+        ).fetchall()
+    return [_receipt_tuple_to_dict(row) for row in rows]
+
+
+def load_decision11_intake_attempts(
+    intake_db_path: Path | None = None,
+    *,
+    data_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Read back all durable tv_intake_attempts rows in append order from a fresh connection."""
+    db_path = resolve_decision11_intake_db_path(intake_db_path, data_root=data_root)
+    if not db_path.is_file():
+        return []
+    from tier0_sota.live.paper_farm import open_bounded_duckdb
+
+    with open_bounded_duckdb(db_path, read_only=True) as conn:
+        tables = {str(r[0]) for r in conn.execute("SHOW TABLES").fetchall()}
+        if "tv_intake_attempts" not in tables:
+            return []
+        rows = conn.execute(
+            "SELECT attempt_seq, event_id, payload_sha256, outcome, is_duplicate, "
+            "actionable_preset_emitted, reason, attempted_at_utc "
+            "FROM tv_intake_attempts ORDER BY attempt_seq"
+        ).fetchall()
+    return [_attempt_tuple_to_dict(row) for row in rows]
+
+
+def load_decision11_intake_state(
+    intake_db_path: Path | None = None,
+    *,
+    data_root: Path | None = None,
+) -> dict[str, Any]:
+    """Read back both tv_intake_receipts and tv_intake_attempts from isolated local DuckDB."""
+    db_path = resolve_decision11_intake_db_path(intake_db_path, data_root=data_root)
+    return {
+        "intake_db_path": str(db_path),
+        "tv_intake_receipts": load_decision11_intake_receipts(db_path),
+        "tv_intake_attempts": load_decision11_intake_attempts(db_path),
+    }
+
+
+def ingest_decision11_intake_event(
+    payload: Mapping[str, Any],
+    *,
+    intake_db_path: Path | None = None,
+    data_root: Path | None = None,
+    calibration_pin: Mapping[str, Any] | None = None,
+    calibration_raw_bytes: bytes | None = None,
+    calibration_expected_sha256: str | None = None,
+    calibration_expected_cohort_ids_by_side: Mapping[str, Sequence[str]] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Ingest one typed event through Decision-11 local bridge intake with durable receipts.
+
+    Enforces strict Pydantic v2 permitted-source envelope validation, ranking_contract bar
+    finality and six-part event_id verification, directional calibration pin evaluation
+    (defaulting to abstention), idempotent byte-identical retry handling, fail-closed
+    event_id conflict rejection, and zero actionable presets on DIAGNOSTIC or abstaining/
+    non-unanimous ENTRY attempts.
+    """
+    from tier0_sota.live.paper_farm import open_bounded_duckdb
+
+    db_path = resolve_decision11_intake_db_path(intake_db_path, data_root=data_root)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    ts_now = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    now_iso = ts_now.isoformat()
+
+    envelope: Decision11IntakeEnvelope | None = None
+    bar_eval: dict[str, Any] | None = None
+    mtf_inventory: dict[str, Any] | None = None
+    invalid_reason: str | None = None
+    event_id_for_attempt: str | None = None
+    payload_sha256: str
+
+    try:
+        envelope, bar_eval, mtf_inventory, payload_sha256 = validate_decision11_intake_envelope(
+            payload
+        )
+        event_id_for_attempt = envelope.event_id
+    except ValueError as exc:
+        invalid_reason = str(exc)
+        payload_sha256 = _canonical_json_sha256(
+            dict(payload) if isinstance(payload, Mapping) else payload
+        )
+        if isinstance(payload, Mapping):
+            raw_eid = payload.get("event_id")
+            if isinstance(raw_eid, str) and _is_valid_sha256_hex(raw_eid):
+                event_id_for_attempt = raw_eid
+
+    calibration: dict[str, Any] | None = None
+    calibration_status_by_side: dict[str, dict[str, Any]] | None = None
+    if envelope is not None:
+        calibration = _rc.evaluate_calibration_pin(
+            calibration_pin,
+            raw_bytes=calibration_raw_bytes,
+            expected_sha256=calibration_expected_sha256,
+            expected_cohort_ids_by_side=calibration_expected_cohort_ids_by_side,
+            as_of_utc=envelope.generated_at_utc,
+        )
+        calibration_status_by_side = _format_calibration_status_by_side(calibration)
+
+    outcome: str
+    is_duplicate = False
+    actionable_preset_emitted = False
+    actionable_presets: list[dict[str, Any]] = []
+    reason: str | None = None
+    receipt_out: dict[str, Any] | None = None
+
+    with _staged_file_lock(db_path), open_bounded_duckdb(db_path) as conn:
+        conn.execute(_DUCKDB_INTAKE_RECEIPTS_SCHEMA_SQL)
+        conn.execute(_DUCKDB_INTAKE_ATTEMPTS_SCHEMA_SQL)
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(attempt_seq), 0) FROM tv_intake_attempts"
+            ).fetchone()
+            attempt_seq = int(max_row[0]) + 1 if max_row and max_row[0] is not None else 1
+
+            if envelope is None or calibration is None or calibration_status_by_side is None:
+                outcome = DECISION11_OUTCOME_INVALID_ENVELOPE
+                reason = invalid_reason or "INVALID_ENVELOPE"
+            else:
+                existing_row = conn.execute(
+                    "SELECT event_id, payload_sha256, event_disposition, source_kind, "
+                    "transfer_mode, scan_id, symbol, side, alert_type, bar_timeframe, "
+                    "bar_close_utc_ms, paper_route, lane_profile, calibration_status_by_side, "
+                    "actionable_preset_emitted, received_at_utc "
+                    "FROM tv_intake_receipts WHERE event_id = ?",
+                    [envelope.event_id],
+                ).fetchone()
+                if existing_row is not None:
+                    existing_receipt = _receipt_tuple_to_dict(existing_row)
+                    receipt_out = existing_receipt
+                    if existing_receipt["payload_sha256"] == payload_sha256:
+                        outcome = DECISION11_OUTCOME_DUPLICATE
+                        is_duplicate = True
+                        reason = "IDEMPOTENT_RETRY_MATCHES_FIRST_RECEIPT"
+                    else:
+                        outcome = DECISION11_OUTCOME_ID_CONFLICT
+                        reason = "EVENT_ID_CONFLICT_PAYLOAD_SHA256_MISMATCH"
+                elif envelope.event_disposition == "DIAGNOSTIC":
+                    outcome = DECISION11_OUTCOME_ACCEPTED
+                    actionable_preset_emitted = False
+                    receipt_tuple = (
+                        envelope.event_id,
+                        payload_sha256,
+                        envelope.event_disposition,
+                        envelope.source_kind,
+                        envelope.transfer_mode,
+                        envelope.scan_id,
+                        envelope.symbol,
+                        envelope.side,
+                        envelope.alert_type,
+                        envelope.bar_timeframe,
+                        int(envelope.bar_close_utc_ms),
+                        envelope.paper_route,
+                        envelope.lane_profile,
+                        json.dumps(calibration_status_by_side, sort_keys=True),
+                        False,
+                        now_iso,
+                    )
+                    conn.execute(_DUCKDB_INTAKE_RECEIPT_INSERT_SQL, list(receipt_tuple))
+                    receipt_out = _receipt_tuple_to_dict(receipt_tuple)
+                else:
+                    # event_disposition == "ENTRY": fail closed unless entitled LICENSED_LOCAL,
+                    # target side calibration QUALIFIED, and 5-of-5 MTF unanimity matches side.
+                    expected_dir = 1 if envelope.side == "LONG" else -1
+                    side_cal = calibration["sides"][envelope.side]
+                    if (
+                        envelope.source_kind != "LICENSED_LOCAL"
+                        or envelope.acquisition_evidence.entitled_source_present is not True
+                    ):
+                        outcome = DECISION11_OUTCOME_UNENTITLED_ENTRY
+                        reason = (
+                            f"ENTRY_REQUIRES_LICENSED_LOCAL_ENTITLED_SOURCE:{envelope.source_kind}"
+                        )
+                    elif side_cal["status"] != _rc.CALIBRATION_QUALIFIED:
+                        outcome = DECISION11_OUTCOME_CALIBRATION_ABSTAIN
+                        cal_reason = side_cal["reason"] or calibration["reason"] or "UNQUALIFIED"
+                        reason = f"CALIBRATION_ABSTAIN:{envelope.side}:{cal_reason}"
+                    elif (
+                        mtf_inventory is None
+                        or mtf_inventory["can_emit_unanimity_entry"] is not True
+                        or mtf_inventory["direction"] != expected_dir
+                    ):
+                        outcome = DECISION11_OUTCOME_UNANIMITY_NOT_SATISFIED
+                        if mtf_inventory is None:
+                            reason = "ENTRY_REQUIRES_5OF5_MTF_UNANIMITY_INVENTORY"
+                        elif mtf_inventory["four_of_five_observed"] is True:
+                            reason = "FOUR_OF_FIVE_NOT_ACTIONABLE"
+                        else:
+                            reason = (
+                                "MTF_UNANIMITY_NOT_SATISFIED:"
+                                f"aligned={mtf_inventory['aligned_intervals_count']},"
+                                f"direction={mtf_inventory['direction']}"
+                            )
+                    else:
+                        outcome = DECISION11_OUTCOME_ACCEPTED
+                        actionable_preset_emitted = True
+                        preset_record: dict[str, Any] = {
+                            "schema_version": DECISION11_INTAKE_SCHEMA_VERSION,
+                            "event_id": envelope.event_id,
+                            "scan_id": envelope.scan_id,
+                            "symbol": envelope.symbol,
+                            "side": envelope.side,
+                            "qty": 1,
+                            "alert_type": envelope.alert_type,
+                            "bar_timeframe": envelope.bar_timeframe,
+                            "bar_close_utc_ms": int(envelope.bar_close_utc_ms),
+                            "paper_route": envelope.paper_route,
+                            "lane_profile": envelope.lane_profile,
+                            "paper_only": True,
+                            "semi_auto_confirmed": False,
+                            "live_execution_enabled": False,
+                            "received_at_utc": now_iso,
+                        }
+                        actionable_presets = [preset_record]
+                        receipt_tuple = (
+                            envelope.event_id,
+                            payload_sha256,
+                            envelope.event_disposition,
+                            envelope.source_kind,
+                            envelope.transfer_mode,
+                            envelope.scan_id,
+                            envelope.symbol,
+                            envelope.side,
+                            envelope.alert_type,
+                            envelope.bar_timeframe,
+                            int(envelope.bar_close_utc_ms),
+                            envelope.paper_route,
+                            envelope.lane_profile,
+                            json.dumps(calibration_status_by_side, sort_keys=True),
+                            True,
+                            now_iso,
+                        )
+                        conn.execute(_DUCKDB_INTAKE_RECEIPT_INSERT_SQL, list(receipt_tuple))
+                        receipt_out = _receipt_tuple_to_dict(receipt_tuple)
+
+            conn.execute(
+                _DUCKDB_INTAKE_ATTEMPT_INSERT_SQL,
+                [
+                    attempt_seq,
+                    event_id_for_attempt,
+                    payload_sha256,
+                    outcome,
+                    is_duplicate,
+                    actionable_preset_emitted,
+                    reason,
+                    now_iso,
+                ],
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            with suppress(Exception):
+                conn.execute("ROLLBACK")
+            raise
+
+    return {
+        "schema_version": DECISION11_INTAKE_SCHEMA_VERSION,
+        "ok": outcome in {DECISION11_OUTCOME_ACCEPTED, DECISION11_OUTCOME_DUPLICATE},
+        "accepted": outcome == DECISION11_OUTCOME_ACCEPTED,
+        "outcome": outcome,
+        "is_duplicate": is_duplicate,
+        "attempt_seq": attempt_seq,
+        "event_id": event_id_for_attempt,
+        "payload_sha256": payload_sha256,
+        "event_disposition": envelope.event_disposition if envelope is not None else None,
+        "source_kind": envelope.source_kind if envelope is not None else None,
+        "transfer_mode": envelope.transfer_mode if envelope is not None else None,
+        "scan_id": envelope.scan_id if envelope is not None else None,
+        "symbol": envelope.symbol if envelope is not None else None,
+        "side": envelope.side if envelope is not None else None,
+        "paper_route": envelope.paper_route if envelope is not None else None,
+        "lane_profile": envelope.lane_profile if envelope is not None else None,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "calibration": calibration,
+        "calibration_status_by_side": calibration_status_by_side,
+        "abstain_by_side": (
+            dict(calibration["abstain_by_side"])
+            if calibration is not None
+            else dict.fromkeys(_rc.CALIBRATION_SIDES, True)
+        ),
+        "bar_finality": bar_eval,
+        "mtf_inventory": mtf_inventory,
+        "actionable_preset_emitted": actionable_preset_emitted,
+        "actionable_presets": actionable_presets,
+        "reason": reason,
+        "receipt": receipt_out,
+        "intake_db_path": str(db_path),
+        "attempted_at_utc": now_iso,
     }
 
 
