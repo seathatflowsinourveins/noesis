@@ -3934,3 +3934,469 @@ def test_r3_f8_post_cutover_overnight_live_quote_uses_sip_primary_and_boats_fall
     assert res_dark["preset"]["market_data_source_policy"]["observed_data_ts_utc_ms"] == int(
         dark_boats_ts.timestamp() * 1000
     )
+
+    # P2-8: SIP-only response must NOT emit a bogus BOATS-vs-SIP premium.
+    assert res_sip["quote"]["boats_vs_sip_delta_usd"] is None
+    assert res_sip["quote"]["boats_vs_sip_delta_bps"] is None
+
+    # P1-2: Persisted quote-backed v1 tickets (both SIP primary and BOATS fallback) replay cleanly
+    # through both validate_tv_alert_payload and public MCP stage_semi_auto_order_preset, while
+    # tampered policies still fail closed.
+    for staged_file, expected_obs_src, expected_obs_ts in (
+        (staged_sip, "alpaca_sip", int(sip_ts.timestamp() * 1000)),
+        (staged_fb, "alpaca_boats", int(boats_ts.timestamp() * 1000)),
+    ):
+        row0 = json.loads(staged_file.read_text(encoding="utf-8"))["presets"][0]
+        replayed_val = bridge.validate_tv_alert_payload(row0, venue="ALPACA")
+        assert replayed_val["market_data_source_policy"]["observed_data_source"] == expected_obs_src
+        assert (
+            replayed_val["market_data_source_policy"]["observed_data_ts_utc_ms"] == expected_obs_ts
+        )
+
+        replay_out = tmp_path / f"replay_{expected_obs_src}.json"
+        mcp_replay = mcp_mod.stage_semi_auto_order_preset(
+            payload=row0,
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(replay_out),
+            watchlist_path=str(wl),
+        )
+        assert mcp_replay["ok"] is True
+        assert mcp_replay["alert_id"] == row0["alert_id"]
+        assert mcp_replay["market_data_source_policy"]["observed_data_source"] == expected_obs_src
+        assert mcp_replay["market_data_source_policy"]["observed_data_ts_utc_ms"] == expected_obs_ts
+
+        # Tampering scheduled policy or forging observed feed mismatch still fails closed.
+        tampered_sched = dict(row0)
+        tampered_sched["market_data_source_policy"] = {
+            **row0["market_data_source_policy"],
+            "scheduled_primary_feed": "alpaca_boats",
+        }
+        with pytest.raises(ValueError, match="Contradictory market_data_source_policy"):
+            bridge.validate_tv_alert_payload(tampered_sched, venue="ALPACA")
+
+        tampered_active = dict(row0)
+        tampered_active["market_data_source_policy"] = {
+            **row0["market_data_source_policy"],
+            "active_market_data_source": "unknown",
+        }
+        with pytest.raises(ValueError, match="Contradictory market_data_source_policy"):
+            bridge.validate_tv_alert_payload(tampered_active, venue="ALPACA")
+
+        # The observation is rebuilt only when the row is self-consistent: its declared
+        # data_source is the observed feed, the timestamp is an integer and its alert_id is the
+        # digest of its own fields. (A consistent edit of the row is not detectable from the row
+        # alone; the observation is audit metadata that no order path reads.)
+        other_feed = "alpaca_boats" if expected_obs_src == "alpaca_sip" else "alpaca_sip"
+        for forged_policy in (
+            {"observed_data_source": other_feed, "active_market_data_source": other_feed},
+            {"observed_data_ts_utc_ms": str(expected_obs_ts)},
+            {"observed_data_ts_utc_ms": None},
+        ):
+            forged = dict(row0)
+            forged["market_data_source_policy"] = {
+                **row0["market_data_source_policy"],
+                **forged_policy,
+            }
+            with pytest.raises(ValueError, match="Contradictory market_data_source_policy"):
+                bridge.validate_tv_alert_payload(forged, venue="ALPACA")
+        for forged_row in (
+            {**row0, "data_source": "tradingview_pine_v6"},
+            {**row0, "alert_id": "0" * 16},  # not the digest of this row's own fields
+        ):
+            with pytest.raises(ValueError, match="Contradictory market_data_source_policy"):
+                bridge.validate_tv_alert_payload(forged_row, venue="ALPACA")
+
+    # A quote-backed row routed to IBKR observes the same Alpaca feed and replays as well.
+    staged_ibkr = tmp_path / "staged_ibkr.json"
+    res_ibkr = bridge.stage_symbol_from_live_quote(
+        "SOXL",
+        staged_path=staged_ibkr,
+        watchlist_path=wl,
+        venue="IBKR",
+        venue_profile="IBKR_PAPER_4002",
+        data_client=_DualFeedClient(fail_sip=False),
+        now_utc=post_utc,
+    )
+    assert res_ibkr["preset"]["market_data_source_policy"]["observed_data_source"] == "alpaca_sip"
+    row_ibkr = json.loads(staged_ibkr.read_text(encoding="utf-8"))["presets"][0]
+    replay_ibkr = bridge.validate_tv_alert_payload(row_ibkr, venue="IBKR")
+    assert replay_ibkr["alert_id"] == row_ibkr["alert_id"]
+    assert replay_ibkr["market_data_source_policy"] == row_ibkr["market_data_source_policy"]
+    mcp_ibkr = mcp_mod.stage_semi_auto_order_preset(
+        payload=row_ibkr,
+        venue="IBKR",
+        venue_profile="IBKR_PAPER_4002",
+        staged_path=str(tmp_path / "replay_ibkr.json"),
+        watchlist_path=str(wl),
+    )
+    assert mcp_ibkr["ok"] is True and mcp_ibkr["alert_id"] == row_ibkr["alert_id"]
+
+
+_R4_NO_FCNTL_CHILD_PREAMBLE = """
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from tier0_sota.live import paper_farm  # warm the lazy imports before the handshake
+from tier0_sota.tv import bridge
+
+assert Path(bridge.__file__).resolve().is_relative_to(Path({src!r})), bridge.__file__
+bridge._fcntl = None  # the branch a platform without fcntl (Windows) takes
+"""
+
+
+def test_r4_p1_3_two_os_processes_prune_and_stage_without_fcntl(tmp_path: Path) -> None:
+    """P1-3: with no fcntl, a prune in one OS process cannot drop a ticket another one stages.
+
+    The pruner pauses inside its critical section, after it read its snapshot, until the writer
+    is staging NVDA. Unlocked, the writer finishes during that pause and the prune then
+    rewrites the file without NVDA.
+    """
+    staged_p = tmp_path / "staged_tv_presets.json"
+    wl_p = _write_json(tmp_path / "wl.json", {"entries": [{"symbol": "SOXL"}, {"symbol": "NVDA"}]})
+    holding, attempt, done = (tmp_path / f"{n}.marker" for n in ("holding", "attempt", "done"))
+    now_utc = datetime(2026, 11, 18, 16, 5, 0, tzinfo=UTC)
+    now_ms = int(now_utc.timestamp() * 1000)
+
+    def _mk_alert(sym: str, sess: str, ts_ms: int) -> dict[str, Any]:
+        is_ext = sess != "RTH"
+        return {
+            "schema_version": "tier0.tv-alert.v1",
+            "symbol": sym,
+            "ts_utc_ms": ts_ms,
+            "bar_confirmed": True,
+            "side": "BUY",
+            "qty": 1,
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "session": sess,
+            "order_type": "STOP_LIMIT" if is_ext else "STOP_MARKET",
+            "trigger_price": 100.0,
+            "stop_price": 98.5,
+            "limit_collar_bps": 35.0 if is_ext else 0.0,
+            "trailing_schedule": "baseline",
+            "natr_pct": 0.02,
+            "auto_reverse": True,
+            "auto_reentry": True,
+            "reentry_cooldown_secs": 60,
+            "strategy_id": "SignalExecutionStrategy",
+            "semi_auto_confirmed": False,
+        }
+
+    keep_soxl = bridge.stage_tv_alert_preset(
+        _mk_alert("SOXL", "RTH", now_ms),
+        staged_path=staged_p,
+        watchlist_path=wl_p,
+        venue="ALPACA",
+    )
+    expired = bridge.stage_tv_alert_preset(
+        _mk_alert("SOXL", "PRE_MARKET", now_ms - 3_600_000),
+        staged_path=staged_p,
+        watchlist_path=wl_p,
+        venue="ALPACA",
+    )
+
+    preamble = _R4_NO_FCNTL_CHILD_PREAMBLE.format(src=str(REPO_ROOT / "src"))
+    pruner_code = f"""{preamble}
+orig_collect = bridge._collect_executed_tv_alert_ids
+
+def _paused_collect(manifest_dir):
+    # Runs inside the lock, right after the prune read its snapshot of the staged JSON.
+    Path({str(holding)!r}).write_text("holding", encoding="utf-8")
+    deadline = time.monotonic() + 30.0
+    while not Path({str(attempt)!r}).exists():
+        assert time.monotonic() < deadline, "writer never started"
+        time.sleep(0.01)
+    hold_until = time.monotonic() + 2.0
+    while time.monotonic() < hold_until and not Path({str(done)!r}).exists():
+        time.sleep(0.01)
+    print("WRITER_DONE_DURING_HOLD=" + str(Path({str(done)!r}).exists()), flush=True)
+    return orig_collect(manifest_dir)
+
+bridge._collect_executed_tv_alert_ids = _paused_collect
+res = bridge.prune_and_archive_staged_presets(
+    staged_path=Path({str(staged_p)!r}),
+    now_utc=datetime(2026, 11, 18, 16, 5, 0, tzinfo=UTC),
+    active_session="RTH",
+)
+assert res["ok"] is True
+"""
+    writer_code = f"""{preamble}
+alert = {_mk_alert("NVDA", "RTH", now_ms)!r}
+bridge.validate_tv_alert_payload(alert, venue="ALPACA")  # warm: staging below is then fast
+deadline = time.monotonic() + 30.0
+while not Path({str(holding)!r}).exists():
+    assert time.monotonic() < deadline, "pruner never took the lock"
+    time.sleep(0.01)
+Path({str(attempt)!r}).write_text("attempt", encoding="utf-8")
+res = bridge.stage_tv_alert_preset(
+    alert,
+    staged_path=Path({str(staged_p)!r}),
+    watchlist_path=Path({str(wl_p)!r}),
+    venue="ALPACA",
+)
+Path({str(done)!r}).write_text(res["alert_id"], encoding="utf-8")
+print(res["alert_id"], flush=True)
+"""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"TIER0_MANIFEST_DIR", "TIER0_MARKET_DATA_ROOT"}
+    }
+    env.update(PYTHONPATH=str(REPO_ROOT / "src"), TIER0_DATA_ROOT=str(tmp_path / "data-root"))
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", code],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for code in (pruner_code, writer_code)
+    ]
+    try:
+        (out_p, err_p), (out_w, err_w) = (proc.communicate(timeout=90.0) for proc in procs)
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    both = f"pruner: {out_p} {err_p} | writer: {out_w} {err_w}"
+    assert (procs[0].returncode, procs[1].returncode) == (0, 0), both
+    # The writer was staging for the whole pause and could not finish: it waited for the lock.
+    assert "WRITER_DONE_DURING_HOLD=False" in out_p, out_p
+    nvda_aid = out_w.strip().splitlines()[-1]
+
+    doc = json.loads(staged_p.read_text(encoding="utf-8"))
+    ids = {p["alert_id"] for p in doc["presets"]}
+    assert ids == {keep_soxl["alert_id"], nvda_aid}
+    assert expired["alert_id"] not in ids
+    assert set(doc["preset_contracts_by_alert_id"].keys()) == {keep_soxl["alert_id"], nvda_aid}
+
+
+def test_r4_p1_3_lock_without_fcntl_raises_instead_of_running_unlocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-3: without fcntl the staged lock is still an OS lock, and a held one is never bypassed."""
+    fcntl = pytest.importorskip("fcntl")  # this test holds the lock from a second descriptor
+    staged_p = tmp_path / "staged_tv_presets.json"
+    lock_file = tmp_path / ".staged_tv_presets.json.lock"
+    monkeypatch.setattr(bridge, "_fcntl", None)
+    with bridge._staged_file_lock(staged_p):
+        with bridge._staged_file_lock(staged_p):  # reentrant on the same thread
+            pass
+        # While it is held, a second descriptor (what another process opens) is refused.
+        with lock_file.open("a+", encoding="utf-8") as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    # Released. Now someone else holds it: the caller raises and its body never runs.
+    entered = False
+    with lock_file.open("a+", encoding="utf-8") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+        with pytest.raises(BlockingIOError), bridge._staged_file_lock(staged_p, attempts=2):
+            entered = True
+    assert entered is False
+    with bridge._staged_file_lock(staged_p, attempts=2):
+        entered = True
+    assert entered is True
+
+
+def test_r4_p1_5_delayed_quote_response_samples_freshness_at_response_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-5: Freshness clock is sampled per response so slow quotes expire and fallbacks pass."""
+    from alpaca.data.enums import DataFeed
+
+    wl = _write_json(
+        tmp_path / "movers_p15.json", {"entries": [{"symbol": "SOXL", "natr_pct": 0.015}]}
+    )
+
+    class _ControlledDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> _ControlledDatetime:
+            cur = clock_state["now"]
+            return cur if tz is None else cls.fromtimestamp(cur.timestamp(), tz=tz)
+
+    base_utc = _ControlledDatetime(2026, 12, 7, 2, 5, 0, tzinfo=UTC)  # 21:05 ET OVERNIGHT
+    clock_state: dict[str, _ControlledDatetime] = {"now": base_utc}
+
+    monkeypatch.setattr(bridge, "datetime", _ControlledDatetime)
+
+    # Case A: Quote is 59s old at request start, but response takes 5s -> 64s old -> MUST reject.
+    class _SlowStaleClient:
+        def get_stock_latest_quote(self, req: Any) -> dict[str, Any]:
+            nxt = clock_state["now"] + timedelta(seconds=5)
+            clock_state["now"] = _ControlledDatetime.fromtimestamp(nxt.timestamp(), tz=UTC)
+            q_ts = base_utc - timedelta(seconds=59)
+            return {
+                "SOXL": SimpleNamespace(
+                    bid_price=59.99,
+                    ask_price=60.01,
+                    timestamp=_ControlledDatetime.fromtimestamp(q_ts.timestamp(), tz=UTC),
+                )
+            }
+
+    clock_state["now"] = base_utc
+    with pytest.raises(ValueError, match="Stale or future quote"):
+        bridge.fetch_live_quote_stage_inputs(
+            "SOXL",
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            watchlist_path=wl,
+            data_client=_SlowStaleClient(),
+            now_utc=None,
+            max_quote_age_secs=60.0,
+        )
+
+    # Case B: SIP times out after 5s, then BOATS returns a brand-new quote at T+5s -> MUST pass.
+    class _SlowSipThenFreshBoatsClient:
+        def get_stock_latest_quote(self, req: Any) -> dict[str, Any]:
+            feed = getattr(req, "feed", None)
+            if feed == DataFeed.SIP:
+                nxt = clock_state["now"] + timedelta(seconds=5)
+                clock_state["now"] = _ControlledDatetime.fromtimestamp(nxt.timestamp(), tz=UTC)
+                raise TimeoutError("SIP request timed out after 5s")
+            fresh_ts = clock_state["now"]
+            return {"SOXL": SimpleNamespace(bid_price=39.99, ask_price=40.01, timestamp=fresh_ts)}
+
+    clock_state["now"] = base_utc
+    res = bridge.fetch_live_quote_stage_inputs(
+        "SOXL",
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        watchlist_path=wl,
+        data_client=_SlowSipThenFreshBoatsClient(),
+        now_utc=None,
+        max_quote_age_secs=60.0,
+    )
+    assert res["feed"] == "boats"
+    assert res["observed_data_source"] == "alpaca_boats"
+    assert res["observed_data_ts_utc_ms"] == int(
+        (base_utc + timedelta(seconds=5)).timestamp() * 1000
+    )
+    assert res["quote"]["age_secs"] == pytest.approx(0.0)
+
+    # The operator's confirm path (--resolve-symbol) reads its own clock first. It must not hand
+    # that reading down as if it were injected: both cases hold through it as well.
+    clock_state["now"] = base_utc
+    with pytest.raises(ValueError, match="Stale or future quote"):
+        bridge.resolve_or_stage_symbol_alert(
+            "SOXL",
+            staged_path=tmp_path / "resolve_stale" / "staged_tv_presets.json",
+            watchlist_path=wl,
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            refresh_quote=True,
+            data_client=_SlowStaleClient(),
+            now_utc=None,
+        )
+    assert not (tmp_path / "resolve_stale" / "staged_tv_presets.json").exists()
+
+    clock_state["now"] = base_utc
+    resolved = bridge.resolve_or_stage_symbol_alert(
+        "SOXL",
+        staged_path=tmp_path / "resolve_fresh" / "staged_tv_presets.json",
+        watchlist_path=wl,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        refresh_quote=True,
+        data_client=_SlowSipThenFreshBoatsClient(),
+        now_utc=None,
+    )
+    assert resolved["reused"] is False and resolved["feed"] == "boats"
+    assert resolved["quote"]["age_secs"] == pytest.approx(0.0)
+    assert resolved["preset"]["market_data_source_policy"]["observed_data_ts_utc_ms"] == int(
+        (base_utc + timedelta(seconds=5)).timestamp() * 1000
+    )
+
+
+def test_r4_p2_6_r_lock_ladder_follows_accepted_stop_and_keeps_profile_default() -> None:
+    """P2-6: an explicit stop moves the +1R/+2R/+3R locks; the profile stop leaves them alone."""
+    # Parity with the paper_farm builder: re-syncing each session to its own profile stop is a
+    # no-op, so the bridge ladder cannot drift from the published presets.
+    checked = 0
+    for side in ("LONG", "SHORT"):
+        for ref in ("0.8512", "1.01", "5.03", "40.03", "100.00", "612.37"):
+            for natr in ("0.004", "0.015", "0.035", "0.12"):
+                built = paper_farm.build_symbol_24x5_session_presets(
+                    symbol="SOXL", side=side, ref_price=Decimal(ref), natr_pct=Decimal(natr)
+                )
+                _, profiles = engine.select_pooled_trailing_schedule(Decimal(natr))
+                for sess, published in built.items():
+                    prof = engine.get_session_protection_profile(sess, profiles)
+                    synced = bridge.sync_active_session_stop_and_collar(
+                        {sess: dict(published)},
+                        session=sess,
+                        route_side=side,
+                        stop_price=Decimal(str(published["initial_stop_price"])),
+                        limit_collar_pct=prof.limit_collar_pct,
+                    )
+                    assert synced == published, (side, ref, natr, sess)
+                    checked += 1
+    assert checked == 2 * 6 * 4 * 4
+
+    # R3 counterexample: $40.03 PRE_MARKET, 35 bps. BUY limit $40.17 with accepted stop $39.91
+    # is $0.26 of risk; SELL limit $39.89 with accepted stop $40.15 is $0.26 of risk.
+    _, profiles = engine.select_pooled_trailing_schedule(Decimal("0.015"))
+    prof = engine.get_session_protection_profile("PRE_MARKET", profiles)
+    for side, stop, entry_limit, locks in (
+        ("LONG", "39.91", 40.17, (40.29, 40.53, 40.79)),
+        ("SHORT", "40.15", 39.89, (39.77, 39.53, 39.27)),
+    ):
+        built = paper_farm.build_symbol_24x5_session_presets(
+            symbol="SOXL", side=side, ref_price=Decimal("40.03"), natr_pct=Decimal("0.015")
+        )
+        before = dict(built["PRE_MARKET"])
+        assert before["entry_limit_price"] == pytest.approx(entry_limit)
+        after = bridge.sync_active_session_stop_and_collar(
+            built,
+            session="PRE_MARKET",
+            route_side=side,
+            stop_price=Decimal(stop),
+            limit_collar_pct=prof.limit_collar_pct,
+        )
+        assert (after["lock_at_1r"], after["lock_at_2r"], after["lock_at_3r"]) == pytest.approx(
+            locks
+        )
+        assert after["lock_at_2r"] != pytest.approx(before["lock_at_2r"])
+        assert after["initial_stop_price"] == pytest.approx(float(stop))
+        # Everything that does not depend on the stop is untouched.
+        stop_fields = {
+            "initial_stop_price",
+            "stop_limit_price",
+            "lock_at_1r",
+            "lock_at_2r",
+            "lock_at_3r",
+        }
+        assert {k: v for k, v in after.items() if k not in stop_fields} == {
+            k: v for k, v in before.items() if k not in stop_fields
+        }
+
+
+def test_r4_p1_1_exit_ladder_sends_non_inverted_exit_on_off_tick_print(tmp_path: Path) -> None:
+    """P1-1: the unchanged exit ladder still exits on a sub-penny print, never above the print.
+
+    A LONG at $1.55 OVERNIGHT is breached by a $1.5095 print. The collar there is narrower than
+    one cent, so no legal tick lies between the collar floor and the print: R3 showed a $1.51
+    sell, above the print. The ladder now sells at $1.50.
+    """
+    sim = FaultInjectingAlpacaSim(paper=False, session="OVERNIGHT", auto_fill=False)
+    sim.set_asset("SOXL", attributes=["overnight_tradable"])
+    sim.open_position("SOXL", 1, "1.55")
+    sim.set_price("SOXL", "1.55")
+    farm = paper_farm.AlpacaLiveVenueCoordinator(tmp_path / "live", trading_client=sim)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
+
+    breach = Decimal("1.5095")
+    assert breach < guard.stop
+    sim.set_price("SOXL", str(breach))
+    guard.last_exit_check = 0.0
+    guard.on_price(breach, "OVERNIGHT")
+
+    assert not (guard.protection_fault_code or "").startswith("SUPERVISION")
+    exits = [o for o in sim.inspect_orders() if o.side is OrderSide.SELL and o.limit_price]
+    assert len(exits) == 1
+    limit = Decimal(str(exits[0].limit_price))
+    assert limit == Decimal("1.50")
+    assert limit <= breach and breach - limit < Decimal("0.01")

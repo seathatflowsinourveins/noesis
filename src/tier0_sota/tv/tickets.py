@@ -25,11 +25,13 @@ from tier0_sota.tv.bridge import (
     DEFAULT_MANIFEST_DIR,
     MAX_INPUT_AGE_MS,
     TvAlertV1,
+    compute_session_initial_stop,
     load_tv_audit_summary,
     persist_tv_presets_duckdb,
     prune_and_archive_staged_presets,
     refuse_live_endpoints,
     stage_tv_alert_preset,
+    sync_active_session_stop_and_collar,
     sync_tv_audit_duckdb_snapshot,
     validate_tv_alert_payload,
 )
@@ -1867,18 +1869,18 @@ def _build_order_level_row(
         Decimal("0.0010"),
         Decimal(str(trail_spec["fast_sell_non_noise_reversal_pct"])),
     )
+    stop_rth = compute_session_initial_stop(
+        px, r_side, venue=vu, session="RTH", max_loss_pct=prof_rth.initial_max_loss_pct
+    )
     levels = _compute_rule612_r_lock_levels(
         entry_price=px,
-        stop_price=None,
+        stop_price=stop_rth if (vu == "ALPACA" and active_sess == "RTH") else None,
         side=r_side,
         session=active_sess,
         natr_pct=natr,
         fast_sell_rev_pct=rev_pct_dec,
     )
     stop_now = levels["stop_px"]
-    stop_rth = _risk.compute_capped_stop_price(
-        px, r_side, max_loss_pct=prof_rth.initial_max_loss_pct
-    )
     entry_limit_now = levels["entry_limit"]
     stop_limit_card = levels["stop_limit"]
     stop_limit_now = (
@@ -2170,6 +2172,27 @@ def _build_order_level_row(
         early_ignition_detected=early_ignition_detected,
         sudden_volume_surge=sudden_volume_surge,
     )
+    card_session_presets = _ensure_symbol_session_order_presets(
+        e.get("session_order_presets") or b_row.get("session_order_presets"),
+        symbol=sym,
+        side=r_side,
+        ref_price=px,
+        natr_pct=natr,
+        spread_bps=spread_bps_dec,
+        calibrated_min_trailing_pct=eff_min_trail,
+        archetype=arch,
+        venue_profile=vp,
+        pair_symbol=pair_sym,
+    )
+    if vu == "ALPACA":
+        # The nested RTH preset carries the same effective stop as the card and its alert.
+        sync_active_session_stop_and_collar(
+            card_session_presets,
+            session="RTH",
+            route_side=r_side,
+            stop_price=stop_rth,
+            limit_collar_pct=prof_rth.limit_collar_pct,
+        )
     row |= {
         **m4_fields,
         "potential_category": potential_category,
@@ -2205,18 +2228,7 @@ def _build_order_level_row(
             )
             else {}
         ),
-        "session_order_presets": _ensure_symbol_session_order_presets(
-            e.get("session_order_presets") or b_row.get("session_order_presets"),
-            symbol=sym,
-            side=r_side,
-            ref_price=px,
-            natr_pct=natr,
-            spread_bps=spread_bps_dec,
-            calibrated_min_trailing_pct=eff_min_trail,
-            archetype=arch,
-            venue_profile=vp,
-            pair_symbol=pair_sym,
-        ),
+        "session_order_presets": card_session_presets,
         "momentum_trigger_reason": {
             "calibrated_category": cal_cat,
             "setup_signal": setup_signal,
@@ -8969,8 +8981,12 @@ def _build_grand_rank_candidate_alert(
     expected_sched, profiles = _eng.select_pooled_trailing_schedule(natr_dec)
     prof = _eng.get_session_protection_profile(active_sess, profiles)
     raw_init_stop = _opt_float(lp.get("initial_stop_px"), min_val=0.0001)
-    capped_stop = _risk.compute_capped_stop_price(
-        trig_dec, route_side, max_loss_pct=prof.initial_max_loss_pct
+    capped_stop = compute_session_initial_stop(
+        trig_dec,
+        route_side,
+        venue=eff_venue,
+        session=active_sess,
+        max_loss_pct=prof.initial_max_loss_pct,
     )
     if raw_init_stop is not None:
         cand_stop = _risk.quantize_rule_612(
@@ -10143,8 +10159,12 @@ def run_preset_setup_automation(
                     continue
             sched_name, sp_map = _eng.select_pooled_trailing_schedule(natr_dec)
             prof = _eng.get_session_protection_profile(active_sess, sp_map)
-            stop_dec = _risk.compute_capped_stop_price(
-                px_dec, r_side, max_loss_pct=prof.initial_max_loss_pct
+            stop_dec = compute_session_initial_stop(
+                px_dec,
+                r_side,
+                venue=vu,
+                session=active_sess,
+                max_loss_pct=prof.initial_max_loss_pct,
             )
             stop_dist_f = round(float(abs(px_dec - stop_dec) / px_dec), 6)
             payload: dict[str, Any] = {

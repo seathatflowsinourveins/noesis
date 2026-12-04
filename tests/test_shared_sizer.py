@@ -912,3 +912,134 @@ def test_named_class_calibration_key_still_matches():
     stop = z.CalibratedStop(replace(i.signal, symbol="LIQUID"), "class", D(".01"))
     d = z.size_entry(replace(i, calibrated_stop=stop, liquidity_class="LIQUID"))
     assert d.status == "SIZE" and d.qty > 0
+
+
+def test_r4_p1_1_dx1_off_tick_never_inverts_and_legal_grid_preserves_inward_rounding():
+    """P1-1: a closing limit is never on the wrong side of its trigger, on or off the tick grid.
+
+    The oracle enumerates legal Rule-612 prices directly (multiples of $0.0001 below $1, of
+    $0.01 from $1 up) in exact rationals; it does not round the way the helper does.
+    """
+    from math import ceil, floor
+
+    sub, cent = F(1, 10_000), F(1, 100)
+
+    def legal_at_or_above(x):
+        x = max(x, sub)
+        return ceil(x / sub) * sub if x < 1 else ceil(x / cent) * cent
+
+    def legal_at_or_below(x):
+        if x < sub:
+            return None
+        return floor(x / cent) * cent if x >= 1 else floor(x / sub) * sub
+
+    def oracle(trig, collar, side):
+        """(limit, 'inward' | 'trigger_tick') or (None, 'unrepresentable')."""
+        t = F(trig)
+        if side == "LONG":  # closing sell: the lowest legal price at or above the collar floor
+            inward = legal_at_or_above(t * (1 - F(collar)))
+            if inward <= t:
+                return inward, "inward"
+            fallback = legal_at_or_below(t)
+        else:  # closing buy: the highest legal price at or below the collar ceiling
+            inward = legal_at_or_below(t * (1 + F(collar)))
+            if inward is not None and inward >= t:
+                return inward, "inward"
+            fallback = legal_at_or_above(t) if t >= sub else None
+        return (fallback, "trigger_tick") if fallback is not None else (None, "unrepresentable")
+
+    def check(trig, collar, side, kind):
+        want, want_kind = oracle(trig, collar, side)
+        assert want_kind == kind, (trig, collar, side, want_kind)
+        lim = engine.compute_collared_limit_price(trig, side, collar)
+        assert F(lim) == want, (trig, collar, side, lim)
+        assert lim >= D("0.0001")
+        assert lim == risk.quantize_rule_612(lim, side=side, is_stop=True)  # a legal tick
+        assert lim <= trig if side == "LONG" else lim >= trig  # never inverted
+        return lim
+
+    # Legal grid: 4 triggers x 34 collars x 2 sides = 272 cases. Every one rounds inward and
+    # stays between the collar bound and the trigger.
+    triggers = (D("0.0001"), D("0.9999"), D("1.00"), D("1.01"))
+    collars = tuple(D(n) / D("1000000") for n in range(0, 198_000, 6_000)) + (D("0.1999999999"),)
+    assert len(collars) == 34 and collars[0] == 0 and collars[-1] < D("0.20")
+    checked = 0
+    for trig in triggers:
+        for collar in collars:
+            for side in ("LONG", "SHORT"):
+                lim = check(trig, collar, side, "inward")
+                bound = trig * (1 - collar if side == "LONG" else 1 + collar)
+                assert bound <= lim if side == "LONG" else lim <= bound
+                checked += 1
+    assert checked == 272
+
+    # Off-tick print with a legal tick inside the collar interval: same inward rounding.
+    for trig, side, collar, expected in (
+        (D("1.005"), "LONG", D("0.01"), D("0.9950")),
+        (D("1.005"), "SHORT", D("0.01"), D("1.01")),
+        (D("10.005"), "LONG", D("0.0005"), D("10.00")),
+        (D("20.005"), "SHORT", D("0.0005"), D("20.01")),
+    ):
+        assert check(trig, collar, side, "inward") == expected
+
+    # Off-tick print with NO legal tick in the interval (the R3 counterexamples: $1.005 at
+    # 35 bps and 5 bps gave a $1.01 LONG sell above the print and a $1.00 SHORT buy below it).
+    # The limit is the nearest legal tick on the print's own side, less than a tick away.
+    for trig, collar, side, expected in (
+        (D("1.005"), D("0.0035"), "LONG", D("1.00")),
+        (D("1.005"), D("0.0035"), "SHORT", D("1.01")),
+        (D("1.005"), D("0.0005"), "LONG", D("1.00")),
+        (D("1.005"), D("0.0005"), "SHORT", D("1.01")),
+        (D("1.005"), D("0"), "LONG", D("1.00")),
+        (D("1.005"), D("0"), "SHORT", D("1.01")),
+        (D("10.008"), D("0.0005"), "LONG", D("10.00")),
+        (D("10.002"), D("0.0005"), "SHORT", D("10.01")),
+        (D("2.0095"), D("0.0035"), "LONG", D("2.00")),
+        (D("0.99995"), D("0"), "LONG", D("0.9999")),
+        (D("0.99995"), D("0"), "SHORT", D("1.00")),
+    ):
+        lim = check(trig, collar, side, "trigger_tick")
+        assert lim == expected
+        assert abs(trig - lim) < risk.tick_size_for(trig)
+
+    # The calls the exit ladder makes: a raw print, the session collar, each widening rung.
+    # Every rung gets a legal, non-inverted limit, inside its collar or within a tick of the print.
+    for print_px in ("1.005", "2.0095", "4.3299", "10.0075", "19.9999", "0.52345", "137.4321"):
+        for base in (D("0.0005"), D("0.0035"), D("0.0050")):
+            for mult in (1, 2, 3, 4):
+                for side in ("LONG", "SHORT"):
+                    trig, collar = D(print_px), base * mult
+                    lim = check(trig, collar, side, oracle(trig, collar, side)[1])
+                    assert abs(trig - lim) <= max(trig * collar, risk.tick_size_for(trig))
+
+    # A trigger below the minimum tick has no legal price on its own side: the explicit outcome.
+    for trig, collar, side in (
+        (D("0.00001"), D("0"), "LONG"),
+        (D("0.00001"), D("0"), "SHORT"),
+        (D("0.00009"), D("0.19"), "LONG"),
+    ):
+        assert oracle(trig, collar, side) == (None, "unrepresentable")
+        with pytest.raises(
+            engine.UnrepresentableCollaredLimitError,
+            match="below the minimum Rule-612 tick",
+        ) as exc:
+            engine.compute_collared_limit_price(trig, side, collar)
+        assert isinstance(exc.value, ValueError)
+    assert check(D("0.00009"), D("0.19"), "SHORT", "inward") == D("0.0001")
+
+    # Invalid collars stay refused as plain input errors.
+    for bad_collar in (D("0.20"), D("0.25"), D("-0.0001")):
+        with pytest.raises(ValueError, match="Invalid trigger_price") as bad:
+            engine.compute_collared_limit_price(D("1.00"), "LONG", bad_collar)
+        assert not isinstance(bad.value, engine.UnrepresentableCollaredLimitError)
+
+    # The sizer models its exit bound with the same formula at a fixed 1.5% (sizing._numbers).
+    # It sizes a stop only when the stop is two ticks from the anchor and within the 2% cap,
+    # which makes every such stop at least 98 ticks and the 1.5% interval at least 1.47 ticks
+    # wide. So across that domain the formula always rounds inward, on or off the grid.
+    modeled_collar = 3 * z.MAX_SUPERVISED_COLLAR
+    lattice = [D(n) / D("100000") for n in range(980, 1300)]  # $0.0098 .. $0.0130, 5 decimals
+    lattice += [D(n) / D("100000") for n in range(98_000, 103_000, 7)]  # across $1.00
+    for stop in lattice:
+        for side in ("LONG", "SHORT"):
+            check(stop, modeled_collar, side, "inward")

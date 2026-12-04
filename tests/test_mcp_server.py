@@ -1988,9 +1988,9 @@ def test_r3_f2_explicit_stop_synchronizes_active_session_stop_and_collar(tmp_pat
         encoding="utf-8",
     )
 
-    for side, explicit_stop, expected_stop_lim in (
-        ("BUY", 39.91, 39.78),
-        ("SELL", 40.15, 40.29),
+    for side, explicit_stop, expected_stop_lim, expected_lock_2r in (
+        ("BUY", 39.91, 39.78, 40.53),
+        ("SELL", 40.15, 40.29, 39.53),
     ):
         min_path = tmp_path / f"min_f2_{side}.json"
         res_min = mcp_srv.stage_semi_auto_order_preset(
@@ -2012,6 +2012,8 @@ def test_r3_f2_explicit_stop_synchronizes_active_session_stop_and_collar(tmp_pat
         sp_min = res_min["session_order_presets"]["PRE_MARKET"]
         assert sp_min["initial_stop_price"] == pytest.approx(explicit_stop)
         assert sp_min["stop_limit_price"] == pytest.approx(expected_stop_lim)
+        assert sp_min["lock_at_2r"] == pytest.approx(expected_lock_2r)
+        assert res_min["r_lock_levels"]["lock_at_2r"] == pytest.approx(expected_lock_2r)
         disk_min = json.loads(min_path.read_text(encoding="utf-8"))["presets"][0]
         assert disk_min["session_order_presets"]["PRE_MARKET"][
             "initial_stop_price"
@@ -2019,6 +2021,7 @@ def test_r3_f2_explicit_stop_synchronizes_active_session_stop_and_collar(tmp_pat
         assert disk_min["session_order_presets"]["PRE_MARKET"]["stop_limit_price"] == pytest.approx(
             expected_stop_lim
         )
+        assert disk_min["r_lock_levels"]["lock_at_2r"] == pytest.approx(expected_lock_2r)
 
         v1_path = tmp_path / f"v1_f2_{side}.json"
         res_v1 = mcp_srv.stage_semi_auto_order_preset(
@@ -2040,6 +2043,8 @@ def test_r3_f2_explicit_stop_synchronizes_active_session_stop_and_collar(tmp_pat
         sp_v1 = res_v1["session_order_presets"]["PRE_MARKET"]
         assert sp_v1["initial_stop_price"] == pytest.approx(explicit_stop)
         assert sp_v1["stop_limit_price"] == pytest.approx(expected_stop_lim)
+        assert sp_v1["lock_at_2r"] == pytest.approx(expected_lock_2r)
+        assert res_v1["r_lock_levels"]["lock_at_2r"] == pytest.approx(expected_lock_2r)
         disk_v1 = json.loads(v1_path.read_text(encoding="utf-8"))["presets"][0]
         assert disk_v1["session_order_presets"]["PRE_MARKET"][
             "initial_stop_price"
@@ -2047,6 +2052,7 @@ def test_r3_f2_explicit_stop_synchronizes_active_session_stop_and_collar(tmp_pat
         assert disk_v1["session_order_presets"]["PRE_MARKET"]["stop_limit_price"] == pytest.approx(
             expected_stop_lim
         )
+        assert disk_v1["r_lock_levels"]["lock_at_2r"] == pytest.approx(expected_lock_2r)
 
     # RTH explicit stop syncs initial_stop_price and keeps stop_limit_price=None.
     rth_res = mcp_srv.stage_semi_auto_order_preset(

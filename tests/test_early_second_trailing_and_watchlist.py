@@ -803,7 +803,7 @@ def test_submit_confirmed_tv_preset_and_mcp_surfacing(
         "session": "RTH",
         "order_type": "STOP_MARKET",
         "trigger_price": 150.0,
-        "stop_price": 147.0,
+        "stop_price": 147.10,
         "limit_collar_bps": 0.0,
         "trailing_schedule": "tight_near_lossless",
         "natr_pct": 0.015,

@@ -15,7 +15,7 @@ import time
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal, cast, get_args
@@ -219,6 +219,7 @@ _STAGED_DERIVED_BROKER_FIELDS: frozenset[str] = frozenset(
         "market_data_source_policy",
     }
 )
+_STAGED_LOCK_ATTEMPTS = 60  # merit.exclusive_file_lock backs off to 0.5 s: about 29 s
 _STAGED_PATH_LOCKS_GUARD = threading.Lock()
 _STAGED_PATH_LOCKS: dict[Path, threading.RLock] = {}
 _STAGED_LOCK_LOCAL = threading.local()
@@ -462,6 +463,31 @@ def _check_bar_start(ts_utc_ms: int, session: str) -> None:
         raise ValueError(f"OVERNIGHT alert minute began in {opened_in}")
 
 
+def compute_session_initial_stop(
+    ref_price: Decimal,
+    side: _risk.Side,
+    *,
+    venue: str,
+    session: str,
+    max_loss_pct: Decimal,
+) -> Decimal:
+    """Initial stop capped from the reference price and, on an Alpaca RTH OTO, its entry limit.
+
+    The validator holds an Alpaca RTH stop within the cap of both the trigger and the 5 bps entry
+    limit. That limit normally lies beyond the trigger, but Rule-612 rounding puts it on the near
+    side of a sub-penny trigger. The tighter of the two capped stops is inside both.
+    """
+    stop = _risk.compute_capped_stop_price(ref_price, side, max_loss_pct=max_loss_pct)
+    if venue.strip().upper() != "ALPACA" or session.strip().upper() != "RTH":
+        return stop
+    from_limit = _risk.compute_capped_stop_price(
+        _eng.compute_collared_entry_limit_price(ref_price, side, _RTH_ENTRY_COLLAR_PCT),
+        side,
+        max_loss_pct=max_loss_pct,
+    )
+    return max(stop, from_limit) if side == "LONG" else min(stop, from_limit)
+
+
 def _check_live_intake(
     m: TvAlertV1,
     venue: str,
@@ -491,7 +517,19 @@ def _check_live_intake(
     expected_stop = _risk.compute_capped_stop_price(
         m.trigger_price, route_side, max_loss_pct=prof.initial_max_loss_pct
     )
-    if m.stop_price != expected_stop:
+    # The harness's own producers send the session initial stop, which on Alpaca RTH can be
+    # tighter than the trigger-based one. It is never looser.
+    accepted_stops = {
+        expected_stop,
+        compute_session_initial_stop(
+            m.trigger_price,
+            route_side,
+            venue=venue,
+            session=m.session,
+            max_loss_pct=prof.initial_max_loss_pct,
+        ),
+    }
+    if m.stop_price not in accepted_stops:
         raise ValueError(f"Stop disagrees with Rule-612 initial stop {expected_stop}")
     if m.side == "SELL":
         expected_src = {"ALPACA": "alpaca_paper_asset", "IBKR": "ibkr_paper_4002"}[venue]
@@ -838,8 +876,10 @@ def load_tv_staged_preset_audit_record(duckdb_path: Path, alert_id: str) -> dict
 
 
 @contextmanager
-def _staged_file_lock(staged_path: Path) -> Generator[None]:
-    """Serialize staged JSON + DuckDB read/merge/write across threads and processes (reentrant)."""
+def _staged_file_lock(
+    staged_path: Path, *, attempts: int = _STAGED_LOCK_ATTEMPTS
+) -> Generator[None]:
+    """Serialize staged JSON + DuckDB read/merge/write across threads and OS processes."""
     staged_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = staged_path.with_name(f".{staged_path.name}.lock").resolve()
     path_lock = _get_staged_path_rlock(lock_path)
@@ -849,24 +889,34 @@ def _staged_file_lock(staged_path: Path) -> Generator[None]:
         _STAGED_LOCK_LOCAL.depths = depths
     with path_lock:
         cur_depth = depths.get(lock_path, 0)
-        if cur_depth > 0 or _fcntl is None:
+        if cur_depth > 0:
+            # Reentrant on this thread: the OS-level lock is already held.
             depths[lock_path] = cur_depth + 1
             try:
                 yield
             finally:
-                if depths[lock_path] <= 1:
-                    depths.pop(lock_path, None)
-                else:
-                    depths[lock_path] -= 1
+                depths[lock_path] -= 1
             return
-        with lock_path.open("a+", encoding="utf-8") as lock_fh:
-            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+        if _fcntl is not None:
+            with lock_path.open("a+", encoding="utf-8") as lock_fh:
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+                depths[lock_path] = 1
+                try:
+                    yield
+                finally:
+                    depths.pop(lock_path, None)
+                    _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+            return
+        # No fcntl (Windows): the repo's canonical fail-closed OS lock, msvcrt byte-range
+        # locking there. It raises once its attempts are spent; it never runs unlocked.
+        from tier0_sota.live.merit import exclusive_file_lock
+
+        with exclusive_file_lock(lock_path, attempts=attempts):
             depths[lock_path] = 1
             try:
                 yield
             finally:
                 depths.pop(lock_path, None)
-                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
 
 
 def persist_staged_preset_record(
@@ -1146,6 +1196,50 @@ def build_validated_alpaca_rth_trailing_stop_request(
     )
 
 
+def _r_lock_ladder_from_stop(
+    *, entry_limit: Decimal, be_price: Decimal, stop_price: Decimal, side: _risk.Side
+) -> tuple[Decimal, Decimal, Decimal]:
+    """+1R/+2R/+3R lock prices for an entry limit and its accepted stop.
+
+    The same arithmetic as tier0_sota.live.paper_farm.build_symbol_24x5_session_presets, so a
+    preset whose stop is the profile default keeps the ladder that builder published.
+    """
+    sign = Decimal("1") if side == "LONG" else Decimal("-1")
+    tick = _risk.tick_size_for(entry_limit)
+    risk_r = max(tick, abs(entry_limit - stop_price))
+
+    def beyond(price: Decimal, floor: Decimal) -> bool:
+        return price > floor if side == "LONG" else price < floor
+
+    def rung(r_multiple: str) -> Decimal:
+        return _risk.quantize_rule_612(
+            max(_risk.TICK_SUB_DOLLAR, entry_limit + sign * Decimal(r_multiple) * risk_r),
+            side=side,
+            is_stop=True,
+        )
+
+    lock1 = rung("0.45")
+    if not beyond(lock1, be_price):
+        step = max(
+            tick,
+            (Decimal("0.10") * risk_r).quantize(
+                tick, rounding=ROUND_CEILING if side == "LONG" else ROUND_FLOOR
+            ),
+        )
+        lock1 = _risk.quantize_rule_612(
+            max(_risk.TICK_SUB_DOLLAR, be_price + sign * step), side=side, is_stop=True
+        )
+        if not beyond(lock1, be_price):
+            lock1 = max(_risk.TICK_SUB_DOLLAR, be_price + sign * tick)
+    lock2 = rung("1.35")
+    if not beyond(lock2, lock1):
+        lock2 = max(_risk.TICK_SUB_DOLLAR, lock1 + sign * tick)
+    lock3 = rung("2.35")
+    if not beyond(lock3, lock2):
+        lock3 = max(_risk.TICK_SUB_DOLLAR, lock2 + sign * tick)
+    return lock1, lock2, lock3
+
+
 def sync_active_session_stop_and_collar(
     session_presets: Mapping[str, dict[str, Any]],
     *,
@@ -1154,7 +1248,7 @@ def sync_active_session_stop_and_collar(
     stop_price: Decimal,
     limit_collar_pct: Decimal,
 ) -> dict[str, Any]:
-    """Align active session initial_stop_price & stop_limit_price with validated stop_price."""
+    """Align active session stop, stop-limit collar, and R-lock ladder with validated stop_price."""
     sess = session.strip().upper()
     active_sp = session_presets[sess]
     active_sp["initial_stop_price"] = float(stop_price)
@@ -1164,6 +1258,15 @@ def sync_active_session_stop_and_collar(
         active_sp["stop_limit_price"] = float(
             _eng.compute_collared_limit_price(stop_price, route_side, limit_collar_pct)
         )
+    lock1, lock2, lock3 = _r_lock_ladder_from_stop(
+        entry_limit=Decimal(str(active_sp["entry_limit_price"])),
+        be_price=Decimal(str(active_sp["be_plus_fee_price"])),
+        stop_price=stop_price,
+        side=route_side,
+    )
+    active_sp["lock_at_1r"] = float(lock1)
+    active_sp["lock_at_2r"] = float(lock2)
+    active_sp["lock_at_3r"] = float(lock3)
     return active_sp
 
 
@@ -2134,6 +2237,42 @@ def validate_tv_alert_payload(
         _check_live_intake(m, vu, now_ms, prof, wl_entry, expected_source)
 
     resolved_vp = m.venue_profile or _resolve_default_paper_venue_profile(vu)
+    trig_norm = Decimal(str(float(m.trigger_price)))
+    digest_src = (
+        f"{m.symbol}:{m.ts_utc_ms}:{m.side}:{m.session}:{trig_norm}:{q_stop}:{m.trailing_schedule}"
+    )
+    staged_alert_id = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:16]
+    eff_obs_src = observed_data_source
+    eff_obs_ts = observed_data_ts_utc_ms
+    raw_pol = payload.get("market_data_source_policy")
+    if (
+        eff_obs_src is None
+        and eff_obs_ts is None
+        and m.alert_id == staged_alert_id
+        and isinstance(raw_pol, Mapping)
+    ):
+        # Replay of a staged v1 row, which arrives without its out-of-band quote. Rebuild the
+        # quote observation only from what the row itself carries and this validator can
+        # check: its alert_id is the digest of its own fields, its declared data_source is the
+        # observed feed, and that feed is one the fixed quote schedule allows for this bar. The
+        # rebuilt policy is still compared field by field with the stored one below. The
+        # observation is the row's own statement (audit metadata; no order path reads it).
+        cand_obs_src = raw_pol.get("observed_data_source")
+        cand_obs_ts = raw_pol.get("observed_data_ts_utc_ms")
+        if (
+            isinstance(cand_obs_src, str)
+            and cand_obs_src.strip() == m.data_source
+            and type(cand_obs_ts) is int
+            and cand_obs_ts >= 0
+        ):
+            # Quotes are always read from Alpaca feeds, whatever venue the row routes to.
+            quote_pol = build_session_broker_metadata(
+                m.session, venue="ALPACA", ts_utc_ms=m.ts_utc_ms
+            )["market_data_source_policy"]
+            if m.data_source in (quote_pol["scheduled_primary_feed"], quote_pol["fallback_feed"]):
+                eff_obs_src = m.data_source
+                eff_obs_ts = cand_obs_ts
+
     session_presets = _build_staged_session_order_presets(
         symbol=m.symbol,
         side=route_side,
@@ -2148,8 +2287,8 @@ def validate_tv_alert_payload(
         ts_utc_ms=m.ts_utc_ms,
         data_source=m.data_source,
         active_session=m.session,
-        observed_data_source=observed_data_source,
-        observed_data_ts_utc_ms=observed_data_ts_utc_ms,
+        observed_data_source=eff_obs_src,
+        observed_data_ts_utc_ms=eff_obs_ts,
     )
     active_sp = sync_active_session_stop_and_collar(
         session_presets,
@@ -2224,12 +2363,8 @@ def validate_tv_alert_payload(
     if m.momentum_trigger_reason:
         reason_raw = {**m.momentum_trigger_reason, **reason_raw}
 
-    trig_norm = Decimal(str(float(m.trigger_price)))
-    digest_src = (
-        f"{m.symbol}:{m.ts_utc_ms}:{m.side}:{m.session}:{trig_norm}:{q_stop}:{m.trailing_schedule}"
-    )
     staged: dict[str, Any] = {
-        "alert_id": hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:16],
+        "alert_id": staged_alert_id,
         "schema_version": m.schema_version,
         "symbol": m.symbol,
         "ts_utc_ms": m.ts_utc_ms,
@@ -2448,7 +2583,6 @@ def fetch_live_quote_stage_inputs(
             (DataFeed.BOATS, "boats", "alpaca_boats"),
         ]
 
-    quote_now = (now_utc or datetime.now(UTC)).astimezone(UTC)
     q_info: dict[str, Any] | None = None
     feed_label = ""
     observed_source: _IntakeSource = "alpaca_sip"
@@ -2460,8 +2594,9 @@ def fetch_live_quote_stage_inputs(
             )
             if not isinstance(quotes_resp, Mapping) or sym not in quotes_resp:
                 raise ValueError(f"Missing live {candidate_label.upper()} quote for {sym}")
+            response_now = (now_utc or datetime.now(UTC)).astimezone(UTC)
             q_info = _extract_valid_quote(
-                quotes_resp[sym], now_utc=quote_now, max_age_secs=max_quote_age_secs
+                quotes_resp[sym], now_utc=response_now, max_age_secs=max_quote_age_secs
             )
             feed_label = candidate_label
             observed_source = candidate_source
@@ -2494,7 +2629,7 @@ def fetch_live_quote_stage_inputs(
             sip_ref_px = None
 
     ref_px = q_info["ask"] if side_u == "BUY" else q_info["bid"]
-    if sip_ref_px is not None and sip_ref_px > 0.0:
+    if feed_label == "boats" and sip_ref_px is not None and sip_ref_px > 0.0:
         boats_vs_sip_usd = round(ref_px - sip_ref_px, 4)
         boats_vs_sip_bps = round(((ref_px - sip_ref_px) / sip_ref_px) * 10_000.0, 2)
 
@@ -2502,13 +2637,8 @@ def fetch_live_quote_stage_inputs(
     prof = _eng.get_session_protection_profile(session, profiles)
     route_side: _risk.Side = "LONG" if side_u == "BUY" else "SHORT"
     ref_dec = Decimal(str(ref_px))
-    stop_base = (
-        _eng.compute_collared_entry_limit_price(ref_dec, route_side, _RTH_ENTRY_COLLAR_PCT)
-        if session == "RTH" and vu == "ALPACA"
-        else ref_dec
-    )
-    stop_dec = _risk.compute_capped_stop_price(
-        stop_base, route_side, max_loss_pct=prof.initial_max_loss_pct
+    stop_dec = compute_session_initial_stop(
+        ref_dec, route_side, venue=vu, session=session, max_loss_pct=prof.initial_max_loss_pct
     )
     resolved_vp = (
         venue_profile.strip().upper() if venue_profile else _resolve_default_paper_venue_profile(vu)
@@ -2673,7 +2803,9 @@ def resolve_or_stage_symbol_alert(
         venue=vu,
         venue_profile=venue_profile,
         data_client=data_client,
-        now_utc=now,
+        # The caller's clock, not the reading taken above: with none injected the quote's age
+        # is measured when its response arrives.
+        now_utc=now_utc,
     )
 
 
@@ -2893,13 +3025,12 @@ def stage_first_hint_top_candidates(
         prof = _eng.get_session_protection_profile(session, profiles)
         route_side: _risk.Side = "LONG" if side_u == "BUY" else "SHORT"
         trig_dec = Decimal(str(round(trig_px, 4)))
-        stop_base = (
-            _eng.compute_collared_entry_limit_price(trig_dec, route_side, _RTH_ENTRY_COLLAR_PCT)
-            if session == "RTH" and vu == "ALPACA"
-            else trig_dec
-        )
-        stop_dec = _risk.compute_capped_stop_price(
-            stop_base, route_side, max_loss_pct=prof.initial_max_loss_pct
+        stop_dec = compute_session_initial_stop(
+            trig_dec,
+            route_side,
+            venue=vu,
+            session=session,
+            max_loss_pct=prof.initial_max_loss_pct,
         )
 
         arch_cand = str(row.get("setup_archetype") or "").strip().upper()
