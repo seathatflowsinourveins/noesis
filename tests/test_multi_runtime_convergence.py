@@ -20,14 +20,14 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 class _FakeHttpResponse:
-    """Minimal context-manager HTTP response stub for urllib.request.urlopen mocking."""
+    """Minimal context-manager HTTP response stub for private gateway transport mocking."""
 
     def __init__(self, body: bytes, status: int = 200) -> None:
         self._buf = io.BytesIO(body)
         self.status = status
 
-    def read(self) -> bytes:
-        return self._buf.read()
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
 
     def __enter__(self) -> _FakeHttpResponse:
         return self
@@ -178,10 +178,10 @@ def test_omniroute_health_probe_mocked_http_and_loopback_guard(
     """probe_omniroute_health parses combos, handles outages, and refuses non-loopback."""
 
     # 1. Non-loopback host is refused before any network call.
-    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("urlopen must never be called for non-loopback OmniRoute URL")
+    def _forbid_open(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("transport must never be called for non-loopback OmniRoute URL")
 
-    monkeypatch.setattr(failover_mod.urllib.request, "urlopen", _forbid_urlopen)
+    monkeypatch.setattr(failover_mod, "_gateway_open", _forbid_open)
     refused = failover_mod.probe_omniroute_health("https://evil.example:20128")
     assert refused["reachable"] is False
     assert refused["healthy"] is False
@@ -199,9 +199,9 @@ def test_omniroute_health_probe_mocked_http_and_loopback_guard(
         }
     ).encode("utf-8")
     monkeypatch.setattr(
-        failover_mod.urllib.request,
-        "urlopen",
-        lambda _req, timeout=3.0: _FakeHttpResponse(models_payload, status=200),
+        failover_mod,
+        "_gateway_open",
+        lambda _req, *, timeout=3.0: _FakeHttpResponse(models_payload, status=200),
     )
     ok_res = failover_mod.probe_omniroute_health("http://127.0.0.1:20128")
     assert ok_res["reachable"] is True
@@ -213,10 +213,10 @@ def test_omniroute_health_probe_mocked_http_and_loopback_guard(
     assert ok_res["error"] is None
 
     # 3. Connection error degrades fail-soft without raising.
-    def _fail_urlopen(_req: Any, timeout: float = 3.0) -> Any:
+    def _fail_open(_req: Any, *, timeout: float = 3.0) -> Any:
         raise urllib.error.URLError("connection refused")
 
-    monkeypatch.setattr(failover_mod.urllib.request, "urlopen", _fail_urlopen)
+    monkeypatch.setattr(failover_mod, "_gateway_open", _fail_open)
     down_res = failover_mod.probe_omniroute_health("http://127.0.0.1:20128")
     assert down_res["reachable"] is False
     assert down_res["healthy"] is False

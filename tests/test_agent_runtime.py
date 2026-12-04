@@ -205,7 +205,7 @@ def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
     opencode_bin = shutil.which("opencode")
     assert opencode_bin is not None
     proc = subprocess.run(  # noqa: S603
-        [opencode_bin, "debug", "config"],
+        [opencode_bin, "debug", "config", "--standalone"],
         cwd=REPO_ROOT,
         check=True,
         capture_output=True,
@@ -252,7 +252,7 @@ def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
 
     # Evaluate merged effective permissions directly from `opencode debug agents`.
     agents_proc = subprocess.run(  # noqa: S603
-        [opencode_bin, "debug", "agents"],
+        [opencode_bin, "debug", "agents", "--standalone"],
         cwd=REPO_ROOT,
         check=True,
         capture_output=True,

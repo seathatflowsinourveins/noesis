@@ -61,8 +61,10 @@ from tier0_sota import discovery as disc
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
 from tier0_sota.live.compounding_feedback import (
+    CompoundingFeedbackPolicySnapshot,
     evaluate_symbol_feedback_gate,
     resolve_session_be_plus_fee_bps,
+    snapshot_compounding_feedback_policy,
 )
 from tier0_sota.live.stage_manifest import (
     SCAN_CODE_DIGEST_FIELD,
@@ -2736,6 +2738,7 @@ def classify_symbol_liquidity_quality(
     manifest_dir: Path | None = None,
     lane_account: str | None = None,
     side: str | None = None,
+    policy_snapshot: CompoundingFeedbackPolicySnapshot | None = None,
 ) -> tuple[str, float, bool]:
     """Classify symbol into TIER_1/TIER_2/TIER_3 (`risk`/sizing invariant parity with Track 12A)."""
     eff_dvol_fn, opening_spike_fn, _ = _paper_farm_early_helpers()
@@ -2746,13 +2749,14 @@ def classify_symbol_liquidity_quality(
     eff_side = side or (str(meta.get("side") or "").strip() or None)
     # Forward side consistently across scanner gates; downstream paper_farm.py:2016 /
     # execution.py:11757 side forwarding is deferred to a dedicated post-PR-#220 wave.
-    if manifest_dir is not None or policy_override is not None:
+    if manifest_dir is not None or policy_override is not None or policy_snapshot is not None:
         gate = evaluate_symbol_feedback_gate(
             manifest_dir,
             sym,
             lane_account=eff_lane,
             side=eff_side,
             policy_override=policy_override,
+            policy_snapshot=policy_snapshot,
         )
         if gate.get("allowed") is not True:
             return "TIER_3_SMALL_CAP_OR_WIDE_SPREAD", 0.15, True
@@ -2831,6 +2835,7 @@ def evaluate_decisive_moment_and_quality(
     side: str | None = None,
     manifest_dir: Path | None = None,
     lane_account: str | None = None,
+    policy_snapshot: CompoundingFeedbackPolicySnapshot | None = None,
 ) -> dict[str, Any]:
     """Compute canonical Wave 12 decisive confidence score, mode, quality tier, & disarm reasons."""
     sym = str(meta.get("symbol") or "").strip().upper()
@@ -2852,8 +2857,18 @@ def evaluate_decisive_moment_and_quality(
     else:
         eff_side = raw_side
 
+    # The quality tier and the feedback gate below must judge the same policy: without a
+    # caller's scan snapshot, read the persisted policy once here instead of once per gate.
+    eff_policy_snapshot = policy_snapshot
+    if eff_policy_snapshot is None and policy_override is None and manifest_dir is not None:
+        eff_policy_snapshot = snapshot_compounding_feedback_policy(manifest_dir)
+
     quality_tier, _, _ = classify_symbol_liquidity_quality(
-        meta, manifest_dir=manifest_dir, lane_account=eff_lane, side=eff_side
+        meta,
+        manifest_dir=manifest_dir,
+        lane_account=eff_lane,
+        side=eff_side,
+        policy_snapshot=eff_policy_snapshot,
     )
     dollar_vol = _safe_finite(meta.get("dollar_vol"))
     if dollar_vol is None:
@@ -3081,6 +3096,7 @@ def evaluate_decisive_moment_and_quality(
         lane_account=eff_lane,
         side=eff_side,
         policy_override=policy_override,
+        policy_snapshot=eff_policy_snapshot,
     )
     if feedback_gate.get("allowed") is not True:
         disarm_reasons.append("COMPOUNDING_BLEED_QUARANTINE")
@@ -7488,6 +7504,13 @@ class ExtremeMoverScanner:
                 parquet_dir=self.sec_parquet_dir,
             )
 
+        # One policy read for this scan's entries, taken here rather than at the top of the
+        # scan so it is no older than the per-symbol reads it replaces.
+        scan_policy_snapshot = (
+            snapshot_compounding_feedback_policy(eff_manifest_dir)
+            if eff_manifest_dir is not None
+            else None
+        )
         entries: list[dict[str, Any]] = []
         symbol_mtf_decisions: dict[str, dict[str, Any]] = {}
         for i, row in enumerate(selected_with_borrow, 1):
@@ -7610,6 +7633,7 @@ class ExtremeMoverScanner:
                 mtf_sync=market_indicator_mtf_sync,
                 side=str(enriched.get("side") or ""),
                 manifest_dir=eff_manifest_dir,
+                policy_snapshot=scan_policy_snapshot,
             )
             enriched.update(dec)
             opp_enrich = _compute_first_hint_opportunity_enrichment(
@@ -8662,6 +8686,7 @@ def build_grand_market_ranking(
     top_n: int = 25,
     max_disarmed_candidates: int = DEFAULT_MAX_DISARMED_CANDIDATES,
     scan_code_digest: str | None = None,
+    policy_snapshot: CompoundingFeedbackPolicySnapshot | None = None,
 ) -> dict[str, Any]:
     """Build `tier0.grand-market-ranking.v1` across momentum ignition & decisive reversals."""
     eff_scan_code_digest = (
@@ -8692,6 +8717,12 @@ def build_grand_market_ranking(
             decision_ts_invalid = True
     else:
         as_of_dt = datetime.now(UTC)
+
+    # Every symbol of this ranking is judged against one read of the feedback policy, taken
+    # fresh on each call unless the caller passes the snapshot its own scan already took.
+    eff_policy_snapshot = policy_snapshot
+    if eff_policy_snapshot is None and manifest_dir is not None:
+        eff_policy_snapshot = snapshot_compounding_feedback_policy(manifest_dir)
 
     for sym, row in merged.items():
         px = _safe_finite(
@@ -8823,6 +8854,7 @@ def build_grand_market_ranking(
             mtf_sync=market_indicator_mtf_sync,
             side=eff_side,
             manifest_dir=manifest_dir,
+            policy_snapshot=eff_policy_snapshot,
         )
         pb_stats, credibility, scarcity_penalized = _compute_scarcity_and_playback_stats(
             row_for_playback,
