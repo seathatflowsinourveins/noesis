@@ -1,9 +1,11 @@
 """Release-independent original-fiction preview and retry controls."""
 
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 
+from tier0_sota.live import ranking_contract as rc
 from tier0_sota.tv import publisher as p
 
 
@@ -77,18 +79,36 @@ def _fixture():
         qualified_count=None,
         cohort_count=None,
     )
-    clock = p.PublisherClock(
-        boot_id_sha256=digest,
-        wall_unix_ns=(millis + 1000) * 1000000,
-        boottime_before_ns=10**9,
-        boottime_after_ns=10**9 + 1,
-        clock_resolution_ns=1,
+    observer = rc.capture_observer_clock_evidence(
+        observer_id="fiction",
+        wall_utc="2026-01-02T14:00:01.000000+00:00",
+        boot_id="fiction",
+        boottime_ns=2 * 10**9,
+        monotonic_ns=2 * 10**9,
+        clock_resolution_us=1,
+        read_host_clock=True,
     )
+    producer = rc.capture_scan_clock_evidence(
+        generated_at_utc=stamp,
+        scan_code_digest=digest,
+        wall_utc=stamp,
+        boot_id="fiction",
+        boottime_ns=10**9,
+        monotonic_ns=10**9,
+        clock_resolution_us=1,
+        read_host_clock=False,
+    )
+    clock = p.PublisherClock.model_validate(observer)
     previews = []
-    for typ, event_id in (
-        ("EARLY_EXTREME_VOL_BREAKPOINT", "5" * 64),
-        ("MEGA_TREND_MTF_UNANIMOUS", "6" * 64),
-    ):
+    for typ in ("EARLY_EXTREME_VOL_BREAKPOINT", "MEGA_TREND_MTF_UNANIMOUS"):
+        event_id = rc.compute_tv_alert_event_id(
+            symbol="FQZZ",
+            side="BUY",
+            alert_type=typ,
+            bar_timeframe="1m",
+            bar_close_utc_ms=millis,
+            event_disposition="DIAGNOSTIC",
+        )
         wire = dict(
             schema_version="tier0.tv-alert.v1",
             symbol="FQZZ",
@@ -128,14 +148,17 @@ def _fixture():
         calibration=p.Calibration.model_validate(dict(LONG=side, SHORT=side)),
         publisher_clock=clock,
         publisher_digest=digest,
-        producer_clock={"timebase_id": "fictional"},
-        freshness=dict(
-            available=True,
-            verdict="AVAILABLE",
-            ceiling_us=180000000,
-            lower_bound_us=999999,
-            upper_bound_us=1000001,
+        publisher_clock_bracket=p.ClockBracket(
+            boottime_before_ns=2 * 10**9, boottime_after_ns=2 * 10**9 + 1
         ),
+        acquisition_evidence=p.Acquisition(
+            entitled_source_present=True,
+            market_data_feed="sip",
+            feed_sources_count=1,
+            universe_scanned=1,
+        ),
+        producer_clock=producer,
+        freshness=rc.evaluate_clock_freshness(producer, observer),
         rows=[row],
         disarmed=frozenset(),
         darkpool_symbols=("NYSE:FQZZ",),
@@ -144,24 +167,37 @@ def _fixture():
     )
 
 
-def test_two_diagnostics_preserve_first_time_and_refuse_payload_change(tmp_path):
+def test_two_diagnostics_preserve_first_time_and_refuse_payload_change(tmp_path, monkeypatch):
+    """Decision 17 pos-03 superseding two-tick diagnostic retry and conflicting bytes."""
     out, state = tmp_path / "out", tmp_path / "state"
     for d in (out, state):
         d.mkdir(mode=0o700)
     frame = _fixture()
+    monkeypatch.setattr(p, "_wall_now", lambda: frame.instant)
     with p.publisher_ledger(out, state) as db:
-        stamp, result = p._write_tick(db, out, lambda: frame)
+        stamp, result = p._write_tick(
+            db, out, lambda: frame, prepared_event_ids=[v["event_id"] for v in frame.previews]
+        )
         assert result == "pass"
         newer = replace(
             frame,
+            source=frame.source.model_copy(update={"source_age_secs": 2.0}),
             publisher_clock=frame.publisher_clock.model_copy(
-                update={"wall_unix_ns": frame.publisher_clock.wall_unix_ns + 10**9}
+                update={
+                    "wall_ns": frame.publisher_clock.wall_ns + 10**9,
+                    "wall_utc": (frame.instant + timedelta(seconds=1)).isoformat(
+                        timespec="microseconds"
+                    ),
+                }
             ),
         )
         a, b = frame.previews
         changed = dict(b, payload={**b["payload"], "limit_collar_bps": 9})
         retry = replace(newer, previews=[a, changed])
-        p._write_tick(db, out, lambda: retry)
+        monkeypatch.setattr(p, "_wall_now", lambda: newer.instant)
+        p._write_tick(
+            db, out, lambda: retry, prepared_event_ids=[v["event_id"] for v in retry.previews]
+        )
         assert db.execute("select count(*) from tv_alert_events").fetchone() == (2,)
         assert db.execute(
             "select distinct first_committed_at_utc_text from tv_alert_events"
@@ -176,6 +212,14 @@ def test_entry_requires_qualification_and_governed_minute(tmp_path):
     frame = _fixture()
     raw = frame.previews[0]
     entry = dict(raw, event_disposition="ENTRY")
+    entry["event_id"] = rc.compute_tv_alert_event_id(
+        alert_type=raw["alert_type"],
+        symbol=raw["symbol"],
+        side=raw["side"],
+        bar_timeframe=raw["bar_timeframe"],
+        bar_close_utc_ms=raw["bar_close_utc_ms"],
+        event_disposition="ENTRY",
+    )
     with p.duckdb.connect(":memory:") as db:
         db.execute(p.LEDGER_SCHEMA)
         test = replace(frame, previews=[entry])
@@ -207,6 +251,8 @@ def test_inventory_retains_one_independent_neutral_slot(complete, count, accepte
     bars["15m"] = bars["1h"] = missing
     bars["5m"].update(vote=0, source_vote=0)
     bars["1D"].update(vote=None, unavailable_reason="DEPENDS_ON_1M_UNAVAILABLE")
+    if not complete:
+        bars["15m"] = dict(missing, unavailable_reason="SOURCE_SLOT_NOT_ACCOUNTED")
     row["meta_trend"].update(
         inventory_complete=complete,
         status="UNAVAILABLE",
@@ -245,7 +291,7 @@ def test_rank_label_alone_cannot_generate_an_extreme_volume_event():
             venue="IBKR",
             profile="IBKR_PAPER_4002",
             macro=0,
-            compute_event_id=lambda **fields: "a" * 64,
+            compute_event_id=rc.compute_tv_alert_event_id,
         )
 
     assert build(candidate) is None
@@ -287,6 +333,7 @@ def test_projection_copies_finality_and_discards_restricted_raw_timestamp():
     slots["5m"] = {
         **evidence,
         "source_ref": "fictional:attested",
+        "bar_complete": True,
         "bar_state": "CLOSED",
         "bar_close_utc": "2026-01-02T14:00:00+00:00",
         "reason": None,
@@ -305,6 +352,7 @@ def test_projection_copies_finality_and_discards_restricted_raw_timestamp():
     }
     inventory = {
         "slots": slots,
+        "unaccounted_slots": [],
         "inventory_complete": True,
         "total_intervals": 5,
         "substantiated_count": 1,
@@ -318,11 +366,13 @@ def test_projection_copies_finality_and_discards_restricted_raw_timestamp():
     assert frames.minute.source_bar_close_utc is None
     assert "original-invalid-fiction" not in frames.model_dump_json()
     inventory["inventory_complete"] = False
+    inventory["unaccounted_slots"] = ["15m"]
+    inventory["substantiated_count"] = None
     _, trend = p.project_inventory(inventory)
     assert trend.inventory_complete is False and trend.substantiated_count is None
 
 
-def test_changed_builder_stage_time_is_a_visible_conflict(tmp_path):
+def test_changed_builder_stage_time_is_a_visible_conflict(tmp_path, monkeypatch):
     out, state = tmp_path / "out", tmp_path / "state"
     for directory in (out, state):
         directory.mkdir(mode=0o700)
@@ -347,15 +397,18 @@ def test_changed_builder_stage_time_is_a_visible_conflict(tmp_path):
             venue="IBKR",
             profile="IBKR_PAPER_4002",
             macro=0,
-            compute_event_id=lambda **fields: "1" * 64,
+            compute_event_id=rc.compute_tv_alert_event_id,
         )
         assert preview is not None
         return preview
 
     original = build()
+    monkeypatch.setattr(p, "_wall_now", lambda: fixture.instant)
     with p.publisher_ledger(out, state) as db:
         first = replace(fixture, previews=[original])
-        stamp, _ = p._write_tick(db, out, lambda: first)
+        stamp, _ = p._write_tick(
+            db, out, lambda: first, prepared_event_ids=[v["event_id"] for v in first.previews]
+        )
         regenerated = build()
         assert original["event_id"] == regenerated["event_id"]
         assert {
@@ -410,7 +463,7 @@ def test_event_specific_entry_on_ranked_row(
         venue="IBKR",
         profile="IBKR_PAPER_4002",
         macro=0,
-        compute_event_id=lambda **fields: "1" * 64,
+        compute_event_id=rc.compute_tv_alert_event_id,
     )
     qualified = p.CalibrationSide.model_validate(
         dict(
@@ -428,9 +481,85 @@ def test_event_specific_entry_on_ranked_row(
         rows=[row],
         calibration=fixture.calibration.model_copy(update={"LONG": qualified}),
         previews=[preview] if preview else [],
-        authorized_entries=frozenset({"1" * 64}) if authorised else frozenset(),
+        authorized_entries=frozenset({preview["event_id"]})
+        if authorised and preview
+        else frozenset(),
     )
     with p.duckdb.connect(":memory:") as db:
         db.execute(p.LEDGER_SCHEMA)
         doc = p._alert_document(db, now, now, now.instant.isoformat(timespec="microseconds"))
     assert bool(doc["alerts"]) == expected
+
+
+@pytest.mark.parametrize(
+    "line",
+    [61, 64, 66, 69, 84, 153, 185, 194, 197, 201, 205],
+    ids=[
+        "61-max-source-age",
+        "64-age-without-scan",
+        "66-current-without-scan",
+        "69-age-on-future-scan",
+        "84-premature-stale",
+        "153-close-after-publication",
+        "185-duplicate-event",
+        "194-event-hash",
+        "197-close-milliseconds",
+        "201-wire-identity",
+        "205-alert-after-scan",
+    ],
+)
+def test_decision17_named_frozen_mutation(line):
+    """Individually break the eleven inherited checks of mutation-check-output.txt."""
+    frame = _fixture()
+    with p.duckdb.connect(":memory:") as db:
+        db.execute(p.LEDGER_SCHEMA)
+        doc = p._alert_document(db, frame, frame, frame.publisher_clock.wall_utc)
+    model = p.AlertManifest
+    if line < 180:
+        doc = p._meta_document(frame)
+        model = p.MetaManifest
+    source = doc["source_scan"]
+    if line == 61:
+        source["max_source_age_secs"] = 181
+    elif line in (64, 66):
+        source["scan_generated_at_utc"] = None
+        if line == 64:
+            source.update(
+                ranking_status="UNAVAILABLE_MISSING", unavailable_reason="UNAVAILABLE_MISSING"
+            )
+            doc.update(
+                rows=[],
+                counts=dict(rows=0, eligible=0, eligible_disarmed=0, unavailable=0, disarmed=0),
+            )
+        else:
+            source["source_age_secs"] = None
+    elif line == 69:
+        source.update(
+            scan_generated_at_utc="2026-01-02T14:00:02+00:00",
+            ranking_status="UNAVAILABLE_INVALID",
+            unavailable_reason="UNAVAILABLE_INVALID",
+        )
+        doc.update(
+            rows=[], counts=dict(rows=0, eligible=0, eligible_disarmed=0, unavailable=0, disarmed=0)
+        )
+    elif line == 84:
+        source.update(ranking_status="UNAVAILABLE_STALE", unavailable_reason="UNAVAILABLE_STALE")
+        doc.update(
+            rows=[], counts=dict(rows=0, eligible=0, eligible_disarmed=0, unavailable=0, disarmed=0)
+        )
+    elif line == 153:
+        doc["rows"][0]["timeframes"]["1m"]["bar_close_utc"] = "2026-01-02T14:01:00+00:00"
+    elif line == 185:
+        doc["alerts"].append(dict(doc["alerts"][0]))
+        doc["counts"]["alerts"] += 1
+        doc["counts"]["by_alert_type"][doc["alerts"][0]["alert_type"]] += 1
+    elif line == 194:
+        doc["alerts"][0]["event_id"] = "0" * 64
+    elif line == 197:
+        doc["alerts"][0]["bar_close_utc"] = "2026-01-02T13:59:00+00:00"
+    elif line == 201:
+        doc["alerts"][0]["payload"]["symbol"] = "FXZA"
+    elif line == 205:
+        source.update(scan_generated_at_utc="2026-01-02T13:59:59+00:00", source_age_secs=2)
+    with pytest.raises(ValueError):
+        model.model_validate(doc)

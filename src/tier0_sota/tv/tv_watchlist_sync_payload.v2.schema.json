@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tier0-sota.local/schemas/tv_watchlist_sync_payload_v2.schema.json",
-  "title": "Governed six-section watchlist payload (draft 0 of 2026-12-04, owned by the publisher contract)",
+  "title": "Governed six-section watchlist payload (tier0.tv-watchlist-sync-payload.v2), release candidate r1 of 2026-12-04",
   "$comment": "Derived in the same tick from the same source snapshot as the six-section text file. It carries display membership only: no cloud list id, no tool name, no sync state.",
   "type": "object",
   "additionalProperties": false,
@@ -31,12 +31,10 @@
           "const": "tv_watchlist_sync_payload.json"
         },
         "published_at_utc": {
-          "type": "string",
-          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}\\+00:00$"
+          "$ref": "#/$defs/publication_instant_utc"
         },
         "publisher_code_digest": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "$ref": "#/$defs/sha256_hex"
         }
       }
     },
@@ -52,8 +50,7 @@
         "scan_generated_at_utc": {
           "anyOf": [
             {
-              "type": "string",
-              "minLength": 1
+              "$ref": "#/$defs/source_instant_utc"
             },
             {
               "type": "null"
@@ -63,8 +60,7 @@
         "scan_code_digest": {
           "anyOf": [
             {
-              "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
+              "$ref": "#/$defs/sha256_hex"
             },
             {
               "type": "null"
@@ -97,12 +93,11 @@
           "const": "tier0_sota_tv_watchlists_live.txt"
         },
         "sha256": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "$ref": "#/$defs/sha256_hex"
         },
         "byte_length": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 1
         }
       }
     },
@@ -134,18 +129,14 @@
             "members": {
               "type": "array",
               "items": {
-                "type": "string",
-                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
-                "maxLength": 40
+                "$ref": "#/$defs/member"
               },
               "uniqueItems": true
             },
             "projected_members": {
               "type": "array",
               "items": {
-                "type": "string",
-                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
-                "maxLength": 40
+                "$ref": "#/$defs/member"
               },
               "uniqueItems": true
             }
@@ -174,18 +165,14 @@
             "members": {
               "type": "array",
               "items": {
-                "type": "string",
-                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
-                "maxLength": 40
+                "$ref": "#/$defs/member"
               },
               "uniqueItems": true
             },
             "projected_members": {
               "type": "array",
               "items": {
-                "type": "string",
-                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
-                "maxLength": 40
+                "$ref": "#/$defs/member"
               },
               "uniqueItems": true
             }
@@ -214,20 +201,18 @@
             "members": {
               "type": "array",
               "items": {
-                "type": "string",
-                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
-                "maxLength": 40
+                "$ref": "#/$defs/member"
               },
-              "uniqueItems": true
+              "uniqueItems": true,
+              "maxItems": 15
             },
             "projected_members": {
               "type": "array",
               "items": {
-                "type": "string",
-                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
-                "maxLength": 40
+                "$ref": "#/$defs/member"
               },
-              "uniqueItems": true
+              "uniqueItems": true,
+              "maxItems": 15
             }
           }
         },
@@ -254,18 +239,14 @@
             "members": {
               "type": "array",
               "items": {
-                "type": "string",
-                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
-                "maxLength": 40
+                "$ref": "#/$defs/member"
               },
               "uniqueItems": true
             },
             "projected_members": {
               "type": "array",
               "items": {
-                "type": "string",
-                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
-                "maxLength": 40
+                "$ref": "#/$defs/member"
               },
               "uniqueItems": true
             }
@@ -294,18 +275,14 @@
             "members": {
               "type": "array",
               "items": {
-                "type": "string",
-                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
-                "maxLength": 40
+                "$ref": "#/$defs/member"
               },
               "uniqueItems": true
             },
             "projected_members": {
               "type": "array",
               "items": {
-                "type": "string",
-                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
-                "maxLength": 40
+                "$ref": "#/$defs/member"
               },
               "uniqueItems": true
             }
@@ -334,18 +311,14 @@
             "members": {
               "type": "array",
               "items": {
-                "type": "string",
-                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
-                "maxLength": 40
+                "$ref": "#/$defs/member"
               },
               "uniqueItems": true
             },
             "projected_members": {
               "type": "array",
               "items": {
-                "type": "string",
-                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
-                "maxLength": 40
+                "$ref": "#/$defs/member"
               },
               "uniqueItems": true
             }
@@ -366,9 +339,7 @@
         ],
         "properties": {
           "tv_symbol": {
-            "type": "string",
-            "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
-            "maxLength": 40
+            "$ref": "#/$defs/member"
           },
           "section_indexes": {
             "type": "array",
@@ -425,7 +396,7 @@
   },
   "allOf": [
     {
-      "$comment": "With an unavailable source the two dynamic sections are empty.",
+      "$comment": "With an unavailable source the two dynamic sections are empty, projected lists included.",
       "if": {
         "required": [
           "source_scan"
@@ -453,12 +424,18 @@
                 "properties": {
                   "members": {
                     "maxItems": 0
+                  },
+                  "projected_members": {
+                    "maxItems": 0
                   }
                 }
               },
               {
                 "properties": {
                   "members": {
+                    "maxItems": 0
+                  },
+                  "projected_members": {
                     "maxItems": 0
                   }
                 }
@@ -467,6 +444,73 @@
           }
         }
       }
+    },
+    {
+      "$comment": "An available source names its scan.",
+      "if": {
+        "required": [
+          "source_scan"
+        ],
+        "properties": {
+          "source_scan": {
+            "required": [
+              "unavailable_reason"
+            ],
+            "properties": {
+              "unavailable_reason": {
+                "const": null
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source_scan": {
+            "properties": {
+              "scan_generated_at_utc": {
+                "type": "string"
+              },
+              "scan_code_digest": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
     }
-  ]
+  ],
+  "$defs": {
+    "sha256_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "publication_instant_utc": {
+      "$comment": "format: date-time is an annotation in 2020-12 and is not checked by the pinned validator, so the lexical form is fixed by pattern and length: UTC, offset written +00:00, exactly six fractional digits. The fixed length also refuses a trailing newline, which the pinned validator's '$' would otherwise let through. Calendar validity (for example 30 February) is an application check.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\\.[0-9]{6}\\+00:00$",
+      "minLength": 32,
+      "maxLength": 32
+    },
+    "source_instant_utc": {
+      "$comment": "A source timestamp copied unchanged. The scanner writes datetime.isoformat(), which leaves the fraction out when it is zero.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,6})?\\+00:00$",
+      "minLength": 25,
+      "maxLength": 32,
+      "not": {
+        "pattern": "[\\n\\r]"
+      }
+    },
+    "member": {
+      "type": "string",
+      "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+      "maxLength": 40,
+      "not": {
+        "pattern": "[\\n\\r]"
+      }
+    }
+  }
 }

@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from tier0_sota.tv import publisher as p
 
 
-def test_private_tick_emits_unavailability_and_all_four_receipts(tmp_path):
+def test_private_tick_emits_unavailability_and_all_four_receipts(tmp_path, monkeypatch):
     out, state = tmp_path / "out", tmp_path / "state"
     for directory in (out, state):
         directory.mkdir(mode=0o700)
@@ -45,17 +45,19 @@ def test_private_tick_emits_unavailability_and_all_four_receipts(tmp_path):
         nonlocal count
         count += 1
         ns = 1767362401000000000 + count * 1_000_000
-        clock = p.PublisherClock(
-            boot_id_sha256="b" * 64,
-            wall_unix_ns=ns,
-            boottime_before_ns=1000000 * count,
-            boottime_after_ns=1000000 * count + 100,
-            clock_resolution_ns=1,
+        from tier0_sota.live import ranking_contract as rc
+
+        instant = datetime.fromtimestamp(ns / 10**9, UTC)
+        monkeypatch.setattr(p, "_wall_now", lambda: instant)
+        clock = p.PublisherClock.model_validate(
+            rc.capture_observer_clock_evidence(wall_utc=instant.isoformat(timespec="microseconds"))
         )
         return p.Evaluation(
             source=source,
             calibration=calibration,
             publisher_clock=clock,
+            publisher_clock_bracket=p.ClockBracket(boottime_before_ns=None, boottime_after_ns=None),
+            acquisition_evidence=None,
             publisher_digest="a" * 64,
             producer_clock=None,
             freshness=None,
@@ -102,7 +104,7 @@ def test_publication_reads_generation_inside_lock_and_before_evaluation(tmp_path
     def prepare(generation, release):
         assert release == tmp_path
         assert generation.embedded == {"fixture": True}
-        assert (state / "tick.lock").is_file()
+        assert (state / "tv_publisher.lock").is_file()
         source_reads.append(generation)
         raise RuntimeError("fixture stops after preparation")
 

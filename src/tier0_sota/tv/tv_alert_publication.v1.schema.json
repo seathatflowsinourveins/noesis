@@ -288,7 +288,7 @@
           ]
         },
         "ranking_status": {
-          "$comment": "The status of the scan pair as the publisher evaluated it at the publication instant: the canonical gate's result with the 180-second ceiling, or UNAVAILABLE_INVALID from the publisher's guard against a scan instant later than the publication instant.",
+          "$comment": "The status of the scan pair as the publisher evaluated it at the publication instant: the canonical gate's result with the 180-second ceiling, or UNAVAILABLE_INVALID from the publisher's guard against a scan instant later than the publication instant. r1 (decision 6): UNAVAILABLE_CLOCK_UNVERIFIED when a clock bound is absent, invalid, expired or inapplicable, or when the allowed age interval crosses an edge of the window.",
           "enum": [
             "CURRENT",
             "UNAVAILABLE_MISSING",
@@ -346,7 +346,7 @@
           ]
         },
         "ranking_source": {
-          "$comment": "The embedded ranking is the reference. STANDALONE records an additional file whose complete contents match it.",
+          "$comment": "r1 (MASTER msg_ea54cc4da237): the generation embedded in the movers document is the reference. EMBEDDED: only that generation was read. STANDALONE: the separate ranking file was also read; ranking_file_sha256 is the digest of its bytes, whether or not it equalled the embedded generation. Null: no movers document was read.",
           "enum": [
             "STANDALONE",
             "EMBEDDED",
@@ -361,8 +361,7 @@
             {
               "type": "null"
             }
-          ],
-          "$comment": "SHA-256 of the separately read and matched ranking bytes, otherwise null."
+          ]
         }
       },
       "allOf": [
@@ -614,7 +613,11 @@
           }
         },
         {
+          "$comment": "r1 (decision 6): an unverified clock is its own status and pairs only with its own reason.",
           "if": {
+            "required": [
+              "ranking_status"
+            ],
             "properties": {
               "ranking_status": {
                 "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
@@ -624,22 +627,6 @@
           "then": {
             "properties": {
               "unavailable_reason": {
-                "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "unavailable_reason": {
-                "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "ranking_status": {
                 "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
               }
             }
@@ -922,18 +909,28 @@
           ]
         },
         "qualified_count": {
-          "type": [
-            "integer",
-            "null"
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
           ],
-          "minimum": 0
+          "$comment": "r1 (decision 9): copied from the producer's shared calibration result. Optional in the schema so that frozen documents stay valid; the publisher always writes it."
         },
         "cohort_count": {
-          "type": [
-            "integer",
-            "null"
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
           ],
-          "minimum": 0
+          "$comment": "r1 (decision 9): as qualified_count."
         }
       },
       "allOf": [
@@ -1064,5 +1061,6 @@
         }
       }
     }
-  }
+  },
+  "$comment": "Release candidate r1 of 2026-12-04, re-pinned before release under MASTER's decision 2. Every change from the frozen erratum 01 schema is additive: a document that was valid stays valid, and a document that was invalid stays invalid."
 }

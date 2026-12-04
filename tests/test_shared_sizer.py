@@ -912,3 +912,90 @@ def test_named_class_calibration_key_still_matches():
     stop = z.CalibratedStop(replace(i.signal, symbol="LIQUID"), "class", D(".01"))
     d = z.size_entry(replace(i, calibrated_stop=stop, liquidity_class="LIQUID"))
     assert d.status == "SIZE" and d.qty > 0
+
+
+def test_r5_dx1_retained_outward_collar_contract():
+    """D-X1 as retained from main: the collar bound is rounded away from the trigger.
+
+    A LONG exit sells at the bound rounded down to its tick, a SHORT exit buys at the bound
+    rounded up, so the limit is at most one tick past the stated collar and never on the
+    trigger's near side of it. Expected prices are literals, not calls to the helper.
+    """
+    for trigger, side, collar, limit in (
+        # On the tick grid.
+        ("144.50", "LONG", "0.0035", "143.99"),  # 143.99425
+        ("144.50", "SHORT", "0.0035", "145.01"),  # 145.00575
+        ("1.52", "LONG", "0.0050", "1.51"),  # 1.5124
+        ("1.58", "SHORT", "0.0035", "1.59"),  # 1.58553
+        ("100.00", "LONG", "0.0050", "99.50"),  # exact: stays on the bound
+        ("100.00", "SHORT", "0.0050", "100.50"),
+        ("1.00", "LONG", "0.0035", "0.9965"),  # the bound is below $1: $0.0001 ticks
+        ("0.9995", "SHORT", "0.0035", "1.01"),  # 1.00299825, a cent tick from $1 up
+        # A sub-penny print.
+        ("1.005", "LONG", "0.0035", "1.00"),
+        ("1.005", "SHORT", "0.0035", "1.01"),  # 1.0085175
+        ("1.5095", "LONG", "0.0050", "1.50"),
+        ("1.5005", "SHORT", "0.0050", "1.51"),
+        # Below the minimum tick the limit is the minimum tick, on either side. No error.
+        ("0.00005", "LONG", "0.0050", "0.0001"),
+        ("0.00005", "SHORT", "0.0050", "0.0001"),
+        ("0.00009", "LONG", "0.15", "0.0001"),
+        ("0.0001", "LONG", "0.0050", "0.0001"),
+    ):
+        got = engine.compute_collared_limit_price(D(trigger), side, D(collar))
+        assert got == D(limit), (trigger, side, collar, got)
+        bound = D(trigger) * (1 - D(collar) if side == "LONG" else 1 + D(collar))
+        assert abs(got - bound) < risk.tick_size_for(max(bound, D("0.0001")))
+        if D(trigger) >= D("0.0001"):
+            assert got <= D(trigger) if side == "LONG" else got >= D(trigger)
+
+    assert not hasattr(engine, "UnrepresentableCollaredLimitError")
+    assert "UnrepresentableCollaredLimitError" not in engine.__all__
+    for bad_collar in (D("0.20"), D("-0.0001")):
+        with pytest.raises(ValueError, match="Invalid trigger_price"):
+            engine.compute_collared_limit_price(D("1.00"), "LONG", bad_collar)
+    not_a_side: Any = "FLAT"
+    with pytest.raises(ValueError, match="Unsupported side"):
+        engine.compute_collared_limit_price(D("1.00"), not_a_side, D("0.0050"))
+
+
+@pytest.mark.parametrize(
+    ("side", "session", "hard", "stop", "exit_bound", "qty", "inward_bound"),
+    [
+        ("LONG", "RTH", "1.03", "1.01", "0.9948", 14204, "0.9949"),  # 1.01 x 0.985 = 0.99485
+        ("SHORT", "RTH", "0.9696", "0.9889", "1.01", 12376, "1.00"),  # 0.9889 x 1.015 = 1.0037
+        ("LONG", "RTH", "2.06", "2.02", "1.98", 6250, "1.99"),  # 1.9897
+        ("SHORT", "RTH", "1.94", "1.97", "2.00", 8333, "1.99"),  # 1.99955
+        ("LONG", "PRE_MARKET", "100.37", "98.87", "97.38", 100, "97.39"),  # 97.38695
+        ("SHORT", "PRE_MARKET", "99.64", "101.13", "102.65", 99, "102.64"),  # 102.64695
+    ],
+)
+def test_r5_dx1_retained_sizer_exit_bound_and_quantity(
+    side, session, hard, stop, exit_bound, qty, inward_bound
+):
+    """The sizer models its exit at the stop widened by 1.5%, rounded away from the stop.
+
+    $100,000 equity at 0.50% risk is a $500 budget ($300 in PRE_MARKET at 0.6x). The quantity is
+    that budget over the distance from the hard limit to the modeled exit, so a bound one tick
+    nearer would size more shares for the same stated risk. That nearer bound is refused.
+    """
+    hard_d, stop_d, bound = D(hard), D(stop), D(exit_bound)
+    assert engine.compute_collared_limit_price(stop_d, side, 3 * z.MAX_SUPERVISED_COLLAR) == bound
+    p = replace(
+        prices(side, session),
+        bid=hard_d,
+        ask=hard_d,
+        ref=hard_d,
+        first_limit=hard_d,
+        hard_limit=hard_d,
+        stop=stop_d,
+        exit_bound=bound,
+    )
+    d = z.size_entry(case(side, session, p=p))
+    assert (d.status, d.hold_code, d.binding_leg) == ("SIZE", None, "risk")
+    assert d.qty == qty
+    budget = D(100000) * D(".005") * D({"RTH": "1"}.get(session, ".6"))
+    assert d.qty * abs(hard_d - bound) <= budget < (d.qty + 1) * abs(hard_d - bound)
+
+    nearer = z.size_entry(case(side, session, p=replace(p, exit_bound=D(inward_bound))))
+    assert (nearer.status, nearer.hold_code, nearer.qty) == ("HOLD", "HOLD_INPUT_INVALID", 0)

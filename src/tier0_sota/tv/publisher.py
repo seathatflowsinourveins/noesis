@@ -1,7 +1,9 @@
 """Governed local TradingView publication from a single scanner snapshot."""
 
+import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -10,8 +12,9 @@ import time
 from collections import Counter
 from collections.abc import Callable, Generator, Mapping, Sequence, Set
 from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 from zoneinfo import ZoneInfo
@@ -19,9 +22,9 @@ from zoneinfo import ZoneInfo
 import duckdb
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from tier0_sota.engine import us_equity_session_bounds_et
 from tier0_sota.live.stage_manifest import (
-    compare_scan_and_release_digests,
-    resolve_running_code_digest,
+    GRAND_RANKING_ROW_COLLECTION_KEYS,
 )
 from tier0_sota.tv.bridge import TvAlertV1
 from tier0_sota.tv.tickets import (
@@ -50,16 +53,16 @@ TV_SYMBOL = re.compile(r"[A-Z0-9_]+:[A-Z0-9][A-Z0-9.!_-]*")
 # Pre-release wire bytes. The reviewed schema and its pin move together.
 SCHEMA_PINS = {
     "live_meta_trend_manifest.v1.schema.json": (
-        "a59fe0930b0144e7852d4c09cf1cdf60b8c6c422ce9564de8dc3786641837b8c"
+        "0838b1d86c35d09f7e43b578841aae3f7229468d4cf8cdbe76e0626c74b030ae"
     ),
     "tv_alert_publication.v1.schema.json": (
-        "98c8658cf88346962305bff54bc7b3fc8652bd2385e9e25f72503c6f0a400f4d"
+        "f2234782ceb848ff06620735b99b1bdd0d57110ddd48fd3688fced34636eacf2"
     ),
     "tv_watchlist_sync_payload.v2.schema.json": (
-        "4ad83a82041cd4dc487bdeb83d4246d96023a0edcf982b97e626fd54771bdaba"
+        "7d9e4353581b4dee7e82e3dd703c0c173d8d97f24632e6df57c280511d0ba411"
     ),
     "tv_publication_receipt.v1.schema.json": (
-        "12968b8edb75b99340f7da2ecf2e8a81fce12ac21f80d418041cedf3f64d3628"
+        "8e47c91db3f01c8d3a04060fb23088a2e3b96652b9bfc52805028da51c99d8f5"
     ),
 }
 
@@ -81,6 +84,15 @@ def _invalid_constant(_: str) -> None:
     raise ValueError("non-finite JSON number")
 
 
+def _read_object(data: bytes) -> dict[str, Any]:
+    result = json.loads(
+        data.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_invalid_constant
+    )
+    if not isinstance(result, dict):
+        raise ValueError("expected JSON object")
+    return result
+
+
 @dataclass(frozen=True)
 class ScanInput:
     """One immutable file read. All later parsing and hashes use these bytes."""
@@ -100,13 +112,7 @@ class ScanInput:
             return cls(None, {}, None, "UNAVAILABLE_INVALID")
         digest = _sha(data)
         try:
-            parsed = json.loads(
-                data.decode("utf-8"),
-                object_pairs_hook=_unique_object,
-                parse_constant=_invalid_constant,
-            )
-            if not isinstance(parsed, dict):
-                raise ValueError("expected JSON object")
+            parsed = _read_object(data)
         except (ValueError, RecursionError):
             return cls(data, {}, digest, "UNAVAILABLE_INVALID")
         return cls(data, parsed, digest, None)
@@ -141,57 +147,18 @@ class Generation:
         ranking = self.movers.document.get("grand_market_ranking")
         return ranking if isinstance(ranking, dict) else None
 
-    @property
-    def source_error(self) -> str | None:
-        if self.movers.reason:
-            return self.movers.reason
-        embedded = self.embedded
-        if not embedded:
-            return "UNAVAILABLE_INVALID"
-        if self.standalone is not None:
-            if self.standalone.reason:
-                return self.standalone.reason
-            external = self.standalone.document
-            if external.get("scan_code_digest") != embedded.get("scan_code_digest"):
-                return "UNAVAILABLE_DIGEST_MISMATCH"
-            if _json_bytes(external) != _json_bytes(embedded):
-                return "UNAVAILABLE_INVALID"
-        return None
-
-    def matches_acquisition(self, evidence: Mapping[str, Any] | None) -> bool:
-        """Bind Quant's entitlement verdict to the retained movers bytes."""
-        if not evidence or evidence.get("entitled_source_present") is not True:
-            return False
-        scan = self.movers.document
-        sweep = scan.get("full_market_sweep_summary")
-        if not isinstance(sweep, Mapping):
-            return False
-        expected = {
-            key: scan.get(key)
-            for key in (
-                "market_data_feed",
-                "feed_sources",
-                "market_data_budgeter",
-                "generated_at_utc",
-                "scan_code_digest",
-            )
-        }
-        expected["universe_scanned"] = sweep.get("universe_scanned")
-        if any(value is None for value in expected.values()):
-            return False
-        return _json_bytes(expected) == _json_bytes({key: evidence.get(key) for key in expected})
-
-    def gate_arguments(
-        self, *, observed_clock: Mapping[str, Any], publisher_digest: str
-    ) -> dict[str, Any]:
+    def gate_arguments(self, *, observed_clock: Mapping[str, Any], release: Path) -> dict[str, Any]:
         return dict(
             ranking_doc=self.embedded,
             movers_doc=self.movers.document or None,
             standalone_ranking_doc=self.standalone.document if self.standalone else None,
-            expected_code_digest=publisher_digest,
+            expected_code_digest=None,
+            release_dir=release,
             observed_clock=observed_clock,
             source_ceiling_seconds=180,
-            calibration_pin=self.calibration.document if self.calibration else None,
+            calibration_pin=self.calibration.document
+            if self.calibration and not self.calibration.reason
+            else None,
             calibration_raw_bytes=self.calibration.data if self.calibration else None,
             calibration_expected_sha256=self.calibration_sha256,
         )
@@ -203,23 +170,6 @@ def _utc_instant(value: object) -> datetime:
     ):
         raise ValueError("expected UTC timestamp at microsecond precision or coarser")
     return datetime.fromisoformat(value)
-
-
-def verified_embedded_ranking(scan: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Verify the embedded scanner pair's identity and return the original ranking."""
-    ranking = scan.get("grand_market_ranking")
-    if (
-        scan.get("schema_version") != "tier0.whole-market-movers.v2"
-        or not isinstance(ranking, Mapping)
-        or ranking.get("schema_version") != "tier0.grand-market-ranking.v1"
-    ):
-        raise ValueError("expected movers snapshot containing its own ranking")
-    if _utc_instant(scan.get("generated_at_utc")) != _utc_instant(ranking.get("generated_at_utc")):
-        raise ValueError("embedded ranking belongs to a different scan instant")
-    comparison = compare_scan_and_release_digests(scan)
-    if not comparison.ok or comparison.scan_code_digest != resolve_running_code_digest():
-        raise ValueError("scan digest does not match verified running release")
-    return ranking
 
 
 @dataclass(frozen=True)
@@ -290,6 +240,7 @@ def darkpool_members(
     rows: Sequence[Mapping[str, Any]],
     *,
     resolve_identity: Callable[[Mapping[str, Any]], Any],
+    excluded: set[str] | None = None,
 ) -> list[str]:
     """Select same-generation display signals using the shared canonical identity."""
     members = []
@@ -299,6 +250,27 @@ def darkpool_members(
         if identity.malformed_reason or not canonical or not darkpool_unusual_volume(row):
             continue
         display = _format_tv_row_symbol({**row, "symbol": canonical}, exchange_map={})
+        reasons = row.get("disarm_reasons")
+        marked = (
+            row.get("disarmed") is True
+            or any(
+                str(row.get(k) or "").strip().upper() == "DISARMED"
+                for k in ("opportunity_track", "status")
+            )
+            or any(
+                str(row.get(k) or "").strip().upper() == "DISARMED_FALSE_ALARM"
+                for k in ("confidence_tier", "decisive_setup_mode")
+            )
+            or (
+                isinstance(reasons, Sequence)
+                and not isinstance(reasons, (str, bytes))
+                and bool(reasons)
+            )
+        )
+        if marked:
+            if excluded is not None:
+                excluded.add(display)
+            continue
         if display.rsplit(":", 1)[-1] == canonical:
             members.append(display)
     return members
@@ -437,9 +409,7 @@ CREATE TABLE IF NOT EXISTS tv_publication_symbols (
 
 
 def _json_bytes(document: Mapping[str, Any]) -> bytes:
-    return (
-        json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
-    ).encode()
+    return (json.dumps(document, indent=2, allow_nan=False) + "\n").encode()
 
 
 def _sha(data: bytes) -> str:
@@ -481,13 +451,16 @@ def publisher_ledger(out: Path, state: Path) -> Generator[duckdb.DuckDBPyConnect
             raise ValueError("publisher must own its private directory")
     if out.samefile(state) or any("tv_sota_pack" in p.resolve().parts for p in (out, state)):
         raise ValueError("distinct private publisher directories required")
-    fd = os.open(state / "tick.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    fd = os.open(state / "tv_publisher.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
     with os.fdopen(fd, "r+b"):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        database = state / "tv_publications.duckdb"
+        database = state / "tv_publisher_ledger.duckdb"
         if database.is_symlink():
             raise ValueError("invalid ledger path")
-        with duckdb.connect(str(database), config={"threads": 1}) as db:
+        with duckdb.connect(
+            str(database),
+            config={"threads": 1, "temp_directory": str(state / "tv_publisher_ledger.duckdb.tmp")},
+        ) as db:
             db.execute(LEDGER_SCHEMA)
             yield db
 
@@ -497,17 +470,15 @@ def _commit_output(
     proof: Mapping[str, Any],
     content: bytes,
     document: Mapping[str, Any],
+    *,
+    first_digests: Mapping[str, str | None] | None = None,
 ) -> None:
     """Commit proposed visible bytes and all symbol/event dependencies atomically."""
     output = proof["output"]
     stamp = proof["published_at_utc"]
     source = proof["source_scan"]
     counts = proof["counts"]
-    total, eligible = counts["rows"], counts["eligible"]
-    if output == ALERT_FILE:
-        total = eligible = len(document["alerts"])
-    elif output in (WATCH_FILE, PAYLOAD_FILE):
-        total = eligible = sum(proof["watchlist"]["section_line_counts"][2:4])
+    total, eligible = counts["rows_total"], counts["eligible_total"]
     context = {
         **proof,
         "schema_version": "tier0.tv-publication-receipt.v1",
@@ -555,6 +526,11 @@ def _commit_output(
                 ],
             )
         if output == ALERT_FILE:
+            if (
+                first_digests is not None
+                and _first_digests(db, tuple(first_digests)) != first_digests
+            ):
+                raise PublicationFailure("evaluation")
             for event in document["alerts"]:
                 event_id = event["event_id"]
                 body_digest = _sha(_json_bytes(event["payload"]))
@@ -597,6 +573,24 @@ def _commit_output(
         raise
 
 
+def _first_digests(
+    db: duckdb.DuckDBPyConnection, event_ids: Sequence[str]
+) -> dict[str, str | None]:
+    if len(event_ids) != len(set(event_ids)):
+        raise PublicationFailure("evaluation")
+    first: dict[str, str | None] = dict.fromkeys(event_ids)
+    if event_ids:
+        first.update(
+            db.execute(
+                "SELECT event_id, arg_min(payload_sha256,published_at_utc_text) "
+                "FROM tv_alert_publication_events WHERE event_id IN (SELECT unnest(?)) "
+                "GROUP BY event_id",
+                [list(event_ids)],
+            ).fetchall()
+        )
+    return first
+
+
 def _payload_conflicts(db: duckdb.DuckDBPyConnection, event_id: str, body_digest: str) -> bool:
     return (
         db.execute(
@@ -608,19 +602,47 @@ def _payload_conflicts(db: duckdb.DuckDBPyConnection, event_id: str, body_digest
     )
 
 
-def _confirm(db: duckdb.DuckDBPyConnection, out: Path, proof: dict[str, Any], *, mode: str) -> None:
+@dataclass
+class _Timeline:
+    last: datetime | None = None
+
+    def mark(self, instant: datetime) -> None:
+        if self.last is not None and instant < self.last:
+            raise PublicationFailure("clock-stepped-back")
+        self.last = instant
+
+
+def _confirm(
+    db: duckdb.DuckDBPyConnection,
+    out: Path,
+    proof: dict[str, Any],
+    *,
+    mode: str,
+    timeline: _Timeline | None = None,
+) -> None:
     output = proof["output"]
     stamp = proof["published_at_utc"]
+    if output not in OUTPUTS or (out / output).is_symlink():
+        raise ValueError("invalid visible output path")
     visible = (out / output).read_bytes()
     if len(visible) != proof["byte_length"] or _sha(visible) != proof["document_sha256"]:
-        raise ValueError("visible output disagrees with publication")
+        raise ReadbackMismatch("visible output disagrees with publication")
+    if output != WATCH_FILE:
+        model = {META_FILE: MetaManifest, ALERT_FILE: AlertManifest, PAYLOAD_FILE: DisplayPayload}[
+            output
+        ]
+        document = model.model_validate(_read_object(visible))
+        if document.publication.published_at_utc != stamp:
+            raise ValueError("readback publication instant differs")
     row = db.execute(
         "SELECT confirmed_at_utc, confirmed_by FROM tv_publication_receipts "
         "WHERE output=? AND published_at_utc_text=?",
         [output, stamp],
     ).fetchone()
     if row is None:
-        confirmed = datetime.now(UTC)
+        confirmed = _wall_now()
+        if timeline is not None:
+            timeline.mark(confirmed)
     else:
         confirmed, mode = row
     receipt = {
@@ -630,65 +652,132 @@ def _confirm(db: duckdb.DuckDBPyConnection, out: Path, proof: dict[str, Any], *,
         "readback_sha256": proof["document_sha256"],
     }
     path = out / (output + ".receipt.json")
-    sealed = _json_bytes(PublicationReceipt.model_validate(receipt).model_dump())
-    if not path.exists() or path.read_bytes() != sealed:
-        _replace_bytes(path, sealed)
-    if path.read_bytes() != sealed:
-        raise ValueError("receipt readback mismatch")
-    if row is None:
-        db.execute(
-            "INSERT INTO tv_publication_receipts VALUES (?,?,?,?,?)",
-            [output, stamp, proof["document_sha256"], confirmed, mode],
-        )
+    if path.is_symlink():
+        raise ValueError("invalid receipt path")
+    sealed = _json_bytes(_pinned_receipt(receipt).model_dump())
+    previous = path.read_bytes() if path.exists() else None
+    db.execute("BEGIN")
+    try:
+        if row is None:
+            db.execute(
+                "INSERT INTO tv_publication_receipts VALUES (?,?,?,?,?)",
+                [output, stamp, proof["document_sha256"], confirmed, mode],
+            )
+        if previous != sealed:
+            _replace_bytes(path, sealed)
+        if path.read_bytes() != sealed:
+            raise ReadbackMismatch("receipt readback mismatch")
+        db.execute("COMMIT")
+    except BaseException:
+        try:
+            db.execute("ROLLBACK")
+        finally:
+            if path.exists() and path.read_bytes() != previous:
+                if previous is None:
+                    path.unlink()
+                    _sync_directory(out)
+                else:
+                    _replace_bytes(path, previous)
+        raise
 
 
-def _reconcile(db: duckdb.DuckDBPyConnection, out: Path) -> None:
-    for (context,) in db.execute(
-        "SELECT receipt_context FROM tv_publications "
+def _reconcile(
+    db: duckdb.DuckDBPyConnection, out: Path, *, timeline: _Timeline | None = None
+) -> set[str]:
+    skipped: set[str] = set()
+    for output, stamp, digest, context in db.execute(
+        "SELECT output, published_at_utc_text, document_sha256, receipt_context "
+        "FROM tv_publications "
         "QUALIFY row_number() OVER (PARTITION BY output ORDER BY published_at_utc DESC)=1"
     ).fetchall():
         proof = json.loads(context)
-        path = out / proof["output"]
-        if path.is_file() and _sha(path.read_bytes()) == proof["document_sha256"]:
-            _confirm(db, out, proof, mode="NEXT_TICK")
+        if (proof.get("output"), proof.get("published_at_utc"), proof.get("document_sha256")) != (
+            output,
+            stamp,
+            digest,
+        ) or output not in OUTPUTS:
+            raise ValueError("ledger output identity mismatch")
+        path = out / output
+        try:
+            if path.is_symlink():
+                raise OSError("invalid visible output path")
+            visible = path.read_bytes()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            skipped.add(output)
+            continue
+        if _sha(visible) == proof["document_sha256"]:
+            _confirm(db, out, proof, mode="NEXT_TICK", timeline=timeline)
+    return skipped
 
 
-def _export_snapshot(db: duckdb.DuckDBPyConnection, state: Path) -> None:
-    """Retain complete private generations. Readers open only the published reference."""
-    now = datetime.now(UTC)
-    temp = Path(tempfile.mkdtemp(prefix=".export-", dir=state))
-    generation = f"ledger-{now:%Y%m%dT%H%M%S%fZ}-{temp.name.removeprefix('.export-')}"
+LEDGER_TABLES = (
+    "tv_publications",
+    "tv_publication_receipts",
+    "tv_alert_events",
+    "tv_alert_publication_events",
+    "tv_alert_publication_counts",
+    "tv_publication_symbols",
+)
+SNAPSHOT_NAME = re.compile(r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z")
+
+
+def _export_snapshot(
+    db: duckdb.DuckDBPyConnection, state: Path, *, timeline: _Timeline | None = None
+) -> None:
+    snapshots = state / "snapshots"
+    snapshots.mkdir(mode=0o700, exist_ok=True)
+    if snapshots.is_symlink():
+        raise ValueError("invalid snapshot directory")
+    now = _wall_now()
+    if timeline is not None:
+        timeline.mark(now)
+    name = now.strftime("%Y%m%dT%H%M%S.%fZ")
+    existing = sorted(
+        p
+        for p in snapshots.iterdir()
+        if SNAPSHOT_NAME.fullmatch(p.name) and p.is_dir() and not p.is_symlink()
+    )
+    if existing and name <= existing[-1].name:
+        raise ValueError("snapshot clock must advance")
+    temp = Path(tempfile.mkdtemp(prefix=f".tmp-{os.getpid()}-", dir=snapshots))
     try:
-        for table in (
-            "tv_publications",
-            "tv_publication_receipts",
-            "tv_alert_events",
-            "tv_alert_publication_events",
-            "tv_alert_publication_counts",
-            "tv_publication_symbols",
-        ):
+        tables = {}
+        for table in LEDGER_TABLES:
             path = temp / (table + ".parquet")
-            db.table(table).write_parquet(str(path))
+            relation = db.table(table)
+            relation.write_parquet(str(path))
             with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 os.fsync(stream.fileno())
+            tables[table] = {"file": path.name, "rows": len(relation), "sha256": digest}
         latest = dict.fromkeys(OUTPUTS)
         latest.update(
             db.execute(
-                "SELECT output, max(published_at_utc_text) "
-                "FROM tv_publication_receipts GROUP BY output"
+                "SELECT output, max(published_at_utc_text) FROM tv_publication_receipts "
+                "GROUP BY output"
             ).fetchall()
         )
         manifest = {
+            "schema_version": "tier0.tv-publisher-ledger-snapshot.v1",
             "exported_at_utc": now.isoformat(timespec="microseconds"),
-            "latest_receipted_at_utc": latest,
+            "latest_receipted": latest,
+            "tables": tables,
         }
         _replace_bytes(temp / "manifest.json", _json_bytes(manifest))
-        os.rename(temp, state / generation)
-        _sync_directory(state)
-        _replace_bytes(state / "latest.json", _json_bytes({"generation": generation}))
+        os.rename(temp, snapshots / name)
+        _sync_directory(snapshots)
+        for old in [*existing[:-1], *snapshots.glob(".tmp-*")]:
+            if old.is_dir() and not old.is_symlink():
+                shutil.rmtree(old)
     finally:
         if temp.exists():
             shutil.rmtree(temp)
+
+
+def _wall_now() -> datetime:
+    return datetime.now(UTC)
 
 
 class _WireModel(BaseModel):
@@ -697,6 +786,14 @@ class _WireModel(BaseModel):
 
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$", min_length=64, max_length=64)]
 Count = Annotated[int, Field(ge=0)]
+RankingStatus = Literal[
+    "CURRENT",
+    "UNAVAILABLE_MISSING",
+    "UNAVAILABLE_INVALID",
+    "UNAVAILABLE_STALE",
+    "UNAVAILABLE_DIGEST_MISMATCH",
+    "UNAVAILABLE_CLOCK_UNVERIFIED",
+]
 Reason = Literal[
     "UNAVAILABLE_MISSING",
     "UNAVAILABLE_INVALID",
@@ -808,9 +905,11 @@ class DisplayPayload(_WireModel):
             raise ValueError("section membership mapping mismatch")
         if self.source_scan.unavailable_reason and any(projection.local[2:4]):
             raise ValueError("dynamic membership on unavailable scan")
-        if (
-            self.source_scan.unavailable_reason is None
-            and self.source_scan.scan_code_digest != self.publication.publisher_code_digest
+        if self.source_scan.unavailable_reason is None and (
+            self.source_scan.scan_code_digest != self.publication.publisher_code_digest
+            or self.source_scan.scan_generated_at_utc is None
+            or _utc_instant(self.source_scan.scan_generated_at_utc)
+            > _utc_instant(self.publication.published_at_utc)
         ):
             raise ValueError("release identity mismatch")
         if (sum(map(len, projection.local)), len(projection.memberships), len(self.overlaps)) != (
@@ -866,14 +965,163 @@ class ReceiptSource(_WireModel):
 
 
 class PublisherClock(_WireModel):
-    boot_id_sha256: Digest
-    wall_unix_ns: Count
-    boottime_before_ns: Count
-    boottime_after_ns: Count
-    clock_resolution_ns: Annotated[int, Field(gt=0)]
+    observer_id: Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[^\n\r]+$")] | None
+    wall_utc: str
+    wall_ns: Count
+    boot_id: Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[^\n\r]+$")] | None
+    boottime_ns: Count | None
+    monotonic_ns: Count | None
+    clock_resolution_us: Count | None
+    timebase_id: Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[^\n\r]+$")] | None
+    relative_error_bound_us: Count | None
+    bound_provenance: (
+        Annotated[str, Field(min_length=1, max_length=256, pattern=r"^[^\n\r]+$")] | None
+    )
+    bound_measured_at_utc: (
+        Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\n\r]+$")] | None
+    )
+    bound_valid_for_seconds: Count | None
+    bound_expires_at_utc: (
+        Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\n\r]+$")] | None
+    )
+    host_clock_read: Literal[True]
+
+
+class ProducerClock(_WireModel):
+    generated_at_utc: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\n\r]+$")]
+    scan_code_digest: Digest
+    wall_utc: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\n\r]+$")] | None
+    wall_ns: Count | None
+    boot_id: Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[^\n\r]+$")] | None
+    boottime_ns: Count | None
+    monotonic_ns: Count | None
+    clock_resolution_us: Count | None
+    timebase_id: Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[^\n\r]+$")] | None
+    relative_error_bound_us: Count | None
+    bound_provenance: (
+        Annotated[str, Field(min_length=1, max_length=256, pattern=r"^[^\n\r]+$")] | None
+    )
+    bound_measured_at_utc: (
+        Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\n\r]+$")] | None
+    )
+    bound_valid_for_seconds: Count | None
+    bound_expires_at_utc: (
+        Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\n\r]+$")] | None
+    )
+    host_clock_read: bool
+
+
+class ClockBracket(_WireModel):
+    boottime_before_ns: Count | None
+    boottime_after_ns: Count | None
+
+
+class SourceFreshness(_WireModel):
+    available: bool
+    verdict: Literal[
+        "AVAILABLE",
+        "UNAVAILABLE_CLOCK_UNVERIFIED",
+        "UNAVAILABLE_MISSING",
+        "UNAVAILABLE_INVALID",
+        "UNAVAILABLE_STALE",
+    ]
+    reason: Literal[
+        None,
+        "UNAVAILABLE_CLOCK_UNVERIFIED",
+        "UNAVAILABLE_MISSING",
+        "UNAVAILABLE_INVALID",
+        "UNAVAILABLE_STALE",
+    ]
+    unavailable_reason: Literal[
+        None,
+        "UNAVAILABLE_CLOCK_UNVERIFIED",
+        "UNAVAILABLE_MISSING",
+        "UNAVAILABLE_INVALID",
+        "UNAVAILABLE_STALE",
+    ]
+    observed_age_us: int | None
+    bound_us: Count | None
+    lower_bound_us: int | None
+    upper_bound_us: int | None
+    ceiling_us: Literal[180000000]
+    same_timebase: bool
+    bound_provenance: (
+        Annotated[str, Field(min_length=1, max_length=512, pattern=r"^[^\n\r]+$")] | None
+    )
+    produced_timebase_id: (
+        Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[^\n\r]+$")] | None
+    )
+    observed_timebase_id: (
+        Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[^\n\r]+$")] | None
+    )
+    local_clock_name: Literal["wall_utc"]
+    offset_convention: Literal["producer_wall_minus_reader_wall"]
+    produced_wall_utc: (
+        Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\n\r]+$")] | None
+    )
+    observed_wall_utc: (
+        Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\n\r]+$")] | None
+    )
+    produced_local_us: int | None
+    observed_local_us: int | None
+    raw_age_us: int | None
+    offset_mode: Literal[
+        "same_timebase",
+        "absolute_bound",
+        "signed_offset_interval",
+        "corrected_midpoint_radius",
+        "unverified",
+    ]
+    offset_lo_us: int | None
+    offset_hi_us: int | None
+    offset_midpoint_us: int | None
+    residual_radius_us: Count | None
+    drift_resolution_us: Count | None
+    includes_drift_and_resolution: bool | None
+    bound_evidence_kind: (
+        Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\n\r]+$")] | None
+    )
+    bound_record_sha256: (
+        Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[^\n\r]+$")] | None
+    )
+    bound_measured_at_utc: (
+        Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\n\r]+$")] | None
+    )
+    bound_valid_for_seconds: int | None
+    bound_valid_from_utc: (
+        Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\n\r]+$")] | None
+    )
+    bound_valid_until_utc: (
+        Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\n\r]+$")] | None
+    )
+
+
+class Acquisition(_WireModel):
+    entitled_source_present: bool
+    market_data_feed: (
+        Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\n\r]+$")] | None
+    )
+    feed_sources_count: Count | None
+    universe_scanned: Count | None
+
+
+class LedgerCounts(_WireModel):
+    rows_total: Count
+    eligible_total: Count
+    eligible_disarmed: Literal[0]
+
+
+class ReceiptAlerts(_WireModel):
+    alerts: Count
+    suppressed_unavailable: Count
+    suppressed_disarmed: Count
+    suppressed_uncalibrated: Count
+    suppressed_payload_changed: Count
 
 
 class SideCounts(_WireModel):
+    evidence_id: str | None
+    evidence_sha256: Digest | None
     status: Literal["QUALIFIED", "NOT_QUALIFIED", "UNAVAILABLE"]
     reason: (
         Literal[
@@ -888,6 +1136,11 @@ class SideCounts(_WireModel):
 
     @model_validator(mode="after")
     def _calibration(self) -> Self:
+        if (self.evidence_id is None, self.evidence_sha256 is None) != (
+            self.status == "UNAVAILABLE",
+            self.status == "UNAVAILABLE",
+        ):
+            raise ValueError("invalid calibration identity")
         if self.status == "UNAVAILABLE":
             if (
                 self.qualified_count is not None
@@ -949,7 +1202,26 @@ def qualified_freshness(result: Mapping[str, Any] | None, *, ceiling_us: int) ->
     return "UNAVAILABLE_CLOCK_UNVERIFIED"
 
 
+OUTPUT_SCHEMAS = {
+    META_FILE: ("tier0.live-meta-trend.v1", "live_meta_trend_manifest.v1.schema.json"),
+    ALERT_FILE: ("tier0.tv-alert-publication.v1", "tv_alert_publication.v1.schema.json"),
+    WATCH_FILE: ("tier0.six-section-watchlist-text.v1", None),
+    PAYLOAD_FILE: (
+        "tier0.tv-watchlist-sync-payload.v2",
+        "tv_watchlist_sync_payload.v2.schema.json",
+    ),
+}
+
+
 class PublicationReceipt(_WireModel):
+    output_schema_version: str
+    output_schema_sha256: Digest | None
+    publisher_clock_bracket: ClockBracket
+    acquisition_evidence: Acquisition | None
+    bar_close_to_publication: Literal["UNAVAILABLE"]
+    meta_trend_counts: MetaCounts
+    alert_counts: ReceiptAlerts | None
+    alert_candidate_source: Literal["BOUND", "NOT_BOUND"] | None
     schema_version: Literal["tier0.tv-publication-receipt.v1"]
     output: Literal[
         "live_meta_trend_manifest.json",
@@ -957,7 +1229,7 @@ class PublicationReceipt(_WireModel):
         "tier0_sota_tv_watchlists_live.txt",
         "tv_watchlist_sync_payload.json",
     ]
-    byte_length: Count
+    byte_length: Annotated[int, Field(gt=0)]
     document_sha256: Digest
     readback_sha256: Digest
     published_at_utc: str
@@ -966,16 +1238,16 @@ class PublicationReceipt(_WireModel):
     confirmed_by: Literal["SAME_TICK", "NEXT_TICK"]
     source_scan: ReceiptSource
     publisher_code_digest: Digest
-    ranking_status: str
+    ranking_status: RankingStatus
     unavailable_reason: Reason | None
     source_age_secs: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None
     max_source_age_secs: Literal[180]
     max_age_secs: Literal[60]
-    source_freshness: dict[str, Any] | None
-    producer_clock: dict[str, Any] | None
+    source_freshness: SourceFreshness | None
+    producer_clock: ProducerClock | None
     publisher_clock: PublisherClock
     calibration: ReceiptCalibration
-    counts: MetaCounts
+    counts: LedgerCounts
     watchlist: WatchCounts | None
 
     @model_validator(mode="after")
@@ -986,11 +1258,84 @@ class PublicationReceipt(_WireModel):
             or _utc_instant(self.confirmed_at_utc) < published
         ):
             raise ValueError("invalid receipt instants")
-        if self.publisher_clock.boottime_before_ns > self.publisher_clock.boottime_after_ns:
+        clock = self.publisher_clock
+        before, after = (
+            self.publisher_clock_bracket.boottime_before_ns,
+            self.publisher_clock_bracket.boottime_after_ns,
+        )
+        if (
+            before is not None
+            and after is not None
+            and (
+                before > after
+                or clock.boottime_ns is not None
+                and not before <= clock.boottime_ns <= after
+            )
+        ):
             raise ValueError("invalid publication clock bracket")
-        micros = (published - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1)
-        if self.publisher_clock.wall_unix_ns // 1000 != micros:
+        if self.published_at_utc != clock.wall_utc or clock.wall_ns // 1000 != (
+            published - datetime(1970, 1, 1, tzinfo=UTC)
+        ) // timedelta(microseconds=1):
             raise ValueError("publication clock refers to another instant")
+        version, schema = OUTPUT_SCHEMAS[self.output]
+        if self.output_schema_version != version or (schema is None) != (
+            self.output_schema_sha256 is None
+        ):
+            raise ValueError("invalid output schema identity")
+        mc = self.meta_trend_counts
+        if max(mc.eligible, mc.unavailable, mc.disarmed) > mc.rows or (
+            self.unavailable_reason and (mc.eligible or mc.unavailable != mc.rows)
+        ):
+            raise ValueError("invalid companion row counts")
+        if (self.alert_counts is None) != (self.output != ALERT_FILE) or (
+            self.alert_candidate_source is None
+        ) != (self.output != ALERT_FILE):
+            raise ValueError("invalid alert receipt")
+        if self.alert_counts and (
+            self.alert_candidate_source == "NOT_BOUND"
+            and any(self.alert_counts.model_dump().values())
+            or self.unavailable_reason
+            and self.alert_counts.alerts
+        ):
+            raise ValueError("invalid alert counts")
+        if self.watchlist and (
+            self.watchlist.section_line_counts[2] > 15
+            or self.unavailable_reason
+            and any(self.watchlist.section_line_counts[2:4])
+        ):
+            raise ValueError("invalid display counts")
+        total = (
+            mc.rows
+            if self.output == META_FILE
+            else self.alert_counts.alerts
+            if self.alert_counts
+            else sum(self.watchlist.section_line_counts[2:4])
+            if self.watchlist
+            else 0
+        )
+        if (self.counts.rows_total, self.counts.eligible_total) != (
+            total,
+            mc.eligible if self.output == META_FILE else total,
+        ):
+            raise ValueError("ledger counts disagree")
+        if not self.unavailable_reason and (
+            not self.acquisition_evidence or not self.acquisition_evidence.entitled_source_present
+        ):
+            raise ValueError("missing acquisition evidence")
+        if self.ranking_status == "UNAVAILABLE_STALE" and (
+            self.source_age_secs is None or self.source_age_secs < 180
+        ):
+            raise ValueError("missing stale age")
+        if self.ranking_status in ("UNAVAILABLE_STALE", "UNAVAILABLE_CLOCK_UNVERIFIED") and (
+            self.source_freshness is None or self.source_freshness.verdict != self.ranking_status
+        ):
+            raise ValueError("freshness verdict mismatch")
+        scan_time = self.source_scan.scan_generated_at_utc
+        observed = _utc_instant(scan_time) if scan_time is not None else None
+        if self.source_age_secs != (
+            (published - observed).total_seconds() if observed and observed <= published else None
+        ):
+            raise ValueError("source age does not match the retained scan and publication instants")
         if self.document_sha256 != self.readback_sha256:
             raise ValueError("receipt digest mismatch")
         if (self.output == META_FILE) != (self.companion_published_at_utc is None):
@@ -1005,10 +1350,10 @@ class PublicationReceipt(_WireModel):
             display and self.companion_published_at_utc != self.published_at_utc
         ):
             raise ValueError("invalid display companion")
-        if self.unavailable_reason and self.counts.eligible:
+        if self.unavailable_reason and self.meta_trend_counts.eligible:
             raise ValueError("unavailable source has eligible rows")
         if self.ranking_status == "CURRENT":
-            fresh = self.source_freshness or {}
+            fresh = self.source_freshness.model_dump() if self.source_freshness else {}
             if (
                 self.unavailable_reason not in (None, "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH")
                 or not self.producer_clock
@@ -1038,6 +1383,14 @@ class PublicationReceipt(_WireModel):
         return self
 
 
+def _pinned_receipt(data: Mapping[str, Any]) -> PublicationReceipt:
+    receipt = PublicationReceipt.model_validate(data)
+    _, schema = OUTPUT_SCHEMAS[receipt.output]
+    if receipt.output_schema_sha256 != (SCHEMA_PINS[schema] if schema else None):
+        raise ValueError("receipt output schema pin mismatch")
+    return receipt
+
+
 def _source_stamp(value: str) -> str:
     _utc_instant(value)
     if not value.endswith("+00:00"):
@@ -1047,9 +1400,19 @@ def _source_stamp(value: str) -> str:
 
 SourceStamp = Annotated[str, AfterValidator(_source_stamp)]
 Vote = Annotated[int, Field(ge=-1, le=1)] | None
-Symbol = Annotated[str, Field(pattern=r"^[A-Z0-9][A-Z0-9.\-]{0,15}$")]
+WIRE_SYMBOL = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,15}$")
+Symbol = Annotated[str, Field(pattern=WIRE_SYMBOL.pattern)]
 SourceRef = Annotated[str, Field(min_length=1, max_length=128)]
-DateText = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
+
+
+def _date_text(value: str) -> str:
+    date.fromisoformat(value)
+    return value
+
+
+DateText = Annotated[
+    str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"), AfterValidator(_date_text)
+]
 AlertType = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]{0,63}$")]
 
 
@@ -1075,10 +1438,11 @@ class AlertPublication(_ManifestTime):
 
 
 class ManifestSource(ReceiptSource):
+    scan_generated_at_utc: SourceStamp | None
     risk_kernel_sha256: Digest | None
     movers_schema_version: Literal["tier0.whole-market-movers.v2"] | None
     ranking_schema_version: Literal["tier0.grand-market-ranking.v1"] | None
-    ranking_status: str
+    ranking_status: RankingStatus
     unavailable_reason: Reason | None
     source_age_secs: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None
     max_source_age_secs: Literal[180]
@@ -1180,6 +1544,8 @@ class Intraday(_WireModel):
 
     @model_validator(mode="after")
     def _bar(self) -> Self:
+        if self.unavailable_reason == "SOURCE_SLOT_NOT_ACCOUNTED" and self.source_vote is not None:
+            raise ValueError("unaccounted vote")
         closed = self.bar_state == "CLOSED"
         if (self.bar_close_utc is not None) != closed or (self.source is not None) != closed:
             raise ValueError("invalid counted close")
@@ -1195,6 +1561,7 @@ class Intraday(_WireModel):
                 "SOURCE_BAR_CLOSE_NOT_PUBLISHED",
                 "SOURCE_BAR_CLOSE_INVALID",
                 "SOURCE_BAR_FINALITY_NOT_ATTESTED",
+                "SOURCE_SLOT_NOT_ACCOUNTED",
             )
         ):
             raise ValueError("invalid unattested vote")
@@ -1219,6 +1586,12 @@ class Daily(_WireModel):
 
     @model_validator(mode="after")
     def _prior(self) -> Self:
+        if self.unavailable_reason == "SOURCE_SLOT_NOT_ACCOUNTED" and (
+            self.current_bar_state != "UNAVAILABLE"
+            or self.prior_bar_state != "UNAVAILABLE"
+            or self.source_vote is not None
+        ):
+            raise ValueError("invalid unaccounted daily slot")
         closed = self.prior_bar_state == "CLOSED"
         if any(
             (val is not None) != closed
@@ -1236,7 +1609,11 @@ class Daily(_WireModel):
                 if closed
                 else ("SOURCE_PRIOR_SESSION_NOT_PUBLISHED", "SOURCE_BAR_CLOSE_INVALID")
             )
-            if self.unavailable_reason not in (*allowed, "DEPENDS_ON_1M_UNAVAILABLE"):
+            if self.unavailable_reason not in (
+                *allowed,
+                "DEPENDS_ON_1M_UNAVAILABLE",
+                "SOURCE_SLOT_NOT_ACCOUNTED",
+            ):
                 raise ValueError("invalid daily reason")
         return self
 
@@ -1271,7 +1648,9 @@ def project_inventory(inventory: Mapping[str, Any]) -> tuple[Timeframes, Trend]:
         projected = {
             "vote": slot["vote"],
             "source_vote": slot["source_vote"],
-            "source": slot["source_ref"],
+            "source": slot["source_ref"]
+            if slot.get("prior_bar_state" if label == "1D" else "bar_state") == "CLOSED"
+            else None,
             "unavailable_reason": slot["reason"],
         }
         if label == "1D":
@@ -1294,9 +1673,40 @@ def project_inventory(inventory: Mapping[str, Any]) -> tuple[Timeframes, Trend]:
                 bar_close_utc=slot["bar_close_utc"],
                 source_bar_close_utc=slot.get("source_bar_close_utc"),
             )
+        if label in inventory["unaccounted_slots"]:
+            projected.update(
+                vote=None,
+                source_vote=None,
+                source=None,
+                unavailable_reason="SOURCE_SLOT_NOT_ACCOUNTED",
+            )
+            if label == "1D":
+                projected.update(
+                    prior_bar_state="UNAVAILABLE",
+                    current_bar_state="UNAVAILABLE",
+                    prior_session_date=None,
+                    current_session_date=None,
+                    prior_close_utc=None,
+                )
+            else:
+                projected.update(
+                    bar_state="UNAVAILABLE", bar_close_utc=None, source_bar_close_utc=None
+                )
+        elif (
+            label != "1D"
+            and slot["bar_state"] == "CLOSED"
+            and (
+                slot.get("bar_complete") is not True
+                or not slot["source_ref"]
+                or not slot["bar_close_utc"]
+            )
+        ):
+            raise ValueError("inconsistent finality of decided slot")
         frames[label] = projected
     complete = inventory["inventory_complete"]
-    count = inventory["substantiated_count"] if complete else None
+    count = inventory["substantiated_count"]
+    if (count is None) == complete:
+        raise ValueError("decided count disagrees with inventory completeness")
     substantiated = count == 5
     tier = None
     if substantiated:
@@ -1348,7 +1758,9 @@ class MetaRow(_WireModel):
         ):
             raise ValueError("invalid eligible row")
         t = self.timeframes
-        if (t.minute.vote is None) != (t.daily.unavailable_reason == "DEPENDS_ON_1M_UNAVAILABLE"):
+        if t.daily.unavailable_reason != "SOURCE_SLOT_NOT_ACCOUNTED" and (
+            t.minute.vote is None
+        ) != (t.daily.unavailable_reason == "DEPENDS_ON_1M_UNAVAILABLE"):
             raise ValueError("daily vote lacks its minute")
         votes = [
             slot.vote
@@ -1356,6 +1768,12 @@ class MetaRow(_WireModel):
             if slot.vote is not None
         ]
         trend = self.meta_trend
+        missing = any(
+            frame.unavailable_reason == "SOURCE_SLOT_NOT_ACCOUNTED"
+            for frame in (t.minute, t.five, t.fifteen, t.hour, t.daily)
+        )
+        if missing == trend.inventory_complete:
+            raise ValueError("inventory completeness disagrees with slots")
         if trend.substantiated_count != (len(votes) if trend.inventory_complete else None):
             raise ValueError("vote count mismatch")
         if not trend.inventory_complete or len(votes) < 5:
@@ -1384,6 +1802,68 @@ class MetaRow(_WireModel):
         return self
 
 
+def _check_source_time(
+    source: ManifestSource, pub: _ManifestTime
+) -> tuple[datetime, datetime | None]:
+    publication = _utc_instant(pub.published_at_utc)
+    scan = _utc_instant(source.scan_generated_at_utc) if source.scan_generated_at_utc else None
+    age = (publication - scan).total_seconds() if scan and scan <= publication else None
+    if age != source.source_age_secs:
+        raise ValueError("source age does not equal publication minus scan")
+    if source.ranking_status == "CURRENT":
+        mismatch = source.scan_code_digest != pub.publisher_code_digest
+        if mismatch != (source.unavailable_reason == "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH"):
+            raise ValueError("publisher digest reason disagrees with release")
+    return publication, scan
+
+
+def _check_bar_times(row: MetaRow, publication: datetime, scan: datetime | None) -> None:
+    cutoff = min(publication, scan) if scan else publication
+    frames = row.timeframes
+    for slot, seconds in (
+        (frames.minute, 60),
+        (frames.five, 300),
+        (frames.fifteen, 900),
+        (frames.hour, 3600),
+    ):
+        for raw in (slot.bar_close_utc, slot.source_bar_close_utc):
+            if raw is not None:
+                instant = _utc_instant(raw)
+                if instant > cutoff or (instant - datetime(1970, 1, 1, tzinfo=UTC)) % timedelta(
+                    seconds=seconds
+                ):
+                    raise ValueError(
+                        "bar close exceeds scan or publication instant or is off its grid"
+                    )
+    day = frames.daily
+    if day.prior_close_utc is not None:
+        instant = _utc_instant(day.prior_close_utc)
+        local = instant.astimezone(ZoneInfo("America/New_York"))
+        session = us_equity_session_bounds_et(local.date())
+        if (
+            instant > cutoff
+            or day.prior_session_date != local.date().isoformat()
+            or session is None
+            or not session.pre_open < local <= session.post_close
+        ):
+            raise ValueError("prior daily close outside its extended session")
+    if day.current_session_date is not None:
+        current = date.fromisoformat(day.current_session_date)
+        session = us_equity_session_bounds_et(current)
+        if session is None or (
+            day.prior_session_date is not None
+            and day.prior_session_date >= day.current_session_date
+        ):
+            raise ValueError("invalid daily session order")
+        local = publication.astimezone(ZoneInfo("America/New_York"))
+        expected_date = local.date()
+        if current_et_session(local) == "OVERNIGHT" and local.hour >= 20:
+            expected_date += timedelta(days=1)
+        expected_state = "PENDING" if local < session.post_close else "CLOSED"
+        if expected_date != current or day.current_bar_state != expected_state:
+            raise ValueError("daily current session disagrees with publication instant")
+
+
 class MetaManifest(_WireModel):
     schema_version: Literal["tier0.live-meta-trend.v1"]
     publication: ManifestPublication
@@ -1395,6 +1875,9 @@ class MetaManifest(_WireModel):
 
     @model_validator(mode="after")
     def _rows(self) -> Self:
+        published, scan = _check_source_time(self.source_scan, self.publication)
+        for row in self.rows:
+            _check_bar_times(row, published, scan)
         if any(r.unavailable_reason != self.source_scan.unavailable_reason for r in self.rows):
             raise ValueError("row and source reason mismatch")
         expected = MetaCounts(
@@ -1418,6 +1901,77 @@ def _preview_order(wire: TvAlertV1) -> TvAlertV1:
 PreviewWire = Annotated[TvAlertV1, AfterValidator(_preview_order)]
 
 
+_STAGED_WIRE_METADATA = frozenset(
+    {
+        "broker_entry_order",
+        "broker_protective_order",
+        "market_data_source_policy",
+        "protective_order_mechanism",
+    }
+)
+_WIRE_SCHEMA_DIGEST = "f78dcb144641f3b4eedba5b2cbb7fda6524d34b5aa134923829121a91cbbe5ce"
+
+
+@cache
+def _wire_properties() -> dict[str, Any]:
+    raw = Path(__file__).with_name("schema_v1.json").read_bytes()
+    if _sha(raw) != _WIRE_SCHEMA_DIGEST:
+        raise ValueError("nested wire schema digest mismatch")
+    return _read_object(raw)["properties"]
+
+
+def _reject_wire_annotations(value: object) -> None:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key in {
+                "annotation",
+                "annotations",
+                "event_id",
+                "published_at_utc",
+                "published_at_et",
+                "companion_published_at_utc",
+                "publication",
+            }:
+                raise ValueError("governance annotation inside wire metadata")
+            _reject_wire_annotations(child)
+    elif isinstance(value, list):
+        for child in value:
+            _reject_wire_annotations(child)
+
+
+def _check_wire_mapping(value: Any) -> Any:
+    # Legacy model coercions and optional nulls do not widen the frozen wire types.
+    if not isinstance(value, dict):
+        raise ValueError("expected a wire object")
+    properties = _wire_properties()
+    types = {
+        "number": (int, float),
+        "integer": (int,),
+        "boolean": (bool,),
+        "string": (str,),
+        "object": (dict,),
+    }
+    for key, item in value.items():
+        if key not in properties:
+            raise ValueError("unknown wire property")
+        rule = properties[key]
+        if (
+            ("const" in rule and type(item) is not type(rule["const"]))
+            or ("type" in rule and type(item) not in types[rule["type"]])
+            or (isinstance(item, float) and not math.isfinite(item))
+        ):
+            raise ValueError("invalid wire property type")
+        if isinstance(item, dict):
+            _reject_wire_annotations(item)
+    return value
+
+
+def _project_staged_wire(staged: dict[str, Any]) -> dict[str, Any]:
+    # Validate staged alert_id, the value shape of each of the four extras, and unknown keys first.
+    TvAlertV1.model_validate(staged)
+    return {key: value for key, value in staged.items() if key not in _STAGED_WIRE_METADATA}
+
+
 class Preview(_WireModel):
     event_id: Digest
     event_disposition: Literal["DIAGNOSTIC", "ENTRY"]
@@ -1429,8 +1983,23 @@ class Preview(_WireModel):
     bar_close_utc_ms: Annotated[int, Field(ge=0, multiple_of=60_000)]
     payload: PreviewWire
 
+    @field_validator("payload", mode="before")
+    @classmethod
+    def _declared_wire(cls, value: Any) -> Any:
+        return _check_wire_mapping(value)
+
     @model_validator(mode="after")
     def _wire(self) -> Self:
+        expected = _gate_functions().compute_tv_alert_event_id(
+            alert_type=self.alert_type,
+            symbol=self.symbol,
+            side=self.side,
+            bar_timeframe=self.bar_timeframe,
+            bar_close_utc_ms=self.bar_close_utc_ms,
+            event_disposition=self.event_disposition,
+        )
+        if expected != self.event_id:
+            raise ValueError("event ID does not recompute")
         wire = self.payload
         close = _utc_instant(self.bar_close_utc) - datetime(1970, 1, 1, tzinfo=UTC)
         if (wire.side, wire.symbol, wire.ts_utc_ms, wire.calibrated_category) != (
@@ -1509,7 +2078,11 @@ def ranked_preview(
         exchange_map=None,
         force_alert_type=alert_type,
     )
-    if built["alert_type"] != alert_type:
+    wire = _project_staged_wire(built["payload"])
+    if built["alert_type"] != alert_type or (
+        built["payload"].get("venue"),
+        built["payload"].get("venue_profile"),
+    ) != (venue, profile):
         return None
     identity = dict(
         alert_type=alert_type,
@@ -1523,7 +2096,7 @@ def ranked_preview(
         **identity,
         "event_id": compute_event_id(**identity),
         "bar_close_utc": minute.bar_close_utc,
-        "payload": built["payload"],
+        "payload": wire,
     }
     Preview.model_validate(result)
     return result
@@ -1541,6 +2114,9 @@ class AlertManifest(_WireModel):
 
     @model_validator(mode="after")
     def _alerts(self) -> Self:
+        published, scan = _check_source_time(self.source_scan, self.publication)
+        if _utc_instant(self.publication.companion_meta_trend_published_at_utc) > published:
+            raise ValueError("companion instant follows alert publication")
         if self.source_scan.unavailable_reason and self.alerts:
             raise ValueError("unavailable source published alerts")
         if (
@@ -1550,6 +2126,8 @@ class AlertManifest(_WireModel):
         ):
             raise ValueError("alert inventory mismatch")
         for a in self.alerts:
+            if scan is None or _utc_instant(a.bar_close_utc) > min(scan, published):
+                raise ValueError("alert close exceeds scan or publication instant")
             side = self.calibration.LONG if a.side == "BUY" else self.calibration.SHORT
             if a.event_disposition == "ENTRY" and side.status != "QUALIFIED":
                 raise ValueError("uncalibrated entry")
@@ -1560,10 +2138,8 @@ def verify_display_bytes(
     watchlist: bytes, payload: bytes, watch_receipt: bytes, payload_receipt: bytes
 ) -> DisplayPayload:
     """Verify four retained byte strings. The reader must separately prove age at completed read."""
-    parsed = DisplayPayload.model_validate_json(payload)
-    receipts = [
-        PublicationReceipt.model_validate_json(data) for data in (watch_receipt, payload_receipt)
-    ]
+    parsed = DisplayPayload.model_validate(_read_object(payload))
+    receipts = [_pinned_receipt(_read_object(data)) for data in (watch_receipt, payload_receipt)]
     for receipt, name, content in zip(
         receipts, (WATCH_FILE, PAYLOAD_FILE), (watchlist, payload), strict=True
     ):
@@ -1581,6 +2157,8 @@ def verify_display_bytes(
         "readback_sha256",
         "confirmed_at_utc",
         "confirmed_by",
+        "output_schema_version",
+        "output_schema_sha256",
     }
     if watch.model_dump(exclude=per_file) != sync.model_dump(exclude=per_file):
         raise ValueError("mixed publication receipts")
@@ -1620,6 +2198,8 @@ class Evaluation:
     source: ManifestSource
     calibration: Calibration
     publisher_clock: PublisherClock
+    publisher_clock_bracket: ClockBracket
+    acquisition_evidence: Acquisition | None
     publisher_digest: str
     producer_clock: dict[str, Any] | None
     freshness: dict[str, Any] | None
@@ -1628,12 +2208,13 @@ class Evaluation:
     darkpool_symbols: Sequence[str]
     previews: Sequence[Mapping[str, Any]]
     authorized_entries: frozenset[str]
+    entries_order: tuple[str, ...] = ()
+    darkpool_excluded: int = 0
+    candidate_provider_bound: bool = False
 
     @property
     def instant(self) -> datetime:
-        return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(
-            microseconds=self.publisher_clock.wall_unix_ns // 1000
-        )
+        return _utc_instant(self.publisher_clock.wall_utc)
 
     def publication(self, output: str) -> dict[str, Any]:
         return {
@@ -1656,8 +2237,26 @@ class Evaluation:
         }
 
     def proof(
-        self, output: str, companion: str | None, watchlist: WatchCounts | None
+        self,
+        output: str,
+        companion: str | None,
+        watchlist: WatchCounts | None,
+        *,
+        meta_counts: dict[str, int] | None = None,
+        alert_counts: dict[str, int] | None = None,
+        candidate_source: str | None = None,
     ) -> dict[str, Any]:
+        version, schema = OUTPUT_SCHEMAS[output]
+        meta_counts = self.row_counts() if meta_counts is None else meta_counts
+        rows = (
+            meta_counts["rows"]
+            if output == META_FILE
+            else alert_counts["alerts"]
+            if alert_counts
+            else sum(watchlist.section_line_counts[2:4])
+            if watchlist
+            else 0
+        )
         return {
             "output": output,
             "published_at_utc": self.instant.isoformat(timespec="microseconds"),
@@ -1678,7 +2277,21 @@ class Evaluation:
                 )
                 for side in ("LONG", "SHORT")
             },
-            "counts": self.row_counts(),
+            "output_schema_version": version,
+            "output_schema_sha256": SCHEMA_PINS[schema] if schema else None,
+            "counts": {
+                "rows_total": rows,
+                "eligible_total": meta_counts["eligible"] if output == META_FILE else rows,
+                "eligible_disarmed": 0,
+            },
+            "meta_trend_counts": meta_counts,
+            "alert_counts": alert_counts,
+            "alert_candidate_source": candidate_source,
+            "bar_close_to_publication": "UNAVAILABLE",
+            "publisher_clock_bracket": self.publisher_clock_bracket.model_dump(),
+            "acquisition_evidence": self.acquisition_evidence.model_dump()
+            if self.acquisition_evidence
+            else None,
             "watchlist": watchlist.model_dump() if watchlist else None,
         }
 
@@ -1691,23 +2304,46 @@ def _store_visible(
     *,
     deadline_ns: int | None = None,
     text: bytes | None = None,
+    timeline: _Timeline | None = None,
+    first_digests: Mapping[str, str | None] | None = None,
 ) -> None:
     output = proof["output"]
     content = text if text is not None else _json_bytes(document)
-    _commit_output(db, proof, content, document)
-    _replace_bytes(out / output, content, deadline_ns=deadline_ns)
+    _commit_output(db, proof, content, document, first_digests=first_digests)
+    path = out / output
+    if path.is_symlink():
+        raise ValueError("invalid output path")
+    if (
+        output not in (WATCH_FILE, PAYLOAD_FILE)
+        or not path.exists()
+        or path.read_bytes() != content
+    ):
+        _replace_bytes(path, content, deadline_ns=deadline_ns)
     row = db.execute(
         "SELECT receipt_context FROM tv_publications WHERE output=? AND published_at_utc_text=?",
         [output, proof["published_at_utc"]],
     ).fetchone()
     if row is None:
         raise ValueError("publication commit missing")
-    _confirm(db, out, json.loads(row[0]), mode="SAME_TICK")
+    try:
+        _confirm(db, out, json.loads(row[0]), mode="SAME_TICK", timeline=timeline)
+    except (OSError, duckdb.Error) as exc:
+        raise PublicationFailure("no-same-tick-receipt") from exc
 
 
 def _alert_document(
-    db: duckdb.DuckDBPyConnection, evaluation: Evaluation, meta: Evaluation, companion: str
+    db: duckdb.DuckDBPyConnection,
+    evaluation: Evaluation,
+    meta: Evaluation,
+    companion: str,
+    *,
+    first_digests: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
+    event_ids = [preview["event_id"] for preview in evaluation.previews]
+    if first_digests is None:
+        first_digests = _first_digests(db, event_ids)
+    elif set(first_digests) != set(event_ids) or len(first_digests) != len(event_ids):
+        raise PublicationFailure("evaluation")
     counts = dict(
         suppressed_disarmed=0,
         suppressed_unavailable=0,
@@ -1729,6 +2365,14 @@ def _alert_document(
             or reference is None
             or reference.unavailable_reason
             or row.unavailable_reason
+            or row.timeframes.minute.bar_state != "CLOSED"
+            or reference.timeframes.minute.bar_state != "CLOSED"
+            or row.timeframes.minute.bar_close_utc is None
+            or reference.timeframes.minute.bar_close_utc is None
+            or _utc_instant(row.timeframes.minute.bar_close_utc)
+            != _utc_instant(candidate.bar_close_utc)
+            or _utc_instant(reference.timeframes.minute.bar_close_utc)
+            != _utc_instant(candidate.bar_close_utc)
         ):
             counts["suppressed_unavailable"] += 1
         elif (
@@ -1756,13 +2400,17 @@ def _alert_document(
         ):
             counts["suppressed_unavailable"] += 1
         elif candidate.event_disposition == "ENTRY" and (
-            candidate.event_id not in evaluation.authorized_entries
+            not evaluation.acquisition_evidence
+            or not evaluation.acquisition_evidence.entitled_source_present
+            or not meta.acquisition_evidence
+            or not meta.acquisition_evidence.entitled_source_present
+            or candidate.event_id not in evaluation.authorized_entries
             or candidate.event_id not in meta.authorized_entries
             or getattr(meta.calibration, side).status != "QUALIFIED"
             or getattr(evaluation.calibration, side).status != "QUALIFIED"
         ):
             counts["suppressed_uncalibrated"] += 1
-        elif _payload_conflicts(db, candidate.event_id, _sha(_json_bytes(raw["payload"]))):
+        elif first_digests[candidate.event_id] not in (None, _sha(_json_bytes(raw["payload"]))):
             counts["suppressed_payload_changed"] += 1
         else:
             selected.append(dict(raw))
@@ -1792,43 +2440,99 @@ def _alert_document(
     return doc
 
 
-def _write_tick(
-    db: duckdb.DuckDBPyConnection, out: Path, evaluate: Callable[[], Evaluation]
-) -> tuple[str, str]:
-    """Commit, replace, and confirm the four outputs; a failed stage blocks all following stages."""
-    deadline = time.monotonic_ns() + 2_000_000_000
-    meta = evaluate()
-    pub = meta.publication(META_FILE)
-    stamp = pub["published_at_utc"]
-    rows = [r.model_dump(by_alias=True) for r in meta.rows]
+@dataclass
+class _Attempt:
+    code_digest: str = "-"
+    meta_instant: str = "-"
+
+
+def _meta_document(meta: Evaluation) -> dict[str, Any]:
     doc = {
         "schema_version": "tier0.live-meta-trend.v1",
-        "publication": pub,
+        "publication": meta.publication(META_FILE),
         "source_scan": meta.source.model_dump(),
         "calibration": meta.calibration.model_dump(),
         "safety": {"paper_only": True, "live_execution_enabled": False},
         "counts": meta.row_counts(),
-        "rows": rows,
+        "rows": [r.model_dump(by_alias=True) for r in meta.rows],
     }
     MetaManifest.model_validate(doc)
-    _store_visible(db, out, meta.proof(META_FILE, None, None), doc, deadline_ns=deadline)
+    return doc
+
+
+def _write_tick(
+    db: duckdb.DuckDBPyConnection,
+    out: Path,
+    evaluate: Callable[[], Evaluation],
+    *,
+    attempt: _Attempt | None = None,
+    timeline: _Timeline | None = None,
+    skipped: set[str] | None = None,
+    prepared_event_ids: Sequence[str] = (),
+) -> tuple[str, str]:
+    """Commit, replace, and confirm the four outputs; a failed stage blocks all following stages."""
+    timeline = timeline or _Timeline()
+    skipped = skipped or set()
+
+    def require_output(output: str) -> None:
+        if output in skipped:
+            raise PublicationFailure("no-same-tick-receipt")
+
+    require_output(META_FILE)
+    first_digests = _first_digests(db, prepared_event_ids)
+    deadline = time.monotonic_ns() + 2_000_000_000
+    meta = evaluate()
+    timeline.mark(meta.instant)
+    pub = meta.publication(META_FILE)
+    stamp = pub["published_at_utc"]
+    if attempt is not None:
+        attempt.meta_instant = stamp
+    rows = [r.model_dump(by_alias=True) for r in meta.rows]
+    doc = _meta_document(meta)
+    _store_visible(
+        db, out, meta.proof(META_FILE, None, None), doc, deadline_ns=deadline, timeline=timeline
+    )
 
     deadline = time.monotonic_ns() + 2_000_000_000
+    require_output(ALERT_FILE)
     alerts = evaluate()
+    timeline.mark(alerts.instant)
     if (meta.publisher_digest, meta.source.model_dump(include=set(ReceiptSource.model_fields))) != (
         alerts.publisher_digest,
         alerts.source.model_dump(include=set(ReceiptSource.model_fields)),
     ):
         raise ValueError("source generation changed during tick")
-    alert_doc = _alert_document(db, alerts, meta, stamp)
-    _store_visible(db, out, alerts.proof(ALERT_FILE, stamp, None), alert_doc, deadline_ns=deadline)
+    alert_doc = _alert_document(db, alerts, meta, stamp, first_digests=first_digests)
+    _store_visible(
+        db,
+        out,
+        alerts.proof(
+            ALERT_FILE,
+            stamp,
+            None,
+            meta_counts=meta.row_counts(),
+            alert_counts={k: v for k, v in alert_doc["counts"].items() if k != "by_alert_type"},
+            candidate_source="BOUND"
+            if alerts.candidate_provider_bound or alerts.previews
+            else "NOT_BOUND",
+        ),
+        alert_doc,
+        first_digests=first_digests,
+        deadline_ns=deadline,
+        timeline=timeline,
+    )
 
+    order = {symbol: index for index, symbol in enumerate(meta.entries_order)}
     projected = build_sections(
-        rows,
+        sorted(rows, key=lambda row: order.get(row["symbol"], len(order))),
         meta.darkpool_symbols,
         disarmed=meta.disarmed,
         source_available=meta.source.unavailable_reason is None,
     )
+    if meta.darkpool_excluded and meta.source.unavailable_reason is None:
+        projected = replace(
+            projected, disarmed_excluded=projected.disarmed_excluded + meta.darkpool_excluded
+        )
     display = build_display_payload(
         projected,
         DisplayPublication(
@@ -1844,14 +2548,19 @@ def _write_tick(
         section_line_counts=[len(row.members) for row in display.sections],
         **display.counts.model_dump(exclude={"members_total", "projected_total"}),
     )
+    require_output(WATCH_FILE)
     _store_visible(
         db,
         out,
         meta.proof(WATCH_FILE, stamp, sizes),
-        {"schema_version": "tier0.tv-watchlist-sync-payload.v2"},
+        {"schema_version": "tier0.six-section-watchlist-text.v1"},
         text=render_watchlist(projected),
+        timeline=timeline,
     )
-    _store_visible(db, out, meta.proof(PAYLOAD_FILE, stamp, sizes), display.model_dump())
+    require_output(PAYLOAD_FILE)
+    _store_visible(
+        db, out, meta.proof(PAYLOAD_FILE, stamp, sizes), display.model_dump(), timeline=timeline
+    )
     verify_display_bytes(
         (out / WATCH_FILE).read_bytes(),
         (out / PAYLOAD_FILE).read_bytes(),
@@ -1860,9 +2569,7 @@ def _write_tick(
     )
     return (
         stamp,
-        "unavailable"
-        if meta.source.unavailable_reason or alerts.source.unavailable_reason
-        else "pass",
+        "unavailable" if meta.source.unavailable_reason else "pass",
     )
 
 
@@ -1876,13 +2583,343 @@ def publish_generation(
     calibration: Path | None,
     calibration_sha256: str | None,
     prepare: Callable[[Generation, Path], tuple[str, Callable[[], Evaluation]]],
+    attempt: _Attempt | None = None,
+    prepared_event_ids: Sequence[str] = (),
 ) -> tuple[str, str, str]:
     """Run the complete publication under one durable-state writer lock."""
     verify_schema_pins(Path(__file__).parent)
+    if prepare is _prepare_publication:
+        _verified_release(_gate_functions(), release)
+    timeline = _Timeline()
     with publisher_ledger(out, state) as db:
-        _reconcile(db, out)
+        skipped = _reconcile(db, out, timeline=timeline)
         generation = Generation.read(movers, ranking, calibration, calibration_sha256)
-        digest, evaluate = prepare(generation, release)
-        stamp, verdict = _write_tick(db, out, evaluate)
-        _export_snapshot(db, state)
+        try:
+            digest, evaluate = prepare(generation, release)
+        except (PublicationFailure, RuntimeError):
+            raise
+        except (ValueError, OSError) as exc:
+            raise PublicationFailure("preparation") from exc
+        if attempt is not None:
+            attempt.code_digest = digest
+        stamp, verdict = _write_tick(
+            db,
+            out,
+            evaluate,
+            attempt=attempt,
+            timeline=timeline,
+            skipped=skipped,
+            prepared_event_ids=prepared_event_ids,
+        )
+        try:
+            _export_snapshot(db, state, timeline=timeline)
+        except PublicationFailure:
+            raise
+        except (OSError, ValueError, duckdb.Error) as exc:
+            raise PublicationFailure("export") from exc
     return digest, stamp, verdict
+
+
+def _gate_functions():
+    from tier0_sota.live import ranking_contract
+
+    return ranking_contract
+
+
+def _capture_publication_clock(gates) -> tuple[ClockBracket, dict[str, Any]]:
+    suspend_clock = getattr(time, "CLOCK_BOOTTIME", None)
+    before = time.clock_gettime_ns(suspend_clock) if suspend_clock is not None else None
+    observed = gates.capture_observer_clock_evidence(observer_id="tv-publisher")
+    after = time.clock_gettime_ns(suspend_clock) if suspend_clock is not None else None
+    return ClockBracket(boottime_before_ns=before, boottime_after_ns=after), observed
+
+
+def _source_projection(
+    gen: Generation,
+    gate: Mapping[str, Any],
+    observer: Mapping[str, Any],
+    *,
+    gates,
+    direct_reason: str | None,
+) -> ManifestSource:
+    ranking = gen.embedded or {}
+    pair = gate["scan_pair_result"]
+    reason = direct_reason or gate["source_unavailable_reason"]
+    release_reason = None
+    if reason == "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH":
+        release_reason, reason = reason, None
+    if gate["freshness_result"] is not None and not reason:
+        freshness = qualified_freshness(gate["freshness_result"], ceiling_us=180_000_000)
+        if freshness != "AVAILABLE":
+            reason = freshness
+    if (
+        gate["ranking_status"] == "CURRENT"
+        and gate["acquisition_evidence"]["entitled_source_present"] is not True
+    ):
+        raise PublicationFailure("evaluation")
+    session = ranking.get("active_session")
+    if session not in ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"):
+        session = None
+        reason = reason or "UNAVAILABLE_INVALID"
+    raw_stamp = pair["generated_at_utc"]
+    age = None
+    if raw_stamp is not None:
+        try:
+            delta = _utc_instant(observer["wall_utc"]) - _utc_instant(raw_stamp)
+        except ValueError:
+            raw_stamp = None
+            reason = reason or "UNAVAILABLE_INVALID"
+        else:
+            if raw_stamp.endswith("Z"):
+                raw_stamp = raw_stamp[:-1] + "+00:00"
+            if delta >= timedelta():
+                age = delta.total_seconds()
+    if (not reason and (age is None or age >= 180)) or (
+        reason == "UNAVAILABLE_STALE" and (age is None or age < 180)
+    ):
+        # A signed verdict outside the representable wire contract cannot be receipted.
+        raise PublicationFailure("evaluation")
+    separate_matches = not direct_reason and gen.standalone is not None
+    movers_schema = gen.movers.document.get("schema_version")
+    ranking_schema = ranking.get("schema_version")
+    return ManifestSource.model_validate(
+        {
+            "scan_generated_at_utc": raw_stamp,
+            "scan_code_digest": pair["scan_code_digest"],
+            "risk_kernel_sha256": gates.RISK_KERNEL_SHA256
+            if ranking.get("risk_kernel_sha256") == gates.RISK_KERNEL_SHA256
+            else None,
+            "movers_schema_version": movers_schema
+            if movers_schema == gates.WHOLE_MARKET_MOVERS_SCHEMA
+            else None,
+            "ranking_schema_version": ranking_schema
+            if ranking_schema == gates.GRAND_MARKET_RANKING_SCHEMA
+            else None,
+            "ranking_status": reason or "CURRENT",
+            "unavailable_reason": reason or release_reason,
+            "source_age_secs": age,
+            "max_source_age_secs": 180,
+            "active_session": session,
+            "source_file_sha256": gen.movers.sha256,
+            "ranking_source": "STANDALONE"
+            if separate_matches
+            else "EMBEDDED"
+            if not direct_reason
+            else None,
+            "ranking_file_sha256": gen.standalone.sha256
+            if gen.standalone and separate_matches
+            else None,
+        }
+    )
+
+
+def _scan_rows(document: Mapping[str, Any], keys: Sequence[str]) -> list[Mapping[str, Any]]:
+    return [
+        row
+        for key in keys
+        if isinstance(pool := document.get(key), list)
+        for row in pool
+        if isinstance(row, Mapping)
+    ]
+
+
+def _index_scan_rows(rows: Sequence[Mapping[str, Any]], gates) -> dict[str, Mapping[str, Any]]:
+    indexed: dict[str, Mapping[str, Any]] = {}
+    for raw in rows:
+        identity = gates.resolve_canonical_symbol_identity(raw)
+        if identity.canonical_symbol is not None and not identity.malformed_reason:
+            indexed.setdefault(identity.canonical_symbol, raw)
+    return indexed
+
+
+def _meta_row(
+    result: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    reason: str | None,
+) -> MetaRow:
+    symbol = result["symbol"]
+    tv_symbol = None
+    if candidate:
+        display = _format_tv_row_symbol({**candidate, "symbol": symbol}, exchange_map={})
+        if TV_SYMBOL.fullmatch(display) and display.rsplit(":", 1)[-1] == symbol:
+            tv_symbol = display
+    timeframes, trend = project_inventory(result["mtf_inventory"])
+    rank = candidate.get("grand_rank")
+    if reason and result["eligible"] is True:
+        raise ValueError("eligible gate row on unavailable source")
+    return MetaRow.model_validate(
+        dict(
+            symbol=symbol,
+            tv_symbol=tv_symbol,
+            grand_rank=rank if type(rank) is int and rank > 0 else None,
+            eligible=result["eligible"],
+            disarmed=result["disarmed"],
+            disarm_reasons=result["disarm_reasons"],
+            unavailable_reason=reason,
+            source_extreme_mover_eligible=result["extreme_mover_eligible"],
+            timeframes=timeframes,
+            meta_trend=trend,
+        )
+    )
+
+
+class PublicationFailure(ValueError):
+    """A content-free exit cause safe for the scheduler."""
+
+
+class ReadbackMismatch(ValueError):
+    """The bytes read back do not match the committed digest."""
+
+
+def _verified_release(gates, release: Path) -> str:
+    digest, reason = gates.verify_release_code_digest(release_dir=release)
+    running, running_reason = gates.verify_release_code_digest()
+    if reason or running_reason or not digest or digest != running:
+        raise PublicationFailure("release-unverified")
+    return digest
+
+
+def _prepare_publication(gen: Generation, release: Path) -> tuple[str, Callable[[], Evaluation]]:
+    gates = _gate_functions()
+    digest = _verified_release(gates, release)
+    return digest, _generation_evaluator(gen, digest, release, gates=gates)
+
+
+def _generation_evaluator(
+    gen: Generation, digest: str, release: Path, *, gates
+) -> Callable[[], Evaluation]:
+    ranking = gen.embedded or {}
+    ranked = _scan_rows(ranking, GRAND_RANKING_ROW_COLLECTION_KEYS)
+    tracks = ranking.get("tracks")
+    if isinstance(tracks, Mapping):
+        ranked += _scan_rows(tracks, tuple(tracks))
+    movers = _scan_rows(gen.movers.document, ("entries",))
+    candidates = _index_scan_rows(ranked, gates)
+    mover_index = _index_scan_rows(movers, gates)
+    dark_exclusions: set[str] = set()
+    dark = darkpool_members(
+        movers, resolve_identity=gates.resolve_canonical_symbol_identity, excluded=dark_exclusions
+    )
+    producer = ranking.get("scan_clock_evidence")
+    if isinstance(producer, dict) and producer.keys() - ProducerClock.model_fields.keys():
+        raise PublicationFailure("evaluation")
+    producer_clock = (
+        producer
+        if isinstance(producer, dict) and producer.keys() == ProducerClock.model_fields.keys()
+        else None
+    )
+    direct_reason = gen.movers.reason or ("UNAVAILABLE_MISSING" if gen.embedded is None else None)
+    if not direct_reason and gen.standalone is not None:
+        direct_reason = gen.standalone.reason
+
+    def evaluate() -> Evaluation:
+        bracket, observed = _capture_publication_clock(gates)
+        args = gen.gate_arguments(observed_clock=observed, release=release)
+        if direct_reason:
+            gate: dict[str, Any] = dict(
+                rows=[],
+                disarmed_symbols_union=frozenset(),
+                acquisition_evidence=None,
+                freshness_result=None,
+                ranking_status=direct_reason,
+                source_unavailable_reason=direct_reason,
+                scan_pair_result=dict(scan_code_digest=None, generated_at_utc=None),
+                calibration=gates.evaluate_calibration_pin(
+                    args["calibration_pin"],
+                    raw_bytes=args["calibration_raw_bytes"],
+                    expected_sha256=args["calibration_expected_sha256"],
+                    as_of_utc=observed["wall_utc"],
+                ),
+            )
+        else:
+            gate = gates.evaluate_shared_ranking_gate(**args)
+            if gate["publisher_code_digest"] != digest:
+                raise PublicationFailure("release-unverified")
+        source = _source_projection(gen, gate, observed, gates=gates, direct_reason=direct_reason)
+        rows = [
+            _meta_row(
+                result,
+                candidates.get(result["symbol"], {}),
+                source.unavailable_reason,
+            )
+            for result in gate["rows"]
+            if result["symbol"] in mover_index and WIRE_SYMBOL.fullmatch(result["symbol"])
+        ]
+        evidence = gate["acquisition_evidence"]
+        acquisition = (
+            None
+            if evidence is None
+            else Acquisition(
+                entitled_source_present=evidence["entitled_source_present"],
+                market_data_feed=evidence["market_data_feed"],
+                feed_sources_count=len(evidence["feed_sources"])
+                if isinstance(evidence["feed_sources"], list)
+                else None,
+                universe_scanned=evidence["universe_scanned"],
+            )
+        )
+        return Evaluation(
+            source=source,
+            calibration=Calibration.model_validate(gate["calibration"]["sides"]),
+            publisher_clock=PublisherClock.model_validate(observed),
+            publisher_clock_bracket=bracket,
+            acquisition_evidence=acquisition,
+            publisher_digest=digest,
+            producer_clock=producer_clock if not direct_reason else None,
+            freshness=gate["freshness_result"],
+            rows=rows,
+            disarmed=gate["disarmed_symbols_union"],
+            darkpool_symbols=dark,
+            previews=(),
+            authorized_entries=frozenset(),
+            entries_order=tuple(mover_index),
+            darkpool_excluded=len(dark_exclusions - set(dark)),
+        )
+
+    return evaluate
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    command = parser.add_subparsers(dest="command", required=True).add_parser("publish")
+    for name in ("movers", "out-dir", "state-dir", "release-dir"):
+        command.add_argument("--" + name, type=Path, required=True)
+    command.add_argument("--ranking", type=Path)
+    command.add_argument("--calibration-pin", type=Path)
+    command.add_argument("--calibration-sha256")
+    args = parser.parse_args(argv)
+    attempt = _Attempt()
+    try:
+        digest, stamp, verdict = publish_generation(
+            movers=args.movers,
+            ranking=args.ranking,
+            out=args.out_dir,
+            state=args.state_dir,
+            release=args.release_dir,
+            calibration=args.calibration_pin,
+            calibration_sha256=args.calibration_sha256,
+            prepare=_prepare_publication,
+            attempt=attempt,
+        )
+    except PublicationFailure as exc:
+        print(attempt.code_digest, attempt.meta_instant, "failed", str(exc))
+        return 1
+    except TimeoutError:
+        print(attempt.code_digest, attempt.meta_instant, "failed", "no-same-tick-receipt")
+        return 1
+    except BlockingIOError:
+        print(attempt.code_digest, attempt.meta_instant, "failed", "lock-busy")
+        return 1
+    except ReadbackMismatch:
+        print(attempt.code_digest, attempt.meta_instant, "mismatch")
+        return 1
+    except Exception:
+        # Raw diagnostics can include private input.
+        print(attempt.code_digest, attempt.meta_instant, "failed", "evaluation")
+        return 1
+    print(digest, stamp, verdict)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

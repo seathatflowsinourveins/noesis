@@ -285,9 +285,16 @@
       }
     },
     {
+      "$comment": "Every row repeats the source's reason.",
       "if": {
+        "required": [
+          "source_scan"
+        ],
         "properties": {
           "source_scan": {
+            "required": [
+              "unavailable_reason"
+            ],
             "properties": {
               "unavailable_reason": {
                 "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
@@ -446,7 +453,7 @@
           ]
         },
         "ranking_status": {
-          "$comment": "The status of the scan pair as the publisher evaluated it at the publication instant: the canonical gate's result with the 180-second ceiling, or UNAVAILABLE_INVALID from the publisher's guard against a scan instant later than the publication instant.",
+          "$comment": "The status of the scan pair as the publisher evaluated it at the publication instant: the canonical gate's result with the 180-second ceiling, or UNAVAILABLE_INVALID from the publisher's guard against a scan instant later than the publication instant. r1 (decision 6): UNAVAILABLE_CLOCK_UNVERIFIED when a clock bound is absent, invalid, expired or inapplicable, or when the allowed age interval crosses an edge of the window.",
           "enum": [
             "CURRENT",
             "UNAVAILABLE_MISSING",
@@ -504,7 +511,7 @@
           ]
         },
         "ranking_source": {
-          "$comment": "The embedded ranking is the reference. STANDALONE records an additional file whose complete contents match it.",
+          "$comment": "r1 (MASTER msg_ea54cc4da237): the generation embedded in the movers document is the reference. EMBEDDED: only that generation was read. STANDALONE: the separate ranking file was also read; ranking_file_sha256 is the digest of its bytes, whether or not it equalled the embedded generation. Null: no movers document was read.",
           "enum": [
             "STANDALONE",
             "EMBEDDED",
@@ -519,8 +526,7 @@
             {
               "type": "null"
             }
-          ],
-          "$comment": "SHA-256 of the separately read and matched ranking bytes, otherwise null."
+          ]
         }
       },
       "allOf": [
@@ -772,7 +778,11 @@
           }
         },
         {
+          "$comment": "r1 (decision 6): an unverified clock is its own status and pairs only with its own reason.",
           "if": {
+            "required": [
+              "ranking_status"
+            ],
             "properties": {
               "ranking_status": {
                 "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
@@ -782,22 +792,6 @@
           "then": {
             "properties": {
               "unavailable_reason": {
-                "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "unavailable_reason": {
-                "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "ranking_status": {
                 "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
               }
             }
@@ -1117,7 +1111,7 @@
           }
         },
         {
-          "$comment": "The daily vote stands on the 1m close. Without a 1m vote there is no daily vote, and the daily reason says so whatever else is also true.",
+          "$comment": "The daily vote stands on the 1m close. Without a 1m vote there is no daily vote, and the daily reason says so whatever else is also true. r1: a daily slot the producer did not account for says that instead.",
           "if": {
             "required": [
               "timeframes"
@@ -1152,7 +1146,10 @@
                         "const": null
                       },
                       "unavailable_reason": {
-                        "const": "DEPENDS_ON_1M_UNAVAILABLE"
+                        "enum": [
+                          "DEPENDS_ON_1M_UNAVAILABLE",
+                          "SOURCE_SLOT_NOT_ACCOUNTED"
+                        ]
                       }
                     }
                   }
@@ -1199,6 +1196,238 @@
                         }
                       }
                     }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "$comment": "r1 (111/e7250): an incomplete inventory names at least one timeframe that was not accounted for.",
+          "if": {
+            "required": [
+              "meta_trend"
+            ],
+            "properties": {
+              "meta_trend": {
+                "required": [
+                  "inventory_complete"
+                ],
+                "properties": {
+                  "inventory_complete": {
+                    "const": false
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "timeframes"
+            ],
+            "properties": {
+              "timeframes": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "1m"
+                    ],
+                    "properties": {
+                      "1m": {
+                        "required": [
+                          "unavailable_reason"
+                        ],
+                        "properties": {
+                          "unavailable_reason": {
+                            "const": "SOURCE_SLOT_NOT_ACCOUNTED"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "5m"
+                    ],
+                    "properties": {
+                      "5m": {
+                        "required": [
+                          "unavailable_reason"
+                        ],
+                        "properties": {
+                          "unavailable_reason": {
+                            "const": "SOURCE_SLOT_NOT_ACCOUNTED"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "15m"
+                    ],
+                    "properties": {
+                      "15m": {
+                        "required": [
+                          "unavailable_reason"
+                        ],
+                        "properties": {
+                          "unavailable_reason": {
+                            "const": "SOURCE_SLOT_NOT_ACCOUNTED"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "1h"
+                    ],
+                    "properties": {
+                      "1h": {
+                        "required": [
+                          "unavailable_reason"
+                        ],
+                        "properties": {
+                          "unavailable_reason": {
+                            "const": "SOURCE_SLOT_NOT_ACCOUNTED"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "1D"
+                    ],
+                    "properties": {
+                      "1D": {
+                        "required": [
+                          "unavailable_reason"
+                        ],
+                        "properties": {
+                          "unavailable_reason": {
+                            "const": "SOURCE_SLOT_NOT_ACCOUNTED"
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "$comment": "r1 (111/e7250): a timeframe that was not accounted for makes the inventory explicitly incomplete.",
+          "if": {
+            "required": [
+              "timeframes"
+            ],
+            "properties": {
+              "timeframes": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "1m"
+                    ],
+                    "properties": {
+                      "1m": {
+                        "required": [
+                          "unavailable_reason"
+                        ],
+                        "properties": {
+                          "unavailable_reason": {
+                            "const": "SOURCE_SLOT_NOT_ACCOUNTED"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "5m"
+                    ],
+                    "properties": {
+                      "5m": {
+                        "required": [
+                          "unavailable_reason"
+                        ],
+                        "properties": {
+                          "unavailable_reason": {
+                            "const": "SOURCE_SLOT_NOT_ACCOUNTED"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "15m"
+                    ],
+                    "properties": {
+                      "15m": {
+                        "required": [
+                          "unavailable_reason"
+                        ],
+                        "properties": {
+                          "unavailable_reason": {
+                            "const": "SOURCE_SLOT_NOT_ACCOUNTED"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "1h"
+                    ],
+                    "properties": {
+                      "1h": {
+                        "required": [
+                          "unavailable_reason"
+                        ],
+                        "properties": {
+                          "unavailable_reason": {
+                            "const": "SOURCE_SLOT_NOT_ACCOUNTED"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "1D"
+                    ],
+                    "properties": {
+                      "1D": {
+                        "required": [
+                          "unavailable_reason"
+                        ],
+                        "properties": {
+                          "unavailable_reason": {
+                            "const": "SOURCE_SLOT_NOT_ACCOUNTED"
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "meta_trend"
+            ],
+            "properties": {
+              "meta_trend": {
+                "required": [
+                  "inventory_complete"
+                ],
+                "properties": {
+                  "inventory_complete": {
+                    "const": false
                   }
                 }
               }
@@ -1286,7 +1515,8 @@
             "SOURCE_BAR_FORMING",
             "SOURCE_BAR_CLOSE_INVALID",
             "SOURCE_VOTE_MISSING",
-            "SOURCE_BAR_FINALITY_NOT_ATTESTED"
+            "SOURCE_BAR_FINALITY_NOT_ATTESTED",
+            "SOURCE_SLOT_NOT_ACCOUNTED"
           ]
         },
         "source_bar_close_utc": {
@@ -1429,7 +1659,8 @@
                 "enum": [
                   "SOURCE_BAR_CLOSE_NOT_PUBLISHED",
                   "SOURCE_BAR_CLOSE_INVALID",
-                  "SOURCE_BAR_FINALITY_NOT_ATTESTED"
+                  "SOURCE_BAR_FINALITY_NOT_ATTESTED",
+                  "SOURCE_SLOT_NOT_ACCOUNTED"
                 ]
               }
             }
@@ -1524,6 +1755,29 @@
               }
             }
           }
+        },
+        {
+          "$comment": "r1 (111/e7250): a timeframe the producer did not account for. It has no state, no vote and no observation of any kind. The reason exists on the wire only.",
+          "if": {
+            "required": [
+              "unavailable_reason"
+            ],
+            "properties": {
+              "unavailable_reason": {
+                "const": "SOURCE_SLOT_NOT_ACCOUNTED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "bar_state": {
+                "const": "UNAVAILABLE"
+              },
+              "source_vote": {
+                "const": null
+              }
+            }
+          }
         }
       ]
     },
@@ -1612,7 +1866,8 @@
             "SOURCE_PRIOR_CLOSE_FALLBACK_USED",
             "SOURCE_BAR_CLOSE_INVALID",
             "SOURCE_VOTE_MISSING",
-            "DEPENDS_ON_1M_UNAVAILABLE"
+            "DEPENDS_ON_1M_UNAVAILABLE",
+            "SOURCE_SLOT_NOT_ACCOUNTED"
           ]
         }
       },
@@ -1733,7 +1988,8 @@
                 "enum": [
                   "SOURCE_PRIOR_SESSION_NOT_PUBLISHED",
                   "SOURCE_BAR_CLOSE_INVALID",
-                  "DEPENDS_ON_1M_UNAVAILABLE"
+                  "DEPENDS_ON_1M_UNAVAILABLE",
+                  "SOURCE_SLOT_NOT_ACCOUNTED"
                 ]
               }
             }
@@ -1762,6 +2018,32 @@
                   "SOURCE_PRIOR_CLOSE_FALLBACK_USED",
                   "DEPENDS_ON_1M_UNAVAILABLE"
                 ]
+              }
+            }
+          }
+        },
+        {
+          "$comment": "r1 (111/e7250): a daily slot the producer did not account for.",
+          "if": {
+            "required": [
+              "unavailable_reason"
+            ],
+            "properties": {
+              "unavailable_reason": {
+                "const": "SOURCE_SLOT_NOT_ACCOUNTED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "prior_bar_state": {
+                "const": "UNAVAILABLE"
+              },
+              "current_bar_state": {
+                "const": "UNAVAILABLE"
+              },
+              "source_vote": {
+                "const": null
               }
             }
           }
@@ -1804,12 +2086,17 @@
           ]
         },
         "substantiated_count": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "minimum": 0,
-          "maximum": 5
+          "$comment": "r1 (111/e7250): null only for an explicitly incomplete inventory.",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 5
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "aligned_intervals_count": {
           "anyOf": [
@@ -1833,8 +2120,8 @@
           ]
         },
         "inventory_complete": {
-          "type": "boolean",
-          "$comment": "Missing only on the frozen complete-inventory fixtures. A publisher always projects the producer's explicit inventory result."
+          "$comment": "r1 (111/e7250): false when the producer did not account for all five timeframe slots. Optional in the schema so that frozen documents stay valid: a document without it states a complete inventory. The publisher always writes it.",
+          "type": "boolean"
         }
       },
       "allOf": [
@@ -1962,6 +2249,7 @@
           }
         },
         {
+          "$comment": "r1 (111/e7250): the count is unknown exactly when the inventory is explicitly incomplete. A complete inventory with no vote has the count 0, never null.",
           "if": {
             "required": [
               "inventory_complete"
@@ -2056,18 +2344,28 @@
           ]
         },
         "qualified_count": {
-          "type": [
-            "integer",
-            "null"
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
           ],
-          "minimum": 0
+          "$comment": "r1 (decision 9): copied from the producer's shared calibration result. Optional in the schema so that frozen documents stay valid; the publisher always writes it."
         },
         "cohort_count": {
-          "type": [
-            "integer",
-            "null"
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
           ],
-          "minimum": 0
+          "$comment": "r1 (decision 9): as qualified_count."
         }
       },
       "allOf": [
@@ -2198,5 +2496,6 @@
         }
       }
     }
-  }
+  },
+  "$comment": "Release candidate r1 of 2026-12-04, re-pinned before release under MASTER's decision 2. Every change from the frozen erratum 01 schema is additive: a document that was valid stays valid, and a document that was invalid stays invalid."
 }

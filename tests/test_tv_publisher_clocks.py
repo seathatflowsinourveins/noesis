@@ -52,3 +52,17 @@ def test_completed_read_boundary(low, high, verdict):
         "ceiling_us": 60000000,
     }
     assert p.qualified_freshness(result, ceiling_us=60000000) == verdict
+
+
+def test_native_capture_uses_one_wall_sample_inside_boot_clock_bracket():
+    import time
+
+    from tier0_sota.live import ranking_contract as rc
+
+    bracket, observed = p._capture_publication_clock(rc)
+    retained = p.PublisherClock.model_validate(observed)
+    assert retained.model_dump() == observed
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        assert bracket.boottime_before_ns <= observed["boottime_ns"] <= bracket.boottime_after_ns
+    else:
+        assert bracket.boottime_before_ns is bracket.boottime_after_ns is None

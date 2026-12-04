@@ -1,0 +1,114 @@
+"""Original offline controls for the governed publisher schemas and application rules."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from tier0_sota.tv import publisher as p
+
+
+def _shapes(root):
+    shapes = {}
+
+    def visit(node, path):
+        if not isinstance(node, dict):
+            return
+        if "$ref" in node:
+            visit(root["$defs"][node["$ref"].split("/")[-1]], path)
+            return
+        alternatives = node.get("anyOf", node.get("oneOf", ()))
+        for child in alternatives:
+            visit(child, path)
+        declared = node.get("type", [])
+        types = {declared} if isinstance(declared, str) else set(declared)
+        if not types:
+            json_types = {
+                str: "string",
+                int: "integer",
+                bool: "boolean",
+                float: "number",
+                type(None): "null",
+            }
+            for value in [node["const"]] if "const" in node else node.get("enum", []):
+                types.add(json_types[type(value)])
+        if types:
+            shapes.setdefault(path, set()).update(types)
+        # The envelope delegates this subtree to the legacy frozen wire and its own validator.
+        if path.endswith(".alerts[].payload"):
+            return
+        for name, child in node.get("properties", {}).items():
+            visit(child, f"{path}.{name}")
+        if "items" in node:
+            visit(node["items"], path + "[]")
+        if "prefixItems" in node:
+            for child in node["prefixItems"]:
+                visit(child, path + "[]")
+
+    visit(root, "$")
+    return shapes
+
+
+@pytest.mark.parametrize(
+    ("filename", "model"),
+    [
+        ("live_meta_trend_manifest.v1.schema.json", p.MetaManifest),
+        ("tv_alert_publication.v1.schema.json", p.AlertManifest),
+        ("tv_watchlist_sync_payload.v2.schema.json", p.DisplayPayload),
+        ("tv_publication_receipt.v1.schema.json", p.PublicationReceipt),
+    ],
+)
+def test_governed_field_names_types_and_nullability(filename, model):
+    expected = _shapes(json.loads(Path(p.__file__).with_name(filename).read_bytes()))
+    actual = _shapes(model.model_json_schema())
+    assert actual == expected
+
+
+@pytest.mark.parametrize(
+    "mark",
+    [
+        {"disarmed": True},
+        {"opportunity_track": " disarmed "},
+        {"status": "DISARMED"},
+        {"confidence_tier": "DISARMED_FALSE_ALARM"},
+        {"decisive_setup_mode": "DISARMED_FALSE_ALARM"},
+        {"disarm_reasons": ["synthetic"]},
+    ],
+)
+def test_section_four_rejects_legacy_disarm_marks_and_counts_exclusion(mark):
+    from tier0_sota.live import ranking_contract as rc
+
+    rows = [
+        {"symbol": "FXXA", "exchange": "NYSE", "rvol": 2, **mark},
+        {
+            "symbol": "FXXB",
+            "exchange": "NYSE",
+            "rvol": 2,
+            "spread_bps": 100,
+            "last_price": 0.1,
+            "expected_edge": -1,
+        },
+    ]
+    excluded = set()
+    assert p.darkpool_members(
+        rows, resolve_identity=rc.resolve_canonical_symbol_identity, excluded=excluded
+    ) == ["NYSE:FXXB"]
+    assert excluded == {"NYSE:FXXA"}
+
+
+def test_stale_schema_pin_fails_publication_receipt():
+    from test_tv_publisher_previews import _fixture
+
+    frame = _fixture()
+    receipt = frame.proof(p.META_FILE, None, None)
+    receipt.update(
+        schema_version="tier0.tv-publication-receipt.v1",
+        document_sha256="a" * 64,
+        readback_sha256="a" * 64,
+        confirmed_at_utc=frame.publisher_clock.wall_utc,
+        confirmed_by="SAME_TICK",
+        byte_length=1,
+        output_schema_sha256="f" * 64,
+    )
+    with pytest.raises(ValueError, match="schema pin mismatch"):
+        p._pinned_receipt(receipt)
