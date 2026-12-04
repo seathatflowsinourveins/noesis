@@ -1540,7 +1540,11 @@ def _ranking_row_bar_slots(ranking_row: Any) -> dict[str, Mapping[str, Any]]:
             slots[interval] = record
             continue
         stamp = decided.get(interval)
-        if interval in unaccounted or not _slot_is_accounted_for(stamp, interval):
+        if (
+            interval in unaccounted
+            or not isinstance(stamp, Mapping)
+            or not _slot_is_accounted_for(stamp, interval)
+        ):
             continue
         if interval == DAILY_TIMEFRAME_SLOT:
             slots[interval] = _unpublished_slot(interval, one_minute_forwarded=one_minute_forwarded)
