@@ -2059,9 +2059,18 @@ def evaluate_shared_ranking_gate(
 
     A row is ``eligible`` only when it has one canonical symbol, is outside the complete
     disarm union, the source is available, no occurrence forces it ineligible and its raw
-    ``extreme_mover_eligible`` is literally True. Calibration and bar finality never change
-    eligibility; they decide ``entry_authorized_by_side`` only, which also needs five
-    substantiated agreeing votes on that side and a ``QUALIFIED`` side.
+    ``extreme_mover_eligible`` is literally True. Calibration, bar finality and the
+    acquisition evidence never change eligibility; they decide ``entry_authorized_by_side``
+    only.
+
+    ``entry_authorized_by_side`` is the mega-trend unanimity entry and nothing else. A side is
+    authorised only when the row is eligible (so not disarmed), all five timeframe slots
+    carry closed, substantiated votes that agree on that side, the calibration pin marks the
+    side ``QUALIFIED`` and the scan's acquisition evidence names an entitled source
+    (``acquisition_evidence["entitled_source_present"]``); a missing movers document or an
+    unentitled feed authorises no entry. Four agreeing votes of five authorise nothing. An
+    extreme-mover entry type that is authorised separately follows the common predicates of
+    Decision 22 and its own verified trigger; this field does not speak for it.
     """
     if expected_code_digest is None:
         publisher_digest, publisher_reason = verify_release_code_digest(release_dir=release_dir)
@@ -2186,6 +2195,9 @@ def evaluate_shared_ranking_gate(
         resolve_canonical_symbol_identity(row).canonical_symbol: row
         for row in (entries_raw if isinstance(entries_raw, list) else [])
     }
+    # An entry is never authorised on a scan whose market data is not shown to be entitled.
+    acquisition = _acquisition_evidence(movers)
+    entitled_acquisition = acquisition["entitled_source_present"] is True
     rows_out: list[dict[str, Any]] = []
     for sym in sorted(symbols):
         occs = occurrences.get(sym, [])
@@ -2209,6 +2221,7 @@ def evaluate_shared_ranking_gate(
         authorized = {
             side: bool(
                 eligible
+                and entitled_acquisition
                 and inventory["can_emit_unanimity_entry"]
                 and inventory["direction"] == _SIDE_DIRECTION[side]
                 and calibration["sides"][side]["status"] == CALIBRATION_QUALIFIED
@@ -2237,7 +2250,7 @@ def evaluate_shared_ranking_gate(
         "scan_pair_result": scan_pair,
         "freshness_result": freshness,
         "publisher_code_digest": publisher_digest,
-        "acquisition_evidence": _acquisition_evidence(movers),
+        "acquisition_evidence": acquisition,
         "calibration": calibration,
         "disarmed_symbols_union": frozenset(union),
         "disarmed_symbols": sorted(union),

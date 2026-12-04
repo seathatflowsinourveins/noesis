@@ -2867,6 +2867,77 @@ def test_an_entry_needs_five_agreeing_closed_votes_and_a_qualified_side(tmp_path
     assert later["entry_authorized_by_side"] == none
 
 
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        lambda m: m.update(feed_sources=[]),
+        lambda m: m.pop("feed_sources"),
+        lambda m: m.update(feed_sources="alpaca_sip"),
+        lambda m: m.update(feed_sources=["alpaca_sip", "tv_watchlist"]),
+        lambda m: m.update(feed_sources=["alpaca_sip", "tradingview_watchlist"]),
+        lambda m: m.update(feed_sources=["yahoo_chart"]),
+        lambda m: m.update(market_data_feed=None),
+        lambda m: m.pop("market_data_feed"),
+        lambda m: m.update(market_data_feed=""),
+        lambda m: m.update(market_data_feed="tradingview"),
+        lambda m: m.update(market_data_feed="unknown_feed"),
+    ],
+)
+def test_an_entry_needs_an_entitled_acquisition_source(
+    tmp_path: Path, spoil: Callable[[dict[str, Any]], Any]
+) -> None:
+    """Five agreeing closed votes and a qualified side authorise nothing on unentitled data."""
+    qualified = _pin(long_qualified=1, short_qualified=1)
+    pin = {"calibration_pin": qualified, "calibration_expected_sha256": _sha(qualified)}
+    none = {"LONG": False, "SHORT": False}
+    entitled = _entry_scan(tmp_path, (1, 1, 1, 1, 1))
+    baseline = _gate(entitled, **pin)
+    assert baseline["acquisition_evidence"]["entitled_source_present"] is True
+    base_rows = {row["symbol"]: row for row in baseline["rows"]}
+    assert base_rows["NVDA"]["entry_authorized_by_side"] == {"LONG": True, "SHORT": False}
+
+    unentitled = copy.deepcopy(entitled)
+    spoil(unentitled["movers"])
+    gate = _gate(unentitled, **pin)
+    assert gate["acquisition_evidence"]["entitled_source_present"] is False
+    # The source itself is still available and current: only the entry is withheld.
+    assert gate["source_unavailable_reason"] is None
+    assert gate["ranking_status"] == "CURRENT"
+    assert gate["calibration"]["qualified_by_side"] == {"LONG": True, "SHORT": True}
+    rows = {row["symbol"]: row for row in gate["rows"]}
+    assert rows["NVDA"]["mega_trend_unanimous"] is True
+    assert rows["NVDA"]["mtf_inventory"]["substantiated_count"] == 5
+    for sym, row in rows.items():
+        assert row["entry_authorized_by_side"] == none, sym
+        # Everything the display decides is exactly what it is with an entitled source.
+        for key in ROW_KEYS - {"entry_authorized_by_side"}:
+            assert row[key] == base_rows[sym][key], (sym, key)
+    assert rows["NVDA"]["eligible"] is True and rows["AMD"]["eligible"] is True
+    assert gate["counts"] == baseline["counts"] == {"total": 2, "eligible": 2, "disarmed": 0}
+    assert gate["disarmed_symbols"] == baseline["disarmed_symbols"]
+    # The short side is held to the same rule.
+    short = _entry_scan(tmp_path, (-1, -1, -1, -1, -1))
+    short_rows = {row["symbol"]: row for row in _gate(short, **pin)["rows"]}
+    assert short_rows["NVDA"]["entry_authorized_by_side"] == {"LONG": False, "SHORT": True}
+    spoil(short["movers"])
+    for row in _gate(short, **pin)["rows"]:
+        assert row["entry_authorized_by_side"] == none
+
+
+def test_no_movers_document_means_no_acquisition_and_no_entry(tmp_path: Path) -> None:
+    qualified = _pin(long_qualified=1, short_qualified=1)
+    pin = {"calibration_pin": qualified, "calibration_expected_sha256": _sha(qualified)}
+    scan_docs = _entry_scan(tmp_path, (1, 1, 1, 1, 1))
+    gate = _gate(scan_docs, movers_doc=None, **pin)
+    assert gate["source_unavailable_reason"] is None
+    assert gate["acquisition_evidence"]["entitled_source_present"] is False
+    rows = {row["symbol"]: row for row in gate["rows"]}
+    assert rows["NVDA"]["mega_trend_unanimous"] is True
+    assert rows["NVDA"]["entry_authorized_by_side"] == {"LONG": False, "SHORT": False}
+    # Without the movers document nothing states the raw flag either.
+    assert rows["NVDA"]["eligible"] is False
+
+
 def test_an_incomplete_inventory_changes_no_eligibility_and_authorises_nothing(
     tmp_path: Path,
 ) -> None:
