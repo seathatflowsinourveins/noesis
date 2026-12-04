@@ -408,6 +408,13 @@ secondary_upstreams = ["nautilus_trader", "duckdb"]
 feature = "Fail-closed TradingView Pine v6 alert contract (TvAlertV1, semi_auto_confirmed=False), 30-column DuckDB+Parquet audit archival (prune_and_archive_staged_presets), 4-session preset enrichment & live endpoint refusal"
 why = "Delegates schema validation directly to Pydantic v2 instead of hand-patched validators"
 
+[files."src/tier0_sota/tv/publisher.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["duckdb"]
+feature = "Governed TradingView publication from a single scanner generation"
+why = "Pydantic validates the display and preview contracts. DuckDB transactions bind publication bytes to receipts and first-seen event identities."
+
 [files."src/tier0_sota/tv/tickets.py"]
 how = "integrate"
 upstream = "pydantic"

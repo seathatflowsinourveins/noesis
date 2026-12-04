@@ -1,0 +1,123 @@
+"""Durability and visibility checks on a private, fictional publication."""
+
+import json
+from datetime import datetime
+
+import duckdb
+import pytest
+
+from tier0_sota.tv import publisher
+
+
+def test_tick_lock_rejects_concurrent_writer(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    out = tmp_path / "runtime"
+    out.mkdir(mode=0o700)
+    with publisher.publisher_ledger(out, state) as db:
+        assert len(db.execute("SHOW TABLES").fetchall()) == 6
+        with pytest.raises(BlockingIOError), publisher.publisher_ledger(out, state):
+            pytest.fail("admitted competing publisher")
+    with publisher.publisher_ledger(out, state) as db:
+        assert db.execute("SELECT count(*) FROM tv_publications").fetchone() == (0,)
+
+
+def test_scan_bytes_read_once_and_original_time_preserved(tmp_path):
+    import hashlib
+
+    raw = b'{"generated_at_utc":"2026-01-05T14:01:02+00:00","grand_market_ranking":{}}'
+    scan = tmp_path / "movers.json"
+    scan.write_bytes(raw)
+    held = publisher.ScanInput.read(scan)
+    scan.write_bytes(b"{}")
+    assert held.sha256 == hashlib.sha256(raw).hexdigest()
+    assert held.document["generated_at_utc"] == "2026-01-05T14:01:02+00:00"
+    for corrupt in (b'{"grand_market_ranking":{},"grand_market_ranking":{}}', b"[]", b'{"v":NaN}'):
+        scan.write_bytes(corrupt)
+        assert publisher.ScanInput.read(scan).reason == "UNAVAILABLE_INVALID"
+    scan.unlink()
+    assert publisher.ScanInput.read(scan).reason == "UNAVAILABLE_MISSING"
+
+
+def test_deadline_before_replace_preserves_visible_bytes(tmp_path):
+    path = tmp_path / "fictional"
+    path.write_bytes(b"previous")
+    with pytest.raises(TimeoutError):
+        publisher._replace_bytes(path, b"new", deadline_ns=0)
+    assert path.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_visible_bytes_needed_for_receipt(tmp_path):
+    out = tmp_path / "runtime"
+    out.mkdir(mode=0o700)
+    state = tmp_path / "durable"
+    state.mkdir(mode=0o700)
+    stamp = "2026-09-08T14:40:00.000000+00:00"
+    name = publisher.META_FILE
+    content = b"{}"
+    proof = {
+        "output": name,
+        "published_at_utc": stamp,
+        "companion_published_at_utc": None,
+        "publisher_code_digest": "b" * 64,
+        "ranking_status": "UNAVAILABLE_MISSING",
+        "unavailable_reason": "UNAVAILABLE_MISSING",
+        "source_age_secs": None,
+        "source_scan": {
+            "scan_generated_at_utc": None,
+            "scan_code_digest": None,
+            "source_file_sha256": None,
+            "ranking_source": None,
+            "ranking_file_sha256": None,
+        },
+        "counts": {
+            "rows": 0,
+            "eligible": 0,
+            "eligible_disarmed": 0,
+            "unavailable": 0,
+            "disarmed": 0,
+        },
+        "calibration": {
+            side: {
+                "status": "UNAVAILABLE",
+                "reason": "CALIBRATION_EVIDENCE_NOT_SUPPLIED",
+                "qualified_count": None,
+                "cohort_count": None,
+            }
+            for side in ("LONG", "SHORT")
+        },
+        "max_source_age_secs": 180,
+        "max_age_secs": 60,
+        "source_freshness": None,
+        "producer_clock": None,
+        "watchlist": None,
+        "publisher_clock": {
+            "boot_id_sha256": "c" * 64,
+            "boottime_before_ns": 100,
+            "boottime_after_ns": 103,
+            "clock_resolution_ns": 1,
+            "wall_unix_ns": int(datetime.fromisoformat(stamp).timestamp()) * 10**9,
+        },
+    }
+    with publisher.publisher_ledger(out, state) as db:
+        publisher._commit_output(
+            db, proof, content, {"rows": [], "schema_version": "tier0.live-meta-trend.v1"}
+        )
+    with publisher.publisher_ledger(out, state) as db:
+        (out / name).write_bytes(b"other")
+        publisher._reconcile(db, out)
+        assert db.execute("SELECT count(*) FROM tv_publication_receipts").fetchone() == (0,)
+        (out / name).write_bytes(content)
+        publisher._reconcile(db, out)
+        assert db.execute("SELECT confirmed_by FROM tv_publication_receipts").fetchone() == (
+            "NEXT_TICK",
+        )
+        receipt = json.loads((out / (name + ".receipt.json")).read_bytes())
+        assert receipt["confirmed_by"] == "NEXT_TICK"
+        assert receipt["readback_sha256"] == receipt["document_sha256"]
+        publisher._reconcile(db, out)
+        with pytest.raises(duckdb.ConstraintException):
+            publisher._commit_output(
+                db, proof, content, {"rows": [], "schema_version": "tier0.live-meta-trend.v1"}
+            )

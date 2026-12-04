@@ -1,5 +1,8 @@
 """Offline publisher controls using original fictional memberships."""
 
+import hashlib
+import json
+
 import pytest
 
 from tier0_sota.live.stage_manifest import resolve_running_code_digest
@@ -67,6 +70,113 @@ def test_darkpool_display_predicate(row, expected):
     from tier0_sota.tv.publisher import darkpool_unusual_volume
 
     assert darkpool_unusual_volume(row) is expected
+
+
+def test_display_bytes_and_both_receipts_bind_the_generation():
+    from tier0_sota.tv import publisher as p
+
+    source = p.SourceIdentity(
+        scan_generated_at_utc="2026-01-02T14:00:00+00:00",
+        scan_code_digest="a" * 64,
+        unavailable_reason=None,
+    )
+    stamp = "2026-01-02T14:00:01.000000+00:00"
+    pub = p.DisplayPublication(
+        output="tv_watchlist_sync_payload.json",
+        published_at_utc=stamp,
+        publisher_code_digest="a" * 64,
+    )
+    rows = p.project_memberships(((), (), ("NYSE:FTST",), ("NYSE:FTST",), (), ()), disarmed=set())
+    text = p.render_watchlist(rows)
+    payload = p.build_display_payload(rows, pub, source).model_dump_json().encode()
+    common = {
+        "schema_version": "tier0.tv-publication-receipt.v1",
+        "published_at_utc": stamp,
+        "companion_published_at_utc": stamp,
+        "confirmed_at_utc": stamp,
+        "confirmed_by": "SAME_TICK",
+        "publisher_code_digest": "a" * 64,
+        "source_scan": {
+            "scan_generated_at_utc": source.scan_generated_at_utc,
+            "scan_code_digest": "a" * 64,
+            "source_file_sha256": "d" * 64,
+            "ranking_source": "EMBEDDED",
+            "ranking_file_sha256": None,
+        },
+        "ranking_status": "CURRENT",
+        "unavailable_reason": None,
+        "source_age_secs": 1,
+        "max_source_age_secs": 180,
+        "max_age_secs": 60,
+        "producer_clock": {"timebase_id": "fiction"},
+        "publisher_clock": {
+            "boot_id_sha256": "a" * 64,
+            "wall_unix_ns": 1767362401000000000,
+            "boottime_before_ns": 100,
+            "boottime_after_ns": 101,
+            "clock_resolution_ns": 1,
+        },
+        "source_freshness": {
+            "verdict": "AVAILABLE",
+            "ceiling_us": 180000000,
+            "lower_bound_us": 999999,
+            "upper_bound_us": 1000001,
+        },
+        "calibration": {
+            s: {
+                "status": "UNAVAILABLE",
+                "reason": "CALIBRATION_EVIDENCE_NOT_SUPPLIED",
+                "qualified_count": None,
+                "cohort_count": None,
+            }
+            for s in ("LONG", "SHORT")
+        },
+        "counts": {
+            "rows": 1,
+            "eligible": 1,
+            "disarmed": 0,
+            "unavailable": 0,
+            "eligible_disarmed": 0,
+        },
+        "watchlist": {
+            "section_line_counts": [0, 0, 1, 1, 0, 0],
+            "overlap_symbols": 1,
+            "disarmed_excluded": 0,
+            "unresolved_exchange": 0,
+        },
+    }
+
+    def receipt(data, name, **changes):
+        sha = hashlib.sha256(data).hexdigest()
+        return json.dumps(
+            {
+                **common,
+                "output": name,
+                "document_sha256": sha,
+                "readback_sha256": sha,
+                "byte_length": len(data),
+                **changes,
+            }
+        ).encode()
+
+    a, b = receipt(text, p.WATCH_FILE), receipt(payload, p.PAYLOAD_FILE)
+    assert p.verify_display_bytes(text, payload, a, b).counts.overlap_symbols == 1
+    for inputs in (
+        (text + b"X", payload, a, b),
+        (text, payload, a, a),
+        (
+            text,
+            payload,
+            a,
+            receipt(
+                payload,
+                p.PAYLOAD_FILE,
+                source_scan={**common["source_scan"], "source_file_sha256": "f" * 64},
+            ),
+        ),
+    ):
+        with pytest.raises(ValueError):
+            p.verify_display_bytes(*inputs)
 
 
 @pytest.mark.parametrize(
