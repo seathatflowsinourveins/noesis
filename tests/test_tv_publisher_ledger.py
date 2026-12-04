@@ -96,7 +96,7 @@ def test_visible_bytes_needed_for_receipt(tmp_path, monkeypatch):
     state.mkdir(mode=0o700)
     from dataclasses import replace
 
-    from test_tv_publisher_previews import _fixture
+    from tests.test_tv_publisher_previews import _fixture
 
     frame = replace(_fixture(), rows=[])
     name = publisher.META_FILE
@@ -175,7 +175,7 @@ def test_reconcile_distinguishes_absence_and_other_read_errors(tmp_path, monkeyp
     from dataclasses import replace
     from pathlib import Path
 
-    from test_tv_publisher_previews import _fixture
+    from tests.test_tv_publisher_previews import _fixture
 
     frame = replace(_fixture(), rows=[])
     out, state = tmp_path / "out", tmp_path / "state"
@@ -207,7 +207,7 @@ def test_reconcile_distinguishes_absence_and_other_read_errors(tmp_path, monkeyp
 def test_backward_wall_step_stops_before_next_receipt_or_rename(tmp_path, monkeypatch):
     from datetime import timedelta
 
-    from test_tv_publisher_previews import _fixture
+    from tests.test_tv_publisher_previews import _fixture
 
     frame = _fixture()
     out, state = tmp_path / "out", tmp_path / "state"
@@ -223,7 +223,7 @@ def test_backward_wall_step_stops_before_next_receipt_or_rename(tmp_path, monkey
 
 
 def test_transaction_refuses_changed_first_digest_decision(tmp_path, monkeypatch):
-    from test_tv_publisher_previews import _fixture
+    from tests.test_tv_publisher_previews import _fixture
 
     frame = _fixture()
     out, state = tmp_path / "out", tmp_path / "state"
@@ -281,7 +281,7 @@ def test_snapshot_retains_two_atomic_full_generations(tmp_path):
 def test_skipped_alert_keeps_independent_display_receipts(tmp_path, monkeypatch):
     from dataclasses import replace
 
-    from test_tv_publisher_previews import _fixture
+    from tests.test_tv_publisher_previews import _fixture
 
     frame = replace(_fixture(), previews=())
     out, state = tmp_path / "out", tmp_path / "state"
