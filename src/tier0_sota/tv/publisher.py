@@ -21,7 +21,15 @@ from typing import Annotated, Any, Literal, Self
 from zoneinfo import ZoneInfo
 
 import duckdb
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from tier0_sota.engine import us_equity_session_bounds_et
 from tier0_sota.live.stage_manifest import (
@@ -2149,8 +2157,12 @@ class Preview(_WireModel):
 
     @field_validator("payload", mode="before")
     @classmethod
-    def _declared_wire(cls, value: Any) -> Any:
-        return _check_wire_mapping(value)
+    def _declared_wire(cls, value: Any, info: ValidationInfo) -> Any:
+        wire = _check_wire_mapping(value)
+        # TvAlertV1 normalizes symbols, while publication seals the original mapping.
+        if wire.get("symbol") != info.data.get("symbol"):
+            raise ValueError("wire symbol differs from canonical event symbol")
+        return wire
 
     @model_validator(mode="after")
     def _wire(self) -> Self:

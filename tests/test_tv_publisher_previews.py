@@ -168,6 +168,26 @@ def _fixture():
     )
 
 
+def _next_tick(frame):
+    clock = frame.publisher_clock.model_copy(
+        update={
+            "wall_ns": frame.publisher_clock.wall_ns + 10**9,
+            "wall_utc": (frame.instant + timedelta(seconds=1)).isoformat(timespec="microseconds"),
+            "boottime_ns": 3 * 10**9,
+            "monotonic_ns": 3 * 10**9,
+        }
+    )
+    return replace(
+        frame,
+        source=frame.source.model_copy(update={"source_age_secs": 2.0}),
+        publisher_clock=clock,
+        publisher_clock_bracket=p.ClockBracket(
+            boottime_before_ns=3 * 10**9, boottime_after_ns=3 * 10**9 + 1
+        ),
+        freshness=rc.evaluate_clock_freshness(frame.producer_clock, clock.model_dump()),
+    )
+
+
 def test_two_diagnostics_preserve_first_time_and_refuse_payload_change(tmp_path, monkeypatch):
     """Acceptance case 7 supersedes alert_publication/pos-03-retry-same-events-next-tick.json."""
     out, state = tmp_path / "out", tmp_path / "state"
@@ -181,29 +201,7 @@ def test_two_diagnostics_preserve_first_time_and_refuse_payload_change(tmp_path,
             db, out, lambda: frame, prepared_event_ids=[v["event_id"] for v in frame.previews]
         )
         assert result == "pass"
-        newer = replace(
-            frame,
-            source=frame.source.model_copy(update={"source_age_secs": 2.0}),
-            publisher_clock=frame.publisher_clock.model_copy(
-                update={
-                    "wall_ns": frame.publisher_clock.wall_ns + 10**9,
-                    "wall_utc": (frame.instant + timedelta(seconds=1)).isoformat(
-                        timespec="microseconds"
-                    ),
-                }
-            ),
-        )
-        updated_clock = newer.publisher_clock.model_copy(
-            update={"boottime_ns": 3 * 10**9, "monotonic_ns": 3 * 10**9}
-        )
-        newer = replace(
-            newer,
-            publisher_clock=updated_clock,
-            publisher_clock_bracket=p.ClockBracket(
-                boottime_before_ns=3 * 10**9, boottime_after_ns=3 * 10**9 + 1
-            ),
-            freshness=rc.evaluate_clock_freshness(newer.producer_clock, updated_clock.model_dump()),
-        )
+        newer = _next_tick(frame)
         a, b = frame.previews
         changed = dict(b, payload={**b["payload"], "limit_collar_bps": 9})
         retry = replace(newer, previews=[a, changed])
@@ -609,3 +607,69 @@ def test_free_form_annotation_validates_on_legacy_wire_and_is_refused_in_preview
     p.TvAlertV1.model_validate(raw)
     with pytest.raises(ValueError, match="governance annotation"):
         p.Preview.model_validate(dict(original, payload=raw))
+
+
+def test_exact_wire_symbol_before_publication_and_after_readback(tmp_path, monkeypatch):
+    import json
+
+    out, state = tmp_path / "out", tmp_path / "state"
+    for directory in (out, state):
+        directory.mkdir(mode=0o700)
+    frame = _fixture()
+    event = frame.previews[0]
+    assert event["symbol"] == event["payload"]["symbol"] == "FQZZ"
+    wrong = {**event, "payload": {**event["payload"], "symbol": "fqzz"}}
+    with pytest.raises(ValueError, match="wire symbol"):
+        p.Preview.model_validate(wrong)
+
+    def publish(frame, candidate):
+        monkeypatch.setattr(p, "_wall_now", lambda: frame.instant)
+        observation = replace(frame, previews=[candidate])
+        return p.publish_generation(
+            out=out,
+            state=state,
+            movers=tmp_path / "scan",
+            ranking=None,
+            release=tmp_path,
+            calibration=None,
+            calibration_sha256=None,
+            prepared_event_ids=[candidate["event_id"]],
+            prepare=lambda generation, release: (frame.publisher_digest, lambda: observation),
+        )
+
+    monkeypatch.setattr(p, "monotonic_ns", lambda: 1)
+    with pytest.raises(ValueError, match="wire symbol"):
+        publish(frame, wrong)
+    assert not (out / p.ALERT_FILE).exists()
+    receipt_path = out / (p.ALERT_FILE + ".receipt.json")
+    assert not receipt_path.exists()
+    with p.publisher_ledger(out, state) as db:
+        assert db.execute("select count(*) from tv_alert_events").fetchone() == (0,)
+        assert db.execute(
+            "select count(*) from tv_publications where output=?", [p.ALERT_FILE]
+        ).fetchone() == (0,)
+        assert db.execute(
+            "select count(*) from tv_publication_receipts where output=?", [p.ALERT_FILE]
+        ).fetchone() == (0,)
+
+    assert publish(_next_tick(frame), event)[2] == "pass"
+    raw = (out / p.ALERT_FILE).read_bytes()
+    manifest = json.loads(raw)
+    assert manifest["alerts"] == [event]
+    assert p._json_bytes(manifest["alerts"][0]["payload"]) == p._json_bytes(event["payload"])
+    receipt = json.loads(receipt_path.read_bytes())
+    assert receipt["document_sha256"] == receipt["readback_sha256"] == p._sha(raw)
+
+    # Readback must also reject pre-existing malformed bytes, even when their digest matches.
+    bad_bytes = p._json_bytes({**manifest, "alerts": [wrong]})
+    recovered = tmp_path / "recovery"
+    recovered.mkdir(mode=0o700)
+    (recovered / p.ALERT_FILE).write_bytes(bad_bytes)
+    proof = {**receipt, "document_sha256": p._sha(bad_bytes), "byte_length": len(bad_bytes)}
+    with p.publisher_ledger(out, state) as db:
+        with pytest.raises(ValueError, match="wire symbol"):
+            p._confirm(db, recovered, proof, mode="NEXT_TICK")
+        assert db.execute("select event_id from tv_alert_events").fetchall() == [
+            (event["event_id"],)
+        ]
+    assert not (recovered / receipt_path.name).exists()
