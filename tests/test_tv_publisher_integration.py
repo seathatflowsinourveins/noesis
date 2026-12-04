@@ -1113,3 +1113,128 @@ def test_supplied_invalid_scan_clock_fails_before_publication(
     assert not list(out.iterdir())
     with p.publisher_ledger(out, state) as db:
         assert db.execute("select count(*) from tv_publications").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("mode", ["signed_offset_interval", "corrected_midpoint_radius"])
+@pytest.mark.parametrize(
+    ("basis", "start_us", "end_us", "forge", "outcome"),
+    [
+        ("reader_wall_utc", 1_000_000, 10_000_000, False, "pass"),
+        ("producer_wall_utc", -1_000_000, 4_000_000, False, "pass"),
+        ("reader_wall_utc", 3_000_000, 10_000_000, False, "unavailable"),
+        ("reader_wall_utc", 2_000_000, 10_000_000, False, "unavailable"),
+        ("producer_wall_utc", -1_000_000, 3_000_000, False, "unavailable"),
+        ("reader_wall_utc", 3_000_000, 10_000_000, True, "refuse"),
+        ("reader_wall_utc", 2_000_000, 10_000_000, True, "refuse"),
+        ("producer_wall_utc", -1_000_000, 3_000_000, True, "refuse"),
+        ("unsupported", -10_000_000, 10_000_000, True, "refuse"),
+    ],
+)
+def test_signed_validity_on_declared_clock_before_publication(
+    tmp_path, monkeypatch, frozen_release, mode, basis, start_us, end_us, forge, outcome
+):
+    release, digest = frozen_release
+    scan = tmp_path / "scan"
+    out, state = tmp_path / "out", tmp_path / "state"
+    for directory in (out, state):
+        directory.mkdir(mode=0o700)
+    _scan(scan, digest=digest)
+
+    def instant(microseconds):
+        return (INSTANT + timedelta(microseconds=microseconds)).isoformat()
+
+    record = dict(
+        bound_evidence_kind=rc.BOUND_KIND_PAIRED_TWO_WAY_EXCHANGE,
+        bound_provenance="paired-two-way-exchange:fictional-source",
+        bound_record_sha256="3" * 64,
+        bound_validity_clock=basis,
+        measurement_start_utc=instant(-12_000_000),
+        measurement_end_utc=instant(-11_000_000),
+        bound_valid_from_utc=instant(start_us),
+        bound_valid_until_utc=instant(end_us),
+        includes_drift_and_resolution=True,
+    )
+    if mode == "signed_offset_interval":
+        record.update(offset_lo_us=-2_000_001, offset_hi_us=-1_999_999)
+    else:
+        record.update(offset_midpoint_us=-2_000_000, residual_radius_us=1)
+
+    def capture(gates):
+        bracket, stamp = _observer(5)
+        stamp.update(boot_id="fictional-other", timebase_id="linux-boottime:fictional-other")
+        return bracket, stamp
+
+    monkeypatch.setattr(p, "_capture_publication_clock", capture)
+    original = rc.evaluate_shared_ranking_gate
+    if forge:
+
+        def altered(**kwargs):
+            # A coherent AVAILABLE result from a wider span cannot certify this record.
+            wider = dict(
+                record,
+                bound_validity_clock="reader_wall_utc",
+                bound_valid_from_utc=instant(-10_000_000),
+                bound_valid_until_utc=instant(10_000_000),
+            )
+            kwargs["offset_evidence"] = wider
+            gate = original(**kwargs)
+            fresh = gate["freshness_result"]
+            assert fresh["verdict"] == "AVAILABLE"
+            fresh.update(
+                bound_valid_from_utc=instant(start_us), bound_valid_until_utc=instant(end_us)
+            )
+            return gate
+
+        monkeypatch.setattr(rc, "evaluate_shared_ranking_gate", altered)
+
+    def prepare(gen, folder):
+        return digest, p._generation_evaluator(
+            gen, digest, folder, gates=rc, offset_evidence=record
+        )
+
+    def publish():
+        return p.publish_generation(
+            movers=scan,
+            ranking=None,
+            out=out,
+            state=state,
+            release=release,
+            calibration=None,
+            calibration_sha256=None,
+            prepare=prepare,
+        )
+
+    if outcome == "refuse":
+        with pytest.raises(ValueError):
+            publish()
+        assert not list(out.iterdir())
+        with p.publisher_ledger(out, state) as db:
+            assert db.execute("select count(*) from tv_publications").fetchone() == (0,)
+            assert db.execute("select count(*) from tv_publication_receipts").fetchone() == (0,)
+        return
+
+    assert publish()[2] == outcome
+    for name in p.OUTPUTS:
+        receipt = json.loads((out / (name + ".receipt.json")).read_bytes())
+        fresh = receipt["source_freshness"]
+        assert receipt["source_age_secs"] == 5.0
+        assert (fresh["produced_wall_utc"], fresh["observed_wall_utc"]) == (
+            instant(0),
+            instant(5_000_000),
+        )
+        assert fresh["raw_age_us"] == 5_000_000
+        if outcome == "pass":
+            assert (fresh["offset_mode"], fresh["lower_bound_us"], fresh["upper_bound_us"]) == (
+                mode,
+                2_999_999,
+                3_000_001,
+            )
+            assert fresh["verdict"] == "AVAILABLE"
+            qualified = p.PublicationReceipt.model_validate(receipt)
+            with pytest.raises(p.PublicationFailure, match="evaluation"):
+                qualified.verify_source_evidence(None)
+            fresh["observed_timebase_id"] = "linux-boottime:fictional-unrelated"
+            with pytest.raises(ValueError):
+                p.PublicationReceipt.model_validate(receipt).verify_source_evidence(record)
+        else:
+            assert fresh["verdict"] == "UNAVAILABLE_CLOCK_UNVERIFIED"

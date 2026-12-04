@@ -1228,11 +1228,8 @@ class SourceFreshness(_ClockInstants):
             (observed - produced) // unit,
         ):
             raise ValueError("signed raw clock readings disagree with retained stamps")
-        if not (
-            _utc_instant(self.bound_valid_from_utc) <= min(produced, observed)
-            and max(produced, observed) <= _utc_instant(self.bound_valid_until_utc)
-        ):
-            raise ValueError("signed evidence does not cover both observations")
+        if _utc_instant(self.bound_valid_from_utc) > _utc_instant(self.bound_valid_until_utc):
+            raise ValueError("inverted signed evidence validity span")
 
 
 class Acquisition(_WireModel):
@@ -1388,6 +1385,29 @@ class PublicationReceipt(_WireModel):
     calibration: ReceiptCalibration
     counts: LedgerCounts
     watchlist: WatchCounts | None
+
+    def verify_source_evidence(self, record: Mapping[str, Any] | None) -> None:
+        """Replay the original bound record in its declared clock before publication."""
+        fresh = self.source_freshness
+        if fresh is None:
+            return
+        if fresh.offset_mode == "unverified":
+            if fresh.lower_bound_us is not None or fresh.upper_bound_us is not None:
+                raise PublicationFailure("evaluation")
+            return
+        if record is None and fresh.offset_mode in ("same_timebase", "absolute_bound"):
+            return
+        if record is None or self.producer_clock is None:
+            raise PublicationFailure("evaluation")
+        # The record retains the validity clock and exchange anchors omitted from the frozen wire.
+        result = _gate_functions().evaluate_clock_freshness(
+            self.producer_clock.model_dump(),
+            self.publisher_clock.model_dump(),
+            ceiling_seconds=self.max_source_age_secs,
+            offset_evidence=record,
+        )
+        if result != fresh.model_dump():
+            raise PublicationFailure("evaluation")
 
     @model_validator(mode="after")
     def _qualified(self) -> Self:
@@ -2447,6 +2467,7 @@ class Evaluation:
     candidate_provider_bound: bool = False
     diagnostic_fixture_enabled: bool = False
     unanimous_entry_sides: frozenset[tuple[str, str]] = frozenset()
+    source_offset_evidence: Mapping[str, Any] | None = None
 
     @property
     def instant(self) -> datetime:
@@ -2552,6 +2573,7 @@ def _store_visible(
     display: DisplayPayload | None = None,
     timeline: _Timeline | None = None,
     first_digests: Mapping[str, str | None] | None = None,
+    source_offset_evidence: Mapping[str, Any] | None = None,
 ) -> None:
     output = proof["output"]
     content = text if text is not None else _json_bytes(document)
@@ -2566,6 +2588,7 @@ def _store_visible(
             "readback_sha256": context["document_sha256"],
         }
     )
+    proposed.verify_source_evidence(source_offset_evidence)
     if output == WATCH_FILE:
         if (
             display is None
@@ -2772,6 +2795,7 @@ def _write_alerts(
             else "NOT_BOUND",
         ),
         alert_doc,
+        source_offset_evidence=alerts.source_offset_evidence,
         first_digests=first_digests,
         deadline_ns=deadline,
         timeline=timeline,
@@ -2808,7 +2832,13 @@ def _write_tick(
     rows = [r.model_dump(by_alias=True) for r in meta.rows]
     doc = _meta_document(meta)
     _store_visible(
-        db, out, meta.proof(META_FILE, None, None), doc, deadline_ns=deadline, timeline=timeline
+        db,
+        out,
+        meta.proof(META_FILE, None, None),
+        doc,
+        deadline_ns=deadline,
+        timeline=timeline,
+        source_offset_evidence=meta.source_offset_evidence,
     )
 
     if ALERT_FILE not in skipped:
@@ -2852,11 +2882,17 @@ def _write_tick(
         {"schema_version": "tier0.six-section-watchlist-text.v1"},
         text=render_watchlist(projected),
         display=display,
+        source_offset_evidence=meta.source_offset_evidence,
         timeline=timeline,
     )
     require_output(PAYLOAD_FILE)
     _store_visible(
-        db, out, meta.proof(PAYLOAD_FILE, stamp, sizes), display.model_dump(), timeline=timeline
+        db,
+        out,
+        meta.proof(PAYLOAD_FILE, stamp, sizes),
+        display.model_dump(),
+        timeline=timeline,
+        source_offset_evidence=meta.source_offset_evidence,
     )
     verify_display_bytes(
         (out / WATCH_FILE).read_bytes(),
@@ -3114,6 +3150,7 @@ def _generation_evaluator(
     gates,
     offset_evidence: Mapping[str, Any] | None = None,
 ) -> Callable[[], Evaluation]:
+    record = dict(offset_evidence) if offset_evidence is not None else None
     ranking = gen.embedded or {}
     ranked = _scan_rows(ranking, GRAND_RANKING_ROW_COLLECTION_KEYS)
     tracks = ranking.get("tracks")
@@ -3157,8 +3194,8 @@ def _generation_evaluator(
                 ),
             )
         else:
-            if offset_evidence is not None:
-                args["offset_evidence"] = offset_evidence
+            if record is not None:
+                args["offset_evidence"] = record.copy()
             gate = gates.evaluate_shared_ranking_gate(**args)
             try:
                 SourceFreshness.model_validate(gate["freshness_result"])
@@ -3187,6 +3224,7 @@ def _generation_evaluator(
             publisher_digest=digest,
             producer_clock=producer_clock,
             freshness=gate["freshness_result"],
+            source_offset_evidence=record,
             rows=rows,
             disarmed=gate["disarmed_symbols_union"],
             darkpool_symbols=dark,
