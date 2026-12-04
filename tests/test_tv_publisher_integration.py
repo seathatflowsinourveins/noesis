@@ -978,14 +978,16 @@ def test_genuine_signed_source_keeps_wall_age_and_withholds_unrepresentable(
         directory.mkdir(mode=0o700)
     movers = tmp_path / "scan"
     _scan(movers, digest=digest)
+    # In the reader clock basis the producing instant can be up to 185 seconds earlier.
+    # Give this fictional measurement a span covering both translated endpoints.
     evidence: dict[str, Any] = dict(
         bound_evidence_kind=rc.BOUND_KIND_PAIRED_TWO_WAY_EXCHANGE,
         bound_provenance="paired-two-way-exchange:fictional-source",
         bound_record_sha256="3" * 64,
         bound_validity_clock="reader_wall_utc",
-        measurement_start_utc=(INSTANT - timedelta(seconds=12)).isoformat(),
-        measurement_end_utc=(INSTANT - timedelta(seconds=11)).isoformat(),
-        bound_valid_from_utc=(INSTANT - timedelta(seconds=10)).isoformat(),
+        measurement_start_utc=(INSTANT - timedelta(seconds=202)).isoformat(),
+        measurement_end_utc=(INSTANT - timedelta(seconds=201)).isoformat(),
+        bound_valid_from_utc=(INSTANT - timedelta(seconds=200)).isoformat(),
         bound_valid_until_utc=(INSTANT + timedelta(seconds=10)).isoformat(),
         includes_drift_and_resolution=True,
     )
