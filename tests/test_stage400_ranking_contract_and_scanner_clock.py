@@ -3668,9 +3668,10 @@ def test_the_discord_flag_keeps_the_strict_comparison(monkeypatch: pytest.Monkey
     assert _flag_from_profile(above, 27)[0] is True
 
 
-# A price that rises exactly three cents a minute for 24 minutes: one of the 102 series of the
-# 2,400-series battery whose pure-SciPy flag at commit 25f8c0af differed from stumpy's.
-FIXTURE_CLOSES = np.round(10.0 + 0.03 * np.arange(24), 2)
+# A price that rises exactly three cents a minute for 28 minutes: series id 1968 of the
+# 2,400-series battery, one of the 102 whose pure-SciPy flag at commit 25f8c0af differed from
+# stumpy's (SHA-256 of its float64 returns on the recording host: 728b53e1789cb106...).
+FIXTURE_CLOSES = np.round(10.0 + 0.03 * np.arange(28), 2)
 
 
 def _tail_and_threshold(series: np.ndarray) -> tuple[list[float], float, int, int]:
@@ -3762,9 +3763,9 @@ def test_an_ordinary_series_never_reaches_stumpy_and_a_marked_one_takes_its_answ
     # A marked series is classified by stumpy, whatever stumpy says.
     rets = _returns(FIXTURE_CLOSES)
     answers.extend([True, False])
-    assert disc._left_profile_discord_flag(rets, 12, 4) is True
-    assert disc._left_profile_discord_flag(rets, 12, 4) is False
-    assert calls == [(24, 12, 4), (24, 12, 4)]
+    assert disc._left_profile_discord_flag(rets, 14, 4) is True
+    assert disc._left_profile_discord_flag(rets, 14, 4) is False
+    assert calls == [(28, 14, 4), (28, 14, 4)]
 
 
 def test_a_preserved_near_tie_series_takes_the_flag_of_stumpy(
@@ -3773,16 +3774,16 @@ def test_a_preserved_near_tie_series_takes_the_flag_of_stumpy(
 ) -> None:
     """The preserved fixture: the shipped flag on it is stumpy's, not the fast path's.
 
-    Recorded on the host that ran the 2,400-series battery (AMD Zen 3, stumpy 1.14.1, numba
-    0.68.1): the pure-SciPy flag of commit 25f8c0af is False (every tail value about 2.5e-6
-    to 2.9e-6 under the threshold), the ``stumpy.stumpi(..., egress=False)`` flag is True
-    (largest tail margin +1.55e-6). stumpy's side is float cancellation noise and can come
-    out the other way on another CPU. What holds on every host is asserted here: the fast
-    path marks the series, and the shipped flag is stumpy's.
+    Battery series id 1968, as recorded on the host that ran the battery (AMD Zen 3, stumpy
+    1.14.1, numba 0.68.1): the pure-SciPy flag of commit 25f8c0af is False (every tail value
+    3.1e-6 to 3.4e-6 under the threshold), the ``stumpy.stumpi(..., egress=False)`` flag is
+    True (tail margins -1.47e-6, +5.97e-7, +5.37e-7). stumpy's side is float cancellation
+    noise and can come out the other way on another CPU. What holds on every host is asserted
+    here: the fast path marks the series, and the shipped flag is stumpy's.
     """
     rets = _returns(FIXTURE_CLOSES)
     tail, threshold, warmup_n, win_m = _tail_and_threshold(rets)
-    assert (int(rets.size), warmup_n, win_m) == (24, 12, 4)
+    assert (int(rets.size), warmup_n, win_m) == (28, 14, 4)
     # The pure-SciPy classification of 25f8c0af: just under the threshold, so False.
     assert any(v > threshold for v in tail) is False
     assert all(-1e-5 < v - threshold < 0.0 for v in tail)
@@ -3791,7 +3792,7 @@ def test_a_preserved_near_tie_series_takes_the_flag_of_stumpy(
     spread = np.lib.stride_tricks.sliding_window_view(rets, win_m).std(axis=1)
     assert float(spread.min()) > disc._LEFT_MP_NEAR_CONSTANT_SD
     # stumpy's own margins are at noise level, and the shipped flag is stumpy's flag.
-    oracle_flag, _, oracle_margins = _flag_from_profile(stumpy_oracle(rets, win_m, warmup_n), 24)
+    oracle_flag, _, oracle_margins = _flag_from_profile(stumpy_oracle(rets, win_m, warmup_n), 28)
     assert max(abs(margin) for margin in oracle_margins) < 1e-4
     assert disc._left_profile_discord_flag(rets, warmup_n, win_m) is oracle_flag
 
