@@ -169,3 +169,129 @@ def test_publisher_checks_each_installed_schema_byte(tmp_path):
         with pytest.raises(ValueError, match="publisher schema digest mismatch"):
             publisher.verify_schema_pins(tmp_path)
         copy.write_bytes(original)
+
+
+def test_reconcile_distinguishes_absence_and_other_read_errors(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from pathlib import Path
+
+    from test_tv_publisher_previews import _fixture
+
+    frame = replace(_fixture(), rows=[])
+    out, state = tmp_path / "out", tmp_path / "state"
+    for path in (out, state):
+        path.mkdir(mode=0o700)
+    doc = publisher._meta_document(frame)
+    with publisher.publisher_ledger(out, state) as db:
+        publisher._commit_output(
+            db, frame.proof(publisher.META_FILE, None, None), publisher._json_bytes(doc), doc
+        )
+        assert publisher._reconcile(db, out) == set()
+        assert db.execute("SELECT count(*) FROM tv_publication_receipts").fetchone() == (0,)
+        real = Path.read_bytes
+
+        def denied(path):
+            if path == out / publisher.META_FILE:
+                raise PermissionError("fictional denied read")
+            return real(path)
+
+        monkeypatch.setattr(Path, "read_bytes", denied)
+        skipped = publisher._reconcile(db, out)
+        assert skipped == {publisher.META_FILE}
+        with pytest.raises(publisher.PublicationFailure, match="no-same-tick-receipt"):
+            publisher._write_tick(db, out, lambda: frame, skipped=skipped)
+        assert db.execute("SELECT count(*) FROM tv_publication_receipts").fetchone() == (0,)
+        assert not list(out.iterdir())
+
+
+def test_backward_wall_step_stops_before_next_receipt_or_rename(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from test_tv_publisher_previews import _fixture
+
+    frame = _fixture()
+    out, state = tmp_path / "out", tmp_path / "state"
+    for path in (out, state):
+        path.mkdir(mode=0o700)
+    monkeypatch.setattr(publisher, "monotonic_ns", lambda: 1)
+    monkeypatch.setattr(publisher, "_wall_now", lambda: frame.instant - timedelta(microseconds=1))
+    with publisher.publisher_ledger(out, state) as db:
+        with pytest.raises(publisher.PublicationFailure, match="clock-stepped-back"):
+            publisher._write_tick(db, out, lambda: frame)
+        assert db.execute("SELECT count(*) FROM tv_publication_receipts").fetchone() == (0,)
+    assert set(p.name for p in out.iterdir()) == {publisher.META_FILE}
+
+
+def test_transaction_refuses_changed_first_digest_decision(tmp_path, monkeypatch):
+    from test_tv_publisher_previews import _fixture
+
+    frame = _fixture()
+    out, state = tmp_path / "out", tmp_path / "state"
+    for path in (out, state):
+        path.mkdir(mode=0o700)
+    ids = [e["event_id"] for e in frame.previews]
+    original = publisher._first_digests
+    reads = 0
+
+    def changed(db, events):
+        nonlocal reads
+        result = original(db, events)
+        reads += 1
+        if reads == 2:
+            result[ids[0]] = "a" * 64
+        return result
+
+    monkeypatch.setattr(publisher, "_first_digests", changed)
+    monkeypatch.setattr(publisher, "monotonic_ns", lambda: 1)
+    monkeypatch.setattr(publisher, "_wall_now", lambda: frame.instant)
+    with publisher.publisher_ledger(out, state) as db:
+        with pytest.raises(publisher.PublicationFailure, match="evaluation"):
+            publisher._write_tick(db, out, lambda: frame, prepared_event_ids=ids)
+        assert reads == 2
+        assert db.execute("SELECT count(*) FROM tv_alert_events").fetchone() == (0,)
+        assert db.execute(
+            "SELECT count(*) FROM tv_publications WHERE output=?", [publisher.ALERT_FILE]
+        ).fetchone() == (0,)
+        assert not (out / publisher.ALERT_FILE).exists()
+
+
+def test_snapshot_retains_two_atomic_full_generations(tmp_path):
+    import hashlib
+
+    out, state = tmp_path / "out", tmp_path / "state"
+    for path in (out, state):
+        path.mkdir(mode=0o700)
+    with publisher.publisher_ledger(out, state) as db:
+        for _ in range(3):
+            publisher._export_snapshot(db, state)
+        snapshots = sorted((state / "snapshots").iterdir())
+        assert len(snapshots) == 2
+        for directory in snapshots:
+            assert publisher.SNAPSHOT_NAME.fullmatch(directory.name)
+            manifest = json.loads((directory / "manifest.json").read_bytes())
+            assert set(manifest["tables"]) == set(publisher.LEDGER_TABLES)
+            assert manifest["latest_receipted"] == dict.fromkeys(publisher.OUTPUTS)
+            for table, record in manifest["tables"].items():
+                path = directory / (table + ".parquet")
+                assert record == dict(
+                    rows=0, file=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest()
+                )
+
+
+def test_skipped_alert_keeps_independent_display_receipts(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from test_tv_publisher_previews import _fixture
+
+    frame = replace(_fixture(), previews=())
+    out, state = tmp_path / "out", tmp_path / "state"
+    for d in (out, state):
+        d.mkdir(mode=0o700)
+    monkeypatch.setattr(publisher, "_wall_now", lambda: frame.instant)
+    monkeypatch.setattr(publisher, "monotonic_ns", lambda: 1)
+    with publisher.publisher_ledger(out, state) as db:
+        with pytest.raises(publisher.PublicationFailure, match="no-same-tick-receipt"):
+            publisher._write_tick(db, out, lambda: frame, skipped={publisher.ALERT_FILE})
+        names = {r[0] for r in db.execute("SELECT output FROM tv_publication_receipts").fetchall()}
+    assert names == {publisher.META_FILE, publisher.WATCH_FILE, publisher.PAYLOAD_FILE}
+    assert not (out / publisher.ALERT_FILE).exists()

@@ -155,3 +155,13 @@ def test_darkpool_uses_resolved_identity_and_retains_unmapped_for_counts():
     projection = publisher.build_sections([], symbols, disarmed=set(), source_available=True)
     assert projection.local[3] == ("NYSE:FXOR",)
     assert projection.unresolved_exchange == 1
+
+
+def test_darkpool_duplicate_canonical_symbol_keeps_first_exchange():
+    from tier0_sota.live.ranking_contract import resolve_canonical_symbol_identity
+    from tier0_sota.tv import publisher
+
+    rows = [dict(symbol="FQAA", tv_symbol=tv, rvol=3) for tv in ("NYSE:FQAA", "NASDAQ:FQAA")]
+    assert publisher.darkpool_members(rows, resolve_identity=resolve_canonical_symbol_identity) == [
+        "NYSE:FQAA"
+    ]

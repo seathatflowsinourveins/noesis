@@ -250,6 +250,7 @@ def frozen_release(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def matching_scan_digest(monkeypatch, frozen_release):
+    monkeypatch.setattr(p, "monotonic_ns", lambda: 1)
     monkeypatch.setitem(globals(), "DIGEST", frozen_release[1])
     sample = _observer
 
@@ -401,11 +402,11 @@ def test_command_reports_only_complete_receipted_result(
 
     monkeypatch.setattr(p, "_capture_publication_clock", capture)
     before = set(tmp_path.rglob("*"))
-    if case in ("origin", "release"):
+    if case in ("origin", "release", "malformed_clock"):
         assert p.main(argv) == 1
         assert capsys.readouterr().out.split() == (
             [digest, "-", "failed", "evaluation"]
-            if case == "origin"
+            if case in ("origin", "malformed_clock")
             else ["-", "-", "failed", "release-unverified"]
         )
         assert list(out.iterdir()) == []
@@ -852,3 +853,213 @@ def test_b21_native_interval_and_separately_stated_age(
         )
         assert actual["verdict"] == expected
         assert receipt["source_age_secs"] == (seconds if seconds >= 0 else None)
+
+
+@pytest.mark.parametrize("bad_finality", ["self-asserted", "floored-quote", "other-interval"])
+def test_b25_refuses_unattributable_close(tmp_path, monkeypatch, frozen_release, bad_finality):
+    release, digest = frozen_release
+    movers = tmp_path / "movers"
+    _scan(movers, digest=digest)
+    scan = json.loads(movers.read_bytes())
+    minute = scan["grand_market_ranking"]["top_candidates"][0]["mtf_bar_slots"]["1m"]
+    if bad_finality == "self-asserted":
+        minute.pop("producer_finality")
+    elif bad_finality == "floored-quote":
+        minute["producer_finality"]["finality_source"] = "floored_quote"
+    else:
+        minute["producer_finality"]["interval"] = "5m"
+    movers.write_text(json.dumps(scan))
+    monkeypatch.setattr(p, "_capture_publication_clock", lambda gates: _observer())
+    gen = p.Generation.read(movers, None, None, None)
+    _, evaluate = p._prepare_publication(gen, release)
+    row = evaluate().rows[0]
+    assert (
+        row.timeframes.minute.bar_state == "UNAVAILABLE"
+        and row.timeframes.minute.bar_close_utc is None
+    )
+    assert row.timeframes.minute.vote is None and row.meta_trend.mega_trend_tier is None
+
+
+@pytest.mark.parametrize(
+    "mode", ["native", "signed_offset_interval", "corrected_midpoint_radius", "unknown"]
+)
+def test_native_result_refuses_fabricated_mode_without_measured_evidence(
+    tmp_path, monkeypatch, frozen_release, mode
+):
+    release, digest = frozen_release
+    movers = tmp_path / "scan"
+    _scan(movers, digest=digest)
+    original = rc.evaluate_shared_ranking_gate
+
+    def evaluate(**kwargs):
+        assert kwargs["expected_code_digest"] is None and kwargs["release_dir"] == release
+        result = original(**kwargs)
+        assert result["freshness_result"]["offset_mode"] == "same_timebase"
+        if mode != "native":
+            result["freshness_result"]["offset_mode"] = mode
+        return result
+
+    monkeypatch.setattr(rc, "evaluate_shared_ranking_gate", evaluate)
+    monkeypatch.setattr(p, "_capture_publication_clock", lambda gates: _observer())
+    _, bound = p._prepare_publication(p.Generation.read(movers, None, None, None), release)
+    if mode == "native":
+        assert bound().source.ranking_status == "CURRENT"
+    else:
+        with pytest.raises(p.PublicationFailure, match="evaluation"):
+            bound()
+
+
+@pytest.mark.parametrize("fault", ["scan", "instant", "reason", "bounds", "counts", "digest"])
+def test_invalid_receipt_rejected_before_commit_and_next_tick_recovers(
+    tmp_path, monkeypatch, frozen_release, fault
+):
+    release, digest = frozen_release
+    movers = tmp_path / "scan"
+    _scan(movers, digest=digest)
+    out, state = tmp_path / "out", tmp_path / "state"
+    for directory in (out, state):
+        directory.mkdir(mode=0o700)
+    monkeypatch.setattr(p, "_capture_publication_clock", lambda gates: _observer())
+    original = p.Evaluation.proof
+
+    def broken(self, *args, **kwargs):
+        proof = original(self, *args, **kwargs)
+        if fault == "scan":
+            proof["producer_clock"]["scan_code_digest"] = "1" * 64
+        elif fault == "instant":
+            proof["source_freshness"]["observed_wall_utc"] = CLOSE
+        elif fault == "reason":
+            proof["source_freshness"]["reason"] = "UNAVAILABLE_INVALID"
+        elif fault == "bounds":
+            proof["source_freshness"]["upper_bound_us"] = -1
+        elif fault == "counts":
+            proof["meta_trend_counts"]["unavailable"] = 1
+        else:
+            proof["output_schema_sha256"] = "1" * 64
+        return proof
+
+    arguments: dict[str, Any] = dict(
+        movers=movers,
+        ranking=None,
+        out=out,
+        state=state,
+        release=release,
+        calibration=None,
+        calibration_sha256=None,
+        prepare=p._prepare_publication,
+    )
+    with monkeypatch.context() as injection:
+        injection.setattr(p.Evaluation, "proof", broken)
+        with pytest.raises(ValueError):
+            p.publish_generation(**arguments)
+    assert list(out.iterdir()) == []
+    with p.publisher_ledger(out, state) as db:
+        assert db.execute("select count(*) from tv_publications").fetchone() == (0,)
+        assert db.execute("select count(*) from tv_publication_receipts").fetchone() == (0,)
+    assert p.publish_generation(**arguments)[2] == "pass"
+    assert all((out / (name + ".receipt.json")).exists() for name in p.OUTPUTS)
+
+
+@pytest.mark.parametrize(
+    ("mode", "seconds", "offset", "allowed"),
+    [
+        ("signed_offset_interval", 1, 3, True),
+        ("corrected_midpoint_radius", 1, 3, True),
+        ("signed_offset_interval", -5, 31, False),
+        ("corrected_midpoint_radius", 1, 185, False),
+    ],
+)
+def test_genuine_signed_source_keeps_wall_age_and_withholds_unrepresentable(
+    tmp_path, monkeypatch, frozen_release, mode, seconds, offset, allowed
+):
+    release, digest = frozen_release
+    out, state = tmp_path / "out", tmp_path / "state"
+    for directory in (out, state):
+        directory.mkdir(mode=0o700)
+    movers = tmp_path / "scan"
+    _scan(movers, digest=digest)
+    evidence: dict[str, Any] = dict(
+        bound_evidence_kind=rc.BOUND_KIND_PAIRED_TWO_WAY_EXCHANGE,
+        bound_provenance="paired-two-way-exchange:fictional-source",
+        bound_record_sha256="3" * 64,
+        bound_validity_clock="reader_wall_utc",
+        measurement_start_utc=(INSTANT - timedelta(seconds=12)).isoformat(),
+        measurement_end_utc=(INSTANT - timedelta(seconds=11)).isoformat(),
+        bound_valid_from_utc=(INSTANT - timedelta(seconds=10)).isoformat(),
+        bound_valid_until_utc=(INSTANT + timedelta(seconds=10)).isoformat(),
+        includes_drift_and_resolution=True,
+    )
+    if mode == "signed_offset_interval":
+        evidence.update(offset_lo_us=offset * 10**6 - 1, offset_hi_us=offset * 10**6 + 1)
+    else:
+        evidence.update(offset_midpoint_us=offset * 10**6, residual_radius_us=1)
+
+    def sample(gates):
+        bracket, stamp = _observer(seconds)
+        stamp.update(boot_id="fictional-other", timebase_id="linux-boottime:fictional-other")
+        return bracket, stamp
+
+    monkeypatch.setattr(p, "_capture_publication_clock", sample)
+
+    def prepare(gen, folder):
+        return digest, p._generation_evaluator(
+            gen, digest, folder, gates=rc, offset_evidence=evidence
+        )
+
+    args: dict[str, Any] = dict(
+        movers=movers,
+        ranking=None,
+        out=out,
+        state=state,
+        release=release,
+        calibration=None,
+        calibration_sha256=None,
+        prepare=prepare,
+    )
+    if allowed:
+        assert p.publish_generation(**args)[2] == "pass"
+        for name in p.OUTPUTS:
+            receipt = json.loads((out / (name + ".receipt.json")).read_bytes())
+            assert receipt["source_freshness"]["offset_mode"] == mode
+            assert receipt["source_freshness"]["raw_age_us"] == seconds * 10**6
+            assert receipt["source_age_secs"] == seconds
+    else:
+        with pytest.raises(p.PublicationFailure, match="evaluation"):
+            p.publish_generation(**args)
+        assert not list(out.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("feed", "sources", "universe", "wanted"),
+    [
+        ("  fictional  ", ["a", "b"], 3, ("fictional", 2, 3)),
+        ("", {}, True, (None, None, None)),
+        ("  ", [], -4, (None, 0, None)),
+        (5, None, 3.0, (None, None, None)),
+        ("wrong\nline", [], 0, None),
+        ("x" * 65, [], 0, None),
+    ],
+)
+def test_acquisition_projection(feed, sources, universe, wanted):
+    evidence: dict[str, Any] = dict(
+        entitled_source_present=True,
+        market_data_feed=feed,
+        feed_sources=sources,
+        universe_scanned=universe,
+    )
+    if wanted is None:
+        with pytest.raises(ValueError):
+            p._acquisition_projection(evidence)
+    else:
+        actual = p._acquisition_projection(evidence)
+        assert (
+            actual.market_data_feed,
+            actual.feed_sources_count,
+            actual.universe_scanned,
+        ) == wanted
+        assert set(actual.model_dump()) == {
+            "market_data_feed",
+            "feed_sources_count",
+            "universe_scanned",
+            "entitled_source_present",
+        }

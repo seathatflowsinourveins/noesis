@@ -39,6 +39,7 @@ def test_private_tick_emits_unavailability_and_all_four_receipts(tmp_path, monke
             for side in ("LONG", "SHORT")
         }
     )
+    monkeypatch.setattr(p, "monotonic_ns", lambda: 1)
     count = 0
 
     def sample():

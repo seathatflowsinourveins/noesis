@@ -147,6 +147,7 @@ def _fixture():
         source=source,
         calibration=p.Calibration.model_validate(dict(LONG=side, SHORT=side)),
         publisher_clock=clock,
+        diagnostic_fixture_enabled=True,
         publisher_digest=digest,
         publisher_clock_bracket=p.ClockBracket(
             boottime_before_ns=2 * 10**9, boottime_after_ns=2 * 10**9 + 1
@@ -168,11 +169,12 @@ def _fixture():
 
 
 def test_two_diagnostics_preserve_first_time_and_refuse_payload_change(tmp_path, monkeypatch):
-    """Decision 17 pos-03 superseding two-tick diagnostic retry and conflicting bytes."""
+    """Acceptance case 7 supersedes alert_publication/pos-03-retry-same-events-next-tick.json."""
     out, state = tmp_path / "out", tmp_path / "state"
     for d in (out, state):
         d.mkdir(mode=0o700)
     frame = _fixture()
+    monkeypatch.setattr(p, "monotonic_ns", lambda: 1)
     monkeypatch.setattr(p, "_wall_now", lambda: frame.instant)
     with p.publisher_ledger(out, state) as db:
         stamp, result = p._write_tick(
@@ -191,6 +193,17 @@ def test_two_diagnostics_preserve_first_time_and_refuse_payload_change(tmp_path,
                 }
             ),
         )
+        updated_clock = newer.publisher_clock.model_copy(
+            update={"boottime_ns": 3 * 10**9, "monotonic_ns": 3 * 10**9}
+        )
+        newer = replace(
+            newer,
+            publisher_clock=updated_clock,
+            publisher_clock_bracket=p.ClockBracket(
+                boottime_before_ns=3 * 10**9, boottime_after_ns=3 * 10**9 + 1
+            ),
+            freshness=rc.evaluate_clock_freshness(newer.producer_clock, updated_clock.model_dump()),
+        )
         a, b = frame.previews
         changed = dict(b, payload={**b["payload"], "limit_collar_bps": 9})
         retry = replace(newer, previews=[a, changed])
@@ -198,6 +211,17 @@ def test_two_diagnostics_preserve_first_time_and_refuse_payload_change(tmp_path,
         p._write_tick(
             db, out, lambda: retry, prepared_event_ids=[v["event_id"] for v in retry.previews]
         )
+        import json
+
+        companion = json.loads((out / p.META_FILE).read_bytes())
+        second = json.loads((out / p.ALERT_FILE).read_bytes())
+        assert (
+            second["publication"]["companion_meta_trend_published_at_utc"]
+            == companion["publication"]["published_at_utc"]
+            == retry.publisher_clock.wall_utc
+        )
+        assert second["calibration"] == companion["calibration"]
+        assert [a["event_id"] for a in second["alerts"]] == [frame.previews[0]["event_id"]]
         assert db.execute("select count(*) from tv_alert_events").fetchone() == (2,)
         assert db.execute(
             "select distinct first_committed_at_utc_text from tv_alert_events"
@@ -403,6 +427,7 @@ def test_changed_builder_stage_time_is_a_visible_conflict(tmp_path, monkeypatch)
         return preview
 
     original = build()
+    monkeypatch.setattr(p, "monotonic_ns", lambda: 1)
     monkeypatch.setattr(p, "_wall_now", lambda: fixture.instant)
     with p.publisher_ledger(out, state) as db:
         first = replace(fixture, previews=[original])
@@ -480,6 +505,9 @@ def test_event_specific_entry_on_ranked_row(
         fixture,
         rows=[row],
         calibration=fixture.calibration.model_copy(update={"LONG": qualified}),
+        unanimous_entry_sides=frozenset({("FQZZ", "LONG")})
+        if directional_votes == 5 and authorised
+        else frozenset(),
         previews=[preview] if preview else [],
         authorized_entries=frozenset({preview["event_id"]})
         if authorised and preview
@@ -563,3 +591,21 @@ def test_decision17_named_frozen_mutation(line):
         source.update(scan_generated_at_utc="2026-01-02T13:59:59+00:00", source_age_secs=2)
     with pytest.raises(ValueError):
         model.model_validate(doc)
+
+
+def test_retained_diagnostic_requires_explicit_fixture_switch():
+    frame = _fixture()
+    frame = replace(frame, diagnostic_fixture_enabled=False)
+    with p.duckdb.connect(":memory:") as db:
+        db.execute(p.LEDGER_SCHEMA)
+        doc = p._alert_document(db, frame, frame, frame.publisher_clock.wall_utc)
+    assert doc["alerts"] == [] and doc["counts"]["suppressed_unavailable"] == 2
+
+
+def test_free_form_annotation_validates_on_legacy_wire_and_is_refused_in_preview():
+    frame = _fixture()
+    original = frame.previews[0]
+    raw = dict(original["payload"], momentum_trigger_reason={"reason": [{"annotation": "fiction"}]})
+    p.TvAlertV1.model_validate(raw)
+    with pytest.raises(ValueError, match="governance annotation"):
+        p.Preview.model_validate(dict(original, payload=raw))

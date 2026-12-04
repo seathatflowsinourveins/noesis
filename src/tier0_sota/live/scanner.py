@@ -66,6 +66,13 @@ from tier0_sota.live.compounding_feedback import (
     resolve_session_be_plus_fee_bps,
     snapshot_compounding_feedback_policy,
 )
+from tier0_sota.live.ranking_contract import (
+    RANKING_CONTRACT_VERSION,
+    build_scan_id,
+    build_unattested_scanner_bar_inventory,
+    capture_scan_clock_evidence,
+    evaluate_calibration_pin,
+)
 from tier0_sota.live.stage_manifest import (
     SCAN_CODE_DIGEST_FIELD,
     InconsistentScanDigestError,
@@ -6515,6 +6522,13 @@ class ExtremeMoverScanner:
         now_ns = int(now.timestamp() * 1_000_000_000)
         scan_as_of_ns = now_ns
         scan_code_digest = resolve_running_code_digest()
+        # Host clock readings are bound to the scan instant only when this scan read that
+        # instant from the host clock itself; an injected instant gets evidence without them.
+        scan_clock_evidence = capture_scan_clock_evidence(
+            generated_at_utc=now.isoformat(),
+            scan_code_digest=scan_code_digest,
+            read_host_clock=now_utc is None,
+        )
         eff_cat_factors_raw = (
             catalyst_factors if catalyst_factors is not None else self.catalyst_factors
         )
@@ -7810,11 +7824,13 @@ class ExtremeMoverScanner:
             manifest_dir=output_path.parent if output_path is not None else None,
             top_n=max(15, int(top_k)),
             scan_code_digest=scan_code_digest,
+            scan_clock_evidence=scan_clock_evidence,
         )
         manifest = {
             "schema_version": "tier0.whole-market-movers.v2",
             "generated_at_utc": now.isoformat(),
             SCAN_CODE_DIGEST_FIELD: scan_code_digest,
+            "scan_clock_evidence": scan_clock_evidence,
             "market_data_feed": feed.value,
             "market_data_budgeter": self._market_data_budgeter().snapshot(),
             "feed_sources": feed_sources,
@@ -8208,6 +8224,39 @@ def _build_volume_breakpoint_payload(
     }
 
 
+def _causal_mtf_features_once(
+    sym: str,
+    bars_seq: Sequence[Any] | None,
+    cache: dict[str, dict[str, Any] | None] | None,
+) -> dict[str, Any] | None:
+    """Convert a symbol's 1m bars and build its causal MTF features at most once.
+
+    The entry holds the converted bars, the pre-wall flag and the feature frame (None when
+    building it raised what the evaluators' callers treat as "no result"). With a ``cache`` the
+    work is done on the first request for the symbol and reused by every later one.
+    """
+    if cache is not None and sym in cache:
+        return cache[sym]
+    entry: dict[str, Any] | None = None
+    conv_res = _bars_seq_to_polars_1m(sym, bars_seq) if bars_seq else None
+    if conv_res is not None:
+        df_1m, is_prewall = conv_res
+        feat: pl.DataFrame | None
+        try:
+            feat = disc.build_causal_mtf_playback_features(
+                df_1m,
+                symbol=sym,
+                fail_closed_postwall=is_prewall,
+                observational_only=not is_prewall,
+            )
+        except (ValueError, TypeError, RuntimeError):
+            feat = None
+        entry = {"df_1m": df_1m, "is_prewall": is_prewall, "feat": feat}
+    if cache is not None:
+        cache[sym] = entry
+    return entry
+
+
 def _build_reversal_convergence_payload(
     sym: str,
     row: Mapping[str, Any],
@@ -8215,21 +8264,22 @@ def _build_reversal_convergence_payload(
     px: float,
     bars_seq: Sequence[Any] | None,
     rev_override: Mapping[str, Any] | None,
+    mtf_feat_cache: dict[str, dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Resolve reversal_convergence from override, causal 1m bars, or scanner row fallback."""
     src: Mapping[str, Any] | None = rev_override
     if src is None and isinstance(row.get("reversal_convergence"), Mapping):
         src = row["reversal_convergence"]
     if src is None and bars_seq:
-        conv_res = _bars_seq_to_polars_1m(sym, bars_seq)
-        if conv_res is not None:
-            df_1m, is_prewall = conv_res
+        feat_entry = _causal_mtf_features_once(sym, bars_seq, mtf_feat_cache)
+        if feat_entry is not None and feat_entry["feat"] is not None:
             try:
                 src = disc.evaluate_causal_decisive_reversal_state(
-                    df_1m,
+                    feat_entry["df_1m"],
                     symbol=sym,
-                    fail_closed_postwall=is_prewall,
-                    observational_only=not is_prewall,
+                    fail_closed_postwall=feat_entry["is_prewall"],
+                    observational_only=not feat_entry["is_prewall"],
+                    precomputed_feat=feat_entry["feat"],
                 )
             except (ValueError, TypeError, RuntimeError):
                 src = None
@@ -8494,6 +8544,7 @@ def _resolve_mtf_mega_trend(
     bars_seq: Sequence[Any] | None,
     *,
     side: str,
+    mtf_feat_cache: dict[str, dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Resolve 5-interval (1m/5m/15m/1h/1D) MTF mega-trend agreement cleanly."""
     explicit = row.get("mtf_mega_trend")
@@ -8513,18 +8564,23 @@ def _resolve_mtf_mega_trend(
         return disc.classify_mtf_mega_trend(per_interval_votes=votes, side=side)
 
     if bars_seq:
-        conv_res = _bars_seq_to_polars_1m(sym, bars_seq)
-        if conv_res is not None:
-            df_1m, is_prewall = conv_res
-            try:
-                return disc.evaluate_causal_mtf_mega_trend(
-                    df_1m,
-                    symbol=sym,
-                    fail_closed_postwall=is_prewall,
-                    observational_only=not is_prewall,
-                )
-            except (ValueError, TypeError, RuntimeError):
-                pass
+        feat_entry = _causal_mtf_features_once(sym, bars_seq, mtf_feat_cache)
+        if feat_entry is not None and feat_entry["feat"] is not None:
+            # The mega-trend from the bars does not depend on the side: one evaluation serves
+            # the base side and the flipped side.
+            if "mega" not in feat_entry:
+                try:
+                    feat_entry["mega"] = disc.evaluate_causal_mtf_mega_trend(
+                        feat_entry["df_1m"],
+                        symbol=sym,
+                        fail_closed_postwall=feat_entry["is_prewall"],
+                        observational_only=not feat_entry["is_prewall"],
+                        precomputed_feat=feat_entry["feat"],
+                    )
+                except (ValueError, TypeError, RuntimeError):
+                    feat_entry["mega"] = None
+            if feat_entry["mega"] is not None:
+                return dict(feat_entry["mega"])
 
     long_n = _first_int(mtf_sum, "intervals_aligned_long")
     short_n = _first_int(mtf_sum, "intervals_aligned_short")
@@ -8611,6 +8667,48 @@ def _build_lossless_1000rpm_plan(
     }
 
 
+def _entry_bar_slots(row: Mapping[str, Any]) -> Any:
+    """Per-timeframe bar records a producer supplied on a row, under either accepted key."""
+    slots = row.get("mtf_bar_slots")
+    return slots if slots is not None else row.get("bar_finality_slots")
+
+
+def _build_entry_bar_inventory(
+    sym: str,
+    row: Mapping[str, Any],
+    mtf_sum: Mapping[str, Any],
+    bars_seq: Sequence[Any] | None,
+    *,
+    scan_id: str,
+    as_of_utc: str,
+) -> dict[str, Any]:
+    """The five-slot bar inventory of one ranking entry.
+
+    Slot records supplied on the row are decided on their own evidence. Otherwise the live 1m
+    bar is published as observed only: its time (the row's early-detection bar close, else
+    the last 1m bar's start plus one minute) and the scanner's 1m vote, never a counted close.
+    """
+    observed_close: str | None = None
+    early = row.get("early_detection")
+    if isinstance(early, Mapping) and isinstance(early.get("bar_close_utc"), str):
+        observed_close = early["bar_close_utc"]
+    elif bars_seq:
+        last_ts = _ga(bars_seq[-1], "timestamp")
+        if isinstance(last_ts, datetime):
+            last_utc = last_ts.astimezone(UTC) if last_ts.tzinfo else last_ts.replace(tzinfo=UTC)
+            observed_close = (last_utc + timedelta(minutes=1)).isoformat()
+    votes = mtf_sum.get("per_interval_votes")
+    supplied = _entry_bar_slots(row)
+    return build_unattested_scanner_bar_inventory(
+        symbol=sym,
+        observed_1m_close_utc=observed_close,
+        observed_1m_vote=votes.get("1m") if isinstance(votes, Mapping) else None,
+        attested_slots=supplied if isinstance(supplied, Mapping) else None,
+        scan_id=scan_id,
+        as_of_utc=as_of_utc,
+    )
+
+
 DEFAULT_MAX_DISARMED_CANDIDATES: int = 100
 
 
@@ -8687,6 +8785,8 @@ def build_grand_market_ranking(
     max_disarmed_candidates: int = DEFAULT_MAX_DISARMED_CANDIDATES,
     scan_code_digest: str | None = None,
     policy_snapshot: CompoundingFeedbackPolicySnapshot | None = None,
+    scan_clock_evidence: Mapping[str, Any] | None = None,
+    calibration_pin: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build `tier0.grand-market-ranking.v1` across momentum ignition & decisive reversals."""
     eff_scan_code_digest = (
@@ -8717,6 +8817,19 @@ def build_grand_market_ranking(
             decision_ts_invalid = True
     else:
         as_of_dt = datetime.now(UTC)
+    # One timestamp string for the document, its clock evidence and every bar's as-of check.
+    gen_iso = generated_at_utc or (as_of_dt or datetime.now(UTC)).isoformat()
+    # Host readings are captured only when this call read the instant from the host clock.
+    eff_scan_clock_evidence = (
+        dict(scan_clock_evidence)
+        if scan_clock_evidence is not None
+        else capture_scan_clock_evidence(
+            generated_at_utc=gen_iso,
+            scan_code_digest=eff_scan_code_digest,
+            read_host_clock=generated_at_utc is None,
+        )
+    )
+    bar_scan_id = build_scan_id(gen_iso, eff_scan_code_digest)
 
     # Every symbol of this ranking is judged against one read of the feedback policy, taken
     # fresh on each call unless the caller passes the snapshot its own scan already took.
@@ -8812,12 +8925,16 @@ def build_grand_market_ranking(
             else ("SELL" if raw_side in {"SELL", "SHORT"} else ("BUY" if chg >= 0.0 else "SELL"))
         )
         eff_px = px if (px is not None and px > 0.0) else 1.0
+        # One conversion and one MTF feature build per symbol, shared by the reversal state
+        # and the mega-trend; dropped with the symbol so nothing accumulates over the universe.
+        sym_feat_cache: dict[str, dict[str, Any] | None] = {}
         rev_conv = _build_reversal_convergence_payload(
             sym,
             row,
             px=eff_px,
             bars_seq=(bars_map or {}).get(sym),
             rev_override=(reversal_by_symbol or {}).get(sym),
+            mtf_feat_cache=sym_feat_cache,
         )
         rev_stage = str(rev_conv["reversal_stage"])
         rev_dir = str(rev_conv["reversal_direction"])
@@ -8827,6 +8944,7 @@ def build_grand_market_ranking(
             mtf_sum,
             (bars_map or {}).get(sym),
             side=base_side,
+            mtf_feat_cache=sym_feat_cache,
         )
         if rev_stage == "AT_DECISIVE_REVERSAL" and rev_dir in {"LONG", "SHORT"}:
             eff_side = "BUY" if rev_dir == "LONG" else "SELL"
@@ -8841,6 +8959,7 @@ def build_grand_market_ranking(
                 mtf_sum,
                 (bars_map or {}).get(sym),
                 side=eff_side,
+                mtf_feat_cache=sym_feat_cache,
             )
 
         dec_row = row_for_playback | {
@@ -9086,6 +9205,14 @@ def build_grand_market_ranking(
             "opportunity_quality_score": opp_qual_score,
             "symbol_quality_tier": qual_tier,
             "mtf_mega_trend": mtf_mega,
+            "mtf_bar_inventory": _build_entry_bar_inventory(
+                sym,
+                row,
+                mtf_sum,
+                (bars_map or {}).get(sym),
+                scan_id=bar_scan_id,
+                as_of_utc=gen_iso,
+            ),
             "list_memberships": memberships,
             "early_momentum_rocket": is_rocket,
             "lossless_1000rpm_plan": lossless_1000rpm,
@@ -9100,6 +9227,9 @@ def build_grand_market_ranking(
             "_in_landscape": in_landscape,
             "_in_high_liq_mid_large": in_high_liq_mid_large,
         }
+        if isinstance(_entry_bar_slots(row), Mapping):
+            # The producer's own slot records travel with the row so a reader can verify them.
+            entry_obj["mtf_bar_slots"] = _entry_bar_slots(row)
         if is_disarmed:
             disarmed_pool.append(entry_obj)
         else:
@@ -9151,6 +9281,10 @@ def build_grand_market_ranking(
             str(r["symbol"]),
         ),
     )
+    # The first rank a symbol has in the full ranking, looked up once instead of per item.
+    rank_by_sym: dict[str, Any] = {}
+    for ranked_row in all_ranked:
+        rank_by_sym.setdefault(ranked_row["symbol"], ranked_row["grand_rank"])
     landscape_extreme_movers = [
         _clean(r, r_idx)
         for r_idx, r in enumerate(
@@ -9158,11 +9292,7 @@ def build_grand_market_ranking(
         )
     ]
     for item in landscape_extreme_movers:
-        orig_rank = next(
-            (a["grand_rank"] for a in all_ranked if a["symbol"] == item["symbol"]),
-            item["grand_rank"],
-        )
-        item["grand_rank"] = orig_rank
+        item["grand_rank"] = rank_by_sym.get(item["symbol"], item["grand_rank"])
     lossless_high_liq_mid_large_caps = [
         _clean(r, r_idx)
         for r_idx, r in enumerate(
@@ -9170,11 +9300,7 @@ def build_grand_market_ranking(
         )
     ]
     for item in lossless_high_liq_mid_large_caps:
-        orig_rank = next(
-            (a["grand_rank"] for a in all_ranked if a["symbol"] == item["symbol"]),
-            item["grand_rank"],
-        )
-        item["grand_rank"] = orig_rank
+        item["grand_rank"] = rank_by_sym.get(item["symbol"], item["grand_rank"])
 
     tracks = {
         "mega_trend_mtf_unanimous": mega_trend_unanimous,
@@ -9191,8 +9317,11 @@ def build_grand_market_ranking(
 
     doc: dict[str, Any] = {
         "schema_version": GRAND_MARKET_RANKING_SCHEMA_VERSION,
-        "generated_at_utc": generated_at_utc or datetime.now(UTC).isoformat(),
+        "generated_at_utc": gen_iso,
         SCAN_CODE_DIGEST_FIELD: eff_scan_code_digest,
+        "ranking_contract_version": RANKING_CONTRACT_VERSION,
+        "scan_clock_evidence": eff_scan_clock_evidence,
+        "calibration_gate": evaluate_calibration_pin(calibration_pin, as_of_utc=gen_iso),
         "active_session": sess_u,
         "macro_regime": int(macro_regime),
         "universe_scanned": max(int(universe_scanned), len(merged)),

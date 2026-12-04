@@ -112,3 +112,53 @@ def test_stale_schema_pin_fails_publication_receipt():
     )
     with pytest.raises(ValueError, match="schema pin mismatch"):
         p._pinned_receipt(receipt)
+
+
+@pytest.mark.parametrize("constant", [False, 0.0])
+def test_fixed_integer_receipt_counts_require_json_integers(constant):
+    with pytest.raises(ValueError):
+        p.LedgerCounts(rows_total=0, eligible_total=0, eligible_disarmed=constant)
+
+
+def test_strict_json_refuses_overflowed_exponent():
+    with pytest.raises(ValueError):
+        p._read_object(b'{"field":1e400}')
+
+
+@pytest.mark.parametrize("opposite", ["QUALIFIED", "NOT_QUALIFIED", "UNAVAILABLE"])
+def test_receipt_allows_separate_calibration_evidence_for_each_side(opposite):
+    from test_tv_publisher_previews import _fixture
+
+    frame = _fixture()
+    doc = p._meta_document(frame)
+    proof = p._receipt_context(frame.proof(p.META_FILE, None, None), p._json_bytes(doc))
+    proof.update(
+        confirmed_at_utc=proof["published_at_utc"],
+        confirmed_by="SAME_TICK",
+        readback_sha256=proof["document_sha256"],
+    )
+    long = dict(
+        evidence_id="fiction/long",
+        evidence_sha256="2" * 64,
+        status="QUALIFIED",
+        reason=None,
+        qualified_count=1,
+        cohort_count=15,
+    )
+    short = (
+        proof["calibration"]["SHORT"]
+        if opposite == "UNAVAILABLE"
+        else dict(
+            evidence_id="fiction/short",
+            evidence_sha256="3" * 64,
+            status=opposite,
+            qualified_count=int(opposite == "QUALIFIED"),
+            cohort_count=15,
+            reason=None if opposite == "QUALIFIED" else "NO_QUALIFYING_ENTRY_RULE",
+        )
+    )
+    proof["calibration"] = {"LONG": long, "SHORT": short}
+    assert p._pinned_receipt(proof).calibration.SHORT.status == opposite
+    long["qualified_count"] = 0
+    with pytest.raises(ValueError):
+        p._pinned_receipt(proof)
