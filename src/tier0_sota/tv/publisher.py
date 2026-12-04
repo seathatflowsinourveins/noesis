@@ -27,6 +27,7 @@ from tier0_sota.tv.bridge import TvAlertV1
 from tier0_sota.tv.tickets import (
     OVERNIGHT_24X5_LEADERS,
     _build_grand_rank_candidate_alert,
+    _format_tv_row_symbol,
     _opt_float,
     current_et_session,
     resolve_tv_exchange_symbol,
@@ -134,6 +135,29 @@ class Generation:
                 return "UNAVAILABLE_INVALID"
         return None
 
+    def matches_acquisition(self, evidence: Mapping[str, Any] | None) -> bool:
+        """Bind Quant's entitlement verdict to the retained movers bytes."""
+        if not evidence or evidence.get("entitled_source_present") is not True:
+            return False
+        scan = self.movers.document
+        sweep = scan.get("full_market_sweep_summary")
+        if not isinstance(sweep, Mapping):
+            return False
+        expected = {
+            key: scan.get(key)
+            for key in (
+                "market_data_feed",
+                "feed_sources",
+                "market_data_budgeter",
+                "generated_at_utc",
+                "scan_code_digest",
+            )
+        }
+        expected["universe_scanned"] = sweep.get("universe_scanned")
+        if any(value is None for value in expected.values()):
+            return False
+        return _json_bytes(expected) == _json_bytes({key: evidence.get(key) for key in expected})
+
     def gate_arguments(
         self, *, observed_clock: Mapping[str, Any], publisher_digest: str
     ) -> dict[str, Any]:
@@ -237,6 +261,24 @@ def darkpool_unusual_volume(row: Mapping[str, Any]) -> bool:
         or (_opt_float(relative, min_val=0) or 0) >= 2.0
         or (_opt_float(row.get("hidden_volume_ratio"), min_val=0) or 0) >= 1.15
     )
+
+
+def darkpool_members(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    resolve_identity: Callable[[Mapping[str, Any]], Any],
+) -> list[str]:
+    """Select same-generation display signals using the shared canonical identity."""
+    members = []
+    for row in rows:
+        identity = resolve_identity(row)
+        canonical = identity.canonical_symbol
+        if identity.malformed_reason or not canonical or not darkpool_unusual_volume(row):
+            continue
+        display = _format_tv_row_symbol({**row, "symbol": canonical}, exchange_map={})
+        if display.rsplit(":", 1)[-1] == canonical:
+            members.append(display)
+    return members
 
 
 def build_sections(
@@ -566,15 +608,15 @@ def _confirm(db: duckdb.DuckDBPyConnection, out: Path, proof: dict[str, Any], *,
     }
     path = out / (output + ".receipt.json")
     sealed = _json_bytes(PublicationReceipt.model_validate(receipt).model_dump())
+    if not path.exists() or path.read_bytes() != sealed:
+        _replace_bytes(path, sealed)
+    if path.read_bytes() != sealed:
+        raise ValueError("receipt readback mismatch")
     if row is None:
         db.execute(
             "INSERT INTO tv_publication_receipts VALUES (?,?,?,?,?)",
             [output, stamp, proof["document_sha256"], confirmed, mode],
         )
-    if not path.exists() or path.read_bytes() != sealed:
-        _replace_bytes(path, sealed)
-    if path.read_bytes() != sealed:
-        raise ValueError("receipt readback mismatch")
 
 
 def _reconcile(db: duckdb.DuckDBPyConnection, out: Path) -> None:
@@ -863,6 +905,27 @@ class WatchCounts(_WireModel):
     disarmed_excluded: Count
 
 
+def qualified_freshness(result: Mapping[str, Any] | None, *, ceiling_us: int) -> str:
+    """Check the shared evaluator's verdict against its exact interval at this stage."""
+    if (
+        not result
+        or type(result.get("ceiling_us")) is not int
+        or result["ceiling_us"] != ceiling_us
+    ):
+        return "UNAVAILABLE_CLOCK_UNVERIFIED"
+    low, high = result.get("lower_bound_us"), result.get("upper_bound_us")
+    if type(low) is not int or type(high) is not int or low > high:
+        return "UNAVAILABLE_CLOCK_UNVERIFIED"
+    verdict = result.get("verdict")
+    if verdict == "UNAVAILABLE_INVALID" and high < 0:
+        return verdict
+    if verdict == "UNAVAILABLE_STALE" and low >= ceiling_us:
+        return verdict
+    if verdict == "AVAILABLE" and result.get("available") is True and 0 <= low <= high < ceiling_us:
+        return verdict
+    return "UNAVAILABLE_CLOCK_UNVERIFIED"
+
+
 class PublicationReceipt(_WireModel):
     schema_version: Literal["tier0.tv-publication-receipt.v1"]
     output: Literal[
@@ -923,15 +986,10 @@ class PublicationReceipt(_WireModel):
             raise ValueError("unavailable source has eligible rows")
         if self.ranking_status == "CURRENT":
             fresh = self.source_freshness or {}
-            low, high = fresh.get("lower_bound_us"), fresh.get("upper_bound_us")
             if (
                 self.unavailable_reason not in (None, "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH")
                 or not self.producer_clock
-                or fresh.get("verdict") != "AVAILABLE"
-                or fresh.get("ceiling_us") != 180_000_000
-                or type(low) is not int
-                or type(high) is not int
-                or not 0 <= low <= high < 180_000_000
+                or qualified_freshness(fresh, ceiling_us=180_000_000) != "AVAILABLE"
                 or self.source_age_secs is None
                 or self.source_age_secs >= 180
                 or not all(
@@ -1181,6 +1239,64 @@ class Trend(_WireModel):
     unavailable_reason: Literal["TIMEFRAME_EVIDENCE_INCOMPLETE"] | None
 
 
+def project_inventory(inventory: Mapping[str, Any]) -> tuple[Timeframes, Trend]:
+    """Project the shared finality result. Restricted raw timestamp diagnostics stay at source."""
+    slots = inventory["slots"]
+    frames = {}
+    for label in ("1m", "5m", "15m", "1h", "1D"):
+        slot = slots[label]
+        projected = {
+            "vote": slot["vote"],
+            "source_vote": slot["source_vote"],
+            "source": slot["source_ref"],
+            "unavailable_reason": slot["reason"],
+        }
+        if label == "1D":
+            projected.update(
+                {
+                    field: slot[field]
+                    for field in (
+                        "prior_bar_state",
+                        "prior_session_date",
+                        "prior_close_utc",
+                        "current_bar_state",
+                        "current_session_date",
+                    )
+                }
+            )
+            projected["vote_basis"] = "LAST_CLOSED_1M_VS_PRIOR_EXTENDED_SESSION_CLOSE"
+        else:
+            projected.update(
+                bar_state=slot["bar_state"],
+                bar_close_utc=slot["bar_close_utc"],
+                source_bar_close_utc=slot.get("source_bar_close_utc"),
+            )
+        frames[label] = projected
+    complete = inventory["inventory_complete"]
+    count = inventory["substantiated_count"] if complete else None
+    substantiated = count == 5
+    tier = None
+    if substantiated:
+        if inventory["mega_trend_unanimous"]:
+            tier = "UNANIMOUS_5_OF_5_MEGA_TREND"
+        elif inventory["four_of_five_observed"]:
+            tier = "STRONG_4_OF_5_MEGA_TREND"
+        else:
+            tier = "MIXED_MTF"
+    return Timeframes.model_validate(frames), Trend.model_validate(
+        dict(
+            inventory_complete=complete,
+            substantiated_count=count,
+            status="SUBSTANTIATED" if substantiated else "UNAVAILABLE",
+            mega_trend_tier=tier,
+            direction=inventory["direction"] if substantiated else None,
+            aligned_intervals_count=inventory["aligned_intervals_count"] if substantiated else None,
+            total_intervals=inventory["total_intervals"],
+            unavailable_reason=None if substantiated else "TIMEFRAME_EVIDENCE_INCOMPLETE",
+        )
+    )
+
+
 class MetaRow(_WireModel):
     symbol: Symbol
     tv_symbol: (
@@ -1270,6 +1386,15 @@ class MetaManifest(_WireModel):
         return self
 
 
+def _preview_order(wire: TvAlertV1) -> TvAlertV1:
+    if wire.session != "RTH" and (wire.order_type != "STOP_LIMIT" or wire.limit_collar_bps <= 0):
+        raise ValueError("invalid off-hours order type")
+    return wire
+
+
+PreviewWire = Annotated[TvAlertV1, AfterValidator(_preview_order)]
+
+
 class Preview(_WireModel):
     event_id: Digest
     event_disposition: Literal["DIAGNOSTIC", "ENTRY"]
@@ -1279,7 +1404,7 @@ class Preview(_WireModel):
     bar_timeframe: Literal["1m"]
     bar_close_utc: SourceStamp
     bar_close_utc_ms: Annotated[int, Field(ge=0, multiple_of=60_000)]
-    payload: TvAlertV1
+    payload: PreviewWire
 
     @model_validator(mode="after")
     def _wire(self) -> Self:
@@ -1292,10 +1417,6 @@ class Preview(_WireModel):
             self.alert_type,
         ) or close != timedelta(milliseconds=self.bar_close_utc_ms):
             raise ValueError("nested alert identity mismatch")
-        if wire.session != "RTH" and (
-            wire.order_type != "STOP_LIMIT" or wire.limit_collar_bps <= 0
-        ):
-            raise ValueError("invalid off-hours order type")
         return self
 
 
@@ -1719,3 +1840,24 @@ def _write_tick(
         if meta.source.unavailable_reason or alerts.source.unavailable_reason
         else "pass",
     )
+
+
+def publish_generation(
+    *,
+    movers: Path,
+    ranking: Path | None,
+    out: Path,
+    state: Path,
+    release: Path,
+    calibration: Path | None,
+    calibration_sha256: str | None,
+    prepare: Callable[[Generation, Path], tuple[str, Callable[[], Evaluation]]],
+) -> tuple[str, str, str]:
+    """Run the complete publication under one durable-state writer lock."""
+    with publisher_ledger(out, state) as db:
+        _reconcile(db, out)
+        generation = Generation.read(movers, ranking, calibration, calibration_sha256)
+        digest, evaluate = prepare(generation, release)
+        stamp, verdict = _write_tick(db, out, evaluate)
+        _export_snapshot(db, state)
+    return digest, stamp, verdict

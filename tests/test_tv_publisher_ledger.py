@@ -93,7 +93,7 @@ def test_failed_snapshot_keeps_independently_readable_previous_generation(tmp_pa
         assert (state / "latest.json").read_bytes() == latest
 
 
-def test_visible_bytes_needed_for_receipt(tmp_path):
+def test_visible_bytes_needed_for_receipt(tmp_path, monkeypatch):
     out = tmp_path / "runtime"
     out.mkdir(mode=0o700)
     state = tmp_path / "durable"
@@ -154,6 +154,15 @@ def test_visible_bytes_needed_for_receipt(tmp_path):
         publisher._reconcile(db, out)
         assert db.execute("SELECT count(*) FROM tv_publication_receipts").fetchone() == (0,)
         (out / name).write_bytes(content)
+
+        def unavailable_receipt(*args, **kwargs):
+            raise OSError("synthetic receipt failure")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(publisher, "_replace_bytes", unavailable_receipt)
+            with pytest.raises(OSError, match="synthetic receipt failure"):
+                publisher._reconcile(db, out)
+        assert db.execute("SELECT count(*) FROM tv_publication_receipts").fetchone() == (0,)
         publisher._reconcile(db, out)
         assert db.execute("SELECT confirmed_by FROM tv_publication_receipts").fetchone() == (
             "NEXT_TICK",
@@ -166,3 +175,23 @@ def test_visible_bytes_needed_for_receipt(tmp_path):
             publisher._commit_output(
                 db, proof, content, {"rows": [], "schema_version": "tier0.live-meta-trend.v1"}
             )
+
+
+def test_entitlement_proof_must_describe_this_acquisition(tmp_path):
+    path = tmp_path / "fictional.json"
+    fields = dict(
+        market_data_feed="fixture",
+        feed_sources=["fictional-feed"],
+        market_data_budgeter={"fixture": True},
+        generated_at_utc="2026-02-04T14:00:00+00:00",
+        scan_code_digest="b" * 64,
+    )
+    path.write_text(json.dumps({**fields, "full_market_sweep_summary": {"universe_scanned": 7}}))
+    generation = publisher.Generation.read(path, None, None, None)
+    evidence = {**fields, "universe_scanned": 7, "entitled_source_present": True}
+    assert generation.matches_acquisition(evidence)
+    for key in evidence:
+        assert not generation.matches_acquisition({**evidence, key: None})
+    assert not generation.matches_acquisition({**evidence, "universe_scanned": 8})
+    assert not generation.matches_acquisition({**evidence, "market_data_budgeter": {"fixture": 1}})
+    assert not generation.matches_acquisition({**evidence, "entitled_source_present": 1})

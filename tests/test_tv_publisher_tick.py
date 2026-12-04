@@ -89,3 +89,36 @@ def test_private_tick_emits_unavailability_and_all_four_receipts(tmp_path):
     assert pair.source_scan.unavailable_reason == "UNAVAILABLE_MISSING"
     assert [x.members for x in pair.sections[2:4]] == [[], []]
     assert stamp == datetime.fromtimestamp(1767362401.001, UTC).isoformat(timespec="microseconds")
+
+
+def test_publication_reads_generation_inside_lock_and_before_evaluation(tmp_path):
+    out, state = tmp_path / "out", tmp_path / "state"
+    for directory in (out, state):
+        directory.mkdir(mode=0o700)
+    movers = tmp_path / "fictional.json"
+    movers.write_bytes(b'{"grand_market_ranking":{"fixture":true}}')
+    source_reads = []
+
+    def prepare(generation, release):
+        assert release == tmp_path
+        assert generation.embedded == {"fixture": True}
+        assert (state / "tick.lock").is_file()
+        source_reads.append(generation)
+        raise RuntimeError("fixture stops after preparation")
+
+    import pytest
+
+    with pytest.raises(RuntimeError, match="fixture stops"):
+        p.publish_generation(
+            movers=movers,
+            ranking=None,
+            out=out,
+            state=state,
+            release=tmp_path,
+            calibration=None,
+            calibration_sha256=None,
+            prepare=prepare,
+        )
+    assert len(source_reads) == 1
+    assert not list(out.iterdir())
+    assert not (state / "latest.json").exists()

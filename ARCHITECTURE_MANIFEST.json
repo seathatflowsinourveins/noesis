@@ -1459,6 +1459,7 @@
     "tests/test_tv_8pm_e2e_readiness.py",
     "tests/test_tv_automation.py",
     "tests/test_tv_pine_v6_and_bridge.py",
+    "tests/test_tv_publisher_clocks.py",
     "tests/test_tv_publisher_display.py",
     "tests/test_tv_publisher_ledger.py",
     "tests/test_tv_publisher_previews.py",

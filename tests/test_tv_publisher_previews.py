@@ -130,7 +130,11 @@ def _fixture():
         publisher_digest=digest,
         producer_clock={"timebase_id": "fictional"},
         freshness=dict(
-            verdict="AVAILABLE", ceiling_us=180000000, lower_bound_us=999999, upper_bound_us=1000001
+            available=True,
+            verdict="AVAILABLE",
+            ceiling_us=180000000,
+            lower_bound_us=999999,
+            upper_bound_us=1000001,
         ),
         rows=[row],
         disarmed=frozenset(),
@@ -264,3 +268,104 @@ def test_retained_preview_refuses_disarmed_companion():
         )
         assert not doc["alerts"]
         assert doc["counts"]["suppressed_disarmed"] == 2
+
+
+def test_projection_copies_finality_and_discards_restricted_raw_timestamp():
+    from tier0_sota.tv import publisher as p
+
+    evidence = {
+        "vote": None,
+        "source_vote": 1,
+        "source_ref": None,
+        "bar_state": "UNAVAILABLE",
+        "bar_close_utc": None,
+        "source_bar_close_utc": None,
+        "reason": "SOURCE_BAR_CLOSE_INVALID",
+        "diagnostic_raw_timestamp": "original-invalid-fiction",
+    }
+    slots = {k: evidence for k in ("1m", "15m", "1h")}
+    slots["5m"] = {
+        **evidence,
+        "source_ref": "fictional:attested",
+        "bar_state": "CLOSED",
+        "bar_close_utc": "2026-01-02T14:00:00+00:00",
+        "reason": None,
+        "vote": 1,
+    }
+    slots["1D"] = {
+        "vote": None,
+        "source_vote": 1,
+        "reason": "DEPENDS_ON_1M_UNAVAILABLE",
+        "source_ref": None,
+        "prior_bar_state": "UNAVAILABLE",
+        "prior_session_date": None,
+        "prior_close_utc": None,
+        "current_bar_state": "PENDING",
+        "current_session_date": "2026-01-02",
+    }
+    inventory = {
+        "slots": slots,
+        "inventory_complete": True,
+        "total_intervals": 5,
+        "substantiated_count": 1,
+        "aligned_intervals_count": None,
+        "direction": None,
+        "four_of_five_observed": False,
+        "mega_trend_unanimous": False,
+    }
+    frames, trend = p.project_inventory(inventory)
+    assert frames.five.vote == 1 and trend.substantiated_count == 1
+    assert frames.minute.source_bar_close_utc is None
+    assert "original-invalid-fiction" not in frames.model_dump_json()
+    inventory["inventory_complete"] = False
+    _, trend = p.project_inventory(inventory)
+    assert trend.inventory_complete is False and trend.substantiated_count is None
+
+
+def test_changed_builder_stage_time_is_a_visible_conflict(tmp_path):
+    out, state = tmp_path / "out", tmp_path / "state"
+    for directory in (out, state):
+        directory.mkdir(mode=0o700)
+    fixture = _fixture()
+    source = dict(
+        symbol="FQZZ",
+        side="BUY",
+        grand_rank=1,
+        exchange="NYSE",
+        last_price=10.0,
+        natr_pct=0.015,
+        volume_breakpoint={"extreme_early_vol_breakpoint": True},
+    )
+
+    def build():
+        preview = p.ranked_preview(
+            source,
+            fixture.rows[0],
+            alert_type="EARLY_EXTREME_VOL_BREAKPOINT",
+            disposition="DIAGNOSTIC",
+            session="PRE_MARKET",
+            venue="IBKR",
+            profile="IBKR_PAPER_4002",
+            macro=0,
+            compute_event_id=lambda **fields: "1" * 64,
+        )
+        assert preview is not None
+        return preview
+
+    original = build()
+    with p.publisher_ledger(out, state) as db:
+        first = replace(fixture, previews=[original])
+        stamp, _ = p._write_tick(db, out, lambda: first)
+        regenerated = build()
+        assert original["event_id"] == regenerated["event_id"]
+        assert {
+            key
+            for key, value in original["payload"].items()
+            if value != regenerated["payload"][key]
+        } == {"staged_at_utc"}
+        altered = replace(fixture, previews=[regenerated])
+        rejected = p._alert_document(db, altered, first, stamp)
+        assert rejected["counts"]["suppressed_payload_changed"] == 1
+        assert rejected["alerts"] == []
+        retry = p._alert_document(db, first, first, stamp)
+        assert retry["alerts"] == [original]

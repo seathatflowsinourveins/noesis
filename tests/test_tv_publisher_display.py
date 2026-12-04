@@ -117,6 +117,7 @@ def test_display_bytes_and_both_receipts_bind_the_generation():
             "clock_resolution_ns": 1,
         },
         "source_freshness": {
+            "available": True,
             "verdict": "AVAILABLE",
             "ceiling_us": 180000000,
             "lower_bound_us": 999999,
@@ -224,3 +225,27 @@ def test_unrelated_release_cannot_attest_scan():
                 },
             }
         )
+
+
+def test_darkpool_uses_resolved_identity_and_retains_unmapped_for_counts():
+    from types import SimpleNamespace
+
+    from tier0_sota.tv import publisher
+
+    rows = [
+        {"symbol": "FXOR", "tv_symbol": "NYSE:FXOR", "rvol": 3, "extreme_mover_eligible": False},
+        {"symbol": "FAAB", "tv_symbol": "NYSE:FABB", "rvol": 4},
+        {"symbol": "FXNM", "rvol_normalized": 2.5},
+        {"symbol": "FXNO", "rvol": 1},
+    ]
+
+    def resolve(row):
+        if row["symbol"] == "FAAB":
+            return SimpleNamespace(canonical_symbol=None, malformed_reason="ambiguous")
+        return SimpleNamespace(canonical_symbol=row["symbol"], malformed_reason=None)
+
+    symbols = publisher.darkpool_members(rows, resolve_identity=resolve)
+    assert symbols == ["NYSE:FXOR", "FXNM"]
+    projection = publisher.build_sections([], symbols, disarmed=set(), source_available=True)
+    assert projection.local[3] == ("NYSE:FXOR",)
+    assert projection.unresolved_exchange == 1
