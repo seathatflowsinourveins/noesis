@@ -3253,6 +3253,20 @@ def load_causal_macro_calendar_vintages(
     }
 
 
+@lru_cache(maxsize=1)
+def _skchange_version() -> str:
+    """Resolve the installed skchange version once per process, not once per symbol."""
+    from importlib.metadata import PackageNotFoundError
+    from importlib.metadata import version as pkg_version
+
+    try:
+        return pkg_version("skchange")
+    except PackageNotFoundError:
+        import skchange
+
+        return str(getattr(skchange, "__version__", "unknown"))
+
+
 def detect_skchange_regime_anomalies(
     returns: Sequence[float] | np.ndarray,
     *,
@@ -3260,17 +3274,10 @@ def detect_skchange_regime_anomalies(
     recent_window: int | None = None,
 ) -> dict[str, Any]:
     """Detect structural changepoints & anomaly segments via skchange PELT/MovingWindow/CAPA."""
-    from importlib.metadata import PackageNotFoundError
-    from importlib.metadata import version as pkg_version
-
-    import skchange
     from skchange.detectors import CAPA, PELT, MovingWindow
     from skchange.interval_scorers import GaussianCost, GaussianSaving
 
-    try:
-        sk_ver = pkg_version("skchange")
-    except PackageNotFoundError:
-        sk_ver = str(getattr(skchange, "__version__", "unknown"))
+    sk_ver = _skchange_version()
 
     min_seg = max(2, int(min_segment_length))
     arr = np.asarray(returns, dtype=float).reshape(-1)
@@ -5689,13 +5696,226 @@ def evaluate_symbol_mtf_volume_playback(
     return res
 
 
+_MTF_INTERVALS_AVAILABLE_COL = "_mtf_intervals_available"
+
+
+def build_causal_mtf_playback_features(
+    bars_1m: pl.DataFrame,
+    *,
+    symbol: str,
+    prewall_cutoff_date: str = "2026-10-15",
+    fail_closed_postwall: bool = True,
+    observational_only: bool = False,
+) -> pl.DataFrame:
+    """Normalise 1m bars and attach the causal MTF intervals and playback features once.
+
+    The frame is what ``evaluate_causal_decisive_reversal_state`` and
+    ``evaluate_causal_mtf_mega_trend`` each used to build for themselves; pass it to both as
+    ``precomputed_feat`` to build it once per symbol. It carries the number of available
+    intervals in a constant column so nothing has to be recomputed from the bars.
+    """
+    norm, _ = _normalize_mtf_playback_bars(
+        bars_1m,
+        symbol=symbol,
+        prewall_cutoff_date=prewall_cutoff_date,
+        fail_closed_postwall=fail_closed_postwall,
+        observational_only=observational_only,
+    )
+    mtf_df, intervals_avail, _ = _attach_causal_mtf_intervals(norm)
+    return _add_causal_playback_features(mtf_df).with_columns(
+        pl.lit(int(intervals_avail), dtype=pl.Int32).alias(_MTF_INTERVALS_AVAILABLE_COL)
+    )
+
+
+def _resolve_causal_mtf_playback_features(
+    bars_1m: pl.DataFrame,
+    precomputed_feat: pl.DataFrame | None,
+    *,
+    symbol: str,
+    prewall_cutoff_date: str,
+    fail_closed_postwall: bool,
+    observational_only: bool,
+) -> tuple[pl.DataFrame, int, date]:
+    """Return (features, available intervals, cutoff date), building the features if not given.
+
+    A supplied frame is held to the same symbol and the same pre-wall boundary as the call:
+    features built as observational never pass for a fail-closed pre-wall evaluation.
+    """
+    if precomputed_feat is None:
+        feat = build_causal_mtf_playback_features(
+            bars_1m,
+            symbol=symbol,
+            prewall_cutoff_date=prewall_cutoff_date,
+            fail_closed_postwall=fail_closed_postwall,
+            observational_only=observational_only,
+        )
+    else:
+        if not fail_closed_postwall and not observational_only:
+            raise PreWallViolationError(
+                "fail_closed_postwall=False requires explicit observational_only=True"
+            )
+        feat = precomputed_feat
+        sym = str(symbol).strip().upper()
+        if not sym:
+            raise ValueError("symbol must be non-empty")
+        missing = [
+            col
+            for col in ("symbol", "t_close_ns", _MTF_INTERVALS_AVAILABLE_COL)
+            if col not in feat.columns
+        ]
+        if missing or feat.height == 0:
+            raise ValueError(
+                "precomputed_feat must come from build_causal_mtf_playback_features "
+                f"(missing={missing}, rows={feat.height})"
+            )
+        if feat["symbol"].n_unique() != 1 or str(feat["symbol"][0]) != sym:
+            raise ValueError(f"precomputed_feat was not built for symbol={sym!r}")
+    cutoff_d = (
+        assert_pre_wall_date(prewall_cutoff_date)
+        if fail_closed_postwall
+        else parse_iso_date(prewall_cutoff_date)
+    )
+    if precomputed_feat is not None and fail_closed_postwall:
+        cutoff_ns = (
+            int(
+                datetime(
+                    cutoff_d.year, cutoff_d.month, cutoff_d.day, 23, 59, 59, tzinfo=UTC
+                ).timestamp()
+            )
+            * 1_000_000_000
+            + 999_999_999
+        )
+        hard_wall = min(cutoff_ns, DISCOVERY_WALL_UTC_NS)
+        max_close = feat.select(pl.col("t_close_ns").max()).item()
+        if isinstance(max_close, int) and max_close > hard_wall:
+            raise PreWallViolationError(
+                f"Refused post-wall bar close t_close_ns={max_close} > wall={hard_wall}"
+            )
+    return feat, int(feat[_MTF_INTERVALS_AVAILABLE_COL][0]), cutoff_d
+
+
+# Dense pairwise distances are k x k float64: 2048 subsequences is 32 MiB. Live intraday series
+# (180 to 390 one-minute bars) use 0.25 to 1.2 MiB. Longer series go through exact row and
+# column blocks whose distance block never exceeds 256 x 4096 float64 (8 MiB).
+MAX_DENSE_LEFT_MP_SUBSEQUENCES: int = 2048
+_LEFT_MP_CHUNK_ROWS: int = 256
+_LEFT_MP_CHUNK_COLS: int = 4096
+# Mirrors of stumpy 1.14.1 `config.STUMPY_EXCL_ZONE_DENOM` and `config.STUMPY_DENOM_THRESHOLD`.
+_LEFT_MP_EXCL_ZONE_DENOM: int = 4
+_LEFT_MP_DENOM_THRESHOLD: float = 1e-14
+
+
+def _znorm_left_matrix_profile(
+    series: Sequence[float] | np.ndarray,
+    window: int,
+    *,
+    max_dense_subsequences: int = MAX_DENSE_LEFT_MP_SUBSEQUENCES,
+) -> np.ndarray:
+    """Left z-normalised matrix profile of ``series`` via ``scipy.spatial.distance.cdist``.
+
+    Entry ``i`` is the smallest z-normalised Euclidean distance between subsequence ``i`` and
+    every earlier subsequence ``j < i - excl`` with ``excl = ceil(window / 4)``, and ``inf``
+    where no such neighbour exists (``i <= excl``). It reproduces what
+    ``stumpy.stumpi(series[:warm], m=window, egress=False)`` followed by one ``update`` per
+    later point reports in ``left_P_`` (stumpy 1.14.1, numba 0.68.1, scipy 1.18.1), with the
+    same conventions:
+
+    * a window is constant only when its max equals its min exactly
+      (``stumpy.core._rolling_isconstant``); two constant windows are at distance ``0`` and a
+      constant window is at ``sqrt(window)`` from any other;
+    * for two non-constant windows the correlation denominator ``window * sd_i * sd_j`` is
+      floored at ``1e-14`` (``STUMPY_DENOM_THRESHOLD``), so near-constant windows that are not
+      exactly constant sit at about ``sqrt(2 * window)`` from each other;
+    * a window containing ``NaN`` or ``Inf`` is at infinite distance from every window.
+
+    The value is the exact distance; stumpy's own value carries float cancellation noise of
+    up to about ``3e-5`` on smooth or periodic series, so the two can differ by that much.
+    Distances below ``1e-12`` are reported as ``0`` so identical shapes tie exactly.
+
+    This replaces ``stumpy.stumpi`` on the per-symbol ranking path because its first call in
+    a process compiles for about 30 s under Numba, and the live scanner is a fresh process on
+    every run. stumpy's own on-disk Numba cache is not an option: ``stumpy/cache.py:14-17``
+    states that caching is "purely for experimental purposes and should never be used or
+    depended upon as it is not supported".
+
+    Up to ``max_dense_subsequences`` subsequences one dense ``cdist`` is used (at most 32 MiB
+    at the default 2048). Above that, exact row blocks of 256 against column blocks of 4096
+    give the same minima with a distance block of at most 8 MiB.
+    """
+    from scipy.spatial.distance import cdist
+
+    arr = np.asarray(series, dtype=float).reshape(-1)
+    win = int(window)
+    if win < 1:
+        raise ValueError("window must be >= 1")
+    n_sub = int(arr.size) - win + 1
+    if n_sub < 1:
+        raise ValueError("series is shorter than the window")
+
+    subs = np.lib.stride_tricks.sliding_window_view(arr, win)
+    finite: np.ndarray = np.asarray(np.isfinite(subs).all(axis=1), dtype=bool)
+    safe = np.where(finite[:, None], subs, 0.0)
+    is_const: np.ndarray = finite & np.asarray(safe.max(axis=1) == safe.min(axis=1), dtype=bool)
+    centered = safe - safe.mean(axis=1, keepdims=True)
+    sd = safe.std(axis=1)
+    varying = finite & ~is_const
+    scale = np.where(varying & (sd > 0.0), sd, 1.0)
+    z = np.where(varying[:, None], centered / scale[:, None], 0.0)
+
+    excl = int(math.ceil(win / _LEFT_MP_EXCL_ZONE_DENOM))
+    const_other = math.sqrt(win)
+    # The denominator window * sd_i * sd_j is floored only when sd_i * sd_j is below this; the
+    # Gram matrix of a block is needed only if some pair of varying windows can get there.
+    floor_sd = _LEFT_MP_DENOM_THRESHOLD / win
+    sd_var = sd[varying]
+    may_floor = bool(sd_var.size) and float(sd_var.min()) ** 2 < floor_sd
+
+    def _block(r0: int, r1: int, c0: int, c1: int) -> np.ndarray:
+        dist = cdist(z[r0:r1], z[c0:c1])
+        if may_floor:
+            floored = (
+                (sd[r0:r1, None] * sd[None, c0:c1] < floor_sd)
+                & varying[r0:r1, None]
+                & varying[None, c0:c1]
+            )
+            if floored.any():
+                gram = centered[r0:r1] @ centered[c0:c1].T
+                rho = np.minimum(gram[floored] / _LEFT_MP_DENOM_THRESHOLD, 1.0)
+                dist[floored] = np.sqrt(np.abs(2.0 * win * (1.0 - rho)))
+        const_r = is_const[r0:r1]
+        const_c = is_const[c0:c1]
+        if const_r.any() or const_c.any():
+            dist[const_r[:, None] ^ const_c[None, :]] = const_other
+            dist[const_r[:, None] & const_c[None, :]] = 0.0
+        dist[dist < 1e-12] = 0.0
+        dist[~finite[r0:r1], :] = np.inf
+        dist[:, ~finite[c0:c1]] = np.inf
+        dist[np.arange(c0, c1)[None, :] >= np.arange(r0, r1)[:, None] - excl] = np.inf
+        return dist.min(axis=1)
+
+    if n_sub <= int(max_dense_subsequences):
+        return _block(0, n_sub, 0, n_sub)
+    out = np.full(n_sub, np.inf, dtype=float)
+    for r0 in range(0, n_sub, _LEFT_MP_CHUNK_ROWS):
+        r1 = min(n_sub, r0 + _LEFT_MP_CHUNK_ROWS)
+        # Row i only has left neighbours below i - excl, so columns stop before r1 - excl.
+        col_end = max(0, r1 - 1 - excl)
+        for c0 in range(0, col_end, _LEFT_MP_CHUNK_COLS):
+            c1 = min(col_end, c0 + _LEFT_MP_CHUNK_COLS)
+            out[r0:r1] = np.minimum(out[r0:r1], _block(r0, r1, c0, c1))
+    return out
+
+
 def _compute_upstream_reversal_indicators(
     feat: pl.DataFrame,
     *,
     natr_fallback: float,
 ) -> dict[str, Any]:
-    """Compute causal ml4t-engineer RSI/ROC/NATR plus river ADWIN, stumpy & skchange breaks."""
-    import stumpy
+    """Compute causal ml4t-engineer RSI/ROC/NATR plus river ADWIN, matrix-profile & skchange breaks.
+
+    ``stumpy_anomaly`` keeps its name; it is the left-matrix-profile discord flag computed by
+    ``_znorm_left_matrix_profile``, which needs no Numba compilation.
+    """
     from ml4t.engineer import compute_features
     from river.drift import ADWIN
 
@@ -5752,13 +5972,15 @@ def _compute_upstream_reversal_indicators(
         warmup_n = min(max(12, n // 2), n - 4)
         win_m = max(4, min(8, warmup_n // 3))
         if warmup_n > win_m + 2:
-            mp_s = stumpy.stumpi(rets[:warmup_n], m=win_m, egress=False)
-            mp_vals = mp_s.left_P_[np.isfinite(mp_s.left_P_)]
+            # The left profile is causal, so the warm-up prefix of the whole-series profile is
+            # the warm-up profile, and entry idx - win_m + 1 is the value after point idx.
+            left_p = _znorm_left_matrix_profile(rets, win_m)
+            warm_p = left_p[: warmup_n - win_m + 1]
+            mp_vals = warm_p[np.isfinite(warm_p)]
             mp_thr = float(np.quantile(mp_vals, 0.75)) if mp_vals.size else float("inf")
-            for idx in range(warmup_n, n):
-                mp_s.update(float(rets[idx]))
-                last_p = float(mp_s.left_P_[-1])
-                if idx >= n - 3 and math.isfinite(last_p) and last_p > mp_thr:
+            for idx in range(max(warmup_n, n - 3), n):
+                last_p = float(left_p[idx - win_m + 1])
+                if math.isfinite(last_p) and last_p > mp_thr:
                     stumpy_anomaly = True
 
     skchange_break = False
@@ -5788,17 +6010,21 @@ def evaluate_causal_decisive_reversal_state(
     min_wick_rejection: float = 0.35,
     approaching_extension_natr: float = 1.5,
     decisive_extension_natr: float = 2.0,
+    precomputed_feat: pl.DataFrame | None = None,
 ) -> dict[str, Any]:
-    """Classify causal reversal stage: NONE, APPROACHING_REVERSAL_POINT, or AT_DECISIVE_REVERSAL."""
-    norm, cutoff_d = _normalize_mtf_playback_bars(
+    """Classify causal reversal stage: NONE, APPROACHING_REVERSAL_POINT, or AT_DECISIVE_REVERSAL.
+
+    ``precomputed_feat`` is the frame of ``build_causal_mtf_playback_features`` for the same
+    bars, symbol and pre-wall arguments; when given, ``bars_1m`` is not read again.
+    """
+    feat, intervals_avail, cutoff_d = _resolve_causal_mtf_playback_features(
         bars_1m,
+        precomputed_feat,
         symbol=symbol,
         prewall_cutoff_date=prewall_cutoff_date,
         fail_closed_postwall=fail_closed_postwall,
         observational_only=observational_only,
     )
-    mtf_df, intervals_avail, _ = _attach_causal_mtf_intervals(norm)
-    feat = _add_causal_playback_features(mtf_df)
     n = feat.height
 
     opens = feat["o"].to_numpy().astype(float)
@@ -6117,17 +6343,21 @@ def evaluate_causal_mtf_mega_trend(
     prewall_cutoff_date: str = "2026-10-15",
     fail_closed_postwall: bool = True,
     observational_only: bool = False,
+    precomputed_feat: pl.DataFrame | None = None,
 ) -> dict[str, Any]:
-    """Evaluate causal 1m/5m/15m/1h/1D MTF mega-trend alignment on the latest closed bar."""
-    norm, _ = _normalize_mtf_playback_bars(
+    """Evaluate causal 1m/5m/15m/1h/1D MTF mega-trend alignment on the latest closed bar.
+
+    ``precomputed_feat`` is the frame of ``build_causal_mtf_playback_features`` for the same
+    bars, symbol and pre-wall arguments; when given, ``bars_1m`` is not read again.
+    """
+    feat, _, _ = _resolve_causal_mtf_playback_features(
         bars_1m,
+        precomputed_feat,
         symbol=symbol,
         prewall_cutoff_date=prewall_cutoff_date,
         fail_closed_postwall=fail_closed_postwall,
         observational_only=observational_only,
     )
-    mtf_df, _, _ = _attach_causal_mtf_intervals(norm)
-    feat = _add_causal_playback_features(mtf_df)
     last = feat.tail(1).to_dicts()[0]
     ci = float(last["c"])
     vw = float(last["vwap"])
@@ -6186,6 +6416,7 @@ __all__ = [
     "FIT_END_ISO",
     "H111_FEATURE_COLS",
     "INVERSE_HEDGE_SYMBOLS",
+    "MAX_DENSE_LEFT_MP_SUBSEQUENCES",
     "MAX_PREWALL_DATE",
     "MarketRegimeActor",
     "MarketRegimeActorConfig",
@@ -6203,6 +6434,7 @@ __all__ = [
     "WARMUP_BARS",
     "assert_pre_wall_date",
     "assert_pre_wall_ns",
+    "build_causal_mtf_playback_features",
     "build_h111_pit_event_panel",
     "build_prewall_early_mover_session_panel",
     "classify_extreme_mover_category",

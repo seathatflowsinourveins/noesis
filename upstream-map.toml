@@ -273,7 +273,7 @@ why = "Delegates prompt reflection, safety evals, MCP stdio transport, and seman
 [files."src/tier0_sota/discovery.py"]
 how = "integrate"
 upstream = "polars"
-secondary_upstreams = ["exchange_calendars", "ml4t-engineer", "river", "ruptures", "stumpy-dev/stumpy", "lightgbm", "catboost", "shap", "fredapi", "duckdb", "sqlglot", "edgartools", "skchange", "shapiq"]
+secondary_upstreams = ["exchange_calendars", "ml4t-engineer", "river", "ruptures", "stumpy-dev/stumpy", "scipy", "lightgbm", "catboost", "shap", "fredapi", "duckdb", "sqlglot", "edgartools", "skchange", "shapiq"]
 feature = "Causal PIT (<=2026-10-15, t_ns+60s, XNYS), sqlglot AST PIT DuckDB SQL guard, offline-first edgartools SEC & FRED vintages, skchange PELT/MovingWindow/CAPA regime anomalies, Sim/Live RVOL parity (compute_causal_session_rvol_frame matching scanner.py ToD U-shape & 09:30 auction exclusion), 5-tier extreme-mover taxonomy, per-symbol microstructure min_trailing_pct, LightGBM/CatBoost/SHAP ranker & shapiq k-SII order-2 interactions"
 why = "Delegates causal data transforms, PIT SQL AST validation, SEC/FRED vintages, calendar ops, drift, changepoint/anomaly detection, motif, early-mover calibration & GBDT+SHAP/shapiq attribution to pinned upstreams"
 
@@ -386,6 +386,13 @@ upstream = "pydantic"
 secondary_upstreams = ["hashlib"]
 feature = "Packaged ADR-0045 stage manifest contract (LiveE2EStageManifest, StageContract, STAGES) and fail-closed ADR-0046 scan_code_digest provenance resolver built on release_digest.release_code_digest"
 why = "Packages the strict Pydantic v2 stage contract and release/scan SHA-256 resolver inside src/ for both editable checkouts and frozen live releases"
+
+[files."src/tier0_sota/live/ranking_contract.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["hashlib"]
+feature = "Shared fail-closed ranking contract (tier0.ranking-contract.v1) for the scanner, the publisher and the reader: source-stamped scan and observer clock evidence with a 180 s source and a 60 s publication ceiling decided from proven age bounds, attributable closed-bar finality per 1m/5m/15m/1h/1D slot with a five-slot inventory, calibration-pin applicability per side, canonical symbol identity, the complete disarm union and per-symbol eligibility over one scan pair, and the TV alert event id"
+why = "Holds clock observations, clock-offset evidence and symbol identity as strict frozen Pydantic v2 dataclasses (ConfigDict(strict=True, extra=\"forbid\")), derives every digest with hashlib SHA-256 and reuses stage_manifest for the scan and release code digest; no broker call, no network and no lake read"
 
 [files."src/tier0_sota/live/workflow_manifest.py"]
 how = "integrate"
