@@ -1136,9 +1136,9 @@ def test_wave8_tier1_telemetry_ratelimit_micro_live_adverse_cut_and_mcp(
             "rate_budget": {
                 "ALPACA_LIVE1": {
                     "used_rpm_60s": 72,
-                    "max_rpm": 1000,
-                    "entry_modify_rpm_budget": 900,
-                    "exit_reserve_rpm": 100,
+                    "max_rpm": 160,
+                    "entry_modify_rpm_budget": 93,
+                    "exit_reserve_rpm": 67,
                 }
             },
         },
@@ -1171,10 +1171,10 @@ def test_wave8_tier1_telemetry_ratelimit_micro_live_adverse_cut_and_mcp(
                 "per_account": {
                     "ALPACA_LIVE1": {
                         "used_rpm_60s": 72,
-                        "max_rpm": 1000,
-                        "entry_modify_budget_rpm": 900,
-                        "exit_reserve_rpm": 100,
-                        "utilization_pct": 7.2,
+                        "max_rpm": 160,
+                        "entry_modify_budget_rpm": 93,
+                        "exit_reserve_rpm": 67,
+                        "utilization_pct": 45.0,
                     }
                 }
             },

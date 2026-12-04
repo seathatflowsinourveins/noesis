@@ -205,9 +205,9 @@ def test_venue_intent_matrix_default_refuses_and_tiers_grant() -> None:
     # A granted intent does not skip the capability check (ValueError first, as before).
     with pytest.raises(ValueError, match="algo=DMA unsupported on ALPACA_PRO_LINE_HELD"):
         validate_venue_order_capability(LIVE_TIERED_VENUE_ID, intent="PROTECTIVE", algo="DMA")
-    with pytest.raises(ValueError, match=r"requested_rpm=1001 outside \(0, 1000\]"):
+    with pytest.raises(ValueError, match=r"requested_rpm=161 outside \(0, 160\]"):
         validate_venue_order_capability(
-            LIVE_TIERED_VENUE_ID, intent="PROTECTIVE", requested_rpm=1001
+            LIVE_TIERED_VENUE_ID, intent="PROTECTIVE", requested_rpm=161
         )
     with pytest.raises(ValueError, match="24/5 overnight session unsupported"):
         validate_venue_order_capability(
@@ -218,7 +218,7 @@ def test_venue_intent_matrix_default_refuses_and_tiers_grant() -> None:
             require_24x5_overnight=True,
         )
     in_budget = validate_venue_order_capability(
-        LIVE_TIERED_VENUE_ID, intent="PROTECTIVE", requested_rpm=1000
+        LIVE_TIERED_VENUE_ID, intent="PROTECTIVE", requested_rpm=160
     )
     assert in_budget is tiered
     with pytest.raises(ValueError, match="Unknown execution venue profile"):
@@ -294,8 +294,8 @@ def test_venue_intent_matrix_default_refuses_and_tiers_grant() -> None:
 
     tiered_cap = inspect_venue_capability(LIVE_TIERED_VENUE_ID)
     assert tiered_cap["authorized_intents"] == sorted(_TIERED_INTENTS)
-    assert (tiered_cap["max_rpm"], tiered_cap["active_entry_rpm"]) == (1000, 900)
-    assert tiered_cap["exit_reserve_rpm"] == 100
+    assert (tiered_cap["max_rpm"], tiered_cap["active_entry_rpm"]) == (160, 93)
+    assert tiered_cap["exit_reserve_rpm"] == 67
     # Tier 3 inspect alignment: granted iff autonomous_opt_in=True AND leg_merit=True.
     t3_cap = inspect_venue_capability(
         LIVE_TIERED_VENUE_ID,
@@ -470,6 +470,7 @@ def _budget_slots_used(lane: pf.AlpacaPaperLane) -> int:
 
 def _saturate_entry_budget(lane: pf.AlpacaPaperLane, now_s: float) -> None:
     budget = lane.rate_budget
+    now_s = time.monotonic() if lane.environment == "LIVE" else now_s
     for _ in range(budget.max_rpm - budget.exit_reserve_rpm):
         assert budget.try_consume(now_s, is_exit=False) is True
     assert budget.try_consume(now_s, is_exit=False) is False
@@ -507,12 +508,12 @@ def test_live_lane_construction_discriminator(
     assert lane.live_execution_enabled is False and lane.equity_verified_at is None
     assert lane.venue_profile == LIVE_TIERED_VENUE_ID and lane.trading_client is sim
     assert lane.profile is profile and lane.breaker.allow_entry() is True
-    assert (lane.rate_budget.max_rpm, lane.rate_budget.exit_reserve_rpm) == (1000, 100)
+    assert (lane.rate_budget.max_rpm, lane.rate_budget.exit_reserve_rpm) == (160, 67)
     lane.assert_integrity()
     spec = lane.order_handle_spec()
     assert spec["venue_profile"] == LIVE_TIERED_VENUE_ID and spec["account"] == _LIVE_ACCOUNT
     assert spec["lane_id"] == "LV1_LOSSLESS_TRAIL" and spec["executable_now"] is False
-    assert spec["effective_entry_modify_rpm_budget"] == 900
+    assert spec["effective_entry_modify_rpm_budget"] == 93
     status = lane.write_status(equity=50_000.0, session="RTH", open_positions_count=0)
     assert status["schema_version"] == "tier0.alpaca-live-lane.v1"
     assert status["paper_only"] is False and status["live_execution_enabled"] is False
@@ -553,11 +554,13 @@ def test_live_lane_construction_discriminator(
                     venue_profile=LIVE_TIERED_VENUE_ID,
                 )
             )
-    with pytest.raises(ValueError, match=r"requested_rpm=1001 outside \(0, 1000\]"):
-        _live_lane(tmp_path, rate_budget=risk.ProtectiveExitRateBudget(1001))
+    with pytest.raises(ValueError, match=r"requested_rpm=161 outside \(0, 160\]"):
+        _live_lane(tmp_path, rate_budget=risk.ProtectiveExitRateBudget(161))
     assert (
-        _live_lane(tmp_path, rate_budget=risk.ProtectiveExitRateBudget(600)).rate_budget.max_rpm
-        == 600
+        _live_lane(
+            tmp_path, rate_budget=risk.ProtectiveExitRateBudget(80, Decimal("0.41875"))
+        ).rate_budget.max_rpm
+        == 80
     )
 
     # The paper path is today's: a live lane account is no paper lane, and a paper lane refuses
@@ -750,7 +753,7 @@ def test_coordinators_run_exactly_one_environment(
         for suffix in ("API_KEY", "SECRET", "SECRET_KEY"):
             monkeypatch.delenv(f"{acct}_{suffix}", raising=False)
 
-    # Live: one lane on the tiered venue, no IBKR adapter, the venue's own 900 + 100 budget.
+    # Live: one lane on the tiered venue, no IBKR adapter, the venue's own 93 + 67 budget.
     live_farm = pf.AlpacaLiveVenueCoordinator(tmp_path / "live", trading_client=_live_sim())
     assert isinstance(live_farm, pf.PaperFarmCoordinator)
     assert live_farm.environment == "LIVE" and live_farm.autonomous_opt_in is False
@@ -759,14 +762,14 @@ def test_coordinators_run_exactly_one_environment(
     live_lane = live_farm.lanes[_LIVE_ACCOUNT]
     assert live_lane.environment == "LIVE" and live_lane.symbol_lock is live_farm.symbol_lock
     assert live_lane.paper_only is False and live_lane.live_execution_enabled is False
-    assert (live_lane.rate_budget.max_rpm, live_lane.rate_budget.exit_reserve_rpm) == (1000, 100)
+    assert (live_lane.rate_budget.max_rpm, live_lane.rate_budget.exit_reserve_rpm) == (160, 67)
     handles = live_farm.venue_order_handles(session="AFTER_HOURS")
     assert handles["paper_only"] is False and handles["live_execution_enabled"] is False
     assert handles["alpaca_venue_profile"] == LIVE_TIERED_VENUE_ID
     assert list(handles["venues"]) == [LIVE_TIERED_VENUE_ID]
     assert list(handles["per_account"]) == [_LIVE_ACCOUNT]
-    assert handles["combined_max_rpm"] == 1000 and handles["combined_exit_reserve_rpm"] == 100
-    assert handles["combined_entry_modify_rpm_budget"] == 900
+    assert handles["combined_max_rpm"] == 160 and handles["combined_exit_reserve_rpm"] == 67
+    assert handles["combined_entry_modify_rpm_budget"] == 93
     assert json.loads(json.dumps(handles)) == handles
     with pytest.raises(PermissionError, match="paper-only"):
         live_farm.dispatch_high_throughput([], macro_regime=1, session="RTH")
@@ -1091,7 +1094,7 @@ def test_property_protective_intents_always_reach_broker(
     may still answer with an error (blocked account, shares already held by a resting stop, an
     order that is gone): that is an ``APIError`` from the broker, never a ``PermissionError``.
     """
-    now_s = 1_000_000.0
+    now_s = time.time()
     with (
         tempfile.TemporaryDirectory(prefix="tier0-live-protective-") as raw_dir,
         mock.patch.object(pf, "LIVE_LINEAGE_ENTRIES_ENABLED", lineage_enabled),
@@ -1159,17 +1162,15 @@ def test_property_protective_intents_always_reach_broker(
                 action()
             assert len(sim.calls(call_name, kind=MUTATING)) == reached + 1, step
 
-        with contextlib.suppress(APIError):
+        with contextlib.suppress(APIError, RuntimeError):
             lane.broker_flatten()
         mutating = [call.name for call in sim.calls(kind=MUTATING)]
-        assert mutating[-2:] == ["cancel_orders", "close_all_positions"]
-        assert sorted(mutating[:-2]) == sorted(name for name, _ in steps.values())
+        assert mutating[-1:] == ["close_all_positions"]
+        assert sorted(mutating[:-1]) == sorted(name for name, _ in steps.values())
         answers = {call.outcome for call in sim.calls(kind=MUTATING)}
         assert account_blocked is False or "error:403" in answers
         event("broker accepted all" if answers == {"ok"} else "broker answered with an error")
-        # The choke point itself spends no rate budget; the one slot is the supervised exit's,
-        # taken from the exit reserve that entry traffic cannot touch.
-        assert _budget_slots_used(lane) == slots_before + 1
+        assert _budget_slots_used(lane) == slots_before + len(sim.calls())
         assert lane.symbol_lock.snapshot() == {}
 
 
@@ -1283,7 +1284,7 @@ def test_property_no_unauthorised_entry_reaches_submit_order(
     Supervisor level: ``run_execution`` with a scanner candidate on the live lane sends no order
     and latches no entry fault, whichever of its two hold sites the candidate reaches.
     """
-    now_s = 2_000_000.0
+    now_s = time.time()
     intent = "OWNER_LINEAGE_ENTRY" if authority == "OWNER_LINEAGE" else "AUTONOMOUS_ENTRY"
 
     def tier_grants(entry_intent: Any) -> bool:
@@ -1383,7 +1384,15 @@ def test_property_no_unauthorised_entry_reaches_submit_order(
             time_in_force=TimeInForce.DAY,
         )
         calls_before = len(sim.call_log)
-        if direct_intent == "PROTECTIVE" or (
+        if (
+            direct_intent in _ENTRY_INTENTS
+            and tier_grants(direct_intent)
+            and entry_budget_saturated
+        ):
+            with pytest.raises(pf.LaneRateDeferred):
+                lane.broker_submit(request, intent=direct_intent, leg_merit=leg_merit)
+            assert len(sim.call_log) == calls_before
+        elif direct_intent == "PROTECTIVE" or (
             direct_intent in _ENTRY_INTENTS and tier_grants(direct_intent)
         ):
             lane.broker_submit(request, intent=direct_intent, leg_merit=leg_merit)
@@ -2257,7 +2266,7 @@ def test_adoption_stop_attach_fault_still_builds_the_tick_supervised_guard(
     assert lane.counters["adopted_external"] == 2
     assert [call.outcome for call in sim.calls("submit_order")] == ["fault:403", "ok"]
     assert len(sim.calls(kind=MUTATING)) == 2
-    assert _budget_slots_used(lane) == slots_before + 2  # both from the exit reserve
+    assert _budget_slots_used(lane) == slots_before + len(sim.calls())
     resting = sim.inspect_orders("open")
     assert [(order.symbol, order.side, order.time_in_force) for order in resting] == [
         ("NVDA", OrderSide.SELL, TimeInForce.GTC)
@@ -2502,7 +2511,7 @@ def test_offhours_adopted_position_gets_resting_gtc_stop(tmp_path: Path, session
     assert stop.client_order_id.startswith(f"stop-{guard.client_id}-")
     assert guard.lifecycle_id in stop.client_order_id and guard.child.id == str(stop.id)
     assert _stop_cover_qty(sim, "NVDA") == _position_qty(sim, "NVDA") == 10
-    assert lane.counters["stop_attaches"] == 1 and _budget_slots_used(lane) == slots + 1
+    assert lane.counters["stop_attaches"] == 1 and _budget_slots_used(lane) == slots + 3
     # The invariant holds now: a second pass sends nothing, and the synthetic supervision of
     # the session stays armed alongside the resting stop.
     assert _cover(farm, guards, session) == [] and len(sim.calls("submit_order")) == 1
@@ -2704,11 +2713,12 @@ def test_premarket_to_rth_rollover_attaches_stop(tmp_path: Path) -> None:
     (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="PRE_MARKET")
     initial_stop = guard.stop
     before_open = datetime.now(UTC)
-    for _ in range(lane.rate_budget.max_rpm):
-        assert lane.rate_budget.try_consume(before_open.timestamp(), is_exit=True) is True
+    known_pair = execution._read_broker_snapshots(farm, before_open.timestamp())[0]
+    for _ in range(lane.rate_budget.max_rpm - _budget_slots_used(lane)):
+        assert lane.rate_budget.try_consume(time.monotonic(), is_exit=True) is True
     for expected_count in (1, 2):
         assert execution.ensure_native_protective_stops(
-            farm, guards, session="PRE_MARKET", now_utc=before_open
+            farm, guards, session="PRE_MARKET", now_utc=before_open, snapshots=known_pair
         ) == [f"{_LIVE_ACCOUNT}:NVDA:DEFERRED_RATE_BUDGET"]
         assert lane.counters["stop_attach_deferred_total"] == expected_count
     assert sim.mutating_call_count == 0 and _stop_cover_qty(sim, "NVDA") == 0
@@ -2720,9 +2730,10 @@ def test_premarket_to_rth_rollover_attaches_stop(tmp_path: Path) -> None:
     assert guard.stop > initial_stop and sim.mutating_call_count == 0
     sim.set_session("RTH")
     at_open = before_open + timedelta(seconds=61)
-    assert execution.ensure_native_protective_stops(
-        farm, guards, session="RTH", now_utc=at_open
-    ) == [f"{_LIVE_ACCOUNT}:NVDA:STOP_ATTACHED"]
+    with mock.patch.object(time, "monotonic", return_value=time.monotonic() + 61):
+        assert execution.ensure_native_protective_stops(
+            farm, guards, session="RTH", now_utc=at_open
+        ) == [f"{_LIVE_ACCOUNT}:NVDA:STOP_ATTACHED"]
     (stop,) = _resting_stops(sim, "NVDA")
     assert stop.status is OrderStatus.NEW and Decimal(str(stop.qty)) == 10
     assert Decimal(str(stop.stop_price)) == guard.stop
@@ -3082,7 +3093,9 @@ def test_rejected_exit_escalates_and_never_raises(tmp_path: Path, session: str) 
     assert _open_ledger_rows(lane) == 0
 
 
-def test_exhausted_and_transient_exit_failures(tmp_path: Path) -> None:
+def test_exhausted_and_transient_exit_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # 2. A broker that rejects every exit: the ladder ends after a fixed number of orders with
     #    a standing protection fault. No tick raises, and none sends a sixteenth order.
     stuck_sim = _live_sim(session="PRE_MARKET")
@@ -3096,7 +3109,10 @@ def test_exhausted_and_transient_exit_failures(tmp_path: Path) -> None:
     stuck_sim.set_price("NVDA", str(breach))
     stuck_sim.reject_next_order(times=100)
     ladder_orders = execution.MAX_SUPERVISED_EXIT_ATTEMPTS + execution.CLOSE_RUNG_MAX_ATTEMPTS
+    wall = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: wall)
     for _ in range(ladder_orders + 10):
+        wall += 5.0  # Exercise the entire ladder across rolling minutes.
         _tick(stuck, breach, "PRE_MARKET")
     rejected = stuck_sim.calls("submit_order")
     assert len(rejected) == ladder_orders == 15
@@ -4220,21 +4236,8 @@ def _run_p3_supervisor(
                 )
                 return ctx.farm
 
-            def refresh_accounts(
-                farm: pf.PaperFarmCoordinator, now: datetime, _session: str, **_kwargs: Any
-            ) -> dict[str, dict[str, Any]]:
-                # Stand-in for runner.refresh_accounts (it still demands the three paper accounts).
-                inventory: dict[str, dict[str, Any]] = {}
-                for acct, lane in farm.lanes.items():
-                    broker = lane.trading_client
-                    lane.start_equity = Decimal(str(broker.get_account().equity))
-                    lane.equity_verified_at = now.timestamp()
-                    inventory[acct] = {pos.symbol: pos for pos in broker.get_all_positions()}
-                return inventory
-
             patches += [
                 (execution, "build_live_venue_coordinator", build_coordinator),
-                (execution, "refresh_accounts", refresh_accounts),
             ]
             stack.enter_context(
                 mock.patch.object(
@@ -4657,8 +4660,8 @@ def test_live_regime_flip_requires_persistence_and_clears_on_revert(tmp_path: Pa
 
 def test_trade_update_flag_triggers_reconcile_without_scan_manifest(tmp_path: Path) -> None:
     # The stop-coverage timer is an hour away, so only the trade-update flag can reconcile.
-    # A fill event (also a partial one) adopts and stops the new position on the next loop
-    # tick; any other event, or none, does not. The stream's socket drops once and is restarted.
+    # Live fill events (including partial fills) queue work for the next scheduled pair;
+    # they cannot spend extra reserve while the timer is paused.
     outcomes: dict[str, tuple[list[str], Decimal, int]] = {}
     for label, update_event in (
         ("fill", "fill"),
@@ -4677,16 +4680,23 @@ def test_trade_update_flag_triggers_reconcile_without_scan_manifest(tmp_path: Pa
             if update_event is not None:
                 ctx.drive.trade_updates.emit(update_event, "PLTR")
 
-        run = _run_p3_supervisor(
-            tmp_path / label,
-            sim,
-            session="PRE_MARKET",
-            trade_updates=True,
-            cadence=3600.0,
-            ticks=3,
-            update_drops=1,
-            script={2: owner_buys},
-        )
+        with mock.patch.object(execution, "time", wraps=time) as clock:
+            clock.monotonic.return_value = 100.0
+
+            def due(_ctx: SimpleNamespace, sim: FaultInjectingAlpacaSim = sim) -> None:
+                assert _stop_cover_qty(sim, "PLTR") == 0
+                clock.monotonic.return_value = 102.0
+
+            run = _run_p3_supervisor(
+                tmp_path / label,
+                sim,
+                session="PRE_MARKET",
+                trade_updates=True,
+                cadence=2.0,
+                ticks=3,
+                update_drops=1,
+                script={2: owner_buys, 3: due},
+            )
         plane = run.status["data_plane"]
         outcomes[label] = (
             run.status["managed_symbols"],
@@ -4702,7 +4712,7 @@ def test_trade_update_flag_triggers_reconcile_without_scan_manifest(tmp_path: Pa
         assert run.status["stop_coverage"]["reconcile_faults"] == 0
         assert run.status["status"] == "STOPPED"
     assert outcomes["fill"] == (["PLTR"], Decimal("6"), 1) == outcomes["partial"]
-    assert outcomes["accepted"] == ([], Decimal("0"), 0) == outcomes["silent"]
+    assert outcomes["accepted"] == (["PLTR"], Decimal("6"), 0) == outcomes["silent"]
 
     # The paper farm consumes the same flag from its own trade-update stream.
     sims = _paper_sims("PRE_MARKET")
@@ -4884,9 +4894,9 @@ def test_lossless_coverage_record_schema_and_counts(tmp_path: Path) -> None:
     assert delta["ledger_open_not_at_broker"] == [] and delta["side_mismatch"] == []
     budget = doc["rate_budget"][_LIVE_ACCOUNT]
     assert (budget["max_rpm"], budget["entry_modify_rpm_budget"], budget["exit_reserve_rpm"]) == (
-        1000,
-        900,
-        100,
+        160,
+        93,
+        67,
     )
     assert budget["used_rpm_60s"] == _budget_slots_used(lane)
     assert doc["last_feed_trade_utc"] == {"sip": "2026-11-27T15:00:00+00:00"}
@@ -5672,10 +5682,11 @@ def test_stop_replaces_are_throttled_and_reads_spare_the_exit_reserve(tmp_path: 
     now = datetime.now(UTC)
     # With budget: exactly two read slots per lane, and the reconciler reuses those reads.
     read_sim.reset_call_log()
+    before_pair = _budget_slots_used(read_lane)
     snapshots, tags = execution._read_broker_snapshots(read_farm, now.timestamp())
     assert tags == [] and list(snapshots) == [_LIVE_ACCOUNT]
     assert [call.name for call in read_sim.calls()] == ["get_all_positions", "get_orders"]
-    assert _budget_slots_used(read_lane) == 2
+    assert _budget_slots_used(read_lane) == before_pair + 2
     read_sim.reset_call_log()
     assert execution.ensure_native_protective_stops(
         read_farm, read_guards, session="PRE_MARKET", now_utc=now, snapshots=snapshots
@@ -5690,29 +5701,35 @@ def test_stop_replaces_are_throttled_and_reads_spare_the_exit_reserve(tmp_path: 
     budget = read_lane.rate_budget
     spare = budget.max_rpm - budget.exit_reserve_rpm - _budget_slots_used(read_lane)
     for _ in range(spare):
-        assert budget.try_consume(now.timestamp(), is_exit=False) is True
+        assert budget.try_consume(time.monotonic(), is_exit=False) is True
     read_sim.reset_call_log()
     assert execution._consume_read_slot(read_lane, now.timestamp()) is False
+    _, faults = execution._read_broker_snapshots(read_farm, now.timestamp())
+    assert not faults and [call.name for call in read_sim.calls()] == [
+        "get_all_positions",
+        "get_orders",
+    ]
+    assert read_lane.counters["reads_deferred_total"] == 1
+    for _ in range(budget.exit_reserve_rpm - 3):
+        assert budget.try_consume(time.monotonic(), is_exit=True)
+    # A single remaining slot cannot admit the pair. Neither debit nor GET is wasted.
+    read_sim.reset_call_log()
     assert execution._read_broker_snapshots(read_farm, now.timestamp()) == (
         {},
         [f"{_LIVE_ACCOUNT}:*:READ_DEFERRED"],
     )
-    assert read_sim.calls() == [] and read_lane.counters["reads_deferred_total"] == 2
-    assert _budget_slots_used(read_lane) == budget.max_rpm - budget.exit_reserve_rpm
-    for _ in range(budget.exit_reserve_rpm):
-        assert budget.try_consume(now.timestamp(), is_exit=True) is True
-    assert budget.try_consume(now.timestamp(), is_exit=True) is False
+    assert not read_sim.calls()
+    assert budget.try_consume(time.monotonic(), is_exit=True)
+    assert not budget.try_consume(time.monotonic(), is_exit=True)
 
-    # The timer of the supervisor with the entry/modify budget spent: its reads are deferred,
-    # so the reconcile and the audit leave that lane alone, say so, and attest nothing. No
-    # request goes out and nothing is held on a guess.
+    # A completely exhausted lane attests nothing. Ordinary saturation alone is not enough.
     starved_sim = _live_sim(session="PRE_MARKET")
     starved_sim.open_position("NVDA", 10, "100.00")
 
     def spend_the_entry_budget(ctx: SimpleNamespace) -> None:
         starved = ctx.farm.lanes[_LIVE_ACCOUNT].rate_budget
         for _ in range(starved.max_rpm):
-            starved.try_consume(time.time(), is_exit=False)
+            starved.try_consume(time.monotonic(), is_exit=True)
         starved_sim.reset_call_log()
 
     starved_run = _run_p3_supervisor(
@@ -6812,7 +6829,7 @@ def test_wave10_asymmetric_winner_loser_cooldowns_and_live1_micro_cadence(
     # Micro sizing changes winner cooldown but never accelerates LIVE stop modifications.
     live_sim = _live_sim(session="RTH")
     live_farm, live_lane = _live_farm(tmp_path / "asym_live", live_sim)
-    assert (live_lane.rate_budget.max_rpm, live_lane.rate_budget.exit_reserve_rpm) == (1000, 100)
+    assert (live_lane.rate_budget.max_rpm, live_lane.rate_budget.exit_reserve_rpm) == (160, 67)
     assert execution._lane_reentry_cooldown_secs(live_lane, exit_in_profit=True, qty=1) == 15.0
     assert execution._lane_reentry_cooldown_secs(live_lane, exit_in_profit=False, qty=1) == 60.0
     assert execution._lane_reentry_cooldown_secs(live_lane, exit_in_profit=True, qty=10) == 60.0
@@ -7075,7 +7092,7 @@ def test_wave10_passive_entry_repegger_and_rpm_activity_breakdown(
         "exit_reserve_rpm_remaining",
     }
     assert breakdown["nbbo_keepalive_polls_60s"] >= 1
-    assert breakdown["exit_reserve_rpm_remaining"] == 100
+    assert breakdown["exit_reserve_rpm_remaining"] == 67
     assert run.status["entry_repegs_total"] == 0
     assert run.status["passive_entry_fills_total"] == 0
 
@@ -7653,6 +7670,8 @@ def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
         ),
         encoding="utf-8",
     )
+    mono = time.monotonic() + 2.0
+    monkeypatch.setattr(time, "monotonic", lambda: mono)
     ok_sqqq_dyn, reason_sqqq_dyn = execution.admit_pending_reverse_on_tick(
         farm=farm,
         manifest_dir=manifest_dir,

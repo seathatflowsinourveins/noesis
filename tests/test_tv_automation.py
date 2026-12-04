@@ -2226,9 +2226,9 @@ def test_metadata_propagation_carryover_notice_and_venue_order_handles_parity(
     assert ibkr_h["execution_status"] == "PAPER_ACTIVE"
 
     pro_h = vh["stage5_sandbox_reference_specs"]["ALPACA_LIVE_PRO_LINE_1000"]
-    assert pro_h["max_rpm"] == pro_cap["max_rpm"] == 1000
+    assert pro_h["max_rpm"] == pro_cap["max_rpm"] == 160
     assert pro_h["max_rps"] == pro_cap["max_rps"] == 25
-    assert pro_h["exit_reserve_rpm"] == pro_cap["exit_reserve_rpm"] == 100
+    assert pro_h["exit_reserve_rpm"] == pro_cap["exit_reserve_rpm"] == 67
     assert pro_h["live_execution_enabled"] is False
     assert pro_h["paper_only"] is True
     assert pro_h["allowed"] is False and pro_h["executable_now"] is False

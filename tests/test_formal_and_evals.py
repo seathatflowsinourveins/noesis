@@ -442,9 +442,19 @@ def test_inspect_decision_quality_scarcity_manifest_validator() -> None:
                 "market_focus": "24x5_whole_market_top_potential_only",
                 "mtf_manifest_intervals": ["1m", "5m", "15m", "1h", "1D"],
                 "rpm_order_budget_scarcity": {
-                    "live_max_rpm": 1000,
-                    "active_entry_modify_rpm": 900,
-                    "protective_exit_reserve_rpm": 100,
+                    "live_max_rpm": 160,
+                    "active_entry_modify_rpm": 93,
+                    "protective_exit_reserve_rpm": 67,
+                    "exit_reserve_min_pct": 0.41875,
+                    "live_key_producer_shares": {
+                        "lane": 160,
+                        "telemetry": 5,
+                        "tv_probes": 5,
+                        "total_allocated": 170,
+                        "headroom_margin": 30,
+                    },
+                    "paper_combined_max_rpm": 6000,
+                    "paper_combined_exit_reserve_rpm": 600,
                 },
                 "high_technical_liquidity_foundation_archetypes": {
                     "foundation_tiers": {

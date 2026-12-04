@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sys
 import tomllib
@@ -16,24 +17,26 @@ from inspect_ai.model import ModelOutput
 from inspect_ai.scorer import exact
 from inspect_ai.solver import Generate, TaskState, solver
 
-from tier0_sota.engine import (
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _ensure_repo_root_on_sys_path() -> None:
+    # The standalone Inspect CLI can share an editable install with another worktree.
+    for path in (REPO_ROOT, REPO_ROOT / "src"):
+        if str(path) not in sys.path:
+            sys.path.insert(0, str(path))
+
+
+_ensure_repo_root_on_sys_path()
+from tier0_sota.engine import (  # noqa: E402 -- select this worktree before engine import
     EXECUTION_VENUE_PROFILES,
+    LIVE_KEY_RPM_SHARES,
     LIVE_TIERED_VENUE_ID,
     VenueOrderIntent,
     build_ibkr_paper_connection_spec,
     validate_venue_order_capability,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _ensure_repo_root_on_sys_path() -> None:
-    repo_root_str = str(REPO_ROOT)
-    if repo_root_str not in sys.path:
-        sys.path.insert(0, repo_root_str)
-
-
-_ensure_repo_root_on_sys_path()
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 BANNED_LIBS = ("yfinance", "backtrader", "vectorbt", "quantstats", "talib", "mlfinlab")
 FORBIDDEN_PORTS = (4001, 7496, 8798, 8796)
@@ -144,11 +147,22 @@ def _validate_decision_quality_scarcity_manifest(phil_doc: dict[str, Any]) -> st
         return "FAIL:decision_making_quality_under_scarcity_core_invalid"
 
     rpm_budget = scarcity.get("rpm_order_budget_scarcity")
+    profile = EXECUTION_VENUE_PROFILES[LIVE_TIERED_VENUE_ID]
+    reserve = math.ceil(profile.max_rpm * profile.min_exit_reserve_fraction)
+    allocated = sum(LIVE_KEY_RPM_SHARES.values())
     if not (
         isinstance(rpm_budget, dict)
-        and rpm_budget.get("live_max_rpm") == 1000
-        and rpm_budget.get("active_entry_modify_rpm") == 900
-        and rpm_budget.get("protective_exit_reserve_rpm") == 100
+        and rpm_budget.get("live_max_rpm") == profile.max_rpm == 160
+        and rpm_budget.get("protective_exit_reserve_rpm") == reserve >= 67
+        and rpm_budget.get("active_entry_modify_rpm") == profile.max_rpm - reserve
+        and rpm_budget.get("exit_reserve_min_pct")
+        == float(profile.min_exit_reserve_fraction)
+        >= 0.10
+        and allocated <= 200
+        and rpm_budget.get("live_key_producer_shares")
+        == dict(LIVE_KEY_RPM_SHARES, total_allocated=allocated, headroom_margin=200 - allocated)
+        and rpm_budget.get("paper_combined_max_rpm") == 6000
+        and rpm_budget.get("paper_combined_exit_reserve_rpm") == 600
     ):
         return "FAIL:decision_making_quality_rpm_budget_invalid"
 

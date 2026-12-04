@@ -42,7 +42,9 @@ from tier0_sota.live.paper_farm import (
     AlpacaPaperLane,
     IbkrPaperAdapter,
     PaperFarmCoordinator,
+    ProbeRateDeferred,
     _atomic_write_json,
+    _LiveTradingReads,
     _scan_forbidden_live_ports,
     build_live_venue_coordinator,
     compute_symbol_min_trailing_pct,
@@ -782,7 +784,11 @@ def exit_context(
     parent_cache: dict[str, Any] | None = None,
 ) -> tuple | None:
     """Prove exit ownership by its parent or replacement ancestry before attributing a fill."""
-    broker = lane.trading_client
+    broker = (
+        lane.trading_reads()
+        if getattr(lane, "environment", None) == "LIVE"
+        else lane.trading_client
+    )
     parents = [cid for cid, ctx in decisions.items() if ctx[0] == order.symbol]
     if not parents:
         return None
@@ -900,7 +906,11 @@ def reconcile_fills(lane: AlpacaPaperLane, data: Any = None) -> int:
         ).fetchone()
     if not decisions:
         return 0
-    broker = lane.trading_client
+    broker = (
+        lane.trading_reads()
+        if getattr(lane, "environment", None) == "LIVE"
+        else lane.trading_client
+    )
     params = {
         "after": min(d[-1] for d in decisions.values()).isoformat(),
         "direction": "asc",
@@ -992,9 +1002,20 @@ def reconcile_fills(lane: AlpacaPaperLane, data: Any = None) -> int:
 
 def _fetch_lane_broker_snapshot(lane: AlpacaPaperLane) -> tuple[Any, list[Any], list[Any]]:
     broker = lane.trading_client
-    account = broker.get_account()
-    positions = broker.get_all_positions()
-    orders = broker.get_orders(GetOrdersRequest(limit=OPEN_ORDER_READ_LIMIT))
+    if (
+        getattr(lane, "environment", None) == "LIVE"
+        and getattr(lane, "rate_budget", None) is not None
+    ):
+        account = lane.broker_read(broker.get_account)
+        positions = lane.broker_read(broker.get_all_positions)
+        orders = lane.broker_read(broker.get_orders, GetOrdersRequest(limit=OPEN_ORDER_READ_LIMIT))
+        # A full page gates entries and is excluded from reusable raw_snapshots below.
+        if not isinstance(positions, list) or not isinstance(orders, list):
+            raise OSError("Incomplete live account inventory")
+    else:
+        account = broker.get_account()
+        positions = broker.get_all_positions()
+        orders = broker.get_orders(GetOrdersRequest(limit=OPEN_ORDER_READ_LIMIT))
     return account, positions, orders
 
 
@@ -1885,11 +1906,25 @@ def _persisted_open_lifecycles(lane: AlpacaPaperLane) -> tuple[dict[str, dict[st
 
 
 def run_live_self_check(manifest_dir: Path, *, shared_dir: Path) -> dict[str, Any]:
+    """Read-only broker probe; exhaustion is a start blocker, never a partial attestation."""
+    try:
+        return _live_self_check_report(manifest_dir, shared_dir=shared_dir)
+    except ProbeRateDeferred as exc:
+        return {
+            "schema_version": LIVE_SELF_CHECK_SCHEMA,
+            "mode": "READ_ONLY",
+            "environment": "LIVE",
+            "status": "DEFERRED",
+            "start_blockers": [str(exc)],
+        }
+
+
+def _live_self_check_report(manifest_dir: Path, *, shared_dir: Path) -> dict[str, Any]:
     """What the live lane would find and do on a start now, from reads alone. Places nothing.
 
     Through the live coordinator it reads the account, the positions, the open orders, the
     broker clock and each held asset; from the lane's ledger, when one exists, the open
-    lifecycles (read-only). It sends no order, cancel or replace and writes no file. For every
+    lifecycles (read-only). Only the local producer ledger is written. For every
     position it states the resting cover the broker already holds, the stop the lane would use
     (the persisted one of an open lifecycle, else the first-adoption stop) and the order the
     stop-coverage reconciler would attach for the uncovered whole shares, and it marks a
@@ -1920,15 +1955,19 @@ def run_live_self_check(manifest_dir: Path, *, shared_dir: Path) -> dict[str, An
         raise PermissionError("Refused live self-check: not the live venue's coordinator")
     (lane,) = farm.lanes.values()
     lane.assert_integrity()
-    broker = lane.trading_client
+    broker = _LiveTradingReads(lane, is_exit=False, probe_dir=manifest_dir)
     account = broker.get_account()
-    positions = list(broker.get_all_positions() or ())
-    open_orders = execution._read_open_orders(broker)
+    positions = broker.get_all_positions()
+    if not isinstance(positions, list):
+        raise RuntimeError("Live self-check could not read positions")
+    open_orders, book_complete = execution._read_open_order_book(broker)
     if open_orders is None:
         raise RuntimeError("Live self-check could not read the open orders")
     # Sessions follow the broker clock when the host clock is off, as in the supervisor (R2).
     skew = execution._measure_broker_clock_skew(broker)
-    skewed = skew is not None and abs(skew) > execution.CLOCK_SKEW_MAX_SECS
+    if skew is None:
+        raise ProbeRateDeferred("LIVE_TV_PROBE_CLOCK_UNVERIFIED")
+    skewed = abs(skew) > execution.CLOCK_SKEW_MAX_SECS
     now = datetime.now(UTC)
     session = engine.classify_us_equity_session_et(
         time.time_ns() + (int(skew * 1_000_000_000) if skew is not None and skewed else 0)
@@ -2025,7 +2064,9 @@ def run_live_self_check(manifest_dir: Path, *, shared_dir: Path) -> dict[str, An
             blockers.append(f"WOULD_EXIT_ON_START:{sym}")
 
         would_attach: dict[str, Any] | None = None
-        if ineligible is not None:
+        if not book_complete:
+            action = "NONE_INCOMPLETE_ORDER_BOOK"
+        elif ineligible is not None:
             action = "NONE_INELIGIBLE"
             notes.append(f"INELIGIBLE:{sym}:{ineligible}")
         elif lifecycle is not None and lifecycle["exit_triggered"]:
@@ -2097,7 +2138,7 @@ def run_live_self_check(manifest_dir: Path, *, shared_dir: Path) -> dict[str, An
         and execution._enum_text(getattr(order, "status", "")) in execution._WORKING_ORDER_STATUSES
     )
     gates = _account_entry_gates(account, open_orders)
-    if len(open_orders) >= OPEN_ORDER_READ_LIMIT:
+    if not book_complete:
         blockers.append("OPEN_ORDER_READ_INCOMPLETE")
     if not ledger_readable:
         blockers.append("LEDGER_UNREADABLE")

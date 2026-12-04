@@ -13,16 +13,19 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Collection, Generator, Mapping
-from contextlib import ExitStack, contextmanager, nullcontext
+from collections.abc import Callable, Collection, Generator, Mapping
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
+from functools import partial
 from pathlib import Path
+from time import monotonic_ns
 from types import SimpleNamespace
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -475,6 +478,9 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
 }
 
 _ENTRY_REJECT_CAUSE_PREFIX = "ENTRY_REJECTED_HTTP_"
+# Parameter for DuckDB regexp_matches: neither a local no-send nor a definitive
+# broker rejection is a completed position for lineage, cooldown or re-entry.
+_NO_TRADE_CAUSE_PATTERN = r"^ENTRY_(DEFERRED_|REJECTED_)"
 
 
 def _entry_refusal_http(exc: APIError) -> int | None:
@@ -3216,6 +3222,8 @@ def _lane_exit_reserve_intact(
     now_s: float | None = None,
 ) -> bool:
     """Inspect the same sliding window as try_consume without spending a preview slot."""
+    if isinstance(lane, AlpacaPaperLane) and lane.environment == "LIVE":
+        return lane.live_capacity(is_exit=False)
     now = time.time() if now_s is None else now_s
     with lane._budget_lock:
         rb = lane.rate_budget
@@ -4753,6 +4761,233 @@ def resolve_lane_entry_plan(
 
 LIVE_ORDER_LIMIT_OF_RECORD = 200
 LIVE_ENTRY_REPEG_SECS = 3.0
+_ACCEPTED_LIQUIDATION_STATUSES = frozenset(
+    {"new", "accepted", "pending_new", "partially_filled", "filled"}
+)
+_PROBE_ASSET_TTL_SECS = 900
+
+
+class LaneRateDeferred(OSError):
+    """No request was dispatched: the local rolling-window limit was reached."""
+
+
+class ProbeRateDeferred(LaneRateDeferred):
+    """Standalone read was not admitted by the shared tv_probes producer."""
+
+
+def _probe_ledger_path(manifest_dir: Path) -> Path:
+    path = manifest_dir / "live_tv_probe_budget.sqlite3"
+    if not path.exists():
+        # Publish an initialized database without replacing a concurrent creator's budget.
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=manifest_dir, delete_on_close=False) as tmp:
+            tmp.close()  # SQLite must be able to reopen this name on Windows too.
+            with closing(sqlite3.connect(tmp.name)) as fresh:
+                fresh.execute("CREATE TABLE admissions (tick_ns INTEGER NOT NULL)")
+            with suppress(FileExistsError):  # Another probe may have published first.
+                os.link(tmp.name, path)
+    return path
+
+
+def _bulk_close_failures(rows: list[Any], invalid_rows: set[int] | None = None) -> list[str]:
+    """Apply the same row contract to SDK models and raw multi-status envelopes."""
+
+    def field_of(obj: Any, key: str) -> Any:
+        return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
+
+    failures = []
+    for index, item in enumerate(rows):
+        http = field_of(item, "status")
+        body = field_of(item, "body")
+        raw = field_of(body, "status")
+        status = str(getattr(raw, "value", raw) or "").strip().lower() or "unknown"
+        invalid = invalid_rows is not None and index in invalid_rows
+        if (
+            invalid
+            or not isinstance(http, int)
+            or not 200 <= http < 300
+            or status not in _ACCEPTED_LIQUIDATION_STATUSES
+        ):
+            symbol = field_of(item, "symbol") or field_of(body, "symbol") or f"row[{index}]"
+            detail = f"{symbol}:status={status} http={http}"
+            if message := field_of(body, "message"):
+                detail += f" message={message}"
+            if invalid:
+                detail += " error=validation_error"
+            failures.append(detail)
+    return failures
+
+
+def _bulk_close_decode_failure(exc: ValidationError, transport_http: int | None) -> str:
+    # alpaca-py's list decoder reports union errors per row. Missing-field inputs can
+    # contain the order body even when the enum error contains only the offending value.
+    rows: dict[int | str, dict[str, str]] = {}
+    for error in exc.errors(include_url=False, include_context=False):
+        loc = error["loc"]
+        row = rows.setdefault(loc[0] if loc else "?", {})
+        data = error.get("input")
+        if isinstance(data, Mapping):
+            body = data.get("body", data)
+            if isinstance(body, Mapping):
+                if symbol := (body.get("symbol") or data.get("symbol")):
+                    row["symbol"] = str(symbol)
+                if body.get("status") is not None and str(body["status"]).strip():
+                    row["status"] = str(body["status"]).strip().lower()
+            if "body" in data and isinstance(data.get("status"), int):
+                row["http"] = str(data["status"])
+        elif loc[-1:] == ("status",) and "body" in loc and isinstance(data, str) and data.strip():
+            row["status"] = data.strip().lower()
+        row["error"] = error["type"]
+    # A union field error may omit the envelope's per-symbol HTTP code. In that
+    # case identify the observed transport code as such, not an inferred row code.
+    fallback = f"{transport_http} (transport)" if transport_http is not None else "2xx (decoder)"
+    return "; ".join(
+        f"{r.get('symbol', 'UNKNOWN')}:status={r.get('status', 'validation_error')} "
+        f"http={r.get('http', fallback)} error={r['error']}"
+        for r in rows.values()
+    )
+
+
+def _unreadable_bulk_close(exc: ValueError | None, capture: tuple[int, bytes] | None) -> str:
+    http, raw = capture if capture is not None else (None, None)
+    detail = "response body could not be decoded to identify affected symbols"
+    if isinstance(exc, ValidationError):
+        if raw:
+            try:
+                rows = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                rows = None
+            if isinstance(rows, list):
+                invalid = {
+                    loc[0]
+                    for e in exc.errors(include_input=False)
+                    if (loc := e["loc"]) and isinstance(loc[0], int)
+                }
+                detail = "; ".join(_bulk_close_failures(rows, invalid)) or detail
+        else:
+            detail = _bulk_close_decode_failure(exc, http)
+    return (
+        f"Unreadable live liquidation http={http if http is not None else 'unknown'} (transport): "
+        f"{detail}; stops may have been canceled; reconcile protection for all holdings "
+        "and restore protection"
+    )
+
+
+def _admit_live_probe(path: Path, symbol: str | None) -> bool | None:
+    """Return cached tradability or commit one admission before the SDK call."""
+    truncated = path.stat().st_size == 0
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        now = monotonic_ns()
+        limit = eng.LIVE_KEY_RPM_SHARES["tv_probes"]
+        if (
+            truncated
+            and not db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='admissions'"
+            ).fetchone()
+        ):
+            # Unknown prior usage. Commit a full window of holds, once, under the write lock.
+            db.execute("CREATE TABLE admissions (tick_ns INTEGER NOT NULL)")
+            db.executemany("INSERT INTO admissions VALUES (?)", [(now,)] * limit)
+        if symbol is not None:
+            # Pre-R5 rows have no elapsed-time evidence; never backfill them as fresh.
+            columns = {col[1] for col in db.execute("PRAGMA table_info(probe_asset_cache)")}
+            if columns and "cached_at_mono" not in columns:
+                db.execute("DROP TABLE probe_asset_cache")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS probe_asset_cache (symbol TEXT PRIMARY KEY, "
+                "tradable INTEGER NOT NULL CHECK(tradable IN (0,1)), "
+                "cached_at_utc REAL NOT NULL, cached_at_mono REAL NOT NULL)"
+            )
+            utc = time.time()
+            mono = now / 1_000_000_000
+            db.execute(
+                "DELETE FROM probe_asset_cache WHERE NOT (cached_at_utc>? AND cached_at_utc<=? "
+                "AND cached_at_mono>? AND cached_at_mono<=?)",
+                (utc - _PROBE_ASSET_TTL_SECS, utc, mono - _PROBE_ASSET_TTL_SECS, mono),
+            )
+            cached = db.execute(
+                "SELECT tradable FROM probe_asset_cache WHERE symbol=?", (symbol,)
+            ).fetchone()
+            if cached is not None:
+                value = cached[0]
+                if type(value) is int and value in (0, 1):
+                    return value == 1
+                db.execute("DELETE FROM probe_asset_cache WHERE symbol=?", (symbol,))
+        # Monotonic clocks agree across processes. After a reboot, conservatively
+        # retain future stamps for one more window rather than granting fresh capacity.
+        db.execute("UPDATE admissions SET tick_ns=? WHERE tick_ns>?", (now, now))
+        db.execute("DELETE FROM admissions WHERE tick_ns<=?", (now - 60_000_000_000,))
+        used = db.execute("SELECT count(*) FROM admissions").fetchone()[0]
+        if used < limit:
+            db.execute("INSERT INTO admissions VALUES (?)", (now,))
+            return None
+    raise ProbeRateDeferred("DEFERRED_LIVE_TV_PROBE_BUDGET")
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveTradingReads:
+    """Read-only SDK view. Each hop, including helper lookups, pays on invocation."""
+
+    lane: AlpacaPaperLane
+    is_exit: bool
+    probe_dir: Path | None = None
+
+    def __getattr__(self, name: str) -> Callable[..., Any]:
+        if name not in {
+            "get",
+            "get_clock",
+            "get_asset",
+            "get_account",
+            "get_all_positions",
+            "get_open_position",
+            "get_orders",
+            "get_order_by_id",
+            "get_order_by_client_id",
+        }:
+            raise AttributeError(name)
+        method = getattr(self.lane.trading_client, name)
+        if self.probe_dir is not None:
+            directory = self.probe_dir
+
+            def probe_read(*args: Any, **kwargs: Any) -> Any:
+                try:
+                    path = _probe_ledger_path(directory)
+                    symbol = str(args[0]) if name == "get_asset" else None
+                    cached = _admit_live_probe(path, symbol)
+                    if cached is not None:
+                        return SimpleNamespace(tradable=cached)
+                    if symbol is not None:
+                        try:
+                            asset = method(*args, **kwargs)
+                        except (ValueError, TypeError) as exc:
+                            # Asset(**response): Pydantic ValidationError or a non-mapping body.
+                            raise ProbeRateDeferred("LIVE_TV_PROBE_ASSET_UNVERIFIED") from exc
+                        if not isinstance(getattr(asset, "tradable", None), bool):
+                            raise ProbeRateDeferred("LIVE_TV_PROBE_ASSET_UNVERIFIED")
+                        with closing(sqlite3.connect(path)) as db, db:
+                            db.execute(
+                                "INSERT OR REPLACE INTO probe_asset_cache "
+                                "(symbol, tradable, cached_at_utc, cached_at_mono) "
+                                "VALUES (?, ?, ?, ?)",
+                                (
+                                    symbol,
+                                    asset.tradable,
+                                    time.time(),
+                                    monotonic_ns() / 1_000_000_000,
+                                ),
+                            )
+                        return asset
+                except ProbeRateDeferred:
+                    raise
+                except APIError as exc:
+                    raise ProbeRateDeferred("LIVE_TV_PROBE_ASSET_UNVERIFIED") from exc
+                except (sqlite3.Error, OSError) as exc:
+                    raise ProbeRateDeferred("LIVE_TV_PROBE_LEDGER_UNAVAILABLE") from exc
+                return method(*args, **kwargs)
+
+            return probe_read
+        return partial(self.lane.broker_read, method, is_exit=self.is_exit)
 
 
 @dataclass(frozen=True, slots=True)
@@ -4791,6 +5026,7 @@ def resolve_effective_rpm_governor(
         errors = list(lane._trading_errors)
         paper_limit, paper_rem = lane._paper_pacing_headers
         low_order_remaining = lane.order_remaining_low
+        now = time.monotonic() if live else now
         used_rpm_60s = sum(ts > now - 60 for ts in rb._timestamps)
     obs_limit = obs.limit if obs else None
     obs_rem = obs.remaining if obs else None
@@ -4798,9 +5034,13 @@ def resolve_effective_rpm_governor(
         configured_max_rpm,
         LIVE_ORDER_LIMIT_OF_RECORD if live else (paper_limit or configured_max_rpm),
     )
-    exit_reserve_rpm = max(
-        int(math.ceil(effective_max_rpm * 0.10)),
-        20 if effective_max_rpm <= 200 else 100,
+    exit_reserve_rpm = (
+        rb.exit_reserve_rpm
+        if live
+        else max(
+            int(math.ceil(effective_max_rpm * 0.10)),
+            20 if effective_max_rpm <= 200 else 100,
+        )
     )
     remaining_total_rpm = max(0, effective_max_rpm - used_rpm_60s)
     remaining = obs_rem if live else paper_rem
@@ -4832,6 +5072,18 @@ def resolve_effective_rpm_governor(
         nbbo_poll_symbols = 12
         allow_subsec = False
     return {
+        **(
+            {
+                "producer_shares": dict(eng.LIVE_KEY_RPM_SHARES)
+                | {
+                    "total_allocated": sum(eng.LIVE_KEY_RPM_SHARES.values()),
+                    "headroom_margin": LIVE_ORDER_LIMIT_OF_RECORD
+                    - sum(eng.LIVE_KEY_RPM_SHARES.values()),
+                }
+            }
+            if live
+            else {}
+        ),
         "configured_max_rpm": configured_max_rpm,
         "observed_broker_ratelimit_limit": obs_limit,
         "observed_broker_ratelimit_remaining": obs_rem,
@@ -4874,7 +5126,8 @@ class AlpacaPaperLane:
     start_equity: Decimal = Decimal("100000")
     rate_budget: rk.ProtectiveExitRateBudget = field(default_factory=_default_alpaca_rate_budget)
     breaker: rk.DailyDrawdownBreaker = field(init=False)
-    _budget_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _reserved_slots: int = field(default=0, init=False, repr=False)
+    _budget_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _batch_conn: duckdb.DuckDBPyConnection | None = field(default=None, init=False, repr=False)
     _breaker_day_et: date | None = field(default=None, init=False)
     _interim: _InterimEquity | None = field(default=None, init=False)
@@ -4918,6 +5171,10 @@ class AlpacaPaperLane:
     margin_snapshot: conviction.BrokerMarginSnapshot | None = None
     # Advance before dispatch: a lost or rejected reply also invalidates an earlier snapshot.
     broker_mutation_attempts: int = field(default=0, init=False, repr=False, compare=False)
+    # requests runs its hook synchronously; simultaneous callers must not share response bodies.
+    _bulk_close_capture: threading.local = field(
+        default_factory=threading.local, init=False, repr=False, compare=False
+    )
     _last_response: _TradingResponse | None = field(default=None, init=False)
     _order_response: _TradingResponse | None = field(default=None, init=False)
     _last_limit_mismatch: _TradingResponse | None = field(default=None, init=False)
@@ -4944,6 +5201,12 @@ class AlpacaPaperLane:
         def _tier0_capture_ratelimit_hook(resp: Any, *_args: Any, **_kwargs: Any) -> None:
             headers = resp.headers  # requests' CaseInsensitiveDict
             path = urlsplit(resp.request.url).path
+            if (
+                resp.request.method == "DELETE"
+                and path == "/v2/positions"
+                and hasattr(self._bulk_close_capture, "response")
+            ):
+                self._bulk_close_capture.response = (resp.status_code, resp.content)
             resource = "/".join(path.split("/", 3)[:3]).split(":", 1)[0]
             order = resource in {"/v2/orders", "/v2/positions", "/v2/account"}
             now = datetime.now(UTC)
@@ -4979,7 +5242,7 @@ class AlpacaPaperLane:
                         remaining if obs.remaining is None else obs.remaining,
                     )
                 if not 200 <= obs.http_status < 300:
-                    cutoff = now.timestamp() - 60
+                    cutoff = (now.timestamp() if self.paper_only else time.monotonic()) - 60
                     error = {
                         "method": obs.method,
                         "path": path,
@@ -5045,6 +5308,77 @@ class AlpacaPaperLane:
         self.breaker = rk.DailyDrawdownBreaker(start_equity=self.start_equity)
         self._attach_ratelimit_header_hook()
 
+    def mutation_capacity(self, now_s: float, *, is_exit: bool) -> bool:
+        """Live: preview only; the mutation choke point pays after authorization.
+
+        Paper retains its historical call-site admissions. Callers already holding
+        the budget lock may also use this method (live accounting is reentrant).
+        """
+        if self.paper_only:
+            return self.rate_budget.try_consume(now_s, is_exit=is_exit)
+        return self.live_capacity(is_exit=is_exit)
+
+    @contextmanager
+    def reserved_live_reads(
+        self, slots: int, *, is_exit: bool = True
+    ) -> Generator[Callable[..., Any]]:
+        """Reserve capacity, not timestamps. Unused promises expire on scope exit."""
+        with self._budget_lock:
+            if not self.live_capacity(is_exit=is_exit, slots=slots):
+                self.counters["reads_deferred_total"] = (
+                    self.counters.get("reads_deferred_total", 0) + 1
+                )
+                raise LaneRateDeferred("DEFERRED_RATE_BUDGET")
+            self._reserved_slots += slots
+        remaining = slots
+
+        def dispatch(method: Callable[..., Any], *args: Any) -> Any:
+            nonlocal remaining
+            with self._budget_lock:
+                if remaining <= 0 or not self.rate_budget.try_consume(
+                    time.monotonic(), is_exit=is_exit
+                ):
+                    raise LaneRateDeferred("DEFERRED_RATE_BUDGET")
+                remaining -= 1
+                self._reserved_slots -= 1
+            return method(*args)
+
+        try:
+            yield dispatch
+        finally:
+            with self._budget_lock:
+                self._reserved_slots -= remaining
+                remaining = 0
+
+    def live_capacity(self, *, is_exit: bool, slots: int = 1) -> bool:
+        with self._budget_lock:
+            rb = self.rate_budget
+            cutoff = time.monotonic() - 60
+            used = sum(ts > cutoff for ts in rb._timestamps)
+            limit = rb.max_rpm if is_exit else rb.max_rpm - rb.exit_reserve_rpm
+            return used + self._reserved_slots + slots <= limit
+
+    def _admit_live_wire(self, *, is_exit: bool, read: bool = False) -> None:
+        if self.paper_only:
+            return
+        with self._budget_lock:
+            if self.live_capacity(is_exit=is_exit) and self.rate_budget.try_consume(
+                time.monotonic(), is_exit=is_exit
+            ):
+                return
+            if read:
+                self.counters["reads_deferred_total"] = (
+                    self.counters.get("reads_deferred_total", 0) + 1
+                )
+        raise LaneRateDeferred("DEFERRED_RATE_BUDGET")
+
+    def trading_reads(self, *, is_exit: bool = False) -> Any:
+        return self.trading_client if self.paper_only else _LiveTradingReads(self, is_exit)
+
+    def broker_read(self, read: Callable[..., Any], *args: Any, is_exit: bool = False) -> Any:
+        self._admit_live_wire(is_exit=is_exit, read=True)
+        return read(*args)
+
     def _init_live_lane(self) -> None:
         """``paper_only=False`` path: live lane account, tiered venue and live client, or refuse.
 
@@ -5069,6 +5403,8 @@ class AlpacaPaperLane:
             eng.validate_venue_order_capability(
                 self.venue_profile, intent="PROTECTIVE", requested_rpm=self.rate_budget.max_rpm
             )
+        elif self.rate_budget.exit_reserve_fraction < prof.min_exit_reserve_fraction:
+            raise ValueError("Live rate budget below venue exit reserve fraction")
         self.breaker = rk.DailyDrawdownBreaker(start_equity=self.start_equity)
         self._attach_ratelimit_header_hook()
 
@@ -5317,27 +5653,32 @@ class AlpacaPaperLane:
         symbol_quality_tier: str | None = None,
     ) -> Any:
         """Send through the tier gate; settle a journaled entry only on a definitive refusal."""
-        self._authorize_broker_mutation(intent, leg_merit=leg_merit)
-        self._enforce_micro_live_qty_one(
-            request,
-            intent=intent,
-            micro_live_1share=micro_live_1share,
-            entry_origin=entry_origin,
-        )
-        self._enforce_confidence_scaled_live_entry(
-            request,
-            intent=intent,
-            entry_origin=entry_origin,
-            entry_price=entry_price,
-            stop_price=stop_price,
-            live_max_notional_pct=live_max_notional_pct,
-            symbol_quality_tier=symbol_quality_tier,
-        )
+        dispatched = False
         try:
+            self._authorize_broker_mutation(intent, leg_merit=leg_merit)
+            self._enforce_micro_live_qty_one(
+                request,
+                intent=intent,
+                micro_live_1share=micro_live_1share,
+                entry_origin=entry_origin,
+            )
+            self._enforce_confidence_scaled_live_entry(
+                request,
+                intent=intent,
+                entry_origin=entry_origin,
+                entry_price=entry_price,
+                stop_price=stop_price,
+                live_max_notional_pct=live_max_notional_pct,
+                symbol_quality_tier=symbol_quality_tier,
+            )
+            self._admit_live_wire(is_exit=intent == "PROTECTIVE")
             self.broker_mutation_attempts += 1
+            dispatched = True
             return self.trading_client.submit_order(request)
-        except APIError as exc:
-            if journaled_entry and intent in _ENTRY_INTENTS and (code := _entry_refusal_http(exc)):
+        except (APIError, PermissionError, ValueError, LaneRateDeferred) as exc:
+            code = _entry_refusal_http(exc) if isinstance(exc, APIError) else None
+            deferred = not dispatched and not self.paper_only
+            if journaled_entry and intent in _ENTRY_INTENTS and (deferred or code):
                 # All entry paths (scanner, reverse, TV and batch) journal before sending.
                 # Commit the outcome before releasing the symbol. Never infer it from a 404.
                 with (
@@ -5350,13 +5691,22 @@ class AlpacaPaperLane:
                         "close_cause=? WHERE client_order_id=? AND symbol=? "
                         "AND closed_at IS NULL RETURNING symbol",
                         [
-                            f"{_ENTRY_REJECT_CAUSE_PREFIX}{code}",
+                            (
+                                "ENTRY_DEFERRED_RATE_BUDGET"
+                                if isinstance(exc, LaneRateDeferred)
+                                else "ENTRY_DEFERRED_LOCAL_REFUSAL"
+                            )
+                            if deferred
+                            else f"{_ENTRY_REJECT_CAUSE_PREFIX}{code}",
                             request.client_order_id,
                             request.symbol,
                         ],
                     ).fetchone()
                 if closed:
                     self.symbol_lock.release(request.symbol, self.account)
+                    if deferred:
+                        self.counters["entry_holds"] = self.counters.get("entry_holds", 0) + 1
+                        raise
                     for key in ("entry_rejected_total", f"entry_rejected_http_{code}"):
                         self.counters[key] = self.counters.get(key, 0) + 1
                     logging.getLogger(__name__).warning(
@@ -5368,32 +5718,66 @@ class AlpacaPaperLane:
             raise
 
     def broker_replace(
-        self, order_id: Any, request: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE"
+        self,
+        order_id: Any,
+        request: Any,
+        *,
+        intent: eng.VenueOrderIntent = "PROTECTIVE",
+        is_exit: bool = True,
     ) -> Any:
         """Choke point: the only place this lane replaces a working order."""
         self._authorize_broker_mutation(intent)
+        self._admit_live_wire(is_exit=is_exit and intent == "PROTECTIVE")
         self.broker_mutation_attempts += 1
         return self.trading_client.replace_order_by_id(order_id, request)
 
-    def broker_cancel(self, order_id: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE") -> Any:
+    def broker_cancel(
+        self, order_id: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE", is_exit: bool = True
+    ) -> Any:
         """Choke point: the only place this lane cancels one order."""
         self._authorize_broker_mutation(intent)
+        self._admit_live_wire(is_exit=is_exit and intent == "PROTECTIVE")
         self.broker_mutation_attempts += 1
         return self.trading_client.cancel_order_by_id(order_id)
 
     def broker_flatten(
         self, *, intent: eng.VenueOrderIntent = "PROTECTIVE"
     ) -> tuple[list[Any], list[Any]]:
-        """Choke point of the K4 flatten: cancel every order, then close every position.
+        """K4 flatten: live uses one native close-all call with cancellation enabled.
 
-        Returns ``(cancel responses, close responses)``. The close is attempted even when the
-        cancel raises (it cancels resting orders itself); the cancel error then propagates.
+        Returns ``(cancel responses, close responses)``. Paper attempts the close even if
+        the separate cancel raises; the cancel error then propagates.
         """
         self._authorize_broker_mutation(intent)
+        if not self.paper_only:
+            self._admit_live_wire(is_exit=True)
+            self.broker_mutation_attempts += 1
+            self._bulk_close_capture.response = None
+            try:
+                closed = self.trading_client.close_all_positions(cancel_orders=True)
+                if not isinstance(closed, list):
+                    raise RuntimeError(
+                        _unreadable_bulk_close(None, self._bulk_close_capture.response)
+                    )
+            except (ValidationError, json.JSONDecodeError) as exc:
+                # requests' JSONDecodeError subclasses the stdlib error in the pinned SDK stack.
+                raise RuntimeError(
+                    _unreadable_bulk_close(exc, self._bulk_close_capture.response)
+                ) from exc
+            finally:
+                del self._bulk_close_capture.response
+            failures = _bulk_close_failures(closed)
+            if failures:
+                raise RuntimeError(
+                    "Live liquidation failed; reconcile protection: " + "; ".join(failures)
+                )
+            return [], closed
         self.broker_mutation_attempts += 1
         try:
+            self._admit_live_wire(is_exit=True)
             canceled = list(self.trading_client.cancel_orders() or ())
         finally:
+            self._admit_live_wire(is_exit=True)
             closed = list(self.trading_client.close_all_positions(cancel_orders=True) or ())
         return canceled, closed
 
@@ -5807,7 +6191,7 @@ class AlpacaPaperLane:
             return None
         ts_s = now_s if now_s is not None else datetime.now(UTC).timestamp()
         with self._budget_lock:
-            allowed_rpm = self.rate_budget.try_consume(ts_s, is_exit=False)
+            allowed_rpm = self.mutation_capacity(ts_s, is_exit=False)
         if not allowed_rpm:
             self.symbol_lock.release(sym, self.account)
             return None
@@ -5985,14 +6369,16 @@ class AlpacaPaperLane:
         if sup is None or sup.status != "ARMED":
             return None
         self.assert_integrity()
-        parent = self.trading_client.get_order_by_id(broker_order_id)
-        filled = Decimal(str(parent.filled_qty or "0"))
-        if filled <= 0:
-            return None
         trig = _to_finite_decimal(trigger_px, "trigger_px")
         breached = (sup.side == "LONG" and trig <= sup.stop_price) or (
             sup.side == "SHORT" and trig >= sup.stop_price
         )
+        parent = self.broker_read(
+            self.trading_client.get_order_by_id, broker_order_id, is_exit=breached
+        )
+        filled = Decimal(str(parent.filled_qty or "0"))
+        if filled <= 0:
+            return None
         if not breached:
             entry = Decimal(str(parent.filled_avg_price))
             natr_d = max(_DEC_ZERO, _to_finite_decimal(natr_pct, "natr_pct"))
@@ -6042,7 +6428,7 @@ class AlpacaPaperLane:
             return None
         ts_s = now_s if now_s is not None else datetime.now(UTC).timestamp()
         with self._budget_lock:
-            exit_allowed = self.rate_budget.try_consume(ts_s, is_exit=True)
+            exit_allowed = self.mutation_capacity(ts_s, is_exit=True)
         if not exit_allowed:
             return None
         state = str(getattr(parent.status, "value", parent.status))
@@ -6050,7 +6436,7 @@ class AlpacaPaperLane:
             if state != "pending_cancel":
                 self.broker_cancel(broker_order_id, intent="PROTECTIVE")
             return None
-        position = self.trading_client.get_open_position(sup.symbol)
+        position = self.broker_read(self.trading_client.get_open_position, sup.symbol, is_exit=True)
         position_qty = Decimal(str(position.qty))
         if position_qty <= 0 if sup.side == "LONG" else position_qty >= 0:
             return None
@@ -6307,7 +6693,9 @@ class AlpacaPaperLane:
         """Idempotently sync account equity, positions, and SIP-quoted fill TCA."""
         self.assert_integrity()
 
-        acct_obj = self.trading_client.get_account()
+        if not self.paper_only and not self.live_capacity(is_exit=False, slots=3):
+            return {"status": "READ_DEFERRED"}
+        acct_obj = self.broker_read(self.trading_client.get_account)
         equity = Decimal(str(getattr(acct_obj, "equity", self.start_equity) or self.start_equity))
         last_equity = Decimal(str(getattr(acct_obj, "last_equity", equity) or equity))
         live_equity = float(equity)
@@ -6317,10 +6705,11 @@ class AlpacaPaperLane:
             self._refresh_readonly_daily_fuse(now_et, equity, last_equity)
             self.breaker.tripped |= held
 
-        positions = list(self.trading_client.get_all_positions() or ())
+        positions = list(self.broker_read(self.trading_client.get_all_positions) or ())
         closed_orders = list(
-            self.trading_client.get_orders(
-                GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=limit)
+            self.broker_read(
+                self.trading_client.get_orders,
+                GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=limit),
             )
             or ()
         )

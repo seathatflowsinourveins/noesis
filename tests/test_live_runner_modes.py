@@ -13,6 +13,7 @@ from collections.abc import Callable
 from concurrent.futures import wait as futures_wait
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -174,6 +175,14 @@ def _dir_bytes(directory: Path) -> dict[str, bytes]:
     }
 
 
+def _non_probe_files(directory: Path) -> dict[str, bytes]:
+    return {
+        p: data
+        for p, data in _dir_bytes(directory).items()
+        if Path(p).name != "live_tv_probe_budget.sqlite3"
+    }
+
+
 def _contains_no_float(value: Any) -> bool:
     if isinstance(value, float):
         return False
@@ -312,6 +321,9 @@ def _self_check(
         )
 
     with (
+        mock.patch.object(
+            pf, "monotonic_ns", side_effect=count(time.monotonic_ns(), 60_000_000_000)
+        ),
         mock.patch.object(runner, "verify_live_environment", lambda: opt_in),
         mock.patch.object(runner, "build_live_venue_coordinator", build_coordinator),
     ):
@@ -1080,9 +1092,11 @@ def test_supervision_starts_when_account_trading_blocked(
     assert status["managed_symbols"] == ["NVDA"] and status["active_positions_count"] == 1
     assert status["stop_coverage"]["reconcile_faults"] == 0
     attaches = sim.calls("submit_order")
-    assert attaches, "the protective stop was never sent to the broker"
     assert all(call.payload["side"] == "sell" for call in attaches)
-    if gate == _RESTRICTED:
+    if gate == _BOOK_FULL:
+        # Stay supervised, but never assume an incomplete book lacks a native stop.
+        assert attaches == [] and _stop_cover_qty(sim, "NVDA") == 0
+    elif gate == _RESTRICTED:
         # The broker itself refuses new orders on a restricted account: the lane still sent the
         # protective stop (it is not what holds it back) and supervises the position on ticks.
         assert {call.outcome for call in attaches} == {"error:403"}
@@ -1299,13 +1313,11 @@ def test_live_self_check_places_nothing(tmp_path: Path, session: SimSession) -> 
 
     report = _self_check(tmp_path, sim)
 
-    # Nothing was placed, changed or cancelled, and nothing was written anywhere.
+    # Nothing was placed, changed or cancelled. Only producer admissions were persisted.
     assert sim.calls(kind=MUTATING) == [] and sim.mutating_call_count == 0
     assert sim.inspect_orders("all") == orders_before
     assert [sim.inspect_position(symbol) for symbol in held] == positions_before
-    assert not (tmp_path / "live").exists()
-    assert _dir_bytes(tmp_path / "manifests") == {}
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["manifests"]
+    assert set(_dir_bytes(tmp_path)) == {"live/manifests/live_tv_probe_budget.sqlite3"}
     # It did read: the account, the positions and the open orders, plus the clock and assets.
     read_names = [call.name for call in sim.call_log]
     assert set(read_names) == {
@@ -1532,11 +1544,11 @@ def test_live_self_check_reads_the_ledger_read_only_and_marks_persisted_exits(
                 "CASE WHEN ? THEN now() ELSE NULL END)",
                 [cid, symbol, side, stop, triggered, closed],
             )
-    before = _dir_bytes(tmp_path)
+    before = _non_probe_files(tmp_path)
 
     report = _self_check(tmp_path, sim)
 
-    assert sim.mutating_call_count == 0 and _dir_bytes(tmp_path) == before
+    assert sim.mutating_call_count == 0 and _non_probe_files(tmp_path) == before
     assert report["ledger_readable"] is True and report["session"] == session
     assert report["persisted_open_lifecycles"] == ["AMD", "MU", "NVDA", "TSLA"]
     rows = {row["symbol"]: row for row in report["positions"]}
@@ -1569,11 +1581,11 @@ def test_live_self_check_reads_the_ledger_read_only_and_marks_persisted_exits(
 
     # A ledger that cannot be read is a blocker, never a silent "no lifecycles".
     ledger.write_bytes(b"not a duckdb database")
-    before = _dir_bytes(tmp_path)
+    before = _non_probe_files(tmp_path)
     unreadable = _self_check(tmp_path, sim)
     assert unreadable["ledger_readable"] is False
     assert "LEDGER_UNREADABLE" in unreadable["start_blockers"]
-    assert sim.mutating_call_count == 0 and _dir_bytes(tmp_path) == before
+    assert sim.mutating_call_count == 0 and _non_probe_files(tmp_path) == before
 
 
 def test_live_self_check_fails_closed_before_and_during_the_reads(tmp_path: Path) -> None:
@@ -1613,7 +1625,7 @@ def test_live_self_check_fails_closed_before_and_during_the_reads(tmp_path: Path
     sim.fail_next("get_orders", 500)
     with pytest.raises(RuntimeError, match="could not read the open orders"):
         _self_check(tmp_path, sim)
-    assert sim.mutating_call_count == 0 and not (tmp_path / "live").exists()
+    assert sim.mutating_call_count == 0 and not _non_probe_files(tmp_path / "live")
 
 
 def test_live_self_check_reports_account_gates_and_lane_stops(tmp_path: Path) -> None:
@@ -1657,7 +1669,7 @@ def test_live_self_check_reports_account_gates_and_lane_stops(tmp_path: Path) ->
     sim.set_account(trading_blocked=True, last_equity="0")
     sim.reset_call_log()
     report = _self_check(tmp_path, sim, opt_in=True)
-    assert sim.mutating_call_count == 0 and not (tmp_path / "live").exists()
+    assert sim.mutating_call_count == 0 and not _non_probe_files(tmp_path / "live")
     assert report["live_execution_enabled"] is True
     assert report["account"]["trading_blocked"] is True
     assert report["account"]["entry_gates"] == [_RESTRICTED, _EQUITY]
@@ -1697,7 +1709,8 @@ def test_live_self_check_reports_account_gates_and_lane_stops(tmp_path: Path) ->
     assert report["start_blockers"] == ["OPEN_ORDER_READ_INCOMPLETE", "UNPARSEABLE_POSITION:ODD"]
     rows = {row["symbol"]: row for row in report["positions"]}
     assert rows["ODD"] == {"symbol": "ODD", "eligible": False, "action": "NONE_UNPARSEABLE"}
-    assert rows["NVDA"]["action"] == "ATTACH_STOP" and report["would_exit_immediately"] == []
+    assert rows["NVDA"]["action"] == "NONE_INCOMPLETE_ORDER_BOOK"
+    assert report["stops_to_attach"] == report["would_exit_immediately"] == []
 
 
 # ------------------------------------------------------------------------------ main()
@@ -1779,6 +1792,9 @@ def test_live_modes_route_directories_and_reject_paper_options(
     capsys.readouterr()
 
     # --live-self-check prints the report and places nothing; a blocker is a failure exit.
+    ticks = count(time.monotonic_ns(), 60_000_000_000)
+    monkeypatch.setattr(pf, "monotonic_ns", lambda: next(ticks))
+
     def self_check_exit(sim: FaultInjectingAlpacaSim) -> tuple[int, dict[str, Any]]:
         def build_coordinator(
             manifest_dir: Path, *, autonomous_opt_in: bool
@@ -1792,7 +1808,7 @@ def test_live_modes_route_directories_and_reject_paper_options(
         shared_dir.mkdir(parents=True, exist_ok=True)
         with pytest.raises(SystemExit) as done:
             run_main("--live-self-check", "--manifest-dir", str(shared_dir))
-        assert sim.mutating_call_count == 0 and not live_dir.exists()
+        assert sim.mutating_call_count == 0 and not _non_probe_files(live_dir)
         assert isinstance(done.value.code, int)
         return done.value.code, json.loads(capsys.readouterr().out)
 

@@ -326,6 +326,12 @@ class GrandRankingGainProtectV1(BaseModel):
     )
 
 
+_LIVE_PROFILE = eng.EXECUTION_VENUE_PROFILES[eng.LIVE_TIERED_VENUE_ID]
+_LIVE_RESERVE = rk.ProtectiveExitRateBudget(
+    _LIVE_PROFILE.max_rpm, _LIVE_PROFILE.min_exit_reserve_fraction
+).exit_reserve_rpm
+
+
 class DecisionQualityScarcitySummaryV1(BaseModel):
     """Typed fail-closed Decision-Making Quality Under Scarcity summary (ADR-0041)."""
 
@@ -334,9 +340,9 @@ class DecisionQualityScarcitySummaryV1(BaseModel):
     live_active_slots_count: int = Field(default=0, ge=0)
     paper_active_slots_count: int = Field(default=0, ge=0)
     total_active_slots_count: int = Field(default=0, ge=0)
-    live_rpm_budget_max: int = Field(default=1000, ge=0)
-    live_rpm_entry_modify_budget: int = Field(default=900, ge=0)
-    live_rpm_exit_reserve: int = Field(default=100, ge=0)
+    live_rpm_budget_max: int = Field(default=_LIVE_PROFILE.max_rpm, ge=0)
+    live_rpm_entry_modify_budget: int = Field(default=_LIVE_PROFILE.max_rpm - _LIVE_RESERVE, ge=0)
+    live_rpm_exit_reserve: int = Field(default=_LIVE_RESERVE, ge=0)
     live_rpm_used_60s: int | None = Field(default=None, ge=0)
     live_rpm_utilization_pct: float | None = Field(default=None, ge=0.0)
     live_rpm_headroom_per_active_slot: float | None = Field(default=None, ge=0.0)
@@ -800,7 +806,14 @@ def _extract_account_utilization(
         _opt_int(cov_m.get("exit_reserve_rpm")),
         _opt_int(exec_m.get("exit_reserve_rpm")),
         _opt_int(perf_m.get("exit_reserve_rpm")),
-        default=max(0, (max_rpm + 9) // 10) if max_rpm > 0 else 0,
+        default=rk.ProtectiveExitRateBudget(
+            max_rpm,
+            _LIVE_PROFILE.min_exit_reserve_fraction
+            if environment == "LIVE"
+            else rk.MIN_EXIT_RATE_RESERVE_FRACTION,
+        ).exit_reserve_rpm
+        if max_rpm
+        else 0,
     )
     if raw_exit_res < 0 and degraded_reasons is not None:
         degraded_reasons.append(corrupt_reason)
@@ -815,23 +828,26 @@ def _extract_account_utilization(
         degraded_reasons.append(corrupt_reason)
     entry_budget = max(0, raw_entry_budget)
 
-    used_rpm = _opt_int(exec_m.get("used_rpm_60s"))
-    if used_rpm is None:
-        used_rpm = _opt_int(cov_m.get("used_rpm_60s"))
-    if used_rpm is None:
-        used_rpm = _opt_int(perf_m.get("live_used_rpm_60s"))
-    if used_rpm is None and environment == "LIVE":
-        used_rpm = _opt_int(t1_rb.get("used_rpm_60s"))
+    if environment == "LIVE":
+        max_rpm, exit_res, entry_budget, selected = eng.live_reporting_budget(
+            ((exec_doc or {}).get("generated_at_utc"), exec_m),
+            ((cov_doc or {}).get("generated_at_utc"), cov_m),
+        )
+        used_rpm, util_pct = eng.live_reporting_usage(selected, max_rpm)
+    else:
+        used_rpm = _opt_int(exec_m.get("used_rpm_60s"))
+        if used_rpm is None:
+            used_rpm = _opt_int(cov_m.get("used_rpm_60s"))
+        if used_rpm is None:
+            used_rpm = _opt_int(perf_m.get("live_used_rpm_60s"))
+        util_pct = _opt_float(exec_m.get("utilization_pct"))
+        if util_pct is None:
+            util_pct = _opt_float(perf_m.get("live_rpm_utilization_pct"))
     if used_rpm is not None and used_rpm < 0:
         if degraded_reasons is not None:
             degraded_reasons.append(corrupt_reason)
         used_rpm = 0
 
-    util_pct = _opt_float(exec_m.get("utilization_pct"))
-    if util_pct is None:
-        util_pct = _opt_float(perf_m.get("live_rpm_utilization_pct"))
-    if util_pct is None and environment == "LIVE":
-        util_pct = _opt_float(t1_rb.get("utilization_pct"))
     if util_pct is not None and util_pct < 0.0:
         if degraded_reasons is not None:
             degraded_reasons.append(corrupt_reason)
@@ -888,7 +904,8 @@ def _extract_account_utilization(
         entry_modify_rpm_budget=entry_budget,
         used_rpm_60s=used_rpm,
         utilization_pct=util_pct,
-        telemetry_available=used_rpm is not None,
+        telemetry_available=used_rpm is not None
+        or (environment == "LIVE" and util_pct is not None),
         broker_ratelimit_limit=broker_limit,
         broker_ratelimit_remaining=broker_remaining,
         utilization_vs_broker_limit_pct=util_vs_broker,

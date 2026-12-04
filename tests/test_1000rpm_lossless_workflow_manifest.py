@@ -69,9 +69,9 @@ def _seed_full_disk_z_fixture(root: Path, now: datetime) -> None:
             "rate_budget": {
                 "ALPACA_LIVE1": {
                     "used_rpm_60s": 55,
-                    "max_rpm": 1000,
-                    "entry_modify_rpm_budget": 900,
-                    "exit_reserve_rpm": 100,
+                    "max_rpm": 160,
+                    "entry_modify_rpm_budget": 93,
+                    "exit_reserve_rpm": 67,
                 }
             },
             "entry_hold": {"held": False, "cause": None, "positions": [], "holds_total": 2},
@@ -111,10 +111,10 @@ def _seed_full_disk_z_fixture(root: Path, now: datetime) -> None:
                         "lane_id": "LV1_LOSSLESS_TRAIL",
                         "venue_profile": "ALPACA_LIVE_PRO_LINE_1000",
                         "used_rpm_60s": 55,
-                        "max_rpm": 1000,
-                        "entry_modify_budget_rpm": 900,
-                        "exit_reserve_rpm": 100,
-                        "utilization_pct": 5.5,
+                        "max_rpm": 160,
+                        "entry_modify_budget_rpm": 93,
+                        "exit_reserve_rpm": 67,
+                        "utilization_pct": 34.38,
                     }
                 }
             },
@@ -363,8 +363,8 @@ def test_workflow_manifest_happy_path_and_wave7_fields(tmp_path: Path) -> None:
     assert validated.live_execution_enabled is False
     assert validated.risk_kernel_sha256 == EXPECTED_RISK_SHA256
 
-    assert validated.venues.live_max_rpm == 1000
-    assert validated.venues.live_exit_reserve_rpm == 100
+    assert validated.venues.live_max_rpm == 160
+    assert validated.venues.live_exit_reserve_rpm == 67
     assert validated.venues.live_used_rpm_60s == 55
     assert validated.venues.paper_combined_max_rpm == 6000
     assert validated.venues.paper_combined_exit_reserve_rpm == 600
@@ -397,8 +397,8 @@ def test_workflow_manifest_happy_path_and_wave7_fields(tmp_path: Path) -> None:
     assert validated.tiers.tier3_merit_gate["h119_regime_gate"]["ready_for_tier3"] is False
     assert validated.decision_quality_scarcity.live_active_slots_count == 1
     assert validated.decision_quality_scarcity.paper_active_slots_count == 1
-    assert validated.decision_quality_scarcity.live_rpm_budget_max == 1000
-    assert validated.decision_quality_scarcity.live_rpm_headroom_per_active_slot == 845.0
+    assert validated.decision_quality_scarcity.live_rpm_budget_max == 160
+    assert validated.decision_quality_scarcity.live_rpm_headroom_per_active_slot == 38.0
     assert validated.decision_quality_scarcity.mtf_manifest_present is False
     assert validated.decision_quality_scarcity.mtf_intervals == ["1m", "5m", "15m", "1h", "1D"]
 
