@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +13,7 @@ import pytest
 
 from tier0_sota.live import ranking_contract as rc
 from tier0_sota.tv import bridge
+from tier0_sota.tv import publisher as tv_pub
 
 SCAN_DIGEST = "a" * 64
 GENERATED_AT_UTC = "2026-12-03T15:00:05+00:00"
@@ -30,6 +31,57 @@ BAR_CLOSES_5SLOT: dict[str, str] = {
 PRIOR_SESSION_DATE = "2026-12-02"
 PRIOR_CLOSE_UTC = "2026-12-02T21:00:00+00:00"
 PRIOR_CLOSE_MS = int(datetime.fromisoformat(PRIOR_CLOSE_UTC).timestamp() * 1000)
+
+BOOT_ID = "11111111-2222-3333-4444-555555555555"
+ENTITLEMENT_REF = "alpaca-sip-entitled-acct-01"
+BOATS_ENTITLEMENT_REF = "alpaca-boats-entitled-acct-01"
+
+
+def _utc_iso_us(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def _make_same_boot_clocks(
+    *,
+    generated_at_utc: str = GENERATED_AT_UTC,
+    scan_code_digest: str = SCAN_DIGEST,
+    age_us: int = 5_000_000,
+    boot_id: str = BOOT_ID,
+    resolution_us: int = 1,
+    scan_capture_delay_us: int = 0,
+    receiver_wall_override_utc: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build deterministic same-boot scan & receiver clock evidence pairs for tests."""
+    gen_dt = datetime.fromisoformat(generated_at_utc).astimezone(UTC)
+    cap_dt = gen_dt + timedelta(microseconds=scan_capture_delay_us)
+    base_boot_ns = 1_000_000_000_000
+    scan_clock = rc.capture_scan_clock_evidence(
+        generated_at_utc=generated_at_utc,
+        scan_code_digest=scan_code_digest,
+        wall_utc=_utc_iso_us(cap_dt),
+        boot_id=boot_id,
+        boottime_ns=base_boot_ns,
+        monotonic_ns=base_boot_ns,
+        clock_resolution_us=resolution_us,
+        read_host_clock=False,
+    )
+    recv_dt = (
+        datetime.fromisoformat(receiver_wall_override_utc).astimezone(UTC)
+        if receiver_wall_override_utc is not None
+        else gen_dt + timedelta(microseconds=age_us)
+    )
+    elapsed_ns = (age_us - scan_capture_delay_us) * 1000
+    recv_boot_ns = max(0, base_boot_ns + elapsed_ns)
+    recv_clock = rc.capture_observer_clock_evidence(
+        observer_id="test-decision11-receiver",
+        wall_utc=_utc_iso_us(recv_dt),
+        boot_id=boot_id,
+        boottime_ns=recv_boot_ns,
+        monotonic_ns=recv_boot_ns,
+        clock_resolution_us=resolution_us,
+        read_host_clock=False,
+    )
+    return scan_clock, recv_clock
 
 
 def _closed_intraday_slot(
@@ -97,52 +149,61 @@ def _build_5slot_mtf(
     *,
     symbol: str = "NVDA",
     scan_id: str = SCAN_ID,
+    bar_close_1m_utc: str = BAR_CLOSE_1M_UTC,
     finality_source: str = "alpaca_sip_bar_close",
+    source_prefix: str = "alpaca_sip",
 ) -> dict[str, dict[str, Any]]:
     v1m, v5m, v15m, v1h, v1d = votes
+    closes = {
+        "1m": bar_close_1m_utc,
+        "5m": bar_close_1m_utc,
+        "15m": bar_close_1m_utc,
+        "1h": bar_close_1m_utc,
+    }
     return {
         "1m": _closed_intraday_slot(
             symbol=symbol,
             interval="1m",
-            bar_close_utc=BAR_CLOSES_5SLOT["1m"],
+            bar_close_utc=closes["1m"],
             scan_id=scan_id,
             vote=v1m,
             finality_source=finality_source,
-            source_ref=f"alpaca_sip:bar:{symbol}:1m:{BAR_CLOSES_5SLOT['1m']}",
+            source_ref=f"{source_prefix}:bar:{symbol}:1m:{closes['1m']}",
         ),
         "5m": _closed_intraday_slot(
             symbol=symbol,
             interval="5m",
-            bar_close_utc=BAR_CLOSES_5SLOT["5m"],
+            bar_close_utc=closes["5m"],
             scan_id=scan_id,
             vote=v5m,
             finality_source=finality_source,
-            source_ref=f"alpaca_sip:bar:{symbol}:5m:{BAR_CLOSES_5SLOT['5m']}",
+            source_ref=f"{source_prefix}:bar:{symbol}:5m:{closes['5m']}",
         ),
         "15m": _closed_intraday_slot(
             symbol=symbol,
             interval="15m",
-            bar_close_utc=BAR_CLOSES_5SLOT["15m"],
+            bar_close_utc=closes["15m"],
             scan_id=scan_id,
             vote=v15m,
             finality_source=finality_source,
-            source_ref=f"alpaca_sip:bar:{symbol}:15m:{BAR_CLOSES_5SLOT['15m']}",
+            source_ref=f"{source_prefix}:bar:{symbol}:15m:{closes['15m']}",
         ),
         "1h": _closed_intraday_slot(
             symbol=symbol,
             interval="1h",
-            bar_close_utc=BAR_CLOSES_5SLOT["1h"],
+            bar_close_utc=closes["1h"],
             scan_id=scan_id,
             vote=v1h,
             finality_source=finality_source,
-            source_ref=f"alpaca_sip:bar:{symbol}:1h:{BAR_CLOSES_5SLOT['1h']}",
+            source_ref=f"{source_prefix}:bar:{symbol}:1h:{closes['1h']}",
         ),
         "1D": _closed_daily_slot(
             symbol=symbol,
             scan_id=scan_id,
             vote=v1d,
-            one_m_close_utc=BAR_CLOSES_5SLOT["1m"],
+            one_m_close_utc=closes["1m"],
             finality_source=finality_source,
+            source_ref=f"{source_prefix}:daily:{symbol}:{PRIOR_SESSION_DATE}",
         ),
     }
 
@@ -191,6 +252,81 @@ def _build_calibration_pin(
     return payload, raw_bytes, digest
 
 
+def _build_governing_scan_pair(
+    *,
+    symbol: str = "NVDA",
+    side: str = "BUY",
+    mtf_bar_slots: dict[str, dict[str, Any]],
+    scan_clock_evidence: dict[str, Any],
+    generated_at_utc: str = GENERATED_AT_UTC,
+    scan_code_digest: str = SCAN_DIGEST,
+    market_data_feed: str = "sip",
+    feed_sources: list[str] | None = None,
+    extreme_mover_eligible: bool = True,
+    disarmed: bool = False,
+    disarm_reasons: list[str] | None = None,
+    volume_breakpoint_trigger: bool = False,
+    reversal_stage: str = "NONE",
+    last_price: float = 125.0,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Build a valid (ranking_doc, movers_doc, candidate) governed scan pair."""
+    sources = feed_sources if feed_sources is not None else ["alpaca_sip", "finra_trf_exchange_d"]
+    candidate: dict[str, Any] = {
+        "symbol": symbol,
+        "side": side,
+        "exchange": "NASDAQ",
+        "last_price": last_price,
+        "natr_pct": 0.015,
+        "grand_rank": 1,
+        "grand_rank_score": 92.5,
+        "confidence_score": 0.85,
+        "confidence_tier": "A",
+        "opportunity_track": "EXTREME_MOMENTUM",
+        "opportunity_quality_score": 0.90,
+        "symbol_quality_tier": "A",
+        "rvol": 4.2,
+        "extreme_mover_eligible": extreme_mover_eligible,
+        "mtf_bar_slots": copy.deepcopy(mtf_bar_slots),
+        "volume_breakpoint": {
+            "extreme_early_vol_breakpoint": volume_breakpoint_trigger,
+            "tod_rvol": 4.2,
+            "vol_buildup_ratio": 3.1,
+        },
+        "reversal_convergence": {
+            "reversal_stage": reversal_stage,
+            "reconcile_level_px": last_price,
+        },
+    }
+    if disarmed:
+        candidate["disarmed"] = True
+        candidate["disarm_reasons"] = list(disarm_reasons or ["OPERATOR_DISARMED"])
+    ranking_doc: dict[str, Any] = {
+        "schema_version": rc.GRAND_MARKET_RANKING_SCHEMA,
+        "generated_at_utc": generated_at_utc,
+        "scan_code_digest": scan_code_digest,
+        "scan_clock_evidence": copy.deepcopy(scan_clock_evidence),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "risk_kernel_sha256": rc.RISK_KERNEL_SHA256,
+        "universe_scanned": 12000,
+        "top_candidates": [copy.deepcopy(candidate)],
+        "disarmed_symbols": [symbol] if disarmed else [],
+        "disarmed_candidates": [copy.deepcopy(candidate)] if disarmed else [],
+    }
+    movers_doc: dict[str, Any] = {
+        "schema_version": rc.WHOLE_MARKET_MOVERS_SCHEMA,
+        "generated_at_utc": generated_at_utc,
+        "scan_code_digest": scan_code_digest,
+        "scan_clock_evidence": copy.deepcopy(scan_clock_evidence),
+        "market_data_feed": market_data_feed,
+        "feed_sources": list(sources),
+        "universe_scanned": 12000,
+        "entries": [copy.deepcopy(candidate)],
+        "grand_market_ranking": copy.deepcopy(ranking_doc),
+    }
+    return ranking_doc, movers_doc, candidate
+
+
 def _make_envelope(
     *,
     source_kind: str = "ORIGINAL_SYNTHETIC",
@@ -200,14 +336,18 @@ def _make_envelope(
     scan_code_digest: str = SCAN_DIGEST,
     scan_id: str | None = None,
     symbol: str = "NVDA",
-    side: str = "LONG",
+    side: str = "BUY",
     event_disposition: str = "DIAGNOSTIC",
     alert_type: str = "SYNTHETIC_CLOSED_BAR_DIAGNOSTIC_A",
     bar_timeframe: str = "1m",
-    bar_close_utc_ms: int = BAR_CLOSE_1M_MS,
+    bar_close_utc: str = BAR_CLOSE_1M_UTC,
+    bar_close_utc_ms: int | None = None,
     bar_slot: dict[str, Any] | None = None,
     one_minute_bar_slot: dict[str, Any] | None = None,
     mtf_bar_slots: dict[str, dict[str, Any]] | None = None,
+    scan_clock_evidence: dict[str, Any] | None = None,
+    trigger_evidence: dict[str, Any] | None = None,
+    payload: dict[str, Any] | None = None,
     event_id: str | None = None,
     paper_route: str = "ALPACA_PAPER_1000",
     lane_profile: str = "ALPACA_PA1",
@@ -216,6 +356,11 @@ def _make_envelope(
 ) -> dict[str, Any]:
     eff_scan_id = (
         scan_id if scan_id is not None else rc.build_scan_id(generated_at_utc, scan_code_digest)
+    )
+    eff_close_ms = (
+        bar_close_utc_ms
+        if bar_close_utc_ms is not None
+        else int(datetime.fromisoformat(bar_close_utc).astimezone(UTC).timestamp() * 1000)
     )
     if acquisition_evidence is None:
         if source_kind == "ORIGINAL_SYNTHETIC":
@@ -232,25 +377,27 @@ def _make_envelope(
                 "market_data_feed": "sip",
                 "feed_sources": ["alpaca_sip", "finra_trf_exchange_d"],
                 "entitled_source_present": True,
+                "entitlement_ref": ENTITLEMENT_REF,
                 "universe_scanned": 12000,
             }
     if bar_slot is None:
-        finality_src = (
-            "original_synthetic_closed_bar_clock"
-            if source_kind == "ORIGINAL_SYNTHETIC"
-            else "alpaca_sip_bar_close"
-        )
-        bar_ref = (
-            f"original_synthetic:bar:{symbol}:{bar_timeframe}:{BAR_CLOSE_1M_UTC}"
-            if source_kind == "ORIGINAL_SYNTHETIC"
-            else f"alpaca_sip:bar:{symbol}:{bar_timeframe}:{BAR_CLOSE_1M_UTC}"
-        )
+        if source_kind == "ORIGINAL_SYNTHETIC":
+            finality_src = "original_synthetic_closed_bar_clock"
+            bar_ref = f"original_synthetic:bar:{symbol}:{bar_timeframe}:{bar_close_utc}"
+        else:
+            primary_src = (
+                acquisition_evidence["feed_sources"][0]
+                if acquisition_evidence.get("feed_sources")
+                else "alpaca_sip"
+            )
+            finality_src = f"{primary_src}_bar_close"
+            bar_ref = f"{primary_src}:bar:{symbol}:{bar_timeframe}:{bar_close_utc}"
         bar_slot = _closed_intraday_slot(
             symbol=symbol,
             interval=bar_timeframe,
-            bar_close_utc=BAR_CLOSE_1M_UTC,
+            bar_close_utc=bar_close_utc,
             scan_id=eff_scan_id,
-            vote=1 if side == "LONG" else -1,
+            vote=1 if side in ("BUY", "LONG") else -1,
             finality_source=finality_src,
             source_ref=bar_ref,
         )
@@ -262,7 +409,7 @@ def _make_envelope(
             symbol=symbol.strip().upper(),
             side=side,
             bar_timeframe=bar_timeframe,
-            bar_close_utc_ms=bar_close_utc_ms,
+            bar_close_utc_ms=eff_close_ms,
             event_disposition=event_disposition,
         )
     )
@@ -279,7 +426,7 @@ def _make_envelope(
         "event_disposition": event_disposition,
         "alert_type": alert_type,
         "bar_timeframe": bar_timeframe,
-        "bar_close_utc_ms": bar_close_utc_ms,
+        "bar_close_utc_ms": eff_close_ms,
         "bar_slot": bar_slot,
         "event_id": eff_event_id,
         "paper_route": paper_route,
@@ -291,7 +438,177 @@ def _make_envelope(
         doc["one_minute_bar_slot"] = one_minute_bar_slot
     if mtf_bar_slots is not None:
         doc["mtf_bar_slots"] = mtf_bar_slots
+    if scan_clock_evidence is not None:
+        doc["scan_clock_evidence"] = scan_clock_evidence
+    if trigger_evidence is not None:
+        doc["trigger_evidence"] = trigger_evidence
+    if payload is not None:
+        doc["payload"] = payload
     return doc
+
+
+def _make_governed_entry_bundle(
+    *,
+    symbol: str = "NVDA",
+    side: str = "BUY",
+    alert_type: str = "MEGA_TREND_MTF_UNANIMOUS",
+    votes: tuple[int, int, int, int, int] = (1, 1, 1, 1, 1),
+    long_qualified: int = 1,
+    short_qualified: int = 0,
+    extreme_mover_eligible: bool = True,
+    disarmed: bool = False,
+    volume_breakpoint_trigger: bool = False,
+    reversal_stage: str = "NONE",
+    market_data_feed: str = "sip",
+    feed_sources: list[str] | None = None,
+    entitlement_ref: str | None = ENTITLEMENT_REF,
+    use_rights_ref: str | None = None,
+    source_prefix: str = "alpaca_sip",
+    paper_route: str = "ALPACA_PAPER_1000",
+    lane_profile: str = "ALPACA_PA1",
+    generated_at_utc: str = GENERATED_AT_UTC,
+    bar_close_utc: str = BAR_CLOSE_1M_UTC,
+    age_us: int = 5_000_000,
+    resolution_us: int = 1,
+    receiver_wall_override_utc: str | None = None,
+) -> dict[str, Any]:
+    """Build a complete governed ENTRY fixture bundle with scan pair, clocks, and calibration."""
+    eff_scan_id = rc.build_scan_id(generated_at_utc, SCAN_DIGEST)
+    eff_sources = (
+        list(feed_sources) if feed_sources is not None else [source_prefix, "finra_trf_exchange_d"]
+    )
+    mtf = _build_5slot_mtf(
+        votes,
+        symbol=symbol,
+        scan_id=eff_scan_id,
+        bar_close_1m_utc=bar_close_utc,
+        finality_source=f"{source_prefix}_bar_close",
+        source_prefix=source_prefix,
+    )
+    scan_clock, recv_clock = _make_same_boot_clocks(
+        generated_at_utc=generated_at_utc,
+        scan_code_digest=SCAN_DIGEST,
+        age_us=age_us,
+        resolution_us=resolution_us,
+        receiver_wall_override_utc=receiver_wall_override_utc,
+    )
+    ranking_doc, movers_doc, candidate = _build_governing_scan_pair(
+        symbol=symbol,
+        side=side,
+        mtf_bar_slots=mtf,
+        scan_clock_evidence=scan_clock,
+        generated_at_utc=generated_at_utc,
+        scan_code_digest=SCAN_DIGEST,
+        market_data_feed=market_data_feed,
+        feed_sources=eff_sources,
+        extreme_mover_eligible=extreme_mover_eligible,
+        disarmed=disarmed,
+        volume_breakpoint_trigger=volume_breakpoint_trigger,
+        reversal_stage=reversal_stage,
+    )
+    cal_pin, cal_bytes, cal_sha = _build_calibration_pin(
+        long_qualified=long_qualified,
+        short_qualified=short_qualified,
+    )
+    shared_gate = rc.evaluate_shared_ranking_gate(
+        ranking_doc=ranking_doc,
+        movers_doc=movers_doc,
+        expected_code_digest=SCAN_DIGEST,
+        observed_clock=recv_clock,
+        calibration_pin=cal_pin,
+        calibration_raw_bytes=cal_bytes,
+        calibration_expected_sha256=cal_sha,
+    )
+    acq: dict[str, Any] = {
+        "market_data_feed": market_data_feed,
+        "feed_sources": eff_sources,
+        "entitled_source_present": True,
+        "universe_scanned": 12000,
+    }
+    if entitlement_ref is not None:
+        acq["entitlement_ref"] = entitlement_ref
+    if use_rights_ref is not None:
+        acq["use_rights_ref"] = use_rights_ref
+    trigger_ev: dict[str, Any] | None = None
+    if alert_type == "EARLY_EXTREME_VOL_BREAKPOINT":
+        trigger_ev = {
+            "volume_breakpoint": {"extreme_early_vol_breakpoint": volume_breakpoint_trigger}
+        }
+    elif alert_type in (
+        "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE",
+        "APPROACHING_REVERSAL_EARLY_WARN",
+    ):
+        trigger_ev = {"reversal_convergence": {"reversal_stage": reversal_stage}}
+
+    envelope = _make_envelope(
+        source_kind="LICENSED_LOCAL",
+        transfer_mode="UNATTENDED",
+        acquisition_evidence=acq,
+        generated_at_utc=generated_at_utc,
+        scan_code_digest=SCAN_DIGEST,
+        symbol=symbol,
+        side=side,
+        event_disposition="ENTRY",
+        alert_type=alert_type,
+        bar_timeframe="1m",
+        bar_close_utc=bar_close_utc,
+        bar_slot=copy.deepcopy(mtf["1m"]),
+        mtf_bar_slots=mtf,
+        scan_clock_evidence=scan_clock,
+        trigger_evidence=trigger_ev,
+        paper_route=paper_route,
+        lane_profile=lane_profile,
+    )
+    return {
+        "envelope": envelope,
+        "mtf": mtf,
+        "scan_clock": scan_clock,
+        "recv_clock": recv_clock,
+        "ranking_doc": ranking_doc,
+        "movers_doc": movers_doc,
+        "candidate": candidate,
+        "shared_gate": shared_gate,
+        "cal_pin": cal_pin,
+        "cal_bytes": cal_bytes,
+        "cal_sha": cal_sha,
+    }
+
+
+def _ingest_bundle(
+    bundle: dict[str, Any],
+    *,
+    data_root: Path,
+    use_scan_docs: bool = False,
+    override_envelope: dict[str, Any] | None = None,
+    override_recv_clock: dict[str, Any] | None = None,
+    override_shared_gate: dict[str, Any] | None = None,
+    pass_calibration: bool = True,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "data_root": data_root,
+        "receiver_clock_evidence": override_recv_clock or bundle["recv_clock"],
+    }
+    if pass_calibration:
+        kwargs["calibration_pin"] = bundle["cal_pin"]
+        kwargs["calibration_raw_bytes"] = bundle["cal_bytes"]
+        kwargs["calibration_expected_sha256"] = bundle["cal_sha"]
+    if use_scan_docs:
+        kwargs["ranking_doc"] = bundle["ranking_doc"]
+        kwargs["movers_doc"] = bundle["movers_doc"]
+        kwargs["expected_code_digest"] = SCAN_DIGEST
+    else:
+        kwargs["shared_ranking_gate"] = (
+            override_shared_gate if override_shared_gate is not None else bundle["shared_gate"]
+        )
+    return bridge.ingest_decision11_intake_event(
+        override_envelope if override_envelope is not None else bundle["envelope"],
+        **kwargs,
+    )
+
+
+# --------------------------------------------------------------------------------------
+# Preserved diagnostic proof, conflict preservation, and schema/safety boundary tests
+# --------------------------------------------------------------------------------------
 
 
 def test_master_synthetic_paper_diagnostic_two_ids_one_bar_one_retry_zero_presets(
@@ -316,7 +633,7 @@ def test_master_synthetic_paper_diagnostic_two_ids_one_bar_one_retry_zero_preset
         source_kind="ORIGINAL_SYNTHETIC",
         transfer_mode="MANUAL",
         symbol="NVDA",
-        side="LONG",
+        side="BUY",
         event_disposition="DIAGNOSTIC",
         alert_type="SYNTHETIC_CLOSED_BAR_BREAKOUT_DIAG",
         bar_timeframe="1m",
@@ -329,7 +646,7 @@ def test_master_synthetic_paper_diagnostic_two_ids_one_bar_one_retry_zero_preset
         source_kind="ORIGINAL_SYNTHETIC",
         transfer_mode="MANUAL",
         symbol="NVDA",
-        side="SHORT",
+        side="SELL",
         event_disposition="DIAGNOSTIC",
         alert_type="SYNTHETIC_CLOSED_BAR_REVERSAL_DIAG",
         bar_timeframe="1m",
@@ -417,6 +734,7 @@ def test_master_synthetic_paper_diagnostic_two_ids_one_bar_one_retry_zero_preset
 
     assert len(receipts) == 2
     assert [r["event_id"] for r in receipts] == [event_a["event_id"], event_b["event_id"]]
+    assert [r["side"] for r in receipts] == ["BUY", "SELL"]
     assert receipts[0]["received_at_utc"] == t0.isoformat()
     assert receipts[1]["received_at_utc"] == t1.isoformat()
     for rec in receipts:
@@ -453,7 +771,7 @@ def test_licensed_local_sip_boats_ibkr_and_daily_positive_diagnostics(
             "universe_scanned": 12000,
         },
         symbol="nvda",
-        side="LONG",
+        side="BUY",
         event_disposition="DIAGNOSTIC",
         alert_type="LICENSED_SIP_DIAGNOSTIC",
         paper_route="ALPACA_PAPER_1000",
@@ -476,7 +794,7 @@ def test_licensed_local_sip_boats_ibkr_and_daily_positive_diagnostics(
             "universe_scanned": 4200,
         },
         symbol="TSLA",
-        side="LONG",
+        side="BUY",
         event_disposition="DIAGNOSTIC",
         alert_type="LICENSED_BOATS_OVERNIGHT_DIAGNOSTIC",
         paper_route="ALPACA_PAPER_200",
@@ -492,15 +810,16 @@ def test_licensed_local_sip_boats_ibkr_and_daily_positive_diagnostics(
         bar_close_utc=BAR_CLOSE_1M_UTC,
         scan_id=SCAN_ID,
         vote=1,
-        finality_source="alpaca_sip_bar_close",
-        source_ref=f"alpaca_sip:bar:AAPL:1m:{BAR_CLOSE_1M_UTC}",
+        finality_source="alpaca_boats_bar_close",
+        source_ref=f"alpaca_boats:bar:AAPL:1m:{BAR_CLOSE_1M_UTC}",
     )
     daily_slot = _closed_daily_slot(
         symbol="AAPL",
         scan_id=SCAN_ID,
         vote=1,
         one_m_close_utc=BAR_CLOSE_1M_UTC,
-        finality_source="alpaca_sip_daily_close",
+        finality_source="alpaca_boats_daily_close",
+        source_ref=f"alpaca_boats:daily:AAPL:{PRIOR_SESSION_DATE}",
     )
     ibkr_daily_event = _make_envelope(
         source_kind="LICENSED_LOCAL",
@@ -512,7 +831,7 @@ def test_licensed_local_sip_boats_ibkr_and_daily_positive_diagnostics(
             "universe_scanned": 3000,
         },
         symbol="AAPL",
-        side="LONG",
+        side="BUY",
         event_disposition="DIAGNOSTIC",
         alert_type="LICENSED_IBKR_DAILY_DIAGNOSTIC",
         bar_timeframe="1D",
@@ -822,30 +1141,57 @@ def test_live_broker_port_host_or_unauthorized_route_fails_closed(
     assert bridge.load_decision11_intake_receipts(data_root=tmp_path) == []
 
 
+@pytest.mark.parametrize(
+    ("paper_route", "lane_profile", "allowed"),
+    [
+        ("ALPACA_PAPER_1000", "ALPACA_PA1", True),
+        ("ALPACA_PAPER_1000", "ALPACA_PA2", True),
+        ("ALPACA_PAPER_1000", "ALPACA_PA3", True),
+        ("ALPACA_PAPER_1000", "IBKR_DU_4002", False),
+        ("ALPACA_PAPER_200", "ALPACA_PA1", True),
+        ("ALPACA_PAPER_200", "ALPACA_PA2", True),
+        ("ALPACA_PAPER_200", "ALPACA_PA3", True),
+        ("ALPACA_PAPER_200", "IBKR_DU_4002", False),
+        ("IBKR_PAPER_4002", "IBKR_DU_4002", True),
+        ("IBKR_PAPER_4002", "ALPACA_PA1", False),
+        ("IBKR_PAPER_4002", "ALPACA_PA2", False),
+        ("IBKR_PAPER_4002", "ALPACA_PA3", False),
+    ],
+)
+def test_paper_venue_and_lane_3x4_policy_matrix(
+    tmp_path: Path,
+    paper_route: str,
+    lane_profile: str,
+    allowed: bool,
+) -> None:
+    """Full 3x4 paper venue/lane matrix: 7 permitted pairs accept, 5 crossed pairs reject."""
+    bundle = _make_governed_entry_bundle(
+        paper_route=paper_route,
+        lane_profile=lane_profile,
+    )
+    res = _ingest_bundle(bundle, data_root=tmp_path)
+    if allowed:
+        assert res["ok"] is True
+        assert res["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED
+        assert len(res["actionable_presets"]) == 1
+        assert res["actionable_presets"][0]["paper_route"] == paper_route
+        assert res["actionable_presets"][0]["lane_profile"] == lane_profile
+        assert len(bridge.load_decision11_intake_receipts(data_root=tmp_path)) == 1
+    else:
+        assert res["ok"] is False
+        assert res["outcome"] == bridge.DECISION11_OUTCOME_INVALID_ENVELOPE
+        assert res["actionable_presets"] == []
+        assert bridge.load_decision11_intake_receipts(data_root=tmp_path) == []
+
+
 def test_entry_with_abstaining_calibration_fails_closed_zero_presets(
     tmp_path: Path,
 ) -> None:
     """ENTRY with 0/15 LONG / 0/15 SHORT or absent pin -> REJECTED_CALIBRATION_ABSTAIN."""
-    mtf_5of5 = _build_5slot_mtf((1, 1, 1, 1, 1))
-    entry_env = _make_envelope(
-        source_kind="LICENSED_LOCAL",
-        transfer_mode="UNATTENDED",
-        side="LONG",
-        event_disposition="ENTRY",
-        alert_type="UNANIMITY_5OF5_LONG_ENTRY",
-        bar_slot=copy.deepcopy(mtf_5of5["1m"]),
-        mtf_bar_slots=mtf_5of5,
-    )
+    bundle = _make_governed_entry_bundle(long_qualified=0, short_qualified=0)
 
     # Case 1: Explicit 0/15 LONG, 0/15 SHORT calibration pin.
-    cal_pin, cal_bytes, cal_sha = _build_calibration_pin(long_qualified=0, short_qualified=0)
-    r_zero = bridge.ingest_decision11_intake_event(
-        entry_env,
-        data_root=tmp_path,
-        calibration_pin=cal_pin,
-        calibration_raw_bytes=cal_bytes,
-        calibration_expected_sha256=cal_sha,
-    )
+    r_zero = _ingest_bundle(bundle, data_root=tmp_path, pass_calibration=True)
     assert r_zero["ok"] is False
     assert r_zero["outcome"] == bridge.DECISION11_OUTCOME_CALIBRATION_ABSTAIN
     assert r_zero["abstain_by_side"] == {"LONG": True, "SHORT": True}
@@ -853,20 +1199,26 @@ def test_entry_with_abstaining_calibration_fails_closed_zero_presets(
     assert r_zero["actionable_preset_emitted"] is False
 
     # Case 2: Absent calibration pin (defaults to CALIBRATION_EVIDENCE_NOT_SUPPLIED abstention).
-    r_absent = bridge.ingest_decision11_intake_event(entry_env, data_root=tmp_path)
+    r_absent = _ingest_bundle(bundle, data_root=tmp_path, pass_calibration=False)
     assert r_absent["ok"] is False
     assert r_absent["outcome"] == bridge.DECISION11_OUTCOME_CALIBRATION_ABSTAIN
     assert r_absent["abstain_by_side"] == {"LONG": True, "SHORT": True}
     assert r_absent["actionable_presets"] == []
 
     # Case 3: ORIGINAL_SYNTHETIC ENTRY fails closed even if calibration pin is supplied.
+    syn_mtf = _build_5slot_mtf(
+        (1, 1, 1, 1, 1),
+        finality_source="original_synthetic_closed_bar_clock",
+        source_prefix="original_synthetic",
+    )
     syn_entry = _make_envelope(
         source_kind="ORIGINAL_SYNTHETIC",
         transfer_mode="MANUAL",
-        side="LONG",
+        side="BUY",
         event_disposition="ENTRY",
-        alert_type="SYNTHETIC_ENTRY_NOT_ALLOWED",
-        mtf_bar_slots=mtf_5of5,
+        alert_type="MEGA_TREND_MTF_UNANIMOUS",
+        bar_slot=copy.deepcopy(syn_mtf["1m"]),
+        mtf_bar_slots=syn_mtf,
     )
     r_syn = bridge.ingest_decision11_intake_event(syn_entry, data_root=tmp_path)
     assert r_syn["ok"] is False
@@ -880,27 +1232,15 @@ def test_entry_with_abstaining_calibration_fails_closed_zero_presets(
 def test_entry_four_of_five_unanimity_emits_zero_presets_while_five_of_five_qualified_succeeds(
     tmp_path: Path,
 ) -> None:
-    """Mere 4-of-5 unanimity emits 0 actionable presets even under QUALIFIED calibration."""
-    cal_pin, cal_bytes, cal_sha = _build_calibration_pin(long_qualified=1, short_qualified=0)
-
-    # 4-of-5 (1D opposes): MUST fail closed with 0 actionable presets.
-    mtf_4of5 = _build_5slot_mtf((1, 1, 1, 1, -1))
-    env_4of5 = _make_envelope(
-        source_kind="LICENSED_LOCAL",
-        transfer_mode="UNATTENDED",
-        side="LONG",
-        event_disposition="ENTRY",
-        alert_type="UNANIMITY_FOUR_OF_FIVE_REJECT",
-        bar_slot=copy.deepcopy(mtf_4of5["1m"]),
-        mtf_bar_slots=mtf_4of5,
+    """Mega-trend 4-of-5 emits 0 presets; 5-of-5 qualified emits 1 paper preset; retry emits 0."""
+    # 4-of-5 (1D opposes): MUST fail closed with 0 actionable presets on MEGA_TREND_MTF_UNANIMOUS.
+    b_4of5 = _make_governed_entry_bundle(
+        alert_type="MEGA_TREND_MTF_UNANIMOUS",
+        votes=(1, 1, 1, 1, -1),
+        long_qualified=1,
+        short_qualified=0,
     )
-    r_4of5 = bridge.ingest_decision11_intake_event(
-        env_4of5,
-        data_root=tmp_path,
-        calibration_pin=cal_pin,
-        calibration_raw_bytes=cal_bytes,
-        calibration_expected_sha256=cal_sha,
-    )
+    r_4of5 = _ingest_bundle(b_4of5, data_root=tmp_path)
     assert r_4of5["ok"] is False
     assert r_4of5["outcome"] == bridge.DECISION11_OUTCOME_UNANIMITY_NOT_SATISFIED
     assert r_4of5["reason"] == "FOUR_OF_FIVE_NOT_ACTIONABLE"
@@ -909,43 +1249,32 @@ def test_entry_four_of_five_unanimity_emits_zero_presets_while_five_of_five_qual
     assert r_4of5["actionable_presets"] == []
     assert bridge.load_decision11_intake_receipts(data_root=tmp_path) == []
 
-    # 5-of-5 + QUALIFIED LONG calibration + entitled LICENSED_LOCAL: emits 1 paper-only preset;
-    # byte-identical retry emits 0 additional presets.
-    mtf_5of5 = _build_5slot_mtf((1, 1, 1, 1, 1))
-    env_5of5 = _make_envelope(
-        source_kind="LICENSED_LOCAL",
-        transfer_mode="UNATTENDED",
-        side="LONG",
-        event_disposition="ENTRY",
-        alert_type="UNANIMITY_FIVE_OF_FIVE_QUALIFIED",
-        bar_slot=copy.deepcopy(mtf_5of5["1m"]),
-        mtf_bar_slots=mtf_5of5,
+    # 5-of-5 + QUALIFIED LONG calibration + entitled LICENSED_LOCAL + governing row + fresh clock:
+    b_5of5 = _make_governed_entry_bundle(
+        alert_type="MEGA_TREND_MTF_UNANIMOUS",
+        votes=(1, 1, 1, 1, 1),
+        long_qualified=1,
+        short_qualified=0,
     )
-    r_5of5 = bridge.ingest_decision11_intake_event(
-        env_5of5,
-        data_root=tmp_path,
-        calibration_pin=cal_pin,
-        calibration_raw_bytes=cal_bytes,
-        calibration_expected_sha256=cal_sha,
-    )
+    r_5of5 = _ingest_bundle(b_5of5, data_root=tmp_path)
     assert r_5of5["ok"] is True
     assert r_5of5["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED
     assert r_5of5["actionable_preset_emitted"] is True
     assert len(r_5of5["actionable_presets"]) == 1
     preset = r_5of5["actionable_presets"][0]
     assert preset["qty"] == 1
+    assert preset["side"] == "BUY"
     assert preset["paper_only"] is True
     assert preset["semi_auto_confirmed"] is False
     assert preset["live_execution_enabled"] is False
-    assert preset["event_id"] == env_5of5["event_id"]
+    assert preset["event_id"] == b_5of5["envelope"]["event_id"]
 
-    # Retry of the accepted ENTRY is idempotent and emits 0 presets.
-    r_retry = bridge.ingest_decision11_intake_event(
-        copy.deepcopy(env_5of5),
+    # Retry of the accepted ENTRY is idempotent (even with abstaining calibration) and emits 0.
+    r_retry = _ingest_bundle(
+        b_5of5,
         data_root=tmp_path,
-        calibration_pin=cal_pin,
-        calibration_raw_bytes=cal_bytes,
-        calibration_expected_sha256=cal_sha,
+        override_envelope=copy.deepcopy(b_5of5["envelope"]),
+        pass_calibration=False,
     )
     assert r_retry["ok"] is True
     assert r_retry["outcome"] == bridge.DECISION11_OUTCOME_DUPLICATE
@@ -956,12 +1285,44 @@ def test_entry_four_of_five_unanimity_emits_zero_presets_while_five_of_five_qual
     assert len(bridge.load_decision11_intake_attempts(data_root=tmp_path)) == 3
 
 
+def test_short_sell_qualified_entry_positive_and_wrong_side_calibration_abstain(
+    tmp_path: Path,
+) -> None:
+    """SELL maps to SHORT calibration (-1 votes); LONG-only calibration abstains on SELL."""
+    b_sell_abstain = _make_governed_entry_bundle(
+        side="SELL",
+        alert_type="MEGA_TREND_MTF_UNANIMOUS",
+        votes=(-1, -1, -1, -1, -1),
+        long_qualified=2,
+        short_qualified=0,
+    )
+    r_abs = _ingest_bundle(b_sell_abstain, data_root=tmp_path / "abs")
+    assert r_abs["ok"] is False
+    assert r_abs["outcome"] == bridge.DECISION11_OUTCOME_CALIBRATION_ABSTAIN
+    assert r_abs["calibration_side"] == "SHORT"
+    assert r_abs["actionable_presets"] == []
+
+    b_sell_ok = _make_governed_entry_bundle(
+        side="SELL",
+        alert_type="MEGA_TREND_MTF_UNANIMOUS",
+        votes=(-1, -1, -1, -1, -1),
+        long_qualified=0,
+        short_qualified=1,
+    )
+    r_ok = _ingest_bundle(b_sell_ok, data_root=tmp_path / "ok")
+    assert r_ok["ok"] is True
+    assert r_ok["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED
+    assert r_ok["side"] == "SELL"
+    assert r_ok["calibration_side"] == "SHORT"
+    assert len(r_ok["actionable_presets"]) == 1
+    assert r_ok["actionable_presets"][0]["side"] == "SELL"
+
+
 def test_strict_schema_symbol_identity_scan_binding_and_isolated_root_checks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Extra keys, strict coercion, symbol/id conflict, scan_id mismatch, unset root fail closed."""
-    # Extra field rejected (extra="forbid")
     extra_env = _make_envelope()
     extra_env["unexpected_extra"] = "nope"
     assert (
@@ -969,7 +1330,6 @@ def test_strict_schema_symbol_identity_scan_binding_and_isolated_root_checks(
         == bridge.DECISION11_OUTCOME_INVALID_ENVELOPE
     )
 
-    # Strict bool/int coercion rejected (strict=True)
     coerced_env = _make_envelope()
     coerced_env["paper_only"] = 1  # type: ignore[assignment]
     assert (
@@ -983,7 +1343,6 @@ def test_strict_schema_symbol_identity_scan_binding_and_isolated_root_checks(
         == bridge.DECISION11_OUTCOME_INVALID_ENVELOPE
     )
 
-    # Symbol/id disagreement rejected via resolve_canonical_symbol_identity
     sym_conflict = _make_envelope()
     sym_conflict["id"] = "AMD"
     assert (
@@ -991,14 +1350,12 @@ def test_strict_schema_symbol_identity_scan_binding_and_isolated_root_checks(
         == bridge.DECISION11_OUTCOME_INVALID_ENVELOPE
     )
 
-    # scan_id mismatch rejected
     bad_scan = _make_envelope(scan_id="c" * 64 + "@" + GENERATED_AT_UTC)
     assert (
         bridge.ingest_decision11_intake_event(bad_scan, data_root=tmp_path)["outcome"]
         == bridge.DECISION11_OUTCOME_INVALID_ENVELOPE
     )
 
-    # Non-UTC generated_at_utc rejected
     non_utc = _make_envelope()
     non_utc["generated_at_utc"] = "2026-12-03T10:00:05-05:00"
     assert (
@@ -1006,7 +1363,682 @@ def test_strict_schema_symbol_identity_scan_binding_and_isolated_root_checks(
         == bridge.DECISION11_OUTCOME_INVALID_ENVELOPE
     )
 
-    # Unset TIER0_DATA_ROOT without explicit path fails closed (never writes production DB)
     monkeypatch.delenv("TIER0_DATA_ROOT", raising=False)
     with pytest.raises(ValueError, match="TIER0_DATA_ROOT"):
         bridge.resolve_decision11_intake_db_path()
+
+
+# --------------------------------------------------------------------------------------
+# P1 #1: Authenticate ENTRY bar provenance against entitled acquisition & use-rights ref
+# --------------------------------------------------------------------------------------
+
+
+def test_p1_1_licensed_local_rejects_synthetic_bars_generator_seed_unjoined_source_and_missing_ref(
+    tmp_path: Path,
+) -> None:
+    """Sentinel 498 P1 #1 counterexamples: synthetic bars/seed/unjoined/missing ref fail closed."""
+    # 1a. Sentinel 498 exact counterexample: SIP + alpaca_sip declared while event bar & all 5
+    #     voting bars explicitly name original_synthetic -> 0 presets, 0 receipts.
+    b_syn_bars = _make_governed_entry_bundle()
+    syn_mtf = _build_5slot_mtf(
+        (1, 1, 1, 1, 1),
+        finality_source="original_synthetic_closed_bar_clock",
+        source_prefix="original_synthetic",
+    )
+    env_syn_bars = copy.deepcopy(b_syn_bars["envelope"])
+    env_syn_bars["bar_slot"] = copy.deepcopy(syn_mtf["1m"])
+    env_syn_bars["mtf_bar_slots"] = syn_mtf
+    r_syn_bars = _ingest_bundle(
+        b_syn_bars,
+        data_root=tmp_path / "syn_bars",
+        override_envelope=env_syn_bars,
+    )
+    assert r_syn_bars["ok"] is False
+    assert r_syn_bars["actionable_presets"] == []
+    assert bridge.load_decision11_intake_receipts(data_root=tmp_path / "syn_bars") == []
+
+    # 1b. Synthetic generator & seed coexisting with LICENSED_LOCAL acquisition -> 0 presets.
+    env_syn_gen = copy.deepcopy(b_syn_bars["envelope"])
+    env_syn_gen["acquisition_evidence"]["synthetic_generator_id"] = "fake-gen-1"
+    env_syn_gen["acquisition_evidence"]["synthetic_seed"] = 99
+    r_syn_gen = _ingest_bundle(
+        b_syn_bars,
+        data_root=tmp_path / "syn_gen",
+        override_envelope=env_syn_gen,
+    )
+    assert r_syn_gen["ok"] is False
+    assert r_syn_gen["outcome"] == bridge.DECISION11_OUTCOME_INVALID_ENVELOPE
+    assert r_syn_gen["actionable_presets"] == []
+    assert bridge.load_decision11_intake_receipts(data_root=tmp_path / "syn_gen") == []
+
+    # 1c. Mock/fixture/simulated origin in any voting bar under LICENSED_LOCAL -> 0 presets.
+    for bad_origin in ("fixture_bar_clock", "mock_bar_close", "simulated_exchange_close"):
+        env_bad_orig = copy.deepcopy(b_syn_bars["envelope"])
+        env_bad_orig["mtf_bar_slots"]["5m"]["producer_finality"]["finality_source"] = bad_origin
+        r_bad = _ingest_bundle(
+            b_syn_bars,
+            data_root=tmp_path / f"orig_{bad_origin}",
+            override_envelope=env_bad_orig,
+        )
+        assert r_bad["ok"] is False, bad_origin
+        assert r_bad["actionable_presets"] == [], bad_origin
+        assert (
+            bridge.load_decision11_intake_receipts(data_root=tmp_path / f"orig_{bad_origin}") == []
+        )
+
+    # 1d. Unjoined primary source: declares sip/alpaca_sip, bar comes from alpaca_iex -> 0 presets.
+    b_unjoined = _make_governed_entry_bundle(
+        market_data_feed="sip",
+        feed_sources=["alpaca_sip"],
+        source_prefix="alpaca_iex",
+    )
+    r_unjoined = _ingest_bundle(b_unjoined, data_root=tmp_path / "unjoined")
+    assert r_unjoined["ok"] is False
+    assert r_unjoined["outcome"] == bridge.DECISION11_OUTCOME_UNENTITLED_ENTRY
+    assert "NOT_JOINED_TO_ENTITLED_ACQUISITION" in (r_unjoined["reason"] or "")
+    assert r_unjoined["actionable_presets"] == []
+    assert bridge.load_decision11_intake_receipts(data_root=tmp_path / "unjoined") == []
+
+    # 1e. Missing explicit non-synthetic entitlement_ref / use_rights_ref on ENTRY -> 0 presets.
+    b_no_ref = _make_governed_entry_bundle(entitlement_ref=None, use_rights_ref=None)
+    r_no_ref = _ingest_bundle(b_no_ref, data_root=tmp_path / "no_ref")
+    assert r_no_ref["ok"] is False
+    assert r_no_ref["outcome"] == bridge.DECISION11_OUTCOME_UNENTITLED_ENTRY
+    assert "USE_RIGHTS_OR_ENTITLEMENT_REF" in (r_no_ref["reason"] or "")
+    assert r_no_ref["actionable_presets"] == []
+    assert bridge.load_decision11_intake_receipts(data_root=tmp_path / "no_ref") == []
+
+    # 1f. Synthetic or self-asserted use_rights_ref rejected -> 0 presets.
+    for bad_ref in ("self_asserted", "synthetic-license-01", "mock-entitlement", "none"):
+        env_bad_ref = copy.deepcopy(b_no_ref["envelope"])
+        env_bad_ref["acquisition_evidence"]["use_rights_ref"] = bad_ref
+        r_ref = _ingest_bundle(
+            b_no_ref,
+            data_root=tmp_path / f"bad_ref_{bad_ref}",
+            override_envelope=env_bad_ref,
+        )
+        assert r_ref["ok"] is False, bad_ref
+        assert r_ref["actionable_presets"] == [], bad_ref
+
+    # 1g. Positive BOATS ENTRY with explicit use_rights_ref and joined alpaca_boats bars -> 1.
+    b_boats = _make_governed_entry_bundle(
+        market_data_feed="boats",
+        feed_sources=["alpaca_boats"],
+        entitlement_ref=None,
+        use_rights_ref=BOATS_ENTITLEMENT_REF,
+        source_prefix="alpaca_boats",
+        paper_route="ALPACA_PAPER_200",
+        lane_profile="ALPACA_PA2",
+    )
+    r_boats = _ingest_bundle(b_boats, data_root=tmp_path / "boats_ok")
+    assert r_boats["ok"] is True
+    assert r_boats["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED
+    assert len(r_boats["actionable_presets"]) == 1
+
+
+# --------------------------------------------------------------------------------------
+# P1 #2: Consume governing shared ranking gate row (eligible=True, disarmed=False)
+# --------------------------------------------------------------------------------------
+
+
+def test_p1_2_disarmed_ineligible_missing_or_mismatched_governing_row_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """Sentinel 498 P1 #2 counterexamples: disarmed/ineligible/absent governing row -> 0 presets."""
+    # 2a. Disarmed symbol (disarmed=True, in disarmed_symbols_union) -> 0 presets, 0 receipts.
+    b_disarmed = _make_governed_entry_bundle(extreme_mover_eligible=True, disarmed=True)
+    assert b_disarmed["shared_gate"]["rows"][0]["disarmed"] is True
+    assert b_disarmed["shared_gate"]["rows"][0]["eligible"] is False
+    r_disarmed = _ingest_bundle(b_disarmed, data_root=tmp_path / "disarmed")
+    assert r_disarmed["ok"] is False
+    assert r_disarmed["outcome"] == bridge.DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE
+    assert "GOVERNING_ROW_DISARMED" in (r_disarmed["reason"] or "")
+    assert r_disarmed["actionable_presets"] == []
+    assert bridge.load_decision11_intake_receipts(data_root=tmp_path / "disarmed") == []
+
+    # 2b. Canonically ineligible symbol (extreme_mover_eligible=False, disarmed=False) -> 0 presets.
+    b_ineligible = _make_governed_entry_bundle(extreme_mover_eligible=False, disarmed=False)
+    assert b_ineligible["shared_gate"]["rows"][0]["disarmed"] is False
+    assert b_ineligible["shared_gate"]["rows"][0]["eligible"] is False
+    r_ineligible = _ingest_bundle(b_ineligible, data_root=tmp_path / "ineligible")
+    assert r_ineligible["ok"] is False
+    assert r_ineligible["outcome"] == bridge.DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE
+    assert "GOVERNING_ROW_INELIGIBLE" in (r_ineligible["reason"] or "")
+    assert r_ineligible["actionable_presets"] == []
+    assert bridge.load_decision11_intake_receipts(data_root=tmp_path / "ineligible") == []
+
+    # 2c. Omitting both shared_ranking_gate and ranking_doc on ENTRY -> 0 presets, 0 receipts.
+    b_ok = _make_governed_entry_bundle()
+    r_missing_gate = bridge.ingest_decision11_intake_event(
+        b_ok["envelope"],
+        data_root=tmp_path / "missing_gate",
+        calibration_pin=b_ok["cal_pin"],
+        calibration_raw_bytes=b_ok["cal_bytes"],
+        calibration_expected_sha256=b_ok["cal_sha"],
+        receiver_clock_evidence=b_ok["recv_clock"],
+    )
+    assert r_missing_gate["ok"] is False
+    assert r_missing_gate["outcome"] == bridge.DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE
+    assert r_missing_gate["reason"] == "ENTRY_REQUIRES_GOVERNING_SHARED_RANKING_GATE"
+    assert r_missing_gate["actionable_presets"] == []
+    assert bridge.load_decision11_intake_receipts(data_root=tmp_path / "missing_gate") == []
+
+    # 2d. Governing gate from a different scan_id -> 0 presets, 0 receipts.
+    other_b = _make_governed_entry_bundle(generated_at_utc="2026-12-03T15:00:09+00:00")
+    r_wrong_scan = _ingest_bundle(
+        b_ok,
+        data_root=tmp_path / "wrong_scan",
+        override_shared_gate=other_b["shared_gate"],
+    )
+    assert r_wrong_scan["ok"] is False
+    assert r_wrong_scan["outcome"] == bridge.DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE
+    assert r_wrong_scan["reason"] == "GOVERNING_SCAN_ID_MISMATCH"
+    assert r_wrong_scan["actionable_presets"] == []
+
+    # 2e. Positive control via direct ranking_doc + movers_doc evaluation inside bridge -> 1 preset.
+    r_direct = _ingest_bundle(b_ok, data_root=tmp_path / "direct_ok", use_scan_docs=True)
+    assert r_direct["ok"] is True
+    assert r_direct["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED
+    assert r_direct["governing_row"]["eligible"] is True
+    assert r_direct["governing_row"]["disarmed"] is False
+    assert len(r_direct["actionable_presets"]) == 1
+
+
+# --------------------------------------------------------------------------------------
+# P1 #3: Enforce receipt-time freshness & closed-at-receipt check for ENTRY
+# --------------------------------------------------------------------------------------
+
+
+def test_p1_3_receipt_time_freshness_boundaries_and_unclosed_bar_at_receipt_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Sentinel 498 P1 #3 counterexamples: 16:00-at-15:59, -1us future, 180s, 86400s, unverified."""
+    # 3a. 16:00:00 bar submitted at 15:59:00 even with forged generated_at_utc=16:00:05 -> REJECTED.
+    b_unclosed = _make_governed_entry_bundle(
+        generated_at_utc="2026-12-03T16:00:05+00:00",
+        bar_close_utc="2026-12-03T16:00:00+00:00",
+        age_us=5_000_000,
+    )
+    # Receiver clock is at 15:59:00 (60s before the 16:00 bar even closes!).
+    _, recv_1559 = _make_same_boot_clocks(
+        generated_at_utc="2026-12-03T16:00:05+00:00",
+        age_us=-65_000_000,
+        receiver_wall_override_utc="2026-12-03T15:59:00+00:00",
+    )
+    r_unclosed = _ingest_bundle(
+        b_unclosed,
+        data_root=tmp_path / "unclosed_1559",
+        override_recv_clock=recv_1559,
+    )
+    assert r_unclosed["ok"] is False
+    assert r_unclosed["outcome"] == bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
+    assert r_unclosed["actionable_presets"] == []
+    assert bridge.load_decision11_intake_receipts(data_root=tmp_path / "unclosed_1559") == []
+
+    # 3b. Scan -1 us into the future -> REJECTED.
+    b_fresh = _make_governed_entry_bundle(age_us=5_000_000, resolution_us=0)
+    _, recv_future_1us = _make_same_boot_clocks(
+        generated_at_utc=GENERATED_AT_UTC,
+        age_us=-1,
+        resolution_us=0,
+    )
+    r_future = _ingest_bundle(
+        b_fresh,
+        data_root=tmp_path / "future_1us",
+        override_recv_clock=recv_future_1us,
+    )
+    assert r_future["ok"] is False
+    assert r_future["outcome"] == bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
+    assert r_future["actionable_presets"] == []
+
+    # 3c. Scan aged exactly 180 seconds (180_000_000 us) -> REJECTED.
+    _, recv_180s = _make_same_boot_clocks(
+        generated_at_utc=GENERATED_AT_UTC,
+        age_us=180_000_000,
+        resolution_us=0,
+    )
+    r_180s = _ingest_bundle(
+        b_fresh,
+        data_root=tmp_path / "stale_180s",
+        override_recv_clock=recv_180s,
+    )
+    assert r_180s["ok"] is False
+    assert r_180s["outcome"] == bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
+    assert rc.UNAVAILABLE_STALE in (r_180s["reason"] or "")
+    assert r_180s["actionable_presets"] == []
+
+    # 3d. Scan aged 86,400 seconds (24 hours) -> REJECTED.
+    _, recv_86400s = _make_same_boot_clocks(
+        generated_at_utc=GENERATED_AT_UTC,
+        age_us=86_400_000_000,
+        resolution_us=0,
+    )
+    r_86400s = _ingest_bundle(
+        b_fresh,
+        data_root=tmp_path / "stale_86400s",
+        override_recv_clock=recv_86400s,
+    )
+    assert r_86400s["ok"] is False
+    assert r_86400s["outcome"] == bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
+    assert rc.UNAVAILABLE_STALE in (r_86400s["reason"] or "")
+    assert r_86400s["actionable_presets"] == []
+
+    # 3e. Non-comparable clocks (different boot_id, no offset_evidence) -> REJECTED.
+    _, recv_other_boot = _make_same_boot_clocks(
+        generated_at_utc=GENERATED_AT_UTC,
+        age_us=5_000_000,
+        boot_id="99999999-8888-7777-6666-555555555555",
+    )
+    r_unverified = _ingest_bundle(
+        b_fresh,
+        data_root=tmp_path / "unverified_clock",
+        override_recv_clock=recv_other_boot,
+    )
+    assert r_unverified["ok"] is False
+    assert r_unverified["outcome"] == bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
+    assert rc.UNAVAILABLE_CLOCK_UNVERIFIED in (r_unverified["reason"] or "")
+    assert r_unverified["actionable_presets"] == []
+
+    # 3f. Missing scan_clock_evidence on ENTRY -> REJECTED.
+    env_no_clock = copy.deepcopy(b_fresh["envelope"])
+    env_no_clock.pop("scan_clock_evidence")
+    r_no_clock = _ingest_bundle(
+        b_fresh,
+        data_root=tmp_path / "no_clock",
+        override_envelope=env_no_clock,
+    )
+    assert r_no_clock["ok"] is False
+    assert r_no_clock["outcome"] == bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
+    assert r_no_clock["reason"] == "RECEIPT_FRESHNESS_SCAN_CLOCK_MISSING"
+    assert r_no_clock["actionable_presets"] == []
+
+    # 3g. Positive boundary control: 179.999999s (< 180s) with 0 resolution -> ACCEPTED (1 preset).
+    _, recv_179_999999 = _make_same_boot_clocks(
+        generated_at_utc=GENERATED_AT_UTC,
+        age_us=179_999_999,
+        resolution_us=0,
+    )
+    r_edge_ok = _ingest_bundle(
+        b_fresh,
+        data_root=tmp_path / "edge_ok",
+        override_recv_clock=recv_179_999999,
+    )
+    assert r_edge_ok["ok"] is True
+    assert r_edge_ok["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED
+    assert r_edge_ok["receipt_freshness"]["verdict"] == rc.FRESHNESS_AVAILABLE
+    assert len(r_edge_ok["actionable_presets"]) == 1
+
+    # 3h. Positive cross-clock control with measured paired two-way ClockOffsetEvidence -> ACCEPTED.
+    offset_ev = rc.ClockOffsetEvidence(
+        bound_evidence_kind=rc.BOUND_KIND_PAIRED_TWO_WAY_EXCHANGE,
+        bound_provenance="ptp-two-way-paired-exchange",
+        bound_record_sha256="f" * 64,
+        measurement_start_utc="2026-12-03T14:55:00+00:00",
+        measurement_end_utc="2026-12-03T14:55:01+00:00",
+        bound_valid_from_utc="2026-12-03T14:55:00+00:00",
+        bound_valid_until_utc="2026-12-03T15:10:00+00:00",
+        bound_validity_clock="observer_wall_utc",
+        includes_drift_and_resolution=True,
+        offset_lo_us=-500,
+        offset_hi_us=500,
+    )
+    r_xclock = bridge.ingest_decision11_intake_event(
+        b_fresh["envelope"],
+        data_root=tmp_path / "xclock_ok",
+        shared_ranking_gate=b_fresh["shared_gate"],
+        calibration_pin=b_fresh["cal_pin"],
+        calibration_raw_bytes=b_fresh["cal_bytes"],
+        calibration_expected_sha256=b_fresh["cal_sha"],
+        receiver_clock_evidence=recv_other_boot,
+        clock_offset_evidence=offset_ev,
+    )
+    assert r_xclock["ok"] is True
+    assert r_xclock["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED
+    assert r_xclock["receipt_freshness"]["verdict"] == rc.FRESHNESS_AVAILABLE
+    assert len(r_xclock["actionable_presets"]) == 1
+
+
+# --------------------------------------------------------------------------------------
+# P1 #4 & P1 #5: BUY/SELL 1-to-1 event_id join with publisher.py + scoped triggers
+# --------------------------------------------------------------------------------------
+
+
+def test_p1_4_pinned_buy_event_id_vectors_and_long_short_rejection(
+    tmp_path: Path,
+) -> None:
+    """Verify pinned BUY vectors match ranking_contract and LONG/SHORT side values are rejected."""
+    # Pinned vectors from test_stage400_ranking_contract_and_scanner_clock.py:125
+    syna_close_ms = 1799161200000
+    syna_close_utc = datetime.fromtimestamp(syna_close_ms / 1000, tz=UTC).isoformat()
+    syna_gen_utc = (
+        datetime.fromtimestamp(syna_close_ms / 1000, tz=UTC) + timedelta(seconds=5)
+    ).isoformat()
+    syna_scan_id = rc.build_scan_id(syna_gen_utc, SCAN_DIGEST)
+    syna_bar = _closed_intraday_slot(
+        symbol="SYNA",
+        interval="1m",
+        bar_close_utc=syna_close_utc,
+        scan_id=syna_scan_id,
+        vote=1,
+        finality_source="original_synthetic_closed_bar_clock",
+        source_ref=f"original_synthetic:bar:SYNA:1m:{syna_close_utc}",
+    )
+    diag_env = _make_envelope(
+        symbol="SYNA",
+        side="BUY",
+        event_disposition="DIAGNOSTIC",
+        alert_type="EARLY_EXTREME_VOL_BREAKPOINT",
+        bar_timeframe="1m",
+        generated_at_utc=syna_gen_utc,
+        bar_close_utc=syna_close_utc,
+        bar_close_utc_ms=syna_close_ms,
+        bar_slot=syna_bar,
+    )
+    assert (
+        diag_env["event_id"] == "97d6cf2915b2be9233d25d687bbd54801a0f94d165ff4efcf7e52f265226e4f3"
+    )
+    res_diag = bridge.ingest_decision11_intake_event(diag_env, data_root=tmp_path / "vec_diag")
+    assert res_diag["ok"] is True
+    assert (
+        res_diag["event_id"] == "97d6cf2915b2be9233d25d687bbd54801a0f94d165ff4efcf7e52f265226e4f3"
+    )
+
+    # Non-canonical LONG / SHORT side must be rejected (zero divergent second hashes!).
+    for legacy_side in ("LONG", "SHORT"):
+        bad_env = _make_envelope(side="BUY")
+        bad_env["side"] = legacy_side
+        bad_env["event_id"] = rc.compute_tv_alert_event_id(
+            alert_type=bad_env["alert_type"],
+            symbol=bad_env["symbol"],
+            side=legacy_side,
+            bar_timeframe=bad_env["bar_timeframe"],
+            bar_close_utc_ms=bad_env["bar_close_utc_ms"],
+            event_disposition=bad_env["event_disposition"],
+        )
+        res_bad = bridge.ingest_decision11_intake_event(
+            bad_env, data_root=tmp_path / f"legacy_{legacy_side}"
+        )
+        assert res_bad["ok"] is False
+        assert res_bad["outcome"] == bridge.DECISION11_OUTCOME_INVALID_ENVELOPE
+        assert res_bad["actionable_presets"] == []
+        assert (
+            bridge.load_decision11_intake_receipts(data_root=tmp_path / f"legacy_{legacy_side}")
+            == []
+        )
+
+
+def test_p1_4_and_p1_5_exact_publisher_preview_event_id_join_and_non_mega_trigger_dispatch(
+    tmp_path: Path,
+) -> None:
+    """Direct 1-to-1 join with publisher.ranked_preview + P1 #5 scoped unanimity & triggers."""
+    # (a) Eligible, entitled, LONG-qualified EARLY_EXTREME_VOL_BREAKPOINT on 4 agreeing votes
+    #     with verified trigger -> ACCEPTED (1 preset) and IDENTICAL event_id to publisher.py!
+    b_vol_4of5 = _make_governed_entry_bundle(
+        symbol="NVDA",
+        side="BUY",
+        alert_type="EARLY_EXTREME_VOL_BREAKPOINT",
+        votes=(1, 1, 1, 1, -1),
+        long_qualified=1,
+        short_qualified=0,
+        volume_breakpoint_trigger=True,
+        paper_route="IBKR_PAPER_4002",
+        lane_profile="IBKR_DU_4002",
+    )
+    meta_row_4of5 = tv_pub._meta_row(
+        b_vol_4of5["shared_gate"]["rows"][0],
+        b_vol_4of5["candidate"],
+        None,
+    )
+    pub_preview_vol = tv_pub.ranked_preview(
+        b_vol_4of5["candidate"],
+        meta_row_4of5,
+        alert_type="EARLY_EXTREME_VOL_BREAKPOINT",
+        disposition="ENTRY",
+        session="RTH",
+        venue="IBKR",
+        profile="IBKR_PAPER_4002",
+        macro=0,
+        compute_event_id=rc.compute_tv_alert_event_id,
+    )
+    assert pub_preview_vol is not None
+
+    adapted_env = bridge.build_decision11_intake_envelope_from_publisher_preview(
+        pub_preview_vol,
+        acquisition_evidence=b_vol_4of5["envelope"]["acquisition_evidence"],
+        generated_at_utc=GENERATED_AT_UTC,
+        scan_code_digest=SCAN_DIGEST,
+        bar_slot=copy.deepcopy(b_vol_4of5["mtf"]["1m"]),
+        mtf_bar_slots=b_vol_4of5["mtf"],
+        scan_clock_evidence=b_vol_4of5["scan_clock"],
+        lane_profile="IBKR_DU_4002",
+        candidate=b_vol_4of5["candidate"],
+    )
+    assert adapted_env["event_id"] == pub_preview_vol["event_id"]
+    assert adapted_env["event_id"] == b_vol_4of5["envelope"]["event_id"]
+
+    r_vol_ok = _ingest_bundle(
+        b_vol_4of5,
+        data_root=tmp_path / "vol_4of5_ok",
+        override_envelope=adapted_env,
+        use_scan_docs=True,
+    )
+    assert r_vol_ok["ok"] is True
+    assert r_vol_ok["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED
+    assert r_vol_ok["event_id"] == pub_preview_vol["event_id"]
+    assert r_vol_ok["receipt"]["event_id"] == pub_preview_vol["event_id"]
+    assert len(r_vol_ok["actionable_presets"]) == 1
+    assert r_vol_ok["actionable_presets"][0]["event_id"] == pub_preview_vol["event_id"]
+
+    # (b) EARLY_EXTREME_VOL_BREAKPOINT with 5 agreeing votes and trigger=False -> REJECTED (0).
+    b_vol_false_5of5 = _make_governed_entry_bundle(
+        symbol="NVDA",
+        side="BUY",
+        alert_type="EARLY_EXTREME_VOL_BREAKPOINT",
+        votes=(1, 1, 1, 1, 1),
+        long_qualified=1,
+        short_qualified=0,
+        volume_breakpoint_trigger=False,
+    )
+    meta_row_5of5 = tv_pub._meta_row(
+        b_vol_false_5of5["shared_gate"]["rows"][0],
+        b_vol_false_5of5["candidate"],
+        None,
+    )
+    assert (
+        tv_pub.ranked_preview(
+            b_vol_false_5of5["candidate"],
+            meta_row_5of5,
+            alert_type="EARLY_EXTREME_VOL_BREAKPOINT",
+            disposition="ENTRY",
+            session="RTH",
+            venue="ALPACA",
+            profile="ALPACA_PAPER_1000",
+            macro=0,
+            compute_event_id=rc.compute_tv_alert_event_id,
+        )
+        is None
+    )
+    r_vol_false = _ingest_bundle(
+        b_vol_false_5of5,
+        data_root=tmp_path / "vol_false_5of5",
+        use_scan_docs=True,
+    )
+    assert r_vol_false["ok"] is False
+    assert r_vol_false["outcome"] == bridge.DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED
+    assert r_vol_false["actionable_presets"] == []
+    assert bridge.load_decision11_intake_receipts(data_root=tmp_path / "vol_false_5of5") == []
+
+    # (c) Unknown alert_type on ENTRY -> REJECTED (0 presets, 0 receipts).
+    b_unknown = _make_governed_entry_bundle(
+        alert_type="UNKNOWN_CUSTOM_ENTRY_RULE",
+        votes=(1, 1, 1, 1, 1),
+        long_qualified=1,
+    )
+    r_unknown = _ingest_bundle(b_unknown, data_root=tmp_path / "unknown_type")
+    assert r_unknown["ok"] is False
+    assert r_unknown["outcome"] == bridge.DECISION11_OUTCOME_UNRECOGNIZED_ENTRY_TYPE
+    assert r_unknown["actionable_presets"] == []
+    assert bridge.load_decision11_intake_receipts(data_root=tmp_path / "unknown_type") == []
+
+    # (d) MEGA_TREND_MTF_UNANIMOUS on 5 votes matches publisher.py preview event_id 1-to-1!
+    b_mega_5 = _make_governed_entry_bundle(
+        symbol="NVDA",
+        side="BUY",
+        alert_type="MEGA_TREND_MTF_UNANIMOUS",
+        votes=(1, 1, 1, 1, 1),
+        long_qualified=1,
+        paper_route="ALPACA_PAPER_1000",
+        lane_profile="ALPACA_PA1",
+    )
+    meta_mega = tv_pub._meta_row(
+        b_mega_5["shared_gate"]["rows"][0],
+        b_mega_5["candidate"],
+        None,
+    )
+    pub_preview_mega = tv_pub.ranked_preview(
+        b_mega_5["candidate"],
+        meta_mega,
+        alert_type="MEGA_TREND_MTF_UNANIMOUS",
+        disposition="ENTRY",
+        session="RTH",
+        venue="ALPACA",
+        profile="ALPACA_PAPER_1000",
+        macro=0,
+        compute_event_id=rc.compute_tv_alert_event_id,
+    )
+    assert pub_preview_mega is not None
+    adapted_mega = bridge.build_decision11_intake_envelope_from_publisher_preview(
+        pub_preview_mega,
+        acquisition_evidence=b_mega_5["envelope"]["acquisition_evidence"],
+        generated_at_utc=GENERATED_AT_UTC,
+        scan_code_digest=SCAN_DIGEST,
+        bar_slot=copy.deepcopy(b_mega_5["mtf"]["1m"]),
+        mtf_bar_slots=b_mega_5["mtf"],
+        scan_clock_evidence=b_mega_5["scan_clock"],
+        lane_profile="ALPACA_PA1",
+    )
+    assert adapted_mega["event_id"] == pub_preview_mega["event_id"]
+    r_mega_ok = _ingest_bundle(
+        b_mega_5,
+        data_root=tmp_path / "mega_5_ok",
+        override_envelope=adapted_mega,
+        use_scan_docs=True,
+    )
+    assert r_mega_ok["ok"] is True
+    assert r_mega_ok["event_id"] == pub_preview_mega["event_id"]
+    assert len(r_mega_ok["actionable_presets"]) == 1
+
+    # (e) Other recognized non-mega types: DECISIVE_REVERSAL & APPROACHING_REVERSAL_EARLY_WARN.
+    b_rev_ok = _make_governed_entry_bundle(
+        alert_type="DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE",
+        votes=(1, 1, 1, 1, -1),
+        long_qualified=1,
+        reversal_stage="AT_DECISIVE_REVERSAL",
+    )
+    r_rev_ok = _ingest_bundle(b_rev_ok, data_root=tmp_path / "rev_ok", use_scan_docs=True)
+    assert r_rev_ok["ok"] is True
+    assert len(r_rev_ok["actionable_presets"]) == 1
+
+    b_rev_bad = _make_governed_entry_bundle(
+        alert_type="DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE",
+        votes=(1, 1, 1, 1, 1),
+        long_qualified=1,
+        reversal_stage="APPROACHING_REVERSAL_POINT",
+    )
+    r_rev_bad = _ingest_bundle(b_rev_bad, data_root=tmp_path / "rev_bad", use_scan_docs=True)
+    assert r_rev_bad["ok"] is False
+    assert r_rev_bad["outcome"] == bridge.DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED
+    assert r_rev_bad["actionable_presets"] == []
+
+    b_warn_ok = _make_governed_entry_bundle(
+        alert_type="APPROACHING_REVERSAL_EARLY_WARN",
+        votes=(1, -1, 1, 1, -1),
+        long_qualified=1,
+        reversal_stage="APPROACHING_REVERSAL_POINT",
+    )
+    r_warn_ok = _ingest_bundle(b_warn_ok, data_root=tmp_path / "warn_ok", use_scan_docs=True)
+    assert r_warn_ok["ok"] is True
+    assert len(r_warn_ok["actionable_presets"]) == 1
+
+    # (f) Tampered nested publisher wire (mismatched side or forbidden annotation) fails closed.
+    bad_wire_env = copy.deepcopy(adapted_mega)
+    bad_wire_env["payload"]["calibrated_category"] = "EARLY_EXTREME_VOL_BREAKPOINT"
+    r_bad_wire = _ingest_bundle(
+        b_mega_5,
+        data_root=tmp_path / "bad_wire",
+        override_envelope=bad_wire_env,
+    )
+    assert r_bad_wire["ok"] is False
+    assert r_bad_wire["outcome"] == bridge.DECISION11_OUTCOME_INVALID_ENVELOPE
+    assert r_bad_wire["actionable_presets"] == []
+
+
+# --------------------------------------------------------------------------------------
+# P1 #6: Single attributable vote & source consistency between target bar & mtf_bar_slots
+# --------------------------------------------------------------------------------------
+
+
+def test_p1_6_contradictory_target_bar_and_mtf_slot_copy_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """Sentinel 498 P1 #6 counterexample: target 1m vote=-1 vs mtf_bar_slots['1m'] vote=+1."""
+    b_mega = _make_governed_entry_bundle(
+        side="BUY",
+        alert_type="MEGA_TREND_MTF_UNANIMOUS",
+        votes=(1, 1, 1, 1, 1),
+        long_qualified=1,
+    )
+
+    # 6a. Exact Sentinel 498 counterexample: target 1m vote = -1, mtf_bar_slots['1m'] vote = +1.
+    env_vote_conflict = copy.deepcopy(b_mega["envelope"])
+    env_vote_conflict["bar_slot"]["vote"] = -1
+    assert env_vote_conflict["mtf_bar_slots"]["1m"]["vote"] == 1
+    r_vote = _ingest_bundle(
+        b_mega,
+        data_root=tmp_path / "vote_conflict",
+        override_envelope=env_vote_conflict,
+    )
+    assert r_vote["ok"] is False
+    assert r_vote["outcome"] == bridge.DECISION11_OUTCOME_INVALID_ENVELOPE
+    assert "vote" in (r_vote["reason"] or "").lower()
+    assert r_vote["actionable_presets"] == []
+    assert bridge.load_decision11_intake_receipts(data_root=tmp_path / "vote_conflict") == []
+
+    # 6b. Conflicting finality_source between bar_slot and mtf_bar_slots['1m'] -> REJECTED.
+    env_fsrc_conflict = copy.deepcopy(b_mega["envelope"])
+    env_fsrc_conflict["bar_slot"]["producer_finality"]["finality_source"] = "alpaca_sip_alt_clock"
+    r_fsrc = _ingest_bundle(
+        b_mega,
+        data_root=tmp_path / "fsrc_conflict",
+        override_envelope=env_fsrc_conflict,
+    )
+    assert r_fsrc["ok"] is False
+    assert r_fsrc["outcome"] == bridge.DECISION11_OUTCOME_INVALID_ENVELOPE
+    assert "finality_source" in (r_fsrc["reason"] or "")
+    assert r_fsrc["actionable_presets"] == []
+
+    # 6c. Conflicting source_ref between bar_slot and mtf_bar_slots['1m'] -> REJECTED.
+    env_ref_conflict = copy.deepcopy(b_mega["envelope"])
+    env_ref_conflict["bar_slot"]["source_ref"] = f"alpaca_sip:bar:NVDA:1m:alt:{BAR_CLOSE_1M_UTC}"
+    r_ref = _ingest_bundle(
+        b_mega,
+        data_root=tmp_path / "ref_conflict",
+        override_envelope=env_ref_conflict,
+    )
+    assert r_ref["ok"] is False
+    assert r_ref["outcome"] == bridge.DECISION11_OUTCOME_INVALID_ENVELOPE
+    assert "source_ref" in (r_ref["reason"] or "")
+    assert r_ref["actionable_presets"] == []
+
+    # 6d. Target 1m closed while mtf_bar_slots['1m'] is FORMING -> REJECTED.
+    env_state_conflict = copy.deepcopy(b_mega["envelope"])
+    env_state_conflict["mtf_bar_slots"]["1m"]["bar_state"] = "FORMING"
+    env_state_conflict["mtf_bar_slots"]["1m"]["bar_complete"] = False
+    r_state = _ingest_bundle(
+        b_mega,
+        data_root=tmp_path / "state_conflict",
+        override_envelope=env_state_conflict,
+    )
+    assert r_state["ok"] is False
+    assert r_state["outcome"] == bridge.DECISION11_OUTCOME_INVALID_ENVELOPE
+    assert r_state["actionable_presets"] == []
