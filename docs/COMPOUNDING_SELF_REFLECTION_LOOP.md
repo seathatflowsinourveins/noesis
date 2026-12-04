@@ -78,7 +78,7 @@ Each single-tick cycle executed by [`scripts/run_nonstop_compounding_loop.py`](.
 
 ## Weekly Self-Reflection Record (`2026-12-04`)
 
-Orca automation `noesis-weekly-compounding-self-reflection`, branch `reflect/weekly-20261204` from `origin/main` `5c286d0`. Every lesson below was checked by an independent read-only refuter. Their corrections are applied, and claims they could not verify are labelled open.
+Orca automation `noesis-weekly-compounding-self-reflection`, branch `reflect/weekly-20261204` from `origin/main` `5c286d0`. Lessons 1-7 were each checked by an independent read-only refuter. Their corrections are applied, and claims they could not verify are labelled open. Lesson 8 comes from three single-pass ADR sweeps with no refuter. Its cited `path:line` items were then reproduced by grep at `5c286d0`, and all `40` checks passed.
 
 **Run and safety.** `just reflect` (lake mode, run `e8f0eec3`, MLflow Exp `2` run `92b8e6eb61be4f34a7d2e69e55a50ac7`) exited `0` on a clean tree. The `risk.py` SHA-256 matched, `live_execution_enabled = False`, `paper_only = True`. The run was manual, and it ran while the systemd compounding loop was held by the host research-freeze condition (`ConditionPathExists=/etc/noesis/item111-d5-research-authorized`, unmet since `2026-12-04 11:22 ET`) and both Dagster schedules (`daily_compounding_reflection_schedule`, `daily_frontier_and_parity_schedule`) were `STOPPED`. Side effects: ledger `K` `3,905 -> 3,908`, `3` Optuna trials, one MLflow run, the shared manifest rewritten, and XERJ doc `reflection-2026-12-04-baseline_no_reverse` overwritten.
 
@@ -87,7 +87,10 @@ Orca automation `noesis-weekly-compounding-self-reflection`, branch `reflect/wee
 ### Verified lessons
 
 1. **The daily reflection adds no new information.** The dataset digest has been `2c533bbd` since `2026-11-30`, and `best_value` has been `-0.648386` on every run from `2026-12-01` to `2026-12-04`. The Optuna objective, the per-profile backtests and the cross-leg falsification all run on `cohort[0]` only: `SMCI`, `8,992` one-minute bars, `2026-09-30..2026-10-15`. The 6-symbol cohort feeds only `sim_ab_benchmark`. The wall is fixed at `2026-10-15` and the lake ends on that day, so the inputs cannot change. New evidence has to come from more symbols or more pre-wall history.
-2. **Identical replays still raise the multiple-testing hurdle.** `append_trial_ledger_entry` (`provenance.py:468`) writes `counted_in_K = True` with no digest or parameter dedupe. Repeated trials after the freeze make up about `53%` of `K = 3,908`: early-mover `1,872` (`156` rows x `12`, `0` new parameter sets), `2c533bbd` `150` and `9ba2a8dc` `63`, `2,085` in total.
+2. **Identical replays still raise the multiple-testing hurdle.** `append_trial_ledger_entry` (`provenance.py:468`) writes `counted_in_K = True` with no digest or parameter dedupe. Repeated trials after the ledger's `K_counted_at_freeze = 1,732` floor (a ledger field, unrelated to the `2026-12-04` research freeze) make up about `53%` of `K = 3,908`, `2,085` trials in total:
+   - early-mover: `1,872` (`156` rows x `12`, `0` new parameter sets).
+   - `2c533bbd`: `150`.
+   - `9ba2a8dc`: `63`. These are repeats of the same profile set; two profiles changed value under the same digest on `2026-11-30 01:08Z`.
    - Removing them gives `K` about `1,823`. The HLZ t hurdle (`research.py:223`) is then `4.8138` instead of `4.9639`, a difference of `+0.150` t.
    - The error is conservative, and it changed no verdict tonight (max HAC t `0.0`).
    - The #184 plateau guard (`CONVERGED_PLATEAU_NO_K_BURN`) already stopped early-mover growth: the last ledger row is `2026-12-01T01:41Z`. The reflection runner is the only remaining source, at `+3` per run.
@@ -100,7 +103,7 @@ Orca automation `noesis-weekly-compounding-self-reflection`, branch `reflect/wee
    - The convergence manifest shows `repo_to_pack_sha256_parity: 0/4_MATCH` next to `cloud_pine_all_sha256_matched: true`.
    - Order sizing, risk and gating are not affected, and all `4` pack copies still equal the repo hashes today. A future Pine change would not reach the pack, and nothing would flag it.
    - The only other observe-reachable repo-relative path is the MCP tool-count fallback at `tickets.py:7532`, which falls back to a hard-coded `12`.
-6. **The XERJ `tier0-adrs` index has drifted from `docs/adr`.** It holds `42` of `44` ADRs (`ADR-0044` and `ADR-0047` are missing), and `5` of the `42` are stale: `ADR-0012`, `ADR-0019`, `ADR-0021`, `ADR-0033` and `ADR-0034`. All `42` come from one sync at `2026-12-01T09:08Z`. No tracked code keeps the index in sync, as [ADR-0024](adr/ADR-0024.md) states. The stale `ADR-0019` copy still carries the IBKR overnight routing that changes on `2026-12-06`.
+6. **The XERJ `tier0-adrs` index has drifted from `docs/adr`.** It holds `42` of `44` ADRs (`ADR-0044` and `ADR-0047` are missing), and `5` of the `42` are stale: `ADR-0012`, `ADR-0019`, `ADR-0021`, `ADR-0033` and `ADR-0034`. All `42` come from one sync at `2026-12-01T09:08Z`. No tracked code keeps the index in sync, as [ADR-0024](adr/ADR-0024.md) states. The indexed `ADR-0019` still routes `OVERNIGHT` `20:00-04:00` through `SMART` + `includeOvernight`. #240 (`c5e8f25`) replaced that routing in the file because of IBKR's `2026-12-06` change.
 7. **L11..L15 frontier.** OPA was admitted this week (`admitted_cli`, #222, [ADR-0045](adr/ADR-0045.md)) through a PR. `frontier_trigger_status.json` has no key for it. No telemetry-tracked trigger fired:
    - The lake is `28.73 GiB`, under the `100 GB` vortex trigger.
    - The TabICL benchmark manifest is still `MISSING`.
@@ -111,9 +114,9 @@ Orca automation `noesis-weekly-compounding-self-reflection`, branch `reflect/wee
    - `hftbacktest` `2.4.4` (`2025-12-10`, still the PyPI latest) turns `staleness_review_due` on `2026-12-11 UTC`, because the check is a strict `> 365` (`definitions.py:82`). The next weekly run must open that review.
    - `nautilus_trader` stays pinned at `2.0.0rc9`. `2.0.0rc10` was published `2026-11-30`, no `2.0.0` GA exists, and `ga_reverification_required` stays `true`.
    - `l15_formal_supply_chain_audit` was last generated `2026-11-30`.
-8. **Living ADRs.** Three read-only sweeps of the `40` accepted ADRs found `39` stale claims.
+8. **Living ADRs.** Three read-only sweeps of the `40` accepted ADRs found `39` stale claims. Two sweeps hit their `15`-finding cap, so `39` is a lower bound.
    - **Decision-level:**
-     - An `ADR-0046` record does not exist on `main` or in any open PR, yet `9` merged PRs and `sizing.py`, `calibration.py` and `live/stage_manifest.py` cite it.
+     - An `ADR-0046` record does not exist on `main`, in any of the `11` open PRs, or on any fetched branch. Yet `9` merged PRs and `sizing.py`, `calibration.py` and `live/stage_manifest.py` cite it.
      - The tier-3 row of `ADR-0029` has no back-reference to the 1-share scanner entries authorized by `ADR-0037` and `ADR-0045`.
      - `ADR-0045:86-87` says micro is on. The installed supervisor drop-in `90-entry-hold-micro-off.conf` turns it off on the host; the repo is unchanged.
      - `ADR-0002` and `ADR-0027` describe always-on schedules, but the research freeze and the `STOPPED` schedules are recorded in no ADR.
@@ -127,6 +130,7 @@ Orca automation `noesis-weekly-compounding-self-reflection`, branch `reflect/wee
      - Prometheus rules `18 -> 22` in `5` groups.
      - nautilus-engine tools `10 -> 12`, preflight gates `13 -> 16`, protect-main checks `4 -> 5`.
      - Orca `1.4.281 -> 1.4.288`, OpenBB widgets `24 -> 29`, worker/MCP parity `7/7, 5/5 -> 9/9, 6/6`, XERJ counts `31/31` and `39/39`.
+     - This file: the architecture diagram and Flywheel B item 3 say `13` total Dagster assets (now `14`) and describe the Mon-Fri schedule as active (now `STOPPED`).
    - **Evidence-table anchors that point at nothing:**
      - `ADR-0029:219` `test_ast_grep_rules_yaml_well_formed`.
      - The `ADR-0038:132` pinescript row test.
