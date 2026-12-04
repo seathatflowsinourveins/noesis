@@ -76,7 +76,6 @@ __all__ = [
     "SignalBacktestResult",
     "SignalExecutionConfig",
     "SignalExecutionStrategy",
-    "UnrepresentableCollaredLimitError",
     "UsEquitySessionBoundsET",
     "VenueOrderIntent",
     "build_ibkr_paper_connection_spec",
@@ -891,28 +890,10 @@ def is_sip_dark_boats_overnight_window_et(ts_utc_ns: int) -> bool:
     )
 
 
-class UnrepresentableCollaredLimitError(ValueError):
-    """D-X1: the trigger is below the minimum Rule-612 tick, so no closing limit can be priced."""
-
-
 def compute_collared_limit_price(
     trigger_price: Decimal, side: Side, collar_pct: Decimal
 ) -> Decimal:
-    """Compute a Rule-612 collared limit price for extended/overnight STOP_LIMIT exits.
-
-    Quantizes inward using the closing order side so the limit stays inside the stated
-    collar bound: LONG exits sell (round UP to tick, >= floor) and SHORT exits buy
-    (round DOWN to tick, <= ceiling). A trigger that is itself a legal tick always has such a
-    limit, between the collar bound and the trigger.
-
-    An off-tick trigger (a sub-penny trade print) can leave no legal tick in that interval,
-    when the collar is narrower than the tick. Inward rounding would then put the limit on the
-    wrong side of the trigger. The limit is instead the nearest legal tick on the trigger's own
-    side (LONG sell: the highest legal price at or below the trigger; SHORT buy: the lowest at or
-    above it), less than one tick past the collar bound, so a protective exit always gets an
-    executable price that is never inverted. A trigger below the minimum tick has no such price
-    and raises UnrepresentableCollaredLimitError.
-    """
+    """Compute a Rule-612 collared limit price for extended/overnight STOP_LIMIT exits."""
     trig, collar = Decimal(str(trigger_price)), Decimal(str(collar_pct))
     if (
         not trig.is_finite()
@@ -923,17 +904,8 @@ def compute_collared_limit_price(
         raise ValueError(f"Invalid trigger_price={trig!r} or collar_pct={collar!r}")
     if side not in ("LONG", "SHORT"):
         raise ValueError(f"Unsupported side: {side!r}")
-    raw = trig * (_ONE - collar if side == "LONG" else _ONE + collar)
-    closing_side: Side = "SHORT" if side == "LONG" else "LONG"
-    lim = _rk.quantize_rule_612(max(_rk.TICK_SUB_DOLLAR, raw), side=closing_side, is_stop=False)
-    if (raw <= lim <= trig) if side == "LONG" else (trig <= lim <= raw):
-        return lim
-    if trig < _rk.TICK_SUB_DOLLAR:
-        raise UnrepresentableCollaredLimitError(
-            f"Unrepresentable collared limit price for side={side!r}: "
-            f"trigger_price={trig} is below the minimum Rule-612 tick {_rk.TICK_SUB_DOLLAR}"
-        )
-    return _rk.quantize_rule_612(trig, side=side, is_stop=False)
+    px = max(_rk.TICK_SUB_DOLLAR, trig * (_ONE - collar if side == "LONG" else _ONE + collar))
+    return _rk.quantize_rule_612(px, side=side, is_stop=False)
 
 
 def compute_collared_entry_limit_price(

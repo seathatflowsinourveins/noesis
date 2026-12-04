@@ -99,6 +99,7 @@ from tier0_sota.tv.bridge import (  # noqa: E402
     _load_watchlist_manifest,
     _lookup_watchlist_entry,
     build_session_broker_metadata,
+    compute_session_initial_stop,
     enrich_session_order_presets_with_broker_metadata,
     persist_staged_preset_record,
     refuse_live_endpoints,
@@ -2209,6 +2210,16 @@ def _stage_minimal_order_preset(
         observed_data_ts_utc_ms=obs_ts_ms,
     )
     prof_stop_d = Decimal(str(session_presets[prof.session]["initial_stop_price"]))
+    if vu == "ALPACA" and prof.session == "RTH":
+        # The preset builder caps this stop from the entry limit alone. An Alpaca RTH OTO stop
+        # must be inside the cap of the trigger as well, which the shared helper provides.
+        prof_stop_d = compute_session_initial_stop(
+            ref_px,
+            route_side,
+            venue=vu,
+            session=prof.session,
+            max_loss_pct=prof.initial_max_loss_pct,
+        )
     eff_stop_d = (
         contract["validated_stop_price"]
         if contract["validated_stop_price"] is not None

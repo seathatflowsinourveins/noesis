@@ -9,7 +9,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -1124,12 +1124,12 @@ def test_mcp_stage_preset_4session_minimal_and_v1_parity_and_broker_transparency
                     assert src_meta["active_market_data_source"] == "unknown"
                     assert src_meta["policy_mode"] == "SIP_PRIMARY"
 
-            # Verify quantized collar inward on the protective side with independent Decimal math.
+            # The stop-limit is the collar floor rounded down to its tick (independent Decimal).
             stop_d = Decimal(str(sp["initial_stop_price"]))
             if is_ext:
                 raw_floor = stop_d * (Decimal("1") - prof.limit_collar_pct)
                 stop_lim_d = Decimal(str(sp["stop_limit_price"]))
-                assert stop_lim_d >= raw_floor
+                assert raw_floor - Decimal("0.01") < stop_lim_d <= raw_floor
                 assert stop_lim_d < stop_d
             else:
                 assert sp["stop_limit_price"] is None
@@ -1402,33 +1402,6 @@ def test_native_rth_trailing_stop_helper_blocks_alpaca_zero_trail_price_gap() ->
     assert ok_pct.trail_price is None
     assert ok_pct.extended_hours is False
     assert ok_pct.time_in_force == TimeInForce.GTC
-
-
-def test_r2_p1_2_closing_side_collar_quantization_independent_decimal_bounds() -> None:
-    """P1-2: Protective exit limits always round inward on the closing order side."""
-    from tier0_sota import engine as eng
-
-    # Exact independent Decimal expectations (never using production helper as oracle):
-    cases: list[tuple[Decimal, Literal["LONG", "SHORT"], Decimal, Decimal]] = [
-        # LONG exit = SELL limit -> floor = trig * (1 - collar), rounded UP to tick
-        (Decimal("39.67"), "LONG", Decimal("0.0035"), Decimal("39.54")),  # 39.531155 -> 39.54
-        (Decimal("39.83"), "LONG", Decimal("0.0050"), Decimal("39.64")),  # 39.630850 -> 39.64
-        (Decimal("0.5383"), "LONG", Decimal("0.0035"), Decimal("0.5365")),  # 0.53641595 -> 0.5365
-        (Decimal("100.00"), "LONG", Decimal("0.0050"), Decimal("99.50")),  # exact cent
-        # SHORT exit = BUY limit -> ceiling = trig * (1 + collar), rounded DOWN to tick
-        (Decimal("40.38"), "SHORT", Decimal("0.0035"), Decimal("40.52")),  # 40.521330 -> 40.52
-        (Decimal("0.9363"), "SHORT", Decimal("0.0035"), Decimal("0.9395")),  # 0.93957705 -> 0.9395
-        (Decimal("0.5481"), "SHORT", Decimal("0.0050"), Decimal("0.5508")),  # 0.5508405 -> 0.5508
-    ]
-    for stop_px, pos_side, collar_pct, expected_lim in cases:
-        actual = eng.compute_collared_limit_price(stop_px, pos_side, collar_pct)
-        assert actual == expected_lim, (stop_px, pos_side, collar_pct, actual, expected_lim)
-        if pos_side == "LONG":
-            raw_floor = stop_px * (Decimal("1") - collar_pct)
-            assert actual >= raw_floor and actual < stop_px
-        else:
-            raw_ceiling = stop_px * (Decimal("1") + collar_pct)
-            assert actual <= raw_ceiling and actual > stop_px
 
 
 def test_r2_p1_3_minimal_v1_atomic_merge_duckdb_readback_and_concurrency(tmp_path: Path) -> None:
@@ -1988,9 +1961,11 @@ def test_r3_f2_explicit_stop_synchronizes_active_session_stop_and_collar(tmp_pat
         encoding="utf-8",
     )
 
+    # Stop-limits: 39.91 x (1 - 35 bps) = 39.770315 and 40.15 x (1 + 35 bps) = 40.290525, each
+    # rounded away from the stop to its tick.
     for side, explicit_stop, expected_stop_lim, expected_lock_2r in (
-        ("BUY", 39.91, 39.78, 40.53),
-        ("SELL", 40.15, 40.29, 39.53),
+        ("BUY", 39.91, 39.77, 40.53),
+        ("SELL", 40.15, 40.30, 39.53),
     ):
         min_path = tmp_path / f"min_f2_{side}.json"
         res_min = mcp_srv.stage_semi_auto_order_preset(
@@ -2285,3 +2260,178 @@ def test_r3_f9_f10_minimal_ts_utc_ms_age_pruning_and_unknown_duckdb_data_source(
     assert prune_res["kept_count"] == 0
     assert prune_res["pruned_counts"]["EXPIRED_SESSION"] == 1
     assert json.loads(staged_p.read_text(encoding="utf-8"))["presets"] == []
+
+
+def test_r5_p1_4_minimal_rth_staging_uses_shared_stop_contract_through_live_intake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-4: minimal Alpaca RTH staging emits the stop that live intake accepts.
+
+    The 5 bps entry limit of a sub-penny trigger rounds to its near side ($10.00 for a $10.0049
+    buy, $10.01 for a $10.0051 sell). A stop capped from that limit alone is past the schedule
+    cap measured from the trigger: at 2% minimal staging refused its own default, and at 1.5%
+    it staged a stop looser than the cap, which live intake refuses.
+    """
+    from tier0_sota import engine as eng
+    from tier0_sota.live.paper_farm import build_symbol_24x5_session_presets
+    from tier0_sota.tv import bridge as tv_bridge
+
+    bar = datetime(2026, 12, 2, 15, 0, 0, tzinfo=UTC)  # 10:00 ET, a regular session
+    bar_ms = int(bar.timestamp() * 1000)
+    monkeypatch.setattr(tv_bridge.time, "time_ns", lambda: (bar_ms + 5_000) * 1_000_000)
+    # A generated watchlist with fresh borrow evidence: the SELL cases need it at live intake.
+    wl_p = tmp_path / "wl_r5_p14.json"
+    wl_p.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "symbol": "ZZSYN",
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                        "borrow_source": "alpaca_paper_asset",
+                        "borrow_as_of_utc": bar.isoformat(),
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def stage(payload: dict[str, Any], name: str, *, live_intake: bool = False) -> dict[str, Any]:
+        return mcp_srv.stage_semi_auto_order_preset(
+            payload=payload,
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(tmp_path / name),
+            watchlist_path=str(wl_p),
+            live_intake=live_intake,
+        )
+
+    def staged_and_taken(
+        name: str, side: str, trigger: str, natr: float, schedule: str, cap: str, entry_limit: str
+    ) -> tuple[Decimal, dict[str, Any]]:
+        """Stage the minimal preset, then pass its trigger and stop through live intake."""
+        trig, cap_d, limit_d = Decimal(trigger), Decimal(cap), Decimal(entry_limit)
+        _, profiles = eng.select_pooled_trailing_schedule(Decimal(str(natr)))
+        assert eng.get_session_protection_profile("RTH", profiles).initial_max_loss_pct == cap_d
+        res = stage(
+            {
+                "symbol": "ZZSYN",
+                "side": side,
+                "session": "RTH",
+                "trigger_price": float(trigger),
+                "natr_pct": natr,
+            },
+            f"min_{name}.json",
+        )
+        assert res["ok"] is True, res.get("error")
+        assert res["trailing_schedule"] == schedule
+        stop = Decimal(str(res["stop_price"]))
+        rth = res["session_order_presets"]["RTH"]
+        assert Decimal(str(rth["entry_limit_price"])) == limit_d
+        assert Decimal(str(rth["initial_stop_price"])) == stop
+        assert rth["stop_limit_price"] is None
+        # Inside the schedule cap of the trigger and of the limit, a cent or more from both.
+        for base in (trig, limit_d):
+            assert abs(base - stop) / base <= cap_d
+            assert abs(base - stop) >= Decimal("0.01")
+        disk = json.loads((tmp_path / f"min_{name}.json").read_text(encoding="utf-8"))["presets"]
+        assert [row["stop_price"] for row in disk] == [float(stop)]
+        assert disk[0]["session_order_presets"]["RTH"]["initial_stop_price"] == float(stop)
+
+        # Actual intake: a confirmed bar carrying that trigger and stop is accepted and staged.
+        alert = _make_v1_session_payload(
+            session="RTH",
+            side=side,
+            symbol="ZZSYN",
+            ts_utc=bar,
+            trigger_price=float(trigger),
+            stop_price=float(stop),
+            natr_pct=natr,
+            trailing_schedule=schedule,
+        )
+        taken = stage(alert, f"intake_{name}.json", live_intake=True)
+        assert taken["ok"] is True, taken.get("error")
+        assert (taken["trigger_price"], taken["stop_price"]) == (float(trigger), float(stop))
+        assert taken["session_order_presets"]["RTH"]["initial_stop_price"] == float(stop)
+        rows = json.loads((tmp_path / f"intake_{name}.json").read_text(encoding="utf-8"))
+        assert [row["stop_price"] for row in rows["presets"]] == [float(stop)]
+        return stop, alert
+
+    wide, tight = ("wide_natr_adaptive", "0.02"), ("tight_near_lossless", "0.015")
+    # A sub-penny trigger: the stop capped from the trigger is the tighter one.
+    for n, (side, trigger, natr, (schedule, cap), entry_limit, want, limit_only) in enumerate(
+        (
+            ("BUY", "10.0049", 0.035, wide, "10.00", "9.81", "9.80"),
+            ("BUY", "10.0049", 0.012, tight, "10.00", "9.86", "9.85"),
+            ("SELL", "10.0051", 0.035, wide, "10.01", "10.20", "10.21"),
+            ("SELL", "10.0051", 0.012, tight, "10.01", "10.15", "10.16"),
+        )
+    ):
+        trig, cap_d, loose_d = Decimal(trigger), Decimal(cap), Decimal(limit_only)
+        # The stop from the limit alone is inside the cap of the limit and past it from the trigger.
+        assert abs(Decimal(entry_limit) - loose_d) / Decimal(entry_limit) <= cap_d
+        assert abs(trig - loose_d) / trig > cap_d
+        stop, alert = staged_and_taken(
+            f"subpenny_{n}", side, trigger, natr, schedule, cap, entry_limit
+        )
+        assert stop == Decimal(want)
+        # The stop from the limit alone is refused at intake, and nothing is staged for it.
+        refused = stage(
+            {**alert, "stop_price": float(limit_only)}, f"refused_{n}.json", live_intake=True
+        )
+        assert refused["ok"] is False
+        assert (
+            "exceeds 0.0200" in refused["error"]
+            or "Stop disagrees with Rule-612 initial stop" in refused["error"]
+        ), refused["error"]
+        assert not (tmp_path / f"refused_{n}.json").exists()
+
+    # A trigger on the cent grid: the entry limit lies beyond it, so the stop capped from the
+    # limit is the tighter one. The same helper gives it; the trigger alone would give
+    # $98.00, $102.00, $98.50 and $101.50.
+    for n, (side, natr, (schedule, cap), entry_limit, want) in enumerate(
+        (
+            ("BUY", 0.035, wide, "100.05", "98.05"),
+            ("SELL", 0.035, wide, "99.95", "101.94"),
+            ("BUY", 0.012, tight, "100.05", "98.55"),
+            ("SELL", 0.012, tight, "99.95", "101.44"),
+        )
+    ):
+        stop, _ = staged_and_taken(f"grid_{n}", side, "100.00", natr, schedule, cap, entry_limit)
+        assert stop == Decimal(want)
+
+    # Outside Alpaca RTH the default is the session preset's own stop, as before.
+    for venue, session, side in (
+        ("IBKR", "RTH", "BUY"),
+        ("IBKR", "RTH", "SELL"),
+        ("ALPACA", "PRE_MARKET", "BUY"),
+        ("ALPACA", "AFTER_HOURS", "SELL"),
+        ("ALPACA", "OVERNIGHT", "BUY"),
+    ):
+        payload = {
+            "symbol": "ZZSYN",
+            "side": side,
+            "session": session,
+            "trigger_price": 10.0049 if side == "BUY" else 10.0051,
+            "natr_pct": 0.035,
+        }
+        if session != "RTH":
+            _, profiles = eng.select_pooled_trailing_schedule(Decimal("0.035"))
+            off_prof = eng.get_session_protection_profile(session, profiles)
+            payload["limit_collar_bps"] = float(off_prof.limit_collar_pct * 10_000)
+        res = mcp_srv.stage_semi_auto_order_preset(
+            payload=payload,
+            venue=venue,
+            staged_path=str(tmp_path / f"other_{venue}_{session}_{side}.json"),
+            watchlist_path=str(wl_p),
+        )
+        assert res["ok"] is True, res.get("error")
+        built = build_symbol_24x5_session_presets(
+            symbol="ZZSYN",
+            side="LONG" if side == "BUY" else "SHORT",
+            ref_price=Decimal(str(payload["trigger_price"])),
+            natr_pct=Decimal("0.035"),
+        )[session]
+        assert res["stop_price"] == built["initial_stop_price"]

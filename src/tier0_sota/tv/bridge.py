@@ -2584,6 +2584,7 @@ def fetch_live_quote_stage_inputs(
         ]
 
     q_info: dict[str, Any] | None = None
+    raw_quote: Any = None
     feed_label = ""
     observed_source: _IntakeSource = "alpaca_sip"
     last_err: Exception | None = None
@@ -2598,6 +2599,7 @@ def fetch_live_quote_stage_inputs(
             q_info = _extract_valid_quote(
                 quotes_resp[sym], now_utc=response_now, max_age_secs=max_quote_age_secs
             )
+            raw_quote = quotes_resp[sym]
             feed_label = candidate_label
             observed_source = candidate_source
             break
@@ -2627,6 +2629,20 @@ def fetch_live_quote_stage_inputs(
                     sip_ref_px = round((sip_bid + sip_ask) / 2.0, 4)
         except Exception:
             sip_ref_px = None
+
+    # Every request is done: this is the instant the caller acts on. The checks above ran when
+    # the quote arrived, and the SIP reference read can take long after that, so the session
+    # and the quote's age are established again here and the stated age is the age now.
+    return_now = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    return_session = _eng.classify_us_equity_session_et(
+        int(return_now.timestamp() * 1000) * 1_000_000
+    )
+    if return_session != session:
+        raise ValueError(
+            f"Refused live quote stage: session changed from {session} to {return_session} "
+            "during the quote fetch"
+        )
+    q_info = _extract_valid_quote(raw_quote, now_utc=return_now, max_age_secs=max_quote_age_secs)
 
     ref_px = q_info["ask"] if side_u == "BUY" else q_info["bid"]
     if feed_label == "boats" and sip_ref_px is not None and sip_ref_px > 0.0:

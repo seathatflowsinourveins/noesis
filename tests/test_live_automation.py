@@ -4906,8 +4906,8 @@ def test_phase4_auto_adoption_premarket_nvda_synthetic_trailing_climax_reverse_a
     assert isinstance(exit_ord, LimitOrderRequest)
     assert exit_ord.extended_hours is True
     assert exit_ord.qty == 10.0
-    # 144.50 * (1 - 0.0035) = 143.99425 -> closing SELL rounds UP inside collar = 144.00
-    assert exit_ord.limit_price == pytest.approx(144.00)
+    # 144.50 * (1 - 0.0035) = 143.99425 -> Rule-612 floor = 143.99
+    assert exit_ord.limit_price == pytest.approx(143.99)
     assert farm.lanes["ALPACA_PA1"].counters["fast_sells"] >= 1
     assert farm.lanes["ALPACA_PA1"].counters["reverses"] >= 1
     assert guard.reverse_candidate is not None

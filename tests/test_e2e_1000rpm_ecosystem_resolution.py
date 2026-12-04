@@ -42,14 +42,14 @@ import pytest
 import yaml
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
-from alpaca.trading.enums import OrderSide, OrderStatus, TimeInForce
+from alpaca.trading.enums import OrderSide, OrderStatus, OrderType, TimeInForce
 from alpaca.trading.requests import StopOrderRequest
 from pydantic import ValidationError
 from scripts import build_persymbol_e2e_manifest as persymbol_mod
 from scripts import nautilus_mcp_server as mcp_mod
 from scripts import refresh_live_tier1_telemetry as telemetry_mod
 from scripts import run_multi_runtime_convergence as convergence_mod
-from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim
+from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim, SimSession
 
 from tier0_sota import engine, risk
 from tier0_sota.live import execution, merit, paper_farm, performance
@@ -1358,11 +1358,12 @@ def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path
                 assert "stop_loss" not in req_payload and "stop_price" not in req_payload
                 assert entry["protective_stop_mode"] == "COLLARED_STOP_LIMIT_SUPERVISED"
                 stop_d = Decimal(str(entry["stop_price"]))
-                # Independent Decimal expectation (closing SELL rounds UP to cent, >= raw floor).
+                # Independent Decimal expectation: the collar floor rounded down to the cent, as
+                # on main (at most one tick below the floor).
                 raw_floor = stop_d * (Decimal("1") - prof.limit_collar_pct)
-                independent_exit_lim = raw_floor.quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+                independent_exit_lim = raw_floor.quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
                 assert Decimal(str(entry["stop_limit_price"])) == independent_exit_lim
-                assert Decimal(str(entry["stop_limit_price"])) >= raw_floor
+                assert raw_floor - Decimal("0.01") < independent_exit_lim <= raw_floor
                 assert Decimal(str(entry["stop_limit_price"])) < stop_d
 
                 # Fill the entry on the simulator and trigger supervised stop breach.
@@ -1381,7 +1382,6 @@ def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path
                 assert exit_payload["time_in_force"] == "day"
                 assert exit_payload["extended_hours"] is True
                 assert Decimal(str(exit_payload["limit_price"])) == independent_exit_lim
-                assert Decimal(str(exit_payload["limit_price"])) >= raw_floor
                 assert "stop_price" not in exit_payload
                 assert "trail_price" not in exit_payload and "trail_percent" not in exit_payload
             else:
@@ -1392,7 +1392,7 @@ def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path
                 assert entry["protective_stop_mode"] == "NATIVE_OTO_STOP"
                 assert entry["stop_limit_price"] is None
 
-    # Also verify SHORT closing BUY exit rounds DOWN (<= raw ceiling) on simulator in PRE_MARKET.
+    # A SHORT exit buys at the collar ceiling rounded up to the cent (PRE_MARKET, simulator).
     sim_short = FaultInjectingAlpacaSim(paper=True)
     sim_short.set_session("PRE_MARKET")
     lane_short = pf.AlpacaPaperLane(
@@ -1410,9 +1410,9 @@ def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path
     assert short_entry is not None
     short_stop_d = Decimal(str(short_entry["stop_price"]))
     raw_ceiling = short_stop_d * Decimal("1.0035")
-    independent_buy_lim = raw_ceiling.quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+    independent_buy_lim = raw_ceiling.quantize(Decimal("0.01"), rounding=ROUND_CEILING)
     assert Decimal(str(short_entry["stop_limit_price"])) == independent_buy_lim
-    assert Decimal(str(short_entry["stop_limit_price"])) <= raw_ceiling
+    assert raw_ceiling <= independent_buy_lim < raw_ceiling + Decimal("0.01")
     sim_short.set_price("SOXL", Decimal(str(short_entry["limit_price"])))
     short_exit = lane_short.trigger_supervised_stop(
         short_entry["broker_order_id"],
@@ -1423,7 +1423,6 @@ def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path
     short_exit_payload = sim_short.calls("submit_order")[1].payload
     assert short_exit_payload["side"] == "buy"
     assert Decimal(str(short_exit_payload["limit_price"])) == independent_buy_lim
-    assert Decimal(str(short_exit_payload["limit_price"])) <= raw_ceiling
 
 
 def test_tier1_f5_bridge_ingest_stdin_cli_persists_json_duckdb_and_parquet(tmp_path: Path) -> None:
@@ -4310,6 +4309,180 @@ def test_r4_p1_5_delayed_quote_response_samples_freshness_at_response_time(
     )
 
 
+def test_r5_p1_5_quote_age_and_session_are_rechecked_at_return(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-5: the quote is still fresh, in the same session, when the stage inputs return.
+
+    On the dark-window and pre-cutover overnight routes an informational SIP read follows the
+    BOATS quote. A 55 s old BOATS quote passed its check one second in (56 s); the SIP read then
+    took 20 s, so the quote was 76 s old at return while the result reported 56 s.
+    """
+    wl = _write_json(
+        tmp_path / "movers_r5_p15.json", {"entries": [{"symbol": "ZZSYN", "natr_pct": 0.015}]}
+    )
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> _Clock:
+            cur = clock["now"]
+            return cur if tz is None else cls.fromtimestamp(cur.timestamp(), tz=tz)
+
+    def at(moment: datetime) -> _Clock:
+        return _Clock.fromtimestamp(moment.timestamp(), tz=UTC)
+
+    clock: dict[str, _Clock] = {}
+    monkeypatch.setattr(bridge, "datetime", _Clock)
+
+    class _Feeds:
+        """A latest-quote client whose responses each take a set time on the controlled clock."""
+
+        def __init__(
+            self, quote_ts: datetime, *, primary_secs: float, sip_secs: float, sip: str
+        ) -> None:
+            self.quote_ts, self.primary_secs, self.sip_secs, self.sip = (
+                quote_ts,
+                primary_secs,
+                sip_secs,
+                sip,
+            )
+            self.calls: list[str] = []
+
+        def get_stock_latest_quote(self, req: Any) -> dict[str, Any]:
+            first = not self.calls
+            self.calls.append(str(req.feed.value))
+            took = self.primary_secs if first else self.sip_secs
+            clock["now"] = at(clock["now"] + timedelta(seconds=took))
+            if first:
+                return {
+                    "ZZSYN": SimpleNamespace(
+                        bid_price=30.00, ask_price=30.02, timestamp=at(self.quote_ts)
+                    )
+                }
+            if self.sip == "timeout":
+                raise TimeoutError("SIP reference read timed out")
+            if self.sip == "error":
+                raise ConnectionError("SIP reference read failed")
+            return {
+                "ZZSYN": SimpleNamespace(bid_price=29.99, ask_price=30.01, timestamp=clock["now"])
+            }
+
+    def fetch(start: datetime, feeds: _Feeds) -> dict[str, Any]:
+        clock["now"] = at(start)
+        return bridge.fetch_live_quote_stage_inputs(
+            "ZZSYN",
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            watchlist_path=wl,
+            data_client=feeds,
+            now_utc=None,
+            max_quote_age_secs=60.0,
+        )
+
+    dark = datetime(2026, 12, 7, 1, 15, 0, tzinfo=UTC)  # Sunday 20:15 ET, SIP dark window
+    pre_cutover = datetime(2026, 12, 3, 2, 15, 0, tzinfo=UTC)  # Wednesday 21:15 ET, before 12-06
+    for start in (dark, pre_cutover):
+        assert engine.classify_us_equity_session_et(int(start.timestamp()) * 10**9) == "OVERNIGHT"
+
+    # A 55 s old BOATS quote, 1 s to arrive, then a 20 s SIP read: 76 s old at return. Refused
+    # whether that read times out, fails, or returns a valid ordinary quote.
+    for start in (dark, pre_cutover):
+        for sip in ("timeout", "error", "quote"):
+            feeds = _Feeds(start - timedelta(seconds=55), primary_secs=1, sip_secs=20, sip=sip)
+            with pytest.raises(
+                ValueError, match=r"Stale or future quote \(age_secs=76\.00s, max=60\.0s\)"
+            ):
+                fetch(start, feeds)
+            assert feeds.calls == ["boats", "sip"]
+
+    # A 30 s old quote is still fresh after the same delay. Its age is stated as of the return
+    # (51 s, not 31 s); the venue, source and SIP reference fields are unchanged.
+    for start in (dark, pre_cutover):
+        for sip in ("timeout", "error", "quote"):
+            quote_ts = start - timedelta(seconds=30)
+            feeds = _Feeds(quote_ts, primary_secs=1, sip_secs=20, sip=sip)
+            res = fetch(start, feeds)
+            assert feeds.calls == ["boats", "sip"]
+            assert res["quote"]["age_secs"] == pytest.approx(51.0)
+            assert (res["venue"], res["venue_profile"]) == ("ALPACA", "ALPACA_PAPER_1000")
+            assert (res["session"], res["feed"]) == ("OVERNIGHT", "boats")
+            assert res["observed_data_source"] == res["payload"]["data_source"] == "alpaca_boats"
+            assert res["observed_data_ts_utc_ms"] == int(quote_ts.timestamp() * 1000)
+            assert res["quote"]["timestamp_utc_ms"] == res["observed_data_ts_utc_ms"]
+            assert res["payload"]["ts_utc_ms"] == int(start.timestamp() * 1000)
+            assert res["payload"]["trigger_price"] == res["quote"]["entry_ref"] == 30.02
+            if sip == "quote":
+                assert res["quote"]["sip_reference_price"] == 30.0
+                assert res["quote"]["boats_vs_sip_delta_usd"] == pytest.approx(0.02)
+                assert res["quote"]["boats_vs_sip_delta_bps"] == pytest.approx(6.67)
+            else:
+                assert res["quote"]["sip_reference_price"] is None
+                assert res["quote"]["boats_vs_sip_delta_usd"] is None
+                assert res["quote"]["boats_vs_sip_delta_bps"] is None
+
+    # The session can end while the read is out. 03:59:50 ET is OVERNIGHT; the result would
+    # come back at 04:00:11 ET, in PRE_MARKET, still labelled OVERNIGHT.
+    roll = datetime(2026, 12, 3, 8, 59, 50, tzinfo=UTC)
+    for sip in ("timeout", "quote"):
+        feeds = _Feeds(roll, primary_secs=1, sip_secs=20, sip=sip)
+        with pytest.raises(ValueError, match="session changed from OVERNIGHT to PRE_MARKET"):
+            fetch(roll, feeds)
+        assert feeds.calls == ["boats", "sip"]
+    # The same holds for an ordinary single-feed quote: a valid SIP quote that takes from
+    # 15:59:50 ET to 16:00:10 ET belongs to AFTER_HOURS, not to the RTH it was asked in.
+    close = datetime(2026, 12, 2, 20, 59, 50, tzinfo=UTC)
+    feeds = _Feeds(close + timedelta(seconds=19), primary_secs=20, sip_secs=0, sip="quote")
+    with pytest.raises(ValueError, match="session changed from RTH to AFTER_HOURS"):
+        fetch(close, feeds)
+    assert feeds.calls == ["sip"]
+    # An ordinary quote that returns within its session is taken as before.
+    feeds = _Feeds(close - timedelta(seconds=3), primary_secs=2, sip_secs=0, sip="quote")
+    res = fetch(close - timedelta(seconds=5), feeds)
+    assert feeds.calls == ["sip"]
+    assert (res["session"], res["feed"]) == ("RTH", "sip")
+    assert res["observed_data_source"] == "alpaca_sip"
+    assert res["quote"]["age_secs"] == pytest.approx(0.0)
+
+    # The operator's confirm path stages nothing for a quote that went stale during the read.
+    stale_path = tmp_path / "resolve_r5_stale" / "staged_tv_presets.json"
+    clock["now"] = at(dark)
+    with pytest.raises(ValueError, match=r"Stale or future quote \(age_secs=76\.00s"):
+        bridge.resolve_or_stage_symbol_alert(
+            "ZZSYN",
+            staged_path=stale_path,
+            watchlist_path=wl,
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            refresh_quote=True,
+            data_client=_Feeds(
+                dark - timedelta(seconds=55), primary_secs=1, sip_secs=20, sip="timeout"
+            ),
+            now_utc=None,
+        )
+    assert not stale_path.exists()
+    fresh_path = tmp_path / "resolve_r5_fresh" / "staged_tv_presets.json"
+    clock["now"] = at(dark)
+    resolved = bridge.resolve_or_stage_symbol_alert(
+        "ZZSYN",
+        staged_path=fresh_path,
+        watchlist_path=wl,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        refresh_quote=True,
+        data_client=_Feeds(
+            dark - timedelta(seconds=30), primary_secs=1, sip_secs=20, sip="timeout"
+        ),
+        now_utc=None,
+    )
+    assert resolved["reused"] is False and resolved["feed"] == "boats"
+    assert resolved["quote"]["age_secs"] == pytest.approx(51.0)
+    policy = resolved["preset"]["market_data_source_policy"]
+    assert policy["observed_data_source"] == "alpaca_boats"
+    assert policy["observed_data_ts_utc_ms"] == int(
+        (dark - timedelta(seconds=30)).timestamp() * 1000
+    )
+
+
 def test_r4_p2_6_r_lock_ladder_follows_accepted_stop_and_keeps_profile_default() -> None:
     """P2-6: an explicit stop moves the +1R/+2R/+3R locks; the profile stop leaves them alone."""
     # Parity with the paper_farm builder: re-syncing each session to its own profile stop is a
@@ -4373,30 +4546,113 @@ def test_r4_p2_6_r_lock_ladder_follows_accepted_stop_and_keeps_profile_default()
         }
 
 
-def test_r4_p1_1_exit_ladder_sends_non_inverted_exit_on_off_tick_print(tmp_path: Path) -> None:
-    """P1-1: the unchanged exit ladder still exits on a sub-penny print, never above the print.
+@pytest.mark.parametrize(
+    ("side", "session", "breach", "limit"),
+    [
+        ("LONG", "OVERNIGHT", "1.52", "1.51"),  # 1.52 x (1 - 50 bps) = 1.5124
+        ("SHORT", "PRE_MARKET", "1.58", "1.59"),  # 1.58 x (1 + 35 bps) = 1.58553
+    ],
+)
+def test_r5_dx1_exit_ladder_first_rung_keeps_the_retained_outward_rounding(
+    tmp_path: Path, side: str, session: SimSession, breach: str, limit: str
+) -> None:
+    """D-X1 (owner option C): the unchanged exit ladder prices its first rung as on main.
 
-    A LONG at $1.55 OVERNIGHT is breached by a $1.5095 print. The collar there is narrower than
-    one cent, so no legal tick lies between the collar floor and the print: R3 showed a $1.51
-    sell, above the print. The ladder now sells at $1.50.
+    The collar bound is rounded away from the print, a LONG sell down and a SHORT buy up, so
+    the limit is at most one tick past the stated collar.
     """
-    sim = FaultInjectingAlpacaSim(paper=False, session="OVERNIGHT", auto_fill=False)
-    sim.set_asset("SOXL", attributes=["overnight_tradable"])
-    sim.open_position("SOXL", 1, "1.55")
-    sim.set_price("SOXL", "1.55")
+    long = side == "LONG"
+    sim = FaultInjectingAlpacaSim(paper=False, session=session, auto_fill=False)
+    sim.set_asset("ZZSYN", attributes=["overnight_tradable"])
+    sim.open_position("ZZSYN", 1 if long else -1, "1.55")
+    sim.set_price("ZZSYN", "1.55")
     farm = paper_farm.AlpacaLiveVenueCoordinator(tmp_path / "live", trading_client=sim)
-    guards: dict[str, execution.Guard] = {}
-    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session=session)
 
-    breach = Decimal("1.5095")
-    assert breach < guard.stop
-    sim.set_price("SOXL", str(breach))
+    print_px = Decimal(breach)
+    assert print_px < guard.stop if long else print_px > guard.stop
+    sim.set_price("ZZSYN", breach)
     guard.last_exit_check = 0.0
-    guard.on_price(breach, "OVERNIGHT")
+    stamp = datetime(2026, 12, 2, 15, 0, tzinfo=UTC)
+    assert execution.drive_guard_price(guard, print_px, session, trade_ts=stamp) is True
 
-    assert not (guard.protection_fault_code or "").startswith("SUPERVISION")
-    exits = [o for o in sim.inspect_orders() if o.side is OrderSide.SELL and o.limit_price]
-    assert len(exits) == 1
-    limit = Decimal(str(exits[0].limit_price))
-    assert limit == Decimal("1.50")
-    assert limit <= breach and breach - limit < Decimal("0.01")
+    assert guard.protection_fault_code is None
+    (exit_order,) = [
+        order
+        for order in sim.inspect_orders("all", "ZZSYN")
+        if str(order.client_order_id).startswith("exit-")
+    ]
+    assert exit_order.side is (OrderSide.SELL if long else OrderSide.BUY)
+    assert Decimal(str(exit_order.limit_price)) == Decimal(limit)
+
+
+@pytest.mark.parametrize("cover", ["owner_stop", "harness_stop"])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r5_rth_two_tick_market_exit_survives_a_subminimum_quote(
+    tmp_path: Path, side: str, cover: str
+) -> None:
+    """An RTH flatten still exits at market when the print is a fake quote below $0.0001.
+
+    The first tick cancels the working stop and the second sends the market order. The ladder
+    prices a limit before it reaches the RTH branch, which never uses one. The retained collar
+    helper answers $0.0001 there, not an error, so the cancel is always followed by the exit.
+    """
+    long = side == "LONG"
+    exit_side = OrderSide.SELL if long else OrderSide.BUY
+    sim = FaultInjectingAlpacaSim(paper=False, session="RTH", auto_fill=False)
+    sim.set_price("ZZSYN", "100")
+    sim.open_position("ZZSYN", 1 if long else -1, "100")
+    if cover == "owner_stop":
+        sim.submit_order(
+            StopOrderRequest(
+                symbol="ZZSYN",
+                qty=1,
+                side=exit_side,
+                time_in_force=TimeInForce.GTC,
+                stop_price=99.0 if long else 101.0,
+            )
+        )
+    farm = paper_farm.AlpacaLiveVenueCoordinator(tmp_path / "live", trading_client=sim)
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    guards = {guard.symbol: guard}
+    (working,) = sim.inspect_orders("open", "ZZSYN")
+    assert working.stop_price is not None and working.side is exit_side
+    assert str(guard.child.id) == str(working.id)
+    assert str(working.client_order_id).startswith("stop-") is (cover == "harness_stop")
+
+    # The flatten request comes from the regime policy, as it does under the supervisor: on a
+    # live lane the flip has to stand for the minimum number of spaced scan generations.
+    scan = datetime(2026, 12, 2, 15, 0, tzinfo=UTC)
+    actions: list[str] = []
+    for generation in range(engine.REGIME_FLIP_MIN_GENERATIONS):
+        assert not guard.reverse_flatten
+        actions = execution.apply_regime_flip_policy(
+            guards,
+            market_regime=-1 if long else 1,
+            rows={},
+            session="RTH",
+            generation_utc=scan + timedelta(seconds=generation * engine.REGIME_FLIP_MIN_SECONDS),
+        )
+    assert actions == ["ZZSYN:REGIME_FLIP_FLATTEN"] and guard.reverse_flatten
+
+    fake = Decimal("0.00005")
+    sim.reset_call_log()
+    guard.last_exit_check = 0.0
+    assert execution.drive_guard_price(guard, fake, "RTH", trade_ts=scan) is True
+    assert [call.name for call in sim.calls(kind="mutating")] == ["cancel_order_by_id"]
+    assert sim.inspect_orders("open", "ZZSYN") == []
+    assert guard.triggered and guard.protection_fault_code is None
+
+    guard.last_exit_check = 0.0
+    tick_two = scan + timedelta(seconds=2)
+    assert execution.drive_guard_price(guard, fake, "RTH", trade_ts=tick_two) is True
+    assert guard.protection_fault_code is None and guard.protection_fault_count == 0
+    assert [call.name for call in sim.calls(kind="mutating")] == [
+        "cancel_order_by_id",
+        "submit_order",
+    ]
+    (exit_order,) = sim.inspect_orders("open", "ZZSYN")
+    assert exit_order.type is OrderType.MARKET and exit_order.side is exit_side
+    assert exit_order.time_in_force is TimeInForce.DAY
+    assert Decimal(str(exit_order.qty)) == 1 and exit_order.limit_price is None
+    assert str(exit_order.client_order_id).startswith("exit-")
