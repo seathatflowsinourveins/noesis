@@ -3010,6 +3010,79 @@ def test_an_incomplete_inventory_changes_no_eligibility_and_authorises_nothing(
     assert partial["NVDA"]["mtf_inventory"] == entry["mtf_bar_inventory"]
 
 
+def test_the_gate_reads_a_stamped_inventory_without_generating_accounting(tmp_path: Path) -> None:
+    """A row's stamped slots count as the scanner's accounting only when they state it."""
+    stamp = {sm.SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST}
+
+    def _nvda(mutate: Callable[[dict[str, Any]], Any], leader: dict[str, Any]) -> dict[str, Any]:
+        ranking = _build(tmp_path, [leader, _leader("AMD")], snap_meta=None)
+        for key in ("top_candidates", "disarmed_candidates"):
+            for row in ranking[key]:
+                if row["symbol"] == "NVDA":
+                    mutate(row)
+        movers = _movers(
+            ranking,
+            [{"symbol": sym, "extreme_mover_eligible": True, **stamp} for sym in ("NVDA", "AMD")],
+        )
+        movers["full_market_top_movers"] = []
+        gate = _gate({"ranking": ranking, "movers": movers})
+        assert gate["source_unavailable_reason"] is None
+        rows = {row["symbol"]: row for row in gate["rows"]}
+        assert rows["AMD"]["mtf_inventory"]["inventory_complete"] is True
+        assert rows["NVDA"]["eligible"] is True
+        return rows["NVDA"]["mtf_inventory"]
+
+    def _slots(row: dict[str, Any]) -> dict[str, Any]:
+        return row["mtf_bar_inventory"]["slots"]
+
+    untouched = _nvda(lambda row: None, _leader("NVDA"))
+    assert (untouched["inventory_complete"], untouched["substantiated_count"]) == (True, 0)
+    # A stamped record that is bare, a placeholder or not a record is no accounting.
+    for bare in ({}, {"interval": "15m"}, {"interval": "15m", "placeholder": True}, None, "CLOSED"):
+        _assert_incomplete(
+            _nvda(lambda row, bare=bare: _slots(row).update({"15m": bare}), _leader("NVDA")),
+            ["15m"],
+        )
+    _assert_incomplete(_nvda(lambda row: _slots(row).pop("1D"), _leader("NVDA")), ["1D"])
+    _assert_incomplete(
+        _nvda(lambda row: _slots(row).update({"1D": {"interval": "1D"}}), _leader("NVDA")), ["1D"]
+    )
+    _assert_incomplete(
+        _nvda(lambda row: row.pop("mtf_bar_inventory"), _leader("NVDA")),
+        list(rc.MTF_TIMEFRAME_SLOTS),
+    )
+    _assert_incomplete(
+        _nvda(lambda row: row.update(mtf_bar_inventory={"slots": "five"}), _leader("NVDA")),
+        list(rc.MTF_TIMEFRAME_SLOTS),
+    )
+    # A slot the scanner itself listed as unaccounted for stays so, whatever its record says.
+    _assert_incomplete(
+        _nvda(
+            lambda row: row["mtf_bar_inventory"].update(unaccounted_slots=["1h", 7]),
+            _leader("NVDA"),
+        ),
+        ["1h"],
+    )
+    # A stamped vote is never trusted: a slot stamped as a counted bar without its forwarded
+    # record is read as an observation only.
+    counted = dict(_decide(_closed("5m", 1), "5m"))
+    assert counted["vote"] == 1
+    relabelled = _nvda(lambda row: _slots(row).update({"5m": counted}), _leader("NVDA"))
+    assert (relabelled["inventory_complete"], relabelled["substantiated_count"]) == (True, 0)
+    assert relabelled["slots"]["5m"]["vote"] is None
+    assert relabelled["slots"]["5m"]["reason"] == "SOURCE_BAR_FINALITY_NOT_ATTESTED"
+    assert relabelled["slots"]["5m"]["source_bar_close_utc"] == CLOSES["5m"]
+    # A malformed observed minute reads the same in the gate as in the scanner's stamp.
+    off_grid = _leader("NVDA")
+    off_grid["early_detection"] = {"bar_close_utc": "2026-12-03T14:59:30+00:00"}
+    stamped: dict[str, Any] = {}
+    from_gate = _nvda(lambda row: stamped.update(copy.deepcopy(row["mtf_bar_inventory"])), off_grid)
+    assert from_gate == stamped
+    assert from_gate["slots"]["1m"]["reason"] == "SOURCE_BAR_CLOSE_INVALID"
+    assert from_gate["slots"]["1m"]["diagnostic_raw_timestamp"] == "2026-12-03T14:59:30+00:00"
+    assert (from_gate["inventory_complete"], from_gate["substantiated_count"]) == (True, 0)
+
+
 @pytest.mark.parametrize(
     ("feed", "sources", "entitled"),
     [

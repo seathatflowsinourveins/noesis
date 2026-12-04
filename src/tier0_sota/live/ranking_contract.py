@@ -1516,8 +1516,10 @@ def _ranking_row_bar_slots(ranking_row: Any) -> dict[str, Mapping[str, Any]]:
 
     A record the row forwards in ``mtf_bar_slots`` is taken as given. A slot the scanner
     decided and stamped in ``mtf_bar_inventory`` is taken as the scanner's accounting of an
-    unpublished bar, carrying its observed time and vote only. A slot the row says nothing
-    about, or one the stamped inventory lists as unaccounted for, stays absent.
+    unpublished bar, carrying its observed time and vote only (a malformed observed time
+    travels as the raw text it was stamped with). A slot the row says nothing about, a
+    stamped record that is itself bare or marked as a placeholder, and a slot the stamped
+    inventory lists as unaccounted for all stay absent.
     """
     if not isinstance(ranking_row, Mapping):
         return {}
@@ -1538,18 +1540,21 @@ def _ranking_row_bar_slots(ranking_row: Any) -> dict[str, Mapping[str, Any]]:
             slots[interval] = record
             continue
         stamp = decided.get(interval)
-        if not isinstance(stamp, Mapping) or interval in unaccounted:
+        if interval in unaccounted or not _slot_is_accounted_for(stamp, interval):
             continue
         if interval == DAILY_TIMEFRAME_SLOT:
             slots[interval] = _unpublished_slot(interval, one_minute_forwarded=one_minute_forwarded)
             continue
-        observed_close = stamp.get("source_bar_close_utc")
-        slots[interval] = _unpublished_slot(
-            interval,
-            observed_close_utc=(
-                observed_close if observed_close is not None else stamp.get("bar_close_utc")
+        observed_close = next(
+            (
+                stamp[key]
+                for key in ("source_bar_close_utc", "bar_close_utc", "diagnostic_raw_timestamp")
+                if stamp.get(key) is not None
             ),
-            observed_vote=stamp.get("source_vote"),
+            None,
+        )
+        slots[interval] = _unpublished_slot(
+            interval, observed_close_utc=observed_close, observed_vote=stamp.get("source_vote")
         )
     return slots
 
