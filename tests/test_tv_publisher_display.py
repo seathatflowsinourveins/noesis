@@ -72,7 +72,8 @@ def test_darkpool_display_predicate(row, expected):
 
 
 def test_display_bytes_and_both_receipts_bind_the_generation():
-    from test_tv_publisher_previews import _fixture
+    from tests.test_tv_publisher_previews import _fixture
+
     from tier0_sota.tv import publisher as p
 
     frame = _fixture()
