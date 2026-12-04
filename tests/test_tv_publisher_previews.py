@@ -140,7 +140,7 @@ def _fixture():
         disarmed=frozenset(),
         darkpool_symbols=("NYSE:FQZZ",),
         previews=previews,
-        entry_sides={},
+        authorized_entries=frozenset(),
     )
 
 
@@ -369,3 +369,68 @@ def test_changed_builder_stage_time_is_a_visible_conflict(tmp_path):
         assert rejected["alerts"] == []
         retry = p._alert_document(db, first, first, stamp)
         assert retry["alerts"] == [original]
+
+
+@pytest.mark.parametrize(
+    ("alert_type", "directional_votes", "own_trigger", "authorised", "expected"),
+    [
+        ("EARLY_EXTREME_VOL_BREAKPOINT", 4, True, True, True),
+        ("EARLY_EXTREME_VOL_BREAKPOINT", 4, False, False, False),
+        ("EARLY_EXTREME_VOL_BREAKPOINT", 4, True, False, False),
+        ("MEGA_TREND_MTF_UNANIMOUS", 5, True, True, True),
+        ("MEGA_TREND_MTF_UNANIMOUS", 4, True, True, False),
+    ],
+)
+def test_event_specific_entry_on_ranked_row(
+    alert_type, directional_votes, own_trigger, authorised, expected
+):
+    fixture = _fixture()
+    row = fixture.rows[0].model_dump(by_alias=True)
+    if directional_votes == 4:
+        row["timeframes"]["15m"].update(vote=0, source_vote=0)
+        row["meta_trend"].update(
+            aligned_intervals_count=4, mega_trend_tier="STRONG_4_OF_5_MEGA_TREND"
+        )
+    row = p.MetaRow.model_validate(row)
+    candidate = dict(
+        symbol="FQZZ",
+        side="BUY",
+        grand_rank=1,
+        exchange="NYSE",
+        last_price=10.0,
+        natr_pct=0.015,
+        volume_breakpoint={"extreme_early_vol_breakpoint": own_trigger},
+    )
+    preview = p.ranked_preview(
+        candidate,
+        row,
+        alert_type=alert_type,
+        disposition="ENTRY",
+        session="PRE_MARKET",
+        venue="IBKR",
+        profile="IBKR_PAPER_4002",
+        macro=0,
+        compute_event_id=lambda **fields: "1" * 64,
+    )
+    qualified = p.CalibrationSide.model_validate(
+        dict(
+            status="QUALIFIED",
+            reason=None,
+            evidence_id="fictional",
+            evidence_sha256="a" * 64,
+            data_cutoff_date="2025-12-15",
+            qualified_count=1,
+            cohort_count=15,
+        )
+    )
+    now = replace(
+        fixture,
+        rows=[row],
+        calibration=fixture.calibration.model_copy(update={"LONG": qualified}),
+        previews=[preview] if preview else [],
+        authorized_entries=frozenset({"1" * 64}) if authorised else frozenset(),
+    )
+    with p.duckdb.connect(":memory:") as db:
+        db.execute(p.LEDGER_SCHEMA)
+        doc = p._alert_document(db, now, now, now.instant.isoformat(timespec="microseconds"))
+    assert bool(doc["alerts"]) == expected

@@ -63,7 +63,7 @@ def test_private_tick_emits_unavailability_and_all_four_receipts(tmp_path):
             disarmed=frozenset(),
             darkpool_symbols=(),
             previews=(),
-            entry_sides={},
+            authorized_entries=frozenset(),
         )
 
     with p.publisher_ledger(out, state) as db:

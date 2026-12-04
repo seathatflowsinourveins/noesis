@@ -195,3 +195,19 @@ def test_entitlement_proof_must_describe_this_acquisition(tmp_path):
     assert not generation.matches_acquisition({**evidence, "universe_scanned": 8})
     assert not generation.matches_acquisition({**evidence, "market_data_budgeter": {"fixture": 1}})
     assert not generation.matches_acquisition({**evidence, "entitled_source_present": 1})
+
+
+def test_publisher_checks_each_installed_schema_byte(tmp_path):
+    from pathlib import Path
+
+    schema_dir = Path(publisher.__file__).parent
+    for filename in publisher.SCHEMA_PINS:
+        (tmp_path / filename).write_bytes((schema_dir / filename).read_bytes())
+    publisher.verify_schema_pins(tmp_path)
+    for filename in publisher.SCHEMA_PINS:
+        copy = tmp_path / filename
+        original = copy.read_bytes()
+        copy.write_bytes(original + b" ")
+        with pytest.raises(ValueError, match="publisher schema digest mismatch"):
+            publisher.verify_schema_pins(tmp_path)
+        copy.write_bytes(original)

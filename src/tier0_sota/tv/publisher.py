@@ -47,6 +47,29 @@ PAIRS = ("AMEX:SOXL", "AMEX:SOXS", "NASDAQ:TQQQ", "NASDAQ:SQQQ", "AMEX:UPRO", "A
 TV_SYMBOL = re.compile(r"[A-Z0-9_]+:[A-Z0-9][A-Z0-9.!_-]*")
 
 
+# Pre-release wire bytes. The reviewed schema and its pin move together.
+SCHEMA_PINS = {
+    "live_meta_trend_manifest.v1.schema.json": (
+        "a59fe0930b0144e7852d4c09cf1cdf60b8c6c422ce9564de8dc3786641837b8c"
+    ),
+    "tv_alert_publication.v1.schema.json": (
+        "98c8658cf88346962305bff54bc7b3fc8652bd2385e9e25f72503c6f0a400f4d"
+    ),
+    "tv_watchlist_sync_payload.v2.schema.json": (
+        "4ad83a82041cd4dc487bdeb83d4246d96023a0edcf982b97e626fd54771bdaba"
+    ),
+    "tv_publication_receipt.v1.schema.json": (
+        "12968b8edb75b99340f7da2ecf2e8a81fce12ac21f80d418041cedf3f64d3628"
+    ),
+}
+
+
+def verify_schema_pins(directory: Path) -> None:
+    for filename, expected in SCHEMA_PINS.items():
+        if _sha((directory / filename).read_bytes()) != expected:
+            raise ValueError("publisher schema digest mismatch")
+
+
 def _unique_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
     result = dict(items)
     if len(result) != len(items):
@@ -1604,7 +1627,7 @@ class Evaluation:
     disarmed: frozenset[str]
     darkpool_symbols: Sequence[str]
     previews: Sequence[Mapping[str, Any]]
-    entry_sides: Mapping[str, Mapping[str, bool]]
+    authorized_entries: frozenset[str]
 
     @property
     def instant(self) -> datetime:
@@ -1733,8 +1756,9 @@ def _alert_document(
         ):
             counts["suppressed_unavailable"] += 1
         elif candidate.event_disposition == "ENTRY" and (
-            evaluation.entry_sides.get(row.symbol, {}).get(side) is not True
-            or meta.entry_sides.get(row.symbol, {}).get(side) is not True
+            candidate.event_id not in evaluation.authorized_entries
+            or candidate.event_id not in meta.authorized_entries
+            or getattr(meta.calibration, side).status != "QUALIFIED"
             or getattr(evaluation.calibration, side).status != "QUALIFIED"
         ):
             counts["suppressed_uncalibrated"] += 1
@@ -1854,6 +1878,7 @@ def publish_generation(
     prepare: Callable[[Generation, Path], tuple[str, Callable[[], Evaluation]]],
 ) -> tuple[str, str, str]:
     """Run the complete publication under one durable-state writer lock."""
+    verify_schema_pins(Path(__file__).parent)
     with publisher_ledger(out, state) as db:
         _reconcile(db, out)
         generation = Generation.read(movers, ranking, calibration, calibration_sha256)
