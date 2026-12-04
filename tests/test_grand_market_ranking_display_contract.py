@@ -18,7 +18,7 @@ against the real scanner, what that display is allowed to conclude from the two 
 * a row, an envelope or an embedded ranking that states a scan time or digest is held to
   the scan on disk where it enters the display, and a row that is refused for its scan time
   keeps showing the time it was given;
-* what a row without one symbol says against a symbol closes every symbol it names;
+* a row without one symbol closes every symbol it names, whatever else it carries;
 * the scanner keeps emitting the envelope that the adapter validates strictly.
 
 The ``_display_*`` functions below are the reference form of that rule. They are executed
@@ -466,10 +466,11 @@ def _merged_movers(
     stamp, or a null next to a real one. Stamps that are null throughout are left to the row's
     own check.
 
-    A row without one ``_mover_symbol`` is not shown under any key, and whatever it claims in
-    favour of a symbol is dropped with it. What it says against one (``_veto_evidence``)
-    cannot be given to either symbol without guessing and is not discarded either: every
-    symbol it names is invalid, and nothing of that row is copied onto them.
+    A row without one ``_mover_symbol`` is not shown under any key and nothing of it is copied
+    onto a symbol. Which symbol it is about cannot be told without guessing, so every symbol
+    it names (``_named_symbols``) is invalid, whatever else the row carries: a price alone is
+    enough. A row that names no symbol closes nothing, and a row with one key and the other
+    key absent is an ordinary row.
     """
     doc: Mapping[str, Any] = movers if movers is not None else {}
     lists = {key: _row_list(doc.get(key)) for key in MOVER_ROW_KEYS}
@@ -481,7 +482,7 @@ def _merged_movers(
             sym = _mover_symbol(row)
             if sym:
                 occurrences.setdefault(sym, []).append(row)
-            elif _veto_evidence(row, gate):
+            else:
                 closed |= _named_symbols(row)
     time_order = ("", OTHER_SCAN_INSTANT, STALE, INVALID)
     merged: dict[str, tuple[dict[str, Any], str]] = {}
@@ -1713,38 +1714,154 @@ def test_a_veto_on_a_row_without_one_symbol_closes_every_symbol_it_names(
         assert [s for s, r in by_sym.items() if r["extreme_mover_eligible"]] == [second]
 
 
-@pytest.mark.parametrize(("identity", "also_named"), REJECTED_IDENTITIES)
-@pytest.mark.parametrize(
-    "claims",
-    [
-        {},
-        {"disarmed": False, "disarm_reasons": []},
-        {"disarm_reasons": ["", "  "], "generated_at_utc": GENERATED_AT},
-    ],
-    ids=["bare", "explicitly_clean", "blank_reasons_and_the_scan_time"],
-)
-def test_a_row_without_one_symbol_and_without_a_veto_changes_nothing(
-    scan: dict[str, Any],
-    identity: dict[str, Any],
-    also_named: tuple[str, ...],
-    claims: dict[str, Any],
+# --------------------------------------------------------------------------------------
+# Round 4: a row without one symbol closes every symbol it names, whatever it carries
+# (Sentinel 417 / e5965: in Round 3 such a row closed them only when it carried a veto)
+# --------------------------------------------------------------------------------------
+
+
+def _three_positives(scan: dict[str, Any]) -> tuple[dict[str, Any], str, str, str]:
+    """``_two_positives`` plus a third clean positive (rank 10); the rank-1 control is dropped.
+
+    Each of the three is ``ELIGIBLE / True`` on its own. A row that names one or two of them
+    shows on those whether it closes them, and on the rest that it closes nothing else.
+    """
+    movers, first, second, _rank_one = _two_positives(scan)
+    third = scan["ranking"]["top_candidates"][9]["symbol"]
+    movers["entries"].append(
+        {"symbol": third, "extreme_mover_eligible": True, SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST}
+    )
+    return movers, first, second, third
+
+
+# A ``symbol`` / ``id`` pair that is not one symbol. ``A`` and ``B`` stand for the first and
+# the second positive; the last item is every usable symbol the pair names.
+MALFORMED_PAIRS = [
+    pytest.param({"symbol": "A", "id": "B"}, ("A", "B"), id="contradictory"),
+    pytest.param({"symbol": " b ", "id": "\ta"}, ("A", "B"), id="contradictory_padded"),
+    pytest.param({"symbol": "A", "id": ""}, ("A",), id="blank_id"),
+    pytest.param({"symbol": "A", "id": "   "}, ("A",), id="whitespace_id"),
+    pytest.param({"symbol": "A", "id": 123}, ("A",), id="numeric_id"),
+    pytest.param({"symbol": "A", "id": None}, ("A",), id="null_id"),
+    pytest.param({"symbol": None, "id": "B"}, ("B",), id="null_symbol"),
+    pytest.param({"symbol": "", "id": "B"}, ("B",), id="blank_symbol"),
+    pytest.param({"symbol": 7, "id": " b "}, ("B",), id="numeric_symbol"),
+]
+# What such a row carries besides its keys: nothing that speaks against a symbol.
+HARMLESS_CLAIMS = [
+    pytest.param({"last_price": 999.0}, id="price_only"),
+    pytest.param(
+        {
+            "last_price": 999.0,
+            "extreme_mover_eligible": True,
+            SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST,
+            "disarmed": False,
+            "disarm_reasons": [],
+        },
+        id="explicitly_clean",
+    ),
+    pytest.param(
+        {"last_price": 999.0, "disarm_reasons": ["", "  "], "generated_at_utc": GENERATED_AT},
+        id="blank_reasons_and_the_scan_time",
+    ),
+]
+
+
+def _spelled(pair: dict[str, Any], first: str, second: str) -> dict[str, Any]:
+    """``pair`` with ``A`` and ``B`` replaced by the two symbols, keeping case and padding."""
+
+    def spell(value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        for stand_in, sym in (("A", first), ("B", second)):
+            value = value.replace(stand_in, sym).replace(stand_in.lower(), sym.lower())
+        return value
+
+    return {key: spell(value) for key, value in pair.items()}
+
+
+@pytest.mark.parametrize("claims", HARMLESS_CLAIMS)
+@pytest.mark.parametrize(("pair", "names"), MALFORMED_PAIRS)
+def test_a_row_without_one_symbol_closes_every_symbol_it_names_without_a_veto(
+    scan: dict[str, Any], pair: dict[str, Any], names: tuple[str, ...], claims: dict[str, Any]
 ) -> None:
-    """Negative control: what such a row claims in favour of a symbol is just dropped."""
-    movers, positive, _second, _rank_one = _two_positives(scan)
+    """The control Round 3 had the other way round: there such a row changed nothing."""
+    movers, first, second, third = _three_positives(scan)
     clean = _by_symbol(scan, movers)
-    rejected = {
-        "symbol": positive,
-        "extreme_mover_eligible": True,
-        SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST,
-        **identity,
-        **claims,
-    }
+    assert len(clean) == 40
+    for sym in (first, second, third):
+        assert _label(clean[sym]) == ("ELIGIBLE", True)
+    named = {{"A": first, "B": second}[name] for name in names}
+    rejected = {**_spelled(pair, first, second), **claims}
     assert _mover_symbol(rejected) == ""
+    assert _named_symbols(rejected) == named
+    # The row says nothing against any symbol: its keys alone close what they name.
     assert _veto_evidence(rejected, _display_gate(scan["ranking"], movers, NOW)) == {}
+    still_open = [sym for sym in (first, second, third) if sym not in named]
+    # Before and after the valid rows of every list.
     for key in MOVER_ROW_KEYS:
-        listed = copy.deepcopy(movers)
-        listed[key].insert(0, rejected)
-        assert _by_symbol(scan, listed) == clean, (key, also_named)
+        for at_start in (True, False):
+            listed = copy.deepcopy(movers)
+            listed[key].insert(0 if at_start else len(listed[key]), rejected)
+            by_sym = _by_symbol(scan, listed)
+            # No row under a guessed or new key, and every named symbol is closed.
+            assert list(by_sym) == list(clean), (key, at_start)
+            for sym in named:
+                assert _label(by_sym[sym]) == (INVALID, False), (key, at_start, sym)
+                # Nothing of the rejected row is copied onto the symbols it names.
+                for field in (
+                    "grand_rank",
+                    "disarm_reasons",
+                    "scan_generated_at_utc",
+                    "scan_code_digest",
+                ):
+                    assert by_sym[sym][field] == clean[sym][field], (key, at_start, sym, field)
+            for sym in by_sym.keys() - named:
+                assert by_sym[sym] == clean[sym], (key, at_start, sym)
+            assert [s for s, r in by_sym.items() if r["extreme_mover_eligible"]] == still_open
+
+
+@pytest.mark.parametrize(
+    "pair",
+    [
+        # One key, the other one absent; and a pair that names one symbol.
+        pytest.param({"symbol": "A"}, id="symbol_only"),
+        pytest.param({"id": "A"}, id="id_only"),
+        pytest.param({"symbol": " A ", "id": " a "}, id="padded_matching_pair"),
+        pytest.param({"symbol": "a", "id": "A"}, id="matching_pair"),
+        # No usable symbol at all.
+        pytest.param({}, id="no_keys"),
+        pytest.param({"symbol": ""}, id="blank_symbol_alone"),
+        pytest.param({"symbol": None, "id": None}, id="null_pair"),
+        pytest.param({"symbol": 7, "id": "  "}, id="numeric_and_whitespace"),
+        pytest.param({"id": ["B"]}, id="list_id"),
+    ],
+)
+def test_an_ordinary_row_or_one_that_names_no_symbol_closes_nothing(
+    scan: dict[str, Any], pair: dict[str, Any]
+) -> None:
+    """Controls: a missing partner is supported, and only a named symbol is closed."""
+    movers, first, second, third = _three_positives(scan)
+    clean = _by_symbol(scan, movers)
+    row = {**_spelled(pair, first, second), "last_price": 999.0}
+    ordinary = _mover_symbol(row) == first
+    if not ordinary:
+        assert _mover_symbol(row) == ""
+        assert _named_symbols(row) == set()
+    for key in MOVER_ROW_KEYS:
+        for at_start in (True, False):
+            listed = copy.deepcopy(movers)
+            listed[key].insert(0 if at_start else len(listed[key]), row)
+            gate = _display_gate(scan["ranking"], listed, NOW)
+            assert all(veto == "" for _row, veto in _merged_movers(listed, gate).values())
+            # An ordinary row is one more occurrence of its symbol, and changes no label.
+            assert _by_symbol(scan, listed) == clean, (key, at_start)
+    assert [s for s, r in clean.items() if r["extreme_mover_eligible"]] == [first, second, third]
+
+
+# --------------------------------------------------------------------------------------
+# Round 3, continued: a movers document that arrives on another path
+# --------------------------------------------------------------------------------------
 
 
 def _received_conflicts() -> list[Any]:
