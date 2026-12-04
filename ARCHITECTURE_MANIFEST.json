@@ -442,7 +442,7 @@
     },
     "fitness_bound_accepted_ratio": "40/40",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "829a33ed12be927059056bb858d88d34d28f167473a354f55a767fb345168e5f"
+    "corpus_sha256": "da7619bfec2bd599836166b970ee42a49875de3a707210754b87c24a68fbd1ba"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1392,6 +1392,7 @@
     "tests/test_formal_and_evals.py",
     "tests/test_github_landing_governance.py",
     "tests/test_grand_market_ranking.py",
+    "tests/test_grand_market_ranking_display_contract.py",
     "tests/test_grand_reset_kit.py",
     "tests/test_h111_pit_panel.py",
     "tests/test_h112_study.py",
