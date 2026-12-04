@@ -5815,10 +5815,9 @@ def _znorm_left_matrix_profile(
 
     Entry ``i`` is the smallest z-normalised Euclidean distance between subsequence ``i`` and
     every earlier subsequence ``j < i - excl`` with ``excl = ceil(window / 4)``, and ``inf``
-    where no such neighbour exists (``i <= excl``). It reproduces what
+    where no such neighbour exists (``i <= excl``). It follows the conventions of what
     ``stumpy.stumpi(series[:warm], m=window, egress=False)`` followed by one ``update`` per
-    later point reports in ``left_P_`` (stumpy 1.14.1, numba 0.68.1, scipy 1.18.1), with the
-    same conventions:
+    later point reports in ``left_P_`` (stumpy 1.14.1, numba 0.68.1, scipy 1.18.1):
 
     * a window is constant only when its max equals its min exactly
       (``stumpy.core._rolling_isconstant``); two constant windows are at distance ``0`` and a
@@ -5828,9 +5827,13 @@ def _znorm_left_matrix_profile(
       exactly constant sit at about ``sqrt(2 * window)`` from each other;
     * a window containing ``NaN`` or ``Inf`` is at infinite distance from every window.
 
-    The value is the exact distance; stumpy's own value carries float cancellation noise of
-    up to about ``3e-5`` on smooth or periodic series, so the two can differ by that much.
-    Distances below ``1e-12`` are reported as ``0`` so identical shapes tie exactly.
+    The value is the exact distance, and stumpy's own value carries float cancellation
+    noise, so the two are not equal in general. On the 2,400-series battery this was measured
+    against (eight series shapes, lengths 24 to 239) they differed by at most ``3.2e-5``
+    outside near-constant windows and by up to ``0.93`` where the denominator floor applies.
+    No equivalence is claimed beyond that battery; ``_left_profile_discord_flag`` hands the
+    series where the difference could decide the flag back to stumpy itself. Distances below
+    ``1e-12`` are reported as ``0`` so identical shapes tie exactly.
 
     This replaces ``stumpy.stumpi`` on the per-symbol ranking path because its first call in
     a process compiles for about 30 s under Numba, and the live scanner is a fresh process on
@@ -5906,6 +5909,86 @@ def _znorm_left_matrix_profile(
     return out
 
 
+# A tail distance this close to the warm-up threshold, or any non-constant window this flat,
+# marks a series on which the fast flag is not shown to equal stumpy's.
+_LEFT_MP_NEAR_TIE_ATOL: float = 1e-3
+_LEFT_MP_NEAR_CONSTANT_SD: float = 1e-7
+
+
+def _left_mp_equivalence_unproved(
+    rets: np.ndarray, win_m: int, tail_vals: Sequence[float], mp_thr: float
+) -> bool:
+    """Whether the fast discord flag is not shown to equal stumpy's on this series.
+
+    Decided from fast-path quantities only. Two zones are handed back to stumpy:
+
+    * a near tie, where one of the tail distances is within ``1e-3`` of the warm-up
+      threshold: stumpy's float cancellation noise can then decide its strict ``>``;
+    * a near-constant window, one that is not exactly constant yet has a standard deviation
+      of at most ``1e-7``: stumpy's ``1e-14`` denominator floor can apply there, and its
+      warm-up pass then ranks neighbours by that noise.
+
+    One tie needs no hand-back. A tail window that is exactly constant and sits at distance
+    ``0`` has an earlier constant window; stumpy sets that squared distance to ``0`` by rule
+    rather than by arithmetic, and ``0`` is never above a threshold of distances.
+    """
+    subs = np.lib.stride_tricks.sliding_window_view(rets, win_m)
+    peak = subs.max(axis=1)
+    trough = subs.min(axis=1)
+    tail_constant = (peak == trough)[-len(tail_vals) :] if tail_vals else np.zeros(0, dtype=bool)
+    for value, constant in zip(tail_vals, tail_constant, strict=True):
+        if constant and value == 0.0:
+            continue
+        if math.isfinite(value) and abs(value - mp_thr) <= _LEFT_MP_NEAR_TIE_ATOL:
+            return True
+    return bool(np.any((peak > trough) & (subs.std(axis=1) <= _LEFT_MP_NEAR_CONSTANT_SD)))
+
+
+def _stumpy_streaming_discord_flag(rets: np.ndarray, warmup_n: int, win_m: int) -> bool:
+    """The discord flag from ``stumpy.stumpi`` itself: warm up, then stream the later points.
+
+    The first call in a process compiles stumpy under Numba (tens of seconds).
+    """
+    import stumpy
+
+    n = int(rets.size)
+    mp_s = stumpy.stumpi(rets[:warmup_n], m=win_m, egress=False)
+    mp_vals = mp_s.left_P_[np.isfinite(mp_s.left_P_)]
+    mp_thr = float(np.quantile(mp_vals, 0.75)) if mp_vals.size else float("inf")
+    hit = False
+    for idx in range(warmup_n, n):
+        mp_s.update(float(rets[idx]))
+        last_p = float(mp_s.left_P_[-1])
+        if idx >= n - 3 and math.isfinite(last_p) and last_p > mp_thr:
+            hit = True
+    return hit
+
+
+def _left_profile_discord_flag(rets: np.ndarray, warmup_n: int, win_m: int) -> bool:
+    """Whether one of the last three points is a left-matrix-profile discord.
+
+    The flag is ``last_p > threshold`` (strict) for the left-profile value after any of the
+    last three points, with the threshold at the 75th percentile of the warm-up profile. It is
+    read from ``_znorm_left_matrix_profile`` without importing stumpy, except on a series
+    ``_left_mp_equivalence_unproved`` marks: there ``stumpy.stumpi`` classifies, as before.
+
+    On the 2,400-series battery this was measured against, the result equals the
+    ``stumpy.stumpi`` flag on every series. That is a statement about that battery, not a
+    proof for every input.
+    """
+    # The left profile is causal, so the warm-up prefix of the whole-series profile is the
+    # warm-up profile, and entry idx - win_m + 1 is the value after point idx.
+    n = int(rets.size)
+    left_p = _znorm_left_matrix_profile(rets, win_m)
+    warm_p = left_p[: warmup_n - win_m + 1]
+    mp_vals = warm_p[np.isfinite(warm_p)]
+    mp_thr = float(np.quantile(mp_vals, 0.75)) if mp_vals.size else float("inf")
+    tail_vals = [float(left_p[idx - win_m + 1]) for idx in range(max(warmup_n, n - 3), n)]
+    if _left_mp_equivalence_unproved(rets, win_m, tail_vals, mp_thr):
+        return _stumpy_streaming_discord_flag(rets, warmup_n, win_m)
+    return any(math.isfinite(v) and v > mp_thr for v in tail_vals)
+
+
 def _compute_upstream_reversal_indicators(
     feat: pl.DataFrame,
     *,
@@ -5913,8 +5996,9 @@ def _compute_upstream_reversal_indicators(
 ) -> dict[str, Any]:
     """Compute causal ml4t-engineer RSI/ROC/NATR plus river ADWIN, matrix-profile & skchange breaks.
 
-    ``stumpy_anomaly`` keeps its name; it is the left-matrix-profile discord flag computed by
-    ``_znorm_left_matrix_profile``, which needs no Numba compilation.
+    ``stumpy_anomaly`` keeps its name; it is the left-matrix-profile discord flag of
+    ``_left_profile_discord_flag``, which needs no Numba compilation unless the series falls
+    in a zone where the fast flag is not shown to equal stumpy's.
     """
     from ml4t.engineer import compute_features
     from river.drift import ADWIN
@@ -5972,16 +6056,7 @@ def _compute_upstream_reversal_indicators(
         warmup_n = min(max(12, n // 2), n - 4)
         win_m = max(4, min(8, warmup_n // 3))
         if warmup_n > win_m + 2:
-            # The left profile is causal, so the warm-up prefix of the whole-series profile is
-            # the warm-up profile, and entry idx - win_m + 1 is the value after point idx.
-            left_p = _znorm_left_matrix_profile(rets, win_m)
-            warm_p = left_p[: warmup_n - win_m + 1]
-            mp_vals = warm_p[np.isfinite(warm_p)]
-            mp_thr = float(np.quantile(mp_vals, 0.75)) if mp_vals.size else float("inf")
-            for idx in range(max(warmup_n, n - 3), n):
-                last_p = float(left_p[idx - win_m + 1])
-                if math.isfinite(last_p) and last_p > mp_thr:
-                    stumpy_anomaly = True
+            stumpy_anomaly = _left_profile_discord_flag(rets, warmup_n, win_m)
 
     skchange_break = False
     if n >= 15 and float(np.std(rets)) > 1e-12:

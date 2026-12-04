@@ -7,8 +7,9 @@ calibration artifact. Three things are held here:
   identity and eligibility fail-closed, with the exact names the publisher and reader pin;
 * the scanner stamps real clock evidence only for an instant it read from the host clock
   itself, and nothing it already wrote changes;
-* the ranking path no longer compiles stumpy under Numba, builds each symbol's MTF features
-  once and looks ranks up once, with the same output.
+* on ordinary market series the ranking path no longer compiles stumpy under Numba; a series
+  on which the fast flag is not shown to equal stumpy's is still classified by stumpy. Each
+  symbol's MTF features are built once and ranks are looked up once, with the same output.
 """
 
 from __future__ import annotations
@@ -3544,6 +3545,12 @@ def test_left_profile_matches_the_stumpy_oracle_on_market_like_series(
             if all(abs(m) > margin_floor[kind] for m in margins if math.isfinite(m)):
                 assert flag is oracle_flag, (kind, n, margins)
                 decided[kind] += 1
+            # The shipped flag, which hands a near tie or a near-constant window back to
+            # stumpy, equals stumpy's on every series of this battery.
+            assert disc._left_profile_discord_flag(series, warmup_n, win_m) is oracle_flag, (
+                kind,
+                n,
+            )
     assert compared == 40
     # Every random and spiked series is decided, with a margin of about half a unit.
     assert decided["random"] == decided["spike"] == 8
@@ -3612,7 +3619,7 @@ def test_left_profile_conventions_match_the_oracle(
         np.testing.assert_allclose(ours[both], oracle[both], rtol=0.0, atol=1e-9)
 
 
-def test_the_discord_flag_keeps_the_strict_comparison() -> None:
+def test_the_discord_flag_keeps_the_strict_comparison(monkeypatch: pytest.MonkeyPatch) -> None:
     def _flag(closes: np.ndarray) -> tuple[bool, float, list[float]]:
         series = _returns(closes)
         left_p = disc._znorm_left_matrix_profile(series, _discord_window(series.size)[1])
@@ -3629,15 +3636,28 @@ def test_the_discord_flag_keeps_the_strict_comparison() -> None:
     shocked[-2] *= 1.08
     flag, threshold, margins = _flag(shocked)
     assert flag is True and threshold == 0.0 and max(margins) > 0.5
-    # The evaluator reports the same flag through the scanner's entry point.
-    for closes, expected in ((periodic, False), (shocked, True)):
-        frame = pl.DataFrame(
-            {"c": closes, "o": closes, "h": closes, "l": closes, "v": np.full(64, 1e4)}
-        ).with_columns(pl.int_range(pl.len(), dtype=pl.Int64).alias("t_close_ns") * 60_000_000_000)
-        assert (
-            disc._compute_upstream_reversal_indicators(frame, natr_fallback=0.01)["stumpy_anomaly"]
-            is expected
-        )
+    # Through the scanner's entry point neither path is decided by the fast flag: both have a
+    # tail window that ties with the threshold, so both are handed to stumpy and its answer
+    # is returned as it is.
+    handed: list[int] = []
+    for closes in (periodic, shocked):
+        for answer in (True, False):
+
+            def _stumpy(
+                rets: np.ndarray, _warmup_n: int, _win_m: int, answer: bool = answer
+            ) -> bool:
+                handed.append(int(rets.size))
+                return answer
+
+            monkeypatch.setattr(disc, "_stumpy_streaming_discord_flag", _stumpy)
+            frame = pl.DataFrame(
+                {"c": closes, "o": closes, "h": closes, "l": closes, "v": np.full(64, 1e4)}
+            ).with_columns(
+                pl.int_range(pl.len(), dtype=pl.Int64).alias("t_close_ns") * 60_000_000_000
+            )
+            indicators = disc._compute_upstream_reversal_indicators(frame, natr_fallback=0.01)
+            assert indicators["stumpy_anomaly"] is answer
+    assert handed == [64, 64, 64, 64]
     # Exactly at the threshold is not above it: only a strict excess flags.
     profile = np.array(
         [np.inf, np.inf, np.inf, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0] + [1.0] * 12
@@ -3646,6 +3666,172 @@ def test_the_discord_flag_keeps_the_strict_comparison() -> None:
     above = profile.copy()
     above[-1] = np.nextafter(1.0, 2.0)
     assert _flag_from_profile(above, 27)[0] is True
+
+
+# A price that rises exactly three cents a minute for 24 minutes: one of the 102 series of the
+# 2,400-series battery whose pure-SciPy flag at commit 25f8c0af differed from stumpy's.
+FIXTURE_CLOSES = np.round(10.0 + 0.03 * np.arange(24), 2)
+
+
+def _tail_and_threshold(series: np.ndarray) -> tuple[list[float], float, int, int]:
+    """The fast path's tail distances and warm-up threshold: (tail, threshold, warm-up, window)."""
+    n = int(series.size)
+    warmup_n, win_m = _discord_window(n)
+    left_p = disc._znorm_left_matrix_profile(series, win_m)
+    warm = left_p[: warmup_n - win_m + 1]
+    finite = warm[np.isfinite(warm)]
+    threshold = float(np.quantile(finite, 0.75)) if finite.size else float("inf")
+    tail = [float(left_p[idx - win_m + 1]) for idx in range(max(warmup_n, n - 3), n)]
+    return tail, threshold, warmup_n, win_m
+
+
+@pytest.fixture
+def no_stumpy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail loudly if a test that feeds ordinary market bars is handed to stumpy."""
+
+    def _refuse(*_args: Any, **_kwargs: Any) -> bool:
+        raise AssertionError("an ordinary market series was handed to stumpy")
+
+    monkeypatch.setattr(disc, "_stumpy_streaming_discord_flag", _refuse)
+
+
+def test_the_guard_marks_near_ties_and_near_constant_windows() -> None:
+    assert (disc._LEFT_MP_NEAR_TIE_ATOL, disc._LEFT_MP_NEAR_CONSTANT_SD) == (1e-3, 1e-7)
+    unproved = disc._left_mp_equivalence_unproved
+    window = 8
+    root = math.sqrt(window)
+    ordinary = np.random.default_rng(5).normal(0, 0.002, 60)
+    # Clear margins on ordinary returns are decided on the fast path.
+    assert unproved(ordinary, window, [2.0, 2.5, 3.0], 1.0) is False
+    assert unproved(ordinary, window, [0.2, 0.5, 3.0], 1.0) is False
+    # A tail distance within 1e-3 of the threshold, on either side of it, is not.
+    for near in (1.0, 1.0 + 9e-4, 1.0 - 9e-4, 1.0 + 1e-9):
+        assert unproved(ordinary, window, [2.0, near, 3.0], 1.0) is True, near
+    for clear in (1.0 + 2e-3, 1.0 - 2e-3):
+        assert unproved(ordinary, window, [2.0, clear, 3.0], 1.0) is False, clear
+    # Identical non-constant shapes tie at zero: stumpy's value there is float noise.
+    assert unproved(ordinary, window, [0.0, 0.0, 0.0], 0.0) is True
+    # No finite neighbour, or no finite threshold, is no tie.
+    assert unproved(ordinary, window, [math.inf, math.inf, math.inf], 1.0) is False
+    assert unproved(ordinary, window, [2.0, 2.5, 3.0], math.inf) is False
+
+    # A tail window that is exactly constant and at distance 0 needs no hand-back: stumpy
+    # sets that distance to 0 by rule, and 0 is never above a threshold of distances.
+    quiet = ordinary.copy()
+    quiet[-12:] = 0.0
+    assert unproved(quiet, window, [0.0, 0.0, 0.0], 0.0) is False
+    assert unproved(quiet, window, [0.0, 0.0, 0.0], 5e-4) is False
+    # The same constant tail at sqrt(m), and a non-constant tail window at 0, are handed back.
+    assert unproved(quiet, window, [root, root, root], root) is True
+    partly = ordinary.copy()
+    partly[-9:] = 0.0  # the last two windows are constant, the one before them is not
+    assert unproved(partly, window, [0.0, 0.0, 0.0], 0.0) is True
+    assert unproved(partly, window, [2.0, 0.0, 0.0], 0.0) is False
+
+    # A window that is not exactly constant yet flatter than 1e-7, anywhere in the series.
+    drifting = ordinary.copy()
+    drifting[10:18] = 1e-3 + 1e-9 * np.arange(8)
+    assert unproved(drifting, window, [2.0, 2.5, 3.0], 1.0) is True
+    # An exactly constant window is not near-constant.
+    stalled = ordinary.copy()
+    stalled[10:18] = 1e-3
+    assert unproved(stalled, window, [2.0, 2.5, 3.0], 1.0) is False
+
+
+def test_an_ordinary_series_never_reaches_stumpy_and_a_marked_one_takes_its_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[int, int, int]] = []
+    answers: list[bool] = []
+
+    def _stumpy(rets: np.ndarray, warmup_n: int, win_m: int) -> bool:
+        calls.append((int(rets.size), warmup_n, win_m))
+        return answers.pop(0)
+
+    monkeypatch.setattr(disc, "_stumpy_streaming_discord_flag", _stumpy)
+    rng = np.random.default_rng(20261204)
+    for kind in ("random", "spike"):
+        for n in (40, 97, 180, 239):
+            series = _series(kind, n, rng)
+            tail, threshold, warmup_n, win_m = _tail_and_threshold(series)
+            assert disc._left_mp_equivalence_unproved(series, win_m, tail, threshold) is False
+            assert min(abs(v - threshold) for v in tail) > 1e-2, (kind, n)
+            flag = disc._left_profile_discord_flag(series, warmup_n, win_m)
+            assert flag is any(v > threshold for v in tail)
+    assert calls == []
+    # A marked series is classified by stumpy, whatever stumpy says.
+    rets = _returns(FIXTURE_CLOSES)
+    answers.extend([True, False])
+    assert disc._left_profile_discord_flag(rets, 12, 4) is True
+    assert disc._left_profile_discord_flag(rets, 12, 4) is False
+    assert calls == [(24, 12, 4), (24, 12, 4)]
+
+
+def test_a_preserved_near_tie_series_takes_the_flag_of_stumpy(
+    stumpy_oracle: Callable[[np.ndarray, int, int], np.ndarray],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The preserved fixture: the shipped flag on it is stumpy's, not the fast path's.
+
+    Recorded on the host that ran the 2,400-series battery (AMD Zen 3, stumpy 1.14.1, numba
+    0.68.1): the pure-SciPy flag of commit 25f8c0af is False (every tail value about 2.5e-6
+    to 2.9e-6 under the threshold), the ``stumpy.stumpi(..., egress=False)`` flag is True
+    (largest tail margin +1.55e-6). stumpy's side is float cancellation noise and can come
+    out the other way on another CPU. What holds on every host is asserted here: the fast
+    path marks the series, and the shipped flag is stumpy's.
+    """
+    rets = _returns(FIXTURE_CLOSES)
+    tail, threshold, warmup_n, win_m = _tail_and_threshold(rets)
+    assert (int(rets.size), warmup_n, win_m) == (24, 12, 4)
+    # The pure-SciPy classification of 25f8c0af: just under the threshold, so False.
+    assert any(v > threshold for v in tail) is False
+    assert all(-1e-5 < v - threshold < 0.0 for v in tail)
+    # The fast path knows it cannot settle this one: a near tie, with no near-constant window.
+    assert disc._left_mp_equivalence_unproved(rets, win_m, tail, threshold) is True
+    spread = np.lib.stride_tricks.sliding_window_view(rets, win_m).std(axis=1)
+    assert float(spread.min()) > disc._LEFT_MP_NEAR_CONSTANT_SD
+    # stumpy's own margins are at noise level, and the shipped flag is stumpy's flag.
+    oracle_flag, _, oracle_margins = _flag_from_profile(stumpy_oracle(rets, win_m, warmup_n), 24)
+    assert max(abs(margin) for margin in oracle_margins) < 1e-4
+    assert disc._left_profile_discord_flag(rets, warmup_n, win_m) is oracle_flag
+
+    # The same series through the reversal evaluator the ranking calls.
+    frame = pl.DataFrame(
+        [
+            {
+                "symbol": "FIX",
+                "t_ns": int((PREWALL_START + timedelta(minutes=i)).timestamp() * 1_000_000_000),
+                "o": float(close),
+                "h": float(close),
+                "l": float(close),
+                "c": float(close),
+                "v": 10_000.0,
+            }
+            for i, close in enumerate(FIXTURE_CLOSES)
+        ]
+    )
+    shipped = disc.evaluate_causal_decisive_reversal_state(frame, symbol="FIX")
+    assert shipped["stumpy_anomaly"] is oracle_flag
+    # Why the flag matters: it alone moves the proximity score by three points and decides
+    # whether a structural break is reported for this series.
+    states: dict[bool, dict[str, Any]] = {}
+    for forced in (False, True):
+        monkeypatch.setattr(
+            disc, "_stumpy_streaming_discord_flag", lambda *_a, forced=forced: forced
+        )
+        states[forced] = disc.evaluate_causal_decisive_reversal_state(frame, symbol="FIX")
+        assert states[forced]["stumpy_anomaly"] is forced
+    assert (states[False]["structural_break_any"], states[True]["structural_break_any"]) == (
+        False,
+        True,
+    )
+    assert (
+        states[False]["reversal_proximity_score"],
+        states[True]["reversal_proximity_score"],
+    ) == (34.0, 37.0)
+    differing = {key for key in states[True] if states[True][key] != states[False][key]}
+    assert {"stumpy_anomaly", "structural_break_any", "reversal_proximity_score"} <= differing
+    assert shipped == states[oracle_flag]
 
 
 def test_chunked_left_profile_is_the_dense_one_and_the_oracle(
@@ -3723,11 +3909,14 @@ def test_a_fresh_process_never_imports_stumpy_for_the_reversal_state(tmp_path: P
     code = (
         _CHILD_PRELUDE
         + """
+import random
 start = datetime(2026, 10, 1, 14, 0, tzinfo=UTC)
+noise = random.Random(7)
 rows = [
     {"symbol": "ZZZ", "t_ns": int((start + timedelta(minutes=i)).timestamp() * 1e9),
      "o": 50 + i * 0.05, "h": 50.2 + i * 0.05, "l": 49.9 + i * 0.05,
-     "c": 50.1 + i * 0.05 + (0.4 if i % 7 == 0 else 0.0), "v": 10000.0 + 50 * i}
+     "c": round(50.1 + i * 0.05 + (0.4 if i % 7 == 0 else 0.0) + noise.gauss(0.0, 0.03), 2),
+     "v": 10000.0 + 50 * i}
     for i in range(60)
 ]
 numba_loaded_before = "numba" in sys.modules
@@ -3776,11 +3965,13 @@ from tier0_sota.live import scanner
 now = datetime(2026, 12, 3, 17, 30, tzinfo=UTC)
 n_snap, n_bar_syms, n_bars = 1200, 12, 180
 
+import random
+
 def bars(i):
-    px, out = 8.0 + i * 6.5, []
+    px, out, noise = 8.0 + i * 6.5, [], random.Random(400 + i)
     for k in range(n_bars):
         shock = (0.006 if k > n_bars - 6 else 0.0) * (i % 3 == 0)
-        close = px * (1.0 + (0.0009 if i % 2 else -0.0007) + shock)
+        close = px * (1.0 + (0.0009 if i % 2 else -0.0007) + shock + noise.gauss(0.0, 0.0012))
         out.append(SimpleNamespace(timestamp=now - timedelta(minutes=n_bars - k), open=round(px, 4),
             high=round(max(px, close) * 1.0006, 4), low=round(min(px, close) * 0.9994, 4),
             close=round(close, 4), volume=20000.0 * (4.0 if k > n_bars - 4 else 1.0)))
@@ -3832,6 +4023,8 @@ print(json.dumps({
 def _bar_frame(
     symbol: str, *, start: datetime, count: int = 60, drift: float = 0.05
 ) -> pl.DataFrame:
+    # Ordinary market bars: a drift, a bump every seventh bar and seeded price noise.
+    noise = np.random.default_rng(400).normal(0.0, 0.03, count)
     rows = [
         {
             "symbol": symbol,
@@ -3839,7 +4032,7 @@ def _bar_frame(
             "o": 50.0 + i * drift,
             "h": 50.2 + i * drift + (0.6 if i == count - 2 else 0.0),
             "l": 49.9 + i * drift,
-            "c": 50.1 + i * drift + (0.4 if i % 7 == 0 else 0.0),
+            "c": round(50.1 + i * drift + (0.4 if i % 7 == 0 else 0.0) + float(noise[i]), 2),
             "v": 10_000.0 + 50.0 * i * (5.0 if i >= count - 3 else 1.0),
         }
         for i in range(count)
@@ -3851,6 +4044,7 @@ PREWALL_START = datetime(2026, 10, 1, 14, 0, tzinfo=UTC)
 POSTWALL_START = datetime(2026, 12, 3, 15, 0, tzinfo=UTC)
 
 
+@pytest.mark.usefixtures("no_stumpy")
 @pytest.mark.parametrize(
     ("start", "kwargs"),
     [
@@ -3891,6 +4085,7 @@ def test_precomputed_features_give_exactly_the_results_of_the_bars(
         assert "stumpy_anomaly" in reversal and "intervals_available_count" in reversal
 
 
+@pytest.mark.usefixtures("no_stumpy")
 def test_precomputed_features_are_held_to_the_symbol_and_the_pre_wall_boundary() -> None:
     prewall = _bar_frame("ZZZ", start=PREWALL_START)
     feat = disc.build_causal_mtf_playback_features(prewall, symbol="ZZZ")
@@ -3924,10 +4119,11 @@ def test_precomputed_features_are_held_to_the_symbol_and_the_pre_wall_boundary()
 def _bar_objects(symbol_idx: int, now: datetime, count: int = 60) -> list[SimpleNamespace]:
     px = 20.0 + symbol_idx * 7.0
     out: list[SimpleNamespace] = []
+    noise = np.random.default_rng(400 + symbol_idx).normal(0.0, 0.0015, count)
     for k in range(count):
         drift = (0.0011, -0.0009, 0.0004, -0.0013, 0.0)[symbol_idx % 5]
         shock = 0.012 * (1 if symbol_idx % 2 else -1) if k >= count - 3 else 0.0
-        close = px * (1.0 + drift + shock)
+        close = px * (1.0 + drift + shock + float(noise[k]))
         out.append(
             SimpleNamespace(
                 timestamp=now - timedelta(minutes=count - k),
@@ -3960,6 +4156,7 @@ def _bar_ranking(
     return candidates, bars_map, kwargs
 
 
+@pytest.mark.usefixtures("no_stumpy")
 def test_shared_features_and_one_rank_lookup_leave_the_ranking_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4011,6 +4208,7 @@ def test_shared_features_and_one_rank_lookup_leave_the_ranking_unchanged(
         assert minute["reason"] == "SOURCE_BAR_FINALITY_NOT_ATTESTED"
 
 
+@pytest.mark.usefixtures("no_stumpy")
 def test_bars_that_cannot_be_used_fall_back_exactly_as_before(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
