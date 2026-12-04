@@ -1182,7 +1182,12 @@ class SourceFreshness(_ClockInstants):
                 raise ValueError("freshness interval contradicts verdict")
         elif self.verdict in ("AVAILABLE", "UNAVAILABLE_STALE"):
             raise ValueError("missing decisive freshness interval")
-        if self.offset_mode in ("signed_offset_interval", "corrected_midpoint_radius") and (
+        if self.offset_mode in ("signed_offset_interval", "corrected_midpoint_radius"):
+            self._validate_signed_evidence()
+        return self
+
+    def _validate_signed_evidence(self) -> None:
+        if (
             self.same_timebase
             or not re.fullmatch(r"[a-f0-9]{64}", self.bound_record_sha256 or "")
             or self.bound_evidence_kind
@@ -1205,7 +1210,21 @@ class SourceFreshness(_ClockInstants):
             )
         ):
             raise ValueError("signed interval lacks measured evidence")
-        return self
+        epoch = datetime(1970, 1, 1, tzinfo=UTC)
+        produced = _utc_instant(self.produced_wall_utc)
+        observed = _utc_instant(self.observed_wall_utc)
+        unit = timedelta(microseconds=1)
+        if (self.produced_local_us, self.observed_local_us, self.raw_age_us) != (
+            (produced - epoch) // unit,
+            (observed - epoch) // unit,
+            (observed - produced) // unit,
+        ):
+            raise ValueError("signed raw clock readings disagree with retained stamps")
+        if not (
+            _utc_instant(self.bound_valid_from_utc) <= min(produced, observed)
+            and max(produced, observed) <= _utc_instant(self.bound_valid_until_utc)
+        ):
+            raise ValueError("signed evidence does not cover both observations")
 
 
 class Acquisition(_WireModel):
@@ -3065,8 +3084,6 @@ def _prepare_publication(gen: Generation, release: Path) -> tuple[str, Callable[
 def _acquisition_projection(evidence: Mapping[str, Any]) -> Acquisition:
     raw_feed = evidence.get("market_data_feed")
     feed = raw_feed.strip() if isinstance(raw_feed, str) else None
-    if isinstance(raw_feed, str) and ("\n" in raw_feed or "\r" in raw_feed):
-        raise PublicationFailure("evaluation")
     sources = evidence.get("feed_sources")
     universe = evidence.get("universe_scanned")
     return Acquisition(

@@ -1023,6 +1023,9 @@ def test_genuine_signed_source_keeps_wall_age_and_withholds_unrepresentable(
             assert receipt["source_freshness"]["offset_mode"] == mode
             assert receipt["source_freshness"]["raw_age_us"] == seconds * 10**6
             assert receipt["source_age_secs"] == seconds
+            receipt["source_freshness"]["raw_age_us"] += 1
+            with pytest.raises(ValueError, match="signed raw"):
+                p._pinned_receipt(receipt)
     else:
         with pytest.raises(p.PublicationFailure, match="evaluation"):
             p.publish_generation(**args)
@@ -1035,6 +1038,8 @@ def test_genuine_signed_source_keeps_wall_age_and_withholds_unrepresentable(
         ("  fictional  ", ["a", "b"], 3, ("fictional", 2, 3)),
         ("", {}, True, (None, None, None)),
         ("  ", [], -4, (None, 0, None)),
+        ("\n\t", None, 0, (None, None, 0)),
+        ("\r\n fictional \n", [], 0, ("fictional", 0, 0)),
         (5, None, 3.0, (None, None, None)),
         ("wrong\nline", [], 0, None),
         ("x" * 65, [], 0, None),
@@ -1063,3 +1068,46 @@ def test_acquisition_projection(feed, sources, universe, wanted):
             "universe_scanned",
             "entitled_source_present",
         }
+
+
+@pytest.mark.parametrize(
+    ("name", "invalid"),
+    [
+        ("missing", None),
+        ("extra", "fiction"),
+        ("relative_error_bound_us", -1),
+        ("bound_provenance", ""),
+        ("bound_measured_at_utc", "2026-02-30T00:00:00+00:00"),
+    ],
+)
+def test_supplied_invalid_scan_clock_fails_before_publication(
+    tmp_path, monkeypatch, frozen_release, name, invalid
+):
+    release, digest = frozen_release
+    scan = tmp_path / "scan"
+    _scan(scan, digest=digest)
+    doc = json.loads(scan.read_bytes())
+    clock = doc["grand_market_ranking"]["scan_clock_evidence"]
+    if name == "missing":
+        clock.pop("clock_resolution_us")
+    else:
+        clock[name] = invalid
+    scan.write_text(json.dumps(doc))
+    out, state = tmp_path / "out", tmp_path / "state"
+    for directory in (out, state):
+        directory.mkdir(mode=0o700)
+    monkeypatch.setattr(p, "_capture_publication_clock", lambda gates: _observer())
+    with pytest.raises(p.PublicationFailure, match="evaluation"):
+        p.publish_generation(
+            movers=scan,
+            ranking=None,
+            out=out,
+            state=state,
+            release=release,
+            calibration=None,
+            calibration_sha256=None,
+            prepare=p._prepare_publication,
+        )
+    assert not list(out.iterdir())
+    with p.publisher_ledger(out, state) as db:
+        assert db.execute("select count(*) from tv_publications").fetchone() == (0,)
