@@ -294,7 +294,8 @@
             "UNAVAILABLE_MISSING",
             "UNAVAILABLE_STALE",
             "UNAVAILABLE_INVALID",
-            "UNAVAILABLE_DIGEST_MISMATCH"
+            "UNAVAILABLE_DIGEST_MISMATCH",
+            "UNAVAILABLE_CLOCK_UNVERIFIED"
           ]
         },
         "unavailable_reason": {
@@ -304,7 +305,8 @@
             "UNAVAILABLE_STALE",
             "UNAVAILABLE_INVALID",
             "UNAVAILABLE_DIGEST_MISMATCH",
-            "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH"
+            "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH",
+            "UNAVAILABLE_CLOCK_UNVERIFIED"
           ]
         },
         "source_file_sha256": {
@@ -344,7 +346,7 @@
           ]
         },
         "ranking_source": {
-          "$comment": "Which ranking document the canonical gate used: the standalone file first, the copy embedded in the movers manifest only when the standalone file is missing.",
+          "$comment": "The embedded ranking is the reference. STANDALONE records an additional file whose complete contents match it.",
           "enum": [
             "STANDALONE",
             "EMBEDDED",
@@ -359,7 +361,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "$comment": "SHA-256 of the separately read and matched ranking bytes, otherwise null."
         }
       },
       "allOf": [
@@ -606,6 +609,38 @@
               "source_age_secs": {
                 "type": "number",
                 "minimum": 180
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "ranking_status": {
+                "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unavailable_reason": {
+                "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "unavailable_reason": {
+                "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "ranking_status": {
+                "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
               }
             }
           }
@@ -885,6 +920,20 @@
             "CALIBRATION_EVIDENCE_NOT_SUPPLIED",
             "CALIBRATION_EVIDENCE_INVALID"
           ]
+        },
+        "qualified_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cohort_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
         }
       },
       "allOf": [
@@ -912,6 +961,14 @@
               },
               "reason": {
                 "const": null
+              },
+              "qualified_count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "cohort_count": {
+                "type": "integer",
+                "minimum": 1
               }
             }
           }
@@ -940,6 +997,14 @@
               },
               "reason": {
                 "const": "NO_QUALIFYING_ENTRY_RULE"
+              },
+              "qualified_count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "cohort_count": {
+                "type": "integer",
+                "minimum": 1
               }
             }
           }
@@ -971,6 +1036,12 @@
                   "CALIBRATION_EVIDENCE_NOT_SUPPLIED",
                   "CALIBRATION_EVIDENCE_INVALID"
                 ]
+              },
+              "qualified_count": {
+                "const": null
+              },
+              "cohort_count": {
+                "const": null
               }
             }
           }

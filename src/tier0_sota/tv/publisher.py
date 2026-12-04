@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 import time
 from collections import Counter
@@ -23,7 +24,13 @@ from tier0_sota.live.stage_manifest import (
     resolve_running_code_digest,
 )
 from tier0_sota.tv.bridge import TvAlertV1
-from tier0_sota.tv.tickets import OVERNIGHT_24X5_LEADERS, _opt_float, resolve_tv_exchange_symbol
+from tier0_sota.tv.tickets import (
+    OVERNIGHT_24X5_LEADERS,
+    _build_grand_rank_candidate_alert,
+    _opt_float,
+    current_et_session,
+    resolve_tv_exchange_symbol,
+)
 
 HEADINGS = (
     "###01_MACRO_REGIME_BREADTH",
@@ -79,6 +86,68 @@ class ScanInput:
         except (ValueError, RecursionError):
             return cls(data, {}, digest, "UNAVAILABLE_INVALID")
         return cls(data, parsed, digest, None)
+
+
+@dataclass(frozen=True)
+class Generation:
+    movers: ScanInput
+    standalone: ScanInput | None
+    calibration: ScanInput | None
+    calibration_sha256: str | None
+
+    @classmethod
+    def read(
+        cls,
+        movers: Path,
+        ranking: Path | None,
+        calibration: Path | None,
+        calibration_sha256: str | None,
+    ) -> Self:
+        if (calibration is None) != (calibration_sha256 is None):
+            raise ValueError("calibration requires both artifact and pin")
+        return cls(
+            ScanInput.read(movers),
+            ScanInput.read(ranking) if ranking is not None else None,
+            ScanInput.read(calibration) if calibration is not None else None,
+            calibration_sha256,
+        )
+
+    @property
+    def embedded(self) -> dict[str, Any] | None:
+        ranking = self.movers.document.get("grand_market_ranking")
+        return ranking if isinstance(ranking, dict) else None
+
+    @property
+    def source_error(self) -> str | None:
+        if self.movers.reason:
+            return self.movers.reason
+        embedded = self.embedded
+        if not embedded:
+            return "UNAVAILABLE_INVALID"
+        if self.standalone is not None:
+            if self.standalone.reason:
+                return self.standalone.reason
+            external = self.standalone.document
+            if external.get("scan_code_digest") != embedded.get("scan_code_digest"):
+                return "UNAVAILABLE_DIGEST_MISMATCH"
+            if _json_bytes(external) != _json_bytes(embedded):
+                return "UNAVAILABLE_INVALID"
+        return None
+
+    def gate_arguments(
+        self, *, observed_clock: Mapping[str, Any], publisher_digest: str
+    ) -> dict[str, Any]:
+        return dict(
+            ranking_doc=self.embedded,
+            movers_doc=self.movers.document or None,
+            standalone_ranking_doc=self.standalone.document if self.standalone else None,
+            expected_code_digest=publisher_digest,
+            observed_clock=observed_clock,
+            source_ceiling_seconds=180,
+            calibration_pin=self.calibration.document if self.calibration else None,
+            calibration_raw_bytes=self.calibration.data if self.calibration else None,
+            calibration_expected_sha256=self.calibration_sha256,
+        )
 
 
 def _utc_instant(value: object) -> datetime:
@@ -517,6 +586,44 @@ def _reconcile(db: duckdb.DuckDBPyConnection, out: Path) -> None:
         path = out / proof["output"]
         if path.is_file() and _sha(path.read_bytes()) == proof["document_sha256"]:
             _confirm(db, out, proof, mode="NEXT_TICK")
+
+
+def _export_snapshot(db: duckdb.DuckDBPyConnection, state: Path) -> None:
+    """Retain complete private generations. Readers open only the published reference."""
+    now = datetime.now(UTC)
+    temp = Path(tempfile.mkdtemp(prefix=".export-", dir=state))
+    generation = f"ledger-{now:%Y%m%dT%H%M%S%fZ}-{temp.name.removeprefix('.export-')}"
+    try:
+        for table in (
+            "tv_publications",
+            "tv_publication_receipts",
+            "tv_alert_events",
+            "tv_alert_publication_events",
+            "tv_alert_publication_counts",
+            "tv_publication_symbols",
+        ):
+            path = temp / (table + ".parquet")
+            db.table(table).write_parquet(str(path))
+            with path.open("rb") as stream:
+                os.fsync(stream.fileno())
+        latest = dict.fromkeys(OUTPUTS)
+        latest.update(
+            db.execute(
+                "SELECT output, max(published_at_utc_text) "
+                "FROM tv_publication_receipts GROUP BY output"
+            ).fetchall()
+        )
+        manifest = {
+            "exported_at_utc": now.isoformat(timespec="microseconds"),
+            "latest_receipted_at_utc": latest,
+        }
+        _replace_bytes(temp / "manifest.json", _json_bytes(manifest))
+        os.rename(temp, state / generation)
+        _sync_directory(state)
+        _replace_bytes(state / "latest.json", _json_bytes({"generation": generation}))
+    finally:
+        if temp.exists():
+            shutil.rmtree(temp)
 
 
 class _WireModel(BaseModel):
@@ -1067,7 +1174,8 @@ class Trend(_WireModel):
         Literal["UNANIMOUS_5_OF_5_MEGA_TREND", "STRONG_4_OF_5_MEGA_TREND", "MIXED_MTF"] | None
     )
     direction: Vote
-    substantiated_count: Annotated[int, Field(ge=0, le=5)]
+    inventory_complete: bool = True
+    substantiated_count: Annotated[int, Field(ge=0, le=5)] | None
     aligned_intervals_count: Annotated[int, Field(ge=0, le=5)] | None
     total_intervals: Literal[5]
     unavailable_reason: Literal["TIMEFRAME_EVIDENCE_INCOMPLETE"] | None
@@ -1109,9 +1217,9 @@ class MetaRow(_WireModel):
             if slot.vote is not None
         ]
         trend = self.meta_trend
-        if trend.substantiated_count != len(votes):
+        if trend.substantiated_count != (len(votes) if trend.inventory_complete else None):
             raise ValueError("vote count mismatch")
-        if len(votes) < 5:
+        if not trend.inventory_complete or len(votes) < 5:
             if (
                 trend.status,
                 trend.mega_trend_tier,
@@ -1198,6 +1306,83 @@ class AlertCounts(_WireModel):
     suppressed_unavailable: Count
     suppressed_uncalibrated: Count
     suppressed_payload_changed: Count
+
+
+def ranked_preview(
+    candidate: Mapping[str, Any],
+    row: MetaRow,
+    *,
+    alert_type: str,
+    disposition: Literal["ENTRY", "DIAGNOSTIC"],
+    session: str,
+    venue: str,
+    profile: str,
+    macro: int,
+    compute_event_id: Callable[..., str],
+) -> dict[str, Any] | None:
+    """Bind the unchanged ranked-row wire producer to the verified event and minute close."""
+    minute = row.timeframes.minute
+    if (
+        not row.eligible
+        or row.disarmed
+        or row.unavailable_reason
+        or minute.bar_state != "CLOSED"
+        or not minute.bar_close_utc
+        or candidate.get("symbol") != row.symbol
+        or candidate.get("side") not in ("BUY", "SELL")
+        or (venue, profile)
+        not in {
+            ("IBKR", "IBKR_PAPER_4002"),
+            ("ALPACA", "ALPACA_PAPER_1000"),
+            ("ALPACA", "ALPACA_PAPER_200"),
+        }
+    ):
+        return None
+    close = _utc_instant(minute.bar_close_utc)
+    if close.second or close.microsecond or current_et_session(close) != session:
+        return None
+    rev = candidate.get("reversal_convergence")
+    volume = candidate.get("volume_breakpoint")
+    supported = {
+        "EARLY_EXTREME_VOL_BREAKPOINT": isinstance(volume, Mapping)
+        and volume.get("extreme_early_vol_breakpoint") is True,
+        "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE": isinstance(rev, Mapping)
+        and rev.get("reversal_stage") == "AT_DECISIVE_REVERSAL",
+        "APPROACHING_REVERSAL_EARLY_WARN": isinstance(rev, Mapping)
+        and rev.get("reversal_stage") == "APPROACHING_REVERSAL_POINT",
+        "MEGA_TREND_MTF_UNANIMOUS": row.meta_trend.mega_trend_tier == "UNANIMOUS_5_OF_5_MEGA_TREND"
+        and row.meta_trend.direction == (1 if candidate["side"] == "BUY" else -1),
+    }
+    if not supported.get(alert_type):
+        return None
+    built = _build_grand_rank_candidate_alert(
+        candidate,
+        active_sess=session,
+        vu=venue,
+        vp=profile,
+        macro_int=macro,
+        ts_utc=close,
+        exchange_map=None,
+        force_alert_type=alert_type,
+    )
+    if built["alert_type"] != alert_type:
+        return None
+    identity = dict(
+        alert_type=alert_type,
+        symbol=row.symbol,
+        side=candidate["side"],
+        bar_timeframe="1m",
+        bar_close_utc_ms=(close - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(milliseconds=1),
+        event_disposition=disposition,
+    )
+    result = {
+        **identity,
+        "event_id": compute_event_id(**identity),
+        "bar_close_utc": minute.bar_close_utc,
+        "payload": built["payload"],
+    }
+    Preview.model_validate(result)
+    return result
 
 
 class AlertManifest(_WireModel):
@@ -1386,31 +1571,50 @@ def _alert_document(
         suppressed_payload_changed=0,
     )
     rows = {r.symbol: r for r in evaluation.rows}
+    companion_rows = {r.symbol: r for r in meta.rows}
     selected: list[dict[str, Any]] = []
     for raw in evaluation.previews:
         candidate = Preview.model_validate(raw)
         row = rows.get(candidate.symbol)
+        reference = companion_rows.get(candidate.symbol)
+        side = "LONG" if candidate.side == "BUY" else "SHORT"
         if (
             evaluation.source.unavailable_reason
             or meta.source.unavailable_reason
             or row is None
+            or reference is None
+            or reference.unavailable_reason
             or row.unavailable_reason
         ):
             counts["suppressed_unavailable"] += 1
-        elif row.disarmed or row.symbol in evaluation.disarmed:
+        elif (
+            row.disarmed
+            or reference.disarmed
+            or row.symbol in evaluation.disarmed
+            or row.symbol in meta.disarmed
+        ):
             counts["suppressed_disarmed"] += 1
         elif (
-            row.timeframes.minute.bar_state != "CLOSED"
+            not row.eligible
+            or not reference.eligible
+            or row.timeframes.minute.bar_state != "CLOSED"
             or row.timeframes.minute.bar_close_utc is None
             or _utc_instant(row.timeframes.minute.bar_close_utc)
             != _utc_instant(candidate.bar_close_utc)
+            or candidate.payload.session != evaluation.source.active_session
+            or (
+                candidate.alert_type == "MEGA_TREND_MTF_UNANIMOUS"
+                and (
+                    row.meta_trend.mega_trend_tier != "UNANIMOUS_5_OF_5_MEGA_TREND"
+                    or row.meta_trend.direction != (1 if side == "LONG" else -1)
+                )
+            )
         ):
             counts["suppressed_unavailable"] += 1
         elif candidate.event_disposition == "ENTRY" and (
-            not row.eligible
-            or not evaluation.entry_sides.get(row.symbol, {}).get(
-                "LONG" if candidate.side == "BUY" else "SHORT", False
-            )
+            evaluation.entry_sides.get(row.symbol, {}).get(side) is not True
+            or meta.entry_sides.get(row.symbol, {}).get(side) is not True
+            or getattr(evaluation.calibration, side).status != "QUALIFIED"
         ):
             counts["suppressed_uncalibrated"] += 1
         elif _payload_conflicts(db, candidate.event_id, _sha(_json_bytes(raw["payload"]))):

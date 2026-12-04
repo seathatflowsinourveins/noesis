@@ -39,6 +39,26 @@ def test_scan_bytes_read_once_and_original_time_preserved(tmp_path):
     assert publisher.ScanInput.read(scan).reason == "UNAVAILABLE_MISSING"
 
 
+def test_shared_gate_receives_distinct_embedded_and_standalone_inputs(tmp_path):
+    movers, separate = tmp_path / "scan", tmp_path / "ranking"
+    movers.write_text('{"grand_market_ranking":{"top_candidates":[]} }')
+    separate.write_text('{"top_candidates":[{}]}')
+    held = publisher.Generation.read(movers, separate, None, None)
+    separate.unlink()
+    options = held.gate_arguments(
+        observed_clock={"wall_utc": "fictional"}, publisher_digest="b" * 64
+    )
+    assert options["ranking_doc"] is held.movers.document["grand_market_ranking"]
+    assert options["standalone_ranking_doc"] == {"top_candidates": [{}]}
+    assert options["observed_clock"] == {"wall_utc": "fictional"}
+    assert options["source_ceiling_seconds"] == 180
+    assert held.source_error == "UNAVAILABLE_INVALID"
+    assert (
+        publisher.Generation.read(movers, separate, None, None).source_error
+        == "UNAVAILABLE_MISSING"
+    )
+
+
 def test_deadline_before_replace_preserves_visible_bytes(tmp_path):
     path = tmp_path / "fictional"
     path.write_bytes(b"previous")
@@ -46,6 +66,31 @@ def test_deadline_before_replace_preserves_visible_bytes(tmp_path):
         publisher._replace_bytes(path, b"new", deadline_ns=0)
     assert path.read_bytes() == b"previous"
     assert list(tmp_path.iterdir()) == [path]
+
+
+def test_failed_snapshot_keeps_independently_readable_previous_generation(tmp_path, monkeypatch):
+    out, state = tmp_path / "runtime", tmp_path / "state"
+    for path in (out, state):
+        path.mkdir(mode=0o700)
+    with publisher.publisher_ledger(out, state) as db:
+        publisher._export_snapshot(db, state)
+        latest = (state / "latest.json").read_bytes()
+        generation = state / json.loads(latest)["generation"]
+        assert len(list(generation.glob("tv_*.parquet"))) == 6
+        with duckdb.connect(":memory:") as reader:
+            assert reader.read_parquet(str(generation / "tv_publications.parquet")).count(
+                "*"
+            ).fetchall() == [(0,)]
+        manifest = json.loads((generation / "manifest.json").read_bytes())
+        assert manifest["latest_receipted_at_utc"] == dict.fromkeys(publisher.OUTPUTS)
+
+        def fail_export(*args, **kwargs):
+            raise OSError("fictional export interruption")
+
+        monkeypatch.setattr(publisher, "_replace_bytes", fail_export)
+        with pytest.raises(OSError):
+            publisher._export_snapshot(db, state)
+        assert (state / "latest.json").read_bytes() == latest
 
 
 def test_visible_bytes_needed_for_receipt(tmp_path):
