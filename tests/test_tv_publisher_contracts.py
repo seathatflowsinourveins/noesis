@@ -97,7 +97,7 @@ def test_section_four_rejects_legacy_disarm_marks_and_counts_exclusion(mark):
 
 
 def test_stale_schema_pin_fails_publication_receipt():
-    from test_tv_publisher_previews import _fixture
+    from tests.test_tv_publisher_previews import _fixture
 
     frame = _fixture()
     receipt = frame.proof(p.META_FILE, None, None)
@@ -127,7 +127,7 @@ def test_strict_json_refuses_overflowed_exponent():
 
 @pytest.mark.parametrize("opposite", ["QUALIFIED", "NOT_QUALIFIED", "UNAVAILABLE"])
 def test_receipt_allows_separate_calibration_evidence_for_each_side(opposite):
-    from test_tv_publisher_previews import _fixture
+    from tests.test_tv_publisher_previews import _fixture
 
     frame = _fixture()
     doc = p._meta_document(frame)
