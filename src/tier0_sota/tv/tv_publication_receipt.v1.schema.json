@@ -1,0 +1,2292 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tier0-sota.local/schemas/tv_publication_receipt_v1.schema.json",
+  "title": "Per-output publication receipt (tier0.tv-publication-receipt.v1), release candidate r1 of 2026-12-04",
+  "$comment": "One receipt per governed output of one tick. Everything except readback_sha256, confirmed_at_utc and confirmed_by is sealed in the ledger at publication. It holds no symbol, no member and no alert body, and nothing measured at the reader's read.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "output",
+    "output_schema_version",
+    "output_schema_sha256",
+    "byte_length",
+    "document_sha256",
+    "readback_sha256",
+    "published_at_utc",
+    "companion_published_at_utc",
+    "confirmed_at_utc",
+    "confirmed_by",
+    "publisher_code_digest",
+    "source_scan",
+    "ranking_status",
+    "unavailable_reason",
+    "source_age_secs",
+    "max_source_age_secs",
+    "max_age_secs",
+    "source_freshness",
+    "producer_clock",
+    "publisher_clock",
+    "publisher_clock_bracket",
+    "acquisition_evidence",
+    "bar_close_to_publication",
+    "calibration",
+    "counts",
+    "meta_trend_counts",
+    "alert_counts",
+    "alert_candidate_source",
+    "watchlist"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "tier0.tv-publication-receipt.v1"
+    },
+    "output": {
+      "enum": [
+        "live_meta_trend_manifest.json",
+        "live_tv_alert_manifest.json",
+        "tier0_sota_tv_watchlists_live.txt",
+        "tv_watchlist_sync_payload.json"
+      ]
+    },
+    "output_schema_version": {
+      "enum": [
+        "tier0.live-meta-trend.v1",
+        "tier0.tv-alert-publication.v1",
+        "tier0.six-section-watchlist-text.v1",
+        "tier0.tv-watchlist-sync-payload.v2"
+      ]
+    },
+    "output_schema_sha256": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/sha256_hex"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "$comment": "SHA-256 of the schema file the output's bytes follow. Null for the text file, which has none."
+    },
+    "byte_length": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "document_sha256": {
+      "$ref": "#/$defs/sha256_hex"
+    },
+    "readback_sha256": {
+      "$ref": "#/$defs/sha256_hex"
+    },
+    "published_at_utc": {
+      "$ref": "#/$defs/publication_instant_utc",
+      "$comment": "The instant this output is keyed by. For the six-section file and the payload it is the Meta-Trend instant of the same tick, and the reader's 60 seconds run from it."
+    },
+    "companion_published_at_utc": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/publication_instant_utc"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "confirmed_at_utc": {
+      "$ref": "#/$defs/publication_instant_utc"
+    },
+    "confirmed_by": {
+      "enum": [
+        "SAME_TICK",
+        "NEXT_TICK"
+      ]
+    },
+    "publisher_code_digest": {
+      "$ref": "#/$defs/sha256_hex"
+    },
+    "source_scan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scan_generated_at_utc",
+        "scan_code_digest",
+        "source_file_sha256",
+        "ranking_source",
+        "ranking_file_sha256"
+      ],
+      "properties": {
+        "scan_generated_at_utc": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/source_instant_utc"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scan_code_digest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256_hex"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source_file_sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256_hex"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ranking_source": {
+          "enum": [
+            "EMBEDDED",
+            "STANDALONE",
+            null
+          ]
+        },
+        "ranking_file_sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256_hex"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "$comment": "A deliberate subset of the governed documents' source_scan: the identity of the scan and of the bytes read."
+    },
+    "ranking_status": {
+      "enum": [
+        "CURRENT",
+        "UNAVAILABLE_MISSING",
+        "UNAVAILABLE_STALE",
+        "UNAVAILABLE_INVALID",
+        "UNAVAILABLE_DIGEST_MISMATCH",
+        "UNAVAILABLE_CLOCK_UNVERIFIED"
+      ]
+    },
+    "unavailable_reason": {
+      "enum": [
+        null,
+        "UNAVAILABLE_MISSING",
+        "UNAVAILABLE_STALE",
+        "UNAVAILABLE_INVALID",
+        "UNAVAILABLE_DIGEST_MISMATCH",
+        "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH",
+        "UNAVAILABLE_CLOCK_UNVERIFIED"
+      ]
+    },
+    "source_age_secs": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "$comment": "As in the governed documents, lifted to the top level: publication instant minus scan instant, null when the scan instant is missing, unreadable or later."
+    },
+    "max_source_age_secs": {
+      "const": 180
+    },
+    "max_age_secs": {
+      "const": 60
+    },
+    "source_freshness": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "available",
+            "verdict",
+            "reason",
+            "unavailable_reason",
+            "observed_age_us",
+            "bound_us",
+            "lower_bound_us",
+            "upper_bound_us",
+            "ceiling_us",
+            "same_timebase",
+            "bound_provenance",
+            "produced_timebase_id",
+            "observed_timebase_id",
+            "local_clock_name",
+            "offset_convention",
+            "produced_wall_utc",
+            "observed_wall_utc",
+            "produced_local_us",
+            "observed_local_us",
+            "raw_age_us",
+            "offset_mode",
+            "offset_lo_us",
+            "offset_hi_us",
+            "offset_midpoint_us",
+            "residual_radius_us",
+            "drift_resolution_us",
+            "includes_drift_and_resolution",
+            "bound_evidence_kind",
+            "bound_record_sha256",
+            "bound_measured_at_utc",
+            "bound_valid_for_seconds",
+            "bound_valid_from_utc",
+            "bound_valid_until_utc"
+          ],
+          "properties": {
+            "available": {
+              "type": "boolean"
+            },
+            "verdict": {
+              "enum": [
+                "AVAILABLE",
+                "UNAVAILABLE_CLOCK_UNVERIFIED",
+                "UNAVAILABLE_MISSING",
+                "UNAVAILABLE_INVALID",
+                "UNAVAILABLE_STALE"
+              ]
+            },
+            "reason": {
+              "enum": [
+                null,
+                "UNAVAILABLE_CLOCK_UNVERIFIED",
+                "UNAVAILABLE_MISSING",
+                "UNAVAILABLE_INVALID",
+                "UNAVAILABLE_STALE"
+              ]
+            },
+            "unavailable_reason": {
+              "enum": [
+                null,
+                "UNAVAILABLE_CLOCK_UNVERIFIED",
+                "UNAVAILABLE_MISSING",
+                "UNAVAILABLE_INVALID",
+                "UNAVAILABLE_STALE"
+              ]
+            },
+            "observed_age_us": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bound_us": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "lower_bound_us": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "upper_bound_us": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ceiling_us": {
+              "const": 180000000
+            },
+            "same_timebase": {
+              "type": "boolean"
+            },
+            "bound_provenance": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "produced_timebase_id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "observed_timebase_id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "local_clock_name": {
+              "const": "wall_utc"
+            },
+            "offset_convention": {
+              "const": "producer_wall_minus_reader_wall"
+            },
+            "produced_wall_utc": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "observed_wall_utc": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "produced_local_us": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "observed_local_us": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "raw_age_us": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "offset_mode": {
+              "enum": [
+                "same_timebase",
+                "absolute_bound",
+                "signed_offset_interval",
+                "corrected_midpoint_radius",
+                "unverified"
+              ]
+            },
+            "offset_lo_us": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "offset_hi_us": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "offset_midpoint_us": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "residual_radius_us": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "drift_resolution_us": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "includes_drift_and_resolution": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bound_evidence_kind": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bound_record_sha256": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bound_measured_at_utc": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bound_valid_for_seconds": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bound_valid_from_utc": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bound_valid_until_utc": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "$comment": "The gate's freshness_result for the source stage at the publication instant, copied whole: the 33 keys of evaluate_clock_freshness at dd770004. Null only when the gate was not called.",
+          "allOf": [
+            {
+              "$comment": "An available verdict has its whole interval inside the window.",
+              "if": {
+                "required": [
+                  "available"
+                ],
+                "properties": {
+                  "available": {
+                    "const": true
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "verdict": {
+                    "const": "AVAILABLE"
+                  },
+                  "reason": {
+                    "const": null
+                  },
+                  "unavailable_reason": {
+                    "const": null
+                  },
+                  "lower_bound_us": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "upper_bound_us": {
+                    "type": "integer",
+                    "exclusiveMaximum": 180000000
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "verdict": {
+                    "enum": [
+                      "UNAVAILABLE_CLOCK_UNVERIFIED",
+                      "UNAVAILABLE_MISSING",
+                      "UNAVAILABLE_INVALID",
+                      "UNAVAILABLE_STALE"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "unavailable_reason": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "producer_clock": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "generated_at_utc",
+            "scan_code_digest",
+            "wall_utc",
+            "wall_ns",
+            "boot_id",
+            "boottime_ns",
+            "monotonic_ns",
+            "clock_resolution_us",
+            "timebase_id",
+            "relative_error_bound_us",
+            "bound_provenance",
+            "bound_measured_at_utc",
+            "bound_valid_for_seconds",
+            "bound_expires_at_utc",
+            "host_clock_read"
+          ],
+          "properties": {
+            "generated_at_utc": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "not": {
+                "pattern": "[\\n\\r]"
+              }
+            },
+            "scan_code_digest": {
+              "$ref": "#/$defs/sha256_hex"
+            },
+            "wall_utc": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "wall_ns": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "boot_id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "boottime_ns": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "monotonic_ns": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "clock_resolution_us": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "timebase_id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "relative_error_bound_us": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bound_provenance": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bound_measured_at_utc": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bound_valid_for_seconds": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bound_expires_at_utc": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "host_clock_read": {
+              "type": "boolean"
+            }
+          },
+          "$comment": "The scan's clock evidence as capture_scan_clock_evidence returns it, copied whole from the ranking document the gate read. Null when the scan carries none."
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "publisher_clock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "observer_id",
+        "wall_utc",
+        "wall_ns",
+        "boot_id",
+        "boottime_ns",
+        "monotonic_ns",
+        "clock_resolution_us",
+        "timebase_id",
+        "relative_error_bound_us",
+        "bound_provenance",
+        "bound_measured_at_utc",
+        "bound_valid_for_seconds",
+        "bound_expires_at_utc",
+        "host_clock_read"
+      ],
+      "properties": {
+        "observer_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "not": {
+                "pattern": "[\\n\\r]"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wall_utc": {
+          "$ref": "#/$defs/publication_instant_utc"
+        },
+        "wall_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "boot_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "not": {
+                "pattern": "[\\n\\r]"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "boottime_ns": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "monotonic_ns": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "clock_resolution_us": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timebase_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160,
+              "not": {
+                "pattern": "[\\n\\r]"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "relative_error_bound_us": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bound_provenance": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "not": {
+                "pattern": "[\\n\\r]"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bound_measured_at_utc": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "not": {
+                "pattern": "[\\n\\r]"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bound_valid_for_seconds": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bound_expires_at_utc": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "not": {
+                "pattern": "[\\n\\r]"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "host_clock_read": {
+          "const": true
+        }
+      },
+      "$comment": "The one capture_observer_clock_evidence result of this output's publication instant, copied whole. Its wall_utc is published_at_utc. The same object was given to the gate as observed_clock."
+    },
+    "publisher_clock_bracket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "boottime_before_ns",
+        "boottime_after_ns"
+      ],
+      "properties": {
+        "boottime_before_ns": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "boottime_after_ns": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "$comment": "The publisher's own two readings of the suspend-inclusive clock around the capture call. Null on a host that has no such clock."
+    },
+    "acquisition_evidence": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "entitled_source_present",
+            "market_data_feed",
+            "feed_sources_count",
+            "universe_scanned"
+          ],
+          "properties": {
+            "entitled_source_present": {
+              "type": "boolean"
+            },
+            "market_data_feed": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "feed_sources_count": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "universe_scanned": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "$comment": "From the gate's acquisition_evidence: its verdict, the feed's name, how many feed sources the scan names and the size of the scanned universe. Null when the gate was not called."
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "bar_close_to_publication": {
+      "const": "UNAVAILABLE",
+      "$comment": "Step 1 counts no bar close, so this interval is unavailable for every timeframe. A measured form is pinned when a counted close exists."
+    },
+    "calibration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "LONG",
+        "SHORT"
+      ],
+      "properties": {
+        "LONG": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "reason",
+            "evidence_id",
+            "evidence_sha256",
+            "qualified_count",
+            "cohort_count"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "QUALIFIED",
+                "NOT_QUALIFIED",
+                "UNAVAILABLE"
+              ]
+            },
+            "reason": {
+              "enum": [
+                null,
+                "NO_QUALIFYING_ENTRY_RULE",
+                "CALIBRATION_EVIDENCE_NOT_SUPPLIED",
+                "CALIBRATION_EVIDENCE_INVALID"
+              ]
+            },
+            "evidence_id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "evidence_sha256": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/sha256_hex"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "qualified_count": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "cohort_count": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "$comment": "Status, reason, the identity of the evidence and both counts, copied from the producer's shared calibration result. The evidence's last data date stays in the two JSON documents.",
+          "allOf": [
+            {
+              "$comment": "Qualified: evidence named, counts stated.",
+              "if": {
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "const": "QUALIFIED"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "reason": {
+                    "const": null
+                  },
+                  "evidence_id": {
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "qualified_count": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "cohort_count": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            },
+            {
+              "$comment": "Not qualified: evidence named, counts stated.",
+              "if": {
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "const": "NOT_QUALIFIED"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "reason": {
+                    "const": "NO_QUALIFYING_ENTRY_RULE"
+                  },
+                  "evidence_id": {
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "qualified_count": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "cohort_count": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            },
+            {
+              "$comment": "Unavailable: nothing is named and nothing is counted.",
+              "if": {
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "const": "UNAVAILABLE"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "reason": {
+                    "enum": [
+                      "CALIBRATION_EVIDENCE_NOT_SUPPLIED",
+                      "CALIBRATION_EVIDENCE_INVALID"
+                    ]
+                  },
+                  "evidence_id": {
+                    "const": null
+                  },
+                  "evidence_sha256": {
+                    "const": null
+                  },
+                  "qualified_count": {
+                    "const": null
+                  },
+                  "cohort_count": {
+                    "const": null
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "SHORT": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "reason",
+            "evidence_id",
+            "evidence_sha256",
+            "qualified_count",
+            "cohort_count"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "QUALIFIED",
+                "NOT_QUALIFIED",
+                "UNAVAILABLE"
+              ]
+            },
+            "reason": {
+              "enum": [
+                null,
+                "NO_QUALIFYING_ENTRY_RULE",
+                "CALIBRATION_EVIDENCE_NOT_SUPPLIED",
+                "CALIBRATION_EVIDENCE_INVALID"
+              ]
+            },
+            "evidence_id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+                  "not": {
+                    "pattern": "[\\n\\r]"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "evidence_sha256": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/sha256_hex"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "qualified_count": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "cohort_count": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "$comment": "Status, reason, the identity of the evidence and both counts, copied from the producer's shared calibration result. The evidence's last data date stays in the two JSON documents.",
+          "allOf": [
+            {
+              "$comment": "Qualified: evidence named, counts stated.",
+              "if": {
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "const": "QUALIFIED"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "reason": {
+                    "const": null
+                  },
+                  "evidence_id": {
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "qualified_count": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "cohort_count": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            },
+            {
+              "$comment": "Not qualified: evidence named, counts stated.",
+              "if": {
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "const": "NOT_QUALIFIED"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "reason": {
+                    "const": "NO_QUALIFYING_ENTRY_RULE"
+                  },
+                  "evidence_id": {
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "qualified_count": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "cohort_count": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            },
+            {
+              "$comment": "Unavailable: nothing is named and nothing is counted.",
+              "if": {
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "const": "UNAVAILABLE"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "reason": {
+                    "enum": [
+                      "CALIBRATION_EVIDENCE_NOT_SUPPLIED",
+                      "CALIBRATION_EVIDENCE_INVALID"
+                    ]
+                  },
+                  "evidence_id": {
+                    "const": null
+                  },
+                  "evidence_sha256": {
+                    "const": null
+                  },
+                  "qualified_count": {
+                    "const": null
+                  },
+                  "cohort_count": {
+                    "const": null
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rows_total",
+        "eligible_total",
+        "eligible_disarmed"
+      ],
+      "properties": {
+        "rows_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "eligible_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "eligible_disarmed": {
+          "const": 0
+        }
+      },
+      "$comment": "The ledger row's two totals. Meta-Trend: rows and eligible rows. Alerts: alerts published, twice. Six-section file and payload: symbol lines in the two dynamic sections, twice."
+    },
+    "meta_trend_counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rows",
+        "eligible",
+        "disarmed",
+        "eligible_disarmed",
+        "unavailable"
+      ],
+      "properties": {
+        "rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "eligible": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "disarmed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "eligible_disarmed": {
+          "const": 0
+        },
+        "unavailable": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "$comment": "The counts of this tick's Meta-Trend publication, repeated on all four receipts."
+    },
+    "alert_counts": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "alerts",
+            "suppressed_unavailable",
+            "suppressed_disarmed",
+            "suppressed_uncalibrated",
+            "suppressed_payload_changed"
+          ],
+          "properties": {
+            "alerts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "suppressed_unavailable": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "suppressed_disarmed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "suppressed_uncalibrated": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "suppressed_payload_changed": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "alert_candidate_source": {
+      "enum": [
+        "NOT_BOUND",
+        "BOUND",
+        null
+      ],
+      "$comment": "NOT_BOUND: the tick had no candidate provider (no source of authorised event intents), so no candidate was evaluated. BOUND: it had one. Null on the three other outputs."
+    },
+    "watchlist": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "section_line_counts",
+            "overlap_symbols",
+            "unresolved_exchange",
+            "disarmed_excluded"
+          ],
+          "properties": {
+            "section_line_counts": {
+              "type": "array",
+              "minItems": 6,
+              "maxItems": 6,
+              "prefixItems": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 15
+                },
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              ],
+              "items": false
+            },
+            "overlap_symbols": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "unresolved_exchange": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "disarmed_excluded": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "The Meta-Trend output has no companion. Every other output has one.",
+      "if": {
+        "required": [
+          "output"
+        ],
+        "properties": {
+          "output": {
+            "const": "live_meta_trend_manifest.json"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "companion_published_at_utc": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "companion_published_at_utc": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "$comment": "The two display outputs carry the watchlist counts. The two JSON manifests do not.",
+      "if": {
+        "required": [
+          "output"
+        ],
+        "properties": {
+          "output": {
+            "enum": [
+              "tier0_sota_tv_watchlists_live.txt",
+              "tv_watchlist_sync_payload.json"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "watchlist": {
+            "type": "object"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "watchlist": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Only the alert output carries the alert counts and says where its candidates came from.",
+      "if": {
+        "required": [
+          "output"
+        ],
+        "properties": {
+          "output": {
+            "const": "live_tv_alert_manifest.json"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "alert_counts": {
+            "type": "object"
+          },
+          "alert_candidate_source": {
+            "type": "string"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "alert_counts": {
+            "type": "null"
+          },
+          "alert_candidate_source": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "$comment": "The text file follows no schema file. Each JSON output names the digest of its schema file.",
+      "if": {
+        "required": [
+          "output"
+        ],
+        "properties": {
+          "output": {
+            "const": "tier0_sota_tv_watchlists_live.txt"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "output_schema_sha256": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "output_schema_sha256": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Each output has one schema identity.",
+      "if": {
+        "required": [
+          "output"
+        ],
+        "properties": {
+          "output": {
+            "const": "live_meta_trend_manifest.json"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "output_schema_version": {
+            "const": "tier0.live-meta-trend.v1"
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Each output has one schema identity.",
+      "if": {
+        "required": [
+          "output"
+        ],
+        "properties": {
+          "output": {
+            "const": "live_tv_alert_manifest.json"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "output_schema_version": {
+            "const": "tier0.tv-alert-publication.v1"
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Each output has one schema identity.",
+      "if": {
+        "required": [
+          "output"
+        ],
+        "properties": {
+          "output": {
+            "const": "tier0_sota_tv_watchlists_live.txt"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "output_schema_version": {
+            "const": "tier0.six-section-watchlist-text.v1"
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Each output has one schema identity.",
+      "if": {
+        "required": [
+          "output"
+        ],
+        "properties": {
+          "output": {
+            "const": "tv_watchlist_sync_payload.json"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "output_schema_version": {
+            "const": "tier0.tv-watchlist-sync-payload.v2"
+          }
+        }
+      }
+    },
+    {
+      "$comment": "An available source is current, and its acquisition is entitled.",
+      "if": {
+        "required": [
+          "unavailable_reason"
+        ],
+        "properties": {
+          "unavailable_reason": {
+            "const": null
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "ranking_status": {
+            "const": "CURRENT"
+          },
+          "acquisition_evidence": {
+            "type": "object",
+            "properties": {
+              "entitled_source_present": {
+                "const": true
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "A current scan pair names its scan, is proven fresh by the gate's own result and carries the scan's clock evidence. The only reason left is the publisher's own code-digest rule.",
+      "if": {
+        "required": [
+          "ranking_status"
+        ],
+        "properties": {
+          "ranking_status": {
+            "const": "CURRENT"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "unavailable_reason": {
+            "enum": [
+              null,
+              "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH"
+            ]
+          },
+          "source_age_secs": {
+            "type": "number",
+            "minimum": 0,
+            "exclusiveMaximum": 180
+          },
+          "source_freshness": {
+            "type": "object",
+            "properties": {
+              "available": {
+                "const": true
+              }
+            }
+          },
+          "producer_clock": {
+            "type": "object"
+          },
+          "acquisition_evidence": {
+            "type": "object"
+          },
+          "source_scan": {
+            "properties": {
+              "scan_generated_at_utc": {
+                "type": "string"
+              },
+              "scan_code_digest": {
+                "type": "string"
+              },
+              "source_file_sha256": {
+                "type": "string"
+              },
+              "ranking_source": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Status and reason, as in the governed documents.",
+      "if": {
+        "required": [
+          "ranking_status"
+        ],
+        "properties": {
+          "ranking_status": {
+            "const": "UNAVAILABLE_MISSING"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "unavailable_reason": {
+            "const": "UNAVAILABLE_MISSING"
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Stale is a statement about an age, and the gate's result says so.",
+      "if": {
+        "required": [
+          "ranking_status"
+        ],
+        "properties": {
+          "ranking_status": {
+            "const": "UNAVAILABLE_STALE"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "unavailable_reason": {
+            "const": "UNAVAILABLE_STALE"
+          },
+          "source_age_secs": {
+            "type": "number",
+            "minimum": 180
+          },
+          "source_scan": {
+            "properties": {
+              "scan_generated_at_utc": {
+                "type": "string"
+              }
+            }
+          },
+          "source_freshness": {
+            "type": "object",
+            "properties": {
+              "verdict": {
+                "const": "UNAVAILABLE_STALE"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Status and reason, as in the governed documents.",
+      "if": {
+        "required": [
+          "ranking_status"
+        ],
+        "properties": {
+          "ranking_status": {
+            "const": "UNAVAILABLE_DIGEST_MISMATCH"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "unavailable_reason": {
+            "const": "UNAVAILABLE_DIGEST_MISMATCH"
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Status and reason, as in the governed documents.",
+      "if": {
+        "required": [
+          "ranking_status"
+        ],
+        "properties": {
+          "ranking_status": {
+            "const": "UNAVAILABLE_INVALID"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "unavailable_reason": {
+            "enum": [
+              "UNAVAILABLE_INVALID",
+              "UNAVAILABLE_DIGEST_MISMATCH"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "$comment": "An unverified clock is its own status and reason, and the gate's result says so.",
+      "if": {
+        "required": [
+          "ranking_status"
+        ],
+        "properties": {
+          "ranking_status": {
+            "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "unavailable_reason": {
+            "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
+          },
+          "source_freshness": {
+            "type": "object",
+            "properties": {
+              "verdict": {
+                "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "An unavailable source has zero eligible rows and zero alerts.",
+      "if": {
+        "required": [
+          "unavailable_reason"
+        ],
+        "properties": {
+          "unavailable_reason": {
+            "type": "string"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "meta_trend_counts": {
+            "properties": {
+              "eligible": {
+                "const": 0
+              }
+            }
+          },
+          "alert_counts": {
+            "properties": {
+              "alerts": {
+                "const": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "With an unavailable source a display output has no line in the two dynamic sections.",
+      "if": {
+        "required": [
+          "unavailable_reason",
+          "output"
+        ],
+        "properties": {
+          "unavailable_reason": {
+            "type": "string"
+          },
+          "output": {
+            "enum": [
+              "tier0_sota_tv_watchlists_live.txt",
+              "tv_watchlist_sync_payload.json"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "counts": {
+            "properties": {
+              "rows_total": {
+                "const": 0
+              },
+              "eligible_total": {
+                "const": 0
+              }
+            }
+          },
+          "watchlist": {
+            "properties": {
+              "section_line_counts": {
+                "prefixItems": [
+                  {},
+                  {},
+                  {
+                    "const": 0
+                  },
+                  {
+                    "const": 0
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "A separately read ranking is named by its digest. An embedded or absent one has none.",
+      "if": {
+        "required": [
+          "source_scan"
+        ],
+        "properties": {
+          "source_scan": {
+            "required": [
+              "ranking_source"
+            ],
+            "properties": {
+              "ranking_source": {
+                "const": "STANDALONE"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source_scan": {
+            "properties": {
+              "ranking_file_sha256": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "source_scan": {
+            "properties": {
+              "ranking_file_sha256": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Without a candidate source nothing is published and nothing is counted.",
+      "if": {
+        "required": [
+          "alert_candidate_source"
+        ],
+        "properties": {
+          "alert_candidate_source": {
+            "const": "NOT_BOUND"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "alert_counts": {
+            "properties": {
+              "alerts": {
+                "const": 0
+              },
+              "suppressed_unavailable": {
+                "const": 0
+              },
+              "suppressed_disarmed": {
+                "const": 0
+              },
+              "suppressed_uncalibrated": {
+                "const": 0
+              },
+              "suppressed_payload_changed": {
+                "const": 0
+              }
+            }
+          },
+          "counts": {
+            "properties": {
+              "rows_total": {
+                "const": 0
+              },
+              "eligible_total": {
+                "const": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "sha256_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "publication_instant_utc": {
+      "$comment": "format: date-time is an annotation in 2020-12 and is not checked by the pinned validator, so the lexical form is fixed by pattern and length: UTC, offset written +00:00, exactly six fractional digits. The fixed length also refuses a trailing newline, which the pinned validator's '$' would otherwise let through. Calendar validity (for example 30 February) is an application check.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\\.[0-9]{6}\\+00:00$",
+      "minLength": 32,
+      "maxLength": 32
+    },
+    "source_instant_utc": {
+      "$comment": "A source timestamp copied unchanged. The scanner writes datetime.isoformat(), which leaves the fraction out when it is zero.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,6})?\\+00:00$",
+      "minLength": 25,
+      "maxLength": 32,
+      "not": {
+        "pattern": "[\\n\\r]"
+      }
+    },
+    "member": {
+      "type": "string",
+      "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+      "maxLength": 40,
+      "not": {
+        "pattern": "[\\n\\r]"
+      }
+    }
+  }
+}
