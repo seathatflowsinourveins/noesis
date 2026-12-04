@@ -122,6 +122,31 @@ PERMITTED_MARKET_DATA_FEEDS: Final[frozenset[str]] = frozenset(
 )
 PERMITTED_FEED_SOURCE_PREFIXES: Final[tuple[str, ...]] = ("alpaca_", "finra_", "ibkr_")
 _PROHIBITED_FEED_ORIGIN_MARKS: Final[tuple[str, ...]] = ("tradingview", "tv_", "tv:")
+_PRIMARY_EQUITY_SOURCES_BY_FEED: Final[dict[str, frozenset[str]]] = {
+    "sip": frozenset({"alpaca_sip"}),
+    "boats": frozenset({"alpaca_boats"}),
+    "iex": frozenset({"alpaca_iex"}),
+    "overnight": frozenset({"alpaca_overnight", "alpaca_boats", "ibkr_overnight"}),
+    "delayed_sip": frozenset({"alpaca_delayed_sip", "alpaca_sip"}),
+}
+_SUPPLEMENTAL_FEED_SOURCES: Final[frozenset[str]] = frozenset(
+    {
+        "finra_trf_exchange_d",
+        "alpaca_opra_options",
+        "alpaca_news_fiscal_ai",
+        "alpaca_corporate_actions",
+        "alpaca_screener",
+        "ibkr_paper_4002",
+    }
+)
+_RECOGNIZED_FEED_SOURCES: Final[frozenset[str]] = (
+    frozenset().union(*_PRIMARY_EQUITY_SOURCES_BY_FEED.values()) | _SUPPLEMENTAL_FEED_SOURCES
+)
+_READER_VALIDITY_CLOCKS: Final[frozenset[str]] = frozenset({"reader_wall_utc", "observer_wall_utc"})
+_PRODUCER_VALIDITY_CLOCKS: Final[frozenset[str]] = frozenset({"producer_wall_utc"})
+_SUPPORTED_VALIDITY_CLOCKS: Final[frozenset[str]] = (
+    _READER_VALIDITY_CLOCKS | _PRODUCER_VALIDITY_CLOCKS
+)
 TV_ALERT_EVENT_ID_PREFIX: Final[str] = "tier0.tv-alert-event.v1"
 
 # Typed primitives are Pydantic v2 dataclasses: frozen, and strict so nothing is coerced.
@@ -554,7 +579,11 @@ def _bound_window_covers(
         seconds = _nonneg_int(valid_for_seconds)
         if seconds is None or seconds == 0:
             return False
-        expiries.append(measured + timedelta(seconds=seconds))
+        try:
+            expiry = measured + timedelta(seconds=seconds)
+        except (OverflowError, ValueError):
+            return False
+        expiries.append(expiry)
     if expires_raw is not None:
         expires = _parse_utc_instant(expires_raw)
         if expires is None:
@@ -594,23 +623,26 @@ def _clock_wall_ns(clock: Mapping[str, Any], wall_at: datetime) -> int | None:
     return wall_ns
 
 
-def _wall_step_free(
+def _wall_continuity_discrepancy_us(
     evidence: Mapping[str, Any],
     side: str,
     clock: Mapping[str, Any],
     clock_wall_ns: int | None,
-) -> bool:
-    """Whether one side's wall clock kept pace with its boot time since the exchange point.
+) -> int | None:
+    """Observed wall-versus-boottime discrepancy in whole microseconds, or None if unverified.
 
-    With no exchange point for the side there is nothing to check. With one, the side's own
-    observation must share its boot and carry a boot-time reading, and wall elapsed must
-    equal boot-time elapsed within ``continuity_tolerance_us``: a stepped wall clock fails.
+    With no exchange point for the side, returns ``0`` (nothing to check). With one, the
+    side's own observation must share its boot and carry a boot-time reading, and wall
+    elapsed must equal boot-time elapsed within ``continuity_tolerance_us``: a stepped wall
+    clock fails. Otherwise the observed ``|delta_wall - delta_boottime|`` discrepancy is
+    rounded outward conservatively to whole microseconds so it is folded into the enclosing
+    age interval.
     """
     wall_raw = evidence.get(f"{side}_exchange_wall_utc")
     boottime_raw = evidence.get(f"{side}_exchange_boottime_ns")
     boot_raw = evidence.get(f"{side}_exchange_boot_id")
     if wall_raw is None and boottime_raw is None and boot_raw is None:
-        return True
+        return 0
     exchange_at = _parse_utc_instant(wall_raw)
     exchange_boottime = _nonneg_int(boottime_raw)
     exchange_boot = _nonblank_text(boot_raw)
@@ -625,9 +657,12 @@ def _wall_step_free(
         or clock_wall_ns is None
         or _nonblank_text(clock.get("boot_id")) != exchange_boot
     ):
-        return False
+        return None
     wall_elapsed_ns = clock_wall_ns - _instant_us(exchange_at) * 1000
-    return abs(wall_elapsed_ns - (clock_boottime - exchange_boottime)) <= tolerance_us * 1000
+    discrepancy_ns = abs(wall_elapsed_ns - (clock_boottime - exchange_boottime))
+    if discrepancy_ns > tolerance_us * 1000:
+        return None
+    return -(-discrepancy_ns // 1000)
 
 
 def evaluate_clock_freshness(
@@ -786,7 +821,7 @@ def evaluate_clock_freshness(
     kind = evidence.get("bound_evidence_kind") if evidence is not None else None
     if evidence is not None:
         result["bound_evidence_kind"] = kind if isinstance(kind, str) else None
-        if kind not in _ACCEPTED_BOUND_EVIDENCE_KINDS:
+        if not isinstance(kind, str) or kind not in _ACCEPTED_BOUND_EVIDENCE_KINDS:
             # A one-way timestamp or an unknown kind establishes no bound.
             return _fail(UNAVAILABLE_CLOCK_UNVERIFIED)
     explicit_us = 0
@@ -887,8 +922,15 @@ def evaluate_clock_freshness(
     measured_until = _parse_utc_instant(evidence.get("measurement_end_utc"))
     valid_from = _parse_utc_instant(evidence.get("bound_valid_from_utc"))
     valid_until = _parse_utc_instant(evidence.get("bound_valid_until_utc"))
+    validity_clock = evidence.get("bound_validity_clock")
     includes = evidence.get("includes_drift_and_resolution")
     drift_raw = evidence.get("drift_resolution_us")
+    producer_discrepancy_us = _wall_continuity_discrepancy_us(
+        evidence, "producer", produced_clock, capture_ns
+    )
+    observer_discrepancy_us = _wall_continuity_discrepancy_us(
+        evidence, "observer", observed_clock, observed_ns
+    )
     if (
         not _provenance_is_measurement(evidence_provenance)
         or not _provenance_is_measurement(stated_provenance)
@@ -898,29 +940,48 @@ def evaluate_clock_freshness(
         or measured_from > measured_until
         or valid_from is None
         or valid_until is None
-        or _nonblank_text(evidence.get("bound_validity_clock")) is None
-        or not valid_from <= event_at <= valid_until
-        or not valid_from <= observed_at <= valid_until
+        or valid_from > valid_until
+        or not isinstance(validity_clock, str)
+        or validity_clock not in _SUPPORTED_VALIDITY_CLOCKS
         or not isinstance(includes, bool)
         or (includes and drift_raw not in (None, 0))
         or (not includes and _nonneg_int(drift_raw) is None)
         or isinstance(drift_raw, bool)
-        or not _wall_step_free(evidence, "producer", produced_clock, capture_ns)
-        or not _wall_step_free(evidence, "observer", observed_clock, observed_ns)
+        or producer_discrepancy_us is None
+        or observer_discrepancy_us is None
     ):
         return _fail(UNAVAILABLE_CLOCK_UNVERIFIED)
     drift_us = 0 if includes else int(drift_raw or 0)
-    provenance_parts.insert(0, str(_nonblank_text(stated_provenance)))
-    result.update(
-        bound_provenance=" + ".join(dict.fromkeys(provenance_parts)),
-        bound_record_sha256=evidence.get("bound_record_sha256"),
-        bound_measured_at_utc=measured_until.isoformat(),
-        bound_valid_for_seconds=(valid_until - valid_from) // timedelta(seconds=1),
-        bound_valid_from_utc=valid_from.isoformat(),
-        bound_valid_until_utc=valid_until.isoformat(),
-        includes_drift_and_resolution=includes,
-        drift_resolution_us=drift_us,
-    )
+    continuity_discrepancy_us = producer_discrepancy_us + observer_discrepancy_us
+    valid_from_ns = _instant_us(valid_from) * 1000
+    valid_until_ns = _instant_us(valid_until) * 1000
+
+    def _validity_span_covers(eff_lo_us: int, eff_hi_us: int) -> bool:
+        if validity_clock in _READER_VALIDITY_CLOCKS:
+            observer_margin_ns = observer_discrepancy_us * 1000
+            reader_in_span = (
+                valid_from_ns <= observed_ns - observer_margin_ns
+                and observed_ns + observer_margin_ns <= valid_until_ns
+            )
+            producer_on_reader_lo_ns = event_ns - eff_hi_us * 1000
+            producer_on_reader_hi_ns = event_ns - eff_lo_us * 1000
+            producer_in_span = (
+                valid_from_ns <= producer_on_reader_lo_ns
+                and producer_on_reader_hi_ns <= valid_until_ns
+            )
+            return reader_in_span and producer_in_span
+        producer_margin_ns = producer_discrepancy_us * 1000
+        producer_in_span = (
+            valid_from_ns <= event_ns - producer_margin_ns
+            and event_ns + producer_margin_ns <= valid_until_ns
+        )
+        reader_on_producer_lo_ns = observed_ns + eff_lo_us * 1000
+        reader_on_producer_hi_ns = observed_ns + eff_hi_us * 1000
+        reader_in_span = (
+            valid_from_ns <= reader_on_producer_lo_ns and reader_on_producer_hi_ns <= valid_until_ns
+        )
+        return producer_in_span and reader_in_span
+
     has_interval = (
         evidence.get("offset_lo_us") is not None or evidence.get("offset_hi_us") is not None
     )
@@ -947,26 +1008,52 @@ def evaluate_clock_freshness(
             midpoint, radius = mid, rad
             lo, hi = mid - rad, mid + rad
             mode = OFFSET_MODE_MIDPOINT_RADIUS
-        widening_us = drift_us + explicit_us + endpoint_us
-        if (hi - lo) + widening_us == 0:
+        base_widening_us = drift_us + explicit_us + endpoint_us
+        if (hi - lo) + base_widening_us == 0:
             return _fail(UNAVAILABLE_CLOCK_UNVERIFIED)
+        widening_us = base_widening_us + continuity_discrepancy_us
+        eff_lo_us = lo - widening_us
+        eff_hi_us = hi + widening_us
+        if not _validity_span_covers(eff_lo_us, eff_hi_us):
+            return _fail(UNAVAILABLE_CLOCK_UNVERIFIED)
+        provenance_parts.insert(0, str(_nonblank_text(stated_provenance)))
         result.update(
+            bound_provenance=" + ".join(dict.fromkeys(provenance_parts)),
+            bound_record_sha256=evidence.get("bound_record_sha256"),
+            bound_measured_at_utc=measured_until.isoformat(),
+            bound_valid_for_seconds=(valid_until - valid_from) // timedelta(seconds=1),
+            bound_valid_from_utc=valid_from.isoformat(),
+            bound_valid_until_utc=valid_until.isoformat(),
+            includes_drift_and_resolution=includes,
+            drift_resolution_us=drift_us,
             offset_mode=mode,
             offset_lo_us=lo,
             offset_hi_us=hi,
             offset_midpoint_us=midpoint,
             residual_radius_us=radius,
         )
-        return _decide(
-            raw_diff_ns + (lo - widening_us) * 1000, raw_diff_ns + (hi + widening_us) * 1000
-        )
+        return _decide(raw_diff_ns + eff_lo_us * 1000, raw_diff_ns + eff_hi_us * 1000)
     if not has_explicit and (produced_bound is None or observed_bound is None):
         return _fail(UNAVAILABLE_CLOCK_UNVERIFIED)
     # A bound that already includes drift and resolution is not widened by them again.
-    bound_us = endpoint_us + explicit_us + drift_us + (0 if includes else resolution_us)
-    if bound_us == 0:
+    base_bound_us = endpoint_us + explicit_us + drift_us + (0 if includes else resolution_us)
+    if base_bound_us == 0:
         return _fail(UNAVAILABLE_CLOCK_UNVERIFIED)
-    result["offset_mode"] = OFFSET_MODE_ABSOLUTE_BOUND
+    bound_us = base_bound_us + continuity_discrepancy_us
+    if not _validity_span_covers(-bound_us, bound_us):
+        return _fail(UNAVAILABLE_CLOCK_UNVERIFIED)
+    provenance_parts.insert(0, str(_nonblank_text(stated_provenance)))
+    result.update(
+        bound_provenance=" + ".join(dict.fromkeys(provenance_parts)),
+        bound_record_sha256=evidence.get("bound_record_sha256"),
+        bound_measured_at_utc=measured_until.isoformat(),
+        bound_valid_for_seconds=(valid_until - valid_from) // timedelta(seconds=1),
+        bound_valid_from_utc=valid_from.isoformat(),
+        bound_valid_until_utc=valid_until.isoformat(),
+        includes_drift_and_resolution=includes,
+        drift_resolution_us=drift_us,
+        offset_mode=OFFSET_MODE_ABSOLUTE_BOUND,
+    )
     return _decide(raw_diff_ns - bound_us * 1000, raw_diff_ns + bound_us * 1000)
 
 
@@ -1909,6 +1996,34 @@ def _doc_rows(doc: Mapping[str, Any], keys: Sequence[str], *, tracks: bool) -> l
     return rows
 
 
+def _json_strict_equal(left: Any, right: Any) -> bool:
+    """Recursive type-sensitive equality so JSON booleans never match JSON numbers."""
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        if len(left) != len(right):
+            return False
+        right_typed = {(type(k), k): v for k, v in right.items()}
+        if len(right_typed) != len(right):
+            return False
+        for key, left_val in left.items():
+            typed_key = (type(key), key)
+            if typed_key not in right_typed:
+                return False
+            if not _json_strict_equal(left_val, right_typed[typed_key]):
+                return False
+        return True
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _json_strict_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, tuple) and isinstance(right, tuple):
+        return len(left) == len(right) and all(
+            _json_strict_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if type(left) is not type(right):
+        return False
+    return bool(left == right)
+
+
 def _scan_pair(
     ranking_doc: Mapping[str, Any],
     movers_doc: Mapping[str, Any] | None,
@@ -1935,6 +2050,8 @@ def _scan_pair(
         reasons.append(UNAVAILABLE_MISSING)
     elif generated_at is None:
         reasons.append(UNAVAILABLE_INVALID)
+    if not _ranking_structure_ok(ranking_doc):
+        reasons.append(UNAVAILABLE_INVALID)
     if movers_doc is not None:
         movers_reason: str | None = None
         if not isinstance(movers_doc, Mapping):
@@ -1953,7 +2070,7 @@ def _scan_pair(
                 or (
                     movers_clock is not None
                     and ranking_doc.get("scan_clock_evidence") is not None
-                    and movers_clock != ranking_doc.get("scan_clock_evidence")
+                    and not _json_strict_equal(movers_clock, ranking_doc.get("scan_clock_evidence"))
                 )
             ):
                 movers_reason = UNAVAILABLE_INVALID
@@ -1972,7 +2089,9 @@ def _scan_pair(
         elif (
             _parse_utc_instant(standalone_ranking_doc.get("generated_at_utc")) != generated_at
             or generated_at is None
-            or standalone_ranking_doc != ranking_doc
+            or not _ranking_structure_ok(ranking_doc)
+            or not _ranking_structure_ok(standalone_ranking_doc)
+            or not _json_strict_equal(standalone_ranking_doc, ranking_doc)
         ):
             standalone_reason = UNAVAILABLE_INVALID
         result["standalone_matches_embedded"] = standalone_reason is None
@@ -1992,7 +2111,8 @@ def _acquisition_evidence(movers: Mapping[str, Any]) -> dict[str, Any]:
     """Where the scan's market data came from, as the movers manifest states it.
 
     ``entitled_source_present`` is True only for a permitted broker or regulator feed with a
-    non-empty list of feed sources that are all of permitted origin.
+    non-empty list of recognized feed sources (none from prohibited origins) that includes at
+    least one recognized primary equity-bar source compatible with ``market_data_feed``.
     """
     feed = movers.get("market_data_feed")
     sources = movers.get("feed_sources")
@@ -2001,19 +2121,30 @@ def _acquisition_evidence(movers: Mapping[str, Any]) -> dict[str, Any]:
     if universe is None and isinstance(sweep, Mapping):
         universe = sweep.get("universe_scanned")
     feed_text = _nonblank_text(feed)
+    feed_lower = feed_text.lower() if feed_text is not None else None
     source_texts = (
         [_nonblank_text(item) for item in sources] if isinstance(sources, list) and sources else []
     )
+    compatible_primary = (
+        _PRIMARY_EQUITY_SOURCES_BY_FEED.get(feed_lower, frozenset())
+        if feed_lower is not None
+        else frozenset()
+    )
+    normalized_sources = (
+        [text.lower() for text in source_texts if text is not None]
+        if source_texts and all(text is not None for text in source_texts)
+        else []
+    )
     entitled = (
-        feed_text is not None
-        and feed_text.lower() in PERMITTED_MARKET_DATA_FEEDS
-        and bool(source_texts)
+        feed_lower in PERMITTED_MARKET_DATA_FEEDS
+        and bool(normalized_sources)
         and all(
-            text is not None
-            and text.lower().startswith(PERMITTED_FEED_SOURCE_PREFIXES)
-            and not any(mark in text.lower() for mark in _PROHIBITED_FEED_ORIGIN_MARKS)
-            for text in source_texts
+            src.startswith(PERMITTED_FEED_SOURCE_PREFIXES)
+            and not any(mark in src for mark in _PROHIBITED_FEED_ORIGIN_MARKS)
+            and src in _RECOGNIZED_FEED_SOURCES
+            for src in normalized_sources
         )
+        and any(src in compatible_primary for src in normalized_sources)
     )
     return {
         "market_data_feed": feed,

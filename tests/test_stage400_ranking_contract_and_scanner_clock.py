@@ -862,6 +862,233 @@ def test_a_two_second_backward_wall_step_cannot_hide_a_stale_read() -> None:
     assert _stepped_read(-900)["verdict"] == "UNAVAILABLE_STALE"
     assert _stepped_read(-1_100)["verdict"] == UNVERIFIED
     assert _stepped_read(2 * SECOND_US)["verdict"] == UNVERIFIED
+    # A wide tolerance cannot hide a 2 s step on a 60.5 s read: the discrepancy widens the interval.
+    wide = _stepped_read(-2 * SECOND_US, tolerance_us=2 * SECOND_US)
+    assert wide["verdict"] == UNVERIFIED
+    assert wide["available"] is False
+    assert wide["lower_bound_us"] <= 60_500_000 <= wide["upper_bound_us"]
+
+
+def test_sub_tolerance_wall_discrepancy_is_folded_into_both_freshness_edges() -> None:
+    """P1 #1: sub-tolerance steps on either side widen the interval so true age stays enclosed."""
+
+    def _anchored(
+        true_age_us: int,
+        ceiling: int,
+        *,
+        producer_step_ns: int = 0,
+        observer_step_ns: int = 0,
+        tolerance_us: int = 1_000,
+        symmetric: bool = False,
+    ) -> dict[str, Any]:
+        base_ns = (BASE - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1) * 1000
+        p_wall_ns = base_ns + producer_step_ns
+        o_wall_ns = base_ns + true_age_us * 1000 + observer_step_ns
+        p_wall_dt = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=p_wall_ns // 1000)
+        o_wall_dt = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=o_wall_ns // 1000)
+        produced = {
+            "wall_utc": p_wall_dt.isoformat(),
+            "wall_ns": p_wall_ns,
+            "boot_id": "publisher-boot",
+            "boottime_ns": 5 * 10**12,
+            "clock_resolution_us": 1,
+        }
+        observed = {
+            "wall_utc": o_wall_dt.isoformat(),
+            "wall_ns": o_wall_ns,
+            "boot_id": "reader-boot",
+            "boottime_ns": 9 * 10**12 + (30 * SECOND_US + true_age_us) * 1000,
+            "clock_resolution_us": 1,
+        }
+        exchange_kw: dict[str, Any] = {
+            "observer_exchange_wall_utc": _at(-30).isoformat(),
+            "observer_exchange_boottime_ns": 9 * 10**12,
+            "observer_exchange_boot_id": "reader-boot",
+            "producer_exchange_wall_utc": _at(-30).isoformat(),
+            "producer_exchange_boottime_ns": 5 * 10**12 - 30 * SECOND_US * 1000,
+            "producer_exchange_boot_id": "publisher-boot",
+            "continuity_tolerance_us": tolerance_us,
+        }
+        if symmetric:
+            return rc.evaluate_clock_freshness(
+                produced,
+                observed,
+                ceiling_seconds=ceiling,
+                explicit_relative_error_bound_us=10,
+                offset_evidence=_offset(rc.BOUND_KIND_SYMMETRIC_MEASURED_BOUND, **exchange_kw),
+            )
+        return rc.evaluate_clock_freshness(
+            produced,
+            observed,
+            ceiling_seconds=ceiling,
+            offset_evidence=_offset(offset_lo_us=-10, offset_hi_us=10, **exchange_kw),
+        )
+
+    # Positive controls with zero step incur zero extra widening at both 60 s and 180 s edges.
+    for true_age, ceiling in ((59_999_980, 60), (179_999_980, 180)):
+        clean = _anchored(true_age, ceiling)
+        assert clean["verdict"] == "AVAILABLE"
+        assert (clean["lower_bound_us"], clean["upper_bound_us"]) == (
+            true_age - 10,
+            true_age + 10,
+        )
+    # Expired (60 s + 123 us) and boundary-straddling (180 s - 1 us) reads can never certify
+    # AVAILABLE under sub-tolerance movements at either or both endpoints.
+    for true_age, ceiling in ((60_000_123, 60), (179_999_999, 180)):
+        for p_step_us, o_step_us in (
+            (0, 0),
+            (0, -900),
+            (0, 900),
+            (900, 0),
+            (-900, 0),
+            (500, -500),
+            (-500, 500),
+        ):
+            for symmetric in (False, True):
+                res = _anchored(
+                    true_age,
+                    ceiling,
+                    producer_step_ns=p_step_us * 1000,
+                    observer_step_ns=o_step_us * 1000,
+                    symmetric=symmetric,
+                )
+                assert res["available"] is False, (true_age, p_step_us, o_step_us, symmetric)
+                assert res["verdict"] != "AVAILABLE"
+                assert res["lower_bound_us"] <= true_age <= res["upper_bound_us"]
+    # Sub-microsecond discrepancy rounds outward conservatively to whole microseconds.
+    sub_us = _anchored(59_999_980, 60, observer_step_ns=-400)
+    assert sub_us["verdict"] == "AVAILABLE"
+    assert sub_us["lower_bound_us"] <= 59_999_980 <= sub_us["upper_bound_us"]
+    assert sub_us["upper_bound_us"] - sub_us["lower_bound_us"] >= 22
+
+
+def test_offset_validity_span_is_enforced_on_declared_timebase_over_projected_intervals() -> None:
+    """P1 #2: validity span covers both instants on the named timebase over full offset bounds."""
+    produced = _endpoint(_at(), None, label=True)
+    observed = _endpoint(_at(10), None)
+    # Mac witness: producer-minus-reader offset ~+2 s places producer at ~-2 s on reader clock.
+    offset_variants: tuple[dict[str, Any], ...] = (
+        {"offset_lo_us": 1_999_999, "offset_hi_us": 2_000_001},
+        {"offset_midpoint_us": 2_000_000, "residual_radius_us": 1},
+    )
+    for kw in offset_variants:
+        for clock_name in ("reader_wall_utc", "observer_wall_utc"):
+            covered = rc.evaluate_clock_freshness(
+                produced,
+                observed,
+                offset_evidence=_offset(
+                    bound_validity_clock=clock_name,
+                    bound_valid_from_utc=_at(-3).isoformat(),
+                    **kw,
+                ),
+            )
+            assert covered["verdict"] == "AVAILABLE"
+            assert (covered["lower_bound_us"], covered["upper_bound_us"]) == (
+                11_999_999,
+                12_000_001,
+            )
+            excluded = rc.evaluate_clock_freshness(
+                produced,
+                observed,
+                offset_evidence=_offset(
+                    bound_validity_clock=clock_name,
+                    bound_valid_from_utc=_at(-1).isoformat(),
+                    **kw,
+                ),
+            )
+            assert (excluded["available"], excluded["verdict"]) == (False, UNVERIFIED)
+    # On producer_wall_utc, reader instant projects to [10 + 1.999999, 10 + 2.000001] s.
+    prod_ok = rc.evaluate_clock_freshness(
+        produced,
+        observed,
+        offset_evidence=_offset(
+            bound_validity_clock="producer_wall_utc",
+            bound_valid_from_utc=_at(-1).isoformat(),
+            bound_valid_until_utc=_at(13).isoformat(),
+            offset_lo_us=1_999_999,
+            offset_hi_us=2_000_001,
+        ),
+    )
+    assert prod_ok["verdict"] == "AVAILABLE"
+    prod_expired = rc.evaluate_clock_freshness(
+        produced,
+        observed,
+        offset_evidence=_offset(
+            bound_validity_clock="producer_wall_utc",
+            bound_valid_from_utc=_at(-1).isoformat(),
+            bound_valid_until_utc=_at(11).isoformat(),
+            offset_lo_us=1_999_999,
+            offset_hi_us=2_000_001,
+        ),
+    )
+    assert prod_expired["verdict"] == UNVERIFIED
+    # Negative offset: producer behind reader by 5 s projects producer to +15 s on reader clock.
+    p_late = _endpoint(_at(10), None, label=True)
+    o_late = _endpoint(_at(12), None)
+    neg_expired = rc.evaluate_clock_freshness(
+        p_late,
+        o_late,
+        offset_evidence=_offset(
+            bound_validity_clock="reader_wall_utc",
+            bound_valid_from_utc=_at(0).isoformat(),
+            bound_valid_until_utc=_at(14).isoformat(),
+            offset_lo_us=-5_000_001,
+            offset_hi_us=-4_999_999,
+        ),
+    )
+    assert neg_expired["verdict"] == UNVERIFIED
+    # Drift margin extending projected producer instant past valid_from fails closed.
+    drift_excluded = rc.evaluate_clock_freshness(
+        produced,
+        observed,
+        offset_evidence=_offset(
+            bound_validity_clock="reader_wall_utc",
+            bound_valid_from_utc=_at(-2.5).isoformat(),
+            offset_lo_us=1_999_999,
+            offset_hi_us=2_000_001,
+            includes_drift_and_resolution=False,
+            drift_resolution_us=600_000,
+        ),
+    )
+    assert drift_excluded["verdict"] == UNVERIFIED
+    # Unsupported or unknown validity timebases fail closed.
+    for bad_clock in ("utc", "wall_utc", "monotonic", "READER_WALL_UTC", " reader_wall_utc ", []):
+        bad = rc.evaluate_clock_freshness(
+            produced,
+            observed,
+            offset_evidence=_offset(
+                bound_validity_clock=bad_clock,
+                offset_lo_us=-1_000,
+                offset_hi_us=1_000,
+            ),
+        )
+        assert (bad["available"], bad["verdict"]) == (False, UNVERIFIED), bad_clock
+        assert set(bad) == FRESHNESS_KEYS
+
+
+def test_malformed_clock_evidence_returns_unverified_without_raising() -> None:
+    """P2: JSON-representable malformed kinds and extreme durations never raise exceptions."""
+    produced = _endpoint(_at(), None, label=True)
+    observed = _endpoint(_at(10), None)
+    for bad_kind in ([], {}, 123, True):
+        res = rc.evaluate_clock_freshness(
+            produced, observed, offset_evidence=_offset(bound_evidence_kind=bad_kind)
+        )
+        assert (res["available"], res["verdict"]) == (False, UNVERIFIED)
+        assert set(res) == FRESHNESS_KEYS
+    for huge_seconds in (10**12, 10**100):
+        res_p = rc.evaluate_clock_freshness(
+            _endpoint(_at(), 250_000, label=True, bound_valid_for_seconds=huge_seconds),
+            _endpoint(_at(10), 250_000),
+        )
+        assert (res_p["available"], res_p["verdict"]) == (False, UNVERIFIED)
+        assert set(res_p) == FRESHNESS_KEYS
+        res_o = rc.evaluate_clock_freshness(
+            _endpoint(_at(), 250_000, label=True),
+            _endpoint(_at(10), 250_000, bound_valid_for_seconds=huge_seconds),
+        )
+        assert (res_o["available"], res_o["verdict"]) == (False, UNVERIFIED)
+        assert set(res_o) == FRESHNESS_KEYS
 
 
 @pytest.mark.parametrize(
@@ -2621,6 +2848,71 @@ def test_the_standalone_ranking_must_be_the_embedded_one(scan: dict[str, Any]) -
     assert not_a_doc["source_unavailable_reason"] == "UNAVAILABLE_INVALID"
 
 
+def test_standalone_pair_enforces_type_sensitive_json_identity_and_both_structures(
+    tmp_path: Path,
+) -> None:
+    """P1 #3: JSON bool vs number never compares equal, and both ranking docs are validated."""
+    pin = _pin(long_qualified=1)
+    pk = {
+        "calibration_raw_bytes": _canonical(pin),
+        "calibration_expected_sha256": _sha(pin),
+        "calibration_expected_cohort_ids_by_side": _cohort_ids(pin),
+    }
+    entry_scan = _entry_scan(tmp_path, (1, 1, 1, 1, 1))
+    embedded = entry_scan["movers"]["grand_market_ranking"]
+    identical = _gate(
+        entry_scan,
+        ranking_doc=embedded,
+        standalone_ranking_doc=copy.deepcopy(entry_scan["ranking"]),
+        **pk,
+    )
+    assert identical["ranking_status"] == "CURRENT"
+    assert identical["scan_pair_result"]["standalone_matches_embedded"] is True
+    nvda_ok = next(row for row in identical["rows"] if row["symbol"] == "NVDA")
+    assert nvda_ok["eligible"] is True
+    assert nvda_ok["entry_authorized_by_side"] == {"LONG": True, "SHORT": False}
+
+    # Mac witness: paper_only=1 (JSON number) vs True (JSON bool) plus other bool/number swaps.
+    for mutate in (
+        lambda doc: doc.update(paper_only=1),
+        lambda doc: doc.update(paper_only=1.0),
+        lambda doc: doc.update(live_execution_enabled=0),
+        lambda doc: doc.update(live_execution_enabled=0.0),
+        lambda doc: doc["top_candidates"][0].update(first_hint_uv_ignition=1),
+    ):
+        other = copy.deepcopy(entry_scan["ranking"])
+        mutate(other)
+        gate = _gate(entry_scan, ranking_doc=embedded, standalone_ranking_doc=other, **pk)
+        assert gate["scan_pair_result"]["standalone_matches_embedded"] is False
+        assert gate["scan_pair_result"]["standalone_mismatch_reason"] == "UNAVAILABLE_INVALID"
+        assert gate["source_unavailable_reason"] == "UNAVAILABLE_INVALID"
+        assert gate["counts"]["eligible"] == 0
+        for row in gate["rows"]:
+            assert row["eligible"] is False
+            assert row["entry_authorized_by_side"] == {"LONG": False, "SHORT": False}
+
+    # Both documents structurally invalid with matching JSON values still fail closed.
+    bad_both = copy.deepcopy(entry_scan["ranking"])
+    bad_both["paper_only"] = 1
+    both_gate = _gate(
+        entry_scan, ranking_doc=bad_both, standalone_ranking_doc=copy.deepcopy(bad_both), **pk
+    )
+    assert both_gate["scan_pair_result"]["standalone_matches_embedded"] is False
+    assert both_gate["source_unavailable_reason"] == "UNAVAILABLE_INVALID"
+
+    # Digest mismatch still outranks structural / type mismatch on standalone.
+    wrong_digest = copy.deepcopy(entry_scan["ranking"])
+    wrong_digest["scan_code_digest"] = OTHER_DIGEST
+    wrong_digest["paper_only"] = 1
+    digest_gate = _gate(entry_scan, ranking_doc=embedded, standalone_ranking_doc=wrong_digest, **pk)
+    assert digest_gate["scan_pair_result"]["standalone_matches_embedded"] is False
+    assert (
+        digest_gate["scan_pair_result"]["standalone_mismatch_reason"]
+        == "UNAVAILABLE_DIGEST_MISMATCH"
+    )
+    assert digest_gate["source_unavailable_reason"] == "UNAVAILABLE_DIGEST_MISMATCH"
+
+
 def test_a_genuine_zero_member_publication_is_accepted(tmp_path: Path) -> None:
     """Nothing ranked and nothing eligible is a valid, current publication."""
     for candidates in ([], [_junk(sym, idx) for idx, sym in enumerate(DISARMED)]):
@@ -3090,6 +3382,20 @@ def test_the_gate_reads_a_stamped_inventory_without_generating_accounting(tmp_pa
         ("sip", ["alpaca_sip", "finra_trf_exchange_d"], True),
         ("boats", ["alpaca_boats"], True),
         ("SIP", ["alpaca_sip", "alpaca_opra_options", "ibkr_paper_4002"], True),
+        (
+            "sip",
+            [
+                "alpaca_sip",
+                "finra_trf_exchange_d",
+                "alpaca_opra_options",
+                "alpaca_news_fiscal_ai",
+                "alpaca_corporate_actions",
+            ],
+            True,
+        ),
+        ("overnight", ["alpaca_boats", "finra_trf_exchange_d"], True),
+        ("iex", ["alpaca_iex"], True),
+        ("delayed_sip", ["alpaca_delayed_sip"], True),
         ("sip", [], False),
         ("sip", None, False),
         ("", ["alpaca_sip"], False),
@@ -3100,6 +3406,16 @@ def test_the_gate_reads_a_stamped_inventory_without_generating_accounting(tmp_pa
         ("sip", ["alpaca_sip", ""], False),
         ("sip", ["yahoo_chart"], False),
         ("sip", "alpaca_sip", False),
+        # P1 #4: supplemental-only, unknown broker-prefixed, and feed-mismatched sources fail.
+        ("sip", ["alpaca_opra_options"], False),
+        ("sip", ["alpaca_news_fiscal_ai"], False),
+        ("sip", ["alpaca_corporate_actions"], False),
+        ("sip", ["finra_trf_exchange_d"], False),
+        ("sip", ["ibkr_paper_4002"], False),
+        ("sip", ["alpaca_yahoo_chart"], False),
+        ("sip", ["alpaca_sip", "alpaca_yahoo_chart"], False),
+        ("sip", ["alpaca_boats"], False),
+        ("boats", ["alpaca_sip"], False),
     ],
 )
 def test_acquisition_evidence_names_the_feed_and_whether_it_is_entitled(
@@ -3117,6 +3433,42 @@ def test_acquisition_evidence_names_the_feed_and_whether_it_is_entitled(
     assert without_movers["acquisition_evidence"]["entitled_source_present"] is False
     assert without_movers["source_unavailable_reason"] is None
     assert without_movers["counts"]["eligible"] == 0
+
+
+@pytest.mark.parametrize(
+    ("feed", "sources", "entitled", "authorized_long"),
+    [
+        ("sip", ["alpaca_sip", "finra_trf_exchange_d", "alpaca_opra_options"], True, True),
+        ("boats", ["alpaca_boats", "finra_trf_exchange_d"], True, True),
+        ("sip", ["alpaca_opra_options"], False, False),
+        ("sip", ["alpaca_news_fiscal_ai"], False, False),
+        ("sip", ["alpaca_yahoo_chart"], False, False),
+        ("sip", ["alpaca_sip", "alpaca_yahoo_chart"], False, False),
+        ("sip", ["alpaca_boats"], False, False),
+        ("sip", [], False, False),
+        ("sip", ["alpaca_sip", "tradingview_watchlist"], False, False),
+    ],
+)
+def test_equity_bar_source_compatibility_gates_entry_without_changing_eligibility(
+    tmp_path: Path, feed: str, sources: list[str], entitled: bool, authorized_long: bool
+) -> None:
+    """P1 #4: supplemental or unknown broker-prefixed sources never authorize equity entries."""
+    pin = _pin(long_qualified=1)
+    pk = {
+        "calibration_raw_bytes": _canonical(pin),
+        "calibration_expected_sha256": _sha(pin),
+        "calibration_expected_cohort_ids_by_side": _cohort_ids(pin),
+    }
+    entry_scan = _entry_scan(tmp_path, (1, 1, 1, 1, 1))
+    entry_scan["movers"].update(market_data_feed=feed, feed_sources=sources)
+    gate = _gate(entry_scan, **pk)
+    assert gate["source_unavailable_reason"] is None
+    assert gate["ranking_status"] == "CURRENT"
+    assert gate["acquisition_evidence"]["entitled_source_present"] is entitled
+    assert gate["acquisition_evidence"]["feed_sources"] == sources
+    nvda = next(row for row in gate["rows"] if row["symbol"] == "NVDA")
+    assert nvda["eligible"] is True
+    assert nvda["entry_authorized_by_side"] == {"LONG": authorized_long, "SHORT": False}
 
 
 # --------------------------------------------------------------------------------------
