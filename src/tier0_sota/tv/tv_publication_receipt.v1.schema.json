@@ -1,0 +1,631 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tier0-sota.local/schemas/tv_publication_receipt_v1.schema.json",
+  "title": "Per-output publication receipt (draft 0 of 2026-12-04, owned by the publisher contract)",
+  "$comment": "One receipt per governed output of one tick. It is sealed at publication. It never holds a symbol, a member or an alert body. Values measured at the reader's completed read are not in it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "output",
+    "byte_length",
+    "document_sha256",
+    "readback_sha256",
+    "published_at_utc",
+    "companion_published_at_utc",
+    "confirmed_at_utc",
+    "confirmed_by",
+    "source_scan",
+    "publisher_code_digest",
+    "ranking_status",
+    "unavailable_reason",
+    "source_age_secs",
+    "max_source_age_secs",
+    "max_age_secs",
+    "source_freshness",
+    "producer_clock",
+    "publisher_clock",
+    "calibration",
+    "counts",
+    "watchlist"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "tier0.tv-publication-receipt.v1"
+    },
+    "output": {
+      "enum": [
+        "live_meta_trend_manifest.json",
+        "live_tv_alert_manifest.json",
+        "tier0_sota_tv_watchlists_live.txt",
+        "tv_watchlist_sync_payload.json"
+      ]
+    },
+    "byte_length": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "document_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "readback_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "published_at_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}\\+00:00$",
+      "$comment": "The instant this output is keyed by. For the six-section file and the payload it is the Meta-Trend instant of the same tick."
+    },
+    "companion_published_at_utc": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}\\+00:00$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "confirmed_at_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}\\+00:00$"
+    },
+    "confirmed_by": {
+      "enum": [
+        "SAME_TICK",
+        "NEXT_TICK"
+      ]
+    },
+    "source_scan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scan_generated_at_utc",
+        "scan_code_digest",
+        "source_file_sha256",
+        "ranking_source",
+        "ranking_file_sha256"
+      ],
+      "properties": {
+        "scan_generated_at_utc": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scan_code_digest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source_file_sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ranking_source": {
+          "enum": [
+            "EMBEDDED",
+            "STANDALONE",
+            null
+          ],
+          "$comment": "EMBEDDED: only the generation embedded in the movers document was read. STANDALONE: the separate ranking file was also read and equalled the embedded generation."
+        },
+        "ranking_file_sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "publisher_code_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "ranking_status": {
+      "enum": [
+        "CURRENT",
+        "UNAVAILABLE_MISSING",
+        "UNAVAILABLE_STALE",
+        "UNAVAILABLE_INVALID",
+        "UNAVAILABLE_DIGEST_MISMATCH",
+        "UNAVAILABLE_CLOCK_UNVERIFIED"
+      ]
+    },
+    "unavailable_reason": {
+      "enum": [
+        null,
+        "UNAVAILABLE_MISSING",
+        "UNAVAILABLE_STALE",
+        "UNAVAILABLE_INVALID",
+        "UNAVAILABLE_DIGEST_MISMATCH",
+        "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH",
+        "UNAVAILABLE_CLOCK_UNVERIFIED"
+      ]
+    },
+    "source_age_secs": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "max_source_age_secs": {
+      "const": 180
+    },
+    "max_age_secs": {
+      "const": 60
+    },
+    "source_freshness": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "verdict",
+            "lower_bound_us",
+            "upper_bound_us",
+            "ceiling_us"
+          ],
+          "properties": {
+            "ceiling_us": {
+              "const": 180000000
+            }
+          },
+          "$comment": "The shared freshness check's result for the source stage at the publication instant, copied whole."
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "producer_clock": {
+      "anyOf": [
+        {
+          "type": "object",
+          "$comment": "The scanner's clock evidence, copied whole from the scan document."
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "publisher_clock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "boot_id_sha256",
+        "wall_unix_ns",
+        "boottime_before_ns",
+        "boottime_after_ns",
+        "clock_resolution_ns"
+      ],
+      "properties": {
+        "boot_id_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "wall_unix_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "boottime_before_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "boottime_after_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "clock_resolution_ns": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "calibration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "LONG",
+        "SHORT"
+      ],
+      "properties": {
+        "LONG": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "reason",
+            "qualified_count",
+            "cohort_count"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "QUALIFIED",
+                "NOT_QUALIFIED",
+                "UNAVAILABLE"
+              ]
+            },
+            "reason": {
+              "enum": [
+                null,
+                "NO_QUALIFYING_ENTRY_RULE",
+                "CALIBRATION_EVIDENCE_NOT_SUPPLIED",
+                "CALIBRATION_EVIDENCE_INVALID"
+              ]
+            },
+            "qualified_count": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "cohort_count": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "SHORT": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "reason",
+            "qualified_count",
+            "cohort_count"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "QUALIFIED",
+                "NOT_QUALIFIED",
+                "UNAVAILABLE"
+              ]
+            },
+            "reason": {
+              "enum": [
+                null,
+                "NO_QUALIFYING_ENTRY_RULE",
+                "CALIBRATION_EVIDENCE_NOT_SUPPLIED",
+                "CALIBRATION_EVIDENCE_INVALID"
+              ]
+            },
+            "qualified_count": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "cohort_count": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rows",
+        "eligible",
+        "disarmed",
+        "eligible_disarmed",
+        "unavailable"
+      ],
+      "properties": {
+        "rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "eligible": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "disarmed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "eligible_disarmed": {
+          "const": 0
+        },
+        "unavailable": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "watchlist": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "section_line_counts",
+            "overlap_symbols",
+            "unresolved_exchange",
+            "disarmed_excluded"
+          ],
+          "properties": {
+            "section_line_counts": {
+              "type": "array",
+              "minItems": 6,
+              "maxItems": 6,
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "overlap_symbols": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "unresolved_exchange": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "disarmed_excluded": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "An unavailable source has zero eligible rows.",
+      "if": {
+        "required": [
+          "unavailable_reason"
+        ],
+        "properties": {
+          "unavailable_reason": {
+            "type": "string"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "counts": {
+            "properties": {
+              "eligible": {
+                "const": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "A current source has no reason other than the publisher digest rule, and names its scan.",
+      "if": {
+        "required": [
+          "ranking_status"
+        ],
+        "properties": {
+          "ranking_status": {
+            "const": "CURRENT"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "unavailable_reason": {
+            "enum": [
+              null,
+              "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH"
+            ]
+          },
+          "source_age_secs": {
+            "type": "number",
+            "minimum": 0,
+            "exclusiveMaximum": 180
+          },
+          "source_freshness": {
+            "type": "object"
+          },
+          "producer_clock": {
+            "type": "object"
+          },
+          "source_scan": {
+            "properties": {
+              "scan_generated_at_utc": {
+                "type": "string"
+              },
+              "scan_code_digest": {
+                "type": "string"
+              },
+              "source_file_sha256": {
+                "type": "string"
+              },
+              "ranking_source": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "An unverified clock is its own status and reason.",
+      "if": {
+        "required": [
+          "ranking_status"
+        ],
+        "properties": {
+          "ranking_status": {
+            "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "unavailable_reason": {
+            "const": "UNAVAILABLE_CLOCK_UNVERIFIED"
+          }
+        }
+      }
+    },
+    {
+      "$comment": "The Meta-Trend output has no companion. Every other output has one.",
+      "if": {
+        "required": [
+          "output"
+        ],
+        "properties": {
+          "output": {
+            "const": "live_meta_trend_manifest.json"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "companion_published_at_utc": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "companion_published_at_utc": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "$comment": "The two display outputs carry the watchlist counts. The two JSON manifests do not.",
+      "if": {
+        "required": [
+          "output"
+        ],
+        "properties": {
+          "output": {
+            "enum": [
+              "tier0_sota_tv_watchlists_live.txt",
+              "tv_watchlist_sync_payload.json"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "watchlist": {
+            "type": "object"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "watchlist": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "$comment": "A separately read ranking is named by its digest.",
+      "if": {
+        "required": [
+          "source_scan"
+        ],
+        "properties": {
+          "source_scan": {
+            "required": [
+              "ranking_source"
+            ],
+            "properties": {
+              "ranking_source": {
+                "const": "STANDALONE"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source_scan": {
+            "properties": {
+              "ranking_file_sha256": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "source_scan": {
+            "properties": {
+              "ranking_file_sha256": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

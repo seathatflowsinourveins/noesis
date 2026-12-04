@@ -1,0 +1,472 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tier0-sota.local/schemas/tv_watchlist_sync_payload_v2.schema.json",
+  "title": "Governed six-section watchlist payload (draft 0 of 2026-12-04, owned by the publisher contract)",
+  "$comment": "Derived in the same tick from the same source snapshot as the six-section text file. It carries display membership only: no cloud list id, no tool name, no sync state.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "publication",
+    "source_scan",
+    "watchlist_file",
+    "sections",
+    "overlaps",
+    "counts"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "tier0.tv-watchlist-sync-payload.v2"
+    },
+    "publication": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "output",
+        "published_at_utc",
+        "publisher_code_digest"
+      ],
+      "properties": {
+        "output": {
+          "const": "tv_watchlist_sync_payload.json"
+        },
+        "published_at_utc": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}\\+00:00$"
+        },
+        "publisher_code_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "source_scan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scan_generated_at_utc",
+        "scan_code_digest",
+        "unavailable_reason"
+      ],
+      "properties": {
+        "scan_generated_at_utc": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scan_code_digest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unavailable_reason": {
+          "enum": [
+            null,
+            "UNAVAILABLE_MISSING",
+            "UNAVAILABLE_STALE",
+            "UNAVAILABLE_INVALID",
+            "UNAVAILABLE_DIGEST_MISMATCH",
+            "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH",
+            "UNAVAILABLE_CLOCK_UNVERIFIED"
+          ]
+        }
+      }
+    },
+    "watchlist_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "output",
+        "sha256",
+        "byte_length"
+      ],
+      "properties": {
+        "output": {
+          "const": "tier0_sota_tv_watchlists_live.txt"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "byte_length": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "sections": {
+      "type": "array",
+      "minItems": 6,
+      "maxItems": 6,
+      "prefixItems": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "index",
+            "header",
+            "kind",
+            "members",
+            "projected_members"
+          ],
+          "properties": {
+            "index": {
+              "const": 1
+            },
+            "header": {
+              "const": "###01_MACRO_REGIME_BREADTH"
+            },
+            "kind": {
+              "const": "STATIC"
+            },
+            "members": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+                "maxLength": 40
+              },
+              "uniqueItems": true
+            },
+            "projected_members": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+                "maxLength": 40
+              },
+              "uniqueItems": true
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "index",
+            "header",
+            "kind",
+            "members",
+            "projected_members"
+          ],
+          "properties": {
+            "index": {
+              "const": 2
+            },
+            "header": {
+              "const": "###02_CRASH_DEFENSIVE_HEDGES"
+            },
+            "kind": {
+              "const": "STATIC"
+            },
+            "members": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+                "maxLength": 40
+              },
+              "uniqueItems": true
+            },
+            "projected_members": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+                "maxLength": 40
+              },
+              "uniqueItems": true
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "index",
+            "header",
+            "kind",
+            "members",
+            "projected_members"
+          ],
+          "properties": {
+            "index": {
+              "const": 3
+            },
+            "header": {
+              "const": "###03_LIVE_MOVERS_TOP15"
+            },
+            "kind": {
+              "const": "DYNAMIC"
+            },
+            "members": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+                "maxLength": 40
+              },
+              "uniqueItems": true
+            },
+            "projected_members": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+                "maxLength": 40
+              },
+              "uniqueItems": true
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "index",
+            "header",
+            "kind",
+            "members",
+            "projected_members"
+          ],
+          "properties": {
+            "index": {
+              "const": 4
+            },
+            "header": {
+              "const": "###04_DARKPOOL_UNUSUAL_VOL"
+            },
+            "kind": {
+              "const": "DYNAMIC"
+            },
+            "members": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+                "maxLength": 40
+              },
+              "uniqueItems": true
+            },
+            "projected_members": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+                "maxLength": 40
+              },
+              "uniqueItems": true
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "index",
+            "header",
+            "kind",
+            "members",
+            "projected_members"
+          ],
+          "properties": {
+            "index": {
+              "const": 5
+            },
+            "header": {
+              "const": "###05_BIDIRECTIONAL_PAIRS"
+            },
+            "kind": {
+              "const": "STATIC"
+            },
+            "members": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+                "maxLength": 40
+              },
+              "uniqueItems": true
+            },
+            "projected_members": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+                "maxLength": 40
+              },
+              "uniqueItems": true
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "index",
+            "header",
+            "kind",
+            "members",
+            "projected_members"
+          ],
+          "properties": {
+            "index": {
+              "const": 6
+            },
+            "header": {
+              "const": "###06_OVERNIGHT_24X5_LEADERS"
+            },
+            "kind": {
+              "const": "STATIC"
+            },
+            "members": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+                "maxLength": 40
+              },
+              "uniqueItems": true
+            },
+            "projected_members": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+                "maxLength": 40
+              },
+              "uniqueItems": true
+            }
+          }
+        }
+      ],
+      "items": false
+    },
+    "overlaps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tv_symbol",
+          "section_indexes",
+          "projected_section_index"
+        ],
+        "properties": {
+          "tv_symbol": {
+            "type": "string",
+            "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+            "maxLength": 40
+          },
+          "section_indexes": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 6,
+            "uniqueItems": true,
+            "items": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 6
+            }
+          },
+          "projected_section_index": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 6
+          }
+        }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "members_total",
+        "projected_total",
+        "overlap_symbols",
+        "unresolved_exchange",
+        "disarmed_excluded"
+      ],
+      "properties": {
+        "members_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "projected_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "overlap_symbols": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unresolved_exchange": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "disarmed_excluded": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "With an unavailable source the two dynamic sections are empty.",
+      "if": {
+        "required": [
+          "source_scan"
+        ],
+        "properties": {
+          "source_scan": {
+            "required": [
+              "unavailable_reason"
+            ],
+            "properties": {
+              "unavailable_reason": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "sections": {
+            "prefixItems": [
+              {},
+              {},
+              {
+                "properties": {
+                  "members": {
+                    "maxItems": 0
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "members": {
+                    "maxItems": 0
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

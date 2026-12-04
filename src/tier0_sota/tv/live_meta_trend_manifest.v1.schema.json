@@ -1,0 +1,2068 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tier0-sota.local/schemas/live_meta_trend_manifest_v1.schema.json",
+  "title": "Tier-0 live Meta-Trend manifest (tier0.live-meta-trend.v1), Phase 0 draft v2 with erratum 01",
+  "description": "Draft, not landed. One document is one publication of live_meta_trend_manifest.json. The publication instant, the source scan identity and every bar close are three separate clocks. Rules that need a clock, a count or a comparison between two fields are not expressible here and are listed in 01-publisher-contract.md section 9.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "publication",
+    "source_scan",
+    "safety",
+    "counts",
+    "rows",
+    "calibration"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "tier0.live-meta-trend.v1"
+    },
+    "publication": {
+      "$ref": "#/$defs/publication"
+    },
+    "source_scan": {
+      "$ref": "#/$defs/source_scan"
+    },
+    "safety": {
+      "$ref": "#/$defs/safety"
+    },
+    "counts": {
+      "$ref": "#/$defs/counts"
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/row"
+      }
+    },
+    "calibration": {
+      "$ref": "#/$defs/calibration"
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "A source that is unavailable for any reason makes every row ineligible, and every row repeats a reason.",
+      "if": {
+        "required": [
+          "source_scan"
+        ],
+        "properties": {
+          "source_scan": {
+            "required": [
+              "unavailable_reason"
+            ],
+            "properties": {
+              "unavailable_reason": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "counts": {
+            "properties": {
+              "eligible": {
+                "const": 0
+              }
+            }
+          },
+          "rows": {
+            "items": {
+              "properties": {
+                "eligible": {
+                  "const": false
+                },
+                "unavailable_reason": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "The publisher-digest rule is a fact about the whole publication. No row carries it while the source is available.",
+      "if": {
+        "required": [
+          "source_scan"
+        ],
+        "properties": {
+          "source_scan": {
+            "required": [
+              "unavailable_reason"
+            ],
+            "properties": {
+              "unavailable_reason": {
+                "const": null
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "rows": {
+            "items": {
+              "properties": {
+                "unavailable_reason": {
+                  "not": {
+                    "const": "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Every row repeats the source's reason.",
+      "if": {
+        "required": [
+          "source_scan"
+        ],
+        "properties": {
+          "source_scan": {
+            "required": [
+              "unavailable_reason"
+            ],
+            "properties": {
+              "unavailable_reason": {
+                "const": "UNAVAILABLE_MISSING"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "rows": {
+            "items": {
+              "properties": {
+                "unavailable_reason": {
+                  "const": "UNAVAILABLE_MISSING"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Every row repeats the source's reason.",
+      "if": {
+        "required": [
+          "source_scan"
+        ],
+        "properties": {
+          "source_scan": {
+            "required": [
+              "unavailable_reason"
+            ],
+            "properties": {
+              "unavailable_reason": {
+                "const": "UNAVAILABLE_STALE"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "rows": {
+            "items": {
+              "properties": {
+                "unavailable_reason": {
+                  "const": "UNAVAILABLE_STALE"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Every row repeats the source's reason.",
+      "if": {
+        "required": [
+          "source_scan"
+        ],
+        "properties": {
+          "source_scan": {
+            "required": [
+              "unavailable_reason"
+            ],
+            "properties": {
+              "unavailable_reason": {
+                "const": "UNAVAILABLE_INVALID"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "rows": {
+            "items": {
+              "properties": {
+                "unavailable_reason": {
+                  "const": "UNAVAILABLE_INVALID"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Every row repeats the source's reason.",
+      "if": {
+        "required": [
+          "source_scan"
+        ],
+        "properties": {
+          "source_scan": {
+            "required": [
+              "unavailable_reason"
+            ],
+            "properties": {
+              "unavailable_reason": {
+                "const": "UNAVAILABLE_DIGEST_MISMATCH"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "rows": {
+            "items": {
+              "properties": {
+                "unavailable_reason": {
+                  "const": "UNAVAILABLE_DIGEST_MISMATCH"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Every row repeats the source's reason.",
+      "if": {
+        "required": [
+          "source_scan"
+        ],
+        "properties": {
+          "source_scan": {
+            "required": [
+              "unavailable_reason"
+            ],
+            "properties": {
+              "unavailable_reason": {
+                "const": "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "rows": {
+            "items": {
+              "properties": {
+                "unavailable_reason": {
+                  "const": "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "sha256_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "publication_instant_utc": {
+      "$comment": "format: date-time is an annotation in 2020-12 and is not checked by the pinned validator, so the lexical form is fixed by pattern and length: UTC, offset written +00:00, exactly six fractional digits. The fixed length also refuses a trailing newline, which the pinned validator's '$' would otherwise let through. Calendar validity (for example 30 February) is an application check.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\\.[0-9]{6}\\+00:00$",
+      "minLength": 32,
+      "maxLength": 32
+    },
+    "publication_instant_et": {
+      "$comment": "A rendering of published_at_utc in America/New_York. Never used to compute age. That the offset is the right one for the date is an application check.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\\.[0-9]{6}-0[45]:00$",
+      "minLength": 32,
+      "maxLength": 32
+    },
+    "source_instant_utc": {
+      "$comment": "A source timestamp copied unchanged. The scanner writes datetime.isoformat(), which leaves the fraction out when it is zero.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,6})?\\+00:00$",
+      "minLength": 25,
+      "maxLength": 32,
+      "not": {
+        "pattern": "[\\n\\r]"
+      }
+    },
+    "session_date": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$",
+      "minLength": 10,
+      "maxLength": 10
+    },
+    "vote": {
+      "enum": [
+        -1,
+        0,
+        1,
+        null
+      ]
+    },
+    "publication": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "output",
+        "published_at_utc",
+        "published_at_et",
+        "max_age_secs",
+        "publisher_code_digest"
+      ],
+      "properties": {
+        "output": {
+          "const": "live_meta_trend_manifest.json"
+        },
+        "published_at_utc": {
+          "$ref": "#/$defs/publication_instant_utc"
+        },
+        "published_at_et": {
+          "$ref": "#/$defs/publication_instant_et"
+        },
+        "max_age_secs": {
+          "const": 60
+        },
+        "publisher_code_digest": {
+          "$ref": "#/$defs/sha256_hex"
+        }
+      }
+    },
+    "source_scan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scan_generated_at_utc",
+        "scan_code_digest",
+        "risk_kernel_sha256",
+        "movers_schema_version",
+        "ranking_schema_version",
+        "ranking_status",
+        "unavailable_reason",
+        "source_file_sha256",
+        "source_age_secs",
+        "max_source_age_secs",
+        "active_session",
+        "ranking_source",
+        "ranking_file_sha256"
+      ],
+      "properties": {
+        "scan_generated_at_utc": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/source_instant_utc"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scan_code_digest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256_hex"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "risk_kernel_sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256_hex"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "movers_schema_version": {
+          "enum": [
+            "tier0.whole-market-movers.v2",
+            null
+          ]
+        },
+        "ranking_schema_version": {
+          "enum": [
+            "tier0.grand-market-ranking.v1",
+            null
+          ]
+        },
+        "ranking_status": {
+          "$comment": "The status of the scan pair as the publisher evaluated it at the publication instant: the canonical gate's result with the 180-second ceiling, or UNAVAILABLE_INVALID from the publisher's guard against a scan instant later than the publication instant.",
+          "enum": [
+            "CURRENT",
+            "UNAVAILABLE_MISSING",
+            "UNAVAILABLE_STALE",
+            "UNAVAILABLE_INVALID",
+            "UNAVAILABLE_DIGEST_MISMATCH"
+          ]
+        },
+        "unavailable_reason": {
+          "enum": [
+            null,
+            "UNAVAILABLE_MISSING",
+            "UNAVAILABLE_STALE",
+            "UNAVAILABLE_INVALID",
+            "UNAVAILABLE_DIGEST_MISMATCH",
+            "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH"
+          ]
+        },
+        "source_file_sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256_hex"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source_age_secs": {
+          "$comment": "Publication instant minus scan instant. Null when the scan instant is missing, unreadable or later than the publication instant.",
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_source_age_secs": {
+          "$comment": "Decided: 180 seconds, unavailable at equality (rollout item 111, event e6627).",
+          "const": 180
+        },
+        "active_session": {
+          "enum": [
+            "PRE_MARKET",
+            "RTH",
+            "AFTER_HOURS",
+            "OVERNIGHT",
+            "CLOSED",
+            null
+          ]
+        },
+        "ranking_source": {
+          "$comment": "Which ranking document the canonical gate used: the standalone file first, the copy embedded in the movers manifest only when the standalone file is missing.",
+          "enum": [
+            "STANDALONE",
+            "EMBEDDED",
+            null
+          ]
+        },
+        "ranking_file_sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256_hex"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "$comment": "An available source names its scan completely and its canonical ranking status is CURRENT.",
+          "if": {
+            "required": [
+              "unavailable_reason"
+            ],
+            "properties": {
+              "unavailable_reason": {
+                "const": null
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "scan_generated_at_utc": {
+                "type": "string"
+              },
+              "scan_code_digest": {
+                "type": "string"
+              },
+              "risk_kernel_sha256": {
+                "type": "string"
+              },
+              "movers_schema_version": {
+                "type": "string"
+              },
+              "ranking_schema_version": {
+                "type": "string"
+              },
+              "ranking_status": {
+                "const": "CURRENT"
+              },
+              "source_file_sha256": {
+                "type": "string"
+              },
+              "source_age_secs": {
+                "type": "number"
+              },
+              "active_session": {
+                "type": "string"
+              },
+              "ranking_source": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "$comment": "A standalone ranking file is named by its digest. An embedded or absent ranking has none.",
+          "if": {
+            "required": [
+              "ranking_source"
+            ],
+            "properties": {
+              "ranking_source": {
+                "const": "STANDALONE"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "ranking_file_sha256": {
+                "type": "string"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "ranking_file_sha256": {
+                "const": null
+              }
+            }
+          }
+        },
+        {
+          "$comment": "With a current scan pair the only reason left is the publisher's own code-digest rule.",
+          "if": {
+            "required": [
+              "ranking_status"
+            ],
+            "properties": {
+              "ranking_status": {
+                "const": "CURRENT"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unavailable_reason": {
+                "enum": [
+                  null,
+                  "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "ranking_status"
+            ],
+            "properties": {
+              "ranking_status": {
+                "const": "UNAVAILABLE_MISSING"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unavailable_reason": {
+                "const": "UNAVAILABLE_MISSING"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "ranking_status"
+            ],
+            "properties": {
+              "ranking_status": {
+                "const": "UNAVAILABLE_STALE"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unavailable_reason": {
+                "const": "UNAVAILABLE_STALE"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "ranking_status"
+            ],
+            "properties": {
+              "ranking_status": {
+                "const": "UNAVAILABLE_DIGEST_MISMATCH"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unavailable_reason": {
+                "const": "UNAVAILABLE_DIGEST_MISMATCH"
+              }
+            }
+          }
+        },
+        {
+          "$comment": "The canonical gate shows the ranking side as invalid when the movers side shows the digest mismatch.",
+          "if": {
+            "required": [
+              "ranking_status"
+            ],
+            "properties": {
+              "ranking_status": {
+                "const": "UNAVAILABLE_INVALID"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unavailable_reason": {
+                "enum": [
+                  "UNAVAILABLE_INVALID",
+                  "UNAVAILABLE_DIGEST_MISMATCH"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "$comment": "A current scan pair names its scan completely and is younger than the 180-second ceiling.",
+          "if": {
+            "required": [
+              "ranking_status"
+            ],
+            "properties": {
+              "ranking_status": {
+                "const": "CURRENT"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "scan_generated_at_utc": {
+                "type": "string"
+              },
+              "scan_code_digest": {
+                "type": "string"
+              },
+              "risk_kernel_sha256": {
+                "type": "string"
+              },
+              "movers_schema_version": {
+                "type": "string"
+              },
+              "ranking_schema_version": {
+                "type": "string"
+              },
+              "source_file_sha256": {
+                "type": "string"
+              },
+              "source_age_secs": {
+                "type": "number",
+                "minimum": 0,
+                "exclusiveMaximum": 180
+              },
+              "active_session": {
+                "type": "string"
+              },
+              "ranking_source": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "$comment": "Stale is a statement about an age: the scan instant is known and the age is at or over the ceiling.",
+          "if": {
+            "required": [
+              "ranking_status"
+            ],
+            "properties": {
+              "ranking_status": {
+                "const": "UNAVAILABLE_STALE"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "scan_generated_at_utc": {
+                "type": "string"
+              },
+              "source_age_secs": {
+                "type": "number",
+                "minimum": 180
+              }
+            }
+          }
+        }
+      ]
+    },
+    "safety": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "paper_only",
+        "live_execution_enabled"
+      ],
+      "properties": {
+        "paper_only": {
+          "const": true
+        },
+        "live_execution_enabled": {
+          "const": false
+        }
+      }
+    },
+    "counts": {
+      "$comment": "rows = number of rows; eligible = rows with eligible true; disarmed = rows with disarmed true; unavailable = rows with a non-null unavailable_reason. That the numbers match the rows is an application check.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rows",
+        "eligible",
+        "disarmed",
+        "eligible_disarmed",
+        "unavailable"
+      ],
+      "properties": {
+        "rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "eligible": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "disarmed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "eligible_disarmed": {
+          "const": 0
+        },
+        "unavailable": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "symbol",
+        "tv_symbol",
+        "grand_rank",
+        "disarmed",
+        "disarm_reasons",
+        "unavailable_reason",
+        "source_extreme_mover_eligible",
+        "eligible",
+        "timeframes",
+        "meta_trend"
+      ],
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "pattern": "^[A-Z0-9][A-Z0-9.\\-]{0,15}$",
+          "maxLength": 16,
+          "not": {
+            "pattern": "[\\n\\r]"
+          }
+        },
+        "tv_symbol": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Z0-9_]+:[A-Z0-9][A-Z0-9.\\-_!]*$",
+              "maxLength": 40,
+              "not": {
+                "pattern": "[\\n\\r]"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "grand_rank": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "disarmed": {
+          "type": "boolean"
+        },
+        "disarm_reasons": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "unavailable_reason": {
+          "enum": [
+            null,
+            "UNAVAILABLE_MISSING",
+            "UNAVAILABLE_STALE",
+            "UNAVAILABLE_INVALID",
+            "UNAVAILABLE_DIGEST_MISMATCH",
+            "UNAVAILABLE_PUBLISHER_DIGEST_MISMATCH"
+          ]
+        },
+        "source_extreme_mover_eligible": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "eligible": {
+          "type": "boolean"
+        },
+        "timeframes": {
+          "$ref": "#/$defs/timeframes"
+        },
+        "meta_trend": {
+          "$ref": "#/$defs/meta_trend"
+        }
+      },
+      "allOf": [
+        {
+          "$comment": "A row that carries a disarm reason is disarmed.",
+          "if": {
+            "required": [
+              "disarm_reasons"
+            ],
+            "properties": {
+              "disarm_reasons": {
+                "minItems": 1
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "disarmed": {
+                "const": true
+              }
+            }
+          }
+        },
+        {
+          "$comment": "A disarmed row is never eligible.",
+          "if": {
+            "required": [
+              "disarmed"
+            ],
+            "properties": {
+              "disarmed": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "eligible": {
+                "const": false
+              }
+            }
+          }
+        },
+        {
+          "$comment": "A row with an unavailable reason is never eligible.",
+          "if": {
+            "required": [
+              "unavailable_reason"
+            ],
+            "properties": {
+              "unavailable_reason": {
+                "type": "string"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "eligible": {
+                "const": false
+              }
+            }
+          }
+        },
+        {
+          "$comment": "Only a source flag that is literally true can make a row eligible.",
+          "if": {
+            "required": [
+              "source_extreme_mover_eligible"
+            ],
+            "properties": {
+              "source_extreme_mover_eligible": {
+                "const": true
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "eligible": {
+                "const": false
+              }
+            }
+          }
+        },
+        {
+          "$comment": "The trend is substantiated exactly when all five timeframe records carry a vote.",
+          "if": {
+            "required": [
+              "timeframes"
+            ],
+            "properties": {
+              "timeframes": {
+                "required": [
+                  "1m",
+                  "5m",
+                  "15m",
+                  "1h",
+                  "1D"
+                ],
+                "properties": {
+                  "1m": {
+                    "required": [
+                      "vote"
+                    ],
+                    "properties": {
+                      "vote": {
+                        "type": "integer"
+                      }
+                    }
+                  },
+                  "5m": {
+                    "required": [
+                      "vote"
+                    ],
+                    "properties": {
+                      "vote": {
+                        "type": "integer"
+                      }
+                    }
+                  },
+                  "15m": {
+                    "required": [
+                      "vote"
+                    ],
+                    "properties": {
+                      "vote": {
+                        "type": "integer"
+                      }
+                    }
+                  },
+                  "1h": {
+                    "required": [
+                      "vote"
+                    ],
+                    "properties": {
+                      "vote": {
+                        "type": "integer"
+                      }
+                    }
+                  },
+                  "1D": {
+                    "required": [
+                      "vote"
+                    ],
+                    "properties": {
+                      "vote": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "meta_trend": {
+                "properties": {
+                  "status": {
+                    "const": "SUBSTANTIATED"
+                  }
+                }
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "meta_trend": {
+                "properties": {
+                  "status": {
+                    "const": "UNAVAILABLE"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "$comment": "The daily vote stands on the 1m close. Without a 1m vote there is no daily vote, and the daily reason says so whatever else is also true.",
+          "if": {
+            "required": [
+              "timeframes"
+            ],
+            "properties": {
+              "timeframes": {
+                "required": [
+                  "1m"
+                ],
+                "properties": {
+                  "1m": {
+                    "required": [
+                      "vote"
+                    ],
+                    "properties": {
+                      "vote": {
+                        "const": null
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "timeframes": {
+                "properties": {
+                  "1D": {
+                    "properties": {
+                      "vote": {
+                        "const": null
+                      },
+                      "unavailable_reason": {
+                        "const": "DEPENDS_ON_1M_UNAVAILABLE"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "$comment": "With a 1m vote the daily reason is never the 1m dependence.",
+          "if": {
+            "required": [
+              "timeframes"
+            ],
+            "properties": {
+              "timeframes": {
+                "required": [
+                  "1m"
+                ],
+                "properties": {
+                  "1m": {
+                    "required": [
+                      "vote"
+                    ],
+                    "properties": {
+                      "vote": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "timeframes": {
+                "properties": {
+                  "1D": {
+                    "properties": {
+                      "unavailable_reason": {
+                        "not": {
+                          "const": "DEPENDS_ON_1M_UNAVAILABLE"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "timeframes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "1m",
+        "5m",
+        "15m",
+        "1h",
+        "1D"
+      ],
+      "properties": {
+        "1m": {
+          "$ref": "#/$defs/intraday_timeframe"
+        },
+        "5m": {
+          "$ref": "#/$defs/intraday_timeframe"
+        },
+        "15m": {
+          "$ref": "#/$defs/intraday_timeframe"
+        },
+        "1h": {
+          "$ref": "#/$defs/intraday_timeframe"
+        },
+        "1D": {
+          "$ref": "#/$defs/daily_timeframe"
+        }
+      }
+    },
+    "intraday_timeframe": {
+      "$comment": "Bar facts and the vote are separate. A closed bar always carries its close. A vote needs a closed bar and no reason against it. CLOSED means the producer attests that the bar is final. A bar time that was only observed is carried in source_bar_close_utc with bar_state UNAVAILABLE and reason SOURCE_BAR_FINALITY_NOT_ATTESTED, and carries no vote (erratum 01; MASTER, rollout item 111, event e6774). LIMIT: this schema cannot tell an attested close from an observed time that a producer or publisher has labelled CLOSED. No field carries the attestation itself. Labelling a bar CLOSED only on the producer's finality fact is an application rule of the publisher, as it was in draft v2.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "vote",
+        "source_vote",
+        "bar_state",
+        "bar_close_utc",
+        "source",
+        "unavailable_reason"
+      ],
+      "properties": {
+        "vote": {
+          "$ref": "#/$defs/vote"
+        },
+        "source_vote": {
+          "$ref": "#/$defs/vote"
+        },
+        "bar_state": {
+          "enum": [
+            "CLOSED",
+            "FORMING",
+            "UNAVAILABLE"
+          ]
+        },
+        "bar_close_utc": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/source_instant_utc"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "unavailable_reason": {
+          "enum": [
+            null,
+            "SOURCE_BAR_CLOSE_NOT_PUBLISHED",
+            "SOURCE_BAR_FORMING",
+            "SOURCE_BAR_CLOSE_INVALID",
+            "SOURCE_VOTE_MISSING",
+            "SOURCE_BAR_FINALITY_NOT_ATTESTED"
+          ]
+        },
+        "source_bar_close_utc": {
+          "$comment": "The bar time the source published, copied as raw evidence under the reason SOURCE_BAR_FINALITY_NOT_ATTESTED and nowhere else. It is never counted: displays, tiers and alerts read bar_close_utc and vote only. Proposed name (erratum 01).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/source_instant_utc"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "bar_state"
+            ],
+            "properties": {
+              "bar_state": {
+                "const": "CLOSED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "bar_close_utc": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "bar_close_utc": {
+                "const": null
+              },
+              "source": {
+                "const": null
+              },
+              "vote": {
+                "const": null
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "vote"
+            ],
+            "properties": {
+              "vote": {
+                "type": "integer"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "bar_state": {
+                "const": "CLOSED"
+              },
+              "unavailable_reason": {
+                "const": null
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "unavailable_reason": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "$comment": "A closed bar without a vote says the vote is missing, and the scanner's vote is then absent too.",
+          "if": {
+            "required": [
+              "bar_state",
+              "vote"
+            ],
+            "properties": {
+              "bar_state": {
+                "const": "CLOSED"
+              },
+              "vote": {
+                "const": null
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unavailable_reason": {
+                "const": "SOURCE_VOTE_MISSING"
+              },
+              "source_vote": {
+                "const": null
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "bar_state"
+            ],
+            "properties": {
+              "bar_state": {
+                "const": "FORMING"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unavailable_reason": {
+                "const": "SOURCE_BAR_FORMING"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "bar_state"
+            ],
+            "properties": {
+              "bar_state": {
+                "const": "UNAVAILABLE"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unavailable_reason": {
+                "enum": [
+                  "SOURCE_BAR_CLOSE_NOT_PUBLISHED",
+                  "SOURCE_BAR_CLOSE_INVALID",
+                  "SOURCE_BAR_FINALITY_NOT_ATTESTED"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "$comment": "The publisher computes no vote: a vote that is carried equals the scanner's vote.",
+          "if": {
+            "required": [
+              "vote"
+            ],
+            "properties": {
+              "vote": {
+                "const": 1
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source_vote": {
+                "const": 1
+              }
+            }
+          }
+        },
+        {
+          "$comment": "The publisher computes no vote: a vote that is carried equals the scanner's vote.",
+          "if": {
+            "required": [
+              "vote"
+            ],
+            "properties": {
+              "vote": {
+                "const": 0
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source_vote": {
+                "const": 0
+              }
+            }
+          }
+        },
+        {
+          "$comment": "The publisher computes no vote: a vote that is carried equals the scanner's vote.",
+          "if": {
+            "required": [
+              "vote"
+            ],
+            "properties": {
+              "vote": {
+                "const": -1
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source_vote": {
+                "const": -1
+              }
+            }
+          }
+        },
+        {
+          "$comment": "Finality not attested means a bar time was observed, and the record carries it. Under every other reason, and on a closed bar, there is no observed bar time: a bar the source did not publish has none, a forming bar has no close, and an invalid time is not carried.",
+          "if": {
+            "required": [
+              "unavailable_reason"
+            ],
+            "properties": {
+              "unavailable_reason": {
+                "const": "SOURCE_BAR_FINALITY_NOT_ATTESTED"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "source_bar_close_utc"
+            ],
+            "properties": {
+              "source_bar_close_utc": {
+                "type": "string"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source_bar_close_utc": {
+                "const": null
+              }
+            }
+          }
+        }
+      ]
+    },
+    "daily_timeframe": {
+      "$comment": "The prior completed day and the vote are separate. A known prior day is always carried with its date and close, even when the vote is unavailable.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "vote",
+        "source_vote",
+        "vote_basis",
+        "prior_bar_state",
+        "prior_session_date",
+        "prior_close_utc",
+        "current_bar_state",
+        "current_session_date",
+        "source",
+        "unavailable_reason"
+      ],
+      "properties": {
+        "vote": {
+          "$ref": "#/$defs/vote"
+        },
+        "source_vote": {
+          "$ref": "#/$defs/vote"
+        },
+        "vote_basis": {
+          "$comment": "The basis of vote. source_vote is whatever the scanner computed and may stand on a different basis.",
+          "const": "LAST_CLOSED_1M_VS_PRIOR_EXTENDED_SESSION_CLOSE"
+        },
+        "prior_bar_state": {
+          "enum": [
+            "CLOSED",
+            "UNAVAILABLE"
+          ]
+        },
+        "prior_session_date": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/session_date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prior_close_utc": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/source_instant_utc"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "current_bar_state": {
+          "enum": [
+            "PENDING",
+            "CLOSED",
+            "UNAVAILABLE"
+          ]
+        },
+        "current_session_date": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/session_date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "unavailable_reason": {
+          "enum": [
+            null,
+            "SOURCE_PRIOR_SESSION_NOT_PUBLISHED",
+            "SOURCE_PRIOR_CLOSE_FALLBACK_USED",
+            "SOURCE_BAR_CLOSE_INVALID",
+            "SOURCE_VOTE_MISSING",
+            "DEPENDS_ON_1M_UNAVAILABLE"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "prior_bar_state"
+            ],
+            "properties": {
+              "prior_bar_state": {
+                "const": "CLOSED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "prior_session_date": {
+                "type": "string"
+              },
+              "prior_close_utc": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "prior_session_date": {
+                "const": null
+              },
+              "prior_close_utc": {
+                "const": null
+              },
+              "source": {
+                "const": null
+              },
+              "vote": {
+                "const": null
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "vote"
+            ],
+            "properties": {
+              "vote": {
+                "type": "integer"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "prior_bar_state": {
+                "const": "CLOSED"
+              },
+              "unavailable_reason": {
+                "const": null
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "unavailable_reason": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "current_bar_state"
+            ],
+            "properties": {
+              "current_bar_state": {
+                "enum": [
+                  "PENDING",
+                  "CLOSED"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "current_session_date": {
+                "type": "string"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "current_session_date": {
+                "const": null
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "prior_bar_state"
+            ],
+            "properties": {
+              "prior_bar_state": {
+                "const": "UNAVAILABLE"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unavailable_reason": {
+                "enum": [
+                  "SOURCE_PRIOR_SESSION_NOT_PUBLISHED",
+                  "SOURCE_BAR_CLOSE_INVALID",
+                  "DEPENDS_ON_1M_UNAVAILABLE"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "prior_bar_state",
+              "vote"
+            ],
+            "properties": {
+              "prior_bar_state": {
+                "const": "CLOSED"
+              },
+              "vote": {
+                "const": null
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "unavailable_reason": {
+                "enum": [
+                  "SOURCE_VOTE_MISSING",
+                  "SOURCE_PRIOR_CLOSE_FALLBACK_USED",
+                  "DEPENDS_ON_1M_UNAVAILABLE"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "meta_trend": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "mega_trend_tier",
+        "direction",
+        "substantiated_count",
+        "aligned_intervals_count",
+        "total_intervals",
+        "unavailable_reason"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "SUBSTANTIATED",
+            "UNAVAILABLE"
+          ]
+        },
+        "mega_trend_tier": {
+          "enum": [
+            "UNANIMOUS_5_OF_5_MEGA_TREND",
+            "STRONG_4_OF_5_MEGA_TREND",
+            "MIXED_MTF",
+            null
+          ]
+        },
+        "direction": {
+          "enum": [
+            -1,
+            0,
+            1,
+            null
+          ]
+        },
+        "substantiated_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "aligned_intervals_count": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 5
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "total_intervals": {
+          "const": 5
+        },
+        "unavailable_reason": {
+          "enum": [
+            null,
+            "TIMEFRAME_EVIDENCE_INCOMPLETE"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "$comment": "A tier is stated only when the trend is substantiated.",
+          "if": {
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "const": "SUBSTANTIATED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "mega_trend_tier": {
+                "type": "string"
+              },
+              "direction": {
+                "type": "integer"
+              },
+              "substantiated_count": {
+                "const": 5
+              },
+              "aligned_intervals_count": {
+                "type": "integer"
+              },
+              "unavailable_reason": {
+                "const": null
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "mega_trend_tier": {
+                "const": null
+              },
+              "direction": {
+                "const": null
+              },
+              "substantiated_count": {
+                "maximum": 4
+              },
+              "aligned_intervals_count": {
+                "const": null
+              },
+              "unavailable_reason": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "mega_trend_tier"
+            ],
+            "properties": {
+              "mega_trend_tier": {
+                "const": "UNANIMOUS_5_OF_5_MEGA_TREND"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "aligned_intervals_count": {
+                "const": 5
+              },
+              "direction": {
+                "enum": [
+                  -1,
+                  1
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "mega_trend_tier"
+            ],
+            "properties": {
+              "mega_trend_tier": {
+                "const": "STRONG_4_OF_5_MEGA_TREND"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "aligned_intervals_count": {
+                "const": 4
+              },
+              "direction": {
+                "enum": [
+                  -1,
+                  1
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "mega_trend_tier"
+            ],
+            "properties": {
+              "mega_trend_tier": {
+                "const": "MIXED_MTF"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "aligned_intervals_count": {
+                "maximum": 3
+              },
+              "direction": {
+                "const": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "calibration_side": {
+      "$comment": "A reference to the point-in-time calibration evidence for one side. The publisher copies it; it never opens study data and never decides a status.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "evidence_id",
+        "evidence_sha256",
+        "data_cutoff_date",
+        "reason"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "QUALIFIED",
+            "NOT_QUALIFIED",
+            "UNAVAILABLE"
+          ]
+        },
+        "evidence_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+              "not": {
+                "pattern": "[\\n\\r]"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence_sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256_hex"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "data_cutoff_date": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/session_date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "enum": [
+            null,
+            "NO_QUALIFYING_ENTRY_RULE",
+            "CALIBRATION_EVIDENCE_NOT_SUPPLIED",
+            "CALIBRATION_EVIDENCE_INVALID"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "const": "QUALIFIED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidence_id": {
+                "type": "string"
+              },
+              "evidence_sha256": {
+                "type": "string"
+              },
+              "data_cutoff_date": {
+                "type": "string"
+              },
+              "reason": {
+                "const": null
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "const": "NOT_QUALIFIED"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidence_id": {
+                "type": "string"
+              },
+              "evidence_sha256": {
+                "type": "string"
+              },
+              "data_cutoff_date": {
+                "type": "string"
+              },
+              "reason": {
+                "const": "NO_QUALIFYING_ENTRY_RULE"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "const": "UNAVAILABLE"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidence_id": {
+                "const": null
+              },
+              "evidence_sha256": {
+                "const": null
+              },
+              "data_cutoff_date": {
+                "const": null
+              },
+              "reason": {
+                "enum": [
+                  "CALIBRATION_EVIDENCE_NOT_SUPPLIED",
+                  "CALIBRATION_EVIDENCE_INVALID"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "calibration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "LONG",
+        "SHORT"
+      ],
+      "properties": {
+        "LONG": {
+          "$ref": "#/$defs/calibration_side"
+        },
+        "SHORT": {
+          "$ref": "#/$defs/calibration_side"
+        }
+      }
+    }
+  }
+}
