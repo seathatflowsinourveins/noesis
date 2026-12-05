@@ -136,15 +136,52 @@ def test_layers_l0_to_l10_and_spdx_firewall() -> None:
 
     ast_rules_text = (REPO_ROOT / "rules" / "zero_self_invention.yml").read_text(encoding="utf-8")
     rule_ids = re.findall(r"(?m)^id:\s*(\S+)", ast_rules_text)
-    assert len(rule_ids) == 27 and len(set(rule_ids)) == 27
-    assert "no-handbuilt-plotly-chart" in rule_ids
-    assert {
-        "no-custom-dashboard-client",
-        "no-custom-dashboard-widget",
-        "no-custom-dashboard-markdown",
-    } <= set(rule_ids)
-    assert "no-broker-mutation-outside-lane-choke-point" in rule_ids
-    assert "single-live-broker-client-site" in rule_ids
+    assert _matches_rule_inventory(rule_ids)
+
+
+EXPECTED_RULE_IDS = {
+    "no-banned-library-import",
+    "no-live-broker-endpoint",
+    "no-custom-dashboard-server",
+    "no-raw-http-broker-polling",
+    "observer-sdk-transport-only",
+    "no-float-cast-in-risk",
+    "no-yahoo-chart-api",
+    "no-nonliteral-dynamic-import",
+    "no-nonliteral-dynamic-import-kwarg",
+    "no-nonliteral-dynamic-import-alias",
+    "no-nonliteral-getattr-dynamic-import",
+    "no-nonliteral-getattr-alias-dynamic-import",
+    "no-banned-exec-eval-literal",
+    "no-aliased-exec-eval",
+    "no-nonliteral-exec-eval",
+    "no-risk-engine-bypass",
+    "no-self-built-trading-engine-class",
+    "no-hardcoded-live-execution-true",
+    "no-custom-shadow-engine-wrapper-class",
+    "no-llm-on-execution-hot-path",
+    "no-raw-http-socket-in-src",
+    "no-polling-sleep-loop-in-src",
+    "no-handbuilt-plotly-chart",
+    "no-custom-dashboard-client",
+    "no-custom-dashboard-widget",
+    "no-custom-dashboard-markdown",
+    "no-broker-mutation-outside-lane-choke-point",
+    "single-live-broker-client-site",
+}
+
+
+def _matches_rule_inventory(ids: list[str]) -> bool:
+    return len(ids) == 28 and set(ids) == EXPECTED_RULE_IDS
+
+
+def test_rule_inventory_rejects_missing_duplicate_and_substitute() -> None:
+    ids = sorted(EXPECTED_RULE_IDS)
+    assert _matches_rule_inventory(ids)
+    assert not _matches_rule_inventory(ids[1:])
+    assert not _matches_rule_inventory([*ids, ids[0]])
+    assert not _matches_rule_inventory([*ids[1:], ids[1]])
+    assert not _matches_rule_inventory([*ids[1:], "unexpected-rule"])
 
 
 def test_zero_hooks_and_native_uv_mcp_parity_across_5_configs() -> None:
