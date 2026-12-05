@@ -1,0 +1,1081 @@
+{
+  "$defs": {
+    "Cohort": {
+      "additionalProperties": false,
+      "description": "Every decision of one kind, direction, session and quality tier, pooled over symbols.\n\n`leverage` is the cell's ceiling and what the cell has earned. A leveraged or inverse\nETF inside the cell is still capped at 1.00x by `leverage_ceiling(symbol=...)`;\n`leveraged_etf_samples` says how much of the cell's evidence comes from such symbols.\n\nShadow only. Outcome labels come from 1-minute bars, which cannot order a stop and a\nfavorable level touched in the same minute; they are booked adverse first. The cells\nsupport no ranking of sessions.",
+      "properties": {
+        "candidate_mean_bps_2x": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Candidate Mean Bps 2X"
+        },
+        "direction": {
+          "enum": [
+            "LONG",
+            "SHORT"
+          ],
+          "title": "Direction",
+          "type": "string"
+        },
+        "disarmed": {
+          "minimum": 0,
+          "title": "Disarmed",
+          "type": "integer"
+        },
+        "falsification": {
+          "items": {
+            "$ref": "#/$defs/Falsification"
+          },
+          "title": "Falsification",
+          "type": "array"
+        },
+        "kind": {
+          "enum": [
+            "IGNITION",
+            "REVERSAL",
+            "REENTRY"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "leverage": {
+          "$ref": "#/$defs/Leverage"
+        },
+        "leveraged_etf_samples": {
+          "minimum": 0,
+          "title": "Leveraged Etf Samples",
+          "type": "integer"
+        },
+        "metrics": {
+          "$ref": "#/$defs/Metrics"
+        },
+        "prior_hit_rate": {
+          "$ref": "#/$defs/EB"
+        },
+        "quality_tier": {
+          "enum": [
+            "TIER_1_MEGA_FLAGSHIP_LIQUID",
+            "TIER_2_MID_INSTITUTIONAL_LIQUID",
+            "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+          ],
+          "title": "Quality Tier",
+          "type": "string"
+        },
+        "samples": {
+          "minimum": 1,
+          "title": "Samples",
+          "type": "integer"
+        },
+        "session": {
+          "enum": [
+            "PRE_MARKET",
+            "RTH",
+            "AFTER_HOURS",
+            "OVERNIGHT"
+          ],
+          "title": "Session",
+          "type": "string"
+        },
+        "symbols": {
+          "minimum": 1,
+          "title": "Symbols",
+          "type": "integer"
+        },
+        "triggered": {
+          "minimum": 0,
+          "title": "Triggered",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "candidate_mean_bps_2x",
+        "direction",
+        "disarmed",
+        "falsification",
+        "kind",
+        "leverage",
+        "leveraged_etf_samples",
+        "metrics",
+        "prior_hit_rate",
+        "quality_tier",
+        "samples",
+        "session",
+        "symbols",
+        "triggered"
+      ],
+      "title": "Cohort",
+      "type": "object"
+    },
+    "EB": {
+      "additionalProperties": false,
+      "properties": {
+        "alpha": {
+          "title": "Alpha",
+          "type": "number"
+        },
+        "beta": {
+          "title": "Beta",
+          "type": "number"
+        },
+        "fallback": {
+          "enum": [
+            "NONE",
+            "NONPOSITIVE_VHM",
+            "MLE_DID_NOT_CONVERGE"
+          ],
+          "title": "Fallback",
+          "type": "string"
+        },
+        "k_bs": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "K Bs"
+        },
+        "posterior_hit_rate": {
+          "title": "Posterior Hit Rate",
+          "type": "number"
+        },
+        "vhm": {
+          "title": "Vhm",
+          "type": "number"
+        }
+      },
+      "required": [
+        "alpha",
+        "beta",
+        "fallback",
+        "k_bs",
+        "posterior_hit_rate",
+        "vhm"
+      ],
+      "title": "EB",
+      "type": "object"
+    },
+    "Falsification": {
+      "additionalProperties": false,
+      "properties": {
+        "cost_mult": {
+          "enum": [
+            1,
+            2
+          ],
+          "title": "Cost Mult",
+          "type": "integer"
+        },
+        "cpcv_min_samples": {
+          "const": 48,
+          "title": "Cpcv Min Samples",
+          "type": "integer"
+        },
+        "cpcv_oos_mean_bps": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Cpcv Oos Mean Bps"
+        },
+        "cpcv_oos_paths": {
+          "title": "Cpcv Oos Paths",
+          "type": "integer"
+        },
+        "cpcv_splits": {
+          "title": "Cpcv Splits",
+          "type": "integer"
+        },
+        "dsr": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Dsr"
+        },
+        "gate1": {
+          "$ref": "#/$defs/Gate1"
+        },
+        "gates": {
+          "$ref": "#/$defs/Gates"
+        },
+        "hac_t": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Hac T"
+        },
+        "mean_bps": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Mean Bps"
+        },
+        "n_trades": {
+          "minimum": 0,
+          "title": "N Trades",
+          "type": "integer"
+        },
+        "n_trials_total": {
+          "minimum": 1,
+          "title": "N Trials Total",
+          "type": "integer"
+        },
+        "promoted": {
+          "title": "Promoted",
+          "type": "boolean"
+        },
+        "round_trip_cost_bps": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Round Trip Cost Bps",
+          "type": "string"
+        },
+        "spa_p": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Spa P"
+        },
+        "verdict": {
+          "title": "Verdict",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cost_mult",
+        "cpcv_min_samples",
+        "cpcv_oos_mean_bps",
+        "cpcv_oos_paths",
+        "cpcv_splits",
+        "dsr",
+        "gate1",
+        "gates",
+        "hac_t",
+        "mean_bps",
+        "n_trades",
+        "n_trials_total",
+        "promoted",
+        "round_trip_cost_bps",
+        "spa_p",
+        "verdict"
+      ],
+      "title": "Falsification",
+      "type": "object"
+    },
+    "Gate1": {
+      "additionalProperties": false,
+      "description": "How the L1 markout gate was decided for one set of triggered decisions.",
+      "properties": {
+        "own_conditions": {
+          "description": "Diagnostic: the nine conditions the scorecard's own code puts on the L1 replay. NO_L1_REPLAY: there is no replay, because no L1 data was supplied for these decisions or the replay refused it. NOT_MET or MET: every order replayed and submitted, at least 16 full passive fills and no partial one, the order side of the decisions, and a finite mean markout of at least -20 bps. MET alone never opens the gate.",
+          "enum": [
+            "NO_L1_REPLAY",
+            "NOT_MET",
+            "MET"
+          ],
+          "title": "Own Conditions",
+          "type": "string"
+        },
+        "shared_eligibility": {
+          "$ref": "#/$defs/SharedGate1Eligibility",
+          "description": "The shared Gate 1 eligibility check's answer for the same replay."
+        }
+      },
+      "required": [
+        "own_conditions",
+        "shared_eligibility"
+      ],
+      "title": "Gate1",
+      "type": "object"
+    },
+    "Gates": {
+      "additionalProperties": false,
+      "properties": {
+        "cpcv_oos_positive": {
+          "title": "Cpcv Oos Positive",
+          "type": "boolean"
+        },
+        "dsr_pbo_credible": {
+          "title": "Dsr Pbo Credible",
+          "type": "boolean"
+        },
+        "hac_t_stat_significant": {
+          "title": "Hac T Stat Significant",
+          "type": "boolean"
+        },
+        "hansen_spa_significant": {
+          "title": "Hansen Spa Significant",
+          "type": "boolean"
+        },
+        "hftbacktest_l1_markout": {
+          "title": "Hftbacktest L1 Markout",
+          "type": "boolean"
+        },
+        "return_positive": {
+          "title": "Return Positive",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cpcv_oos_positive",
+        "dsr_pbo_credible",
+        "hac_t_stat_significant",
+        "hansen_spa_significant",
+        "hftbacktest_l1_markout",
+        "return_positive"
+      ],
+      "title": "Gates",
+      "type": "object"
+    },
+    "L1": {
+      "additionalProperties": false,
+      "properties": {
+        "markout_bps": {
+          "title": "Markout Bps",
+          "type": "number"
+        },
+        "orders_evaluated": {
+          "exclusiveMinimum": 0,
+          "title": "Orders Evaluated",
+          "type": "integer"
+        },
+        "partial_fills": {
+          "minimum": 0,
+          "title": "Partial Fills",
+          "type": "integer"
+        },
+        "passive_fills": {
+          "minimum": 0,
+          "title": "Passive Fills",
+          "type": "integer"
+        },
+        "passive_orders_submitted": {
+          "minimum": 0,
+          "title": "Passive Orders Submitted",
+          "type": "integer"
+        },
+        "queue_model": {
+          "const": "RiskAdverseQueueModel",
+          "default": "RiskAdverseQueueModel",
+          "title": "Queue Model",
+          "type": "string"
+        },
+        "side": {
+          "enum": [
+            "BUY",
+            "SELL"
+          ],
+          "title": "Side",
+          "type": "string"
+        }
+      },
+      "required": [
+        "markout_bps",
+        "orders_evaluated",
+        "partial_fills",
+        "passive_fills",
+        "passive_orders_submitted",
+        "queue_model",
+        "side"
+      ],
+      "title": "L1",
+      "type": "object"
+    },
+    "Leverage": {
+      "additionalProperties": false,
+      "description": "Notional multiple a tier cell has earned on FIT evidence. Never above `ceiling`.\n\nA cell earns a multiple only on full eligibility: promoted through all six gates at both\ncosts, with at least `MIN_EVENTS` triggers and a positive mean after 2x cost. Every other\ncell earns 0 and `basis` names the first condition it failed.",
+      "properties": {
+        "basis": {
+          "enum": [
+            "SIX_GATE_PROMOTED",
+            "NOT_SIX_GATE_PROMOTED",
+            "SCARCE_EVENTS",
+            "NO_POSITIVE_EDGE_AFTER_2X_COST"
+          ],
+          "title": "Basis",
+          "type": "string"
+        },
+        "calibrated_multiple": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Calibrated Multiple",
+          "type": "string"
+        },
+        "ceiling": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Ceiling",
+          "type": "string"
+        },
+        "credibility_weight": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Credibility Weight",
+          "type": "number"
+        }
+      },
+      "required": [
+        "basis",
+        "calibrated_multiple",
+        "ceiling",
+        "credibility_weight"
+      ],
+      "title": "Leverage",
+      "type": "object"
+    },
+    "Metrics": {
+      "additionalProperties": false,
+      "description": "Decision metrics of one slice or cell.\n\nThe control is the same decision entered two minutes late, at the open of the bar that\nopens at exactly that minute. The three control numbers cover the triggered decisions\nwhose control is executable, as `control_state` defines it: the control enters strictly\nbefore the managed exit's time. The five counts place every triggered decision in one\nstate: `control_pairs` executable, `control_at_exit`, `control_after_exit`,\n`triggered_without_control` (no bar at the control minute) and `control_refused`. A\ndecision in any state stays in every number that is not a control number.",
+      "properties": {
+        "adverse_cut_savings_bps": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Adverse Cut Savings Bps"
+        },
+        "control_after_exit": {
+          "minimum": 0,
+          "title": "Control After Exit",
+          "type": "integer"
+        },
+        "control_at_exit": {
+          "minimum": 0,
+          "title": "Control At Exit",
+          "type": "integer"
+        },
+        "control_mean_bps_2x": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Control Mean Bps 2X"
+        },
+        "control_pairs": {
+          "minimum": 0,
+          "title": "Control Pairs",
+          "type": "integer"
+        },
+        "control_refused": {
+          "minimum": 0,
+          "title": "Control Refused",
+          "type": "integer"
+        },
+        "control_timing_sensitivity": {
+          "$ref": "#/$defs/TimingSensitivity"
+        },
+        "disarm_precision": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Disarm Precision"
+        },
+        "edge_vs_control_bps_2x": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Edge Vs Control Bps 2X"
+        },
+        "edge_vs_control_hac_t": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Edge Vs Control Hac T"
+        },
+        "fast_sell_precision": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Fast Sell Precision"
+        },
+        "fast_sell_recall": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Fast Sell Recall"
+        },
+        "gain_protect_capture_bps": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Gain Protect Capture Bps"
+        },
+        "gain_protect_trigger_rate": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Gain Protect Trigger Rate"
+        },
+        "lead_time_p05_bars": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Lead Time P05 Bars"
+        },
+        "lead_time_p50_bars": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Lead Time P50 Bars"
+        },
+        "mae_adverse_ratio": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Mae Adverse Ratio"
+        },
+        "mfe_capture_ratio": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Mfe Capture Ratio"
+        },
+        "status": {
+          "enum": [
+            "CALIBRATED",
+            "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "stop_first_rate": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Stop First Rate"
+        },
+        "trigger_precision": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Trigger Precision"
+        },
+        "triggered_without_control": {
+          "minimum": 0,
+          "title": "Triggered Without Control",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "adverse_cut_savings_bps",
+        "control_after_exit",
+        "control_at_exit",
+        "control_mean_bps_2x",
+        "control_pairs",
+        "control_refused",
+        "control_timing_sensitivity",
+        "disarm_precision",
+        "edge_vs_control_bps_2x",
+        "edge_vs_control_hac_t",
+        "fast_sell_precision",
+        "fast_sell_recall",
+        "gain_protect_capture_bps",
+        "gain_protect_trigger_rate",
+        "lead_time_p05_bars",
+        "lead_time_p50_bars",
+        "mae_adverse_ratio",
+        "mfe_capture_ratio",
+        "status",
+        "stop_first_rate",
+        "trigger_precision",
+        "triggered_without_control"
+      ],
+      "title": "Metrics",
+      "type": "object"
+    },
+    "Pairing": {
+      "additionalProperties": false,
+      "description": "Early entry against the two-minute control, over one set of pairs.",
+      "properties": {
+        "control_mean_bps_2x": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Control Mean Bps 2X"
+        },
+        "edge_vs_control_bps_2x": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Edge Vs Control Bps 2X"
+        },
+        "edge_vs_control_hac_t": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Edge Vs Control Hac T"
+        },
+        "pairs": {
+          "minimum": 0,
+          "title": "Pairs",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "control_mean_bps_2x",
+        "edge_vs_control_bps_2x",
+        "edge_vs_control_hac_t",
+        "pairs"
+      ],
+      "title": "Pairing",
+      "type": "object"
+    },
+    "PilotContract": {
+      "additionalProperties": false,
+      "properties": {
+        "installed_nautilus": {
+          "const": "2.0.0rc9",
+          "title": "Installed Nautilus",
+          "type": "string"
+        },
+        "live_activation_evidence": {
+          "const": false,
+          "default": false,
+          "title": "Live Activation Evidence",
+          "type": "boolean"
+        },
+        "schema_version": {
+          "const": "tier0.node-pilot-receipt.v1",
+          "default": "tier0.node-pilot-receipt.v1",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "status": {
+          "const": "SCHEMA_ONLY_NO_FIT_RECEIPT",
+          "default": "SCHEMA_ONLY_NO_FIT_RECEIPT",
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "installed_nautilus",
+        "live_activation_evidence",
+        "schema_version",
+        "status"
+      ],
+      "title": "PilotContract",
+      "type": "object"
+    },
+    "Shadow": {
+      "additionalProperties": false,
+      "properties": {
+        "harmful_shift_detected": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Harmful Shift Detected"
+        },
+        "mode": {
+          "const": "SHADOW_ONLY",
+          "default": "SHADOW_ONLY",
+          "title": "Mode",
+          "type": "string"
+        },
+        "online_lcb": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Online Lcb"
+        },
+        "reference_ucb": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reference Ucb"
+        },
+        "threshold": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Threshold"
+        }
+      },
+      "required": [
+        "harmful_shift_detected",
+        "mode",
+        "online_lcb",
+        "reference_ucb",
+        "threshold"
+      ],
+      "title": "Shadow",
+      "type": "object"
+    },
+    "SharedGate1Eligibility": {
+      "additionalProperties": false,
+      "description": "The shared Gate 1 eligibility check's answer for one L1 replay. Today: unavailable.\n\nAn L1 markout counts as promotion evidence only when the shared eligibility check\npasses its replay. That check belongs to `tier0_sota.research` and does not exist there\nyet. Until it does this type holds one value, and no input, argument or setting\nproduces another.",
+      "properties": {
+        "eligible": {
+          "const": false,
+          "description": "Whether the shared Gate 1 eligibility check passed this L1 replay. Always false: the check does not exist in tier0_sota.research yet, so nothing can pass it.",
+          "title": "Eligible",
+          "type": "boolean"
+        },
+        "reason": {
+          "const": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE",
+          "description": "Why not eligible. SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE: the shared check is missing, whatever the L1 data. It says nothing about whether L1 data was supplied; own_conditions says that.",
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "eligible",
+        "reason"
+      ],
+      "title": "SharedGate1Eligibility",
+      "type": "object"
+    },
+    "Slice": {
+      "additionalProperties": false,
+      "properties": {
+        "direction": {
+          "enum": [
+            "LONG",
+            "SHORT"
+          ],
+          "title": "Direction",
+          "type": "string"
+        },
+        "empirical_bayes": {
+          "$ref": "#/$defs/EB"
+        },
+        "falsification": {
+          "items": {
+            "$ref": "#/$defs/Falsification"
+          },
+          "title": "Falsification",
+          "type": "array"
+        },
+        "kind": {
+          "enum": [
+            "IGNITION",
+            "REVERSAL",
+            "REENTRY"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "l1": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/L1"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "liq_cohort": {
+          "title": "Liq Cohort",
+          "type": "string"
+        },
+        "metrics": {
+          "$ref": "#/$defs/Metrics"
+        },
+        "risk_monitoring": {
+          "$ref": "#/$defs/Shadow"
+        },
+        "samples": {
+          "title": "Samples",
+          "type": "integer"
+        },
+        "session": {
+          "enum": [
+            "PRE_MARKET",
+            "RTH",
+            "AFTER_HOURS",
+            "OVERNIGHT"
+          ],
+          "title": "Session",
+          "type": "string"
+        },
+        "symbol": {
+          "title": "Symbol",
+          "type": "string"
+        },
+        "triggered": {
+          "minimum": 0,
+          "title": "Triggered",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "direction",
+        "empirical_bayes",
+        "falsification",
+        "kind",
+        "l1",
+        "liq_cohort",
+        "metrics",
+        "risk_monitoring",
+        "samples",
+        "session",
+        "symbol",
+        "triggered"
+      ],
+      "title": "Slice",
+      "type": "object"
+    },
+    "TimingSensitivity": {
+      "additionalProperties": false,
+      "description": "The control numbers under three rules for which pairs count. A sensitivity only.\n\n`exit_after_control_entry` is the committed rule of `control_state` and equals the\nheadline. `exit_at_or_after_control_entry` also counts an exit stamped at the control's\nown clock. `all_pairs` counts every valid control, whenever its decision exited.",
+      "properties": {
+        "all_pairs": {
+          "$ref": "#/$defs/Pairing"
+        },
+        "exit_after_control_entry": {
+          "$ref": "#/$defs/Pairing"
+        },
+        "exit_at_or_after_control_entry": {
+          "$ref": "#/$defs/Pairing"
+        }
+      },
+      "required": [
+        "all_pairs",
+        "exit_after_control_entry",
+        "exit_at_or_after_control_entry"
+      ],
+      "title": "TimingSensitivity",
+      "type": "object"
+    }
+  },
+  "$id": "https://noesis.invalid/schemas/decision_quality_scorecard.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "broker_calls": {
+      "const": 0,
+      "default": 0,
+      "description": "Broker or live-service calls made to build this file (count). Always 0.",
+      "title": "Broker Calls",
+      "type": "integer"
+    },
+    "cohorts": {
+      "items": {
+        "$ref": "#/$defs/Cohort"
+      },
+      "title": "Cohorts",
+      "type": "array"
+    },
+    "fit_cutoff_ns": {
+      "const": 1790899200000000000,
+      "default": 1790899200000000000,
+      "description": "FIT cutoff, 2026-10-01 20:00 America/New_York, in UTC epoch nanoseconds.",
+      "title": "Fit Cutoff Ns",
+      "type": "integer"
+    },
+    "holdout_outcome_reads": {
+      "const": 0,
+      "description": "Decisions in this file whose label end, control entry or managed exit is stamped after the FIT cutoff (count). Counted when the file is built; a build whose count is not 0 cannot be published.",
+      "title": "Holdout Outcome Reads",
+      "type": "integer"
+    },
+    "n_trials_total": {
+      "minimum": 1,
+      "title": "N Trials Total",
+      "type": "integer"
+    },
+    "nautilus_pilot": {
+      "$ref": "#/$defs/PilotContract"
+    },
+    "promotion_eligible": {
+      "const": false,
+      "default": false,
+      "description": "Always false. This file is offline, shadow-only evidence; it promotes nothing to a live lane and no code on main reads it.",
+      "title": "Promotion Eligible",
+      "type": "boolean"
+    },
+    "schema_version": {
+      "const": "tier0.decision-quality-scorecard.v1",
+      "default": "tier0.decision-quality-scorecard.v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "slices": {
+      "items": {
+        "$ref": "#/$defs/Slice"
+      },
+      "title": "Slices",
+      "type": "array"
+    },
+    "source": {
+      "description": "TABLE2 for events of the Table-2 playback export; SYNTHETIC for fixture events, which select_preset never serves.",
+      "enum": [
+        "TABLE2",
+        "SYNTHETIC"
+      ],
+      "title": "Source",
+      "type": "string"
+    },
+    "wall_date": {
+      "const": "2026-10-15",
+      "default": "2026-10-15",
+      "description": "Pre-wall data wall, an ISO date in America/New_York. Nothing stamped after it is read.",
+      "title": "Wall Date",
+      "type": "string"
+    },
+    "window": {
+      "const": "FIT",
+      "default": "FIT",
+      "description": "Evidence window. Always FIT: every decision and label is at or before the FIT cutoff.",
+      "title": "Window",
+      "type": "string"
+    }
+  },
+  "required": [
+    "broker_calls",
+    "cohorts",
+    "fit_cutoff_ns",
+    "holdout_outcome_reads",
+    "n_trials_total",
+    "nautilus_pilot",
+    "promotion_eligible",
+    "schema_version",
+    "slices",
+    "source",
+    "wall_date",
+    "window"
+  ],
+  "title": "Scorecard",
+  "type": "object"
+}
