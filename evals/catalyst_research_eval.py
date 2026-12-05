@@ -725,6 +725,51 @@ def build_cached_sec_catalyst_rubric_batch(
     )
 
 
+def _plain_json_scalar(value: Any) -> Any:
+    """Return an instance of a `str`, `int` or `float` subclass as the exact built-in it holds.
+
+    The verifier judges what a reply holds. A subclass instance can answer for what it holds
+    through an overridden method or through the class it reports, so its real type decides and
+    the base type's own unbound method reads it: no method of the value is asked. Any other
+    object is returned unchanged, and the exact-type checks of the verifier refuse it.
+    """
+    kind = type(value)
+    if kind is bool:
+        return value
+    if issubclass(kind, str):
+        return str.__str__(value)
+    if issubclass(kind, int):
+        return int.__int__(value)
+    if issubclass(kind, float):
+        return float.__float__(value)
+    return value
+
+
+def _plain_json_value(value: Any) -> Any:
+    """Return a value of a mapping reply as an exact built-in.
+
+    A list becomes a new exact list of the items it yields in one iteration, each item taken as
+    `_plain_json_scalar` takes it. An instance of a `tuple` or `dict` subclass becomes an exact
+    copy of what it holds, which the checks then refuse as they refuse a plain one.
+    """
+    kind = type(value)
+    if issubclass(kind, list):
+        return [_plain_json_scalar(item) for item in value]
+    if issubclass(kind, tuple):
+        return tuple.__getitem__(value, slice(None))
+    if issubclass(kind, dict):
+        return dict(dict.items(value))
+    return _plain_json_scalar(value)
+
+
+def _plain_text_argument(value: Any) -> Any:
+    """Return a caller-side text argument that is a `str` subclass instance as its characters.
+
+    Any other object is returned unchanged and its reported class is not read here.
+    """
+    return str.__str__(value) if issubclass(type(value), str) else value
+
+
 def verify_openai_sec_catalyst_structured_output(
     raw_response: str | Mapping[str, Any],
     *,
@@ -747,6 +792,13 @@ def verify_openai_sec_catalyst_structured_output(
         verify_immutable_response_format,
     )
 
+    # One plain snapshot of the caller-side text: a `str` subclass is judged by its characters.
+    expected_issuer_alias = _plain_text_argument(expected_issuer_alias)
+    forbidden_raw_ticker = _plain_text_argument(forbidden_raw_ticker)
+    forbidden_raw_date = _plain_text_argument(forbidden_raw_date)
+    expected_schema_sha256 = _plain_text_argument(expected_schema_sha256)
+    validated_source_text = _plain_text_argument(validated_source_text)
+
     fmt = (
         response_format
         if response_format is not None
@@ -760,12 +812,29 @@ def verify_openai_sec_catalyst_structured_output(
     schema_sha256 = verify_immutable_response_format(fmt, expected_sha)
 
     if isinstance(raw_response, str):
+        response_text = _plain_text_argument(raw_response)
+        if type(response_text) is not str:
+            raise ValueError(
+                f"Structured output must be JSON str or mapping, got {type(raw_response).__name__}"
+            )
         try:
-            parsed = json.loads(raw_response)
+            parsed = json.loads(response_text)
         except json.JSONDecodeError as exc:
             raise ValueError(f"Structured output is not valid JSON: {exc}") from exc
     elif isinstance(raw_response, Mapping):
-        parsed = dict(raw_response)
+        # One plain snapshot of the reply: every key, value and list item of the mapping is taken
+        # once as an exact built-in. Validation, the source binding, the score check and the
+        # returned record below all use this snapshot, and each check tests the exact type.
+        entries = [
+            (_plain_json_scalar(key), _plain_json_value(value))
+            for key, value in dict(raw_response).items()
+        ]
+        parsed = dict(entries)
+        if len(parsed) != len(entries):
+            raise ValueError(
+                "Structured output key mismatch (strict additionalProperties=False): "
+                "two keys are equal as plain values"
+            )
     else:
         raise ValueError(
             f"Structured output must be JSON str or mapping, got {type(raw_response).__name__}"
@@ -782,9 +851,13 @@ def verify_openai_sec_catalyst_structured_output(
             f"Structured output key mismatch (strict additionalProperties=False): "
             f"missing={missing}, extra={extra}"
         )
+    if not all(type(key) is str for key in parsed):
+        raise ValueError(
+            "Structured output key mismatch (strict additionalProperties=False): a key is not a str"
+        )
 
     issuer_alias = parsed["issuer_alias"]
-    if not isinstance(issuer_alias, str) or not issuer_alias.strip():
+    if type(issuer_alias) is not str or not issuer_alias.strip():
         raise ValueError("issuer_alias must be a non-empty string")
     if expected_issuer_alias is not None and issuer_alias != expected_issuer_alias:
         raise ValueError(
@@ -797,26 +870,25 @@ def verify_openai_sec_catalyst_structured_output(
         raise ValueError(f"Invalid catalyst_direction: {parsed['catalyst_direction']!r}")
     if parsed["dilution_risk_level"] not in _ALLOWED_DILUTION_LEVELS:
         raise ValueError(f"Invalid dilution_risk_level: {parsed['dilution_risk_level']!r}")
-    if not isinstance(parsed["dilution_veto_triggered"], bool):
+    for field in ("filing_form", "catalyst_direction", "dilution_risk_level"):
+        if type(parsed[field]) is not str:
+            raise ValueError(f"Invalid {field}: {parsed[field]!r}")
+    if type(parsed["dilution_veto_triggered"]) is not bool:
         raise ValueError("dilution_veto_triggered must be a boolean")
 
     mat = parsed["materiality_score"]
-    if isinstance(mat, bool) or not isinstance(mat, (int, float)) or not (0 <= float(mat) <= 100):
+    if (type(mat) is not int and type(mat) is not float) or not (0 <= float(mat) <= 100):
         raise ValueError(f"materiality_score must be number in [0, 100], got {mat!r}")
     conf = parsed["confidence"]
-    if (
-        isinstance(conf, bool)
-        or not isinstance(conf, (int, float))
-        or not (0.0 <= float(conf) <= 1.0)
-    ):
+    if (type(conf) is not int and type(conf) is not float) or not (0.0 <= float(conf) <= 1.0):
         raise ValueError(f"confidence must be number in [0, 1], got {conf!r}")
 
-    quotes = parsed["evidence_quotes"]
-    if not isinstance(quotes, list) or not all(isinstance(q, str) for q in quotes):
+    quotes: list[str] = parsed["evidence_quotes"]
+    if type(quotes) is not list or not all(type(q) is str for q in quotes):
         raise ValueError("evidence_quotes must be a list of strings")
 
     rationale = parsed["rationale"]
-    if not isinstance(rationale, str) or not rationale.strip():
+    if type(rationale) is not str or not rationale.strip():
         raise ValueError("rationale must be a non-empty string")
 
     serialized_text = json.dumps(parsed, sort_keys=True)
@@ -917,7 +989,7 @@ def verify_openai_sec_catalyst_structured_output(
 
     source_bound = False
     if validated_source_text is not None:
-        if not isinstance(validated_source_text, str) or not validated_source_text.strip():
+        if type(validated_source_text) is not str or not validated_source_text.strip():
             raise SealedHoldoutViolationError(
                 "validated_source_text must be a non-empty string when provided"
             )

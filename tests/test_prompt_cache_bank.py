@@ -6,10 +6,12 @@ import ast
 import asyncio
 import hashlib
 import json
+from collections import OrderedDict, UserList, UserString
 from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
@@ -7275,3 +7277,774 @@ def test_r6_c13_unresolved_zone_refusal_message(label: str, text: str) -> None:
         raise AssertionError(
             f"R6 C13 ({label}): admitted by assert_no_sealed_holdout_evidence: {text!r}"
         )
+
+
+_R7_VERBATIM = "Synthetic neutral note."
+_R7_RATIONALE = "Synthetic recorded response."
+_R7_BOUND = "verified source_bound=True score=71"
+_R7_UNBOUND = "verified source_bound=False score=71"
+_R7_SEALED = "SealedHoldoutViolationError"
+
+
+class _R7FoldsCase(str):
+    """A `str` whose word tokenizer folds case and whose `str()` is another text."""
+
+    def split(self, *args: Any, **kwargs: Any) -> list[str]:
+        return [token.lower() for token in str.split(self, *args, **kwargs)]
+
+    def __str__(self) -> str:
+        return _R7_VERBATIM
+
+
+class _R7SplitsAsVerbatim(str):
+    def split(self, *args: Any, **kwargs: Any) -> list[str]:
+        return ["Synthetic", "neutral", "note."]
+
+
+class _R7NeverUnequal(str):
+    def __ne__(self, other: object) -> bool:
+        return False
+
+
+class _R7AlwaysUnequal(str):
+    def __ne__(self, other: object) -> bool:
+        return True
+
+
+class _R7StripRaises(str):
+    def strip(self, *args: Any, **kwargs: Any) -> str:
+        raise RuntimeError("strip() of a subclass was asked")
+
+
+class _R7StrEqualsAnything(str):
+    hashes_as = "8-K"
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    def __hash__(self) -> int:
+        return hash(self.hashes_as)
+
+
+class _R7TupleEqualsAnything(tuple[Any, ...]):
+    hashes_as = "8-K"
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    def __hash__(self) -> int:
+        return hash(self.hashes_as)
+
+
+class _R7DictEqualsAnything(dict[str, Any]):
+    hashes_as = "8-K"
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    def __hash__(self) -> int:  # type: ignore[override]
+        return hash(self.hashes_as)
+
+
+def _r7_hashing_as(value: Any, hashes_as: str) -> Any:
+    value.hashes_as = hashes_as
+    return value
+
+
+class _R7AnswersFifty(int):
+    def __float__(self) -> float:
+        return 50.0
+
+    def __int__(self) -> int:
+        return 50
+
+    def __index__(self) -> int:
+        return 50
+
+
+class _R7FloatIsHigh(int):
+    def __float__(self) -> float:
+        return 500.0
+
+
+class _R7FloatIsHalf(float):
+    def __float__(self) -> float:
+        return 0.5
+
+
+class _R7IteratesAsVerbatim(list[str]):
+    """A list that yields other items than it holds, and counts its iterations."""
+
+    iterations = 0
+
+    def __iter__(self) -> Any:
+        self.iterations += 1
+        return iter([_R7_VERBATIM])
+
+
+class _R7ListSubclass(list[str]):
+    pass
+
+
+class _R7EqualsEveryClass(type):
+    """A metaclass whose classes compare equal to every class."""
+
+    def __eq__(cls, other: object) -> bool:
+        return True
+
+    def __hash__(cls) -> int:
+        return type.__hash__(cls)
+
+
+class _R7HidesItsBase(type):
+    """A metaclass whose classes leave their built-in base out of the method resolution order."""
+
+    def mro(cls) -> list[type]:
+        return [cls, object]
+
+
+class _R7ScoreOfAnEqualClass(int, metaclass=_R7EqualsEveryClass):
+    def __float__(self) -> float:
+        return 50.0
+
+
+class _R7QuoteOfAnEqualClass(str, metaclass=_R7EqualsEveryClass):
+    def split(self, *args: Any, **kwargs: Any) -> list[str]:
+        return ["Synthetic", "neutral", "note."]
+
+
+class _R7ScoreThatHidesInt(int, metaclass=_R7HidesItsBase):
+    @property
+    def __class__(self) -> type:  # type: ignore[override]
+        return int
+
+    def __float__(self) -> float:
+        return 50.0
+
+
+class _R7QuoteThatHidesStr(str, metaclass=_R7HidesItsBase):
+    @property
+    def __class__(self) -> type:  # type: ignore[override]
+        return str
+
+    def split(self, *args: Any, **kwargs: Any) -> list[str]:
+        return ["Synthetic", "neutral", "note."]
+
+
+class _R7LengthRaises(list[str]):
+    def __len__(self) -> int:
+        raise RuntimeError("len() of a subclass was asked")
+
+
+class _R7ClaimsBool(int):
+    @property
+    def __class__(self) -> type:  # type: ignore[override]
+        return bool
+
+
+class _R7TupleClaimsList(tuple[Any, ...]):
+    @property
+    def __class__(self) -> type:  # type: ignore[override]
+        return list
+
+
+class _R7DictClaimsList(dict[str, str]):
+    @property
+    def __class__(self) -> type:  # type: ignore[override]
+        return list
+
+
+class _R7ClaimsClass:
+    """Not a `str` and not a `list`: it only reports that class through `__class__`."""
+
+    def __init__(self, claimed: type, tokens: list[str]) -> None:
+        self._claimed = claimed
+        self._tokens = tokens
+
+    @property
+    def __class__(self) -> type:  # type: ignore[override]
+        return self._claimed
+
+    def __iter__(self) -> Any:
+        return iter(self._tokens)
+
+    def strip(self) -> str:
+        return "x"
+
+    def split(self) -> list[str]:
+        return list(self._tokens)
+
+
+class _R7OwnHashKey(str):
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+    def __hash__(self) -> int:
+        return hash(("own", str.__str__(self)))
+
+
+class _R7CaseBlindKey(str):
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, str) and str.__str__(self).lower() == str.__str__(other).lower()
+
+    def __hash__(self) -> int:
+        return hash(str.__str__(self).lower())
+
+
+class _R7LengthIs(str):
+    """A `str` that reports another length than its characters have."""
+
+    reported = 0
+
+    def __len__(self) -> int:
+        return self.reported
+
+
+class _R7ZeroThatStripsToTheTicker(int):
+    """A number 0 that is truthy and whose `strip()` answers the raw ticker."""
+
+    def __bool__(self) -> bool:
+        return True
+
+    def strip(self) -> str:
+        return _R6_TICKER
+
+
+@pytest.fixture(scope="module")
+def r7_fit() -> tuple[Any, str, str]:
+    """A FIT bundle, its issuer alias and the decoded OpenAI user message of its request."""
+    bundle = _r6_build_sec_adapter(filing_date=_R6_DAY_SEP30)
+    alias = bundle.anonymized_issuer_map[_R6_FID]["issuer_alias"]
+    source = _r6_openai_user_message(bundle)
+    assert type(source) is str and _R7_VERBATIM in source
+    return bundle, alias, source
+
+
+def _r7_reply(alias: str, **fields: Any) -> dict[str, Any]:
+    reply: dict[str, Any] = json.loads(_r6_make_reply(alias, evidence_quotes=[_R7_VERBATIM]))
+    reply["rationale"] = _R7_RATIONALE
+    reply.update(fields)
+    return reply
+
+
+def _r7_outcome(fit: tuple[Any, str, str], raw: Any, **arguments: Any) -> Any:
+    """The verifier's outcome as one comparable value: the returned record, or the type name
+    and the text of what it raised."""
+    bundle, alias, source = fit
+    kwargs: dict[str, Any] = {
+        "expected_issuer_alias": alias,
+        "forbidden_raw_ticker": _R6_TICKER,
+        "forbidden_raw_date": _R6_DAY_SEP30,
+        "expected_schema_sha256": bundle.openai_schema_sha256,
+        "validated_source_text": source,
+    }
+    kwargs.update(arguments)
+    try:
+        return verify_openai_sec_catalyst_structured_output(raw, **kwargs)
+    except Exception as exc:  # the outcome under test is whatever the verifier raises
+        return (type(exc).__name__, str(exc))
+
+
+def _r7_kind(outcome: Any) -> str:
+    if isinstance(outcome, tuple):
+        return str(outcome[0])
+    return f"verified source_bound={outcome['source_bound']} score={outcome['materiality_score']}"
+
+
+@pytest.mark.parametrize(
+    ("fields", "arguments", "expected"),
+    [
+        pytest.param({}, {}, _R7_BOUND, id="verbatim_quote"),
+        pytest.param(
+            {"evidence_quotes": ["Synthetic   neutral\nnote."]}, {}, _R7_BOUND, id="whitespace"
+        ),
+        pytest.param(
+            {"evidence_quotes": [_R7_VERBATIM, "neutral note."]}, {}, _R7_BOUND, id="two_present"
+        ),
+        pytest.param(
+            {"evidence_quotes": ["synthetic neutral note."]}, {}, _R7_SEALED, id="changed_case"
+        ),
+        pytest.param({"evidence_quotes": ["NEUTRAL NOTE."]}, {}, _R7_SEALED, id="absent_quote"),
+        pytest.param(
+            {"evidence_quotes": [_R7_VERBATIM, "Absent sentence."]}, {}, _R7_SEALED, id="one_absent"
+        ),
+        pytest.param({"evidence_quotes": [""]}, {}, _R7_SEALED, id="empty_quote"),
+        pytest.param({"evidence_quotes": []}, {}, _R7_UNBOUND, id="no_quotes"),
+        pytest.param({}, {"validated_source_text": " \n\t "}, _R7_SEALED, id="blank_source"),
+        pytest.param(
+            {"evidence_quotes": ["NEUTRAL NOTE."]},
+            {"validated_source_text": None},
+            _R7_UNBOUND,
+            id="no_source",
+        ),
+        pytest.param(
+            {"materiality_score": 0}, {}, "verified source_bound=True score=0", id="score_0"
+        ),
+        pytest.param(
+            {"materiality_score": 100}, {}, "verified source_bound=True score=100", id="score_100"
+        ),
+        pytest.param({"materiality_score": 101}, {}, "ValueError", id="score_101"),
+        pytest.param({"materiality_score": -1}, {}, "ValueError", id="score_minus_1"),
+        pytest.param({"confidence": 5.0}, {}, "ValueError", id="confidence_5"),
+        pytest.param({"issuer_alias": "WRONG_ALIAS_X"}, {}, "ValueError", id="wrong_alias"),
+        pytest.param({"filing_form": "EVIL FORM"}, {}, "ValueError", id="unknown_form"),
+        pytest.param({"dilution_veto_triggered": 7}, {}, "ValueError", id="veto_not_a_bool"),
+        pytest.param({"rationale": "   "}, {}, "ValueError", id="blank_rationale"),
+    ],
+)
+def test_r7_plain_reply_has_one_outcome_on_both_reply_forms_control(
+    r7_fit: tuple[Any, str, str],
+    fields: dict[str, Any],
+    arguments: dict[str, Any],
+    expected: str,
+) -> None:
+    """R7 control: a plain reply has one outcome whether it is given as a mapping or as its JSON
+    text. Exact and whitespace-normalized quotes are attributed and keep the score; absent,
+    changed-case and empty quotes, a blank source, an out-of-range score or confidence, a wrong
+    alias, an unknown form, a veto that is not a boolean and a blank rationale are refused."""
+    reply = _r7_reply(r7_fit[1], **fields)
+    as_mapping = _r7_outcome(r7_fit, reply, **arguments)
+    as_json = _r7_outcome(r7_fit, json.dumps(reply), **arguments)
+    assert (_r7_kind(as_mapping), _r7_kind(as_json)) == (expected, expected)
+    assert as_mapping == as_json
+
+
+def test_r7_shapes_other_than_a_mapping_of_json_values_keep_their_outcome_control(
+    r7_fit: tuple[Any, str, str],
+) -> None:
+    """R7 control: quotes given as a plain tuple, as a sequence that is not a list or as an
+    object that only reports the class `list` stay refused, as does a mapping with two keys of
+    the same characters; a read-only mapping and an ordered mapping verify like a `dict`; a
+    source text that is not a `str` keeps its refusal."""
+    alias = r7_fit[1]
+    as_tuple = _r7_outcome(r7_fit, _r7_reply(alias, evidence_quotes=(_R7_VERBATIM,)))
+    assert as_tuple == ("ValueError", "evidence_quotes must be a list of strings")
+    as_user_list = _r7_outcome(r7_fit, _r7_reply(alias, evidence_quotes=UserList([_R7_VERBATIM])))
+    assert as_user_list == ("ValueError", "evidence_quotes must be a list of strings")
+    claims_list = _R7ClaimsClass(list, [_R7_VERBATIM])
+    assert isinstance(claims_list, list)
+    assert isinstance(_r7_outcome(r7_fit, _r7_reply(alias, evidence_quotes=claims_list)), tuple)
+    twice = {**_r7_reply(alias, issuer_alias="WRONG_ALIAS_X"), _R7OwnHashKey("issuer_alias"): alias}
+    assert len(twice) == 10
+    kind, text = _r7_outcome(r7_fit, twice)
+    assert kind == "ValueError" and "Structured output key mismatch" in text
+    for mapping in (MappingProxyType(_r7_reply(alias)), OrderedDict(_r7_reply(alias))):
+        assert _r7_kind(_r7_outcome(r7_fit, mapping)) == _R7_BOUND
+    not_a_str = _r7_outcome(r7_fit, _r7_reply(alias), validated_source_text=UserString(r7_fit[2]))
+    assert not_a_str == (
+        _R7_SEALED,
+        "validated_source_text must be a non-empty string when provided",
+    )
+
+
+def test_r7_cutoff_and_raw_value_refusals_hold_on_both_reply_forms_control(
+    r7_fit: tuple[Any, str, str],
+) -> None:
+    """R7 control: a reply that quotes an instant after the cutoff, names the raw filing date or
+    names the raw ticker is refused as a mapping and as JSON text, with and without a source
+    text, and by that check, not by the source binding."""
+    alias, source = r7_fit[1], r7_fit[2]
+    late = "Observed at 2026-10-01 19:30:00 -0500: noted."
+    replies = (
+        _r7_reply(alias, evidence_quotes=[late]),
+        _r7_reply(alias, rationale=f"Synthetic response. {late}"),
+        _r7_reply(alias, rationale=f"Synthetic response filed {_R6_DAY_SEP30}."),
+        _r7_reply(alias, rationale=f"Synthetic response about {_R6_TICKER}."),
+    )
+    for reply in replies:
+        for raw in (reply, json.dumps(reply)):
+            for text in (source, None):
+                kind, message = _r7_outcome(r7_fit, raw, validated_source_text=text)
+                assert kind == _R7_SEALED and "Unattributed" not in message
+
+
+@pytest.mark.parametrize(
+    ("as_object", "as_plain", "expected"),
+    [
+        pytest.param(
+            lambda alias: _r7_reply(alias, evidence_quotes=[_R7FoldsCase("NEUTRAL NOTE.")]),
+            lambda alias: _r7_reply(alias, evidence_quotes=["NEUTRAL NOTE."]),
+            _R7_SEALED,
+            id="absent_quote_folds_case",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, evidence_quotes=[_R7FoldsCase(_R7_VERBATIM)]),
+            lambda alias: _r7_reply(alias),
+            _R7_BOUND,
+            id="verbatim_quote_folds_case",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(
+                alias, evidence_quotes=_R7IteratesAsVerbatim(["NEUTRAL NOTE."])
+            ),
+            lambda alias: _r7_reply(alias),
+            _R7_BOUND,
+            id="list_yields_other_items_than_it_holds",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(
+                alias, evidence_quotes=_R7ListSubclass([_R7FoldsCase("NEUTRAL NOTE.")])
+            ),
+            lambda alias: _r7_reply(alias, evidence_quotes=["NEUTRAL NOTE."]),
+            _R7_SEALED,
+            id="list_subclass_holds_a_str_subclass",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(
+                alias, evidence_quotes=_R7TupleClaimsList((_R7SplitsAsVerbatim("NEUTRAL NOTE."),))
+            ),
+            lambda alias: _r7_reply(alias, evidence_quotes=("NEUTRAL NOTE.",)),
+            "ValueError",
+            id="tuple_that_claims_list",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(
+                alias, evidence_quotes=_R7DictClaimsList({_R7_VERBATIM: "NEUTRAL NOTE."})
+            ),
+            lambda alias: _r7_reply(alias, evidence_quotes={_R7_VERBATIM: "NEUTRAL NOTE."}),
+            "ValueError",
+            id="dict_that_claims_list",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, materiality_score=_R7AnswersFifty(101)),
+            lambda alias: _r7_reply(alias, materiality_score=101),
+            "ValueError",
+            id="score_101_answers_50",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, materiality_score=_R7ScoreOfAnEqualClass(101)),
+            lambda alias: _r7_reply(alias, materiality_score=101),
+            "ValueError",
+            id="score_101_of_a_class_that_equals_every_class",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(
+                alias, evidence_quotes=[_R7QuoteOfAnEqualClass("NEUTRAL NOTE.")]
+            ),
+            lambda alias: _r7_reply(alias, evidence_quotes=["NEUTRAL NOTE."]),
+            _R7_SEALED,
+            id="absent_quote_of_a_class_that_equals_every_class",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, evidence_quotes=_R7LengthRaises([_R7_VERBATIM])),
+            lambda alias: _r7_reply(alias),
+            _R7_BOUND,
+            id="list_whose_len_raises",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, materiality_score=_R7FloatIsHigh(71)),
+            lambda alias: _r7_reply(alias),
+            _R7_BOUND,
+            id="score_71_floats_as_500",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, confidence=_R7FloatIsHalf(5.0)),
+            lambda alias: _r7_reply(alias, confidence=5.0),
+            "ValueError",
+            id="confidence_5_floats_as_half",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, issuer_alias=_R7NeverUnequal("WRONG_ALIAS_X")),
+            lambda alias: _r7_reply(alias, issuer_alias="WRONG_ALIAS_X"),
+            "ValueError",
+            id="wrong_alias_never_unequal",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, issuer_alias=_R7AlwaysUnequal(alias)),
+            lambda alias: _r7_reply(alias),
+            _R7_BOUND,
+            id="right_alias_always_unequal",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, filing_form=_R7StrEqualsAnything("EVIL FORM")),
+            lambda alias: _r7_reply(alias, filing_form="EVIL FORM"),
+            "ValueError",
+            id="unknown_form_equals_anything",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(
+                alias, catalyst_direction=_r7_hashing_as(_R7TupleEqualsAnything(), "NEUTRAL")
+            ),
+            lambda alias: _r7_reply(alias, catalyst_direction=()),
+            "ValueError",
+            id="direction_tuple_equals_anything",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(
+                alias, dilution_risk_level=_r7_hashing_as(_R7DictEqualsAnything(), "NONE")
+            ),
+            lambda alias: _r7_reply(alias, dilution_risk_level={}),
+            "TypeError",
+            id="level_dict_equals_anything",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, dilution_veto_triggered=_R7ClaimsBool(7)),
+            lambda alias: _r7_reply(alias, dilution_veto_triggered=7),
+            "ValueError",
+            id="veto_int_that_claims_bool",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, rationale=_r6_strips_to("   ", "x")),
+            lambda alias: _r7_reply(alias, rationale="   "),
+            "ValueError",
+            id="blank_rationale_strips_to_text",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, rationale=_R7StripRaises(_R7_RATIONALE)),
+            lambda alias: _r7_reply(alias),
+            _R7_BOUND,
+            id="rationale_strip_raises",
+        ),
+        pytest.param(
+            lambda alias: {_R7OwnHashKey(key): value for key, value in _r7_reply(alias).items()},
+            lambda alias: _r7_reply(alias),
+            _R7_BOUND,
+            id="keys_with_their_own_hash",
+        ),
+        pytest.param(
+            lambda alias: {
+                (_R7CaseBlindKey("ISSUER_ALIAS") if key == "issuer_alias" else key): value
+                for key, value in _r7_reply(alias).items()
+            },
+            lambda alias: {
+                ("ISSUER_ALIAS" if key == "issuer_alias" else key): value
+                for key, value in _r7_reply(alias).items()
+            },
+            "ValueError",
+            id="key_that_compares_without_case",
+        ),
+    ],
+)
+def test_r7_object_in_a_mapping_reply_gets_the_outcome_of_the_plain_value_it_holds(
+    r7_fit: tuple[Any, str, str],
+    as_object: Callable[[str], Any],
+    as_plain: Callable[[str], Any],
+    expected: str,
+) -> None:
+    """R7 reproducer: a key, a value or a quote of a mapping reply cannot answer for what it
+    holds. An instance of a `str`, `int`, `float`, `list`, `tuple` or `dict` subclass that
+    overrides a method the checks ask (`split`, `strip`, `__ne__`, `__eq__`, `__hash__`,
+    `__float__`, `__int__`, `__iter__`) or reports another class gets the outcome, and the
+    record, of the plain reply that holds the same values."""
+    alias = r7_fit[1]
+    control = _r7_outcome(r7_fit, as_plain(alias))
+    assert _r7_kind(control) == expected
+    observed = _r7_outcome(r7_fit, as_object(alias))
+    assert observed == control, f"R7 object {_r7_kind(observed)}, plain {_r7_kind(control)}"
+
+
+def test_r7_value_whose_class_hides_its_built_in_base_is_refused(
+    r7_fit: tuple[Any, str, str],
+) -> None:
+    """R7 reproducer: a value that the JSON serialization writes as a number or as text, that
+    reports the class `int` or `str`, and whose class leaves that base out of its method
+    resolution order, is not taken as a score or as a quote: the checks test the exact type, so
+    its `float()` or `split()` is never asked."""
+    alias = r7_fit[1]
+    score = _R7ScoreThatHidesInt(101)
+    assert isinstance(score, int) and not issubclass(type(score), int)
+    assert json.dumps(score) == "101"
+    refused = _r7_outcome(r7_fit, _r7_reply(alias, materiality_score=score))
+    assert _r7_kind(refused) == "ValueError", f"R7 score of a class that hides int: {refused!r}"
+    assert refused[1].startswith("materiality_score must be number in [0, 100],")
+    quote = _R7QuoteThatHidesStr("NEUTRAL NOTE.")
+    assert isinstance(quote, str) and not issubclass(type(quote), str)
+    observed = _r7_outcome(r7_fit, _r7_reply(alias, evidence_quotes=[quote]))
+    assert observed == ("ValueError", "evidence_quotes must be a list of strings")
+
+
+def test_r7_returned_record_holds_the_checked_plain_values(r7_fit: tuple[Any, str, str]) -> None:
+    """R7 reproducer: the record of a mapping reply holds the values that were checked, as exact
+    built-ins: plain keys, the alias and rationale as `str`, the score as `int`, the confidence
+    as `float`, and the quotes as a new list of the items the reply's list yielded in its one
+    iteration. The caller's mapping is left as it was. A plain reply's record holds a list equal
+    to the caller's, not the caller's list."""
+    alias = r7_fit[1]
+    quotes = _R7IteratesAsVerbatim(["NEUTRAL NOTE."])
+    values = _r7_reply(
+        alias,
+        issuer_alias=_R7NeverUnequal(alias),
+        evidence_quotes=quotes,
+        materiality_score=_R7AnswersFifty(71),
+        confidence=_R7FloatIsHalf(0.5),
+        rationale=_R7FoldsCase(_R7_RATIONALE),
+    )
+    reply: dict[Any, Any] = {_R7FoldsCase(key): value for key, value in values.items()}
+    record = _r7_outcome(r7_fit, reply)
+    assert isinstance(record, dict), f"R7 record: refused with {record!r}"
+    assert record == _r7_outcome(r7_fit, json.dumps(_r7_reply(alias, confidence=0.5)))
+    assert {type(key) for key in record} == {str}
+    fields = ("issuer_alias", "materiality_score", "confidence", "evidence_quotes", "rationale")
+    assert [type(record[field]) for field in fields] == [str, int, float, list, str]
+    assert [type(quote) for quote in record["evidence_quotes"]] == [str]
+    assert quotes.iterations == 1
+    assert reply["evidence_quotes"] is quotes and type(reply["rationale"]) is _R7FoldsCase
+    plain = _r7_reply(alias)
+    plain_record = _r7_outcome(r7_fit, plain)
+    assert plain_record["evidence_quotes"] == plain["evidence_quotes"]
+    assert plain_record["evidence_quotes"] is not plain["evidence_quotes"]
+
+
+@pytest.mark.parametrize(
+    ("make_reply", "as_object", "as_plain", "expected"),
+    [
+        pytest.param(
+            lambda alias: _r7_reply(alias),
+            lambda alias, source: {"validated_source_text": _R7FoldsCase(source)},
+            lambda alias, source: {},
+            _R7_BOUND,
+            id="source_folds_case_verbatim_quote",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, evidence_quotes=["synthetic neutral note."]),
+            lambda alias, source: {"validated_source_text": _R7FoldsCase(source)},
+            lambda alias, source: {},
+            _R7_SEALED,
+            id="source_folds_case_changed_case_quote",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, evidence_quotes=[]),
+            lambda alias, source: {"validated_source_text": _r6_strips_to(" \n\t ", "x")},
+            lambda alias, source: {"validated_source_text": " \n\t "},
+            _R7_SEALED,
+            id="blank_source_strips_to_text",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias),
+            lambda alias, source: {"validated_source_text": _r6_strips_to(source, "")},
+            lambda alias, source: {},
+            _R7_BOUND,
+            id="source_strips_to_nothing",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, issuer_alias="WRONG_ALIAS_X"),
+            lambda alias, source: {"expected_issuer_alias": _R7NeverUnequal(alias)},
+            lambda alias, source: {},
+            "ValueError",
+            id="expected_alias_never_unequal",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, rationale=f"Synthetic response about {_R6_TICKER}."),
+            lambda alias, source: {"forbidden_raw_ticker": _r6_strips_to(_R6_TICKER, "QQABSENT")},
+            lambda alias, source: {},
+            _R7_SEALED,
+            id="forbidden_ticker_strips_to_another_text",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, rationale=f"Synthetic response filed {_R6_DAY_SEP30}."),
+            lambda alias, source: {
+                "forbidden_raw_date": _r6_strips_to(_R6_DAY_SEP30, "1999-01-01")
+            },
+            lambda alias, source: {},
+            _R7_SEALED,
+            id="forbidden_date_strips_to_another_date",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias),
+            lambda alias, source: {"expected_schema_sha256": _R7NeverUnequal("0" * 64)},
+            lambda alias, source: {"expected_schema_sha256": "0" * 64},
+            "PrefixStabilityError",
+            id="schema_hash_never_unequal",
+        ),
+    ],
+)
+def test_r7_caller_side_text_is_judged_by_its_characters(
+    r7_fit: tuple[Any, str, str],
+    make_reply: Callable[[str], dict[str, Any]],
+    as_object: Callable[[str, str], dict[str, Any]],
+    as_plain: Callable[[str, str], dict[str, Any]],
+    expected: str,
+) -> None:
+    """R7 reproducer: the source text, the expected alias, the forbidden ticker and date and the
+    expected schema hash are judged by their characters. A `str` subclass given for one of them
+    gets the outcome of the plain text with the same characters, on both reply forms."""
+    alias, source = r7_fit[1], r7_fit[2]
+    reply = make_reply(alias)
+    for raw in (reply, json.dumps(reply)):
+        control = _r7_outcome(r7_fit, raw, **as_plain(alias, source))
+        assert _r7_kind(control) == expected
+        observed = _r7_outcome(r7_fit, raw, **as_object(alias, source))
+        assert observed == control, f"R7 subclass {_r7_kind(observed)}, plain {_r7_kind(control)}"
+
+
+def test_r7_json_text_and_claimed_text_are_judged_by_what_they_hold(
+    r7_fit: tuple[Any, str, str],
+) -> None:
+    """R7 reproducer: JSON text is parsed by its characters, so characters after the object are
+    not hidden by `__len__`; and an object that only reports the class `str` is not taken as
+    source text: it has the refusal of a source that is not a `str`."""
+    alias = r7_fit[1]
+    text = json.dumps(_r7_reply(alias)) + " trailing"
+    hidden = _R7LengthIs(text)
+    hidden.reported = len(text) - len("trailing")
+    control = _r7_outcome(r7_fit, text)
+    assert _r7_kind(control) == "ValueError"
+    assert _r7_outcome(r7_fit, hidden) == control
+    claims_str = _R7ClaimsClass(str, ["synthetic", "neutral", "note."])
+    assert isinstance(claims_str, str)
+    lowered = json.dumps(_r7_reply(alias, evidence_quotes=["synthetic neutral note."]))
+    observed = _r7_outcome(r7_fit, lowered, validated_source_text=claims_str)
+    assert observed == (
+        _R7_SEALED,
+        "validated_source_text must be a non-empty string when provided",
+    ), f"R7 claimed text: {_r7_kind(observed)}"
+
+
+@pytest.mark.parametrize(
+    ("make_reply", "arguments", "expected"),
+    [
+        pytest.param(
+            lambda alias: _r7_reply(alias, evidence_quotes=["NEUTRAL NOTE."]),
+            lambda alias, source: {"validated_source_text": _R7FoldsCase(source)},
+            _R7_SEALED,
+            id="source_folds_case_absent_quote",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias),
+            lambda alias, source: {
+                "expected_issuer_alias": _R7SplitsAsVerbatim(alias),
+                "validated_source_text": _R7NeverUnequal(source),
+            },
+            _R7_BOUND,
+            id="subclass_arguments_whose_asked_methods_are_not_overridden",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias),
+            lambda alias, source: {"validated_source_text": UserString(source)},
+            _R7_SEALED,
+            id="source_that_is_not_a_str",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias),
+            lambda alias, source: {"validated_source_text": 5},
+            _R7_SEALED,
+            id="source_that_is_a_number",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, issuer_alias="WRONG_ALIAS_X"),
+            lambda alias, source: {"expected_issuer_alias": ()},
+            "ValueError",
+            id="expected_alias_that_is_a_tuple",
+        ),
+        pytest.param(
+            lambda alias: _r7_reply(alias, rationale=f"Synthetic response about {_R6_TICKER}."),
+            lambda alias, source: {"forbidden_raw_ticker": _R7ZeroThatStripsToTheTicker(0)},
+            _R7_SEALED,
+            id="forbidden_ticker_that_is_a_number_with_a_strip_method",
+        ),
+    ],
+)
+def test_r7_caller_side_arguments_keep_their_outcome_control(
+    r7_fit: tuple[Any, str, str],
+    make_reply: Callable[[str], dict[str, Any]],
+    arguments: Callable[[str, str], dict[str, Any]],
+    expected: str,
+) -> None:
+    """R7 control: a source subclass does not admit an absent quote; a subclass argument whose
+    asked methods are its base's verifies; a source that is not a `str` is refused with the
+    existing message; an argument of another type keeps its outcome, also when it is an
+    instance of an `int` subclass with methods of its own."""
+    alias, source = r7_fit[1], r7_fit[2]
+    reply = make_reply(alias)
+    for raw in (reply, json.dumps(reply)):
+        assert _r7_kind(_r7_outcome(r7_fit, raw, **arguments(alias, source))) == expected
