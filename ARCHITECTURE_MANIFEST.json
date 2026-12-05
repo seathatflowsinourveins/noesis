@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 44,
+    "total_adrs": 45,
     "counts_by_status": {
-      "accepted": 40,
+      "accepted": 41,
       "superseded": 4
     },
     "supersession_edges": [
@@ -222,7 +222,8 @@
         "ADR-0032",
         "ADR-0033",
         "ADR-0034",
-        "ADR-0041"
+        "ADR-0041",
+        "ADR-0048"
       ],
       "L1": [
         "ADR-0001",
@@ -236,7 +237,8 @@
         "ADR-0035",
         "ADR-0042",
         "ADR-0043",
-        "ADR-0044"
+        "ADR-0044",
+        "ADR-0048"
       ],
       "L10": [
         "ADR-0001",
@@ -307,7 +309,8 @@
         "ADR-0040",
         "ADR-0041",
         "ADR-0042",
-        "ADR-0044"
+        "ADR-0044",
+        "ADR-0048"
       ],
       "L3": [
         "ADR-0001",
@@ -324,7 +327,8 @@
         "ADR-0036",
         "ADR-0039",
         "ADR-0040",
-        "ADR-0042"
+        "ADR-0042",
+        "ADR-0048"
       ],
       "L4": [
         "ADR-0001",
@@ -349,7 +353,8 @@
         "ADR-0043",
         "ADR-0044",
         "ADR-0045",
-        "ADR-0047"
+        "ADR-0047",
+        "ADR-0048"
       ],
       "L5": [
         "ADR-0001",
@@ -372,7 +377,8 @@
         "ADR-0042",
         "ADR-0043",
         "ADR-0044",
-        "ADR-0045"
+        "ADR-0045",
+        "ADR-0048"
       ],
       "L6": [
         "ADR-0001",
@@ -391,7 +397,8 @@
         "ADR-0034",
         "ADR-0039",
         "ADR-0042",
-        "ADR-0043"
+        "ADR-0043",
+        "ADR-0048"
       ],
       "L7": [
         "ADR-0001",
@@ -409,7 +416,8 @@
         "ADR-0032",
         "ADR-0033",
         "ADR-0043",
-        "ADR-0044"
+        "ADR-0044",
+        "ADR-0048"
       ],
       "L8": [
         "ADR-0001",
@@ -437,12 +445,13 @@
         "ADR-0034",
         "ADR-0041",
         "ADR-0043",
-        "ADR-0044"
+        "ADR-0044",
+        "ADR-0048"
       ]
     },
-    "fitness_bound_accepted_ratio": "40/40",
+    "fitness_bound_accepted_ratio": "41/41",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "da7619bfec2bd599836166b970ee42a49875de3a707210754b87c24a68fbd1ba"
+    "corpus_sha256": "d6cb352509a7a635e8b3fa1c1f77709f393809840858efb4fc5a9d978735c66c"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -747,7 +756,8 @@
         "docs/adr/ADR-0043.md",
         "docs/adr/ADR-0044.md",
         "docs/adr/ADR-0045.md",
-        "docs/adr/ADR-0047.md"
+        "docs/adr/ADR-0047.md",
+        "docs/adr/ADR-0048.md"
       ]
     },
     "L7": {
@@ -1184,6 +1194,7 @@
     "docs/adr/ADR-0044.md",
     "docs/adr/ADR-0045.md",
     "docs/adr/ADR-0047.md",
+    "docs/adr/ADR-0048.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
     "docs/evidence/sizing-calibration/dry-run-20261201T203336Z.json",
@@ -1204,6 +1215,7 @@
     "evals/prewall_h111_prereg.json",
     "evals/prewall_h112_prereg.json",
     "evals/prewall_h113_prereg.json",
+    "evals/prompt_cache_bank.py",
     "evals/symbolic_risk_crosshair.py",
     "evals/tier0_inspect_eval.py",
     "fnox.toml",
@@ -1436,6 +1448,7 @@
     "tests/test_phase_b_order_lifecycle.py",
     "tests/test_pine_darkpool_parity.py",
     "tests/test_prewall_h109.py",
+    "tests/test_prompt_cache_bank.py",
     "tests/test_provenance_and_ducklake.py",
     "tests/test_quality_confidence_auto_leverage.py",
     "tests/test_quint_spec_parity.py",
