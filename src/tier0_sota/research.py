@@ -276,6 +276,9 @@ _GATE1_STAGE_RC_KEYS: tuple[tuple[str, str], ...] = (
     ("order_submission", "order_submit_rc"),
     ("final_elapse", "final_elapse_rc"),
 )
+# R6 F1/F3: per-order direction and the caller's decision time, required alongside
+# `GATE1_ORDER_EVIDENCE_KEYS` (single-order results and `order_receipts` carry both).
+GATE1_ORDER_BINDING_KEYS: tuple[str, ...] = ("side", "entry_ts_ns", "clock_after_order_submit_ns")
 GATE1_ORDER_EVIDENCE_KEYS: tuple[str, ...] = (
     "markout_horizon_ns",
     "horizon_start_ts_ns",
@@ -324,6 +327,9 @@ def _order_gate1_ineligibility(evidence: Any) -> Gate1IneligibleReason | None:
     for key in GATE1_ORDER_EVIDENCE_KEYS:
         if key not in evidence and not key.endswith("_rc"):
             return "missing_replay_evidence"
+    # R6 F1: every order must carry its own direction.
+    if evidence.get("side") not in ("BUY", "SELL"):
+        return "missing_replay_evidence"
     if evidence["exchange_model"] not in HFTBACKTEST_EXCHANGE_MODELS:
         return "unknown_exchange_model"
     horizon = evidence["markout_horizon_ns"]
@@ -331,6 +337,9 @@ def _order_gate1_ineligibility(evidence: Any) -> Gate1IneligibleReason | None:
         return "no_markout_horizon_requested"
     if not _is_strict_int(horizon) or int(horizon) < 1:
         return "invalid_markout_horizon"
+    # R6 F3: a fixed horizon is anchored to the caller's actual decision time.
+    if not _is_strict_int(evidence.get("entry_ts_ns")):
+        return "missing_replay_evidence"
     codes: list[tuple[str, int]] = []
     for stage, key in _GATE1_STAGE_RC_KEYS:
         rc = evidence.get(key)
@@ -358,15 +367,35 @@ def _order_gate1_ineligibility(evidence: Any) -> Gate1IneligibleReason | None:
     clock_end = evidence["replay_clock_end_ns"]
     if not (_is_strict_int(start_ts) and _is_strict_int(req_end) and _is_strict_int(clock_end)):
         return "missing_replay_clock"
-    if int(req_end) != int(start_ts) + int(horizon):
+    # R6 F3: the horizon origin is the caller's actual decision time (`entry_ts_ns`).
+    if int(start_ts) != int(evidence["entry_ts_ns"]) or int(req_end) != int(start_ts) + int(
+        horizon
+    ):
         return "requested_endpoint_mismatch"
     if int(clock_end) < int(req_end):
         return "shortened_horizon"
+    # R6 F3: a replay whose synchronous order-submission acknowledgement already advanced the
+    # clock past the requested endpoint can only observe a LATER book -> never eligible.
+    sub_clock = evidence.get("clock_after_order_submit_ns")
+    if not _is_strict_int(sub_clock):
+        return "missing_replay_clock"
+    if int(sub_clock) > int(req_end):
+        return "requested_endpoint_mismatch"
     bid, ask = evidence["horizon_best_bid"], evidence["horizon_best_ask"]
     if not (_is_finite_real(bid) and _is_finite_real(ask)):
         return "invalid_horizon_book"
     if not (0.0 < float(bid) <= float(ask)):
         return "invalid_horizon_book"
+    # R6 F2: a single-order result describes exactly one order (0 or 1 fill).
+    if "passive_fills" in evidence:
+        filled = evidence.get("passive_filled")
+        raw_fills = evidence["passive_fills"]
+        if (
+            not isinstance(filled, bool)
+            or not _is_strict_int(raw_fills)
+            or int(raw_fills) != int(filled)
+        ):
+            return "order_receipt_fill_mismatch"
     return None
 
 
@@ -398,7 +427,12 @@ def verify_gate1_fixed_horizon_eligibility(
        where `horizon_start_ts_ns` is the caller's `entry_ts_ns` when supplied), so a shortened
        window is caught even when the final `elapse()` returned `0`;
     4. a valid two-sided book at that point (finite `0 < best_bid <= best_ask`); and
-    5. a recorded exchange model in `HFTBACKTEST_EXCHANGE_MODELS` (either model is eligible).
+    5. a recorded exchange model in `HFTBACKTEST_EXCHANGE_MODELS` (either model is eligible);
+    6. (R6) its own `side` (`BUY`/`SELL`) equal to the aggregate's/set's side, the caller's
+       `entry_ts_ns` equal to `horizon_start_ts_ns`, a recorded `clock_after_order_submit_ns`
+       not past the requested endpoint (else `requested_endpoint_mismatch`: the book could only
+       be sampled later), and, for a single-order
+       result, `passive_fills == int(passive_filled)` (`order_receipt_fill_mismatch`).
 
     Returns `(True, None)` or `(False, reason)` with `reason` from the closed vocabulary
     `GATE1_INELIGIBLE_REASONS` (`Gate1IneligibleReason`); both elements are builtin types.
@@ -417,11 +451,13 @@ def verify_gate1_fixed_horizon_eligibility(
         ):
             return False, "order_receipt_count_mismatch"
         horizon, exch = receipt.get("markout_horizon_ns"), receipt.get("exchange_model")
+        side: Any = receipt.get("side")
         expected_fills: Any = receipt.get("passive_fills")
     elif isinstance(receipt, Sequence) and not isinstance(receipt, (str, bytes)):
         orders = receipt
         first = orders[0] if orders and isinstance(orders[0], Mapping) else {}
         horizon, exch = first.get("markout_horizon_ns"), first.get("exchange_model")
+        side = first.get("side")
         expected_fills = None
     else:
         return False, "missing_replay_evidence"
@@ -436,6 +472,9 @@ def verify_gate1_fixed_horizon_eligibility(
             return False, "order_horizon_mismatch"
         if evidence["exchange_model"] != exch:
             return False, "order_exchange_model_mismatch"
+        # R6 F1: every nested order must state the same direction as the aggregate/set.
+        if evidence["side"] != side:
+            return False, "missing_replay_evidence"
         filled = evidence.get("passive_filled")
         if not isinstance(filled, bool):
             return False, "missing_replay_evidence"
@@ -460,6 +499,8 @@ def _single_order_replay_audit(
     horizon_best_bid: float | None,
     horizon_best_ask: float | None,
     exchange_model: str,
+    side: str,
+    entry_ts_ns: int | None,
     entry_outside_tape: bool = False,
 ) -> dict[str, Any]:
     """Record the three-call return codes, clocks, failing stage, requested endpoint & book."""
@@ -469,6 +510,8 @@ def _single_order_replay_audit(
         else None
     )
     evidence: dict[str, Any] = {
+        "side": side,
+        "entry_ts_ns": int(entry_ts_ns) if entry_ts_ns is not None else None,
         "markout_horizon_ns": int(horizon_ns) if horizon_ns is not None else None,
         "horizon_start_ts_ns": horizon_start_ts_ns,
         "requested_horizon_end_ns": requested_end,
@@ -513,6 +556,35 @@ def _single_order_replay_audit(
     }
 
 
+_LOSSLESS_T_NS_DTYPES: tuple[Any, ...] = (pl.Int64, pl.UInt64)
+
+
+def _lossless_prewall_t_ns(df: pl.DataFrame, *, frame: str) -> pl.DataFrame:
+    """R6 F9: strict lossless `t_ns` dtype allowlist + exact pre-wall check before any replay.
+
+    Accepts `Int64`, `UInt64` or `Datetime("ns")` (converted to integer ns); every other dtype,
+    including `Float32`/`Float64`, is rejected with `ValueError` before conversion or engine/asset
+    construction. The maximum is always checked against the wall as an exact Python integer.
+    """
+    if "t_ns" not in df.columns:
+        raise ValueError(f"{frame} is missing the required 't_ns' column")
+    dtype = df.schema["t_ns"]
+    if isinstance(dtype, pl.Datetime):
+        if dtype.time_unit != "ns":
+            raise ValueError(f"{frame}.t_ns Datetime must use 'ns' precision, got {dtype!r}")
+        df = df.with_columns(pl.col("t_ns").dt.epoch("ns").alias("t_ns"))
+    elif dtype not in _LOSSLESS_T_NS_DTYPES:
+        raise ValueError(
+            f"{frame}.t_ns must be a lossless Int64/UInt64/Datetime('ns') timestamp, got {dtype!r}"
+        )
+    if df["t_ns"].null_count() > 0:
+        raise ValueError(f"{frame}.t_ns contains null timestamps")
+    mx = df.select(pl.col("t_ns").max()).item()
+    if mx is not None:
+        assert_pre_wall_ns(int(mx))
+    return df
+
+
 def evaluate_hftbacktest_queue_markout(
     quotes_df: pl.DataFrame,
     trades_df: pl.DataFrame,
@@ -541,10 +613,8 @@ def evaluate_hftbacktest_queue_markout(
         raise ValueError(f"Unsupported queue_model {queue_model!r}")
     if quotes_df.is_empty() or trades_df.is_empty():
         raise ValueError("quotes_df and trades_df must be non-empty")
-    q_s, t_s = quotes_df.sort("t_ns"), trades_df.sort("t_ns")
-    for df_x in (q_s, t_s):
-        if isinstance(mx := df_x.select(pl.col("t_ns").max()).item(), int):
-            assert_pre_wall_ns(mx)
+    q_s = _lossless_prewall_t_ns(quotes_df, frame="quotes_df").sort("t_ns")
+    t_s = _lossless_prewall_t_ns(trades_df, frame="trades_df").sort("t_ns")
     q_ts, bp, bs, ap, as_ = (q_s[col].to_numpy() for col in ("t_ns", "bp", "bs", "ap", "as"))
     t_ts, tp, tq = (t_s[col].to_numpy() for col in ("t_ns", "p", "s"))
     nq, nt = q_s.height, t_s.height
@@ -623,6 +693,8 @@ def evaluate_hftbacktest_queue_markout(
                 horizon_best_bid=None,
                 horizon_best_ask=None,
                 exchange_model=exch_label,
+                side=side,
+                entry_ts_ns=entry_ts_ns,
             )
         )
     tk = 0.0001 if float(np.min(bp)) < 1.0 else 0.01
@@ -708,6 +780,8 @@ def evaluate_hftbacktest_queue_markout(
             horizon_best_bid=ebid if book_observable else None,
             horizon_best_ask=eask if book_observable else None,
             exchange_model=exch_label,
+            side=side,
+            entry_ts_ns=entry_ts_ns,
         )
         # A fixed-horizon markout is only observable when the replay truly reached the requested
         # endpoint with all three calls returning 0. No-horizon runs keep an end-of-tape markout
@@ -790,19 +864,19 @@ def evaluate_hftbacktest_multi_order_markout(
                 tasks.append((str(sym_s).upper(), qdf, tdf, sig_ts))
     elif quotes_df is not None and trades_df is not None:
         sym_u = str(symbol or "TEST").upper()
-        q_s = quotes_df.sort("t_ns")
-        t_s = trades_df.sort("t_ns")
+        q_s = _lossless_prewall_t_ns(quotes_df, frame="quotes_df").sort("t_ns")
+        t_s = _lossless_prewall_t_ns(trades_df, frame="trades_df").sort("t_ns")
         if not q_s.is_empty() and not t_s.is_empty():
             t0_q = int(q_s["t_ns"][0]) + FEED_LATENCY_NS
             t1_q = int(q_s["t_ns"][-1]) + FEED_LATENCY_NS
-            if entry_timestamps_ns:
-                cand_ts = [int(t) for t in entry_timestamps_ns if t0_q <= int(t) < t1_q]
+            if entry_timestamps_ns is not None:
+                # R6 F4: an explicit request (including `[]`) is replayed 1-to-1 and in order;
+                # out-of-tape entries are kept as `entry_outside_tape`, never dropped or replaced.
+                cand_ts = [int(t) for t in entry_timestamps_ns]
             else:
                 span = max(1, t1_q - t0_q)
                 n_pts = min(20, max(1, t_s.height))
                 cand_ts = [t0_q + int(span * (i + 1) / (n_pts + 2)) for i in range(n_pts)]
-            if not cand_ts:
-                cand_ts = [t0_q + max(1, (t1_q - t0_q) // 4)]
             for ts_e in cand_ts:
                 tasks.append((sym_u, q_s, t_s, ts_e))
     else:
@@ -843,7 +917,15 @@ def evaluate_hftbacktest_multi_order_markout(
             )
             events_total += int(r.get("events_replayed", 0))
             order_receipts.append(
-                {"symbol": sym_t, "passive_filled": bool(r.get("passive_filled") is True)}
+                {
+                    "symbol": sym_t,
+                    "side": r.get("side"),
+                    "entry_ts_ns": r.get("entry_ts_ns"),
+                    "entry_outside_tape": bool(r.get("entry_outside_tape") is True),
+                    "clock_after_order_submit_ns": r.get("clock_after_order_submit_ns"),
+                    "passive_order_submitted": bool(r.get("passive_order_submitted") is True),
+                    "passive_filled": bool(r.get("passive_filled") is True),
+                }
                 | {k: r.get(k) for k in GATE1_ORDER_EVIDENCE_KEYS}
                 | {
                     k: r.get(k)
@@ -907,6 +989,7 @@ def evaluate_hftbacktest_multi_order_markout(
         g1_elig, g1_reason = verify_gate1_fixed_horizon_eligibility(
             audit
             | {
+                "side": side,
                 "orders_evaluated": len(tasks),
                 "exchange_model": exch_lbl,
                 "passive_fills": filled_cnt,
@@ -2222,11 +2305,13 @@ def _is_strict_int(val: Any) -> TypeIs[int]:
 
 
 def _is_finite_real(val: Any) -> bool:
-    return (
-        not isinstance(val, bool)
-        and isinstance(val, (int, float, Decimal))
-        and math.isfinite(float(val))
-    )
+    if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except (OverflowError, ValueError, TypeError):
+        # R6 F10: e.g. `10**400` cannot be represented as a float -> malformed, never raises.
+        return False
 
 
 def _evaluate_l1_gate1(
@@ -2354,6 +2439,19 @@ def _evaluate_l1_gate1(
 
     if not primary_markouts:
         return False, fills
+    # R6 F2: a fill count above one must be backed by a complete per-order sequence whose
+    # affirmative `passive_filled` flags sum exactly to it (COMBINED counts derive from its
+    # BUY/SELL constituents and are verified by the H110 lineage check).
+    if fills > 1 and expected_side != "COMBINED":
+        orders = l1.get("order_receipts")
+        if (
+            not isinstance(orders, Sequence)
+            or isinstance(orders, (str, bytes))
+            or len(orders) < fills
+            or not all(isinstance(o, Mapping) for o in orders)
+            or sum(1 for o in orders if o.get("passive_filled") is True) != fills
+        ):
+            return False, fills
     return bool(fills >= req_fills and all(mk >= -20.0 for mk in primary_markouts)), fills
 
 

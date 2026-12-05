@@ -25,9 +25,14 @@ def fixed_horizon_l1_receipt(
     """Aggregate receipt with `fills` filled orders, each fully audited at a fixed horizon."""
     orders = [
         {
+            "side": side,
+            "entry_ts_ns": _T0_NS + i * 60_000_000_000,
+            "entry_outside_tape": False,
+            "passive_order_submitted": True,
             "passive_filled": True,
             "markout_horizon_ns": horizon_ns,
             "horizon_start_ts_ns": _T0_NS + i * 60_000_000_000,
+            "clock_after_order_submit_ns": _T0_NS + i * 60_000_000_000 + 200_000,
             "requested_horizon_end_ns": _T0_NS + i * 60_000_000_000 + horizon_ns,
             "replay_clock_end_ns": _T0_NS + i * 60_000_000_000 + horizon_ns,
             "initial_elapse_rc": 0,

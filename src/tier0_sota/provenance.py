@@ -73,7 +73,10 @@ CANONICAL_HOLDOUT_WINDOW_ISO: Final[str] = "2026-10-02..2026-10-15"
 # brackets it monotonically (h(257) <= hurdle <= h(10**9)) beyond that. 10**9 keeps the HLZ tail
 # probability far above float64 resolution of `1 - 0.00135 / K`.
 MAX_SUPPORTED_CUMULATIVE_TRIALS: Final[int] = 1_000_000_000
-HLZ_EXACT_SCHEMA_MAX_K: Final[int] = 256
+# R6 F8: Draft 2020-12 binds the exact HLZ hurdle for every K in [0, HLZ_EXACT_SCHEMA_MAX_K];
+# promotion beyond that ceiling fails closed on all four interfaces (truthful non-promoting
+# failure receipts stay valid at any supported K).
+HLZ_EXACT_SCHEMA_MAX_K: Final[int] = 4096
 # P2-1: documented stricter-policy ladders (Draft 2020-12 binds each rung exactly).
 GATE1_MIN_L1_FILLS_POLICIES: Final[tuple[int, ...]] = (16, 20, 24, 32, 48, 64)
 SPA_ALPHA_POLICIES: Final[tuple[float, ...]] = (0.05, 0.025, 0.02, 0.01, 0.005, 0.001)
@@ -86,6 +89,30 @@ L1_QUEUE_MODEL_PATTERN: Final[str] = (
 L1_LATENCY_MODEL_PATTERN: Final[str] = r"^(IntpOrderLatency|ConstantLatency)\([0-9]+ns/[0-9]+ns\)$"
 L1_EXCHANGE_MODELS: Final[tuple[str, ...]] = ("NoPartialFillExchange", "PartialFillExchange")
 L1_REPLAY_STAGES: Final[tuple[str, ...]] = ("initial_elapse", "order_submission", "final_elapse")
+# Mirror of `tier0_sota.research.GATE1_INELIGIBLE_REASONS` (kept import-free; equality is tested).
+GATE1_INELIGIBLE_REASONS_V2: Final[tuple[str, ...]] = (
+    "missing_replay_evidence",
+    "entry_outside_tape",
+    "unknown_exchange_model",
+    "no_markout_horizon_requested",
+    "invalid_markout_horizon",
+    "missing_return_code:initial_elapse",
+    "missing_return_code:order_submission",
+    "missing_return_code:final_elapse",
+    "end_of_data:initial_elapse",
+    "end_of_data:final_elapse",
+    "engine_error:initial_elapse",
+    "engine_error:order_submission",
+    "engine_error:final_elapse",
+    "missing_replay_clock",
+    "requested_endpoint_mismatch",
+    "shortened_horizon",
+    "invalid_horizon_book",
+    "order_receipt_count_mismatch",
+    "order_horizon_mismatch",
+    "order_exchange_model_mismatch",
+    "order_receipt_fill_mismatch",
+)
 _CANONICAL_HLZ_FLOOR_K1: Final[float] = float(NormalDist().inv_cdf(1.0 - 0.00135))
 _CPCV_8_3_MAX_SPLITS: Final[int] = 56
 _CPCV_8_3_MAX_OOS_PATHS: Final[int] = 21
@@ -1381,7 +1408,6 @@ _L1_REQUIRED_KEYS: Final[tuple[str, ...]] = (
     "latency_model",
     "passive_order_submitted",
     "passive_fills",
-    "fill_rate",
     "markout_bps",
     "mean_markout_bps",
     "median_markout_bps",
@@ -1391,7 +1417,11 @@ _L1_REQUIRED_KEYS: Final[tuple[str, ...]] = (
 )
 _L1_REPLAY_AUDIT_REQUIRED_KEYS: Final[tuple[str, ...]] = (
     "markout_horizon_ns",
-    "orders_evaluated",
+    "unfilled_submitted_orders",
+    "unsubmitted_orders",
+    "gate1_ineligible_orders",
+    "gate1_ineligible_reasons",
+    "set_gate1_eligible",
     "engine_error_orders",
     "end_of_data_orders",
     "missing_return_code_orders",
@@ -1416,8 +1446,8 @@ _JOINT_SPA_BLOCK_REQUIRED_KEYS: Final[tuple[str, ...]] = (
     "spa_panel_unit",
     "spa_n_dates",
     "spa_p_upper",
-    "spa_p_upper_minus_consistent",
-    "spa_p_consistent_minus_lower",
+    "spa_p_consistent_to_upper_ratio",
+    "spa_p_lower_to_consistent_ratio",
     "spa_variance_estimator",
     "spa_bootstrap",
     "spa_block_size",
@@ -1495,9 +1525,8 @@ _FALS_COST_REQUIRED_KEYS: Final[tuple[str, ...]] = (
     "spa_block_size",
     "spa_reps",
     "spa_seed",
-    "hac_t",
+    "hac_t_minus_hlz_hurdle",
     "hac_lags",
-    "hlz_t_hurdle",
     "cost_bps_per_side",
     "cost_bps_round_trip",
     "cost_table_source",
@@ -1866,7 +1895,8 @@ class JointSpaBlockV2(BaseModel):
     on each leg (`joint_spa_member_1x` / `joint_spa_member_2x`), so the model count and distinct
     cell ids are derived rather than duplicated. The arch SPA ordering
     `lower <= consistent <= upper` is stored natively as the upper bound plus two non-negative
-    deltas, so unmodified Draft 2020-12 rejects any reversed ordering.
+    fractions in [0, 1] (consistent = upper * ratio, lower = consistent * ratio), so every valid
+    Draft 2020-12 document satisfies 0 <= lower <= consistent <= upper <= 1 (R6 F7).
     """
 
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -1874,8 +1904,8 @@ class JointSpaBlockV2(BaseModel):
     spa_panel_unit: Literal["ET_TRADE_DATE"] = "ET_TRADE_DATE"
     spa_n_dates: NonNegInt = 0
     spa_p_upper: float | None = None
-    spa_p_upper_minus_consistent: float | None = None
-    spa_p_consistent_minus_lower: float | None = None
+    spa_p_consistent_to_upper_ratio: float | None = None
+    spa_p_lower_to_consistent_ratio: float | None = None
     spa_variance_estimator: Literal["arch_kernel_lrv_stationary_bootstrap"] = (
         "arch_kernel_lrv_stationary_bootstrap"
     )
@@ -1905,8 +1935,8 @@ class JointSpaBlockV2(BaseModel):
 
     @field_validator(
         "spa_p_upper",
-        "spa_p_upper_minus_consistent",
-        "spa_p_consistent_minus_lower",
+        "spa_p_consistent_to_upper_ratio",
+        "spa_p_lower_to_consistent_ratio",
         mode="before",
     )
     @classmethod
@@ -1915,42 +1945,29 @@ class JointSpaBlockV2(BaseModel):
 
     @property
     def spa_p_consistent(self) -> float | None:
-        if self.spa_p_upper is None or self.spa_p_upper_minus_consistent is None:
+        if self.spa_p_upper is None or self.spa_p_consistent_to_upper_ratio is None:
             return None
-        return max(0.0, self.spa_p_upper - self.spa_p_upper_minus_consistent)
+        return self.spa_p_upper * self.spa_p_consistent_to_upper_ratio
 
     @property
     def spa_p_lower(self) -> float | None:
         cons = self.spa_p_consistent
-        if cons is None or self.spa_p_consistent_minus_lower is None:
+        if cons is None or self.spa_p_lower_to_consistent_ratio is None:
             return None
-        return max(0.0, cons - self.spa_p_consistent_minus_lower)
+        return cons * self.spa_p_lower_to_consistent_ratio
 
     @model_validator(mode="after")
     def _validate_spa_ordering(self) -> JointSpaBlockV2:
         vals = (
             self.spa_p_upper,
-            self.spa_p_upper_minus_consistent,
-            self.spa_p_consistent_minus_lower,
+            self.spa_p_consistent_to_upper_ratio,
+            self.spa_p_lower_to_consistent_ratio,
         )
         if any(v is None for v in vals) and not all(v is None for v in vals):
             raise ValueError(
-                "joint_spa p-values must be all null or all present "
-                "(spa_p_upper, spa_p_upper_minus_consistent, spa_p_consistent_minus_lower)"
+                "joint_spa p-values must be all null or all present (spa_p_upper, "
+                "spa_p_consistent_to_upper_ratio, spa_p_lower_to_consistent_ratio)"
             )
-        if self.spa_p_upper is not None:
-            assert self.spa_p_upper_minus_consistent is not None  # noqa: S101
-            assert self.spa_p_consistent_minus_lower is not None  # noqa: S101
-            if (
-                self.spa_p_upper
-                - self.spa_p_upper_minus_consistent
-                - self.spa_p_consistent_minus_lower
-                < -1e-12
-            ):
-                raise ValueError(
-                    "joint_spa ordering requires 0 <= spa_p_lower <= spa_p_consistent <= "
-                    "spa_p_upper (deltas exceed spa_p_upper)"
-                )
         return self
 
 
@@ -2062,16 +2079,24 @@ class Gate1WrapperV2(BaseModel):
 
 
 class L1ReplayAuditV2(BaseModel):
-    """Three-call hftbacktest replay audit (initial elapse, submission, final elapse).
+    """Three-call hftbacktest replay audit with a mutually exclusive order-outcome partition.
 
-    Failure categories are stored as per-category order counts so standalone Draft 2020-12 can
+    The filled count is stored once (`l1.passive_fills`); `unfilled_submitted_orders` and
+    `unsubmitted_orders` complete the partition, so `orders_evaluated` and `fill_rate` are derived
+    and `0 <= fills <= submitted <= evaluated` holds by construction (R6 F5). The shared
+    `verify_gate1_fixed_horizon_eligibility` verdicts are retained per order and for the set
+    (R6 F6); failure categories are per-category order counts so standalone Draft 2020-12 can
     require them to be exactly zero on any passing Gate-1 receipt.
     """
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     markout_horizon_ns: PosInt | None
-    orders_evaluated: NonNegInt
+    unfilled_submitted_orders: NonNegInt
+    unsubmitted_orders: NonNegInt
+    gate1_ineligible_orders: NonNegInt
+    gate1_ineligible_reasons: list[str]
+    set_gate1_eligible: StrictBool
     engine_error_orders: NonNegInt
     end_of_data_orders: NonNegInt
     missing_return_code_orders: NonNegInt
@@ -2084,27 +2109,27 @@ class L1ReplayAuditV2(BaseModel):
     def _validate_audit(self) -> L1ReplayAuditV2:
         if len(set(self.failing_stages)) != len(self.failing_stages):
             raise ValueError("replay_audit.failing_stages must contain unique stages")
-        for fld in (
-            "engine_error_orders",
-            "end_of_data_orders",
-            "missing_return_code_orders",
-            "shortened_horizon_orders",
-            "invalid_horizon_book_orders",
-            "no_horizon_orders",
+        if len(set(self.gate1_ineligible_reasons)) != len(self.gate1_ineligible_reasons):
+            raise ValueError("replay_audit.gate1_ineligible_reasons must be unique")
+        if any(r not in GATE1_INELIGIBLE_REASONS_V2 for r in self.gate1_ineligible_reasons):
+            raise ValueError("replay_audit.gate1_ineligible_reasons must use the closed vocabulary")
+        if self.set_gate1_eligible and (
+            self.gate1_ineligible_orders != 0 or self.gate1_ineligible_reasons
         ):
-            if int(getattr(self, fld)) > self.orders_evaluated:
-                raise ValueError(f"replay_audit.{fld} cannot exceed orders_evaluated")
-        if self.markout_horizon_ns is None and self.no_horizon_orders != self.orders_evaluated:
             raise ValueError(
-                "replay_audit.markout_horizon_ns=null requires every order to be a no-horizon run"
+                "replay_audit.set_gate1_eligible=True contradicts recorded ineligible orders"
             )
+        if self.gate1_ineligible_orders > 0 and not self.gate1_ineligible_reasons:
+            raise ValueError("replay_audit ineligible orders require their recorded reasons")
         return self
 
     @property
     def fixed_horizon_clean(self) -> bool:
         return bool(
             self.markout_horizon_ns is not None
-            and self.orders_evaluated >= 1
+            and self.set_gate1_eligible
+            and self.gate1_ineligible_orders == 0
+            and not self.gate1_ineligible_reasons
             and self.engine_error_orders == 0
             and self.end_of_data_orders == 0
             and self.missing_return_code_orders == 0
@@ -2128,7 +2153,6 @@ class L1QueueMarkoutV2(BaseModel):
     latency_model: str = Field(min_length=1)
     passive_order_submitted: StrictBool
     passive_fills: NonNegInt
-    fill_rate: float
     markout_bps: float | None
     mean_markout_bps: float | None
     median_markout_bps: float | None
@@ -2136,7 +2160,7 @@ class L1QueueMarkoutV2(BaseModel):
     events_replayed: NonNegInt
     replay_audit: L1ReplayAuditV2
 
-    @field_validator("fill_rate", "coverage_ratio", mode="before")
+    @field_validator("coverage_ratio", mode="before")
     @classmethod
     def _val_ratio(cls, v: Any) -> float:
         return _require_finite_float_strict(v, field_name="ratio", ge=0.0, le=1.0)
@@ -2161,11 +2185,42 @@ class L1QueueMarkoutV2(BaseModel):
                 raise ValueError(
                     "L1 receipt cannot report passive_fills > 0 with passive_order_submitted=False"
                 )
-            if self.fill_rate <= 0.0:
-                raise ValueError("L1 receipt cannot report passive_fills > 0 with fill_rate <= 0")
-        if self.passive_fills > self.replay_audit.orders_evaluated:
-            raise ValueError("L1 receipt passive_fills cannot exceed replay_audit.orders_evaluated")
+        audit = self.replay_audit
+        submitted = self.passive_fills + audit.unfilled_submitted_orders
+        if self.passive_order_submitted is not (submitted >= 1):
+            raise ValueError(
+                "L1 receipt passive_order_submitted must equal (passive_fills + "
+                "unfilled_submitted_orders >= 1)"
+            )
+        for fld in (
+            "gate1_ineligible_orders",
+            "engine_error_orders",
+            "end_of_data_orders",
+            "missing_return_code_orders",
+            "shortened_horizon_orders",
+            "invalid_horizon_book_orders",
+            "no_horizon_orders",
+        ):
+            if int(getattr(audit, fld)) > self.orders_evaluated:
+                raise ValueError(f"replay_audit.{fld} cannot exceed the evaluated orders")
+        if audit.markout_horizon_ns is None and audit.no_horizon_orders != self.orders_evaluated:
+            raise ValueError(
+                "replay_audit.markout_horizon_ns=null requires every order to be a no-horizon run"
+            )
         return self
+
+    @property
+    def orders_submitted(self) -> int:
+        return self.passive_fills + self.replay_audit.unfilled_submitted_orders
+
+    @property
+    def orders_evaluated(self) -> int:
+        return self.orders_submitted + self.replay_audit.unsubmitted_orders
+
+    @property
+    def fill_rate(self) -> float:
+        sub = self.orders_submitted
+        return self.passive_fills / sub if sub else 0.0
 
     @property
     def usable_replay_provenance(self) -> bool:
@@ -2238,7 +2293,11 @@ class CpcvSpecV2(BaseModel):
 
 
 class FalsificationCostBlockV2(BaseModel):
-    """Per-leg 1x/2x falsification stats distinguishing Gate-5 arch SPA from Gate-6 HAC."""
+    """R6 F8: the Gate-6 HAC statistic is stored as its excess over the study hurdle
+    (`hac_t_minus_hlz_hurdle`, hac_t = thresholds.hlz_t_hurdle + excess); the hurdle itself is
+    stored once, in `thresholds`, and bound exactly to K.
+
+    Per-leg 1x/2x falsification stats distinguishing Gate-5 arch SPA from Gate-6 HAC."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -2264,9 +2323,8 @@ class FalsificationCostBlockV2(BaseModel):
     spa_block_size: Literal[2] = 2
     spa_reps: Literal[300] = 300
     spa_seed: Literal[42] = 42
-    hac_t: float
+    hac_t_minus_hlz_hurdle: float
     hac_lags: PosInt
-    hlz_t_hurdle: float
     cost_bps_per_side: str
     cost_bps_round_trip: str
     cost_table_source: str = Field(min_length=1)
@@ -2282,7 +2340,7 @@ class FalsificationCostBlockV2(BaseModel):
             return None
         return float(self.min_trl_obs_ratio) * float(self.n_obs)
 
-    @field_validator("sharpe", "hac_t", mode="before")
+    @field_validator("sharpe", "hac_t_minus_hlz_hurdle", mode="before")
     @classmethod
     def _val_finite(cls, v: Any) -> float:
         return _require_finite_float_strict(v, field_name="stat_value")
@@ -2317,13 +2375,6 @@ class FalsificationCostBlockV2(BaseModel):
     @classmethod
     def _val_pos_float(cls, v: Any) -> float:
         return _require_finite_float_strict(v, field_name="dsr_trial_variance", gt=0.0)
-
-    @field_validator("hlz_t_hurdle", mode="before")
-    @classmethod
-    def _val_hlz_hurdle(cls, v: Any) -> float:
-        return _require_finite_float_strict(
-            v, field_name="hlz_t_hurdle", ge=_CANONICAL_HLZ_FLOOR_K1
-        )
 
     @field_validator("sr_trials_std", mode="before")
     @classmethod
@@ -2862,12 +2913,6 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
                         f"pinned cost_table_sha256 schedule "
                         f"(1x={exp_1x_side}/{exp_1x_rt}, 2x={exp_2x_side}/{exp_2x_rt})"
                     )
-                for cost_lbl, fb in (("1x", f1), ("2x", f2)):
-                    if fb.hlz_t_hurdle != canonical_hlz:
-                        raise ValueError(
-                            f"{loc}.falsification_{cost_lbl}.hlz_t_hurdle ({fb.hlz_t_hurdle!r}) "
-                            f"must equal exact canonical HLZ hurdle ({canonical_hlz!r})"
-                        )
                 if leg.gate1_wrapper.min_l1_fills != th.gate1_min_l1_fills:
                     raise ValueError(
                         f"{loc}.gate1_wrapper.min_l1_fills ({leg.gate1_wrapper.min_l1_fills}) "
@@ -2929,11 +2974,11 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
                             )
                 if leg.gates.gate6:
                     for cost_lbl, fb in (("1x", f1), ("2x", f2)):
-                        if fb.hac_t < canonical_hlz:
+                        if fb.hac_t_minus_hlz_hurdle < 0.0:
                             raise ValueError(
                                 f"{loc}.gates.gate6=True contradicts falsification_{cost_lbl} "
-                                f"HAC t-stat ({fb.hac_t!r}) vs canonical HLZ hurdle "
-                                f"({canonical_hlz!r})"
+                                f"HAC excess over the canonical HLZ hurdle "
+                                f"({fb.hac_t_minus_hlz_hurdle!r} < 0; hurdle {canonical_hlz!r})"
                             )
 
             leg_entries = (matrix.LONG, matrix.SHORT, matrix.COMBINED)
@@ -2957,6 +3002,11 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
         if self.promotion_eligible:
             if self.n_trials_cumulative < 1:
                 raise ValueError("promotion_eligible=True requires n_trials_cumulative >= 1")
+            if self.n_trials_cumulative > HLZ_EXACT_SCHEMA_MAX_K:
+                raise ValueError(
+                    f"promotion_eligible=True requires n_trials_cumulative <= "
+                    f"{HLZ_EXACT_SCHEMA_MAX_K} (exact HLZ hurdle binding in every interface)"
+                )
             if self.risk_kernel_sha256 != EXPECTED_RISK_SHA256:
                 raise ValueError("promotion_eligible=True requires immutable risk_kernel_sha256")
             if self.prereg_sha256 is None:
@@ -3005,22 +3055,44 @@ def build_l1_replay_audit_v2(receipt: Mapping[str, Any]) -> dict[str, Any]:
     """Project a research hftbacktest receipt onto the manifest v2 `l1.replay_audit` block.
 
     Accepts aggregate receipts (`evaluate_hftbacktest_multi_order_markout`, carrying
-    `order_receipts`) or single-order receipts (`evaluate_hftbacktest_queue_markout`). Missing
-    evidence is recorded as unavailable (missing return codes / no horizon), never as clean.
+    `order_receipts`) or single-order receipts (`evaluate_hftbacktest_queue_markout`). R6 F6: the
+    shared `tier0_sota.research.verify_gate1_fixed_horizon_eligibility` validator runs on every
+    order AND on the full receipt; every primary-evidence failure is retained (per-order count,
+    closed reasons, set verdict), so a clean wire audit can never be produced from failing
+    evidence. Missing evidence is recorded as unavailable, never as clean.
     """
+    from tier0_sota.research import verify_gate1_fixed_horizon_eligibility as _verify
+
     orders_raw = receipt.get("order_receipts")
     orders: list[Mapping[str, Any]] = (
         [o for o in orders_raw if isinstance(o, Mapping)]
         if isinstance(orders_raw, Sequence) and not isinstance(orders_raw, (str, bytes))
         else [receipt]
     )
+    is_single = orders == [receipt]
     rc_keys = ("initial_elapse_rc", "order_submit_rc", "final_elapse_rc")
     stage_by_key = dict(zip(rc_keys, L1_REPLAY_STAGES, strict=True))
     horizons = {o.get("markout_horizon_ns") for o in orders}
     horizon = horizons.pop() if len(horizons) == 1 else None
     stages: set[str] = set()
+    reasons: set[str] = set()
     engine_err = eod = missing = shortened = bad_book = no_horizon = 0
+    ineligible = unfilled_sub = unsub = 0
     for o in orders:
+        if is_single:
+            o_ok, o_reason = _verify(o)
+        else:
+            o_ok, o_reason = _verify({k: v for k, v in o.items() if k != "passive_fills"})
+        if not o_ok:
+            ineligible += 1
+            reasons.add(str(o_reason))
+        filled = o.get("passive_filled") is True
+        submitted = o.get("passive_order_submitted") is True
+        if not filled:
+            if submitted:
+                unfilled_sub += 1
+            else:
+                unsub += 1
         codes = {k: o.get(k) for k in rc_keys}
         if any(type(v) is not int for v in codes.values()):
             missing += 1
@@ -3043,19 +3115,30 @@ def build_l1_replay_audit_v2(receipt: Mapping[str, Any]) -> dict[str, Any]:
         if not (type(req_end) is int and type(clock_end) is int and clock_end >= req_end):
             shortened += 1
         bid, ask = o.get("horizon_best_bid"), o.get("horizon_best_ask")
-        if not (
-            isinstance(bid, (int, float))
-            and isinstance(ask, (int, float))
-            and not isinstance(bid, bool)
-            and not isinstance(ask, bool)
-            and math.isfinite(float(bid))
-            and math.isfinite(float(ask))
-            and 0.0 < float(bid) <= float(ask)
-        ):
+        try:
+            book_ok = bool(
+                isinstance(bid, (int, float))
+                and isinstance(ask, (int, float))
+                and not isinstance(bid, bool)
+                and not isinstance(ask, bool)
+                and math.isfinite(float(bid))
+                and math.isfinite(float(ask))
+                and 0.0 < float(bid) <= float(ask)
+            )
+        except OverflowError:
+            book_ok = False
+        if not book_ok:
             bad_book += 1
+    set_ok, set_reason = _verify(receipt)
+    if not set_ok:
+        reasons.add(str(set_reason))
     return {
         "markout_horizon_ns": horizon if type(horizon) is int and horizon >= 1 else None,
-        "orders_evaluated": len(orders),
+        "unfilled_submitted_orders": unfilled_sub,
+        "unsubmitted_orders": unsub,
+        "gate1_ineligible_orders": ineligible,
+        "gate1_ineligible_reasons": [r for r in GATE1_INELIGIBLE_REASONS_V2 if r in reasons],
+        "set_gate1_eligible": bool(set_ok and ineligible == 0),
         "engine_error_orders": engine_err,
         "end_of_data_orders": eod,
         "missing_return_code_orders": missing,

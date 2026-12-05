@@ -519,15 +519,11 @@ def test_cpcv_21_oos_paths_insufficient_paths_and_explicit_hac_gate6() -> None:
     assert rep_l1_no_ev["gates"]["1_hftbacktest_l1_markout"] is False
     assert rep_l1_no_ev["promoted"] is False
 
+    # R6 F2: a 16-fill diagnostic Gate 1 needs the complete 16-order replay sequence.
     rep_l1_16 = _six_gate(
         strong,
         pbo=0.1,
-        l1={
-            "passive_order_submitted": True,
-            "passive_fills": 16,
-            "events_replayed": 64,
-            "mean_markout_bps": 12.0,
-        },
+        l1=fixed_horizon_l1_receipt("BUY", fills=16, markout_bps=12.0),
     )
     assert rep_l1_16["gates"]["1_hftbacktest_l1_markout"] is True
     assert rep_l1_16["gate1_passive_fills"] == 16
