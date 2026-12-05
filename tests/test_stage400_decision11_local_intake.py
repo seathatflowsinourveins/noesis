@@ -558,7 +558,7 @@ def _make_governed_entry_bundle(
         long_qualified=long_qualified,
         short_qualified=short_qualified,
     )
-    shared_gate = rc.evaluate_shared_ranking_gate(
+    shared_gate = bridge.evaluate_decision11_governing_gate(
         ranking_doc=ranking_doc,
         movers_doc=movers_doc,
         expected_code_digest=SCAN_DIGEST,
@@ -625,7 +625,7 @@ def _make_governed_entry_bundle(
 
 def _recompute_shared_gate(bundle: dict[str, Any]) -> dict[str, Any]:
     """Re-evaluate the receiver-held governing gate from the bundle's (mutated) held documents."""
-    bundle["shared_gate"] = rc.evaluate_shared_ranking_gate(
+    bundle["shared_gate"] = bridge.evaluate_decision11_governing_gate(
         ranking_doc=bundle["ranking_doc"],
         movers_doc=bundle["movers_doc"],
         expected_code_digest=SCAN_DIGEST,
@@ -2735,3 +2735,490 @@ def test_r3_eight_publisher_preview_joins_reach_first_receipt_on_both_receiver_p
         assert res["actionable_presets"][0]["qty"] == 1
         receipts = bridge.load_decision11_intake_receipts(data_root=root)
         assert [(r["event_id"], r["side"]) for r in receipts] == [(expected_id, side)]
+
+
+# --------------------------------------------------------------------------------------
+# Round 4: Sentinel 498 Round-3 three remaining P1s (run on the repaired revision only).
+# --------------------------------------------------------------------------------------
+
+
+def _assert_zero_admission_reason(
+    res: dict[str, Any], root: Path, outcome: str, reason_fragment: str
+) -> None:
+    assert reason_fragment in (res["reason"] or ""), res["reason"]
+    _assert_zero_durable_admission(res, root, outcome)
+
+
+# ---- R4 P1 #1: a cached gate is bound to the exact producer observation it evaluated ----
+
+
+def _clock_swap_bundle() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Gate cached at +4 s on a 1,500,000 us producer sample; a 1 us sample on same boot/label."""
+    b = _make_governed_entry_bundle()
+    gen_dt = datetime.fromisoformat(GENERATED_AT_UTC)
+
+    def _sample(resolution_us: int) -> dict[str, Any]:
+        return rc.capture_scan_clock_evidence(
+            generated_at_utc=GENERATED_AT_UTC,
+            scan_code_digest=SCAN_DIGEST,
+            wall_utc=_utc_iso_us(gen_dt),
+            boot_id=BOOT_ID,
+            boottime_ns=1_000_000_000_000,
+            monotonic_ns=1_000_000_000_000,
+            clock_resolution_us=resolution_us,
+            read_host_clock=False,
+        )
+
+    coarse, fine = _sample(1_500_000), _sample(1)
+    for doc in (b["ranking_doc"], b["movers_doc"], b["movers_doc"]["grand_market_ranking"]):
+        doc["scan_clock_evidence"] = copy.deepcopy(coarse)
+    b["envelope"]["scan_clock_evidence"] = copy.deepcopy(coarse)
+    b["scan_clock"] = coarse
+    _, b["recv_clock"] = _make_same_boot_clocks(age_us=4_000_000)
+    _recompute_shared_gate(b)  # the cached gate, evaluated at +4 s
+    assert b["shared_gate"]["freshness_result"]["verdict"] == rc.FRESHNESS_AVAILABLE
+    _, recv_179 = _make_same_boot_clocks(age_us=179_000_000)
+    return b, fine, recv_179
+
+
+def test_r4_p1_1_cached_gate_bound_to_exact_producer_observation(tmp_path: Path) -> None:
+    """Sentinel's swap: a finer second sample can never turn an unverified gate into a receipt."""
+    b, fine, recv_179 = _clock_swap_bundle()
+    coarse = b["scan_clock"]
+
+    # The original coarse sample at +179 s spans the 180 s ceiling and refuses.
+    coarse_179 = rc.evaluate_clock_freshness(coarse, recv_179)
+    assert (coarse_179["lower_bound_us"], coarse_179["upper_bound_us"]) == (
+        177_499_999,
+        180_500_001,
+    )
+    assert coarse_179["verdict"] == rc.UNAVAILABLE_CLOCK_UNVERIFIED
+    fine_179 = rc.evaluate_clock_freshness(fine, recv_179)
+    assert (fine_179["lower_bound_us"], fine_179["upper_bound_us"]) == (178_999_998, 179_000_002)
+    assert fine_179["verdict"] == rc.FRESHNESS_AVAILABLE
+
+    r_coarse = _ingest_bundle(b, data_root=tmp_path / "coarse_179", override_recv_clock=recv_179)
+    _assert_zero_admission_reason(
+        r_coarse,
+        tmp_path / "coarse_179",
+        bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED,
+        rc.UNAVAILABLE_CLOCK_UNVERIFIED,
+    )
+
+    # The fine second sample (matching envelope, same boot/scan/label) against the same cache.
+    env_fine = copy.deepcopy(b["envelope"])
+    env_fine["scan_clock_evidence"] = copy.deepcopy(fine)
+    r_fine = _ingest_bundle(
+        b,
+        data_root=tmp_path / "fine_179",
+        override_envelope=env_fine,
+        override_recv_clock=recv_179,
+        override_retained_clock=fine,
+    )
+    _assert_zero_admission_reason(
+        r_fine,
+        tmp_path / "fine_179",
+        bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED,
+        "RECEIPT_FRESHNESS_CACHED_GATE_CLOCK_MISMATCH",
+    )
+
+    # A raw, unbound ranking_contract gate cannot be combined with any producer sample.
+    unbound = {
+        k: v for k, v in b["shared_gate"].items() if k != bridge.DECISION11_GATE_CLOCK_BINDING_KEY
+    }
+    r_unbound = _ingest_bundle(
+        b,
+        data_root=tmp_path / "unbound",
+        override_envelope=env_fine,
+        override_recv_clock=recv_179,
+        override_retained_clock=fine,
+        override_shared_gate=unbound,
+    )
+    _assert_zero_admission_reason(
+        r_unbound,
+        tmp_path / "unbound",
+        bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED,
+        "RECEIPT_FRESHNESS_CACHED_GATE_UNBOUND",
+    )
+
+    # Rebinding the cache to the fine sample without re-evaluating breaks its integrity digests.
+    forged = copy.deepcopy(b["shared_gate"])
+    forged[bridge.DECISION11_GATE_CLOCK_BINDING_KEY]["retained_producer_clock"] = copy.deepcopy(
+        fine
+    )
+    r_forged = _ingest_bundle(
+        b,
+        data_root=tmp_path / "forged",
+        override_envelope=env_fine,
+        override_recv_clock=recv_179,
+        override_retained_clock=fine,
+        override_shared_gate=forged,
+    )
+    _assert_zero_admission_reason(
+        r_forged,
+        tmp_path / "forged",
+        bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED,
+        "RECEIPT_FRESHNESS_CACHED_GATE_BINDING_INVALID",
+    )
+
+    # Fresh re-evaluation from held documents reaches the same refusal at +179 s.
+    r_docs = _ingest_bundle(
+        b, data_root=tmp_path / "docs_179", override_recv_clock=recv_179, use_scan_docs=True
+    )
+    assert r_docs["outcome"] == bridge.DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE or (
+        r_docs["outcome"] == bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
+    )
+    assert rc.UNAVAILABLE_CLOCK_UNVERIFIED in (r_docs["reason"] or "")
+    assert bridge.load_decision11_intake_receipts(data_root=tmp_path / "docs_179") == []
+
+    # Positive: the bound cache with its exact producer sample, received at +4 s, is accepted,
+    # with the same first receipt as fresh re-evaluation from the held documents.
+    r_bound = _ingest_bundle(b, data_root=tmp_path / "bound_ok")
+    r_fresh = _ingest_bundle(b, data_root=tmp_path / "fresh_ok", use_scan_docs=True)
+    for res in (r_bound, r_fresh):
+        assert res["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED, res["reason"]
+        assert len(res["actionable_presets"]) == 1
+    assert r_bound["actionable_presets"] == r_fresh["actionable_presets"]
+    assert bridge.load_decision11_intake_receipts(
+        data_root=tmp_path / "bound_ok"
+    ) == bridge.load_decision11_intake_receipts(data_root=tmp_path / "fresh_ok")
+
+
+def test_r4_p1_1_held_movers_manifest_alone_is_re_evaluated_not_trusted(tmp_path: Path) -> None:
+    """A held movers manifest re-evaluates its embedded ranking instead of trusting a cache."""
+    b, _, recv_179 = _clock_swap_bundle()
+    res = bridge.ingest_decision11_intake_event(
+        b["envelope"],
+        data_root=tmp_path,
+        movers_doc=b["movers_doc"],
+        expected_code_digest=SCAN_DIGEST,
+        shared_ranking_gate=b["shared_gate"],
+        receiver_clock_evidence=recv_179,
+        calibration_pin=b["cal_pin"],
+        calibration_raw_bytes=b["cal_bytes"],
+        calibration_expected_sha256=b["cal_sha"],
+    )
+    # Re-evaluated at +179 s the held scan is clock-unverified, which contradicts the cache.
+    assert res["reason"] == "GOVERNING_SHARED_RANKING_GATE_CONFLICT"
+    _assert_zero_durable_admission(
+        res, tmp_path, bridge.DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE
+    )
+
+
+# ---- R4 P1 #2: real scanner -> ranking -> publisher preview, held docs vs bound cache ----
+
+_R4_TFS = ("1m", "5m", "15m", "1h", "1D")
+
+
+def _scanner_raw_mover(side: str, votes: tuple[int, int, int, int, int]) -> dict[str, Any]:
+    """A flat scanner mover row: raw metrics, no ranked-only nested trigger objects."""
+    sign = 1 if side == "BUY" else -1
+    return {
+        "symbol": "NVDA",
+        "exchange": "NASDAQ",
+        "side": side,
+        "last_price": 142.5,
+        "daily_change_pct": 4.2 * sign,
+        "dollar_vol": 450_000_000.0,
+        "spread_bps": 3.2,
+        "tod_rvol": 3.8,
+        "bar_vol_ratio": 4.6,
+        "vol_zscore": 3.9,
+        "vol_buildup_ratio": 2.6,
+        "hidden_volume_ratio": 2.4,
+        "darkpool_trf_ratio": 0.48,
+        "vwap_dist_pct": 1.4 * sign,
+        "natr_pct": 0.015,
+        "technical_alignment_score": 88.0,
+        "is_flagship_liquid": True,
+        "extreme_mover_eligible": True,
+        "mtf_summary": {
+            "mtf_alignment_score": 92.0,
+            "intervals_aligned_long": sum(1 for v in votes if v == 1),
+            "intervals_aligned_short": sum(1 for v in votes if v == -1),
+            "intervals_available_count": 5,
+            "per_interval_votes": dict(zip(_R4_TFS, votes, strict=True)),
+        },
+        "early_detection": {"bar_close_utc": BAR_CLOSE_1M_UTC},
+        "mtf_bar_slots": _build_5slot_mtf(votes),
+        rc.SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST,
+    }
+
+
+def _real_scanner_bundle(alert_type: str, side: str, tmp_path: Path) -> dict[str, Any]:
+    """Run the real ``scanner.build_grand_market_ranking`` over flat movers, unmodified."""
+    from tier0_sota.live import scanner
+
+    sign = 1 if side == "BUY" else -1
+    votes: tuple[int, int, int, int, int] = (
+        (sign, sign, sign, sign, sign) if alert_type == _MEGA else (sign, sign, sign, sign, -sign)
+    )
+    stage = {
+        _DECISIVE: "AT_DECISIVE_REVERSAL",
+        _APPROACHING: "APPROACHING_REVERSAL_POINT",
+    }.get(alert_type, "NONE")
+    raw = _scanner_raw_mover(side, votes)
+    if alert_type in (_DECISIVE, _APPROACHING):
+        for key in ("tod_rvol", "bar_vol_ratio", "vol_zscore", "vol_buildup_ratio"):
+            raw[key] = 1.0  # no volume breakpoint: reversals stand on their own predicate
+    scan_clock, recv_clock = _make_same_boot_clocks()
+    ranking = scanner.build_grand_market_ranking(
+        [copy.deepcopy(raw)],
+        market_indicator_mtf_sync={
+            "mtf_sync_state": "STRONG_LONG" if side == "BUY" else "STRONG_SHORT"
+        },
+        macro_regime=0,
+        active_session="RTH",
+        universe_scanned=12_000,
+        generated_at_utc=GENERATED_AT_UTC,
+        calibration_study_path=tmp_path / "no_calibration_study.json",
+        manifest_dir=None,
+        top_n=15,
+        scan_code_digest=SCAN_DIGEST,
+        scan_clock_evidence=scan_clock,
+        reversal_by_symbol={"NVDA": {"reversal_stage": stage}},
+    )
+    movers: dict[str, Any] = {
+        "schema_version": rc.WHOLE_MARKET_MOVERS_SCHEMA,
+        "generated_at_utc": GENERATED_AT_UTC,
+        rc.SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST,
+        "scan_clock_evidence": copy.deepcopy(scan_clock),
+        "market_data_feed": "sip",
+        "feed_sources": ["alpaca_sip", "finra_trf_exchange_d"],
+        "entitlement_ref": ENTITLEMENT_REF,
+        "universe_scanned": 12_000,
+        "entries": [copy.deepcopy(raw)],  # the raw input row, never the ranked candidate
+        "full_market_top_movers": [],
+        "early_stage_ignition_movers": [],
+        "grand_market_ranking": copy.deepcopy(ranking),
+    }
+    cal_pin, cal_bytes, cal_sha = _build_calibration_pin(
+        long_qualified=1 if side == "BUY" else 0,
+        short_qualified=1 if side == "SELL" else 0,
+    )
+    return {
+        "raw": raw,
+        "ranking": ranking,
+        "movers": movers,
+        "scan_clock": scan_clock,
+        "recv_clock": recv_clock,
+        "cal": (cal_pin, cal_bytes, cal_sha),
+        "acq": {
+            "market_data_feed": "sip",
+            "feed_sources": ["alpaca_sip", "finra_trf_exchange_d"],
+            "entitled_source_present": True,
+            "entitlement_ref": ENTITLEMENT_REF,
+            "universe_scanned": 12_000,
+        },
+    }
+
+
+def _real_scanner_gate(rb: dict[str, Any]) -> dict[str, Any]:
+    cal_pin, cal_bytes, cal_sha = rb["cal"]
+    return bridge.evaluate_decision11_governing_gate(
+        ranking_doc=rb["ranking"],
+        movers_doc=rb["movers"],
+        expected_code_digest=SCAN_DIGEST,
+        observed_clock=rb["recv_clock"],
+        calibration_pin=cal_pin,
+        calibration_raw_bytes=cal_bytes,
+        calibration_expected_sha256=cal_sha,
+    )
+
+
+def _real_scanner_ingest(
+    rb: dict[str, Any], envelope: dict[str, Any], root: Path, *, cached: bool
+) -> dict[str, Any]:
+    cal_pin, cal_bytes, cal_sha = rb["cal"]
+    kwargs: dict[str, Any] = {
+        "data_root": root,
+        "receiver_clock_evidence": rb["recv_clock"],
+        "calibration_pin": cal_pin,
+        "calibration_raw_bytes": cal_bytes,
+        "calibration_expected_sha256": cal_sha,
+    }
+    if cached:
+        kwargs.update(
+            shared_ranking_gate=_real_scanner_gate(rb),
+            scan_clock_evidence=rb["scan_clock"],
+            candidate=rb["ranking"]["top_candidates"][0],
+            retained_acquisition_evidence={
+                "market_data_feed": "sip",
+                "feed_sources": ["alpaca_sip", "finra_trf_exchange_d"],
+                "entitlement_ref": ENTITLEMENT_REF,
+            },
+        )
+    else:
+        kwargs.update(
+            ranking_doc=rb["ranking"], movers_doc=rb["movers"], expected_code_digest=SCAN_DIGEST
+        )
+    return bridge.ingest_decision11_intake_event(envelope, **kwargs)
+
+
+def _real_scanner_preview_envelope(
+    rb: dict[str, Any], alert_type: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    ranked = rb["ranking"]["top_candidates"][0]
+    gate = _real_scanner_gate(rb)
+    row = next(r for r in gate["rows"] if r["symbol"] == "NVDA")
+    assert row["eligible"] is True and row["disarmed"] is False
+    preview = tv_pub.ranked_preview(
+        ranked,
+        tv_pub._meta_row(row, ranked, None),
+        alert_type=alert_type,
+        disposition="ENTRY",
+        session="RTH",
+        venue="ALPACA",
+        profile="ALPACA_PAPER_1000",
+        macro=0,
+        compute_event_id=rc.compute_tv_alert_event_id,
+    )
+    assert preview is not None, alert_type
+    mtf = rb["raw"]["mtf_bar_slots"]
+    envelope = bridge.build_decision11_intake_envelope_from_publisher_preview(
+        preview,
+        acquisition_evidence=rb["acq"],
+        generated_at_utc=GENERATED_AT_UTC,
+        scan_code_digest=SCAN_DIGEST,
+        bar_slot=copy.deepcopy(mtf["1m"]),
+        mtf_bar_slots=copy.deepcopy(mtf),
+        scan_clock_evidence=rb["scan_clock"],
+        lane_profile="ALPACA_PA1",
+    )
+    return preview, envelope
+
+
+@pytest.mark.parametrize(("alert_type", "side"), _R3_JOIN_CASES)
+def test_r4_p1_2_real_scanner_previews_reach_identical_receipts_on_docs_and_bound_cache(
+    tmp_path: Path,
+    alert_type: str,
+    side: str,
+) -> None:
+    """Real flat movers -> real ranking -> real preview: 8/8 held docs and 8/8 bound cache."""
+    rb = _real_scanner_bundle(alert_type, side, tmp_path)
+    ranked = rb["ranking"]["top_candidates"][0]
+    raw_entry = rb["movers"]["entries"][0]
+    # The raw mover carries none of the ranked-only nested trigger objects.
+    assert "volume_breakpoint" not in raw_entry and "reversal_convergence" not in raw_entry
+    assert ranked["side"] == side
+    preview, envelope = _real_scanner_preview_envelope(rb, alert_type)
+    results = {
+        cached: _real_scanner_ingest(rb, envelope, tmp_path / f"cached_{cached}", cached=cached)
+        for cached in (False, True)
+    }
+    for res in results.values():
+        assert res["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED, res["reason"]
+        assert [p["event_id"] for p in res["actionable_presets"]] == [preview["event_id"]]
+        assert res["actionable_presets"][0]["qty"] == 1
+        assert res["actionable_presets"][0]["side"] == side
+    assert results[False]["actionable_presets"] == results[True]["actionable_presets"]
+    assert results[False]["receipt"] == results[True]["receipt"]
+    docs_rows = bridge.load_decision11_intake_receipts(data_root=tmp_path / "cached_False")
+    cache_rows = bridge.load_decision11_intake_receipts(data_root=tmp_path / "cached_True")
+    assert docs_rows == cache_rows and len(docs_rows) == 1
+
+
+def test_r4_p1_2_raw_mover_without_side_is_not_required_to_copy_ranked_fields(
+    tmp_path: Path,
+) -> None:
+    """A raw mover that omits ``side`` entirely is not a ranked candidate and is not demanded."""
+    rb = _real_scanner_bundle(_VOL, "BUY", tmp_path)
+    _, envelope = _real_scanner_preview_envelope(rb, _VOL)
+    rb["movers"]["entries"][0].pop("side")
+    res = _real_scanner_ingest(rb, envelope, tmp_path / "no_side", cached=False)
+    assert res["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED, res["reason"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["ranked_trigger_missing", "ranked_opposite_side", "raw_opposite_side", "raw_other_scan"],
+)
+def test_r4_p1_2_real_scanner_ranked_contradictions_still_refuse(tmp_path: Path, case: str) -> None:
+    """Missing ranked trigger, opposite ranked side, or an explicit raw contradiction: 0/0."""
+    rb = _real_scanner_bundle(_VOL, "BUY", tmp_path)
+    _, envelope = _real_scanner_preview_envelope(rb, _VOL)
+    ranked_copies = [
+        *rb["ranking"]["top_candidates"],
+        *rb["movers"]["grand_market_ranking"]["top_candidates"],
+    ]
+    if case == "ranked_trigger_missing":
+        for row in ranked_copies:
+            row.pop("volume_breakpoint")
+        fragment = "ENTRY_RETAINED_CANDIDATE_TRIGGER_MISSING"
+    elif case == "ranked_opposite_side":
+        for row in ranked_copies:
+            row["side"] = "SELL"
+        fragment = "ENTRY_RETAINED_CANDIDATE_DIRECTION_MISMATCH"
+    elif case == "raw_opposite_side":
+        rb["movers"]["entries"][0]["side"] = "SHORT"
+        fragment = "ENTRY_RAW_MOVER_DIRECTION_CONTRADICTION"
+    else:
+        rb["movers"]["entries"][0]["generated_at_utc"] = "2026-12-03T15:00:09+00:00"
+        fragment = "GOVERNING_ROW_INELIGIBLE"  # the shared gate forces it ineligible first
+    root = tmp_path / case
+    res = _real_scanner_ingest(rb, envelope, root, cached=False)
+    outcome = (
+        bridge.DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE
+        if case == "raw_other_scan"
+        else bridge.DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED
+    )
+    _assert_zero_admission_reason(res, root, outcome, fragment)
+
+
+# ---- R4 P1 #3: each target's explicit receipt reference vs its own outer reference ----
+
+
+@pytest.mark.parametrize("with_inventory", [False, True])
+def test_r4_p1_3_single_and_duplicated_target_explicit_reference_contradiction(
+    tmp_path: Path, with_inventory: bool
+) -> None:
+    """Outer ref names the retained closed minute; nested receipt ref names another minute."""
+    b = _make_governed_entry_bundle(
+        alert_type=_VOL, votes=(1, 1, 1, 1, -1), volume_breakpoint_trigger=True
+    )
+    other_minute = "alpaca_sip:bar:NVDA:1m:2026-12-03T14:59:00+00:00"
+    env_bad = copy.deepcopy(b["envelope"])
+    if not with_inventory:
+        env_bad.pop("mtf_bar_slots")
+    env_bad["bar_slot"]["producer_finality"]["source_ref"] = other_minute
+    root = tmp_path / f"contradiction_{with_inventory}"
+    res = _ingest_bundle(b, data_root=root, override_envelope=env_bad)
+    _assert_zero_admission_reason(
+        res, root, bridge.DECISION11_OUTCOME_INVALID_ENVELOPE, "contradicts its own outer"
+    )
+
+    for bad_value in ("", "   ", None, 7):
+        env_blank = copy.deepcopy(b["envelope"])
+        if not with_inventory:
+            env_blank.pop("mtf_bar_slots")
+        env_blank["bar_slot"]["producer_finality"]["source_ref"] = bad_value
+        root_b = tmp_path / f"blank_{with_inventory}_{bad_value!r}"
+        res_b = _ingest_bundle(b, data_root=root_b, override_envelope=env_blank)
+        _assert_zero_admission_reason(
+            res_b, root_b, bridge.DECISION11_OUTCOME_INVALID_ENVELOPE, "non-blank string"
+        )
+
+    # Consistent explicit reference (equal to the outer one) passes on both shapes.
+    env_ok = copy.deepcopy(b["envelope"])
+    if not with_inventory:
+        env_ok.pop("mtf_bar_slots")
+    env_ok["bar_slot"]["producer_finality"]["source_ref"] = env_ok["bar_slot"]["source_ref"]
+    if with_inventory:
+        slot_1m = env_ok["mtf_bar_slots"]["1m"]
+        slot_1m["producer_finality"]["source_ref"] = slot_1m["source_ref"]
+    res_ok = _ingest_bundle(
+        b, data_root=tmp_path / f"ok_{with_inventory}", override_envelope=env_ok
+    )
+    assert res_ok["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED, res_ok["reason"]
+    assert len(res_ok["actionable_presets"]) == 1
+
+
+def test_r4_p1_3_contradiction_inside_an_inventory_slot_refuses(tmp_path: Path) -> None:
+    """A voting slot whose own nested receipt ref contradicts its outer ref is refused too."""
+    b = _make_governed_entry_bundle(alert_type=_MEGA)
+    env = copy.deepcopy(b["envelope"])
+    env["mtf_bar_slots"]["15m"]["producer_finality"]["source_ref"] = "alpaca_sip:bar:NVDA:15m:x"
+    res = _ingest_bundle(b, data_root=tmp_path, override_envelope=env)
+    _assert_zero_admission_reason(
+        res, tmp_path, bridge.DECISION11_OUTCOME_INVALID_ENVELOPE, "mtf_bar_slots['15m']"
+    )
