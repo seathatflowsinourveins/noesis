@@ -330,8 +330,8 @@ def test_console_replays_into_isolated_data_root(
     tickets = json.loads((pack / "live_half_auto_tickets.json").read_bytes())
     assert tickets["movers_generated_at_utc"] == movers["generated_at_utc"]
     assert tickets["charter_guards"]["live_execution_enabled"] is False
-    comp = json.loads((pack / "tv_compounding_manifest.json").read_bytes())
-    assert comp["zero_cdp_policy"] is True
+    layout = json.loads((pack / "tv_layout_blueprints.json").read_bytes())
+    assert layout["zero_cdp_policy"] is True
 
 
 def test_preset_setup_filters_illiquid_spreads_sub10_and_non_overnight(
