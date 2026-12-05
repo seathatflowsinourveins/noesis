@@ -10,6 +10,7 @@ snapshot ledger helper (`AT (VERSION => n)`) with graceful offline DuckDB fallba
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -1549,6 +1550,66 @@ L1_REASON_CATEGORY_BINDINGS: Final[dict[str, tuple[str, str | None]]] = {
     "invalid_markout_horizon": ("no_horizon", None),
     "invalid_horizon_book": ("invalid_horizon_book", None),
 }
+
+
+def _l1_stage_history_signatures() -> dict[
+    str | None, frozenset[tuple[str | None, bool, bool, bool]]
+]:
+    """R9 P1-3: every reachable `(failing_stage, engine_error, end_of_data, missing_return_code)`.
+
+    Enumerates the three-call replay state machine -- `initial_elapse` and `final_elapse` in
+    {ok, end of data (rc 1), engine error, missing code}, `order_submission` in {ok, engine error,
+    missing code} -- and keys each projection by the return-code reason the shared verifier
+    reports for that history (missing codes first in stage order, then the first non-zero code;
+    `None` when all three calls returned 0): 25 reachable signatures over 81 raw code triples.
+    """
+    classes = (("ok", "eod", "err", "missing"), ("ok", "err", "missing"))
+    signatures: dict[str | None, set[tuple[str | None, bool, bool, bool]]] = {}
+    for history in itertools.product(classes[0], classes[1], classes[0]):
+        staged = list(zip(L1_REPLAY_STAGES, history, strict=True))
+        first = next(((st, c) for st, c in staged if c in ("eod", "err")), None)
+        missing = next((st for st, c in staged if c == "missing"), None)
+        reason: str | None = None
+        if missing is not None:
+            reason = f"missing_return_code:{missing}"
+        elif first is not None:
+            reason = f"{'end_of_data' if first[1] == 'eod' else 'engine_error'}:{first[0]}"
+        signatures.setdefault(reason, set()).add(
+            (
+                first[0] if first is not None else None,
+                "err" in history,
+                "eod" in history,
+                missing is not None,
+            )
+        )
+    return {k: frozenset(v) for k, v in signatures.items()}
+
+
+L1_STAGE_HISTORY_SIGNATURES: Final[
+    dict[str | None, frozenset[tuple[str | None, bool, bool, bool]]]
+] = _l1_stage_history_signatures()
+# Reasons the verifier only reports once all three calls returned 0 (clock, book, fill evidence).
+L1_ALL_STAGES_OK_REASONS: Final[tuple[str, ...]] = (
+    "missing_replay_clock",
+    "requested_endpoint_mismatch",
+    "shortened_horizon",
+    "invalid_horizon_book",
+    "order_receipt_fill_mismatch",
+)
+# R9 P1-3: the exact stage projections each ineligible reason can carry. Return-code reasons take
+# their own reachable histories; reasons decided after three 0 codes carry no stage failure; the
+# remaining evidence/set reasons (decided before or independently of the codes) may carry any
+# reachable history, never an impossible one.
+L1_REASON_STAGE_SIGNATURES: Final[dict[str, frozenset[tuple[str | None, bool, bool, bool]]]] = {
+    reason: (
+        L1_STAGE_HISTORY_SIGNATURES[reason]
+        if reason in L1_STAGE_HISTORY_SIGNATURES
+        else L1_STAGE_HISTORY_SIGNATURES[None]
+        if reason in L1_ALL_STAGES_OK_REASONS
+        else frozenset().union(*L1_STAGE_HISTORY_SIGNATURES.values())
+    )
+    for reason in GATE1_INELIGIBLE_REASONS_V2
+}
 _L1_ORDER_FAILURE_FLAGS: Final[tuple[str, ...]] = (
     "engine_error",
     "end_of_data",
@@ -2259,6 +2320,23 @@ class L1OrderOutcomeV2(BaseModel):
                 raise ValueError(
                     f"order_outcomes: reason {self.ineligible_reason!r} requires "
                     f"failing_stage={stage!r}"
+                )
+        if not self.gate1_eligible:
+            # R9 P1-3: the stage fields must be a history reachable under this reason.
+            stage_sig = (
+                self.failing_stage,
+                self.engine_error,
+                self.end_of_data,
+                self.missing_return_code,
+            )
+            if stage_sig not in L1_REASON_STAGE_SIGNATURES.get(
+                self.ineligible_reason or "", frozenset()
+            ):
+                raise ValueError(
+                    f"order_outcomes: reason {self.ineligible_reason!r} cannot carry "
+                    f"failing_stage={self.failing_stage!r}, engine_error={self.engine_error}, "
+                    f"end_of_data={self.end_of_data}, "
+                    f"missing_return_code={self.missing_return_code} (unreachable stage history)"
                 )
         return self
 
@@ -3278,8 +3356,10 @@ def _l1_order_outcome(order: Any, verdict: tuple[bool, str | None]) -> dict[str,
     codes = [(stage, o.get(key)) for stage, key in zip(L1_REPLAY_STAGES, rc_keys, strict=True)]
     failing_stage: str | None = None
     engine_err = eod = False
-    for stage, rc in codes:
-        if type(rc) is not int or rc == 0:
+    # R9 P1-3: the same strict-int code test as the shared verifier (`bool` is never a code).
+    present = [isinstance(rc, int) and not isinstance(rc, bool) for _st, rc in codes]
+    for (stage, rc), ok_code in zip(codes, present, strict=True):
+        if not ok_code or rc == 0:
             continue
         failing_stage = failing_stage or stage
         if rc == 1 and stage != "order_submission":
@@ -3314,7 +3394,7 @@ def _l1_order_outcome(order: Any, verdict: tuple[bool, str | None]) -> dict[str,
         "failing_stage": failing_stage,
         "engine_error": engine_err,
         "end_of_data": eod,
-        "missing_return_code": any(type(rc) is not int for _st, rc in codes),
+        "missing_return_code": not all(present),
         "shortened_horizon": bool(shortened),
         "invalid_horizon_book": bool(has_horizon and not book_ok),
         "no_horizon": not has_horizon,

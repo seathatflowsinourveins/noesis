@@ -4446,3 +4446,436 @@ def test_r8_p2_3_primary_stage_failures_precede_order_horizon_mismatch() -> None
                 False,
                 reason,
             )
+
+
+def _r9_es_kwargs() -> dict[str, Any]:
+    """Early-second study inputs with complete raw L1 frames (Sentinel R8 `fallback_*` tape)."""
+    trades = pl.DataFrame(
+        [
+            {"t_ns": _R8_BASE + 25_000_000 + i * 50_000_000, "p": 115.99 if i % 2 == 0 else 116.03}
+            | {"s": 2000.0}
+            for i in range(830)
+        ]
+    )
+    return {
+        "long_returns_1x": _strong_returns(531, 64),
+        "short_returns_1x": _strong_returns(532, 64),
+        "pbo": 0.1,
+        "n_trials_total": 10,
+        "l1_markout_horizon_ns": 2 * 10**9,
+        "l1_symbol": "NVDA",
+        "l1_side": "BOTH",
+        "l1_quotes_df": _r5_tape(420),
+        "l1_trades_df": trades,
+    }
+
+
+def test_r9_p1_1_explicit_empty_selection_never_falls_back_to_raw_tape() -> None:
+    """P1-1: `[]`/`()` replay zero orders; only an omitted (None) selection uses the raw tape."""
+    validator = _r5_validator()
+    kw = _r9_es_kwargs()
+    q, t = kw["l1_quotes_df"], kw["l1_trades_df"]
+    for empty in ([], ()):
+        out = res.evaluate_early_second_six_gate_falsification(**kw, l1_slices=empty)
+        assert out["promoted"] is False
+        assert {k: (v["gate1_passive_fills"], v["verdict"]) for k, v in out["legs"].items()} == {
+            "LONG": (0, "DISCARD"),
+            "SHORT": (0, "DISCARD"),
+            "COMBINED": (0, "DISCARD"),
+        }
+        long_rec, short_rec = out["l1_markout"]["LONG"], out["l1_markout"]["SHORT"]
+        for rec in (long_rec, short_rec):
+            assert (rec["orders_evaluated"], rec["passive_fills"], rec["order_receipts"]) == (
+                0,
+                0,
+                [],
+            )
+            assert res.verify_gate1_fixed_horizon_eligibility(rec) == (
+                False,
+                "missing_replay_evidence",
+            )
+        truthful = prov.build_unified_sota_backtest_manifest_v2(
+            _build_full_manifest_v2_payload(
+                window="FIT", synthetic=False, l1_buy=long_rec, l1_sell=short_rec
+            )
+        )
+        assert truthful["promotion_eligible"] is False
+        _r5_assert_all_four_accept(truthful, validator)
+        _assert_all_four_manifest_interfaces_reject(
+            _r6_replace_audit(_r5_promoted_doc(), "LONG", long_rec), validator
+        )
+    # Both Rust exchanges: an explicit empty selection is zero orders for all three callers.
+    sell = _r7_native("SELL")
+    for pf in (False, True):
+        for empty in ([], ()):
+            rec = res.evaluate_hftbacktest_multi_order_markout(
+                empty,
+                quotes_df=q,
+                trades_df=t,
+                side="BUY",
+                horizon_ns=2 * 10**9,
+                partial_fill=pf,
+                include_latency_sensitivity=False,
+                include_prob_queue_sensitivity=False,
+            )
+            assert (rec["orders_evaluated"], rec["passive_fills"]) == (0, 0)
+            assert _r7_callers(rec, sell) == ("DISCARD", "DISCARD", False)
+    # Controls: omitted selection keeps the raw-tape fallback; 16 explicit slices replay 16.
+    entries = [_R8_BASE + (i + 1) * 2 * 10**9 for i in range(16)]
+    for slices, n in ((None, 20), ([("NVDA", q, t, e) for e in entries], 16)):
+        out = res.evaluate_early_second_six_gate_falsification(**kw, l1_slices=slices)
+        assert out["promoted"] is True
+        assert [(v["gate1_passive_fills"], v["verdict"]) for v in out["legs"].values()] == [
+            (n, "PROMOTE"),
+            (n, "PROMOTE"),
+            (2 * n, "PROMOTE"),
+        ]
+        long_rec, short_rec = out["l1_markout"]["LONG"], out["l1_markout"]["SHORT"]
+        assert long_rec["orders_evaluated"] == short_rec["orders_evaluated"] == n
+        if slices is not None:
+            assert [o["entry_ts_ns"] for o in long_rec["order_receipts"]] == entries
+        doc = prov.build_unified_sota_backtest_manifest_v2(
+            _build_full_manifest_v2_payload(
+                window="FIT", synthetic=False, l1_buy=long_rec, l1_sell=short_rec
+            )
+        )
+        assert doc["promotion_eligible"] is True
+        _r5_assert_all_four_accept(doc, validator)
+
+
+def test_r9_p1_2_requested_quantity_execution_and_ratio_reconcile() -> None:
+    """P1-2: optional qty / fill_ratio must reconcile with exec_qty on single, set and callers."""
+    validator = _r5_validator()
+    sell = _r7_native("SELL")
+    q, t = _build_prewall_l1_frames(side="BUY")
+    entries = [o["entry_ts_ns"] for o in _r7_native("BUY")["order_receipts"][:16]]
+    for pf in (False, True):
+        complete = _r8_native("BUY", pf, n_entries=16)
+        complete["order_receipts"] = [
+            res.evaluate_hftbacktest_queue_markout(
+                q, t, symbol="NVDA", entry_ts_ns=e, horizon_ns=_FIXED_HORIZON_NS, partial_fill=pf
+            )
+            for e in entries
+        ]
+        assert all(
+            (o["qty"], o["exec_qty"], o["fill_ratio"]) == (1.0, 1.0, 1.0)
+            for o in complete["order_receipts"]
+        )
+        _r7_assert_promoted_everywhere(complete, sell, validator)
+        # Compact native receipts (no qty / fill_ratio) stay valid.
+        _r7_assert_promoted_everywhere(_r8_native("BUY", pf, n_entries=16), sell, validator)
+        tiny = copy.deepcopy(complete)
+        tiny["order_receipts"][-1] = res.evaluate_hftbacktest_queue_markout(
+            q,
+            t,
+            symbol="NVDA",
+            entry_ts_ns=entries[-1],
+            horizon_ns=_FIXED_HORIZON_NS,
+            qty=0.00001,
+            partial_fill=pf,
+        )
+        last = tiny["order_receipts"][-1]
+        assert (last["qty"], last["exec_qty"], last["fill_ratio"]) == (0.00001, 0.00001, 1.0)
+        _r7_assert_promoted_everywhere(tiny, sell, validator)
+        for patch in (
+            {"qty": 0.0, "exec_qty": 1.0, "fill_ratio": 1.0},
+            {"qty": 1.0, "exec_qty": 2.0, "fill_ratio": 1.0},
+            {"qty": 1.0, "exec_qty": 1.0, "fill_ratio": 0.0},
+        ):
+            bad = copy.deepcopy(complete)
+            bad["order_receipts"][-1].update(patch)
+            assert res.verify_gate1_fixed_horizon_eligibility(bad["order_receipts"][-1]) == (
+                False,
+                "order_receipt_fill_mismatch",
+            )
+            assert res.verify_gate1_fixed_horizon_eligibility(bad["order_receipts"]) == (
+                False,
+                "order_receipt_fill_mismatch",
+            )
+            _r7_assert_discarded_everywhere(bad, sell, "order_receipt_fill_mismatch", validator)
+        one = complete["order_receipts"][0]
+        for patch in (
+            {"qty": -1.0},
+            {"qty": float("nan")},
+            {"qty": float("inf")},
+            {"qty": True},
+            {"qty": "1"},
+            {"qty": 0.5},
+            {"fill_ratio": 1.5},
+            {"fill_ratio": -0.5},
+            {"fill_ratio": float("nan")},
+            {"fill_ratio": True},
+            {"fill_ratio": None},
+            {"fill_ratio": 0.5},
+            {"qty": 2.0},
+        ):
+            assert res.verify_gate1_fixed_horizon_eligibility(one | patch) == (
+                False,
+                "order_receipt_fill_mismatch",
+            ), patch
+        # Reconciled non-native quantities: a 1/4 partial with its own ratio stays eligible.
+        assert res.verify_gate1_fixed_horizon_eligibility(
+            one | {"qty": 4.0, "fill_ratio": 0.25}
+        ) == (True, None)
+        # Genuine submitted-unfilled native order: qty 1, nothing executed, ratio 0.
+        unfilled = res.evaluate_hftbacktest_queue_markout(
+            _r8_quotes(),
+            _r8_trades(-25_000),
+            symbol="NVDA",
+            entry_ts_ns=_R8_ENTRY,
+            horizon_ns=_R8_HORIZON,
+            partial_fill=pf,
+            use_intp_order_latency=False,
+            order_entry_latency_ns=60_000,
+            order_resp_latency_ns=60_000,
+        )
+        assert (
+            unfilled["qty"],
+            unfilled["exec_qty"],
+            unfilled["fill_ratio"],
+            unfilled["passive_filled"],
+        ) == (1.0, 0.0, 0.0, False)
+        assert res.verify_gate1_fixed_horizon_eligibility(unfilled) == (True, None)
+        for patch in ({"fill_ratio": 0.5}, {"exec_qty": 0.5}):
+            assert res.verify_gate1_fixed_horizon_eligibility(unfilled | patch) == (
+                False,
+                "order_receipt_fill_mismatch",
+            )
+
+
+def _r9_partial_slices(size_shift: int = 4 * 10**9) -> list[tuple[str, pl.DataFrame, Any, int]]:
+    """16 independent decisions: one 501-share at-bid print behind a 500-share queue each."""
+    slices = []
+    for j in range(16):
+        shift = j * size_shift
+        trades = _r8_trades(300_000, shift).with_columns(
+            pl.when(pl.col("p") < 116).then(pl.lit(116.0)).otherwise(pl.col("p")).alias("p"),
+            pl.when(pl.col("p") < 116).then(pl.lit(501.0)).otherwise(pl.col("s")).alias("s"),
+        )
+        slices.append(("NVDA", _r8_quotes(shift), trades, _R8_ENTRY + shift))
+    return slices
+
+
+def test_r9_p2_1_unrounded_partial_fill_ratio_promotes_on_all_callers() -> None:
+    """P2-1: 16 real 1/25,000 partial fills keep ratio 4e-05 and promote everywhere."""
+    validator = _r5_validator()
+    sell = _r7_native("SELL")
+    slices = _r9_partial_slices()
+    opts: dict[str, Any] = {
+        "use_intp_order_latency": False,
+        "order_entry_latency_ns": 1000,
+        "order_resp_latency_ns": 1000,
+        "qty": 25_000.0,
+        "horizon_ns": _R8_HORIZON,
+    }
+    for pf, ratio in ((True, 1 / 25_000), (False, 1.0)):
+        _sym, quotes, trades, entry = slices[0]
+        single = res.evaluate_hftbacktest_queue_markout(
+            quotes, trades, symbol="NVDA", entry_ts_ns=entry, partial_fill=pf, **opts
+        )
+        assert (single["qty"], single["exec_qty"], single["fill_ratio"]) == (
+            (25_000.0, 1.0, 1 / 25_000) if pf else (25_000.0, 25_000.0, 1.0)
+        )
+        assert single["partially_filled"] is pf
+        assert res.verify_gate1_fixed_horizon_eligibility(single) == (True, None)
+        agg = res.evaluate_hftbacktest_multi_order_markout(
+            slices,
+            side="BUY",
+            partial_fill=pf,
+            include_latency_sensitivity=False,
+            include_prob_queue_sensitivity=False,
+            **opts,
+        )
+        assert agg["passive_fills"] == 16
+        assert agg["partial_fills"] == (16 if pf else 0)
+        assert math.isclose(agg["mean_fill_ratio"], ratio, rel_tol=1e-12)
+        assert agg["fill_rate"] == 1.0
+        _r7_assert_promoted_everywhere(agg, sell, validator)
+
+
+def test_r9_nb_1_partially_filled_status_is_the_lazy_upstream_constant() -> None:
+    """NB-1: `PARTIALLY_FILLED` comes from pinned `hftbacktest.order`, imported lazily."""
+    import inspect
+    import subprocess
+    import sys
+
+    from hftbacktest.order import PARTIALLY_FILLED
+
+    assert PARTIALLY_FILLED == 5
+    assert not hasattr(res, "HFTBACKTEST_PARTIALLY_FILLED_STATUS")
+    assert "from hftbacktest.order import PARTIALLY_FILLED" in inspect.getsource(
+        res.evaluate_hftbacktest_queue_markout
+    )
+    cold = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, tier0_sota.research; "
+            "print([m for m in sys.modules if m.split('.')[0] == 'hftbacktest'])",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert cold.stdout.strip() == "[]"
+
+
+_R9_RC_KEYS = ("initial_elapse_rc", "order_submit_rc", "final_elapse_rc")
+_R9_SIG_KEYS = (
+    "ineligible_reason",
+    "failing_stage",
+    "engine_error",
+    "end_of_data",
+    "missing_return_code",
+)
+
+
+def _r9_arrangements(
+    good: dict[str, Any], sell: dict[str, Any], failing_sell: dict[str, Any]
+) -> list[tuple[str, dict[str, Any], str]]:
+    """Standalone failed primary, promoted primary + failed alternate, and the reverse."""
+    failure = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(
+            window="FIT", synthetic=False, l1_buy=good, l1_sell=failing_sell
+        )
+    )
+    positive = _r5_promoted_doc(l1_buy=good, l1_sell=sell)
+    alt_failed = copy.deepcopy(positive)
+    alt_failed["legs"]["alternate"] = copy.deepcopy(failure["legs"]["primary"])
+    primary_failed = copy.deepcopy(positive)
+    primary_failed["legs"]["alternate"] = copy.deepcopy(positive["legs"]["primary"])
+    primary_failed["legs"]["primary"] = copy.deepcopy(failure["legs"]["primary"])
+    return [
+        ("standalone", failure, "primary"),
+        ("promoted-primary", _r5_reseal(alt_failed), "alternate"),
+        ("promoted-alternate", _r5_reseal(primary_failed), "primary"),
+    ]
+
+
+def _r9_outcome_record(reason: str, sig: tuple[Any, ...]) -> dict[str, Any]:
+    flag = prov.L1_REASON_CATEGORY_BINDINGS.get(reason, (None, None))[0]
+    return {
+        "status": "unsubmitted",
+        "gate1_eligible": False,
+        "ineligible_reason": reason,
+        "failing_stage": sig[0],
+        "engine_error": sig[1],
+        "end_of_data": sig[2],
+        "missing_return_code": sig[3],
+        "shortened_horizon": flag == "shortened_horizon",
+        "invalid_horizon_book": flag == "invalid_horizon_book",
+        "no_horizon": flag == "no_horizon",
+    }
+
+
+def test_r9_p1_3_exhaustive_81_triples_25_reachable_signatures() -> None:
+    """P1-3: all 25 reachable reducer signatures pass AAAA in every audit arrangement."""
+    import itertools
+
+    validator = _r5_validator()
+    good, sell = _r7_native("BUY"), _r7_native("SELL")
+    expected = {
+        (reason, *proj)
+        for reason, projections in prov.L1_STAGE_HISTORY_SIGNATURES.items()
+        for proj in projections
+    }
+    assert len(expected) == 25
+    first: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+    for codes in itertools.product((0, 1, 14, None), repeat=3):
+        z = copy.deepcopy(sell)
+        z["order_receipts"][4].update(zip(_R9_RC_KEYS, codes, strict=True))
+        rec = prov.build_l1_replay_audit_v2(z)["order_outcomes"][4]
+        first.setdefault(tuple(rec[k] for k in _R9_SIG_KEYS), codes)
+    assert set(first) == expected
+    for sig, codes in first.items():
+        if sig[0] is None:
+            continue
+        failing = copy.deepcopy(sell)
+        failing["order_receipts"][4].update(zip(_R9_RC_KEYS, codes, strict=True))
+        for kind, doc, leg in _r9_arrangements(good, sell, failing):
+            outcome = doc["legs"][leg]["SHORT"]["l1"]["replay_audit"]["order_outcomes"][4]
+            assert tuple(outcome[k] for k in _R9_SIG_KEYS) == sig, (kind, codes)
+            assert doc["promotion_eligible"] is (kind != "standalone")
+            _r5_assert_all_four_accept(doc, validator)
+
+
+def test_r9_p1_3_unreachable_stage_histories_rejected_everywhere() -> None:
+    """P1-3: contradictory stage/flag combinations fail RRRR in every audit arrangement."""
+    import itertools
+
+    schema = prov.load_unified_sota_backtest_manifest_v2_schema()
+    outcome_schema = jsonschema.Draft202012Validator(
+        {"$ref": "#/$defs/l1_order_outcome", "$defs": schema["$defs"]}
+    )
+    # Exhaustive record level: model and standalone schema accept exactly the reachable set.
+    stages = (None, "initial_elapse", "order_submission", "final_elapse")
+    accepted = 0
+    for reason in prov.GATE1_INELIGIBLE_REASONS_V2:
+        for sig in itertools.product(stages, (False, True), (False, True), (False, True)):
+            record = _r9_outcome_record(reason, sig)
+            ok = sig in prov.L1_REASON_STAGE_SIGNATURES[reason]
+            accepted += ok
+            assert outcome_schema.is_valid(record) is ok, (reason, sig)
+            if ok:
+                prov.L1OrderOutcomeV2.model_validate(record)
+            else:
+                with pytest.raises(ValidationError):
+                    prov.L1OrderOutcomeV2.model_validate(record)
+    assert accepted == 8 * 16 + 5 * 1 + 25 - 1
+    # Document level: Sentinel's R8 wire edges plus complements, in all three arrangements.
+    validator = _r5_validator()
+    good, sell = _r7_native("BUY"), _r7_native("SELL")
+    order = sell["order_receipts"][4]
+    rc = dict.fromkeys(_R9_RC_KEYS, 0)
+    cases: list[tuple[dict[str, Any], dict[str, Any]]] = [
+        (rc | {"final_elapse_rc": 14}, {"engine_error": True, "end_of_data": True}),
+        (rc | {"final_elapse_rc": 14}, {"missing_return_code": True}),
+        (rc | {"final_elapse_rc": 1}, {"engine_error": True, "end_of_data": True}),
+        (rc | {"final_elapse_rc": 1}, {"missing_return_code": True}),
+        (rc | {"final_elapse_rc": None}, {"failing_stage": "final_elapse", "engine_error": True}),
+        (rc | {"final_elapse_rc": None}, {"failing_stage": "final_elapse", "end_of_data": True}),
+        (
+            rc | {"final_elapse_rc": None},
+            {"failing_stage": "order_submission", "engine_error": True, "end_of_data": True},
+        ),
+        (
+            rc | {"initial_elapse_rc": None},
+            {"failing_stage": "initial_elapse", "engine_error": True},
+        ),
+        (rc | {"initial_elapse_rc": 1, "final_elapse_rc": 14}, {"missing_return_code": True}),
+        (rc | {"order_submit_rc": 14, "final_elapse_rc": 1}, {"failing_stage": "final_elapse"}),
+        (
+            rc | {"order_submit_rc": None, "final_elapse_rc": 14},
+            {"engine_error": False, "end_of_data": True, "failing_stage": "order_submission"},
+        ),
+        (rc | {"order_submit_rc": 14}, {"missing_return_code": True}),
+        (rc | {"initial_elapse_rc": 14}, {"missing_return_code": True}),
+        (rc | {"initial_elapse_rc": 1}, {"missing_return_code": True}),
+        # Non-return-code reasons cannot hide an impossible history either.
+        (
+            {"replay_clock_end_ns": order["requested_horizon_end_ns"] + 1},
+            {"failing_stage": "initial_elapse", "engine_error": True},
+        ),
+        (
+            {"exec_qty": 0.0} if order["passive_filled"] else {"exec_qty": 1.0},
+            {"missing_return_code": True},
+        ),
+        (
+            {"side": None},
+            {"failing_stage": "final_elapse", "engine_error": True, "end_of_data": True},
+        ),
+    ]
+    reachable = {(r, *p) for r, ps in prov.L1_STAGE_HISTORY_SIGNATURES.items() for p in ps}
+    for receipt_patch, patch in cases:
+        failing = copy.deepcopy(sell)
+        failing["order_receipts"][4].update(receipt_patch)
+        for kind, doc, leg in _r9_arrangements(good, sell, failing):
+            _r5_assert_all_four_accept(doc, validator)
+            mut = copy.deepcopy(doc)
+            outcome = mut["legs"][leg]["SHORT"]["l1"]["replay_audit"]["order_outcomes"][4]
+            assert outcome["ineligible_reason"] is not None, (kind, receipt_patch)
+            outcome.update(patch)
+            sig = tuple(outcome[k] for k in _R9_SIG_KEYS)
+            assert sig not in reachable, (kind, sig)
+            assert sig[1:] not in prov.L1_REASON_STAGE_SIGNATURES[sig[0]], (kind, sig)
+            _assert_all_four_manifest_interfaces_reject(_r5_reseal(mut), validator)

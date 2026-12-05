@@ -272,9 +272,6 @@ def _build_intp_order_latency_array(
 
 
 HFTBACKTEST_END_OF_DATA_RC: int = 1
-# hftbacktest `Status::PartiallyFilled` (not exported as a Python constant): a live order with a
-# partial execution; its `exec_qty` is the LAST execution, `qty - leaves_qty` the cumulative one.
-HFTBACKTEST_PARTIALLY_FILLED_STATUS: int = 5
 HFTBACKTEST_EXCHANGE_MODELS: tuple[str, ...] = ("NoPartialFillExchange", "PartialFillExchange")
 GATE1_REPLAY_STAGES: tuple[str, ...] = ("initial_elapse", "order_submission", "final_elapse")
 _GATE1_STAGE_RC_KEYS: tuple[tuple[str, str], ...] = (
@@ -331,6 +328,40 @@ Gate1IneligibleReason = Literal[
 ]
 # Closed, importable reason vocabulary of `verify_gate1_fixed_horizon_eligibility`.
 GATE1_INELIGIBLE_REASONS: tuple[Gate1IneligibleReason, ...] = get_args(Gate1IneligibleReason)
+
+
+def _gate1_quantity_mismatch(evidence: Mapping[str, Any]) -> bool:
+    """R9 P1-2: optional requested `qty` and `fill_ratio` must reconcile with `exec_qty`.
+
+    Compact receipts may omit `qty` / `fill_ratio`; whenever present they are validated together:
+    `qty` is a finite real `> 0` with `0 <= exec_qty <= qty`, and `fill_ratio` is a finite real in
+    `[0, 1]` that is positive exactly when `exec_qty` is and equals the unrounded
+    `exec_qty / qty` when both quantities are recorded.
+    """
+    executed: Any = evidence.get("exec_qty")
+    if not _is_finite_real(executed) or float(executed) < 0.0:
+        return True
+    exec_f = float(executed)
+    qty_f: float | None = None
+    if "qty" in evidence:
+        raw_qty = evidence["qty"]
+        if not _is_finite_real(raw_qty) or float(raw_qty) <= 0.0:
+            return True
+        qty_f = float(raw_qty)
+        if exec_f > qty_f and not math.isclose(exec_f, qty_f, rel_tol=1e-9, abs_tol=0.0):
+            return True
+    if "fill_ratio" in evidence:
+        raw_ratio = evidence["fill_ratio"]
+        if not _is_finite_real(raw_ratio) or not 0.0 <= float(raw_ratio) <= 1.0:
+            return True
+        ratio = float(raw_ratio)
+        if (ratio > 0.0) is not (exec_f > 0.0):
+            return True
+        if qty_f is not None and not math.isclose(
+            ratio, min(1.0, exec_f / qty_f), rel_tol=1e-6, abs_tol=1e-9
+        ):
+            return True
+    return False
 
 
 def _order_gate1_ineligibility(evidence: Any) -> Gate1IneligibleReason | None:
@@ -433,6 +464,9 @@ def _order_gate1_ineligibility(evidence: Any) -> Gate1IneligibleReason | None:
     if not _is_finite_real(executed) or float(executed) < 0.0:
         return "order_receipt_fill_mismatch"
     if filled is not (float(executed) > 0.0):
+        return "order_receipt_fill_mismatch"
+    # R9 P1-2: requested quantity / fill ratio, whenever recorded, agree with the execution.
+    if _gate1_quantity_mismatch(evidence):
         return "order_receipt_fill_mismatch"
     # R6 F2: a single-order result describes exactly one order (0 or 1 fill).
     if "passive_fills" in evidence:
@@ -697,6 +731,11 @@ def evaluate_hftbacktest_queue_markout(
     """Run Rust hftbacktest RiskAdverse/ProbQueueModel passive GTX limit markout on pre-wall L1."""
     import hftbacktest as hft
 
+    # R9 NB-1: pinned upstream `Status::PartiallyFilled` (a live order with a partial execution;
+    # its `exec_qty` is the LAST execution, `qty - leaves_qty` the cumulative one), imported lazily
+    # with the engine so ADR-0026 cold imports stay free of `hftbacktest`.
+    from hftbacktest.order import PARTIALLY_FILLED
+
     if side not in ("BUY", "SELL"):
         raise ValueError(f"Unsupported side {side!r}; expected 'BUY' or 'SELL'")
     if queue_model not in ("risk_adverse", "power_prob", "log_prob"):
@@ -862,7 +901,7 @@ def evaluate_hftbacktest_queue_markout(
             int(hft.NEW),
             int(hft.FILLED),
             int(hft.CANCELED),
-            HFTBACKTEST_PARTIALLY_FILLED_STATUS,
+            int(PARTIALLY_FILLED),
         ):
             cum = float(order.qty) - float(order.leaves_qty)
             exec_qty = cum if math.isfinite(cum) and cum > 0.0 else 0.0
@@ -1190,8 +1229,9 @@ def evaluate_hftbacktest_multi_order_markout(
                 "passive_fills": filled_cnt,
                 "passive_filled": filled_cnt,
                 "partial_fills": partial_cnt,
-                "mean_fill_ratio": round(float(np.mean(fill_ratios)), 4) if fill_ratios else 0.0,
-                "fill_rate": round(filled_cnt / submitted, 4) if submitted > 0 else 0.0,
+                # R9 P2-1: unrounded decision ratios (a genuine 1/25,000 partial fill stays 4e-05).
+                "mean_fill_ratio": float(np.mean(fill_ratios)) if fill_ratios else 0.0,
+                "fill_rate": filled_cnt / submitted if submitted > 0 else 0.0,
                 "markout_observable": markout_observable,
                 "observable_markout_fills": len(markouts),
                 "markout_bps": mean_mk,
@@ -2632,6 +2672,10 @@ def _evaluate_l1_gate1(
                 and float(o["exec_qty"]) > 0.0
             )
             != fills
+            # R9 P1-2: every recorded requested quantity / fill ratio reconciles with it.
+            or any(
+                ("qty" in o or "fill_ratio" in o) and _gate1_quantity_mismatch(o) for o in orders
+            )
         ):
             return False, fills
     return bool(fills >= req_fills and all(mk >= -20.0 for mk in primary_markouts)), fills
@@ -2886,7 +2930,9 @@ def evaluate_early_second_six_gate_falsification(
         else:
             l1_long = _missing_dir_l1("BUY", "invalid_l1_payload")
             l1_short = _missing_dir_l1("SELL", "invalid_l1_payload")
-    elif l1_slices:
+    elif l1_slices is not None:
+        # R9 P1-1: an explicitly supplied selection (including `[]` / `()`) is replayed exactly as
+        # given (zero orders when empty); raw-tape fallback applies ONLY when it is omitted (None).
         if l1_side not in ("BUY", "SELL", "BOTH"):
             raise ValueError(f"Unsupported l1_side {l1_side!r}; expected 'BUY', 'SELL', or 'BOTH'")
         l1_long = (
