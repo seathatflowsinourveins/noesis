@@ -3955,7 +3955,20 @@ def test_alpaca_paper_1000_full_matrix_runner_execution_and_tv_handoff(
         with pytest.raises(ValueError):
             runner.main()
 
-    obs_clients = {acct: _FakeTradingClient() for acct in ALPACA_LANE_PROFILES}
+    from requests import Request, Response, Session
+    from requests.adapters import HTTPAdapter
+    from requests.hooks import dispatch_hook
+
+    from tier0_sota.live.scanner import ObserverDeadlineHTTPAdapter
+
+    class _ObserveBroker(_FakeTradingClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self._session = Session()
+
+    obs_clients = {acct: _ObserveBroker() for acct in ALPACA_LANE_PROFILES}
+    no_outbound = mock.Mock(side_effect=AssertionError("Unexpected observer HTTP request"))
+    monkeypatch.setattr(HTTPAdapter, "send", no_outbound)
     monkeypatch.setattr(runner, "verify_paper_environment", lambda: None)
     monkeypatch.setattr(
         runner,
@@ -3993,6 +4006,20 @@ def test_alpaca_paper_1000_full_matrix_runner_execution_and_tv_handoff(
         ["runner", "--observe", "--manifest-dir", str(obs_dir), "--alpaca-rpm", "1000"],
     )
     runner.main()
+    for broker in obs_clients.values():
+        session = broker._session
+        adapter = session.get_adapter("https://fixture.invalid")
+        assert isinstance(adapter, ObserverDeadlineHTTPAdapter)
+        assert session.get_adapter("http://fixture.invalid") is adapter
+        assert adapter.cycle._check_response in session.hooks["response"]
+        response = Response()
+        response.status_code = 200
+        response.request = session.prepare_request(
+            Request("GET", "https://fixture.invalid/v2/account")
+        )
+        assert dispatch_hook("response", session.hooks, response) is response
+        session.close()
+    no_outbound.assert_not_called()
     obs_out = json.loads(capsys.readouterr().out)
     assert obs_out["combined_max_rpm"] == 6000
     assert obs_out["paper_only"] is True and obs_out["live_execution_enabled"] is False
