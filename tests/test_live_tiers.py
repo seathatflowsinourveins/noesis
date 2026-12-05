@@ -10889,7 +10889,10 @@ def _r16_supervise_straddle(
             ctx.guards = live
             out["warm_kept"] = (
                 restored["NVDA"].deferred_breach_child_id == str(order_a.id),
-                restored["NVDA"].deferred_breach_stop_gone,
+                # R17: the carried breach is latched (gone) or still pending its stop's own
+                # evidence; either way the restore keeps it.
+                restored["NVDA"].deferred_breach_stop_gone
+                or restored["NVDA"].deferred_breach_owner_pending,
             )
         if timing != "early_404":
             emit(ctx, "A" if scenario == "mixed" else "L")
@@ -10966,6 +10969,234 @@ def test_supervisor_r16_p1_3_partial_stop_fill_beside_a_foreign_fill_keeps_the_b
     assert out["exit_filled"] == [Decimal("0")]  # submitted, not filled
     if timing == "late_warm_404":  # the restore carried the ended stop's breach
         assert out["warm_kept"] == (True, True)
+
+
+# R17 (independent review of a87cbf00, three P1s). LONG prices; a SHORT mirrors them at 100.
+# One breach at 94 defers to owner stop A50 (owner limit L50 working); then real fills, a timer
+# pass whose by-ID read of A is a 404 (or A's truthful snapshot), queued notices and four rebounds
+# at 100. Per rebound the simulator's own state is recorded separately: exits submitted, owner
+# orders cancelled, exit shares filled (auto-fill is off), whole shares held and working stop cover.
+
+_R17_CASES = {
+    # P1-1 (50 held): A cancelled unfilled, L50 fills, owner B20 + L30 work on the 50 left.
+    "limit_after_one": "limit",  # L's notice after the first rebound, before the second
+    "limit_before_one": "limit",  # control: L's notice before the first rebound
+    "limit_truth": "limit",  # control: A's truthful cancelled zero-fill snapshot, late notice
+    # P1-2 (65 held): L filled 20 before the breach (80 held); after it L fills 5 more (one
+    # cumulative 25), A fills 10 and is cancelled; owner B40 works beside L's 25.
+    "span": "span",  # L's cumulative notice before the timer, A's before the first rebound
+    "span_new_limit": "span",  # control: a fresh limit ID for the 30, so its notice states 5
+    "span_truth": "span",  # control: A's truthful cancelled snapshot stating filled_qty 10
+    "span_confirmed": "span",  # control: A's own notice already queued at the timer
+    # P1-3 (70 held): L fills 20 (80), A fills 10 (70) and is cancelled; owner B40 beside L30.
+    "old_notice_first": "mixed",  # both notices after the timer, in fill order: L (80), then A
+    "own_notice_first": "mixed",  # control: A's notice first, then L's
+    "same_notice_twice": "mixed",  # control: L's notice twice before the timer, A's after it
+}
+
+
+def _r17_supervise_fill_window(tmp_path: Path, side: str, case: str) -> dict[str, Any]:
+    kind = _R17_CASES[case]
+    sign = 1 if side == "LONG" else -1
+
+    def px(raw: str) -> Decimal:
+        return _mirrored(raw, side)
+
+    manifest_dir = tmp_path / "live" / "manifests"
+    manifest_dir.mkdir(parents=True)
+    sim = _live_sim(session="RTH", auto_fill=False)
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 100 * sign, "100")
+    orders: dict[str, Any] = {
+        "A": sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=50)),
+        "L": sim.submit_order(_owner_limit(side, 50)),
+    }
+    farm, _lane = _live_farm(manifest_dir, sim)
+    execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    if kind == "span":
+        sim.fill_partial(orders["L"].id, 20, price=px("103"))
+        if case == "span_new_limit":
+            sim.external_cancel(orders["L"].id)
+            orders["L"] = sim.submit_order(_owner_limit(side, 30))
+    held = {"limit": 50, "span": 65, "mixed": 70}[kind]
+    out: dict[str, Any] = {"breach_whole": 80 if kind == "span" else 100, "rows": []}
+    notices: dict[str, tuple[str, Any, int]] = {}
+
+    def emit(ctx: SimpleNamespace, key: str) -> None:
+        event, order, position = notices[key]
+        _emit_r7_trade_update(
+            ctx, event, order, position_qty=position * sign, execution_id=f"r17-{key}"
+        )
+
+    def tick(ctx: SimpleNamespace, raw: str) -> None:
+        target = px(raw)
+        sim.advance(2)
+        sim.set_price("NVDA", target)
+        ctx.guards["NVDA"].last_exit_check = 0.0
+        ctx.sip.deliver("NVDA", target)
+
+    def names() -> dict[str, str]:
+        return {str(o.id): k for k, o in orders.items()}
+
+    def sample(ctx: SimpleNamespace) -> dict[str, Any]:
+        tags = names()
+        row = {
+            "sent": _r16_sent(sim),
+            "cancelled": [
+                tags.get(c.path.rsplit("/", 1)[-1], "?")
+                for c in sim.calls("cancel_order_by_id")
+                if c.outcome == "ok"
+            ],
+            "by_id_a": len(
+                [
+                    c
+                    for c in sim.calls("get_order_by_id")
+                    if c.path.rsplit("/", 1)[-1] == str(orders["A"].id)
+                ]
+            ),
+            "triggered": ctx.guards["NVDA"].triggered,
+        }
+        row.update(_r16_book(sim))
+        sim.reset_call_log()
+        return row
+
+    def breach_and_fills(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        sim.reset_call_log()
+        tick(ctx, "94")
+        out["deferred"] = guard.deferred_breach_child_id == str(orders["A"].id)
+        out["deferred_whole"] = guard.deferred_breach_position_qty
+        out["breach"] = sample(ctx)
+        if kind == "limit":
+            sim.external_cancel(orders["A"].id)
+            sim.fill(orders["L"].id, price=px("103"))
+            notices["L"] = ("fill", sim.inspect_order(orders["L"].id), 50)
+            orders["B"] = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=20))
+            orders["L30"] = sim.submit_order(_owner_limit(side, 30))
+        else:
+            sim.fill_partial(orders["L"].id, 5 if kind == "span" else 20, price=px("103"))
+            notices["L"] = ("partial_fill", sim.inspect_order(orders["L"].id), held + 10)
+            sim.fill_partial(orders["A"].id, 10, price=px("99.90"))
+            notices["A"] = ("partial_fill", sim.inspect_order(orders["A"].id), held)
+            sim.external_cancel(orders["A"].id)
+            orders["B"] = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=40))
+            if kind == "span" or case == "same_notice_twice":
+                emit(ctx, "L")
+            if case == "span_confirmed":
+                emit(ctx, "A")
+            if case == "same_notice_twice":
+                emit(ctx, "L")
+        if not case.endswith("_truth"):
+            sim.fail_next("get_order_by_id", 404)
+        sim.reset_call_log()
+
+    def rebounds(ctx: SimpleNamespace) -> None:
+        out["timer_by_id_a"] = [
+            c.outcome
+            for c in sim.calls("get_order_by_id")
+            if c.path.rsplit("/", 1)[-1] == str(orders["A"].id)
+        ]
+        out["timer"] = sample(ctx)
+        if case == "limit_before_one":
+            emit(ctx, "L")
+        elif case == "own_notice_first":
+            emit(ctx, "A")
+            emit(ctx, "L")
+        elif case == "old_notice_first":
+            emit(ctx, "L")
+            emit(ctx, "A")
+        elif kind != "limit" and case != "span_confirmed":
+            emit(ctx, "A")
+        for i in range(4):
+            if i == 1 and case in ("limit_after_one", "limit_truth"):
+                emit(ctx, "L")
+            tick(ctx, "100")
+            out["rows"].append(sample(ctx))
+        out["owner_end"] = {
+            k: sim.inspect_order(o.id).status.value for k, o in orders.items() if k != "A"
+        }
+
+    _run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=3,
+        cadence=0.0,
+        trade_updates=True,
+        script={1: breach_and_fills, 2: rebounds},
+    )
+    assert out["deferred"] is True and out["deferred_whole"] == out["breach_whole"]
+    assert out["breach"]["sent"] == [] and out["breach"]["cancelled"] == []
+    assert out["timer_by_id_a"] == ["ok" if case.endswith("_truth") else "fault:404"]
+    assert out["timer"]["sent"] == [] and out["timer"]["cancelled"] == []
+    return out
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("case", ["limit_after_one", "limit_before_one", "limit_truth"])
+def test_supervisor_r17_p1_1_owner_orders_survive_a_late_limit_notice_after_a_rebound(
+    tmp_path: Path, side: str, case: str
+) -> None:
+    # R17 P1-1: A50 is cancelled unfilled and L50 fills; B20 and L30 work on the 50 left. The
+    # timer sees A missing by ID with 50 held before any notice. That is not A's fill: the first
+    # rebound re-reads A (cancelled, nothing filled) and drops the breach, so no rebound cancels
+    # B20 or L30 or submits an exit, whether L's notice comes after the first rebound, before it,
+    # or (control) A's truthful zero-fill snapshot reaches the timer.
+    out = _r17_supervise_fill_window(tmp_path, side, case)
+    rows = out["rows"]
+    assert (out["timer"]["held"], out["timer"]["cover"]) == (Decimal("50"), Decimal("20"))
+    assert [r["sent"] for r in rows] == [[], [], [], []]
+    assert [r["cancelled"] for r in rows] == [[], [], [], []]
+    assert not any(r["triggered"] for r in rows)
+    assert out["owner_end"] == {"L": "filled", "B": "new", "L30": "new"}
+    assert [(r["held"], r["cover"]) for r in rows] == [(Decimal("50"), Decimal("20"))] * 4
+    assert rows[-1]["exit_filled"] == []
+    if case == "limit_after_one":
+        # The first rebound's only order effect is one by-ID read of A (cancelled, no fill).
+        assert [r["by_id_a"] for r in rows] == [1, 0, 0, 0]
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("case", ["span", "span_new_limit", "span_truth", "span_confirmed"])
+def test_supervisor_r17_p1_2_pre_breach_limit_fills_never_hide_the_stops_fill(
+    tmp_path: Path, side: str, case: str
+) -> None:
+    # R17 P1-2: L filled 20 before the breach (80 held at it). After it L fills 5 more (its
+    # notice states a cumulative 25), A fills 10 and is cancelled: 65 held, B40 beside L's 25.
+    # L's lifetime 25 is never set against the 15-share fall since the breach: A's own evidence
+    # settles it, so the first rebound cancels B40, the second L and submits one market 65 (not
+    # filled). Controls: a fresh limit ID (notice states 5), A's truthful snapshot stating 10,
+    # or A's own notice already queued at the timer.
+    out = _r17_supervise_fill_window(tmp_path, side, case)
+    rows = out["rows"]
+    assert (out["timer"]["held"], out["timer"]["cover"]) == (Decimal("65"), Decimal("40"))
+    assert [r["cancelled"] for r in rows] == [["B"], ["L"], [], []]
+    assert [r["sent"] for r in rows] == [[], [Decimal("65")], [], []]
+    assert rows[-1]["triggered"] is True
+    assert out["owner_end"]["B"] == "canceled" and out["owner_end"]["L"] == "canceled"
+    assert (rows[-1]["held"], rows[-1]["cover"]) == (Decimal("65"), Decimal("0"))
+    assert rows[-1]["exit_filled"] == [Decimal("0")]  # submitted, not filled
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("case", ["old_notice_first", "own_notice_first", "same_notice_twice"])
+def test_supervisor_r17_p1_3_an_earlier_queued_notice_never_erases_the_stops_fill(
+    tmp_path: Path, side: str, case: str
+) -> None:
+    # R17 P1-3: L fills 20 (its notice states 80 held), then A fills 10 (70 held) and is
+    # cancelled; B40 works beside L's 30. The timer sees A missing by ID before either notice.
+    # Delivered together in fill order (L first), L's historical 80 never clears A's breach, and
+    # A's notice then settles it: the first rebound cancels B40, the second L and submits one
+    # market 70 (not filled). Controls: A's notice first, or L's notice twice before the timer.
+    out = _r17_supervise_fill_window(tmp_path, side, case)
+    rows = out["rows"]
+    assert (out["timer"]["held"], out["timer"]["cover"]) == (Decimal("70"), Decimal("40"))
+    assert [r["cancelled"] for r in rows] == [["B"], ["L"], [], []]
+    assert [r["sent"] for r in rows] == [[], [Decimal("70")], [], []]
+    assert rows[-1]["triggered"] is True
+    assert out["owner_end"]["B"] == "canceled" and out["owner_end"]["L"] == "canceled"
+    assert (rows[-1]["held"], rows[-1]["cover"]) == (Decimal("70"), Decimal("0"))
+    assert rows[-1]["exit_filled"] == [Decimal("0")]  # submitted, not filled
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
