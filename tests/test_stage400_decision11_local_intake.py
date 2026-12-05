@@ -33,8 +33,11 @@ PRIOR_CLOSE_UTC = "2026-12-02T21:00:00+00:00"
 PRIOR_CLOSE_MS = int(datetime.fromisoformat(PRIOR_CLOSE_UTC).timestamp() * 1000)
 
 BOOT_ID = "11111111-2222-3333-4444-555555555555"
+OTHER_BOOT_ID = "99999999-8888-7777-6666-555555555555"
 ENTITLEMENT_REF = "alpaca-sip-entitled-acct-01"
+OTHER_ENTITLEMENT_REF = "alpaca-sip-entitled-acct-02"
 BOATS_ENTITLEMENT_REF = "alpaca-boats-entitled-acct-01"
+_SAME_AS_INCOMING: Any = object()
 
 
 def _utc_iso_us(dt: datetime) -> str:
@@ -268,8 +271,14 @@ def _build_governing_scan_pair(
     volume_breakpoint_trigger: bool = False,
     reversal_stage: str = "NONE",
     last_price: float = 125.0,
+    entitlement_ref: str | None = None,
+    use_rights_ref: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Build a valid (ranking_doc, movers_doc, candidate) governed scan pair."""
+    """Build a valid (ranking_doc, movers_doc, candidate) governed scan pair.
+
+    ``entitlement_ref`` / ``use_rights_ref`` are the producer's own retained use-rights
+    references, stamped on both held documents (never on the incoming envelope).
+    """
     sources = feed_sources if feed_sources is not None else ["alpaca_sip", "finra_trf_exchange_d"]
     candidate: dict[str, Any] = {
         "symbol": symbol,
@@ -313,6 +322,12 @@ def _build_governing_scan_pair(
         "disarmed_symbols": [symbol] if disarmed else [],
         "disarmed_candidates": [copy.deepcopy(candidate)] if disarmed else [],
     }
+    for ref_key, ref_val in (
+        ("entitlement_ref", entitlement_ref),
+        ("use_rights_ref", use_rights_ref),
+    ):
+        if ref_val is not None:
+            ranking_doc[ref_key] = ref_val
     movers_doc: dict[str, Any] = {
         "schema_version": rc.WHOLE_MARKET_MOVERS_SCHEMA,
         "generated_at_utc": generated_at_utc,
@@ -324,6 +339,12 @@ def _build_governing_scan_pair(
         "entries": [copy.deepcopy(candidate)],
         "grand_market_ranking": copy.deepcopy(ranking_doc),
     }
+    for ref_key, ref_val in (
+        ("entitlement_ref", entitlement_ref),
+        ("use_rights_ref", use_rights_ref),
+    ):
+        if ref_val is not None:
+            movers_doc[ref_key] = ref_val
     return ranking_doc, movers_doc, candidate
 
 
@@ -471,12 +492,29 @@ def _make_governed_entry_bundle(
     age_us: int = 5_000_000,
     resolution_us: int = 1,
     receiver_wall_override_utc: str | None = None,
+    held_feed_sources: list[str] | None = None,
+    held_entitlement_ref: str | None | object = _SAME_AS_INCOMING,
+    held_use_rights_ref: str | None | object = _SAME_AS_INCOMING,
 ) -> dict[str, Any]:
-    """Build a complete governed ENTRY fixture bundle with scan pair, clocks, and calibration."""
+    """Build a complete governed ENTRY fixture bundle with scan pair, clocks, and calibration.
+
+    ``held_*`` describe the receiver's independently retained producer evidence (the held
+    movers/ranking documents and ``retained_acq``); by default they equal the incoming
+    envelope's acquisition declaration.
+    """
     eff_scan_id = rc.build_scan_id(generated_at_utc, SCAN_DIGEST)
     eff_sources = (
         list(feed_sources) if feed_sources is not None else [source_prefix, "finra_trf_exchange_d"]
     )
+    eff_held_sources = list(held_feed_sources) if held_feed_sources is not None else eff_sources
+    eff_held_ent = (
+        entitlement_ref if held_entitlement_ref is _SAME_AS_INCOMING else held_entitlement_ref
+    )
+    eff_held_use = (
+        use_rights_ref if held_use_rights_ref is _SAME_AS_INCOMING else held_use_rights_ref
+    )
+    assert eff_held_ent is None or isinstance(eff_held_ent, str)
+    assert eff_held_use is None or isinstance(eff_held_use, str)
     mtf = _build_5slot_mtf(
         votes,
         symbol=symbol,
@@ -500,12 +538,22 @@ def _make_governed_entry_bundle(
         generated_at_utc=generated_at_utc,
         scan_code_digest=SCAN_DIGEST,
         market_data_feed=market_data_feed,
-        feed_sources=eff_sources,
+        feed_sources=eff_held_sources,
         extreme_mover_eligible=extreme_mover_eligible,
         disarmed=disarmed,
         volume_breakpoint_trigger=volume_breakpoint_trigger,
         reversal_stage=reversal_stage,
+        entitlement_ref=eff_held_ent,
+        use_rights_ref=eff_held_use,
     )
+    retained_acq: dict[str, Any] = {
+        "market_data_feed": market_data_feed,
+        "feed_sources": list(eff_held_sources),
+    }
+    if eff_held_ent is not None:
+        retained_acq["entitlement_ref"] = eff_held_ent
+    if eff_held_use is not None:
+        retained_acq["use_rights_ref"] = eff_held_use
     cal_pin, cal_bytes, cal_sha = _build_calibration_pin(
         long_qualified=long_qualified,
         short_qualified=short_qualified,
@@ -568,10 +616,37 @@ def _make_governed_entry_bundle(
         "movers_doc": movers_doc,
         "candidate": candidate,
         "shared_gate": shared_gate,
+        "retained_acq": retained_acq,
         "cal_pin": cal_pin,
         "cal_bytes": cal_bytes,
         "cal_sha": cal_sha,
     }
+
+
+def _recompute_shared_gate(bundle: dict[str, Any]) -> dict[str, Any]:
+    """Re-evaluate the receiver-held governing gate from the bundle's (mutated) held documents."""
+    bundle["shared_gate"] = rc.evaluate_shared_ranking_gate(
+        ranking_doc=bundle["ranking_doc"],
+        movers_doc=bundle["movers_doc"],
+        expected_code_digest=SCAN_DIGEST,
+        observed_clock=bundle["recv_clock"],
+        calibration_pin=bundle["cal_pin"],
+        calibration_raw_bytes=bundle["cal_bytes"],
+        calibration_expected_sha256=bundle["cal_sha"],
+    )
+    return bundle["shared_gate"]
+
+
+def _mutate_held_candidate(bundle: dict[str, Any], mutate: Any) -> None:
+    """Apply ``mutate`` to every receiver-held copy of the canonical candidate, then re-gate."""
+    for row in (
+        bundle["candidate"],
+        *bundle["ranking_doc"]["top_candidates"],
+        *bundle["movers_doc"]["entries"],
+        *bundle["movers_doc"]["grand_market_ranking"]["top_candidates"],
+    ):
+        mutate(row)
+    _recompute_shared_gate(bundle)
 
 
 def _ingest_bundle(
@@ -583,7 +658,19 @@ def _ingest_bundle(
     override_recv_clock: dict[str, Any] | None = None,
     override_shared_gate: dict[str, Any] | None = None,
     pass_calibration: bool = True,
+    pass_retained_clock: bool = True,
+    pass_retained_candidate: bool = True,
+    pass_retained_acq: bool = True,
+    override_retained_clock: dict[str, Any] | None = None,
+    override_retained_acq: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Ingest through the receiver with its independently retained producer evidence.
+
+    With ``use_scan_docs`` the receiver holds the raw ranking/movers documents (which carry
+    the producer clock, candidate rows and use-rights reference). Otherwise it holds a
+    precomputed governing gate plus, unless disabled, the retained producer clock, the
+    retained canonical candidate and the retained producer acquisition evidence.
+    """
     kwargs: dict[str, Any] = {
         "data_root": data_root,
         "receiver_clock_evidence": override_recv_clock or bundle["recv_clock"],
@@ -600,6 +687,14 @@ def _ingest_bundle(
         kwargs["shared_ranking_gate"] = (
             override_shared_gate if override_shared_gate is not None else bundle["shared_gate"]
         )
+        if pass_retained_clock:
+            kwargs["scan_clock_evidence"] = override_retained_clock or bundle["scan_clock"]
+        if pass_retained_candidate:
+            kwargs["candidate"] = bundle["candidate"]
+        if pass_retained_acq:
+            kwargs["retained_acquisition_evidence"] = (
+                override_retained_acq or bundle["retained_acq"]
+            )
     return bridge.ingest_decision11_intake_event(
         override_envelope if override_envelope is not None else bundle["envelope"],
         **kwargs,
@@ -1639,13 +1734,14 @@ def test_p1_3_receipt_time_freshness_boundaries_and_unclosed_bar_at_receipt_fail
     assert rc.UNAVAILABLE_CLOCK_UNVERIFIED in (r_unverified["reason"] or "")
     assert r_unverified["actionable_presets"] == []
 
-    # 3f. Missing scan_clock_evidence on ENTRY -> REJECTED.
+    # 3f. No retained producer scan_clock_evidence on ENTRY (and none incoming) -> REJECTED.
     env_no_clock = copy.deepcopy(b_fresh["envelope"])
     env_no_clock.pop("scan_clock_evidence")
     r_no_clock = _ingest_bundle(
         b_fresh,
         data_root=tmp_path / "no_clock",
         override_envelope=env_no_clock,
+        pass_retained_clock=False,
     )
     assert r_no_clock["ok"] is False
     assert r_no_clock["outcome"] == bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
@@ -1691,6 +1787,9 @@ def test_p1_3_receipt_time_freshness_boundaries_and_unclosed_bar_at_receipt_fail
         calibration_expected_sha256=b_fresh["cal_sha"],
         receiver_clock_evidence=recv_other_boot,
         clock_offset_evidence=offset_ev,
+        scan_clock_evidence=b_fresh["scan_clock"],
+        candidate=b_fresh["candidate"],
+        retained_acquisition_evidence=b_fresh["retained_acq"],
     )
     assert r_xclock["ok"] is True
     assert r_xclock["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED
@@ -2042,3 +2141,597 @@ def test_p1_6_contradictory_target_bar_and_mtf_slot_copy_fails_closed(
     assert r_state["ok"] is False
     assert r_state["outcome"] == bridge.DECISION11_OUTCOME_INVALID_ENVELOPE
     assert r_state["actionable_presets"] == []
+
+
+# --------------------------------------------------------------------------------------
+# Round 3: Sentinel 498 Round-2 five remaining P1s at the durable receipt boundary.
+#
+# Each counterexample below is a builder returning ``(result, data_root)`` so the same
+# scenarios drive the regression tests and any before/after witness run. Every one must
+# end with zero presets, zero first receipts and exactly one rejected durable attempt.
+# --------------------------------------------------------------------------------------
+
+_VOL = "EARLY_EXTREME_VOL_BREAKPOINT"
+_DECISIVE = "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE"
+_APPROACHING = "APPROACHING_REVERSAL_EARLY_WARN"
+_MEGA = "MEGA_TREND_MTF_UNANIMOUS"
+_FIN_REF_A = f"alpaca_sip:finality-receipt:NVDA:1m:{BAR_CLOSE_1M_UTC}:A"
+_FIN_REF_B = f"alpaca_sip:finality-receipt:NVDA:1m:{BAR_CLOSE_1M_UTC}:B"
+
+
+def _set_bar_refs(slots: list[dict[str, Any]], key: str, value: str) -> None:
+    for slot in slots:
+        slot["producer_finality"][key] = value
+
+
+def _incoming_bar_slots(env: dict[str, Any]) -> list[dict[str, Any]]:
+    slots = [env["bar_slot"]]
+    if env.get("one_minute_bar_slot") is not None:
+        slots.append(env["one_minute_bar_slot"])
+    slots.extend((env.get("mtf_bar_slots") or {}).values())
+    return slots
+
+
+def _held_bar_slots(bundle: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = (
+        bundle["candidate"],
+        *bundle["ranking_doc"]["top_candidates"],
+        *bundle["movers_doc"]["entries"],
+        *bundle["movers_doc"]["grand_market_ranking"]["top_candidates"],
+    )
+    return [slot for row in rows for slot in row["mtf_bar_slots"].values()]
+
+
+# ---- P1 #1: counted primary & use-rights reference vs retained producer evidence ----
+
+
+def _ce_p1_1_agreement_b_vs_held_a(root: Path, *, use_docs: bool) -> tuple[dict[str, Any], Path]:
+    """Held scan and each held bar attest agreement A; envelope and its bars declare B."""
+    b = _make_governed_entry_bundle(
+        entitlement_ref=OTHER_ENTITLEMENT_REF, held_entitlement_ref=ENTITLEMENT_REF
+    )
+    _set_bar_refs(_held_bar_slots(b), "entitlement_ref", ENTITLEMENT_REF)
+    _recompute_shared_gate(b)
+    env = copy.deepcopy(b["envelope"])
+    _set_bar_refs(_incoming_bar_slots(env), "entitlement_ref", OTHER_ENTITLEMENT_REF)
+    return _ingest_bundle(b, data_root=root, override_envelope=env, use_scan_docs=use_docs), root
+
+
+def _ce_p1_1_held_ref_absent(root: Path, *, use_docs: bool) -> tuple[dict[str, Any], Path]:
+    """Incoming declares agreement A; retained producer evidence carries no rights reference."""
+    b = _make_governed_entry_bundle(held_entitlement_ref=None, held_use_rights_ref=None)
+    return _ingest_bundle(b, data_root=root, use_scan_docs=use_docs), root
+
+
+def _ce_p1_1_held_ref_conflict(root: Path) -> tuple[dict[str, Any], Path]:
+    """Held movers attest agreement A while the held ranking attests agreement B."""
+    b = _make_governed_entry_bundle()
+    b["ranking_doc"]["entitlement_ref"] = OTHER_ENTITLEMENT_REF
+    _recompute_shared_gate(b)
+    return _ingest_bundle(b, data_root=root, use_scan_docs=True), root
+
+
+def _ce_p1_1_delayed_sip(
+    root: Path, *, incoming_sources: list[str], use_docs: bool
+) -> tuple[dict[str, Any], Path]:
+    """Held delayed_sip scan names only alpaca_delayed_sip; incoming bars name alpaca_sip."""
+    b = _make_governed_entry_bundle(
+        market_data_feed="delayed_sip",
+        feed_sources=incoming_sources,
+        held_feed_sources=["alpaca_delayed_sip"],
+        source_prefix="alpaca_sip",
+    )
+    return _ingest_bundle(b, data_root=root, use_scan_docs=use_docs), root
+
+
+# ---- P1 #2: retained governing target must be affirmatively CLOSED ----
+
+
+def _ce_p1_2_retained_target_not_closed(
+    root: Path, *, how: str, use_docs: bool
+) -> tuple[dict[str, Any], Path]:
+    """Ordinary non-mega volume ENTRY, no mtf_bar_slots; retained target minute not closed."""
+    b = _make_governed_entry_bundle(
+        alert_type=_VOL, votes=(1, 1, 1, 1, -1), volume_breakpoint_trigger=True
+    )
+    if how == "FORMING":
+        _mutate_held_candidate(
+            b,
+            lambda row: row["mtf_bar_slots"]["1m"].update(bar_state="FORMING", bar_complete=False),
+        )
+    else:
+        _mutate_held_candidate(b, lambda row: row["mtf_bar_slots"].pop("1m"))
+    env = copy.deepcopy(b["envelope"])
+    env.pop("mtf_bar_slots")
+    return _ingest_bundle(b, data_root=root, override_envelope=env, use_scan_docs=use_docs), root
+
+
+# ---- P1 #3: cached gate freshness bound to the retained producer clock ----
+
+
+def _ce_p1_3_cached_clock(root: Path, *, retained: str | None) -> tuple[dict[str, Any], Path]:
+    """Cached gate evaluated on producer clock A; incoming sample and receiver on clock B."""
+    b = _make_governed_entry_bundle()  # held scan + cached gate on clock A (BOOT_ID)
+    scan_b, recv_b = _make_same_boot_clocks(boot_id=OTHER_BOOT_ID)
+    env = copy.deepcopy(b["envelope"])
+    env["scan_clock_evidence"] = scan_b
+    return (
+        _ingest_bundle(
+            b,
+            data_root=root,
+            override_envelope=env,
+            override_recv_clock=recv_b,
+            pass_retained_clock=retained is not None,
+            override_retained_clock=scan_b if retained == "B" else None,
+        ),
+        root,
+    )
+
+
+# ---- P1 #4: trigger and direction from the same retained canonical candidate ----
+
+_TRIGGER_KEY: dict[str, str] = {
+    _VOL: "volume_breakpoint",
+    _DECISIVE: "reversal_convergence",
+    _APPROACHING: "reversal_convergence",
+}
+
+
+def _directional_bundle(alert_type: str, side: str) -> dict[str, Any]:
+    sign = 1 if side == "BUY" else -1
+    votes: tuple[int, int, int, int, int] = (
+        (sign, sign, sign, sign, sign) if alert_type == _MEGA else (sign, sign, sign, sign, -sign)
+    )
+    stage = {
+        _DECISIVE: "AT_DECISIVE_REVERSAL",
+        _APPROACHING: "APPROACHING_REVERSAL_POINT",
+    }.get(alert_type, "NONE")
+    return _make_governed_entry_bundle(
+        side=side,
+        alert_type=alert_type,
+        votes=votes,
+        long_qualified=1 if side == "BUY" else 0,
+        short_qualified=1 if side == "SELL" else 0,
+        volume_breakpoint_trigger=alert_type == _VOL,
+        reversal_stage=stage,
+    )
+
+
+def _ce_p1_4_retained_trigger_missing(
+    root: Path, *, alert_type: str, use_docs: bool
+) -> tuple[dict[str, Any], Path]:
+    """Retained candidate lacks the trigger sub-object; incoming envelope claims it True."""
+    b = _directional_bundle(alert_type, "BUY")
+    assert b["envelope"]["trigger_evidence"] is not None
+    _mutate_held_candidate(b, lambda row: row.pop(_TRIGGER_KEY[alert_type]))
+    return _ingest_bundle(b, data_root=root, use_scan_docs=use_docs), root
+
+
+def _ce_p1_4_no_retained_candidate(root: Path) -> tuple[dict[str, Any], Path]:
+    """Cached gate only, no retained candidate: incoming trigger evidence alone is not enough."""
+    b = _directional_bundle(_VOL, "BUY")
+    return _ingest_bundle(b, data_root=root, pass_retained_candidate=False), root
+
+
+def _ce_p1_4_opposite_direction(
+    root: Path, *, alert_type: str, side: str
+) -> tuple[dict[str, Any], Path]:
+    """Retained candidate names the opposite side of the incoming BUY/SELL event."""
+    b = _directional_bundle(alert_type, side)
+    opposite = "SELL" if side == "BUY" else "BUY"
+    _mutate_held_candidate(b, lambda row: row.update(side=opposite))
+    return _ingest_bundle(b, data_root=root, use_scan_docs=True), root
+
+
+# ---- P1 #5: raw producer_finality.source_ref across duplicated target evidence ----
+
+
+def _ce_p1_5_fin_refs(root: Path, *, target_ref: str, copy_ref: str) -> tuple[dict[str, Any], Path]:
+    """Mega BUY whose outer source_refs agree but explicit producer_finality refs contradict."""
+    b = _make_governed_entry_bundle(alert_type=_MEGA)
+    env = copy.deepcopy(b["envelope"])
+    env["bar_slot"]["producer_finality"]["source_ref"] = target_ref
+    env["mtf_bar_slots"]["1m"]["producer_finality"]["source_ref"] = copy_ref
+    assert env["bar_slot"]["source_ref"] == env["mtf_bar_slots"]["1m"]["source_ref"]
+    return _ingest_bundle(b, data_root=root, override_envelope=env), root
+
+
+def _daily_licensed_envelope(
+    one_minute_fin_ref: str | None, copy_fin_ref: str | None
+) -> dict[str, Any]:
+    mtf = _build_5slot_mtf((1, 1, 1, 1, 1))
+    one_m = copy.deepcopy(mtf["1m"])
+    if one_minute_fin_ref is not None:
+        one_m["producer_finality"]["source_ref"] = one_minute_fin_ref
+    if copy_fin_ref is not None:
+        mtf["1m"]["producer_finality"]["source_ref"] = copy_fin_ref
+    return _make_envelope(
+        source_kind="LICENSED_LOCAL",
+        transfer_mode="MANUAL",
+        symbol="NVDA",
+        side="BUY",
+        event_disposition="DIAGNOSTIC",
+        alert_type="LICENSED_DAILY_DUPLICATE_DIAGNOSTIC",
+        bar_timeframe="1D",
+        bar_close_utc_ms=PRIOR_CLOSE_MS,
+        bar_slot=copy.deepcopy(mtf["1D"]),
+        one_minute_bar_slot=one_m,
+        mtf_bar_slots=mtf,
+    )
+
+
+def _ce_p1_5_daily_one_minute_copy(root: Path) -> tuple[dict[str, Any], Path]:
+    """1D intake whose 1m dependency and same-minute inventory copy name different receipts."""
+    env = _daily_licensed_envelope(_FIN_REF_A, _FIN_REF_B)
+    return bridge.ingest_decision11_intake_event(env, data_root=root), root
+
+
+R3_COUNTEREXAMPLES: dict[str, tuple[Any, str, str]] = {
+    # name: (builder(root) -> (result, root), expected outcome, expected reason fragment)
+    "p1_1_agreement_b_vs_held_a_docs": (
+        lambda r: _ce_p1_1_agreement_b_vs_held_a(r, use_docs=True),
+        bridge.DECISION11_OUTCOME_UNENTITLED_ENTRY,
+        "ENTRY_USE_RIGHTS_REF_NOT_RETAINED",
+    ),
+    "p1_1_agreement_b_vs_held_a_cached_gate": (
+        lambda r: _ce_p1_1_agreement_b_vs_held_a(r, use_docs=False),
+        bridge.DECISION11_OUTCOME_UNENTITLED_ENTRY,
+        "ENTRY_USE_RIGHTS_REF_NOT_RETAINED",
+    ),
+    "p1_1_held_rights_ref_absent_docs": (
+        lambda r: _ce_p1_1_held_ref_absent(r, use_docs=True),
+        bridge.DECISION11_OUTCOME_UNENTITLED_ENTRY,
+        "ENTRY_RETAINED_PRODUCER_USE_RIGHTS_REF_MISSING",
+    ),
+    "p1_1_held_rights_ref_absent_cached_gate": (
+        lambda r: _ce_p1_1_held_ref_absent(r, use_docs=False),
+        bridge.DECISION11_OUTCOME_UNENTITLED_ENTRY,
+        "ENTRY_RETAINED_PRODUCER_USE_RIGHTS_REF_MISSING",
+    ),
+    "p1_1_held_rights_ref_conflict": (
+        _ce_p1_1_held_ref_conflict,
+        bridge.DECISION11_OUTCOME_UNENTITLED_ENTRY,
+        "ENTRY_RETAINED_USE_RIGHTS_REF_CONFLICT",
+    ),
+    "p1_1_delayed_sip_incoming_alpaca_sip_docs": (
+        lambda r: _ce_p1_1_delayed_sip(r, incoming_sources=["alpaca_sip"], use_docs=True),
+        bridge.DECISION11_OUTCOME_UNENTITLED_ENTRY,
+        "ENTRY_ACQUISITION_PRIMARY_NOT_RETAINED",
+    ),
+    "p1_1_delayed_sip_bars_alpaca_sip_docs": (
+        lambda r: _ce_p1_1_delayed_sip(
+            r, incoming_sources=["alpaca_delayed_sip", "alpaca_sip"], use_docs=True
+        ),
+        bridge.DECISION11_OUTCOME_UNENTITLED_ENTRY,
+        "ENTRY_ACQUISITION_PRIMARY_NOT_RETAINED",
+    ),
+    "p1_1_delayed_sip_bars_alpaca_sip_cached_gate": (
+        lambda r: _ce_p1_1_delayed_sip(r, incoming_sources=["alpaca_sip"], use_docs=False),
+        bridge.DECISION11_OUTCOME_UNENTITLED_ENTRY,
+        "ENTRY_ACQUISITION_PRIMARY_NOT_RETAINED",
+    ),
+    "p1_2_volume_retained_target_forming_docs": (
+        lambda r: _ce_p1_2_retained_target_not_closed(r, how="FORMING", use_docs=True),
+        bridge.DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE,
+        "GOVERNING_ROW_TARGET_NOT_CLOSED:1m:FORMING",
+    ),
+    "p1_2_volume_retained_target_forming_cached_gate": (
+        lambda r: _ce_p1_2_retained_target_not_closed(r, how="FORMING", use_docs=False),
+        bridge.DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE,
+        "GOVERNING_ROW_TARGET_NOT_CLOSED:1m:FORMING",
+    ),
+    "p1_2_volume_retained_target_unavailable_docs": (
+        lambda r: _ce_p1_2_retained_target_not_closed(r, how="UNAVAILABLE", use_docs=True),
+        bridge.DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE,
+        "GOVERNING_ROW_TARGET_NOT_CLOSED:1m:",
+    ),
+    "p1_3_cached_gate_clock_a_incoming_b_no_retained": (
+        lambda r: _ce_p1_3_cached_clock(r, retained=None),
+        bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED,
+        "RECEIPT_FRESHNESS_SCAN_CLOCK_MISSING",
+    ),
+    "p1_3_cached_gate_clock_a_retained_b_incoming_b": (
+        lambda r: _ce_p1_3_cached_clock(r, retained="B"),
+        bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED,
+        f"RECEIPT_FRESHNESS_CACHED_GATE_CLOCK_MISMATCH:{rc.UNAVAILABLE_CLOCK_UNVERIFIED}",
+    ),
+    "p1_4_retained_missing_volume_breakpoint_docs": (
+        lambda r: _ce_p1_4_retained_trigger_missing(r, alert_type=_VOL, use_docs=True),
+        bridge.DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED,
+        "ENTRY_RETAINED_CANDIDATE_TRIGGER_MISSING",
+    ),
+    "p1_4_retained_missing_volume_breakpoint_cached_gate": (
+        lambda r: _ce_p1_4_retained_trigger_missing(r, alert_type=_VOL, use_docs=False),
+        bridge.DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED,
+        "ENTRY_RETAINED_CANDIDATE_TRIGGER_MISSING",
+    ),
+    "p1_4_retained_missing_decisive_reversal_docs": (
+        lambda r: _ce_p1_4_retained_trigger_missing(r, alert_type=_DECISIVE, use_docs=True),
+        bridge.DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED,
+        "ENTRY_RETAINED_CANDIDATE_TRIGGER_MISSING",
+    ),
+    "p1_4_retained_missing_approaching_reversal_docs": (
+        lambda r: _ce_p1_4_retained_trigger_missing(r, alert_type=_APPROACHING, use_docs=True),
+        bridge.DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED,
+        "ENTRY_RETAINED_CANDIDATE_TRIGGER_MISSING",
+    ),
+    "p1_4_no_retained_candidate_cached_gate": (
+        _ce_p1_4_no_retained_candidate,
+        bridge.DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED,
+        "ENTRY_RETAINED_CANDIDATE_MISSING",
+    ),
+    "p1_4_volume_retained_sell_incoming_buy": (
+        lambda r: _ce_p1_4_opposite_direction(r, alert_type=_VOL, side="BUY"),
+        bridge.DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED,
+        "ENTRY_RETAINED_CANDIDATE_DIRECTION_MISMATCH",
+    ),
+    "p1_4_volume_retained_buy_incoming_sell": (
+        lambda r: _ce_p1_4_opposite_direction(r, alert_type=_VOL, side="SELL"),
+        bridge.DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED,
+        "ENTRY_RETAINED_CANDIDATE_DIRECTION_MISMATCH",
+    ),
+    "p1_4_mega_retained_sell_incoming_buy": (
+        lambda r: _ce_p1_4_opposite_direction(r, alert_type=_MEGA, side="BUY"),
+        bridge.DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED,
+        "ENTRY_RETAINED_CANDIDATE_DIRECTION_MISMATCH",
+    ),
+    "p1_4_mega_retained_buy_incoming_sell": (
+        lambda r: _ce_p1_4_opposite_direction(r, alert_type=_MEGA, side="SELL"),
+        bridge.DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED,
+        "ENTRY_RETAINED_CANDIDATE_DIRECTION_MISMATCH",
+    ),
+    "p1_5_mega_target_vs_copy_fin_ref_differ": (
+        lambda r: _ce_p1_5_fin_refs(r, target_ref=_FIN_REF_A, copy_ref=_FIN_REF_B),
+        bridge.DECISION11_OUTCOME_INVALID_ENVELOPE,
+        "producer_finality.source_ref",
+    ),
+    "p1_5_mega_fin_refs_agree_but_contradict_outer": (
+        lambda r: _ce_p1_5_fin_refs(r, target_ref=_FIN_REF_A, copy_ref=_FIN_REF_A),
+        bridge.DECISION11_OUTCOME_INVALID_ENVELOPE,
+        "producer_finality.source_ref",
+    ),
+    "p1_5_daily_one_minute_copy_fin_ref_differ": (
+        _ce_p1_5_daily_one_minute_copy,
+        bridge.DECISION11_OUTCOME_INVALID_ENVELOPE,
+        "producer_finality.source_ref",
+    ),
+}
+
+
+def _assert_zero_durable_admission(res: dict[str, Any], root: Path, outcome: str) -> None:
+    assert res["outcome"] == outcome, res["reason"]
+    assert res["accepted"] is False
+    assert res["actionable_preset_emitted"] is False
+    assert res["actionable_presets"] == []
+    state = bridge.load_decision11_intake_state(data_root=root)  # fresh read-only connections
+    assert state["tv_intake_receipts"] == []
+    attempts = state["tv_intake_attempts"]
+    assert len(attempts) == 1
+    assert attempts[0]["outcome"] == outcome
+    assert attempts[0]["actionable_preset_emitted"] is False
+    assert attempts[0]["is_duplicate"] is False
+
+
+@pytest.mark.parametrize("name", sorted(R3_COUNTEREXAMPLES))
+def test_r3_sentinel_498_round2_counterexamples_fail_closed_at_durable_boundary(
+    tmp_path: Path,
+    name: str,
+) -> None:
+    """Every R2 counterexample: 0 presets, 0 first receipts, 1 rejected attempt read back."""
+    builder, outcome, reason_fragment = R3_COUNTEREXAMPLES[name]
+    res, root = builder(tmp_path / name)
+    assert reason_fragment in (res["reason"] or ""), res["reason"]
+    _assert_zero_durable_admission(res, root, outcome)
+
+
+def test_r3_p1_2_publisher_withholds_preview_on_the_same_retained_rows(tmp_path: Path) -> None:
+    """The landed builder returns no preview on held FORMING/UNAVAILABLE minutes either."""
+    for how in ("FORMING", "UNAVAILABLE"):
+        b = _make_governed_entry_bundle(
+            alert_type=_VOL, votes=(1, 1, 1, 1, -1), volume_breakpoint_trigger=True
+        )
+        if how == "FORMING":
+            _mutate_held_candidate(
+                b,
+                lambda row: row["mtf_bar_slots"]["1m"].update(
+                    bar_state="FORMING", bar_complete=False
+                ),
+            )
+        else:
+            _mutate_held_candidate(b, lambda row: row["mtf_bar_slots"].pop("1m"))
+        row = b["shared_gate"]["rows"][0]
+        assert row["eligible"] is True
+        assert row["mtf_inventory"]["slots"]["1m"]["bar_state"] != rc.BAR_STATE_CLOSED
+        meta = tv_pub._meta_row(row, b["candidate"], None)
+        preview = tv_pub.ranked_preview(
+            b["candidate"],
+            meta,
+            alert_type=_VOL,
+            disposition="ENTRY",
+            session="RTH",
+            venue="ALPACA",
+            profile="ALPACA_PAPER_1000",
+            macro=0,
+            compute_event_id=rc.compute_tv_alert_event_id,
+        )
+        assert preview is None, how
+    assert not (tmp_path / "manifests").exists()
+
+
+def test_r3_p1_4_publisher_withholds_preview_when_retained_trigger_absent() -> None:
+    """The landed builder withholds volume and both reversal previews on the same held rows."""
+    for alert_type in (_VOL, _DECISIVE, _APPROACHING):
+        b = _directional_bundle(alert_type, "BUY")
+        _mutate_held_candidate(b, lambda row, k=_TRIGGER_KEY[alert_type]: row.pop(k))
+        meta = tv_pub._meta_row(b["shared_gate"]["rows"][0], b["candidate"], None)
+        preview = tv_pub.ranked_preview(
+            b["candidate"],
+            meta,
+            alert_type=alert_type,
+            disposition="ENTRY",
+            session="RTH",
+            venue="ALPACA",
+            profile="ALPACA_PAPER_1000",
+            macro=0,
+            compute_event_id=rc.compute_tv_alert_event_id,
+        )
+        assert preview is None, alert_type
+
+
+def test_r3_p1_3_retained_clock_custody_controls(tmp_path: Path) -> None:
+    """Retained A + incoming B rejects; matching retained clock (incoming optional) accepts."""
+    # Retained original clock A alongside the cached gate rejects the incoming clock-B sample.
+    res_ab, root_ab = _ce_p1_3_cached_clock(tmp_path / "retained_a", retained="A")
+    assert (res_ab["reason"] or "").startswith("RECEIPT_FRESHNESS_INCOMING_SCAN_CLOCK_MISMATCH")
+    assert rc.UNAVAILABLE_CLOCK_UNVERIFIED in res_ab["reason"]
+    _assert_zero_durable_admission(
+        res_ab, root_ab, bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
+    )
+
+    # Retained clock A, incoming A, receiver on another boot without offset evidence: unverified.
+    b = _make_governed_entry_bundle()
+    _, recv_b = _make_same_boot_clocks(boot_id=OTHER_BOOT_ID)
+    r_cross = _ingest_bundle(b, data_root=tmp_path / "cross_boot", override_recv_clock=recv_b)
+    assert rc.UNAVAILABLE_CLOCK_UNVERIFIED in (r_cross["reason"] or "")
+    _assert_zero_durable_admission(
+        r_cross, tmp_path / "cross_boot", bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
+    )
+
+    # Positive: cached gate A + retained A + incoming A + receiver on the same boot -> 1 preset.
+    r_ok = _ingest_bundle(b, data_root=tmp_path / "ok")
+    assert r_ok["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED
+    assert r_ok["receipt_freshness"]["produced_timebase_id"] == f"linux-boottime:{BOOT_ID}"
+    assert len(r_ok["actionable_presets"]) == 1
+
+    # Positive: the incoming envelope may omit its producer sample when the receiver retains it.
+    env_no_clock = copy.deepcopy(b["envelope"])
+    env_no_clock.pop("scan_clock_evidence")
+    r_ok_no_incoming = _ingest_bundle(
+        b, data_root=tmp_path / "ok_no_incoming", override_envelope=env_no_clock
+    )
+    assert r_ok_no_incoming["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED
+    assert len(r_ok_no_incoming["actionable_presets"]) == 1
+
+
+def test_r3_p1_1_retained_producer_evidence_positive_controls(tmp_path: Path) -> None:
+    """Held agreement A = incoming A (docs, cached, held bars) and all-delayed SIP accept."""
+    b = _make_governed_entry_bundle()
+    _set_bar_refs(_held_bar_slots(b), "entitlement_ref", ENTITLEMENT_REF)
+    _recompute_shared_gate(b)
+    env = copy.deepcopy(b["envelope"])
+    _set_bar_refs(_incoming_bar_slots(env), "entitlement_ref", ENTITLEMENT_REF)
+    for use_docs in (True, False):
+        root = tmp_path / f"agreement_a_{use_docs}"
+        res = _ingest_bundle(b, data_root=root, override_envelope=env, use_scan_docs=use_docs)
+        assert res["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED, res["reason"]
+        assert len(bridge.load_decision11_intake_receipts(data_root=root)) == 1
+
+    b_delayed = _make_governed_entry_bundle(
+        market_data_feed="delayed_sip",
+        feed_sources=["alpaca_delayed_sip"],
+        source_prefix="alpaca_delayed_sip",
+    )
+    for use_docs in (True, False):
+        root = tmp_path / f"delayed_{use_docs}"
+        res = _ingest_bundle(b_delayed, data_root=root, use_scan_docs=use_docs)
+        assert res["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED, res["reason"]
+        assert len(res["actionable_presets"]) == 1
+
+    # A retained acquisition record that disagrees with the governing scan's sources rejects.
+    res_kept = _ingest_bundle(
+        b_delayed,
+        data_root=tmp_path / "kept_disagrees",
+        override_retained_acq={**b_delayed["retained_acq"], "feed_sources": ["alpaca_sip"]},
+    )
+    assert res_kept["reason"] == "ENTRY_RETAINED_ACQUISITION_DISAGREES_WITH_GOVERNING_SCAN"
+    _assert_zero_durable_admission(
+        res_kept, tmp_path / "kept_disagrees", bridge.DECISION11_OUTCOME_UNENTITLED_ENTRY
+    )
+
+
+def test_r3_p1_2_and_p1_5_positive_controls(tmp_path: Path) -> None:
+    """Retained CLOSED target without inventory accepts; consistent explicit receipt refs accept."""
+    b_vol = _make_governed_entry_bundle(
+        alert_type=_VOL, votes=(1, 1, 1, 1, -1), volume_breakpoint_trigger=True
+    )
+    env = copy.deepcopy(b_vol["envelope"])
+    env.pop("mtf_bar_slots")
+    for use_docs in (True, False):
+        res = _ingest_bundle(
+            b_vol,
+            data_root=tmp_path / f"vol_{use_docs}",
+            override_envelope=env,
+            use_scan_docs=use_docs,
+        )
+        assert res["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED, res["reason"]
+
+    b_mega = _make_governed_entry_bundle(alert_type=_MEGA)
+    outer = b_mega["envelope"]["bar_slot"]["source_ref"]
+    res_same, _ = _ce_p1_5_fin_refs(tmp_path / "fin_same", target_ref=outer, copy_ref=outer)
+    assert res_same["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED, res_same["reason"]
+
+    daily_ok = _daily_licensed_envelope(None, None)
+    res_daily = bridge.ingest_decision11_intake_event(daily_ok, data_root=tmp_path / "daily_ok")
+    assert res_daily["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED, res_daily["reason"]
+    assert res_daily["actionable_presets"] == []
+
+
+_R3_JOIN_CASES = [
+    (alert_type, side)
+    for alert_type in (_MEGA, _VOL, _DECISIVE, _APPROACHING)
+    for side in ("BUY", "SELL")
+]
+
+
+@pytest.mark.parametrize(("alert_type", "side"), _R3_JOIN_CASES)
+def test_r3_eight_publisher_preview_joins_reach_first_receipt_on_both_receiver_paths(
+    tmp_path: Path,
+    alert_type: str,
+    side: str,
+) -> None:
+    """All 4 governed ENTRY types x BUY/SELL: real preview -> adapter -> first receipt, same ID."""
+    b = _directional_bundle(alert_type, side)
+    meta = tv_pub._meta_row(b["shared_gate"]["rows"][0], b["candidate"], None)
+    preview = tv_pub.ranked_preview(
+        b["candidate"],
+        meta,
+        alert_type=alert_type,
+        disposition="ENTRY",
+        session="RTH",
+        venue="ALPACA",
+        profile="ALPACA_PAPER_1000",
+        macro=0,
+        compute_event_id=rc.compute_tv_alert_event_id,
+    )
+    assert preview is not None
+    expected_id = rc.compute_tv_alert_event_id(
+        alert_type=alert_type,
+        symbol="NVDA",
+        side=side,
+        bar_timeframe="1m",
+        bar_close_utc_ms=BAR_CLOSE_1M_MS,
+        event_disposition="ENTRY",
+    )
+    assert preview["event_id"] == expected_id
+    adapted = bridge.build_decision11_intake_envelope_from_publisher_preview(
+        preview,
+        acquisition_evidence=b["envelope"]["acquisition_evidence"],
+        generated_at_utc=GENERATED_AT_UTC,
+        scan_code_digest=SCAN_DIGEST,
+        bar_slot=copy.deepcopy(b["mtf"]["1m"]),
+        mtf_bar_slots=b["mtf"],
+        scan_clock_evidence=b["scan_clock"],
+        lane_profile="ALPACA_PA1",
+        candidate=b["candidate"],
+    )
+    assert adapted["event_id"] == expected_id
+    assert adapted["payload"] == preview["payload"]
+    for use_docs in (True, False):
+        root = tmp_path / f"docs_{use_docs}"
+        res = _ingest_bundle(b, data_root=root, override_envelope=adapted, use_scan_docs=use_docs)
+        assert res["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED, res["reason"]
+        assert [p["event_id"] for p in res["actionable_presets"]] == [expected_id]
+        assert res["actionable_presets"][0]["side"] == side
+        assert res["actionable_presets"][0]["qty"] == 1
+        receipts = bridge.load_decision11_intake_receipts(data_root=root)
+        assert [(r["event_id"], r["side"]) for r in receipts] == [(expected_id, side)]

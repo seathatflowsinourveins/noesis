@@ -3200,6 +3200,10 @@ _Decision11PaperRoute = Literal["ALPACA_PAPER_1000", "ALPACA_PAPER_200", "IBKR_P
 
 _DECISION11_SIDE_TO_CALIBRATION_SIDE: dict[str, str] = {"BUY": "LONG", "SELL": "SHORT"}
 _DECISION11_SIDE_TO_DIRECTION: dict[str, int] = {"BUY": 1, "SELL": -1}
+_DECISION11_USE_RIGHTS_REF_KEYS: tuple[str, str] = ("entitlement_ref", "use_rights_ref")
+_DECISION11_ALL_PRIMARY_EQUITY_SOURCES: frozenset[str] = frozenset().union(
+    *_rc._PRIMARY_EQUITY_SOURCES_BY_FEED.values()
+)
 
 _DECISION11_SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.-]{0,15}$")
 _DECISION11_PROHIBITED_ORIGIN_RE = re.compile(
@@ -3872,6 +3876,29 @@ def _assert_bar_slot_consistency(
     if not isinstance(target_fin, Mapping) or not isinstance(mtf_fin, Mapping):
         raise ValueError(f"mtf_bar_slots[{tf!r}] missing producer_finality for consistency join")
 
+    # Projection gives the outer source_ref precedence, so compare the raw, explicitly supplied
+    # producer_finality.source_ref of both copies before it is normalized away: every explicit
+    # receipt reference must equal the other copy's receipt reference and both outer references.
+    explicit_fin_refs = [
+        fin.get("source_ref") for fin in (target_fin, mtf_fin) if fin.get("source_ref") is not None
+    ]
+    if explicit_fin_refs:
+        observed_refs = [
+            *explicit_fin_refs,
+            *(
+                raw.get("source_ref")
+                for raw in (target_raw, mtf_raw)
+                if raw.get("source_ref") is not None
+            ),
+        ]
+        if any(not isinstance(ref, str) for ref in observed_refs) or len(set(observed_refs)) != 1:
+            raise ValueError(
+                f"mtf_bar_slots[{tf!r}] producer_finality.source_ref "
+                f"{mtf_fin.get('source_ref')!r} contradicts target bar_slot "
+                f"producer_finality.source_ref {target_fin.get('source_ref')!r} or an outer "
+                "source_ref of the duplicated target evidence"
+            )
+
     target_sym = _rc._nonblank_text(target_fin.get("symbol"))
     mtf_sym = _rc._nonblank_text(mtf_fin.get("symbol"))
     if (
@@ -4052,28 +4079,12 @@ def _verify_entry_bar_provenance(
     if not entitled_primary:
         return f"ENTRY_NO_ENTITLED_PRIMARY_EQUITY_SOURCE:{acq.market_data_feed}"
 
-    slots_to_check: list[tuple[str, Mapping[str, Any]]] = [("bar_slot", envelope.bar_slot)]
-    if envelope.one_minute_bar_slot is not None:
-        slots_to_check.append(("one_minute_bar_slot", envelope.one_minute_bar_slot))
     if envelope.mtf_bar_slots is not None and mtf_inventory is not None:
-        mtf_slots_eval = mtf_inventory.get("slots")
         for tf in _rc.MTF_TIMEFRAME_SLOTS:
             raw_slot = envelope.mtf_bar_slots.get(tf)
-            if not isinstance(raw_slot, Mapping):
-                continue
-            if _contains_synthetic_origin_mark(raw_slot):
+            if isinstance(raw_slot, Mapping) and _contains_synthetic_origin_mark(raw_slot):
                 return f"ENTRY_SYNTHETIC_ORIGIN_IN_MTF_SLOT:{tf}"
-            eval_slot = mtf_slots_eval.get(tf) if isinstance(mtf_slots_eval, Mapping) else None
-            is_counted = (
-                isinstance(eval_slot, Mapping)
-                and (
-                    eval_slot.get("vote") is not None
-                    or eval_slot.get("bar_state") == _rc.BAR_STATE_CLOSED
-                    or eval_slot.get("prior_bar_state") == _rc.BAR_STATE_CLOSED
-                )
-            ) or isinstance(raw_slot.get("producer_finality"), Mapping)
-            if is_counted:
-                slots_to_check.append((f"mtf_bar_slots[{tf}]", raw_slot))
+    slots_to_check = _counted_entry_bar_slots(envelope, mtf_inventory)
 
     _ = bar_eval
     for label, slot in slots_to_check:
@@ -4115,6 +4126,198 @@ def _verify_entry_bar_provenance(
     return None
 
 
+def _counted_entry_bar_slots(
+    envelope: Decision11IntakeEnvelope,
+    mtf_inventory: Mapping[str, Any] | None,
+) -> list[tuple[str, Mapping[str, Any]]]:
+    """The incoming bar records an ENTRY counts: the target, its 1m dependency, voting slots."""
+    slots: list[tuple[str, Mapping[str, Any]]] = [("bar_slot", envelope.bar_slot)]
+    if envelope.one_minute_bar_slot is not None:
+        slots.append(("one_minute_bar_slot", envelope.one_minute_bar_slot))
+    if envelope.mtf_bar_slots is not None and mtf_inventory is not None:
+        mtf_slots_eval = mtf_inventory.get("slots")
+        for tf in _rc.MTF_TIMEFRAME_SLOTS:
+            raw_slot = envelope.mtf_bar_slots.get(tf)
+            if not isinstance(raw_slot, Mapping):
+                continue
+            eval_slot = mtf_slots_eval.get(tf) if isinstance(mtf_slots_eval, Mapping) else None
+            is_counted = (
+                isinstance(eval_slot, Mapping)
+                and (
+                    eval_slot.get("vote") is not None
+                    or eval_slot.get("bar_state") == _rc.BAR_STATE_CLOSED
+                    or eval_slot.get("prior_bar_state") == _rc.BAR_STATE_CLOSED
+                )
+            ) or isinstance(raw_slot.get("producer_finality"), Mapping)
+            if is_counted:
+                slots.append((f"mtf_bar_slots[{tf}]", raw_slot))
+    return slots
+
+
+def _resolve_retained_use_rights_refs(
+    envelope: Decision11IntakeEnvelope,
+    *,
+    ranking_doc: Mapping[str, Any] | None,
+    movers_doc: Mapping[str, Any] | None,
+    candidate: Mapping[str, Any] | None,
+    retained_acquisition_evidence: Mapping[str, Any] | None,
+) -> tuple[dict[str, str], str | None]:
+    """The single use-rights reference per key the receiver's own producer records attest.
+
+    Read only from evidence the receiver holds independently of the incoming envelope: the
+    explicit ``retained_acquisition_evidence``, the held movers and ranking documents (and an
+    ``acquisition_evidence`` mapping inside either) and the raw bar records of the held
+    canonical candidate rows. Every attested value must be a valid, attributable,
+    non-synthetic reference, and all values for one key must agree byte for byte.
+    """
+    sources: list[tuple[str, Mapping[str, Any]]] = []
+    if retained_acquisition_evidence is not None:
+        sources.append(("retained_acquisition_evidence", retained_acquisition_evidence))
+    for label, doc in (("movers_doc", movers_doc), ("ranking_doc", ranking_doc)):
+        if isinstance(doc, Mapping):
+            sources.append((label, doc))
+            nested = doc.get("acquisition_evidence")
+            if isinstance(nested, Mapping):
+                sources.append((f"{label}.acquisition_evidence", nested))
+    held_rows: list[tuple[str, Mapping[str, Any]]] = []
+    if isinstance(candidate, Mapping):
+        held_rows.append(("candidate", candidate))
+    held_rows.extend(
+        (f"scan_candidate[{idx}]", row)
+        for idx, row in enumerate(
+            _collect_symbol_candidates_from_scan(envelope.symbol, ranking_doc, movers_doc)
+        )
+    )
+    for row_label, row in held_rows:
+        slots = row.get("mtf_bar_slots")
+        if not isinstance(slots, Mapping):
+            continue
+        for tf, slot in slots.items():
+            if not isinstance(slot, Mapping):
+                continue
+            sources.append((f"{row_label}.mtf_bar_slots[{tf}]", slot))
+            fin = slot.get("producer_finality")
+            if isinstance(fin, Mapping):
+                sources.append((f"{row_label}.mtf_bar_slots[{tf}].producer_finality", fin))
+
+    held: dict[str, str] = {}
+    for label, src in sources:
+        for key in _DECISION11_USE_RIGHTS_REF_KEYS:
+            raw = src.get(key)
+            if raw is None:
+                continue
+            try:
+                cleaned = _validate_use_rights_ref(
+                    raw, field_name=f"{label}.{key}", allow_synthetic=False
+                )
+            except ValueError:
+                return {}, f"ENTRY_RETAINED_USE_RIGHTS_REF_INVALID:{label}:{key}"
+            if cleaned is None:
+                continue
+            previous = held.get(key)
+            if previous is not None and previous != cleaned:
+                return {}, f"ENTRY_RETAINED_USE_RIGHTS_REF_CONFLICT:{key}:{label}"
+            held[key] = cleaned
+    return held, None
+
+
+def _verify_entry_retained_producer_binding(
+    envelope: Decision11IntakeEnvelope,
+    *,
+    gate: Mapping[str, Any],
+    mtf_inventory: Mapping[str, Any] | None,
+    ranking_doc: Mapping[str, Any] | None,
+    movers_doc: Mapping[str, Any] | None,
+    candidate: Mapping[str, Any] | None,
+    retained_acquisition_evidence: Mapping[str, Any] | None,
+) -> str | None:
+    """Bind the counted primary source and use-rights reference to retained producer evidence.
+
+    The incoming acquisition declaration and the incoming bars only describe themselves. An
+    ENTRY counts them only when (1) the incoming primary equity sources and the exact primary
+    named by every counted bar are among the primary sources the governing scan the receiver
+    holds actually lists, never merely another primary its feed permits, and (2) every
+    incoming entitlement or use-rights reference equals, byte for byte, the reference the
+    receiver's own producer records attest for that key.
+    """
+    gate_acq = gate.get("acquisition_evidence")
+    if not isinstance(gate_acq, Mapping):
+        return "ENTRY_RETAINED_ACQUISITION_EVIDENCE_MISSING"
+    held_feed = _rc._nonblank_text(gate_acq.get("market_data_feed"))
+    held_sources_raw = gate_acq.get("feed_sources")
+    if (
+        held_feed is None
+        or not isinstance(held_sources_raw, list)
+        or not held_sources_raw
+        or any(_rc._nonblank_text(src) is None for src in held_sources_raw)
+    ):
+        return "ENTRY_RETAINED_ACQUISITION_EVIDENCE_MALFORMED"
+    held_feed_lower = held_feed.lower()
+    held_sources = frozenset(str(src).strip().lower() for src in held_sources_raw)
+    acq = envelope.acquisition_evidence
+    if held_feed_lower != acq.market_data_feed.lower():
+        return f"ENTRY_RETAINED_FEED_MISMATCH:{held_feed}!={acq.market_data_feed}"
+
+    if retained_acquisition_evidence is not None:
+        if not isinstance(retained_acquisition_evidence, Mapping):
+            return "ENTRY_RETAINED_ACQUISITION_EVIDENCE_MALFORMED"
+        kept_feed = _rc._nonblank_text(retained_acquisition_evidence.get("market_data_feed"))
+        kept_sources_raw = retained_acquisition_evidence.get("feed_sources")
+        if (
+            kept_feed is None
+            or kept_feed.lower() != held_feed_lower
+            or not isinstance(kept_sources_raw, list)
+            or any(_rc._nonblank_text(src) is None for src in kept_sources_raw)
+            or frozenset(str(src).strip().lower() for src in kept_sources_raw) != held_sources
+        ):
+            return "ENTRY_RETAINED_ACQUISITION_DISAGREES_WITH_GOVERNING_SCAN"
+
+    compatible = _rc._PRIMARY_EQUITY_SOURCES_BY_FEED.get(held_feed_lower, frozenset())
+    held_primary = frozenset(held_sources & compatible)
+    if not held_primary:
+        return f"ENTRY_RETAINED_NO_PRIMARY_EQUITY_SOURCE:{held_feed}"
+    incoming_primary = frozenset(src.lower() for src in acq.feed_sources) & compatible
+    if not incoming_primary or not incoming_primary <= held_primary:
+        return (
+            "ENTRY_ACQUISITION_PRIMARY_NOT_RETAINED:"
+            f"incoming={sorted(incoming_primary)},retained={sorted(held_primary)}"
+        )
+
+    counted = _counted_entry_bar_slots(envelope, mtf_inventory)
+    for label, slot in counted:
+        for text in (_extract_slot_finality_source(slot), _extract_slot_source_ref(slot) or ""):
+            exact = _match_entitled_primary_source(text, _DECISION11_ALL_PRIMARY_EQUITY_SOURCES)
+            if exact is None or exact not in held_primary or exact not in incoming_primary:
+                return (
+                    f"ENTRY_BAR_PRIMARY_NOT_RETAINED:{label}:{exact or text!r}:"
+                    f"retained={sorted(held_primary)}"
+                )
+
+    held_refs, refs_err = _resolve_retained_use_rights_refs(
+        envelope,
+        ranking_doc=ranking_doc,
+        movers_doc=movers_doc,
+        candidate=candidate,
+        retained_acquisition_evidence=retained_acquisition_evidence,
+    )
+    if refs_err is not None:
+        return refs_err
+    if not held_refs:
+        return "ENTRY_RETAINED_PRODUCER_USE_RIGHTS_REF_MISSING"
+    for key in _DECISION11_USE_RIGHTS_REF_KEYS:
+        incoming_val = getattr(acq, key)
+        if incoming_val is not None and held_refs.get(key) != incoming_val:
+            return f"ENTRY_USE_RIGHTS_REF_NOT_RETAINED:acquisition_evidence:{key}"
+    for label, slot in counted:
+        fin = slot.get("producer_finality")
+        fin_map: Mapping[str, Any] = fin if isinstance(fin, Mapping) else {}
+        for key in _DECISION11_USE_RIGHTS_REF_KEYS:
+            for value in (slot.get(key), fin_map.get(key)):
+                if value is not None and held_refs.get(key) != value:
+                    return f"ENTRY_USE_RIGHTS_REF_NOT_RETAINED:{label}:{key}"
+    return None
+
+
 def _resolve_and_verify_receipt_freshness(
     envelope: Decision11IntakeEnvelope,
     *,
@@ -4122,26 +4325,39 @@ def _resolve_and_verify_receipt_freshness(
     mtf_inventory: Mapping[str, Any] | None,
     scan_clock_evidence: Mapping[str, Any] | None,
     ranking_doc: Mapping[str, Any] | None,
+    movers_doc: Mapping[str, Any] | None,
+    governing_gate: Mapping[str, Any] | None,
     receiver_clock_evidence: Mapping[str, Any],
     clock_offset_evidence: _rc.ClockOffsetEvidence | Mapping[str, Any] | None,
     explicit_relative_error_bound_us: int | None,
     bound_provenance: str | None,
 ) -> tuple[dict[str, Any], str | None]:
-    """Evaluate receipt-time clock freshness and closed-at-receipt on receiver's proven timebase."""
-    candidates: list[Mapping[str, Any]] = []
-    if envelope.scan_clock_evidence is not None:
-        candidates.append(envelope.scan_clock_evidence)
+    """Evaluate receipt-time clock freshness and closed-at-receipt on receiver's proven timebase.
+
+    The producer observation is taken only from what the receiver retained independently: the
+    ``scan_clock_evidence`` keyword and the clock evidence of the held ranking and movers
+    documents. An incoming envelope's ``scan_clock_evidence`` is never authoritative; when
+    present it must equal the retained observation exactly. A cached governing gate must have
+    been evaluated on that same retained producer timebase.
+    """
+    retained: list[Mapping[str, Any]] = []
     if scan_clock_evidence is not None:
         if not isinstance(scan_clock_evidence, Mapping):
             return (
                 _rc.evaluate_clock_freshness(None, receiver_clock_evidence),
                 "RECEIPT_FRESHNESS_SCAN_CLOCK_MALFORMED",
             )
-        candidates.append(scan_clock_evidence)
-    if isinstance(ranking_doc, Mapping) and ranking_doc.get("scan_clock_evidence") is not None:
-        rk_clock = ranking_doc.get("scan_clock_evidence")
-        if isinstance(rk_clock, Mapping):
-            candidates.append(rk_clock)
+        retained.append(scan_clock_evidence)
+    for doc in (ranking_doc, movers_doc):
+        if isinstance(doc, Mapping) and doc.get("scan_clock_evidence") is not None:
+            doc_clock = doc.get("scan_clock_evidence")
+            if not isinstance(doc_clock, Mapping):
+                return (
+                    _rc.evaluate_clock_freshness(None, receiver_clock_evidence),
+                    "RECEIPT_FRESHNESS_SCAN_CLOCK_MALFORMED",
+                )
+            retained.append(doc_clock)
+    candidates = retained
 
     if not candidates:
         fresh = _rc.evaluate_clock_freshness(
@@ -4166,6 +4382,42 @@ def _resolve_and_verify_receipt_freshness(
                 offset_evidence=clock_offset_evidence,
             )
             return fresh, "RECEIPT_FRESHNESS_SCAN_CLOCK_CONFLICT"
+
+    if envelope.scan_clock_evidence is not None and not _rc._json_strict_equal(
+        envelope.scan_clock_evidence, chosen_scan_clock
+    ):
+        fresh = _rc.evaluate_clock_freshness(
+            None,
+            receiver_clock_evidence,
+            ceiling_seconds=_rc.SOURCE_FRESHNESS_CEILING_SECONDS,
+            explicit_relative_error_bound_us=explicit_relative_error_bound_us,
+            bound_provenance=bound_provenance,
+            offset_evidence=clock_offset_evidence,
+        )
+        return (
+            fresh,
+            f"RECEIPT_FRESHNESS_INCOMING_SCAN_CLOCK_MISMATCH:{_rc.UNAVAILABLE_CLOCK_UNVERIFIED}",
+        )
+
+    gate_fresh = (
+        governing_gate.get("freshness_result") if isinstance(governing_gate, Mapping) else None
+    )
+    if isinstance(gate_fresh, Mapping):
+        gate_timebase = _rc._nonblank_text(gate_fresh.get("produced_timebase_id"))
+        retained_timebase = _rc._nonblank_text(chosen_scan_clock.get("timebase_id"))
+        if gate_timebase != retained_timebase:
+            fresh = _rc.evaluate_clock_freshness(
+                None,
+                receiver_clock_evidence,
+                ceiling_seconds=_rc.SOURCE_FRESHNESS_CEILING_SECONDS,
+                explicit_relative_error_bound_us=explicit_relative_error_bound_us,
+                bound_provenance=bound_provenance,
+                offset_evidence=clock_offset_evidence,
+            )
+            return (
+                fresh,
+                f"RECEIPT_FRESHNESS_CACHED_GATE_CLOCK_MISMATCH:{_rc.UNAVAILABLE_CLOCK_UNVERIFIED}",
+            )
 
     if _contains_prohibited_origin_mark(chosen_scan_clock):
         fresh = _rc.evaluate_clock_freshness(None, receiver_clock_evidence)
@@ -4496,60 +4748,89 @@ def _resolve_and_verify_governing_ranking_gate(
             f"GOVERNING_ROW_INELIGIBLE:{envelope.symbol}",
         )
 
-    # Verify governing row's closed bar slots do not contradict envelope bar_eval / mtf_inventory.
+    # The retained canonical governing row must itself attest the target bar CLOSED (as the
+    # publisher requires of its minute before any preview) and agree with the incoming bar on
+    # close, vote and source. A target slot the row reports FORMING, PENDING, UNAVAILABLE,
+    # unattested or not at all fails closed; it is never skipped.
+    tf_target = envelope.bar_timeframe
+    is_daily_target = tf_target == _rc.DAILY_TIMEFRAME_SLOT
     row_mtf = matched_row.get("mtf_inventory")
-    if isinstance(row_mtf, Mapping) and isinstance(row_mtf.get("slots"), Mapping):
-        row_slots = row_mtf["slots"]
-        env_target_close_key = (
-            "prior_close_utc"
-            if envelope.bar_timeframe == _rc.DAILY_TIMEFRAME_SLOT
-            else "bar_close_utc"
+    row_slots_raw = row_mtf.get("slots") if isinstance(row_mtf, Mapping) else None
+    row_target = row_slots_raw.get(tf_target) if isinstance(row_slots_raw, Mapping) else None
+    if not isinstance(row_slots_raw, Mapping) or not isinstance(row_target, Mapping):
+        return (
+            dict(gate),
+            matched_row,
+            DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE,
+            f"GOVERNING_ROW_TARGET_FINALITY_MISSING:{tf_target}",
         )
-        row_target = row_slots.get(envelope.bar_timeframe)
-        if isinstance(row_target, Mapping):
-            row_closed = (
-                row_target.get("prior_bar_state") == _rc.BAR_STATE_CLOSED
-                if envelope.bar_timeframe == _rc.DAILY_TIMEFRAME_SLOT
-                else row_target.get("bar_state") == _rc.BAR_STATE_CLOSED
-            )
-            if row_closed:
-                row_close = _rc._parse_utc_instant(row_target.get(env_target_close_key))
-                env_close = _rc._parse_utc_instant(bar_eval.get(env_target_close_key))
-                if (
-                    row_close != env_close
-                    or row_target.get("vote") != bar_eval.get("vote")
-                    or row_target.get("source_ref") != bar_eval.get("source_ref")
-                ):
-                    return (
-                        dict(gate),
-                        matched_row,
-                        DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE,
-                        f"GOVERNING_ROW_BAR_MISMATCH:{envelope.bar_timeframe}",
-                    )
-        if mtf_inventory is not None and isinstance(mtf_inventory.get("slots"), Mapping):
-            for tf in _rc.MTF_TIMEFRAME_SLOTS:
-                row_slot = row_slots.get(tf)
-                env_slot = mtf_inventory["slots"].get(tf)
-                if not isinstance(row_slot, Mapping) or not isinstance(env_slot, Mapping):
-                    continue
-                close_k = "prior_close_utc" if tf == _rc.DAILY_TIMEFRAME_SLOT else "bar_close_utc"
-                state_k = "prior_bar_state" if tf == _rc.DAILY_TIMEFRAME_SLOT else "bar_state"
-                if (
-                    row_slot.get(state_k) == _rc.BAR_STATE_CLOSED
-                    and env_slot.get(state_k) == _rc.BAR_STATE_CLOSED
-                    and (
-                        _rc._parse_utc_instant(row_slot.get(close_k))
-                        != _rc._parse_utc_instant(env_slot.get(close_k))
-                        or row_slot.get("vote") != env_slot.get("vote")
-                        or row_slot.get("source_ref") != env_slot.get("source_ref")
-                    )
-                ):
-                    return (
-                        dict(gate),
-                        matched_row,
-                        DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE,
-                        f"GOVERNING_ROW_MTF_SLOT_MISMATCH:{tf}",
-                    )
+    if is_daily_target:
+        row_target_closed = (
+            row_target.get("prior_bar_state") == _rc.BAR_STATE_CLOSED
+            and row_target.get("reason") is None
+            and row_target.get("vote") is not None
+            and isinstance(row_target.get("source_ref"), str)
+        )
+    else:
+        row_target_closed = (
+            row_target.get("bar_state") == _rc.BAR_STATE_CLOSED
+            and row_target.get("bar_complete") is True
+            and row_target.get("finality_attested") is True
+            and row_target.get("reason") is None
+            and row_target.get("vote") is not None
+            and isinstance(row_target.get("source_ref"), str)
+        )
+    if not row_target_closed:
+        row_state = row_target.get("prior_bar_state" if is_daily_target else "bar_state")
+        return (
+            dict(gate),
+            matched_row,
+            DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE,
+            f"GOVERNING_ROW_TARGET_NOT_CLOSED:{tf_target}:{row_state}:{row_target.get('reason')}",
+        )
+    env_target_close_key = "prior_close_utc" if is_daily_target else "bar_close_utc"
+    row_close = _rc._parse_utc_instant(row_target.get(env_target_close_key))
+    env_close = _rc._parse_utc_instant(bar_eval.get(env_target_close_key))
+    if (
+        row_close is None
+        or env_close is None
+        or row_close != env_close
+        or _rc._instant_us(row_close) != int(envelope.bar_close_utc_ms) * 1000
+        or row_target.get("vote") != bar_eval.get("vote")
+        or row_target.get("source_ref") != bar_eval.get("source_ref")
+    ):
+        return (
+            dict(gate),
+            matched_row,
+            DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE,
+            f"GOVERNING_ROW_BAR_MISMATCH:{tf_target}",
+        )
+
+    # Verify governing row's closed bar slots do not contradict envelope mtf_inventory.
+    if mtf_inventory is not None and isinstance(mtf_inventory.get("slots"), Mapping):
+        for tf in _rc.MTF_TIMEFRAME_SLOTS:
+            row_slot = row_slots_raw.get(tf)
+            env_slot = mtf_inventory["slots"].get(tf)
+            if not isinstance(row_slot, Mapping) or not isinstance(env_slot, Mapping):
+                continue
+            close_k = "prior_close_utc" if tf == _rc.DAILY_TIMEFRAME_SLOT else "bar_close_utc"
+            state_k = "prior_bar_state" if tf == _rc.DAILY_TIMEFRAME_SLOT else "bar_state"
+            if (
+                row_slot.get(state_k) == _rc.BAR_STATE_CLOSED
+                and env_slot.get(state_k) == _rc.BAR_STATE_CLOSED
+                and (
+                    _rc._parse_utc_instant(row_slot.get(close_k))
+                    != _rc._parse_utc_instant(env_slot.get(close_k))
+                    or row_slot.get("vote") != env_slot.get("vote")
+                    or row_slot.get("source_ref") != env_slot.get("source_ref")
+                )
+            ):
+                return (
+                    dict(gate),
+                    matched_row,
+                    DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE,
+                    f"GOVERNING_ROW_MTF_SLOT_MISMATCH:{tf}",
+                )
 
     return dict(gate), matched_row, None, None
 
@@ -4622,6 +4903,60 @@ def _collect_symbol_candidates_from_scan(
     return found
 
 
+def _resolve_retained_entry_candidates(
+    envelope: Decision11IntakeEnvelope,
+    *,
+    ranking_doc: Mapping[str, Any] | None,
+    movers_doc: Mapping[str, Any] | None,
+    candidate: Mapping[str, Any] | None,
+) -> tuple[list[tuple[str, Mapping[str, Any]]], str | None]:
+    """The canonical candidate rows for the symbol the receiver retained, side-checked.
+
+    Sources are the explicitly supplied receiver-held ``candidate`` and the symbol's rows in
+    the held ranking and movers documents. At least one must exist; each must belong to the
+    event's scan when it is stamped with one, and each must name the event's own BUY or SELL
+    side, as ``publisher.ranked_preview`` takes the side of its candidate.
+    """
+    alert_type = envelope.alert_type
+    retained: list[tuple[str, Mapping[str, Any]]] = []
+    if candidate is not None:
+        if not isinstance(candidate, Mapping):
+            return [], f"ENTRY_TRIGGER_CANDIDATE_MALFORMED:{alert_type}"
+        cand_sym = _rc.resolve_canonical_symbol_identity(candidate).canonical_symbol
+        if cand_sym != envelope.symbol:
+            return [], f"ENTRY_TRIGGER_CANDIDATE_SYMBOL_MISMATCH:{alert_type}"
+        retained.append(("candidate", candidate))
+    retained.extend(
+        (f"scan_candidate[{idx}]", row)
+        for idx, row in enumerate(
+            _collect_symbol_candidates_from_scan(envelope.symbol, ranking_doc, movers_doc)
+        )
+    )
+    if not retained:
+        return [], f"ENTRY_RETAINED_CANDIDATE_MISSING:{alert_type}"
+
+    env_gen_at = _rc._parse_utc_instant(envelope.generated_at_utc)
+    for label, row in retained:
+        if (
+            _rc.SCAN_CODE_DIGEST_FIELD in row
+            and row[_rc.SCAN_CODE_DIGEST_FIELD] != envelope.scan_code_digest
+        ) or (
+            "generated_at_utc" in row
+            and _rc._parse_utc_instant(row["generated_at_utc"]) != env_gen_at
+        ):
+            return [], f"ENTRY_RETAINED_CANDIDATE_SCAN_MISMATCH:{alert_type}:{label}"
+        row_side = row.get("side")
+        if not isinstance(row_side, str) or row_side not in _DECISION11_SIDE_TO_DIRECTION:
+            return [], f"ENTRY_RETAINED_CANDIDATE_SIDE_UNATTESTED:{alert_type}:{label}"
+        if row_side != envelope.side:
+            return (
+                [],
+                f"ENTRY_RETAINED_CANDIDATE_DIRECTION_MISMATCH:{alert_type}:{label}:"
+                f"{row_side}!={envelope.side}",
+            )
+    return retained, None
+
+
 def _evaluate_non_mega_entry_trigger(
     envelope: Decision11IntakeEnvelope,
     *,
@@ -4629,34 +4964,32 @@ def _evaluate_non_mega_entry_trigger(
     movers_doc: Mapping[str, Any] | None,
     candidate: Mapping[str, Any] | None,
 ) -> tuple[bool, str | None]:
-    """Verify non-mega ENTRY trigger predicate matching publisher.py:2255-2264 fail-closed."""
+    """Verify non-mega ENTRY trigger predicate matching publisher.py:2255-2264 fail-closed.
+
+    The predicate is decided on the retained canonical candidate the receiver holds, never on
+    the incoming envelope alone: every retained copy must carry the trigger sub-object with a
+    positive verdict and name the event's side. Incoming trigger evidence can only veto.
+    """
     alert_type = envelope.alert_type
-    sources: list[tuple[str, Mapping[str, Any]]] = []
-    if envelope.trigger_evidence is not None:
-        sources.append(("envelope.trigger_evidence", envelope.trigger_evidence))
-    if candidate is not None:
-        if not isinstance(candidate, Mapping):
-            return False, f"ENTRY_TRIGGER_CANDIDATE_MALFORMED:{alert_type}"
-        cand_sym = _rc.resolve_canonical_symbol_identity(candidate).canonical_symbol
-        if cand_sym != envelope.symbol:
-            return False, f"ENTRY_TRIGGER_CANDIDATE_SYMBOL_MISMATCH:{alert_type}"
-        sources.append(("candidate", candidate))
-    for idx, row in enumerate(
-        _collect_symbol_candidates_from_scan(envelope.symbol, ranking_doc, movers_doc)
-    ):
-        sources.append((f"scan_candidate[{idx}]", row))
+    retained, retained_err = _resolve_retained_entry_candidates(
+        envelope,
+        ranking_doc=ranking_doc,
+        movers_doc=movers_doc,
+        candidate=candidate,
+    )
+    if retained_err is not None:
+        return False, retained_err
 
-    verdicts: list[tuple[str, bool]] = []
-    for label, src in sources:
-        pred = _evaluate_trigger_predicate_on_source(alert_type, src)
-        if pred is not None:
-            verdicts.append((label, pred))
-
-    if not verdicts:
-        return False, f"ENTRY_TRIGGER_EVIDENCE_MISSING:{alert_type}"
-    for label, ok in verdicts:
-        if ok is not True:
+    for label, row in retained:
+        pred = _evaluate_trigger_predicate_on_source(alert_type, row)
+        if pred is None:
+            return False, f"ENTRY_RETAINED_CANDIDATE_TRIGGER_MISSING:{alert_type}:{label}"
+        if pred is not True:
             return False, f"ENTRY_TRIGGER_PREDICATE_FALSE:{alert_type}:{label}"
+    if envelope.trigger_evidence is not None:
+        incoming_pred = _evaluate_trigger_predicate_on_source(alert_type, envelope.trigger_evidence)
+        if incoming_pred is False:
+            return False, f"ENTRY_TRIGGER_PREDICATE_FALSE:{alert_type}:envelope.trigger_evidence"
 
     # If a governed publisher wire payload is attached, ensure it does not contradict the trigger.
     if envelope.payload is not None:
@@ -4954,6 +5287,7 @@ def ingest_decision11_intake_event(
     explicit_relative_error_bound_us: int | None = None,
     bound_provenance: str | None = None,
     candidate: Mapping[str, Any] | None = None,
+    retained_acquisition_evidence: Mapping[str, Any] | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Ingest one typed event through Decision-11 local bridge intake with durable receipts.
@@ -4961,11 +5295,20 @@ def ingest_decision11_intake_event(
     Enforces strict Pydantic v2 permitted-source envelope validation, canonical BUY/SELL
     six-part event_id verification matching publisher.py, ranking_contract closed-bar finality
     and single-slot consistency, entitled ENTRY bar provenance and non-synthetic use-rights
-    reference, governing shared ranking gate row consumption (eligible=True, disarmed=False),
-    receipt-time clock freshness and closed-at-receipt verification, directional calibration
-    pin evaluation (defaulting to abstention), scoped 5-of-5 mega-trend unanimity vs
-    type-specific non-mega trigger predicates, idempotent retry handling, fail-closed
-    event_id conflict rejection, and zero actionable presets on DIAGNOSTIC or denied ENTRY.
+    reference, governing shared ranking gate row consumption (eligible=True, disarmed=False,
+    target bar CLOSED on the retained row), receipt-time clock freshness and closed-at-receipt
+    verification, directional calibration pin evaluation (defaulting to abstention), scoped
+    5-of-5 mega-trend unanimity vs type-specific non-mega trigger predicates, idempotent retry
+    handling, fail-closed event_id conflict rejection, and zero actionable presets on
+    DIAGNOSTIC or denied ENTRY.
+
+    An ENTRY is decided against evidence the receiver holds independently of the incoming
+    envelope: the governing scan (``ranking_doc``/``movers_doc`` or a precomputed
+    ``shared_ranking_gate``), the retained producer clock (``scan_clock_evidence`` or the held
+    documents' clock), the retained canonical ``candidate`` row (or the held documents' rows)
+    and the retained producer use-rights reference (``retained_acquisition_evidence`` or the
+    held documents and their bars). The incoming envelope's own clock, trigger and
+    acquisition declarations are checked against that evidence and never stand in for it.
     """
     from tier0_sota.live.paper_farm import open_bounded_duckdb
 
@@ -5150,6 +5493,19 @@ def ingest_decision11_intake_event(
                                 resolved_gate.get("freshness_result"), Mapping
                             ):
                                 receipt_freshness = dict(resolved_gate["freshness_result"])
+                        elif (
+                            binding_err := _verify_entry_retained_producer_binding(
+                                envelope,
+                                gate=resolved_gate,
+                                mtf_inventory=mtf_inventory,
+                                ranking_doc=ranking_doc,
+                                movers_doc=movers_doc,
+                                candidate=candidate,
+                                retained_acquisition_evidence=retained_acquisition_evidence,
+                            )
+                        ) is not None:
+                            outcome = DECISION11_OUTCOME_UNENTITLED_ENTRY
+                            reason = binding_err
                         else:
                             receipt_freshness, fresh_err = _resolve_and_verify_receipt_freshness(
                                 envelope,
@@ -5157,6 +5513,8 @@ def ingest_decision11_intake_event(
                                 mtf_inventory=mtf_inventory,
                                 scan_clock_evidence=scan_clock_evidence,
                                 ranking_doc=ranking_doc,
+                                movers_doc=movers_doc,
+                                governing_gate=resolved_gate,
                                 receiver_clock_evidence=effective_receiver_clock,
                                 clock_offset_evidence=clock_offset_evidence,
                                 explicit_relative_error_bound_us=explicit_relative_error_bound_us,
@@ -5234,6 +5592,18 @@ def ingest_decision11_intake_event(
                                             f"aligned={mtf_inventory['aligned_intervals_count']},"
                                             f"direction={mtf_inventory['direction']}"
                                         )
+                                elif (
+                                    mega_err := _resolve_retained_entry_candidates(
+                                        envelope,
+                                        ranking_doc=ranking_doc,
+                                        movers_doc=movers_doc,
+                                        candidate=candidate,
+                                    )[1]
+                                ) is not None:
+                                    # publisher.py:2263 binds the unanimity direction to the
+                                    # retained candidate's own side.
+                                    outcome = DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED
+                                    reason = mega_err
                                 else:
                                     outcome = DECISION11_OUTCOME_ACCEPTED
                                     actionable_preset_emitted = True
