@@ -562,7 +562,7 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
             reasoning_effort="xhigh",
             service_tier="wsl-serve-6768-plus-windows-desktop",
             framework="orca",
-            framework_version="1.4.285",
+            framework_version="1.4.288",
         ),
     }
 
