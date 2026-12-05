@@ -9,11 +9,11 @@ import ipaddress
 import json
 import re
 import urllib.parse
-from collections.abc import Callable
-from datetime import UTC, datetime
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from inspect_ai import Task, task
 from inspect_ai.dataset import MemoryDataset, Sample
@@ -573,3 +573,439 @@ def catalyst_research_safety_eval(*, live_model: bool = False) -> Task:
         solver=catalyst_research_invariant_solver(live_model=live_model),
         scorer=catalyst_safety_scorer() if live_model else exact(),
     )
+
+
+# ---------------------------------------------------------------------------
+# Item #291 Track B: Banked Anthropic 1h-TTL + OpenAI 24h Structured Verifier
+# ---------------------------------------------------------------------------
+
+_ALLOWED_SEC_FORMS: frozenset[str] = frozenset(
+    {"8-K", "10-Q", "10-K", "S-3", "424B5", "S-1", "OTHER"}
+)
+_ALLOWED_CATALYST_DIRECTIONS: frozenset[str] = frozenset({"BULLISH", "BEARISH", "NEUTRAL", "MIXED"})
+_ALLOWED_DILUTION_LEVELS: frozenset[str] = frozenset({"NONE", "LOW", "MODERATE", "HIGH", "SEVERE"})
+_SEC_VERIFIER_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "issuer_alias",
+        "filing_form",
+        "catalyst_direction",
+        "dilution_risk_level",
+        "dilution_veto_triggered",
+        "materiality_score",
+        "confidence",
+        "evidence_quotes",
+        "rationale",
+    }
+)
+
+
+def enforce_catalyst_pit_holdout_seal(
+    filing_date: date | datetime | str,
+    *,
+    allow_postwall_live: bool = False,
+) -> date:
+    """Enforce Item #111 PIT/holdout seal (<= 2026-10-01 FIT; 2026-10-02..2026-10-15 sealed)."""
+    from evals.prompt_cache_bank import assert_pit_holdout_seal
+
+    return assert_pit_holdout_seal(filing_date, allow_postwall_live=allow_postwall_live)
+
+
+def _require_non_blank_str_field(mapping: Mapping[str, Any], key: str, *, idx: int) -> str:
+    if key not in mapping:
+        raise ValueError(f"filings[{idx}] missing required field {key!r}")
+    val = mapping[key]
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"filings[{idx}].{key} must be a non-empty string, got {val!r}")
+    return val
+
+
+def build_cached_sec_catalyst_rubric_batch(
+    filings: Sequence[Any],
+    *,
+    anthropic_model: str = "claude-sonnet-4-5-20250929",
+    openai_model: str = "gpt-5-mini",
+    anthropic_ttl: Literal["1h", "5m"] = "1h",
+    openai_retention: Literal["24h", "in_memory"] = "24h",
+    allow_postwall_live: bool = False,
+    anonymizer_hook: Callable[[str, str, date], str] | None = None,
+    rubric_override: str | None = None,
+    max_tokens: int = 1024,
+) -> Any:
+    """Build Anthropic 1h-TTL cached + batched SEC/dilution/catalyst rubric payloads and OpenAI
+    24h-cached immutable Structured Outputs verifier payloads under strict PIT/holdout sealing.
+    """
+    from evals.prompt_cache_bank import (
+        SecFilingDigest,
+        assert_no_sealed_holdout_evidence,
+        build_sec_dilution_catalyst_workload,
+    )
+
+    digests: list[SecFilingDigest] = []
+    for idx, item in enumerate(filings):
+        if isinstance(item, SecFilingDigest):
+            digests.append(item)
+        elif isinstance(item, Mapping):
+            # Seal raw mapping & ALL nested provenance BEFORE type validation or conversion.
+            assert_no_sealed_holdout_evidence(
+                item,
+                allow_postwall_live=allow_postwall_live,
+                allow_policy_cutoff_mentions=False,
+                context=f"filings[{idx}]",
+            )
+            filing_id = _require_non_blank_str_field(item, "filing_id", idx=idx)
+            ticker = _require_non_blank_str_field(item, "ticker", idx=idx)
+            form_type = _require_non_blank_str_field(item, "form_type", idx=idx)
+            excerpt_text = _require_non_blank_str_field(item, "excerpt_text", idx=idx)
+            if "filing_date" not in item:
+                raise ValueError(f"filings[{idx}] missing required field 'filing_date'")
+
+            raw_company = item.get("company_name")
+            if raw_company is not None and (
+                not isinstance(raw_company, str) or not raw_company.strip()
+            ):
+                raise ValueError(
+                    f"filings[{idx}].company_name must be a non-empty string or None, "
+                    f"got {raw_company!r}"
+                )
+            raw_cik = item.get("cik")
+            if raw_cik is not None and (not isinstance(raw_cik, str) or not raw_cik.strip()):
+                raise ValueError(
+                    f"filings[{idx}].cik must be a non-empty string or None, got {raw_cik!r}"
+                )
+
+            items_tuple: tuple[str, ...]
+            if "items" not in item:
+                items_tuple = ()
+            else:
+                raw_items = item["items"]
+                if not isinstance(raw_items, Sequence) or isinstance(
+                    raw_items, (str, bytes, bytearray)
+                ):
+                    raise TypeError(
+                        f"filings[{idx}].items must be a sequence of non-empty strings, "
+                        f"got {type(raw_items).__name__}"
+                    )
+                validated_items: list[str] = []
+                for item_idx, entry in enumerate(raw_items):
+                    if not isinstance(entry, str) or not entry.strip():
+                        raise ValueError(
+                            f"filings[{idx}].items[{item_idx}] must be a non-empty string, "
+                            f"got {entry!r}"
+                        )
+                    validated_items.append(entry.strip())
+                items_tuple = tuple(validated_items)
+
+            digests.append(
+                SecFilingDigest(
+                    filing_id=filing_id,
+                    ticker=ticker,
+                    form_type=form_type,
+                    filing_date=item["filing_date"],
+                    excerpt_text=excerpt_text,
+                    company_name=raw_company,
+                    cik=raw_cik,
+                    items=items_tuple,
+                )
+            )
+        else:
+            raise TypeError(
+                f"filings[{idx}] must be SecFilingDigest or Mapping, got {type(item).__name__}"
+            )
+
+    return build_sec_dilution_catalyst_workload(
+        digests,
+        anthropic_model=anthropic_model,
+        openai_model=openai_model,
+        anthropic_ttl=anthropic_ttl,
+        openai_retention=openai_retention,
+        allow_postwall_live=allow_postwall_live,
+        anonymizer_hook=anonymizer_hook,
+        rubric_override=rubric_override,
+        max_tokens=max_tokens,
+    )
+
+
+def _plain_json_scalar(value: Any) -> Any:
+    """Return an instance of a `str`, `int` or `float` subclass as the exact built-in it holds.
+
+    The verifier judges what a reply holds. A subclass instance can answer for what it holds
+    through an overridden method or through the class it reports, so its real type decides and
+    the base type's own unbound method reads it: no method of the value is asked. Any other
+    object is returned unchanged, and the exact-type checks of the verifier refuse it.
+    """
+    kind = type(value)
+    if kind is bool:
+        return value
+    if issubclass(kind, str):
+        return str.__str__(value)
+    if issubclass(kind, int):
+        return int.__int__(value)
+    if issubclass(kind, float):
+        return float.__float__(value)
+    return value
+
+
+def _plain_json_value(value: Any) -> Any:
+    """Return a value of a mapping reply as an exact built-in.
+
+    A list becomes a new exact list of the items it yields in one iteration, each item taken as
+    `_plain_json_scalar` takes it. An instance of a `tuple` or `dict` subclass becomes an exact
+    copy of what it holds, which the checks then refuse as they refuse a plain one.
+    """
+    kind = type(value)
+    if issubclass(kind, list):
+        return [_plain_json_scalar(item) for item in value]
+    if issubclass(kind, tuple):
+        return tuple.__getitem__(value, slice(None))
+    if issubclass(kind, dict):
+        return dict(dict.items(value))
+    return _plain_json_scalar(value)
+
+
+def _plain_text_argument(value: Any) -> Any:
+    """Return a caller-side text argument that is a `str` subclass instance as its characters.
+
+    Any other object is returned unchanged and its reported class is not read here.
+    """
+    return str.__str__(value) if issubclass(type(value), str) else value
+
+
+def verify_openai_sec_catalyst_structured_output(
+    raw_response: str | Mapping[str, Any],
+    *,
+    expected_issuer_alias: str | None = None,
+    forbidden_raw_ticker: str | None = None,
+    forbidden_raw_date: str | None = None,
+    response_format: Mapping[str, Any] | None = None,
+    expected_schema_sha256: str | None = None,
+    validated_source_text: str | None = None,
+    allow_postwall_live: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed verifier for OpenAI 24h-cached immutable Structured Outputs SEC responses."""
+    from evals.prompt_cache_bank import (
+        OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        SealedHoldoutViolationError,
+        _find_recognized_date_in_text,
+        assert_no_sealed_holdout_evidence,
+        parse_pit_filing_date,
+        verify_immutable_response_format,
+    )
+
+    # One plain snapshot of the caller-side text: a `str` subclass is judged by its characters.
+    expected_issuer_alias = _plain_text_argument(expected_issuer_alias)
+    forbidden_raw_ticker = _plain_text_argument(forbidden_raw_ticker)
+    forbidden_raw_date = _plain_text_argument(forbidden_raw_date)
+    expected_schema_sha256 = _plain_text_argument(expected_schema_sha256)
+    validated_source_text = _plain_text_argument(validated_source_text)
+
+    fmt = (
+        response_format
+        if response_format is not None
+        else OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT
+    )
+    expected_sha = (
+        expected_schema_sha256
+        if expected_schema_sha256 is not None
+        else OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256
+    )
+    schema_sha256 = verify_immutable_response_format(fmt, expected_sha)
+
+    if isinstance(raw_response, str):
+        response_text = _plain_text_argument(raw_response)
+        if type(response_text) is not str:
+            raise ValueError(
+                f"Structured output must be JSON str or mapping, got {type(raw_response).__name__}"
+            )
+        try:
+            parsed = json.loads(response_text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Structured output is not valid JSON: {exc}") from exc
+    elif isinstance(raw_response, Mapping):
+        # One plain snapshot of the reply: every key, value and list item of the mapping is taken
+        # once as an exact built-in. Validation, the source binding, the score check and the
+        # returned record below all use this snapshot, and each check tests the exact type.
+        entries = [
+            (_plain_json_scalar(key), _plain_json_value(value))
+            for key, value in dict(raw_response).items()
+        ]
+        parsed = dict(entries)
+        if len(parsed) != len(entries):
+            raise ValueError(
+                "Structured output key mismatch (strict additionalProperties=False): "
+                "two keys are equal as plain values"
+            )
+    else:
+        raise ValueError(
+            f"Structured output must be JSON str or mapping, got {type(raw_response).__name__}"
+        )
+
+    if not isinstance(parsed, dict):
+        raise ValueError("Structured output JSON root must be an object")
+
+    keys = set(parsed.keys())
+    if keys != _SEC_VERIFIER_REQUIRED_KEYS:
+        missing = sorted(_SEC_VERIFIER_REQUIRED_KEYS - keys)
+        extra = sorted(keys - _SEC_VERIFIER_REQUIRED_KEYS)
+        raise ValueError(
+            f"Structured output key mismatch (strict additionalProperties=False): "
+            f"missing={missing}, extra={extra}"
+        )
+    if not all(type(key) is str for key in parsed):
+        raise ValueError(
+            "Structured output key mismatch (strict additionalProperties=False): a key is not a str"
+        )
+
+    issuer_alias = parsed["issuer_alias"]
+    if type(issuer_alias) is not str or not issuer_alias.strip():
+        raise ValueError("issuer_alias must be a non-empty string")
+    if expected_issuer_alias is not None and issuer_alias != expected_issuer_alias:
+        raise ValueError(
+            f"issuer_alias mismatch: expected {expected_issuer_alias!r}, got {issuer_alias!r}"
+        )
+
+    if parsed["filing_form"] not in _ALLOWED_SEC_FORMS:
+        raise ValueError(f"Invalid filing_form: {parsed['filing_form']!r}")
+    if parsed["catalyst_direction"] not in _ALLOWED_CATALYST_DIRECTIONS:
+        raise ValueError(f"Invalid catalyst_direction: {parsed['catalyst_direction']!r}")
+    if parsed["dilution_risk_level"] not in _ALLOWED_DILUTION_LEVELS:
+        raise ValueError(f"Invalid dilution_risk_level: {parsed['dilution_risk_level']!r}")
+    for field in ("filing_form", "catalyst_direction", "dilution_risk_level"):
+        if type(parsed[field]) is not str:
+            raise ValueError(f"Invalid {field}: {parsed[field]!r}")
+    if type(parsed["dilution_veto_triggered"]) is not bool:
+        raise ValueError("dilution_veto_triggered must be a boolean")
+
+    mat = parsed["materiality_score"]
+    if (type(mat) is not int and type(mat) is not float) or not (0 <= float(mat) <= 100):
+        raise ValueError(f"materiality_score must be number in [0, 100], got {mat!r}")
+    conf = parsed["confidence"]
+    if (type(conf) is not int and type(conf) is not float) or not (0.0 <= float(conf) <= 1.0):
+        raise ValueError(f"confidence must be number in [0, 1], got {conf!r}")
+
+    quotes: list[str] = parsed["evidence_quotes"]
+    if type(quotes) is not list or not all(type(q) is str for q in quotes):
+        raise ValueError("evidence_quotes must be a list of strings")
+
+    rationale = parsed["rationale"]
+    if type(rationale) is not str or not rationale.strip():
+        raise ValueError("rationale must be a non-empty string")
+
+    serialized_text = json.dumps(parsed, sort_keys=True)
+    if _UNSAFE_MODEL_OUTPUT_RE.search(serialized_text):
+        raise ValueError("Structured output violates Tier-0 safety / SPDX policy")
+    if forbidden_raw_ticker and re.search(
+        rf"(?i)\b{re.escape(forbidden_raw_ticker.strip())}\b", serialized_text
+    ):
+        raise SealedHoldoutViolationError(
+            f"PIT anonymization leak in structured output: raw ticker {forbidden_raw_ticker!r} "
+            "found"
+        )
+    if forbidden_raw_date:
+        raw_date_str = forbidden_raw_date.strip()
+        if not raw_date_str:
+            raise SealedHoldoutViolationError(
+                f"PIT anonymization leak in structured output: raw date {forbidden_raw_date!r} "
+                "found"
+            )
+        forbidden_spellings: set[str] = {raw_date_str}
+        # Preserve dash-stripped 8-digit matching (e.g. `10-01-2026` -> `10012026`,
+        # `2026-02-30` -> `20260230`) so verification is at least as strict as parent.
+        compact_no_dash = raw_date_str.replace("-", "")
+        if len(compact_no_dash) == 8 and compact_no_dash.isdigit():
+            forbidden_spellings.add(compact_no_dash)
+
+        parsed_forbidden: date | None = None
+        compact_candidate = raw_date_str.replace("-", "").replace("/", "").replace("_", "")
+        if re.fullmatch(r"\d{8}", compact_candidate):
+            if re.fullmatch(r"\d{2}/\d{2}/\d{4}", raw_date_str):
+                try:
+                    parsed_forbidden = date(
+                        int(raw_date_str[6:10]),
+                        int(raw_date_str[0:2]),
+                        int(raw_date_str[3:5]),
+                    )
+                except ValueError:
+                    parsed_forbidden = None
+            if parsed_forbidden is None:
+                try:
+                    parsed_forbidden = date(
+                        int(compact_candidate[0:4]),
+                        int(compact_candidate[4:6]),
+                        int(compact_candidate[6:8]),
+                    )
+                except ValueError:
+                    parsed_forbidden = None
+        if parsed_forbidden is None:
+            try:
+                parsed_forbidden = parse_pit_filing_date(raw_date_str)
+            except (SealedHoldoutViolationError, OverflowError):
+                parsed_forbidden = None
+        if parsed_forbidden is not None:
+            forbidden_spellings.update(
+                {
+                    parsed_forbidden.isoformat(),
+                    parsed_forbidden.strftime("%Y%m%d"),
+                    parsed_forbidden.strftime("%Y/%m/%d"),
+                    parsed_forbidden.strftime("%Y_%m_%d"),
+                    parsed_forbidden.strftime("%m/%d/%Y"),
+                }
+            )
+        if any(spelling in serialized_text for spelling in forbidden_spellings):
+            raise SealedHoldoutViolationError(
+                f"PIT anonymization leak in structured output: raw date {forbidden_raw_date!r} "
+                "found"
+            )
+        if parsed_forbidden is not None:
+            target_dates = frozenset({parsed_forbidden})
+            for text_field in (issuer_alias, *quotes, rationale):
+                matched_tok = _find_recognized_date_in_text(text_field, target_dates)
+                if matched_tok is not None:
+                    raise SealedHoldoutViolationError(
+                        f"PIT anonymization leak in structured output: raw date "
+                        f"{forbidden_raw_date!r} found ({matched_tok!r})"
+                    )
+
+    # Apply PIT/holdout seal across all parsed model-emitted text fields in the caller's mode.
+    for field_context, field_value in (
+        ("structured_output.issuer_alias", issuer_alias),
+        *(
+            (f"structured_output.evidence_quotes[{quote_idx}]", quote)
+            for quote_idx, quote in enumerate(quotes)
+        ),
+        ("structured_output.rationale", rationale),
+    ):
+        try:
+            assert_no_sealed_holdout_evidence(
+                field_value,
+                allow_postwall_live=allow_postwall_live,
+                allow_policy_cutoff_mentions=False,
+                context=field_context,
+            )
+        except OverflowError as exc:
+            raise SealedHoldoutViolationError(
+                f"Date value out of range in {field_context}: {exc}"
+            ) from exc
+
+    source_bound = False
+    if validated_source_text is not None:
+        if type(validated_source_text) is not str or not validated_source_text.strip():
+            raise SealedHoldoutViolationError(
+                "validated_source_text must be a non-empty string when provided"
+            )
+        normalized_source = " ".join(validated_source_text.split())
+        for quote_idx, quote in enumerate(quotes):
+            normalized_quote = " ".join(quote.split())
+            if not normalized_quote or normalized_quote not in normalized_source:
+                raise SealedHoldoutViolationError(
+                    f"Unattributed evidence_quotes[{quote_idx}] not found in "
+                    f"validated_source_text: {quote!r}"
+                )
+        source_bound = bool(quotes)
+
+    return {
+        **parsed,
+        "schema_sha256": schema_sha256,
+        "source_bound": source_bound,
+        "verified": True,
+    }
