@@ -3034,3 +3034,59 @@ def test_r5_item223_pit_truncated_tape_single_order_contract_and_set_verdict() -
         "invalid_horizon_book",
     }
     assert len(set(res.GATE1_INELIGIBLE_REASONS)) == len(res.GATE1_INELIGIBLE_REASONS)
+
+
+def test_r5_adr0016_no_partial_fill_exchange_default_and_explicit_override() -> None:
+    """ADR-0016: both replay APIs default to NoPartialFillExchange; explicit override stays."""
+    base = _et_ns("2026-08-19", "09:30:00")
+    q, t = _r5_tape(420), _r5_trades(420)
+    single = res.evaluate_hftbacktest_queue_markout(
+        q, t, symbol="X", side="BUY", entry_ts_ns=base + 100_000_000, horizon_ns=1_000_000_000
+    )
+    assert single["exchange_model"] == "NoPartialFillExchange"
+    multi = res.evaluate_hftbacktest_multi_order_markout(
+        quotes_df=q,
+        trades_df=t,
+        symbol="X",
+        side="BUY",
+        horizon_ns=1_000_000_000,
+        include_prob_queue_sensitivity=False,
+        include_latency_sensitivity=False,
+    )
+    assert multi["exchange_model"] == "NoPartialFillExchange"
+    assert {o["exchange_model"] for o in multi["order_receipts"]} == {"NoPartialFillExchange"}
+    slices = res.evaluate_hftbacktest_multi_order_markout(
+        slices=[("X", q, t)], side="BUY", include_latency_sensitivity=False
+    )
+    assert slices["exchange_model"] == "NoPartialFillExchange"
+    assert slices["prob_queue_sensitivity"]["exchange_model"] == "NoPartialFillExchange"
+
+    # Explicit large-order override: a 100,000-lot BUY against 1,000-lot prints partially fills
+    # under PartialFillExchange and records it; the default never partially fills.
+    big_kw: dict[str, Any] = {
+        "symbol": "X",
+        "side": "BUY",
+        "qty": 100_000.0,
+        "entry_ts_ns": base + 100_000_000,
+        "horizon_ns": 1_000_000_000,
+    }
+    part = res.evaluate_hftbacktest_queue_markout(q, t, partial_fill=True, **big_kw)
+    assert part["exchange_model"] == "PartialFillExchange"
+    assert part["partially_filled"] is True
+    assert 0.0 < part["fill_ratio"] < 1.0
+    no_part = res.evaluate_hftbacktest_queue_markout(q, t, **big_kw)
+    assert no_part["exchange_model"] == "NoPartialFillExchange"
+    assert no_part["partially_filled"] is False
+    multi_part = res.evaluate_hftbacktest_multi_order_markout(
+        quotes_df=q,
+        trades_df=t,
+        symbol="X",
+        side="BUY",
+        qty=100_000.0,
+        horizon_ns=1_000_000_000,
+        partial_fill=True,
+        include_prob_queue_sensitivity=False,
+        include_latency_sensitivity=False,
+    )
+    assert multi_part["exchange_model"] == "PartialFillExchange"
+    assert multi_part["partial_fills"] >= 1

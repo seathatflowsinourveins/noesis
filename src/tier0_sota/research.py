@@ -526,7 +526,7 @@ def evaluate_hftbacktest_queue_markout(
     taker_fee_rate: float = 0.0004,
     queue_model: Literal["risk_adverse", "power_prob", "log_prob"] = "risk_adverse",
     prob_queue_power: float = 2.0,
-    partial_fill: bool = True,
+    partial_fill: bool = False,
     order_entry_latency_ns: int = 100_000,
     order_resp_latency_ns: int = 100_000,
     use_intp_order_latency: bool = True,
@@ -760,14 +760,18 @@ def evaluate_hftbacktest_multi_order_markout(
     taker_fee_rate: float = 0.0004,
     include_prob_queue_sensitivity: bool = True,
     prob_queue_power: float = 2.0,
-    partial_fill: bool = True,
+    partial_fill: bool = False,
     order_entry_latency_ns: int = 100_000,
     order_resp_latency_ns: int = 100_000,
     use_intp_order_latency: bool = True,
     include_latency_sensitivity: bool = True,
     latency_sweep_ns: Sequence[int] = (100_000, 1_000_000, 10_000_000),
 ) -> dict[str, Any]:
-    """Replay multiple signal-conditioned passive GTX orders with partial fills & latency sweep."""
+    """Replay multiple signal-conditioned passive GTX orders with a latency sweep.
+
+    Defaults to `NoPartialFillExchange` (`partial_fill=False`, ADR-0016); pass
+    `partial_fill=True` to select `PartialFillExchange` explicitly.
+    """
     if side not in ("BUY", "SELL"):
         raise ValueError(f"Unsupported side {side!r}; expected 'BUY' or 'SELL'")
 
@@ -2529,7 +2533,7 @@ def evaluate_early_second_six_gate_falsification(
     """Run independent 6-gate falsification across LONG, SHORT & COMBINED legs (1x/2x + L1).
 
     Enforces:
-    - Gate 1: Rust `hftbacktest` (`RiskAdverseQueueModel`, `PartialFillExchange`,
+    - Gate 1: Rust `hftbacktest` (`RiskAdverseQueueModel`, default `NoPartialFillExchange`,
       `IntpOrderLatency`, `passive_fills >= min_l1_fills` defaulting to `16`, fail-closed on
       missing/partial/unobservable L1 evidence). Directional receipts are strictly bound to their
       own side (`BUY` -> `LONG`, `SELL` -> `SHORT`), and `COMBINED` requires BOTH constituent legs

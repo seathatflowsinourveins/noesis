@@ -219,7 +219,8 @@ def test_hftbacktest_signal_conditioned_4tuples_partial_fill_and_latency_sweep()
     )
     assert rep_3["orders_evaluated"] == 1
     assert rep_3["signal_conditioned_orders"] == 0
-    assert rep_3["exchange_model"] == "PartialFillExchange"
+    # ADR-0016: default exchange model is NoPartialFillExchange (partial_fill=False).
+    assert rep_3["exchange_model"] == "NoPartialFillExchange"
 
 
 # ---------------------------------------------------------------------------
