@@ -3956,6 +3956,59 @@ def _assert_slot_explicit_finality_ref(label: str, slot: Mapping[str, Any]) -> N
         )
 
 
+def _assert_held_slot_finality_ref(label: str, slot: Mapping[str, Any], interval: str) -> None:
+    """Reject a receiver-held slot whose nested receipt reference contradicts its outer one.
+
+    ``ranking_contract`` projects a held slot with its outer ``source_ref`` taking precedence,
+    which would hide a nested producer receipt naming another minute or another primary feed.
+    The nested reference must be a non-blank string and either equal the outer reference, or,
+    when the outer reference is timeframe-scoped (``<feed:...:symbol>:<interval>``), name the
+    same feed-and-symbol prefix followed by this slot's own closed-bar instant.
+    """
+    fin = slot.get("producer_finality")
+    if not isinstance(fin, Mapping) or "source_ref" not in fin:
+        return
+    nested = fin["source_ref"]
+    if not isinstance(nested, str) or not nested.strip():
+        raise ValueError(
+            f"{label} producer_finality.source_ref must be a non-blank string, got {nested!r}"
+        )
+    outer = slot.get("source_ref")
+    if outer is None or outer == nested:
+        return
+    if isinstance(outer, str) and outer.endswith(f":{interval}"):
+        prefix = outer[: -len(interval) - 1]
+        if prefix and nested.startswith(f"{prefix}:"):
+            nested_at = _rc._parse_utc_instant(nested[len(prefix) + 1 :])
+            close_key = (
+                "prior_close_utc" if interval == _rc.DAILY_TIMEFRAME_SLOT else "bar_close_utc"
+            )
+            slot_close = _rc._parse_utc_instant(slot.get(close_key, fin.get(close_key)))
+            if nested_at is not None and slot_close is not None and nested_at == slot_close:
+                return
+    raise ValueError(
+        f"{label} producer_finality.source_ref {nested!r} contradicts its outer source_ref "
+        f"{outer!r} (different primary feed or bar)"
+    )
+
+
+def _held_ranked_rows_ref_error(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> str | None:
+    """The first contradictory target reference among receiver-held ranked rows, if any."""
+    for label, row in rows:
+        slots = row.get("mtf_bar_slots")
+        if not isinstance(slots, Mapping):
+            continue
+        for tf, slot in slots.items():
+            if not isinstance(slot, Mapping):
+                continue
+            interval = slot.get("interval") if isinstance(slot.get("interval"), str) else str(tf)
+            try:
+                _assert_held_slot_finality_ref(f"{label}.mtf_bar_slots[{tf!r}]", slot, interval)
+            except ValueError:
+                return f"GOVERNING_HELD_TARGET_REF_CONTRADICTION:{label}:{tf}"
+    return None
+
+
 def _evaluate_decision11_bar_finality(
     envelope: Decision11IntakeEnvelope,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -4353,7 +4406,7 @@ def _verify_entry_retained_producer_binding(
 
 
 DECISION11_GATE_CLOCK_BINDING_KEY = "decision11_producer_clock_binding"
-DECISION11_GATE_CLOCK_BINDING_SCHEMA = "tier0.tv-decision11-gate-clock-binding.v1"
+DECISION11_GATE_CLOCK_BINDING_SCHEMA = "tier0.tv-decision11-gate-clock-binding.v2"
 _DECISION11_PRODUCED_FRESHNESS_FIELDS: tuple[str, ...] = (
     "produced_timebase_id",
     "produced_wall_utc",
@@ -4362,17 +4415,67 @@ _DECISION11_PRODUCED_FRESHNESS_FIELDS: tuple[str, ...] = (
 
 
 def _gate_producer_clock_binding(
-    gate: Mapping[str, Any], producer_clock: Mapping[str, Any] | None
+    gate: Mapping[str, Any],
+    producer_clock: Mapping[str, Any] | None,
+    ranked_candidates_by_symbol: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """An immutable canonical binding of a gate to the exact producer observation it used."""
+    """An immutable canonical binding of a gate to the exact evidence it was evaluated on.
+
+    It snapshots the producer observation, the governing scan identity and every canonical
+    ranked candidate row (raw slot records, side and ranked trigger objects included) of the
+    held scan, with canonical digests over each and over the gate's own results.
+    """
     snapshot = copy.deepcopy(dict(producer_clock)) if isinstance(producer_clock, Mapping) else None
+    ranked = {
+        str(sym): [copy.deepcopy(dict(row)) for row in rows]
+        for sym, rows in (ranked_candidates_by_symbol or {}).items()
+    }
+    scan_pair = gate.get("scan_pair_result")
+    pair_gen = scan_pair.get("generated_at_utc") if isinstance(scan_pair, Mapping) else None
+    pair_digest = scan_pair.get("scan_code_digest") if isinstance(scan_pair, Mapping) else None
+    scan_id = (
+        _rc.build_scan_id(pair_gen, pair_digest)
+        if isinstance(pair_gen, str) and isinstance(pair_digest, str)
+        else None
+    )
     return {
         "schema_version": DECISION11_GATE_CLOCK_BINDING_SCHEMA,
+        "governing_scan_id": scan_id,
         "retained_producer_clock": snapshot,
         "retained_producer_clock_sha256": _canonical_json_sha256(snapshot),
+        "ranked_candidates_by_symbol": ranked,
+        "ranked_candidates_sha256": _canonical_json_sha256(ranked),
         "freshness_result_sha256": _canonical_json_sha256(gate.get("freshness_result")),
-        "scan_pair_sha256": _canonical_json_sha256(gate.get("scan_pair_result")),
+        "scan_pair_sha256": _canonical_json_sha256(scan_pair),
     }
+
+
+def _verify_gate_binding_integrity(
+    gate: Mapping[str, Any] | None,
+) -> tuple[Mapping[str, Any] | None, str | None]:
+    """The gate's binding when present, schema-current and consistent with its own digests."""
+    if not isinstance(gate, Mapping):
+        return None, "RECEIPT_FRESHNESS_CACHED_GATE_UNBOUND"
+    binding = gate.get(DECISION11_GATE_CLOCK_BINDING_KEY)
+    if not isinstance(binding, Mapping) or (
+        binding.get("schema_version") != DECISION11_GATE_CLOCK_BINDING_SCHEMA
+    ):
+        return None, "RECEIPT_FRESHNESS_CACHED_GATE_UNBOUND"
+    bound = binding.get("retained_producer_clock")
+    ranked = binding.get("ranked_candidates_by_symbol")
+    gate_fresh = gate.get("freshness_result")
+    if (
+        not isinstance(bound, Mapping)
+        or not isinstance(ranked, Mapping)
+        or not isinstance(gate_fresh, Mapping)
+        or not isinstance(binding.get("governing_scan_id"), str)
+        or binding.get("retained_producer_clock_sha256") != _canonical_json_sha256(bound)
+        or binding.get("ranked_candidates_sha256") != _canonical_json_sha256(ranked)
+        or binding.get("freshness_result_sha256") != _canonical_json_sha256(gate_fresh)
+        or binding.get("scan_pair_sha256") != _canonical_json_sha256(gate.get("scan_pair_result"))
+    ):
+        return None, "RECEIPT_FRESHNESS_CACHED_GATE_BINDING_INVALID"
+    return binding, None
 
 
 def evaluate_decision11_governing_gate(
@@ -4395,10 +4498,12 @@ def evaluate_decision11_governing_gate(
 
     The result is ``ranking_contract.evaluate_shared_ranking_gate`` plus
     ``decision11_producer_clock_binding``: a snapshot of the exact ``scan_clock_evidence`` the
-    gate's freshness was evaluated on, its canonical SHA-256, and digests of the gate's
+    gate's freshness was evaluated on, the governing scan ID, a snapshot of every canonical
+    ranked candidate row of the held scan, and canonical digests over each and over the gate's
     freshness and scan-pair results. ``ingest_decision11_intake_event`` accepts a cached gate
-    only with this binding, and only when the retained producer observation it is given is
-    that same observation in every field.
+    only with this binding, only when the retained producer observation it is given is that
+    same observation in every field, and only on the ranked evidence of this same scan: a
+    separately supplied ``candidate`` must equal one of the bound ranked rows.
     """
     gate = _rc.evaluate_shared_ranking_gate(
         ranking_doc=ranking_doc,
@@ -4419,7 +4524,15 @@ def evaluate_decision11_governing_gate(
     producer_clock = (
         ranking_doc.get("scan_clock_evidence") if isinstance(ranking_doc, Mapping) else None
     )
-    gate[DECISION11_GATE_CLOCK_BINDING_KEY] = _gate_producer_clock_binding(gate, producer_clock)
+    gate[DECISION11_GATE_CLOCK_BINDING_KEY] = _gate_producer_clock_binding(
+        gate,
+        producer_clock,
+        _ranked_rows_by_symbol(
+            ranking_doc=ranking_doc,
+            movers_doc=movers_doc,
+            standalone_ranking_doc=standalone_ranking_doc,
+        ),
+    )
     return gate
 
 
@@ -4442,20 +4555,11 @@ def _verify_gate_producer_clock_binding(
         ) != _rc._nonblank_text(retained_clock.get("timebase_id")):
             return "RECEIPT_FRESHNESS_CACHED_GATE_CLOCK_MISMATCH"
         return None
-    if not isinstance(binding, Mapping) or (
-        binding.get("schema_version") != DECISION11_GATE_CLOCK_BINDING_SCHEMA
-    ):
-        return "RECEIPT_FRESHNESS_CACHED_GATE_UNBOUND"
-    bound = binding.get("retained_producer_clock")
-    if (
-        not isinstance(bound, Mapping)
-        or not isinstance(gate_fresh, Mapping)
-        or binding.get("retained_producer_clock_sha256") != _canonical_json_sha256(bound)
-        or binding.get("freshness_result_sha256") != _canonical_json_sha256(gate_fresh)
-        or binding.get("scan_pair_sha256") != _canonical_json_sha256(gate.get("scan_pair_result"))
-    ):
-        return "RECEIPT_FRESHNESS_CACHED_GATE_BINDING_INVALID"
-    if not _rc._json_strict_equal(bound, retained_clock) or binding.get(
+    verified, integrity_err = _verify_gate_binding_integrity(gate)
+    if integrity_err is not None or verified is None or not isinstance(gate_fresh, Mapping):
+        return integrity_err or "RECEIPT_FRESHNESS_CACHED_GATE_BINDING_INVALID"
+    bound = verified["retained_producer_clock"]
+    if not _rc._json_strict_equal(bound, retained_clock) or verified.get(
         "retained_producer_clock_sha256"
     ) != _canonical_json_sha256(retained_clock):
         return "RECEIPT_FRESHNESS_CACHED_GATE_CLOCK_MISMATCH"
@@ -5011,30 +5115,60 @@ def _evaluate_trigger_predicate_on_source(
     return False
 
 
-def _symbol_rows(symbol: str, container: Any, keys: Sequence[str]) -> list[Mapping[str, Any]]:
-    """Rows for ``symbol`` under ``keys`` of ``container``: a list, or a mapping of lists."""
+def _container_rows(container: Any, keys: Sequence[str]) -> list[Mapping[str, Any]]:
+    """Rows under ``keys`` of ``container``: each a list, or a mapping of lists."""
     found: list[Mapping[str, Any]] = []
     if not isinstance(container, Mapping):
         return found
     for key in keys:
         val = container.get(key)
-        groups = (
-            [val]
-            if isinstance(val, list)
-            else list(val.values())
-            if isinstance(val, Mapping)
-            else []
-        )
+        if isinstance(val, list):
+            groups: list[Any] = [val]
+        elif isinstance(val, Mapping):
+            groups = list(val.values())
+        else:
+            groups = []
         for group in groups:
-            if not isinstance(group, list):
-                continue
-            found.extend(
-                row
-                for row in group
-                if isinstance(row, Mapping)
-                and _rc.resolve_canonical_symbol_identity(row).canonical_symbol == symbol
-            )
+            if isinstance(group, list):
+                found.extend(row for row in group if isinstance(row, Mapping))
     return found
+
+
+def _symbol_rows(symbol: str, container: Any, keys: Sequence[str]) -> list[Mapping[str, Any]]:
+    """Rows for ``symbol`` under ``keys`` of ``container``: a list, or a mapping of lists."""
+    return [
+        row
+        for row in _container_rows(container, keys)
+        if _rc.resolve_canonical_symbol_identity(row).canonical_symbol == symbol
+    ]
+
+
+def _ranking_doc_rows(doc: Any) -> list[Mapping[str, Any]]:
+    """Every ranked row of one ranking document: its row collections and its tracks."""
+    if not isinstance(doc, Mapping):
+        return []
+    rows = _container_rows(doc, _rc.GRAND_RANKING_ROW_COLLECTION_KEYS)
+    tracks = doc.get("tracks")
+    if isinstance(tracks, Mapping):
+        rows.extend(_container_rows(tracks, tuple(str(k) for k in tracks)))
+    return rows
+
+
+def _ranked_rows_by_symbol(
+    *,
+    ranking_doc: Mapping[str, Any] | None,
+    movers_doc: Mapping[str, Any] | None,
+    standalone_ranking_doc: Mapping[str, Any] | None,
+) -> dict[str, list[Mapping[str, Any]]]:
+    """Every canonical ranked candidate row of the held scan, keyed by canonical symbol."""
+    embedded = movers_doc.get("grand_market_ranking") if isinstance(movers_doc, Mapping) else None
+    by_symbol: dict[str, list[Mapping[str, Any]]] = {}
+    for doc in (ranking_doc, embedded, standalone_ranking_doc):
+        for row in _ranking_doc_rows(doc):
+            sym = _rc.resolve_canonical_symbol_identity(row).canonical_symbol
+            if sym is not None:
+                by_symbol.setdefault(sym, []).append(row)
+    return by_symbol
 
 
 def _ranked_symbol_rows(
@@ -5118,25 +5252,43 @@ def _row_scan_stamp_contradicts(envelope: Decision11IntakeEnvelope, row: Mapping
     ) != _rc._parse_utc_instant(envelope.generated_at_utc)
 
 
+def _row_nested_scan_ids(row: Mapping[str, Any]) -> set[Any]:
+    """The producer receipt scan IDs a ranked row's raw slot records name."""
+    slots = row.get("mtf_bar_slots")
+    found: set[Any] = set()
+    if isinstance(slots, Mapping):
+        for slot in slots.values():
+            fin = slot.get("producer_finality") if isinstance(slot, Mapping) else None
+            if isinstance(fin, Mapping) and "scan_id" in fin:
+                found.add(
+                    fin["scan_id"] if isinstance(fin["scan_id"], str) else repr(fin["scan_id"])
+                )
+    return found
+
+
 def _resolve_retained_entry_candidates(
     envelope: Decision11IntakeEnvelope,
     *,
-    ranking_doc: Mapping[str, Any] | None,
+    held_ranked_rows: Sequence[tuple[str, Mapping[str, Any]]],
     movers_doc: Mapping[str, Any] | None,
     candidate: Mapping[str, Any] | None,
-    standalone_ranking_doc: Mapping[str, Any] | None = None,
+    require_candidate: bool = False,
 ) -> tuple[list[tuple[str, Mapping[str, Any]]], str | None]:
-    """The canonical ranked candidate rows for the symbol the receiver retained, side-checked.
+    """The canonical ranked candidate rows of the current held scan, side- and scan-checked.
 
-    Canonical copies are the receiver-held ``candidate`` and the symbol's ranked rows in the
-    held ranking, the movers manifest's embedded ranking and a standalone ranking, exactly
-    where ``publisher.ranked_preview`` takes its candidate. At least one must exist, each must
-    carry the event's scan stamp when stamped, and each must name the event's literal BUY or
-    SELL side. Raw scanner movers are not ranked candidates and need not carry ranked-only
-    fields, but an explicit contradiction on one (another scan, or the opposite side) still
-    fails closed.
+    ``held_ranked_rows`` are the symbol's canonical ranked rows of the current governing scan:
+    read from the held ranking documents, or, for a cached gate, from the ranked evidence the
+    gate's binding snapshotted from that scan. At least one must exist. A receiver-supplied
+    ``candidate`` (required on the cached path) must equal one of them exactly, so a ranked
+    row retained from another scan generation can never stand in for the current one. Every
+    copy must carry the event's scan stamp and only the event's ``scan_id`` in its nested
+    producer receipts, and name the event's literal BUY or SELL side. Raw scanner movers need
+    no ranked-only fields, but an explicit contradiction on one still fails closed.
     """
     alert_type = envelope.alert_type
+    held = list(held_ranked_rows)
+    if not held:
+        return [], f"ENTRY_RETAINED_CANDIDATE_MISSING:{alert_type}"
     retained: list[tuple[str, Mapping[str, Any]]] = []
     if candidate is not None:
         if not isinstance(candidate, Mapping):
@@ -5144,20 +5296,17 @@ def _resolve_retained_entry_candidates(
         cand_sym = _rc.resolve_canonical_symbol_identity(candidate).canonical_symbol
         if cand_sym != envelope.symbol:
             return [], f"ENTRY_TRIGGER_CANDIDATE_SYMBOL_MISMATCH:{alert_type}"
+        if not any(_rc._json_strict_equal(candidate, row) for _, row in held):
+            return [], f"ENTRY_RETAINED_CANDIDATE_NOT_CURRENT_SCAN:{alert_type}"
         retained.append(("candidate", candidate))
-    retained.extend(
-        _ranked_symbol_rows(
-            envelope.symbol,
-            ranking_doc=ranking_doc,
-            movers_doc=movers_doc,
-            standalone_ranking_doc=standalone_ranking_doc,
-        )
-    )
-    if not retained:
+    elif require_candidate:
         return [], f"ENTRY_RETAINED_CANDIDATE_MISSING:{alert_type}"
+    retained.extend(held)
 
     for label, row in retained:
-        if _row_scan_stamp_contradicts(envelope, row):
+        if _row_scan_stamp_contradicts(envelope, row) or (
+            _row_nested_scan_ids(row) - {envelope.scan_id}
+        ):
             return [], f"ENTRY_RETAINED_CANDIDATE_SCAN_MISMATCH:{alert_type}:{label}"
         row_side = row.get("side")
         if not isinstance(row_side, str) or row_side not in _DECISION11_SIDE_TO_DIRECTION:
@@ -5187,13 +5336,65 @@ def _resolve_retained_entry_candidates(
     return retained, None
 
 
+def _resolve_held_ranked_evidence(
+    envelope: Decision11IntakeEnvelope,
+    *,
+    gate: Mapping[str, Any],
+    cached_gate_only: bool,
+    ranking_doc: Mapping[str, Any] | None,
+    movers_doc: Mapping[str, Any] | None,
+    standalone_ranking_doc: Mapping[str, Any] | None,
+    candidate: Mapping[str, Any] | None,
+) -> tuple[list[tuple[str, Mapping[str, Any]]], str | None, str | None]:
+    """The current scan's held ranked rows for the symbol, with their target refs validated.
+
+    Held documents give their own ranked rows. A cached gate gives only the ranked rows its
+    binding snapshotted from the scan it evaluated, after the binding's integrity and its
+    governing scan ID are verified. On either path every receiver-held ranked row and any
+    receiver-supplied candidate has each target's outer and nested producer references
+    validated before ``ranking_contract`` projects them to one field.
+    """
+    rows: list[tuple[str, Mapping[str, Any]]]
+    if cached_gate_only:
+        binding, integrity_err = _verify_gate_binding_integrity(gate)
+        if integrity_err is not None or binding is None:
+            return (
+                [],
+                DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED,
+                f"{integrity_err or 'RECEIPT_FRESHNESS_CACHED_GATE_UNBOUND'}:"
+                f"{_rc.UNAVAILABLE_CLOCK_UNVERIFIED}",
+            )
+        if binding.get("governing_scan_id") != envelope.scan_id:
+            return [], DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE, "GOVERNING_SCAN_ID_MISMATCH"
+        bound = binding["ranked_candidates_by_symbol"].get(envelope.symbol)
+        rows = [
+            (f"bound_ranked[{idx}]", row)
+            for idx, row in enumerate(bound if isinstance(bound, list) else [])
+            if isinstance(row, Mapping)
+        ]
+    else:
+        rows = _ranked_symbol_rows(
+            envelope.symbol,
+            ranking_doc=ranking_doc,
+            movers_doc=movers_doc,
+            standalone_ranking_doc=standalone_ranking_doc,
+        )
+    custody = list(rows)
+    if isinstance(candidate, Mapping):
+        custody.append(("candidate", candidate))
+    ref_err = _held_ranked_rows_ref_error(custody)
+    if ref_err is not None:
+        return rows, DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE, ref_err
+    return rows, None, None
+
+
 def _evaluate_non_mega_entry_trigger(
     envelope: Decision11IntakeEnvelope,
     *,
-    ranking_doc: Mapping[str, Any] | None,
+    held_ranked_rows: Sequence[tuple[str, Mapping[str, Any]]],
     movers_doc: Mapping[str, Any] | None,
     candidate: Mapping[str, Any] | None,
-    standalone_ranking_doc: Mapping[str, Any] | None = None,
+    require_candidate: bool = False,
 ) -> tuple[bool, str | None]:
     """Verify non-mega ENTRY trigger predicate matching publisher.py:2255-2264 fail-closed.
 
@@ -5204,10 +5405,10 @@ def _evaluate_non_mega_entry_trigger(
     alert_type = envelope.alert_type
     retained, retained_err = _resolve_retained_entry_candidates(
         envelope,
-        ranking_doc=ranking_doc,
+        held_ranked_rows=held_ranked_rows,
         movers_doc=movers_doc,
         candidate=candidate,
-        standalone_ranking_doc=standalone_ranking_doc,
+        require_candidate=require_candidate,
     )
     if retained_err is not None:
         return False, retained_err
@@ -5742,6 +5943,21 @@ def ingest_decision11_intake_event(
                             ):
                                 receipt_freshness = dict(resolved_gate["freshness_result"])
                         elif (
+                            held_evidence := _resolve_held_ranked_evidence(
+                                envelope,
+                                gate=resolved_gate,
+                                cached_gate_only=cached_gate_only,
+                                ranking_doc=ranking_doc,
+                                movers_doc=movers_doc,
+                                standalone_ranking_doc=standalone_ranking_doc,
+                                candidate=candidate,
+                            )
+                        )[1] is not None:
+                            outcome = (
+                                held_evidence[1] or DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE
+                            )
+                            reason = held_evidence[2]
+                        elif (
                             binding_err := _verify_entry_retained_producer_binding(
                                 envelope,
                                 gate=resolved_gate,
@@ -5755,6 +5971,7 @@ def ingest_decision11_intake_event(
                             outcome = DECISION11_OUTCOME_UNENTITLED_ENTRY
                             reason = binding_err
                         else:
+                            held_ranked_rows = held_evidence[0]
                             receipt_freshness, fresh_err = _resolve_and_verify_receipt_freshness(
                                 envelope,
                                 bar_eval=bar_eval,
@@ -5844,10 +6061,10 @@ def ingest_decision11_intake_event(
                                 elif (
                                     mega_err := _resolve_retained_entry_candidates(
                                         envelope,
-                                        ranking_doc=ranking_doc,
+                                        held_ranked_rows=held_ranked_rows,
                                         movers_doc=movers_doc,
                                         candidate=candidate,
-                                        standalone_ranking_doc=standalone_ranking_doc,
+                                        require_candidate=cached_gate_only,
                                     )[1]
                                 ) is not None:
                                     # publisher.py:2263 binds the unanimity direction to the
@@ -5862,10 +6079,10 @@ def ingest_decision11_intake_event(
                                 # predicate matching publisher.py:2255-2261 (NOT 5-of-5 unanimity).
                                 trigger_ok, trigger_err = _evaluate_non_mega_entry_trigger(
                                     envelope,
-                                    ranking_doc=ranking_doc,
+                                    held_ranked_rows=held_ranked_rows,
                                     movers_doc=movers_doc,
                                     candidate=candidate,
-                                    standalone_ranking_doc=standalone_ranking_doc,
+                                    require_candidate=cached_gate_only,
                                 )
                                 if not trigger_ok:
                                     outcome = DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED

@@ -2910,7 +2910,9 @@ def test_r4_p1_1_held_movers_manifest_alone_is_re_evaluated_not_trusted(tmp_path
 _R4_TFS = ("1m", "5m", "15m", "1h", "1D")
 
 
-def _scanner_raw_mover(side: str, votes: tuple[int, int, int, int, int]) -> dict[str, Any]:
+def _scanner_raw_mover(
+    side: str, votes: tuple[int, int, int, int, int], *, scan_id: str = SCAN_ID
+) -> dict[str, Any]:
     """A flat scanner mover row: raw metrics, no ranked-only nested trigger objects."""
     sign = 1 if side == "BUY" else -1
     return {
@@ -2940,13 +2942,26 @@ def _scanner_raw_mover(side: str, votes: tuple[int, int, int, int, int]) -> dict
             "per_interval_votes": dict(zip(_R4_TFS, votes, strict=True)),
         },
         "early_detection": {"bar_close_utc": BAR_CLOSE_1M_UTC},
-        "mtf_bar_slots": _build_5slot_mtf(votes),
+        "mtf_bar_slots": _build_5slot_mtf(votes, scan_id=scan_id),
         rc.SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST,
     }
 
 
-def _real_scanner_bundle(alert_type: str, side: str, tmp_path: Path) -> dict[str, Any]:
-    """Run the real ``scanner.build_grand_market_ranking`` over flat movers, unmodified."""
+def _real_scanner_bundle(
+    alert_type: str,
+    side: str,
+    tmp_path: Path,
+    *,
+    generated_at_utc: str = GENERATED_AT_UTC,
+    quiet_volume: bool = False,
+    held_1m_refs: tuple[str, str] | None = None,
+) -> dict[str, Any]:
+    """Run the real ``scanner.build_grand_market_ranking`` over flat movers, unmodified.
+
+    ``generated_at_utc`` selects the scan generation (its scan ID reaches the producer
+    receipts), ``quiet_volume`` withholds the volume breakpoint, and ``held_1m_refs`` sets the
+    receiver-held 1m slot's (outer, nested producer_finality) references before ranking.
+    """
     from tier0_sota.live import scanner
 
     sign = 1 if side == "BUY" else -1
@@ -2957,11 +2972,15 @@ def _real_scanner_bundle(alert_type: str, side: str, tmp_path: Path) -> dict[str
         _DECISIVE: "AT_DECISIVE_REVERSAL",
         _APPROACHING: "APPROACHING_REVERSAL_POINT",
     }.get(alert_type, "NONE")
-    raw = _scanner_raw_mover(side, votes)
-    if alert_type in (_DECISIVE, _APPROACHING):
+    scan_id = rc.build_scan_id(generated_at_utc, SCAN_DIGEST)
+    raw = _scanner_raw_mover(side, votes, scan_id=scan_id)
+    if held_1m_refs is not None:
+        raw["mtf_bar_slots"]["1m"]["source_ref"] = held_1m_refs[0]
+        raw["mtf_bar_slots"]["1m"]["producer_finality"]["source_ref"] = held_1m_refs[1]
+    if quiet_volume or alert_type in (_DECISIVE, _APPROACHING):
         for key in ("tod_rvol", "bar_vol_ratio", "vol_zscore", "vol_buildup_ratio"):
             raw[key] = 1.0  # no volume breakpoint: reversals stand on their own predicate
-    scan_clock, recv_clock = _make_same_boot_clocks()
+    scan_clock, recv_clock = _make_same_boot_clocks(generated_at_utc=generated_at_utc)
     ranking = scanner.build_grand_market_ranking(
         [copy.deepcopy(raw)],
         market_indicator_mtf_sync={
@@ -2970,7 +2989,7 @@ def _real_scanner_bundle(alert_type: str, side: str, tmp_path: Path) -> dict[str
         macro_regime=0,
         active_session="RTH",
         universe_scanned=12_000,
-        generated_at_utc=GENERATED_AT_UTC,
+        generated_at_utc=generated_at_utc,
         calibration_study_path=tmp_path / "no_calibration_study.json",
         manifest_dir=None,
         top_n=15,
@@ -2980,7 +2999,7 @@ def _real_scanner_bundle(alert_type: str, side: str, tmp_path: Path) -> dict[str
     )
     movers: dict[str, Any] = {
         "schema_version": rc.WHOLE_MARKET_MOVERS_SCHEMA,
-        "generated_at_utc": GENERATED_AT_UTC,
+        "generated_at_utc": generated_at_utc,
         rc.SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST,
         "scan_clock_evidence": copy.deepcopy(scan_clock),
         "market_data_feed": "sip",
@@ -2997,6 +3016,7 @@ def _real_scanner_bundle(alert_type: str, side: str, tmp_path: Path) -> dict[str
         short_qualified=1 if side == "SELL" else 0,
     )
     return {
+        "generated_at_utc": generated_at_utc,
         "raw": raw,
         "ranking": ranking,
         "movers": movers,
@@ -3053,6 +3073,43 @@ def _real_scanner_ingest(
             ranking_doc=rb["ranking"], movers_doc=rb["movers"], expected_code_digest=SCAN_DIGEST
         )
     return bridge.ingest_decision11_intake_event(envelope, **kwargs)
+
+
+def _real_scanner_preview(rb: dict[str, Any], alert_type: str) -> dict[str, Any] | None:
+    """The real publisher's preview for the bundle's ranked candidate (None when withheld)."""
+    ranked = rb["ranking"]["top_candidates"][0]
+    row = next(r for r in _real_scanner_gate(rb)["rows"] if r["symbol"] == "NVDA")
+    return tv_pub.ranked_preview(
+        ranked,
+        tv_pub._meta_row(row, ranked, None),
+        alert_type=alert_type,
+        disposition="ENTRY",
+        session="RTH",
+        venue="ALPACA",
+        profile="ALPACA_PAPER_1000",
+        macro=0,
+        compute_event_id=rc.compute_tv_alert_event_id,
+    )
+
+
+def _adapt_preview(
+    preview: dict[str, Any],
+    rb: dict[str, Any],
+    *,
+    incoming_slots: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Adapt a preview with ``rb``'s scan metadata, bars and producer clock (operator path)."""
+    mtf = copy.deepcopy(incoming_slots or rb["raw"]["mtf_bar_slots"])
+    return bridge.build_decision11_intake_envelope_from_publisher_preview(
+        preview,
+        acquisition_evidence=rb["acq"],
+        generated_at_utc=rb["generated_at_utc"],
+        scan_code_digest=SCAN_DIGEST,
+        bar_slot=copy.deepcopy(mtf["1m"]),
+        mtf_bar_slots=mtf,
+        scan_clock_evidence=rb["scan_clock"],
+        lane_profile="ALPACA_PA1",
+    )
 
 
 def _real_scanner_preview_envelope(
@@ -3222,3 +3279,210 @@ def test_r4_p1_3_contradiction_inside_an_inventory_slot_refuses(tmp_path: Path) 
     _assert_zero_admission_reason(
         res, tmp_path, bridge.DECISION11_OUTCOME_INVALID_ENVELOPE, "mtf_bar_slots['15m']"
     )
+
+
+# --------------------------------------------------------------------------------------
+# Round 5: Sentinel 498 Round-4 two remaining P1s (run on the corrected revision only).
+# --------------------------------------------------------------------------------------
+
+_R5_EARLIER_GEN = "2026-12-03T15:00:01+00:00"
+_R5_CURRENT_GEN = "2026-12-03T15:00:03+00:00"
+
+
+def _r5_ingest(
+    rb: dict[str, Any],
+    envelope: dict[str, Any],
+    root: Path,
+    *,
+    cached: bool,
+    candidate: dict[str, Any] | None = None,
+    pass_candidate: bool = True,
+) -> dict[str, Any]:
+    """Public intake with ``rb`` as the receiver's current held scan (docs or bound cache)."""
+    cal_pin, cal_bytes, cal_sha = rb["cal"]
+    kwargs: dict[str, Any] = {
+        "data_root": root,
+        "receiver_clock_evidence": rb["recv_clock"],
+        "calibration_pin": cal_pin,
+        "calibration_raw_bytes": cal_bytes,
+        "calibration_expected_sha256": cal_sha,
+    }
+    if cached:
+        kwargs.update(
+            shared_ranking_gate=_real_scanner_gate(rb),
+            scan_clock_evidence=rb["scan_clock"],
+            retained_acquisition_evidence={
+                "market_data_feed": "sip",
+                "feed_sources": ["alpaca_sip", "finra_trf_exchange_d"],
+                "entitlement_ref": ENTITLEMENT_REF,
+            },
+        )
+    else:
+        kwargs.update(
+            ranking_doc=rb["ranking"], movers_doc=rb["movers"], expected_code_digest=SCAN_DIGEST
+        )
+    if pass_candidate and (cached or candidate is not None):
+        kwargs["candidate"] = (
+            candidate if candidate is not None else rb["ranking"]["top_candidates"][0]
+        )
+    return bridge.ingest_decision11_intake_event(envelope, **kwargs)
+
+
+def _assert_durable(res: dict[str, Any], root: Path, attempts: int, receipts: int) -> None:
+    state = bridge.load_decision11_intake_state(data_root=root)  # fresh read-only connections
+    assert len(state["tv_intake_attempts"]) == attempts
+    assert len(state["tv_intake_receipts"]) == receipts
+    presets = sum(1 for a in state["tv_intake_attempts"] if a["actionable_preset_emitted"])
+    assert presets == receipts == len(res["actionable_presets"])
+
+
+def test_r5_p1_1_cached_gate_binds_current_scan_ranked_trigger(tmp_path: Path) -> None:
+    """Earlier true trigger, current cleared trigger: only the current scan's evidence counts."""
+    earlier = _real_scanner_bundle(_VOL, "BUY", tmp_path / "g1", generated_at_utc=_R5_EARLIER_GEN)
+    current = _real_scanner_bundle(
+        _VOL, "BUY", tmp_path / "g2", generated_at_utc=_R5_CURRENT_GEN, quiet_volume=True
+    )
+    current_true = _real_scanner_bundle(
+        _VOL, "BUY", tmp_path / "g2t", generated_at_utc=_R5_CURRENT_GEN
+    )
+    earlier_row = earlier["ranking"]["top_candidates"][0]
+    current_row = current["ranking"]["top_candidates"][0]
+    assert earlier_row["volume_breakpoint"]["extreme_early_vol_breakpoint"] is True
+    assert current_row["volume_breakpoint"]["extreme_early_vol_breakpoint"] is False
+    assert "generated_at_utc" not in earlier_row  # real ranked rows carry no top-level stamp
+    assert _real_scanner_preview(current, _VOL) is None  # the publisher withholds it
+    earlier_preview = _real_scanner_preview(earlier, _VOL)
+    assert earlier_preview is not None
+    binding = _real_scanner_gate(current)[bridge.DECISION11_GATE_CLOCK_BINDING_KEY]
+    assert binding["governing_scan_id"] == rc.build_scan_id(_R5_CURRENT_GEN, SCAN_DIGEST)
+    assert binding["ranked_candidates_by_symbol"]["NVDA"][0] == current_row
+
+    # Positive: current scan with a true trigger and its matching bound cache / candidate.
+    pos_env = _adapt_preview(_real_scanner_preview(current_true, _VOL) or {}, current_true)
+    for cached in (False, True):
+        root = tmp_path / f"positive_{cached}"
+        res = _r5_ingest(current_true, pos_env, root, cached=cached)
+        assert res["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED, res["reason"]
+        _assert_durable(res, root, 1, 1)
+
+    # Earlier genuine preview adapted with the current scan's metadata, bars and clock.
+    adapted = _adapt_preview(earlier_preview, current)
+    refusals: dict[str, dict[str, Any]] = {
+        "current_false_docs": dict(cached=False),
+        "current_false_cache_current_candidate": dict(cached=True),
+        "stale_ranked_row_current_cache": dict(cached=True, candidate=earlier_row),
+        "prior_preview_current_cache": dict(cached=True, candidate=earlier_row),
+        "prior_plus_current_docs": dict(cached=False, candidate=earlier_row),
+    }
+    for name, kw in refusals.items():
+        root = tmp_path / name
+        res = _r5_ingest(current, adapted, root, **kw)
+        assert res["outcome"] == bridge.DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED, (
+            name,
+            res["reason"],
+        )
+        assert res["receipt"] is None and res["actionable_presets"] == [], name
+        _assert_durable(res, root, 1, 0)
+    stale = _r5_ingest(
+        current, adapted, tmp_path / "stale_reason", cached=True, candidate=earlier_row
+    )
+    assert (stale["reason"] or "").startswith("ENTRY_RETAINED_CANDIDATE_NOT_CURRENT_SCAN")
+
+    # Earlier preview carrying its original scan evidence against the current cache.
+    original_env = _adapt_preview(earlier_preview, earlier)
+    root = tmp_path / "prior_original_scan_current_cache"
+    res = _r5_ingest(current, original_env, root, cached=True, candidate=earlier_row)
+    assert res["reason"] == "GOVERNING_SCAN_ID_MISMATCH"
+    _assert_durable(res, root, 1, 0)
+
+    # Cached path requires the retained candidate and refuses a doctored bound snapshot.
+    root = tmp_path / "cache_without_candidate"
+    res = _r5_ingest(current_true, pos_env, root, cached=True, pass_candidate=False)
+    assert (res["reason"] or "").startswith("ENTRY_RETAINED_CANDIDATE_MISSING")
+    _assert_durable(res, root, 1, 0)
+    doctored = _real_scanner_gate(current)
+    doctored[bridge.DECISION11_GATE_CLOCK_BINDING_KEY]["ranked_candidates_by_symbol"]["NVDA"] = [
+        copy.deepcopy(earlier_row)
+    ]
+    cal_pin, cal_bytes, cal_sha = current["cal"]
+    root = tmp_path / "doctored_snapshot"
+    res = bridge.ingest_decision11_intake_event(
+        adapted,
+        data_root=root,
+        shared_ranking_gate=doctored,
+        scan_clock_evidence=current["scan_clock"],
+        candidate=earlier_row,
+        retained_acquisition_evidence={
+            "market_data_feed": "sip",
+            "feed_sources": ["alpaca_sip", "finra_trf_exchange_d"],
+            "entitlement_ref": ENTITLEMENT_REF,
+        },
+        receiver_clock_evidence=current["recv_clock"],
+        calibration_pin=cal_pin,
+        calibration_raw_bytes=cal_bytes,
+        calibration_expected_sha256=cal_sha,
+    )
+    assert (res["reason"] or "").startswith("RECEIPT_FRESHNESS_CACHED_GATE_BINDING_INVALID")
+    _assert_durable(res, root, 1, 0)
+
+
+_R5_TARGET = "alpaca_sip:fiction498:NVDA:1m"
+_R5_HELD_REF_CASES = {
+    "consistent": ((_R5_TARGET, _R5_TARGET), True),
+    "timeframe_scoped_outer_target_bar_nested": (
+        (_R5_TARGET, "alpaca_sip:fiction498:NVDA:2026-12-03T15:00:00Z"),
+        True,
+    ),
+    "different_retained_minute": (
+        (_R5_TARGET, "alpaca_sip:fiction498:NVDA:2026-12-03T14:59:00Z"),
+        False,
+    ),
+    "different_retained_primary": (
+        (_R5_TARGET, "alpaca_delayed_sip:fiction498:NVDA:2026-12-03T15:00:00Z"),
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("case", sorted(_R5_HELD_REF_CASES))
+def test_r5_p1_2_receiver_held_target_references_validated_before_projection(
+    tmp_path: Path, case: str, cached: bool
+) -> None:
+    """Incoming refs agree; the receiver-held 1m receipt varies. Both paths, durable readback."""
+    held_refs, accepted = _R5_HELD_REF_CASES[case]
+    rb = _real_scanner_bundle(_VOL, "BUY", tmp_path / "scan", held_1m_refs=held_refs)
+    gate_row = next(r for r in _real_scanner_gate(rb)["rows"] if r["symbol"] == "NVDA")
+    target = gate_row["mtf_inventory"]["slots"]["1m"]
+    assert target["bar_state"] == rc.BAR_STATE_CLOSED and target["source_ref"] == _R5_TARGET
+    preview = _real_scanner_preview(rb, _VOL)
+    assert preview is not None  # the publisher projects a closed target in every case
+    incoming = copy.deepcopy(rb["raw"]["mtf_bar_slots"])
+    incoming["1m"]["source_ref"] = _R5_TARGET
+    incoming["1m"]["producer_finality"]["source_ref"] = _R5_TARGET
+    envelope = _adapt_preview(preview, rb, incoming_slots=incoming)
+    root = tmp_path / f"{case}_{cached}"
+    res = _r5_ingest(rb, envelope, root, cached=cached)
+    if accepted:
+        assert res["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED, res["reason"]
+        assert [p["event_id"] for p in res["actionable_presets"]] == [preview["event_id"]]
+        _assert_durable(res, root, 1, 1)
+    else:
+        assert res["outcome"] == bridge.DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE
+        assert (res["reason"] or "").startswith("GOVERNING_HELD_TARGET_REF_CONTRADICTION")
+        _assert_durable(res, root, 1, 0)
+
+
+def test_r5_p1_2_contradictory_receiver_supplied_candidate_slot_refuses(tmp_path: Path) -> None:
+    """A receiver-supplied candidate row's own contradictory target reference also refuses."""
+    rb = _real_scanner_bundle(_VOL, "BUY", tmp_path / "scan")
+    preview = _real_scanner_preview(rb, _VOL)
+    assert preview is not None
+    envelope = _adapt_preview(preview, rb)
+    bad = copy.deepcopy(rb["ranking"]["top_candidates"][0])
+    bad["mtf_bar_slots"]["1m"]["producer_finality"]["source_ref"] = (
+        "alpaca_delayed_sip:fiction498:NVDA:2026-12-03T15:00:00Z"
+    )
+    res = _r5_ingest(rb, envelope, tmp_path / "led", cached=False, candidate=bad)
+    assert (res["reason"] or "").startswith("GOVERNING_HELD_TARGET_REF_CONTRADICTION:candidate")
+    _assert_durable(res, tmp_path / "led", 1, 0)
