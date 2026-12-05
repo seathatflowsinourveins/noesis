@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://noesis.tier0-sota.local/schemas/unified_sota_backtest_manifest.v2.schema.json",
   "title": "Tier-0 Unified SOTA Backtest Manifest v2",
-  "description": "Canonical versioned pre-wall (<= 2026-10-15) unified backtest manifest schema aligned with COMPOUNDING-LAB Item #162 and FABLE 5a30db1f. Reuses all 9 BacktestRunManifestV1 provenance names verbatim and enforces fail-closed PIT, directional L1 lineage (COMBINED Gate 1 derived from the BUY and SELL receipts; counts stored once), fixed-horizon three-call hftbacktest replay audit (initial elapse, order submission, final elapse all 0; requested endpoint reached; valid two-sided book; recorded exchange model) per-order side and decision-time binding retained through the shared verifier verdicts, a mutually exclusive filled/unfilled-submitted/unsubmitted order partition (fill rate and evaluated count derived), and usable replay provenance on passing receipts, 8/3 CPCV (<=56 splits, <=21 OOS paths, completed paths <= floor(3 * splits / 8), 48-sample total_input_trades floor, min_test_fold_obs_fraction in [0.25, 0.375]), non-redundant causality coverage (checked/unchecked/violations) and MinTRL/n_obs ratio, exact canonical cost-schedule digest binding, documented stricter-policy ladders (gate1_min_l1_fills in {16,20,24,32,48,64}; spa_alpha in {0.05,0.025,0.02,0.01,0.005,0.001}), joint SPA panel membership stored once per leg with SPA p-values as upper plus nested [0,1] fractions (0<=lower<=consistent<=upper<=1 by construction), exact unrounded per-K HLZ hurdles bound once in thresholds for K=0..4096 with Gate-6 HAC stored as its non-negative excess over that hurdle (promotion fails closed for K>4096; failure receipts up to K=1000000000 keep a monotone hurdle bracket), finite-number rejection of NaN/Inf, promoted-leg trigger coverage, and mapie SHADOW_ONLY shift gating.",
+  "description": "Canonical versioned pre-wall (<= 2026-10-15) unified backtest manifest schema aligned with COMPOUNDING-LAB Item #162 and FABLE 5a30db1f. Reuses all 9 BacktestRunManifestV1 provenance names verbatim and enforces fail-closed PIT, directional L1 lineage (COMBINED Gate 1 derived from the BUY and SELL receipts; counts stored once), fixed-horizon three-call hftbacktest replay audit (initial elapse, order submission, final elapse all 0; requested endpoint reached; valid two-sided book; recorded exchange model) per-order side and decision-time binding retained through the shared verifier verdicts, one outcome record per evaluated order (status filled/submitted-unfilled/unsubmitted, Gate-1 verdict with closed reason, failure flags) from which the fill count, fill rate, evaluated count and every failure-category count are derived, so no count can exceed the evaluated orders and every ineligible order carries its reason on every audit, and usable replay provenance on passing receipts, 8/3 CPCV (<=56 splits, <=21 OOS paths, completed paths <= floor(3 * splits / 8), 48-sample total_input_trades floor, min_test_fold_obs_fraction in [0.25, 0.375]), non-redundant causality coverage (checked/unchecked/violations) and MinTRL/n_obs ratio, exact canonical cost-schedule digest binding, documented stricter-policy ladders (gate1_min_l1_fills in {16,20,24,32,48,64}; spa_alpha in {0.05,0.025,0.02,0.01,0.005,0.001}), joint SPA panel membership stored once per leg with SPA p-values as upper plus nested [0,1] fractions (0<=lower<=consistent<=upper<=1 by construction), exact unrounded per-K HLZ hurdles bound once in thresholds for K=0..4096 with Gate-6 HAC stored as its non-negative excess over that hurdle (promotion fails closed for K>4096; failure receipts up to K=1000000000 keep a monotone hurdle bracket), finite-number rejection of NaN/Inf, promoted-leg trigger coverage, and mapie SHADOW_ONLY shift gating.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -1213,8 +1213,22 @@
                         "l1": {
                           "type": "object",
                           "properties": {
-                            "passive_fills": {
-                              "minimum": 16
+                            "replay_audit": {
+                              "properties": {
+                                "order_outcomes": {
+                                  "contains": {
+                                    "properties": {
+                                      "status": {
+                                        "const": "filled"
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ]
+                                  },
+                                  "minContains": 16
+                                }
+                              }
                             }
                           }
                         }
@@ -1249,8 +1263,22 @@
                         "l1": {
                           "type": "object",
                           "properties": {
-                            "passive_fills": {
-                              "minimum": 16
+                            "replay_audit": {
+                              "properties": {
+                                "order_outcomes": {
+                                  "contains": {
+                                    "properties": {
+                                      "status": {
+                                        "const": "filled"
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ]
+                                  },
+                                  "minContains": 16
+                                }
+                              }
                             }
                           }
                         }
@@ -1322,8 +1350,22 @@
                         "l1": {
                           "type": "object",
                           "properties": {
-                            "passive_fills": {
-                              "minimum": 20
+                            "replay_audit": {
+                              "properties": {
+                                "order_outcomes": {
+                                  "contains": {
+                                    "properties": {
+                                      "status": {
+                                        "const": "filled"
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ]
+                                  },
+                                  "minContains": 20
+                                }
+                              }
                             }
                           }
                         }
@@ -1358,8 +1400,22 @@
                         "l1": {
                           "type": "object",
                           "properties": {
-                            "passive_fills": {
-                              "minimum": 20
+                            "replay_audit": {
+                              "properties": {
+                                "order_outcomes": {
+                                  "contains": {
+                                    "properties": {
+                                      "status": {
+                                        "const": "filled"
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ]
+                                  },
+                                  "minContains": 20
+                                }
+                              }
                             }
                           }
                         }
@@ -1431,8 +1487,22 @@
                         "l1": {
                           "type": "object",
                           "properties": {
-                            "passive_fills": {
-                              "minimum": 24
+                            "replay_audit": {
+                              "properties": {
+                                "order_outcomes": {
+                                  "contains": {
+                                    "properties": {
+                                      "status": {
+                                        "const": "filled"
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ]
+                                  },
+                                  "minContains": 24
+                                }
+                              }
                             }
                           }
                         }
@@ -1467,8 +1537,22 @@
                         "l1": {
                           "type": "object",
                           "properties": {
-                            "passive_fills": {
-                              "minimum": 24
+                            "replay_audit": {
+                              "properties": {
+                                "order_outcomes": {
+                                  "contains": {
+                                    "properties": {
+                                      "status": {
+                                        "const": "filled"
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ]
+                                  },
+                                  "minContains": 24
+                                }
+                              }
                             }
                           }
                         }
@@ -1540,8 +1624,22 @@
                         "l1": {
                           "type": "object",
                           "properties": {
-                            "passive_fills": {
-                              "minimum": 32
+                            "replay_audit": {
+                              "properties": {
+                                "order_outcomes": {
+                                  "contains": {
+                                    "properties": {
+                                      "status": {
+                                        "const": "filled"
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ]
+                                  },
+                                  "minContains": 32
+                                }
+                              }
                             }
                           }
                         }
@@ -1576,8 +1674,22 @@
                         "l1": {
                           "type": "object",
                           "properties": {
-                            "passive_fills": {
-                              "minimum": 32
+                            "replay_audit": {
+                              "properties": {
+                                "order_outcomes": {
+                                  "contains": {
+                                    "properties": {
+                                      "status": {
+                                        "const": "filled"
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ]
+                                  },
+                                  "minContains": 32
+                                }
+                              }
                             }
                           }
                         }
@@ -1649,8 +1761,22 @@
                         "l1": {
                           "type": "object",
                           "properties": {
-                            "passive_fills": {
-                              "minimum": 48
+                            "replay_audit": {
+                              "properties": {
+                                "order_outcomes": {
+                                  "contains": {
+                                    "properties": {
+                                      "status": {
+                                        "const": "filled"
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ]
+                                  },
+                                  "minContains": 48
+                                }
+                              }
                             }
                           }
                         }
@@ -1685,8 +1811,22 @@
                         "l1": {
                           "type": "object",
                           "properties": {
-                            "passive_fills": {
-                              "minimum": 48
+                            "replay_audit": {
+                              "properties": {
+                                "order_outcomes": {
+                                  "contains": {
+                                    "properties": {
+                                      "status": {
+                                        "const": "filled"
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ]
+                                  },
+                                  "minContains": 48
+                                }
+                              }
                             }
                           }
                         }
@@ -1758,8 +1898,22 @@
                         "l1": {
                           "type": "object",
                           "properties": {
-                            "passive_fills": {
-                              "minimum": 64
+                            "replay_audit": {
+                              "properties": {
+                                "order_outcomes": {
+                                  "contains": {
+                                    "properties": {
+                                      "status": {
+                                        "const": "filled"
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ]
+                                  },
+                                  "minContains": 64
+                                }
+                              }
                             }
                           }
                         }
@@ -1794,8 +1948,22 @@
                         "l1": {
                           "type": "object",
                           "properties": {
-                            "passive_fills": {
-                              "minimum": 64
+                            "replay_audit": {
+                              "properties": {
+                                "order_outcomes": {
+                                  "contains": {
+                                    "properties": {
+                                      "status": {
+                                        "const": "filled"
+                                      }
+                                    },
+                                    "required": [
+                                      "status"
+                                    ]
+                                  },
+                                  "minContains": 64
+                                }
+                              }
                             }
                           }
                         }
@@ -2339,7 +2507,6 @@
         "exchange_model",
         "latency_model",
         "passive_order_submitted",
-        "passive_fills",
         "markout_bps",
         "mean_markout_bps",
         "median_markout_bps",
@@ -2378,10 +2545,6 @@
         "passive_order_submitted": {
           "type": "boolean"
         },
-        "passive_fills": {
-          "type": "integer",
-          "minimum": 0
-        },
         "markout_bps": {
           "$ref": "#/$defs/finite_number_or_null"
         },
@@ -2416,30 +2579,24 @@
           },
           "then": {
             "properties": {
-              "events_replayed": {
-                "minimum": 1
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "passive_fills": {
-                "minimum": 1
-              }
-            },
-            "required": [
-              "passive_fills"
-            ]
-          },
-          "then": {
-            "properties": {
-              "passive_order_submitted": {
-                "const": true
-              },
-              "events_replayed": {
-                "minimum": 1
+              "replay_audit": {
+                "properties": {
+                  "order_outcomes": {
+                    "contains": {
+                      "properties": {
+                        "status": {
+                          "enum": [
+                            "filled",
+                            "submitted_unfilled"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "status"
+                      ]
+                    }
+                  }
+                }
               }
             }
           }
@@ -2457,13 +2614,24 @@
           },
           "then": {
             "properties": {
-              "passive_fills": {
-                "const": 0
-              },
               "replay_audit": {
                 "properties": {
-                  "unfilled_submitted_orders": {
-                    "const": 0
+                  "order_outcomes": {
+                    "not": {
+                      "contains": {
+                        "properties": {
+                          "status": {
+                            "enum": [
+                              "filled",
+                              "submitted_unfilled"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "status"
+                        ]
+                      }
+                    }
                   }
                 }
               }
@@ -2473,35 +2641,39 @@
         {
           "if": {
             "properties": {
-              "passive_order_submitted": {
-                "const": true
+              "replay_audit": {
+                "properties": {
+                  "order_outcomes": {
+                    "contains": {
+                      "properties": {
+                        "status": {
+                          "const": "filled"
+                        }
+                      },
+                      "required": [
+                        "status"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "order_outcomes"
+                ]
               }
             },
             "required": [
-              "passive_order_submitted"
+              "replay_audit"
             ]
           },
           "then": {
-            "anyOf": [
-              {
-                "properties": {
-                  "passive_fills": {
-                    "minimum": 1
-                  }
-                }
+            "properties": {
+              "passive_order_submitted": {
+                "const": true
               },
-              {
-                "properties": {
-                  "replay_audit": {
-                    "properties": {
-                      "unfilled_submitted_orders": {
-                        "minimum": 1
-                      }
-                    }
-                  }
-                }
+              "events_replayed": {
+                "minimum": 1
               }
-            ]
+            }
           }
         }
       ]
@@ -8136,18 +8308,9 @@
       "additionalProperties": false,
       "required": [
         "markout_horizon_ns",
-        "unfilled_submitted_orders",
-        "unsubmitted_orders",
-        "gate1_ineligible_orders",
+        "order_outcomes",
         "gate1_ineligible_reasons",
-        "set_gate1_eligible",
-        "engine_error_orders",
-        "end_of_data_orders",
-        "missing_return_code_orders",
-        "shortened_horizon_orders",
-        "invalid_horizon_book_orders",
-        "no_horizon_orders",
-        "failing_stages"
+        "set_gate1_eligible"
       ],
       "properties": {
         "markout_horizon_ns": {
@@ -8161,17 +8324,11 @@
             }
           ]
         },
-        "unfilled_submitted_orders": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "unsubmitted_orders": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "gate1_ineligible_orders": {
-          "type": "integer",
-          "minimum": 0
+        "order_outcomes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/l1_order_outcome"
+          }
         },
         "gate1_ineligible_reasons": {
           "type": "array",
@@ -8204,41 +8361,6 @@
         },
         "set_gate1_eligible": {
           "type": "boolean"
-        },
-        "engine_error_orders": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "end_of_data_orders": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "missing_return_code_orders": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "shortened_horizon_orders": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "invalid_horizon_book_orders": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "no_horizon_orders": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "failing_stages": {
-          "type": "array",
-          "uniqueItems": true,
-          "items": {
-            "enum": [
-              "initial_elapse",
-              "order_submission",
-              "final_elapse"
-            ]
-          }
         }
       },
       "allOf": [
@@ -8255,11 +8377,723 @@
           },
           "then": {
             "properties": {
-              "gate1_ineligible_orders": {
-                "const": 0
+              "order_outcomes": {
+                "minItems": 1,
+                "items": {
+                  "properties": {
+                    "gate1_eligible": {
+                      "const": true
+                    }
+                  }
+                }
               },
               "gate1_ineligible_reasons": {
                 "maxItems": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "set_gate1_eligible": {
+                "const": false
+              }
+            },
+            "required": [
+              "set_gate1_eligible"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "gate1_eligible": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "gate1_eligible"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "set_gate1_eligible": {
+                "const": false
+              },
+              "gate1_ineligible_reasons": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "markout_horizon_ns": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "markout_horizon_ns"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "items": {
+                  "properties": {
+                    "no_horizon": {
+                      "const": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "missing_replay_evidence"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "missing_replay_evidence"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "entry_outside_tape"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "entry_outside_tape"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "unknown_exchange_model"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "unknown_exchange_model"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "no_markout_horizon_requested"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "no_markout_horizon_requested"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "invalid_markout_horizon"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "invalid_markout_horizon"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "missing_return_code:initial_elapse"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "missing_return_code:initial_elapse"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "missing_return_code:order_submission"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "missing_return_code:order_submission"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "missing_return_code:final_elapse"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "missing_return_code:final_elapse"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "end_of_data:initial_elapse"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "end_of_data:initial_elapse"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "end_of_data:final_elapse"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "end_of_data:final_elapse"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "engine_error:initial_elapse"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "engine_error:initial_elapse"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "engine_error:order_submission"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "engine_error:order_submission"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "engine_error:final_elapse"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "engine_error:final_elapse"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "missing_replay_clock"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "missing_replay_clock"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "requested_endpoint_mismatch"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "requested_endpoint_mismatch"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "shortened_horizon"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "shortened_horizon"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "invalid_horizon_book"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "invalid_horizon_book"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "order_receipt_count_mismatch"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "order_receipt_count_mismatch"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "order_horizon_mismatch"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "order_horizon_mismatch"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "order_exchange_model_mismatch"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "order_exchange_model_mismatch"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "order_receipt_fill_mismatch"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "order_receipt_fill_mismatch"
+                }
               }
             }
           }
@@ -8332,9 +9166,6 @@
                   "passive_order_submitted": {
                     "const": true
                   },
-                  "passive_fills": {
-                    "minimum": 16
-                  },
                   "events_replayed": {
                     "minimum": 1
                   },
@@ -8395,29 +9226,26 @@
                         "type": "integer",
                         "minimum": 1
                       },
-                      "engine_error_orders": {
-                        "const": 0
-                      },
-                      "end_of_data_orders": {
-                        "const": 0
-                      },
-                      "missing_return_code_orders": {
-                        "const": 0
-                      },
-                      "shortened_horizon_orders": {
-                        "const": 0
-                      },
-                      "invalid_horizon_book_orders": {
-                        "const": 0
-                      },
-                      "no_horizon_orders": {
-                        "const": 0
-                      },
-                      "failing_stages": {
-                        "maxItems": 0
-                      },
-                      "gate1_ineligible_orders": {
-                        "const": 0
+                      "order_outcomes": {
+                        "minItems": 1,
+                        "items": {
+                          "properties": {
+                            "gate1_eligible": {
+                              "const": true
+                            }
+                          }
+                        },
+                        "contains": {
+                          "properties": {
+                            "status": {
+                              "const": "filled"
+                            }
+                          },
+                          "required": [
+                            "status"
+                          ]
+                        },
+                        "minContains": 16
                       },
                       "gate1_ineligible_reasons": {
                         "maxItems": 0
@@ -8441,6 +9269,216 @@
           "type": "null"
         }
       }
+    },
+    "l1_order_outcome": {
+      "description": "One evaluated order of an L1 replay audit: partition status, shared Gate-1 verdict and failure categories.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "gate1_eligible",
+        "ineligible_reason",
+        "failing_stage",
+        "engine_error",
+        "end_of_data",
+        "missing_return_code",
+        "shortened_horizon",
+        "invalid_horizon_book",
+        "no_horizon"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "filled",
+            "submitted_unfilled",
+            "unsubmitted"
+          ]
+        },
+        "gate1_eligible": {
+          "type": "boolean"
+        },
+        "ineligible_reason": {
+          "enum": [
+            "missing_replay_evidence",
+            "entry_outside_tape",
+            "unknown_exchange_model",
+            "no_markout_horizon_requested",
+            "invalid_markout_horizon",
+            "missing_return_code:initial_elapse",
+            "missing_return_code:order_submission",
+            "missing_return_code:final_elapse",
+            "end_of_data:initial_elapse",
+            "end_of_data:final_elapse",
+            "engine_error:initial_elapse",
+            "engine_error:order_submission",
+            "engine_error:final_elapse",
+            "missing_replay_clock",
+            "requested_endpoint_mismatch",
+            "shortened_horizon",
+            "invalid_horizon_book",
+            "order_receipt_count_mismatch",
+            "order_horizon_mismatch",
+            "order_exchange_model_mismatch",
+            "order_receipt_fill_mismatch",
+            null
+          ]
+        },
+        "failing_stage": {
+          "enum": [
+            "initial_elapse",
+            "order_submission",
+            "final_elapse",
+            null
+          ]
+        },
+        "engine_error": {
+          "type": "boolean"
+        },
+        "end_of_data": {
+          "type": "boolean"
+        },
+        "missing_return_code": {
+          "type": "boolean"
+        },
+        "shortened_horizon": {
+          "type": "boolean"
+        },
+        "invalid_horizon_book": {
+          "type": "boolean"
+        },
+        "no_horizon": {
+          "type": "boolean"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "gate1_eligible": {
+                "const": true
+              }
+            },
+            "required": [
+              "gate1_eligible"
+            ]
+          },
+          "then": {
+            "properties": {
+              "ineligible_reason": {
+                "const": null
+              },
+              "status": {
+                "enum": [
+                  "filled",
+                  "submitted_unfilled"
+                ]
+              },
+              "failing_stage": {
+                "const": null
+              },
+              "engine_error": {
+                "const": false
+              },
+              "end_of_data": {
+                "const": false
+              },
+              "missing_return_code": {
+                "const": false
+              },
+              "shortened_horizon": {
+                "const": false
+              },
+              "invalid_horizon_book": {
+                "const": false
+              },
+              "no_horizon": {
+                "const": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_eligible": {
+                "const": false
+              }
+            },
+            "required": [
+              "gate1_eligible"
+            ]
+          },
+          "then": {
+            "properties": {
+              "ineligible_reason": {
+                "enum": [
+                  "missing_replay_evidence",
+                  "entry_outside_tape",
+                  "unknown_exchange_model",
+                  "no_markout_horizon_requested",
+                  "invalid_markout_horizon",
+                  "missing_return_code:initial_elapse",
+                  "missing_return_code:order_submission",
+                  "missing_return_code:final_elapse",
+                  "end_of_data:initial_elapse",
+                  "end_of_data:final_elapse",
+                  "engine_error:initial_elapse",
+                  "engine_error:order_submission",
+                  "engine_error:final_elapse",
+                  "missing_replay_clock",
+                  "requested_endpoint_mismatch",
+                  "shortened_horizon",
+                  "invalid_horizon_book",
+                  "order_receipt_count_mismatch",
+                  "order_horizon_mismatch",
+                  "order_exchange_model_mismatch",
+                  "order_receipt_fill_mismatch"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "failing_stage": {
+                "const": null
+              }
+            },
+            "required": [
+              "failing_stage"
+            ]
+          },
+          "then": {
+            "properties": {
+              "engine_error": {
+                "const": false
+              },
+              "end_of_data": {
+                "const": false
+              }
+            }
+          },
+          "else": {
+            "anyOf": [
+              {
+                "properties": {
+                  "engine_error": {
+                    "const": true
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "end_of_data": {
+                    "const": true
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
     }
   }
 }

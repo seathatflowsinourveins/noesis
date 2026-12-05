@@ -1519,7 +1519,6 @@ _L1_REQUIRED_KEYS: Final[tuple[str, ...]] = (
     "exchange_model",
     "latency_model",
     "passive_order_submitted",
-    "passive_fills",
     "markout_bps",
     "mean_markout_bps",
     "median_markout_bps",
@@ -1529,18 +1528,18 @@ _L1_REQUIRED_KEYS: Final[tuple[str, ...]] = (
 )
 _L1_REPLAY_AUDIT_REQUIRED_KEYS: Final[tuple[str, ...]] = (
     "markout_horizon_ns",
-    "unfilled_submitted_orders",
-    "unsubmitted_orders",
-    "gate1_ineligible_orders",
+    "order_outcomes",
     "gate1_ineligible_reasons",
     "set_gate1_eligible",
-    "engine_error_orders",
-    "end_of_data_orders",
-    "missing_return_code_orders",
-    "shortened_horizon_orders",
-    "invalid_horizon_book_orders",
-    "no_horizon_orders",
-    "failing_stages",
+)
+L1_ORDER_STATUSES: Final[tuple[str, ...]] = ("filled", "submitted_unfilled", "unsubmitted")
+_L1_ORDER_FAILURE_FLAGS: Final[tuple[str, ...]] = (
+    "engine_error",
+    "end_of_data",
+    "missing_return_code",
+    "shortened_horizon",
+    "invalid_horizon_book",
+    "no_horizon",
 )
 _THRESHOLDS_V2_REQUIRED_KEYS: Final[tuple[str, ...]] = (
     "gate1_min_l1_fills",
@@ -2190,64 +2189,159 @@ class Gate1WrapperV2(BaseModel):
         return self
 
 
-class L1ReplayAuditV2(BaseModel):
-    """Three-call hftbacktest replay audit with a mutually exclusive order-outcome partition.
+class L1OrderOutcomeV2(BaseModel):
+    """One evaluated order of a replay audit (R7 P1-4): its partition status and Gate-1 verdict.
 
-    The filled count is stored once (`l1.passive_fills`); `unfilled_submitted_orders` and
-    `unsubmitted_orders` complete the partition, so `orders_evaluated` and `fill_rate` are derived
-    and `0 <= fills <= submitted <= evaluated` holds by construction (R6 F5). The shared
-    `verify_gate1_fixed_horizon_eligibility` verdicts are retained per order and for the set
-    (R6 F6); failure categories are per-category order counts so standalone Draft 2020-12 can
-    require them to be exactly zero on any passing Gate-1 receipt.
+    Every audit count (fills, submitted-unfilled, unsubmitted, ineligible and per-category
+    failures) is derived from these records, so a count exceeding the evaluated population or a
+    positive ineligible count without a recorded reason is unrepresentable on the wire.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    status: Literal["filled", "submitted_unfilled", "unsubmitted"]
+    gate1_eligible: StrictBool
+    ineligible_reason: str | None
+    failing_stage: Literal["initial_elapse", "order_submission", "final_elapse"] | None
+    engine_error: StrictBool
+    end_of_data: StrictBool
+    missing_return_code: StrictBool
+    shortened_horizon: StrictBool
+    invalid_horizon_book: StrictBool
+    no_horizon: StrictBool
+
+    @model_validator(mode="after")
+    def _validate_outcome(self) -> L1OrderOutcomeV2:
+        if self.gate1_eligible:
+            if self.ineligible_reason is not None:
+                raise ValueError("order_outcomes: an eligible order carries no ineligible_reason")
+            if self.status == "unsubmitted":
+                raise ValueError("order_outcomes: an unsubmitted order is never Gate-1 eligible")
+            if self.failing_stage is not None or any(
+                getattr(self, f) for f in _L1_ORDER_FAILURE_FLAGS
+            ):
+                raise ValueError("order_outcomes: an eligible order carries no failure category")
+        elif self.ineligible_reason not in GATE1_INELIGIBLE_REASONS_V2:
+            raise ValueError(
+                "order_outcomes: an ineligible order requires a closed-vocabulary reason"
+            )
+        if (self.failing_stage is not None) is not (self.engine_error or self.end_of_data):
+            raise ValueError(
+                "order_outcomes: failing_stage is set exactly when engine_error or end_of_data"
+            )
+        return self
+
+
+class L1ReplayAuditV2(BaseModel):
+    """Three-call hftbacktest replay audit stored as one outcome record per evaluated order.
+
+    R7 P1-4: `order_outcomes` is the evaluated population; the filled / submitted-unfilled /
+    unsubmitted partition, the Gate-1 ineligible count and every failure-category count are
+    derived from it, so none can exceed the evaluated orders and standalone Draft 2020-12 enforces
+    the same invariants on every audit (primary, alternate and failure receipts). The shared
+    `verify_gate1_fixed_horizon_eligibility` verdicts are retained per order and for the set.
     """
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     markout_horizon_ns: PosInt | None
-    unfilled_submitted_orders: NonNegInt
-    unsubmitted_orders: NonNegInt
-    gate1_ineligible_orders: NonNegInt
+    order_outcomes: list[L1OrderOutcomeV2]
     gate1_ineligible_reasons: list[str]
     set_gate1_eligible: StrictBool
-    engine_error_orders: NonNegInt
-    end_of_data_orders: NonNegInt
-    missing_return_code_orders: NonNegInt
-    shortened_horizon_orders: NonNegInt
-    invalid_horizon_book_orders: NonNegInt
-    no_horizon_orders: NonNegInt
-    failing_stages: list[Literal["initial_elapse", "order_submission", "final_elapse"]]
 
     @model_validator(mode="after")
     def _validate_audit(self) -> L1ReplayAuditV2:
-        if len(set(self.failing_stages)) != len(self.failing_stages):
-            raise ValueError("replay_audit.failing_stages must contain unique stages")
         if len(set(self.gate1_ineligible_reasons)) != len(self.gate1_ineligible_reasons):
             raise ValueError("replay_audit.gate1_ineligible_reasons must be unique")
         if any(r not in GATE1_INELIGIBLE_REASONS_V2 for r in self.gate1_ineligible_reasons):
             raise ValueError("replay_audit.gate1_ineligible_reasons must use the closed vocabulary")
         if self.set_gate1_eligible and (
-            self.gate1_ineligible_orders != 0 or self.gate1_ineligible_reasons
+            not self.order_outcomes or self.gate1_ineligible_orders != 0
         ):
             raise ValueError(
-                "replay_audit.set_gate1_eligible=True contradicts recorded ineligible orders"
+                "replay_audit.set_gate1_eligible=True requires a non-empty, fully eligible set"
             )
-        if self.gate1_ineligible_orders > 0 and not self.gate1_ineligible_reasons:
-            raise ValueError("replay_audit ineligible orders require their recorded reasons")
+        if self.set_gate1_eligible and self.gate1_ineligible_reasons:
+            raise ValueError("replay_audit.set_gate1_eligible=True carries no ineligible reasons")
+        if not self.set_gate1_eligible and not self.gate1_ineligible_reasons:
+            raise ValueError("replay_audit: an ineligible set requires its recorded reasons")
+        missing = {
+            o.ineligible_reason
+            for o in self.order_outcomes
+            if o.ineligible_reason is not None
+            and o.ineligible_reason not in self.gate1_ineligible_reasons
+        }
+        if missing:
+            raise ValueError(
+                f"replay_audit.gate1_ineligible_reasons omits per-order reasons {sorted(missing)}"
+            )
+        if self.markout_horizon_ns is not None and self.no_horizon_orders:
+            raise ValueError(
+                "replay_audit.markout_horizon_ns is set, so no order can be a no-horizon run"
+            )
         return self
+
+    def _count(self, pred: Any) -> int:
+        return sum(1 for o in self.order_outcomes if pred(o))
+
+    @property
+    def orders_evaluated(self) -> int:
+        return len(self.order_outcomes)
+
+    @property
+    def filled_orders(self) -> int:
+        return self._count(lambda o: o.status == "filled")
+
+    @property
+    def unfilled_submitted_orders(self) -> int:
+        return self._count(lambda o: o.status == "submitted_unfilled")
+
+    @property
+    def unsubmitted_orders(self) -> int:
+        return self._count(lambda o: o.status == "unsubmitted")
+
+    @property
+    def gate1_ineligible_orders(self) -> int:
+        return self._count(lambda o: not o.gate1_eligible)
+
+    @property
+    def engine_error_orders(self) -> int:
+        return self._count(lambda o: o.engine_error)
+
+    @property
+    def end_of_data_orders(self) -> int:
+        return self._count(lambda o: o.end_of_data)
+
+    @property
+    def missing_return_code_orders(self) -> int:
+        return self._count(lambda o: o.missing_return_code)
+
+    @property
+    def shortened_horizon_orders(self) -> int:
+        return self._count(lambda o: o.shortened_horizon)
+
+    @property
+    def invalid_horizon_book_orders(self) -> int:
+        return self._count(lambda o: o.invalid_horizon_book)
+
+    @property
+    def no_horizon_orders(self) -> int:
+        return self._count(lambda o: o.no_horizon)
+
+    @property
+    def failing_stages(self) -> list[str]:
+        stages = {o.failing_stage for o in self.order_outcomes if o.failing_stage is not None}
+        return [st for st in L1_REPLAY_STAGES if st in stages]
 
     @property
     def fixed_horizon_clean(self) -> bool:
         return bool(
             self.markout_horizon_ns is not None
             and self.set_gate1_eligible
-            and self.gate1_ineligible_orders == 0
+            and self.order_outcomes
+            and all(o.gate1_eligible for o in self.order_outcomes)
             and not self.gate1_ineligible_reasons
-            and self.engine_error_orders == 0
-            and self.end_of_data_orders == 0
-            and self.missing_return_code_orders == 0
-            and self.shortened_horizon_orders == 0
-            and self.invalid_horizon_book_orders == 0
-            and self.no_horizon_orders == 0
+            and self.unsubmitted_orders == 0
             and not self.failing_stages
         )
 
@@ -2264,7 +2358,6 @@ class L1QueueMarkoutV2(BaseModel):
     exchange_model: str = Field(min_length=1)
     latency_model: str = Field(min_length=1)
     passive_order_submitted: StrictBool
-    passive_fills: NonNegInt
     markout_bps: float | None
     mean_markout_bps: float | None
     median_markout_bps: float | None
@@ -2288,38 +2381,19 @@ class L1QueueMarkoutV2(BaseModel):
             raise ValueError(
                 "L1 receipt cannot report passive_order_submitted=True with events_replayed == 0"
             )
-        if self.passive_fills > 0:
-            if self.events_replayed < 1:
-                raise ValueError(
-                    "L1 receipt cannot report passive_fills > 0 with events_replayed == 0"
-                )
-            if self.passive_order_submitted is not True:
-                raise ValueError(
-                    "L1 receipt cannot report passive_fills > 0 with passive_order_submitted=False"
-                )
-        audit = self.replay_audit
-        submitted = self.passive_fills + audit.unfilled_submitted_orders
-        if self.passive_order_submitted is not (submitted >= 1):
+        if self.passive_fills > 0 and self.events_replayed < 1:
+            raise ValueError("L1 receipt cannot report filled orders with events_replayed == 0")
+        if self.passive_order_submitted is not (self.orders_submitted >= 1):
             raise ValueError(
-                "L1 receipt passive_order_submitted must equal (passive_fills + "
-                "unfilled_submitted_orders >= 1)"
-            )
-        for fld in (
-            "gate1_ineligible_orders",
-            "engine_error_orders",
-            "end_of_data_orders",
-            "missing_return_code_orders",
-            "shortened_horizon_orders",
-            "invalid_horizon_book_orders",
-            "no_horizon_orders",
-        ):
-            if int(getattr(audit, fld)) > self.orders_evaluated:
-                raise ValueError(f"replay_audit.{fld} cannot exceed the evaluated orders")
-        if audit.markout_horizon_ns is None and audit.no_horizon_orders != self.orders_evaluated:
-            raise ValueError(
-                "replay_audit.markout_horizon_ns=null requires every order to be a no-horizon run"
+                "L1 receipt passive_order_submitted must equal (any filled or submitted-unfilled "
+                "order in replay_audit.order_outcomes)"
             )
         return self
+
+    @property
+    def passive_fills(self) -> int:
+        """R7 P1-4: the filled count is derived from the per-order outcome records."""
+        return self.replay_audit.filled_orders
 
     @property
     def orders_submitted(self) -> int:
@@ -2327,7 +2401,7 @@ class L1QueueMarkoutV2(BaseModel):
 
     @property
     def orders_evaluated(self) -> int:
-        return self.orders_submitted + self.replay_audit.unsubmitted_orders
+        return self.replay_audit.orders_evaluated
 
     @property
     def fill_rate(self) -> float:
@@ -3163,101 +3237,95 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
         return len(self.joint_spa_cell_ids(cost))
 
 
+def _l1_order_outcome(order: Any, verdict: tuple[bool, str | None]) -> dict[str, Any]:
+    """Reduce ONE unmodified per-order receipt and its shared-verifier verdict to a wire record."""
+    o: Mapping[str, Any] = order if isinstance(order, Mapping) else {}
+    ok, reason = verdict
+    filled = o.get("passive_filled") is True
+    submitted = o.get("passive_order_submitted") is True
+    rc_keys = ("initial_elapse_rc", "order_submit_rc", "final_elapse_rc")
+    codes = [(stage, o.get(key)) for stage, key in zip(L1_REPLAY_STAGES, rc_keys, strict=True)]
+    failing_stage: str | None = None
+    engine_err = eod = False
+    for stage, rc in codes:
+        if type(rc) is not int or rc == 0:
+            continue
+        failing_stage = failing_stage or stage
+        if rc == 1 and stage != "order_submission":
+            eod = True
+        else:
+            engine_err = True
+    horizon = o.get("markout_horizon_ns")
+    # R7 P2-2: only strict positive integers are horizons (unhashable or malformed values are
+    # recorded as no-horizon here and keep their primary `invalid_markout_horizon` reason).
+    has_horizon = type(horizon) is int and horizon >= 1
+    req_end, clock_end = o.get("requested_horizon_end_ns"), o.get("replay_clock_end_ns")
+    shortened = has_horizon and not (
+        type(req_end) is int and type(clock_end) is int and clock_end >= req_end
+    )
+    bid, ask = o.get("horizon_best_bid"), o.get("horizon_best_ask")
+    try:
+        book_ok = bool(
+            isinstance(bid, (int, float))
+            and isinstance(ask, (int, float))
+            and not isinstance(bid, bool)
+            and not isinstance(ask, bool)
+            and math.isfinite(float(bid))
+            and math.isfinite(float(ask))
+            and 0.0 < float(bid) <= float(ask)
+        )
+    except (OverflowError, ValueError, TypeError):
+        book_ok = False
+    return {
+        "status": "filled" if filled else ("submitted_unfilled" if submitted else "unsubmitted"),
+        "gate1_eligible": bool(ok),
+        "ineligible_reason": None if ok else str(reason),
+        "failing_stage": failing_stage,
+        "engine_error": engine_err,
+        "end_of_data": eod,
+        "missing_return_code": any(type(rc) is not int for _st, rc in codes),
+        "shortened_horizon": bool(shortened),
+        "invalid_horizon_book": bool(has_horizon and not book_ok),
+        "no_horizon": not has_horizon,
+    }
+
+
 def build_l1_replay_audit_v2(receipt: Mapping[str, Any]) -> dict[str, Any]:
     """Project a research hftbacktest receipt onto the manifest v2 `l1.replay_audit` block.
 
     Accepts aggregate receipts (`evaluate_hftbacktest_multi_order_markout`, carrying
-    `order_receipts`) or single-order receipts (`evaluate_hftbacktest_queue_markout`). R6 F6: the
-    shared `tier0_sota.research.verify_gate1_fixed_horizon_eligibility` validator runs on every
-    order AND on the full receipt; every primary-evidence failure is retained (per-order count,
-    closed reasons, set verdict), so a clean wire audit can never be produced from failing
-    evidence. Missing evidence is recorded as unavailable, never as clean.
+    `order_receipts`) or single-order receipts (`evaluate_hftbacktest_queue_markout`). The shared
+    `tier0_sota.research.verify_gate1_fixed_horizon_eligibility` validator runs on EVERY
+    unmodified order receipt (R7 P2-1) and on the full receipt; each order becomes one
+    `order_outcomes` record (R7 P1-4), and every distinct per-order reason plus the set-level
+    reason is retained. Non-mapping order entries are kept as ineligible unsubmitted records,
+    never dropped, so a clean wire audit can never be produced from failing evidence.
     """
     from tier0_sota.research import verify_gate1_fixed_horizon_eligibility as _verify
 
     orders_raw = receipt.get("order_receipts")
-    orders: list[Mapping[str, Any]] = (
-        [o for o in orders_raw if isinstance(o, Mapping)]
-        if isinstance(orders_raw, Sequence) and not isinstance(orders_raw, (str, bytes))
-        else [receipt]
-    )
-    is_single = orders == [receipt]
-    rc_keys = ("initial_elapse_rc", "order_submit_rc", "final_elapse_rc")
-    stage_by_key = dict(zip(rc_keys, L1_REPLAY_STAGES, strict=True))
-    horizons = {o.get("markout_horizon_ns") for o in orders}
-    horizon = horizons.pop() if len(horizons) == 1 else None
-    stages: set[str] = set()
-    reasons: set[str] = set()
-    engine_err = eod = missing = shortened = bad_book = no_horizon = 0
-    ineligible = unfilled_sub = unsub = 0
-    for o in orders:
-        if is_single:
-            o_ok, o_reason = _verify(o)
-        else:
-            o_ok, o_reason = _verify({k: v for k, v in o.items() if k != "passive_fills"})
-        if not o_ok:
-            ineligible += 1
-            reasons.add(str(o_reason))
-        filled = o.get("passive_filled") is True
-        submitted = o.get("passive_order_submitted") is True
-        if not filled:
-            if submitted:
-                unfilled_sub += 1
-            else:
-                unsub += 1
-        codes = {k: o.get(k) for k in rc_keys}
-        if any(type(v) is not int for v in codes.values()):
-            missing += 1
-        o_err = o_eod = False
-        for key, rc in codes.items():
-            if type(rc) is not int or rc == 0:
-                continue
-            stages.add(stage_by_key[key])
-            if rc == 1 and key != "order_submit_rc":
-                o_eod = True
-            else:
-                o_err = True
-        engine_err += int(o_err)
-        eod += int(o_eod)
-        o_h = o.get("markout_horizon_ns")
-        if o_h is None:
-            no_horizon += 1
-            continue
-        req_end, clock_end = o.get("requested_horizon_end_ns"), o.get("replay_clock_end_ns")
-        if not (type(req_end) is int and type(clock_end) is int and clock_end >= req_end):
-            shortened += 1
-        bid, ask = o.get("horizon_best_bid"), o.get("horizon_best_ask")
-        try:
-            book_ok = bool(
-                isinstance(bid, (int, float))
-                and isinstance(ask, (int, float))
-                and not isinstance(bid, bool)
-                and not isinstance(ask, bool)
-                and math.isfinite(float(bid))
-                and math.isfinite(float(ask))
-                and 0.0 < float(bid) <= float(ask)
-            )
-        except OverflowError:
-            book_ok = False
-        if not book_ok:
-            bad_book += 1
+    is_single = not (isinstance(orders_raw, Sequence) and not isinstance(orders_raw, (str, bytes)))
+    orders: list[Any] = [receipt] if is_single else list(orders_raw)
+    verdicts = [
+        _verify(receipt) if is_single else (_verify(o) if isinstance(o, Mapping) else None)
+        for o in orders
+    ]
+    outcomes = [
+        _l1_order_outcome(o, v if v is not None else (False, "missing_replay_evidence"))
+        for o, v in zip(orders, verdicts, strict=True)
+    ]
+    reasons = {o["ineligible_reason"] for o in outcomes if o["ineligible_reason"] is not None}
     set_ok, set_reason = _verify(receipt)
     if not set_ok:
         reasons.add(str(set_reason))
+    horizons = [o.get("markout_horizon_ns") if isinstance(o, Mapping) else None for o in orders]
+    common = horizons[0] if horizons else None
+    uniform = bool(horizons) and all(type(h) is int and h >= 1 and h == common for h in horizons)
     return {
-        "markout_horizon_ns": horizon if type(horizon) is int and horizon >= 1 else None,
-        "unfilled_submitted_orders": unfilled_sub,
-        "unsubmitted_orders": unsub,
-        "gate1_ineligible_orders": ineligible,
+        "markout_horizon_ns": common if uniform else None,
+        "order_outcomes": outcomes,
         "gate1_ineligible_reasons": [r for r in GATE1_INELIGIBLE_REASONS_V2 if r in reasons],
-        "set_gate1_eligible": bool(set_ok and ineligible == 0),
-        "engine_error_orders": engine_err,
-        "end_of_data_orders": eod,
-        "missing_return_code_orders": missing,
-        "shortened_horizon_orders": shortened,
-        "invalid_horizon_book_orders": bad_book,
-        "no_horizon_orders": no_horizon if horizon is not None else len(orders),
-        "failing_stages": [st for st in L1_REPLAY_STAGES if st in stages],
+        "set_gate1_eligible": bool(set_ok and all(o["gate1_eligible"] for o in outcomes)),
     }
 
 
