@@ -3481,3 +3481,19 @@ def test_r6_f9_lossless_timestamp_dtypes_before_engine_and_f10_overflow() -> Non
         )
     assert set(prov.GATE1_INELIGIBLE_REASONS_V2) == set(res.GATE1_INELIGIBLE_REASONS)
     assert len(res.GATE1_INELIGIBLE_REASONS) == 21
+
+
+def test_r6_hlz_hurdle_is_platform_independent_and_matches_schema_table() -> None:
+    """The exact K table in the standalone schema equals the bit-identical Python hurdle."""
+    # Values independently measured by Sentinel (Linux) and the R4 review.
+    assert prov.hlz_t_hurdle_exact(12) == 3.689155129853722
+    assert prov.hlz_t_hurdle_exact(257) == 4.40649163054886
+    assert prov.hlz_t_hurdle_exact(1764) == 4.807196899716105
+    assert res.hlz_t_hurdle(1764) == prov.hlz_t_hurdle_exact(1764)
+    schema = prov.load_unified_sota_backtest_manifest_v2_schema()
+    table = schema["$defs"]["hlz_by_k"]["allOf"]
+    assert len(table) == prov.HLZ_EXACT_SCHEMA_MAX_K + 2
+    for k, branch in enumerate(table[:-1]):
+        assert branch["if"]["properties"]["n_trials_cumulative"]["const"] == k
+        hurdle = branch["then"]["properties"]["thresholds"]["properties"]["hlz_t_hurdle"]
+        assert hurdle["const"] == prov.hlz_t_hurdle_exact(k)

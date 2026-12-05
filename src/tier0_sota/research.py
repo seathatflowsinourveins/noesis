@@ -16,7 +16,6 @@ from functools import lru_cache
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
-from statistics import NormalDist
 from tempfile import NamedTemporaryFile
 from typing import Any, Literal, TypeIs, get_args
 from uuid import uuid4
@@ -29,6 +28,7 @@ from tier0_sota import discovery as disc
 from tier0_sota import engine as eng
 from tier0_sota.discovery import assert_pre_wall_date, assert_pre_wall_ns
 from tier0_sota.engine import run_nautilus_signal_backtest
+from tier0_sota.provenance import hlz_t_hurdle_exact
 
 MIN_CPCV_SAMPLES: int = 16
 CPCV_N_FOLDS: int = 8
@@ -222,7 +222,8 @@ def cpcv_min_samples() -> int:
 
 def hlz_t_hurdle(n_trials_total: int) -> float:
     """Project HLZ-inspired one-sided Bonferroni normal critical value for cumulative trials."""
-    return float(NormalDist().inv_cdf(1.0 - 0.00135 / max(1, int(n_trials_total))))
+    # Platform-independent evaluation (bit-identical on every OS/CPU; see tier0_sota.hlz).
+    return hlz_t_hurdle_exact(n_trials_total)
 
 
 def _build_intp_order_latency_array(

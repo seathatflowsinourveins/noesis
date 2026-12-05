@@ -20,11 +20,10 @@ import tempfile
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
-from statistics import NormalDist
 from typing import Annotated, Any, Final, Literal
 
 import duckdb
@@ -113,7 +112,120 @@ GATE1_INELIGIBLE_REASONS_V2: Final[tuple[str, ...]] = (
     "order_exchange_model_mismatch",
     "order_receipt_fill_mismatch",
 )
-_CANONICAL_HLZ_FLOOR_K1: Final[float] = float(NormalDist().inv_cdf(1.0 - 0.00135))
+# --- Platform-independent HLZ hurdle (R6) -----------------------------------------------------
+# `statistics.NormalDist.inv_cdf` delegates to a C accelerator whose result can differ in the last
+# ulp between platforms (compiler FMA contraction, libm `log`), which broke exact equality against
+# the frozen Draft 2020-12 per-K hurdle table on Linux CI. The same Wichura AS241 approximation is
+# evaluated here in plain Python float arithmetic with a correctly rounded `Decimal.ln` and IEEE
+# `sqrt`, so every platform produces bit-identical hurdles.
+HLZ_TAIL_ALPHA: Final[float] = 0.00135
+
+
+def _ln_correctly_rounded(x: float) -> float:
+    with localcontext() as ctx:
+        ctx.prec = 50
+        return float(Decimal(x).ln())
+
+
+def _upper_tail_inv_cdf(p: float) -> float:
+    """AS241 inverse standard-normal CDF for 0.925 <= p < 1 (upper-tail branch only)."""
+    q = p - 0.5
+    if not (q > 0.425 and p < 1.0):
+        raise ValueError(f"HLZ hurdle requires 0.925 < p < 1, got {p!r}")
+    r = math.sqrt(-_ln_correctly_rounded(1.0 - p))
+    if r <= 5.0:
+        r = r - 1.6
+        num = (
+            (
+                (
+                    (
+                        (
+                            (7.7454501427834140764e-4 * r + 2.27238449892691845833e-2) * r
+                            + 2.41780725177450611770e-1
+                        )
+                        * r
+                        + 1.27045825245236838258e0
+                    )
+                    * r
+                    + 3.64784832476320460504e0
+                )
+                * r
+                + 5.76949722146069140550e0
+            )
+            * r
+            + 4.63033784615654529590e0
+        ) * r + 1.42343711074968357734e0
+        den = (
+            (
+                (
+                    (
+                        (
+                            (1.05075007164441684324e-9 * r + 5.47593808499534494600e-4) * r
+                            + 1.51986665636164571966e-2
+                        )
+                        * r
+                        + 1.48103976427480074590e-1
+                    )
+                    * r
+                    + 6.89767334985100004550e-1
+                )
+                * r
+                + 1.67638483018380384940e0
+            )
+            * r
+            + 2.05319162663775882187e0
+        ) * r + 1.0
+    else:
+        r = r - 5.0
+        num = (
+            (
+                (
+                    (
+                        (
+                            (2.01033439929228813265e-7 * r + 2.71155556874348757815e-5) * r
+                            + 1.24266094738807843860e-3
+                        )
+                        * r
+                        + 2.65321895265761230930e-2
+                    )
+                    * r
+                    + 2.96560571828504891230e-1
+                )
+                * r
+                + 1.78482653991729133580e0
+            )
+            * r
+            + 5.46378491116411436990e0
+        ) * r + 6.65790464350110377720e0
+        den = (
+            (
+                (
+                    (
+                        (
+                            (2.04426310338993978564e-15 * r + 1.42151175831644588870e-7) * r
+                            + 1.84631831751005468180e-5
+                        )
+                        * r
+                        + 7.86869131145613259100e-4
+                    )
+                    * r
+                    + 1.48753612908506148525e-2
+                )
+                * r
+                + 1.36929880922735805310e-1
+            )
+            * r
+            + 5.99832206555887937690e-1
+        ) * r + 1.0
+    return num / den
+
+
+def hlz_t_hurdle_exact(n_trials_cumulative: int) -> float:
+    """Exact, platform-independent HLZ critical value `Phi^-1(1 - 0.00135 / max(1, K))`."""
+    return _upper_tail_inv_cdf(1.0 - HLZ_TAIL_ALPHA / max(1, int(n_trials_cumulative)))
+
+
+_CANONICAL_HLZ_FLOOR_K1: Final[float] = hlz_t_hurdle_exact(1)
 _CPCV_8_3_MAX_SPLITS: Final[int] = 56
 _CPCV_8_3_MAX_OOS_PATHS: Final[int] = 21
 _CPCV_8_3_MIN_TEST_FRAC: Final[float] = 0.25
@@ -1274,7 +1386,7 @@ def _require_prewall_iso_date_strict(value: Any, *, field_name: str) -> str:
 
 def _canonical_hlz_t_hurdle(n_trials_cumulative: int) -> float:
     """Canonical project HLZ one-sided Bonferroni normal critical value for cumulative trials."""
-    return float(NormalDist().inv_cdf(1.0 - 0.00135 / max(1, int(n_trials_cumulative))))
+    return hlz_t_hurdle_exact(n_trials_cumulative)
 
 
 def _utc_day_start_ns(day: date) -> int:
