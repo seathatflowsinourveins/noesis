@@ -1561,7 +1561,9 @@ def _l1_stage_history_signatures() -> dict[
     {ok, end of data (rc 1), engine error, missing code}, `order_submission` in {ok, engine error,
     missing code} -- and keys each projection by the return-code reason the shared verifier
     reports for that history (missing codes first in stage order, then the first non-zero code;
-    `None` when all three calls returned 0): 25 reachable signatures over 81 raw code triples.
+    `None` when all three calls returned 0). The 64 raw code triples `{0, 1, 14, None}^3` form
+    `4 x 3 x 4 = 48` stage-class histories (submission codes 1 and 14 share the engine-error
+    class) and project onto exactly 25 reachable signatures, including the clean one (R10 NB-1).
     """
     classes = (("ok", "eod", "err", "missing"), ("ok", "err", "missing"))
     signatures: dict[str | None, set[tuple[str | None, bool, bool, bool]]] = {}
@@ -1596,13 +1598,33 @@ L1_ALL_STAGES_OK_REASONS: Final[tuple[str, ...]] = (
     "invalid_horizon_book",
     "order_receipt_fill_mismatch",
 )
-# R9 P1-3: the exact stage projections each ineligible reason can carry. Return-code reasons take
-# their own reachable histories; reasons decided after three 0 codes carry no stage failure; the
-# remaining evidence/set reasons (decided before or independently of the codes) may carry any
-# reachable history, never an impossible one.
+# R10 P1-3: aggregate-only reasons -- produced solely by the set/aggregate verifier from the
+# relation BETWEEN orders (count, horizon, exchange model); never an individual order's reason.
+L1_SET_ONLY_REASONS: Final[tuple[str, ...]] = (
+    "order_receipt_count_mismatch",
+    "order_horizon_mismatch",
+    "order_exchange_model_mismatch",
+)
+# R10 P1-3: reasons the set/aggregate verifier can also report with no order carrying them
+# (empty or mis-sided sequences, aggregate fill-count mismatch, and the set-only reasons). Every
+# other reason in `gate1_ineligible_reasons` is per-order-only and needs a backing order outcome.
+L1_SET_LEVEL_REASONS: Final[tuple[str, ...]] = (
+    "missing_replay_evidence",
+    *L1_SET_ONLY_REASONS,
+    "order_receipt_fill_mismatch",
+)
+L1_PER_ORDER_ONLY_REASONS: Final[tuple[str, ...]] = tuple(
+    r for r in GATE1_INELIGIBLE_REASONS_V2 if r not in L1_SET_LEVEL_REASONS
+)
+# R9 P1-3: the exact stage projections each per-order ineligible reason can carry. Return-code
+# reasons take their own reachable histories; reasons decided after three 0 codes carry no stage
+# failure; the remaining evidence reasons (decided before the codes) may carry any reachable
+# history, never an impossible one. R10 P1-3: set-only reasons admit no per-order history at all.
 L1_REASON_STAGE_SIGNATURES: Final[dict[str, frozenset[tuple[str | None, bool, bool, bool]]]] = {
     reason: (
-        L1_STAGE_HISTORY_SIGNATURES[reason]
+        frozenset()
+        if reason in L1_SET_ONLY_REASONS
+        else L1_STAGE_HISTORY_SIGNATURES[reason]
         if reason in L1_STAGE_HISTORY_SIGNATURES
         else L1_STAGE_HISTORY_SIGNATURES[None]
         if reason in L1_ALL_STAGES_OK_REASONS
@@ -2321,6 +2343,11 @@ class L1OrderOutcomeV2(BaseModel):
                     f"order_outcomes: reason {self.ineligible_reason!r} requires "
                     f"failing_stage={stage!r}"
                 )
+        if self.ineligible_reason in L1_SET_ONLY_REASONS:
+            raise ValueError(
+                f"order_outcomes: {self.ineligible_reason!r} is a set-only reason and never an "
+                "individual order's reason"
+            )
         if not self.gate1_eligible:
             # R9 P1-3: the stage fields must be a history reachable under this reason.
             stage_sig = (
@@ -2383,6 +2410,19 @@ class L1ReplayAuditV2(BaseModel):
         if missing:
             raise ValueError(
                 f"replay_audit.gate1_ineligible_reasons omits per-order reasons {sorted(missing)}"
+            )
+        # R10 P1-3: a per-order-only reason (stage, clock, book, horizon, tape, exchange-model
+        # evidence) is recorded for the set only when some order outcome actually carries it.
+        carried = {o.ineligible_reason for o in self.order_outcomes}
+        unbacked = [
+            r
+            for r in self.gate1_ineligible_reasons
+            if r in L1_PER_ORDER_ONLY_REASONS and r not in carried
+        ]
+        if unbacked:
+            raise ValueError(
+                f"replay_audit.gate1_ineligible_reasons {unbacked} are per-order reasons that no "
+                "order outcome carries"
             )
         if self.markout_horizon_ns is not None and self.no_horizon_orders:
             raise ValueError(
@@ -3417,14 +3457,23 @@ def build_l1_replay_audit_v2(receipt: Mapping[str, Any]) -> dict[str, Any]:
     orders_raw = receipt.get("order_receipts")
     is_single = not (isinstance(orders_raw, Sequence) and not isinstance(orders_raw, (str, bytes)))
     orders: list[Any] = [receipt] if is_single else list(orders_raw)
+    # R10 P1-3: an entry carrying its own `order_receipts` is an aggregate, never one order; it is
+    # malformed per-order evidence (`missing_replay_evidence`), exactly as the set verifier sees it.
     verdicts = [
-        _verify(receipt) if is_single else (_verify(o) if isinstance(o, Mapping) else None)
+        _verify(receipt)
+        if is_single
+        else (_verify(o) if isinstance(o, Mapping) and "order_receipts" not in o else None)
         for o in orders
     ]
-    outcomes = [
-        _l1_order_outcome(o, v if v is not None else (False, "missing_replay_evidence"))
-        for o, v in zip(orders, verdicts, strict=True)
+    # R10 P1-3: a set-only verdict on one order entry (e.g. a nested aggregate standing in for an
+    # order) is not an individual order's reason; that entry is malformed per-order evidence.
+    verdicts = [
+        (False, "missing_replay_evidence")
+        if v is None or (not v[0] and v[1] in L1_SET_ONLY_REASONS)
+        else v
+        for v in verdicts
     ]
+    outcomes = [_l1_order_outcome(o, v) for o, v in zip(orders, verdicts, strict=True)]
     reasons = {o["ineligible_reason"] for o in outcomes if o["ineligible_reason"] is not None}
     set_ok, set_reason = _verify(receipt)
     if not set_ok:

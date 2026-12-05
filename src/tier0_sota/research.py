@@ -330,31 +330,63 @@ Gate1IneligibleReason = Literal[
 GATE1_INELIGIBLE_REASONS: tuple[Gate1IneligibleReason, ...] = get_args(Gate1IneligibleReason)
 
 
-def _gate1_quantity_mismatch(evidence: Mapping[str, Any]) -> bool:
-    """R9 P1-2: optional requested `qty` and `fill_ratio` must reconcile with `exec_qty`.
+# R9 P1-2 / R10 P1-2: every recognised spelling of the order's requested size. Each one present
+# must be a valid quantity and all present spellings must agree (the Rust wrapper emits `qty`).
+GATE1_REQUESTED_QTY_KEYS: tuple[str, ...] = ("qty", "order_qty", "requested_qty")
+# R10 P1-2/P2-1: quantity fields validated together whenever present on a receipt.
+GATE1_ORDER_QUANTITY_KEYS: tuple[str, ...] = (*GATE1_REQUESTED_QTY_KEYS, "fill_ratio")
 
-    Compact receipts may omit `qty` / `fill_ratio`; whenever present they are validated together:
-    `qty` is a finite real `> 0` with `0 <= exec_qty <= qty`, and `fill_ratio` is a finite real in
-    `[0, 1]` that is positive exactly when `exec_qty` is and equals the unrounded
-    `exec_qty / qty` when both quantities are recorded.
+
+def _gate1_quantity(val: Any) -> float | None:
+    """R10 P2-1: a finite real quantity as a Python float, else `None`.
+
+    Accepts built-in `int`/`float`, `Decimal` and finite NumPy integer/floating scalars
+    (programmatic receipts); rejects `bool`/`numpy.bool_`, strings, `None`, other types, NaN/inf.
     """
-    executed: Any = evidence.get("exec_qty")
-    if not _is_finite_real(executed) or float(executed) < 0.0:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(
+        val, (int, float, Decimal, np.integer, np.floating)
+    ):
+        return None
+    try:
+        out = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _gate1_quantity_mismatch(evidence: Mapping[str, Any]) -> bool:
+    """R9/R10 P1-2: optional requested size and `fill_ratio` must reconcile with `exec_qty`.
+
+    Compact receipts may omit the requested size (`GATE1_REQUESTED_QTY_KEYS`) and `fill_ratio`;
+    whenever present they are validated together: every requested-size spelling is a finite real
+    `> 0` and all present spellings agree; `0 <= exec_qty <= requested`; and `fill_ratio` is a
+    finite real in `[0, 1]` that is positive exactly when `exec_qty` is and equals the unrounded
+    `exec_qty / requested` when a requested size is recorded. Finite NumPy scalars are accepted
+    (R10 P2-1); `bool`, strings, `None` and non-finite values never are.
+    """
+    exec_f = _gate1_quantity(evidence.get("exec_qty"))
+    if exec_f is None or exec_f < 0.0:
         return True
-    exec_f = float(executed)
     qty_f: float | None = None
-    if "qty" in evidence:
-        raw_qty = evidence["qty"]
-        if not _is_finite_real(raw_qty) or float(raw_qty) <= 0.0:
+    for key in GATE1_REQUESTED_QTY_KEYS:
+        if key not in evidence:
+            continue
+        requested = _gate1_quantity(evidence[key])
+        if requested is None or requested <= 0.0:
             return True
-        qty_f = float(raw_qty)
-        if exec_f > qty_f and not math.isclose(exec_f, qty_f, rel_tol=1e-9, abs_tol=0.0):
+        if qty_f is not None and not math.isclose(requested, qty_f, rel_tol=1e-9, abs_tol=0.0):
             return True
+        qty_f = requested if qty_f is None else qty_f
+    if (
+        qty_f is not None
+        and exec_f > qty_f
+        and not math.isclose(exec_f, qty_f, rel_tol=1e-9, abs_tol=0.0)
+    ):
+        return True
     if "fill_ratio" in evidence:
-        raw_ratio = evidence["fill_ratio"]
-        if not _is_finite_real(raw_ratio) or not 0.0 <= float(raw_ratio) <= 1.0:
+        ratio = _gate1_quantity(evidence["fill_ratio"])
+        if ratio is None or not 0.0 <= ratio <= 1.0:
             return True
-        ratio = float(raw_ratio)
         if (ratio > 0.0) is not (exec_f > 0.0):
             return True
         if qty_f is not None and not math.isclose(
@@ -460,10 +492,10 @@ def _order_gate1_ineligibility(evidence: Any) -> Gate1IneligibleReason | None:
         return "order_receipt_fill_mismatch"
     # R8 P1-2: a fill must be backed by finite, positive, unrounded executed quantity and an
     # unfilled order must have executed nothing (`GATE1_ORDER_EXECUTION_KEYS`).
-    executed = evidence.get("exec_qty")
-    if not _is_finite_real(executed) or float(executed) < 0.0:
+    executed = _gate1_quantity(evidence.get("exec_qty"))
+    if executed is None or executed < 0.0:
         return "order_receipt_fill_mismatch"
-    if filled is not (float(executed) > 0.0):
+    if filled is not (executed > 0.0):
         return "order_receipt_fill_mismatch"
     # R9 P1-2: requested quantity / fill ratio, whenever recorded, agree with the execution.
     if _gate1_quantity_mismatch(evidence):
@@ -1011,6 +1043,9 @@ def evaluate_hftbacktest_multi_order_markout(
         raise ValueError(f"Unsupported side {side!r}; expected 'BUY' or 'SELL'")
     qty = _require_positive_qty(qty)
 
+    if slices is not None and entry_timestamps_ns is not None:
+        # R10 P1-1: two explicit selections compete; never silently prefer one.
+        raise ValueError("Provide either slices or entry_timestamps_ns, not both")
     tasks: list[tuple[str, pl.DataFrame, pl.DataFrame, int | None]] = []
     if slices is not None:
         # R7 P1-2: every explicitly supplied slice (including `[]` and slices with an empty quote
@@ -2619,11 +2654,9 @@ def _evaluate_l1_gate1(
 
     for ratio_key in ("fill_ratio", "mean_fill_ratio"):
         if ratio_key in l1:
-            raw_r = l1[ratio_key]
-            if not _is_finite_real(raw_r):
-                return False, fills
-            rv = float(raw_r)
-            if rv <= 0.0 or rv > 1.0:
+            # R10 P2-1: finite NumPy scalars are valid ratios; bool / non-finite never are.
+            rv = _gate1_quantity(l1[ratio_key])
+            if rv is None or rv <= 0.0 or rv > 1.0:
                 return False, fills
 
     if "markout_observable" in l1 and l1["markout_observable"] is not True:
@@ -2668,13 +2701,13 @@ def _evaluate_l1_gate1(
                 1
                 for o in orders
                 if o.get("passive_filled") is True
-                and _is_finite_real(o.get("exec_qty"))
-                and float(o["exec_qty"]) > 0.0
+                and (_gate1_quantity(o.get("exec_qty")) or 0.0) > 0.0
             )
             != fills
-            # R9 P1-2: every recorded requested quantity / fill ratio reconciles with it.
+            # R9/R10 P1-2: every recorded requested size / fill ratio reconciles with it.
             or any(
-                ("qty" in o or "fill_ratio" in o) and _gate1_quantity_mismatch(o) for o in orders
+                any(k in o for k in GATE1_ORDER_QUANTITY_KEYS) and _gate1_quantity_mismatch(o)
+                for o in orders
             )
         ):
             return False, fills
@@ -2823,6 +2856,35 @@ def evaluate_six_gate_falsification(
             run_name=run_name,
         )
     return rep
+
+
+def _l1_selection_identities(slices: Any) -> list[tuple[str, int]] | None:
+    """R10 P1-1: `(SYMBOL, decision ns)` per explicitly selected slice, `None` if unresolvable."""
+    out: list[tuple[str, int]] = []
+    try:
+        for item in slices:
+            if len(item) != 4 or not _is_strict_int(item[3]):
+                return None
+            out.append((str(item[0]).upper(), int(item[3])))
+    except TypeError:
+        return None
+    return out
+
+
+def _l1_receipt_matches_selection(doc: Any, wanted: list[tuple[str, int]] | None) -> bool:
+    """R10 P1-1: a cached side represents exactly the selected signals (identity, order, count)."""
+    if wanted is None or not isinstance(doc, Mapping):
+        return False
+    raw = doc.get("order_receipts", [doc])
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return False
+    got: list[tuple[str, int]] = []
+    for o in raw:
+        if not isinstance(o, Mapping) or not _is_strict_int(o.get("entry_ts_ns")):
+            return False
+        got.append((str(o.get("symbol", "")).upper(), int(o["entry_ts_ns"])))
+    n_eval = doc.get("orders_evaluated", len(got))
+    return got == wanted and _is_strict_int(n_eval) and int(n_eval) == len(wanted)
 
 
 def evaluate_early_second_six_gate_falsification(
@@ -2980,6 +3042,33 @@ def evaluate_early_second_six_gate_falsification(
     else:
         l1_long = _missing_dir_l1("BUY", "missing_l1_evidence")
         l1_short = _missing_dir_l1("SELL", "missing_l1_evidence")
+
+    # R10 P1-1: an explicit selection (including `[]` / `()` or a narrowed list) outranks a
+    # competing precomputed cache. A cached side is reused only when its receipts are exactly the
+    # selected signals (symbol and decision time, in order, same count); otherwise the explicit
+    # selection itself is replayed, so a cache can never widen, narrow or replace it.
+    if l1_slices is not None and (
+        precomputed_l1_markout_by_leg is not None or precomputed_l1_markout is not None
+    ):
+        if l1_side not in ("BUY", "SELL", "BOTH"):
+            raise ValueError(f"Unsupported l1_side {l1_side!r}; expected 'BUY', 'SELL', or 'BOTH'")
+        wanted = _l1_selection_identities(l1_slices)
+        if not _l1_receipt_matches_selection(l1_long, wanted):
+            l1_long = (
+                evaluate_hftbacktest_multi_order_markout(
+                    l1_slices, side="BUY", horizon_ns=l1_markout_horizon_ns
+                )
+                if l1_side in ("BUY", "BOTH")
+                else _missing_dir_l1("BUY", "missing_long_l1_evidence")
+            )
+        if not _l1_receipt_matches_selection(l1_short, wanted):
+            l1_short = (
+                evaluate_hftbacktest_multi_order_markout(
+                    l1_slices, side="SELL", horizon_ns=l1_markout_horizon_ns
+                )
+                if l1_side in ("SELL", "BOTH")
+                else _missing_dir_l1("SELL", "missing_short_l1_evidence")
+            )
 
     g1_long, fills_long = _evaluate_l1_gate1(
         l1_long, min_l1_fills=min_l1_fills, expected_side="BUY", require_side=True

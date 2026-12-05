@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://noesis.tier0-sota.local/schemas/unified_sota_backtest_manifest.v2.schema.json",
   "title": "Tier-0 Unified SOTA Backtest Manifest v2",
-  "description": "Canonical versioned pre-wall (<= 2026-10-15) unified backtest manifest schema aligned with COMPOUNDING-LAB Item #162 and FABLE 5a30db1f. Reuses all 9 BacktestRunManifestV1 provenance names verbatim and enforces fail-closed PIT, directional L1 lineage (COMBINED Gate 1 derived from the BUY and SELL receipts; counts stored once), fixed-horizon three-call hftbacktest replay audit (initial elapse, order submission, final elapse all 0; requested endpoint reached; valid two-sided book; recorded exchange model) per-order side and decision-time binding retained through the shared verifier verdicts, one outcome record per evaluated order (status filled/submitted-unfilled/unsubmitted, Gate-1 verdict with closed reason, failure flags) from which the fill count, fill rate, evaluated count and every failure-category count are derived, so no count can exceed the evaluated orders and every ineligible order carries its reason on every audit bound to its failure category and failing stage and a reachable three-call stage history, and usable replay provenance on passing receipts, 8/3 CPCV (<=56 splits, <=21 OOS paths, completed paths <= floor(3 * splits / 8), 48-sample total_input_trades floor, min_test_fold_obs_fraction in [0.25, 0.375]), non-redundant causality coverage (checked/unchecked/violations) and MinTRL/n_obs ratio, exact canonical cost-schedule digest binding, documented stricter-policy ladders (gate1_min_l1_fills in {16,20,24,32,48,64}; spa_alpha in {0.05,0.025,0.02,0.01,0.005,0.001}), joint SPA panel membership stored once per leg with SPA p-values as upper plus nested [0,1] fractions (0<=lower<=consistent<=upper<=1 by construction), exact unrounded per-K HLZ hurdles bound once in thresholds for K=0..4096 with Gate-6 HAC stored as its non-negative excess over that hurdle (promotion fails closed for K>4096; failure receipts up to K=1000000000 keep a monotone hurdle bracket), finite-number rejection of NaN/Inf, promoted-leg trigger coverage, and mapie SHADOW_ONLY shift gating.",
+  "description": "Canonical versioned pre-wall (<= 2026-10-15) unified backtest manifest schema aligned with COMPOUNDING-LAB Item #162 and FABLE 5a30db1f. Reuses all 9 BacktestRunManifestV1 provenance names verbatim and enforces fail-closed PIT, directional L1 lineage (COMBINED Gate 1 derived from the BUY and SELL receipts; counts stored once), fixed-horizon three-call hftbacktest replay audit (initial elapse, order submission, final elapse all 0; requested endpoint reached; valid two-sided book; recorded exchange model) per-order side and decision-time binding retained through the shared verifier verdicts, one outcome record per evaluated order (status filled/submitted-unfilled/unsubmitted, Gate-1 verdict with closed reason, failure flags) from which the fill count, fill rate, evaluated count and every failure-category count are derived, so no count can exceed the evaluated orders and every ineligible order carries its reason on every audit bound to its failure category and failing stage and a reachable three-call stage history, set-only reasons only at set level, and every per-order-only set reason backed by an order outcome carrying it, and usable replay provenance on passing receipts, 8/3 CPCV (<=56 splits, <=21 OOS paths, completed paths <= floor(3 * splits / 8), 48-sample total_input_trades floor, min_test_fold_obs_fraction in [0.25, 0.375]), non-redundant causality coverage (checked/unchecked/violations) and MinTRL/n_obs ratio, exact canonical cost-schedule digest binding, documented stricter-policy ladders (gate1_min_l1_fills in {16,20,24,32,48,64}; spa_alpha in {0.05,0.025,0.02,0.01,0.005,0.001}), joint SPA panel membership stored once per leg with SPA p-values as upper plus nested [0,1] fractions (0<=lower<=consistent<=upper<=1 by construction), exact unrounded per-K HLZ hurdles bound once in thresholds for K=0..4096 with Gate-6 HAC stored as its non-negative excess over that hurdle (promotion fails closed for K>4096; failure receipts up to K=1000000000 keep a monotone hurdle bracket), finite-number rejection of NaN/Inf, promoted-leg trigger coverage, and mapie SHADOW_ONLY shift gating.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -9097,6 +9097,534 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "entry_outside_tape"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "entry_outside_tape"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "unknown_exchange_model"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "unknown_exchange_model"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "no_markout_horizon_requested"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "no_markout_horizon_requested"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "invalid_markout_horizon"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "invalid_markout_horizon"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "missing_return_code:initial_elapse"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "missing_return_code:initial_elapse"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "missing_return_code:order_submission"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "missing_return_code:order_submission"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "missing_return_code:final_elapse"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "missing_return_code:final_elapse"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "end_of_data:initial_elapse"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "end_of_data:initial_elapse"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "end_of_data:final_elapse"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "end_of_data:final_elapse"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "engine_error:initial_elapse"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "engine_error:initial_elapse"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "engine_error:order_submission"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "engine_error:order_submission"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "engine_error:final_elapse"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "engine_error:final_elapse"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "missing_replay_clock"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "missing_replay_clock"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "requested_endpoint_mismatch"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "requested_endpoint_mismatch"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "shortened_horizon"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "shortened_horizon"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_ineligible_reasons": {
+                "contains": {
+                  "const": "invalid_horizon_book"
+                }
+              }
+            },
+            "required": [
+              "gate1_ineligible_reasons"
+            ]
+          },
+          "then": {
+            "properties": {
+              "order_outcomes": {
+                "contains": {
+                  "properties": {
+                    "ineligible_reason": {
+                      "const": "invalid_horizon_book"
+                    }
+                  },
+                  "required": [
+                    "ineligible_reason"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "order_outcomes"
+            ]
+          }
         }
       ]
     },
@@ -9271,7 +9799,7 @@
       }
     },
     "l1_order_outcome": {
-      "description": "One evaluated order of an L1 replay audit: partition status, shared Gate-1 verdict and failure categories. Each stage-specific or category reason requires its failure flag (engine_error/end_of_data reasons also their exact failing_stage); an order_submission failure is an engine_error; simultaneous genuine flags are retained. Every ineligible reason carries only a stage history reachable from the three-call replay (25 reachable return-code signatures over 81 code triples): contradictory or impossible failing_stage/engine_error/end_of_data/missing_return_code combinations are rejected.",
+      "description": "One evaluated order of an L1 replay audit: partition status, shared Gate-1 verdict and failure categories. Each stage-specific or category reason requires its failure flag (engine_error/end_of_data reasons also their exact failing_stage); an order_submission failure is an engine_error; simultaneous genuine flags are retained. Every ineligible reason carries only a stage history reachable from the three-call replay (64 raw code triples, 48 stage-class histories, 25 reachable return-code signatures): contradictory or impossible failing_stage/engine_error/end_of_data/missing_return_code combinations are rejected. The set-only reasons order_receipt_count_mismatch, order_horizon_mismatch and order_exchange_model_mismatch are never an individual order's reason.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -9752,10 +10280,7 @@
                   "entry_outside_tape",
                   "unknown_exchange_model",
                   "no_markout_horizon_requested",
-                  "invalid_markout_horizon",
-                  "order_receipt_count_mismatch",
-                  "order_horizon_mismatch",
-                  "order_exchange_model_mismatch"
+                  "invalid_markout_horizon"
                 ]
               }
             },
@@ -10598,6 +11123,27 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_eligible": {
+                "const": false
+              },
+              "ineligible_reason": {
+                "enum": [
+                  "order_receipt_count_mismatch",
+                  "order_horizon_mismatch",
+                  "order_exchange_model_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "gate1_eligible",
+              "ineligible_reason"
+            ]
+          },
+          "then": false
         }
       ]
     }

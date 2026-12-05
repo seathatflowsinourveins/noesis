@@ -4768,8 +4768,12 @@ def _r9_outcome_record(reason: str, sig: tuple[Any, ...]) -> dict[str, Any]:
     }
 
 
-def test_r9_p1_3_exhaustive_81_triples_25_reachable_signatures() -> None:
-    """P1-3: all 25 reachable reducer signatures pass AAAA in every audit arrangement."""
+def test_r9_p1_3_exhaustive_64_triples_48_histories_25_signatures() -> None:
+    """P1-3: all 25 reachable reducer signatures pass AAAA in every audit arrangement.
+
+    R10 NB-1: the raw code cube `{0, 1, 14, None}^3` has 64 triples, forming 48 stage-class
+    histories (submission codes 1 and 14 share the engine-error class) and 25 signatures.
+    """
     import itertools
 
     validator = _r5_validator()
@@ -4780,8 +4784,20 @@ def test_r9_p1_3_exhaustive_81_triples_25_reachable_signatures() -> None:
         for proj in projections
     }
     assert len(expected) == 25
+    raw_triples = list(itertools.product((0, 1, 14, None), repeat=3))
+    assert len(raw_triples) == 64
+
+    def _cls(code: Any, stage: int) -> str:
+        if code is None:
+            return "missing"
+        if code == 0:
+            return "ok"
+        return "eod" if code == 1 and stage != 1 else "err"
+
+    histories = {tuple(_cls(c, i) for i, c in enumerate(t)) for t in raw_triples}
+    assert len(histories) == 4 * 3 * 4 == 48
     first: dict[tuple[Any, ...], tuple[Any, ...]] = {}
-    for codes in itertools.product((0, 1, 14, None), repeat=3):
+    for codes in raw_triples:
         z = copy.deepcopy(sell)
         z["order_receipts"][4].update(zip(_R9_RC_KEYS, codes, strict=True))
         rec = prov.build_l1_replay_audit_v2(z)["order_outcomes"][4]
@@ -4821,7 +4837,8 @@ def test_r9_p1_3_unreachable_stage_histories_rejected_everywhere() -> None:
             else:
                 with pytest.raises(ValidationError):
                     prov.L1OrderOutcomeV2.model_validate(record)
-    assert accepted == 8 * 16 + 5 * 1 + 25 - 1
+    # R10 P1-3: the 3 set-only reasons admit no per-order history (5 evidence reasons x 16).
+    assert accepted == 5 * 16 + 5 * 1 + 25 - 1
     # Document level: Sentinel's R8 wire edges plus complements, in all three arrangements.
     validator = _r5_validator()
     good, sell = _r7_native("BUY"), _r7_native("SELL")
@@ -4879,3 +4896,258 @@ def test_r9_p1_3_unreachable_stage_histories_rejected_everywhere() -> None:
             assert sig not in reachable, (kind, sig)
             assert sig[1:] not in prov.L1_REASON_STAGE_SIGNATURES[sig[0]], (kind, sig)
             _assert_all_four_manifest_interfaces_reject(_r5_reseal(mut), validator)
+
+
+def test_r10_p1_1_explicit_selection_outranks_competing_cache() -> None:
+    """P1-1: a cache never widens, narrows or replaces an explicit selection (both spellings)."""
+    validator = _r5_validator()
+    kw = _r9_es_kwargs()
+    q, t = kw["l1_quotes_df"], kw["l1_trades_df"]
+    entries = [_R8_BASE + (i + 1) * 2 * 10**9 for i in range(16)]
+    slices = [("NVDA", q, t, e) for e in entries]
+    es = res.evaluate_early_second_six_gate_falsification
+    for pf in (False, True):
+        cache = {
+            side: res.evaluate_hftbacktest_multi_order_markout(
+                slices, side=leg, horizon_ns=2 * 10**9, partial_fill=pf
+            )
+            for side, leg in (("LONG", "BUY"), ("SHORT", "SELL"))
+        }
+        assert all(c["orders_evaluated"] == c["passive_fills"] == 16 for c in cache.values())
+        for cache_kw in ("precomputed_l1_markout_by_leg", "precomputed_l1_markout"):
+            supplied = {cache_kw: cache}
+            for sel, n in ((None, 16), (slices, 16)):
+                out = es(**kw, **supplied, l1_slices=sel)
+                assert out["promoted"] is True, (pf, cache_kw, n)
+                # An omitted or exactly matching selection reuses the cached receipts as-is.
+                assert (
+                    out["l1_markout"]["LONG"]["exchange_model"] == cache["LONG"]["exchange_model"]
+                )
+                assert (
+                    out["l1_markout"]["LONG"]["order_receipts"] == cache["LONG"]["order_receipts"]
+                )
+                doc = prov.build_unified_sota_backtest_manifest_v2(
+                    _build_full_manifest_v2_payload(
+                        window="FIT",
+                        synthetic=False,
+                        l1_buy=out["l1_markout"]["LONG"],
+                        l1_sell=out["l1_markout"]["SHORT"],
+                    )
+                )
+                assert doc["promotion_eligible"] is True
+                _r5_assert_all_four_accept(doc, validator)
+            for sel, n in (([], 0), ((), 0), (slices[:1], 1), (slices[::-1][:2], 2)):
+                out = es(**kw, **supplied, l1_slices=sel)
+                long_rec, short_rec = out["l1_markout"]["LONG"], out["l1_markout"]["SHORT"]
+                assert out["promoted"] is False, (pf, cache_kw, n)
+                assert long_rec["orders_evaluated"] == short_rec["orders_evaluated"] == n
+                assert [o["entry_ts_ns"] for o in long_rec["order_receipts"]] == [s[3] for s in sel]
+                assert all(v["verdict"] == "DISCARD" for v in out["legs"].values())
+                truthful = prov.build_unified_sota_backtest_manifest_v2(
+                    _build_full_manifest_v2_payload(
+                        window="FIT", synthetic=False, l1_buy=long_rec, l1_sell=short_rec
+                    )
+                )
+                assert truthful["promotion_eligible"] is False
+                _r5_assert_all_four_accept(truthful, validator)
+                _assert_all_four_manifest_interfaces_reject(
+                    _r6_replace_audit(_r5_promoted_doc(), "LONG", long_rec), validator
+                )
+    # Two explicit selectors on the lower API compete -> fail closed before any engine work.
+    with pytest.raises(ValueError, match="either slices or entry_timestamps_ns"):
+        res.evaluate_hftbacktest_multi_order_markout(
+            slices, entry_timestamps_ns=entries, side="BUY", horizon_ns=2 * 10**9
+        )
+
+
+def _r10_complete_receipts(pf: bool) -> dict[str, Any]:
+    q, t = _build_prewall_l1_frames(side="BUY")
+    entries = [o["entry_ts_ns"] for o in _r7_native("BUY")["order_receipts"][:16]]
+    complete = _r8_native("BUY", pf, n_entries=16)
+    complete["order_receipts"] = [
+        res.evaluate_hftbacktest_queue_markout(
+            q, t, symbol="NVDA", entry_ts_ns=e, horizon_ns=_FIXED_HORIZON_NS, partial_fill=pf
+        )
+        for e in entries
+    ]
+    return complete
+
+
+def test_r10_p1_2_every_requested_size_spelling_is_validated_and_agrees() -> None:
+    """P1-2: `qty` / `order_qty` / `requested_qty` are one requested size, strictly reconciled."""
+    validator = _r5_validator()
+    sell = _r7_native("SELL")
+    assert res.GATE1_REQUESTED_QTY_KEYS == ("qty", "order_qty", "requested_qty")
+    for pf in (False, True):
+        complete = _r10_complete_receipts(pf)
+        for field in res.GATE1_REQUESTED_QTY_KEYS:
+            good = copy.deepcopy(complete)
+            last = good["order_receipts"][-1]
+            del last["qty"]
+            last[field] = 1.0
+            _r7_assert_promoted_everywhere(good, sell, validator)
+            for bad_size in (0, 0.5):
+                bad = copy.deepcopy(good)
+                bad["order_receipts"][-1][field] = bad_size
+                assert res.verify_gate1_fixed_horizon_eligibility(bad["order_receipts"]) == (
+                    False,
+                    "order_receipt_fill_mismatch",
+                )
+                _r7_assert_discarded_everywhere(bad, sell, "order_receipt_fill_mismatch", validator)
+        one = complete["order_receipts"][0]
+        agreeing = (
+            {"order_qty": 1.0},
+            {"requested_qty": 1},
+            {"order_qty": 1.0, "requested_qty": 1.0},
+            {"qty": 4.0, "order_qty": 4, "requested_qty": 4.0, "fill_ratio": 0.25},
+        )
+        for patch in agreeing:
+            assert res.verify_gate1_fixed_horizon_eligibility(one | patch) == (True, None), patch
+        for patch in (
+            {"order_qty": 2.0},
+            {"requested_qty": 0.5},
+            {"order_qty": 1.0, "requested_qty": 2.0},
+            *(
+                {key: bad}
+                for key in ("order_qty", "requested_qty")
+                for bad in (None, True, "1", float("nan"), float("inf"), -1.0, 0.0)
+            ),
+        ):
+            assert res.verify_gate1_fixed_horizon_eligibility(one | patch) == (
+                False,
+                "order_receipt_fill_mismatch",
+            ), patch
+        # Truly compact receipts (no requested size at all) stay valid.
+        compact = {k: v for k, v in one.items() if k not in ("qty", "fill_ratio")}
+        assert res.verify_gate1_fixed_horizon_eligibility(compact) == (True, None)
+
+
+def test_r10_p2_1_finite_numpy_scalars_are_quantities_bools_are_not() -> None:
+    """P2-1: finite NumPy real scalars validate like floats on all three callers."""
+    validator = _r5_validator()
+    good, sell = _r7_native("BUY"), _r7_native("SELL")
+    passing = (
+        (np.float64(1), 1.0, np.float64(1)),
+        (np.float32(1), 1.0, 1.0),
+        (np.int64(1), 1.0, 1.0),
+        (1.0, 1.0, np.float32(1)),
+        (1.0, np.float32(1), 1.0),
+        (np.int32(4), np.float32(1), np.float32(0.25)),
+        (Decimal("1"), Decimal("1"), Decimal("1.0")),
+        (*json.loads("[1, 1.0, 1]"),),
+        (1.0, float(np.nextafter(1.0, 2.0)), 1.0),
+    )
+    for q, e, ratio in passing:
+        z = copy.deepcopy(good)
+        z["order_receipts"][-1].update(qty=q, exec_qty=e, fill_ratio=ratio)
+        assert res.verify_gate1_fixed_horizon_eligibility(z["order_receipts"][-1]) == (True, None)
+        _r7_assert_promoted_everywhere(z, sell, validator)
+    rejecting = (
+        (True, 1, 1),
+        (np.bool_(True), 1.0, 1.0),
+        (1.0, np.bool_(True), 1.0),
+        (1.0, 1.0, np.bool_(True)),
+        ("1", 1, 1),
+        (np.float64("nan"), 1.0, 1.0),
+        (1.0, np.float32("inf"), 1.0),
+        (1.0, 1.000000002, 1.0),
+    )
+    for q, e, ratio in rejecting:
+        z = copy.deepcopy(good)
+        z["order_receipts"][-1].update(qty=q, exec_qty=e, fill_ratio=ratio)
+        assert res.verify_gate1_fixed_horizon_eligibility(z["order_receipts"][-1]) == (
+            False,
+            "order_receipt_fill_mismatch",
+        ), (q, e, ratio)
+        assert _r7_callers(z, sell) == ("DISCARD", "DISCARD", False)
+    z = copy.deepcopy(good)
+    z["order_receipts"][-1].update(order_qty=np.float32(1), fill_ratio=np.float32(1))
+    _r7_assert_promoted_everywhere(z, sell, validator)
+
+
+def test_r10_p1_3_set_only_reasons_never_per_order_and_stage_reasons_backed() -> None:
+    """P1-3: per-order vs set-only scopes on all four interfaces and three arrangements."""
+    schema = prov.load_unified_sota_backtest_manifest_v2_schema()
+    outcome_schema = jsonschema.Draft202012Validator(
+        {"$ref": "#/$defs/l1_order_outcome", "$defs": schema["$defs"]}
+    )
+    audit_schema = jsonschema.Draft202012Validator(
+        {"$ref": "#/$defs/l1_replay_audit", "$defs": schema["$defs"]}
+    )
+    assert set(prov.L1_SET_ONLY_REASONS) == {
+        "order_receipt_count_mismatch",
+        "order_horizon_mismatch",
+        "order_exchange_model_mismatch",
+    }
+    assert len(prov.L1_PER_ORDER_ONLY_REASONS) == 16
+    assert set(prov.L1_PER_ORDER_ONLY_REASONS) | set(prov.L1_SET_LEVEL_REASONS) == set(
+        prov.GATE1_INELIGIBLE_REASONS_V2
+    )
+    for reason in prov.L1_SET_ONLY_REASONS:
+        record = _r9_outcome_record(reason, (None, False, False, False))
+        assert not outcome_schema.is_valid(record)
+        with pytest.raises(ValidationError, match="set-only"):
+            prov.L1OrderOutcomeV2.model_validate(record)
+    validator = _r5_validator()
+    good, sell = _r7_native("BUY"), _r7_native("SELL")
+    # (1) Genuine set-only failures: every order stays individually eligible -> AAAA.
+    eligible_audits = []
+    for reason in prov.L1_SET_ONLY_REASONS:
+        mixed = copy.deepcopy(sell)
+        o = mixed["order_receipts"][4]
+        if reason == "order_horizon_mismatch":
+            o["markout_horizon_ns"] += 1
+            o["requested_horizon_end_ns"] += 1
+            o["replay_clock_end_ns"] += 1
+        elif reason == "order_exchange_model_mismatch":
+            o["exchange_model"] = next(
+                x for x in res.HFTBACKTEST_EXCHANGE_MODELS if x != o["exchange_model"]
+            )
+        else:
+            mixed["orders_evaluated"] += 1
+        assert res.verify_gate1_fixed_horizon_eligibility(mixed) == (False, reason)
+        audit = prov.build_l1_replay_audit_v2(mixed)
+        assert all(x["gate1_eligible"] for x in audit["order_outcomes"])
+        assert audit["gate1_ineligible_reasons"] == [reason]
+        assert audit_schema.is_valid(audit)
+        eligible_audits.append((reason, mixed))
+        for _kind, doc, _leg in _r9_arrangements(good, sell, mixed):
+            _r5_assert_all_four_accept(doc, validator)
+    # (2) A genuine final engine error relabelled with a set-only reason -> RRRR everywhere.
+    failing = copy.deepcopy(sell)
+    failing["order_receipts"][4]["final_elapse_rc"] = 14
+    for reason in prov.L1_SET_ONLY_REASONS:
+        for _kind, doc, leg in _r9_arrangements(good, sell, failing):
+            _r5_assert_all_four_accept(doc, validator)
+            mut = copy.deepcopy(doc)
+            a = mut["legs"][leg]["SHORT"]["l1"]["replay_audit"]
+            a["order_outcomes"][4]["ineligible_reason"] = reason
+            a["gate1_ineligible_reasons"] = [reason]
+            _assert_all_four_manifest_interfaces_reject(_r5_reseal(mut), validator)
+    # (3) Every per-order-only reason claimed by the set with no order carrying it -> RRRR; the
+    # set-level reasons stay expressible with all orders eligible.
+    horizon_mixed = eligible_audits[
+        [r for r, _ in eligible_audits].index("order_horizon_mismatch")
+    ][1]
+    for _kind, doc, leg in _r9_arrangements(good, sell, horizon_mixed):
+        for reason in prov.GATE1_INELIGIBLE_REASONS_V2:
+            mut = copy.deepcopy(doc)
+            a = mut["legs"][leg]["SHORT"]["l1"]["replay_audit"]
+            assert all(x["gate1_eligible"] for x in a["order_outcomes"])
+            a["gate1_ineligible_reasons"] = [reason]
+            if reason in prov.L1_PER_ORDER_ONLY_REASONS:
+                assert not audit_schema.is_valid(a), reason
+                with pytest.raises(ValidationError, match="no order outcome carries"):
+                    prov.L1ReplayAuditV2.model_validate(a)
+                if reason in ("engine_error:final_elapse", "end_of_data:initial_elapse"):
+                    _assert_all_four_manifest_interfaces_reject(_r5_reseal(mut), validator)
+            else:
+                assert audit_schema.is_valid(a), reason
+                prov.L1ReplayAuditV2.model_validate(a)
+    # (4) Producer: a nested aggregate standing in for one order is malformed per-order evidence.
+    nested = copy.deepcopy(sell)
+    nested["order_receipts"][4] = copy.deepcopy(sell)
+    audit = prov.build_l1_replay_audit_v2(nested)
+    assert audit["order_outcomes"][4]["ineligible_reason"] == "missing_replay_evidence"
+    prov.L1ReplayAuditV2.model_validate(audit)
+    assert audit_schema.is_valid(audit)
