@@ -12,8 +12,7 @@ on:
       - '.github/workflows/t4-promptfoo.yml'
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: t4-public-${{ github.ref }}-${{ github.event_name }}
@@ -22,6 +21,8 @@ concurrency:
 jobs:
   public-replay:
     name: Public T4 fixture replay
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
