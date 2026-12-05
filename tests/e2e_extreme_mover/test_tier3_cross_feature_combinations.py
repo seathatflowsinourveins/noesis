@@ -35,6 +35,7 @@ from nautilus_trader import model as nm
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tests.e2e_extreme_mover import _helpers
 from tests.e2e_extreme_mover.conftest import FakeMarketDataTransport, FakeStockDataStream
+from tests.tv_pack_fixtures import refresh_with_payload
 
 from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
@@ -908,7 +909,7 @@ def test_t3_06_f3_f5_early_second_candidates_rank_into_tv_watchlist_and_mcp(
     }
     movers_path.write_text(json.dumps(movers_payload, indent=2), encoding="utf-8")
 
-    doc = tickets.refresh_tickets_from_paths(
+    doc, sync_payload = refresh_with_payload(
         movers_path=movers_path,
         out_dir=out_dir,
         venue="ALPACA",
@@ -922,10 +923,6 @@ def test_t3_06_f3_f5_early_second_candidates_rank_into_tv_watchlist_and_mcp(
     wl_text = (out_dir / "tier0_sota_tv_movers_first_live.txt").read_text(encoding="utf-8")
     assert "MRNA" in wl_text and "SOXL" in wl_text and "SLGL" in wl_text
     assert wl_text.index("MRNA") < wl_text.index("SLGL")
-
-    sync_payload = json.loads(
-        (out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8")
-    )
     assert sync_payload["schema_version"] == "tier0.tv-watchlist-sync-payload.v1"
     assert sync_payload["zero_cdp"] is True
     assert sync_payload["qty"] == 1
