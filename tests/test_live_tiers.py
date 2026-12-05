@@ -9845,7 +9845,8 @@ def _r14_script_page(
     """Script the open-order page read after ``skip`` truthful ones (one scripted read).
 
     ``saturated`` pads the page to the read limit without ``omit_id``; ``unreadable`` raises an
-    I/O error; ``stale_complete`` is a complete page that still lists the ``stale`` snapshots.
+    I/O error; ``stale_complete`` is a complete page that still lists the ``stale`` snapshots, and
+    ``stale_saturated`` the same page padded to the read limit.
     """
     real = sim.get_orders
     seen = [0]
@@ -9859,9 +9860,12 @@ def _r14_script_page(
         orders = list(real(*args, **kwargs))
         if mode == "saturated":
             return _r11_saturated_open_orders(orders, omit_id=omit_id)
-        assert mode == "stale_complete"
         stale_ids = {str(order.id) for order in stale}
-        return [*stale, *(order for order in orders if str(order.id) not in stale_ids)]
+        page = [*stale, *(order for order in orders if str(order.id) not in stale_ids)]
+        if mode == "stale_saturated":
+            return _r11_saturated_open_orders(page)
+        assert mode == "stale_complete"
+        return page
 
     monkeypatch.setattr(sim, "get_orders", scripted)
 
@@ -9979,8 +9983,9 @@ def test_r14_p1_2_replace_race_reread_never_lets_a_canceled_own_stop_suppress_th
             )
         )
     if stop_state == "working_listed":
-        # The listed stop is working: the broker owns the trigger, nothing is read or sent.
-        assert per_callback == [(0, 0, [], False)] * 3
+        # R15 P1-2a: the listing only stood in for a by-ID 404, so the first breach reads the
+        # stop once. It is working: the broker owns the trigger and nothing is sent.
+        assert per_callback == [(1, 0, [], False), (0, 0, [], False), (0, 0, [], False)]
         assert _r14_open(sim, a_id) == ["new"]
         assert _stop_cover_qty(sim, "NVDA") == Decimal("100")
         return
@@ -10337,6 +10342,252 @@ def test_supervisor_r14_p1_3_pending_successor_404_never_cancels_owner_orders(
     assert out["recovery_mutations"] == [] and out["recovery_triggered"] is False
     assert out["orders_end"] == ["new", "new"]
     assert out["pos_end"] == Decimal("100")
+
+
+# R15 (independent review of 4e1f4ca0, four P1s). LONG prices; a SHORT mirrors them at 100.
+
+
+def _r15_canceled_own_stop_after_replace_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, reread_page: str
+) -> tuple[FaultInjectingAlpacaSim, execution.Guard, str]:
+    """Adopt 100 under the guard's own stop A100, cancel A, and race a favourable ratchet.
+
+    The replace gets the broker's 422; its reread gets one by-ID 404 and ``reread_page``.
+    """
+    sim, _farm, guard, _, _ = _r14_adopt(tmp_path, side)
+    own_a = guard.child
+    assert own_a is not None and own_a.client_order_id.startswith("stop-")
+    a_id = str(own_a.id)
+    stale_a = sim.inspect_order(a_id)
+    sim.external_cancel(a_id)
+    if reread_page in {"stale_complete", "stale_saturated"}:
+        _r14_script_page(sim, monkeypatch, reread_page, stale=(stale_a,))
+    else:
+        _r14_script_page(sim, monkeypatch, reread_page, omit_id=a_id)
+    sim.fail_next("get_order_by_id", 404)
+    sim.reset_call_log()
+    _tick(guard, _mirrored("101", side), "RTH")
+    assert [c.outcome for c in sim.calls("replace_order_by_id")] == ["error:422"]
+    assert [c.outcome for c in sim.calls("get_order_by_id")] == ["fault:404"]
+    assert str(getattr(guard.child, "id", "") or "") == a_id and not guard.triggered
+    return sim, guard, a_id
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("reread_page", ["stale_complete", "stale_saturated"])
+def test_r15_p1_2a_stale_positive_listing_never_suppresses_the_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, reread_page: str
+) -> None:
+    # R15 P1-2a: after the replace race, the reread's page still lists A's last working snapshot
+    # (complete-looking or saturated) though A is cancelled. That listing contradicts the by-ID
+    # 404, so A stays unverified: the first breach reads A once, finds it cancelled and exits 100
+    # in that callback. Three breaches two seconds apart send exactly one exit; nothing fills.
+    sim, guard, a_id = _r15_canceled_own_stop_after_replace_race(
+        tmp_path, monkeypatch, side, reread_page
+    )
+    assert guard._child_unverified()
+    breach = _mirrored("94", side)
+    per_callback: list[tuple[int, list[Decimal]]] = []
+    for _ in range(3):
+        sim.reset_call_log()
+        sim.advance(2)
+        _tick(guard, breach, "RTH")
+        per_callback.append(
+            (
+                len(sim.calls("get_order_by_id")),
+                [Decimal(str(c.payload["qty"])) for c in sim.calls("submit_order")],
+            )
+        )
+    assert per_callback[0] == (1, [Decimal("100")])
+    assert all(not sent for _, sent in per_callback[1:])
+    assert guard.triggered and _r14_open(sim, a_id) == ["canceled"]
+    exits = [o for o in sim.inspect_orders("open", "NVDA") if o.type is OrderType.MARKET]
+    assert [(Decimal(str(o.qty)), Decimal(str(o.filled_qty))) for o in exits] == [
+        (Decimal("100"), Decimal("0"))
+    ]
+    assert abs(_position_qty(sim, "NVDA")) == Decimal("100")  # submitted, not filled
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("spacing", ["200ms", "1200ms"])
+def test_r15_p1_2b_frequent_prints_never_postpone_the_verification_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, spacing: str
+) -> None:
+    # R15 P1-2b: after the replace-race 404, the first breach's read gets another 404 and an
+    # incomplete page, so A stays unverified and the breach is held. Later reads all succeed.
+    # Natural on_price callbacks every 200 ms (no throttle reset) must still read again once a
+    # second has passed since the last read attempt, find A cancelled and exit 100.
+    sim, guard, a_id = _r15_canceled_own_stop_after_replace_race(
+        tmp_path, monkeypatch, side, "saturated"
+    )
+    clock = [time.monotonic() + 1000.0]
+    monkeypatch.setattr(execution.time, "monotonic", lambda: clock[0])
+    step = 0.2 if spacing == "200ms" else 1.2
+    breach = _mirrored("94", side)
+    _r14_script_page(sim, monkeypatch, "saturated", omit_id=a_id)
+    sim.fail_next("get_order_by_id", 404)
+    reads: list[int] = []
+    sent: list[list[Decimal]] = []
+    for _ in range(12):
+        sim.reset_call_log()
+        guard.on_price(breach, "RTH")
+        reads.append(len(sim.calls("get_order_by_id")))
+        sent.append([Decimal(str(c.payload["qty"])) for c in sim.calls("submit_order")])
+        clock[0] += step
+    first_exit = next(i for i, qty in enumerate(sent) if qty)
+    assert reads[0] == 1 and sent[0] == []  # the 404 read: held, nothing sent
+    assert sent[first_exit] == [Decimal("100")]
+    assert sum(1 for qty in sent if qty) == 1
+    # The second read comes once a second has passed since the first, not later.
+    assert first_exit == (5 if spacing == "200ms" else 1)
+    assert sum(reads[:first_exit]) == 1
+    assert guard.triggered and _r14_open(sim, a_id) == ["canceled"]
+    assert abs(_position_qty(sim, "NVDA")) == Decimal("100")  # submitted, not filled
+
+
+def _r15_supervise_owner_fill(
+    tmp_path: Path,
+    side: str,
+    *,
+    scenario: str,
+    by_id: str,
+) -> dict[str, Any]:
+    """Run the supervisor: one breach deferred to owner stop A50 (L50 working), then a fill.
+
+    ``limit_fill``: A is cancelled unfilled, L50 really fills, and the owner works B20 and L30 on
+    the 50 left. ``stop_partial``: A fills 10 and its remainder is cancelled, and the owner works
+    B40 next to L50 on the 90 left. The fill event forces the coverage timer, whose by-ID read of
+    A is a 404 (complete page) or A's truthful cancelled snapshot. Four rebounds at 100 follow.
+    """
+    sign = 1 if side == "LONG" else -1
+
+    def px(raw: str) -> Decimal:
+        return _mirrored(raw, side)
+
+    manifest_dir = tmp_path / "live" / "manifests"
+    manifest_dir.mkdir(parents=True)
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 100 * sign, "100")
+    order_a = sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=50))
+    limit = sim.submit_order(_owner_limit(side, 50))
+    farm, _lane = _live_farm(manifest_dir, sim)
+    execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    out: dict[str, Any] = {}
+
+    def tick(ctx: SimpleNamespace, raw: str) -> None:
+        target = px(raw)
+        sim.set_price("NVDA", target)
+        ctx.guards["NVDA"].last_exit_check = 0.0
+        ctx.sip.deliver("NVDA", target)
+
+    def breach_and_fill(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        sim.auto_fill = False
+        guard.child = execution._normalize_broker_stop_child(
+            sim.inspect_order(order_a.id), symbol="NVDA", exit_side="sell" if sign > 0 else "buy"
+        )
+        sim.reset_call_log()
+        tick(ctx, "94.00")
+        out["deferred"] = guard.deferred_breach_child_id == str(order_a.id)
+        out["breach_mutations"] = len(sim.calls(kind="mutating"))
+        if scenario == "limit_fill":
+            sim.external_cancel(order_a.id)
+            sim.fill(limit.id)
+            filled_order = sim.inspect_order(limit.id)
+            out["owner_orders"] = [
+                sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=20)).id,
+                sim.submit_order(_owner_limit(side, 30)).id,
+            ]
+            event, held = "fill", 50
+        else:
+            sim.fill_partial(order_a.id, 10, px("99.90"))
+            sim.external_cancel(order_a.id)
+            filled_order = sim.inspect_order(order_a.id)
+            out["owner_orders"] = [
+                sim.submit_order(_owner_stop("NVDA", side, px("99.90"), qty=40)).id,
+                limit.id,
+            ]
+            event, held = "partial_fill", 90
+        out["held_before"] = abs(_position_qty(sim, "NVDA"))
+        if by_id == "missing_404":
+            sim.fail_next("get_order_by_id", 404)
+        sim.reset_call_log()
+        _emit_r7_trade_update(
+            ctx, event, filled_order, position_qty=held * sign, execution_id="r15-fill"
+        )
+
+    def rebounds(ctx: SimpleNamespace) -> None:
+        out["timer_by_id"] = [c.outcome for c in sim.calls("get_order_by_id")]
+        out["timer_mutations"] = [c.name for c in sim.calls(kind="mutating")]
+        sent: list[list[Decimal]] = []
+        cancels: list[int] = []
+        for _ in range(4):
+            sim.reset_call_log()
+            sim.advance(2)
+            tick(ctx, "100.00")
+            sent.append([Decimal(str(c.payload["qty"])) for c in sim.calls("submit_order")])
+            cancels.append(len(sim.calls("cancel_order_by_id")))
+        out["sent"] = sent
+        out["cancels"] = cancels
+        out["triggered"] = ctx.guards["NVDA"].triggered
+        out["owner_end"] = _r14_open(sim, *out["owner_orders"])
+        out["held_end"] = abs(_position_qty(sim, "NVDA"))
+        exits = [
+            o
+            for o in sim.inspect_orders("all", "NVDA")
+            if str(o.client_order_id or "").startswith(execution._HARNESS_EXIT_PREFIX)
+        ]
+        out["exit_filled"] = [Decimal(str(o.filled_qty)) for o in exits]
+
+    _run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=3,
+        cadence=3600.0,
+        trade_updates=True,
+        script={1: breach_and_fill, 2: rebounds},
+    )
+    assert out["deferred"] is True and out["breach_mutations"] == 0
+    assert out["timer_by_id"] == ["fault:404" if by_id == "missing_404" else "ok"]
+    assert out["timer_mutations"] == []
+    return out
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("by_id", ["missing_404", "canceled_snapshot"])
+def test_supervisor_r15_p1_3_owner_limit_fill_is_never_taken_for_the_stops_fill(
+    tmp_path: Path, side: str, by_id: str
+) -> None:
+    # R15 P1-3: A50 is cancelled unfilled and the owner's L50 fills; B20 and L30 then work on the
+    # 50 left. The limit's fill event reaches the guard before the forced coverage pass, so the
+    # smaller position is the limit's, not A's: neither a 404 + complete page nor A's cancelled
+    # snapshot releases the owner's orders. Four rebounds leave B20/L30 working, with no exit.
+    out = _r15_supervise_owner_fill(tmp_path, side, scenario="limit_fill", by_id=by_id)
+    assert out["held_before"] == Decimal("50")
+    assert out["sent"] == [[], [], [], []] and out["cancels"] == [0, 0, 0, 0]
+    assert out["triggered"] is False
+    assert out["owner_end"] == ["new", "new"]
+    assert out["held_end"] == Decimal("50") and out["exit_filled"] == []
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("by_id", ["canceled_snapshot", "missing_404"])
+def test_supervisor_r15_p1_4_partial_stop_fill_keeps_the_breach_for_the_residual(
+    tmp_path: Path, side: str, by_id: str
+) -> None:
+    # R15 P1-4: A50 fills 10 and its remainder is cancelled; the matching partial_fill event is
+    # delivered and the owner works B40 next to L50 on the 90 left. A's truthful cancelled
+    # snapshot (filled_qty 10), like a 404 + complete page, keeps the breach A owned, so the
+    # rebounds release B40 and then L50 and submit one market exit for the 90 left (not filled).
+    out = _r15_supervise_owner_fill(tmp_path, side, scenario="stop_partial", by_id=by_id)
+    assert out["held_before"] == Decimal("90")
+    assert out["triggered"] is True
+    assert out["sent"] == [[], [Decimal("90")], [], []]
+    assert out["cancels"][:2] == [1, 1]
+    assert out["owner_end"] == ["canceled", "canceled"]
+    assert out["held_end"] == Decimal("90") and out["exit_filled"] == [Decimal("0")]
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
