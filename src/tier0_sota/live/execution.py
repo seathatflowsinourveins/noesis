@@ -1046,6 +1046,10 @@ _OFFHOURS_EXIT_NOTE = (
 )
 _HARNESS_STOP_PREFIX = "stop-"
 _HARNESS_EXIT_PREFIX = "exit-"
+# R18: paced (1/s) unanswered reads of a pending deferred stop before its working cover decides,
+# and the most replacement hops one resolution follows.
+_DEFERRED_OWNER_UNREADABLE_READS = 3
+_DEFERRED_OWNER_CHAIN_LIMIT = 4
 _WORKING_ORDER_STATUSES = frozenset(
     {"new", "accepted", "partially_filled", "pending_new", "pending_replace"}
 )
@@ -1462,6 +1466,14 @@ class Guard:
     deferred_breach_owner_pending: bool = False
     # R17: when the last by-ID read of a pending deferred stop was attempted (paced 1/s).
     deferred_owner_read_mono: float = 0.0
+    # R18 P1-1: consecutive paced reads of a pending deferred stop that answered nothing (404 or
+    # an error). After ``_DEFERRED_OWNER_UNREADABLE_READS`` of them, a working-stop shortfall on
+    # the shares held decides the breach instead of a read that may never come back.
+    deferred_owner_failed_reads: int = 0
+    # R18 P1-1: per foreign exit order (an owner's limit), an upper bound on its shares filled
+    # since the breach: the least of its cumulative fill and the fall the notice's own position
+    # shows. Used only to withhold the shortfall exit, never to settle the stop's ownership.
+    deferred_foreign_fill_bound: dict[str, Decimal] = field(default_factory=dict)
     _last_fetch_child_missing_by_id: bool = False
     seen_fallback_fill_keys: dict[tuple[str, ...], None] = field(default_factory=dict)
     observed_position_qty: Decimal | None = None
@@ -2636,6 +2648,8 @@ class Guard:
             self.deferred_breach_position_qty = None
             self.deferred_breach_stop_gone = False
             self.deferred_breach_owner_pending = False
+            self.deferred_owner_failed_reads = 0
+            self.deferred_foreign_fill_bound.clear()
             self.child_fill_event_lineage_ids.clear()
 
     def _defer_breach_to_child(
@@ -2644,16 +2658,24 @@ class Guard:
         """Retain a breached print against ``child_id`` with the whole shares held at the time.
 
         A later breach deferred to the same stop refreshes the print but keeps the shares held at
-        the first one, so a fill in between stays visible (R15).
+        the first one, so a fill in between stays visible (R15). R18 P1-3: while a breach is held
+        for a stop that ended (pending its own evidence, or latched), a later breach never moves
+        it to another stop: that would erase the obligation the ended stop's notice settles.
         """
+        if (
+            self.deferred_breach_owner_pending or self.deferred_breach_stop_gone
+        ) and self.deferred_breach_child_id not in (None, child_id):
+            return
         same_stop = self.deferred_breach_child_id == child_id
         self.deferred_breach_child_id = child_id
         self.deferred_breach_ts = ts or self.last_trade_ts or datetime.now(UTC)
         self.deferred_breach_price = price
         if not same_stop or self.deferred_breach_position_qty is None:
             self.deferred_breach_position_qty = whole
+            self.deferred_foreign_fill_bound.clear()
         self.deferred_breach_stop_gone = False
         self.deferred_breach_owner_pending = False
+        self.deferred_owner_failed_reads = 0
 
     def _drop_deferred_breach(self) -> None:
         """Forget a retained breach whose stop ended without filling (R17)."""
@@ -2663,6 +2685,31 @@ class Guard:
         self.deferred_breach_position_qty = None
         self.deferred_breach_stop_gone = False
         self.deferred_breach_owner_pending = False
+        self.deferred_owner_failed_reads = 0
+        self.deferred_foreign_fill_bound.clear()
+
+    def _note_foreign_exit_fill(
+        self, order_id: str, filled_qty: Decimal | None, position_qty: Decimal | None
+    ) -> None:
+        """Bound another order's post-breach fill from its notice (R18 P1-1).
+
+        The bound is the least of the order's cumulative fill and the fall since the breach that
+        the notice's own position shows; a part filled before the breach is never counted. An
+        unstated quantity leaves only the position's bound. It only withholds a shortfall exit.
+        """
+        breach_whole = self.deferred_breach_position_qty
+        if not order_id or self.deferred_breach_child_id is None or breach_whole is None:
+            return
+        bound = Decimal("Infinity")
+        if filled_qty is not None and filled_qty.is_finite() and filled_qty >= 0:
+            bound = filled_qty
+        if position_qty is not None and position_qty.is_finite():
+            fall = breach_whole - position_qty.to_integral_value(rounding=ROUND_FLOOR)
+            bound = min(bound, max(fall, Decimal(0)))
+        prev = self.deferred_foreign_fill_bound.pop(order_id, None)
+        self.deferred_foreign_fill_bound[order_id] = bound if prev is None else max(prev, bound)
+        while len(self.deferred_foreign_fill_bound) > _BREACH_RECONCILE_CANDIDATE_LIMIT:
+            self.deferred_foreign_fill_bound.pop(next(iter(self.deferred_foreign_fill_bound)))
 
     def _note_deferred_stop_exit_fill(self, order_id: str, replaces: str) -> bool:
         """Whether an exit fill notice is the deferred stop's own fill (R16 P1-3, R17).
@@ -2682,12 +2729,16 @@ class Guard:
         return False
 
     def _resolve_pending_deferred_owner(self) -> None:
-        """One paced by-ID read of a pending deferred stop; its own answer settles it (R17).
+        """One paced read of a pending deferred stop's lineage; its own answer settles it.
 
         A stated fill (any status) means the stop took shares past the breached print: the
-        breach latches on this print. A terminal answer with no fill means it was cancelled:
-        the breach is dropped and the owner's orders stay. A working answer restores it as the
-        stop. Another 404 or an error keeps it pending, with no owner order touched.
+        breach latches on this print. A truthful ``replaced`` answer is not the end of the stop
+        (R18 P1-2): its successor is read in turn and becomes the deferred stop, so the
+        successor's own fill (read or notice) still settles the breach. A terminal answer with no
+        fill and no successor means it was cancelled: the breach is dropped and the owner's
+        orders stay. A working answer restores it as the stop. Another 404 or an error keeps it
+        pending (R17); after ``_DEFERRED_OWNER_UNREADABLE_READS`` of them the working stop cover
+        on the shares held decides (R18 P1-1, ``_settle_unreadable_deferred_owner``).
         """
         deferred = self.deferred_breach_child_id
         if not self.deferred_breach_owner_pending or deferred is None or self.triggered:
@@ -2701,30 +2752,99 @@ class Guard:
         ):
             return
         self.deferred_owner_read_mono = time.monotonic()
-        try:
-            snap = self.lane.trading_client.get_order_by_id(deferred)
-        except (APIError, OSError) as exc:
-            status_code = getattr(exc, "status_code", None)
-            self._note_protection_fault(f"DEFERRED_OWNER_READ_{status_code or 'IO'}", exc)
-            return
-        if str(getattr(snap, "id", "") or "") != deferred:
-            return
-        filled = _parse_finite_decimal(getattr(snap, "filled_qty", None)) or Decimal(0)
-        status = _enum_text(getattr(snap, "status", ""))
-        if filled > 0:
-            self.deferred_breach_owner_pending = False
-            self.deferred_breach_stop_gone = True
-        elif status in _WORKING_ORDER_STATUSES:
-            self.deferred_breach_owner_pending = False
-            self.child = _normalize_broker_stop_child(
-                snap, symbol=self.symbol, exit_side="sell" if self.side == "LONG" else "buy"
-            )
-        else:
+        exit_side = "sell" if self.side == "LONG" else "buy"
+        seen: set[str] = set()
+        while True:
+            seen.add(deferred)
+            try:
+                snap = self.lane.trading_client.get_order_by_id(deferred)
+            except (APIError, OSError) as exc:
+                status_code = getattr(exc, "status_code", None)
+                self._note_protection_fault(f"DEFERRED_OWNER_READ_{status_code or 'IO'}", exc)
+                self.deferred_owner_failed_reads += 1
+                if self.deferred_owner_failed_reads >= _DEFERRED_OWNER_UNREADABLE_READS:
+                    self._settle_unreadable_deferred_owner()
+                return
+            if str(getattr(snap, "id", "") or "") != deferred:
+                return
+            self.deferred_owner_failed_reads = 0
+            filled = _parse_finite_decimal(getattr(snap, "filled_qty", None)) or Decimal(0)
+            status = _enum_text(getattr(snap, "status", ""))
+            successor = str(getattr(snap, "replaced_by", None) or "")
+            if filled > 0:
+                self.deferred_breach_owner_pending = False
+                self.deferred_breach_stop_gone = True
+                return
+            if status == "replaced" and successor and successor not in seen:
+                if len(seen) >= _DEFERRED_OWNER_CHAIN_LIMIT or not (
+                    _consume_read_slot(self.lane, now_s)
+                    or self.lane.rate_budget.try_consume(now_s, is_exit=True)
+                ):
+                    # The lineage continues; keep its newest known stop pending.
+                    self.deferred_breach_child_id = successor
+                    return
+                # R18 P1-2: the obligation follows the stop's lineage to its successor.
+                self.deferred_breach_child_id = successor
+                deferred = successor
+                continue
+            if status in _WORKING_ORDER_STATUSES:
+                self.deferred_breach_owner_pending = False
+                self.child = _normalize_broker_stop_child(
+                    snap, symbol=self.symbol, exit_side=exit_side
+                )
+                return
             self._drop_deferred_breach()
             self._note_protection_fault(
                 "DEFERRED_STOP_ENDED_UNFILLED",
                 f"stop {deferred} ended {status or '-'} with no fill; the owner's orders stay",
             )
+            return
+
+    def _settle_unreadable_deferred_owner(self) -> None:
+        """Decide a breach whose ended stop stays unreadable by its working cover (R18 P1-1).
+
+        The shares held after a genuine breach that no known foreign fill accounts for, and that
+        working stop orders do not fully cover, are exited: the breach latches. Full working stop
+        cover (an owner's replacement stop, say) keeps it pending with no order touched. A fall
+        the bounded foreign fills explain (an owner's limit filled) is not the stop's; an
+        unreadable or incomplete open-order page decides nothing.
+        """
+        breach_whole = self.deferred_breach_position_qty
+        held = _parse_finite_decimal(getattr(self.parent, "filled_qty", None))
+        if breach_whole is None or held is None:
+            return
+        whole = held.to_integral_value(rounding=ROUND_FLOOR)
+        if whole < 1:
+            return
+        foreign = sum(self.deferred_foreign_fill_bound.values(), Decimal(0))
+        if breach_whole - whole - foreign <= 0:
+            return
+        now_s = time.time()
+        if not (
+            _consume_read_slot(self.lane, now_s)
+            or self.lane.rate_budget.try_consume(now_s, is_exit=True)
+        ):
+            return
+        orders, complete = _read_open_order_book(self.lane.trading_client)
+        if orders is None or not complete:
+            return
+        exit_side = "sell" if self.side == "LONG" else "buy"
+        cover = Decimal(0)
+        for order in _exit_side_orders(orders, self.symbol, exit_side):
+            if _order_type_text(order) not in _STOP_ORDER_TYPES:
+                continue
+            qty = _parse_finite_decimal(getattr(order, "qty", None)) or Decimal(0)
+            done = _parse_finite_decimal(getattr(order, "filled_qty", None)) or Decimal(0)
+            cover += max(qty - done, Decimal(0))
+        if cover >= whole:
+            return
+        self.deferred_breach_owner_pending = False
+        self.deferred_breach_stop_gone = True
+        self._note_protection_fault(
+            "DEFERRED_STOP_UNREADABLE_SHORTFALL",
+            f"stop {self.deferred_breach_child_id} unreadable after "
+            f"{self.deferred_owner_failed_reads} reads; {whole} held, {cover} under working stops",
+        )
 
     def _child_unverified(self) -> bool:
         """Whether ``self.child`` is a kept snapshot that no broker read has confirmed (R14)."""
@@ -4537,7 +4657,7 @@ class Guard:
                     self._defer_breach_to_child(
                         deferred_id, price, effective_whole, ts=self.last_trade_ts or now_utc
                     )
-                else:
+                elif not (self.deferred_breach_owner_pending or self.deferred_breach_stop_gone):
                     self.deferred_breach_child_id = None
                     self.deferred_breach_ts = self.last_trade_ts or now_utc
                     self.deferred_breach_price = price
@@ -9601,6 +9721,9 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard.deferred_breach_stop_gone = prev.deferred_breach_stop_gone
         guard.deferred_breach_owner_pending = prev.deferred_breach_owner_pending
         guard.deferred_owner_read_mono = prev.deferred_owner_read_mono
+        guard.deferred_owner_failed_reads = prev.deferred_owner_failed_reads
+    if guard.deferred_breach_child_id is not None:
+        guard.deferred_foreign_fill_bound = dict(prev.deferred_foreign_fill_bound)
     if (
         guard.child is not None
         and prev.child_fill_event_id is not None
@@ -14402,13 +14525,17 @@ def run_execution(
                         not in_chain
                         and ev.order_id
                         and ev.side == exit_side
-                        and guard._note_deferred_stop_exit_fill(ev.order_id, ev.replaces)
+                        and guard.deferred_breach_child_id is not None
                     ):
-                        # R16 P1-3 / R17: the ended deferred stop's own late fill notice settles
-                        # its fill; the guard now tracks another stop, so it is neither a foreign
-                        # fill nor that stop's. A foreign fill (an owner's limit) settles
-                        # nothing: its position is historical (R17 P1-3).
-                        continue
+                        if guard._note_deferred_stop_exit_fill(ev.order_id, ev.replaces):
+                            # R16 P1-3 / R17: the ended deferred stop's own late fill notice
+                            # settles its fill; the guard now tracks another stop, so it is
+                            # neither a foreign fill nor that stop's.
+                            continue
+                        # R17 P1-3: a foreign fill (an owner's limit) settles nothing; its
+                        # position is historical. R18 P1-1: its bounded post-breach part only
+                        # withholds the shortfall exit of an unreadable ended stop.
+                        guard._note_foreign_exit_fill(ev.order_id, ev.order_filled_qty, ev_pos_abs)
                     if in_chain:
                         matched_in_chain_indices.add(idx)
                         guard._record_child_fill_event(
