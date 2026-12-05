@@ -3646,225 +3646,6 @@ def _partition_grand_watchlist_sections(
     return top_syms, early_out, rev_out
 
 
-def render_tv_watchlist(
-    tickets: Sequence[Mapping[str, Any]],
-    *,
-    exchange_map: Mapping[str, str] | None = None,
-    ranked_entries: Sequence[Mapping[str, Any]] | None = None,
-    staged_presets: Sequence[Mapping[str, Any]] | None = None,
-    grand_ranking: Mapping[str, Any] | None = None,
-) -> str:
-    """Render grouped TV watchlist (`###00..###02` Grand Rank when present + `###01..###07`)."""
-    merged_ex: dict[str, str] = dict(exchange_map or {})
-    _extract_exchange_entries(ranked_entries, merged_ex)
-    _extract_exchange_entries(tickets, merged_ex)
-    _extract_exchange_entries(staged_presets, merged_ex)
-
-    def _fmt_row(row: Mapping[str, Any]) -> str:
-        return _format_tv_row_symbol(row, exchange_map=merged_ex)
-
-    def _fmt_sym(sym: str) -> str:
-        return resolve_tv_exchange_symbol(sym, exchange_map=merged_ex)
-
-    grand = dict(grand_ranking) if isinstance(grand_ranking, Mapping) and grand_ranking else {}
-    disarmed_syms = _extract_grand_disarmed_symbols(
-        grand_ranking=grand,
-        extra_pools=(tickets, ranked_entries or (), staged_presets or ()),
-    )
-    grand_top, grand_early, grand_rev = _extract_grand_ranking_buckets(
-        grand, disarmed_syms=disarmed_syms, exchange_map=merged_ex
-    )
-    grand_mega, grand_landscape, grand_mid_large, has_wave3_dual = _extract_grand_wave3_buckets(
-        grand, disarmed_syms=disarmed_syms, exchange_map=merged_ex
-    )
-    has_grand = bool(grand_top or grand_early or grand_rev or has_wave3_dual)
-
-    live_ranked = [
-        e
-        for e in (ranked_entries or ())
-        if isinstance(e, Mapping)
-        and str(e.get("symbol", "")).strip()
-        and _opt_float(e.get("last_price"), min_val=0.0001) is not None
-        and not _row_is_disarmed_or_wide_spread(
-            e, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
-        )
-        and (
-            str(e.get("extreme_mover_hold_reason") or "").strip() not in LOW_EXTREME_HOLD_REASONS
-            or str(e.get("watch_tier") or "").strip().upper()
-            in {"UV_DARKPOOL_BUILDUP", "OVERNIGHT_ACTIVE"}
-        )
-    ]
-    staged_rows = [
-        p
-        for p in (staged_presets or ())
-        if isinstance(p, Mapping) and str(p.get("symbol", "")).strip()
-    ]
-    safe_tickets = [
-        t
-        for t in tickets
-        if isinstance(t, Mapping)
-        and str(t.get("symbol", "")).strip()
-        and not _row_is_disarmed_or_wide_spread(
-            t, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
-        )
-    ]
-    combined_rows = (*safe_tickets, *live_ranked, *staged_rows)
-
-    movers = list(dict.fromkeys(tvs for row in combined_rows if (tvs := _fmt_row(row))))[:15]
-    manual_staged_syms = list(dict.fromkeys(tvs for row in staged_rows if (tvs := _fmt_row(row))))
-    darkpool_uv = list(
-        dict.fromkeys(
-            tvs
-            for row in combined_rows
-            if (tvs := _fmt_row(row))
-            and (
-                (_opt_float(row.get("darkpool_trf_ratio"), min_val=0.0) or 0.0) >= 0.35
-                or row.get("unusual_volume_buildup") is True
-                or str(row.get("watch_tier") or "").strip().upper() == "UV_DARKPOOL_BUILDUP"
-                or (
-                    _opt_float(
-                        row.get("rvol")
-                        if row.get("rvol") is not None
-                        else row.get("rvol_normalized"),
-                        min_val=0.0,
-                    )
-                    or 0.0
-                )
-                >= 2.0
-                or (_opt_float(row.get("hidden_volume_ratio"), min_val=0.0) or 0.0) >= 1.15
-            )
-        )
-    )
-    if has_grand:
-        g_top_syms, g_early_syms, g_rev_syms = _partition_grand_watchlist_sections(
-            grand_top,
-            grand_early,
-            grand_rev,
-            exchange_map=merged_ex,
-            deduplicate=False,
-        )
-        if has_wave3_dual:
-            g_mega_syms = list(
-                dict.fromkeys(tvs for r in (*grand_mega, *grand_top) if (tvs := _fmt_row(r)))
-            )[:15]
-            g_land_syms = list(dict.fromkeys(tvs for r in grand_landscape if (tvs := _fmt_row(r))))[
-                :15
-            ]
-            g_mid_syms = list(dict.fromkeys(tvs for r in grand_mid_large if (tvs := _fmt_row(r))))[
-                :15
-            ]
-            sections = [
-                "###00_GRAND_RANK_MEGA_TREND_TOP",
-                *g_mega_syms,
-                "###01_LANDSCAPE_EXTREME_MOVERS",
-                *g_land_syms,
-                "###02_LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS",
-                *g_mid_syms,
-                "###03_DECISIVE_REVERSAL_WATCH",
-                *g_rev_syms,
-                "###04_EARLY_MOMENTUM_IGNITION",
-                *g_early_syms,
-                "###05_LIVE_MOVERS_TOP15",
-                *movers,
-                "###06_DARKPOOL_UNUSUAL_VOL",
-                *darkpool_uv,
-                "###07_BIDIRECTIONAL_PAIRS",
-                "AMEX:SOXL",
-                "AMEX:SOXS",
-                "NASDAQ:TQQQ",
-                "NASDAQ:SQQQ",
-                "AMEX:UPRO",
-                "AMEX:SPXS",
-                "###08_OVERNIGHT_24X5_LEADERS",
-                *(_fmt_sym(s) for s in OVERNIGHT_24X5_LEADERS),
-                "###09_MACRO_REGIME_BREADTH",
-                "AMEX:SPY",
-                "NASDAQ:QQQ",
-                "AMEX:IWM",
-                "AMEX:RSP",
-                "NASDAQ:SOXX",
-                "CBOE:VIX",
-                "NASDAQ:TLT",
-                "###10_CRASH_DEFENSIVE_HEDGES",
-                "AMEX:SOXS",
-                "NASDAQ:SQQQ",
-                "AMEX:SPXS",
-                "AMEX:SDOW",
-            ]
-            if manual_staged_syms:
-                sections.extend(["###11_MANUAL_STAGED_PRESETS", *manual_staged_syms])
-            return "\n".join(sections) + "\n"
-        sections = [
-            "###00_GRAND_RANK_TOP_DECISIVE",
-            *g_top_syms,
-            "###01_EARLY_MOMENTUM_IGNITION",
-            *g_early_syms,
-            "###02_DECISIVE_REVERSAL_WATCH",
-            *g_rev_syms,
-            "###03_LIVE_MOVERS_TOP15",
-            *movers,
-            "###04_DARKPOOL_UNUSUAL_VOL",
-            *darkpool_uv,
-            "###05_BIDIRECTIONAL_PAIRS",
-            "AMEX:SOXL",
-            "AMEX:SOXS",
-            "NASDAQ:TQQQ",
-            "NASDAQ:SQQQ",
-            "AMEX:UPRO",
-            "AMEX:SPXS",
-            "###06_OVERNIGHT_24X5_LEADERS",
-            *(_fmt_sym(s) for s in OVERNIGHT_24X5_LEADERS),
-            "###07_MACRO_REGIME_BREADTH",
-            "AMEX:SPY",
-            "NASDAQ:QQQ",
-            "AMEX:IWM",
-            "AMEX:RSP",
-            "NASDAQ:SOXX",
-            "CBOE:VIX",
-            "NASDAQ:TLT",
-            "###08_CRASH_DEFENSIVE_HEDGES",
-            "AMEX:SOXS",
-            "NASDAQ:SQQQ",
-            "AMEX:SPXS",
-            "AMEX:SDOW",
-        ]
-        if manual_staged_syms:
-            sections.extend(["###09_MANUAL_STAGED_PRESETS", *manual_staged_syms])
-        return "\n".join(sections) + "\n"
-
-    sections = [
-        "###01_MACRO_REGIME_BREADTH",
-        "AMEX:SPY",
-        "NASDAQ:QQQ",
-        "AMEX:IWM",
-        "AMEX:RSP",
-        "NASDAQ:SOXX",
-        "CBOE:VIX",
-        "NASDAQ:TLT",
-        "###02_CRASH_DEFENSIVE_HEDGES",
-        "AMEX:SOXS",
-        "NASDAQ:SQQQ",
-        "AMEX:SPXS",
-        "AMEX:SDOW",
-        "###03_LIVE_MOVERS_TOP15",
-        *movers,
-        "###04_DARKPOOL_UNUSUAL_VOL",
-        *darkpool_uv,
-        "###05_BIDIRECTIONAL_PAIRS",
-        "AMEX:SOXL",
-        "AMEX:SOXS",
-        "NASDAQ:TQQQ",
-        "NASDAQ:SQQQ",
-        "AMEX:UPRO",
-        "AMEX:SPXS",
-        "###06_OVERNIGHT_24X5_LEADERS",
-        *(_fmt_sym(s) for s in OVERNIGHT_24X5_LEADERS),
-    ]
-    if manual_staged_syms:
-        sections.extend(["###07_MANUAL_STAGED_PRESETS", *manual_staged_syms])
-    return "\n".join(sections) + "\n"
-
-
 def render_tv_movers_first_watchlist(
     tickets: Sequence[Mapping[str, Any]],
     *,
@@ -7439,7 +7220,6 @@ def build_tv_watchlist_sync_payload(
         "sync_policy": "delta_gated_15m_max_96_per_day",
         "sync_file_urls": {
             "movers_first": "http://127.0.0.1:8793/tv_sota_pack/tier0_sota_tv_movers_first_live.txt",
-            "watchlists": "http://127.0.0.1:8793/tv_sota_pack/tier0_sota_tv_watchlists_live.txt",
             "landscape_extreme_movers": "http://127.0.0.1:8793/tv_sota_pack/tier0_sota_tv_landscape_extreme_movers_live.txt",
             "high_liq_mid_large_caps": "http://127.0.0.1:8793/tv_sota_pack/tier0_sota_tv_high_liq_mid_large_caps_live.txt",
         },
@@ -7962,16 +7742,6 @@ def refresh_tickets_from_paths(
         out_dir / "TV_ORDER_PRESET_CARDS.md", render_order_preset_cards_markdown(order_presets)
     )
     _atomic_write_text(
-        out_dir / "tier0_sota_tv_watchlists_live.txt",
-        render_tv_watchlist(
-            doc["tickets"],
-            exchange_map=ex_map,
-            ranked_entries=movers.get("entries"),
-            staged_presets=manual_staged,
-            grand_ranking=grand_ranking or None,
-        ),
-    )
-    _atomic_write_text(
         out_dir / "tier0_sota_tv_movers_first_live.txt",
         render_tv_movers_first_watchlist(
             doc["tickets"],
@@ -8035,9 +7805,6 @@ def refresh_tickets_from_paths(
             grand_ranking=grand_ranking or None,
             workflow_manifest=workflow_manifest,
         )
-    _atomic_write_text(
-        out_dir / "tv_watchlist_sync_payload.json", json.dumps(watchlist_payload, indent=2) + "\n"
-    )
 
     artifacts_map = {
         "tickets_json": "live_half_auto_tickets.json",
@@ -8050,11 +7817,9 @@ def refresh_tickets_from_paths(
         "grand_rank_alerts_json": "tv_grand_rank_alerts.json",
         "alerts_and_screener_playbook_md": "TV_ALERTS_AND_SCREENER_PLAYBOOK.md",
         "upstream_convergence_manifest_json": "tv_upstream_sota_convergence_manifest.json",
-        "watchlist_txt": "tier0_sota_tv_watchlists_live.txt",
         "watchlist_movers_first_txt": "tier0_sota_tv_movers_first_live.txt",
         "landscape_extreme_movers_watchlist_txt": "tier0_sota_tv_landscape_extreme_movers_live.txt",
         "high_liq_mid_large_caps_watchlist_txt": "tier0_sota_tv_high_liq_mid_large_caps_live.txt",
-        "watchlist_sync_payload_json": "tv_watchlist_sync_payload.json",
         "finos_cockpit_json": "finos_tv_cockpit.json",
         "staged_scan_json": "staged_scan_presets.json",
         "audit_duckdb": "tv_half_auto_audit.duckdb",
