@@ -455,8 +455,8 @@
     "src_files_mapped_ratio": "33/33",
     "zero_paper_winners_audit": {
       "ok": true,
-      "checked_default_packages": 53,
-      "imported_packages_count": 41,
+      "checked_default_packages": 54,
+      "imported_packages_count": 42,
       "cli_mcp_portal_mapped": [
         "ast-grep-cli",
         "dagster-webserver",
@@ -1413,6 +1413,7 @@
     "tests/test_h121_study.py",
     "tests/test_h122_study.py",
     "tests/test_h124_h126_study.py",
+    "tests/test_item501_observer_bounded_timeout.py",
     "tests/test_live_8pm_transition_drill.py",
     "tests/test_live_automation.py",
     "tests/test_live_e2e_stage_manifest.py",

@@ -188,3 +188,66 @@ def test_spdx_license_firewall_excludes_pineforge_codegen() -> None:
     for dep_file in ("pyproject.toml", "uv.lock"):
         text = (REPO_ROOT / dep_file).read_text(encoding="utf-8").lower()
         assert "pineforge-codegen" not in text, f"Non-OSI pineforge-codegen leaked into {dep_file}"
+
+
+def test_observer_sdk_transport_rule_is_path_scoped(tmp_path: Path) -> None:
+    """Exercise the configured rules on inert source text at real project-relative paths."""
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    shutil.copy(REPO_ROOT / "rules/zero_self_invention.yml", rules)
+    (tmp_path / "sgconfig.yml").write_text("ruleDirs: [rules]\n")
+    directory = tmp_path / "src/tier0_sota/live"
+    directory.mkdir(parents=True)
+    scanner = directory / "scanner.py"
+    imports = [
+        "from requests import Response",
+        "from requests.adapters import HTTPAdapter",
+        "from requests.exceptions import RequestException, Timeout",
+    ]
+    rejected = [
+        "import requests",
+        "from requests import Response, Session",
+        "from requests.adapters import HTTPAdapter as Adapter",
+        "from httpx import Client",
+        "importlib.import_module('requests.adapters')",
+        "client._session.get('/fixture')",
+        "session.request('GET', '/fixture')",
+        "requests.get('/fixture')",
+        "HTTPAdapter().send(prepared)",
+        "send = adapter.send",
+        "super().send(prepared)",
+    ]
+    approved = [
+        *imports,
+        "class ObserverDeadlineHTTPAdapter(HTTPAdapter):",
+        "    def send(self, request):",
+        "        return super().send(request)",
+        "client._session.mount('https://', adapter)",
+    ]
+    scanner.write_text("\n".join([*approved, *rejected]) + "\n")
+    (directory / "other.py").write_text("\n".join(imports) + "\n")
+    binary = shutil.which("ast-grep")
+    assert binary is not None
+    proc = subprocess.run(
+        [
+            binary,
+            "scan",
+            "--threads",
+            "1",
+            "--json=compact",
+            "--filter",
+            "^(observer-sdk-transport-only|no-raw-http-broker-polling)$",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, proc.stderr
+    hits = {
+        (Path(hit["file"]).name, hit["range"]["start"]["line"]) for hit in json.loads(proc.stdout)
+    }
+    assert hits == {
+        *(("other.py", i) for i in range(len(imports))),
+        *(("scanner.py", len(approved) + i) for i in range(len(rejected))),
+    }
