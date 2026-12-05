@@ -31,14 +31,14 @@ WSL_SETUP_SH = REMOTE_DIR / "setup_noesis_wsl_remote_host.sh"
 WIN_SERVE_PS1 = REMOTE_DIR / "setup_noesis_windows_tailscale_serve.ps1"
 DOCTOR_SH = REMOTE_DIR / "noesis_remote_doctor.sh"
 
-EXPECTED_ORCA_VERSION = "1.4.287"
-EXPECTED_ORCA_SHA256 = "a3a0240109ff4d968b5916eb83ae33b7bac2922179357e68fcfe3556b6ab1e15"
+EXPECTED_ORCA_VERSION = "1.4.288"
+EXPECTED_ORCA_SHA256 = "a99094e13d24133f0957e1446ae64198d91a93575246da7b5f16bece497deaf6"
 EXPECTED_ORCA_DESKTOP_DEB_SHA256 = (
-    "82c32d52a48053d8fa4f9e6572ffc7215ec5e686893d071c345f0b803fe8a99a"
+    "95ae83e58aff9e8dafcebd10c3004b217efcd7a22500bb327aca3b1f60b7da7a"
 )
 # Windows installer digest: ADR-0034 records it; no script installs or verifies that installer.
 EXPECTED_ORCA_WINDOWS_SETUP_SHA256 = (
-    "b9935a0f646a3e9ca6ccaaaa9b5f4d4aeb17f1d0ba0c0f76705e438a5a9dda9d"
+    "413de2b88e4ead1a3c2783a1bdc98671d44b8c56545255d17d24cd7f59aa02fe"
 )
 # Previous release (v1.4.285), kept only in the ADR-0034 2026-12-03 addendum as the repository
 # half of the rollback record. None of these may return to the setup script or to the live pin
@@ -47,6 +47,13 @@ PREVIOUS_ORCA_RELEASE_SHA256 = {
     "server archive": "30dc50246643550d3a9c1790df678f22116a651d341eb75da44569c8e73a8326",
     "desktop package": "27552e3a2852c7663b7b174713e36a8a60d29d225e5b2b253b4c3aad394dcc4b",
     "Windows installer": "5bda93136193d1c607c9068ddb807e9afcd2fe4c10e9c4729af9cf627fb815ca",
+}
+# Superseded v1.4.287 pin (PR #252), kept only as historical attribution in the ADR-0034
+# 2026-12-03 addendum. None of these may remain in the setup script or in the live pin statements.
+SUPERSEDED_ORCA_14287_SHA256 = {
+    "server archive": "a3a0240109ff4d968b5916eb83ae33b7bac2922179357e68fcfe3556b6ab1e15",
+    "desktop package": "82c32d52a48053d8fa4f9e6572ffc7215ec5e686893d071c345f0b803fe8a99a",
+    "Windows installer": "b9935a0f646a3e9ca6ccaaaa9b5f4d4aeb17f1d0ba0c0f76705e438a5a9dda9d",
 }
 EXPECTED_TCP_PORTS = (2222, 6768)
 EXPECTED_HTTPS_PORTS = (
@@ -572,7 +579,7 @@ def test_wsl_setup_converges_settings_workspace_dir_and_guards_running_orca(
     assert "/opt/stub-bin" not in segs
 
     # 4b. version_matches_exact accepts the exact pin (bare, v-prefixed, embedded) and rejects
-    # digit collisions, a four-part version, a pre-release suffix and both earlier pins.
+    # digit collisions, a four-part version, a pre-release suffix and earlier pins.
     pin = EXPECTED_ORCA_VERSION
     for good_ver in (pin, f"v{pin}", f"orca {pin}", f"orca-ide v{pin} (linux-x64)"):
         ok_ver = subprocess.run(
@@ -583,7 +590,15 @@ def test_wsl_setup_converges_settings_workspace_dir_and_guards_running_orca(
             check=False,
         )
         assert ok_ver.returncode == 0, good_ver
-    for bad_ver in (f"{pin}0", f"1{pin}", f"{pin}.1", f"{pin}-rc1", "1.4.281", "1.4.285"):
+    for bad_ver in (
+        f"{pin}0",
+        f"1{pin}",
+        f"{pin}.1",
+        f"{pin}-rc1",
+        "1.4.281",
+        "1.4.285",
+        "1.4.287",
+    ):
         rej_ver = subprocess.run(
             [bash, str(harness), "version_matches_exact", bad_ver, pin],
             env=env,
@@ -5151,7 +5166,7 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     # invalid state even if precheck is bypassed directly (zero revision bump).
     tx_marker = (
         '  run_as_target python3 - "$db_path" "$lock_path" "$profile_dir" "$canonical_ws" '
-        '"$unit_name" "$target_perm" "${ORCA_VERSION:-1.4.287}" "$overrides_out_file" <<\'PY\'\n'
+        '"$unit_name" "$target_perm" "${ORCA_VERSION:-1.4.288}" "$overrides_out_file" <<\'PY\'\n'
     )
     tx_start = script_text.index(tx_marker) + len(tx_marker)
     tx_end = script_text.index("\nPY\n}\n", tx_start)
@@ -7617,11 +7632,20 @@ def test_item57_adr_runbook_and_manifest_convergence() -> None:
     ):
         assert token in pin_body, f"ADR-0034 pin statements missing {token!r}"
     assert "Previous release: `v1.4.285`" in pin_addendum
+    assert "ef8cac5d3286ccdee82a25714860b2834288699a" in pin_addendum
+    assert "9559e16dfa0dc21d230acb01e7ac85a18c7eb9d8" in pin_addendum
+    assert "2b532cbb78828706c43415fb5052adddca152c19" in pin_addendum
     setup_text = WSL_SETUP_SH.read_text(encoding="utf-8")
     for prev_name, prev_sha256 in PREVIOUS_ORCA_RELEASE_SHA256.items():
         assert prev_sha256 not in pin_body, f"ADR-0034 still pins the previous {prev_name}"
         assert prev_sha256 in pin_addendum, f"ADR-0034 addendum lacks the previous {prev_name}"
         assert prev_sha256 not in setup_text, f"setup script still carries the previous {prev_name}"
+    for sup_name, sup_sha256 in SUPERSEDED_ORCA_14287_SHA256.items():
+        assert sup_sha256 not in pin_body, f"ADR-0034 still pins superseded v1.4.287 {sup_name}"
+        assert sup_sha256 in pin_addendum, f"ADR-0034 addendum lacks superseded v1.4.287 {sup_name}"
+        assert sup_sha256 not in setup_text, (
+            f"setup script still carries superseded v1.4.287 {sup_name}"
+        )
 
     runbook = (REPO_ROOT / "docs" / "AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
     for token in (
