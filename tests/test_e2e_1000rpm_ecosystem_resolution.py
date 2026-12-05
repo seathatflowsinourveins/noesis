@@ -181,6 +181,18 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> Path:
     return path
 
 
+def _pinned_clock(instant: datetime) -> type[datetime]:
+    """Return a `datetime` subclass whose `now()` reads `instant`, never the wall clock."""
+
+    class _PinnedClock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> _PinnedClock:
+            moment = instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
+            return cls.combine(moment.date(), moment.timetz())
+
+    return _PinnedClock
+
+
 def _build_synthetic_ecosystem_root(root: Path, *, now_utc: datetime | None = None) -> Path:
     """Create a minimal isolated ecosystem directory under `root` for opaque-box E2E tests."""
     ts = now_utc or datetime(2026, 11, 30, 3, 1, 0, tzinfo=UTC)
@@ -2740,13 +2752,19 @@ def test_tier3_f3_f6_overnight_synthetic_coverage_reconciled_by_mcp_tool() -> No
     assert res["unprotected_shares_count"] == 0
 
 
-def test_tier3_f3_f6_mcp_live_tier_status_synthetic_precedence_over_stale_observer() -> None:
+def test_tier3_f3_f6_mcp_live_tier_status_synthetic_precedence_over_stale_observer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     data_root = Path(os.environ["TIER0_DATA_ROOT"])
-    now_utc = datetime.now(UTC).replace(second=0, microsecond=0)
-    _build_synthetic_ecosystem_root(data_root, now_utc=now_utc)
+    # Sunday 22:01 ET. The fixture stages the 22:00 ET bar, a whole-minute close in an open XNYS
+    # OVERNIGHT session whatever the wall clock reads, and the tool measures its 60 s freshness
+    # window from the same pinned instant.
+    fixed_now = datetime(2026, 11, 30, 3, 1, 0, tzinfo=UTC)
+    monkeypatch.setattr(mcp_mod, "datetime", _pinned_clock(fixed_now))
+    _build_synthetic_ecosystem_root(data_root, now_utc=fixed_now)
     obs_path = data_root / "manifests" / "live_account_tier1_telemetry_manifest.json"
     obs_doc = json.loads(obs_path.read_text("utf-8"))
-    obs_doc["generated_at_utc"] = (now_utc - timedelta(seconds=30)).isoformat()
+    obs_doc["generated_at_utc"] = (fixed_now - timedelta(seconds=30)).isoformat()
     obs_doc["live_protected_shares_count"] = 0
     obs_doc["live_unprotected_shares_count"] = 1
     obs_doc["all_live_shares_protected"] = False
@@ -2756,7 +2774,7 @@ def test_tier3_f3_f6_mcp_live_tier_status_synthetic_precedence_over_stale_observ
 
     cov_path = data_root / "live" / "manifests" / "lossless_coverage_manifest.json"
     cov_doc = json.loads(cov_path.read_text("utf-8"))
-    cov_doc["generated_at_utc"] = now_utc.isoformat()
+    cov_doc["generated_at_utc"] = fixed_now.isoformat()
     cov_doc["complete"] = True
     cov_doc["unprotected_shares_count"] = 0
     cov_doc["all_shares_protected"] = True
@@ -2767,7 +2785,52 @@ def test_tier3_f3_f6_mcp_live_tier_status_synthetic_precedence_over_stale_observ
         pytest.skip("Awaiting M2 nautilus_mcp_server synthetic precedence PR merge")
     assert res["ok"] is True
     assert res["unprotected_shares_count"] == 0
+    assert res["unprotected_shares_source"] == "lossless_coverage"
     assert res["native_resting_unprotected_shares"] == 1
+
+
+def test_tier3_f3_f6_synthetic_precedence_holds_on_closed_xnys_weekend_wall_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Control: a closed XNYS weekend on the wall clock leaves the pinned fixture unaffected.
+
+    Friday 22:39 ET is after the 24/5 week has ended. A fixture that derived its bar from that
+    wall clock staged the 22:38 ET bar, which the bridge refuses.
+    """
+    closed_wall = datetime(2026, 12, 5, 3, 39, 0, tzinfo=UTC)
+    assert engine.classify_us_equity_session_et(int(closed_wall.timestamp()) * 10**9) == "CLOSED"
+    # Every module on the fixture's path reads this wall clock, this test module included.
+    wall_clock = _pinned_clock(closed_wall)
+    for module in (sys.modules[__name__], bridge, mcp_mod):
+        monkeypatch.setattr(module, "datetime", wall_clock)
+
+    test_tier3_f3_f6_mcp_live_tier_status_synthetic_precedence_over_stale_observer(monkeypatch)
+
+    staged = bridge.stage_tv_alert_preset(
+        _sample_tv_alert(ts_utc=datetime(2026, 11, 30, 3, 0, 0, tzinfo=UTC)),  # Sunday 22:00 ET
+        staged_path=tmp_path / "tv_sota_pack" / "staged_tv_presets.json",
+        watchlist_path=_write_json(tmp_path / "movers.json", {"entries": [{"symbol": "SOXL"}]}),
+        venue="ALPACA",
+        live_intake=False,
+    )
+    assert staged["symbol"] == "SOXL"
+    assert staged["session"] == "OVERNIGHT"
+
+
+def test_tier3_f3_f6_preview_stage_rejects_closed_xnys_weekend_overnight_bar(
+    tmp_path: Path,
+) -> None:
+    """Negative control: the Friday 22:38 ET bar is still refused by the production bridge."""
+    staged_path = tmp_path / "tv_sota_pack" / "staged_tv_presets.json"
+    with pytest.raises(ValueError, match=r"^Cannot stage an OVERNIGHT bar while XNYS was closed$"):
+        bridge.stage_tv_alert_preset(
+            _sample_tv_alert(ts_utc=datetime(2026, 12, 5, 3, 38, 0, tzinfo=UTC)),
+            staged_path=staged_path,
+            watchlist_path=_write_json(tmp_path / "movers.json", {"entries": [{"symbol": "SOXL"}]}),
+            venue="ALPACA",
+            live_intake=False,
+        )
+    assert not staged_path.exists()
 
 
 def test_tier3_f2_f7_live_execution_disabled_blocks_historical_owner_adopted_scanner_bypass(
