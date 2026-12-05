@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Collection, Generator, Mapping
+from collections.abc import Collection, Generator, Iterable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -1113,7 +1113,266 @@ _ENTRY_DECISION_TIER_COLUMN_DDL: tuple[str, ...] = (
     "ADD COLUMN IF NOT EXISTS adoption_anchor_price DECIMAL(18,6)",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS reconcile_reverse_state VARCHAR",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS reverse_queue_state VARCHAR",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS prior_origin VARCHAR",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS prior_entry_authority VARCHAR",
+    "ALTER TABLE paper_entry_decisions "
+    "ADD COLUMN IF NOT EXISTS attribution_source_client_id VARCHAR",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS held_flat_at TIMESTAMPTZ",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS lifecycle_id VARCHAR",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS leg_anchor_order_id VARCHAR",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS leg_entry_price DECIMAL(18,6)",
 )
+
+LIVE_COVERAGE_MANIFEST_NAME = "lossless_coverage_manifest.json"
+LIVE_COVERAGE_MANIFEST_MAX_AGE_SECS = 60.0
+_COVERAGE_GENERATION_RETENTION_SECS = LIVE_COVERAGE_MANIFEST_MAX_AGE_SECS * 2.0
+_COVERAGE_GENERATION_MAX_ENTRIES = 256
+
+
+def _prune_coverage_generations(
+    gens: dict[str, datetime],
+    *,
+    reference_dt: datetime,
+    max_entries: int = _COVERAGE_GENERATION_MAX_ENTRIES,
+) -> None:
+    """Bound retained revoked/superseded generation IDs by freshness window and hard cap (P2-1)."""
+    cutoff = reference_dt - timedelta(seconds=_COVERAGE_GENERATION_RETENTION_SECS)
+    expired = [gen_id for gen_id, seen_at in gens.items() if seen_at < cutoff]
+    for gen_id in expired:
+        gens.pop(gen_id, None)
+    if len(gens) > max_entries:
+        overflow = len(gens) - max_entries
+        oldest = sorted(gens.items(), key=lambda item: (item[1], item[0]))[:overflow]
+        for gen_id, _ in oldest:
+            gens.pop(gen_id, None)
+
+
+def _extract_audit_seq(doc: Mapping[str, Any] | None) -> tuple[str | None, int | None]:
+    """Extract optional ``(audit_origin_id, audit_seq)`` monotonic sequence pair from a record."""
+    if not isinstance(doc, Mapping):
+        return None, None
+    raw_origin = doc.get("audit_origin_id")
+    origin = str(raw_origin).strip() if isinstance(raw_origin, str) and raw_origin.strip() else None
+    raw_seq = doc.get("audit_seq")
+    seq = raw_seq if type(raw_seq) is int and raw_seq > 0 else None
+    return origin, seq
+
+
+def _seq_strictly_after(
+    cand_origin: str | None,
+    cand_seq: int | None,
+    ref_origin: str | None,
+    ref_seq: int | None,
+) -> bool:
+    """True iff candidate carries a strictly greater monotonic sequence from the same origin."""
+    return bool(
+        cand_origin
+        and ref_origin
+        and cand_origin == ref_origin
+        and cand_seq is not None
+        and ref_seq is not None
+        and cand_seq > ref_seq
+    )
+
+
+def _same_origin_seq_before(
+    cand_origin: str | None,
+    cand_seq: int | None,
+    ref_origin: str | None,
+    ref_seq: int | None,
+) -> bool:
+    """True iff candidate carries a strictly smaller monotonic sequence from the same origin."""
+    return bool(
+        cand_origin
+        and ref_origin
+        and cand_origin == ref_origin
+        and cand_seq is not None
+        and ref_seq is not None
+        and cand_seq < ref_seq
+    )
+
+
+def _merge_equal_ts_watermark(
+    cur_dt: datetime | None,
+    cur_origin: str | None,
+    cur_seq: int | None,
+    new_dt: datetime,
+    new_origin: str | None,
+    new_seq: int | None,
+) -> tuple[datetime, str | None, int | None]:
+    """Advance a timestamp/sequence watermark without ever rewinding at equal timestamps (P1-5).
+
+    At equal timestamps:
+    - Comparable same-origin sequences keep ``max(cur_seq, new_seq)``.
+    - Incomparable origins or missing sequences clear ``(origin, seq)`` to ``(None, None)`` so
+      only a strictly later timestamp can demonstrate recovery.
+    """
+    if cur_dt is None or new_dt > cur_dt:
+        return new_dt, new_origin, new_seq
+    if new_dt < cur_dt:
+        return cur_dt, cur_origin, cur_seq
+    if (
+        cur_origin
+        and new_origin
+        and cur_origin == new_origin
+        and cur_seq is not None
+        and new_seq is not None
+    ):
+        return cur_dt, cur_origin, max(cur_seq, new_seq)
+    return cur_dt, None, None
+
+
+@dataclass
+class _AccountCoverageEpoch:
+    """Process-wide account-UUID-bound monotonic coverage generation state (P1-4..P1-7, P2-1)."""
+
+    revoked_generations: dict[str, datetime] = field(default_factory=dict)
+    superseded_generations: dict[str, datetime] = field(default_factory=dict)
+    epoch_version: int = 0
+    last_observed_at_utc: datetime | None = None
+    last_observed_origin: str | None = None
+    last_observed_seq: int | None = None
+    last_gap_at_utc: datetime | None = None
+    last_gap_origin: str | None = None
+    last_gap_seq: int | None = None
+    invalidated: bool = False
+    invalidated_at_utc: datetime | None = None
+    invalid_reason: str | None = None
+    current_generation: str | None = None
+    current_count: int | None = None
+    current_at_utc: datetime | None = None
+    current_origin: str | None = None
+    current_seq: int | None = None
+
+
+_LIVE_COVERAGE_EPOCHS_LOCK = threading.Lock()
+_LIVE_COVERAGE_EPOCHS: dict[str, _AccountCoverageEpoch] = {}
+
+
+def _extract_coverage_account_uid(
+    account: str,
+    record: Mapping[str, Any] | None,
+    fallback_uid: str | None = None,
+) -> str | None:
+    """Resolve broker account UUID from explicit hint or coverage record without broker I/O."""
+    if fallback_uid is not None and str(fallback_uid).strip():
+        return str(fallback_uid).strip()
+    if isinstance(record, Mapping):
+        raw_uids = record.get("broker_account_ids")
+        if isinstance(raw_uids, Mapping):
+            raw = raw_uids.get(account) or raw_uids.get(account.upper())
+            if raw not in (None, ""):
+                return str(raw).strip()
+    return None
+
+
+def _parse_coverage_utc_iso(raw: Any) -> datetime | None:
+    """Parse an aware ISO-8601 UTC timestamp string from coverage evidence, or ``None``."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def validate_live_coverage_evidence(
+    summary: Mapping[str, Any] | None,
+    *,
+    expected_environment: str | None = "LIVE",
+    expected_accounts: Iterable[str] | None = None,
+    expected_broker_account_ids: Mapping[str, str] | None = None,
+    expected_venue_profile: str | None = None,
+    now_utc: datetime | None = None,
+    max_age_secs: float = LIVE_COVERAGE_MANIFEST_MAX_AGE_SECS,
+    require_fresh: bool = True,
+    require_binding: bool = True,
+) -> tuple[int, str | None]:
+    """Validate lossless coverage evidence fail-closed.
+
+    Returns ``(unprotected_shares_count, None)`` when complete, fresh, and bound;
+    otherwise returns ``(-1, reason)``.
+    """
+    if not isinstance(summary, Mapping):
+        return -1, "COVERAGE_EVIDENCE_MISSING"
+    if summary.get("complete") is not True:
+        return -1, "COVERAGE_AUDIT_INCOMPLETE"
+    count = summary.get("unprotected_shares_count")
+    if type(count) is not int or count < 0:
+        return -1, "COVERAGE_COUNT_INVALID"
+    if summary.get("accounts_not_read"):
+        return -1, "COVERAGE_ACCOUNTS_UNREAD"
+    if summary.get("orders_unreadable_accounts"):
+        return -1, "COVERAGE_ORDERS_UNREADABLE"
+    if summary.get("positions_unreadable_accounts"):
+        return -1, "COVERAGE_POSITIONS_UNREADABLE"
+    if require_binding:
+        if expected_environment is not None:
+            env = str(summary.get("environment") or "").strip().upper()
+            if env != expected_environment.strip().upper():
+                return -1, "COVERAGE_ENVIRONMENT_MISMATCH"
+            if expected_environment.strip().upper() == "LIVE":
+                if summary.get("paper_only") is not False:
+                    return -1, "COVERAGE_PAPER_ONLY_MISMATCH"
+                if not str(summary.get("audit_generation") or "").strip():
+                    return -1, "COVERAGE_GENERATION_MISSING"
+        if expected_accounts is not None:
+            req_accts = {str(a).strip().upper() for a in expected_accounts if str(a).strip()}
+            audited: set[str] = set()
+            for key in ("accounts", "required_accounts"):
+                raw_accts = summary.get(key)
+                if isinstance(raw_accts, (list, tuple, set)):
+                    audited.update(str(a).strip().upper() for a in raw_accts if str(a).strip())
+            for map_key in ("ledger_broker_delta", "rate_budget"):
+                raw_map = summary.get(map_key)
+                if isinstance(raw_map, Mapping):
+                    audited.update(str(k).strip().upper() for k in raw_map if str(k).strip())
+            if not req_accts or not req_accts.issubset(audited):
+                return -1, "COVERAGE_ACCOUNT_MISMATCH"
+        if expected_broker_account_ids is not None:
+            raw_uids = summary.get("broker_account_ids")
+            if not isinstance(raw_uids, Mapping):
+                return -1, "COVERAGE_BROKER_ACCOUNT_MISMATCH"
+            normalized_uids = {
+                str(k).strip().upper(): str(v or "").strip()
+                for k, v in raw_uids.items()
+                if str(k).strip()
+            }
+            for acct_key, expected_uid in expected_broker_account_ids.items():
+                exp_uid = str(expected_uid or "").strip()
+                if not exp_uid:
+                    return -1, "COVERAGE_BROKER_ACCOUNT_UNVERIFIED"
+                got_uid = normalized_uids.get(str(acct_key).strip().upper(), "")
+                if not got_uid or got_uid != exp_uid:
+                    return -1, "COVERAGE_BROKER_ACCOUNT_MISMATCH"
+        if expected_venue_profile:
+            raw_venue = str(summary.get("venue_profile") or "").strip()
+            if raw_venue and raw_venue != expected_venue_profile.strip():
+                return -1, "COVERAGE_VENUE_MISMATCH"
+        if not str(summary.get("inputs_hash") or "").strip():
+            return -1, "COVERAGE_HASH_MISSING"
+    if require_fresh:
+        raw_ts = summary.get("generated_at_utc")
+        if not isinstance(raw_ts, str) or not raw_ts.strip():
+            return -1, "COVERAGE_TIMESTAMP_MISSING"
+        try:
+            gen_dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return -1, "COVERAGE_TIMESTAMP_INVALID"
+        if gen_dt.tzinfo is None:
+            return -1, "COVERAGE_TIMESTAMP_NAIVE"
+        ref_now = now_utc or datetime.now(UTC)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=UTC)
+        age = (ref_now - gen_dt.astimezone(UTC)).total_seconds()
+        if age < 0.0:
+            return -1, "COVERAGE_TIMESTAMP_FUTURE"
+        if age > max_age_secs:
+            return -1, "COVERAGE_MANIFEST_STALE"
+    return count, None
 
 
 def _ensure_entry_decisions_table(conn: duckdb.DuckDBPyConnection) -> None:
@@ -4928,6 +5187,1058 @@ class AlpacaPaperLane:
     order_remaining_low: bool = field(default=False, init=False)
     # PAPER-only legacy pacing inputs (not observations; never published as a response).
     _paper_pacing_headers: tuple[int | None, int | None] = field(default=(None, None), init=False)
+    # Verified broker account UUID from the broker's get_account() response (P1-9).
+    broker_account_id: str | None = None
+    # Verified live stop-coverage audit & bounded monotonic revocation tracking (P1-4..P1-6, P2-1).
+    verified_coverage_audit: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    _coverage_invalidated: bool = field(default=False, init=False, repr=False)
+    _coverage_invalidated_at_utc: datetime | None = field(default=None, init=False, repr=False)
+    _coverage_invalid_reason: str | None = field(default=None, init=False, repr=False)
+    _coverage_revoked_generations: dict[str, datetime] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _coverage_superseded_generations: dict[str, datetime] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _coverage_last_observed_at_utc: datetime | None = field(default=None, init=False, repr=False)
+    _coverage_last_observed_origin: str | None = field(default=None, init=False, repr=False)
+    _coverage_last_observed_seq: int | None = field(default=None, init=False, repr=False)
+    _coverage_last_gap_at_utc: datetime | None = field(default=None, init=False, repr=False)
+    _coverage_last_gap_origin: str | None = field(default=None, init=False, repr=False)
+    _coverage_last_gap_seq: int | None = field(default=None, init=False, repr=False)
+    _coverage_current_generation: str | None = field(default=None, init=False, repr=False)
+    _coverage_current_count: int | None = field(default=None, init=False, repr=False)
+    _coverage_current_at_utc: datetime | None = field(default=None, init=False, repr=False)
+    _coverage_current_origin: str | None = field(default=None, init=False, repr=False)
+    _coverage_current_seq: int | None = field(default=None, init=False, repr=False)
+    _coverage_epoch_version: int = field(default=0, init=False, repr=False)
+    _ambiguous_authority_caps: set[tuple[str, str]] = field(
+        default_factory=set, init=False, repr=False
+    )
+
+    def resolve_broker_account_id(self, *, allow_broker_read: bool = False) -> str | None:
+        """Return the verified broker account UUID for this lane (reading once if allowed)."""
+        if self.broker_account_id is not None and str(self.broker_account_id).strip():
+            return str(self.broker_account_id).strip()
+        if not allow_broker_read:
+            return None
+        get_acct = getattr(self.trading_client, "get_account", None)
+        if not callable(get_acct):
+            return None
+        try:
+            acct = get_acct()
+        except Exception:  # noqa: BLE001
+            return None
+        raw_id = getattr(acct, "id", None)
+        acct_id = str(raw_id).strip() if raw_id not in (None, "") else ""
+        if not acct_id:
+            return None
+        self.broker_account_id = acct_id
+        return acct_id
+
+    def snapshot_live_coverage_state(
+        self,
+    ) -> tuple[str | None, int, int, str | None, int | None, bool]:
+        """Return ``(acct_uid, lane_ver, epoch_ver, current_gen, current_count, invalidated)``."""
+        acct_uid = self.resolve_broker_account_id(allow_broker_read=False)
+        with _LIVE_COVERAGE_EPOCHS_LOCK:
+            ep = _LIVE_COVERAGE_EPOCHS.get(acct_uid) if acct_uid else None
+            ep_ver = ep.epoch_version if ep is not None else 0
+            cur_gen = self._coverage_current_generation or (
+                ep.current_generation if ep is not None else None
+            )
+            cur_cnt = (
+                self._coverage_current_count
+                if self._coverage_current_count is not None
+                else (ep.current_count if ep is not None else None)
+            )
+            invalidated = self._coverage_invalidated or (
+                ep.invalidated if ep is not None else False
+            )
+            return acct_uid, self._coverage_epoch_version, ep_ver, cur_gen, cur_cnt, invalidated
+
+    def record_verified_coverage_audit(
+        self,
+        record: Mapping[str, Any] | None,
+        *,
+        invalid_reason: str | None = None,
+        now_utc: datetime | None = None,
+        revoked_generation: str | None = None,
+        broker_account_id: str | None = None,
+    ) -> None:
+        """Record or explicitly invalidate the supervisor's latest verified coverage audit."""
+        acct_uid = _extract_coverage_account_uid(
+            self.account, record, broker_account_id or self.broker_account_id
+        )
+        needs_live_recovery_check = False
+        recovery_check_dt: datetime | None = None
+        recovery_check_session: str | None = None
+        recovery_pre_lane_ver = 0
+        recovery_pre_ep_ver = 0
+
+        for attempt in range(2):
+            if attempt == 1:
+                # P1-6: Before an equal-timestamp zero can certify recovery over an observed gap,
+                # independently verify live broker coverage outside the epoch lock so a stale
+                # pre-gap position snapshot cannot clear an active uncovered position.
+                cold_recovery_err = self._verify_cold_broker_coverage(
+                    now_dt=recovery_check_dt,
+                    session=recovery_check_session,
+                )
+            else:
+                cold_recovery_err = None
+
+            with _LIVE_COVERAGE_EPOCHS_LOCK:
+                epoch = (
+                    _LIVE_COVERAGE_EPOCHS.setdefault(acct_uid, _AccountCoverageEpoch())
+                    if acct_uid
+                    else None
+                )
+                prev_gen = self._coverage_current_generation or (
+                    epoch.current_generation if epoch is not None else None
+                )
+                prev_dt = self._coverage_current_at_utc or (
+                    epoch.current_at_utc if epoch is not None else None
+                )
+                if record is None or record.get("complete") is not True:
+                    to_revoke: set[str] = set()
+                    if prev_gen:
+                        to_revoke.add(prev_gen)
+                    if revoked_generation and str(revoked_generation).strip():
+                        to_revoke.add(str(revoked_generation).strip())
+                    if isinstance(record, Mapping):
+                        rec_gen_inv = str(record.get("audit_generation") or "").strip()
+                        if rec_gen_inv:
+                            to_revoke.add(rec_gen_inv)
+                    inv_dt = (
+                        _parse_coverage_utc_iso(record.get("generated_at_utc"))
+                        if isinstance(record, Mapping)
+                        else None
+                    )
+                    inv_dt = inv_dt or now_utc or datetime.now(UTC)
+                    if inv_dt.tzinfo is None:
+                        inv_dt = inv_dt.replace(tzinfo=UTC)
+                    inv_dt = inv_dt.astimezone(UTC)
+                    for g_id in to_revoke:
+                        self._coverage_revoked_generations[g_id] = inv_dt
+                    _prune_coverage_generations(
+                        self._coverage_revoked_generations, reference_dt=inv_dt
+                    )
+                    _prune_coverage_generations(
+                        self._coverage_superseded_generations, reference_dt=inv_dt
+                    )
+                    self.verified_coverage_audit = None
+                    self._coverage_invalidated = True
+                    self._coverage_current_generation = None
+                    self._coverage_current_count = None
+                    self._coverage_current_at_utc = None
+                    self._coverage_current_origin = None
+                    self._coverage_current_seq = None
+                    self._coverage_epoch_version += 1
+                    if (
+                        self._coverage_invalidated_at_utc is None
+                        or inv_dt >= self._coverage_invalidated_at_utc
+                    ):
+                        self._coverage_invalidated_at_utc = inv_dt
+                    if (
+                        self._coverage_last_observed_at_utc is None
+                        or inv_dt >= self._coverage_last_observed_at_utc
+                    ):
+                        self._coverage_last_observed_at_utc = inv_dt
+                    reason_text = (
+                        invalid_reason
+                        or (
+                            str(record.get("coverage_invalid_reason") or "").strip()
+                            if isinstance(record, Mapping)
+                            else ""
+                        )
+                        or "COVERAGE_AUDIT_INVALIDATED"
+                    )
+                    self._coverage_invalid_reason = reason_text
+                    if epoch is not None:
+                        for g_id in to_revoke:
+                            epoch.revoked_generations[g_id] = inv_dt
+                        _prune_coverage_generations(epoch.revoked_generations, reference_dt=inv_dt)
+                        _prune_coverage_generations(
+                            epoch.superseded_generations, reference_dt=inv_dt
+                        )
+                        epoch.invalidated = True
+                        epoch.current_generation = None
+                        epoch.current_count = None
+                        epoch.current_at_utc = None
+                        epoch.current_origin = None
+                        epoch.current_seq = None
+                        epoch.epoch_version += 1
+                        if epoch.invalidated_at_utc is None or inv_dt >= epoch.invalidated_at_utc:
+                            epoch.invalidated_at_utc = inv_dt
+                        if (
+                            epoch.last_observed_at_utc is None
+                            or inv_dt >= epoch.last_observed_at_utc
+                        ):
+                            epoch.last_observed_at_utc = inv_dt
+                        epoch.invalid_reason = reason_text
+                    return
+
+                rec_gen = str(record.get("audit_generation") or "").strip() or None
+                rec_dt = _parse_coverage_utc_iso(record.get("generated_at_utc"))
+                rec_count = record.get("unprotected_shares_count")
+                is_gap = type(rec_count) is int and rec_count > 0
+                rec_origin, rec_seq = _extract_audit_seq(record)
+                if record.get("audit_overlapped") is True and not is_gap:
+                    rec_origin, rec_seq = None, None
+                ref_dt = rec_dt or now_utc or datetime.now(UTC)
+                if ref_dt.tzinfo is None:
+                    ref_dt = ref_dt.replace(tzinfo=UTC)
+                ref_dt = ref_dt.astimezone(UTC)
+
+                if attempt == 1:
+                    ep_ver_now = epoch.epoch_version if epoch is not None else 0
+                    if (
+                        cold_recovery_err is not None
+                        or self._coverage_epoch_version != recovery_pre_lane_ver
+                        or ep_ver_now != recovery_pre_ep_ver
+                    ):
+                        if rec_gen is not None:
+                            self._coverage_superseded_generations[rec_gen] = ref_dt
+                            _prune_coverage_generations(
+                                self._coverage_superseded_generations, reference_dt=ref_dt
+                            )
+                            if epoch is not None:
+                                epoch.superseded_generations[rec_gen] = ref_dt
+                                _prune_coverage_generations(
+                                    epoch.superseded_generations, reference_dt=ref_dt
+                                )
+                        return
+
+                # Reject revoked or previously superseded generations on ingestion (prevents
+                # equal-timestamp zero redelivery from overwriting a verified gap).
+                if rec_gen is not None and (
+                    rec_gen in self._coverage_revoked_generations
+                    or rec_gen in self._coverage_superseded_generations
+                    or (
+                        epoch is not None
+                        and (
+                            rec_gen in epoch.revoked_generations
+                            or rec_gen in epoch.superseded_generations
+                        )
+                    )
+                ):
+                    return
+
+                cur_cnt = (
+                    self._coverage_current_count
+                    if self._coverage_current_count is not None
+                    else (epoch.current_count if epoch is not None else None)
+                )
+                cur_invalidated = self._coverage_invalidated or (
+                    epoch.invalidated if epoch is not None else False
+                )
+                if rec_gen is not None and prev_gen is not None and rec_gen == prev_gen:
+                    if cur_invalidated or (cur_cnt is not None and cur_cnt != 0 and not is_gap):
+                        return
+                    if not is_gap and cur_cnt == 0:
+                        self.verified_coverage_audit = dict(record)
+                        return
+
+                latest_obs = self._coverage_last_observed_at_utc
+                latest_obs_origin = self._coverage_last_observed_origin
+                latest_obs_seq = self._coverage_last_observed_seq
+                if epoch is not None and epoch.last_observed_at_utc is not None:
+                    latest_obs, latest_obs_origin, latest_obs_seq = _merge_equal_ts_watermark(
+                        latest_obs,
+                        latest_obs_origin,
+                        latest_obs_seq,
+                        epoch.last_observed_at_utc,
+                        epoch.last_observed_origin,
+                        epoch.last_observed_seq,
+                    )
+
+                latest_gap = self._coverage_last_gap_at_utc
+                latest_gap_origin = self._coverage_last_gap_origin
+                latest_gap_seq = self._coverage_last_gap_seq
+                if epoch is not None and epoch.last_gap_at_utc is not None:
+                    latest_gap, latest_gap_origin, latest_gap_seq = _merge_equal_ts_watermark(
+                        latest_gap,
+                        latest_gap_origin,
+                        latest_gap_seq,
+                        epoch.last_gap_at_utc,
+                        epoch.last_gap_origin,
+                        epoch.last_gap_seq,
+                    )
+
+                if latest_obs is not None and rec_dt is not None and rec_dt < latest_obs:
+                    if is_gap:
+                        (
+                            self._coverage_last_gap_at_utc,
+                            self._coverage_last_gap_origin,
+                            self._coverage_last_gap_seq,
+                        ) = _merge_equal_ts_watermark(
+                            self._coverage_last_gap_at_utc,
+                            self._coverage_last_gap_origin,
+                            self._coverage_last_gap_seq,
+                            rec_dt,
+                            rec_origin,
+                            rec_seq,
+                        )
+                        self._coverage_epoch_version += 1
+                        if epoch is not None:
+                            (
+                                epoch.last_gap_at_utc,
+                                epoch.last_gap_origin,
+                                epoch.last_gap_seq,
+                            ) = _merge_equal_ts_watermark(
+                                epoch.last_gap_at_utc,
+                                epoch.last_gap_origin,
+                                epoch.last_gap_seq,
+                                rec_dt,
+                                rec_origin,
+                                rec_seq,
+                            )
+                            epoch.epoch_version += 1
+                    return
+
+                # P1-5: A delayed older same-origin gap at equal timestamp MUST NOT rewind
+                # last_gap_seq or overwrite a newer equal-timestamp audit.
+                if (
+                    is_gap
+                    and latest_obs is not None
+                    and rec_dt is not None
+                    and rec_dt == latest_obs
+                    and _same_origin_seq_before(
+                        rec_origin, rec_seq, latest_obs_origin, latest_obs_seq
+                    )
+                ):
+                    (
+                        self._coverage_last_gap_at_utc,
+                        self._coverage_last_gap_origin,
+                        self._coverage_last_gap_seq,
+                    ) = _merge_equal_ts_watermark(
+                        self._coverage_last_gap_at_utc,
+                        self._coverage_last_gap_origin,
+                        self._coverage_last_gap_seq,
+                        rec_dt,
+                        rec_origin,
+                        rec_seq,
+                    )
+                    if rec_gen is not None:
+                        self._coverage_superseded_generations[rec_gen] = ref_dt
+                        _prune_coverage_generations(
+                            self._coverage_superseded_generations, reference_dt=ref_dt
+                        )
+                    self._coverage_epoch_version += 1
+                    if epoch is not None:
+                        (
+                            epoch.last_gap_at_utc,
+                            epoch.last_gap_origin,
+                            epoch.last_gap_seq,
+                        ) = _merge_equal_ts_watermark(
+                            epoch.last_gap_at_utc,
+                            epoch.last_gap_origin,
+                            epoch.last_gap_seq,
+                            rec_dt,
+                            rec_origin,
+                            rec_seq,
+                        )
+                        if rec_gen is not None:
+                            epoch.superseded_generations[rec_gen] = ref_dt
+                            _prune_coverage_generations(
+                                epoch.superseded_generations, reference_dt=ref_dt
+                            )
+                        epoch.epoch_version += 1
+                    return
+
+                # P1-5 & P1-6: An observed gap dominates ALL equal-timestamp zeros unless an
+                # authoritative strictly later timestamp or strictly greater same-origin monotonic
+                # sequence (verified against live broker truth) proves recovery after the gap.
+                if not is_gap:
+                    clearing_equal_ts_gap = False
+                    if latest_gap is not None and (rec_dt is None or rec_dt <= latest_gap):
+                        if (
+                            rec_dt is not None
+                            and rec_dt == latest_gap
+                            and _seq_strictly_after(
+                                rec_origin, rec_seq, latest_gap_origin, latest_gap_seq
+                            )
+                        ):
+                            clearing_equal_ts_gap = True
+                        else:
+                            if rec_gen is not None:
+                                self._coverage_superseded_generations[rec_gen] = ref_dt
+                                _prune_coverage_generations(
+                                    self._coverage_superseded_generations, reference_dt=ref_dt
+                                )
+                                if epoch is not None:
+                                    epoch.superseded_generations[rec_gen] = ref_dt
+                                    _prune_coverage_generations(
+                                        epoch.superseded_generations, reference_dt=ref_dt
+                                    )
+                            return
+                    if (
+                        latest_obs is not None
+                        and rec_dt is not None
+                        and rec_dt == latest_obs
+                        and _same_origin_seq_before(
+                            rec_origin, rec_seq, latest_obs_origin, latest_obs_seq
+                        )
+                    ):
+                        if rec_gen is not None:
+                            self._coverage_superseded_generations[rec_gen] = ref_dt
+                            _prune_coverage_generations(
+                                self._coverage_superseded_generations, reference_dt=ref_dt
+                            )
+                            if epoch is not None:
+                                epoch.superseded_generations[rec_gen] = ref_dt
+                                _prune_coverage_generations(
+                                    epoch.superseded_generations, reference_dt=ref_dt
+                                )
+                        return
+                    if (
+                        attempt == 0
+                        and clearing_equal_ts_gap
+                        and self.environment == "LIVE"
+                        and callable(getattr(self.trading_client, "get_all_positions", None))
+                        and callable(getattr(self.trading_client, "get_orders", None))
+                    ):
+                        needs_live_recovery_check = True
+                        recovery_check_dt = rec_dt
+                        recovery_check_session = (
+                            str(record.get("session") or "").strip().upper() or None
+                        )
+                        recovery_pre_lane_ver = self._coverage_epoch_version
+                        recovery_pre_ep_ver = epoch.epoch_version if epoch is not None else 0
+                        continue
+
+                if prev_gen is not None and prev_gen != rec_gen:
+                    prev_seen_dt = prev_dt or ref_dt
+                    self._coverage_superseded_generations[prev_gen] = prev_seen_dt
+                    if epoch is not None:
+                        epoch.superseded_generations[prev_gen] = prev_seen_dt
+                _prune_coverage_generations(
+                    self._coverage_superseded_generations, reference_dt=ref_dt
+                )
+                _prune_coverage_generations(self._coverage_revoked_generations, reference_dt=ref_dt)
+                if epoch is not None:
+                    _prune_coverage_generations(epoch.superseded_generations, reference_dt=ref_dt)
+                    _prune_coverage_generations(epoch.revoked_generations, reference_dt=ref_dt)
+
+                self.verified_coverage_audit = dict(record)
+                self._coverage_invalidated = False
+                self._coverage_invalid_reason = None
+                self._coverage_current_generation = rec_gen
+                self._coverage_current_count = rec_count if type(rec_count) is int else None
+                self._coverage_current_at_utc = rec_dt
+                self._coverage_current_origin = rec_origin
+                self._coverage_current_seq = rec_seq
+                self._coverage_epoch_version += 1
+                if rec_dt is not None:
+                    (
+                        self._coverage_last_observed_at_utc,
+                        self._coverage_last_observed_origin,
+                        self._coverage_last_observed_seq,
+                    ) = _merge_equal_ts_watermark(
+                        self._coverage_last_observed_at_utc,
+                        self._coverage_last_observed_origin,
+                        self._coverage_last_observed_seq,
+                        rec_dt,
+                        rec_origin,
+                        rec_seq,
+                    )
+                    if is_gap:
+                        (
+                            self._coverage_last_gap_at_utc,
+                            self._coverage_last_gap_origin,
+                            self._coverage_last_gap_seq,
+                        ) = _merge_equal_ts_watermark(
+                            self._coverage_last_gap_at_utc,
+                            self._coverage_last_gap_origin,
+                            self._coverage_last_gap_seq,
+                            rec_dt,
+                            rec_origin,
+                            rec_seq,
+                        )
+                if epoch is not None:
+                    epoch.invalidated = False
+                    epoch.invalid_reason = None
+                    epoch.current_generation = rec_gen
+                    epoch.current_count = rec_count if type(rec_count) is int else None
+                    epoch.current_at_utc = rec_dt
+                    epoch.current_origin = rec_origin
+                    epoch.current_seq = rec_seq
+                    epoch.epoch_version += 1
+                    if rec_dt is not None:
+                        (
+                            epoch.last_observed_at_utc,
+                            epoch.last_observed_origin,
+                            epoch.last_observed_seq,
+                        ) = _merge_equal_ts_watermark(
+                            epoch.last_observed_at_utc,
+                            epoch.last_observed_origin,
+                            epoch.last_observed_seq,
+                            rec_dt,
+                            rec_origin,
+                            rec_seq,
+                        )
+                        if is_gap:
+                            (
+                                epoch.last_gap_at_utc,
+                                epoch.last_gap_origin,
+                                epoch.last_gap_seq,
+                            ) = _merge_equal_ts_watermark(
+                                epoch.last_gap_at_utc,
+                                epoch.last_gap_origin,
+                                epoch.last_gap_seq,
+                                rec_dt,
+                                rec_origin,
+                                rec_seq,
+                            )
+                break
+            if not needs_live_recovery_check:
+                break
+
+    def _disk_state_supersedes_or_revokes(
+        self,
+        cand_dt: datetime | None,
+        cand_gen: str,
+        acct_uid: str,
+        *,
+        extra_dir: Path | None = None,
+        superseded_gens: Collection[str] = (),
+        cand_origin: str | None = None,
+        cand_seq: int | None = None,
+        in_process_verified_at: datetime | None = None,
+    ) -> str | None:
+        """Check whether on-disk status or manifest files revoke, supersede, or fail unreadable."""
+        dirs: list[Path] = [self.manifest_dir]
+        if extra_dir is not None and extra_dir != self.manifest_dir:
+            dirs.append(extra_dir)
+        acct_key = self.account.strip().upper()
+
+        def _matches_uid(doc: Mapping[str, Any]) -> bool | None:
+            raw_uids = doc.get("broker_account_ids")
+            if not isinstance(raw_uids, Mapping):
+                return None
+            norm = {
+                str(k).strip().upper(): str(v or "").strip()
+                for k, v in raw_uids.items()
+                if str(k).strip()
+            }
+            got = norm.get(acct_key, "")
+            if not got:
+                return None
+            return got == acct_uid
+
+        def _cleared_by_fresh_audit(path: Path) -> bool:
+            if in_process_verified_at is None:
+                return False
+            try:
+                mtime_dt = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+            except OSError:
+                return False
+            return in_process_verified_at > mtime_dt
+
+        for base_dir in dirs:
+            status_path = base_dir / "paper_farm_execution_status.json"
+            try:
+                status_exists = status_path.exists()
+            except OSError:
+                if not _cleared_by_fresh_audit(status_path):
+                    return "COVERAGE_STATUS_UNREADABLE"
+                status_exists = False
+            if status_exists:
+                try:
+                    status_doc = json.loads(status_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    # P1-5: Never swallow unreadable/unparseable status documents; hold until
+                    # cleared by a fresh verified audit.
+                    if not _cleared_by_fresh_audit(status_path):
+                        return "COVERAGE_STATUS_UNREADABLE"
+                    status_doc = None
+                if status_doc is not None and not isinstance(status_doc, Mapping):
+                    if not _cleared_by_fresh_audit(status_path):
+                        return "COVERAGE_STATUS_UNREADABLE"
+                    status_doc = None
+                if isinstance(status_doc, Mapping):
+                    status_cov = status_doc.get("lossless_coverage")
+                    if isinstance(status_cov, Mapping):
+                        st_uid_match = _matches_uid(status_cov)
+                        st_dt = _parse_coverage_utc_iso(status_cov.get("generated_at_utc"))
+                        st_origin, st_seq = _extract_audit_seq(status_cov)
+                        if status_cov.get("complete") is False:
+                            rev_gen = str(status_cov.get("revoked_audit_generation") or "").strip()
+                            if cand_gen and rev_gen and cand_gen == rev_gen:
+                                return "COVERAGE_GENERATION_REVOKED"
+                            if (
+                                st_uid_match is not False
+                                and st_dt is not None
+                                and (cand_dt is None or st_dt >= cand_dt)
+                            ):
+                                return "COVERAGE_GENERATION_REVOKED"
+                        elif status_cov.get("complete") is True and st_uid_match is True:
+                            st_gen = str(status_cov.get("audit_generation") or "").strip()
+                            st_cnt = status_cov.get("unprotected_shares_count")
+                            if st_gen and st_gen in superseded_gens:
+                                pass
+                            elif st_gen != cand_gen:
+                                if (
+                                    type(st_cnt) is int
+                                    and st_cnt > 0
+                                    and st_dt is not None
+                                    and (cand_dt is None or st_dt >= cand_dt)
+                                    and not (
+                                        cand_dt is not None
+                                        and st_dt == cand_dt
+                                        and _seq_strictly_after(
+                                            cand_origin, cand_seq, st_origin, st_seq
+                                        )
+                                    )
+                                ):
+                                    return "COVERAGE_EVIDENCE_SUPERSEDED_BY_GAP"
+                                if st_dt is not None and cand_dt is not None and st_dt > cand_dt:
+                                    return "COVERAGE_EVIDENCE_SUPERSEDED"
+            cov_path = base_dir / LIVE_COVERAGE_MANIFEST_NAME
+            try:
+                cov_exists = cov_path.exists()
+            except OSError:
+                if not _cleared_by_fresh_audit(cov_path):
+                    return "COVERAGE_MANIFEST_UNREADABLE"
+                cov_exists = False
+            if cov_exists:
+                try:
+                    disk_cov = json.loads(cov_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    if not _cleared_by_fresh_audit(cov_path):
+                        return "COVERAGE_MANIFEST_UNREADABLE"
+                    disk_cov = None
+                if disk_cov is not None and not isinstance(disk_cov, Mapping):
+                    if not _cleared_by_fresh_audit(cov_path):
+                        return "COVERAGE_MANIFEST_UNREADABLE"
+                    disk_cov = None
+                if isinstance(disk_cov, Mapping):
+                    d_uid_match = _matches_uid(disk_cov)
+                    d_dt = _parse_coverage_utc_iso(disk_cov.get("generated_at_utc"))
+                    d_origin, d_seq = _extract_audit_seq(disk_cov)
+                    if disk_cov.get("complete") is False:
+                        d_rev_gen = str(disk_cov.get("revoked_audit_generation") or "").strip()
+                        if cand_gen and d_rev_gen and cand_gen == d_rev_gen:
+                            return "COVERAGE_GENERATION_REVOKED"
+                        if (
+                            d_uid_match is not False
+                            and d_dt is not None
+                            and (cand_dt is None or d_dt >= cand_dt)
+                        ):
+                            return "COVERAGE_GENERATION_REVOKED"
+                    elif disk_cov.get("complete") is True and d_uid_match is True:
+                        d_gen = str(disk_cov.get("audit_generation") or "").strip()
+                        d_cnt = disk_cov.get("unprotected_shares_count")
+                        if d_gen and d_gen in superseded_gens:
+                            pass
+                        elif d_gen != cand_gen:
+                            if (
+                                type(d_cnt) is int
+                                and d_cnt > 0
+                                and d_dt is not None
+                                and (cand_dt is None or d_dt >= cand_dt)
+                                and not (
+                                    cand_dt is not None
+                                    and d_dt == cand_dt
+                                    and _seq_strictly_after(cand_origin, cand_seq, d_origin, d_seq)
+                                )
+                            ):
+                                return "COVERAGE_EVIDENCE_SUPERSEDED_BY_GAP"
+                            if d_dt is not None and cand_dt is not None and d_dt > cand_dt:
+                                return "COVERAGE_EVIDENCE_SUPERSEDED"
+        return None
+
+    def _verify_cold_broker_coverage(
+        self,
+        *,
+        now_dt: datetime | None = None,
+        session: str | None = None,
+        ignore_symbols: Collection[str] = (),
+    ) -> str | None:
+        """Independently verify live broker stop coverage on cold admission (P1-4).
+
+        Matches canonical ``execution._coverage_rows`` rules:
+        - Deduplicates flattened orders and legs by order ID so a single stop never double-counts.
+        - Rejects non-executable ``held`` and ``pending_new`` statuses.
+        - Requires RTH session for resting GTC stops (off-hours GTC stops are dormant: 0 native).
+        - Counts ONLY RTH ``market`` harness exits (never distant ``exit-`` limit orders).
+        """
+        get_positions = getattr(self.trading_client, "get_all_positions", None)
+        get_orders = getattr(self.trading_client, "get_orders", None)
+        if not callable(get_positions) or not callable(get_orders):
+            return "COVERAGE_COLD_BROKER_AUDIT_UNAVAILABLE"
+        try:
+            positions = get_positions()
+        except Exception:  # noqa: BLE001
+            return "COVERAGE_POSITIONS_UNREADABLE"
+        if positions is None or not isinstance(positions, Iterable):
+            return "COVERAGE_POSITIONS_UNREADABLE"
+        pos_list = list(positions)
+        try:
+            raw_orders = get_orders(
+                GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500, nested=True)
+            )
+        except Exception:  # noqa: BLE001
+            return "COVERAGE_ORDERS_UNREADABLE"
+        if not isinstance(raw_orders, list) or len(raw_orders) >= 500:
+            return "COVERAGE_ORDERS_UNREADABLE"
+        flat_orders: list[Any] = []
+        seen_order_ids: set[str] = set()
+
+        def _append_unique(ord_obj: Any) -> None:
+            raw_oid = getattr(ord_obj, "id", None)
+            oid_key = str(raw_oid).strip() if raw_oid not in (None, "") else ""
+            if oid_key:
+                if oid_key in seen_order_ids:
+                    return
+                seen_order_ids.add(oid_key)
+            flat_orders.append(ord_obj)
+
+        for order in raw_orders:
+            _append_unique(order)
+            legs = getattr(order, "legs", None)
+            if isinstance(legs, Iterable):
+                for leg in legs:
+                    _append_unique(leg)
+
+        raw_sess = str(session or "").strip().upper()
+        clock_dt = now_dt or datetime.now(UTC)
+        clock_sess = eng.classify_us_equity_session_et(int(clock_dt.timestamp() * 1_000_000_000))
+        is_rth = clock_sess == "RTH" and (not raw_sess or raw_sess == "RTH")
+        ignored = {str(s).strip().upper() for s in ignore_symbols if str(s).strip()}
+        # Canonical executable working statuses (matching execution._coverage_rows: NO held /
+        # pending_new).
+        working_statuses = {
+            "new",
+            "accepted",
+            "partially_filled",
+            "pending_replace",
+            "pending_cancel",
+        }
+        stop_types = {"stop", "stop_limit", "trailing_stop"}
+        for pos in pos_list:
+            sym = str(getattr(pos, "symbol", "") or "").strip().upper()
+            raw_qty = getattr(pos, "qty", None)
+            if not sym or raw_qty in (None, "") or isinstance(raw_qty, bool):
+                return "COVERAGE_POSITIONS_UNREADABLE"
+            try:
+                qty_d = Decimal(str(raw_qty).strip())
+            except (InvalidOperation, ValueError, TypeError):
+                return "COVERAGE_POSITIONS_UNREADABLE"
+            if not qty_d.is_finite():
+                return "COVERAGE_POSITIONS_UNREADABLE"
+            if qty_d == Decimal("0"):
+                continue
+            if sym in ignored:
+                continue
+            whole = int(abs(qty_d).to_integral_value(rounding=ROUND_FLOOR))
+            if whole < 1:
+                continue
+            # Outside RTH, resting GTC stops are dormant (0 native) and a cold verifier has no
+            # running tick supervisor guard, so any open whole-share position is unprotected.
+            if not is_rth:
+                return "UNPROTECTED_SHARES_PRESENT"
+            raw_side_obj = getattr(pos, "side", "")
+            raw_side = str(getattr(raw_side_obj, "value", raw_side_obj) or "").strip().lower()
+            is_short = qty_d < Decimal("0") or raw_side in ("short", "sell")
+            exit_side = "buy" if is_short else "sell"
+            resting_stop_qty = Decimal("0")
+            market_exit_qty = Decimal("0")
+            for order in flat_orders:
+                if str(getattr(order, "symbol", "") or "").strip().upper() != sym:
+                    continue
+                o_side_obj = getattr(order, "side", "")
+                o_side = str(getattr(o_side_obj, "value", o_side_obj) or "").strip().lower()
+                if o_side != exit_side:
+                    continue
+                o_stat_obj = getattr(order, "status", "")
+                o_stat = str(getattr(o_stat_obj, "value", o_stat_obj) or "").strip().lower()
+                if o_stat not in working_statuses:
+                    continue
+                o_type_obj = getattr(order, "type", None) or getattr(order, "order_type", None)
+                o_type = str(getattr(o_type_obj, "value", o_type_obj) or "").strip().lower()
+                o_tif_obj = getattr(order, "time_in_force", None)
+                o_tif = str(getattr(o_tif_obj, "value", o_tif_obj) or "").strip().lower()
+                o_cid = str(getattr(order, "client_order_id", "") or "")
+                try:
+                    o_qty = Decimal(str(getattr(order, "qty", "0") or "0"))
+                    o_filled = Decimal(str(getattr(order, "filled_qty", "0") or "0"))
+                except (InvalidOperation, ValueError, TypeError):
+                    continue
+                if not (o_qty.is_finite() and o_filled.is_finite()):
+                    continue
+                rem = max(Decimal("0"), o_qty - o_filled)
+                if o_tif == "gtc" and o_type in stop_types:
+                    resting_stop_qty += rem
+                    continue
+                if o_stat == "pending_cancel":
+                    continue
+                if o_cid.startswith("exit-") and o_type == "market":
+                    market_exit_qty += rem
+            native_shares = min(whole, int(resting_stop_qty))
+            remainder = whole - native_shares
+            market_covered = min(remainder, int(market_exit_qty))
+            if remainder - market_covered > 0:
+                return "UNPROTECTED_SHARES_PRESENT"
+        return None
+
+    def verify_live_coverage_for_entry(
+        self,
+        *,
+        coverage_evidence: Mapping[str, Any] | None = None,
+        now_s: float | None = None,
+        max_age_secs: float = LIVE_COVERAGE_MANIFEST_MAX_AGE_SECS,
+        evidence_dir: Path | None = None,
+        session: str | None = None,
+        ignore_symbols: Collection[str] = (),
+    ) -> str | None:
+        """Return ``None`` iff fresh, complete, UUID-bound 0-gap LIVE coverage is verified."""
+        if self.environment != "LIVE":
+            return None
+        acct_uid = self.resolve_broker_account_id(allow_broker_read=True)
+        if not acct_uid:
+            return "COVERAGE_BROKER_ACCOUNT_UNVERIFIED"
+        now_dt = datetime.fromtimestamp(now_s, tz=UTC) if now_s is not None else datetime.now(UTC)
+        expected_uids = {self.account: acct_uid}
+        with _LIVE_COVERAGE_EPOCHS_LOCK:
+            ep = _LIVE_COVERAGE_EPOCHS.get(acct_uid)
+            ep_ver_before = ep.epoch_version if ep is not None else 0
+            lane_ver_before = self._coverage_epoch_version
+            ep_revoked = set(ep.revoked_generations) if ep is not None else set()
+            ep_superseded = set(ep.superseded_generations) if ep is not None else set()
+            ep_invalidated = ep.invalidated if ep is not None else False
+            ep_invalidated_at = ep.invalidated_at_utc if ep is not None else None
+            ep_invalid_reason = ep.invalid_reason if ep is not None else None
+            ep_cur_gen = ep.current_generation if ep is not None else None
+            ep_cur_cnt = ep.current_count if ep is not None else None
+            ep_cur_dt = ep.current_at_utc if ep is not None else None
+            ep_last_gap = ep.last_gap_at_utc if ep is not None else None
+            ep_last_gap_origin = ep.last_gap_origin if ep is not None else None
+            ep_last_gap_seq = ep.last_gap_seq if ep is not None else None
+        from_caller = coverage_evidence is not None
+        source: Mapping[str, Any] | None
+        if from_caller:
+            source = coverage_evidence
+        elif self._coverage_invalidated or ep_invalidated:
+            # Never fall back to a stale/unrevoked disk manifest once explicitly invalidated
+            # for this lane or broker account UUID.
+            return (
+                self._coverage_invalid_reason or ep_invalid_reason or "COVERAGE_AUDIT_INVALIDATED"
+            )
+        elif self.verified_coverage_audit is not None:
+            source = self.verified_coverage_audit
+        else:
+            if self.manifest_dir.exists() and not os.access(self.manifest_dir, os.W_OK):
+                return "COVERAGE_DIR_READ_ONLY_UNREVOCABLE"
+            cov_path = self.manifest_dir / LIVE_COVERAGE_MANIFEST_NAME
+            source = None
+            try:
+                cov_exists = cov_path.exists()
+            except OSError:
+                return "COVERAGE_MANIFEST_UNREADABLE"
+            if cov_exists:
+                try:
+                    loaded = json.loads(cov_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return "COVERAGE_MANIFEST_UNREADABLE"
+                if not isinstance(loaded, Mapping):
+                    return "COVERAGE_MANIFEST_UNREADABLE"
+                source = loaded
+        count, reason = validate_live_coverage_evidence(
+            source,
+            expected_environment="LIVE",
+            expected_accounts=(self.account,),
+            expected_broker_account_ids=expected_uids,
+            expected_venue_profile=self.venue_profile or None,
+            now_utc=now_dt,
+            max_age_secs=max_age_secs,
+            require_fresh=True,
+            require_binding=True,
+        )
+        if reason is not None:
+            return reason
+        if count != 0:
+            return "UNPROTECTED_SHARES_PRESENT"
+        if source is None:
+            return "COVERAGE_EVIDENCE_MISSING"
+        ev_gen = str(source.get("audit_generation") or "").strip()
+        ev_dt = _parse_coverage_utc_iso(source.get("generated_at_utc"))
+        ev_origin, ev_seq = _extract_audit_seq(source)
+        if source.get("audit_overlapped") is True:
+            ev_origin, ev_seq = None, None
+        all_revoked = set(self._coverage_revoked_generations) | ep_revoked
+        all_superseded = set(self._coverage_superseded_generations) | ep_superseded
+        if ev_gen and ev_gen in all_revoked:
+            return "COVERAGE_GENERATION_REVOKED"
+        if ev_gen and ev_gen in all_superseded:
+            return "COVERAGE_EVIDENCE_SUPERSEDED"
+        # Apply unified account-bound generation, gap, and revocation precedence across EVERY
+        # evidence source (cached, caller-supplied, and disk-read).
+        if self._coverage_invalidated and (
+            self._coverage_invalidated_at_utc is None
+            or ev_dt is None
+            or ev_dt <= self._coverage_invalidated_at_utc
+        ):
+            return self._coverage_invalid_reason or "COVERAGE_AUDIT_INVALIDATED"
+        if ep_invalidated and (
+            ep_invalidated_at is None or ev_dt is None or ev_dt <= ep_invalidated_at
+        ):
+            return ep_invalid_reason or "COVERAGE_AUDIT_INVALIDATED"
+        if ep_cur_cnt is not None and ep_cur_cnt != 0:
+            if (
+                ev_dt is None
+                or ep_cur_dt is None
+                or ev_dt < ep_cur_dt
+                or (
+                    ev_dt == ep_cur_dt
+                    and not _seq_strictly_after(
+                        ev_origin, ev_seq, ep_last_gap_origin, ep_last_gap_seq
+                    )
+                )
+                or (ep_cur_gen and ev_gen == ep_cur_gen)
+            ):
+                return "COVERAGE_EVIDENCE_SUPERSEDED_BY_GAP"
+        elif ep_cur_dt is not None and ev_dt is not None and ev_dt < ep_cur_dt:
+            return "COVERAGE_EVIDENCE_SUPERSEDED"
+        if (
+            ep_last_gap is not None
+            and (ev_dt is None or ev_dt <= ep_last_gap)
+            and not (
+                ev_dt is not None
+                and ev_dt == ep_last_gap
+                and _seq_strictly_after(ev_origin, ev_seq, ep_last_gap_origin, ep_last_gap_seq)
+            )
+        ):
+            return "COVERAGE_EVIDENCE_SUPERSEDED_BY_GAP"
+        if self.verified_coverage_audit is not None:
+            cur_dt = _parse_coverage_utc_iso(self.verified_coverage_audit.get("generated_at_utc"))
+            cur_cnt = self.verified_coverage_audit.get("unprotected_shares_count")
+            cur_gen = str(self.verified_coverage_audit.get("audit_generation") or "").strip()
+            cur_origin, cur_seq = _extract_audit_seq(self.verified_coverage_audit)
+            if cur_cnt != 0:
+                if (
+                    ev_dt is None
+                    or cur_dt is None
+                    or ev_dt < cur_dt
+                    or (
+                        ev_dt == cur_dt
+                        and not _seq_strictly_after(ev_origin, ev_seq, cur_origin, cur_seq)
+                    )
+                    or (cur_gen and ev_gen == cur_gen)
+                ):
+                    return "COVERAGE_EVIDENCE_SUPERSEDED_BY_GAP"
+            elif cur_dt is not None and ev_dt is not None and ev_dt < cur_dt:
+                return "COVERAGE_EVIDENCE_SUPERSEDED"
+        if (
+            self._coverage_last_gap_at_utc is not None
+            and (ev_dt is None or ev_dt <= self._coverage_last_gap_at_utc)
+            and not (
+                ev_dt is not None
+                and ev_dt == self._coverage_last_gap_at_utc
+                and _seq_strictly_after(
+                    ev_origin,
+                    ev_seq,
+                    self._coverage_last_gap_origin,
+                    self._coverage_last_gap_seq,
+                )
+            )
+        ):
+            return "COVERAGE_EVIDENCE_SUPERSEDED_BY_GAP"
+
+        in_process_verified = bool(
+            ev_gen
+            and (
+                (
+                    self.verified_coverage_audit is not None
+                    and not self._coverage_invalidated
+                    and self._coverage_current_generation == ev_gen
+                    and self._coverage_current_count == 0
+                )
+                or (not ep_invalidated and ep_cur_gen == ev_gen and ep_cur_cnt == 0)
+            )
+        )
+        # Apply read-only directory protection to BOTH implicit and explicit unverified
+        # cold evidence, and require an independent live broker coverage check on cold admission.
+        if not in_process_verified:
+            check_dirs = [self.manifest_dir]
+            if evidence_dir is not None and evidence_dir != self.manifest_dir:
+                check_dirs.append(evidence_dir)
+            for d_path in check_dirs:
+                if d_path.exists() and not os.access(d_path, os.W_OK):
+                    return "COVERAGE_DIR_READ_ONLY_UNREVOCABLE"
+        disk_reason = self._disk_state_supersedes_or_revokes(
+            ev_dt,
+            ev_gen,
+            acct_uid,
+            extra_dir=evidence_dir,
+            superseded_gens=all_superseded,
+            cand_origin=ev_origin,
+            cand_seq=ev_seq,
+            in_process_verified_at=ev_dt if in_process_verified else None,
+        )
+        if disk_reason is not None:
+            return disk_reason
+        if not in_process_verified:
+            eff_sess = session or str(source.get("session") or "").strip().upper() or None
+            cold_reason = self._verify_cold_broker_coverage(
+                now_dt=now_dt,
+                session=eff_sess,
+                ignore_symbols=ignore_symbols,
+            )
+            if cold_reason is not None:
+                return cold_reason
+            # P1-7: Recheck account-bound publication state AND disk state AFTER unlocked cold
+            # broker reads so a gap or generation change recorded mid-I/O cannot slip through.
+            with _LIVE_COVERAGE_EPOCHS_LOCK:
+                ep_after = _LIVE_COVERAGE_EPOCHS.get(acct_uid)
+                ep_ver_after = ep_after.epoch_version if ep_after is not None else 0
+                lane_ver_after = self._coverage_epoch_version
+                if (
+                    ep_ver_after != ep_ver_before
+                    or lane_ver_after != lane_ver_before
+                    or (ep_after is not None and ep_after.current_generation != ep_cur_gen)
+                ):
+                    return "COVERAGE_STATE_CHANGED_DURING_VERIFY"
+                if (
+                    self._coverage_invalidated
+                    and (
+                        self._coverage_invalidated_at_utc is None
+                        or ev_dt is None
+                        or ev_dt <= self._coverage_invalidated_at_utc
+                    )
+                ) or (
+                    ep_after is not None
+                    and ep_after.invalidated
+                    and (
+                        ep_after.invalidated_at_utc is None
+                        or ev_dt is None
+                        or ev_dt <= ep_after.invalidated_at_utc
+                    )
+                ):
+                    return "COVERAGE_AUDIT_INVALIDATED"
+                if (
+                    ep_after is not None
+                    and ep_after.current_count not in (None, 0)
+                    and ep_after.current_count != ep_cur_cnt
+                ):
+                    return "COVERAGE_EVIDENCE_SUPERSEDED_BY_GAP"
+                post_superseded = set(self._coverage_superseded_generations) | (
+                    set(ep_after.superseded_generations) if ep_after is not None else set()
+                )
+            post_disk_reason = self._disk_state_supersedes_or_revokes(
+                ev_dt,
+                ev_gen,
+                acct_uid,
+                extra_dir=evidence_dir,
+                superseded_gens=post_superseded,
+                cand_origin=ev_origin,
+                cand_seq=ev_seq,
+                in_process_verified_at=None,
+            )
+            if post_disk_reason is not None:
+                return post_disk_reason
+        return None
 
     def _attach_ratelimit_header_hook(self) -> None:
         """ADR-0046 S5: pinned private alpaca-py 0.45.0 Session until U1 exposes headers."""
@@ -5568,6 +6879,7 @@ class AlpacaPaperLane:
         confidence_risk_pct: Decimal | None = None,
         confidence_notional_pct: Decimal | None = None,
         symbol_quality_tier: str | None = None,
+        coverage_evidence: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Submit a Rule-612 stop-protected entry if tier, lock, breaker, and RPM allow.
 
@@ -5630,6 +6942,15 @@ class AlpacaPaperLane:
                 raise PermissionError(
                     f"Refused micro-live entry on {self.account}: max_qty must be 1, got {max_qty}"
                 )
+        if self.environment == "LIVE":
+            cov_hold = self.verify_live_coverage_for_entry(
+                coverage_evidence=coverage_evidence,
+                now_s=now_s,
+                session=session,
+            )
+            if cov_hold is not None:
+                self.counters["entry_holds"] = self.counters.get("entry_holds", 0) + 1
+                return None
         if session == "OVERNIGHT" and (side == "SHORT" or not overnight_tradable):
             return None
         if (
@@ -5637,9 +6958,16 @@ class AlpacaPaperLane:
             or not self.breaker.allow_entry()
         ):
             return None
-        if entry_plan and entry_plan.auto_leverage and origin.startswith("INVERSE_HEDGE_"):
+        normalized_origin = raw_origin.removeprefix(MICRO_LIVE_ORIGIN_PREFIX).removeprefix(
+            CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX
+        )
+        if (
+            entry_plan
+            and entry_plan.auto_leverage
+            and normalized_origin.startswith("INVERSE_HEDGE_")
+        ):
             annual_borrow_rate = entry_plan.auto_leverage.cost_model.annual_expense_rate
-        if origin.startswith("INVERSE_HEDGE_") and (
+        if normalized_origin.startswith("INVERSE_HEDGE_") and (
             annual_borrow_rate is None or prior_close is None
         ):
             return None

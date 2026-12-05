@@ -1418,6 +1418,8 @@
     "tests/test_live_merit.py",
     "tests/test_live_perf_early_entry_and_leverage.py",
     "tests/test_live_runner_modes.py",
+    "tests/test_live_stage_integrity.py",
+    "tests/test_live_stage_journal.py",
     "tests/test_live_tier1_telemetry_reconciliation.py",
     "tests/test_live_tiers.py",
     "tests/test_live_unit_flags.py",
