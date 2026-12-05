@@ -1444,6 +1444,14 @@ class Guard:
     deferred_breach_child_id: str | None = None
     deferred_breach_ts: datetime | None = None
     deferred_breach_price: Decimal | None = None
+    # R14: the whole shares held when the breach was deferred, and whether a by-ID 404 with a
+    # complete page (and a smaller position or a fill naming it) has since ended that stop.
+    deferred_breach_position_qty: Decimal | None = None
+    deferred_breach_stop_gone: bool = False
+    # R14: a child kept from its last snapshot because no read could confirm it (by-ID 404 or a
+    # terminal answer, with an incomplete page). It is neither working cover nor gone until read.
+    unverified_child_id: str | None = None
+    _last_fetch_child_missing_by_id: bool = False
     seen_fallback_fill_keys: dict[tuple[str, ...], None] = field(default_factory=dict)
     observed_position_qty: Decimal | None = None
     position_grew_since_fetch: bool = False
@@ -2614,7 +2622,104 @@ class Guard:
             self.deferred_breach_child_id = None
             self.deferred_breach_ts = None
             self.deferred_breach_price = None
+            self.deferred_breach_position_qty = None
+            self.deferred_breach_stop_gone = False
             self.child_fill_event_lineage_ids.clear()
+
+    def _defer_breach_to_child(self, child_id: str, price: Decimal, whole: Decimal) -> None:
+        """Retain a breached print against ``child_id`` with the whole shares held at the time."""
+        self.deferred_breach_child_id = child_id
+        self.deferred_breach_ts = self.last_trade_ts or datetime.now(UTC)
+        self.deferred_breach_price = price
+        self.deferred_breach_position_qty = whole
+        self.deferred_breach_stop_gone = False
+
+    def _child_unverified(self) -> bool:
+        """Whether ``self.child`` is a kept snapshot that no broker read has confirmed (R14)."""
+        return bool(
+            self.child is not None
+            and self.unverified_child_id is not None
+            and str(getattr(self.child, "id", "") or "") == self.unverified_child_id
+        )
+
+    def _deferred_stop_ended(self, stop_id: str, position_qty: Decimal) -> bool:
+        """Whether a stop that ended unseen (by-ID 404, absent from a complete page) had filled.
+
+        It applies only to the stop a breach was deferred to. Position and queued fill are read
+        together: shares remain, and either fewer whole shares are held than at the breach or a
+        fill event names the stop. A stop that only went missing with every share still held is
+        a cancellation, and the governing stop the page shows takes over as before.
+        """
+        if self.triggered or not stop_id or self.deferred_breach_child_id != stop_id:
+            return False
+        whole = position_qty.to_integral_value(rounding=ROUND_FLOOR)
+        if whole < 1:
+            return False
+        breach_whole = self.deferred_breach_position_qty
+        fill_names_stop = (
+            stop_id in {self.child_fill_event_id, self.child_fill_event_source_id}
+            or stop_id in self.breach_reconcile_candidate_sources
+        )
+        return fill_names_stop or (breach_whole is not None and whole < breach_whole)
+
+    def _verify_uncertain_child(self) -> bool:
+        """One paced exit-reserve read of an unverified child; True once a read settles it (R14).
+
+        The child is the stop whose breach is in question, so its read is protective: it takes a
+        read slot, or else one of the exit reserve, at most once a second. False means it is still
+        unknown: no exit may be authorized from it, and the broker is not taken to own the trigger
+        either.
+        """
+        if time.monotonic() - self.last_exit_check < 1:
+            return False
+        now_s = time.time()
+        if not (
+            _consume_read_slot(self.lane, now_s)
+            or self.lane.rate_budget.try_consume(now_s, is_exit=True)
+        ):
+            return False
+        own_stop = self.stop
+        try:
+            self.fetch()
+        except (APIError, OSError) as exc:
+            self.last_exit_check = time.monotonic()
+            status_code = getattr(exc, "status_code", None)
+            self._note_protection_fault(f"BREACH_VERIFY_ERROR_{status_code or 'IO'}", exc)
+            return False
+        if str(getattr(self.child, "id", "") or "") != self.own_replace_id:
+            self.stop = own_stop
+        if self._child_unverified():
+            return False
+        child_id = str(getattr(self.child, "id", "") or "") if self.child is not None else ""
+        if (
+            child_id
+            and child_id == self.deferred_breach_child_id
+            and _is_harness_stop(self.child)
+            and _enum_text(getattr(self.child, "status", "")) in {"new", "accepted"}
+        ):
+            # The guard's own stop is confirmed working: the broker owns its trigger, and no fill
+            # of an owner's stop can follow from this breach.
+            self.deferred_breach_child_id = None
+            self.deferred_breach_ts = None
+            self.deferred_breach_price = None
+            self.deferred_breach_position_qty = None
+        return True
+
+    def _hold_unverified_breach(self, price: Decimal | None, whole: Decimal) -> None:
+        """Keep a breach against an unverified child pending: no exit, no broker ownership."""
+        child_id = str(getattr(self.child, "id", "") or "") if self.child is not None else ""
+        if (
+            price is not None
+            and child_id
+            and self._child_unverified()
+            and self.deferred_breach_child_id != child_id
+        ):
+            self._defer_breach_to_child(child_id, price, whole)
+        self.last_exit_check = time.monotonic()
+        self._note_protection_fault(
+            "BREACH_CHILD_UNVERIFIED",
+            f"child {child_id or '-'} is kept from its last snapshot; no read has confirmed it",
+        )
 
     def _record_child_fill_lineage(self, *order_ids: str | None) -> None:
         """Retain proven ancestor/successor child IDs until the pending fill reconciles (F1)."""
@@ -3270,6 +3375,7 @@ class Guard:
         broker = self.lane.trading_client
         self.checked = time.monotonic()
         self._last_fetch_book_incomplete = False
+        self._last_fetch_child_missing_by_id = False
         self._last_fetch_visited_child_ids = []
         if self._synthetic_parent:
             prev_child_snapshot = self.child
@@ -3317,6 +3423,7 @@ class Guard:
                     if exc.status_code != 404:
                         raise
                     staged_child = None
+                    self._last_fetch_child_missing_by_id = True
                     if not self.triggered:
                         # R13 P1: One by-ID 404 is a failed lookup, not terminal evidence. The
                         # open-order page is a second read of the same order: listed there, it
@@ -3364,6 +3471,8 @@ class Guard:
                 self.parent.filled_avg_price = str(avg_px)
             self._last_fetch_visited_child_ids = staged_visited
             self.child = staged_child
+            # R14: this read settles the child unless the incomplete-page branch below keeps it.
+            self.unverified_child_id = None
             if self.child or unlisted_child_page is not None:
                 child_status = _enum_text(getattr(self.child, "status", ""))
                 if child_status in {"new", "accepted", "partially_filled", "filled"}:
@@ -3396,16 +3505,30 @@ class Guard:
                         complete_book=unlisted_child_page_complete,
                     )
                     if book_complete:
-                        self._clear_child_fill_event()
+                        if unlisted_child_page is not None and self._deferred_stop_ended(
+                            prev_child_snapshot_id, raw_qty
+                        ):
+                            # R14 P1-4: The stop that owned a retained breach is gone and the
+                            # shares it left (a smaller position, or a fill naming it) are past
+                            # the breached print. Keep that breach for the next print to latch.
+                            self._clear_child_fill_event(keep_breach_check=True)
+                            self.deferred_breach_stop_gone = True
+                        else:
+                            self._clear_child_fill_event()
                         self.child = found
                     else:
                         self._last_fetch_book_incomplete = True
                         if (
                             not self.triggered
                             and prev_child_snapshot is not None
-                            and prev_child_snapshot_status in {"new", "accepted"}
+                            and prev_child_snapshot_status
+                            in {"new", "accepted", "pending_new", "pending_replace"}
                         ):
+                            # R14 P1-2 / P1-3: Keep the last snapshot, a pending replacement
+                            # included, but only as unverified: it is neither working cover nor
+                            # gone until a read confirms it.
                             self.child = prev_child_snapshot
+                            self.unverified_child_id = prev_child_snapshot_id or None
                             if prev_child_snapshot_id:
                                 self.breach_reconcile_unlinked_child_id = prev_child_snapshot_id
                         else:
@@ -3514,21 +3637,32 @@ class Guard:
         cur_pre_status = (
             _enum_text(getattr(self.child, "status", "")) if self.child is not None else ""
         )
+        # R14 P1-4: The stop that owned a retained breach ended unseen while shares it left remain
+        # (Guard.fetch evaluated position and queued fill together); this print latches it.
+        deferred_stop_gone = bool(
+            self.deferred_breach_stop_gone
+            and self.deferred_breach_child_id is not None
+            and self._synthetic_parent
+            and cur_pre_id != self.deferred_breach_child_id
+            and pre_effective_whole >= 1
+        )
         if (
             not self.triggered
             and breached_pre
             and self._synthetic_parent
             and self.child is not None
-            and not _is_harness_stop(self.child)
-            and cur_pre_status in {"new", "accepted"}
             and cur_pre_id
+            and (
+                (not _is_harness_stop(self.child) and cur_pre_status in {"new", "accepted"})
+                # R14 P1-2: an unverified child, the guard's own stop included, keeps its breach.
+                or self._child_unverified()
+            )
+            and not deferred_stop_gone
         ):
             # R10 P1-8 / P1-4: Capture sole-breach facts BEFORE any fallible speculative or
             # status fetch so a transient broker 500 cannot preempt breach capture. Liquidation is
             # still authorized ONLY after matching uncovered-fill evidence is confirmed.
-            self.deferred_breach_child_id = cur_pre_id
-            self.deferred_breach_ts = self.last_trade_ts or datetime.now(UTC)
-            self.deferred_breach_price = price
+            self._defer_breach_to_child(cur_pre_id, price, pre_effective_whole)
         retained_breach = bool(
             self.deferred_breach_child_id is not None
             and self.child is not None
@@ -3542,12 +3676,14 @@ class Guard:
             and pre_effective_whole >= 1
             and not _stop_covers_position(self.child, pre_effective_whole)
         )
-        if (
-            not self.triggered
-            and (breached_pre or retained_breach)
-            and (
-                self._confirmed_uncovered_fill_pending(pre_effective_whole)
-                or (retained_breach and broker_confirmed_uncovered_child)
+        if not self.triggered and (
+            deferred_stop_gone
+            or (
+                (breached_pre or retained_breach)
+                and (
+                    self._confirmed_uncovered_fill_pending(pre_effective_whole)
+                    or (retained_breach and broker_confirmed_uncovered_child)
+                )
             )
         ):
             # R8 P1-6 / R9 P1-7 / R10 P1-7: Latch a breached (or deferred-breach) guard from
@@ -3570,8 +3706,10 @@ class Guard:
             self.deferred_breach_child_id = None
             self.deferred_breach_ts = None
             self.deferred_breach_price = None
+            self.deferred_breach_stop_gone = False
             self.breach_reconcile_unlinked_child_id = None
             self.save()
+        fetched_now = False
         if (
             self.parent.status.value not in TERMINAL
             or (
@@ -3590,6 +3728,7 @@ class Guard:
             # A status read never takes a slot of the exit reserve (R14).
             and _consume_read_slot(self.lane, time.time())
         ):
+            fetched_now = True
             self.fetch()
         elif (
             not self.triggered
@@ -3641,6 +3780,7 @@ class Guard:
                 own_stop = self.stop
                 prev_child_id = str(getattr(self.child, "id", "") or "")
                 prev_filled_qty = Decimal(self.parent.filled_qty or "0")
+                fetched_now = True
                 self.fetch()
                 if str(getattr(self.child, "id", "") or "") != self.own_replace_id:
                     # The read ends the wait; it raises the stop to no price but the guard's own.
@@ -3857,6 +3997,7 @@ class Guard:
             and self.child is not None
             and child_stop_px is not None
             and self.child.status.value in {"new", "accepted"}
+            and not self._child_unverified()
         )
         whole_recorded = filled.to_integral_value(rounding=ROUND_FLOOR)
         effective_whole = (
@@ -3871,11 +4012,23 @@ class Guard:
             return
         if not breached and not self.triggered and not force_exit and not adverse_cut_fired:
             rebound_triggered = False
-            if retained_breach and self._has_breach_unresolved_fill_check():
+            if retained_breach and (
+                self._child_unverified() or self._has_breach_unresolved_fill_check()
+            ):
                 latch_px = (
                     self.deferred_breach_price if self.deferred_breach_price is not None else price
                 )
-                should_return, ran_reconcile = self._reconcile_unresolved_breach_child(long=long)
+                if self._child_unverified():
+                    # R14 P1-2: The breach was deferred to a stop no read has confirmed. Read it
+                    # (once a second, exit reserve) before the rebound decides; unknown holds.
+                    if fetched_now or not self._verify_uncertain_child():
+                        self._hold_unverified_breach(None, effective_whole)
+                        return
+                    should_return, ran_reconcile = False, True
+                else:
+                    should_return, ran_reconcile = self._reconcile_unresolved_breach_child(
+                        long=long
+                    )
                 if should_return:
                     return
                 if ran_reconcile:
@@ -3899,6 +4052,7 @@ class Guard:
                         and self.child is not None
                         and child_stop_px is not None
                         and self.child.status.value in {"new", "accepted"}
+                        and not self._child_unverified()
                     )
                     partial_stop_limit = (
                         self.child is not None
@@ -4074,6 +4228,40 @@ class Guard:
                 self.save()
                 return
 
+        if (
+            not self.triggered
+            and not force_exit
+            and (breached or adverse_cut_fired)
+            and self._child_unverified()
+        ):
+            # R14 P1-2 / P1-3: No read has confirmed the tracked stop (a by-ID 404 or a terminal
+            # answer with an incomplete page, a pending replacement included). It is neither the
+            # broker's trigger nor proof the stop is gone, so the exit ladder, which would cancel
+            # the owner's orders, waits for one paced read to settle it; unknown holds the breach.
+            if fetched_now or not self._verify_uncertain_child():
+                self._hold_unverified_breach(price if breached else None, effective_whole)
+                return
+            filled = Decimal(self.parent.filled_qty or "0")
+            whole_recorded = filled.to_integral_value(rounding=ROUND_FLOOR)
+            effective_whole = (
+                max(
+                    whole_recorded,
+                    self.observed_position_qty.to_integral_value(rounding=ROUND_FLOOR),
+                )
+                if self.observed_position_qty is not None
+                else whole_recorded
+            )
+            child_stop_px = (
+                runner._positive_decimal(getattr(self.child, "stop_price", None))
+                if self.child is not None
+                else None
+            )
+            native = (
+                session == "RTH"
+                and self.child is not None
+                and child_stop_px is not None
+                and self.child.status.value in {"new", "accepted"}
+            )
         now_utc = datetime.now(UTC)
         fast_sell_gain_protect = bool(
             breached and self.fast_sell_armed and self.is_exit_in_profit(price)
@@ -4149,6 +4337,7 @@ class Guard:
                     and self.child is not None
                     and child_stop_px is not None
                     and self.child.status.value in {"new", "accepted"}
+                    and not self._child_unverified()
                 )
                 partial_stop_limit = (
                     self.child is not None
@@ -4191,6 +4380,8 @@ class Guard:
                 self.deferred_breach_child_id = str(getattr(self.child, "id", "") or "") or None
                 self.deferred_breach_ts = self.last_trade_ts or now_utc
                 self.deferred_breach_price = price
+                self.deferred_breach_position_qty = effective_whole
+                self.deferred_breach_stop_gone = False
             if fast_sell_gain_protect and self.trigger_cause != "FAST_SELL_GAIN_PROTECT":
                 self.trigger_cause = "FAST_SELL_GAIN_PROTECT"
                 self.save()
@@ -5393,6 +5584,12 @@ def _ensure_guard_stop_coverage(
             and str(getattr(child, "id", "") or "") not in listed
             and _enum_text(getattr(child, "status", ""))
             in (_WORKING_ORDER_STATUSES | {"pending_cancel"})
+            # R14 P1-1: Only a by-ID answer is fresh evidence for a stop this page omits. A by-ID
+            # 404 leaves a second page listing (which contradicts this one) or a kept snapshot:
+            # neither is cover, so it never releases a listed stop. Not counting it can only add
+            # cover, bounded by the broker's qty_available.
+            and not guard._last_fetch_child_missing_by_id
+            and not guard._child_unverified()
         ):
             remaining = _order_remaining_qty(child)
             child_qty = remaining if remaining is not None else whole
@@ -9224,6 +9421,18 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard.deferred_breach_child_id = cur_child_id
         guard.deferred_breach_ts = prev.deferred_breach_ts
         guard.deferred_breach_price = prev.deferred_breach_price
+        guard.deferred_breach_position_qty = prev.deferred_breach_position_qty
+    elif (
+        prev.deferred_breach_stop_gone
+        and prev.deferred_breach_child_id is not None
+        and cur_child_id != prev.deferred_breach_child_id
+    ):
+        # R14 P1-4: A breach whose stop ended with shares past it stays latched for the next print.
+        guard.deferred_breach_child_id = prev.deferred_breach_child_id
+        guard.deferred_breach_ts = prev.deferred_breach_ts
+        guard.deferred_breach_price = prev.deferred_breach_price
+        guard.deferred_breach_position_qty = prev.deferred_breach_position_qty
+        guard.deferred_breach_stop_gone = True
     if (
         guard.child is not None
         and prev.child_fill_event_id is not None
@@ -14583,6 +14792,13 @@ def run_execution(
                             except Exception:
                                 supervision_faults["reconcile"] += 1
                                 LOG.exception("EOD Reg-T trim reconcile failed")
+                            try:
+                                # R14 P1-4: A fill event that forced this pass reaches its guard
+                                # before coverage verification can relink the stop it names.
+                                hand_out_fill_events()
+                            except Exception:
+                                supervision_faults["process"] += 1
+                                LOG.exception("Fill-event handout before stop coverage failed")
                             try:
                                 _reconcile_stop_coverage(
                                     reconcile_now,
