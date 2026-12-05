@@ -1454,10 +1454,14 @@ class Guard:
     # R15: when the last read of an unverified child was attempted. Only an actual read moves it,
     # so prints arriving inside the one-second gate never postpone the next read (P1-2b).
     unverified_child_read_mono: float = 0.0
-    # R15 P1-3: exit-side fills of this symbol by orders outside the tracked stop's lineage (an
-    # owner's limit, another stop) since the breach was deferred. They account for a smaller
-    # position, so it is never credited to the deferred stop.
-    foreign_exit_fill_ids: dict[str, None] = field(default_factory=dict)
+    # R15 P1-3 / R16 P1-2/P1-3: exit-side fills of this symbol by orders outside the deferred
+    # stop's lineage (an owner's limit, another stop) since the breach was deferred, with each
+    # order's largest cumulative filled quantity (infinite when a notice states none). Only the
+    # part of a smaller position they do not account for can belong to the deferred stop.
+    foreign_exit_fill_qty: dict[str, Decimal] = field(default_factory=dict)
+    # R16 P1-2: the deferred stop was taken as filled only because the position fell by more
+    # than the known foreign fills; a later foreign notice that explains the fall retracts it.
+    deferred_breach_gone_inferred: bool = False
     _last_fetch_child_missing_by_id: bool = False
     seen_fallback_fill_keys: dict[tuple[str, ...], None] = field(default_factory=dict)
     observed_position_qty: Decimal | None = None
@@ -2631,7 +2635,8 @@ class Guard:
             self.deferred_breach_price = None
             self.deferred_breach_position_qty = None
             self.deferred_breach_stop_gone = False
-            self.foreign_exit_fill_ids.clear()
+            self.deferred_breach_gone_inferred = False
+            self.foreign_exit_fill_qty.clear()
             self.child_fill_event_lineage_ids.clear()
 
     def _defer_breach_to_child(
@@ -2648,17 +2653,70 @@ class Guard:
         self.deferred_breach_price = price
         if not same_stop or self.deferred_breach_position_qty is None:
             self.deferred_breach_position_qty = whole
-            self.foreign_exit_fill_ids.clear()
+            self.foreign_exit_fill_qty.clear()
         self.deferred_breach_stop_gone = False
+        self.deferred_breach_gone_inferred = False
 
-    def _record_foreign_exit_fill(self, order_id: str) -> None:
-        """Remember an exit-side fill by an order outside the tracked stop's lineage (R15 P1-3)."""
+    def _record_foreign_exit_fill(self, order_id: str, filled_qty: Decimal | None) -> None:
+        """Remember an exit-side fill by an order outside the deferred stop's lineage (R15 P1-3).
+
+        Keeps the order's largest cumulative filled quantity; a notice that states none counts as
+        explaining any fall, as every such fill did before R16.
+        """
         if not order_id:
             return
-        self.foreign_exit_fill_ids.pop(order_id, None)
-        self.foreign_exit_fill_ids[order_id] = None
-        while len(self.foreign_exit_fill_ids) > _BREACH_RECONCILE_CANDIDATE_LIMIT:
-            self.foreign_exit_fill_ids.pop(next(iter(self.foreign_exit_fill_ids)))
+        qty = (
+            filled_qty
+            if filled_qty is not None and filled_qty.is_finite() and filled_qty > 0
+            else Decimal("Infinity")
+        )
+        prev = self.foreign_exit_fill_qty.pop(order_id, None)
+        self.foreign_exit_fill_qty[order_id] = qty if prev is None else max(prev, qty)
+        while len(self.foreign_exit_fill_qty) > _BREACH_RECONCILE_CANDIDATE_LIMIT:
+            self.foreign_exit_fill_qty.pop(next(iter(self.foreign_exit_fill_qty)))
+
+    def _deferred_drop_unexplained(self, position_qty: Decimal) -> bool:
+        """Whether whole shares held fell since the breach by more than known foreign fills."""
+        breach_whole = self.deferred_breach_position_qty
+        if breach_whole is None:
+            return False
+        whole = position_qty.to_integral_value(rounding=ROUND_FLOOR)
+        return breach_whole - whole - sum(self.foreign_exit_fill_qty.values(), Decimal(0)) > 0
+
+    def _note_deferred_stop_exit_fill(self, order_id: str, replaces: str) -> bool:
+        """Whether an exit fill notice is the deferred stop's own fill (R16 P1-3).
+
+        Such a notice confirms an inferred fill; it is never recorded as a foreign fill, even
+        when the guard now tracks another stop.
+        """
+        deferred = self.deferred_breach_child_id
+        if deferred is None or not order_id:
+            return False
+        if order_id == deferred or (replaces and replaces == deferred):
+            if self.deferred_breach_stop_gone:
+                self.deferred_breach_gone_inferred = False
+            return True
+        return False
+
+    def _retract_inferred_deferred_fill(self, position_qty: Decimal | None) -> None:
+        """Drop an inferred deferred-stop fill once foreign fills explain the fall (R16 P1-2)."""
+        if not (self.deferred_breach_stop_gone and self.deferred_breach_gone_inferred):
+            return
+        if position_qty is None:
+            position_qty = _parse_finite_decimal(getattr(self.parent, "filled_qty", None))
+        if position_qty is None or self._deferred_drop_unexplained(position_qty):
+            return
+        self.deferred_breach_child_id = None
+        self.deferred_breach_ts = None
+        self.deferred_breach_price = None
+        self.deferred_breach_position_qty = None
+        self.deferred_breach_stop_gone = False
+        self.deferred_breach_gone_inferred = False
+        self.foreign_exit_fill_qty.clear()
+        self._note_protection_fault(
+            "DEFERRED_FILL_EXPLAINED_BY_FOREIGN",
+            "known foreign exit fills account for the fall; the ended stop filled nothing",
+        )
 
     def _child_unverified(self) -> bool:
         """Whether ``self.child`` is a kept snapshot that no broker read has confirmed (R14)."""
@@ -2675,46 +2733,48 @@ class Guard:
         *,
         missing_by_id: bool,
         snapshot_filled_qty: Decimal | None = None,
-    ) -> bool:
-        """Whether the stop a retained breach was deferred to ended after filling, in part or whole.
+    ) -> str:
+        """How the stop a retained breach was deferred to ended: ``filled``, ``inferred`` or ``""``.
 
         Position, order lineage and queued fills are read together, and a reduction counts only
-        when it belongs to that stop (R15 P1-3/P1-4):
+        when it belongs to that stop (R15 P1-3/P1-4, R16 P1-2/P1-3):
 
-        - A terminal by-ID snapshot that states filled shares, or a confirmed-chain fill event whose
+        - ``filled``: a terminal by-ID snapshot that states filled shares, or a fill event whose
           source is the stop, proves the stop filled.
-        - A stop that went missing by ID (404, absent from a complete page) while fewer whole
-          shares are held than at the breach filled only when no recorded fill of another order
-          (an owner's limit, say) accounts for the reduction.
-
-        A stop that ended with no fill of its own is a cancellation: the governing stop the page
-        shows takes over, and no owner order is released on its account.
+        - ``inferred``: the stop went missing by ID (404, absent from a complete page) while the
+          whole shares held fell by more than the known foreign exit fills account for. A complete
+          page proves absence, not fill identity, so a later foreign notice that explains the
+          fall retracts it (``_retract_inferred_deferred_fill``).
+        - ``""``: no fall, a truthful zero-filled answer, or one the foreign fills fully explain.
+          A stop that ended with no fill of its own is a cancellation: the governing stop the
+          page shows takes over, and no owner order is released on its account.
         """
         ids = {oid for oid in stop_ids if oid}
         if self.triggered or not ids or self.deferred_breach_child_id not in ids:
-            return False
+            return ""
         whole = position_qty.to_integral_value(rounding=ROUND_FLOOR)
         if whole < 1:
-            return False
+            return ""
         if snapshot_filled_qty is not None and snapshot_filled_qty > 0:
-            return True
+            return "filled"
         own_fill_source = self.child_fill_event_source_id or self.child_fill_event_id
         if self.child_fill_event_confirmed_chain and own_fill_source in ids:
-            return True
+            return "filled"
         if any(oid in ids for oid in self.breach_reconcile_candidate_sources):
-            return True
+            return "filled"
         if not missing_by_id:
-            return False
-        other_fill = any(
-            oid not in ids
-            for oid in (*self.breach_reconcile_candidate_sources, *self.foreign_exit_fill_ids)
+            return ""
+        other_stop_fill = any(
+            oid not in ids and oid not in self.foreign_exit_fill_qty
+            for oid in self.breach_reconcile_candidate_sources
         ) or bool(
             self.child_fill_event_id is not None
             and own_fill_source is not None
             and own_fill_source not in ids
         )
-        breach_whole = self.deferred_breach_position_qty
-        return not other_fill and breach_whole is not None and whole < breach_whole
+        if other_stop_fill:
+            return ""
+        return "inferred" if self._deferred_drop_unexplained(position_qty) else ""
 
     def _verify_uncertain_child(self) -> bool:
         """One paced exit-reserve read of an unverified child; True once a read settles it (R14).
@@ -3581,18 +3641,20 @@ class Guard:
                             if self.child is not None
                             else None
                         )
-                        if self._deferred_stop_ended(
+                        ended_how = self._deferred_stop_ended(
                             ended_ids,
                             raw_qty,
                             missing_by_id=unlisted_child_page is not None,
                             snapshot_filled_qty=snapshot_filled,
-                        ):
+                        )
+                        if ended_how:
                             # R14 P1-4 / R15 P1-3/P1-4: The stop that owned a retained breach
                             # ended after filling (its own terminal snapshot or fill event, or an
                             # unexplained drop after a 404), so shares it left are past the
                             # breached print. Keep that breach for the next print to latch.
                             self._clear_child_fill_event(keep_breach_check=True)
                             self.deferred_breach_stop_gone = True
+                            self.deferred_breach_gone_inferred = ended_how == "inferred"
                         else:
                             self._clear_child_fill_event()
                         self.child = found
@@ -3787,6 +3849,7 @@ class Guard:
             self.deferred_breach_ts = None
             self.deferred_breach_price = None
             self.deferred_breach_stop_gone = False
+            self.deferred_breach_gone_inferred = False
             self.breach_reconcile_unlinked_child_id = None
             self.save()
         fetched_now = False
@@ -9414,6 +9477,12 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.breach_reconcile_allowed_attempts = int(prev.breach_reconcile_allowed_attempts)
     guard.breach_reconcile_candidate_sources = dict(prev.breach_reconcile_candidate_sources)
     cur_child_id = str(getattr(guard.child, "id", "") or "") if guard.child is not None else ""
+    if prev.unverified_child_id is not None and cur_child_id == prev.unverified_child_id:
+        # R16 P1-1: A rebuild that keeps the same stop (kept from the last guard, or listed
+        # again by a page that may be stale) has not read it. Its uncertainty survives until a
+        # by-ID read settles it, so a cached working status never stands in for cover.
+        guard.unverified_child_id = prev.unverified_child_id
+        guard.unverified_child_read_mono = prev.unverified_child_read_mono
     cur_child_status = (
         _enum_text(getattr(guard.child, "status", "")) if guard.child is not None else ""
     )
@@ -9517,8 +9586,9 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard.deferred_breach_price = prev.deferred_breach_price
         guard.deferred_breach_position_qty = prev.deferred_breach_position_qty
         guard.deferred_breach_stop_gone = True
+        guard.deferred_breach_gone_inferred = prev.deferred_breach_gone_inferred
     if guard.deferred_breach_child_id is not None:
-        guard.foreign_exit_fill_ids = dict(prev.foreign_exit_fill_ids)
+        guard.foreign_exit_fill_qty = dict(prev.foreign_exit_fill_qty)
     if (
         guard.child is not None
         and prev.child_fill_event_id is not None
@@ -9782,6 +9852,7 @@ def restore_guards(
                 )
                 if (
                     guard.child is not None
+                    and not guard._child_unverified()
                     and child_px is not None
                     and stated_px is not None
                     and not runner._at_or_through(stated_px, child_px, long=side == "LONG")
@@ -14321,9 +14392,16 @@ def run_execution(
                         and ev.side == exit_side
                         and guard.deferred_breach_child_id is not None
                     ):
+                        if guard._note_deferred_stop_exit_fill(ev.order_id, ev.replaces):
+                            # R16 P1-3: the ended deferred stop's own late fill notice confirms
+                            # its fill; the guard now tracks another stop, so it is neither a
+                            # foreign fill nor that stop's.
+                            continue
                         # R15 P1-3: another order's exit fill (an owner's limit, say) explains a
-                        # smaller position; the deferred stop is not credited with it.
-                        guard._record_foreign_exit_fill(ev.order_id)
+                        # smaller position; the deferred stop is not credited with it. R16 P1-2:
+                        # if it explains the whole fall a stop inferred filled filled nothing.
+                        guard._record_foreign_exit_fill(ev.order_id, ev.order_filled_qty)
+                        guard._retract_inferred_deferred_fill(ev_pos_abs)
                     if in_chain:
                         matched_in_chain_indices.add(idx)
                         guard._record_child_fill_event(
