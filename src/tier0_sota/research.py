@@ -28,7 +28,6 @@ from tier0_sota import discovery as disc
 from tier0_sota import engine as eng
 from tier0_sota.discovery import assert_pre_wall_date, assert_pre_wall_ns
 from tier0_sota.engine import run_nautilus_signal_backtest
-from tier0_sota.provenance import hlz_t_hurdle_exact
 
 MIN_CPCV_SAMPLES: int = 16
 CPCV_N_FOLDS: int = 8
@@ -222,7 +221,10 @@ def cpcv_min_samples() -> int:
 
 def hlz_t_hurdle(n_trials_total: int) -> float:
     """Project HLZ-inspired one-sided Bonferroni normal critical value for cumulative trials."""
-    # Platform-independent evaluation (bit-identical on every OS/CPU; see tier0_sota.hlz).
+    # Platform-independent evaluation (bit-identical on every OS/CPU). Imported lazily so
+    # importing research keeps provenance's DuckDB dependency out of sys.modules (ADR-0026).
+    from tier0_sota.provenance import hlz_t_hurdle_exact
+
     return hlz_t_hurdle_exact(n_trials_total)
 
 
