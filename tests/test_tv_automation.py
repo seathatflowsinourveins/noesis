@@ -3999,7 +3999,12 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
         sop = row["session_order_presets"]
         assert sorted(sop.keys()) == ["AFTER_HOURS", "OVERNIGHT", "PRE_MARKET", "RTH"]
         assert sop["RTH"]["order_mode"] == "STOP_MARKET"
-        assert sop["RTH"]["alpaca_order_request"] == "TrailingStopOrderRequest"
+        assert (
+            sop["RTH"]["alpaca_order_request"]
+            == "LimitOrderRequest(order_class=OTO, time_in_force=GTC, extended_hours=False) "
+            "+ StopOrderRequest(GTC)"
+        )
+        assert sop["RTH"]["optional_native_trailing_request"] == "TrailingStopOrderRequest"
         assert sop["RTH"]["nautilus_order_type"] == "TrailingStopMarketOrder"
         assert sop["PRE_MARKET"]["order_mode"] == "STOP_LIMIT"
         assert sop["PRE_MARKET"]["collar_bps"] == pytest.approx(35.0)
@@ -6017,3 +6022,275 @@ def test_wave3_dual_watchlists_mega_trend_alerts_and_1000rpm_gain_protect(
     sh_src = (REPO_ROOT / "scripts" / "tv_console.sh").read_text(encoding="utf-8")
     assert "tv_copy_landscape_watchlist()" in sh_src
     assert "tv_copy_high_liq_watchlist()" in sh_src
+
+
+def test_r4_p1_4_rth_ticket_and_grand_rank_producers_agree_on_entry_limit_stop(
+    tmp_path: Path,
+) -> None:
+    """P1-4: build_half_auto_tickets cards and grand-rank blueprints agree on RTH 98.05/101.94."""
+    from tier0_sota.tv.tickets import (
+        build_half_auto_tickets,
+        build_tv_alert_and_screener_blueprints,
+    )
+
+    rth_now = datetime(2026, 11, 25, 15, 0, 10, tzinfo=UTC)
+    rth_bar = "2026-11-25T15:00:00Z"
+    movers = {
+        "schema_version": "tier0.whole-market-movers.v2",
+        "generated_at_utc": "2026-11-25T15:00:05Z",
+        "feed_sources": ["alpaca_sip"],
+        "macro_regime": {"regime": 0, "regime_label": "NEUTRAL"},
+        "entries": [
+            {
+                "symbol": "LONGX",
+                "score": 85.0,
+                "dollar_vol": 50_000_000.0,
+                "last_price": 100.00,
+                "prior_close": 95.00,
+                "session_move_pct": 5.26,
+                "rvol_normalized": 3.5,
+                "natr_pct": 0.035,
+                "side": "BUY",
+                "extreme_mover_eligible": True,
+                "bar_close_utc": rth_bar,
+                "shortable": True,
+                "easy_to_borrow": True,
+            },
+            {
+                "symbol": "SHORTX",
+                "score": 84.0,
+                "dollar_vol": 50_000_000.0,
+                "last_price": 100.00,
+                "prior_close": 105.00,
+                "session_move_pct": -4.76,
+                "rvol_normalized": 3.5,
+                "natr_pct": 0.035,
+                "side": "SELL",
+                "peak_confirmed": True,
+                "extreme_mover_eligible": True,
+                "bar_close_utc": rth_bar,
+                "shortable": True,
+                "easy_to_borrow": True,
+            },
+        ],
+    }
+
+    doc = build_half_auto_tickets(movers, venue="ALPACA", now_utc=rth_now)
+    by_sym = {t["symbol"]: t for t in doc["tickets"]}
+    assert by_sym["LONGX"]["stop_now"] == pytest.approx(98.05)
+    assert by_sym["LONGX"]["tv_alert_preset"]["stop_price"] == pytest.approx(98.05)
+    assert by_sym["LONGX"]["session_order_presets"]["RTH"]["initial_stop_price"] == pytest.approx(
+        98.05
+    )
+
+    assert by_sym["SHORTX"]["stop_now"] == pytest.approx(101.94)
+    assert by_sym["SHORTX"]["tv_alert_preset"]["stop_price"] == pytest.approx(101.94)
+    assert by_sym["SHORTX"]["session_order_presets"]["RTH"]["initial_stop_price"] == pytest.approx(
+        101.94
+    )
+
+    # build_tv_alert_and_screener_blueprints must not raise on $100 RTH BUY/SELL grand ranks.
+    grand = {
+        "top_candidates": [
+            {
+                "symbol": "LONGX",
+                "side": "BUY",
+                "grand_rank": 1,
+                "grand_rank_score": 91.0,
+                "last_price": 100.00,
+                "natr_pct": 0.035,
+                "shortable": True,
+                "easy_to_borrow": True,
+                "lossless_protection": {"entry_px": 100.00, "initial_stop_px": 98.00},
+            },
+            {
+                "symbol": "SHORTX",
+                "side": "SELL",
+                "grand_rank": 2,
+                "grand_rank_score": 90.0,
+                "last_price": 100.00,
+                "natr_pct": 0.035,
+                "shortable": True,
+                "easy_to_borrow": True,
+                "lossless_protection": {"entry_px": 100.00, "initial_stop_px": 102.00},
+            },
+        ]
+    }
+    bp = build_tv_alert_and_screener_blueprints(doc, grand_ranking=grand, now_utc=rth_now)
+    alerts_by_sym = {a["symbol"]: a for a in bp["grand_rank_alerts"]}
+    assert alerts_by_sym["LONGX"]["payload"]["stop_price"] == pytest.approx(98.05)
+    assert alerts_by_sym["SHORTX"]["payload"]["stop_price"] == pytest.approx(101.94)
+
+    # Card display, sizing distance, the card's own alert preset and the grand-rank alert all
+    # carry the one stop the nested executable RTH preset accepts.
+    for sym, stop in (("LONGX", 98.05), ("SHORTX", 101.94)):
+        card = by_sym[sym]
+        assert card["stop_now_pct"] == pytest.approx(abs(100.0 - stop))
+        assert alerts_by_sym[sym]["payload"]["stop_price"] == card["tv_alert_preset"]["stop_price"]
+
+    # Both alerts stage end to end. The fictional symbols are checked against a temporary
+    # watchlist written for this test, never a manifest under the data root.
+    wl_path = tmp_path / "wl_r4_p1_4.json"
+    wl_doc = {
+        "entries": [
+            {"symbol": "LONGX", "shortable": True, "easy_to_borrow": True},
+            {"symbol": "SHORTX", "shortable": True, "easy_to_borrow": True},
+        ]
+    }
+    wl_path.write_text(json.dumps(wl_doc), encoding="utf-8")
+    staged_path = tmp_path / "staged_r4_p1_4.json"
+    for sym, stop in (("LONGX", 98.05), ("SHORTX", 101.94)):
+        payload = alerts_by_sym[sym]["payload"]
+        validated = validate_tv_alert_payload(payload, watchlist_manifest=wl_doc, venue="ALPACA")
+        assert validated["stop_price"] == pytest.approx(stop)
+        staged = stage_tv_alert_preset(
+            payload, staged_path=staged_path, watchlist_path=wl_path, venue="ALPACA"
+        )
+        assert staged["session_order_presets"]["RTH"]["initial_stop_price"] == pytest.approx(stop)
+    assert {p["symbol"] for p in json.loads(staged_path.read_text("utf-8"))["presets"]} == {
+        "LONGX",
+        "SHORTX",
+    }
+
+    # An invalid wire override is still rejected: the pre-fix trigger-based stops.
+    for sym, bad_stop in (("LONGX", 98.00), ("SHORTX", 102.00)):
+        bad = {**alerts_by_sym[sym]["payload"], "stop_price": bad_stop}
+        with pytest.raises(ValueError, match="exceeds immutable risk cap"):
+            validate_tv_alert_payload(bad, watchlist_manifest=wl_doc, venue="ALPACA")
+
+    # Sub-penny last prices under $20: Rule-612 rounding puts the 5 bps RTH entry limit on the
+    # near side of the trigger ($10.00 for a $10.0049 BUY, $10.01 for a $10.0095 SELL), so a stop
+    # capped from that limit alone would be more than 2% from the trigger. The producers use
+    # the tighter of the two capped stops, and card, alert and nested RTH preset still agree.
+    off_tick = {
+        **movers,
+        "entries": [
+            {**movers["entries"][0], "symbol": "OFFL", "last_price": 10.0049, "prior_close": 9.5},
+            {**movers["entries"][1], "symbol": "OFFS", "last_price": 10.0095, "prior_close": 10.5},
+        ],
+    }
+    off_doc = build_half_auto_tickets(off_tick, venue="ALPACA", now_utc=rth_now)
+    off_by_sym = {t["symbol"]: t for t in off_doc["tickets"]}
+    off_wl = {
+        "entries": [
+            {"symbol": sym, "shortable": True, "easy_to_borrow": True} for sym in ("OFFL", "OFFS")
+        ]
+    }
+    for sym, trigger, stop in (("OFFL", 10.0049, 9.81), ("OFFS", 10.0095, 10.20)):
+        card = off_by_sym[sym]
+        assert card["stop_now"] == pytest.approx(stop)
+        assert card["tv_alert_preset"]["stop_price"] == pytest.approx(stop)
+        assert card["session_order_presets"]["RTH"]["initial_stop_price"] == pytest.approx(stop)
+        assert abs(trigger - stop) / trigger <= 0.02
+        validated = validate_tv_alert_payload(
+            {k: v for k, v in card["tv_alert_preset"].items() if k in TvAlertV1.model_fields},
+            watchlist_manifest=off_wl,
+            venue="ALPACA",
+        )
+        assert validated["stop_price"] == pytest.approx(stop)
+
+
+def test_r4_p1_4_live_intake_accepts_the_alpaca_rth_entry_limit_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-4: live intake accepts the entry-limit stop the Alpaca RTH producers now emit.
+
+    The gate used to demand the trigger-based stop exactly, so a producer on the entry-limit
+    base (preset setup automation runs with live intake) would have every RTH candidate dropped.
+    """
+    from tier0_sota.tv import bridge as tv_bridge
+
+    # Fixed instants on 2026-11-25: 14:35:00Z (09:35 ET, RTH) and 12:35:00Z (07:35 ET, PRE_MARKET).
+    rth_ms = int(datetime(2026, 11, 25, 14, 35, 0, tzinfo=UTC).timestamp() * 1000)
+    pre_ms = int(datetime(2026, 11, 25, 12, 35, 0, tzinfo=UTC).timestamp() * 1000)
+    bar_ms = rth_ms
+    monkeypatch.setattr(tv_bridge.time, "time_ns", lambda: (rth_ms + 5_000) * 1_000_000)
+
+    wl_doc = {
+        "entries": [
+            {
+                "symbol": "NVDA",
+                "shortable": True,
+                "easy_to_borrow": True,
+                "borrow_source": "alpaca_paper_asset",
+                "borrow_as_of_utc": datetime.fromtimestamp(bar_ms / 1000, tz=UTC).isoformat(),
+            }
+        ]
+    }
+
+    def intake(
+        schedule: str,
+        natr: float,
+        trigger: float,
+        stop: float,
+        *,
+        venue: str = "ALPACA",
+        side: str = "BUY",
+        session: str = "RTH",
+    ) -> float:
+        alert = _valid_alert(
+            ts_utc_ms=bar_ms,
+            side=side,
+            venue=venue,
+            venue_profile="ALPACA_PAPER_1000" if venue == "ALPACA" else "IBKR_PAPER_4002",
+            session=session,
+            order_type="STOP_MARKET" if session == "RTH" else "STOP_LIMIT",
+            trigger_price=trigger,
+            stop_price=stop,
+            limit_collar_bps=0.0 if session == "RTH" else 35.0,
+            trailing_schedule=schedule,
+            natr_pct=natr,
+        )
+        staged = validate_tv_alert_payload(
+            alert, watchlist_manifest=wl_doc, venue=venue, live_intake=True
+        )
+        return float(staged["stop_price"])
+
+    refused = "Stop disagrees with Rule-612 initial stop"
+    tight, wide = ("tight_near_lossless", 0.012), ("wide_natr_adaptive", 0.035)
+
+    # 1.5% schedule at $100: entry limit $100.05 -> $98.55; the trigger-based $98.50 stays accepted.
+    assert intake(*tight, 100.0, 98.55) == 98.55
+    assert intake(*tight, 100.0, 98.50) == 98.50
+    # 2% schedule: only the entry-limit stop is within the cap of the $100.05 / $99.95 limit.
+    assert intake(*wide, 100.0, 98.05) == 98.05
+    assert intake(*wide, 100.0, 101.94, side="SELL") == 101.94
+    with pytest.raises(ValueError, match="exceeds immutable risk cap"):
+        intake(*wide, 100.0, 98.00)
+    # Any other stop is refused.
+    for schedule, stop in ((tight, 98.60), (wide, 98.20)):
+        with pytest.raises(ValueError, match=refused):
+            intake(*schedule, 100.0, stop)
+
+    # A sub-penny trigger whose entry limit rounds to its near side ($10.00 for $10.0049): the
+    # stop capped from that limit alone ($9.80 at 2%, $9.85 at 1.5%) is looser than the cap from
+    # the trigger and is refused. Only the tighter one is accepted.
+    assert intake(*wide, 10.0049, 9.81) == 9.81
+    assert intake(*tight, 10.0049, 9.86) == 9.86
+    with pytest.raises(ValueError, match=r"Stop distance 0\.0204\d+ exceeds 0\.0200"):
+        intake(*wide, 10.0049, 9.80)
+    with pytest.raises(ValueError, match=refused):
+        intake(*tight, 10.0049, 9.85)
+
+    # The entry-limit base is Alpaca RTH only: IBKR RTH and Alpaca PRE_MARKET keep the trigger base.
+    assert intake(*tight, 100.0, 98.50, venue="IBKR") == 98.50
+    with pytest.raises(ValueError, match=refused):
+        intake(*tight, 100.0, 98.55, venue="IBKR")
+    monkeypatch.setattr(tv_bridge.time, "time_ns", lambda: (pre_ms + 5_000) * 1_000_000)
+    bar_ms = pre_ms
+    _, profiles = tv_bridge._eng.select_pooled_trailing_schedule(Decimal("0.012"))
+    pre_prof = tv_bridge._eng.get_session_protection_profile("PRE_MARKET", profiles)
+    from_trigger = tv_bridge._risk.compute_capped_stop_price(
+        Decimal("100"), "LONG", max_loss_pct=pre_prof.initial_max_loss_pct
+    )
+    from_limit = tv_bridge._risk.compute_capped_stop_price(
+        tv_bridge._eng.compute_collared_entry_limit_price(
+            Decimal("100"), "LONG", pre_prof.limit_collar_pct
+        ),
+        "LONG",
+        max_loss_pct=pre_prof.initial_max_loss_pct,
+    )
+    assert from_limit != from_trigger
+    assert intake(*tight, 100.0, float(from_trigger), session="PRE_MARKET") == float(from_trigger)
+    with pytest.raises(ValueError, match=refused):
+        intake(*tight, 100.0, float(from_limit), session="PRE_MARKET")

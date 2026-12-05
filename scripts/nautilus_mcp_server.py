@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -13,7 +14,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
 from typing import Any
@@ -47,9 +48,11 @@ def _apply_mcp_stdio_thread_bounds() -> None:
 
 _apply_mcp_stdio_thread_bounds()
 
+import duckdb  # noqa: E402
 import polars as pl  # noqa: E402
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
+from pydantic import StrictInt  # noqa: E402
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -66,16 +69,13 @@ from tier0_sota.discovery import (  # noqa: E402
     previous_xnys_session,
 )
 from tier0_sota.engine import (  # noqa: E402
-    POOLED_TRAILING_SCHEDULES,
     SESSION_PROTECTION_24X5,
     VenueOrderIntent,
     build_sandbox_live_node,
     build_venue_live_node_config,
     build_venue_order_handle_spec,
-    get_session_protection_profile,
     inspect_venue_capability,
     run_nautilus_signal_backtest,
-    select_pooled_trailing_schedule,
     validate_venue_order_capability,
 )
 from tier0_sota.live.compounding_feedback import (  # noqa: E402
@@ -96,9 +96,17 @@ from tier0_sota.tv.bridge import (  # noqa: E402
     DEFAULT_MANIFEST_DIR,
     DEFAULT_STAGED_PATH,
     DEFAULT_WATCHLIST_PATH,
-    _atomic_write_json,
+    _load_watchlist_manifest,
+    _lookup_watchlist_entry,
+    build_session_broker_metadata,
+    compute_session_initial_stop,
+    enrich_session_order_presets_with_broker_metadata,
+    persist_staged_preset_record,
     refuse_live_endpoints,
     stage_tv_alert_preset,
+    sync_active_session_stop_and_collar,
+    validate_rth_oto_stop_feasibility,
+    validate_session_preset_contract,
 )
 from tier0_sota.tv.tickets import (  # noqa: E402
     _extract_m4_early_mover_fields,
@@ -2077,78 +2085,169 @@ def rank_symbols_advisory(
 
 
 def _stage_minimal_order_preset(
-    src: Mapping[str, Any], *, staged_path: str | None, venue: str
+    src: Mapping[str, Any],
+    *,
+    staged_path: str | None,
+    venue: str,
+    watchlist_path: str | None = None,
 ) -> dict[str, Any]:
     refuse_live_endpoints(src)
     sym = str(src.get("symbol") or "").strip().upper()
     if not sym or len(sym) > 16 or not sym.replace(".", "").replace("-", "").isalnum():
         raise ValueError(f"Invalid symbol: {src.get('symbol')!r}")
-    qty_val = src.get("qty", 1)
-    if isinstance(qty_val, bool) or type(qty_val) is not int or qty_val != 1:
-        raise ValueError(f"Semi-auto preset requires qty == 1, got {qty_val!r}")
-    sd_raw = str(src.get("side") or "").strip().upper()
-    if sd_raw not in ("BUY", "SELL", "LONG", "SHORT"):
-        raise ValueError(f"Unsupported side {src.get('side')!r}")
-    out_side = "BUY" if sd_raw in ("BUY", "LONG") else "SELL"
-    sess = str(src.get("session") or "").strip().upper()
-    if sess not in ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"):
-        raise ValueError(f"Unsupported or closed session {src.get('session')!r}")
     vu = venue.strip().upper()
+    if vu not in ("IBKR", "ALPACA"):
+        raise ValueError(f"Unsupported venue {venue!r}")
+    src_venue = str(src.get("venue") or "").strip().upper()
+    if src_venue and src_venue != vu:
+        raise ValueError(f"Preset venue {src_venue!r} disagrees with routed venue {vu!r}")
     req_vp = str(src.get("venue_profile") or "").strip().upper()
     if req_vp:
         vprof = validate_venue_order_capability(req_vp)
-        vu = vprof.broker
+        if vprof.broker != vu:
+            raise ValueError(f"Preset venue_profile {req_vp!r} disagrees with routed venue {vu!r}")
         resolved_vp = vprof.venue_id
     else:
-        if vu not in ("IBKR", "ALPACA"):
-            raise ValueError(f"Unsupported venue {venue!r}")
         resolved_vp = "IBKR_PAPER_4002" if vu == "IBKR" else resolve_alpaca_paper_venue_profile()[0]
-    if vu == "ALPACA" and out_side == "SELL" and sess == "OVERNIGHT":
-        raise ValueError("ALPACA overnight SHORT unsupported; use IBKR")
-    natr = Decimal(str(src.get("natr_pct", "0.020")))
-    if not natr.is_finite() or natr <= Decimal("0"):
-        raise ValueError(f"Invalid natr_pct: {natr!r}")
-    sched, pmap = select_pooled_trailing_schedule(natr)
-    prof = get_session_protection_profile(sess, pmap)
-    req_sched = str(src.get("trailing_schedule") or sched).strip()
-    if req_sched not in POOLED_TRAILING_SCHEDULES:
-        raise ValueError(f"Unsupported trailing_schedule: {req_sched!r}")
-    order_type = str(src.get("order_type") or prof.order_mode).strip().upper()
-    if sess != "RTH" and order_type != "STOP_LIMIT":
-        raise ValueError(f"Off-hours session {sess} requires STOP_LIMIT, got {order_type!r}")
-    if sess == "RTH" and order_type not in ("STOP_MARKET", "STOP_LIMIT"):
-        raise ValueError(f"Unsupported RTH order_type: {order_type!r}")
-    collar = float(src.get("limit_collar_bps", prof.limit_collar_pct * 10_000))
-    if not 0.0 <= collar <= 100.0:
-        raise ValueError("limit_collar_bps must be between 0 and 100")
-    cd = int(src.get("reentry_cooldown_secs", 60))
+    raw_px: Any = "100.00"
+    for px_key in ("trigger_price", "entry_price", "price"):
+        if px_key in src and src[px_key] is not None:
+            raw_px = src[px_key]
+            break
+    if isinstance(raw_px, bool):
+        raise ValueError(f"Invalid reference price: {raw_px!r}")
+    ref_px = Decimal(str(raw_px))
+    if not ref_px.is_finite() or ref_px <= Decimal("0"):
+        raise ValueError(f"Invalid reference price: {raw_px!r}")
+
+    contract = validate_session_preset_contract(
+        session=src.get("session"),
+        side=src.get("side"),
+        venue=vu,
+        qty=src.get("qty", 1),
+        natr_pct=src.get("natr_pct", "0.020"),
+        order_type=src.get("order_type") if src.get("order_type") is not None else None,
+        limit_collar_bps=(
+            src.get("limit_collar_bps") if src.get("limit_collar_bps") is not None else None
+        ),
+        trailing_schedule=(
+            src.get("trailing_schedule") if src.get("trailing_schedule") is not None else None
+        ),
+        wire_fields=src,
+        ref_price=ref_px,
+        semi_auto_confirmed=src.get("semi_auto_confirmed"),
+        live_execution_enabled=src.get("live_execution_enabled"),
+        paper_only=src.get("paper_only"),
+        validate_local_stop_price=True,
+    )
+    out_side: str = contract["out_side"]
+    route_side: Side = contract["route_side"]
+    natr: Decimal = contract["natr_pct"]
+    prof = contract["profile"]
+    req_sched: str = contract["trailing_schedule"]
+    order_type: str = contract["order_type"]
+    collar: float = contract["limit_collar_bps"]
+
+    if out_side == "SELL":
+        w_path = DEFAULT_WATCHLIST_PATH if watchlist_path is None else Path(watchlist_path)
+        wl_data = _load_watchlist_manifest(w_path)
+        wl_entry = _lookup_watchlist_entry(wl_data, sym)
+        if wl_entry is not None and (
+            not wl_entry.get("shortable", True) or not wl_entry.get("easy_to_borrow", True)
+        ):
+            raise ValueError(f"SELL preset rejected by watchlist borrow gate for {sym}")
+
+    raw_cd = src.get("reentry_cooldown_secs", 60)
+    if isinstance(raw_cd, bool) or type(raw_cd) is not int:
+        raise ValueError(f"reentry_cooldown_secs must be an integer, got {raw_cd!r}")
+    cd = raw_cd
     if cd < 60 or cd > 86_400:
         raise ValueError("reentry_cooldown_secs must be in [60, 86400]")
     handle_spec = build_venue_order_handle_spec(
         resolved_vp, session=prof.session, trailing_schedule=req_sched
     )
-    route_side: Side = "LONG" if out_side == "BUY" else "SHORT"
-    raw_px = src.get("trigger_price") or src.get("entry_price") or src.get("price") or "100.00"
-    ref_px = Decimal(str(raw_px))
-    if not ref_px.is_finite() or ref_px <= Decimal("0"):
-        raise ValueError(f"Invalid reference price: {raw_px!r}")
     alp_vp = resolved_vp if resolved_vp in ("ALPACA_PAPER_200", "ALPACA_PAPER_1000") else None
     alp_rpm = (
         1000 if alp_vp == "ALPACA_PAPER_1000" else (200 if alp_vp == "ALPACA_PAPER_200" else None)
     )
     cal_trail = src.get("min_trailing_pct")
-    session_presets = build_symbol_24x5_session_presets(
-        symbol=sym,
-        side=route_side,
-        ref_price=ref_px,
-        natr_pct=natr,
-        spread_bps=src.get("spread_bps"),
-        calibrated_min_trailing_pct=cal_trail,
-        alpaca_venue_profile=alp_vp,
-        alpaca_max_rpm=alp_rpm,
-        inverse_hedge_symbol=(str(src.get("pair_symbol") or "").strip().upper() or None),
+    raw_ts_ms = src.get("ts_utc_ms")
+    if raw_ts_ms is not None:
+        if isinstance(raw_ts_ms, bool) or type(raw_ts_ms) is not int or raw_ts_ms < 0:
+            raise ValueError(f"ts_utc_ms must be a non-negative integer, got {raw_ts_ms!r}")
+        explicit_ts_ms: int | None = raw_ts_ms
+    else:
+        explicit_ts_ms = None
+    staged_now = datetime.now(UTC)
+    effective_ts_ms = (
+        explicit_ts_ms if explicit_ts_ms is not None else int(staged_now.timestamp() * 1000)
     )
-    active_sp = session_presets[prof.session]
+    raw_ds = str(src.get("data_source") or "").strip() or None
+    raw_obs_ds = str(src.get("observed_data_source") or "").strip() or None
+    raw_obs_ts = src.get("observed_data_ts_utc_ms")
+    obs_ts_ms = (
+        raw_obs_ts
+        if isinstance(raw_obs_ts, int) and not isinstance(raw_obs_ts, bool) and raw_obs_ts >= 0
+        else None
+    )
+    session_presets = enrich_session_order_presets_with_broker_metadata(
+        build_symbol_24x5_session_presets(
+            symbol=sym,
+            side=route_side,
+            ref_price=ref_px,
+            natr_pct=natr,
+            spread_bps=src.get("spread_bps"),
+            calibrated_min_trailing_pct=cal_trail,
+            alpaca_venue_profile=alp_vp,
+            alpaca_max_rpm=alp_rpm,
+            inverse_hedge_symbol=(str(src.get("pair_symbol") or "").strip().upper() or None),
+        ),
+        venue=vu,
+        ts_utc_ms=effective_ts_ms,
+        data_source=raw_ds,
+        active_session=prof.session,
+        observed_data_source=raw_obs_ds,
+        observed_data_ts_utc_ms=obs_ts_ms,
+    )
+    prof_stop_d = Decimal(str(session_presets[prof.session]["initial_stop_price"]))
+    if vu == "ALPACA" and prof.session == "RTH":
+        # The preset builder caps this stop from the entry limit alone. An Alpaca RTH OTO stop
+        # must be inside the cap of the trigger as well, which the shared helper provides.
+        prof_stop_d = compute_session_initial_stop(
+            ref_px,
+            route_side,
+            venue=vu,
+            session=prof.session,
+            max_loss_pct=prof.initial_max_loss_pct,
+        )
+    eff_stop_d = (
+        contract["validated_stop_price"]
+        if contract["validated_stop_price"] is not None
+        else prof_stop_d
+    )
+    active_sp = sync_active_session_stop_and_collar(
+        session_presets,
+        session=prof.session,
+        route_side=route_side,
+        stop_price=eff_stop_d,
+        limit_collar_pct=prof.limit_collar_pct,
+    )
+    validate_rth_oto_stop_feasibility(
+        venue=vu,
+        session=prof.session,
+        route_side=route_side,
+        ref_price=ref_px,
+        entry_limit_price=Decimal(str(active_sp["entry_limit_price"])),
+        stop_price=eff_stop_d,
+    )
+    active_meta = build_session_broker_metadata(
+        prof.session,
+        venue=vu,
+        ts_utc_ms=effective_ts_ms,
+        data_source=raw_ds,
+        observed_data_source=raw_obs_ds,
+        observed_data_ts_utc_ms=obs_ts_ms,
+    )
     r_locks: dict[str, Any] = {
         "be_plus_fee_price": active_sp["be_plus_fee_price"],
         "lock_at_1r": active_sp["lock_at_1r"],
@@ -2180,29 +2279,46 @@ def _stage_minimal_order_preset(
         )
         if v is not None
     }
+    digest_src = (
+        f"minimal:{sym}:{explicit_ts_ms or 0}:{out_side}:{prof.session}:{resolved_vp}:"
+        f"{Decimal(str(float(ref_px)))}:{Decimal(str(float(eff_stop_d)))}:{req_sched}:{collar}"
+    )
+    alert_id = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:16]
     norm_preset: dict[str, Any] = {
+        "alert_id": alert_id,
         "symbol": sym,
+        "ts_utc_ms": effective_ts_ms,
         "qty": 1,
         "side": out_side,
         "session": prof.session,
         "venue": vu,
         "venue_profile": resolved_vp,
         "order_type": order_type,
+        "trigger_price": float(ref_px),
+        "stop_price": float(eff_stop_d),
         "limit_collar_bps": collar,
         "trailing_schedule": req_sched,
         "min_trailing_pct": float(active_sp["min_trailing_pct"]),
+        "execution_mechanism": active_meta["execution_mechanism"],
+        "broker_entry_order": active_meta["broker_entry_order"],
+        "protective_order_mechanism": active_meta["protective_order_mechanism"],
+        "broker_protective_order": active_meta["broker_protective_order"],
+        "market_data_source_policy": active_meta["market_data_source_policy"],
         "r_lock_levels": r_locks,
         "session_order_presets": session_presets,
         "auto_reverse": bool(src.get("auto_reverse", True)),
         "auto_reverse_policy": "FLATTEN_FIRST_PEAK_CLIMAX_REVERSE",
         "auto_reentry": bool(src.get("auto_reentry", True)),
         "reentry_cooldown_secs": cd,
+        "staged_at_utc": staged_now.isoformat(),
         "paper_only": True,
         "semi_auto_confirmed": False,
         "live_execution_enabled": False,
         "order_handle_spec": handle_spec,
         "lossless_trailing_profile": "4_TIER_LOSSLESS_PROGRESSIVE",
     }
+    if raw_ds is not None:
+        norm_preset["data_source"] = raw_ds
     for m4_str_key in ("early_second_stage", "auto_leverage_tier"):
         if val := str(src.get(m4_str_key) or "").strip():
             norm_preset[m4_str_key] = val
@@ -2242,13 +2358,12 @@ def _stage_minimal_order_preset(
             raise ValueError(f"Unsupported script_kind: {src['script_kind']!r}")
         norm_preset["script_kind"] = sk
     if staged_path is not None:
-        _atomic_write_json(
+        persist_staged_preset_record(
             Path(staged_path),
-            {
-                "schema_version": "tier0.staged-tv-presets.v1",
-                "semi_auto_confirmed": False,
-                "presets": [norm_preset],
-            },
+            norm_preset,
+            source="mcp_minimal",
+            status="ACTIVE_STAGED",
+            input_form="minimal",
         )
     return norm_preset
 
@@ -2259,7 +2374,7 @@ def stage_semi_auto_order_preset(
     symbol: str | None = None,
     side: str | None = None,
     session: str | None = None,
-    qty: int = 1,
+    qty: StrictInt = 1,
     preset: dict[str, Any] | None = None,
     order_preset: dict[str, Any] | None = None,
     entry: dict[str, Any] | None = None,
@@ -2284,23 +2399,30 @@ def stage_semi_auto_order_preset(
         src["session"] = session
     if venue_profile is not None:
         src["venue_profile"] = venue_profile
-    if qty != 1 or "qty" not in src:
+    if isinstance(qty, bool) or type(qty) is not int or qty != 1:
         src["qty"] = qty
+    elif "qty" not in src:
+        src["qty"] = 1
     try:
         for path in (staged_path, watchlist_path):
             if path is not None and (not path.strip() or Path(path).is_dir()):
                 raise ValueError("Expected a nonempty file path")
         if "schema_version" in src:
+            vu = venue.strip().upper()
+            if vu not in ("IBKR", "ALPACA"):
+                raise ValueError(f"Unsupported venue {venue!r}")
             req_vp = str(src.get("venue_profile") or "").strip().upper()
-            resolved_vp = (
-                validate_venue_order_capability(req_vp).venue_id
-                if req_vp
-                else (
-                    "IBKR_PAPER_4002"
-                    if venue.strip().upper() == "IBKR"
-                    else resolve_alpaca_paper_venue_profile()[0]
+            if req_vp:
+                vprof = validate_venue_order_capability(req_vp)
+                if vprof.broker != vu:
+                    raise ValueError(
+                        f"Alert venue_profile {req_vp!r} disagrees with routed venue {vu!r}"
+                    )
+                resolved_vp = vprof.venue_id
+            else:
+                resolved_vp = (
+                    "IBKR_PAPER_4002" if vu == "IBKR" else resolve_alpaca_paper_venue_profile()[0]
                 )
-            )
             s_path = DEFAULT_STAGED_PATH if staged_path is None else Path(staged_path)
             w_path = DEFAULT_WATCHLIST_PATH if watchlist_path is None else Path(watchlist_path)
             staged = stage_tv_alert_preset(
@@ -2310,15 +2432,21 @@ def stage_semi_auto_order_preset(
                 venue=venue,
                 live_intake=live_intake,
             )
+            staged_sess = str(staged.get("session") or "RTH")
+            staged_sp = staged["session_order_presets"][staged_sess]
             staged_with_handle = {
                 **staged,
                 "venue_profile": resolved_vp,
                 "paper_only": True,
                 "live_execution_enabled": False,
                 "lossless_trailing_profile": "4_TIER_LOSSLESS_PROGRESSIVE",
+                "broker_entry_order": staged_sp["broker_entry_order"],
+                "protective_order_mechanism": staged_sp["protective_order_mechanism"],
+                "broker_protective_order": staged_sp["broker_protective_order"],
+                "market_data_source_policy": staged_sp["market_data_source_policy"],
                 "order_handle_spec": build_venue_order_handle_spec(
                     resolved_vp,
-                    session=str(staged.get("session") or "RTH"),
+                    session=staged_sess,
                     trailing_schedule=str(staged.get("trailing_schedule") or "baseline"),
                 ),
             }
@@ -2331,8 +2459,19 @@ def stage_semi_auto_order_preset(
             }
         if live_intake:
             raise ValueError("Live intake requires a complete tier0.tv-alert.v1 payload")
-        norm = _stage_minimal_order_preset(src, staged_path=staged_path, venue=venue)
-    except (ValueError, TypeError, KeyError, OSError, OverflowError, PermissionError) as exc:
+        norm = _stage_minimal_order_preset(
+            src, staged_path=staged_path, venue=venue, watchlist_path=watchlist_path
+        )
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        OSError,
+        OverflowError,
+        PermissionError,
+        InvalidOperation,
+        duckdb.Error,
+    ) as exc:
         return {"ok": False, "error": str(exc), "semi_auto_confirmed": False}
     return {
         "ok": True,
