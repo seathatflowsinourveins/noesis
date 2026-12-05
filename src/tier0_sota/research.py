@@ -272,6 +272,9 @@ def _build_intp_order_latency_array(
 
 
 HFTBACKTEST_END_OF_DATA_RC: int = 1
+# hftbacktest `Status::PartiallyFilled` (not exported as a Python constant): a live order with a
+# partial execution; its `exec_qty` is the LAST execution, `qty - leaves_qty` the cumulative one.
+HFTBACKTEST_PARTIALLY_FILLED_STATUS: int = 5
 HFTBACKTEST_EXCHANGE_MODELS: tuple[str, ...] = ("NoPartialFillExchange", "PartialFillExchange")
 GATE1_REPLAY_STAGES: tuple[str, ...] = ("initial_elapse", "order_submission", "final_elapse")
 _GATE1_STAGE_RC_KEYS: tuple[tuple[str, str], ...] = (
@@ -284,6 +287,13 @@ _GATE1_STAGE_RC_KEYS: tuple[tuple[str, str], ...] = (
 GATE1_ORDER_BINDING_KEYS: tuple[str, ...] = ("side", "entry_ts_ns", "clock_after_order_submit_ns")
 # R7 P1-3: strict builtin-bool submission/fill evidence required on every order receipt.
 GATE1_ORDER_SUBMISSION_KEYS: tuple[str, ...] = ("passive_order_submitted", "passive_filled")
+# R8 P1-2: affirmative, unrounded cumulative executed quantity required on every order receipt.
+GATE1_ORDER_EXECUTION_KEYS: tuple[str, ...] = ("exec_qty",)
+# R8 P2-3: endpoint-derived reasons that a different requested horizon explains; primary
+# stage/evidence failures keep precedence over `order_horizon_mismatch`.
+_GATE1_ENDPOINT_DERIVED_REASONS: frozenset[str] = frozenset(
+    {"requested_endpoint_mismatch", "shortened_horizon"}
+)
 GATE1_ORDER_EVIDENCE_KEYS: tuple[str, ...] = (
     "markout_horizon_ns",
     "horizon_start_ts_ns",
@@ -386,6 +396,16 @@ def _order_gate1_ineligibility(evidence: Any) -> Gate1IneligibleReason | None:
         return "missing_replay_clock"
     if int(sub_clock) > int(req_end):
         return "requested_endpoint_mismatch"
+    # R8 P1-1: strict causal order entry <= initial clock (if recorded) <= ack <= endpoint; an
+    # order acknowledged (or the engine positioned) before the declared decision is never eligible.
+    init_clock = evidence.get("clock_after_initial_elapse_ns")
+    entry = int(evidence["entry_ts_ns"])
+    if int(sub_clock) < entry:
+        return "requested_endpoint_mismatch"
+    if init_clock is not None and (
+        not _is_strict_int(init_clock) or not (entry <= int(init_clock) <= int(sub_clock))
+    ):
+        return "requested_endpoint_mismatch"
     # R7 P1-1: the book is sampled at EXACTLY the requested endpoint; a later final clock (even
     # +1 ns) may observe a quote that only arrived after the label and is never eligible.
     if int(clock_end) != int(req_end):
@@ -406,6 +426,13 @@ def _order_gate1_ineligibility(evidence: Any) -> Gate1IneligibleReason | None:
     if not isinstance(submitted, bool) or not isinstance(filled, bool):
         return "missing_replay_evidence"
     if submitted is not True:
+        return "order_receipt_fill_mismatch"
+    # R8 P1-2: a fill must be backed by finite, positive, unrounded executed quantity and an
+    # unfilled order must have executed nothing (`GATE1_ORDER_EXECUTION_KEYS`).
+    executed = evidence.get("exec_qty")
+    if not _is_finite_real(executed) or float(executed) < 0.0:
+        return "order_receipt_fill_mismatch"
+    if filled is not (float(executed) > 0.0):
         return "order_receipt_fill_mismatch"
     # R6 F2: a single-order result describes exactly one order (0 or 1 fill).
     if "passive_fills" in evidence:
@@ -488,9 +515,14 @@ def verify_gate1_fixed_horizon_eligibility(
         return False, "missing_replay_evidence"
     fills_sum = 0
     for evidence in orders:
+        reason = _order_gate1_ineligibility(evidence)
         # An order requesting a different (valid) horizon than the set cannot share the set's
-        # endpoint; that root cause is reported before the order's own endpoint-level reason.
-        if isinstance(evidence, Mapping):
+        # endpoint: that root cause is reported before an endpoint-derived reason, while primary
+        # stage/evidence failures (engine error, end of data, missing codes ...) keep precedence
+        # (R8 P2-3).
+        if isinstance(evidence, Mapping) and (
+            reason is None or reason in _GATE1_ENDPOINT_DERIVED_REASONS
+        ):
             o_h = evidence.get("markout_horizon_ns")
             if (
                 _is_strict_int(o_h)
@@ -499,7 +531,6 @@ def verify_gate1_fixed_horizon_eligibility(
                 and int(o_h) != int(horizon)
             ):
                 return False, "order_horizon_mismatch"
-        reason = _order_gate1_ineligibility(evidence)
         if reason is not None:
             return False, reason
         if evidence["markout_horizon_ns"] != horizon:
@@ -537,6 +568,7 @@ def _single_order_replay_audit(
     entry_ts_ns: int | None,
     passive_order_submitted: bool,
     passive_filled: bool,
+    exec_qty: float = 0.0,
     entry_outside_tape: bool = False,
 ) -> dict[str, Any]:
     """Record the three-call return codes, clocks, failing stage, requested endpoint & book."""
@@ -563,6 +595,7 @@ def _single_order_replay_audit(
         "entry_outside_tape": bool(entry_outside_tape),
         "passive_order_submitted": bool(passive_order_submitted),
         "passive_filled": bool(passive_filled),
+        "exec_qty": float(exec_qty),
     }
     failing_stage: str | None = None
     end_of_data = False
@@ -626,6 +659,13 @@ def _lossless_prewall_t_ns(df: pl.DataFrame, *, frame: str) -> pl.DataFrame:
     return df
 
 
+def _require_positive_qty(qty: Any) -> float:
+    """R8 P1-2: a replayed passive order must request a finite, positive quantity."""
+    if not _is_finite_real(qty) or float(qty) <= 0.0:
+        raise ValueError(f"qty must be a finite positive real quantity, got {qty!r}")
+    return float(qty)
+
+
 def _assert_prewall_request(entry_ts_ns: int | None, horizon_ns: int | None) -> None:
     """R7 P1-5: the decision time and requested label endpoint must be pre-wall (before replay)."""
     if entry_ts_ns is None:
@@ -661,6 +701,7 @@ def evaluate_hftbacktest_queue_markout(
         raise ValueError(f"Unsupported side {side!r}; expected 'BUY' or 'SELL'")
     if queue_model not in ("risk_adverse", "power_prob", "log_prob"):
         raise ValueError(f"Unsupported queue_model {queue_model!r}")
+    qty = _require_positive_qty(qty)
     if quotes_df.is_empty() or trades_df.is_empty():
         raise ValueError("quotes_df and trades_df must be non-empty")
     q_s = _lossless_prewall_t_ns(quotes_df, frame="quotes_df").sort("t_ns")
@@ -750,6 +791,16 @@ def evaluate_hftbacktest_queue_markout(
                 passive_filled=False,
             )
         )
+    # R8 P1-1: the native clock starts at the first EXCHANGE timestamp (FEED_LATENCY_NS before the
+    # first local arrival), so the initial elapse is measured from there and lands exactly on the
+    # declared decision; no trade before the decision can fill an order placed at the decision.
+    engine_start = int(ev[0]["exch_ts"])
+    dflt_el = min(10**10, max(1, (t_end - t0) // 4))
+    decision_ts = int(entry_ts_ns) if entry_ts_ns is not None else engine_start + dflt_el
+    if entry_ts_ns is None:
+        # R8 P2-2: an implicit decision and its fixed-horizon label are pre-wall checked before
+        # any native asset is built.
+        _assert_prewall_request(decision_ts, horizon_ns)
     tk = 0.0001 if float(np.min(bp)) < 1.0 else 0.01
     asset = hft.BacktestAsset().linear_asset(1.0).tick_size(tk).lot_size(1.0)
     if use_intp_order_latency or latency_profile_ns is not None:
@@ -776,15 +827,14 @@ def evaluate_hftbacktest_queue_markout(
     asset = asset.trading_value_fee_model(maker_fee_rate, taker_fee_rate).data(ev)
     hbt = hft.HashMapMarketDepthBacktest([asset])
     try:
-        dflt_el = min(10**10, max(1, (t_end - t0) // 4))
         # Three-call stage audit (initial elapse, order submission, final elapse). Every
         # return code is recorded separately; replay progress is never inferred from the input
         # length (`events_replayed`), which is fixed before the replay starts.
-        init_rc = int(hbt.elapse(max(1, entry_ts_ns - t0) if entry_ts_ns is not None else dflt_el))
+        init_rc = int(hbt.elapse(max(0, decision_ts - engine_start)))
         clock_init = int(hbt.current_timestamp)
         # The horizon is measured from the caller's decision time (`entry_ts_ns`), so the
         # originally requested endpoint is `entry_ts_ns + horizon_ns` (else the clock at decision).
-        horizon_start = int(entry_ts_ns) if entry_ts_ns is not None else clock_init
+        horizon_start = decision_ts
         d0, sfn = hbt.depth(0), hbt.submit_buy_order if side == "BUY" else hbt.submit_sell_order
         px0 = float(d0.best_bid if side == "BUY" else d0.best_ask)
         submit_rc: int | None = None
@@ -804,11 +854,24 @@ def evaluate_hftbacktest_queue_markout(
             final_rc = int(hbt.elapse(max(1, t_end - submit_ts)))
         clock_end = int(hbt.current_timestamp)
         dep, order = hbt.depth(0), hbt.orders(0).get(1)
-        exec_qty = float(order.exec_qty) if order is not None else 0.0
-        fully_filled = order is not None and int(order.status) == int(hft.FILLED)
-        filled = bool(fully_filled or exec_qty > 0.0)
-        partial_filled = bool(exec_qty > 0.0 and not fully_filled)
-        fill_ratio = round(min(1.0, exec_qty / max(1e-9, float(qty))), 4) if filled else 0.0
+        # R8 P1-2: cumulative, unrounded executed quantity (`qty - leaves_qty` on a live, filled or
+        # cancelled order; never inferred from a FILLED status with nothing executed, and never
+        # from an expired/rejected GTX order). Only positive execution is a fill.
+        exec_qty = 0.0
+        if order is not None and int(order.status) in (
+            int(hft.NEW),
+            int(hft.FILLED),
+            int(hft.CANCELED),
+            HFTBACKTEST_PARTIALLY_FILLED_STATUS,
+        ):
+            cum = float(order.qty) - float(order.leaves_qty)
+            exec_qty = cum if math.isfinite(cum) and cum > 0.0 else 0.0
+        fully_filled = bool(
+            order is not None and int(order.status) == int(hft.FILLED) and exec_qty > 0.0
+        )
+        filled = bool(exec_qty > 0.0)
+        partial_filled = bool(filled and not fully_filled)
+        fill_ratio = min(1.0, exec_qty / qty) if filled else 0.0
         raw_fpx = float(order.exec_price) if (filled and order is not None) else None
         fpx = round(raw_fpx, 4) if raw_fpx is not None else None
         ebid, eask = float(dep.best_bid), float(dep.best_ask)
@@ -840,6 +903,7 @@ def evaluate_hftbacktest_queue_markout(
             entry_ts_ns=entry_ts_ns,
             passive_order_submitted=sub_ok,
             passive_filled=filled,
+            exec_qty=exec_qty,
         )
         # A fixed-horizon markout is only observable when the replay truly reached the requested
         # endpoint with all three calls returning 0. No-horizon runs keep an end-of-tape markout
@@ -862,7 +926,7 @@ def evaluate_hftbacktest_queue_markout(
                 "passive_filled": filled,
                 "passive_fills": 1 if filled else 0,
                 "partially_filled": partial_filled,
-                "exec_qty": round(exec_qty, 4),
+                "exec_qty": exec_qty,
                 "fill_ratio": fill_ratio,
                 "fill_price": fpx,
                 "markout_bps": mbps,
@@ -906,6 +970,7 @@ def evaluate_hftbacktest_multi_order_markout(
     """
     if side not in ("BUY", "SELL"):
         raise ValueError(f"Unsupported side {side!r}; expected 'BUY' or 'SELL'")
+    qty = _require_positive_qty(qty)
 
     tasks: list[tuple[str, pl.DataFrame, pl.DataFrame, int | None]] = []
     if slices is not None:
@@ -924,8 +989,17 @@ def evaluate_hftbacktest_multi_order_markout(
             tasks.append((str(sym_s).upper(), qdf, tdf, sig_ts))
     elif quotes_df is not None and trades_df is not None:
         sym_u = str(symbol or "TEST").upper()
-        q_s = _lossless_prewall_t_ns(quotes_df, frame="quotes_df").sort("t_ns")
-        t_s = _lossless_prewall_t_ns(trades_df, frame="trades_df").sort("t_ns")
+        # R8 P2-1: an empty frame (typed or untyped) carries no rows to validate or sort.
+        q_s = (
+            quotes_df
+            if quotes_df.height == 0
+            else _lossless_prewall_t_ns(quotes_df, frame="quotes_df").sort("t_ns")
+        )
+        t_s = (
+            trades_df
+            if trades_df.height == 0
+            else _lossless_prewall_t_ns(trades_df, frame="trades_df").sort("t_ns")
+        )
         cand_ts: list[int] = []
         if entry_timestamps_ns is not None:
             # R6 F4: an explicit request (including `[]`) is replayed 1-to-1 and in order;
@@ -947,6 +1021,10 @@ def evaluate_hftbacktest_multi_order_markout(
     checked: set[int] = set()
     for _sym, qdf, tdf, ts_e in tasks:
         for frame_name, frame in (("quotes_df", qdf), ("trades_df", tdf)):
+            # R8 P2-1: an empty side (typed, untyped `pl.DataFrame()` or inferred-Null) yields an
+            # `entry_outside_tape` receipt; every NON-empty counterpart is still fully preflighted.
+            if frame.height == 0:
+                continue
             if id(frame) not in checked:
                 _lossless_prewall_t_ns(frame, frame=frame_name)
                 checked.add(id(frame))
@@ -1019,6 +1097,8 @@ def evaluate_hftbacktest_multi_order_markout(
                     "clock_after_order_submit_ns": r.get("clock_after_order_submit_ns"),
                     "passive_order_submitted": bool(r.get("passive_order_submitted") is True),
                     "passive_filled": bool(r.get("passive_filled") is True),
+                    "exec_qty": r.get("exec_qty"),
+                    "clock_after_initial_elapse_ns": r.get("clock_after_initial_elapse_ns"),
                 }
                 | {k: r.get(k) for k in GATE1_ORDER_EVIDENCE_KEYS}
                 | {
@@ -2543,7 +2623,15 @@ def _evaluate_l1_gate1(
             or isinstance(orders, (str, bytes))
             or len(orders) < fills
             or not all(isinstance(o, Mapping) for o in orders)
-            or sum(1 for o in orders if o.get("passive_filled") is True) != fills
+            # R8 P1-2: a counted fill needs positive, finite, unrounded executed quantity.
+            or sum(
+                1
+                for o in orders
+                if o.get("passive_filled") is True
+                and _is_finite_real(o.get("exec_qty"))
+                and float(o["exec_qty"]) > 0.0
+            )
+            != fills
         ):
             return False, fills
     return bool(fills >= req_fills and all(mk >= -20.0 for mk in primary_markouts)), fills

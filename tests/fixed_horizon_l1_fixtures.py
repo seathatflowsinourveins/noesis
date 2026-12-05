@@ -30,6 +30,7 @@ def fixed_horizon_l1_receipt(
             "entry_outside_tape": False,
             "passive_order_submitted": True,
             "passive_filled": True,
+            "exec_qty": 1.0,
             "markout_horizon_ns": horizon_ns,
             "horizon_start_ts_ns": _T0_NS + i * 60_000_000_000,
             "clock_after_order_submit_ns": _T0_NS + i * 60_000_000_000 + 200_000,

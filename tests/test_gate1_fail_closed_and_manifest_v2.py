@@ -116,6 +116,7 @@ def _eligible_l1_receipt(
                 "entry_outside_tape": False,
                 "passive_order_submitted": True,
                 "passive_filled": True,
+                "exec_qty": 1.0,
                 "markout_horizon_ns": horizon_ns,
                 "horizon_start_ts_ns": sub_ts,
                 "clock_after_order_submit_ns": sub_ts + 200_000,
@@ -2361,6 +2362,7 @@ def test_r5_p1_4_real_rust_three_call_audit_controls() -> None:
         *res.GATE1_ORDER_EVIDENCE_KEYS,
         *res.GATE1_ORDER_BINDING_KEYS,
         *res.GATE1_ORDER_SUBMISSION_KEYS,
+        *res.GATE1_ORDER_EXECUTION_KEYS,
     )
     all_zero_nh = {k: r_nh[k] for k in ev_keys} | {"final_elapse_rc": 0}
     assert res.verify_gate1_fixed_horizon_eligibility(all_zero_nh) == (
@@ -2380,6 +2382,7 @@ def test_r5_p1_4_real_rust_three_call_audit_controls() -> None:
             *res.GATE1_ORDER_EVIDENCE_KEYS,
             *res.GATE1_ORDER_BINDING_KEYS,
             *res.GATE1_ORDER_SUBMISSION_KEYS,
+            *res.GATE1_ORDER_EXECUTION_KEYS,
         )
     }
     assert res.verify_gate1_fixed_horizon_eligibility(ok_ev) == (True, None)
@@ -3332,6 +3335,7 @@ def test_r6_f5_f6_partitioned_counts_and_retained_primary_failures() -> None:
         extra = copy.deepcopy(mixed["order_receipts"][0])
         extra.update(
             passive_filled=False,
+            exec_qty=0.0,
             entry_ts_ns=extra["entry_ts_ns"] + (i + 1) * 7_000_000_000_000,
         )
         extra["horizon_start_ts_ns"] = extra["entry_ts_ns"]
@@ -3606,7 +3610,9 @@ def _r7_assert_promoted_everywhere(
 def _r7_endpoint_tape(delta_ns: int) -> tuple[pl.DataFrame, pl.DataFrame, int, int]:
     """Sentinel endpoint shape: a 119/119.02 quote locally available at endpoint + delta."""
     b = 1_787_146_200_000_000_000
-    entry, horizon = b + 10**9, 169_998
+    # R8 P1-1: the order is now placed AT the decision, so a 100 us response acknowledges at
+    # decision + 219,998 ns (previously 50,000 ns earlier, before the decision was aligned).
+    entry, horizon = b + 10**9, 219_998
 
     def quote(ts: int, px: float) -> dict[str, Any]:
         return {"t_ns": ts, "bp": px, "bs": 500.0, "ap": px + 0.02, "as": 500.0}
@@ -3741,7 +3747,11 @@ def test_r7_p1_3_submission_evidence_is_strict_and_unsubmitted_never_clean() -> 
     mixed = _eligible_l1_receipt("BUY", fills=20)
     for i in range(4):
         extra = copy.deepcopy(mixed["order_receipts"][0])
-        extra.update(passive_filled=False, entry_ts_ns=extra["entry_ts_ns"] + (i + 1) * 7 * 10**12)
+        extra.update(
+            passive_filled=False,
+            exec_qty=0.0,
+            entry_ts_ns=extra["entry_ts_ns"] + (i + 1) * 7 * 10**12,
+        )
         extra["horizon_start_ts_ns"] = extra["entry_ts_ns"]
         extra["requested_horizon_end_ns"] = extra["entry_ts_ns"] + extra["markout_horizon_ns"]
         extra["replay_clock_end_ns"] = extra["requested_horizon_end_ns"]
@@ -4019,3 +4029,420 @@ def test_r7_p2_3_slice_batch_preflight_before_any_engine_work() -> None:
                     include_prob_queue_sensitivity=False,
                 )
             assert calls.call_count == 0
+
+
+# --------------------------------------------------------------------------------------------
+# R8 (Sentinel R7 P1-1..P1-3, P2-1..P2-3): paired fail-closed / genuine-positive controls on
+# both real Rust exchanges, the single and batch entry points and all four manifest interfaces.
+# --------------------------------------------------------------------------------------------
+
+_R8_BASE = 1_787_146_200_000_000_000
+_R8_ENTRY = _R8_BASE + 10**9
+_R8_HORIZON = 500_000_000
+
+
+def _r8_quotes(shift: int = 0) -> pl.DataFrame:
+    return pl.DataFrame(
+        [
+            {"t_ns": _R8_BASE + j + shift, "bp": 116.0, "bs": 500.0, "ap": 116.02, "as": 500.0}
+            for j in range(0, 3 * 10**9 + 1, 100_000_000)
+        ]
+    )
+
+
+def _r8_trades(aggressor_offset: int, shift: int = 0) -> pl.DataFrame:
+    """Sentinel causality tape: BUY prints at the ask plus ONE sell aggressor at the bid."""
+    rows = [
+        {"t_ns": _R8_BASE + 20_000_000 + j + shift, "p": 116.02, "s": 2000.0}
+        for j in range(0, 2_900_000_000, 100_000_000)
+    ]
+    rows.append({"t_ns": _R8_ENTRY + aggressor_offset + shift, "p": 115.99, "s": 10000.0})
+    return pl.DataFrame(rows)
+
+
+def _r8_batch(aggressor_offset: int, latency_ns: int, partial_fill: bool) -> dict[str, Any]:
+    slices = [
+        (
+            "NVDA",
+            _r8_quotes(j * 4 * 10**9),
+            _r8_trades(aggressor_offset, j * 4 * 10**9),
+            _R8_ENTRY + j * 4 * 10**9,
+        )
+        for j in range(20)
+    ]
+    return res.evaluate_hftbacktest_multi_order_markout(
+        slices,
+        side="BUY",
+        horizon_ns=_R8_HORIZON,
+        partial_fill=partial_fill,
+        use_intp_order_latency=False,
+        order_entry_latency_ns=latency_ns,
+        order_resp_latency_ns=latency_ns,
+        include_latency_sensitivity=False,
+        include_prob_queue_sensitivity=False,
+    )
+
+
+def _r8_native(side: str, partial_fill: bool, n_entries: int | None = None) -> dict[str, Any]:
+    q, t = _build_prewall_l1_frames(side=side)
+    kw: dict[str, Any] = {}
+    if n_entries is not None:
+        kw["entry_timestamps_ns"] = [
+            o["entry_ts_ns"] for o in _r7_native(side)["order_receipts"][:n_entries]
+        ]
+    return res.evaluate_hftbacktest_multi_order_markout(
+        quotes_df=q,
+        trades_df=t,
+        symbol="NVDA",
+        side=side,
+        horizon_ns=_FIXED_HORIZON_NS,
+        partial_fill=partial_fill,
+        include_latency_sensitivity=False,
+        include_prob_queue_sensitivity=False,
+        **kw,
+    )
+
+
+def _r8_assert_causal(receipt: dict[str, Any]) -> None:
+    for o in receipt["order_receipts"]:
+        assert o["entry_ts_ns"] == o["clock_after_initial_elapse_ns"]
+        assert (
+            o["entry_ts_ns"]
+            <= o["clock_after_order_submit_ns"]
+            <= o["requested_horizon_end_ns"]
+            == o["replay_clock_end_ns"]
+        )
+
+
+def _r8_assert_nonpromoting_everywhere(
+    receipt: dict[str, Any], sell: dict[str, Any], validator: Any
+) -> None:
+    assert _r7_callers(receipt, sell) == ("DISCARD", "DISCARD", False)
+    truthful = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(window="FIT", synthetic=False, l1_buy=receipt, l1_sell=sell)
+    )
+    assert truthful["promotion_eligible"] is False
+    _r5_assert_all_four_accept(truthful, validator)
+    _assert_all_four_manifest_interfaces_reject(
+        _r6_replace_audit(_r5_promoted_doc(), "LONG", receipt), validator
+    )
+
+
+def test_r8_p1_1_order_is_placed_at_the_decision_on_both_exchanges() -> None:
+    """P1-1: a trade before the decision never fills; ack precedes decision -> ineligible."""
+    validator = _r5_validator()
+    sell = _r7_native("SELL")
+    for pf in (False, True):
+        # Single entry point: the engine sits exactly at the decision before submission.
+        for offset, lat, fills in ((-25_000, 1_000, False), (300_000, 1_000, True)):
+            o = res.evaluate_hftbacktest_queue_markout(
+                _r8_quotes(),
+                _r8_trades(offset),
+                symbol="NVDA",
+                side="BUY",
+                entry_ts_ns=_R8_ENTRY,
+                horizon_ns=_R8_HORIZON,
+                partial_fill=pf,
+                use_intp_order_latency=False,
+                order_entry_latency_ns=lat,
+                order_resp_latency_ns=lat,
+            )
+            assert o["clock_after_initial_elapse_ns"] == _R8_ENTRY
+            assert o["clock_after_order_submit_ns"] == _R8_ENTRY + 2 * lat
+            assert (o["passive_filled"], o["passive_order_submitted"]) == (fills, True)
+            assert res.verify_gate1_fixed_horizon_eligibility(o) == (True, None)
+        # Batch entry point, Sentinel's 20 shifted slices.
+        for offset, lat in ((-25_000, 1_000), (-25_000, 60_000)):
+            pre = _r8_batch(offset, lat, pf)
+            assert (pre["passive_fills"], pre["orders_evaluated"]) == (0, 20)
+            _r8_assert_causal(pre)
+            _r8_assert_nonpromoting_everywhere(pre, sell, validator)
+        for lat in (60_000, 1_000):
+            post = _r8_batch(300_000, lat, pf)
+            assert post["passive_fills"] == 20
+            _r8_assert_causal(post)
+            _r7_assert_promoted_everywhere(post, sell, validator)
+        # Verifier causal order: an acknowledgement / engine clock before the decision.
+        good = _r8_batch(300_000, 60_000, pf)
+        for patch in (
+            {"clock_after_order_submit_ns": _R8_ENTRY - 48_000},
+            {"clock_after_initial_elapse_ns": _R8_ENTRY - 50_000},
+        ):
+            bad = copy.deepcopy(good)
+            bad["order_receipts"][0].update(patch)
+            assert res.verify_gate1_fixed_horizon_eligibility(bad["order_receipts"][0]) == (
+                False,
+                "requested_endpoint_mismatch",
+            )
+            _r7_assert_discarded_everywhere(bad, sell, "requested_endpoint_mismatch", validator)
+
+
+def test_r8_p1_2_positive_unrounded_execution_and_quantity_guard() -> None:
+    """P1-2: qty <= 0 never replays; a claimed fill needs positive unrounded execution."""
+    from unittest.mock import patch
+
+    import hftbacktest
+
+    validator = _r5_validator()
+    sell = _r7_native("SELL")
+    q, t = _build_prewall_l1_frames(side="BUY")
+    entry = _r7_native("BUY")["order_receipts"][0]["entry_ts_ns"]
+    for bad_qty in (0.0, -1.0, float("nan"), float("inf"), True):
+        with patch.object(hftbacktest, "BacktestAsset", wraps=hftbacktest.BacktestAsset) as calls:
+            with pytest.raises(ValueError, match="qty"):
+                res.evaluate_hftbacktest_queue_markout(
+                    q, t, symbol="NVDA", qty=bad_qty, entry_ts_ns=entry, horizon_ns=10**9
+                )
+            with pytest.raises(ValueError, match="qty"):
+                res.evaluate_hftbacktest_multi_order_markout(
+                    quotes_df=q,
+                    trades_df=t,
+                    symbol="NVDA",
+                    qty=bad_qty,
+                    horizon_ns=10**9,
+                    include_latency_sensitivity=False,
+                    include_prob_queue_sensitivity=False,
+                )
+            assert calls.call_count == 0
+    for pf in (False, True):
+        tiny = res.evaluate_hftbacktest_queue_markout(
+            q, t, symbol="NVDA", qty=0.00001, entry_ts_ns=entry, horizon_ns=10**9, partial_fill=pf
+        )
+        assert tiny["passive_filled"] is True and tiny["exec_qty"] == 0.00001
+        assert tiny["fill_ratio"] == 1.0
+        assert res.verify_gate1_fixed_horizon_eligibility(tiny) == (True, None)
+        for n in (16, 20):
+            genuine = _r8_native("BUY", pf, n_entries=n)
+            assert genuine["passive_fills"] == n
+            assert all(o["exec_qty"] == 1.0 for o in genuine["order_receipts"])
+            _r7_assert_promoted_everywhere(genuine, sell, validator)
+        sixteen = _r8_native("BUY", pf, n_entries=16)
+        one_zero = copy.deepcopy(sixteen)
+        one_zero["order_receipts"][15].update(exec_qty=0.0, fill_ratio=0.0)
+        all_zero = copy.deepcopy(_r8_native("BUY", pf))
+        for o in all_zero["order_receipts"]:
+            o.update(exec_qty=0.0, fill_ratio=0.0)
+        for bad in (one_zero, all_zero):
+            assert res.verify_gate1_fixed_horizon_eligibility(bad) == (
+                False,
+                "order_receipt_fill_mismatch",
+            )
+            _r7_assert_discarded_everywhere(bad, sell, "order_receipt_fill_mismatch", validator)
+        # Genuine submitted-unfilled native orders stay eligible without counting as fills.
+        unfilled = res.evaluate_hftbacktest_queue_markout(
+            _r8_quotes(),
+            _r8_trades(-25_000),
+            symbol="NVDA",
+            entry_ts_ns=_R8_ENTRY,
+            horizon_ns=_R8_HORIZON,
+            partial_fill=pf,
+            use_intp_order_latency=False,
+            order_entry_latency_ns=60_000,
+            order_resp_latency_ns=60_000,
+        )
+        assert (unfilled["passive_filled"], unfilled["exec_qty"]) == (False, 0.0)
+        assert res.verify_gate1_fixed_horizon_eligibility(unfilled) == (True, None)
+        for forged in (
+            unfilled | {"passive_filled": True, "passive_fills": 1},
+            unfilled | {"exec_qty": 1.0},
+            unfilled | {"exec_qty": float("nan")},
+            {k: v for k, v in unfilled.items() if k != "exec_qty"},
+        ):
+            assert res.verify_gate1_fixed_horizon_eligibility(forged) == (
+                False,
+                "order_receipt_fill_mismatch",
+            )
+    mixed = _eligible_l1_receipt("BUY", fills=20)
+    for i in range(4):
+        extra = copy.deepcopy(mixed["order_receipts"][0])
+        extra.update(passive_filled=False, exec_qty=0.0, entry_ts_ns=extra["entry_ts_ns"] + (i + 1))
+        extra["horizon_start_ts_ns"] = extra["entry_ts_ns"]
+        extra["requested_horizon_end_ns"] = extra["entry_ts_ns"] + extra["markout_horizon_ns"]
+        extra["replay_clock_end_ns"] = extra["requested_horizon_end_ns"]
+        extra["clock_after_order_submit_ns"] = extra["entry_ts_ns"] + 200_000
+        mixed["order_receipts"].append(extra)
+    mixed["orders_evaluated"] = mixed["passive_orders_submitted"] = 24
+    assert res.verify_gate1_fixed_horizon_eligibility(mixed) == (True, None)
+    _r5_assert_all_four_accept(_r6_replace_audit(_r5_promoted_doc(), "LONG", mixed), validator)
+
+
+def test_r8_p1_3_reason_category_and_stage_are_bound_on_every_audit() -> None:
+    """P1-3: an engine/EOD reason requires its own flag and stage on all four interfaces."""
+    validator = _r5_validator()
+    buy, sell = _r7_native("BUY"), _r7_native("SELL")
+    bad_sell = copy.deepcopy(sell)
+    bad_sell["order_receipts"][4]["order_submit_rc"] = 14
+    failure = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(window="FIT", synthetic=False, l1_buy=buy, l1_sell=bad_sell)
+    )
+    assert failure["promotion_eligible"] is False
+    both = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(window="FIT", synthetic=False, l1_buy=buy, l1_sell=sell)
+    )
+    both["legs"]["alternate"] = copy.deepcopy(failure["legs"]["primary"])
+    _r5_reseal(both)
+    assert both["promotion_eligible"] is True
+    for doc, leg in ((failure, "primary"), (both, "alternate")):
+        _r5_assert_all_four_accept(doc, validator)
+        genuine = doc["legs"][leg]["SHORT"]["l1"]["replay_audit"]["order_outcomes"][4]
+        assert (
+            genuine["ineligible_reason"],
+            genuine["engine_error"],
+            genuine["failing_stage"],
+        ) == ("engine_error:order_submission", True, "order_submission")
+        for patch in (
+            {"engine_error": False, "failing_stage": None},
+            {"failing_stage": "final_elapse"},
+            {"engine_error": False, "end_of_data": True, "failing_stage": "order_submission"},
+            {"ineligible_reason": "end_of_data:final_elapse"},
+            {"ineligible_reason": "engine_error:initial_elapse"},
+            {"ineligible_reason": "shortened_horizon"},
+            {"ineligible_reason": "missing_return_code:final_elapse"},
+            {"ineligible_reason": "invalid_horizon_book"},
+            {"ineligible_reason": "no_markout_horizon_requested"},
+        ):
+            mut = copy.deepcopy(doc)
+            mut["legs"][leg]["SHORT"]["l1"]["replay_audit"]["order_outcomes"][4].update(patch)
+            if patch.get("ineligible_reason"):
+                reasons = mut["legs"][leg]["SHORT"]["l1"]["replay_audit"][
+                    "gate1_ineligible_reasons"
+                ]
+                reasons[:] = [
+                    r
+                    for r in prov.GATE1_INELIGIBLE_REASONS_V2
+                    if r in {*reasons, patch["ineligible_reason"]}
+                ]
+            _assert_all_four_manifest_interfaces_reject(_r5_reseal(mut), validator)
+    # Genuine simultaneous flags: final-elapse engine error that also shortened the window.
+    multi = copy.deepcopy(sell)
+    order = multi["order_receipts"][4]
+    order.update(final_elapse_rc=14, replay_clock_end_ns=order["requested_horizon_end_ns"] - 5)
+    audit = prov.build_l1_replay_audit_v2(multi)
+    outcome = audit["order_outcomes"][4]
+    assert outcome["ineligible_reason"] == "engine_error:final_elapse"
+    assert (outcome["engine_error"], outcome["shortened_horizon"], outcome["failing_stage"]) == (
+        True,
+        True,
+        "final_elapse",
+    )
+    truthful = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(window="FIT", synthetic=False, l1_buy=buy, l1_sell=multi)
+    )
+    _r5_assert_all_four_accept(truthful, validator)
+
+
+def test_r8_p2_1_untyped_empty_slices_are_kept_and_counterparts_preflighted() -> None:
+    """P2-1: untyped/Null empty slices yield receipts; bad non-empty counterparts still raise."""
+    from unittest.mock import patch
+
+    import hftbacktest
+
+    q, t = _build_prewall_l1_frames(side="BUY")
+    entry = _r7_native("BUY")["order_receipts"][0]["entry_ts_ns"]
+    kw: dict[str, Any] = {
+        "side": "BUY",
+        "horizon_ns": _FIXED_HORIZON_NS,
+        "include_latency_sensitivity": False,
+        "include_prob_queue_sensitivity": False,
+    }
+    null_empty = pl.DataFrame({"t_ns": [], "bp": [], "ap": [], "bs": [], "as": []})
+    for empty in (q.head(0), pl.DataFrame(), null_empty):
+        for pair in ((empty, t), (q, empty if empty.width else pl.DataFrame())):
+            out = res.evaluate_hftbacktest_multi_order_markout(
+                [("NVDA", q, t, entry), ("NVDA", *pair, entry + 1)], **kw
+            )
+            assert out["orders_evaluated"] == 2
+            assert [o["entry_ts_ns"] for o in out["order_receipts"]] == [entry, entry + 1]
+            assert out["order_receipts"][1]["entry_outside_tape"] is True
+            assert res.verify_gate1_fixed_horizon_eligibility(out) == (False, "entry_outside_tape")
+    post = t.with_columns(
+        pl.when(pl.col("t_ns") == pl.col("t_ns").max())
+        .then(pl.lit(disc.DISCOVERY_WALL_UTC_NS + 1))
+        .otherwise(pl.col("t_ns"))
+        .alias("t_ns")
+    )
+    for bad, err in (
+        (t.with_columns(pl.col("t_ns").cast(pl.Float64)), ValueError),
+        (post, disc.PreWallViolationError),
+    ):
+        for empty in (pl.DataFrame(), q.head(0)):
+            with patch.object(
+                hftbacktest, "BacktestAsset", wraps=hftbacktest.BacktestAsset
+            ) as calls:
+                with pytest.raises(err):
+                    res.evaluate_hftbacktest_multi_order_markout(
+                        [("NVDA", q, t, entry), ("NVDA", empty, bad, entry + 1)], **kw
+                    )
+                assert calls.call_count == 0
+
+
+def test_r8_p2_2_implicit_decision_and_label_are_prewall_before_engine() -> None:
+    """P2-2: entry_ts_ns=None derives the decision and checks its label before any asset."""
+    from unittest.mock import patch
+
+    import hftbacktest
+
+    q, t = _build_prewall_l1_frames(side="BUY")
+    wall = int(max(q["t_ns"].to_list()[-1], t["t_ns"].to_list()[-1])) + res.FEED_LATENCY_NS + 1
+    first_exch = int(min(q["t_ns"].to_list()[0], t["t_ns"].to_list()[0]))
+
+    class ReachedAsset(Exception):
+        pass
+
+    with patch.object(disc, "DISCOVERY_WALL_UTC_NS", wall):
+        with patch.object(hftbacktest, "BacktestAsset", side_effect=ReachedAsset) as calls:
+            with pytest.raises(disc.PreWallViolationError):
+                res.evaluate_hftbacktest_queue_markout(
+                    q, t, symbol="NVDA", entry_ts_ns=None, horizon_ns=wall - first_exch + 10**9
+                )
+            assert calls.call_count == 0
+        ok = res.evaluate_hftbacktest_queue_markout(
+            q, t, symbol="NVDA", entry_ts_ns=None, horizon_ns=10**8
+        )
+        assert ok["horizon_start_ts_ns"] == ok["clock_after_initial_elapse_ns"]
+        assert ok["requested_horizon_end_ns"] <= wall
+        assert ok["final_elapse_rc"] == 0
+        # The implicit decision is a diagnostic: never Gate-1 eligible without entry_ts_ns.
+        assert res.verify_gate1_fixed_horizon_eligibility(ok) == (False, "missing_replay_evidence")
+
+
+def test_r8_p2_3_primary_stage_failures_precede_order_horizon_mismatch() -> None:
+    """P2-3: primary failures win over a different horizon; endpoint-only ones do not."""
+    for pf in (False, True):
+        native = _r8_native("BUY", pf)
+        base = native["order_receipts"][0]
+        q, t = _build_prewall_l1_frames(side="BUY")
+        last_entry = native["order_receipts"][-1]["entry_ts_ns"]
+        trunc = res.evaluate_hftbacktest_queue_markout(
+            q, t, symbol="NVDA", entry_ts_ns=last_entry, horizon_ns=600 * 10**9, partial_fill=pf
+        )
+        assert res.verify_gate1_fixed_horizon_eligibility(trunc) == (
+            False,
+            "end_of_data:final_elapse",
+        )
+        assert res.verify_gate1_fixed_horizon_eligibility([base, trunc]) == (
+            False,
+            "end_of_data:final_elapse",
+        )
+        longer = dict(base)
+        h = base["markout_horizon_ns"] + 1
+        longer.update(
+            markout_horizon_ns=h,
+            requested_horizon_end_ns=base["requested_horizon_end_ns"] + 1,
+            replay_clock_end_ns=base["requested_horizon_end_ns"] + 1,
+        )
+        for patch, reason in (
+            ({}, "order_horizon_mismatch"),
+            ({"final_elapse_rc": 14}, "engine_error:final_elapse"),
+            ({"final_elapse_rc": 1}, "end_of_data:final_elapse"),
+            ({"order_submit_rc": None}, "missing_return_code:order_submission"),
+            (
+                {"replay_clock_end_ns": base["requested_horizon_end_ns"] + 2},
+                "order_horizon_mismatch",
+            ),
+            ({"replay_clock_end_ns": base["requested_horizon_end_ns"]}, "order_horizon_mismatch"),
+        ):
+            assert res.verify_gate1_fixed_horizon_eligibility([base, longer | patch]) == (
+                False,
+                reason,
+            )

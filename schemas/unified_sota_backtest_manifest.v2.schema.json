@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://noesis.tier0-sota.local/schemas/unified_sota_backtest_manifest.v2.schema.json",
   "title": "Tier-0 Unified SOTA Backtest Manifest v2",
-  "description": "Canonical versioned pre-wall (<= 2026-10-15) unified backtest manifest schema aligned with COMPOUNDING-LAB Item #162 and FABLE 5a30db1f. Reuses all 9 BacktestRunManifestV1 provenance names verbatim and enforces fail-closed PIT, directional L1 lineage (COMBINED Gate 1 derived from the BUY and SELL receipts; counts stored once), fixed-horizon three-call hftbacktest replay audit (initial elapse, order submission, final elapse all 0; requested endpoint reached; valid two-sided book; recorded exchange model) per-order side and decision-time binding retained through the shared verifier verdicts, one outcome record per evaluated order (status filled/submitted-unfilled/unsubmitted, Gate-1 verdict with closed reason, failure flags) from which the fill count, fill rate, evaluated count and every failure-category count are derived, so no count can exceed the evaluated orders and every ineligible order carries its reason on every audit, and usable replay provenance on passing receipts, 8/3 CPCV (<=56 splits, <=21 OOS paths, completed paths <= floor(3 * splits / 8), 48-sample total_input_trades floor, min_test_fold_obs_fraction in [0.25, 0.375]), non-redundant causality coverage (checked/unchecked/violations) and MinTRL/n_obs ratio, exact canonical cost-schedule digest binding, documented stricter-policy ladders (gate1_min_l1_fills in {16,20,24,32,48,64}; spa_alpha in {0.05,0.025,0.02,0.01,0.005,0.001}), joint SPA panel membership stored once per leg with SPA p-values as upper plus nested [0,1] fractions (0<=lower<=consistent<=upper<=1 by construction), exact unrounded per-K HLZ hurdles bound once in thresholds for K=0..4096 with Gate-6 HAC stored as its non-negative excess over that hurdle (promotion fails closed for K>4096; failure receipts up to K=1000000000 keep a monotone hurdle bracket), finite-number rejection of NaN/Inf, promoted-leg trigger coverage, and mapie SHADOW_ONLY shift gating.",
+  "description": "Canonical versioned pre-wall (<= 2026-10-15) unified backtest manifest schema aligned with COMPOUNDING-LAB Item #162 and FABLE 5a30db1f. Reuses all 9 BacktestRunManifestV1 provenance names verbatim and enforces fail-closed PIT, directional L1 lineage (COMBINED Gate 1 derived from the BUY and SELL receipts; counts stored once), fixed-horizon three-call hftbacktest replay audit (initial elapse, order submission, final elapse all 0; requested endpoint reached; valid two-sided book; recorded exchange model) per-order side and decision-time binding retained through the shared verifier verdicts, one outcome record per evaluated order (status filled/submitted-unfilled/unsubmitted, Gate-1 verdict with closed reason, failure flags) from which the fill count, fill rate, evaluated count and every failure-category count are derived, so no count can exceed the evaluated orders and every ineligible order carries its reason on every audit bound to its failure category and failing stage, and usable replay provenance on passing receipts, 8/3 CPCV (<=56 splits, <=21 OOS paths, completed paths <= floor(3 * splits / 8), 48-sample total_input_trades floor, min_test_fold_obs_fraction in [0.25, 0.375]), non-redundant causality coverage (checked/unchecked/violations) and MinTRL/n_obs ratio, exact canonical cost-schedule digest binding, documented stricter-policy ladders (gate1_min_l1_fills in {16,20,24,32,48,64}; spa_alpha in {0.05,0.025,0.02,0.01,0.005,0.001}), joint SPA panel membership stored once per leg with SPA p-values as upper plus nested [0,1] fractions (0<=lower<=consistent<=upper<=1 by construction), exact unrounded per-K HLZ hurdles bound once in thresholds for K=0..4096 with Gate-6 HAC stored as its non-negative excess over that hurdle (promotion fails closed for K>4096; failure receipts up to K=1000000000 keep a monotone hurdle bracket), finite-number rejection of NaN/Inf, promoted-leg trigger coverage, and mapie SHADOW_ONLY shift gating.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -9271,7 +9271,7 @@
       }
     },
     "l1_order_outcome": {
-      "description": "One evaluated order of an L1 replay audit: partition status, shared Gate-1 verdict and failure categories.",
+      "description": "One evaluated order of an L1 replay audit: partition status, shared Gate-1 verdict and failure categories. Each stage-specific or category reason requires its failure flag (engine_error/end_of_data reasons also their exact failing_stage); an order_submission failure is an engine_error; simultaneous genuine flags are retained.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -9476,6 +9476,268 @@
                 }
               }
             ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "failing_stage": {
+                "const": "order_submission"
+              }
+            },
+            "required": [
+              "failing_stage"
+            ]
+          },
+          "then": {
+            "properties": {
+              "engine_error": {
+                "const": true
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "ineligible_reason": {
+                "const": "engine_error:initial_elapse"
+              }
+            },
+            "required": [
+              "ineligible_reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "engine_error": {
+                "const": true
+              },
+              "failing_stage": {
+                "const": "initial_elapse"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "ineligible_reason": {
+                "const": "engine_error:order_submission"
+              }
+            },
+            "required": [
+              "ineligible_reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "engine_error": {
+                "const": true
+              },
+              "failing_stage": {
+                "const": "order_submission"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "ineligible_reason": {
+                "const": "engine_error:final_elapse"
+              }
+            },
+            "required": [
+              "ineligible_reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "engine_error": {
+                "const": true
+              },
+              "failing_stage": {
+                "const": "final_elapse"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "ineligible_reason": {
+                "const": "end_of_data:initial_elapse"
+              }
+            },
+            "required": [
+              "ineligible_reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "end_of_data": {
+                "const": true
+              },
+              "failing_stage": {
+                "const": "initial_elapse"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "ineligible_reason": {
+                "const": "end_of_data:final_elapse"
+              }
+            },
+            "required": [
+              "ineligible_reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "end_of_data": {
+                "const": true
+              },
+              "failing_stage": {
+                "const": "final_elapse"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "ineligible_reason": {
+                "const": "missing_return_code:initial_elapse"
+              }
+            },
+            "required": [
+              "ineligible_reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "missing_return_code": {
+                "const": true
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "ineligible_reason": {
+                "const": "missing_return_code:order_submission"
+              }
+            },
+            "required": [
+              "ineligible_reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "missing_return_code": {
+                "const": true
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "ineligible_reason": {
+                "const": "missing_return_code:final_elapse"
+              }
+            },
+            "required": [
+              "ineligible_reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "missing_return_code": {
+                "const": true
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "ineligible_reason": {
+                "const": "shortened_horizon"
+              }
+            },
+            "required": [
+              "ineligible_reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "shortened_horizon": {
+                "const": true
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "ineligible_reason": {
+                "const": "no_markout_horizon_requested"
+              }
+            },
+            "required": [
+              "ineligible_reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "no_horizon": {
+                "const": true
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "ineligible_reason": {
+                "const": "invalid_markout_horizon"
+              }
+            },
+            "required": [
+              "ineligible_reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "no_horizon": {
+                "const": true
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "ineligible_reason": {
+                "const": "invalid_horizon_book"
+              }
+            },
+            "required": [
+              "ineligible_reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "invalid_horizon_book": {
+                "const": true
+              }
+            }
           }
         }
       ]

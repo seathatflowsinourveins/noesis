@@ -1533,6 +1533,22 @@ _L1_REPLAY_AUDIT_REQUIRED_KEYS: Final[tuple[str, ...]] = (
     "set_gate1_eligible",
 )
 L1_ORDER_STATUSES: Final[tuple[str, ...]] = ("filled", "submitted_unfilled", "unsubmitted")
+# R8 P1-3: each stage-specific or category reason is bound to its failure flag (and, for engine
+# errors / end of data, to the exact failing stage); simultaneous genuine flags are retained.
+L1_REASON_CATEGORY_BINDINGS: Final[dict[str, tuple[str, str | None]]] = {
+    "engine_error:initial_elapse": ("engine_error", "initial_elapse"),
+    "engine_error:order_submission": ("engine_error", "order_submission"),
+    "engine_error:final_elapse": ("engine_error", "final_elapse"),
+    "end_of_data:initial_elapse": ("end_of_data", "initial_elapse"),
+    "end_of_data:final_elapse": ("end_of_data", "final_elapse"),
+    "missing_return_code:initial_elapse": ("missing_return_code", None),
+    "missing_return_code:order_submission": ("missing_return_code", None),
+    "missing_return_code:final_elapse": ("missing_return_code", None),
+    "shortened_horizon": ("shortened_horizon", None),
+    "no_markout_horizon_requested": ("no_horizon", None),
+    "invalid_markout_horizon": ("no_horizon", None),
+    "invalid_horizon_book": ("invalid_horizon_book", None),
+}
 _L1_ORDER_FAILURE_FLAGS: Final[tuple[str, ...]] = (
     "engine_error",
     "end_of_data",
@@ -2229,6 +2245,21 @@ class L1OrderOutcomeV2(BaseModel):
             raise ValueError(
                 "order_outcomes: failing_stage is set exactly when engine_error or end_of_data"
             )
+        if self.failing_stage == "order_submission" and not self.engine_error:
+            # A non-zero submission code is always an engine error (never end of data).
+            raise ValueError("order_outcomes: an order_submission failure is an engine_error")
+        binding = L1_REASON_CATEGORY_BINDINGS.get(self.ineligible_reason or "")
+        if binding is not None:
+            flag, stage = binding
+            if getattr(self, flag) is not True:
+                raise ValueError(
+                    f"order_outcomes: reason {self.ineligible_reason!r} requires {flag}=true"
+                )
+            if stage is not None and self.failing_stage != stage:
+                raise ValueError(
+                    f"order_outcomes: reason {self.ineligible_reason!r} requires "
+                    f"failing_stage={stage!r}"
+                )
         return self
 
 
