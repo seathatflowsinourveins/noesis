@@ -18,7 +18,7 @@ from importlib.metadata import version as pkg_version
 from pathlib import Path
 from statistics import NormalDist
 from tempfile import NamedTemporaryFile
-from typing import Any, Literal
+from typing import Any, Literal, TypeIs, get_args
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -268,6 +268,251 @@ def _build_intp_order_latency_array(
     return np.ascontiguousarray(arr)
 
 
+HFTBACKTEST_END_OF_DATA_RC: int = 1
+HFTBACKTEST_EXCHANGE_MODELS: tuple[str, ...] = ("NoPartialFillExchange", "PartialFillExchange")
+GATE1_REPLAY_STAGES: tuple[str, ...] = ("initial_elapse", "order_submission", "final_elapse")
+_GATE1_STAGE_RC_KEYS: tuple[tuple[str, str], ...] = (
+    ("initial_elapse", "initial_elapse_rc"),
+    ("order_submission", "order_submit_rc"),
+    ("final_elapse", "final_elapse_rc"),
+)
+GATE1_ORDER_EVIDENCE_KEYS: tuple[str, ...] = (
+    "markout_horizon_ns",
+    "horizon_start_ts_ns",
+    "requested_horizon_end_ns",
+    "replay_clock_end_ns",
+    "initial_elapse_rc",
+    "order_submit_rc",
+    "final_elapse_rc",
+    "horizon_best_bid",
+    "horizon_best_ask",
+    "exchange_model",
+)
+Gate1IneligibleReason = Literal[
+    "missing_replay_evidence",
+    "entry_outside_tape",
+    "unknown_exchange_model",
+    "no_markout_horizon_requested",
+    "invalid_markout_horizon",
+    "missing_return_code:initial_elapse",
+    "missing_return_code:order_submission",
+    "missing_return_code:final_elapse",
+    "end_of_data:initial_elapse",
+    "end_of_data:final_elapse",
+    "engine_error:initial_elapse",
+    "engine_error:order_submission",
+    "engine_error:final_elapse",
+    "missing_replay_clock",
+    "requested_endpoint_mismatch",
+    "shortened_horizon",
+    "invalid_horizon_book",
+    "order_receipt_count_mismatch",
+    "order_horizon_mismatch",
+    "order_exchange_model_mismatch",
+    "order_receipt_fill_mismatch",
+]
+# Closed, importable reason vocabulary of `verify_gate1_fixed_horizon_eligibility`.
+GATE1_INELIGIBLE_REASONS: tuple[Gate1IneligibleReason, ...] = get_args(Gate1IneligibleReason)
+
+
+def _order_gate1_ineligibility(evidence: Any) -> Gate1IneligibleReason | None:
+    """Return the first fixed-horizon Gate-1 ineligibility reason for one replayed order."""
+    if not isinstance(evidence, Mapping):
+        return "missing_replay_evidence"
+    if evidence.get("entry_outside_tape") is True:
+        return "entry_outside_tape"
+    for key in GATE1_ORDER_EVIDENCE_KEYS:
+        if key not in evidence and not key.endswith("_rc"):
+            return "missing_replay_evidence"
+    if evidence["exchange_model"] not in HFTBACKTEST_EXCHANGE_MODELS:
+        return "unknown_exchange_model"
+    horizon = evidence["markout_horizon_ns"]
+    if horizon is None:
+        return "no_markout_horizon_requested"
+    if not _is_strict_int(horizon) or int(horizon) < 1:
+        return "invalid_markout_horizon"
+    codes: list[tuple[str, int]] = []
+    for stage, key in _GATE1_STAGE_RC_KEYS:
+        rc = evidence.get(key)
+        if not _is_strict_int(rc):
+            if stage == "initial_elapse":
+                return "missing_return_code:initial_elapse"
+            if stage == "order_submission":
+                return "missing_return_code:order_submission"
+            return "missing_return_code:final_elapse"
+        codes.append((stage, int(rc)))
+    for stage, rc in codes:
+        if rc == 0:
+            continue
+        if rc == HFTBACKTEST_END_OF_DATA_RC and stage == "initial_elapse":
+            return "end_of_data:initial_elapse"
+        if rc == HFTBACKTEST_END_OF_DATA_RC and stage == "final_elapse":
+            return "end_of_data:final_elapse"
+        if stage == "initial_elapse":
+            return "engine_error:initial_elapse"
+        if stage == "order_submission":
+            return "engine_error:order_submission"
+        return "engine_error:final_elapse"
+    start_ts = evidence["horizon_start_ts_ns"]
+    req_end = evidence["requested_horizon_end_ns"]
+    clock_end = evidence["replay_clock_end_ns"]
+    if not (_is_strict_int(start_ts) and _is_strict_int(req_end) and _is_strict_int(clock_end)):
+        return "missing_replay_clock"
+    if int(req_end) != int(start_ts) + int(horizon):
+        return "requested_endpoint_mismatch"
+    if int(clock_end) < int(req_end):
+        return "shortened_horizon"
+    bid, ask = evidence["horizon_best_bid"], evidence["horizon_best_ask"]
+    if not (_is_finite_real(bid) and _is_finite_real(ask)):
+        return "invalid_horizon_book"
+    if not (0.0 < float(bid) <= float(ask)):
+        return "invalid_horizon_book"
+    return None
+
+
+def verify_gate1_fixed_horizon_eligibility(
+    receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+) -> tuple[bool, Gate1IneligibleReason | None]:
+    """Shared fail-closed Gate-1 fixed-horizon eligibility verifier (ADR-0016, MASTER R5 ruling).
+
+    Pure function of its argument (no file, environment or default reads; never raises on
+    malformed or missing evidence). Accepts:
+
+    - a single-order result of `evaluate_hftbacktest_queue_markout`;
+    - a sequence of such per-order results (set verdict); or
+    - an aggregate result of `evaluate_hftbacktest_multi_order_markout` (its per-order evidence
+      lives in `order_receipts`; counts must match `orders_evaluated` and `passive_fills`).
+
+    Set rule: the set is eligible only when it is non-empty and EVERY order -- filled or
+    unfilled -- is eligible with the same horizon and exchange model; the first ineligible order's
+    reason is returned. Per order, eligibility is re-derived from primary replay evidence (never
+    from summary flags) and requires:
+
+    1. a prespecified markout horizon (`markout_horizon_ns >= 1`; no-horizon end-of-tape
+       diagnostics are always ineligible with `no_markout_horizon_requested`);
+    2. all three hftbacktest calls (initial `elapse()`, order submission, final `elapse()`)
+       recorded and returning `0` (`1` from an `elapse()` is end-of-data, any other non-zero
+       code -- including `14` -- is an engine error at that stage);
+    3. the replay clock reaching the originally requested endpoint
+       (`replay_clock_end_ns >= requested_horizon_end_ns == horizon_start_ts_ns + horizon`,
+       where `horizon_start_ts_ns` is the caller's `entry_ts_ns` when supplied), so a shortened
+       window is caught even when the final `elapse()` returned `0`;
+    4. a valid two-sided book at that point (finite `0 < best_bid <= best_ask`); and
+    5. a recorded exchange model in `HFTBACKTEST_EXCHANGE_MODELS` (either model is eligible).
+
+    Returns `(True, None)` or `(False, reason)` with `reason` from the closed vocabulary
+    `GATE1_INELIGIBLE_REASONS` (`Gate1IneligibleReason`); both elements are builtin types.
+    """
+    if isinstance(receipt, Mapping):
+        if "order_receipts" not in receipt:
+            reason = _order_gate1_ineligibility(receipt)
+            return reason is None, reason
+        orders: Any = receipt["order_receipts"]
+        n_eval = receipt.get("orders_evaluated")
+        if (
+            not isinstance(orders, Sequence)
+            or isinstance(orders, (str, bytes))
+            or not _is_strict_int(n_eval)
+            or int(n_eval) != len(orders)
+        ):
+            return False, "order_receipt_count_mismatch"
+        horizon, exch = receipt.get("markout_horizon_ns"), receipt.get("exchange_model")
+        expected_fills: Any = receipt.get("passive_fills")
+    elif isinstance(receipt, Sequence) and not isinstance(receipt, (str, bytes)):
+        orders = receipt
+        first = orders[0] if orders and isinstance(orders[0], Mapping) else {}
+        horizon, exch = first.get("markout_horizon_ns"), first.get("exchange_model")
+        expected_fills = None
+    else:
+        return False, "missing_replay_evidence"
+    if not orders:
+        return False, "missing_replay_evidence"
+    fills_sum = 0
+    for evidence in orders:
+        reason = _order_gate1_ineligibility(evidence)
+        if reason is not None:
+            return False, reason
+        if evidence["markout_horizon_ns"] != horizon:
+            return False, "order_horizon_mismatch"
+        if evidence["exchange_model"] != exch:
+            return False, "order_exchange_model_mismatch"
+        filled = evidence.get("passive_filled")
+        if not isinstance(filled, bool):
+            return False, "missing_replay_evidence"
+        fills_sum += int(filled)
+    if isinstance(receipt, Mapping) and (
+        not _is_strict_int(expected_fills) or int(expected_fills) != fills_sum
+    ):
+        return False, "order_receipt_fill_mismatch"
+    return True, None
+
+
+def _single_order_replay_audit(
+    *,
+    horizon_ns: int | None,
+    horizon_start_ts_ns: int | None,
+    replay_clock_end_ns: int | None,
+    clock_after_initial_elapse_ns: int | None,
+    clock_after_order_submit_ns: int | None,
+    initial_elapse_rc: int | None,
+    order_submit_rc: int | None,
+    final_elapse_rc: int | None,
+    horizon_best_bid: float | None,
+    horizon_best_ask: float | None,
+    exchange_model: str,
+    entry_outside_tape: bool = False,
+) -> dict[str, Any]:
+    """Record the three-call return codes, clocks, failing stage, requested endpoint & book."""
+    requested_end = (
+        int(horizon_start_ts_ns) + int(horizon_ns)
+        if horizon_ns is not None and horizon_start_ts_ns is not None
+        else None
+    )
+    evidence: dict[str, Any] = {
+        "markout_horizon_ns": int(horizon_ns) if horizon_ns is not None else None,
+        "horizon_start_ts_ns": horizon_start_ts_ns,
+        "requested_horizon_end_ns": requested_end,
+        "replay_clock_end_ns": replay_clock_end_ns,
+        "clock_after_initial_elapse_ns": clock_after_initial_elapse_ns,
+        "clock_after_order_submit_ns": clock_after_order_submit_ns,
+        "initial_elapse_rc": initial_elapse_rc,
+        "order_submit_rc": order_submit_rc,
+        "final_elapse_rc": final_elapse_rc,
+        "horizon_best_bid": horizon_best_bid,
+        "horizon_best_ask": horizon_best_ask,
+        "exchange_model": exchange_model,
+        "entry_outside_tape": bool(entry_outside_tape),
+    }
+    failing_stage: str | None = None
+    end_of_data = False
+    engine_error = False
+    for stage, rc in (
+        ("initial_elapse", initial_elapse_rc),
+        ("order_submission", order_submit_rc),
+        ("final_elapse", final_elapse_rc),
+    ):
+        if rc is None or rc == 0:
+            continue
+        failing_stage = failing_stage or stage
+        if rc == HFTBACKTEST_END_OF_DATA_RC and stage != "order_submission":
+            end_of_data = True
+        else:
+            engine_error = True
+    reason = _order_gate1_ineligibility(evidence)
+    return evidence | {
+        "failing_stage": failing_stage,
+        "end_of_data": end_of_data,
+        "engine_error": engine_error,
+        "horizon_reached": bool(
+            requested_end is not None
+            and replay_clock_end_ns is not None
+            and replay_clock_end_ns >= requested_end
+        ),
+        "gate1_eligible": reason is None,
+        "gate1_ineligible_reason": reason,
+    }
+
+
 def evaluate_hftbacktest_queue_markout(
     quotes_df: pl.DataFrame,
     trades_df: pl.DataFrame,
@@ -346,21 +591,40 @@ def evaluate_hftbacktest_queue_markout(
         "exchange_model": exch_label,
         "latency_model": lat_label,
         "entry_ts_ns": entry_ts_ns,
+        "markout_horizon_ns": int(horizon_ns) if horizon_ns is not None else None,
         "maker_fee_rate": maker_fee_rate,
         "taker_fee_rate": taker_fee_rate,
     }
     if entry_ts_ns is not None and not (t0 <= entry_ts_ns < t_end):
-        return out | {
-            "passive_filled": False,
-            "passive_fills": 0,
-            "passive_order_submitted": False,
-            "partially_filled": False,
-            "exec_qty": 0.0,
-            "fill_ratio": 0.0,
-            "fill_price": None,
-            "markout_bps": None,
-            "markout_observable": False,
-        }
+        return (
+            out
+            | {
+                "passive_filled": False,
+                "passive_fills": 0,
+                "passive_order_submitted": False,
+                "partially_filled": False,
+                "exec_qty": 0.0,
+                "fill_ratio": 0.0,
+                "fill_price": None,
+                "markout_bps": None,
+                "markout_bps_display": None,
+                "markout_observable": False,
+            }
+            | _single_order_replay_audit(
+                horizon_ns=horizon_ns,
+                horizon_start_ts_ns=int(entry_ts_ns),
+                replay_clock_end_ns=None,
+                clock_after_initial_elapse_ns=None,
+                clock_after_order_submit_ns=None,
+                entry_outside_tape=True,
+                initial_elapse_rc=None,
+                order_submit_rc=None,
+                final_elapse_rc=None,
+                horizon_best_bid=None,
+                horizon_best_ask=None,
+                exchange_model=exch_label,
+            )
+        )
     tk = 0.0001 if float(np.min(bp)) < 1.0 else 0.01
     asset = hft.BacktestAsset().linear_asset(1.0).tick_size(tk).lot_size(1.0)
     if use_intp_order_latency or latency_profile_ns is not None:
@@ -388,23 +652,37 @@ def evaluate_hftbacktest_queue_markout(
     hbt = hft.HashMapMarketDepthBacktest([asset])
     try:
         dflt_el = min(10**10, max(1, (t_end - t0) // 4))
-        hbt.elapse(max(1, entry_ts_ns - t0) if entry_ts_ns is not None else dflt_el)
+        # Three-call stage audit (initial elapse, order submission, final elapse). Every
+        # return code is recorded separately; replay progress is never inferred from the input
+        # length (`events_replayed`), which is fixed before the replay starts.
+        init_rc = int(hbt.elapse(max(1, entry_ts_ns - t0) if entry_ts_ns is not None else dflt_el))
+        clock_init = int(hbt.current_timestamp)
+        # The horizon is measured from the caller's decision time (`entry_ts_ns`), so the
+        # originally requested endpoint is `entry_ts_ns + horizon_ns` (else the clock at decision).
+        horizon_start = int(entry_ts_ns) if entry_ts_ns is not None else clock_init
         d0, sfn = hbt.depth(0), hbt.submit_buy_order if side == "BUY" else hbt.submit_sell_order
         px0 = float(d0.best_bid if side == "BUY" else d0.best_ask)
-        sub_ok = bool(
-            math.isfinite(px0)
-            and px0 > 0.0
-            and int(sfn(0, 1, px0, float(qty), hft.GTX, hft.LIMIT, True)) == 0
-        )
-        rem = max(1, t_end - int(hbt.current_timestamp))
-        hbt.elapse(min(horizon_ns, rem) if horizon_ns is not None else rem)
+        submit_rc: int | None = None
+        if math.isfinite(px0) and px0 > 0.0:
+            submit_rc = int(sfn(0, 1, px0, float(qty), hft.GTX, hft.LIMIT, True))
+        sub_ok = bool(submit_rc == 0)
+        submit_ts = int(hbt.current_timestamp)
+        if horizon_ns is not None:
+            # Fixed-horizon markout: elapse to the full requested endpoint (never clamp it to the
+            # remaining tape) so a shortened window is observable against that endpoint.
+            requested_end = horizon_start + int(horizon_ns)
+            final_rc = int(hbt.elapse(max(1, requested_end - submit_ts)))
+        else:
+            final_rc = int(hbt.elapse(max(1, t_end - submit_ts)))
+        clock_end = int(hbt.current_timestamp)
         dep, order = hbt.depth(0), hbt.orders(0).get(1)
         exec_qty = float(order.exec_qty) if order is not None else 0.0
         fully_filled = order is not None and int(order.status) == int(hft.FILLED)
         filled = bool(fully_filled or exec_qty > 0.0)
         partial_filled = bool(exec_qty > 0.0 and not fully_filled)
         fill_ratio = round(min(1.0, exec_qty / max(1e-9, float(qty))), 4) if filled else 0.0
-        fpx = round(float(order.exec_price), 4) if (filled and order is not None) else None
+        raw_fpx = float(order.exec_price) if (filled and order is not None) else None
+        fpx = round(raw_fpx, 4) if raw_fpx is not None else None
         ebid, eask = float(dep.best_bid), float(dep.best_ask)
         ebid_qty, eask_qty = float(dep.best_bid_qty), float(dep.best_ask_qty)
         book_observable = bool(
@@ -418,26 +696,49 @@ def evaluate_hftbacktest_queue_markout(
             and ebid_qty > 0.0
             and eask_qty > 0.0
         )
+        audit = _single_order_replay_audit(
+            horizon_ns=horizon_ns,
+            horizon_start_ts_ns=horizon_start,
+            replay_clock_end_ns=clock_end,
+            clock_after_initial_elapse_ns=clock_init,
+            clock_after_order_submit_ns=submit_ts,
+            initial_elapse_rc=init_rc,
+            order_submit_rc=submit_rc,
+            final_elapse_rc=final_rc,
+            horizon_best_bid=ebid if book_observable else None,
+            horizon_best_ask=eask if book_observable else None,
+            exchange_model=exch_label,
+        )
+        # A fixed-horizon markout is only observable when the replay truly reached the requested
+        # endpoint with all three calls returning 0. No-horizon runs keep an end-of-tape markout
+        # strictly as a diagnostic (never promotion-eligible).
+        horizon_ok = horizon_ns is None or audit["gate1_eligible"] is True
         mbps: float | None = None
         markout_observable = False
-        if filled and fpx is not None and fpx > 0.0 and book_observable:
+        if filled and raw_fpx is not None and raw_fpx > 0.0 and book_observable and horizon_ok:
             emid = 0.5 * (ebid + eask)
-            diff = (emid - fpx) if side == "BUY" else (fpx - emid)
-            cand_mbps = round((diff / fpx - maker_fee_rate) * 1e4, 2)
+            diff = (emid - raw_fpx) if side == "BUY" else (raw_fpx - emid)
+            # P1-5: carry the raw, unrounded markout; rounding is display-only.
+            cand_mbps = (diff / raw_fpx - maker_fee_rate) * 1e4
             if math.isfinite(cand_mbps):
-                mbps = cand_mbps
+                mbps = float(cand_mbps)
                 markout_observable = True
-        return out | {
-            "passive_order_submitted": sub_ok,
-            "passive_filled": filled,
-            "passive_fills": 1 if filled else 0,
-            "partially_filled": partial_filled,
-            "exec_qty": round(exec_qty, 4),
-            "fill_ratio": fill_ratio,
-            "fill_price": fpx,
-            "markout_bps": mbps,
-            "markout_observable": markout_observable,
-        }
+        return (
+            out
+            | {
+                "passive_order_submitted": sub_ok,
+                "passive_filled": filled,
+                "passive_fills": 1 if filled else 0,
+                "partially_filled": partial_filled,
+                "exec_qty": round(exec_qty, 4),
+                "fill_ratio": fill_ratio,
+                "fill_price": fpx,
+                "markout_bps": mbps,
+                "markout_bps_display": round(mbps, 2) if mbps is not None else None,
+                "markout_observable": markout_observable,
+            }
+            | audit
+        )
     finally:
         hbt.close()
 
@@ -517,6 +818,7 @@ def evaluate_hftbacktest_multi_order_markout(
         fill_ratios: list[float] = []
         markouts: list[float] = []
         events_total = 0
+        order_receipts: list[dict[str, Any]] = []
         for sym_t, qdf, tdf, ts_e in tasks:
             r = evaluate_hftbacktest_queue_markout(
                 qdf,
@@ -536,6 +838,21 @@ def evaluate_hftbacktest_multi_order_markout(
                 use_intp_order_latency=use_intp_order_latency,
             )
             events_total += int(r.get("events_replayed", 0))
+            order_receipts.append(
+                {"symbol": sym_t, "passive_filled": bool(r.get("passive_filled") is True)}
+                | {k: r.get(k) for k in GATE1_ORDER_EVIDENCE_KEYS}
+                | {
+                    k: r.get(k)
+                    for k in (
+                        "failing_stage",
+                        "end_of_data",
+                        "engine_error",
+                        "horizon_reached",
+                        "gate1_eligible",
+                        "gate1_ineligible_reason",
+                    )
+                }
+            )
             if r.get("passive_order_submitted"):
                 submitted += 1
             if r.get("passive_filled"):
@@ -552,37 +869,79 @@ def evaluate_hftbacktest_multi_order_markout(
                 ):
                     markouts.append(float(raw_mk))
         markout_observable = bool(filled_cnt > 0 and len(markouts) == filled_cnt)
-        mean_mk: float | None = round(float(np.mean(markouts)), 3) if markout_observable else None
-        med_mk: float | None = round(float(np.median(markouts)), 3) if markout_observable else None
-        return {
-            "side": side,
-            "queue_model": (
-                "RiskAdverseQueueModel"
-                if qm == "risk_adverse"
-                else f"PowerProbQueueModel(n={prob_queue_power:g})"
+        # P1-5: aggregate raw, unrounded per-fill markouts; rounding is display-only.
+        mean_mk: float | None = float(np.mean(markouts)) if markout_observable else None
+        med_mk: float | None = float(np.median(markouts)) if markout_observable else None
+        horizons = {o["markout_horizon_ns"] for o in order_receipts}
+        reasons = [o["gate1_ineligible_reason"] for o in order_receipts]
+        audit: dict[str, Any] = {
+            "markout_horizon_ns": horizons.pop() if len(horizons) == 1 else None,
+            "order_receipts": order_receipts,
+            "orders_gate1_eligible": sum(1 for o in order_receipts if o["gate1_eligible"]),
+            "engine_error_orders": sum(1 for o in order_receipts if o["engine_error"]),
+            "end_of_data_orders": sum(1 for o in order_receipts if o["end_of_data"]),
+            "missing_return_code_orders": sum(
+                1 for rs in reasons if isinstance(rs, str) and rs.startswith("missing_return_code")
             ),
-            "exchange_model": "PartialFillExchange" if partial_fill else "NoPartialFillExchange",
-            "latency_model": (
-                f"IntpOrderLatency({int(entry_lat_ns)}ns/{int(resp_lat_ns)}ns)"
-                if use_intp_order_latency
-                else f"ConstantLatency({int(entry_lat_ns)}ns/{int(resp_lat_ns)}ns)"
+            "shortened_horizon_orders": sum(
+                1
+                for o in order_receipts
+                if o["markout_horizon_ns"] is not None and o["horizon_reached"] is not True
             ),
-            "orders_evaluated": len(tasks),
-            "signal_conditioned_orders": signal_conditioned_cnt,
-            "passive_order_submitted": submitted > 0,
-            "passive_orders_submitted": submitted,
-            "passive_fills": filled_cnt,
-            "passive_filled": filled_cnt,
-            "partial_fills": partial_cnt,
-            "mean_fill_ratio": round(float(np.mean(fill_ratios)), 4) if fill_ratios else 0.0,
-            "fill_rate": round(filled_cnt / submitted, 4) if submitted > 0 else 0.0,
-            "markout_observable": markout_observable,
-            "observable_markout_fills": len(markouts),
-            "markout_bps": mean_mk,
-            "mean_markout_bps": mean_mk,
-            "median_markout_bps": med_mk,
-            "events_replayed": events_total,
+            "invalid_horizon_book_orders": sum(
+                1
+                for o in order_receipts
+                if o["markout_horizon_ns"] is not None
+                and (o["horizon_best_bid"] is None or o["horizon_best_ask"] is None)
+            ),
+            "no_horizon_orders": sum(1 for o in order_receipts if o["markout_horizon_ns"] is None),
+            "failing_stages": sorted(
+                {o["failing_stage"] for o in order_receipts if o["failing_stage"] is not None}
+            ),
         }
+        exch_lbl = "PartialFillExchange" if partial_fill else "NoPartialFillExchange"
+        g1_elig, g1_reason = verify_gate1_fixed_horizon_eligibility(
+            audit
+            | {
+                "orders_evaluated": len(tasks),
+                "exchange_model": exch_lbl,
+                "passive_fills": filled_cnt,
+            }
+        )
+        return (
+            {
+                "side": side,
+                "queue_model": (
+                    "RiskAdverseQueueModel"
+                    if qm == "risk_adverse"
+                    else f"PowerProbQueueModel(n={prob_queue_power:g})"
+                ),
+                "exchange_model": exch_lbl,
+                "latency_model": (
+                    f"IntpOrderLatency({int(entry_lat_ns)}ns/{int(resp_lat_ns)}ns)"
+                    if use_intp_order_latency
+                    else f"ConstantLatency({int(entry_lat_ns)}ns/{int(resp_lat_ns)}ns)"
+                ),
+                "orders_evaluated": len(tasks),
+                "signal_conditioned_orders": signal_conditioned_cnt,
+                "passive_order_submitted": submitted > 0,
+                "passive_orders_submitted": submitted,
+                "passive_fills": filled_cnt,
+                "passive_filled": filled_cnt,
+                "partial_fills": partial_cnt,
+                "mean_fill_ratio": round(float(np.mean(fill_ratios)), 4) if fill_ratios else 0.0,
+                "fill_rate": round(filled_cnt / submitted, 4) if submitted > 0 else 0.0,
+                "markout_observable": markout_observable,
+                "observable_markout_fills": len(markouts),
+                "markout_bps": mean_mk,
+                "mean_markout_bps": mean_mk,
+                "median_markout_bps": med_mk,
+                "mean_markout_bps_display": round(mean_mk, 3) if mean_mk is not None else None,
+                "events_replayed": events_total,
+            }
+            | audit
+            | {"gate1_eligible": g1_elig, "gate1_ineligible_reason": g1_reason}
+        )
 
     primary = _run_model("risk_adverse")
     if include_prob_queue_sensitivity:
@@ -601,6 +960,8 @@ def evaluate_hftbacktest_multi_order_markout(
                 "fill_rate": rep_l["fill_rate"],
                 "mean_markout_bps": rep_l["mean_markout_bps"],
                 "median_markout_bps": rep_l["median_markout_bps"],
+                "gate1_eligible": rep_l["gate1_eligible"],
+                "gate1_ineligible_reason": rep_l["gate1_ineligible_reason"],
             }
         primary["latency_sensitivity"] = lat_sens
     return primary
@@ -1852,7 +2213,7 @@ def run_starred_frontier_landscape_benchmark(
     return manifest
 
 
-def _is_strict_int(val: Any) -> bool:
+def _is_strict_int(val: Any) -> TypeIs[int]:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
@@ -1992,6 +2353,32 @@ def _evaluate_l1_gate1(
     return bool(fills >= req_fills and all(mk >= -20.0 for mk in primary_markouts)), fills
 
 
+def _gate1_promotion_eligibility(
+    l1: Mapping[str, Any] | None,
+    *,
+    diagnostic_gate1: bool,
+    expected_side: Literal["BUY", "SELL"] | None,
+) -> tuple[bool, str | None]:
+    """Promotion-grade Gate 1: directional lineage, >= 16 fills & fixed-horizon eligibility.
+
+    The caller's `min_l1_fills` only drives the diagnostic Gate-1 flag; promotion always requires
+    an explicitly sided receipt matching the evaluated direction with `>= MIN_CPCV_SAMPLES` valid
+    fills and the shared `verify_gate1_fixed_horizon_eligibility` contract.
+    """
+    if not diagnostic_gate1:
+        return False, "gate1_diagnostic_failed"
+    if expected_side is None:
+        return False, "gate1_unscoped_side"
+    floor_ok, fills = _evaluate_l1_gate1(
+        l1, min_l1_fills=MIN_CPCV_SAMPLES, expected_side=expected_side, require_side=True
+    )
+    if not floor_ok or not isinstance(l1, Mapping):
+        if fills < MIN_CPCV_SAMPLES:
+            return False, "gate1_promotion_fill_floor"
+        return False, "gate1_directional_lineage"
+    return verify_gate1_fixed_horizon_eligibility(l1)
+
+
 def evaluate_six_gate_falsification(
     *,
     bars_df: pl.DataFrame,
@@ -2055,6 +2442,9 @@ def evaluate_six_gate_falsification(
         "BUY" if l1_side == "BUY" else ("SELL" if l1_side == "SELL" else None)
     )
     g1, l1_fills = _evaluate_l1_gate1(l1, min_l1_fills=min_l1_fills, expected_side=exp_side)
+    g1_prom, g1_prom_reason = _gate1_promotion_eligibility(
+        l1, diagnostic_gate1=bool(g1), expected_side=exp_side
+    )
     hlz_t = hlz_t_hurdle(n_trials_total)
     c1, c2 = f1["gate_checks"], f2["gate_checks"]
     g2 = (
@@ -2077,12 +2467,14 @@ def evaluate_six_gate_falsification(
         "5_hansen_spa_significant": bool(g5),
         "6_hac_t_stat_significant": bool(g6),
     }
-    promoted = all(gates.values())
+    promoted = bool(all(gates.values()) and g1_prom)
     rep: dict[str, Any] = {
         "n_trials_total": n_trials_total,
         "hlz_t_hurdle": round(hlz_t, 4),
         "gate1_passive_fills": l1_fills,
         "gate1_min_l1_fills": max(1, int(min_l1_fills)),
+        "gate1_promotion_eligible": bool(g1_prom),
+        "gate1_promotion_ineligible_reason": g1_prom_reason,
         "gate6_hac_t_1x": float(f1["hac_t_raw"]),
         "gate6_hac_t_2x": float(f2["hac_t_raw"]),
         "gate6_hurdle": hlz_t,
@@ -2126,6 +2518,7 @@ def evaluate_early_second_six_gate_falsification(
     l1_symbol: str = "MRNA",
     l1_side: Literal["BUY", "SELL", "BOTH"] = "BUY",
     min_l1_fills: int = MIN_CPCV_SAMPLES,
+    l1_markout_horizon_ns: int = 30_000_000_000,
     cost_delta_2x_bps: float = 4.0,
     precomputed_l1_markout: Mapping[str, Any] | None = None,
     precomputed_l1_markout_by_leg: Mapping[str, Mapping[str, Any] | None] | None = None,
@@ -2213,12 +2606,16 @@ def evaluate_early_second_six_gate_falsification(
         if l1_side not in ("BUY", "SELL", "BOTH"):
             raise ValueError(f"Unsupported l1_side {l1_side!r}; expected 'BUY', 'SELL', or 'BOTH'")
         l1_long = (
-            evaluate_hftbacktest_multi_order_markout(l1_slices, side="BUY")
+            evaluate_hftbacktest_multi_order_markout(
+                l1_slices, side="BUY", horizon_ns=l1_markout_horizon_ns
+            )
             if l1_side in ("BUY", "BOTH")
             else _missing_dir_l1("BUY", "missing_long_l1_evidence")
         )
         l1_short = (
-            evaluate_hftbacktest_multi_order_markout(l1_slices, side="SELL")
+            evaluate_hftbacktest_multi_order_markout(
+                l1_slices, side="SELL", horizon_ns=l1_markout_horizon_ns
+            )
             if l1_side in ("SELL", "BOTH")
             else _missing_dir_l1("SELL", "missing_short_l1_evidence")
         )
@@ -2231,6 +2628,7 @@ def evaluate_early_second_six_gate_falsification(
                 trades_df=l1_trades_df,
                 symbol=l1_symbol,
                 side="BUY",
+                horizon_ns=l1_markout_horizon_ns,
             )
             if l1_side in ("BUY", "BOTH")
             else _missing_dir_l1("BUY", "missing_long_l1_evidence")
@@ -2241,6 +2639,7 @@ def evaluate_early_second_six_gate_falsification(
                 trades_df=l1_trades_df,
                 symbol=l1_symbol,
                 side="SELL",
+                horizon_ns=l1_markout_horizon_ns,
             )
             if l1_side in ("SELL", "BOTH")
             else _missing_dir_l1("SELL", "missing_short_l1_evidence")
@@ -2261,8 +2660,12 @@ def evaluate_early_second_six_gate_falsification(
     g1_combined = bool(g1_long and g1_short)
     # Canonical v2 promotion requires >= MIN_CPCV_SAMPLES (16) validated passive fills per side,
     # even when the caller supplies a lower diagnostic `min_l1_fills` threshold.
-    g1_prom_long = bool(g1_long and fills_long >= MIN_CPCV_SAMPLES)
-    g1_prom_short = bool(g1_short and fills_short >= MIN_CPCV_SAMPLES)
+    g1_prom_long, g1_prom_reason_long = _gate1_promotion_eligibility(
+        l1_long, diagnostic_gate1=bool(g1_long), expected_side="BUY"
+    )
+    g1_prom_short, g1_prom_reason_short = _gate1_promotion_eligibility(
+        l1_short, diagnostic_gate1=bool(g1_short), expected_side="SELL"
+    )
     g1_prom_by_leg = {
         "LONG": g1_prom_long,
         "SHORT": g1_prom_short,
@@ -2361,6 +2764,11 @@ def evaluate_early_second_six_gate_falsification(
         "gate1_passive_fills": l1_fills,
         "gate1_passive_fills_by_leg": fills_by_leg,
         "gate1_min_l1_fills": max(1, int(min_l1_fills)),
+        "gate1_promotion_eligible_by_leg": g1_prom_by_leg,
+        "gate1_promotion_ineligible_reason_by_leg": {
+            "LONG": g1_prom_reason_long,
+            "SHORT": g1_prom_reason_short,
+        },
         "l1_markout": l1,
         "legs": legs_out,
         "promoted": promoted,
@@ -2426,6 +2834,9 @@ def evaluate_levered_conviction_falsification(
         "SELL" if str(resolved.effective_side).upper() == "SHORT" else "BUY"
     )
     g1, l1_fills = _evaluate_l1_gate1(l1, min_l1_fills=min_l1_fills, expected_side=resolved_side)
+    g1_prom, g1_prom_reason = _gate1_promotion_eligibility(
+        l1, diagnostic_gate1=bool(g1), expected_side=resolved_side
+    )
 
     rets_1x = np.asarray(
         apply_leverage_costs_to_trade_returns(
@@ -2462,10 +2873,12 @@ def evaluate_levered_conviction_falsification(
         "total_holding_drag_bps_2x": float(resolved.cost_model.total_holding_drag_bps) * 2.0,
         "gate1_l1_markout_passed": bool(g1),
         "gate1_passive_fills": l1_fills,
+        "gate1_promotion_eligible": bool(g1_prom),
+        "gate1_promotion_ineligible_reason": g1_prom_reason,
         "l1_markout": l1,
         "falsification_1x": f1,
         "falsification_2x": f2,
-        "promoted_1x_and_2x": bool(g1 and f1.get("promoted") and f2.get("promoted")),
+        "promoted_1x_and_2x": bool(g1 and g1_prom and f1.get("promoted") and f2.get("promoted")),
     }
 
 

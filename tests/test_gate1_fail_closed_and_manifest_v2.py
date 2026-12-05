@@ -32,6 +32,8 @@ _FIT_END_NS = (
 )
 _HOLDOUT_START_NS = int(datetime(2026, 10, 2, 0, 0, 0, tzinfo=UTC).timestamp()) * 1_000_000_000
 _WALL_NS = int(disc.DISCOVERY_WALL_UTC_NS)
+# Fixed prespecified markout horizon that every synthetic entry can observe on the 42 s tape.
+_FIXED_HORIZON_NS = 1_000_000_000
 
 
 def _et_ns(day: str, hhmmss: str) -> int:
@@ -93,6 +95,84 @@ def _build_prewall_bars_df(symbol: str = "NVDA", n_bars: int = 40) -> pl.DataFra
     return pl.DataFrame(rows)
 
 
+def _eligible_l1_receipt(
+    side: str,
+    *,
+    fills: int = 16,
+    markout_bps: float = 2.0,
+    horizon_ns: int = _FIXED_HORIZON_NS,
+    exchange_model: str = "NoPartialFillExchange",
+    events_per_order: int = 80,
+) -> dict[str, Any]:
+    """Synthetic aggregate receipt carrying complete fixed-horizon three-call replay evidence."""
+    orders: list[dict[str, Any]] = []
+    for i in range(fills):
+        sub_ts = _FIT_END_NS - 10_000_000_000_000 + i * 60_000_000_000
+        orders.append(
+            {
+                "symbol": "NVDA",
+                "passive_filled": True,
+                "markout_horizon_ns": horizon_ns,
+                "horizon_start_ts_ns": sub_ts,
+                "requested_horizon_end_ns": sub_ts + horizon_ns,
+                "replay_clock_end_ns": sub_ts + horizon_ns,
+                "initial_elapse_rc": 0,
+                "order_submit_rc": 0,
+                "final_elapse_rc": 0,
+                "horizon_best_bid": 116.0,
+                "horizon_best_ask": 116.02,
+                "exchange_model": exchange_model,
+                "failing_stage": None,
+                "end_of_data": False,
+                "engine_error": False,
+                "horizon_reached": True,
+                "gate1_eligible": True,
+                "gate1_ineligible_reason": None,
+            }
+        )
+    return {
+        "side": side,
+        "queue_model": "RiskAdverseQueueModel",
+        "exchange_model": exchange_model,
+        "latency_model": "IntpOrderLatency(100000ns/100000ns)",
+        "passive_order_submitted": True,
+        "passive_orders_submitted": fills,
+        "orders_evaluated": fills,
+        "passive_fills": fills,
+        "passive_filled": fills,
+        "fill_rate": 1.0,
+        "markout_observable": True,
+        "observable_markout_fills": fills,
+        "markout_bps": markout_bps,
+        "mean_markout_bps": markout_bps,
+        "median_markout_bps": markout_bps,
+        "events_replayed": events_per_order * fills,
+        "markout_horizon_ns": horizon_ns,
+        "order_receipts": orders,
+    }
+
+
+def _combined_receipt(buy: dict[str, Any], sell: dict[str, Any]) -> dict[str, Any]:
+    """COMBINED receipt whose counts derive from its BUY and SELL constituent receipts."""
+    fills = int(buy["passive_fills"]) + int(sell["passive_fills"])
+    return {
+        "side": "COMBINED",
+        "passive_order_submitted": True,
+        "passive_orders_submitted": int(buy["passive_orders_submitted"])
+        + int(sell["passive_orders_submitted"]),
+        "passive_fills": fills,
+        "passive_filled": fills,
+        "fill_rate": 1.0,
+        "markout_observable": True,
+        "markout_bps": 2.0,
+        "mean_markout_bps": 2.0,
+        "events_replayed": int(buy["events_replayed"]) + int(sell["events_replayed"]),
+        "constituents": {"LONG": buy, "SHORT": sell},
+        "constituent_gate_1_passed": {"LONG": True, "SHORT": True},
+        "gate_1_passed": True,
+    }
+
+
 def _strong_returns(seed: int, n: int = 64) -> np.ndarray:
     rng = np.random.default_rng(seed)
     return 0.012 + 0.0025 * rng.standard_normal(n)
@@ -109,6 +189,7 @@ def _build_leg_v2(
     n_trials_total: int = 12,
     cost_1x_per_side: str = "4.00",
     cost_2x_per_side: str = "8.00",
+    combined_gate1: bool | None = None,
 ) -> dict[str, Any]:
     f1 = res.falsify_trade_returns(
         returns_1x, n_trials_total=n_trials_total, trial_returns=trial_returns
@@ -119,9 +200,19 @@ def _build_leg_v2(
     expected_side_arg: Literal["BUY", "SELL", "COMBINED"] = (
         "BUY" if direction == "LONG" else ("SELL" if direction == "SHORT" else "COMBINED")
     )
-    g1_ok, g1_fills = res._evaluate_l1_gate1(
-        l1_rep, min_l1_fills=res.MIN_CPCV_SAMPLES, expected_side=expected_side_arg
-    )
+    if direction == "COMBINED":
+        # R5 P1-6: COMBINED stores no own receipt; its Gate 1 derives from LONG and SHORT.
+        g1_ok = bool(combined_gate1)
+        l1_rep = None
+    else:
+        g1_floor, _ = res._evaluate_l1_gate1(
+            l1_rep,
+            min_l1_fills=res.MIN_CPCV_SAMPLES,
+            expected_side=expected_side_arg,
+            require_side=True,
+        )
+        g1_elig = isinstance(l1_rep, dict) and res.verify_gate1_fixed_horizon_eligibility(l1_rep)[0]
+        g1_ok = bool(g1_floor and g1_elig)
     c1, c2 = f1["gate_checks"], f2["gate_checks"]
     g2 = bool(c1["2_return_positive"] and c2["2_return_positive"])
     g3 = bool(c1["3_cpcv_oos_positive"] and c2["3_cpcv_oos_positive"])
@@ -213,6 +304,7 @@ def _build_leg_v2(
             ),
             "coverage_ratio": 1.0,
             "events_replayed": int(l1_rep.get("events_replayed", 0)),
+            "replay_audit": prov.build_l1_replay_audit_v2(l1_rep),
         }
 
     return {
@@ -239,7 +331,6 @@ def _build_leg_v2(
         },
         "gate1_wrapper": {
             "passed": g1_ok,
-            "passive_fills": g1_fills,
             "min_l1_fills": res.MIN_CPCV_SAMPLES,
             "markout_floor_bps": -20.0,
             "fail_closed_reason": None if g1_ok else "invalid_or_absent_l1",
@@ -300,6 +391,8 @@ def _build_leg_v2(
             "coverage_target": 0.90,
             "empirical_coverage": 0.91 if not harmful_shift_detected else 0.72,
         },
+        "joint_spa_member_1x": True,
+        "joint_spa_member_2x": True,
         "promotion_eligible": bool(all_passed and not harmful_shift_detected),
     }
 
@@ -312,6 +405,7 @@ def _build_full_manifest_v2_payload(
     l1_buy: dict[str, Any] | None = None,
     l1_sell: dict[str, Any] | None = None,
     harmful_shift: bool = False,
+    n_trials: int = 12,
 ) -> dict[str, Any]:
     long_1x = _strong_returns(101, 64)
     short_1x = _strong_returns(202, 64)
@@ -327,12 +421,12 @@ def _build_full_manifest_v2_payload(
     if l1_buy is None:
         qb, tb = _build_prewall_l1_frames(side="BUY")
         l1_buy = res.evaluate_hftbacktest_multi_order_markout(
-            quotes_df=qb, trades_df=tb, symbol="NVDA", side="BUY"
+            quotes_df=qb, trades_df=tb, symbol="NVDA", side="BUY", horizon_ns=_FIXED_HORIZON_NS
         )
     if l1_sell is None:
         qs, ts = _build_prewall_l1_frames(side="SELL")
         l1_sell = res.evaluate_hftbacktest_multi_order_markout(
-            quotes_df=qs, trades_df=ts, symbol="NVDA", side="SELL"
+            quotes_df=qs, trades_df=ts, symbol="NVDA", side="SELL", horizon_ns=_FIXED_HORIZON_NS
         )
 
     leg_long = _build_leg_v2(
@@ -342,6 +436,7 @@ def _build_full_manifest_v2_payload(
         trial_returns=trials,
         l1_rep=l1_buy,
         harmful_shift_detected=harmful_shift,
+        n_trials_total=n_trials,
     )
     leg_short = _build_leg_v2(
         direction="SHORT",
@@ -350,47 +445,17 @@ def _build_full_manifest_v2_payload(
         trial_returns=trials,
         l1_rep=l1_sell,
         harmful_shift_detected=False,
+        n_trials_total=n_trials,
     )
-    fa = int(l1_buy.get("passive_fills", 0))
-    fb = int(l1_sell.get("passive_fills", 0))
-    sa = int(l1_buy.get("passive_orders_submitted", fa))
-    sb = int(l1_sell.get("passive_orders_submitted", fb))
-    tot_f = fa + fb
-    tot_s = sa + sb
-    mk_a = l1_buy.get("markout_bps")
-    mk_b = l1_sell.get("markout_bps")
-    comb_mk = (
-        round((float(mk_a) * fa + float(mk_b) * fb) / tot_f, 4)
-        if tot_f > 0 and isinstance(mk_a, (int, float)) and isinstance(mk_b, (int, float))
-        else None
-    )
-    l1_comb: dict[str, Any] = {
-        "side": "COMBINED",
-        "queue_model": str(l1_buy.get("queue_model", "RiskAdverseQueueModel")),
-        "exchange_model": str(l1_buy.get("exchange_model", "PartialFillExchange")),
-        "latency_model": str(l1_buy.get("latency_model", "IntpOrderLatency(100000ns/100000ns)")),
-        "passive_order_submitted": bool(
-            l1_buy.get("passive_order_submitted") is True
-            and l1_sell.get("passive_order_submitted") is True
-            and tot_s > 0
-        ),
-        "passive_orders_submitted": tot_s,
-        "passive_fills": tot_f,
-        "fill_rate": round(tot_f / tot_s, 4) if tot_s > 0 else 0.0,
-        "markout_observable": comb_mk is not None,
-        "markout_bps": comb_mk,
-        "mean_markout_bps": comb_mk,
-        "median_markout_bps": comb_mk,
-        "events_replayed": int(l1_buy.get("events_replayed", 0))
-        + int(l1_sell.get("events_replayed", 0)),
-    }
     leg_comb = _build_leg_v2(
         direction="COMBINED",
         returns_1x=comb_1x,
         returns_2x=comb_2x,
         trial_returns=trials_comb,
-        l1_rep=l1_comb,
+        l1_rep=None,
         harmful_shift_detected=False,
+        combined_gate1=bool(leg_long["gates"]["gate1"] and leg_short["gates"]["gate1"]),
+        n_trials_total=n_trials,
     )
     can_promote = bool(
         not synthetic
@@ -419,7 +484,7 @@ def _build_full_manifest_v2_payload(
             "holdout_window": "2026-10-02..2026-10-15",
             "purge_gap_trading_days": 2,
         },
-        "n_trials_cumulative": 12,
+        "n_trials_cumulative": n_trials,
         "window": window,
         "synthetic": synthetic,
         "promotion_eligible": can_promote,
@@ -453,19 +518,17 @@ def _build_full_manifest_v2_payload(
             "dsr_min": 0.95,
             "pbo_max": 0.50,
             "spa_alpha": 0.05,
-            "hlz_t_hurdle": float(res.hlz_t_hurdle(12)),
+            "hlz_t_hurdle": float(res.hlz_t_hurdle(n_trials)),
             "max_stop_loss_pct": "0.0200",
             "max_session_drawdown_pct": "-0.0150",
         },
         "joint_spa": {
             "1x": {
-                "spa_n_models": 3,
-                "cell_ids": ["primary:LONG", "primary:SHORT", "primary:COMBINED"],
                 "spa_panel_unit": "ET_TRADE_DATE",
                 "spa_n_dates": 64,
-                "spa_p_lower": 0.0033,
-                "spa_p_consistent": 0.0067,
                 "spa_p_upper": 0.0100,
+                "spa_p_upper_minus_consistent": 0.0033,
+                "spa_p_consistent_minus_lower": 0.0034,
                 "spa_variance_estimator": "arch_kernel_lrv_stationary_bootstrap",
                 "spa_bootstrap": "stationary",
                 "spa_block_size": 2,
@@ -475,13 +538,11 @@ def _build_full_manifest_v2_payload(
                 "spa_nested": False,
             },
             "2x": {
-                "spa_n_models": 3,
-                "cell_ids": ["primary:LONG", "primary:SHORT", "primary:COMBINED"],
                 "spa_panel_unit": "ET_TRADE_DATE",
                 "spa_n_dates": 64,
-                "spa_p_lower": 0.0067,
-                "spa_p_consistent": 0.0100,
                 "spa_p_upper": 0.0133,
+                "spa_p_upper_minus_consistent": 0.0033,
+                "spa_p_consistent_minus_lower": 0.0033,
                 "spa_variance_estimator": "arch_kernel_lrv_stationary_bootstrap",
                 "spa_bootstrap": "stationary",
                 "spa_block_size": 2,
@@ -620,10 +681,10 @@ def test_real_hftbacktest_l1_passes_gate1_both_legs_and_cpcv_48_floor() -> None:
     qs, ts = _build_prewall_l1_frames(side="SELL")
 
     l1_buy = res.evaluate_hftbacktest_multi_order_markout(
-        quotes_df=qb, trades_df=tb, symbol="NVDA", side="BUY"
+        quotes_df=qb, trades_df=tb, symbol="NVDA", side="BUY", horizon_ns=_FIXED_HORIZON_NS
     )
     l1_sell = res.evaluate_hftbacktest_multi_order_markout(
-        quotes_df=qs, trades_df=ts, symbol="NVDA", side="SELL"
+        quotes_df=qs, trades_df=ts, symbol="NVDA", side="SELL", horizon_ns=_FIXED_HORIZON_NS
     )
     g1_buy, fills_buy = res._evaluate_l1_gate1(l1_buy, min_l1_fills=16)
     g1_sell, fills_sell = res._evaluate_l1_gate1(l1_sell, min_l1_fills=16)
@@ -673,7 +734,7 @@ def test_h110_gate_key_alignment_parses_canonical_research_gate_checks() -> None
 
     qb, tb = _build_prewall_l1_frames(side="BUY")
     l1_buy = res.evaluate_hftbacktest_multi_order_markout(
-        quotes_df=qb, trades_df=tb, symbol="NVDA", side="BUY"
+        quotes_df=qb, trades_df=tb, symbol="NVDA", side="BUY", horizon_ns=_FIXED_HORIZON_NS
     )
     l1_pass = {**l1_buy, "gate_1_passed": True}
 
@@ -684,6 +745,7 @@ def test_h110_gate_key_alignment_parses_canonical_research_gate_checks() -> None
             l1_gate_info=l1_pass,
             n_trials_total=8,
             trial_returns=trials,
+            leg_direction="LONG",
         )
         assert rep["gates"] == {
             "gate_1_l1_queue_markout": True,
@@ -1058,6 +1120,7 @@ def test_r2_p1_2_directional_l1_isolation_and_h110_combined_constituent_gating(
         l1_symbol="NVDA",
         l1_side="BUY",
         min_l1_fills=16,
+        l1_markout_horizon_ns=_FIXED_HORIZON_NS,
     )
     assert rep_buy_only["legs"]["LONG"]["gates"]["1_hftbacktest_l1_markout"] is True
     assert rep_buy_only["legs"]["LONG"]["promoted"] is True
@@ -1079,6 +1142,7 @@ def test_r2_p1_2_directional_l1_isolation_and_h110_combined_constituent_gating(
         l1_symbol="NVDA",
         l1_side="SELL",
         min_l1_fills=16,
+        l1_markout_horizon_ns=_FIXED_HORIZON_NS,
     )
     assert rep_sell_only["legs"]["SHORT"]["gates"]["1_hftbacktest_l1_markout"] is True
     assert rep_sell_only["legs"]["SHORT"]["promoted"] is True
@@ -1126,7 +1190,10 @@ def test_r2_p1_2_directional_l1_isolation_and_h110_combined_constituent_gating(
         max_slices=20,
     )
     assert primary_l1["LONG"]["passive_fills"] >= 16
-    assert primary_l1["LONG"]["gate_1_passed"] is True
+    # R5 MASTER ruling (B): H110 slices carry no prespecified entry time/horizon, so they are
+    # end-of-tape diagnostics only and can never certify Gate 1.
+    assert primary_l1["LONG"]["gate_1_passed"] is False
+    assert primary_l1["LONG"]["gate1_ineligible_reason"] == "no_markout_horizon_requested"
     assert primary_l1["SHORT"]["passive_fills"] == 0
     assert primary_l1["SHORT"]["gate_1_passed"] is False
     assert primary_l1["COMBINED"]["gate_1_passed"] is False
@@ -1489,17 +1556,7 @@ def test_r3_p1_2_h110_combined_requires_complete_constituents_and_direction() ->
     rng = np.random.default_rng(182)
     trials = [0.004 + 0.0025 * rng.standard_normal(64) for _ in range(8)]
     trials[0] = long_ret.copy()
-    base_buy = {
-        "side": "BUY",
-        "passive_order_submitted": True,
-        "passive_fills": 16,
-        "passive_orders_submitted": 16,
-        "events_replayed": 65,
-        "fill_rate": 1.0,
-        "markout_observable": True,
-        "markout_bps": 2.0,
-        "gate_1_passed": True,
-    }
+    base_buy = _eligible_l1_receipt("BUY") | {"gate_1_passed": True}
 
     # Incomplete or arbitrary constituent maps MUST fail even when leg_direction is omitted.
     for bad_constituents in (
@@ -1553,10 +1610,8 @@ def test_r3_p1_2_h110_combined_requires_complete_constituents_and_direction() ->
     )
     assert out_long_ok["gates"]["gate_1_l1_queue_markout"] is True
 
-    # Complete COMBINED with both LONG and SHORT True passes Gate 1.
-    comb_ok = {k: v for k, v in base_buy.items() if k != "side"} | {
-        "constituent_gate_1_passed": {"LONG": True, "SHORT": True}
-    }
+    # R5 P1-2: COMBINED passes only with distinct, independently valid BUY + SELL receipts.
+    comb_ok = _combined_receipt(_eligible_l1_receipt("BUY"), _eligible_l1_receipt("SELL"))
     out_comb_ok = h110_eval_leg_six_gates(
         returns_1x=long_ret,
         returns_2x=long_ret - 0.0004,
@@ -2125,3 +2180,857 @@ def test_r4_all_manifest_p1_findings_and_seven_between_boundary_cases() -> None:
         m_8 = copy.deepcopy(valid_fit)
         m_8["legs"]["primary"]["SHORT"][f"falsification_{cost_k}"]["hac_t"] = below_half_millionth
         _assert_all_four_manifest_interfaces_reject(m_8, validator)
+
+
+# ---------------------------------------------------------------------------------------------
+# R5: Codex R4 P1-1..P1-10, P2-1, P2-2, NB-1 and the MASTER three-call / fixed-horizon rulings.
+# ---------------------------------------------------------------------------------------------
+
+
+def _r5_tape(n_quotes: int, *, bid: float = 116.0, ask: float = 116.02) -> pl.DataFrame:
+    base = _et_ns("2026-08-19", "09:30:00")
+    return pl.DataFrame(
+        [
+            {"t_ns": base + i * 100_000_000, "bp": bid, "bs": 500.0, "ap": ask, "as": 500.0}
+            for i in range(n_quotes)
+        ]
+    )
+
+
+def _r5_trades(n_quotes: int, *, px: float = 116.0) -> pl.DataFrame:
+    base = _et_ns("2026-08-19", "09:30:00")
+    return pl.DataFrame(
+        [
+            {"t_ns": base + (2 * i + 1) * 100_000_000, "p": px, "s": 1000.0}
+            for i in range(n_quotes // 2)
+        ]
+    )
+
+
+def _r5_error14_frames(*, entry_ns: int, gap1_ns: int, gap2_ns: int) -> tuple[Any, Any]:
+    """1-lot BUY at bid behind 5 lots; a 6-lot sell trade fills it exactly, then a 1-lot trade."""
+    base = _et_ns("2026-08-19", "09:30:00")
+    quotes = pl.DataFrame(
+        [
+            {"t_ns": base + i * 100_000_000, "bp": 100.0, "bs": 5.0, "ap": 100.02, "as": 5.0}
+            for i in range(60)
+        ]
+    )
+    trades = pl.DataFrame(
+        [
+            {"t_ns": entry_ns + gap1_ns, "p": 100.0, "s": 6.0},
+            {"t_ns": entry_ns + gap2_ns, "p": 100.0, "s": 1.0},
+        ]
+    )
+    return quotes, trades
+
+
+def _r5_validator() -> Any:
+    return jsonschema.Draft202012Validator(prov.load_unified_sota_backtest_manifest_v2_schema())
+
+
+def _r5_promoted_doc(**kwargs: Any) -> dict[str, Any]:
+    doc = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(window="FIT", synthetic=False, **kwargs)
+    )
+    assert doc["promotion_eligible"] is True
+    return doc
+
+
+def _r5_assert_all_four_accept(doc: dict[str, Any], validator: Any) -> None:
+    sealed = copy.deepcopy(doc)
+    sealed["manifest_sha256"] = prov.compute_unified_manifest_v2_sha256(sealed)
+    prov.build_unified_sota_backtest_manifest_v2(sealed)
+    prov.UnifiedSotaBacktestManifestV2.model_validate(sealed)
+    validator.validate(sealed)
+    prov.validate_unified_sota_backtest_manifest_v2(sealed, verify_manifest_sha256=True)
+
+
+def _r5_reseal(doc: dict[str, Any]) -> dict[str, Any]:
+    doc["manifest_sha256"] = prov.compute_unified_manifest_v2_sha256(doc)
+    return doc
+
+
+def test_r5_p1_4_real_rust_three_call_audit_controls() -> None:
+    """R5 P1-4 (i)-(vii): real Rust three-call return codes, stages, horizon & book controls."""
+    base = _et_ns("2026-08-19", "09:30:00")
+
+    # (i) 16 entries requesting 30 s on a 3.95 s tape: end-of-data at the final elapse, never an
+    # observable markout, recorded separately from engine errors and no-horizon diagnostics.
+    q, t = _r5_tape(40), _r5_trades(40)
+    entries = [base + 150_000_000 + k * 200_000_000 for k in range(16)]
+    rep = res.evaluate_hftbacktest_multi_order_markout(
+        quotes_df=q,
+        trades_df=t,
+        symbol="NVDA",
+        side="BUY",
+        entry_timestamps_ns=entries,
+        horizon_ns=30_000_000_000,
+        include_prob_queue_sensitivity=False,
+        include_latency_sensitivity=False,
+    )
+    assert rep["orders_evaluated"] == 16
+    assert rep["passive_fills"] >= 1
+    assert rep["end_of_data_orders"] == 16
+    assert rep["engine_error_orders"] == 0
+    assert rep["no_horizon_orders"] == 0
+    assert rep["shortened_horizon_orders"] == 16
+    assert rep["failing_stages"] == ["final_elapse"]
+    assert rep["markout_observable"] is False
+    assert rep["gate1_eligible"] is False
+    assert rep["gate1_ineligible_reason"] == "end_of_data:final_elapse"
+    for order in rep["order_receipts"]:
+        assert (order["initial_elapse_rc"], order["order_submit_rc"]) == (0, 0)
+        assert order["final_elapse_rc"] == 1
+        assert order["replay_clock_end_ns"] < order["requested_horizon_end_ns"]
+    assert res._evaluate_l1_gate1(rep, min_l1_fills=1, expected_side="BUY")[0] is False
+    assert res.verify_gate1_fixed_horizon_eligibility(rep) == (False, "end_of_data:final_elapse")
+
+    # (ii) Explicit PartialFillExchange exact-fill reproducer: final elapse returns 14.
+    entry = base + 1_000_000_000
+    q14, t14 = _r5_error14_frames(entry_ns=entry, gap1_ns=1_000_000_000, gap2_ns=2_000_000_000)
+    r14 = res.evaluate_hftbacktest_queue_markout(
+        q14,
+        t14,
+        symbol="X",
+        side="BUY",
+        qty=1.0,
+        entry_ts_ns=entry,
+        horizon_ns=4_000_000_000,
+        partial_fill=True,
+    )
+    assert r14["exchange_model"] == "PartialFillExchange"
+    assert (r14["initial_elapse_rc"], r14["order_submit_rc"], r14["final_elapse_rc"]) == (0, 0, 14)
+    assert r14["failing_stage"] == "final_elapse"
+    assert r14["engine_error"] is True
+    assert r14["end_of_data"] is False
+    assert r14["markout_observable"] is False
+    assert r14["gate1_eligible"] is False
+    assert r14["gate1_ineligible_reason"] == "engine_error:final_elapse"
+    r14_npf = res.evaluate_hftbacktest_queue_markout(
+        q14,
+        t14,
+        symbol="X",
+        side="BUY",
+        qty=1.0,
+        entry_ts_ns=entry,
+        horizon_ns=4_000_000_000,
+        partial_fill=False,
+    )
+    assert r14_npf["exchange_model"] == "NoPartialFillExchange"
+    assert (r14_npf["initial_elapse_rc"], r14_npf["order_submit_rc"]) == (0, 0)
+    assert r14_npf["final_elapse_rc"] == 0
+    assert r14_npf["gate1_eligible"] is True
+
+    # (iii) Explicit PartialFillExchange: the same trades land while the submission waits for its
+    # response, so the submission itself returns 14.
+    q_sub, t_sub = _r5_error14_frames(entry_ns=entry, gap1_ns=10_000_000, gap2_ns=20_000_000)
+    sub_kw: dict[str, Any] = {
+        "symbol": "X",
+        "side": "BUY",
+        "qty": 1.0,
+        "entry_ts_ns": entry,
+        "horizon_ns": 2_000_000_000,
+        "use_intp_order_latency": False,
+        "order_entry_latency_ns": 1_000,
+        "order_resp_latency_ns": 500_000_000,
+    }
+    r_sub = res.evaluate_hftbacktest_queue_markout(q_sub, t_sub, partial_fill=True, **sub_kw)
+    assert r_sub["order_submit_rc"] == 14
+    assert r_sub["failing_stage"] == "order_submission"
+    assert r_sub["engine_error"] is True
+    assert r_sub["passive_order_submitted"] is False
+    assert r_sub["gate1_eligible"] is False
+    assert r_sub["gate1_ineligible_reason"] == "engine_error:order_submission"
+    r_sub_npf = res.evaluate_hftbacktest_queue_markout(q_sub, t_sub, partial_fill=False, **sub_kw)
+    assert r_sub_npf["order_submit_rc"] == 0
+    assert r_sub_npf["gate1_eligible"] is True
+
+    # (v) No-horizon runs: final rc 1 is normal tape exhaustion; fills and provenance are returned
+    # as end-of-tape diagnostics but never Gate-1 eligible.
+    r_nh = res.evaluate_hftbacktest_queue_markout(q, t, symbol="X", side="BUY")
+    assert r_nh["passive_filled"] is True
+    assert r_nh["markout_horizon_ns"] is None
+    assert (r_nh["initial_elapse_rc"], r_nh["order_submit_rc"], r_nh["final_elapse_rc"]) == (
+        0,
+        0,
+        1,
+    )
+    assert r_nh["end_of_data"] is True
+    assert r_nh["engine_error"] is False
+    assert r_nh["gate1_eligible"] is False
+    assert r_nh["gate1_ineligible_reason"] == "no_markout_horizon_requested"
+    all_zero_nh = {k: r_nh[k] for k in res.GATE1_ORDER_EVIDENCE_KEYS} | {"final_elapse_rc": 0}
+    assert res.verify_gate1_fixed_horizon_eligibility(all_zero_nh) == (
+        False,
+        "no_markout_horizon_requested",
+    )
+
+    # Eligible real control at a horizon the tape can observe.
+    r_ok = res.evaluate_hftbacktest_queue_markout(
+        q, t, symbol="X", side="BUY", entry_ts_ns=base + 100_000_000, horizon_ns=1_000_000_000
+    )
+    assert r_ok["gate1_eligible"] is True
+    assert r_ok["replay_clock_end_ns"] >= r_ok["requested_horizon_end_ns"]
+    ok_ev = {k: r_ok[k] for k in res.GATE1_ORDER_EVIDENCE_KEYS}
+    assert res.verify_gate1_fixed_horizon_eligibility(ok_ev) == (True, None)
+
+    # (iv) Shortened horizon even though every call returned 0.
+    short_ev = ok_ev | {"replay_clock_end_ns": ok_ev["requested_horizon_end_ns"] - 1}
+    assert res.verify_gate1_fixed_horizon_eligibility(short_ev) == (False, "shortened_horizon")
+    moved_ev = ok_ev | {"requested_horizon_end_ns": ok_ev["horizon_start_ts_ns"] + 1}
+    assert res.verify_gate1_fixed_horizon_eligibility(moved_ev) == (
+        False,
+        "requested_endpoint_mismatch",
+    )
+
+    # (vi) Missing return code at any stage.
+    for key, stage in (
+        ("initial_elapse_rc", "initial_elapse"),
+        ("order_submit_rc", "order_submission"),
+        ("final_elapse_rc", "final_elapse"),
+    ):
+        missing = {k: v for k, v in ok_ev.items() if k != key}
+        assert res.verify_gate1_fixed_horizon_eligibility(missing) == (
+            False,
+            f"missing_return_code:{stage}",
+        )
+        assert res.verify_gate1_fixed_horizon_eligibility(ok_ev | {key: None}) == (
+            False,
+            f"missing_return_code:{stage}",
+        )
+    assert res.verify_gate1_fixed_horizon_eligibility(ok_ev | {"initial_elapse_rc": 1}) == (
+        False,
+        "end_of_data:initial_elapse",
+    )
+    assert res.verify_gate1_fixed_horizon_eligibility(ok_ev | {"order_submit_rc": 1}) == (
+        False,
+        "engine_error:order_submission",
+    )
+
+    # (vii) Empty or one-sided/crossed book at the horizon with all calls 0 and clock at endpoint.
+    for bid, ask in ((None, 116.02), (116.0, None), (0.0, 116.02), (116.05, 116.0)):
+        bad_book = ok_ev | {"horizon_best_bid": bid, "horizon_best_ask": ask}
+        assert res.verify_gate1_fixed_horizon_eligibility(bad_book) == (
+            False,
+            "invalid_horizon_book",
+        )
+    assert res.verify_gate1_fixed_horizon_eligibility(ok_ev | {"exchange_model": "none"}) == (
+        False,
+        "unknown_exchange_model",
+    )
+
+
+def test_r5_p1_4_viii_manifest_replay_audit_failures_reject_on_all_four_interfaces() -> None:
+    """R5 P1-4 (viii): every replay-audit failure mode on a promoted receipt returns RRRR."""
+    validator = jsonschema.Draft202012Validator(
+        prov.load_unified_sota_backtest_manifest_v2_schema()
+    )
+    doc = _r5_promoted_doc()
+    _r5_assert_all_four_accept(doc, validator)
+    audit_path = ("legs", "primary", "SHORT", "l1", "replay_audit")
+    for patch in (
+        {"markout_horizon_ns": None, "no_horizon_orders": 20},
+        {"engine_error_orders": 1, "failing_stages": ["final_elapse"]},
+        {"engine_error_orders": 1, "failing_stages": ["order_submission"]},
+        {"end_of_data_orders": 1, "failing_stages": ["final_elapse"]},
+        {"missing_return_code_orders": 1},
+        {"shortened_horizon_orders": 1},
+        {"invalid_horizon_book_orders": 1},
+        {"no_horizon_orders": 1},
+        {"failing_stages": ["initial_elapse"]},
+    ):
+        mut = copy.deepcopy(doc)
+        node: Any = mut
+        for key in audit_path:
+            node = node[key]
+        node.update(patch)
+        _assert_all_four_manifest_interfaces_reject(_r5_reseal(mut), validator)
+    mut = copy.deepcopy(doc)
+    mut["legs"]["primary"]["LONG"]["l1"]["exchange_model"] = "SomeOtherExchange"
+    _assert_all_four_manifest_interfaces_reject(_r5_reseal(mut), validator)
+
+
+def test_r5_p1_1_int96_year_2600_blocked_before_catalog_open(tmp_path: Path) -> None:
+    """R5 P1-1: INT96 year-2600 ts_event/ts_init can never alias to 2015 and open the catalog."""
+    from unittest.mock import patch
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from scripts import run_h110_prewall_study as h110_mod
+    from scripts.run_sim_backtest_tearsheet_suite import populate_nautilus_parquet_catalog
+
+    cat = tmp_path / "cat_int96"
+    populate_nautilus_parquet_catalog(_build_prewall_bars_df("NVDA", 10), cat, clear_existing=True)
+    parq = next((cat / "data" / "bars").glob("*/*.parquet"))
+    base_table = pq.read_table(parq)
+    n_rows = base_table.num_rows
+    dt_ok = datetime(2026, 8, 19, 13, 30, 0, tzinfo=UTC)
+    dt_2600 = datetime(2600, 1, 1, 0, 0, 0, tzinfo=UTC)
+
+    def _write(ev_last: datetime, init_last: datetime) -> None:
+        table = base_table.set_column(
+            base_table.schema.get_field_index("ts_event"),
+            "ts_event",
+            pa.array([dt_ok] * (n_rows - 1) + [ev_last], type=pa.timestamp("us", tz="UTC")),
+        ).set_column(
+            base_table.schema.get_field_index("ts_init"),
+            "ts_init",
+            pa.array([dt_ok] * (n_rows - 1) + [init_last], type=pa.timestamp("us", tz="UTC")),
+        )
+        pq.write_table(table, parq, use_deprecated_int96_timestamps=True)
+        meta = pq.ParquetFile(parq).metadata.schema
+        phys = {meta.column(i).name: meta.column(i).physical_type for i in range(len(meta))}
+        assert phys["ts_event"] == "INT96"
+        assert phys["ts_init"] == "INT96"
+
+    for ev_last, init_last in ((dt_ok, dt_2600), (dt_2600, dt_ok)):
+        _write(ev_last, init_last)
+        # Arrow's default INT96 decoder wraps the year-2600 value into 2015.
+        wrapped = pq.read_table(parq).column("ts_init" if init_last == dt_2600 else "ts_event")
+        assert wrapped[-1].as_py().year == 2015
+        counts = {"catalog": 0, "signals": 0}
+
+        def _open_cat(*_a: Any, _c: dict[str, int] = counts, **_kw: Any) -> Any:
+            _c["catalog"] += 1
+            raise AssertionError("ParquetDataCatalog MUST NOT open on INT96 year-2600")
+
+        def _sig(*_a: Any, _c: dict[str, int] = counts, **_kw: Any) -> Any:
+            _c["signals"] += 1
+            raise AssertionError("Signals MUST NOT run on INT96 year-2600")
+
+        with (
+            patch.object(h110_mod, "ParquetDataCatalog", side_effect=_open_cat),
+            patch.object(h110_mod, "build_causal_multi_session_signals", side_effect=_sig),
+            pytest.raises(disc.PreWallViolationError),
+        ):
+            h110_mod._run_catalog_payoff_asymmetry_ab(cat, tearsheet_path=None, dry_run=False)
+        assert counts == {"catalog": 0, "signals": 0}
+
+    # Pre-wall INT96 control passes the precheck and reaches the catalog sentinel.
+    _write(dt_ok, dt_ok)
+    control = {"catalog": 0}
+
+    def _sentinel(*_a: Any, _c: dict[str, int] = control, **_kw: Any) -> Any:
+        _c["catalog"] += 1
+        raise RuntimeError("catalog sentinel reached")
+
+    with (
+        patch.object(h110_mod, "ParquetDataCatalog", side_effect=_sentinel),
+        pytest.raises(RuntimeError, match="catalog sentinel reached"),
+    ):
+        h110_mod._run_catalog_payoff_asymmetry_ab(cat, tearsheet_path=None, dry_run=False)
+    assert control == {"catalog": 1}
+
+
+def test_r5_p1_2_h110_combined_requires_distinct_valid_buy_and_sell_receipts() -> None:
+    """R5 P1-2: side-less or single-side 16-fill receipts never pass as COMBINED in H110."""
+    long_ret = _strong_returns(511, 64)
+    rng = np.random.default_rng(512)
+    trials = [0.004 + 0.0025 * rng.standard_normal(64) for _ in range(8)]
+    trials[0] = long_ret.copy()
+    buy, sell = _eligible_l1_receipt("BUY"), _eligible_l1_receipt("SELL")
+
+    def _g1(info: dict[str, Any], direction: Any = "COMBINED") -> bool:
+        out = h110_eval_leg_six_gates(
+            returns_1x=long_ret,
+            returns_2x=long_ret - 0.0004,
+            l1_gate_info=info,
+            n_trials_total=8,
+            trial_returns=trials,
+            leg_direction=direction,
+        )
+        return bool(out["gates"]["gate_1_l1_queue_markout"])
+
+    flags = {"constituent_gate_1_passed": {"LONG": True, "SHORT": True}, "gate_1_passed": True}
+    sideless = {k: v for k, v in buy.items() if k != "side"} | flags
+    assert _g1(sideless) is False
+    assert _g1(sideless, None) is False
+    assert _g1(buy | {"side": "COMBINED"} | flags) is False
+    assert _g1(buy | flags) is False
+
+    good = _combined_receipt(buy, sell)
+    assert _g1(good) is True
+    assert _g1(good, None) is True
+    bad_cases = [
+        _combined_receipt(buy, buy),
+        _combined_receipt(sell, sell),
+        _combined_receipt(buy, _eligible_l1_receipt("SELL", fills=8)),
+        _combined_receipt(buy, {k: v for k, v in sell.items() if k != "side"}),
+        _combined_receipt(buy, sell | {"order_receipts": sell["order_receipts"][:-1]}),
+        good | {"passive_fills": 33, "passive_filled": 33},
+        good | {"events_replayed": good["events_replayed"] + 1},
+        good | {"passive_orders_submitted": 31},
+        good | {"constituent_gate_1_passed": {"LONG": True, "SHORT": False}},
+        good | {"side": "BUY"},
+        {k: v for k, v in good.items() if k != "constituents"},
+    ]
+    for bad in bad_cases:
+        assert _g1(bad) is False
+    # A valid COMBINED receipt can never certify a directional leg.
+    assert _g1(good, "LONG") is False
+
+
+def test_r5_p1_3_public_falsifiers_enforce_promotion_floor_direction_and_horizon() -> None:
+    """R5 P1-3: diagnostic min_l1_fills never promotes below 16, side-less or no-horizon L1."""
+    long_r = _strong_returns(531, 64)
+    bt = SimpleNamespace(trade_returns=long_r.tolist(), total_return_pct=8.5)
+    prewall_ns = conv.PREWALL_CUTOFF_UTC_NS - 3_600_000_000_000
+    resolution = conv.resolve_two_stage_auto_leverage(
+        conv.ConvictionSignalInput.model_validate(
+            {
+                "symbol": "NVDA",
+                "exchange": "NASDAQ",
+                "as_of_ns": prewall_ns,
+                "sec_accepted_ns": prewall_ns - 600_000_000_000,
+                "prewall_cutoff_date": "2026-10-15",
+                "enforce_prewall": True,
+                "research_conviction_score": Decimal("88.00"),
+                "thesis_horizon": "LONG_TERM_COMPOUNDER",
+                "side": "LONG",
+                "realized_vol_annual": Decimal("0.35"),
+                "target_vol_annual": Decimal("0.30"),
+                "macro_regime": 1,
+                "crash_detected": False,
+                "etb_available": True,
+                "session": "RTH",
+                "natr_pct": Decimal("0.015"),
+                "entry_price": Decimal("125.00"),
+                "equity_usd": Decimal("100000"),
+                "hold_days_estimate": 5,
+            }
+        )
+    )
+
+    def _run(l1: dict[str, Any], min_fills: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        six = res.evaluate_six_gate_falsification(
+            bars_df=pl.DataFrame(),
+            signals_by_ts=None,
+            n_trials_total=10,
+            pbo=0.10,
+            min_l1_fills=min_fills,
+            precomputed_bt_1x=bt,
+            precomputed_bt_2x=bt,
+            precomputed_l1_markout=l1,
+        )
+        lev = res.evaluate_levered_conviction_falsification(
+            unlevered_trade_returns=long_r.tolist(),
+            resolution=resolution,
+            n_trials_total=10,
+            pbo=0.10,
+            min_l1_fills=min_fills,
+            precomputed_l1_markout=l1,
+        )
+        return six, lev
+
+    six_ok, lev_ok = _run(_eligible_l1_receipt("BUY"), 16)
+    assert six_ok["verdict"] == "PROMOTE"
+    assert lev_ok["promoted_1x_and_2x"] is True
+
+    one_fill = _eligible_l1_receipt("BUY", fills=1)
+    six_1, lev_1 = _run(one_fill, 1)
+    assert six_1["gates"]["1_hftbacktest_l1_markout"] is True  # diagnostic threshold preserved
+    assert six_1["gate1_promotion_ineligible_reason"] == "gate1_promotion_fill_floor"
+    assert six_1["verdict"] == "DISCARD"
+    assert six_1["promoted"] is False
+    assert lev_1["gate1_l1_markout_passed"] is True
+    assert lev_1["promoted_1x_and_2x"] is False
+
+    sideless = {k: v for k, v in _eligible_l1_receipt("BUY").items() if k != "side"}
+    six_s, lev_s = _run(sideless, 1)
+    assert six_s["verdict"] == "DISCARD"
+    assert six_s["gate1_promotion_ineligible_reason"] == "gate1_directional_lineage"
+    assert lev_s["promoted_1x_and_2x"] is False
+
+    no_horizon = _eligible_l1_receipt("BUY")
+    no_horizon["markout_horizon_ns"] = None
+    for order in no_horizon["order_receipts"]:
+        order["markout_horizon_ns"] = None
+    six_nh, lev_nh = _run(no_horizon, 16)
+    assert six_nh["verdict"] == "DISCARD"
+    assert six_nh["gate1_promotion_ineligible_reason"] == "no_markout_horizon_requested"
+    assert lev_nh["promoted_1x_and_2x"] is False
+
+    # Fallback no-horizon replay inside the falsifier is an end-of-tape diagnostic only.
+    q, t = _r5_tape(420), _r5_trades(420)
+    six_fb = res.evaluate_six_gate_falsification(
+        bars_df=pl.DataFrame({"symbol": ["NVDA"]}),
+        signals_by_ts=None,
+        n_trials_total=10,
+        pbo=0.10,
+        min_l1_fills=1,
+        precomputed_bt_1x=bt,
+        precomputed_bt_2x=bt,
+        l1_quotes_df=q,
+        l1_trades_df=t,
+    )
+    assert six_fb["l1_markout"]["gate1_ineligible_reason"] == "no_markout_horizon_requested"
+    assert six_fb["promoted"] is False
+
+    # Early-second public API: the same rules per leg.
+    rep_es = res.evaluate_early_second_six_gate_falsification(
+        long_returns_1x=long_r,
+        short_returns_1x=_strong_returns(532, 64),
+        n_trials_total=10,
+        pbo=0.10,
+        min_l1_fills=1,
+        precomputed_l1_markout_by_leg={"LONG": one_fill, "SHORT": _eligible_l1_receipt("SELL")},
+    )
+    assert rep_es["gate1_promotion_eligible_by_leg"]["LONG"] is False
+    assert rep_es["promoted"] is False
+
+
+def test_r5_p1_5_raw_markout_below_floor_fails_gate1_without_rounding() -> None:
+    """R5 P1-5: a raw -20.0020002 bps markout fails Gate 1 even though it displays as -20.0."""
+    base = _et_ns("2026-08-19", "09:30:00")
+    quotes = pl.DataFrame(
+        [
+            {
+                "t_ns": base + i * 100_000_000,
+                "bp": 99.99 if i < 20 else 99.78,
+                "bs": 5.0,
+                "ap": 100.01 if i < 20 else 99.80,
+                "as": 5.0,
+            }
+            for i in range(60)
+        ]
+    )
+    trades = pl.DataFrame([{"t_ns": base + 1_500_000_000, "p": 99.99, "s": 50.0}])
+    r = res.evaluate_hftbacktest_queue_markout(
+        quotes,
+        trades,
+        symbol="X",
+        side="BUY",
+        entry_ts_ns=base + 1_000_000_000,
+        horizon_ns=3_000_000_000,
+        partial_fill=False,
+    )
+    assert r["passive_filled"] is True
+    assert r["gate1_eligible"] is True
+    expected = ((99.79 - 99.99) / 99.99) * 1e4
+    assert r["markout_bps"] == pytest.approx(expected, abs=1e-9)
+    assert r["markout_bps"] < -20.0
+    assert r["markout_bps_display"] == -20.0
+
+    raw = _eligible_l1_receipt("BUY", markout_bps=float(r["markout_bps"]))
+    assert res._evaluate_l1_gate1(raw, min_l1_fills=16, expected_side="BUY")[0] is False
+    validator = jsonschema.Draft202012Validator(
+        prov.load_unified_sota_backtest_manifest_v2_schema()
+    )
+    doc = _r5_promoted_doc()
+    for key in ("markout_bps", "mean_markout_bps"):
+        mut = copy.deepcopy(doc)
+        mut["legs"]["primary"]["LONG"]["l1"][key] = -20.0020002
+        _assert_all_four_manifest_interfaces_reject(_r5_reseal(mut), validator)
+
+
+def test_r5_manifest_p1_6_to_p1_9_nb1_and_p2_1_four_interface_matrix() -> None:
+    """R5 P1-6..P1-9, NB-1, P2-1: Draft 2020-12 agrees with Pydantic and the public verifier."""
+    validator = jsonschema.Draft202012Validator(
+        prov.load_unified_sota_backtest_manifest_v2_schema()
+    )
+    doc = _r5_promoted_doc()
+    _r5_assert_all_four_accept(doc, validator)
+    legs = ("legs", "primary")
+
+    def _mut(fn: Any) -> dict[str, Any]:
+        m = copy.deepcopy(doc)
+        fn(m["legs"]["primary"], m)
+        return _r5_reseal(m)
+
+    cases: list[tuple[str, Any]] = [
+        # P1-6: counts are stored once (no COMBINED receipt, no wrapper fill duplicate).
+        (
+            "combined_receipt_present",
+            lambda lg, _m: lg["COMBINED"].__setitem__("l1", copy.deepcopy(lg["LONG"]["l1"])),
+        ),
+        (
+            "wrapper_fill_duplicate",
+            lambda lg, _m: lg["SHORT"]["gate1_wrapper"].__setitem__("passive_fills", 17),
+        ),
+        (
+            "combined_gate1_without_both",
+            lambda lg, _m: (
+                lg["SHORT"]["gates"].update({"gate1": False, "all_passed": False}),
+                lg["SHORT"]["gate1_wrapper"].update({"passed": False, "fail_closed_reason": "x"}),
+                lg["SHORT"].__setitem__("promotion_eligible", False),
+            ),
+        ),
+        # P1-7: passing wrapper with a failure reason, zero coverage, placeholder provenance.
+        (
+            "passing_wrapper_reason",
+            lambda lg, _m: lg["SHORT"]["gate1_wrapper"].__setitem__(
+                "fail_closed_reason", "missing_l1_evidence"
+            ),
+        ),
+        ("zero_coverage", lambda lg, _m: lg["SHORT"]["l1"].__setitem__("coverage_ratio", 0.0)),
+        *[
+            (f"none_{fld}", lambda lg, _m, f=fld: lg["SHORT"]["l1"].__setitem__(f, "none"))
+            for fld in (
+                "engine",
+                "engine_version",
+                "queue_model",
+                "exchange_model",
+                "latency_model",
+            )
+        ],
+        # P1-8: one split cannot complete 21 OOS paths (also with gate3 False).
+        ("cpcv_1_split_21_paths", lambda lg, _m: lg["SHORT"]["cpcv"].update(observed_splits=1)),
+        (
+            "cpcv_1_split_21_paths_gate3_false",
+            lambda lg, _m: (
+                lg["SHORT"]["cpcv"].update(observed_splits=1),
+                lg["SHORT"]["gates"].update({"gate3": False, "all_passed": False}),
+                lg["SHORT"].__setitem__("promotion_eligible", False),
+            ),
+        ),
+        # P1-9: membership stored once; promoted cells must be members at both costs; ordering.
+        (
+            "promoted_not_member_2x",
+            lambda lg, _m: lg["SHORT"].__setitem__("joint_spa_member_2x", False),
+        ),
+        (
+            "legacy_cell_ids",
+            lambda _lg, m: m["joint_spa"]["2x"].__setitem__("cell_ids", ["other:LONG"]),
+        ),
+        ("legacy_n_models", lambda _lg, m: m["joint_spa"]["1x"].__setitem__("spa_n_models", 50)),
+        (
+            "reversed_order",
+            lambda _lg, m: m["joint_spa"]["1x"].update(
+                spa_p_upper=0.01, spa_p_upper_minus_consistent=-0.01
+            ),
+        ),
+        (
+            "reversed_order_lower",
+            lambda _lg, m: m["joint_spa"]["2x"].__setitem__("spa_p_consistent_minus_lower", -0.02),
+        ),
+        ("upper_at_alpha", lambda _lg, m: m["joint_spa"]["2x"].__setitem__("spa_p_upper", 0.05)),
+        (
+            "partial_null_pvalues",
+            lambda _lg, m: m["joint_spa"]["1x"].__setitem__("spa_p_consistent_minus_lower", None),
+        ),
+        # NB-1: promoted legs must score every trigger.
+        (
+            "not_all_triggers",
+            lambda lg, _m: lg["SHORT"].__setitem__("all_triggers_scored", False),
+        ),
+        ("empty_triggers", lambda lg, _m: lg["SHORT"].__setitem__("by_trigger_timeframe", {})),
+        (
+            "zero_trigger_count",
+            lambda lg, _m: lg["COMBINED"]["by_trigger_timeframe"].__setitem__("5m", 0),
+        ),
+        # P2-1: contradictory stricter policies.
+        ("min_21_not_policy", lambda _lg, m: m["thresholds"].__setitem__("gate1_min_l1_fills", 21)),
+        (
+            "min_24_with_20_fills",
+            lambda lg, m: (
+                m["thresholds"].__setitem__("gate1_min_l1_fills", 24),
+                *[lg[d]["gate1_wrapper"].__setitem__("min_l1_fills", 24) for d in lg],
+            ),
+        ),
+        (
+            "wrapper_min_mismatch",
+            lambda lg, _m: lg["LONG"]["gate1_wrapper"].__setitem__("min_l1_fills", 20),
+        ),
+        ("alpha_not_policy", lambda _lg, m: m["thresholds"].__setitem__("spa_alpha", 0.03)),
+    ]
+    for label, fn in cases:
+        try:
+            _assert_all_four_manifest_interfaces_reject(_mut(fn), validator)
+        except BaseException as exc:  # pragma: no cover - diagnostic label
+            raise AssertionError(f"R5 case {label!r} was not rejected on all four") from exc
+    del legs
+
+    # P2-1 positive controls: stricter consistent policies are representable.
+    strict = _r5_promoted_doc(
+        l1_buy=_eligible_l1_receipt("BUY", fills=20), l1_sell=_eligible_l1_receipt("SELL", fills=20)
+    )
+    strict["thresholds"]["gate1_min_l1_fills"] = 20
+    for d in ("LONG", "SHORT", "COMBINED"):
+        strict["legs"]["primary"][d]["gate1_wrapper"]["min_l1_fills"] = 20
+    _r5_assert_all_four_accept(strict, validator)
+    alpha = copy.deepcopy(strict)
+    alpha["thresholds"]["spa_alpha"] = 0.02
+    max_p = max(
+        float(alpha["legs"]["primary"][d][f]["spa_p_upper"])
+        for d in ("LONG", "SHORT", "COMBINED")
+        for f in ("falsification_1x", "falsification_2x")
+    )
+    assert max_p < 0.02
+    _r5_assert_all_four_accept(alpha, validator)
+    contra = copy.deepcopy(alpha)
+    contra["legs"]["primary"]["LONG"]["falsification_2x"]["spa_p_upper"] = 0.03
+    _assert_all_four_manifest_interfaces_reject(_r5_reseal(contra), validator)
+    contra_j = copy.deepcopy(alpha)
+    contra_j["joint_spa"]["1x"]["spa_p_upper"] = 0.03
+    contra_j["joint_spa"]["1x"]["spa_p_upper_minus_consistent"] = 0.0
+    _assert_all_four_manifest_interfaces_reject(_r5_reseal(contra_j), validator)
+    min21 = copy.deepcopy(strict)
+    min21["thresholds"]["gate1_min_l1_fills"] = 21
+    _assert_all_four_manifest_interfaces_reject(_r5_reseal(min21), validator)
+
+    # Derived panel: distinct cells and model count come from leg membership.
+    model = prov.validate_unified_sota_backtest_manifest_v2(doc, verify_manifest_sha256=True)
+    assert model.joint_spa_cell_ids("1x") == [
+        "primary:LONG",
+        "primary:SHORT",
+        "primary:COMBINED",
+    ]
+    assert model.joint_spa_n_models("2x") == 3
+    blk = model.joint_spa.cost_1x
+    assert blk.spa_p_lower is not None and blk.spa_p_consistent is not None
+    assert blk.spa_p_lower <= blk.spa_p_consistent <= float(blk.spa_p_upper or 0.0)
+    assert model.legs["primary"].combined_passive_fills == (
+        doc["legs"]["primary"]["LONG"]["l1"]["passive_fills"]
+        + doc["legs"]["primary"]["SHORT"]["l1"]["passive_fills"]
+    )
+
+
+@pytest.mark.parametrize("k_trials", [257, 1764, 3794])
+def test_r5_p1_10_cumulative_k_above_256_promoted_and_failure_receipts(k_trials: int) -> None:
+    """R5 P1-10: K=257/1764/3794 manifests validate with the exact HLZ hurdle everywhere."""
+    validator = jsonschema.Draft202012Validator(
+        prov.load_unified_sota_backtest_manifest_v2_schema()
+    )
+    promoted = _r5_promoted_doc(n_trials=k_trials)
+    assert promoted["n_trials_cumulative"] == k_trials
+    assert promoted["thresholds"]["hlz_t_hurdle"] == res.hlz_t_hurdle(k_trials)
+    _r5_assert_all_four_accept(promoted, validator)
+    failing = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(window="FIT", synthetic=True, n_trials=k_trials)
+    )
+    assert failing["promotion_eligible"] is False
+    _r5_assert_all_four_accept(failing, validator)
+    # A hurdle outside the K >= 257 bracket is rejected everywhere.
+    low = copy.deepcopy(promoted)
+    low["thresholds"]["hlz_t_hurdle"] = res.hlz_t_hurdle(256)
+    _assert_all_four_manifest_interfaces_reject(_r5_reseal(low), validator)
+    # Inside the bracket the exact per-K binding is enforced by Pydantic and the public verifier.
+    near = copy.deepcopy(promoted)
+    near["thresholds"]["hlz_t_hurdle"] = res.hlz_t_hurdle(k_trials + 1)
+    _r5_reseal(near)
+    with pytest.raises((ValidationError, ValueError)):
+        prov.UnifiedSotaBacktestManifestV2.model_validate(near)
+    with pytest.raises((ValidationError, ValueError)):
+        prov.validate_unified_sota_backtest_manifest_v2(near, verify_manifest_sha256=True)
+
+
+def test_r5_p1_10_dagster_asset_records_k_1764_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5 P1-10: the Dagster asset records a cumulative K=1764 ledger instead of raising."""
+    from tier0_sota.definitions import unified_sota_backtest_manifest
+
+    ledger = tmp_path / "manifests" / prov.DEFAULT_TRIAL_LEDGER_FILENAME
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(json.dumps({"cumulative_K_after": 1764}) + "\n", encoding="utf-8")
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("TIER0_DAGSTER_OFFLINE", "1")
+    unified_sota_backtest_manifest()
+    doc = json.loads(
+        (tmp_path / "manifests" / "unified_sota_backtest_manifest.json").read_text("utf-8")
+    )
+    assert doc["n_trials_cumulative"] == 1764
+    assert doc["thresholds"]["hlz_t_hurdle"] == res.hlz_t_hurdle(1764)
+    jsonschema.Draft202012Validator(prov.load_unified_sota_backtest_manifest_v2_schema()).validate(
+        doc
+    )
+    prov.validate_unified_sota_backtest_manifest_v2(doc, verify_manifest_sha256=True)
+
+
+def test_r5_default_exchange_models_recorded_in_results() -> None:
+    """Exchange model is recorded on every single-order and aggregate result."""
+    base = _et_ns("2026-08-19", "09:30:00")
+    q, t = _r5_tape(420), _r5_trades(420)
+    single = res.evaluate_hftbacktest_queue_markout(
+        q, t, symbol="X", side="BUY", entry_ts_ns=base + 100_000_000, horizon_ns=1_000_000_000
+    )
+    multi = res.evaluate_hftbacktest_multi_order_markout(
+        quotes_df=q,
+        trades_df=t,
+        symbol="X",
+        side="BUY",
+        horizon_ns=1_000_000_000,
+        include_prob_queue_sensitivity=False,
+        include_latency_sensitivity=False,
+    )
+    assert single["exchange_model"] in res.HFTBACKTEST_EXCHANGE_MODELS
+    assert multi["exchange_model"] in res.HFTBACKTEST_EXCHANGE_MODELS
+    assert {o["exchange_model"] for o in multi["order_receipts"]} == {multi["exchange_model"]}
+    assert multi["gate1_eligible"] is True
+
+
+def test_r5_item223_pit_truncated_tape_single_order_contract_and_set_verdict() -> None:
+    """PR #246 caller contract: entry + horizon == last exchange ts, local = exch + 50 us."""
+    base = _et_ns("2026-08-19", "09:30:00")
+    entry, horizon = base + 1_000_000_000, 2_000_000_000
+    label_end = entry + horizon
+    quotes = pl.DataFrame(
+        [
+            {"t_ns": base + i * 100_000_000, "bp": 116.0, "bs": 500.0, "ap": 116.02, "as": 500.0}
+            for i in range(31)
+        ]
+    )
+    trades = pl.DataFrame(
+        [{"t_ns": base + (2 * i + 1) * 50_000_000, "p": 116.0, "s": 1000.0} for i in range(30)]
+        + [{"t_ns": label_end, "p": 116.0, "s": 10.0}]
+    )
+    assert quotes["t_ns"].to_list()[-1] == label_end == trades["t_ns"].to_list()[-1]
+    results = []
+    for pf in (True, False):
+        r = res.evaluate_hftbacktest_queue_markout(
+            quotes,
+            trades,
+            symbol="NVDA",
+            side="BUY",
+            entry_ts_ns=entry,
+            horizon_ns=horizon,
+            partial_fill=pf,
+        )
+        assert (r["initial_elapse_rc"], r["order_submit_rc"], r["final_elapse_rc"]) == (0, 0, 0)
+        assert r["requested_horizon_end_ns"] == label_end
+        assert type(r["requested_horizon_end_ns"]) is int
+        assert r["replay_clock_end_ns"] == label_end
+        assert r["clock_after_initial_elapse_ns"] <= entry
+        assert entry <= r["clock_after_order_submit_ns"] < label_end
+        assert res.verify_gate1_fixed_horizon_eligibility(r) == (True, None)
+        for key in ("passive_order_submitted", "partially_filled", "passive_filled"):
+            assert type(r[key]) is bool
+        assert type(r["gate1_eligible"]) is bool
+        for key in res.GATE1_ORDER_EVIDENCE_KEYS:
+            assert type(r[key]) in (int, float, str), key
+        results.append(r)
+
+    # Set verdict over per-order results: every order (filled or unfilled) must be eligible.
+    assert res.verify_gate1_fixed_horizon_eligibility(results[1:]) == (True, None)
+    unfilled_bad = results[1] | {"passive_filled": False, "final_elapse_rc": 1}
+    assert res.verify_gate1_fixed_horizon_eligibility([results[1], unfilled_bad]) == (
+        False,
+        "end_of_data:final_elapse",
+    )
+    assert res.verify_gate1_fixed_horizon_eligibility(results) == (
+        False,
+        "order_exchange_model_mismatch",
+    )
+    assert res.verify_gate1_fixed_horizon_eligibility([]) == (False, "missing_replay_evidence")
+    assert res.verify_gate1_fixed_horizon_eligibility([{}]) == (False, "missing_replay_evidence")
+
+    # Early return (entry outside the tape, before any engine call) is never eligible.
+    for bad_entry in (base - 1, label_end + res.FEED_LATENCY_NS):
+        r_out = res.evaluate_hftbacktest_queue_markout(
+            quotes, trades, symbol="NVDA", side="BUY", entry_ts_ns=bad_entry, horizon_ns=horizon
+        )
+        assert r_out["markout_bps"] is None
+        assert res.verify_gate1_fixed_horizon_eligibility(r_out) == (False, "entry_outside_tape")
+
+    # Closed, importable reason vocabulary; every reason produced above belongs to it.
+    assert set(res.GATE1_INELIGIBLE_REASONS) >= {
+        "entry_outside_tape",
+        "end_of_data:final_elapse",
+        "order_exchange_model_mismatch",
+        "missing_replay_evidence",
+        "no_markout_horizon_requested",
+        "shortened_horizon",
+        "invalid_horizon_book",
+    }
+    assert len(set(res.GATE1_INELIGIBLE_REASONS)) == len(res.GATE1_INELIGIBLE_REASONS)

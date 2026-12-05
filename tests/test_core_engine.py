@@ -28,6 +28,7 @@ from nautilus_trader.model import (
     TimeInForce,
     TrailingOffsetType,
 )
+from tests.fixed_horizon_l1_fixtures import fixed_horizon_l1_receipt
 
 from tier0_sota.discovery import (
     BAR_DURATION_NS,
@@ -554,12 +555,7 @@ def test_cpcv_21_oos_paths_insufficient_paths_and_explicit_hac_gate6() -> None:
     rep_ok = _six_gate(
         strong,
         pbo=0.1,
-        l1={
-            "passive_order_submitted": True,
-            "passive_fills": 16,
-            "events_replayed": 64,
-            "mean_markout_bps": 12.0,
-        },
+        l1=fixed_horizon_l1_receipt("BUY", fills=16, markout_bps=12.0),
     )
     assert rep_ok["gates"]["1_hftbacktest_l1_markout"] is True
     assert rep_ok["promoted"] is all(rep_ok["gates"].values())

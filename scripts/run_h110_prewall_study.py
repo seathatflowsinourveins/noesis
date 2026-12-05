@@ -733,9 +733,11 @@ def _evaluate_real_l1_overlap_gate(
 
     def _fmt_leg(rep: Mapping[str, Any], *, expected_side: str) -> dict[str, Any]:
         exp: Any = "BUY" if expected_side == "BUY" else "SELL"
-        g1, _ = res._evaluate_l1_gate1(
+        g1_floor, _ = res._evaluate_l1_gate1(
             rep, min_l1_fills=res.MIN_CPCV_SAMPLES, expected_side=exp, require_side=True
         )
+        g1_elig, g1_elig_reason = res.verify_gate1_fixed_horizon_eligibility(rep)
+        g1 = bool(g1_floor and g1_elig)
         raw_fills = rep.get("passive_fills", 0)
         fills = (
             int(raw_fills)
@@ -775,6 +777,12 @@ def _evaluate_real_l1_overlap_gate(
             "markout_bps": mk_clean,
             "markout_floor_bps": -20.0,
             "events_replayed": int(rep.get("events_replayed", 0)),
+            "orders_evaluated": int(rep.get("orders_evaluated", 0)),
+            "exchange_model": rep.get("exchange_model"),
+            "markout_horizon_ns": rep.get("markout_horizon_ns"),
+            "order_receipts": list(rep.get("order_receipts") or []),
+            "gate1_eligible": bool(g1_elig),
+            "gate1_ineligible_reason": g1_elig_reason,
             "gate_1_passed": bool(g1),
         }
 
@@ -783,8 +791,6 @@ def _evaluate_real_l1_overlap_gate(
         sa, sb = int(a["passive_orders_submitted"]), int(b["passive_orders_submitted"])
         tot_f = fa + fb
         tot_s = sa + sb
-        long_g1 = bool(a.get("gate_1_passed") is True)
-        short_g1 = bool(b.get("gate_1_passed") is True)
         both_observable = bool(
             a.get("markout_observable") is True
             and b.get("markout_observable") is True
@@ -796,21 +802,11 @@ def _evaluate_real_l1_overlap_gate(
         c_mean: float | None = None
         c_med: float | None = None
         if both_observable:
+            # P1-5: raw (unrounded) fill-weighted aggregation; never round before the floor check.
             m_vals = [float(a["mean_markout_bps"])] * fa + [float(b["mean_markout_bps"])] * fb
-            c_mean = round(float(np.mean(m_vals)), 3)
-            c_med = round(float(np.median(m_vals)), 3)
-        g1 = bool(
-            long_g1
-            and short_g1
-            and both_observable
-            and int(a.get("events_replayed", 0)) > 0
-            and int(b.get("events_replayed", 0)) > 0
-            and tot_s > 0
-            and tot_f >= res.MIN_CPCV_SAMPLES
-            and c_mean is not None
-            and c_mean >= -20.0
-        )
-        return {
+            c_mean = float(np.mean(m_vals))
+            c_med = float(np.median(m_vals))
+        comb = {
             "side": "COMBINED",
             "queue_model": a["queue_model"],
             "data_source": "prewall_lake_orb_l1",
@@ -830,9 +826,10 @@ def _evaluate_real_l1_overlap_gate(
             "markout_bps": c_mean,
             "markout_floor_bps": -20.0,
             "events_replayed": int(a["events_replayed"]) + int(b["events_replayed"]),
-            "constituent_gate_1_passed": {"LONG": long_g1, "SHORT": short_g1},
-            "gate_1_passed": g1,
+            "constituents": {"LONG": dict(a), "SHORT": dict(b)},
         }
+        lineage_ok, lineage_flags = _validate_combined_l1_lineage(comb)
+        return comb | {"constituent_gate_1_passed": lineage_flags, "gate_1_passed": lineage_ok}
 
     l1_long = _fmt_leg(buy_rep, expected_side="BUY")
     l1_short = _fmt_leg(sell_rep, expected_side="SELL")
@@ -851,6 +848,63 @@ def _evaluate_real_l1_overlap_gate(
     p_comb = _combine(p_long, p_short)
     prob_sens = {"LONG": p_long, "SHORT": p_short, "COMBINED": p_comb}
     return primary, prob_sens
+
+
+def _validate_combined_l1_lineage(info: Any) -> tuple[bool, dict[str, bool]]:
+    """Validate a COMBINED L1 receipt against its distinct BUY and SELL constituent receipts.
+
+    Each constituent must independently pass canonical Gate 1 for its own side (explicit side,
+    `>= 16` fills, affirmative evidence, `>= -20 bps` raw markout) and the shared fixed-horizon
+    eligibility verifier. COMBINED counts are derived: `passive_fills == buy + sell (>= 32)`,
+    `events_replayed == buy + sell`, and submissions sum, with a COMBINED-tagged side.
+    """
+    flags = {"LONG": False, "SHORT": False}
+    if not isinstance(info, Mapping):
+        return False, flags
+    constituents = info.get("constituents")
+    if not isinstance(constituents, Mapping) or set(constituents.keys()) != {"LONG", "SHORT"}:
+        return False, flags
+    legs: dict[str, Mapping[str, Any]] = {}
+    for leg_name, side in (("LONG", "BUY"), ("SHORT", "SELL")):
+        rec = constituents.get(leg_name)
+        if not isinstance(rec, Mapping):
+            return False, flags
+        side_ok: Literal["BUY", "SELL"] = "BUY" if side == "BUY" else "SELL"
+        floor_ok, fills = res._evaluate_l1_gate1(
+            rec, min_l1_fills=res.MIN_CPCV_SAMPLES, expected_side=side_ok, require_side=True
+        )
+        elig_ok, _ = res.verify_gate1_fixed_horizon_eligibility(rec)
+        flags[leg_name] = bool(floor_ok and elig_ok and fills >= res.MIN_CPCV_SAMPLES)
+        legs[leg_name] = rec
+    if not (flags["LONG"] and flags["SHORT"]):
+        return False, flags
+    raw_side = info.get("side")
+    if not isinstance(raw_side, str) or raw_side != "COMBINED":
+        return False, flags
+    long_rec, short_rec = legs["LONG"], legs["SHORT"]
+    exp_fills = int(long_rec["passive_fills"]) + int(short_rec["passive_fills"])
+    exp_events = int(long_rec["events_replayed"]) + int(short_rec["events_replayed"])
+    raw_fills, raw_events = info.get("passive_fills"), info.get("events_replayed")
+    if not (res._is_strict_int(raw_fills) and int(raw_fills) == exp_fills):
+        return False, flags
+    if exp_fills < 2 * res.MIN_CPCV_SAMPLES:
+        return False, flags
+    if not (res._is_strict_int(raw_events) and int(raw_events) == exp_events):
+        return False, flags
+    if "passive_orders_submitted" in info:
+        exp_sub = int(long_rec.get("passive_orders_submitted", 0)) + int(
+            short_rec.get("passive_orders_submitted", 0)
+        )
+        raw_sub = info.get("passive_orders_submitted")
+        if not (res._is_strict_int(raw_sub) and int(raw_sub) == exp_sub):
+            return False, flags
+    claimed = info.get("constituent_gate_1_passed")
+    if claimed is not None and claimed != flags:
+        return False, flags
+    comb_ok, _ = res._evaluate_l1_gate1(
+        info, min_l1_fills=2 * res.MIN_CPCV_SAMPLES, expected_side="COMBINED", require_side=True
+    )
+    return bool(comb_ok), flags
 
 
 def _evaluate_leg_six_gates(
@@ -872,45 +926,27 @@ def _evaluate_leg_six_gates(
     hlz = float(res.hlz_t_hurdle(n_trials_total))
     g1_flag = isinstance(l1_gate_info, Mapping) and l1_gate_info.get("gate_1_passed") is True
     has_constituents = isinstance(l1_gate_info, Mapping) and (
-        "constituent_gate_1_passed" in l1_gate_info
+        "constituent_gate_1_passed" in l1_gate_info or "constituents" in l1_gate_info
     )
-    expected_side: Literal["BUY", "SELL", "COMBINED"] | None = None
-    require_side = False
     direction_valid = True
-    if leg_direction == "LONG":
-        expected_side = "BUY"
-        require_side = True
-    elif leg_direction == "SHORT":
-        expected_side = "SELL"
-        require_side = True
-    elif leg_direction == "COMBINED" or has_constituents:
-        # Reject single-sided BUY/SELL receipts passed as COMBINED even if both flags are True.
-        expected_side = "COMBINED"
-        require_side = False
-    elif leg_direction is not None:
-        direction_valid = False
-
-    g1_eval_ok, _ = res._evaluate_l1_gate1(
-        l1_gate_info,
-        min_l1_fills=res.MIN_CPCV_SAMPLES,
-        expected_side=expected_side,
-        require_side=require_side,
-    )
-    require_constituents = bool(leg_direction == "COMBINED" or has_constituents)
-    if require_constituents:
-        constituents = (
-            l1_gate_info.get("constituent_gate_1_passed")
-            if isinstance(l1_gate_info, Mapping)
-            else None
+    g1_eval_ok = False
+    if leg_direction in ("LONG", "SHORT") and not has_constituents:
+        expected_side: Literal["BUY", "SELL"] = "BUY" if leg_direction == "LONG" else "SELL"
+        floor_ok, _ = res._evaluate_l1_gate1(
+            l1_gate_info,
+            min_l1_fills=res.MIN_CPCV_SAMPLES,
+            expected_side=expected_side,
+            require_side=True,
         )
-        constituents_ok = bool(
-            isinstance(constituents, Mapping)
-            and set(constituents.keys()) == {"LONG", "SHORT"}
-            and constituents.get("LONG") is True
-            and constituents.get("SHORT") is True
-        )
+        elig_ok, _ = res.verify_gate1_fixed_horizon_eligibility(l1_gate_info)
+        g1_eval_ok = bool(floor_ok and elig_ok)
+    elif leg_direction == "COMBINED" or (leg_direction is None and has_constituents):
+        # COMBINED is derived from two independently valid BUY and SELL receipts; side-less,
+        # single-side, or COMBINED-tagged receipts without that lineage never pass.
+        g1_eval_ok, _ = _validate_combined_l1_lineage(l1_gate_info)
     else:
-        constituents_ok = True
+        direction_valid = False
+    constituents_ok = True
     g1_ok = bool(direction_valid and g1_flag and g1_eval_ok and constituents_ok)
     f1_gc = f1.get("gate_checks") or {}
     f2_gc = f2.get("gate_checks") or {}
@@ -991,6 +1027,18 @@ def _assert_catalog_bars_prewall_strict(catalog_dir: Path) -> None:
     total_rows = 0
     for pq_path in pq_files:
         pf = pq.ParquetFile(pq_path)
+        pq_schema = pf.metadata.schema
+        int96_cols = {
+            pq_schema.column(i).name
+            for i in range(len(pq_schema))
+            if pq_schema.column(i).physical_type == "INT96"
+        } & {"ts_event", "ts_init"}
+        if int96_cols:
+            # Arrow's default INT96 decoder targets int64 nanoseconds and silently wraps beyond
+            # 2262 (a year-2600 value decodes to 2015). Decode the 96-bit Julian-day +
+            # nanoseconds-of-day value losslessly at second resolution BEFORE reading any value;
+            # flooring to whole seconds is exact for the 23:59:59.999999999 wall comparison.
+            pf = pq.ParquetFile(pq_path, coerce_int96_timestamp_unit="s")
         schema = pf.schema_arrow
         missing = [c for c in ("ts_event", "ts_init") if c not in schema.names]
         if missing:

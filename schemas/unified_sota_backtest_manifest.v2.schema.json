@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://noesis.tier0-sota.local/schemas/unified_sota_backtest_manifest.v2.schema.json",
   "title": "Tier-0 Unified SOTA Backtest Manifest v2",
-  "description": "Canonical versioned pre-wall (<= 2026-10-15) unified backtest manifest schema aligned with COMPOUNDING-LAB Item #162 and FABLE 5a30db1f. Reuses all 9 BacktestRunManifestV1 provenance names verbatim and enforces fail-closed PIT, directional L1 lineage, 8/3 CPCV (<=56 splits, <=21 OOS paths, 48-sample total_input_trades floor, min_test_fold_obs_fraction in [0.25, 0.375]), non-redundant causality coverage (checked/unchecked/violations) and MinTRL/n_obs ratio, exact canonical cost-schedule digest binding, exact unrounded per-K HLZ hurdles (K=0..256), finite-number rejection of NaN/Inf, and mapie SHADOW_ONLY shift gating.",
+  "description": "Canonical versioned pre-wall (<= 2026-10-15) unified backtest manifest schema aligned with COMPOUNDING-LAB Item #162 and FABLE 5a30db1f. Reuses all 9 BacktestRunManifestV1 provenance names verbatim and enforces fail-closed PIT, directional L1 lineage (COMBINED Gate 1 derived from the BUY and SELL receipts; counts stored once), fixed-horizon three-call hftbacktest replay audit (initial elapse, order submission, final elapse all 0; requested endpoint reached; valid two-sided book; recorded exchange model) and usable replay provenance on passing receipts, 8/3 CPCV (<=56 splits, <=21 OOS paths, completed paths <= floor(3 * splits / 8), 48-sample total_input_trades floor, min_test_fold_obs_fraction in [0.25, 0.375]), non-redundant causality coverage (checked/unchecked/violations) and MinTRL/n_obs ratio, exact canonical cost-schedule digest binding, documented stricter-policy ladders (gate1_min_l1_fills in {16,20,24,32,48,64}; spa_alpha in {0.05,0.025,0.02,0.01,0.005,0.001}), joint SPA panel membership stored once per leg with native lower<=consistent<=upper ordering, exact unrounded per-K HLZ hurdles for K=0..256 and a monotone HLZ bracket [h(257), h(1000000000)] for 257<=K<=1000000000 (the Python model and public verifier bind the exact hurdle for every K), finite-number rejection of NaN/Inf, promoted-leg trigger coverage, and mapie SHADOW_ONLY shift gating.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -91,7 +91,7 @@
     "n_trials_cumulative": {
       "type": "integer",
       "minimum": 0,
-      "maximum": 256
+      "maximum": 1000000000
     },
     "window": {
       "type": "string",
@@ -418,34 +418,8 @@
             "properties": {
               "1x": {
                 "properties": {
-                  "spa_n_models": {
-                    "minimum": 1
-                  },
-                  "cell_ids": {
-                    "minItems": 1
-                  },
                   "spa_n_dates": {
                     "minimum": 1
-                  },
-                  "spa_p_lower": {
-                    "allOf": [
-                      {
-                        "$ref": "#/$defs/finite_unit_prob"
-                      },
-                      {
-                        "exclusiveMaximum": 0.05
-                      }
-                    ]
-                  },
-                  "spa_p_consistent": {
-                    "allOf": [
-                      {
-                        "$ref": "#/$defs/finite_unit_prob"
-                      },
-                      {
-                        "exclusiveMaximum": 0.05
-                      }
-                    ]
                   },
                   "spa_p_upper": {
                     "allOf": [
@@ -456,39 +430,19 @@
                         "exclusiveMaximum": 0.05
                       }
                     ]
+                  },
+                  "spa_p_upper_minus_consistent": {
+                    "$ref": "#/$defs/finite_unit_prob"
+                  },
+                  "spa_p_consistent_minus_lower": {
+                    "$ref": "#/$defs/finite_unit_prob"
                   }
                 }
               },
               "2x": {
                 "properties": {
-                  "spa_n_models": {
-                    "minimum": 1
-                  },
-                  "cell_ids": {
-                    "minItems": 1
-                  },
                   "spa_n_dates": {
                     "minimum": 1
-                  },
-                  "spa_p_lower": {
-                    "allOf": [
-                      {
-                        "$ref": "#/$defs/finite_unit_prob"
-                      },
-                      {
-                        "exclusiveMaximum": 0.05
-                      }
-                    ]
-                  },
-                  "spa_p_consistent": {
-                    "allOf": [
-                      {
-                        "$ref": "#/$defs/finite_unit_prob"
-                      },
-                      {
-                        "exclusiveMaximum": 0.05
-                      }
-                    ]
                   },
                   "spa_p_upper": {
                     "allOf": [
@@ -499,6 +453,12 @@
                         "exclusiveMaximum": 0.05
                       }
                     ]
+                  },
+                  "spa_p_upper_minus_consistent": {
+                    "$ref": "#/$defs/finite_unit_prob"
+                  },
+                  "spa_p_consistent_minus_lower": {
+                    "$ref": "#/$defs/finite_unit_prob"
                   }
                 }
               }
@@ -671,6 +631,1185 @@
                       },
                       "cost_bps_round_trip": {
                         "const": "27.48"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "spa_alpha": {
+                "const": 0.025
+              }
+            }
+          }
+        },
+        "required": [
+          "thresholds"
+        ]
+      },
+      "then": {
+        "properties": {
+          "legs": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "gates": {
+                        "properties": {
+                          "gate5": {
+                            "const": false
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "properties": {
+                      "falsification_1x": {
+                        "properties": {
+                          "spa_p_consistent": {
+                            "exclusiveMaximum": 0.025
+                          },
+                          "spa_p_upper": {
+                            "exclusiveMaximum": 0.025
+                          }
+                        }
+                      },
+                      "falsification_2x": {
+                        "properties": {
+                          "spa_p_consistent": {
+                            "exclusiveMaximum": 0.025
+                          },
+                          "spa_p_upper": {
+                            "exclusiveMaximum": 0.025
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "spa_alpha": {
+                "const": 0.025
+              }
+            }
+          },
+          "promotion_eligible": {
+            "const": true
+          }
+        },
+        "required": [
+          "thresholds",
+          "promotion_eligible"
+        ]
+      },
+      "then": {
+        "properties": {
+          "joint_spa": {
+            "properties": {
+              "1x": {
+                "properties": {
+                  "spa_p_upper": {
+                    "exclusiveMaximum": 0.025
+                  }
+                }
+              },
+              "2x": {
+                "properties": {
+                  "spa_p_upper": {
+                    "exclusiveMaximum": 0.025
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "spa_alpha": {
+                "const": 0.02
+              }
+            }
+          }
+        },
+        "required": [
+          "thresholds"
+        ]
+      },
+      "then": {
+        "properties": {
+          "legs": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "gates": {
+                        "properties": {
+                          "gate5": {
+                            "const": false
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "properties": {
+                      "falsification_1x": {
+                        "properties": {
+                          "spa_p_consistent": {
+                            "exclusiveMaximum": 0.02
+                          },
+                          "spa_p_upper": {
+                            "exclusiveMaximum": 0.02
+                          }
+                        }
+                      },
+                      "falsification_2x": {
+                        "properties": {
+                          "spa_p_consistent": {
+                            "exclusiveMaximum": 0.02
+                          },
+                          "spa_p_upper": {
+                            "exclusiveMaximum": 0.02
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "spa_alpha": {
+                "const": 0.02
+              }
+            }
+          },
+          "promotion_eligible": {
+            "const": true
+          }
+        },
+        "required": [
+          "thresholds",
+          "promotion_eligible"
+        ]
+      },
+      "then": {
+        "properties": {
+          "joint_spa": {
+            "properties": {
+              "1x": {
+                "properties": {
+                  "spa_p_upper": {
+                    "exclusiveMaximum": 0.02
+                  }
+                }
+              },
+              "2x": {
+                "properties": {
+                  "spa_p_upper": {
+                    "exclusiveMaximum": 0.02
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "spa_alpha": {
+                "const": 0.01
+              }
+            }
+          }
+        },
+        "required": [
+          "thresholds"
+        ]
+      },
+      "then": {
+        "properties": {
+          "legs": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "gates": {
+                        "properties": {
+                          "gate5": {
+                            "const": false
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "properties": {
+                      "falsification_1x": {
+                        "properties": {
+                          "spa_p_consistent": {
+                            "exclusiveMaximum": 0.01
+                          },
+                          "spa_p_upper": {
+                            "exclusiveMaximum": 0.01
+                          }
+                        }
+                      },
+                      "falsification_2x": {
+                        "properties": {
+                          "spa_p_consistent": {
+                            "exclusiveMaximum": 0.01
+                          },
+                          "spa_p_upper": {
+                            "exclusiveMaximum": 0.01
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "spa_alpha": {
+                "const": 0.01
+              }
+            }
+          },
+          "promotion_eligible": {
+            "const": true
+          }
+        },
+        "required": [
+          "thresholds",
+          "promotion_eligible"
+        ]
+      },
+      "then": {
+        "properties": {
+          "joint_spa": {
+            "properties": {
+              "1x": {
+                "properties": {
+                  "spa_p_upper": {
+                    "exclusiveMaximum": 0.01
+                  }
+                }
+              },
+              "2x": {
+                "properties": {
+                  "spa_p_upper": {
+                    "exclusiveMaximum": 0.01
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "spa_alpha": {
+                "const": 0.005
+              }
+            }
+          }
+        },
+        "required": [
+          "thresholds"
+        ]
+      },
+      "then": {
+        "properties": {
+          "legs": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "gates": {
+                        "properties": {
+                          "gate5": {
+                            "const": false
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "properties": {
+                      "falsification_1x": {
+                        "properties": {
+                          "spa_p_consistent": {
+                            "exclusiveMaximum": 0.005
+                          },
+                          "spa_p_upper": {
+                            "exclusiveMaximum": 0.005
+                          }
+                        }
+                      },
+                      "falsification_2x": {
+                        "properties": {
+                          "spa_p_consistent": {
+                            "exclusiveMaximum": 0.005
+                          },
+                          "spa_p_upper": {
+                            "exclusiveMaximum": 0.005
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "spa_alpha": {
+                "const": 0.005
+              }
+            }
+          },
+          "promotion_eligible": {
+            "const": true
+          }
+        },
+        "required": [
+          "thresholds",
+          "promotion_eligible"
+        ]
+      },
+      "then": {
+        "properties": {
+          "joint_spa": {
+            "properties": {
+              "1x": {
+                "properties": {
+                  "spa_p_upper": {
+                    "exclusiveMaximum": 0.005
+                  }
+                }
+              },
+              "2x": {
+                "properties": {
+                  "spa_p_upper": {
+                    "exclusiveMaximum": 0.005
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "spa_alpha": {
+                "const": 0.001
+              }
+            }
+          }
+        },
+        "required": [
+          "thresholds"
+        ]
+      },
+      "then": {
+        "properties": {
+          "legs": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "gates": {
+                        "properties": {
+                          "gate5": {
+                            "const": false
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "properties": {
+                      "falsification_1x": {
+                        "properties": {
+                          "spa_p_consistent": {
+                            "exclusiveMaximum": 0.001
+                          },
+                          "spa_p_upper": {
+                            "exclusiveMaximum": 0.001
+                          }
+                        }
+                      },
+                      "falsification_2x": {
+                        "properties": {
+                          "spa_p_consistent": {
+                            "exclusiveMaximum": 0.001
+                          },
+                          "spa_p_upper": {
+                            "exclusiveMaximum": 0.001
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "spa_alpha": {
+                "const": 0.001
+              }
+            }
+          },
+          "promotion_eligible": {
+            "const": true
+          }
+        },
+        "required": [
+          "thresholds",
+          "promotion_eligible"
+        ]
+      },
+      "then": {
+        "properties": {
+          "joint_spa": {
+            "properties": {
+              "1x": {
+                "properties": {
+                  "spa_p_upper": {
+                    "exclusiveMaximum": 0.001
+                  }
+                }
+              },
+              "2x": {
+                "properties": {
+                  "spa_p_upper": {
+                    "exclusiveMaximum": 0.001
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "gate1_min_l1_fills": {
+                "const": 16
+              }
+            }
+          }
+        },
+        "required": [
+          "thresholds"
+        ]
+      },
+      "then": {
+        "properties": {
+          "legs": {
+            "additionalProperties": {
+              "properties": {
+                "LONG": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 16
+                        }
+                      }
+                    }
+                  },
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "gates": {
+                          "properties": {
+                            "gate1": {
+                              "const": false
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "properties": {
+                        "l1": {
+                          "type": "object",
+                          "properties": {
+                            "passive_fills": {
+                              "minimum": 16
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "SHORT": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 16
+                        }
+                      }
+                    }
+                  },
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "gates": {
+                          "properties": {
+                            "gate1": {
+                              "const": false
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "properties": {
+                        "l1": {
+                          "type": "object",
+                          "properties": {
+                            "passive_fills": {
+                              "minimum": 16
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "COMBINED": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 16
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "gate1_min_l1_fills": {
+                "const": 20
+              }
+            }
+          }
+        },
+        "required": [
+          "thresholds"
+        ]
+      },
+      "then": {
+        "properties": {
+          "legs": {
+            "additionalProperties": {
+              "properties": {
+                "LONG": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 20
+                        }
+                      }
+                    }
+                  },
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "gates": {
+                          "properties": {
+                            "gate1": {
+                              "const": false
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "properties": {
+                        "l1": {
+                          "type": "object",
+                          "properties": {
+                            "passive_fills": {
+                              "minimum": 20
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "SHORT": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 20
+                        }
+                      }
+                    }
+                  },
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "gates": {
+                          "properties": {
+                            "gate1": {
+                              "const": false
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "properties": {
+                        "l1": {
+                          "type": "object",
+                          "properties": {
+                            "passive_fills": {
+                              "minimum": 20
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "COMBINED": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 20
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "gate1_min_l1_fills": {
+                "const": 24
+              }
+            }
+          }
+        },
+        "required": [
+          "thresholds"
+        ]
+      },
+      "then": {
+        "properties": {
+          "legs": {
+            "additionalProperties": {
+              "properties": {
+                "LONG": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 24
+                        }
+                      }
+                    }
+                  },
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "gates": {
+                          "properties": {
+                            "gate1": {
+                              "const": false
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "properties": {
+                        "l1": {
+                          "type": "object",
+                          "properties": {
+                            "passive_fills": {
+                              "minimum": 24
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "SHORT": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 24
+                        }
+                      }
+                    }
+                  },
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "gates": {
+                          "properties": {
+                            "gate1": {
+                              "const": false
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "properties": {
+                        "l1": {
+                          "type": "object",
+                          "properties": {
+                            "passive_fills": {
+                              "minimum": 24
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "COMBINED": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 24
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "gate1_min_l1_fills": {
+                "const": 32
+              }
+            }
+          }
+        },
+        "required": [
+          "thresholds"
+        ]
+      },
+      "then": {
+        "properties": {
+          "legs": {
+            "additionalProperties": {
+              "properties": {
+                "LONG": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 32
+                        }
+                      }
+                    }
+                  },
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "gates": {
+                          "properties": {
+                            "gate1": {
+                              "const": false
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "properties": {
+                        "l1": {
+                          "type": "object",
+                          "properties": {
+                            "passive_fills": {
+                              "minimum": 32
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "SHORT": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 32
+                        }
+                      }
+                    }
+                  },
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "gates": {
+                          "properties": {
+                            "gate1": {
+                              "const": false
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "properties": {
+                        "l1": {
+                          "type": "object",
+                          "properties": {
+                            "passive_fills": {
+                              "minimum": 32
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "COMBINED": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 32
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "gate1_min_l1_fills": {
+                "const": 48
+              }
+            }
+          }
+        },
+        "required": [
+          "thresholds"
+        ]
+      },
+      "then": {
+        "properties": {
+          "legs": {
+            "additionalProperties": {
+              "properties": {
+                "LONG": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 48
+                        }
+                      }
+                    }
+                  },
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "gates": {
+                          "properties": {
+                            "gate1": {
+                              "const": false
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "properties": {
+                        "l1": {
+                          "type": "object",
+                          "properties": {
+                            "passive_fills": {
+                              "minimum": 48
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "SHORT": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 48
+                        }
+                      }
+                    }
+                  },
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "gates": {
+                          "properties": {
+                            "gate1": {
+                              "const": false
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "properties": {
+                        "l1": {
+                          "type": "object",
+                          "properties": {
+                            "passive_fills": {
+                              "minimum": 48
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "COMBINED": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 48
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "thresholds": {
+            "properties": {
+              "gate1_min_l1_fills": {
+                "const": 64
+              }
+            }
+          }
+        },
+        "required": [
+          "thresholds"
+        ]
+      },
+      "then": {
+        "properties": {
+          "legs": {
+            "additionalProperties": {
+              "properties": {
+                "LONG": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 64
+                        }
+                      }
+                    }
+                  },
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "gates": {
+                          "properties": {
+                            "gate1": {
+                              "const": false
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "properties": {
+                        "l1": {
+                          "type": "object",
+                          "properties": {
+                            "passive_fills": {
+                              "minimum": 64
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "SHORT": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 64
+                        }
+                      }
+                    }
+                  },
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "gates": {
+                          "properties": {
+                            "gate1": {
+                              "const": false
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "properties": {
+                        "l1": {
+                          "type": "object",
+                          "properties": {
+                            "passive_fills": {
+                              "minimum": 64
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "COMBINED": {
+                  "properties": {
+                    "gate1_wrapper": {
+                      "properties": {
+                        "min_l1_fills": {
+                          "const": 64
+                        }
                       }
                     }
                   }
@@ -913,7 +2052,15 @@
       ],
       "properties": {
         "gate1_min_l1_fills": {
-          "const": 16
+          "type": "integer",
+          "enum": [
+            16,
+            20,
+            24,
+            32,
+            48,
+            64
+          ]
         },
         "gate1_markout_floor_bps": {
           "const": -20.0
@@ -931,7 +2078,15 @@
           "const": 0.5
         },
         "spa_alpha": {
-          "const": 0.05
+          "type": "number",
+          "enum": [
+            0.05,
+            0.025,
+            0.02,
+            0.01,
+            0.005,
+            0.001
+          ]
         },
         "hlz_t_hurdle": {
           "allOf": [
@@ -955,13 +2110,11 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "spa_n_models",
-        "cell_ids",
         "spa_panel_unit",
         "spa_n_dates",
-        "spa_p_lower",
-        "spa_p_consistent",
         "spa_p_upper",
+        "spa_p_upper_minus_consistent",
+        "spa_p_consistent_minus_lower",
         "spa_variance_estimator",
         "spa_bootstrap",
         "spa_block_size",
@@ -971,29 +2124,12 @@
         "spa_nested"
       ],
       "properties": {
-        "spa_n_models": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "cell_ids": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          }
-        },
         "spa_panel_unit": {
           "const": "ET_TRADE_DATE"
         },
         "spa_n_dates": {
           "type": "integer",
           "minimum": 0
-        },
-        "spa_p_lower": {
-          "$ref": "#/$defs/finite_unit_prob_or_null"
-        },
-        "spa_p_consistent": {
-          "$ref": "#/$defs/finite_unit_prob_or_null"
         },
         "spa_p_upper": {
           "$ref": "#/$defs/finite_unit_prob_or_null"
@@ -1018,8 +2154,43 @@
         },
         "spa_nested": {
           "const": false
+        },
+        "spa_p_upper_minus_consistent": {
+          "$ref": "#/$defs/finite_unit_prob_or_null"
+        },
+        "spa_p_consistent_minus_lower": {
+          "$ref": "#/$defs/finite_unit_prob_or_null"
         }
-      }
+      },
+      "description": "Hansen joint SPA block. Panel membership is stored once per leg (joint_spa_member_1x/2x); the arch ordering lower <= consistent <= upper is stored as spa_p_upper plus two non-negative deltas (consistent = upper - upper_minus_consistent; lower = consistent - consistent_minus_lower).",
+      "oneOf": [
+        {
+          "properties": {
+            "spa_p_upper": {
+              "type": "null"
+            },
+            "spa_p_upper_minus_consistent": {
+              "type": "null"
+            },
+            "spa_p_consistent_minus_lower": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "properties": {
+            "spa_p_upper": {
+              "type": "number"
+            },
+            "spa_p_upper_minus_consistent": {
+              "type": "number"
+            },
+            "spa_p_consistent_minus_lower": {
+              "type": "number"
+            }
+          }
+        }
+      ]
     },
     "joint_spa": {
       "type": "object",
@@ -1106,7 +2277,6 @@
       "additionalProperties": false,
       "required": [
         "passed",
-        "passive_fills",
         "min_l1_fills",
         "markout_floor_bps",
         "fail_closed_reason"
@@ -1115,12 +2285,16 @@
         "passed": {
           "type": "boolean"
         },
-        "passive_fills": {
-          "type": "integer",
-          "minimum": 0
-        },
         "min_l1_fills": {
-          "const": 16
+          "type": "integer",
+          "enum": [
+            16,
+            20,
+            24,
+            32,
+            48,
+            64
+          ]
         },
         "markout_floor_bps": {
           "const": -20.0
@@ -1131,7 +2305,28 @@
             "null"
           ]
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "passed": {
+                "const": true
+              }
+            },
+            "required": [
+              "passed"
+            ]
+          },
+          "then": {
+            "properties": {
+              "fail_closed_reason": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
     },
     "l1_receipt": {
       "type": "object",
@@ -1150,15 +2345,15 @@
         "mean_markout_bps",
         "median_markout_bps",
         "coverage_ratio",
-        "events_replayed"
+        "events_replayed",
+        "replay_audit"
       ],
       "properties": {
         "side": {
           "type": "string",
           "enum": [
             "BUY",
-            "SELL",
-            "COMBINED"
+            "SELL"
           ]
         },
         "engine": {
@@ -1206,6 +2401,9 @@
         "events_replayed": {
           "type": "integer",
           "minimum": 0
+        },
+        "replay_audit": {
+          "$ref": "#/$defs/l1_replay_audit"
         }
       },
       "allOf": [
@@ -1339,7 +2537,408 @@
           "minimum": 0,
           "maximum": 21
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 1
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 3
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 2
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 6
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 3
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 8
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 4
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 11
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 5
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 14
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 6
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 16
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 7
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 19
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 8
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 22
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 9
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 24
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 10
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 27
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 11
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 30
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 12
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 32
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 13
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 35
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 14
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 38
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 15
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 40
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 16
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 43
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 17
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 46
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 18
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 48
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 19
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 51
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 20
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 54
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "observed_oos_paths": {
+                "const": 21
+              }
+            },
+            "required": [
+              "observed_oos_paths"
+            ]
+          },
+          "then": {
+            "properties": {
+              "observed_splits": {
+                "minimum": 56
+              }
+            }
+          }
+        }
+      ]
     },
     "falsification_cost_block": {
       "type": "object",
@@ -1742,6 +3341,8 @@
         "stress_regimes",
         "eb_calibration",
         "shadow",
+        "joint_spa_member_1x",
+        "joint_spa_member_2x",
         "promotion_eligible"
       ],
       "properties": {
@@ -1826,51 +3427,18 @@
         },
         "promotion_eligible": {
           "type": "boolean"
+        },
+        "joint_spa_member_1x": {
+          "type": "boolean"
+        },
+        "joint_spa_member_2x": {
+          "type": "boolean"
         }
       },
       "allOf": [
         {
           "if": {
             "properties": {
-              "l1": {
-                "type": "null"
-              }
-            },
-            "required": [
-              "l1"
-            ]
-          },
-          "then": {
-            "properties": {
-              "gate1_wrapper": {
-                "properties": {
-                  "passed": {
-                    "const": false
-                  },
-                  "passive_fills": {
-                    "const": 0
-                  }
-                }
-              },
-              "gates": {
-                "properties": {
-                  "gate1": {
-                    "const": false
-                  },
-                  "all_passed": {
-                    "const": false
-                  }
-                }
-              },
-              "promotion_eligible": {
-                "const": false
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
               "gate1_wrapper": {
                 "properties": {
                   "passed": {
@@ -1894,77 +3462,6 @@
               },
               "promotion_eligible": {
                 "const": false
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "gates": {
-                "properties": {
-                  "gate1": {
-                    "const": true
-                  }
-                }
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "gate1_wrapper": {
-                "properties": {
-                  "passed": {
-                    "const": true
-                  },
-                  "passive_fills": {
-                    "minimum": 16
-                  }
-                }
-              },
-              "l1": {
-                "type": "object",
-                "properties": {
-                  "passive_order_submitted": {
-                    "const": true
-                  },
-                  "passive_fills": {
-                    "minimum": 16
-                  },
-                  "events_replayed": {
-                    "minimum": 1
-                  },
-                  "fill_rate": {
-                    "exclusiveMinimum": 0.0
-                  },
-                  "markout_bps": {
-                    "allOf": [
-                      {
-                        "$ref": "#/$defs/finite_number"
-                      },
-                      {
-                        "minimum": -20.0
-                      }
-                    ]
-                  },
-                  "mean_markout_bps": {
-                    "oneOf": [
-                      {
-                        "allOf": [
-                          {
-                            "$ref": "#/$defs/finite_number"
-                          },
-                          {
-                            "minimum": -20.0
-                          }
-                        ]
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  }
-                }
               }
             }
           }
@@ -2277,6 +3774,22 @@
                     }
                   }
                 }
+              },
+              "all_triggers_scored": {
+                "const": true
+              },
+              "by_trigger_timeframe": {
+                "minProperties": 1,
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "joint_spa_member_1x": {
+                "const": true
+              },
+              "joint_spa_member_2x": {
+                "const": true
               }
             }
           }
@@ -2322,6 +3835,9 @@
               "$ref": "#/$defs/leg_evaluation"
             },
             {
+              "$ref": "#/$defs/directional_leg_gate1"
+            },
+            {
               "properties": {
                 "l1": {
                   "oneOf": [
@@ -2346,6 +3862,9 @@
           "allOf": [
             {
               "$ref": "#/$defs/leg_evaluation"
+            },
+            {
+              "$ref": "#/$defs/directional_leg_gate1"
             },
             {
               "properties": {
@@ -2374,23 +3893,7 @@
               "$ref": "#/$defs/leg_evaluation"
             },
             {
-              "properties": {
-                "l1": {
-                  "oneOf": [
-                    {
-                      "type": "null"
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "side": {
-                          "const": "COMBINED"
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
+              "$ref": "#/$defs/combined_leg_gate1"
             }
           ]
         }
@@ -2435,14 +3938,45 @@
                     }
                   }
                 }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "LONG": {
+                "properties": {
+                  "gates": {
+                    "properties": {
+                      "gate1": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
               },
+              "SHORT": {
+                "properties": {
+                  "gates": {
+                    "properties": {
+                      "gate1": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
               "COMBINED": {
                 "properties": {
-                  "l1": {
-                    "type": "object",
+                  "gates": {
                     "properties": {
-                      "passive_fills": {
-                        "minimum": 32
+                      "gate1": {
+                        "const": true
                       }
                     }
                   }
@@ -2711,8 +4245,249 @@
         {"if":{"properties":{"n_trials_cumulative":{"const":253}},"required":["n_trials_cumulative"]},"then":{"properties":{"thresholds":{"properties":{"hlz_t_hurdle":{"const":4.403091015382436}}},"legs":{"additionalProperties":{"additionalProperties":{"properties":{"falsification_1x":{"properties":{"hlz_t_hurdle":{"const":4.403091015382436}}},"falsification_2x":{"properties":{"hlz_t_hurdle":{"const":4.403091015382436}}}},"anyOf":[{"properties":{"gates":{"properties":{"gate6":{"const":false}}}}},{"properties":{"falsification_1x":{"properties":{"hac_t":{"minimum":4.403091015382436}}},"falsification_2x":{"properties":{"hac_t":{"minimum":4.403091015382436}}}}}]}}}}}},
         {"if":{"properties":{"n_trials_cumulative":{"const":254}},"required":["n_trials_cumulative"]},"then":{"properties":{"thresholds":{"properties":{"hlz_t_hurdle":{"const":4.40394640975312}}},"legs":{"additionalProperties":{"additionalProperties":{"properties":{"falsification_1x":{"properties":{"hlz_t_hurdle":{"const":4.40394640975312}}},"falsification_2x":{"properties":{"hlz_t_hurdle":{"const":4.40394640975312}}}},"anyOf":[{"properties":{"gates":{"properties":{"gate6":{"const":false}}}}},{"properties":{"falsification_1x":{"properties":{"hac_t":{"minimum":4.40394640975312}}},"falsification_2x":{"properties":{"hac_t":{"minimum":4.40394640975312}}}}}]}}}}}},
         {"if":{"properties":{"n_trials_cumulative":{"const":255}},"required":["n_trials_cumulative"]},"then":{"properties":{"thresholds":{"properties":{"hlz_t_hurdle":{"const":4.404798291684977}}},"legs":{"additionalProperties":{"additionalProperties":{"properties":{"falsification_1x":{"properties":{"hlz_t_hurdle":{"const":4.404798291684977}}},"falsification_2x":{"properties":{"hlz_t_hurdle":{"const":4.404798291684977}}}},"anyOf":[{"properties":{"gates":{"properties":{"gate6":{"const":false}}}}},{"properties":{"falsification_1x":{"properties":{"hac_t":{"minimum":4.404798291684977}}},"falsification_2x":{"properties":{"hac_t":{"minimum":4.404798291684977}}}}}]}}}}}},
-        {"if":{"properties":{"n_trials_cumulative":{"const":256}},"required":["n_trials_cumulative"]},"then":{"properties":{"thresholds":{"properties":{"hlz_t_hurdle":{"const":4.405646689338995}}},"legs":{"additionalProperties":{"additionalProperties":{"properties":{"falsification_1x":{"properties":{"hlz_t_hurdle":{"const":4.405646689338995}}},"falsification_2x":{"properties":{"hlz_t_hurdle":{"const":4.405646689338995}}}},"anyOf":[{"properties":{"gates":{"properties":{"gate6":{"const":false}}}}},{"properties":{"falsification_1x":{"properties":{"hac_t":{"minimum":4.405646689338995}}},"falsification_2x":{"properties":{"hac_t":{"minimum":4.405646689338995}}}}}]}}}}}}
+        {"if":{"properties":{"n_trials_cumulative":{"const":256}},"required":["n_trials_cumulative"]},"then":{"properties":{"thresholds":{"properties":{"hlz_t_hurdle":{"const":4.405646689338995}}},"legs":{"additionalProperties":{"additionalProperties":{"properties":{"falsification_1x":{"properties":{"hlz_t_hurdle":{"const":4.405646689338995}}},"falsification_2x":{"properties":{"hlz_t_hurdle":{"const":4.405646689338995}}}},"anyOf":[{"properties":{"gates":{"properties":{"gate6":{"const":false}}}}},{"properties":{"falsification_1x":{"properties":{"hac_t":{"minimum":4.405646689338995}}},"falsification_2x":{"properties":{"hac_t":{"minimum":4.405646689338995}}}}}]}}}}}},
+        {"if":{"properties":{"n_trials_cumulative":{"minimum":257}},"required":["n_trials_cumulative"]},"then":{"properties":{"thresholds":{"properties":{"hlz_t_hurdle":{"allOf":[{"$ref":"#/$defs/finite_number"},{"minimum":4.40649163054886,"maximum":6.992512607855487}]}}},"legs":{"additionalProperties":{"additionalProperties":{"properties":{"falsification_1x":{"properties":{"hlz_t_hurdle":{"allOf":[{"$ref":"#/$defs/finite_number"},{"minimum":4.40649163054886,"maximum":6.992512607855487}]}}},"falsification_2x":{"properties":{"hlz_t_hurdle":{"allOf":[{"$ref":"#/$defs/finite_number"},{"minimum":4.40649163054886,"maximum":6.992512607855487}]}}}},"anyOf":[{"properties":{"gates":{"properties":{"gate6":{"const":false}}}}},{"properties":{"falsification_1x":{"properties":{"hac_t":{"minimum":4.40649163054886}}},"falsification_2x":{"properties":{"hac_t":{"minimum":4.40649163054886}}}}}]}}}}}}
       ]
+    },
+    "l1_replay_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "markout_horizon_ns",
+        "orders_evaluated",
+        "engine_error_orders",
+        "end_of_data_orders",
+        "missing_return_code_orders",
+        "shortened_horizon_orders",
+        "invalid_horizon_book_orders",
+        "no_horizon_orders",
+        "failing_stages"
+      ],
+      "properties": {
+        "markout_horizon_ns": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "orders_evaluated": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "engine_error_orders": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_of_data_orders": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "missing_return_code_orders": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "shortened_horizon_orders": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "invalid_horizon_book_orders": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "no_horizon_orders": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failing_stages": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "initial_elapse",
+              "order_submission",
+              "final_elapse"
+            ]
+          }
+        }
+      }
+    },
+    "directional_leg_gate1": {
+      "description": "LONG/SHORT Gate-1 evidence: a passing wrapper or gate1 requires a valid, fully audited fixed-horizon receipt with usable replay provenance and positive coverage.",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "l1": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "l1"
+            ]
+          },
+          "then": {
+            "properties": {
+              "gate1_wrapper": {
+                "properties": {
+                  "passed": {
+                    "const": false
+                  }
+                }
+              },
+              "gates": {
+                "properties": {
+                  "gate1": {
+                    "const": false
+                  },
+                  "all_passed": {
+                    "const": false
+                  }
+                }
+              },
+              "promotion_eligible": {
+                "const": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gates": {
+                "properties": {
+                  "gate1": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "gate1_wrapper": {
+                "properties": {
+                  "passed": {
+                    "const": true
+                  }
+                }
+              },
+              "l1": {
+                "type": "object",
+                "properties": {
+                  "passive_order_submitted": {
+                    "const": true
+                  },
+                  "passive_fills": {
+                    "minimum": 16
+                  },
+                  "events_replayed": {
+                    "minimum": 1
+                  },
+                  "fill_rate": {
+                    "exclusiveMinimum": 0.0
+                  },
+                  "markout_bps": {
+                    "allOf": [
+                      {
+                        "$ref": "#/$defs/finite_number"
+                      },
+                      {
+                        "minimum": -20.0
+                      }
+                    ]
+                  },
+                  "mean_markout_bps": {
+                    "oneOf": [
+                      {
+                        "allOf": [
+                          {
+                            "$ref": "#/$defs/finite_number"
+                          },
+                          {
+                            "minimum": -20.0
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "engine": {
+                    "const": "hftbacktest"
+                  },
+                  "engine_version": {
+                    "type": "string",
+                    "pattern": "^[0-9]+\\.[0-9]+(\\.[0-9]+)?([.+-][0-9A-Za-z.+-]+)?$"
+                  },
+                  "queue_model": {
+                    "type": "string",
+                    "pattern": "^(RiskAdverseQueueModel|LogProbQueueModel|PowerProbQueueModel\\(n=[0-9]+(\\.[0-9]+)?\\))$"
+                  },
+                  "exchange_model": {
+                    "enum": [
+                      "NoPartialFillExchange",
+                      "PartialFillExchange"
+                    ]
+                  },
+                  "latency_model": {
+                    "type": "string",
+                    "pattern": "^(IntpOrderLatency|ConstantLatency)\\([0-9]+ns/[0-9]+ns\\)$"
+                  },
+                  "coverage_ratio": {
+                    "exclusiveMinimum": 0.0
+                  },
+                  "replay_audit": {
+                    "properties": {
+                      "markout_horizon_ns": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "orders_evaluated": {
+                        "minimum": 1
+                      },
+                      "engine_error_orders": {
+                        "const": 0
+                      },
+                      "end_of_data_orders": {
+                        "const": 0
+                      },
+                      "missing_return_code_orders": {
+                        "const": 0
+                      },
+                      "shortened_horizon_orders": {
+                        "const": 0
+                      },
+                      "invalid_horizon_book_orders": {
+                        "const": 0
+                      },
+                      "no_horizon_orders": {
+                        "const": 0
+                      },
+                      "failing_stages": {
+                        "maxItems": 0
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "combined_leg_gate1": {
+      "description": "COMBINED stores no own L1 receipt; its Gate 1 is derived from LONG and SHORT.",
+      "properties": {
+        "l1": {
+          "type": "null"
+        }
+      }
     }
   }
 }

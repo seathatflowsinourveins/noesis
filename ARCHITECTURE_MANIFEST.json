@@ -1348,6 +1348,7 @@
     "tests/e2e_extreme_mover/test_tier2_boundary_corner_cases.py",
     "tests/e2e_extreme_mover/test_tier3_cross_feature_combinations.py",
     "tests/e2e_extreme_mover/test_tier4_real_world_scenarios.py",
+    "tests/fixed_horizon_l1_fixtures.py",
     "tests/fixtures/release_digest/src/example.py",
     "tests/fixtures/release_digest/src/example/UPPER.txt",
     "tests/fixtures/release_digest/src/example/inner/data.txt",

@@ -67,7 +67,25 @@ PREWALL_FIT_MAX_DATE: Final[date] = date(2026, 10, 1)
 CANONICAL_PREWALL_CUTOFF_ISO: Final[str] = "2026-10-15"
 CANONICAL_TUNING_WINDOW_ISO: Final[str] = "2024-01-01..2026-10-01"
 CANONICAL_HOLDOUT_WINDOW_ISO: Final[str] = "2026-10-02..2026-10-15"
-MAX_SUPPORTED_CUMULATIVE_TRIALS: Final[int] = 256
+# P1-10: cumulative study trial ledgers are unbounded in practice (H110 preregisters K >= 1746;
+# the repository records K = 3794). Python binds the exact HLZ hurdle for every JSON-safe K;
+# the standalone Draft 2020-12 schema binds it exactly for K <= HLZ_EXACT_SCHEMA_MAX_K and
+# brackets it monotonically (h(257) <= hurdle <= h(10**9)) beyond that. 10**9 keeps the HLZ tail
+# probability far above float64 resolution of `1 - 0.00135 / K`.
+MAX_SUPPORTED_CUMULATIVE_TRIALS: Final[int] = 1_000_000_000
+HLZ_EXACT_SCHEMA_MAX_K: Final[int] = 256
+# P2-1: documented stricter-policy ladders (Draft 2020-12 binds each rung exactly).
+GATE1_MIN_L1_FILLS_POLICIES: Final[tuple[int, ...]] = (16, 20, 24, 32, 48, 64)
+SPA_ALPHA_POLICIES: Final[tuple[float, ...]] = (0.05, 0.025, 0.02, 0.01, 0.005, 0.001)
+# P1-7 / R5 C: usable replay provenance required on every passing (promoted) L1 receipt.
+L1_PROMOTED_ENGINE: Final[str] = "hftbacktest"
+L1_ENGINE_VERSION_PATTERN: Final[str] = r"^[0-9]+\.[0-9]+(\.[0-9]+)?([.+-][0-9A-Za-z.+-]+)?$"
+L1_QUEUE_MODEL_PATTERN: Final[str] = (
+    r"^(RiskAdverseQueueModel|LogProbQueueModel|PowerProbQueueModel\(n=[0-9]+(\.[0-9]+)?\))$"
+)
+L1_LATENCY_MODEL_PATTERN: Final[str] = r"^(IntpOrderLatency|ConstantLatency)\([0-9]+ns/[0-9]+ns\)$"
+L1_EXCHANGE_MODELS: Final[tuple[str, ...]] = ("NoPartialFillExchange", "PartialFillExchange")
+L1_REPLAY_STAGES: Final[tuple[str, ...]] = ("initial_elapse", "order_submission", "final_elapse")
 _CANONICAL_HLZ_FLOOR_K1: Final[float] = float(NormalDist().inv_cdf(1.0 - 0.00135))
 _CPCV_8_3_MAX_SPLITS: Final[int] = 56
 _CPCV_8_3_MAX_OOS_PATHS: Final[int] = 21
@@ -1369,6 +1387,18 @@ _L1_REQUIRED_KEYS: Final[tuple[str, ...]] = (
     "median_markout_bps",
     "coverage_ratio",
     "events_replayed",
+    "replay_audit",
+)
+_L1_REPLAY_AUDIT_REQUIRED_KEYS: Final[tuple[str, ...]] = (
+    "markout_horizon_ns",
+    "orders_evaluated",
+    "engine_error_orders",
+    "end_of_data_orders",
+    "missing_return_code_orders",
+    "shortened_horizon_orders",
+    "invalid_horizon_book_orders",
+    "no_horizon_orders",
+    "failing_stages",
 )
 _THRESHOLDS_V2_REQUIRED_KEYS: Final[tuple[str, ...]] = (
     "gate1_min_l1_fills",
@@ -1383,13 +1413,11 @@ _THRESHOLDS_V2_REQUIRED_KEYS: Final[tuple[str, ...]] = (
     "max_session_drawdown_pct",
 )
 _JOINT_SPA_BLOCK_REQUIRED_KEYS: Final[tuple[str, ...]] = (
-    "spa_n_models",
-    "cell_ids",
     "spa_panel_unit",
     "spa_n_dates",
-    "spa_p_lower",
-    "spa_p_consistent",
     "spa_p_upper",
+    "spa_p_upper_minus_consistent",
+    "spa_p_consistent_minus_lower",
     "spa_variance_estimator",
     "spa_bootstrap",
     "spa_block_size",
@@ -1419,11 +1447,12 @@ _LEG_REQUIRED_KEYS: Final[tuple[str, ...]] = (
     "stress_regimes",
     "eb_calibration",
     "shadow",
+    "joint_spa_member_1x",
+    "joint_spa_member_2x",
     "promotion_eligible",
 )
 _GATE1_WRAPPER_REQUIRED_KEYS: Final[tuple[str, ...]] = (
     "passed",
-    "passive_fills",
     "min_l1_fills",
     "markout_floor_bps",
     "fail_closed_reason",
@@ -1504,6 +1533,11 @@ _SHADOW_REQUIRED_KEYS: Final[tuple[str, ...]] = (
     "coverage_target",
     "empirical_coverage",
 )
+
+
+def _require_policy_int(value: Any, *, allowed: Sequence[int], path: str) -> None:
+    if type(value) is not int or value not in allowed:
+        raise ValueError(f"Expected strict integer in {tuple(allowed)} at {path}, got {value!r}")
 
 
 def _require_keys_present(obj: Any, keys: Sequence[str], *, path: str) -> None:
@@ -1590,8 +1624,10 @@ def _assert_strict_wire_manifest_v2(
     )
     th_obj = payload["thresholds"]
     _require_keys_present(th_obj, _THRESHOLDS_V2_REQUIRED_KEYS, path="$.thresholds")
-    _require_exact_int(
-        th_obj["gate1_min_l1_fills"], expected=16, path="$.thresholds.gate1_min_l1_fills"
+    _require_policy_int(
+        th_obj["gate1_min_l1_fills"],
+        allowed=GATE1_MIN_L1_FILLS_POLICIES,
+        path="$.thresholds.gate1_min_l1_fills",
     )
     _require_exact_int(
         th_obj["cpcv_min_samples"], expected=48, path="$.thresholds.cpcv_min_samples"
@@ -1634,11 +1670,18 @@ def _assert_strict_wire_manifest_v2(
             _require_keys_present(
                 gw_obj, _GATE1_WRAPPER_REQUIRED_KEYS, path=f"{lpath}.gate1_wrapper"
             )
-            _require_exact_int(
-                gw_obj["min_l1_fills"], expected=16, path=f"{lpath}.gate1_wrapper.min_l1_fills"
+            _require_policy_int(
+                gw_obj["min_l1_fills"],
+                allowed=GATE1_MIN_L1_FILLS_POLICIES,
+                path=f"{lpath}.gate1_wrapper.min_l1_fills",
             )
             if leg["l1"] is not None:
                 _require_keys_present(leg["l1"], _L1_REQUIRED_KEYS, path=f"{lpath}.l1")
+                _require_keys_present(
+                    leg["l1"]["replay_audit"],
+                    _L1_REPLAY_AUDIT_REQUIRED_KEYS,
+                    path=f"{lpath}.l1.replay_audit",
+                )
             cpcv_blk = leg["cpcv"]
             _require_keys_present(cpcv_blk, _CPCV_REQUIRED_KEYS, path=f"{lpath}.cpcv")
             _require_exact_int(cpcv_blk["n_groups"], expected=8, path=f"{lpath}.cpcv.n_groups")
@@ -1742,7 +1785,7 @@ class ManifestV2Thresholds(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    gate1_min_l1_fills: Literal[16] = 16
+    gate1_min_l1_fills: StrictInt = 16
     gate1_markout_floor_bps: float = -20.0
     cpcv_min_samples: Literal[48] = 48
     cpcv_min_oos_paths: Literal[16] = 16
@@ -1757,8 +1800,13 @@ class ManifestV2Thresholds(BaseModel):
     @classmethod
     def _val_raw_threshold_ints(cls, data: Any) -> Any:
         if isinstance(data, Mapping):
+            if "gate1_min_l1_fills" in data:
+                _require_policy_int(
+                    data["gate1_min_l1_fills"],
+                    allowed=GATE1_MIN_L1_FILLS_POLICIES,
+                    path="$.thresholds.gate1_min_l1_fills",
+                )
             for fld, expected in (
-                ("gate1_min_l1_fills", 16),
                 ("cpcv_min_samples", 48),
                 ("cpcv_min_oos_paths", 16),
             ):
@@ -1796,8 +1844,11 @@ class ManifestV2Thresholds(BaseModel):
     @classmethod
     def _val_spa_alpha(cls, v: Any) -> float:
         val = _require_finite_float_strict(v, field_name="spa_alpha")
-        if val != 0.05:
-            raise ValueError(f"thresholds.spa_alpha must equal canonical 0.05, got {val}")
+        if val not in SPA_ALPHA_POLICIES:
+            raise ValueError(
+                f"thresholds.spa_alpha must be a documented policy rung {SPA_ALPHA_POLICIES} "
+                f"(canonical 0.05; stricter rungs allowed), got {val}"
+            )
         return val
 
     @field_validator("hlz_t_hurdle", mode="before")
@@ -1811,18 +1862,20 @@ class ManifestV2Thresholds(BaseModel):
 class JointSpaBlockV2(BaseModel):
     """Study-level Gate 5 Hansen Joint Multi-Model SPA via arch stationary-bootstrap kernel LRV.
 
-    Explicitly distinct from Gate 6 Newey-West HAC (`hac_lags`).
+    Explicitly distinct from Gate 6 Newey-West HAC (`hac_lags`). Panel membership is stored once,
+    on each leg (`joint_spa_member_1x` / `joint_spa_member_2x`), so the model count and distinct
+    cell ids are derived rather than duplicated. The arch SPA ordering
+    `lower <= consistent <= upper` is stored natively as the upper bound plus two non-negative
+    deltas, so unmodified Draft 2020-12 rejects any reversed ordering.
     """
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    spa_n_models: NonNegInt = 0
-    cell_ids: list[str] = Field(default_factory=list)
     spa_panel_unit: Literal["ET_TRADE_DATE"] = "ET_TRADE_DATE"
     spa_n_dates: NonNegInt = 0
-    spa_p_lower: float | None = None
-    spa_p_consistent: float | None = None
     spa_p_upper: float | None = None
+    spa_p_upper_minus_consistent: float | None = None
+    spa_p_consistent_minus_lower: float | None = None
     spa_variance_estimator: Literal["arch_kernel_lrv_stationary_bootstrap"] = (
         "arch_kernel_lrv_stationary_bootstrap"
     )
@@ -1850,20 +1903,54 @@ class JointSpaBlockV2(BaseModel):
                     _require_exact_int(data[fld], expected=expected, path=f"$.joint_spa.{fld}")
         return data
 
-    @field_validator("spa_p_lower", "spa_p_consistent", "spa_p_upper", mode="before")
+    @field_validator(
+        "spa_p_upper",
+        "spa_p_upper_minus_consistent",
+        "spa_p_consistent_minus_lower",
+        mode="before",
+    )
     @classmethod
     def _val_pvals(cls, v: Any) -> float | None:
         return _require_finite_float(v, field_name="spa_p", allow_none=True, ge=0.0, le=1.0)
 
+    @property
+    def spa_p_consistent(self) -> float | None:
+        if self.spa_p_upper is None or self.spa_p_upper_minus_consistent is None:
+            return None
+        return max(0.0, self.spa_p_upper - self.spa_p_upper_minus_consistent)
+
+    @property
+    def spa_p_lower(self) -> float | None:
+        cons = self.spa_p_consistent
+        if cons is None or self.spa_p_consistent_minus_lower is None:
+            return None
+        return max(0.0, cons - self.spa_p_consistent_minus_lower)
+
     @model_validator(mode="after")
-    def _validate_models_match(self) -> JointSpaBlockV2:
-        if any(not isinstance(cid, str) or not cid for cid in self.cell_ids):
-            raise ValueError("joint_spa.cell_ids must contain non-empty strings")
-        if len(self.cell_ids) != self.spa_n_models:
+    def _validate_spa_ordering(self) -> JointSpaBlockV2:
+        vals = (
+            self.spa_p_upper,
+            self.spa_p_upper_minus_consistent,
+            self.spa_p_consistent_minus_lower,
+        )
+        if any(v is None for v in vals) and not all(v is None for v in vals):
             raise ValueError(
-                f"joint_spa.spa_n_models ({self.spa_n_models}) must equal "
-                f"len(cell_ids) ({len(self.cell_ids)})"
+                "joint_spa p-values must be all null or all present "
+                "(spa_p_upper, spa_p_upper_minus_consistent, spa_p_consistent_minus_lower)"
             )
+        if self.spa_p_upper is not None:
+            assert self.spa_p_upper_minus_consistent is not None  # noqa: S101
+            assert self.spa_p_consistent_minus_lower is not None  # noqa: S101
+            if (
+                self.spa_p_upper
+                - self.spa_p_upper_minus_consistent
+                - self.spa_p_consistent_minus_lower
+                < -1e-12
+            ):
+                raise ValueError(
+                    "joint_spa ordering requires 0 <= spa_p_lower <= spa_p_consistent <= "
+                    "spa_p_upper (deltas exceed spa_p_upper)"
+                )
         return self
 
 
@@ -1934,13 +2021,12 @@ class CausalityCountsV2(BaseModel):
 
 
 class Gate1WrapperV2(BaseModel):
-    """Fail-closed Gate 1 wrapper summary."""
+    """Fail-closed Gate 1 wrapper summary (fill counts are stored once, on the L1 receipt)."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     passed: StrictBool
-    passive_fills: NonNegInt
-    min_l1_fills: Literal[16] = 16
+    min_l1_fills: StrictInt = 16
     markout_floor_bps: float = -20.0
     fail_closed_reason: str | None = None
 
@@ -1948,8 +2034,10 @@ class Gate1WrapperV2(BaseModel):
     @classmethod
     def _val_raw_gw_ints(cls, data: Any) -> Any:
         if isinstance(data, Mapping) and "min_l1_fills" in data:
-            _require_exact_int(
-                data["min_l1_fills"], expected=16, path="$.gate1_wrapper.min_l1_fills"
+            _require_policy_int(
+                data["min_l1_fills"],
+                allowed=GATE1_MIN_L1_FILLS_POLICIES,
+                path="$.gate1_wrapper.min_l1_fills",
             )
         return data
 
@@ -1963,13 +2051,76 @@ class Gate1WrapperV2(BaseModel):
             )
         return val
 
+    @model_validator(mode="after")
+    def _validate_reason(self) -> Gate1WrapperV2:
+        if self.passed and self.fail_closed_reason is not None:
+            raise ValueError(
+                "gate1_wrapper.passed=True requires fail_closed_reason=null, got "
+                f"{self.fail_closed_reason!r}"
+            )
+        return self
+
+
+class L1ReplayAuditV2(BaseModel):
+    """Three-call hftbacktest replay audit (initial elapse, submission, final elapse).
+
+    Failure categories are stored as per-category order counts so standalone Draft 2020-12 can
+    require them to be exactly zero on any passing Gate-1 receipt.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    markout_horizon_ns: PosInt | None
+    orders_evaluated: NonNegInt
+    engine_error_orders: NonNegInt
+    end_of_data_orders: NonNegInt
+    missing_return_code_orders: NonNegInt
+    shortened_horizon_orders: NonNegInt
+    invalid_horizon_book_orders: NonNegInt
+    no_horizon_orders: NonNegInt
+    failing_stages: list[Literal["initial_elapse", "order_submission", "final_elapse"]]
+
+    @model_validator(mode="after")
+    def _validate_audit(self) -> L1ReplayAuditV2:
+        if len(set(self.failing_stages)) != len(self.failing_stages):
+            raise ValueError("replay_audit.failing_stages must contain unique stages")
+        for fld in (
+            "engine_error_orders",
+            "end_of_data_orders",
+            "missing_return_code_orders",
+            "shortened_horizon_orders",
+            "invalid_horizon_book_orders",
+            "no_horizon_orders",
+        ):
+            if int(getattr(self, fld)) > self.orders_evaluated:
+                raise ValueError(f"replay_audit.{fld} cannot exceed orders_evaluated")
+        if self.markout_horizon_ns is None and self.no_horizon_orders != self.orders_evaluated:
+            raise ValueError(
+                "replay_audit.markout_horizon_ns=null requires every order to be a no-horizon run"
+            )
+        return self
+
+    @property
+    def fixed_horizon_clean(self) -> bool:
+        return bool(
+            self.markout_horizon_ns is not None
+            and self.orders_evaluated >= 1
+            and self.engine_error_orders == 0
+            and self.end_of_data_orders == 0
+            and self.missing_return_code_orders == 0
+            and self.shortened_horizon_orders == 0
+            and self.invalid_horizon_book_orders == 0
+            and self.no_horizon_orders == 0
+            and not self.failing_stages
+        )
+
 
 class L1QueueMarkoutV2(BaseModel):
     """Rust hftbacktest L1 queue-markout execution receipt with explicit directional lineage."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    side: Literal["BUY", "SELL", "COMBINED"]
+    side: Literal["BUY", "SELL"]
     engine: str = Field(min_length=1)
     engine_version: str = Field(min_length=1)
     queue_model: str = Field(min_length=1)
@@ -1983,6 +2134,7 @@ class L1QueueMarkoutV2(BaseModel):
     median_markout_bps: float | None
     coverage_ratio: float
     events_replayed: NonNegInt
+    replay_audit: L1ReplayAuditV2
 
     @field_validator("fill_rate", "coverage_ratio", mode="before")
     @classmethod
@@ -2011,7 +2163,21 @@ class L1QueueMarkoutV2(BaseModel):
                 )
             if self.fill_rate <= 0.0:
                 raise ValueError("L1 receipt cannot report passive_fills > 0 with fill_rate <= 0")
+        if self.passive_fills > self.replay_audit.orders_evaluated:
+            raise ValueError("L1 receipt passive_fills cannot exceed replay_audit.orders_evaluated")
         return self
+
+    @property
+    def usable_replay_provenance(self) -> bool:
+        """P1-7: concrete, non-placeholder replay provenance with positive coverage."""
+        return bool(
+            self.engine == L1_PROMOTED_ENGINE
+            and re.fullmatch(L1_ENGINE_VERSION_PATTERN, self.engine_version) is not None
+            and re.fullmatch(L1_QUEUE_MODEL_PATTERN, self.queue_model) is not None
+            and self.exchange_model in L1_EXCHANGE_MODELS
+            and re.fullmatch(L1_LATENCY_MODEL_PATTERN, self.latency_model) is not None
+            and self.coverage_ratio > 0.0
+        )
 
 
 class CpcvSpecV2(BaseModel):
@@ -2057,6 +2223,18 @@ class CpcvSpecV2(BaseModel):
         return _require_finite_float_strict(
             v, field_name="min_test_fold_obs_fraction", ge=0.0, le=_CPCV_8_3_MAX_TEST_FRAC
         )
+
+    @model_validator(mode="after")
+    def _validate_split_path_partition(self) -> CpcvSpecV2:
+        # P1-8: each 8/3 split fills n_test_groups (3) held-out group slots and every completed
+        # OOS path needs n_groups (8) of them (skfolio `n_splits * n_test_folds ==
+        # n_paths * n_folds`), so completed paths can never exceed floor(3 * splits / 8).
+        if self.n_groups * self.observed_oos_paths > self.n_test_groups * self.observed_splits:
+            raise ValueError(
+                f"Fail-closed CPCV invariant: {self.observed_oos_paths} completed OOS paths "
+                f"require >= ceil(8 * paths / 3) splits, got {self.observed_splits}"
+            )
+        return self
 
 
 class FalsificationCostBlockV2(BaseModel):
@@ -2326,6 +2504,8 @@ class LegEvaluationV2(BaseModel):
     stress_regimes: StressRegimesV2
     eb_calibration: EmpiricalBayesCalibrationV2
     shadow: MapieShadowBlockV2
+    joint_spa_member_1x: StrictBool
+    joint_spa_member_2x: StrictBool
     promotion_eligible: StrictBool
 
     @model_validator(mode="before")
@@ -2367,31 +2547,7 @@ class LegEvaluationV2(BaseModel):
                 f"falsification_2x.cost_table_source "
                 f"({self.falsification_2x.cost_table_source!r})"
             )
-        l1_valid = bool(
-            self.l1 is not None
-            and self.l1.passive_order_submitted is True
-            and self.l1.passive_fills > 0
-            and self.l1.events_replayed >= 1
-            and self.l1.passive_fills >= self.gate1_wrapper.min_l1_fills
-            and self.l1.fill_rate > 0.0
-            and self.l1.markout_bps is not None
-            and math.isfinite(self.l1.markout_bps)
-            and self.l1.markout_bps >= self.gate1_wrapper.markout_floor_bps
-            and (
-                self.l1.mean_markout_bps is None
-                or self.l1.mean_markout_bps >= self.gate1_wrapper.markout_floor_bps
-            )
-        )
-        if self.l1 is None and self.gate1_wrapper.passive_fills != 0:
-            raise ValueError("gate1_wrapper.passive_fills must be 0 when l1 is None")
-        if self.l1 is not None and self.gate1_wrapper.passive_fills != self.l1.passive_fills:
-            raise ValueError("gate1_wrapper.passive_fills must match l1.passive_fills")
-        if not l1_valid and (self.gate1_wrapper.passed or self.gates.gate1):
-            raise ValueError(
-                "Fail-closed Gate 1 violation: absent or invalid L1 cannot pass Gate 1"
-            )
-        if self.gates.gate1 is not self.gate1_wrapper.passed:
-            raise ValueError("gates.gate1 must match gate1_wrapper.passed")
+        self._validate_gate1_evidence()
         if self.gates.gate3 and not (
             1 <= self.cpcv.observed_splits <= _CPCV_8_3_MAX_SPLITS
             and 16 <= self.cpcv.observed_oos_paths <= _CPCV_8_3_MAX_OOS_PATHS
@@ -2415,7 +2571,71 @@ class LegEvaluationV2(BaseModel):
             )
         if not self.gates.all_passed and self.promotion_eligible:
             raise ValueError("Fail-closed 6-gate invariant: all_passed=False blocks promotion")
+        if self.promotion_eligible:
+            # NB-1: a promoted leg must have scored every trigger (positive per-timeframe counts).
+            if self.all_triggers_scored is not True:
+                raise ValueError(
+                    "Fail-closed trigger invariant: promotion requires all_triggers_scored"
+                )
+            if not self.by_trigger_timeframe or any(
+                int(v) < 1 for v in self.by_trigger_timeframe.values()
+            ):
+                raise ValueError(
+                    "Fail-closed trigger invariant: promotion requires non-empty "
+                    "by_trigger_timeframe with positive scored counts"
+                )
+            if not (self.joint_spa_member_1x and self.joint_spa_member_2x):
+                raise ValueError(
+                    "Fail-closed joint SPA invariant: a promoted cell must be a joint SPA panel "
+                    "member at both 1x and 2x costs"
+                )
         return self
+
+    def _validate_gate1_evidence(self) -> None:
+        """Directional (LONG/SHORT) Gate 1: a passing wrapper needs a fully valid receipt."""
+        l1 = self.l1
+        l1_valid = bool(
+            l1 is not None
+            and l1.passive_order_submitted is True
+            and l1.passive_fills > 0
+            and l1.events_replayed >= 1
+            and l1.passive_fills >= self.gate1_wrapper.min_l1_fills
+            and l1.fill_rate > 0.0
+            and l1.markout_bps is not None
+            and math.isfinite(l1.markout_bps)
+            and l1.markout_bps >= self.gate1_wrapper.markout_floor_bps
+            and (
+                l1.mean_markout_bps is None
+                or l1.mean_markout_bps >= self.gate1_wrapper.markout_floor_bps
+            )
+            and l1.usable_replay_provenance
+            and l1.replay_audit.fixed_horizon_clean
+        )
+        if not l1_valid and (self.gate1_wrapper.passed or self.gates.gate1):
+            raise ValueError(
+                "Fail-closed Gate 1 violation: absent or invalid L1 (counts, markout, replay "
+                "provenance/coverage, or fixed-horizon three-call audit) cannot pass Gate 1"
+            )
+
+
+class CombinedLegEvaluationV2(LegEvaluationV2):
+    """COMBINED leg: no own L1 receipt; Gate 1 is derived from the LONG and SHORT receipts.
+
+    Storing COMBINED fills/events once (as the sum of the two directional receipts) keeps every
+    count authoritative and Draft 2020-12 enforceable without unlinked duplicate integers.
+    """
+
+    @model_validator(mode="after")
+    def _validate_no_combined_receipt(self) -> CombinedLegEvaluationV2:
+        if self.l1 is not None:
+            raise ValueError(
+                "Fail-closed directional L1 invariant: COMBINED stores no own L1 receipt "
+                "(l1 must be null; counts derive from the LONG and SHORT receipts)"
+            )
+        return self
+
+    def _validate_gate1_evidence(self) -> None:
+        return None
 
 
 class LegKindMatrixV2(BaseModel):
@@ -2425,7 +2645,7 @@ class LegKindMatrixV2(BaseModel):
 
     LONG: LegEvaluationV2
     SHORT: LegEvaluationV2
-    COMBINED: LegEvaluationV2
+    COMBINED: CombinedLegEvaluationV2
 
     @model_validator(mode="after")
     def _validate_combined_constituents(self) -> LegKindMatrixV2:
@@ -2439,35 +2659,21 @@ class LegKindMatrixV2(BaseModel):
                 f"Fail-closed directional L1 invariant: SHORT.l1.side must be 'SELL', "
                 f"got {self.SHORT.l1.side!r}"
             )
-        if self.COMBINED.l1 is not None and self.COMBINED.l1.side != "COMBINED":
+        both = bool(self.LONG.gates.gate1 and self.SHORT.gates.gate1)
+        if self.COMBINED.gates.gate1 is not both:
             raise ValueError(
-                f"Fail-closed directional L1 invariant: COMBINED.l1.side must be 'COMBINED', "
-                f"got {self.COMBINED.l1.side!r}"
+                "Fail-closed directional Gate 1 invariant: COMBINED.gates.gate1 must equal "
+                "LONG.gates.gate1 AND SHORT.gates.gate1 (derived from the BUY and SELL receipts)"
             )
-        if self.COMBINED.gates.gate1:
-            if not (self.LONG.gates.gate1 and self.SHORT.gates.gate1):
-                raise ValueError(
-                    "Fail-closed directional Gate 1 invariant: COMBINED.gates.gate1=True requires "
-                    "BOTH LONG.gates.gate1=True and SHORT.gates.gate1=True"
-                )
-            if self.LONG.l1 is None or self.SHORT.l1 is None or self.COMBINED.l1 is None:
-                raise ValueError(
-                    "Fail-closed directional Gate 1 invariant: COMBINED.gates.gate1=True requires "
-                    "non-null LONG, SHORT, and COMBINED L1 receipts"
-                )
-            exp_fills = self.LONG.l1.passive_fills + self.SHORT.l1.passive_fills
-            if self.COMBINED.l1.passive_fills != exp_fills:
-                raise ValueError(
-                    f"Fail-closed directional L1 invariant: COMBINED.l1.passive_fills "
-                    f"({self.COMBINED.l1.passive_fills}) must equal LONG + SHORT ({exp_fills})"
-                )
-            exp_ev = self.LONG.l1.events_replayed + self.SHORT.l1.events_replayed
-            if self.COMBINED.l1.events_replayed != exp_ev:
-                raise ValueError(
-                    f"Fail-closed directional L1 invariant: COMBINED.l1.events_replayed "
-                    f"({self.COMBINED.l1.events_replayed}) must equal LONG + SHORT ({exp_ev})"
-                )
         return self
+
+    @property
+    def combined_passive_fills(self) -> int:
+        return sum(leg.l1.passive_fills for leg in (self.LONG, self.SHORT) if leg.l1 is not None)
+
+    @property
+    def combined_events_replayed(self) -> int:
+        return sum(leg.l1.events_replayed for leg in (self.LONG, self.SHORT) if leg.l1 is not None)
 
 
 class UnifiedSotaBacktestManifestV2(BaseModel):
@@ -2662,15 +2868,24 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
                             f"{loc}.falsification_{cost_lbl}.hlz_t_hurdle ({fb.hlz_t_hurdle!r}) "
                             f"must equal exact canonical HLZ hurdle ({canonical_hlz!r})"
                         )
-                if leg.gates.gate1 and (
-                    leg.l1 is None
-                    or leg.l1.passive_order_submitted is not True
-                    or leg.l1.passive_fills < 16
-                    or leg.l1.events_replayed < 1
-                    or leg.l1.fill_rate <= 0.0
-                    or leg.l1.markout_bps is None
-                    or leg.l1.markout_bps < -20.0
-                    or (leg.l1.mean_markout_bps is not None and leg.l1.mean_markout_bps < -20.0)
+                if leg.gate1_wrapper.min_l1_fills != th.gate1_min_l1_fills:
+                    raise ValueError(
+                        f"{loc}.gate1_wrapper.min_l1_fills ({leg.gate1_wrapper.min_l1_fills}) "
+                        f"must equal thresholds.gate1_min_l1_fills ({th.gate1_min_l1_fills})"
+                    )
+                if (
+                    direction != "COMBINED"
+                    and leg.gates.gate1
+                    and (
+                        leg.l1 is None
+                        or leg.l1.passive_order_submitted is not True
+                        or leg.l1.passive_fills < th.gate1_min_l1_fills
+                        or leg.l1.events_replayed < 1
+                        or leg.l1.fill_rate <= 0.0
+                        or leg.l1.markout_bps is None
+                        or leg.l1.markout_bps < -20.0
+                        or (leg.l1.mean_markout_bps is not None and leg.l1.mean_markout_bps < -20.0)
+                    )
                 ):
                     raise ValueError(
                         f"{loc}.gates.gate1=True contradicts L1 receipt or study thresholds"
@@ -2706,10 +2921,11 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
                             )
                 if leg.gates.gate5:
                     for cost_lbl, fb in (("1x", f1), ("2x", f2)):
-                        if fb.spa_p_consistent >= 0.05 or fb.spa_p_upper >= 0.05:
+                        if fb.spa_p_consistent >= th.spa_alpha or fb.spa_p_upper >= th.spa_alpha:
                             raise ValueError(
                                 f"{loc}.gates.gate5=True contradicts falsification_{cost_lbl} "
-                                f"SPA p-values against study thresholds.spa_alpha (0.05)"
+                                f"SPA p-values against study thresholds.spa_alpha "
+                                f"({th.spa_alpha})"
                             )
                 if leg.gates.gate6:
                     for cost_lbl, fb in (("1x", f1), ("2x", f2)):
@@ -2755,20 +2971,99 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
                 ("2x", self.joint_spa.cost_2x),
             ):
                 if (
-                    jblock.spa_n_models < 1
+                    self.joint_spa_n_models(cost_lbl) < 1
                     or jblock.spa_n_dates < 1
-                    or jblock.spa_p_lower is None
-                    or jblock.spa_p_consistent is None
                     or jblock.spa_p_upper is None
-                    or jblock.spa_p_lower >= th.spa_alpha
-                    or jblock.spa_p_consistent >= th.spa_alpha
                     or jblock.spa_p_upper >= th.spa_alpha
                 ):
                     raise ValueError(
                         f"promotion_eligible=True requires passing joint_spa.{cost_lbl} "
-                        f"(n_models>=1, n_dates>=1, p_lower/p_consistent/p_upper < {th.spa_alpha})"
+                        f"(n_models>=1, n_dates>=1, p_lower<=p_consistent<=p_upper < "
+                        f"{th.spa_alpha})"
                     )
         return self
+
+    def joint_spa_cell_ids(self, cost: Literal["1x", "2x"]) -> list[str]:
+        """Distinct joint SPA panel cells derived from per-leg membership (stored once)."""
+        attr = "joint_spa_member_1x" if cost == "1x" else "joint_spa_member_2x"
+        return [
+            f"{kind}:{direction}"
+            for kind, matrix in self.legs.items()
+            for direction, leg in (
+                ("LONG", matrix.LONG),
+                ("SHORT", matrix.SHORT),
+                ("COMBINED", matrix.COMBINED),
+            )
+            if getattr(leg, attr) is True
+        ]
+
+    def joint_spa_n_models(self, cost: Literal["1x", "2x"]) -> int:
+        return len(self.joint_spa_cell_ids(cost))
+
+
+def build_l1_replay_audit_v2(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Project a research hftbacktest receipt onto the manifest v2 `l1.replay_audit` block.
+
+    Accepts aggregate receipts (`evaluate_hftbacktest_multi_order_markout`, carrying
+    `order_receipts`) or single-order receipts (`evaluate_hftbacktest_queue_markout`). Missing
+    evidence is recorded as unavailable (missing return codes / no horizon), never as clean.
+    """
+    orders_raw = receipt.get("order_receipts")
+    orders: list[Mapping[str, Any]] = (
+        [o for o in orders_raw if isinstance(o, Mapping)]
+        if isinstance(orders_raw, Sequence) and not isinstance(orders_raw, (str, bytes))
+        else [receipt]
+    )
+    rc_keys = ("initial_elapse_rc", "order_submit_rc", "final_elapse_rc")
+    stage_by_key = dict(zip(rc_keys, L1_REPLAY_STAGES, strict=True))
+    horizons = {o.get("markout_horizon_ns") for o in orders}
+    horizon = horizons.pop() if len(horizons) == 1 else None
+    stages: set[str] = set()
+    engine_err = eod = missing = shortened = bad_book = no_horizon = 0
+    for o in orders:
+        codes = {k: o.get(k) for k in rc_keys}
+        if any(type(v) is not int for v in codes.values()):
+            missing += 1
+        o_err = o_eod = False
+        for key, rc in codes.items():
+            if type(rc) is not int or rc == 0:
+                continue
+            stages.add(stage_by_key[key])
+            if rc == 1 and key != "order_submit_rc":
+                o_eod = True
+            else:
+                o_err = True
+        engine_err += int(o_err)
+        eod += int(o_eod)
+        o_h = o.get("markout_horizon_ns")
+        if o_h is None:
+            no_horizon += 1
+            continue
+        req_end, clock_end = o.get("requested_horizon_end_ns"), o.get("replay_clock_end_ns")
+        if not (type(req_end) is int and type(clock_end) is int and clock_end >= req_end):
+            shortened += 1
+        bid, ask = o.get("horizon_best_bid"), o.get("horizon_best_ask")
+        if not (
+            isinstance(bid, (int, float))
+            and isinstance(ask, (int, float))
+            and not isinstance(bid, bool)
+            and not isinstance(ask, bool)
+            and math.isfinite(float(bid))
+            and math.isfinite(float(ask))
+            and 0.0 < float(bid) <= float(ask)
+        ):
+            bad_book += 1
+    return {
+        "markout_horizon_ns": horizon if type(horizon) is int and horizon >= 1 else None,
+        "orders_evaluated": len(orders),
+        "engine_error_orders": engine_err,
+        "end_of_data_orders": eod,
+        "missing_return_code_orders": missing,
+        "shortened_horizon_orders": shortened,
+        "invalid_horizon_book_orders": bad_book,
+        "no_horizon_orders": no_horizon if horizon is not None else len(orders),
+        "failing_stages": [st for st in L1_REPLAY_STAGES if st in stages],
+    }
 
 
 def load_unified_sota_backtest_manifest_v2_schema() -> dict[str, Any]:

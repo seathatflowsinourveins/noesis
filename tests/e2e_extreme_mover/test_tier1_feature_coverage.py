@@ -24,6 +24,7 @@ from scripts import nautilus_mcp_server as mcp_srv
 from scripts import sync_manifest
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tests.e2e_extreme_mover import _helpers
+from tests.fixed_horizon_l1_fixtures import fixed_horizon_l1_receipt
 
 from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
@@ -916,7 +917,7 @@ def test_t1_f3_06_six_gate_falsification_long_short_combined() -> None:
         total_return_pct=8.5,
         trades_count=len(rets_by_leg["COMBINED"]),
     )
-    l1_pass = {"passive_order_submitted": True, "passive_fills": 24, "markout_bps": 1.8}
+    l1_pass = fixed_horizon_l1_receipt("BUY", fills=24, markout_bps=1.8)
     six = res.evaluate_six_gate_falsification(
         bars_df=bars,
         signals_by_ts=None,

@@ -12,6 +12,7 @@ import polars as pl
 import pytest
 from nautilus_trader import model as nm
 from nautilus_trader.persistence import ParquetDataCatalog
+from tests.fixed_horizon_l1_fixtures import fixed_horizon_l1_receipt
 
 from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
@@ -422,6 +423,7 @@ def test_evaluate_early_second_six_gate_falsification_multi_leg_and_fail_closed(
         l1_symbol="MRNA",
         l1_side="BOTH",
         min_l1_fills=16,
+        l1_markout_horizon_ns=1_000_000_000,
     )
     assert rep["gate1_l1_markout_passed"] is True
     assert rep["gate1_passive_fills"] >= 32
@@ -449,20 +451,8 @@ def test_evaluate_early_second_six_gate_falsification_multi_leg_and_fail_closed(
         n_trials_total=8,
         trial_returns=trials,
         precomputed_l1_markout_by_leg={
-            "LONG": {
-                "side": "BUY",
-                "passive_order_submitted": True,
-                "passive_fills": 20,
-                "events_replayed": 64,
-                "markout_bps": 1.0,
-            },
-            "SHORT": {
-                "side": "SELL",
-                "passive_order_submitted": True,
-                "passive_fills": 20,
-                "events_replayed": 64,
-                "markout_bps": 1.0,
-            },
+            "LONG": fixed_horizon_l1_receipt("BUY", fills=20, markout_bps=1.0),
+            "SHORT": fixed_horizon_l1_receipt("SELL", fills=20, markout_bps=1.0),
         },
     )
     assert rep_short47["legs"]["LONG"]["promoted"] is True
