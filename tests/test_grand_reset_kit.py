@@ -2961,6 +2961,143 @@ def test_ibkr_up_and_prod_sync_fail_closed_novnc_2fa_recipes() -> None:
         assert finos_url_tuple in parsed_urls, os_name
 
 
+def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
+    """Verify loopback-only passwordless x11vnc X_SCRIPTS, noVNC unit, and zero embedded creds."""
+    import shlex
+    from urllib.parse import urlparse
+
+    compose_path = REPO_ROOT / "docker" / "compose.ibkr-paper.yml"
+    compose_raw = compose_path.read_text(encoding="utf-8")
+    compose_doc = yaml.safe_load(compose_raw)
+    assert isinstance(compose_doc, dict)
+    assert compose_doc.get("name") == "ibkr-paper"
+
+    svc = compose_doc["services"]["ibkr-paper"]
+    env = svc["environment"]
+    assert isinstance(env, dict)
+
+    # Passwordless loopback-only x11vnc via upstream X_SCRIPTS; omit VNC_SERVER_PASSWORD.
+    assert "VNC_SERVER_PASSWORD" not in env
+    assert env.get("X_SCRIPTS") == "x-scripts"
+    assert "paper4002" not in compose_raw
+    assert "IBKR_VNC_PASSWORD" not in compose_raw
+    for bad_secret in ("sk-", "PK", "AKIA", "AGE-SECRET-KEY-", "-----BEGIN"):
+        assert bad_secret not in compose_raw
+
+    # Paper-only trading mode and interactive broker/2FA login controls preserved with zero creds.
+    assert env.get("TRADING_MODE") == "paper"
+    assert env.get("TWS_USERID") == "${TWS_USERID:-}"
+    assert env.get("TWS_PASSWORD") == "${TWS_PASSWORD:-}"
+    assert env.get("RELOGIN_AFTER_TWOFA_TIMEOUT") == "yes"
+    assert env.get("TWOFA_TIMEOUT_ACTION") == "restart"
+    assert str(env.get("TWOFA_EXIT_INTERVAL")) == "60"
+    assert env.get("AUTO_RESTART_TIME") == "11:59 PM"
+    assert env.get("EXISTING_SESSION_DETECTED_ACTION") == "primary"
+
+    # Inline Compose config mounts /home/ibgateway/x-scripts/10-x11vnc-nopw.sh (IPv4-only -nopw).
+    svc_configs = svc.get("configs", [])
+    assert isinstance(svc_configs, list)
+    nopw_mounts = [
+        cfg
+        for cfg in svc_configs
+        if isinstance(cfg, dict) and cfg.get("source") == "ibkr_paper_x11vnc_nopw"
+    ]
+    assert len(nopw_mounts) == 1
+    assert nopw_mounts[0].get("target") == "/home/ibgateway/x-scripts/10-x11vnc-nopw.sh"
+    assert str(nopw_mounts[0].get("mode")) in {"0o555", "365"}
+
+    top_configs = compose_doc.get("configs", {})
+    assert isinstance(top_configs, dict)
+    script_content = top_configs["ibkr_paper_x11vnc_nopw"]["content"]
+    assert isinstance(script_content, str)
+    assert script_content.startswith("#!/usr/bin/env bash\n")
+    assert "set -euo pipefail" in script_content
+
+    exec_lines = [
+        line.strip()
+        for line in script_content.splitlines()
+        if line.strip().startswith("exec x11vnc ")
+    ]
+    assert len(exec_lines) == 1, f"Expected one exec x11vnc line, got: {exec_lines!r}"
+    x11vnc_tokens = shlex.split(exec_lines[0])
+    assert x11vnc_tokens[:2] == ["exec", "x11vnc"]
+    for flag in ("-nopw", "-no6", "-noipv6", "-forever", "-shared", "-bg", "-ncache_cr"):
+        assert flag in x11vnc_tokens, f"Missing x11vnc flag {flag!r} in {x11vnc_tokens!r}"
+    assert x11vnc_tokens[x11vnc_tokens.index("-rfbport") + 1] == "5900"
+    assert x11vnc_tokens[x11vnc_tokens.index("-rfbportv6") + 1] == "-1"
+    assert x11vnc_tokens[x11vnc_tokens.index("-display") + 1] == "$${DISPLAY:-:1}"
+    for forbidden_flag in ("-passwd", "-passwdfile", "-rfbauth", "-unixpw", "-storepasswd"):
+        assert forbidden_flag not in x11vnc_tokens
+
+    # Host port bindings stay strictly loopback 127.0.0.1:4002 & 127.0.0.1:5900 (zero live ports).
+    ports = svc.get("ports", [])
+    assert ports == ["127.0.0.1:4002:4004", "127.0.0.1:5900:5900"]
+    forbidden_ports = (*LIVE_PORTS, "9223")
+    for port_spec in ports:
+        spec_str = str(port_spec)
+        assert spec_str.startswith("127.0.0.1:"), spec_str
+        assert not spec_str.startswith(("0.0.0.0:", "[::]:", ":::")), spec_str
+        for segment in spec_str.split(":"):
+            assert segment not in forbidden_ports, f"Forbidden port {segment} in {spec_str}"
+    assert "pgrep -x x11vnc" in " ".join(str(x) for x in svc["healthcheck"]["test"])
+
+    # Systemd user unit binds strictly 127.0.0.1:6080 -> 127.0.0.1:5900 with zero credentials.
+    novnc_unit_path = REPO_ROOT / "docker" / "systemd" / "ibkr-paper-novnc.service"
+    novnc_raw_bytes = novnc_unit_path.read_bytes()
+    assert b"\r\n" not in novnc_raw_bytes
+    novnc_text = novnc_raw_bytes.decode("utf-8")
+    exec_start_lines = [
+        line.split("=", 1)[1].strip()
+        for line in novnc_text.splitlines()
+        if line.startswith("ExecStart=")
+    ]
+    assert len(exec_start_lines) == 1
+    assert (
+        "/usr/bin/websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900"
+        in exec_start_lines[0]
+    )
+    for bad_bind in ("0.0.0.0", "[::]", ":::"):  # noqa: S104 - assert loopback-only binding
+        assert bad_bind not in novnc_text
+    exec_pre_lines = [
+        line.split("=", 1)[1].strip()
+        for line in novnc_text.splitlines()
+        if line.startswith("ExecStartPre=")
+    ]
+    assert len(exec_pre_lines) == 1
+    for port in forbidden_ports:
+        assert port in exec_pre_lines[0], f"ibkr-paper-novnc.service missing {port} guard"
+    for bad_cred in (
+        "paper4002",
+        "VNC_SERVER_PASSWORD",
+        "IBKR_VNC_PASSWORD",
+        "TWS_USERID",
+        "TWS_PASSWORD",
+        "password=",
+        "passwd",
+        "sk-",
+        "AKIA",
+        "-----BEGIN",
+    ):
+        assert bad_cred not in novnc_text
+
+    # Justfile noVNC URLs stay strictly loopback 127.0.0.1:6080 with zero embedded credentials.
+    just_txt = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    assert "paper4002" not in just_txt
+    assert "VNC_SERVER_PASSWORD" not in just_txt
+    assert "IBKR_VNC_PASSWORD" not in just_txt
+    novnc_urls = [
+        urlparse(tok) for tok in re.findall(r"https?://[^\s'\"`]+", just_txt) if ":6080" in tok
+    ]
+    assert novnc_urls, "Expected at least one 127.0.0.1:6080 noVNC URL in justfile"
+    for parsed in novnc_urls:
+        assert parsed.scheme == "http", parsed
+        assert parsed.netloc == "127.0.0.1:6080", parsed
+        assert parsed.username is None and parsed.password is None, parsed
+        assert parsed.path == "/vnc.html", parsed
+        assert parsed.query in {"", "autoconnect=true"}, parsed
+        assert "password=" not in parsed.query.lower(), parsed
+
+
 def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
     """Verify just login-launch --dry-run across all-clear, all-3-needed, and all modes."""
     just_bin = shutil.which("just")

@@ -46,8 +46,9 @@ services:
       ALLOW_BLIND_TRADING: "yes"
       JAVA_HEAP_SIZE: "1024"
       LP_NUM_THREADS: "2"
-      # Loopback-only (127.0.0.1:5900) interactive VNC password for one-time Paper GUI login
-      VNC_SERVER_PASSWORD: ${IBKR_VNC_PASSWORD:-paper4002}
+      # Omit VNC_SERVER_PASSWORD (which disables built-in passworded x11vnc) and launch
+      # passwordless x11vnc (-nopw) via upstream X_SCRIPTS; host access stays loopback-only (127.0.0.1:5900).
+      X_SCRIPTS: x-scripts
     ports:
       # Host loopback 4002 (IBKR_PAPER_4002) -> container socat 4004 -> container IB Gateway Paper 127.0.0.1:4002
       - "127.0.0.1:4002:4004"
@@ -66,3 +67,14 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
+    configs:
+      - source: ibkr_paper_x11vnc_nopw
+        target: /home/ibgateway/x-scripts/10-x11vnc-nopw.sh
+        mode: 0o555
+
+configs:
+  ibkr_paper_x11vnc_nopw:
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      exec x11vnc -ncache_cr -display "$${DISPLAY:-:1}" -forever -shared -bg -no6 -noipv6 -rfbport 5900 -rfbportv6 -1 -nopw
