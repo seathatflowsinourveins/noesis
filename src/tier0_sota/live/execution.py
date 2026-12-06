@@ -1458,6 +1458,12 @@ class Guard:
     # complete page (and a smaller position or a fill naming it) has since ended that stop.
     deferred_breach_position_qty: Decimal | None = None
     deferred_breach_stop_gone: bool = False
+    # Residual-cover handoff: preserve individually executable working exit-side stops and size
+    # corrective exits strictly to uncovered whole shares within the broker's quantity bound.
+    deferred_residual_exit: bool = False
+    deferred_residual_breach_id: str | None = None
+    deferred_residual_breach_price: Decimal | None = None
+    deferred_full_cover_observed: bool = False
     # R14: a child kept from its last snapshot because no read could confirm it (by-ID 404 or a
     # terminal answer, with an incomplete page). It is neither working cover nor gone until read.
     unverified_child_id: str | None = None
@@ -2671,6 +2677,10 @@ class Guard:
             self.deferred_breach_price = None
             self.deferred_breach_position_qty = None
             self.deferred_breach_stop_gone = False
+            self.deferred_residual_exit = False
+            self.deferred_residual_breach_id = None
+            self.deferred_residual_breach_price = None
+            self.deferred_full_cover_observed = False
             self.deferred_breach_owner_pending = False
             self.deferred_owner_fill_confirmed = False
             self.deferred_lineage_filled.clear()
@@ -2714,6 +2724,10 @@ class Guard:
             if self.lane.rate_budget.try_consume(time.time(), is_exit=False):
                 self.deferred_breach_broker_ts = self._read_broker_clock()
         self.deferred_breach_stop_gone = False
+        self.deferred_residual_exit = False
+        self.deferred_residual_breach_id = None
+        self.deferred_residual_breach_price = None
+        self.deferred_full_cover_observed = False
         self.deferred_breach_owner_pending = False
         self.deferred_owner_fill_confirmed = False
         self.deferred_owner_notice_ts = None
@@ -2726,6 +2740,10 @@ class Guard:
         self.deferred_breach_price = None
         self.deferred_breach_position_qty = None
         self.deferred_breach_stop_gone = False
+        self.deferred_residual_exit = False
+        self.deferred_residual_breach_id = None
+        self.deferred_residual_breach_price = None
+        self.deferred_full_cover_observed = False
         self.deferred_breach_owner_pending = False
         self.deferred_owner_fill_confirmed = False
         self.deferred_lineage_filled.clear()
@@ -2832,7 +2850,9 @@ class Guard:
             self.deferred_owner_notice_ts = when
         self.deferred_owner_read_mono = 0.0  # the next print settles it at once
 
-    def _resolve_pending_deferred_owner(self) -> None:
+    def _resolve_pending_deferred_owner(
+        self, *, price: Decimal | None = None, session: str = "RTH"
+    ) -> None:
         """One paced resolution of a pending deferred stop from its own evidence (R17-R19).
 
         The stop's lineage is read by ID. A stated fill beyond the baseline at the breach means
@@ -2870,10 +2890,14 @@ class Guard:
             if belongs is False:
                 self.deferred_owner_fill_confirmed = False
                 return  # history: the stop is read by ID on the next cycle
-            self._latch_confirmed_deferred_fill(slot_taken=False)
+            self._latch_confirmed_deferred_fill(
+                slot_taken=False, current_price=price, session=session
+            )
             return
         if self.deferred_owner_fill_confirmed:
-            self._latch_confirmed_deferred_fill(slot_taken=True)
+            self._latch_confirmed_deferred_fill(
+                slot_taken=True, current_price=price, session=session
+            )
             return
         exit_side = "sell" if self.side == "LONG" else "buy"
         seen: set[str] = set()
@@ -2885,7 +2909,9 @@ class Guard:
                 status_code = getattr(exc, "status_code", None)
                 self._note_protection_fault(f"DEFERRED_OWNER_READ_{status_code or 'IO'}", exc)
                 if self._deferred_lineage_filled_in_activities() is True:
-                    self._latch_confirmed_deferred_fill(slot_taken=False)
+                    self._latch_confirmed_deferred_fill(
+                        slot_taken=False, current_price=price, session=session
+                    )
                 return
             if str(getattr(snap, "id", "") or "") != deferred:
                 return
@@ -2906,7 +2932,9 @@ class Guard:
                     if timed is False:
                         timed = self._deferred_fill_history_proven(deferred, filled)
                 if timed is True or (timed is None and self.deferred_breach_mono is None):
-                    self._latch_confirmed_deferred_fill(slot_taken=False)
+                    self._latch_confirmed_deferred_fill(
+                        slot_taken=False, current_price=price, session=session
+                    )
                     return
                 if timed is None:
                     self._note_protection_fault(
@@ -3055,13 +3083,163 @@ class Guard:
                 return False
         return None
 
-    def _latch_confirmed_deferred_fill(self, *, slot_taken: bool) -> None:
+    def _try_restore_withdrawn_stop_cover(
+        self,
+        open_orders: list[Any],
+        *,
+        current_price: Decimal | None,
+        session: str,
+    ) -> str:
+        """Restore native protective stop cover on actually available shares after withdrawal.
+
+        Returns ``"RESTORED"`` once a fresh complete open-order page verifies full working stop
+        cover, ``"FLAT"``/``"SIDE_FLIP"`` if the broker position closed or flipped, ``"DEFERRED"``
+        on rate-budget/incomplete-book deferral, ``"BLOCKED_RESERVATION"`` when price is clear
+        but reservations prevent full stop cover (retaining the uncovered fault), or ``"BREACHED"``
+        when price is at or through ``self.stop`` and a resting stop is illegal without shifting.
+        """
+        long = self.side == "LONG"
+        exit_side = "sell" if long else "buy"
+        broker = self.lane.trading_client
+        now_s = time.time()
+        if not (
+            _consume_read_slot(self.lane, now_s)
+            or self.lane.rate_budget.try_consume(now_s, is_exit=True)
+        ):
+            return "DEFERRED"
+        try:
+            pos = broker.get_open_position(self.symbol)
+        except APIError as exc:
+            if exc.status_code != 404:
+                self._note_protection_fault(f"DEFERRED_RESTORE_POS_{exc.status_code}", exc)
+                return "DEFERRED"
+            self._end_lifecycle_when_flat()
+            return "FLAT"
+        except OSError as exc:
+            self._note_protection_fault("DEFERRED_RESTORE_POS_IO", exc)
+            return "DEFERRED"
+        exposure = Decimal(str(pos.qty))
+        if exposure == 0:
+            self._end_lifecycle_when_flat()
+            return "FLAT"
+        if (exposure > 0) != long:
+            self.side_flip_detected = True
+            LOG.warning(
+                "Position side flipped at broker for %s on %s; guard side %s stands down",
+                self.symbol,
+                self.lane.account,
+                self.side,
+            )
+            return "SIDE_FLIP"
+        held = abs(exposure)
+        pos_whole = held.to_integral_value(rounding=ROUND_FLOOR)
+        self.parent.filled_qty = str(held)
+        self.fractional_remainder = held - pos_whole
+        if pos_whole < 1:
+            self._end_lifecycle_when_flat()
+            return "FLAT"
+        working_cover = _working_stop_cover_qty(open_orders, self.symbol, exit_side)
+        if working_cover >= pos_whole:
+            self._clear_protection_fault()
+            return "RESTORED"
+        broker_px = runner._positive_decimal(getattr(pos, "current_price", None))
+        breached_now = (
+            current_price is not None and runner._at_or_through(current_price, self.stop, long=long)
+        ) or (broker_px is not None and runner._at_or_through(broker_px, self.stop, long=long))
+        if breached_now or self.native_stop_waiting_for_price:
+            return "BREACHED"
+        qty_available = _available_qty(pos, long=long)
+        available = (
+            qty_available.to_integral_value(rounding=ROUND_FLOOR)
+            if qty_available is not None
+            else pos_whole
+        )
+        pending_exit = _working_harness_exit_qty(open_orders, self.symbol, exit_side)
+        if pending_exit > Decimal("0"):
+            self._note_protection_fault(
+                "DEFERRED_STOP_FILLED_UNCOVERED",
+                f"residual exit reserves {pending_exit} shares while {pos_whole} held "
+                f"and {working_cover} under working stops",
+            )
+            return "BLOCKED_RESERVATION"
+        if available < 1:
+            has_non_stop_reservation = any(
+                not _is_working_stop_order(order)
+                and not str(getattr(order, "client_order_id", "") or "").startswith(
+                    _HARNESS_EXIT_PREFIX
+                )
+                for order in _exit_side_orders(open_orders, self.symbol, exit_side)
+            )
+            if has_non_stop_reservation:
+                return "UNCOVERED_EXIT"
+            self._note_protection_fault(
+                "DEFERRED_STOP_FILLED_UNCOVERED",
+                f"stop cover short after withdrawal ({working_cover}/{pos_whole}); "
+                f"qty_available={available} blocked by reservations",
+            )
+            return "BLOCKED_RESERVATION"
+        attach_px = current_price if current_price is not None else broker_px
+        now_utc = datetime.fromtimestamp(time.time(), tz=UTC)
+        actions = _ensure_guard_stop_coverage(
+            self.lane,
+            self,
+            position_qty=held,
+            qty_available=qty_available,
+            current_price=attach_px,
+            open_orders=open_orders,
+            session=session,
+            now_utc=now_utc,
+        )
+        if any(a.endswith(":STOP_AT_OR_THROUGH_BROKER_PRICE") for a in actions):
+            return "BREACHED"
+        if any(a.endswith((":DEFERRED_RATE_BUDGET", ":BACKOFF", ":VERIFY_FAULT")) for a in actions):
+            self._note_protection_fault(
+                "DEFERRED_STOP_FILLED_COVER_UNKNOWN",
+                f"native stop restoration deferred ({', '.join(actions)})",
+            )
+            return "DEFERRED"
+        re_orders, re_complete = _read_open_order_book(broker)
+        if re_orders is None or not re_complete:
+            self._note_protection_fault(
+                "DEFERRED_STOP_FILLED_COVER_UNKNOWN",
+                "restored stop cannot be verified on an incomplete open-order page",
+            )
+            return "DEFERRED"
+        verified_cover = _working_stop_cover_qty(re_orders, self.symbol, exit_side)
+        if verified_cover >= pos_whole:
+            self._clear_protection_fault()
+            return "RESTORED"
+        if any(
+            not _is_working_stop_order(order)
+            and not str(getattr(order, "client_order_id", "") or "").startswith(
+                _HARNESS_EXIT_PREFIX
+            )
+            for order in _exit_side_orders(re_orders, self.symbol, exit_side)
+        ):
+            return "UNCOVERED_EXIT"
+        self._note_protection_fault(
+            "DEFERRED_STOP_FILLED_UNCOVERED",
+            f"stop cover remains short after reconciliation ({verified_cover}/{pos_whole}; "
+            f"actions={actions or ['NONE']})",
+        )
+        return "BLOCKED_RESERVATION"
+
+    def _latch_confirmed_deferred_fill(
+        self,
+        *,
+        slot_taken: bool,
+        current_price: Decimal | None = None,
+        session: str = "RTH",
+    ) -> None:
         """Latch a breach whose stop's own fill is confirmed, unless working cover is full (R19).
 
         The shares held are compared with the remaining quantity of working exit-side stop
         orders on one complete open-order page. Full cover (an owner's replacement stop) keeps
-        every order; an unreadable or incomplete page decides nothing. Either way the
-        confirmation is kept and checked again on the next paced cycle.
+        every order; an unreadable or incomplete page decides nothing. When full cover had been
+        established and a subsequent external cancellation reduces working stops below held
+        shares, native protective-stop reconciliation runs first on actually available shares
+        whenever legal; only a breached price, blocking non-stop reservation, or unestablished
+        cover latches a residual exit.
         """
         self.deferred_owner_fill_confirmed = True
         held = _parse_finite_decimal(getattr(self.parent, "filled_qty", None))
@@ -3088,18 +3266,20 @@ class Guard:
             )
             return
         exit_side = "sell" if self.side == "LONG" else "buy"
-        cover = Decimal(0)
-        for order in _exit_side_orders(orders, self.symbol, exit_side):
-            if _order_type_text(order) not in _STOP_ORDER_TYPES:
-                continue
-            qty = _parse_finite_decimal(getattr(order, "qty", None)) or Decimal(0)
-            done = _parse_finite_decimal(getattr(order, "filled_qty", None)) or Decimal(0)
-            cover += max(qty - done, Decimal(0))
+        cover = _working_stop_cover_qty(orders, self.symbol, exit_side)
         if cover >= whole:
+            self.deferred_full_cover_observed = True
             return
+        if self.deferred_full_cover_observed:
+            outcome = self._try_restore_withdrawn_stop_cover(
+                orders, current_price=current_price, session=session
+            )
+            if outcome not in {"BREACHED", "UNCOVERED_EXIT"}:
+                return
         self.deferred_breach_owner_pending = False
         self.deferred_owner_fill_confirmed = False
         self.deferred_breach_stop_gone = True
+        self.deferred_residual_exit = True
         self._note_protection_fault(
             "DEFERRED_STOP_FILLED_UNCOVERED",
             f"stop {self.deferred_breach_child_id} filled past the breach; {whole} held, "
@@ -4144,7 +4324,14 @@ class Guard:
                                     "own fill or a by-ID read settles it",
                                 )
                         else:
-                            self._clear_child_fill_event()
+                            self._clear_child_fill_event(
+                                keep_breach_check=bool(
+                                    self.triggered
+                                    or self.deferred_breach_owner_pending
+                                    or self.deferred_breach_stop_gone
+                                    or self.deferred_residual_exit
+                                )
+                            )
                         self.child = found
                     else:
                         self._last_fetch_book_incomplete = True
@@ -4251,7 +4438,7 @@ class Guard:
         # R17 P1-1: a deferred stop that went missing with fewer shares held is settled by its
         # own by-ID answer before any print may act on it, so no owner order is cancelled on an
         # inferred fill.
-        self._resolve_pending_deferred_owner()
+        self._resolve_pending_deferred_owner(price=price, session=session)
         long = self.side == "LONG"
         better = max if long else min
         behind = (lambda a, b: a < b) if long else (lambda a, b: a > b)
@@ -4352,6 +4539,13 @@ class Guard:
                 if self.fast_sell_armed and self.is_exit_in_profit(latch_px)
                 else "STOP_BREACH"
             )
+            if deferred_stop_gone and self.deferred_residual_exit:
+                self.deferred_residual_breach_id = self.deferred_breach_child_id
+                self.deferred_residual_breach_price = latch_px
+            else:
+                self.deferred_residual_exit = False
+                self.deferred_residual_breach_id = None
+                self.deferred_residual_breach_price = None
             self.deferred_breach_child_id = None
             self.deferred_breach_ts = None
             self.deferred_breach_price = None
@@ -5104,6 +5298,8 @@ class Guard:
                 if 0 <= (datetime.now(UTC) - filled_utc).total_seconds() < _FRESH_FILL_SETTLE_SECS:
                     return
         self.lifecycle_closed = True
+        self.deferred_residual_exit = False
+        self.deferred_full_cover_observed = False
         fallback_cause = self.trigger_cause or "NATIVE_STOP_OR_EXTERNAL_CLOSE"
         with open_bounded_duckdb(self.lane.duckdb_path) as db:
             _ensure_entry_decisions_table(db)
@@ -5115,14 +5311,25 @@ class Guard:
             )
 
     def _cancel_open_orders_on_side(
-        self, broker: Any, target_side: str, *, reason_counter: str | None = None
+        self,
+        broker: Any,
+        target_side: str,
+        *,
+        reason_counter: str | None = None,
+        preserve_stops: bool = False,
+        open_orders: list[Any] | None = None,
     ) -> bool:
         """Cancel open orders for this symbol on ``target_side`` using the exit rate reserve."""
-        open_orders = _read_open_orders(broker)
-        if not open_orders:
+        orders = _read_open_orders(broker) if open_orders is None else open_orders
+        if not orders:
             return False
         released = False
-        for order in _exit_side_orders(open_orders, self.symbol, target_side):
+        for order in _exit_side_orders(orders, self.symbol, target_side):
+            if preserve_stops and (
+                _is_working_stop_order(order)
+                or str(getattr(order, "client_order_id", "") or "").startswith(_HARNESS_EXIT_PREFIX)
+            ):
+                continue
             if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
                 return True  # Out of budget this second: retry release on the next tick.
             try:
@@ -5144,14 +5351,27 @@ class Guard:
             released = True
         return released
 
-    def _release_reserved_shares(self, broker: Any) -> bool:
+    def _release_reserved_shares(
+        self,
+        broker: Any,
+        *,
+        preserve_stops: bool = False,
+        open_orders: list[Any] | None = None,
+    ) -> bool:
         """Cancel resting exit-side orders that hold this position's shares; True if any did.
 
         A resting stop (also one this guard does not track, a trailing stop, or a resting limit)
         reserves the shares it would sell, so the protective exit cannot be sent while it rests.
+        With ``preserve_stops=True``, working executable stops and working harness exits are kept
+        intact and only non-stop orders (such as owner limits) are released.
         """
         exit_side = "sell" if self.side == "LONG" else "buy"
-        return self._cancel_open_orders_on_side(broker, exit_side)
+        return self._cancel_open_orders_on_side(
+            broker,
+            exit_side,
+            preserve_stops=preserve_stops,
+            open_orders=open_orders,
+        )
 
     def _release_opposite_side_orders(self, broker: Any) -> bool:
         """Cancel resting opposite-side orders blocking a protective exit via wash-trade 403.
@@ -5181,11 +5401,19 @@ class Guard:
         refused or spent exit climbs the ladder within the current session's order types.
         """
         long = self.side == "LONG"
+        exit_side = "sell" if long else "buy"
+        preserve_working_stops = bool(
+            self.deferred_residual_exit and not force_exit and not self.adverse_below_entry_cut
+        )
         self.fetch()
         broker = self.lane.trading_client
         # Wait for the broker to release reserved shares and settle late partial fills.
         for order in (self.parent, self.child):
             if order and order.status.value not in TERMINAL:
+                if order is self.child and preserve_working_stops and _is_working_stop_order(order):
+                    # Keep individually executable working stop cover intact during residual
+                    # handoff; only uncovered shares (bounded by broker qty_available) exit.
+                    continue
                 if (
                     order is self.child
                     and not force_exit
@@ -5225,6 +5453,7 @@ class Guard:
         max_orders = MAX_SUPERVISED_EXIT_ATTEMPTS + CLOSE_RUNG_MAX_ATTEMPTS
         attempt = 0
         rejected = 0
+        active_exit_qty = Decimal("0")
         exit_client_id = base_id
         limit = engine.compute_collared_limit_price(price, self.side, collar_base)
         while attempt < max_orders:
@@ -5266,7 +5495,8 @@ class Guard:
                         "EXIT_LADDER_EXHAUSTED",
                         f"last exit order {exit_client_id} is stale and no rung is left",
                     )
-                elif should_cancel and self.lane.rate_budget.try_consume(time.time(), is_exit=True):
+                    return
+                if should_cancel and self.lane.rate_budget.try_consume(time.time(), is_exit=True):
                     try:
                         self.lane.broker_cancel(existing.id)
                     except APIError as exc:
@@ -5293,12 +5523,21 @@ class Guard:
                         limit,
                         session,
                     )
+                    return
+                if preserve_working_stops:
+                    rem = _order_remaining_qty(existing)
+                    if rem is not None and rem > Decimal("0"):
+                        active_exit_qty += rem
+                    attempt += 1
+                    continue
                 return
             # A spent order (filled in part, cancelled, expired or rejected) is history: what
             # is still held comes from the position below, never from summing these fills.
             rejected += int(exit_status == "rejected")
             attempt += 1
         else:
+            if active_exit_qty > Decimal("0"):
+                return
             self._note_protection_fault(
                 "EXIT_LADDER_EXHAUSTED", f"{max_orders} exit orders ended without reaching flat"
             )
@@ -5333,39 +5572,157 @@ class Guard:
         self.fractional_remainder = held - whole
         stated_available = _available_qty(position, long=long)
         available = stated_available if stated_available is not None else held
-        if whole >= 1 and available < whole and self._release_reserved_shares(broker):
-            # R10 P1-1: Re-read position within the reserved exit budget right after releasing
-            # resting same-side orders so a broker that frees shares synchronously submits the
-            # protective exit in this same breach callback instead of deferring to a later tick.
-            if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
-                return
-            try:
-                position = broker.get_open_position(self.symbol)
-            except APIError as exc:
-                if exc.status_code != 404:
-                    raise
+        if preserve_working_stops:
+            if whole < 1:
                 self._end_lifecycle_when_flat()
                 return
-            exposure = Decimal(str(position.qty))
-            if exposure == 0:
-                return
-            if (exposure > 0) != long:
-                self.side_flip_detected = True
-                LOG.warning(
-                    "Position side flipped at the broker for %s on %s; guard side %s stands down",
-                    self.symbol,
-                    self.lane.account,
-                    self.side,
+            open_orders, book_complete = _read_open_order_book(broker)
+            if open_orders is None or not book_complete:
+                self._note_protection_fault(
+                    "DEFERRED_STOP_FILLED_COVER_UNKNOWN",
+                    "residual exit cannot verify stop cover on an incomplete open-order page",
                 )
                 return
-            held = abs(exposure)
-            whole = held.to_integral_value(rounding=ROUND_FLOOR)
-            self.fractional_remainder = held - whole
-            stated_available = _available_qty(position, long=long)
-            available = stated_available if stated_available is not None else held
-            if whole >= 1 and available < whole:
-                return  # Shares are still settling after cancel; retry on the next tick.
-        qty = min(whole, available.to_integral_value(rounding=ROUND_FLOOR))
+            working_stop_cover = _working_stop_cover_qty(open_orders, self.symbol, exit_side)
+            pending_exit_qty = max(
+                active_exit_qty, _working_harness_exit_qty(open_orders, self.symbol, exit_side)
+            )
+            target_exit_total = max(
+                Decimal("0"),
+                (whole - working_stop_cover).to_integral_value(rounding=ROUND_FLOOR),
+            )
+            if target_exit_total < 1:
+                if pending_exit_qty == Decimal("0"):
+                    # Remaining whole shares are fully covered by working executable stops: stand
+                    # down from active exit while retaining cover monitoring for later withdrawals.
+                    self.triggered = False
+                    self.deferred_residual_exit = False
+                    self.protection_fault_code = None
+                    self.protection_fault_count = 0
+                    if self.deferred_residual_breach_id:
+                        self.deferred_breach_child_id = self.deferred_residual_breach_id
+                        self.deferred_breach_price = self.deferred_residual_breach_price
+                        self.deferred_breach_owner_pending = True
+                        self.deferred_owner_fill_confirmed = True
+                        self.deferred_full_cover_observed = True
+                        self.deferred_owner_notice_ts = None
+                        self.deferred_owner_held_hint = None
+                        self.deferred_owner_read_mono = time.monotonic()
+                    self.save()
+                return
+            uncovered_need = max(
+                Decimal("0"),
+                (target_exit_total - pending_exit_qty).to_integral_value(rounding=ROUND_FLOOR),
+            )
+            if uncovered_need < 1:
+                return  # Uncovered shares already have a working exit in flight.
+            if available < uncovered_need and self._release_reserved_shares(
+                broker, preserve_stops=True, open_orders=open_orders
+            ):
+                if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
+                    return
+                try:
+                    position = broker.get_open_position(self.symbol)
+                except APIError as exc:
+                    if exc.status_code != 404:
+                        raise
+                    self._end_lifecycle_when_flat()
+                    return
+                exposure = Decimal(str(position.qty))
+                if exposure == 0:
+                    return
+                if (exposure > 0) != long:
+                    self.side_flip_detected = True
+                    LOG.warning(
+                        "Position side flipped at broker for %s on %s; guard side %s stands down",
+                        self.symbol,
+                        self.lane.account,
+                        self.side,
+                    )
+                    return
+                held = abs(exposure)
+                whole = held.to_integral_value(rounding=ROUND_FLOOR)
+                self.fractional_remainder = held - whole
+                if whole < 1:
+                    self._end_lifecycle_when_flat()
+                    return
+                stated_available = _available_qty(position, long=long)
+                available = stated_available if stated_available is not None else held
+                open_orders, book_complete = _read_open_order_book(broker)
+                if open_orders is None or not book_complete:
+                    self._note_protection_fault(
+                        "DEFERRED_STOP_FILLED_COVER_UNKNOWN",
+                        "residual exit cannot verify stop cover after releasing non-stop orders",
+                    )
+                    return
+                working_stop_cover = _working_stop_cover_qty(open_orders, self.symbol, exit_side)
+                pending_exit_qty = max(
+                    active_exit_qty, _working_harness_exit_qty(open_orders, self.symbol, exit_side)
+                )
+                target_exit_total = max(
+                    Decimal("0"),
+                    (whole - working_stop_cover).to_integral_value(rounding=ROUND_FLOOR),
+                )
+                if target_exit_total < 1:
+                    if pending_exit_qty == Decimal("0"):
+                        self.triggered = False
+                        self.deferred_residual_exit = False
+                        self.protection_fault_code = None
+                        self.protection_fault_count = 0
+                        if self.deferred_residual_breach_id:
+                            self.deferred_breach_child_id = self.deferred_residual_breach_id
+                            self.deferred_breach_price = self.deferred_residual_breach_price
+                            self.deferred_breach_owner_pending = True
+                            self.deferred_owner_fill_confirmed = True
+                            self.deferred_full_cover_observed = True
+                            self.deferred_owner_notice_ts = None
+                            self.deferred_owner_held_hint = None
+                            self.deferred_owner_read_mono = time.monotonic()
+                        self.save()
+                    return
+                uncovered_need = max(
+                    Decimal("0"),
+                    (target_exit_total - pending_exit_qty).to_integral_value(rounding=ROUND_FLOOR),
+                )
+                if uncovered_need < 1:
+                    return
+                if available < uncovered_need:
+                    return  # Non-stop cancel is still settling; retry on the next tick.
+            qty = min(uncovered_need, available.to_integral_value(rounding=ROUND_FLOOR))
+        else:
+            if whole >= 1 and available < whole and self._release_reserved_shares(broker):
+                # R10 P1-1: Re-read position within the reserved exit budget right after releasing
+                # resting same-side orders so a broker that frees shares synchronously submits the
+                # protective exit in this same breach callback instead of deferring to a later tick.
+                if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
+                    return
+                try:
+                    position = broker.get_open_position(self.symbol)
+                except APIError as exc:
+                    if exc.status_code != 404:
+                        raise
+                    self._end_lifecycle_when_flat()
+                    return
+                exposure = Decimal(str(position.qty))
+                if exposure == 0:
+                    return
+                if (exposure > 0) != long:
+                    self.side_flip_detected = True
+                    LOG.warning(
+                        "Position side flipped at broker for %s on %s; guard side %s stands down",
+                        self.symbol,
+                        self.lane.account,
+                        self.side,
+                    )
+                    return
+                held = abs(exposure)
+                whole = held.to_integral_value(rounding=ROUND_FLOOR)
+                self.fractional_remainder = held - whole
+                stated_available = _available_qty(position, long=long)
+                available = stated_available if stated_available is not None else held
+                if whole >= 1 and available < whole:
+                    return  # Shares are still settling after cancel; retry on the next tick.
+            qty = min(whole, available.to_integral_value(rounding=ROUND_FLOOR))
         if qty < 1:
             if whole >= 1:
                 self._note_protection_fault(
@@ -5459,8 +5816,18 @@ class Guard:
         # The refusal count stays for the life of the lifecycle: the ladder never steps back.
         self.next_exit_attempt_mono = 0.0
         if not closing:
-            self.protection_fault_code = None
-            self.protection_fault_count = 0
+            if preserve_working_stops and exit_ack != "filled":
+                # An accepted unfilled or partially-filled residual exit is a market reservation,
+                # not working stop cover: retain the uncovered fault until full execution or
+                # verified working stops resolve the shortfall.
+                self._note_protection_fault(
+                    "DEFERRED_STOP_FILLED_UNCOVERED",
+                    f"residual exit {exit_client_id} is {exit_ack or 'open'} ({qty} shares); "
+                    "working stop cover remains short until execution completes",
+                )
+            else:
+                self.protection_fault_code = None
+                self.protection_fault_count = 0
         parent_id = str(getattr(self.parent, "id", "") or self.client_id)
         if (sup := self.lane.supervised_stops.get(parent_id)) is not None and sup.status == "ARMED":
             trig_sup = sup.model_copy(
@@ -5961,6 +6328,39 @@ def _rate_budget_has_capacity(
     used = sum(1 for ts in getattr(budget, "_timestamps", ()) if ts > cutoff)
     limit = budget.max_rpm if is_exit else max(0, budget.max_rpm - budget.exit_reserve_rpm)
     return used + slots <= limit
+
+
+def _is_working_stop_order(order: Any) -> bool:
+    """True when ``order`` is an individually executable working broker stop."""
+    status = _enum_text(getattr(order, "status", "new")) or "new"
+    if status not in _WORKING_ORDER_STATUSES or status == "pending_new":
+        return False
+    kind = _order_type_text(order)
+    return kind in _STOP_ORDER_TYPES or kind == _TRAILING_STOP_ORDER_TYPE
+
+
+def _working_stop_cover_qty(open_orders: Iterable[Any], symbol: str, exit_side: str) -> Decimal:
+    """Remaining quantity of individually executable working exit-side stop orders."""
+    cover = Decimal("0")
+    for order in _exit_side_orders(open_orders, symbol, exit_side):
+        if not _is_working_stop_order(order):
+            continue
+        remaining = _order_remaining_qty(order)
+        if remaining is not None and remaining > Decimal("0"):
+            cover += remaining
+    return cover
+
+
+def _working_harness_exit_qty(open_orders: Iterable[Any], symbol: str, exit_side: str) -> Decimal:
+    """Remaining quantity of working harness-submitted exit orders on ``exit_side``."""
+    pending = Decimal("0")
+    for order in _exit_side_orders(open_orders, symbol, exit_side):
+        if not str(getattr(order, "client_order_id", "") or "").startswith(_HARNESS_EXIT_PREFIX):
+            continue
+        remaining = _order_remaining_qty(order)
+        if remaining is not None and remaining > Decimal("0"):
+            pending += remaining
+    return pending
 
 
 def _is_resting_cover_stop(order: Any) -> bool:
@@ -6814,7 +7214,18 @@ def _coverage_rows(
             heartbeat_age = guard.heartbeat_age_secs(now_mono) if guard is not None else None
             remainder = whole - native_shares
             reason = ""
-            market_covered = min(remainder, int(market_exit_qty)) if session == "RTH" else 0
+            residual_market_unverified = bool(
+                guard is not None
+                and (
+                    guard.deferred_residual_exit
+                    or guard.protection_fault_code == "DEFERRED_STOP_FILLED_UNCOVERED"
+                )
+            )
+            market_covered = (
+                0
+                if residual_market_unverified
+                else (min(remainder, int(market_exit_qty)) if session == "RTH" else 0)
+            )
             unbacked_remainder = remainder - market_covered
             if unbacked_remainder:
                 reason = (
@@ -6884,7 +7295,10 @@ def _coverage_rows(
                 and key not in skipped
                 and (
                     guard is None
-                    or (resting_shares + exit_qty < whole and not offhours_crossed_price_supervised)
+                    or (
+                        resting_shares + (0 if residual_market_unverified else exit_qty) < whole
+                        and not offhours_crossed_price_supervised
+                    )
                     or (session != "CLOSED" and unprotected_shares > 0)
                 )
             ):
@@ -10112,7 +10526,18 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard.deferred_breach_owner_pending = prev.deferred_breach_owner_pending
         guard.deferred_owner_read_mono = prev.deferred_owner_read_mono
         guard.deferred_owner_fill_confirmed = prev.deferred_owner_fill_confirmed
-    if guard.deferred_breach_child_id is not None:
+        guard.deferred_residual_exit = prev.deferred_residual_exit
+        guard.deferred_residual_breach_id = prev.deferred_residual_breach_id
+        guard.deferred_residual_breach_price = prev.deferred_residual_breach_price
+        guard.deferred_full_cover_observed = prev.deferred_full_cover_observed
+    elif prev.deferred_residual_exit and guard.triggered:
+        guard.deferred_residual_exit = True
+        guard.deferred_residual_breach_id = prev.deferred_residual_breach_id
+        guard.deferred_residual_breach_price = prev.deferred_residual_breach_price
+        guard.deferred_full_cover_observed = prev.deferred_full_cover_observed
+        guard.deferred_breach_ts = prev.deferred_breach_ts
+        guard.deferred_breach_position_qty = prev.deferred_breach_position_qty
+    if guard.deferred_breach_child_id is not None or guard.deferred_residual_exit:
         guard.deferred_lineage_filled = dict(prev.deferred_lineage_filled)
         guard.deferred_breach_mono = prev.deferred_breach_mono
         guard.deferred_breach_broker_ts = prev.deferred_breach_broker_ts

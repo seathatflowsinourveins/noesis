@@ -10225,11 +10225,12 @@ def test_r14_p1_4_coverage_pass_keeps_the_breach_a_filled_stop_left_behind(
     if recovery_book == "limit_50" or by_id == "filled_snapshot":
         # The first rebound latches, frees the limit's shares and sends the exit.
         assert sent == [[Decimal("50")], [], [], []]
+        assert all(order_status == "canceled" for order_status in _r14_open(sim, *recovery_orders))
     else:
-        # The first rebound latches and cancels the stop the guard now tracks (S20); the exit
-        # ladder waits one callback for its shares, as for any working tracked stop.
-        assert sent == [[], [Decimal("50")], [], []]
-    assert all(order_status == "canceled" for order_status in _r14_open(sim, *recovery_orders))
+        # Residual stop preservation: working stop S20 stays intact, only non-stop L30 is
+        # cancelled, and the uncovered 30 shares exit immediately within the broker's qty bound.
+        assert sent == [[Decimal("30")], [], [], []]
+        assert _r14_open(sim, *recovery_orders) == ["new", "canceled"]
     assert abs(_position_qty(sim, "NVDA")) == Decimal("50")  # auto-fill off: exit is working
 
 
@@ -10678,9 +10679,9 @@ def test_supervisor_r15_p1_4_partial_stop_fill_keeps_the_breach_for_the_residual
     out = _r15_supervise_owner_fill(tmp_path, side, scenario="stop_partial", by_id=by_id)
     assert out["held_before"] == Decimal("90")
     assert out["triggered"] is True
-    assert out["sent"] == [[], [Decimal("90")], [], []]
-    assert out["cancels"][:2] == [1, 1]
-    assert out["owner_end"] == ["canceled", "canceled"]
+    assert out["sent"] == [[Decimal("50")], [], [], []]
+    assert out["cancels"][:2] == [1, 0]
+    assert out["owner_end"] == ["new", "canceled"]
     assert out["held_end"] == Decimal("90") and out["exit_filled"] == [Decimal("0")]
 
 
@@ -11057,9 +11058,9 @@ def test_supervisor_r16_p1_3_partial_stop_fill_beside_a_foreign_fill_keeps_the_b
     # cancelled snapshot with filled_qty 10, give the same.
     out = _r16_supervise_straddle(tmp_path, side, scenario="mixed", timing=timing)
     assert out["triggered"] is True
-    assert out["rows"] == [([], ["B"]), ([Decimal("70")], ["L"]), ([], []), ([], [])]
-    assert out["owner_end"] == {"B": "canceled", "L": "canceled"}
-    assert out["held"] == Decimal("70") and out["cover"] == Decimal("0")
+    assert out["rows"] == [([Decimal("30")], ["L"]), ([], []), ([], []), ([], [])]
+    assert out["owner_end"] == {"B": "new", "L": "canceled"}
+    assert out["held"] == Decimal("70") and out["cover"] == Decimal("40")
     assert out["exit_filled"] == [Decimal("0")]  # submitted, not filled
     if timing == "late_warm_404":  # the restore carried the ended stop's breach
         assert out["warm_kept"] == (True, True)
@@ -11437,9 +11438,10 @@ def test_supervisor_r18_p1_1_an_unreadable_filled_stop_never_strands_an_uncovere
         assert last["cover"] == (Decimal("50") if case == "full_cover" else Decimal("20"))
         assert last["exit_filled"] == []
         return
-    assert [q for _, q in out["sent"]] == [Decimal("50")]
+    expected_cover = Decimal("20") if case == "partial_cover" else Decimal("0")
+    assert [q for _, q in out["sent"]] == [Decimal("50") - expected_cover]
     assert last["exit_filled"] == [Decimal("0")]  # submitted, not filled
-    assert last["cover"] == Decimal("0") and last["triggered"] is True
+    assert last["cover"] == expected_cover and last["triggered"] is True
     latched_at = next(r for r in rows if r["triggered"])
     if case != "recovered_read":
         # The third unanswered read (1/s after the timer) latches the breach by 2.5 s; the exit
@@ -11574,9 +11576,9 @@ def test_supervisor_r18_p1_3_a_second_breach_never_moves_a_pending_obligation(
         assert (last["held"], last["cover"]) == (Decimal("50"), Decimal("20"))
         assert last["exit_filled"] == []
         return
-    assert sent == [Decimal("90")]
-    assert cancelled == ["B", "L"]
-    assert (last["held"], last["cover"]) == (Decimal("90"), Decimal("0"))
+    assert sent == [Decimal("50")]
+    assert cancelled == ["L"]
+    assert (last["held"], last["cover"]) == (Decimal("90"), Decimal("40"))
     assert last["exit_filled"] == [Decimal("0")]  # submitted, not filled
     assert deferred_after_second == [True]  # the second print kept A's obligation
 
@@ -11780,9 +11782,10 @@ def test_supervisor_r19_p1_1_a_genuine_unreadable_stop_fill_still_exits_the_unco
         assert out["sent"] == [] and out["cancelled"] == []
         assert last["exit_filled"] == []
         return
-    assert [q for _, _, q in out["sent"]] == [Decimal("50")]
+    expected_cover = Decimal("0") if transition == "release_full" else Decimal(cover)
+    assert [q for _, _, q in out["sent"]] == [Decimal("50") - expected_cover]
     assert last["exit_filled"] == [Decimal("0")]  # submitted, not filled
-    assert last["cover"] == Decimal("0") and last["triggered"] is True
+    assert last["cover"] == expected_cover and last["triggered"] is True
     first_cancel_t = out["cancelled"][0][1] if out["cancelled"] else out["sent"][0][1]
     if case in ("zero_cover", "partial_cover"):
         # Within the paced reads after the timer (R19 settles on the first, at 0.2 s).
@@ -11890,9 +11893,9 @@ def test_supervisor_r19_p1_2_a_cumulative_limit_notice_never_hides_the_stops_fil
         assert sent == [] and cancelled == []
         assert last["cover"] == Decimal("20") and last["exit_filled"] == []
         return
-    assert sent == [Decimal(held)]
-    assert cancelled == ["B", "R"]
-    assert last["cover"] == Decimal("0") and last["exit_filled"] == [Decimal("0")]
+    assert sent == [Decimal(held - 20)]
+    assert cancelled == ["R"]
+    assert last["cover"] == Decimal("20") and last["exit_filled"] == [Decimal("0")]
 
 
 def _r20_sampler(
@@ -12057,9 +12060,9 @@ def test_supervisor_r20_p1_1_a_pre_breach_stop_fill_never_counts_as_the_breachs(
         )
         assert last["exit_filled"] == [] and last["triggered"] is False
         return
-    assert sent == accepted == [Decimal(held)]
-    assert cancelled == ["B", "R"]
-    assert last["cover"] == Decimal("0") and last["exit_filled"] == [Decimal("0")]
+    assert sent == accepted == [Decimal(held - 20)]
+    assert cancelled == ["R"]
+    assert last["cover"] == Decimal("20") and last["exit_filled"] == [Decimal("0")]
     assert last["triggered"] is True
 
 
@@ -12239,9 +12242,9 @@ def test_supervisor_r20_p1_2_the_stops_own_execution_is_reached_behind_newer_one
         assert out["pending_end"] is True  # nothing of A's own settles it
         assert max(per_cycle.values(), default=0) <= 5  # bounded: five pages per paced cycle
         return
-    assert [q for _, q in sent] == accepted == [Decimal("50")]
-    assert cancelled == ["B", "R"]
-    assert last["cover"] == Decimal("0") and last["exit_filled"] == [Decimal("0")]
+    assert [q for _, q in sent] == accepted == [Decimal("30")]
+    assert cancelled == ["R"]
+    assert last["cover"] == Decimal("20") and last["exit_filled"] == [Decimal("0")]
     if service == "delayed":
         assert sent[0][0] > out["visible_t"]  # never before the evidence appears
     else:
@@ -12363,11 +12366,12 @@ def test_supervisor_r20_p1_3_a_delayed_own_notice_keeps_full_working_cover(
         assert all(r["cover"] == Decimal("50") and r["accepted"] == [] for r in covered)
         assert last["owner"]["F"] in ("new", "accepted") and last["exit_filled"] == []
         return
-    assert [q for _, _, q in sent] == accepted == [Decimal("50")]
-    assert last["cover"] == Decimal("0") and last["exit_filled"] == [Decimal("0")]
+    expected_cover = Decimal("20") if book == "partial" else Decimal("0")
+    assert [q for _, _, q in sent] == accepted == [Decimal("50") - expected_cover]
+    assert last["cover"] == expected_cover and last["exit_filled"] == [Decimal("0")]
     assert last["triggered"] is True
     if book == "partial":
-        assert cancelled == ["B", "R"]
+        assert cancelled == ["R"]
         assert sent[0][1] <= 2.2
         return
     assert cancelled == ["Q"]
@@ -12568,9 +12572,9 @@ def test_supervisor_r21_p1_1_a_by_id_fill_before_its_activity_survives_until_rec
             assert rows[-1]["pending"] is False
             assert rows[-1]["fault"] == "DEFERRED_STOP_ENDED_UNFILLED"
         return
-    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal(held)]
-    assert sorted(got["cancelled"]) == ["B", "R"]
-    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
+    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal(held - 20)]
+    assert sorted(got["cancelled"]) == ["R"]
+    assert got["cover"] == Decimal("20") and got["exit_filled"] == [Decimal("0")]
     first_action = next(r for r in rows if r["cancelled"] or r["sent"])
     if fill == "partial" and delayed:
         before = rows[: rows.index(first_action)]
@@ -12644,10 +12648,11 @@ def test_supervisor_r21_p1_2_a_delayed_pre_breach_notice_never_hides_a_later_gen
         assert got["cover"] == Decimal("50" if book == "full" else "20")
         assert rows[-1]["pending"] is True
         return
-    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("50")]
-    assert got["cancelled"] == ["B", "R"]
-    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
-    assert got["sent"][0][0] == "print6"  # B at print 1, R and the market at print 6
+    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("30")]
+    assert got["cancelled"] == ["R"]
+    assert got["cover"] == Decimal("20") and got["exit_filled"] == [Decimal("0")]
+    # B20 kept intact; R cancelled and market 30 sent at print 1.
+    assert got["sent"][0][0] == "print1"
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
@@ -12703,9 +12708,9 @@ def test_supervisor_r21_p1_3_a_late_pre_breach_notice_before_the_timer_keeps_own
         assert rows[-1]["owner"]["B"] == "new" and rows[-1]["owner"]["R"] == "new"
         assert rows[-1]["triggered"] is False and rows[-1]["pending"] is True
         return
-    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("80")]
-    assert got["cancelled"] == ["B", "R"]
-    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
+    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("60")]
+    assert got["cancelled"] == ["R"]
+    assert got["cover"] == Decimal("20") and got["exit_filled"] == [Decimal("0")]
 
 
 _R21_COVER_CASES = {
@@ -12768,9 +12773,9 @@ def test_supervisor_r21_p1_4_a_fill_notice_before_the_timer_respects_full_replac
         assert rows[-1]["owner"]["F"] == "new" and got["exit_filled"] == []
         assert rows[-1]["triggered"] is False
         return
-    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("50")]
-    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
-    assert got["cancelled"] == ["B", "R"]
+    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("30")]
+    assert got["cover"] == Decimal("20") and got["exit_filled"] == [Decimal("0")]
+    assert got["cancelled"] == ["R"]
 
 
 def _r22_sampler(
@@ -12919,22 +12924,79 @@ def test_supervisor_r22_p1_2_a_pre_timer_fill_notice_respects_split_full_cover(
         assert all(r["fault"] != "DEFERRED_STOP_FILLED_UNCOVERED" for r in rows)
         assert rows[-1]["pending"] is (timing == "before_timer")
         return
-    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("50")]
-    assert sorted(got["cancelled"]) == sorted(names)
-    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
+    # Short cover (F30+G10=40 on 50 held): keep both working stops intact and exit only the 10
+    # uncovered shares within the broker's quantity bound.
+    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("10")]
+    assert got["cancelled"] == []
+    assert got["cover"] == Decimal("40") and got["exit_filled"] == [Decimal("0")]
+    assert all(rows[-1]["owner"][n] == "new" for n in names)
 
 
 def _r23_sampler(
     sim: FaultInjectingAlpacaSim, orders: dict[str, Any], clock: _PrintClock, rows: list[Any]
 ) -> Callable[[SimpleNamespace, str], dict[str, Any]]:
-    """The R22 ledger plus signed holdings and deferred-breach stop identity."""
+    """The R22 ledger plus signed holdings, stop/market reservations, and coverage audit."""
     sample = _r22_sampler(sim, orders, clock, rows)
 
     def record(ctx: SimpleNamespace, label: str) -> dict[str, Any]:
+        stops_sent = [
+            Decimal(str(c.payload["qty"]))
+            for c in sim.calls("submit_order")
+            if str(c.payload.get("client_order_id", "")).startswith("stop-") and c.outcome == "ok"
+        ]
         row = sample(ctx, label)
         guard = ctx.guards["NVDA"]
         tags = {str(o.id): k for k, o in orders.items()}
+        open_orders = sim.inspect_orders("open", "NVDA")
         row["signed_held"] = _position_qty(sim, "NVDA")
+        pos = sim.inspect_position("NVDA")
+        row["qty_available"] = (
+            Decimal("0")
+            if pos is None or getattr(pos, "qty_available", None) in (None, "")
+            else Decimal(str(pos.qty_available))
+        )
+        row["stops"] = sorted(
+            (
+                tags.get(
+                    str(o.id),
+                    "stop" if str(o.client_order_id or "").startswith("stop-") else "?",
+                ),
+                Decimal(str(o.qty)) - Decimal(str(o.filled_qty)),
+            )
+            for o in open_orders
+            if o.type is OrderType.STOP
+        )
+        row["stop_prices"] = sorted(
+            (
+                tags.get(
+                    str(o.id),
+                    "stop" if str(o.client_order_id or "").startswith("stop-") else "?",
+                ),
+                Decimal(str(o.stop_price)),
+            )
+            for o in open_orders
+            if o.type is OrderType.STOP and o.stop_price is not None
+        )
+        row["market_reserved"] = sum(
+            (
+                Decimal(str(o.qty)) - Decimal(str(o.filled_qty))
+                for o in open_orders
+                if o.type is OrderType.MARKET
+            ),
+            Decimal("0"),
+        )
+        row["stops_sent"] = stops_sent
+        row["guard_stop"] = guard.stop
+        cov_rows, gaps = execution._coverage_rows(
+            ctx.farm,
+            ctx.guards,
+            _broker_positions(sim),
+            {_LIVE_ACCOUNT: list(sim.inspect_orders("open"))},
+            session="RTH",
+            now_utc=sim.now,
+        )
+        row["cov"] = cov_rows[0] if cov_rows else None
+        row["gaps"] = gaps
         row["child"] = tags.get(str(getattr(guard.child, "id", "") or ""), "")
         row["deferred"] = tags.get(
             str(guard.deferred_breach_child_id or ""),
@@ -13073,9 +13135,12 @@ def test_supervisor_r23_p1_1_breaching_print_after_timer_keeps_split_full_cover(
         if timing == "before_timer":
             assert rows[-1]["deferred"] == "A"
         return
-    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("50")]
-    assert sorted(got["cancelled"]) == sorted(names)
-    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
+    # Short cover (F30+G10=40 on 50 held): keep both working stops intact and exit only the 10
+    # uncovered shares within the broker's quantity bound.
+    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("10")]
+    assert got["cancelled"] == []
+    assert got["cover"] == Decimal("40") and got["exit_filled"] == [Decimal("0")]
+    assert all(rows[-1]["owner"][n] == "new" for n in names)
 
 
 _R23_WITHDRAW_CASES = (
@@ -13143,19 +13208,263 @@ def test_supervisor_r23_p1_2_withdrawn_split_cover_leg_latches_corrective_exit(
         assert all(r["fault"] != "DEFERRED_STOP_FILLED_UNCOVERED" for r in rows)
         assert got["exit_filled"] == []
         return
-    # Before the leg is withdrawn, neither stop is cancelled and no exit is submitted.
+    # Before the leg is withdrawn, neither stop is cancelled and no exit or stop attach runs.
     withdraw_idx = next(
         idx for idx, r in enumerate(rows) if r["label"].startswith("owner_cancels_")
     )
-    assert all(r["cancelled"] == [] and r["sent"] == [] for r in rows[:withdraw_idx])
+    assert all(
+        r["cancelled"] == [] and r["sent"] == [] and r["stops_sent"] == []
+        for r in rows[:withdraw_idx]
+    )
     assert all(r["cover"] == Decimal("50") for r in rows[1:withdraw_idx])
-    # After the leg is withdrawn, the remaining stop is cancelled and one market 50 is accepted
-    # (0 filled in auto_fill=False simulation).
+    # After the leg is withdrawn at a clear/rebound price (100 vs 99.90/100.10), native
+    # protective-stop reconciliation restores working GTC stop cover on the actually available
+    # shares at the exact unchanged guard stop, keeping the surviving leg intact with zero market
+    # exits or reservations.
     remaining_leg = "G" if case == "withdraw_F30_rebound" else "F"
-    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("50")]
-    assert got["cancelled"] == [remaining_leg]
-    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
-    assert rows[-1]["triggered"] is True
+    remaining_cover = Decimal("20") if remaining_leg == "G" else Decimal("30")
+    restored_qty = Decimal("50") - remaining_cover
+    owner_stop_px = _mirrored("99.90", side)
+    guard_stop_px = rows[0]["guard_stop"]
+    stops_sent = [q for r in rows for q in r["stops_sent"]]
+    assert got["sent"] == [] and got["accepted"] == []
+    assert got["cancelled"] == []
+    assert stops_sent == [restored_qty]
+    assert got["cover"] == Decimal("50") and got["exit_filled"] == []
+    assert rows[-1]["owner"][remaining_leg] == "new"
+    assert rows[-1]["stops"] == sorted([(remaining_leg, remaining_cover), ("stop", restored_qty)])
+    assert rows[-1]["stop_prices"] == sorted(
+        [(remaining_leg, owner_stop_px), ("stop", guard_stop_px)]
+    )
+    assert all(r["guard_stop"] == guard_stop_px for r in rows)
+    assert all(r["market_reserved"] == Decimal("0") for r in rows[1:])
+    assert all(r["cover"] >= remaining_cover for r in rows[withdraw_idx:])
+    assert rows[-1]["triggered"] is False
+    assert rows[-1]["fault"] is None
+    assert rows[-1]["cov"] is not None
+    assert rows[-1]["cov"]["natively_protected_shares"] == 50
+    assert rows[-1]["cov"]["unprotected_shares_count"] == 0
+    assert rows[-1]["gaps"] == []
+
+
+_R23_BREACHED_LIFECYCLE_CASES = {
+    # (withdrawn leg or None for control, market execution path)
+    "withdraw_G20_breached_no_fill": ("G", "no_fill"),
+    "withdraw_G20_breached_partial_7": ("G", "partial_7"),
+    "withdraw_G20_breached_delayed_full": ("G", "delayed_full"),
+    "withdraw_F30_breached_no_fill": ("F", "no_fill"),
+    "withdraw_F30_breached_partial_7": ("F", "partial_7"),
+    "withdraw_F30_breached_delayed_full": ("F", "delayed_full"),
+    "keep_F30_G20_breached_control": (None, "control"),
+}
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("case", list(_R23_BREACHED_LIFECYCLE_CASES))
+def test_supervisor_r23_p1_3_withdrawn_split_cover_breached_and_market_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, case: str
+) -> None:
+    # Breached-price withdrawal & market execution lifecycle (no-fill, 7-share partial, delayed
+    # full) for both G20 and F30 withdrawals plus genuine F30/G20 controls on LONG and SHORT.
+    # At a breached price (94/106 vs 99.90/100.10), a native stop cannot legally be placed without
+    # shifting the stop: surviving stop cover stays intact, one residual market exit is sent for
+    # the uncovered shortfall, and accepted unfilled/partially-filled market reservations are
+    # explicitly distinguished from working stop cover (retaining DEFERRED_STOP_FILLED_UNCOVERED
+    # and the entry-hold gap until full execution leaves the surviving stop covering 100%).
+    sign = Decimal("1") if side == "LONG" else Decimal("-1")
+    leg, fill_path = _R23_BREACHED_LIFECYCLE_CASES[case]
+    expected_stop_px = _mirrored("99.90", side)
+
+    def setup(ctx, sim, orders, clock, ctl, sample, out) -> None:
+        _r20_tick(ctx, sim, clock, side, "94", 2)
+        sample(ctx, "breach")
+        sim.external_cancel(orders["L"].id)
+        clock.advance(sim, 0.01)
+        sim.fill(orders["A"].id, price=expected_stop_px)
+        orders["F"] = sim.submit_order(_owner_stop("NVDA", side, expected_stop_px, 30))
+        orders["G"] = sim.submit_order(_owner_stop("NVDA", side, expected_stop_px, 20))
+        _r21_notice(ctx, sim.inspect_order(orders["A"].id), 50, side, "fill", "r23-breach-lc")
+        ctl["missing"] = True
+        sample(ctx, "postfill_F30_G20")
+
+    def after_timer(i, ctx, sim, orders, clock, ctl, sample, out) -> None:
+        if i == 8:
+            if leg is not None:
+                sim.external_cancel(orders[leg].id)
+                sample(ctx, f"owner_cancels_{leg}")
+            # Deliver breached prints (94/106) across the reconciliation check so stop attach
+            # is legally blocked at guard.stop.
+            for k in range(4):
+                _r20_tick(ctx, sim, clock, side, "94", 0.3)
+                sample(ctx, f"breach_after_cancel{k + 1}")
+        if i == 13 and fill_path in {"partial_7", "delayed_full"}:
+            exits = [
+                o
+                for o in sim.inspect_orders("open", "NVDA")
+                if o.type is OrderType.MARKET
+                and str(o.client_order_id or "").startswith(execution._HARNESS_EXIT_PREFIX)
+            ]
+            assert len(exits) == 1
+            if fill_path == "partial_7":
+                sim.fill_partial(exits[0].id, 7, price=_mirrored("95.00", side))
+                sample(ctx, "market_partial_7")
+            else:
+                sim.fill(exits[0].id, price=_mirrored("95.00", side))
+                sample(ctx, "market_delayed_full")
+
+    rows, _out = _r21_supervise(
+        tmp_path, monkeypatch, side, setup, after_timer, prints=18, sampler=_r23_sampler
+    )
+    got = _r21_outcome(rows)
+    stops_sent = [q for r in rows for q in r["stops_sent"]]
+    guard_stop_px = rows[0]["guard_stop"]
+    allowed_stops = (
+        {guard_stop_px, expected_stop_px} if fill_path == "delayed_full" else {guard_stop_px}
+    )
+    assert all(r["guard_stop"] in allowed_stops for r in rows)
+    if fill_path == "delayed_full":
+        fill_idx = next(idx for idx, r in enumerate(rows) if r["label"] == "market_delayed_full")
+        assert all(r["guard_stop"] == guard_stop_px for r in rows[: fill_idx + 1])
+    assert stops_sent == []  # never shifts stop or attaches an illegal crossed stop
+    assert got["cancelled"] == []
+
+    if leg is None:
+        assert got["sent"] == [] and got["accepted"] == []
+        assert all(r["signed_held"] == sign * Decimal("50") for r in rows[1:])
+        assert all(r["cover"] == Decimal("50") for r in rows[1:])
+        assert all(r["market_reserved"] == Decimal("0") for r in rows[1:])
+        assert got["exit_filled"] == []
+        assert rows[-1]["owner"]["F"] == "new" and rows[-1]["owner"]["G"] == "new"
+        assert rows[-1]["triggered"] is False
+        assert rows[-1]["cov"]["unprotected_shares_count"] == 0
+        assert rows[-1]["gaps"] == []
+        return
+
+    remaining_leg = "G" if leg == "F" else "F"
+    remaining_cover = Decimal("20") if remaining_leg == "G" else Decimal("30")
+    uncovered_qty = Decimal("50") - remaining_cover
+    # Exactly one residual market exit for the uncovered shares; never two competing exits.
+    assert [q for _, q in got["sent"]] == got["accepted"] == [uncovered_qty]
+    assert rows[-1]["owner"][remaining_leg] == "new"
+    assert rows[-1]["stops"] == [(remaining_leg, remaining_cover)]
+    assert rows[-1]["stop_prices"] == [(remaining_leg, expected_stop_px)]
+
+    if fill_path == "no_fill":
+        assert all(r["signed_held"] == sign * Decimal("50") for r in rows[1:])
+        assert rows[-1]["market_reserved"] == uncovered_qty
+        assert rows[-1]["qty_available"] == Decimal("0")
+        assert got["exit_filled"] == [Decimal("0")]
+        assert rows[-1]["triggered"] is True
+        assert rows[-1]["fault"] == "DEFERRED_STOP_FILLED_UNCOVERED"
+        assert rows[-1]["cov"]["natively_protected_shares"] == int(remaining_cover)
+        assert rows[-1]["cov"]["exit_in_flight_shares"] == int(uncovered_qty)
+        assert rows[-1]["cov"]["unprotected_shares_count"] == int(uncovered_qty)
+        assert rows[-1]["cov"]["unprotected_reason"] == "DEFERRED_STOP_FILLED_UNCOVERED"
+        assert rows[-1]["gaps"] == [f"{_LIVE_ACCOUNT}:NVDA"]
+    elif fill_path == "partial_7":
+        expected_rem = uncovered_qty - Decimal("7")
+        assert rows[-1]["signed_held"] == sign * Decimal("43")
+        assert rows[-1]["market_reserved"] == expected_rem
+        assert rows[-1]["qty_available"] == Decimal("0")
+        assert got["exit_filled"] == [Decimal("7")]
+        assert rows[-1]["triggered"] is True
+        assert rows[-1]["fault"] == "DEFERRED_STOP_FILLED_UNCOVERED"
+        assert rows[-1]["cov"]["natively_protected_shares"] == int(remaining_cover)
+        assert rows[-1]["cov"]["exit_in_flight_shares"] == int(expected_rem)
+        assert rows[-1]["cov"]["unprotected_shares_count"] == int(expected_rem)
+        assert rows[-1]["cov"]["unprotected_reason"] == "DEFERRED_STOP_FILLED_UNCOVERED"
+        assert rows[-1]["gaps"] == [f"{_LIVE_ACCOUNT}:NVDA"]
+    else:
+        assert rows[-1]["signed_held"] == sign * remaining_cover
+        assert rows[-1]["cover"] == remaining_cover
+        assert rows[-1]["market_reserved"] == Decimal("0")
+        assert got["exit_filled"] == [uncovered_qty]
+        assert rows[-1]["triggered"] is False
+        assert rows[-1]["fault"] is None
+        assert rows[-1]["cov"]["natively_protected_shares"] == int(remaining_cover)
+        assert rows[-1]["cov"]["exit_in_flight_shares"] == 0
+        assert rows[-1]["cov"]["unprotected_shares_count"] == 0
+        assert rows[-1]["gaps"] == []
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("case", ["partial_reservation_R10", "full_reservation_R20"])
+def test_supervisor_r23_p1_4_withdrawn_split_cover_blocked_by_reservations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, case: str
+) -> None:
+    # When G20 is withdrawn at a clear price (100) while a non-stop owner limit reserves part
+    # (R10 -> 10 free) or all (R20 -> 0 free) of the 20 uncovered shares:
+    # - Native stop reconciliation exercises strictly on actually available shares (10 or 0) at
+    #   the unchanged stop price;
+    # - Non-stop reservation R is safely released without touching working stops (F30 + stop10),
+    #   and one residual market exit covers only the remaining uncovered shortfall (10 or 20),
+    #   retaining the uncovered fault and entry hold until delayed full execution resolves it.
+    sign = Decimal("1") if side == "LONG" else Decimal("-1")
+    expected_stop_px = _mirrored("99.90", side)
+    reserved_qty = Decimal("10") if case == "partial_reservation_R10" else Decimal("20")
+    free_qty = Decimal("20") - reserved_qty
+
+    def setup(ctx, sim, orders, clock, ctl, sample, out) -> None:
+        _r20_tick(ctx, sim, clock, side, "94", 2)
+        sample(ctx, "breach")
+        sim.external_cancel(orders["L"].id)
+        clock.advance(sim, 0.01)
+        sim.fill(orders["A"].id, price=expected_stop_px)
+        orders["F"] = sim.submit_order(_owner_stop("NVDA", side, expected_stop_px, 30))
+        orders["G"] = sim.submit_order(_owner_stop("NVDA", side, expected_stop_px, 20))
+        _r21_notice(ctx, sim.inspect_order(orders["A"].id), 50, side, "fill", "r23-reserve")
+        ctl["missing"] = True
+        sample(ctx, "postfill_F30_G20")
+
+    def after_timer(i, ctx, sim, orders, clock, ctl, sample, out) -> None:
+        if i == 8:
+            sim.external_cancel(orders["G"].id)
+            orders["R"] = sim.submit_order(_owner_limit(side, int(reserved_qty)))
+            sample(ctx, "owner_cancels_G_adds_R")
+        if i == 14:
+            exits = [
+                o
+                for o in sim.inspect_orders("open", "NVDA")
+                if o.type is OrderType.MARKET
+                and str(o.client_order_id or "").startswith(execution._HARNESS_EXIT_PREFIX)
+            ]
+            assert len(exits) == 1
+            out["pre_fill_row"] = sample(ctx, "pre_fill")
+            sim.fill(exits[0].id, price=_mirrored("100.00", side))
+            sample(ctx, "market_delayed_full")
+
+    rows, out = _r21_supervise(
+        tmp_path, monkeypatch, side, setup, after_timer, prints=18, sampler=_r23_sampler
+    )
+    got = _r21_outcome(rows)
+    stops_sent = [q for r in rows for q in r["stops_sent"]]
+    expected_stop_cover = Decimal("30") + free_qty
+    guard_stop_px = rows[0]["guard_stop"]
+    fill_idx = next(idx for idx, r in enumerate(rows) if r["label"] == "market_delayed_full")
+    assert all(r["guard_stop"] == guard_stop_px for r in rows[: fill_idx + 1])
+    assert all(r["guard_stop"] in {guard_stop_px, expected_stop_px} for r in rows)
+    assert stops_sent == ([free_qty] if free_qty > 0 else [])
+    assert got["cancelled"] == ["R"]
+    assert [q for _, q in got["sent"]] == got["accepted"] == [reserved_qty]
+    # Before delayed full fill: unfilled market reservation keeps uncovered fault & entry hold.
+    pre = out["pre_fill_row"]
+    assert pre["signed_held"] == sign * Decimal("50")
+    assert pre["cover"] == expected_stop_cover
+    assert pre["market_reserved"] == reserved_qty
+    assert pre["fault"] == "DEFERRED_STOP_FILLED_UNCOVERED"
+    assert pre["cov"]["natively_protected_shares"] == int(expected_stop_cover)
+    assert pre["cov"]["unprotected_shares_count"] == int(reserved_qty)
+    assert pre["gaps"] == [f"{_LIVE_ACCOUNT}:NVDA"]
+    # After delayed full execution: remaining shares are 100% covered by working stops, hold clears.
+    assert rows[-1]["signed_held"] == sign * expected_stop_cover
+    assert rows[-1]["cover"] == expected_stop_cover
+    assert rows[-1]["market_reserved"] == Decimal("0")
+    assert got["exit_filled"] == [reserved_qty]
+    assert rows[-1]["owner"]["F"] == "new"
+    assert rows[-1]["triggered"] is False
+    assert rows[-1]["fault"] is None
+    assert rows[-1]["cov"]["unprotected_shares_count"] == 0
+    assert rows[-1]["gaps"] == []
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
@@ -13172,11 +13481,11 @@ def test_supervisor_r17_p1_2_pre_breach_limit_fills_never_hide_the_stops_fill(
     out = _r17_supervise_fill_window(tmp_path, side, case)
     rows = out["rows"]
     assert (out["timer"]["held"], out["timer"]["cover"]) == (Decimal("65"), Decimal("40"))
-    assert [r["cancelled"] for r in rows] == [["B"], ["L"], [], []]
-    assert [r["sent"] for r in rows] == [[], [Decimal("65")], [], []]
+    assert [r["cancelled"] for r in rows] == [["L"], [], [], []]
+    assert [r["sent"] for r in rows] == [[Decimal("25")], [], [], []]
     assert rows[-1]["triggered"] is True
-    assert out["owner_end"]["B"] == "canceled" and out["owner_end"]["L"] == "canceled"
-    assert (rows[-1]["held"], rows[-1]["cover"]) == (Decimal("65"), Decimal("0"))
+    assert out["owner_end"]["B"] == "new" and out["owner_end"]["L"] == "canceled"
+    assert (rows[-1]["held"], rows[-1]["cover"]) == (Decimal("65"), Decimal("40"))
     assert rows[-1]["exit_filled"] == [Decimal("0")]  # submitted, not filled
 
 
@@ -13193,11 +13502,11 @@ def test_supervisor_r17_p1_3_an_earlier_queued_notice_never_erases_the_stops_fil
     out = _r17_supervise_fill_window(tmp_path, side, case)
     rows = out["rows"]
     assert (out["timer"]["held"], out["timer"]["cover"]) == (Decimal("70"), Decimal("40"))
-    assert [r["cancelled"] for r in rows] == [["B"], ["L"], [], []]
-    assert [r["sent"] for r in rows] == [[], [Decimal("70")], [], []]
+    assert [r["cancelled"] for r in rows] == [["L"], [], [], []]
+    assert [r["sent"] for r in rows] == [[Decimal("30")], [], [], []]
     assert rows[-1]["triggered"] is True
-    assert out["owner_end"]["B"] == "canceled" and out["owner_end"]["L"] == "canceled"
-    assert (rows[-1]["held"], rows[-1]["cover"]) == (Decimal("70"), Decimal("0"))
+    assert out["owner_end"]["B"] == "new" and out["owner_end"]["L"] == "canceled"
+    assert (rows[-1]["held"], rows[-1]["cover"]) == (Decimal("70"), Decimal("40"))
     assert rows[-1]["exit_filled"] == [Decimal("0")]  # submitted, not filled
 
 
