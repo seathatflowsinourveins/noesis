@@ -121,8 +121,10 @@ def test_resolve_tailnet_host_precedence_cli_fallback_and_validation(tmp_path: P
     assert cors_env == [
         "http://localhost:3000",
         "http://localhost:1420",
+        "http://localhost:11420",
         "http://127.0.0.1:3000",
         "http://127.0.0.1:1420",
+        "http://127.0.0.1:11420",
         "https://env-node.tail000000.ts.net:1420",
         "http://env-node.tail000000.ts.net:1420",
     ]
@@ -154,8 +156,10 @@ def test_resolve_tailnet_host_precedence_cli_fallback_and_validation(tmp_path: P
     assert cors_cli == [
         "http://localhost:3000",
         "http://localhost:1420",
+        "http://localhost:11420",
         "http://127.0.0.1:3000",
         "http://127.0.0.1:1420",
+        "http://127.0.0.1:11420",
         f"https://{TEST_TAILNET_HOST}:1420",
         f"http://{TEST_TAILNET_HOST}:1420",
     ]
@@ -173,8 +177,10 @@ def test_resolve_tailnet_host_precedence_cli_fallback_and_validation(tmp_path: P
     assert json.loads(res_fallback.as_env_dict()["TIER0_FINOS_BACKEND_CORS_ORIGINS"]) == [
         "http://localhost:3000",
         "http://localhost:1420",
+        "http://localhost:11420",
         "http://127.0.0.1:3000",
         "http://127.0.0.1:1420",
+        "http://127.0.0.1:11420",
     ]
 
     # 5. Wildcards, leading dots, port-qualified strings, and shell injections fail closed.
@@ -282,7 +288,7 @@ def test_tailnet_dashboard_configs_security_invariants(tmp_path: Path) -> None:
             for svc_name, svc in rendered_doc["services"].items()
         }
         assert rendered_ports["backend"] == [("127.0.0.1", "8000", 8000)]
-        assert rendered_ports["frontend"] == [("127.0.0.1", "1420", 1420)]
+        assert rendered_ports["frontend"] == [("127.0.0.1", "11420", 1420)]
         assert rendered_ports["backend-worker"] == []
         for svc_name, ports in rendered_ports.items():
             for host_ip, published, _target in ports:
@@ -304,14 +310,33 @@ def test_tailnet_dashboard_configs_security_invariants(tmp_path: Path) -> None:
         for mapping in svc["ports"]:
             assert str(mapping).startswith("127.0.0.1:"), (svc_name, mapping)
 
-    # Verify Windows Tailscale Serve script keeps Funnel OFF and excludes 5900/6080/4002.
+    # Verify Windows Tailscale Serve script keeps Funnel OFF, maps 14 WSL portals by +10000
+    # (native Windows OmniRoute 20128->20128), and excludes broker/VNC/CDP ports.
     serve_ps1 = WIN_SERVE_PS1_PATH.read_text(encoding="utf-8")
     assert "AllowFunnel" in serve_ps1
-    https_match = re.search(r"\$HttpsServePorts\s*=\s*@\(([^)]+)\)", serve_ps1)
+    https_match = re.search(r"\$HttpsServePortMap\s*=\s*\[ordered\]@\{([^}]+)\}", serve_ps1)
     assert https_match is not None
-    https_ports = {int(p.strip()) for p in https_match.group(1).split(",") if p.strip()}
-    assert {1420, 5000, 7575, 8010}.issubset(https_ports)
-    assert https_ports.isdisjoint({5900, 6080, 4002, 4001, 7496, 7497})
+    https_map = {int(k): int(v) for k, v in re.findall(r"(\d+)\s*=\s*(\d+)", https_match.group(1))}
+    assert https_map == {
+        8793: 18793,
+        5000: 15000,
+        8080: 18080,
+        3000: 13000,
+        3001: 13001,
+        8010: 18010,
+        9200: 19200,
+        2718: 12718,
+        20128: 20128,
+        7575: 17575,
+        6900: 16900,
+        1420: 11420,
+        9090: 19090,
+        9093: 19093,
+        8090: 18090,
+    }
+    excluded = {4001, 4002, 5900, 6080, 7496, 7497, 8796, 8798, 9223}
+    assert set(https_map.keys()).isdisjoint(excluded)
+    assert set(https_map.values()).isdisjoint(excluded)
 
 
 def test_justfile_launchers_resolve_tailnet_host_via_cli_and_pass_overlays(tmp_path: Path) -> None:
@@ -408,8 +433,10 @@ def test_justfile_launchers_resolve_tailnet_host_via_cli_and_pass_overlays(tmp_p
             assert json.loads(cors_match.group(1)) == [
                 "http://localhost:3000",
                 "http://localhost:1420",
+                "http://localhost:11420",
                 "http://127.0.0.1:3000",
                 "http://127.0.0.1:1420",
+                "http://127.0.0.1:11420",
                 f"https://{TEST_TAILNET_HOST}:1420",
                 f"http://{TEST_TAILNET_HOST}:1420",
             ]
@@ -484,6 +511,8 @@ def test_mlflow_3_18_real_security_middleware_host_matrix(monkeypatch: pytest.Mo
     for ok_host in (
         "127.0.0.1:5000",
         "localhost:5000",
+        "127.0.0.1:15000",
+        "localhost:15000",
         f"{TEST_TAILNET_HOST}:5000",
         TEST_TAILNET_HOST,
     ):
@@ -577,6 +606,8 @@ def test_inspect_view_0_3_292_real_asgi_host_matrix() -> None:
     for ok_host in (
         "127.0.0.1:7575",
         "localhost:7575",
+        "127.0.0.1:17575",
+        "localhost:17575",
         f"{TEST_TAILNET_HOST}:7575",
         TEST_TAILNET_HOST,
     ):

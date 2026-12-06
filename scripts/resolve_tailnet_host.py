@@ -31,8 +31,10 @@ _WSL_WINDOWS_TAILSCALE_EXE = Path("/mnt/c/Program Files/Tailscale/tailscale.exe"
 _FINOS_LOOPBACK_CORS_ORIGINS: tuple[str, ...] = (
     "http://localhost:3000",
     "http://localhost:1420",
+    "http://localhost:11420",
     "http://127.0.0.1:3000",
     "http://127.0.0.1:1420",
+    "http://127.0.0.1:11420",
 )
 
 

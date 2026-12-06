@@ -53,13 +53,13 @@ services:
       - --port
       - "5000"
       - --allowed-hosts
-      - mlflow:5000,127.0.0.1:5000,localhost:5000,127.0.0.1,localhost,${TIER0_TAILSCALE_HOST:-localhost}:5000,${TIER0_TAILSCALE_HOST:-localhost},${TIER0_TAILSCALE_SHORT:-localhost}:5000,${TIER0_TAILSCALE_SHORT:-localhost},${TIER0_TAILSCALE_IP:-127.0.0.1}:5000
+      - mlflow:5000,127.0.0.1:5000,localhost:5000,127.0.0.1:15000,localhost:15000,127.0.0.1,localhost,${TIER0_TAILSCALE_HOST:-localhost}:5000,${TIER0_TAILSCALE_HOST:-localhost},${TIER0_TAILSCALE_SHORT:-localhost}:5000,${TIER0_TAILSCALE_SHORT:-localhost},${TIER0_TAILSCALE_IP:-127.0.0.1}:5000
       - --cors-allowed-origins
-      - http://127.0.0.1:5000,http://localhost:5000,http://${TIER0_TAILSCALE_HOST:-localhost}:5000,https://${TIER0_TAILSCALE_HOST:-localhost}:5000,http://${TIER0_TAILSCALE_SHORT:-localhost}:5000
+      - http://127.0.0.1:5000,http://localhost:5000,http://127.0.0.1:15000,http://localhost:15000,http://${TIER0_TAILSCALE_HOST:-localhost}:5000,https://${TIER0_TAILSCALE_HOST:-localhost}:5000,http://${TIER0_TAILSCALE_SHORT:-localhost}:5000
       - --workers
       - "1"
     ports:
-      - "127.0.0.1:5000:5000"
+      - "127.0.0.1:15000:5000"
     volumes:
       - ${TIER0_REPO_ROOT:-..}:/workspace:ro
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/mlflow:/state/mlflow
@@ -95,7 +95,7 @@ services:
       - --port
       - "8080"
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:18080:8080"
     volumes:
       - ${TIER0_REPO_ROOT:-..}:/workspace:ro
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/mlflow:/state/mlflow
@@ -195,7 +195,7 @@ services:
       - -p
       - "3000"
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:13000:3000"
     volumes:
       - ${TIER0_REPO_ROOT:-..}:/workspace:ro
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/dagster_home:/var/dagster_home
@@ -294,6 +294,10 @@ services:
       - --trusted-origin
       - http://localhost:7575
       - --trusted-origin
+      - http://127.0.0.1:17575
+      - --trusted-origin
+      - http://localhost:17575
+      - --trusted-origin
       - http://${TIER0_TAILSCALE_HOST:-localhost}:7575
       - --trusted-origin
       - https://${TIER0_TAILSCALE_HOST:-localhost}:7575
@@ -303,6 +307,10 @@ services:
       - 127.0.0.1:7575
       - --trusted-host
       - localhost:7575
+      - --trusted-host
+      - 127.0.0.1:17575
+      - --trusted-host
+      - localhost:17575
       - --trusted-host
       - ${TIER0_TAILSCALE_HOST:-localhost}:7575
       - --trusted-host
@@ -316,7 +324,7 @@ services:
       - --log-dir
       - /state/inspect-logs
     ports:
-      - "127.0.0.1:7575:7575"
+      - "127.0.0.1:17575:7575"
     volumes:
       - ${TIER0_REPO_ROOT:-..}:/workspace:ro
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/inspect-logs:/state/inspect-logs
@@ -350,7 +358,7 @@ services:
       - --external-origin
       - https://${TIER0_TAILSCALE_HOST:-localhost}:8010
     ports:
-      - "127.0.0.1:8010:8000"
+      - "127.0.0.1:18010:8000"
     # Keep /workspace RW because site/ and .cache/ are nested ext4 bind-mounts under /workspace;
     # those directories are gitignored on fresh clones, so mounting /workspace:ro blocks Docker mountpoint mkdir.
     volumes:
@@ -421,7 +429,7 @@ services:
     mem_limit: 1g
     pids_limit: 512
     ports:
-      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:19090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus_rules.yml:/etc/prometheus/prometheus_rules.yml:ro
@@ -430,7 +438,7 @@ services:
       - GOMAXPROCS=2
     command:
       - --config.file=/etc/prometheus/prometheus.yml
-      - --web.external-url=http://127.0.0.1:9090
+      - --web.external-url=http://127.0.0.1:19090
       - --storage.tsdb.retention.time=30d
       - --storage.tsdb.retention.size=2GB
     depends_on:
@@ -446,7 +454,7 @@ services:
 
   # Local loopback-only ntfy push sink (OSI Apache-2.0 OR GPL-2.0-only, profile alerting).
   # Receives Alertmanager webhooks at http://ntfy:8090/tier0-alerts?template=alertmanager
-  # and serves the local subscription stream/UI strictly on 127.0.0.1:8090.
+  # and serves the local subscription stream/UI strictly on 127.0.0.1:18090 (Tailnet :8090).
   # Keeps default image UID so existing root-owned docker_ntfy_data (/var/cache/ntfy) remains writable.
   ntfy:
     <<: *hardened
@@ -462,12 +470,12 @@ services:
       - --cache-file
       - /var/cache/ntfy/cache.db
     ports:
-      - "127.0.0.1:8090:8090"
+      - "127.0.0.1:18090:8090"
     volumes:
       - ntfy_data:/var/cache/ntfy
     environment:
       - TZ=America/New_York
-      - NTFY_BASE_URL=http://127.0.0.1:8090
+      - NTFY_BASE_URL=http://127.0.0.1:18090
       - NTFY_UPSTREAM_BASE_URL=
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8090/v1/health | grep -q '\"healthy\":true' || exit 1"]
@@ -490,7 +498,7 @@ services:
       - --storage.path=/alertmanager
       - --web.listen-address=0.0.0.0:9093
     ports:
-      - "127.0.0.1:9093:9093"
+      - "127.0.0.1:19093:9093"
     volumes:
       - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - alertmanager_data:/alertmanager
@@ -517,7 +525,7 @@ services:
     mem_limit: 1g
     pids_limit: 512
     ports:
-      - "127.0.0.1:3001:3000"
+      - "127.0.0.1:13001:3000"
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
@@ -567,7 +575,7 @@ services:
     pids_limit: 512
     user: "1000:1000"
     ports:
-      - "127.0.0.1:9200:9200"
+      - "127.0.0.1:19200:9200"
     volumes:
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/xerj-data:/data
       - ./xerj.toml:/etc/xerj/xerj.toml:ro
@@ -617,7 +625,7 @@ services:
       - GOMAXPROCS=1
       - TIER0_TAILSCALE_HOST=${TIER0_TAILSCALE_HOST:-localhost}
     healthcheck:
-      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8793/ || exit 1"]
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:18793/ || exit 1"]
       interval: 120s
       start_interval: 5s
       timeout: 5s
@@ -626,8 +634,8 @@ services:
     restart: unless-stopped
 
   # Optional portals-profile helper for inspecting FINOS workspace plugin mounts.
-  # Live FINOS Workspace (:1420/:8000) is served by WSL2 workspace-local, and :6900 is owned
-  # exclusively by WSL2 systemd unit tier0-openbb-backend per ADR-0017 (never bind :6900 here).
+  # Live FINOS Workspace (:11420/:8000; Tailnet :1420) is served by WSL2 workspace-local, and :16900 (Tailnet :6900)
+  # is owned exclusively by WSL2 systemd unit tier0-openbb-backend per ADR-0017 (never bind :6900/:16900 here).
   finos-workspace:
     <<: *hardened
     image: tier0-sota-research:latest
@@ -643,7 +651,7 @@ services:
       - -c
       - "import pathlib; p=pathlib.Path('/mnt/z/sota-data/hosted-research-frameworks/finos-workspace-plugins'); assert p.is_dir(); print({'finos_plugins_mount_ok': True, 'entries': sorted(x.name for x in p.iterdir())})"
     ports:
-      - "127.0.0.1:1420:1420"
+      - "127.0.0.1:11420:1420"
       - "127.0.0.1:8000:8000"
     volumes:
       - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/hosted-research-frameworks:/mnt/z/sota-data/hosted-research-frameworks:ro

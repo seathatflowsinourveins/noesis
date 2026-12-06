@@ -362,16 +362,16 @@ function tv-confirm-paper {
 
 function tv-portals {
     foreach ($url in @(
-        'http://localhost:1420/',
-        'http://127.0.0.1:6900/widgets.json',
-        'http://127.0.0.1:3001/',
-        'http://127.0.0.1:3000/',
+        'http://localhost:11420/',
+        'http://127.0.0.1:16900/widgets.json',
+        'http://127.0.0.1:13001/',
+        'http://127.0.0.1:13000/',
         'http://127.0.0.1:4213/',
-        'http://127.0.0.1:8793/tv_sota_pack/'
+        'http://127.0.0.1:18793/tv_sota_pack/'
     )) {
         Start-Process $url
     }
-    Write-Host "[OK] Opened FINOS (localhost:1420), OpenBB (:6900), Grafana (:3001), Dagster (:3000), DuckDB UI (:4213), TV Pack (:8793/tv_sota_pack/)." -ForegroundColor Green
+    Write-Host "[OK] Opened FINOS (localhost:11420), OpenBB (:16900), Grafana (:13001), Dagster (:13000), DuckDB UI (:4213), TV Pack (:18793/tv_sota_pack/)." -ForegroundColor Green
 }
 
 function tv-land {

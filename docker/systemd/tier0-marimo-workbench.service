@@ -2,7 +2,7 @@
 # Install path: ~/.config/systemd/user/tier0-marimo-workbench.service
 # Enable:       systemctl --user daemon-reload && systemctl --user enable --now tier0-marimo-workbench.service
 [Unit]
-Description=Tier-0 SOTA marimo DuckDB SQL scratchpad (:2718, Read-Only)
+Description=Tier-0 SOTA marimo DuckDB SQL scratchpad (:12718, Read-Only)
 After=network-online.target
 Wants=network-online.target
 
@@ -35,7 +35,7 @@ Nice=5
 Restart=on-failure
 RestartSec=3
 ExecStartPre=/usr/bin/env bash -lc 'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && test -f /mnt/z/noesis/docker/marimo/scratchpad.py'
-ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 NUMEXPR_NUM_THREADS=2 BLIS_NUM_THREADS=2 POLARS_MAX_THREADS=2 RAYON_NUM_THREADS=2 NUMBA_NUM_THREADS=2 TOKIO_WORKER_THREADS=2 TIER0_DUCKDB_THREADS=2 TIER0_DUCKDB_MEMORY_LIMIT=512MB DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp" && mkdir -p "$DUCKDB_TEMP_DIRECTORY" && exec uv tool run --from "marimo[sql]==0.26.0" --with duckdb==2.0.1 --with pyarrow==26.0.1 marimo run /mnt/z/noesis/docker/marimo/scratchpad.py --no-sandbox --host 127.0.0.1 --port 2718 --headless --no-token'
+ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 NUMEXPR_NUM_THREADS=2 BLIS_NUM_THREADS=2 POLARS_MAX_THREADS=2 RAYON_NUM_THREADS=2 NUMBA_NUM_THREADS=2 TOKIO_WORKER_THREADS=2 TIER0_DUCKDB_THREADS=2 TIER0_DUCKDB_MEMORY_LIMIT=512MB DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp" && mkdir -p "$DUCKDB_TEMP_DIRECTORY" && exec uv tool run --from "marimo[sql]==0.26.0" --with duckdb==2.0.1 --with pyarrow==26.0.1 marimo run /mnt/z/noesis/docker/marimo/scratchpad.py --no-sandbox --host 127.0.0.1 --port 12718 --headless --no-token'
 
 [Install]
 WantedBy=default.target

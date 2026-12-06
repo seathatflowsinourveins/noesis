@@ -35,12 +35,12 @@ _ALPACA_PAPER_LANE_IDS: dict[str, str] = {
     "ALPACA_PA3": "L3_AVWAP_TIGHT_LOCK",
 }
 _OPENBB_FINOS_BINDINGS: dict[str, str] = {
-    "finos_workspace_url": "http://127.0.0.1:1420/",
-    "openbb_widgets_url": "http://127.0.0.1:6900/widgets.json",
-    "live_tier1_endpoint": "http://127.0.0.1:6900/tier0/live-tier1-stream",
-    "paper_farm_endpoint": "http://127.0.0.1:6900/tier0/paper-farm-live",
+    "finos_workspace_url": "http://127.0.0.1:11420/",
+    "openbb_widgets_url": "http://127.0.0.1:16900/widgets.json",
+    "live_tier1_endpoint": "http://127.0.0.1:16900/tier0/live-tier1-stream",
+    "paper_farm_endpoint": "http://127.0.0.1:16900/tier0/paper-farm-live",
     "duckdb_ui_url": "http://127.0.0.1:4213/",
-    "caddy_manifests_url": "http://127.0.0.1:8793/",
+    "caddy_manifests_url": "http://127.0.0.1:18793/",
 }
 _CORE_RUNTIME_KEYS: tuple[str, ...] = (
     "live_lossless_coverage",

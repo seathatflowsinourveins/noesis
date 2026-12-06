@@ -714,7 +714,7 @@
           "mcp"
         ],
         "env": {
-          "XERJ_URL": "http://127.0.0.1:9200",
+          "XERJ_URL": "http://127.0.0.1:19200",
           "XERJ_DISABLE_FEEDBACK": "true"
         }
       },
@@ -899,35 +899,35 @@
   "live_hosted_portals": [
     {
       "name": "xerj",
-      "url": "http://127.0.0.1:9200/"
+      "url": "http://127.0.0.1:19200/"
     },
     {
       "name": "zensical",
-      "url": "http://127.0.0.1:8010/"
+      "url": "http://127.0.0.1:18010/"
     },
     {
       "name": "mlflow",
-      "url": "http://127.0.0.1:5000/"
+      "url": "http://127.0.0.1:15000/"
     },
     {
       "name": "dagster",
-      "url": "http://127.0.0.1:3000/"
+      "url": "http://127.0.0.1:13000/"
     },
     {
       "name": "optuna-dashboard",
-      "url": "http://127.0.0.1:8080/"
+      "url": "http://127.0.0.1:18080/"
     },
     {
       "name": "inspect-view",
-      "url": "http://127.0.0.1:7575/"
+      "url": "http://127.0.0.1:17575/"
     },
     {
       "name": "prometheus",
-      "url": "http://127.0.0.1:9090/"
+      "url": "http://127.0.0.1:19090/"
     },
     {
       "name": "grafana",
-      "url": "http://127.0.0.1:3001/"
+      "url": "http://127.0.0.1:13001/"
     },
     {
       "name": "otel-telemetry",
@@ -935,11 +935,11 @@
     },
     {
       "name": "tearsheets",
-      "url": "http://127.0.0.1:8793/"
+      "url": "http://127.0.0.1:18793/"
     },
     {
       "name": "finos-workspace",
-      "url": "http://127.0.0.1:1420/"
+      "url": "http://127.0.0.1:11420/"
     },
     {
       "name": "finos-api",
@@ -947,7 +947,7 @@
     },
     {
       "name": "openbb-backend",
-      "url": "http://127.0.0.1:6900/"
+      "url": "http://127.0.0.1:16900/"
     },
     {
       "name": "duckdb-ui",
@@ -962,12 +962,12 @@
   "extended_portals": [
     {
       "name": "alertmanager",
-      "url": "http://127.0.0.1:9093/-/healthy",
+      "url": "http://127.0.0.1:19093/-/healthy",
       "profile": "alerting"
     },
     {
       "name": "allure-test-reports",
-      "url": "http://127.0.0.1:8793/test-reports/allure/",
+      "url": "http://127.0.0.1:18793/test-reports/allure/",
       "served_by": "tearsheets"
     },
     {
