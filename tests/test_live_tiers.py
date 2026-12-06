@@ -12403,6 +12403,7 @@ def _r21_supervise(
     after_timer: Callable[..., None] | None = None,
     *,
     prints: int = 18,
+    sampler: Callable[..., Callable[[SimpleNamespace, str], dict[str, Any]]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """A50 (stop) and L50 (limit) on 100 held; ``setup`` runs at the breach, then the timer.
 
@@ -12439,7 +12440,7 @@ def _r21_supervise(
     monkeypatch.setattr(sim, "get", get)
     monkeypatch.setattr(sim, "get_orders", listing)
     rows: list[dict[str, Any]] = []
-    sample = _r21_sampler(sim, orders, clock, rows)
+    sample = (sampler or _r21_sampler)(sim, orders, clock, rows)
     out: dict[str, Any] = {}
 
     def breach(ctx: SimpleNamespace) -> None:
@@ -12763,6 +12764,153 @@ def test_supervisor_r21_p1_4_a_fill_notice_before_the_timer_respects_full_replac
     assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("50")]
     assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
     assert got["cancelled"] == ["B", "R"]
+
+
+def _r22_sampler(
+    sim: FaultInjectingAlpacaSim, orders: dict[str, Any], clock: _PrintClock, rows: list[Any]
+) -> Callable[[SimpleNamespace, str], dict[str, Any]]:
+    """The R21 ledger plus each working stop by name and remaining quantity."""
+    sample = _r21_sampler(sim, orders, clock, rows)
+
+    def record(ctx: SimpleNamespace, label: str) -> dict[str, Any]:
+        row = sample(ctx, label)
+        tags = {str(o.id): k for k, o in orders.items()}
+        row["stops"] = sorted(
+            (tags.get(str(o.id), "?"), Decimal(str(o.qty)) - Decimal(str(o.filled_qty)))
+            for o in sim.inspect_orders("open", "NVDA")
+            if o.type is OrderType.STOP
+        )
+        return row
+
+    return record
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("when", ["pre", "post"])
+@pytest.mark.parametrize("prints_before_timer", [1, 3])
+def test_supervisor_r22_p1_1_a_late_notice_then_a_print_before_the_timer_keeps_owner_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, when: str, prints_before_timer: int
+) -> None:
+    # R22 P1-1 (signed R21 probe A): A50 is cached working at 0 filled; A fills 10 and is
+    # cancelled, and owner stop B40 replaces it, before (``pre``) or after (``post``) the
+    # breach. After the breach L fills 10 (80 held, B40 and L40 working). A's partial-fill
+    # notice arrives while the guard still tracks A, then one or three ordinary prints at 100
+    # (breaching nothing) arrive before the coverage timer; A reads 404 and the FILL feed is
+    # empty. The fill event is placed against the breach before anything latches: the
+    # pre-breach one is history (no cancel, no exit, B40 and L40 working, held pending); the
+    # post-breach one confirms and, with 40 of 80 under working stops, B and L are cancelled
+    # and one market 80 is accepted (not filled).
+    snaps: dict[str, Any] = {}
+
+    def setup(ctx, sim, orders, clock, ctl, sample, out) -> None:
+        def a_fills_and_b_replaces() -> None:
+            sim.fill_partial(orders["A"].id, 10, price=_mirrored("99.90", side))
+            snaps["A"] = sim.inspect_order(orders["A"].id)
+            sim.external_cancel(orders["A"].id)
+            orders["B"] = sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), 40))
+
+        clock.advance(sim, 0.1)
+        if when == "pre":
+            a_fills_and_b_replaces()
+        _r20_tick(ctx, sim, clock, side, "94", 2)
+        out["deferred"] = ctx.guards["NVDA"].deferred_breach_child_id == str(orders["A"].id)
+        sample(ctx, "breach")
+        clock.advance(sim, 0.1)
+        if when == "post":
+            a_fills_and_b_replaces()
+        sim.fill_partial(orders["L"].id, 10, price=_mirrored("103", side))
+        ctl["empty"] = True
+        _r21_notice(ctx, snaps["A"], 90, side, "partial_fill", f"r22-a-{when}")
+        out["in_chain"] = str(ctx.guards["NVDA"].child.id) == str(orders["A"].id)
+        ctl["missing"] = True
+        sample(ctx, "notice_before_timer")
+        for i in range(prints_before_timer):
+            _r20_tick(ctx, sim, clock, side, "100", 0.2)
+            sample(ctx, f"rebound_before_timer{i + 1}")
+
+    rows, out = _r21_supervise(tmp_path, monkeypatch, side, setup, prints=12, sampler=_r22_sampler)
+    got = _r21_outcome(rows)
+    assert out["deferred"] is True and out["in_chain"] is True
+    assert all(r["held"] == Decimal("80") for r in rows[1:])  # no exit ever executes
+    if when == "pre":
+        assert (got["sent"], got["cancelled"]) == ([], [])
+        assert all(r["stops"] == [("B", Decimal("40"))] for r in rows[1:])
+        assert rows[-1]["owner"]["B"] == "new" and rows[-1]["owner"]["L"] == "partially_filled"
+        assert rows[-1]["triggered"] is False and rows[-1]["pending"] is True
+        assert rows[-1]["exit_filled"] == []
+        return
+    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("80")]
+    assert sorted(got["cancelled"]) == ["B", "L"]
+    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
+
+
+_R22_SPLIT_CASES = {
+    # (owner stops after A's fill, A's notice timing)
+    "split_full_before_timer": ((30, 20), "before_timer"),
+    "split_full_after_timer": ((30, 20), "after_timer"),  # control (signed)
+    "split_three_full_before_timer": ((20, 20, 10), "before_timer"),
+    "split_short_before_timer": ((30, 10), "before_timer"),  # positive: 10 uncovered
+    "split_short_after_timer": ((30, 10), "after_timer"),  # positive control
+}
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("case", list(_R22_SPLIT_CASES))
+def test_supervisor_r22_p1_2_a_pre_timer_fill_notice_respects_split_full_cover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, case: str
+) -> None:
+    # R22 P1-2 (signed R21 probe B): after the breach A really fills 50 (L cancelled) and the
+    # owner at once splits protection across working stops F30 + G20 (or F20 + G20 + H10)
+    # covering all 50 held. A's fill notice arrives before the timer (in chain) or after it,
+    # then A reads 404. Every working stop counts, as in the complete-page cover check: no
+    # callback cancels a stop or submits an exit, and every row from the fill shows 50 held
+    # under 50 shares of working stops. Positive: with F30 + G10 (40 of 50), F and G are
+    # cancelled and one market 50 is accepted (not filled), before or after the timer.
+    sizes, timing = _R22_SPLIT_CASES[case]
+    names = ("F", "G", "H")[: len(sizes)]
+    covered = sum(sizes) >= 50
+
+    def notice(ctx, sim, orders) -> None:
+        _r21_notice(ctx, sim.inspect_order(orders["A"].id), 50, side, "fill", "r22-a")
+
+    def setup(ctx, sim, orders, clock, ctl, sample, out) -> None:
+        _r20_tick(ctx, sim, clock, side, "94", 2)
+        sample(ctx, "breach")
+        sim.external_cancel(orders["L"].id)
+        clock.advance(sim, 0.01)
+        sim.fill(orders["A"].id, price=_mirrored("99.90", side))
+        for name, qty in zip(names, sizes, strict=True):
+            orders[name] = sim.submit_order(
+                _owner_stop("NVDA", side, _mirrored("99.90", side), qty)
+            )
+        if timing == "before_timer":
+            notice(ctx, sim, orders)
+            out["in_chain"] = str(ctx.guards["NVDA"].child.id) == str(orders["A"].id)
+        ctl["missing"] = True
+        sample(ctx, "fill_and_split_cover")
+
+    def after_timer(i, ctx, sim, orders, clock, ctl, sample, out) -> None:
+        if i == -1 and timing == "after_timer":
+            notice(ctx, sim, orders)
+            sample(ctx, "notice")
+
+    rows, out = _r21_supervise(
+        tmp_path, monkeypatch, side, setup, after_timer, prints=16, sampler=_r22_sampler
+    )
+    got = _r21_outcome(rows)
+    if timing == "before_timer":
+        assert out["in_chain"] is True
+    assert all(r["held"] == Decimal("50") for r in rows[1:])
+    if covered:
+        expected = sorted((n, Decimal(q)) for n, q in zip(names, sizes, strict=True))
+        assert (got["sent"], got["cancelled"]) == ([], [])
+        assert all(r["stops"] == expected and r["accepted"] == [] for r in rows[1:])
+        assert all(rows[-1]["owner"][n] == "new" for n in names)
+        assert rows[-1]["triggered"] is False and got["exit_filled"] == []
+        return
+    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("50")]
+    assert sorted(got["cancelled"]) == sorted(names)
+    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])

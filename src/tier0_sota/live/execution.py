@@ -2805,17 +2805,26 @@ class Guard:
         lineage = {deferred, *self.deferred_lineage_filled}
         if order_id in lineage or (replaces and replaces in lineage):
             if self.deferred_breach_owner_pending:
-                when = _as_utc(event_ts) if event_ts else None
-                if not self.deferred_owner_fill_confirmed:
-                    self.deferred_owner_fill_confirmed = True
-                    self.deferred_owner_notice_ts = when
-                elif self.deferred_owner_notice_ts is not None and (
-                    when is None or when > self.deferred_owner_notice_ts
-                ):
-                    self.deferred_owner_notice_ts = when
-                self.deferred_owner_read_mono = 0.0  # the next print settles it at once
+                self._confirm_deferred_own_fill(event_ts)
             return True
         return False
+
+    def _confirm_deferred_own_fill(self, event_ts: datetime | None) -> None:
+        """Record an own fill of the deferred stop for the paced resolver to settle (R21/R22).
+
+        The latest event time decides (R21 P1-2); an untimed event confirms as in R19. The
+        resolver places a timed one against the breach (history settles nothing) and latches a
+        confirmed one only through the complete-page working-cover check.
+        """
+        when = _as_utc(event_ts) if event_ts else None
+        if not self.deferred_owner_fill_confirmed:
+            self.deferred_owner_fill_confirmed = True
+            self.deferred_owner_notice_ts = when
+        elif self.deferred_owner_notice_ts is not None and (
+            when is None or when > self.deferred_owner_notice_ts
+        ):
+            self.deferred_owner_notice_ts = when
+        self.deferred_owner_read_mono = 0.0  # the next print settles it at once
 
     def _resolve_pending_deferred_owner(self) -> None:
         """One paced resolution of a pending deferred stop from its own evidence (R17-R19).
@@ -3775,6 +3784,25 @@ class Guard:
         self.child_fill_event_confirmed_chain = confirmed_chain
         self._record_child_fill_lineage(child_id, src_id, replaces_order_id)
 
+    def _retained_fill_needs_cover_check(self, child_id: str) -> bool:
+        """Whether a fill event against the retained breach must not latch directly (R22)."""
+        filled_order = self.child_fill_event_source_id or self.child_fill_event_id
+        if filled_order and filled_order != child_id:
+            return True  # another order's shares: only the whole working-stop book can say
+        return self._after_deferred_breach(self.child_fill_event_ts) is False
+
+    def _hold_retained_fill_for_cover_check(self) -> None:
+        """Hand a fill event against the retained breach to the paced resolver (R22)."""
+        fill_ts = self.child_fill_event_ts
+        self._clear_child_fill_event(keep_breach_check=True)
+        self.deferred_breach_owner_pending = True
+        self._confirm_deferred_own_fill(fill_ts)
+        self._note_protection_fault(
+            "DEFERRED_STOP_FILL_COVER_CHECK",
+            "fill event against the retained breach; held until placed against the breach and "
+            "checked against every working stop",
+        )
+
     def _confirmed_uncovered_fill_pending(self, effective_whole: Decimal) -> bool:
         """Whether confirmed fill evidence proves uncovered shares remain on ``self.child``.
 
@@ -4058,19 +4086,24 @@ class Guard:
                             # the next print to latch. R17: after a 404 with fewer shares held
                             # and no evidence of its own, keep it pending: not latched, and no
                             # owner order released, until the stop's own evidence settles it.
+                            ended_fill_ts = self.child_fill_event_ts
+                            # R22: a breach already latched from the stop's own confirmed fill
+                            # (the cover check found shares uncovered) stays latched; this read
+                            # of the same ended stop never demotes it to pending.
+                            latched = self.deferred_breach_stop_gone
                             self._clear_child_fill_event(keep_breach_check=True)
-                            self.deferred_breach_stop_gone = ended_how == "filled"
-                            self.deferred_breach_owner_pending = ended_how in {
-                                "pending",
-                                "confirmed",
-                            }
-                            if ended_how == "confirmed":
+                            self.deferred_breach_stop_gone = latched or ended_how == "filled"
+                            self.deferred_breach_owner_pending = (
+                                not self.deferred_breach_stop_gone
+                                and ended_how in {"pending", "confirmed"}
+                            )
+                            if ended_how == "confirmed" and self.deferred_breach_owner_pending:
                                 # R21 P1-3/P1-4: the stop's own fill is confirmed; the next
                                 # print latches it only if working stops leave shares uncovered.
-                                self.deferred_owner_fill_confirmed = True
-                                self.deferred_owner_notice_ts = None
-                                self.deferred_owner_read_mono = 0.0
-                            if ended_how == "pending":
+                                # R22: its event time is kept, so the resolver can still place
+                                # it against the breach if the anchor was unreadable here.
+                                self._confirm_deferred_own_fill(ended_fill_ts)
+                            if ended_how == "pending" and self.deferred_breach_owner_pending:
                                 self._note_protection_fault(
                                     "DEFERRED_STOP_OWNER_UNCONFIRMED",
                                     "stop missing by ID with fewer shares held; held until its "
@@ -4243,6 +4276,22 @@ class Guard:
             and pre_effective_whole >= 1
             and not _stop_covers_position(self.child, pre_effective_whole)
         )
+        if (
+            not self.triggered
+            and not deferred_stop_gone
+            and retained_breach
+            and not breached_pre
+            and self.deferred_breach_mono is not None
+            and self._confirmed_uncovered_fill_pending(pre_effective_whole)
+            and self._retained_fill_needs_cover_check(cur_pre_id)
+        ):
+            # R22 P1-1/P1-2: on a print that breaches nothing, a fill event of another order
+            # than the current child (an owner's split cover took over), or one timed before the
+            # breach, never latches here. It is handed to the paced resolver like any notice:
+            # placed against the breach (history settles nothing) and latched only through the
+            # complete-page working-cover check, which sums every working stop. The retained
+            # stop's own fill since the breach still latches at once (R8 P1-6 / R10 P1-8).
+            self._hold_retained_fill_for_cover_check()
         if not self.triggered and (
             deferred_stop_gone
             or (
