@@ -1,0 +1,26 @@
+# Repo-tracked Tailnet host & CORS overlay for off-repo FINOS Workspace (-p workspace-local).
+# Applied by `just finos-up` after compose.yaml and compose.loopback.yaml.
+# Preserves loopback-only 127.0.0.1 publishes, WIDGET_PLUGINS_PINS, and WIDGET_PLUGINS_REQUIRE_PINS=true.
+services:
+  backend:
+    environment:
+      BACKEND_CORS_ORIGINS: '${TIER0_FINOS_BACKEND_CORS_ORIGINS:-["http://localhost:3000","http://localhost:1420","http://127.0.0.1:3000","http://127.0.0.1:1420"]}'
+      WIDGET_PLUGINS_PINS: '{"ag-grid@2.3.0":"sha256-p7q3yRGZ_kHqlEV795zh8fV64CQlEqEsUiMSPvlCxG8","plotly-charts@2.5.0":"sha256-COp1YPc6eSA5g_Qf3b-AXZOHRm08gdWmiO6dtKAuNHk","catalyst-schedule@1.0.0":"sha256-Icx_w8P9Dj-7yHbWzPnVqev3LfxtdikwWYO65NpvTAI"}'
+      WIDGET_PLUGINS_REQUIRE_PINS: "true"
+    ports: !override
+      - "127.0.0.1:8000:8000"
+  backend-worker:
+    environment:
+      WIDGET_PLUGINS_PINS: '{"ag-grid@2.3.0":"sha256-p7q3yRGZ_kHqlEV795zh8fV64CQlEqEsUiMSPvlCxG8","plotly-charts@2.5.0":"sha256-COp1YPc6eSA5g_Qf3b-AXZOHRm08gdWmiO6dtKAuNHk","catalyst-schedule@1.0.0":"sha256-Icx_w8P9Dj-7yHbWzPnVqev3LfxtdikwWYO65NpvTAI"}'
+      WIDGET_PLUGINS_REQUIRE_PINS: "true"
+  frontend:
+    command:
+      - sh
+      - -c
+      - "set -eu; npm install --ignore-scripts --no-audit --no-fund; stamp=$$( (sha256sum package-lock.json 2>/dev/null || true; find src -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) | sha256sum | cut -d' ' -f1 ); if [ ! -f dist/index.html ] || [ ! -f dist/.build-src.sha256 ] || [ \"$$(cat dist/.build-src.sha256)\" != \"$$stamp\" ]; then npm run build && printf '%s\\n' \"$$stamp\" > dist/.build-src.sha256; fi; exec npx vite preview --config /etc/tier0-finos/vite.tailnet.config.mjs --host 0.0.0.0 --port 1420 --strictPort"
+    environment:
+      TIER0_TAILSCALE_HOST: "${TIER0_TAILSCALE_HOST:-localhost}"
+    volumes:
+      - ${TIER0_REPO_ROOT:-..}/docker/finos/vite.tailnet.config.mjs:/etc/tier0-finos/vite.tailnet.config.mjs:ro
+    ports: !override
+      - "127.0.0.1:1420:1420"

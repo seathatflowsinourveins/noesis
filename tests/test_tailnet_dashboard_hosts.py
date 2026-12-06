@@ -1,0 +1,651 @@
+"""Offline and real-entry verification for Item 599 Tailnet dashboard host configuration.
+
+Covers all four loopback-only ordinary servers parameterized through TIER0_TAILSCALE_HOST:
+- OpenBB/FINOS frontend (:1420, Vite 8.2.4 preview/server allowedHosts + :8000 CORS overlay)
+- MLflow (:5000, mlflow 3.18.0 Host/CORS security middleware)
+- Inspect View (:7575, inspect-ai 0.3.292 HostValidationMiddleware / ViewerNetworkPolicy)
+- Zensical (:8010->8000, zensical 0.1.4 serve --external-origin real HTTP server)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import http.client
+import importlib.util
+import json
+import os
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+RESOLVER_PATH = REPO_ROOT / "scripts" / "resolve_tailnet_host.py"
+COMPOSE_SOTA_PATH = REPO_ROOT / "docker" / "compose.sota.yml"
+COMPOSE_FINOS_OVERLAY_PATH = REPO_ROOT / "docker" / "compose.finos-tailnet.yml"
+FINOS_VITE_OVERLAY_PATH = REPO_ROOT / "docker" / "finos" / "vite.tailnet.config.mjs"
+JUSTFILE_PATH = REPO_ROOT / "justfile"
+PREFLIGHT_SH_PATH = REPO_ROOT / "scripts" / "preflight_resume.sh"
+WIN_SERVE_PS1_PATH = REPO_ROOT / "scripts" / "remote" / "setup_noesis_windows_tailscale_serve.ps1"
+
+TEST_TAILNET_HOST = "test-node.tail000000.ts.net"
+TEST_TAILNET_SHORT = "test-node"
+TEST_TAILNET_IP = "100.64.0.42"
+
+
+def _load_resolver_module() -> Any:
+    spec = importlib.util.spec_from_file_location("resolve_tailnet_host", RESOLVER_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _render_compose_var(raw: str, env: dict[str, str]) -> str:
+    """Expand Docker Compose ``${VAR:-default}`` expressions deterministically."""
+    pattern = re.compile(r"\$\{([A-Za-z0-9_]+):-([^}]*)\}")
+
+    def _replace(match: re.Match[str]) -> str:
+        key, default = match.group(1), match.group(2)
+        val = env.get(key, "")
+        return val if val else default
+
+    return pattern.sub(_replace, raw)
+
+
+def _extract_unix_recipe(just_text: str, recipe_name: str) -> str:
+    pattern = re.compile(
+        rf"(?ms)^\[unix\]\n{re.escape(recipe_name)}(?:\s+[^:\n]+)?:\n((?:    [^\n]*\n|\n)+)"
+    )
+    match = pattern.search(just_text)
+    assert match is not None, f"Missing [unix] recipe {recipe_name!r} in justfile"
+    lines = [line[4:] if line.startswith("    ") else line for line in match.group(1).splitlines()]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def test_resolve_tailnet_host_precedence_cli_fallback_and_validation(tmp_path: Path) -> None:
+    """Verify deterministic resolution order, Tailscale JSON parsing, and fail-closed validation."""
+    mod = _load_resolver_module()
+
+    profile = tmp_path / ".profile"
+    profile.write_text(
+        'export TIER0_TAILSCALE_HOST="profile-node.tail000000.ts.net." # comment\n'
+        'export TIER0_TAILSCALE_SHORT="profile-node"\n'
+        'export TIER0_TAILSCALE_IP="100.64.0.9"\n',
+        encoding="utf-8",
+    )
+
+    fake_ts = tmp_path / "tailscale"
+    fake_ts.write_text(
+        "#!/usr/bin/env bash\n"
+        'echo "<3>WSL (48 - ) ERROR: simulated stderr noise" >&2\n'
+        "cat <<'JSON'\n"
+        "{\n"
+        '  "Self": {\n'
+        f'    "DNSName": "{TEST_TAILNET_HOST}.",\n'
+        f'    "HostName": "{TEST_TAILNET_SHORT}",\n'
+        f'    "TailscaleIPs": ["{TEST_TAILNET_IP}", "fd7a:115c:a1e0::1"]\n'
+        "  }\n"
+        "}\n"
+        "JSON\n",
+        encoding="utf-8",
+    )
+    fake_ts.chmod(fake_ts.stat().st_mode | stat.S_IXUSR)
+
+    # 1. Explicit env wins over ~/.profile and Tailscale CLI.
+    res_env = mod.resolve_tailnet_identity(
+        env={"TIER0_TAILSCALE_HOST": "Env-Node.Tail000000.ts.net."},
+        profile_path=profile,
+        tailscale_candidates=[str(fake_ts)],
+    )
+    assert res_env.source == "env"
+    assert res_env.host == "env-node.tail000000.ts.net"
+    assert res_env.short == "profile-node"
+    assert res_env.ip == "100.64.0.9"
+    cors_env = json.loads(res_env.as_env_dict()["TIER0_FINOS_BACKEND_CORS_ORIGINS"])
+    assert "https://env-node.tail000000.ts.net:1420" in cors_env
+    assert "http://env-node.tail000000.ts.net:1420" in cors_env
+    assert "http://localhost:1420" in cors_env
+    assert "http://127.0.0.1:1420" in cors_env
+
+    # 2. ~/.profile fallback wins over Tailscale CLI when env unset.
+    res_profile = mod.resolve_tailnet_identity(
+        env={},
+        profile_path=profile,
+        tailscale_candidates=[str(fake_ts)],
+    )
+    assert res_profile.source == "profile"
+    assert res_profile.host == "profile-node.tail000000.ts.net"
+    assert res_profile.short == "profile-node"
+    assert res_profile.ip == "100.64.0.9"
+
+    # 3. Tailscale CLI status --json resolves Self.DNSName while ignoring stderr noise.
+    empty_profile = tmp_path / ".profile.empty"
+    empty_profile.write_text("# no tailscale exports\n", encoding="utf-8")
+    res_cli = mod.resolve_tailnet_identity(
+        env={},
+        profile_path=empty_profile,
+        tailscale_candidates=[str(fake_ts)],
+    )
+    assert res_cli.source == "tailscale_cli"
+    assert res_cli.host == TEST_TAILNET_HOST
+    assert res_cli.short == TEST_TAILNET_SHORT
+    assert res_cli.ip == TEST_TAILNET_IP
+    cors_cli = json.loads(res_cli.as_env_dict()["TIER0_FINOS_BACKEND_CORS_ORIGINS"])
+    assert cors_cli == [
+        "http://localhost:3000",
+        "http://localhost:1420",
+        "http://127.0.0.1:3000",
+        "http://127.0.0.1:1420",
+        f"https://{TEST_TAILNET_HOST}:1420",
+        f"http://{TEST_TAILNET_HOST}:1420",
+    ]
+
+    # 4. Loopback fallback when no env, ~/.profile, or CLI resolves (never wildcard).
+    res_fallback = mod.resolve_tailnet_identity(
+        env={},
+        profile_path=empty_profile,
+        tailscale_candidates=[],
+    )
+    assert res_fallback.source == "fallback"
+    assert res_fallback.host == "localhost"
+    assert res_fallback.short == "localhost"
+    assert res_fallback.ip == "127.0.0.1"
+    assert json.loads(res_fallback.as_env_dict()["TIER0_FINOS_BACKEND_CORS_ORIGINS"]) == [
+        "http://localhost:3000",
+        "http://localhost:1420",
+        "http://127.0.0.1:3000",
+        "http://127.0.0.1:1420",
+    ]
+
+    # 5. Wildcards, leading dots, port-qualified strings, and shell injections fail closed.
+    for bad in (
+        "*",
+        "*.tail000000.ts.net",
+        ".tail000000.ts.net",
+        f"{TEST_TAILNET_HOST}:1420",
+        "bad host",
+        "node.ts.net;id",
+        "https://node.ts.net",
+    ):
+        with pytest.raises(ValueError):
+            mod.resolve_tailnet_identity(
+                env={"TIER0_TAILSCALE_HOST": bad},
+                profile_path=empty_profile,
+                tailscale_candidates=[],
+            )
+
+
+def test_tailnet_dashboard_configs_security_invariants() -> None:
+    """Verify zero private hostnames, zero wildcards, loopback binds, and FINOS pins."""
+    for path in (
+        COMPOSE_SOTA_PATH,
+        COMPOSE_FINOS_OVERLAY_PATH,
+        FINOS_VITE_OVERLAY_PATH,
+        JUSTFILE_PATH,
+        PREFLIGHT_SH_PATH,
+        RESOLVER_PATH,
+    ):
+        text = path.read_text(encoding="utf-8")
+        assert ".ts.net" not in text, f"Hardcoded .ts.net domain forbidden in {path}"
+
+    # Verify compose.finos-tailnet.yml security & pin preservation.
+    finos_raw = COMPOSE_FINOS_OVERLAY_PATH.read_text(encoding="utf-8")
+    # Strip Compose !override tag for standard PyYAML safe_load parsing.
+    finos_doc = yaml.safe_load(finos_raw.replace("!override", ""))
+    expected_pins = json.dumps(
+        {
+            "ag-grid@2.3.0": "sha256-p7q3yRGZ_kHqlEV795zh8fV64CQlEqEsUiMSPvlCxG8",
+            "plotly-charts@2.5.0": "sha256-COp1YPc6eSA5g_Qf3b-AXZOHRm08gdWmiO6dtKAuNHk",
+            "catalyst-schedule@1.0.0": "sha256-Icx_w8P9Dj-7yHbWzPnVqev3LfxtdikwWYO65NpvTAI",
+        },
+        separators=(",", ":"),
+    )
+    for svc_name in ("backend", "backend-worker"):
+        svc_env = finos_doc["services"][svc_name]["environment"]
+        assert svc_env["WIDGET_PLUGINS_PINS"] == expected_pins
+        assert svc_env["WIDGET_PLUGINS_REQUIRE_PINS"] == "true"
+
+    for svc_name, svc in finos_doc["services"].items():
+        for mapping in svc.get("ports", []):
+            assert str(mapping).startswith("127.0.0.1:"), (svc_name, mapping)
+            assert ":6900" not in str(mapping), "Must not touch :6900 openbb-tier0-backend"
+            for excluded_port in (":5900", ":6080", ":4002"):
+                assert excluded_port not in str(mapping), (svc_name, mapping)
+
+    frontend_cmd = " ".join(str(x) for x in finos_doc["services"]["frontend"]["command"])
+    assert "vite preview --config /etc/tier0-finos/vite.tailnet.config.mjs" in frontend_cmd
+    assert "--port 1420 --strictPort" in frontend_cmd
+    assert "allowedHosts: true" not in FINOS_VITE_OVERLAY_PATH.read_text(encoding="utf-8")
+
+    # Verify compose.sota.yml excludes wildcards and excluded ports on the dashboard services.
+    sota_doc = yaml.safe_load(COMPOSE_SOTA_PATH.read_text(encoding="utf-8"))
+    for svc_name in ("mlflow", "inspect-view", "zensical"):
+        svc = sota_doc["services"][svc_name]
+        cmd_str = " ".join(str(x) for x in svc["command"])
+        assert "*" not in cmd_str, f"Wildcard forbidden in {svc_name} command: {cmd_str}"
+        for mapping in svc["ports"]:
+            assert str(mapping).startswith("127.0.0.1:"), (svc_name, mapping)
+
+    # Verify Windows Tailscale Serve script keeps Funnel OFF and excludes 5900/6080/4002.
+    serve_ps1 = WIN_SERVE_PS1_PATH.read_text(encoding="utf-8")
+    assert "AllowFunnel" in serve_ps1
+    https_match = re.search(r"\$HttpsServePorts\s*=\s*@\(([^)]+)\)", serve_ps1)
+    assert https_match is not None
+    https_ports = {int(p.strip()) for p in https_match.group(1).split(",") if p.strip()}
+    assert {1420, 5000, 7575, 8010}.issubset(https_ports)
+    assert https_ports.isdisjoint({5900, 6080, 4002, 4001, 7496, 7497})
+
+
+def test_justfile_launchers_resolve_tailnet_host_via_cli_and_pass_overlays(tmp_path: Path) -> None:
+    """Offline launcher test proving docker-up, docker-restart, and finos-up resolve Tailnet."""
+    if os.name == "nt":
+        pytest.skip("Unix bash launcher test")
+    bash_exe = shutil.which("bash")
+    assert bash_exe is not None
+
+    just_text = JUSTFILE_PATH.read_text(encoding="utf-8")
+    shellcheck_exe = shutil.which("shellcheck")
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    (fake_home / ".profile").write_text("# empty profile\n", encoding="utf-8")
+
+    fake_data = tmp_path / "sota-data"
+    finos_local = fake_data / "finos-workspace" / "local"
+    finos_local.mkdir(parents=True)
+    (finos_local / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    (finos_local / "compose.loopback.yaml").write_text("services: {}\n", encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "docker.log"
+
+    tailscale_payload = json.dumps(
+        {
+            "Self": {
+                "DNSName": f"{TEST_TAILNET_HOST}.",
+                "HostName": TEST_TAILNET_SHORT,
+                "TailscaleIPs": [TEST_TAILNET_IP],
+            }
+        },
+        separators=(",", ":"),
+    )
+    tailscale_shim = bin_dir / "tailscale"
+    tailscale_shim.write_text(
+        f"#!/usr/bin/env bash\necho \"<3>WSL noise\" >&2\nprintf '%s\\n' '{tailscale_payload}'\n",
+        encoding="utf-8",
+    )
+    tailscale_shim.chmod(tailscale_shim.stat().st_mode | stat.S_IXUSR)
+
+    docker_shim = bin_dir / "docker"
+    docker_shim.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "HOST=%s SHORT=%s IP=%s CORS=%s ARGS=%s\\n" '
+        '"${TIER0_TAILSCALE_HOST:-}" "${TIER0_TAILSCALE_SHORT:-}" '
+        '"${TIER0_TAILSCALE_IP:-}" "${TIER0_FINOS_BACKEND_CORS_ORIGINS:-}" '
+        f'"$*" >> "{log_file}"\n',
+        encoding="utf-8",
+    )
+    docker_shim.chmod(docker_shim.stat().st_mode | stat.S_IXUSR)
+
+    base_env = {
+        "HOME": str(fake_home),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "TIER0_DATA_ROOT": str(fake_data),
+        "TIER0_TAILSCALE_BIN": str(tailscale_shim),
+    }
+
+    for recipe_name, rendered_override in (
+        ("docker-up", None),
+        ("docker-restart", "mlflow"),
+        ("finos-up", None),
+    ):
+        body = _extract_unix_recipe(just_text, recipe_name)
+        if rendered_override is not None:
+            body = body.replace("{{svc}}", rendered_override)
+        script = tmp_path / f"{recipe_name}.sh"
+        script.write_text(body, encoding="utf-8")
+
+        syntax = subprocess.run([bash_exe, "-n", str(script)], capture_output=True, text=True)
+        assert syntax.returncode == 0, syntax.stderr
+        if shellcheck_exe is not None:
+            sc = subprocess.run([shellcheck_exe, str(script)], capture_output=True, text=True)
+            assert sc.returncode == 0, sc.stdout + sc.stderr
+
+        log_file.write_text("", encoding="utf-8")
+        proc = subprocess.run(
+            [bash_exe, str(script)],
+            cwd=REPO_ROOT,
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, (recipe_name, proc.stdout, proc.stderr)
+        logged = log_file.read_text(encoding="utf-8").strip()
+        assert f"HOST={TEST_TAILNET_HOST}" in logged, (recipe_name, logged)
+        if recipe_name == "finos-up":
+            assert f"https://{TEST_TAILNET_HOST}:1420" in logged, logged
+            assert "docker/compose.finos-tailnet.yml" in logged, logged
+            assert "compose.loopback.yaml" in logged, logged
+        else:
+            assert f"SHORT={TEST_TAILNET_SHORT}" in logged, (recipe_name, logged)
+            assert f"IP={TEST_TAILNET_IP}" in logged, (recipe_name, logged)
+
+    # Fail-closed check: wildcard explicit TIER0_TAILSCALE_HOST aborts before calling docker.
+    log_file.write_text("", encoding="utf-8")
+    bad_env = base_env | {"TIER0_TAILSCALE_HOST": "*"}
+    bad_proc = subprocess.run(
+        [bash_exe, str(tmp_path / "docker-up.sh")],
+        cwd=REPO_ROOT,
+        env=bad_env,
+        capture_output=True,
+        text=True,
+    )
+    assert bad_proc.returncode != 0
+    assert "FAIL-CLOSED" in bad_proc.stderr
+    assert log_file.read_text(encoding="utf-8") == ""
+
+
+def test_mlflow_3_18_real_security_middleware_host_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Real-entry MLflow 3.18.0 security middleware test driven by compose.sota.yml flags."""
+    from flask import Flask
+    from mlflow.server.security import init_security_middleware
+
+    compose = yaml.safe_load(COMPOSE_SOTA_PATH.read_text(encoding="utf-8"))
+    cmd = [str(part) for part in compose["services"]["mlflow"]["command"]]
+    allowed_hosts_tpl = cmd[cmd.index("--allowed-hosts") + 1]
+    cors_origins_tpl = cmd[cmd.index("--cors-allowed-origins") + 1]
+
+    def _build_client(env_vars: dict[str, str]) -> Any:
+        monkeypatch.setenv(
+            "MLFLOW_SERVER_ALLOWED_HOSTS", _render_compose_var(allowed_hosts_tpl, env_vars)
+        )
+        monkeypatch.setenv(
+            "MLFLOW_SERVER_CORS_ALLOWED_ORIGINS", _render_compose_var(cors_origins_tpl, env_vars)
+        )
+        monkeypatch.delenv("MLFLOW_SERVER_DISABLE_SECURITY_MIDDLEWARE", raising=False)
+        app = Flask(__name__)
+        init_security_middleware(app)
+
+        @app.get("/")
+        def _index() -> tuple[str, int]:
+            return ("mlflow-ok", 200)
+
+        return app.test_client()
+
+    # Pre-fix failing control: TIER0_TAILSCALE_HOST=localhost rejects Tailnet Host header.
+    prefix_client = _build_client(
+        {
+            "TIER0_TAILSCALE_HOST": "localhost",
+            "TIER0_TAILSCALE_SHORT": "localhost",
+            "TIER0_TAILSCALE_IP": "127.0.0.1",
+        }
+    )
+    assert prefix_client.get("/", headers={"Host": "127.0.0.1:5000"}).status_code == 200
+    assert prefix_client.get("/", headers={"Host": f"{TEST_TAILNET_HOST}:5000"}).status_code == 403
+    assert prefix_client.get("/", headers={"Host": "evil.invalid"}).status_code == 403
+
+    # Post-fix controls: loopback + exact Tailnet Host (with & without port) 200; unknown 403.
+    postfix_client = _build_client(
+        {
+            "TIER0_TAILSCALE_HOST": TEST_TAILNET_HOST,
+            "TIER0_TAILSCALE_SHORT": TEST_TAILNET_SHORT,
+            "TIER0_TAILSCALE_IP": TEST_TAILNET_IP,
+        }
+    )
+    for ok_host in (
+        "127.0.0.1:5000",
+        "localhost:5000",
+        f"{TEST_TAILNET_HOST}:5000",
+        TEST_TAILNET_HOST,
+    ):
+        resp = postfix_client.get("/", headers={"Host": ok_host})
+        assert resp.status_code == 200, (ok_host, resp.status_code, resp.get_data(as_text=True))
+
+    for bad_host in ("evil.invalid", "evil.invalid:5000", f"sub.{TEST_TAILNET_HOST}:5000"):
+        resp = postfix_client.get("/", headers={"Host": bad_host})
+        assert resp.status_code == 403, (bad_host, resp.status_code)
+
+
+def test_inspect_view_0_3_292_real_asgi_host_matrix() -> None:
+    """Real-entry Inspect View 0.3.292 HostValidationMiddleware test driven by compose.sota.yml."""
+    from inspect_ai._view.network import (
+        HostValidationMiddleware,
+        SecurityHeadersMiddleware,
+        resolve_viewer_network_policy,
+    )
+    from starlette.responses import PlainTextResponse
+
+    compose = yaml.safe_load(COMPOSE_SOTA_PATH.read_text(encoding="utf-8"))
+    cmd = [str(part) for part in compose["services"]["inspect-view"]["command"]]
+
+    def _extract_repeated(flag: str, env_vars: dict[str, str]) -> tuple[str, ...]:
+        values: list[str] = []
+        for idx, part in enumerate(cmd):
+            if part == flag:
+                values.append(_render_compose_var(cmd[idx + 1], env_vars))
+        return tuple(values)
+
+    async def _send_host(app: Any, host: str) -> int:
+        status_holder: list[int] = []
+
+        async def _receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _send(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                status_holder.append(int(message["status"]))
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/",
+            "raw_path": b"/",
+            "query_string": b"",
+            "headers": [(b"host", host.encode("ascii"))],
+        }
+        await app(scope, _receive, _send)
+        assert len(status_holder) == 1
+        return status_holder[0]
+
+    def _build_app(env_vars: dict[str, str]) -> Any:
+        bind_host = cmd[cmd.index("--host") + 1]
+        policy = resolve_viewer_network_policy(
+            bind_host=bind_host,
+            port=7575,
+            trusted_hosts=_extract_repeated("--trusted-host", env_vars),
+            trusted_origins=_extract_repeated("--trusted-origin", env_vars),
+            unsafe_allow_unauthenticated=True,
+        )
+
+        async def _ok_app(scope: Any, receive: Any, send: Any) -> None:
+            await PlainTextResponse("inspect-view-ok", status_code=200)(scope, receive, send)
+
+        return SecurityHeadersMiddleware(HostValidationMiddleware(_ok_app, policy))
+
+    # Pre-fix failing control: TIER0_TAILSCALE_HOST=localhost rejects Tailnet Host header.
+    prefix_app = _build_app(
+        {
+            "TIER0_TAILSCALE_HOST": "localhost",
+            "TIER0_TAILSCALE_SHORT": "localhost",
+            "TIER0_TAILSCALE_IP": "127.0.0.1",
+        }
+    )
+    assert asyncio.run(_send_host(prefix_app, "127.0.0.1:7575")) == 200
+    assert asyncio.run(_send_host(prefix_app, f"{TEST_TAILNET_HOST}:7575")) == 400
+    assert asyncio.run(_send_host(prefix_app, "evil.invalid")) == 400
+
+    # Post-fix controls: loopback + exact Tailnet Host (with & without port) 200; unknown 400.
+    postfix_app = _build_app(
+        {
+            "TIER0_TAILSCALE_HOST": TEST_TAILNET_HOST,
+            "TIER0_TAILSCALE_SHORT": TEST_TAILNET_SHORT,
+            "TIER0_TAILSCALE_IP": TEST_TAILNET_IP,
+        }
+    )
+    for ok_host in (
+        "127.0.0.1:7575",
+        "localhost:7575",
+        f"{TEST_TAILNET_HOST}:7575",
+        TEST_TAILNET_HOST,
+    ):
+        assert asyncio.run(_send_host(postfix_app, ok_host)) == 200, ok_host
+
+    for bad_host in ("evil.invalid", "evil.invalid:7575", f"sub.{TEST_TAILNET_HOST}:7575"):
+        assert asyncio.run(_send_host(postfix_app, bad_host)) == 400, bad_host
+
+
+def test_zensical_0_1_4_real_http_server_host_matrix(tmp_path: Path) -> None:
+    """Real-entry Zensical 0.1.4 HTTP server Host verification driven by compose.sota.yml."""
+    zensical_bin = shutil.which("zensical")
+    assert zensical_bin is not None, "zensical CLI must be installed in the pinned environment"
+
+    compose = yaml.safe_load(COMPOSE_SOTA_PATH.read_text(encoding="utf-8"))
+    cmd = [str(part) for part in compose["services"]["zensical"]["command"]]
+    ext_origin_tpl = cmd[cmd.index("--external-origin") + 1]
+
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "index.md").write_text("# Item 599 Zensical Fixture\n", encoding="utf-8")
+    cfg = tmp_path / "zensical.toml"
+    cfg.write_text(
+        '[project]\nsite_name = "Item 599 Fixture"\ndocs_dir = "docs"\n',
+        encoding="utf-8",
+    )
+
+    def _probe_zensical(tailscale_host: str, hosts: list[str]) -> dict[str, int]:
+        port = _free_loopback_port()
+        ext_origin = _render_compose_var(ext_origin_tpl, {"TIER0_TAILSCALE_HOST": tailscale_host})
+        proc = subprocess.Popen(
+            [
+                zensical_bin,
+                "serve",
+                "-f",
+                str(cfg),
+                "--dev-addr",
+                f"127.0.0.1:{port}",
+                "--external-origin",
+                ext_origin,
+            ],
+            cwd=tmp_path,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready = False
+            for _ in range(100):
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                    conn.request("GET", "/", headers={"Host": f"127.0.0.1:{port}"})
+                    resp = conn.getresponse()
+                    resp.read()
+                    conn.close()
+                    if resp.status == 200:
+                        ready = True
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.1)
+            assert ready, f"zensical serve did not become ready on 127.0.0.1:{port}"
+
+            results: dict[str, int] = {}
+            for host in hosts:
+                rendered_host = host.replace("{port}", str(port))
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                conn.request("GET", "/", headers={"Host": rendered_host})
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                results[host] = resp.status
+            return results
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    # Pre-fix failing control: TIER0_TAILSCALE_HOST=localhost rejects Tailnet Host header.
+    prefix_results = _probe_zensical(
+        "localhost",
+        ["127.0.0.1:{port}", f"{TEST_TAILNET_HOST}:8010", "evil.invalid:8010"],
+    )
+    assert prefix_results["127.0.0.1:{port}"] == 200
+    assert prefix_results[f"{TEST_TAILNET_HOST}:8010"] == 400
+    assert prefix_results["evil.invalid:8010"] == 400
+
+    # Post-fix passing controls: loopback + exact Tailnet Host:8010 return 200; unknown returns 400.
+    postfix_results = _probe_zensical(
+        TEST_TAILNET_HOST,
+        [
+            "127.0.0.1:{port}",
+            "localhost:{port}",
+            f"{TEST_TAILNET_HOST}:8010",
+            "evil.invalid",
+            "evil.invalid:8010",
+        ],
+    )
+    assert postfix_results["127.0.0.1:{port}"] == 200
+    assert postfix_results["localhost:{port}"] == 200
+    assert postfix_results[f"{TEST_TAILNET_HOST}:8010"] == 200
+    assert postfix_results["evil.invalid"] == 400
+    assert postfix_results["evil.invalid:8010"] == 400
+
+
+def test_finos_vite_8_tailnet_config_node_evaluation() -> None:
+    """Verify Node.js evaluates docker/finos/vite.tailnet.config.mjs for server & preview hosts."""
+    node_exe = shutil.which("node")
+    assert node_exe is not None, "node must be installed to evaluate Vite Tailnet config"
+
+    probe_js = (
+        f"import({json.dumps(FINOS_VITE_OVERLAY_PATH.as_uri())}).then((m) => {{\n"
+        "  const f = m.buildFinosTailnetViteConfig;\n"
+        "  const out = {\n"
+        "    localhost: f({ TIER0_TAILSCALE_HOST: 'localhost' }),\n"
+        f"    tailnet: f({{ TIER0_TAILSCALE_HOST: '{TEST_TAILNET_HOST}.' }}),\n"
+        "    wildcard: f({ TIER0_TAILSCALE_HOST: '*' }),\n"
+        "    subdomain_wildcard: f({ TIER0_TAILSCALE_HOST: '.tail000000.ts.net' }),\n"
+        "    port_qualified: f({ TIER0_TAILSCALE_HOST: 'node.ts.net:1420' }),\n"
+        "  };\n"
+        "  console.log(JSON.stringify(out));\n"
+        "});\n"
+    )
+    proc = subprocess.run([node_exe, "-e", probe_js], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+
+    # Pre-fix / loopback default: no extra allowedHosts (Vite allows localhost/127.0.0.1 only).
+    assert data["localhost"]["server"]["allowedHosts"] == []
+    assert data["localhost"]["preview"]["allowedHosts"] == []
+
+    # Post-fix: BOTH server.allowedHosts and preview.allowedHosts contain exact Tailnet hostname.
+    for section in ("server", "preview"):
+        assert data["tailnet"][section]["port"] == 1420
+        assert data["tailnet"][section]["strictPort"] is True
+        assert data["tailnet"][section]["allowedHosts"] == [TEST_TAILNET_HOST]
+
+    # Wildcards, leading dots, and port-qualified strings never widen allowedHosts.
+    for bad_key in ("wildcard", "subdomain_wildcard", "port_qualified"):
+        assert data[bad_key]["server"]["allowedHosts"] == []
+        assert data[bad_key]["preview"]["allowedHosts"] == []
