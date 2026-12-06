@@ -590,3 +590,48 @@ def test_preflight_entry_frozen_research_surfaces_load_state(preflight_entry) ->
     timer_gate = receipt["gates"]["wsl_systemd_timers"]
     assert timer_gate["ok"] is False
     assert "load=not-found" in timer_gate["detail"]
+
+
+def test_sync_hot_mirror_verifies_bytes_for_equal_size_and_mtime(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    assert bash is not None
+    preflight = ROOT / "scripts/preflight_resume.sh"
+    script = r"""
+set -euo pipefail
+source "$1"
+findmnt() { echo ext4; }
+src=$PWD/archive/baseline.parquet
+dst=$PWD/cache/baseline.parquet
+mkdir -p "$(dirname "$src")" "$(dirname "$dst")"
+printf 'AAAA1111' > "$src"
+cp -p -- "$src" "$dst"
+[[ "$(stat -c '%s:%y' -- "$src")" == "$(stat -c '%s:%y' -- "$dst")" ]]
+
+RECONCILE=false
+[[ "$(sync_hot_mirror "$src" "$dst")" == current ]]
+RECONCILE=true
+[[ "$(sync_hot_mirror "$src" "$dst")" == current ]]
+
+# Equal size and equal mtime, but differing bytes must not report current.
+printf 'BBBB2222' > "$dst"
+touch -r "$src" "$dst"
+[[ "$(stat -c '%s:%y' -- "$src")" == "$(stat -c '%s:%y' -- "$dst")" ]]
+
+RECONCILE=false
+[[ "$(sync_hot_mirror "$src" "$dst")" == needs_sync ]]
+[[ "$(cat "$dst")" == BBBB2222 ]]
+
+RECONCILE=true
+[[ "$(sync_hot_mirror "$src" "$dst")" == synced ]]
+[[ "$(cat "$dst")" == AAAA1111 ]]
+[[ "$(sync_hot_mirror "$src" "$dst")" == current ]]
+"""
+    proc = subprocess.run(
+        [bash, "-c", script, "_", str(preflight)],
+        cwd=str(tmp_path.resolve()),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)

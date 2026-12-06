@@ -23,7 +23,7 @@ sync_hot_mirror() (
   if [[ -f "$dst" ]]; then
     src_stat=$(stat -c '%s:%y' -- "$src") || { echo stat_error; return; }
     dst_stat=$(stat -c '%s:%y' -- "$dst") || { echo stat_error; return; }
-    if [[ $src_stat == "$dst_stat" ]]; then echo current; return; fi
+    if [[ $src_stat == "$dst_stat" ]] && cmp -s -- "$src" "$dst"; then echo current; return; fi
   fi
   [[ "$RECONCILE" == true ]] || { echo needs_sync; return; }
   # Publish only a complete verified file; readers may still have the old inode open.
