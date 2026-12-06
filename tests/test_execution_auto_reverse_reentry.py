@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from datetime import UTC, datetime, timedelta
+import time
+from datetime import UTC, datetime, timedelta, tzinfo
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,13 +20,50 @@ from alpaca.data.enums import DataFeed
 from alpaca.trading.requests import LimitOrderRequest
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
 
-from tier0_sota import risk
+from tier0_sota import engine, risk
 from tier0_sota.live import execution
 from tier0_sota.live.paper_farm import (
     PaperFarmCoordinator,
     _ensure_entry_decisions_table,
     open_bounded_duckdb,
 )
+
+# Legitimate pre-cutover OVERNIGHT BOATS instant: Thu 2026-12-03 22:00 ET.
+_PRE_CUTOVER_OVERNIGHT_BOATS_UTC = datetime(2026, 12, 4, 3, 0, 0, tzinfo=UTC)
+
+
+def _utc_ns(moment: datetime) -> int:
+    utc = moment.astimezone(UTC)
+    return (
+        int((utc - datetime(1970, 1, 1, tzinfo=UTC)).total_seconds()) * 1_000_000_000
+        + utc.microsecond * 1_000
+    )
+
+
+class _AnchoredDateTimeMeta(type):
+    def __instancecheck__(cls, obj: object) -> bool:
+        return isinstance(obj, datetime)
+
+
+def _anchor_execution_clock(monkeypatch: pytest.MonkeyPatch, fixed_now: datetime) -> None:
+    """Anchor ``execution`` wall-clock reads to ``fixed_now`` without stubbing feed selection."""
+    utc_now = fixed_now.astimezone(UTC)
+    fixed_ns = _utc_ns(utc_now)
+    fixed_s = utc_now.timestamp()
+
+    class _AnchoredDateTime(datetime, metaclass=_AnchoredDateTimeMeta):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Any:
+            return utc_now.astimezone(tz) if tz is not None else utc_now.replace(tzinfo=None)
+
+    clock = SimpleNamespace(
+        time_ns=lambda: fixed_ns,
+        time=lambda: fixed_s,
+        monotonic=time.monotonic,
+        sleep=time.sleep,
+    )
+    monkeypatch.setattr(execution, "time", clock)
+    monkeypatch.setattr(execution, "datetime", _AnchoredDateTime)
 
 
 def _write_clean_tca_manifest(manifest_dir: Path, *, allow: bool = True) -> None:
@@ -193,8 +231,10 @@ class _FakeDataClient:
     def __init__(self, quotes: dict[str, tuple[float, float]]) -> None:
         self.quotes = quotes
         self.now_override: datetime | None = None
+        self.requested_feeds: list[Any] = []
 
     def get_stock_latest_quote(self, req: Any) -> dict[str, SimpleNamespace]:
+        self.requested_feeds.append(getattr(req, "feed", None))
         sym = str(req.symbol_or_symbols).upper()
         bid, ask = self.quotes[sym]
         ts = self.now_override or datetime.now(UTC)
@@ -477,7 +517,7 @@ def test_flatten_first_ordering_never_simultaneous_opposing_legs(tmp_path: Path)
 
 def test_overnight_alpaca_inverse_etf_substitution_soxs_and_sqqq(tmp_path: Path) -> None:
     """OVERNIGHT Alpaca reverses substitute SOXS/SQQQ LONG and respect opposing pair guard."""
-    now = datetime.now(UTC)
+    now = _PRE_CUTOVER_OVERNIGHT_BOATS_UTC
     pa1 = _FakePaperBroker(overnight_symbols={"SOXS", "SQQQ", "AMD", "QQQ"})
     pa3 = _FakePaperBroker(overnight_symbols={"SOXS", "SQQQ", "AMD", "QQQ"})
     farm, _ = _make_farm(tmp_path, pa1=pa1, pa3=pa3)
@@ -934,7 +974,8 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
     publisher.publish.side_effect = settle_armed_reverse
 
     # Bearish macro regime (-1) flips AMD LONG guard into reverse_flatten=True on first refresh.
-    now_iso = datetime.now(UTC).isoformat()
+    fixed_now = _PRE_CUTOVER_OVERNIGHT_BOATS_UTC
+    now_iso = fixed_now.isoformat()
     (rev_dir / "live_whole_market_movers_manifest.json").write_text(
         json.dumps(
             {
@@ -956,6 +997,7 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
         encoding="utf-8",
     )
     data_client = _FakeDataClient({"AMD": (149.98, 150.02), "SOXS": (24.99, 25.01)})
+    data_client.now_override = fixed_now
 
     class _ReverseStream:
         def __init__(self, *_a: Any, feed: Any) -> None:
@@ -979,9 +1021,7 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
                 if stop_evt.is_set():
                     return
                 asyncio.run(
-                    self.callback(
-                        SimpleNamespace(symbol="SOXS", price=25.00, timestamp=datetime.now(UTC))
-                    )
+                    self.callback(SimpleNamespace(symbol="SOXS", price=25.00, timestamp=fixed_now))
                 )
                 stop_evt.set()
             assert stop_evt.wait(15)
@@ -999,7 +1039,6 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
         "from_env",
         lambda *_a, **_kw: SimpleNamespace(data_client=data_client),
     )
-    monkeypatch.setattr(execution.engine, "classify_us_equity_session_et", lambda _ns: "OVERNIGHT")
 
     # Bound progress by reconciliations rather than seconds: the first arms/settles AMD,
     # the second must discover the flat position and subscribe its replacement.
@@ -1016,6 +1055,7 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
         )
 
     with monkeypatch.context() as reverse:
+        _anchor_execution_clock(reverse, fixed_now)
         reverse.setattr(execution, "wait", poll_streams)
         execution.run_execution(rev_dir, stop=stop_evt, valkey_publisher=publisher)
 
@@ -1216,3 +1256,199 @@ def test_pending_reverse_preserves_calibrated_min_trailing_pct_on_reversed_guard
     assert guards["NVDA"].side == "SHORT"
     assert guards["NVDA"].calibrated_min_trailing_pct == Decimal("0.0055")
     assert guards["NVDA"].non_noise_min_trail_pct == Decimal("0.005500")
+
+
+@pytest.mark.parametrize(
+    ("label", "fixed_now", "expected_dark", "expected_feed", "wrong_feed"),
+    [
+        (
+            "pre_cutover_2026_12_03_2200_et",
+            datetime(2026, 12, 4, 3, 0, 0, tzinfo=UTC),
+            False,
+            DataFeed.BOATS,
+            DataFeed.SIP,
+        ),
+        (
+            "dark_window_2026_12_06_2000_et",
+            datetime(2026, 12, 7, 1, 0, 0, tzinfo=UTC),
+            True,
+            DataFeed.BOATS,
+            DataFeed.SIP,
+        ),
+        (
+            "dark_window_2026_12_06_2030_et",
+            datetime(2026, 12, 7, 1, 30, 0, tzinfo=UTC),
+            True,
+            DataFeed.BOATS,
+            DataFeed.SIP,
+        ),
+        (
+            "dark_window_2026_12_06_2059_et",
+            datetime(2026, 12, 7, 1, 59, 0, tzinfo=UTC),
+            True,
+            DataFeed.BOATS,
+            DataFeed.SIP,
+        ),
+        (
+            "post_cutover_sip_2026_12_06_2100_et",
+            datetime(2026, 12, 7, 2, 0, 0, tzinfo=UTC),
+            False,
+            DataFeed.SIP,
+            DataFeed.BOATS,
+        ),
+        (
+            "post_cutover_sip_2026_12_07_0100_et",
+            datetime(2026, 12, 7, 6, 0, 0, tzinfo=UTC),
+            False,
+            DataFeed.SIP,
+            DataFeed.BOATS,
+        ),
+    ],
+    ids=lambda val: val if isinstance(val, str) else None,
+)
+def test_sip_23x5_cutover_feed_regimes_admit_pending_reverse_on_tick(
+    tmp_path: Path,
+    label: str,
+    fixed_now: datetime,
+    expected_dark: bool,
+    expected_feed: DataFeed,
+    wrong_feed: DataFeed,
+) -> None:
+    """Real feed selection governs OVERNIGHT reverse admission across pre/dark/SIP-23x5 regimes."""
+    del label
+    ts_ns = _utc_ns(fixed_now)
+    assert engine.classify_us_equity_session_et(ts_ns) == "OVERNIGHT"
+    assert engine.is_sip_dark_boats_overnight_window_et(ts_ns) is expected_dark
+    assert execution.resolve_session_market_feed("OVERNIGHT", ts_ns) == expected_feed
+
+    pa1 = _FakePaperBroker(overnight_symbols={"SOXS", "AMD"})
+    farm, _ = _make_farm(tmp_path, pa1=pa1)
+    amd_guard = _make_closed_or_open_guard(
+        farm,
+        account="ALPACA_PA1",
+        symbol="AMD",
+        side="LONG",
+        entry_px="150.00",
+        stop_px="148.50",
+        session="OVERNIGHT",
+        reverse_flatten=True,
+        now_utc=fixed_now,
+    )
+    pending: dict[str, execution.PendingReverseCandidate] = {}
+    cooldowns: dict[str, execution.RapidReentryCooldown] = {}
+    rec = execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"AMD": amd_guard},
+        active_guards={},
+        positions={"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        session="OVERNIGHT",
+        now_utc=fixed_now,
+    )
+    assert rec["enqueued_reverses"] == ["SOXS"]
+
+    data = _FakeDataClient({"SOXS": (24.99, 25.01)})
+    data.now_override = fixed_now
+    active_guards: dict[str, execution.Guard] = {}
+
+    # Negative control: wrong feed is rejected fail-closed with zero orders and preserved queue.
+    ok_wrong, reason_wrong = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=SimpleNamespace(symbol="SOXS", price=25.00, timestamp=fixed_now),
+        feed=wrong_feed,
+        session="OVERNIGHT",
+        guards=active_guards,
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        now_utc=fixed_now,
+    )
+    assert (ok_wrong, reason_wrong) == (False, "SESSION_OR_FEED_MISMATCH")
+    assert pa1.submitted_requests == []
+    assert data.requested_feeds == []
+    assert "SOXS" in pending
+
+    # Positive control: expected production feed admits and fetches its NBBO on expected_feed.
+    ok_right, reason_right = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=SimpleNamespace(symbol="SOXS", price=25.00, timestamp=fixed_now),
+        feed=expected_feed,
+        session="OVERNIGHT",
+        guards=active_guards,
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        now_utc=fixed_now,
+    )
+    assert (ok_right, reason_right) == (True, "AUTO_REVERSE_DISPATCHED")
+    assert len(pa1.submitted_requests) == 1
+    assert data.requested_feeds == [expected_feed]
+    assert "SOXS" in active_guards
+
+
+@pytest.mark.parametrize(
+    ("label", "fixed_now"),
+    [
+        ("sunday_2026_12_06_0015_et", datetime(2026, 12, 6, 5, 15, 0, tzinfo=UTC)),
+        ("sunday_2026_12_06_1959_et", datetime(2026, 12, 7, 0, 59, 0, tzinfo=UTC)),
+    ],
+    ids=lambda val: val if isinstance(val, str) else None,
+)
+def test_sip_23x5_sunday_closed_windows_reject_reverse_admission(
+    tmp_path: Path, label: str, fixed_now: datetime
+) -> None:
+    """Actual Sunday CLOSED windows on 2026-12-06 reject both BOATS and SIP reverse ticks."""
+    del label
+    ts_ns = _utc_ns(fixed_now)
+    session = engine.classify_us_equity_session_et(ts_ns)
+    assert session == "CLOSED"
+    assert engine.is_sip_dark_boats_overnight_window_et(ts_ns) is False
+
+    pa1 = _FakePaperBroker(overnight_symbols={"SOXS", "AMD"})
+    farm, _ = _make_farm(tmp_path, pa1=pa1)
+    amd_guard = _make_closed_or_open_guard(
+        farm,
+        account="ALPACA_PA1",
+        symbol="AMD",
+        side="LONG",
+        entry_px="150.00",
+        stop_px="148.50",
+        session="OVERNIGHT",
+        reverse_flatten=True,
+        now_utc=fixed_now,
+    )
+    pending: dict[str, execution.PendingReverseCandidate] = {}
+    cooldowns: dict[str, execution.RapidReentryCooldown] = {}
+    execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"AMD": amd_guard},
+        active_guards={},
+        positions={"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        session="OVERNIGHT",
+        now_utc=fixed_now,
+    )
+    assert "SOXS" in pending
+
+    data = _FakeDataClient({"SOXS": (24.99, 25.01)})
+    data.now_override = fixed_now
+    for feed in (DataFeed.BOATS, DataFeed.SIP):
+        ok, reason = execution.admit_pending_reverse_on_tick(
+            farm=farm,
+            manifest_dir=tmp_path,
+            data=data,
+            trade=SimpleNamespace(symbol="SOXS", price=25.00, timestamp=fixed_now),
+            feed=feed,
+            session=session,
+            guards={},
+            pending_reverses=pending,
+            reentry_cooldowns=cooldowns,
+            now_utc=fixed_now,
+        )
+        assert (ok, reason) == (False, "SESSION_OR_FEED_MISMATCH")
+    assert pa1.submitted_requests == []
+    assert data.requested_feeds == []
