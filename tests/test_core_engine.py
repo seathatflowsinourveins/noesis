@@ -28,6 +28,7 @@ from nautilus_trader.model import (
     TimeInForce,
     TrailingOffsetType,
 )
+from tests.fixed_horizon_l1_fixtures import fixed_horizon_l1_receipt
 
 from tier0_sota.discovery import (
     BAR_DURATION_NS,
@@ -482,29 +483,77 @@ def test_cpcv_21_oos_paths_insufficient_paths_and_explicit_hac_gate6() -> None:
     assert rep_pass["gate6_hac_t_1x"] >= rep_pass["gate6_hurdle"]
     assert rep_pass["gates"]["6_hac_t_stat_significant"] is True
 
-    # Gate 1 L1 fill-count enforcement (#322): supplied L1 evidence with < 16 fills fails closed.
-    rep_l1_single = _six_gate(
+    # Gate 1 L1 fill-count enforcement (#322 & fail-closed PR2):
+    # boolean passive_filled or < 16 integer fills MUST fail closed.
+    rep_l1_bool = _six_gate(
         strong,
         pbo=0.1,
         l1={"passive_order_submitted": True, "passive_filled": True, "markout_bps": 5.0},
+    )
+    assert rep_l1_bool["gates"]["1_hftbacktest_l1_markout"] is False
+    assert rep_l1_bool["gate1_passive_fills"] == 0
+    assert rep_l1_bool["gate1_min_l1_fills"] == MIN_CPCV_SAMPLES
+
+    rep_l1_single = _six_gate(
+        strong,
+        pbo=0.1,
+        l1={"passive_order_submitted": True, "passive_fills": 1, "markout_bps": 5.0},
     )
     assert rep_l1_single["gates"]["1_hftbacktest_l1_markout"] is False
     assert rep_l1_single["gate1_passive_fills"] == 1
     assert rep_l1_single["gate1_min_l1_fills"] == MIN_CPCV_SAMPLES
 
-    rep_l1_15 = _six_gate(strong, pbo=0.1, l1={"passive_fills": 15, "mean_markout_bps": 12.0})
+    rep_l1_15 = _six_gate(
+        strong,
+        pbo=0.1,
+        l1={"passive_order_submitted": True, "passive_fills": 15, "mean_markout_bps": 12.0},
+    )
     assert rep_l1_15["gates"]["1_hftbacktest_l1_markout"] is False
 
-    rep_l1_16 = _six_gate(strong, pbo=0.1, l1={"passive_fills": 16, "mean_markout_bps": 12.0})
+    # Missing events_replayed MUST fail Gate 1 closed even with 16 fills and positive markout.
+    rep_l1_no_ev = _six_gate(
+        strong,
+        pbo=0.1,
+        l1={"passive_order_submitted": True, "passive_fills": 16, "mean_markout_bps": 12.0},
+    )
+    assert rep_l1_no_ev["gates"]["1_hftbacktest_l1_markout"] is False
+    assert rep_l1_no_ev["promoted"] is False
+
+    # R6 F2: a 16-fill diagnostic Gate 1 needs the complete 16-order replay sequence.
+    rep_l1_16 = _six_gate(
+        strong,
+        pbo=0.1,
+        l1=fixed_horizon_l1_receipt("BUY", fills=16, markout_bps=12.0),
+    )
     assert rep_l1_16["gates"]["1_hftbacktest_l1_markout"] is True
     assert rep_l1_16["gate1_passive_fills"] == 16
 
-    rep_l1_bad_mk = _six_gate(strong, pbo=0.1, l1={"passive_fills": 35, "mean_markout_bps": -25.0})
+    rep_l1_bad_mk = _six_gate(
+        strong,
+        pbo=0.1,
+        l1={
+            "passive_order_submitted": True,
+            "passive_fills": 35,
+            "events_replayed": 64,
+            "mean_markout_bps": -25.0,
+        },
+    )
     assert rep_l1_bad_mk["gates"]["1_hftbacktest_l1_markout"] is False
 
-    # All six independent gates passing implies both legs' full `promoted` (no relaxation).
-    rep_ok = _six_gate(strong, pbo=0.1)
-    assert rep_ok["gates"]["1_hftbacktest_l1_markout"] is True  # absent-L1 path preserved
+    # Absent L1 MUST fail Gate 1 closed and block promotion.
+    rep_absent = _six_gate(strong, pbo=0.1, l1=None)
+    assert rep_absent["gates"]["1_hftbacktest_l1_markout"] is False
+    assert rep_absent["gate1_passive_fills"] == 0
+    assert rep_absent["promoted"] is False
+    assert rep_absent["verdict"] == "DISCARD"
+
+    # All six independent gates passing (with valid L1) implies full `promoted` (no relaxation).
+    rep_ok = _six_gate(
+        strong,
+        pbo=0.1,
+        l1=fixed_horizon_l1_receipt("BUY", fills=16, markout_bps=12.0),
+    )
+    assert rep_ok["gates"]["1_hftbacktest_l1_markout"] is True
     assert rep_ok["promoted"] is all(rep_ok["gates"].values())
     if rep_ok["promoted"]:
         assert rep_ok["falsification_1x"]["promoted"] and rep_ok["falsification_2x"]["promoted"]
