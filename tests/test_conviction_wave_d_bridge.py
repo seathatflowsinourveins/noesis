@@ -12,6 +12,7 @@ import pytest
 from dagster import AssetsDefinition
 from evals import dspy_self_reflect
 from pydantic import ValidationError
+from tests.fixed_horizon_l1_fixtures import fixed_horizon_l1_receipt
 
 from tier0_sota import conviction as conv
 from tier0_sota import definitions as defs_mod
@@ -178,11 +179,7 @@ def test_write_conviction_leverage_prewall_dossier_atomic(
         resolution=resolved,
         n_trials_total=12,
         data_root=tmp_path,
-        precomputed_l1_markout={
-            "passive_order_submitted": True,
-            "passive_fills": 24,
-            "markout_bps": 2.1,
-        },
+        precomputed_l1_markout=fixed_horizon_l1_receipt("BUY", fills=24, markout_bps=2.1),
     )
     expected_path = tmp_path / "manifests" / "dossiers" / "conviction_leverage_prewall_dossier.json"
     assert expected_path.is_file()
