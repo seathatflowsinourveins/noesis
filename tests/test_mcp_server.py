@@ -576,7 +576,8 @@ def test_mcp_stage_preset_24x5_session_parity_and_watchlist_tv_sync(tmp_path: Pa
     ]
     assert tv_sync["tv_order_presets_count"] == 1
     assert tv_sync["tv_order_presets_venue_profile"] == "ALPACA_PAPER_1000"
-    assert tv_sync["watchlist_sync_payload_counts"] == {"active": 5, "alert_bound": 3}
+    assert "watchlist_sync_payload_counts" not in tv_sync
+    assert [row["symbol"] for row in tv_sync["early_mover_rankings"]] == ["DRAM"]
 
     # Direct read of tv_order_presets.json and staged_tv_presets.json also admitted fail-closed.
     assert mcp_srv.get_live_watchlist_manifest(str(staged_p))["ok"] is True
@@ -2435,3 +2436,42 @@ def test_r5_p1_4_minimal_rth_staging_uses_shared_stop_contract_through_live_inta
             natr_pct=Decimal("0.035"),
         )[session]
         assert res["stop_price"] == built["initial_stop_price"]
+
+
+@pytest.mark.parametrize(
+    "schema", [None, "tier0.tv-watchlist-sync-payload.v1", "tier0.tv-watchlist-sync-payload.v2"]
+)
+@pytest.mark.parametrize("tickets_present", [False, True])
+def test_watchlist_rankings_ignore_retired_pack_payload(
+    tmp_path, monkeypatch, schema, tickets_present
+):
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    manifests = tmp_path / "manifests"
+    pack = manifests / "tv_sota_pack"
+    pack.mkdir(parents=True)
+    movers = manifests / "live_whole_market_movers_manifest.json"
+    movers.write_text(
+        json.dumps(
+            {"schema_version": "tier0.whole-market-movers.v2", "entries": [{"symbol": "FMOV"}]}
+        )
+    )
+    if tickets_present:
+        (pack / "live_half_auto_tickets.json").write_text(
+            json.dumps({"tickets": [{"symbol": "FTKT"}]})
+        )
+    if schema:
+        (pack / "tv_watchlist_sync_payload.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": schema,
+                    "early_mover_rankings": [{"symbol": "FOLD"}],
+                    "watchlists": {"active": {"symbol_count": 71}},
+                }
+            )
+        )
+    result = mcp_srv.get_live_watchlist_manifest(str(movers))
+    assert result["ok"]
+    assert "watchlist_sync_payload_counts" not in result["tv_sync"]
+    expected = ["FTKT"] if tickets_present else ["FMOV"]
+    for scope in (result, result["tv_sync"]):
+        assert [r["symbol"] for r in scope["early_mover_rankings"]] == expected

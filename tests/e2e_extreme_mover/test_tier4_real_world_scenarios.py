@@ -36,6 +36,7 @@ from alpaca.trading.requests import GetAssetsRequest, MarketOrderRequest
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tests.e2e_extreme_mover import _helpers
 from tests.e2e_extreme_mover.conftest import FakeMarketDataTransport, FakeStockDataStream
+from tests.tv_pack_fixtures import refresh_with_payload
 
 from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
@@ -47,7 +48,6 @@ from tier0_sota.live import execution as exe
 from tier0_sota.live import paper_farm as pf
 from tier0_sota.live import runner
 from tier0_sota.live import scanner as scn
-from tier0_sota.tv import tickets
 
 _NY_TZ = ZoneInfo("America/New_York")
 
@@ -556,15 +556,12 @@ def test_t4_s2_mrna_caliber_max_auto_leverage_rth_pyramid_regt_trim_and_tv_rank(
         ),
         encoding="utf-8",
     )
-    doc = tickets.refresh_tickets_from_paths(
+    doc, sync_payload = refresh_with_payload(
         movers_path=movers_path,
         out_dir=out_dir,
         venue="ALPACA",
         venue_profile="ALPACA_PAPER_1000",
         now_utc=datetime(2026, 10, 15, 15, 50, 10, tzinfo=UTC),
-    )
-    sync_payload = json.loads(
-        (out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8")
     )
     assert sync_payload["qty"] == 1 and sync_payload["semi_auto_confirmed"] is False
 
@@ -770,15 +767,12 @@ def test_t4_s3_market_wide_us_equities_stocks_and_etfs_spike_wave(
         ),
         encoding="utf-8",
     )
-    doc = tickets.refresh_tickets_from_paths(
+    doc, sync_payload = refresh_with_payload(
         movers_path=movers_path,
         out_dir=out_dir,
         venue="ALPACA",
         venue_profile="ALPACA_PAPER_1000",
         now_utc=datetime(2026, 10, 15, 14, 30, 8, tzinfo=UTC),
-    )
-    sync_payload = json.loads(
-        (out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8")
     )
     assert sync_payload["qty"] == 1 and sync_payload["semi_auto_confirmed"] is False
     assert sync_payload["zero_cdp"] is True
