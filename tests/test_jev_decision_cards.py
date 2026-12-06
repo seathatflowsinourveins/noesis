@@ -38,6 +38,7 @@ from evals.jev_decision_cards import (
     AdvisoryBoundaryViolationError,
     AdvisoryDirective,
     BatchBindingMismatchError,
+    CaseRequiredSourceTimestamps,
     ChoiceContractError,
     DecisionCard,
     DecisionCardError,
@@ -52,6 +53,7 @@ from evals.jev_decision_cards import (
     OfflineTypeSafeJevBackend,
     ProspectiveSolverBatchInput,
     SealedHoldoutViolationError,
+    SolverDecisionCardView,
     SourceAuthorization,
     SyntheticScorerExpectation,
     SyntheticScorerExpectationSet,
@@ -62,6 +64,7 @@ from evals.jev_decision_cards import (
     build_decision_card,
     canonical_serialize,
     compute_question_fingerprint,
+    evaluate_card_freshness,
     evaluate_decision_card,
     evaluate_decision_card_batch,
     get_pinned_tokenizer_spec,
@@ -1110,7 +1113,10 @@ def test_prospective_freeze_chronology_rejects_early_freeze_and_preserves_equali
     assert eq_frozen.max_admitted_availability_utc == eq_instant
     assert eq_frozen.verify_integrity()["frozen_at_utc"] == "2026-08-18T14:05:00Z"
 
-    # PASSING 5: Future-only abstention card freezes cleanly at 14:30 with zero future facts.
+    # PASSING 5 & FAILING 6: Future-only card with post-cutoff availability (14:50 > 14:30)
+    # is REFUSED under prospective_fresh, freezes only under explicit historical_offline_replay
+    # (with prospective_freshness_verified=False), while an at-cutoff (14:30) future-only card
+    # freezes cleanly under prospective_fresh with non-null max_admitted_availability_utc == 14:30.
     future_only_card = build_decision_card(
         case_id="FICT-CHRONO-FUTURE-ONLY",
         source_identity="fictional-atelier-filings",
@@ -1130,28 +1136,80 @@ def test_prospective_freeze_chronology_rejects_early_freeze_and_preserves_equali
             ),
         ),
     )
-    future_batch_in = ProspectiveSolverBatchInput(
-        batch_id="BATCH-CHRONO-FUTURE",
+    with pytest.raises(
+        (FreshnessPolicyError, ValidationError),
+        match="exceeds observation_cutoff_utc",
+    ):
+        ProspectiveSolverBatchInput(
+            batch_id="BATCH-CHRONO-FUTURE",
+            corpus_version="fictional-corpus-0.1.0",
+            evaluator_version="jev-eval-0.1.0",
+            source_authorization=auth,
+            freshness_policy=fresh_policy,
+            observation_cutoff_utc=cutoff,
+            fit_cutoff_utc=fit_cutoff,
+            cards=(future_only_card,),
+        )
+
+    replay_policy = _historical_replay_policy()
+    replay_future_batch_in = ProspectiveSolverBatchInput(
+        batch_id="BATCH-CHRONO-FUTURE-REPLAY",
         corpus_version="fictional-corpus-0.1.0",
         evaluator_version="jev-eval-0.1.0",
         source_authorization=auth,
-        freshness_policy=fresh_policy,
+        freshness_policy=replay_policy,
         observation_cutoff_utc=cutoff,
         fit_cutoff_utc=fit_cutoff,
         cards=(future_only_card,),
     )
     with pytest.raises(TimestampOrderingError, match="observation_cutoff_utc"):
         evaluate_decision_card_batch(
-            future_batch_in,
+            replay_future_batch_in,
             frozen_at_utc=datetime(2026, 8, 18, 14, 29, tzinfo=UTC),
         )
-    future_frozen = evaluate_decision_card_batch(future_batch_in, frozen_at_utc=cutoff)
-    assert future_frozen.max_admitted_availability_utc is None
-    assert future_frozen.predictions[0].selected_choice == "cannot_tell"
-    assert future_frozen.predictions[0].abstention_reason == "absent_evidence"
+    replay_future_frozen = evaluate_decision_card_batch(
+        replay_future_batch_in, frozen_at_utc=cutoff
+    )
+    assert replay_future_frozen.max_admitted_availability_utc is None
+    assert replay_future_frozen.predictions[0].selected_choice == "cannot_tell"
+    assert replay_future_frozen.predictions[0].abstention_reason == "absent_evidence"
     assert future_only_card.audit_evidence_regime == "future_only"
     assert future_only_card.withheld_future_record_count == 1
     assert future_only_card.withheld_future_reason == "post_cutoff_future_evidence"
+
+    at_cutoff_future_only = build_decision_card(
+        case_id="FICT-CHRONO-AT-CUTOFF-FUTURE-ONLY",
+        source_identity="fictional-atelier-filings",
+        source_version="2026.08-synth-v1",
+        source_as_of_utc=as_of,
+        actual_availability_utc=cutoff,
+        observation_cutoff_utc=cutoff,
+        fit_cutoff_utc=fit_cutoff,
+        question="Should at-cutoff future-only card abstain cleanly under prospective_fresh?",
+        choices=_BASE_CHOICES,
+        records=(
+            _fictional_record(
+                record_id="FICT-CHRONO-FUTURE-REC-2",
+                source_as_of_utc=datetime(2026, 8, 18, 14, 40, tzinfo=UTC),
+                actual_availability_utc=datetime(2026, 8, 18, 14, 50, tzinfo=UTC),
+                signal_stance="veto_risk",
+            ),
+        ),
+    )
+    at_cutoff_batch_in = ProspectiveSolverBatchInput(
+        batch_id="BATCH-CHRONO-AT-CUTOFF-FUTURE",
+        corpus_version="fictional-corpus-0.1.0",
+        evaluator_version="jev-eval-0.1.0",
+        source_authorization=auth,
+        freshness_policy=fresh_policy,
+        observation_cutoff_utc=cutoff,
+        fit_cutoff_utc=fit_cutoff,
+        cards=(at_cutoff_future_only,),
+    )
+    at_cutoff_frozen = evaluate_decision_card_batch(at_cutoff_batch_in, frozen_at_utc=cutoff)
+    assert at_cutoff_frozen.max_admitted_availability_utc == cutoff
+    assert at_cutoff_frozen.predictions[0].selected_choice == "cannot_tell"
+    assert at_cutoff_frozen.predictions[0].abstention_reason == "absent_evidence"
 
 
 def test_p1_zero_future_lookahead_solver_and_frozen_batch_invariance_with_positive_control() -> (
@@ -1326,7 +1384,7 @@ def test_p2_backend_identity_frozen_revalidation_card_metadata_and_hardening() -
     class _LyingRoleBackend:
         descriptor = OfflineTypeSafeJevBackend().descriptor
 
-        def evaluate(self, card: DecisionCard) -> TypedProbabilityResult:
+        def evaluate(self, card: SolverDecisionCardView) -> TypedProbabilityResult:
             del card
             return honest_s1_result
 
@@ -1340,7 +1398,7 @@ def test_p2_backend_identity_frozen_revalidation_card_metadata_and_hardening() -
     class _LyingTokenizerBackend:
         descriptor = OfflineTypeSafeJevBackend().descriptor
 
-        def evaluate(self, card: DecisionCard) -> TypedProbabilityResult:
+        def evaluate(self, card: SolverDecisionCardView) -> TypedProbabilityResult:
             del card
             return bad_tok_result
 
@@ -1359,7 +1417,7 @@ def test_p2_backend_identity_frozen_revalidation_card_metadata_and_hardening() -
     class _NullBackend:
         descriptor = OfflineTypeSafeJevBackend().descriptor
 
-        def evaluate(self, card: DecisionCard) -> Any:
+        def evaluate(self, card: SolverDecisionCardView) -> Any:
             del card
             return None
 
@@ -1769,3 +1827,716 @@ def test_advisory_boundaries_zero_execution_zero_l8_and_immutable_risk_hash() ->
         assert "jev_decision_cards" not in (REPO_ROOT / rel).read_text(encoding="utf-8")
     for py_file in (REPO_ROOT / "src" / "tier0_sota").rglob("*.py"):
         assert "jev_decision_cards" not in py_file.read_text(encoding="utf-8")
+
+
+def test_r3_backend_callback_isolation_zero_one_multiple_future_and_causal_controls() -> None:
+    """R3 P1-1: backend callbacks never see future-only audit attributes across 0/1/N future."""
+
+    def stamp(minute: int) -> datetime:
+        return datetime(2026, 8, 18, 14, minute, tzinfo=UTC)
+
+    cutoff = stamp(30)
+    past = _fictional_record(
+        record_id="FICT-R3-PAST",
+        source_as_of_utc=stamp(0),
+        actual_availability_utc=stamp(5),
+        signal_stance="veto_risk",
+        confidence_weight=Decimal("0.85"),
+    )
+    in_window = _fictional_record(
+        record_id="FICT-R3-IN-WINDOW",
+        source_as_of_utc=stamp(15),
+        actual_availability_utc=stamp(20),
+        signal_stance="clear_pass",
+        confidence_weight=Decimal("0.75"),
+    )
+    at_cutoff = _fictional_record(
+        record_id="FICT-R3-AT-CUTOFF",
+        source_as_of_utc=stamp(25),
+        actual_availability_utc=cutoff,
+        signal_stance="downsize_risk",
+        confidence_weight=Decimal("0.80"),
+    )
+    future_1 = _fictional_record(
+        record_id="FICT-R3-FUT-1",
+        source_as_of_utc=stamp(31),
+        actual_availability_utc=stamp(45),
+        signal_stance="veto_risk",
+        confidence_weight=Decimal("0.95"),
+    )
+    future_2 = _fictional_record(
+        record_id="FICT-R3-FUT-2",
+        source_as_of_utc=stamp(35),
+        actual_availability_utc=stamp(50),
+        signal_stance="clear_pass",
+        confidence_weight=Decimal("0.90"),
+    )
+    future_3 = _fictional_record(
+        record_id="FICT-R3-FUT-3",
+        source_as_of_utc=stamp(40),
+        actual_availability_utc=stamp(55),
+        signal_stance="downsize_risk",
+        confidence_weight=Decimal("0.88"),
+    )
+
+    def _make_card(records: tuple[FictionalSourceRecord, ...]) -> DecisionCard:
+        return build_decision_card(
+            case_id="FICT-R3-CALLBACK",
+            source_identity="fictional-atelier-filings",
+            source_version="2026.08-synth-v1",
+            source_as_of_utc=stamp(0),
+            actual_availability_utc=stamp(5),
+            observation_cutoff_utc=cutoff,
+            question="Does fictional pre-cutoff evidence support advisory veto?",
+            choices=_BASE_CHOICES,
+            records=records,
+        )
+
+    auth = SourceAuthorization(
+        authorization_id="AUTH-R3-CALLBACK",
+        authorized_by="offline-r3-harness",
+        allowed_sources=("fictional-atelier-filings",),
+    )
+    policy = _prospective_fresh_policy(max_source_age_seconds=3_600)
+
+    class _ObserveCallback:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.descriptor = inner.descriptor
+            self.observed_views: list[SolverDecisionCardView] = []
+            self.audit_probes: list[dict[str, Any]] = []
+
+        def evaluate(self, card: SolverDecisionCardView) -> TypedProbabilityResult:
+            assert isinstance(card, SolverDecisionCardView)
+            self.observed_views.append(card)
+            self.audit_probes.append(
+                {
+                    "audit_evidence_regime": getattr(card, "audit_evidence_regime", None),
+                    "withheld_future_record_count": getattr(
+                        card, "withheld_future_record_count", None
+                    ),
+                    "withheld_future_reason": getattr(card, "withheld_future_reason", None),
+                    "withheld_future_record_digests": getattr(
+                        card, "withheld_future_record_digests", None
+                    ),
+                    "audit_envelope_hash": getattr(card, "audit_envelope_hash", None),
+                    "actual_availability_utc": getattr(card, "actual_availability_utc", None),
+                }
+            )
+            return self._inner.evaluate(card)
+
+    stock_backends: tuple[Any, ...] = (
+        OfflineTypeSafeJevBackend(),
+        OfflineSystemOneAdapterBackend(
+            adapter_extra="openai", provider="openai", provider_model="gpt-4o-mini"
+        ),
+        OfflineOpenAIDecisionsBackend(),
+    )
+
+    # Check both without visible past (abstention) and with visible past (non-abstention)
+    # across 0, 1, and 3 future records, plus genuine in-window (14:20) and at-cutoff (14:30).
+    for base_records in ((), (past,)):
+        card_0 = _make_card(base_records)
+        card_1 = _make_card((*base_records, future_1))
+        card_3 = _make_card((*base_records, future_1, future_2, future_3))
+        card_in_window = _make_card((*base_records, in_window))
+        card_at_cutoff = _make_card((*base_records, at_cutoff))
+
+        assert card_0.withheld_future_record_count == 0
+        assert card_1.withheld_future_record_count == 1
+        assert card_3.withheld_future_record_count == 3
+
+        for inner in stock_backends:
+            snapshots: list[dict[str, Any]] = []
+            for variant in (card_0, card_1, card_3):
+                observer = _ObserveCallback(inner)
+                batch = evaluate_decision_card_batch(
+                    ProspectiveSolverBatchInput(
+                        batch_id="BATCH-R3-CALLBACK",
+                        corpus_version="fictional-corpus-0.1.0",
+                        evaluator_version="jev-eval-0.1.0",
+                        source_authorization=auth,
+                        freshness_policy=policy,
+                        observation_cutoff_utc=cutoff,
+                        cards=(variant,),
+                    ),
+                    backend=observer,
+                    frozen_at_utc=cutoff,
+                )
+                assert len(observer.audit_probes) == 1
+                assert all(v is None for v in observer.audit_probes[0].values())
+                view = observer.observed_views[0]
+                pred = batch.predictions[0]
+                snapshots.append(
+                    {
+                        "view_json": view.canonical_json(),
+                        "state_json": view.feature_state_canonical_json,
+                        "state_hash": view.feature_state_hash,
+                        "tokens": view.measured_feature_state_tokens,
+                        "decision": pred.selected_choice,
+                        "abstain_prob": pred.probabilities[ABSTAIN_CHOICE],
+                        "batch_bytes": batch.payload_bytes,
+                        "batch_sha": batch.payload_sha256,
+                    }
+                )
+            assert snapshots[0] == snapshots[1] == snapshots[2]
+
+            # Genuine positive controls: in-window (14:20) and at-cutoff (14:30) MUST change
+            # callback input, serialized bytes, hash, tokens, decision/prob, and frozen batch.
+            for causal_card in (card_in_window, card_at_cutoff):
+                obs_pos = _ObserveCallback(inner)
+                pos_batch = evaluate_decision_card_batch(
+                    ProspectiveSolverBatchInput(
+                        batch_id="BATCH-R3-CALLBACK",
+                        corpus_version="fictional-corpus-0.1.0",
+                        evaluator_version="jev-eval-0.1.0",
+                        source_authorization=auth,
+                        freshness_policy=policy,
+                        observation_cutoff_utc=cutoff,
+                        cards=(causal_card,),
+                    ),
+                    backend=obs_pos,
+                    frozen_at_utc=cutoff,
+                )
+                assert all(v is None for v in obs_pos.audit_probes[0].values())
+                pos_view = obs_pos.observed_views[0]
+                pos_pred = pos_batch.predictions[0]
+                assert pos_view.canonical_json() != snapshots[0]["view_json"]
+                assert pos_view.feature_state_canonical_json != snapshots[0]["state_json"]
+                assert pos_view.feature_state_hash != snapshots[0]["state_hash"]
+                assert pos_view.measured_feature_state_tokens > snapshots[0]["tokens"]
+                assert pos_pred.selected_choice != snapshots[0]["decision"]
+                assert pos_pred.probabilities[ABSTAIN_CHOICE] != snapshots[0]["abstain_prob"]
+                assert pos_batch.payload_bytes != snapshots[0]["batch_bytes"]
+                assert pos_batch.payload_sha256 != snapshots[0]["batch_sha"]
+
+
+def test_r3_prospective_scorer_required_source_timestamps_and_abstention_freshness() -> None:
+    """R3 P2-4: prospective scorer verifies bound required-source timestamps on abstentions too."""
+
+    def stamp(hour: int, minute: int, second: int = 0) -> datetime:
+        return datetime(2026, 8, 18, hour, minute, second, tzinfo=UTC)
+
+    cutoff = stamp(14, 30)
+    fit_cutoff = stamp(15, 0)
+    auth = SourceAuthorization(
+        authorization_id="AUTH-R3-FRESH",
+        authorized_by="offline-r3-harness",
+        allowed_sources=("fictional-atelier-filings",),
+    )
+    fresh_policy = _prospective_fresh_policy(max_source_age_seconds=3_600)
+    late_rec = _fictional_record(
+        record_id="FICT-R3-LATE",
+        source_as_of_utc=stamp(14, 31),
+        actual_availability_utc=stamp(14, 45),
+        signal_stance="veto_risk",
+        confidence_weight=Decimal("0.95"),
+    )
+
+    # 1. 14:45 source at 14:30 cutoff with null admitted availability MUST be refused everywhere
+    # under prospective_fresh (card freshness, solver batch, FrozenPredictionBatch, and scorer).
+    post_cutoff_card = build_decision_card(
+        case_id="FICT-R3-1445",
+        source_identity="fictional-atelier-filings",
+        source_version="2026.08-synth-v1",
+        source_as_of_utc=stamp(14, 0),
+        actual_availability_utc=stamp(14, 45),
+        observation_cutoff_utc=cutoff,
+        fit_cutoff_utc=fit_cutoff,
+        question="Does 14:45 source certify prospective freshness at 14:30 cutoff?",
+        choices=_BASE_CHOICES,
+        records=(late_rec,),
+    )
+    with pytest.raises(FreshnessPolicyError, match="exceeds observation_cutoff_utc"):
+        evaluate_card_freshness(post_cutoff_card, fresh_policy)
+    with pytest.raises(
+        (FreshnessPolicyError, ValidationError), match="exceeds observation_cutoff_utc"
+    ):
+        ProspectiveSolverBatchInput(
+            batch_id="BATCH-R3-1445",
+            corpus_version="fictional-corpus-0.1.0",
+            evaluator_version="jev-eval-0.1.0",
+            source_authorization=auth,
+            freshness_policy=fresh_policy,
+            observation_cutoff_utc=cutoff,
+            fit_cutoff_utc=fit_cutoff,
+            cards=(post_cutoff_card,),
+        )
+
+    # 2. Available abstention (14:05) and at-cutoff abstention (14:30) pass with independently
+    # bound timestamps, and scorer rejects mismatched required-source timestamps.
+    avail_1405_no_rec = build_decision_card(
+        case_id="FICT-R3-ABSTAIN",
+        source_identity="fictional-atelier-filings",
+        source_version="2026.08-synth-v1",
+        source_as_of_utc=stamp(14, 0),
+        actual_availability_utc=stamp(14, 5),
+        observation_cutoff_utc=cutoff,
+        fit_cutoff_utc=fit_cutoff,
+        question="Does available pre-cutoff abstention certify prospective freshness?",
+        choices=_BASE_CHOICES,
+        records=(),
+    )
+    avail_1405_late = build_decision_card(
+        case_id="FICT-R3-ABSTAIN",
+        source_identity="fictional-atelier-filings",
+        source_version="2026.08-synth-v1",
+        source_as_of_utc=stamp(14, 0),
+        actual_availability_utc=stamp(14, 5),
+        observation_cutoff_utc=cutoff,
+        fit_cutoff_utc=fit_cutoff,
+        question="Does available pre-cutoff abstention certify prospective freshness?",
+        choices=_BASE_CHOICES,
+        records=(late_rec,),
+    )
+    avail_1430_late = build_decision_card(
+        case_id="FICT-R3-ABSTAIN",
+        source_identity="fictional-atelier-filings",
+        source_version="2026.08-synth-v1",
+        source_as_of_utc=stamp(14, 0),
+        actual_availability_utc=cutoff,
+        observation_cutoff_utc=cutoff,
+        fit_cutoff_utc=fit_cutoff,
+        question="Does available pre-cutoff abstention certify prospective freshness?",
+        choices=_BASE_CHOICES,
+        records=(late_rec,),
+    )
+    batch_1405_a = evaluate_decision_card_batch(
+        ProspectiveSolverBatchInput(
+            batch_id="BATCH-R3-ABSTAIN",
+            corpus_version="fictional-corpus-0.1.0",
+            evaluator_version="jev-eval-0.1.0",
+            source_authorization=auth,
+            freshness_policy=fresh_policy,
+            observation_cutoff_utc=cutoff,
+            fit_cutoff_utc=fit_cutoff,
+            cards=(avail_1405_no_rec,),
+        ),
+        frozen_at_utc=cutoff,
+    )
+    batch_1405_b = evaluate_decision_card_batch(
+        ProspectiveSolverBatchInput(
+            batch_id="BATCH-R3-ABSTAIN",
+            corpus_version="fictional-corpus-0.1.0",
+            evaluator_version="jev-eval-0.1.0",
+            source_authorization=auth,
+            freshness_policy=fresh_policy,
+            observation_cutoff_utc=cutoff,
+            fit_cutoff_utc=fit_cutoff,
+            cards=(avail_1405_late,),
+        ),
+        frozen_at_utc=cutoff,
+    )
+    batch_1430 = evaluate_decision_card_batch(
+        ProspectiveSolverBatchInput(
+            batch_id="BATCH-R3-ABSTAIN",
+            corpus_version="fictional-corpus-0.1.0",
+            evaluator_version="jev-eval-0.1.0",
+            source_authorization=auth,
+            freshness_policy=fresh_policy,
+            observation_cutoff_utc=cutoff,
+            fit_cutoff_utc=fit_cutoff,
+            cards=(avail_1430_late,),
+        ),
+        frozen_at_utc=cutoff,
+    )
+    assert batch_1405_a.payload_sha256 == batch_1405_b.payload_sha256
+    assert batch_1405_a.max_admitted_availability_utc == stamp(14, 5)
+    assert batch_1430.max_admitted_availability_utc == cutoff
+
+    bound_exp_1405 = SyntheticScorerExpectationSet(
+        batch_id="BATCH-R3-ABSTAIN",
+        corpus_version="fictional-corpus-0.1.0",
+        evaluator_version="jev-eval-0.1.0",
+        source_authorization_id="AUTH-R3-FRESH",
+        observation_cutoff_utc=cutoff,
+        expected_freshness_mode="prospective_fresh",
+        expected_freshness_policy_receipt_sha256=fresh_policy.receipt_sha256(),
+        expected_payload_sha256=batch_1405_b.payload_sha256,
+        expected_oldest_required_source_as_of_utc=stamp(14, 0),
+        expected_max_admitted_availability_utc=stamp(14, 5),
+        expectations=(
+            SyntheticScorerExpectation(
+                case_id="FICT-R3-ABSTAIN",
+                expected_choice="cannot_tell",
+                expected_advisory_action="downsize",
+                expected_required_source_as_of_utc=stamp(14, 0),
+                expected_max_admitted_availability_utc=stamp(14, 5),
+            ),
+        ),
+    )
+    report_1405 = score_frozen_prediction_batch(batch_1405_b, bound_exp_1405)
+    assert report_1405.prospective_freshness_verified is True
+    assert report_1405.abstention_count == 1
+
+    # Scorer rejects mismatched independently bound timestamps.
+    wrong_avail_exp = bound_exp_1405.model_copy(
+        update={"expected_max_admitted_availability_utc": stamp(14, 10)}
+    )
+    with pytest.raises(FreshnessPolicyError, match="max_admitted_availability_utc mismatch"):
+        score_frozen_prediction_batch(batch_1405_b, wrong_avail_exp)
+
+    wrong_case_as_of_exp = bound_exp_1405.model_copy(
+        update={
+            "expectations": (
+                SyntheticScorerExpectation(
+                    case_id="FICT-R3-ABSTAIN",
+                    expected_choice="cannot_tell",
+                    expected_advisory_action="downsize",
+                    expected_required_source_as_of_utc=stamp(14, 1),
+                    expected_max_admitted_availability_utc=stamp(14, 5),
+                ),
+            )
+        }
+    )
+    with pytest.raises(FreshnessPolicyError, match="oldest_required_source_as_of_utc mismatch"):
+        score_frozen_prediction_batch(batch_1405_b, wrong_case_as_of_exp)
+
+    # 3. Missing timestamps or null max_admitted_availability_utc on crafted prospective batch
+    # MUST be refused by verify_integrity and score_frozen_prediction_batch.
+    crafted_null_doc = json.loads(batch_1405_b.payload_bytes.decode("utf-8"))
+    crafted_null_doc["max_admitted_availability_utc"] = None
+    crafted_null_doc["required_source_timestamps"][0]["max_admitted_availability_utc"] = None
+    crafted_null_bytes = canonical_serialize(crafted_null_doc).encode("utf-8")
+    crafted_null_sha = hashlib.sha256(crafted_null_bytes).hexdigest()
+    crafted_null_batch = batch_1405_b.model_copy(
+        update={
+            "max_admitted_availability_utc": None,
+            "required_source_timestamps": (
+                CaseRequiredSourceTimestamps(
+                    case_id="FICT-R3-ABSTAIN",
+                    oldest_required_source_as_of_utc=stamp(14, 0),
+                    max_admitted_availability_utc=None,
+                ),
+            ),
+            "payload_bytes": crafted_null_bytes,
+            "payload_sha256": crafted_null_sha,
+        }
+    )
+    crafted_exp = SyntheticScorerExpectationSet(
+        batch_id="BATCH-R3-ABSTAIN",
+        corpus_version="fictional-corpus-0.1.0",
+        evaluator_version="jev-eval-0.1.0",
+        source_authorization_id="AUTH-R3-FRESH",
+        observation_cutoff_utc=cutoff,
+        expected_freshness_mode="prospective_fresh",
+        expected_freshness_policy_receipt_sha256=fresh_policy.receipt_sha256(),
+        expected_payload_sha256=crafted_null_sha,
+        expectations=(
+            SyntheticScorerExpectation(
+                case_id="FICT-R3-ABSTAIN",
+                expected_choice="cannot_tell",
+                expected_advisory_action="downsize",
+            ),
+        ),
+    )
+    with pytest.raises(FreshnessPolicyError, match="null max_admitted_availability_utc"):
+        score_frozen_prediction_batch(crafted_null_batch, crafted_exp)
+
+    missing_ts_doc = json.loads(batch_1405_b.payload_bytes.decode("utf-8"))
+    del missing_ts_doc["required_source_timestamps"]
+    missing_ts_bytes = canonical_serialize(missing_ts_doc).encode("utf-8")
+    missing_ts_sha = hashlib.sha256(missing_ts_bytes).hexdigest()
+    missing_ts_batch = batch_1405_b.model_copy(
+        update={
+            "payload_bytes": missing_ts_bytes,
+            "payload_sha256": missing_ts_sha,
+        }
+    )
+    with pytest.raises(FrozenBatchIntegrityError, match="required_source_timestamps"):
+        score_frozen_prediction_batch(
+            missing_ts_batch,
+            crafted_exp.model_copy(update={"expected_payload_sha256": missing_ts_sha}),
+        )
+
+    # 4. Missing/mismatched predeclared policy, stale-under-new-freeze, inclusive max age,
+    # and explicitly declared historical replay with PIT/FIT seals.
+    with pytest.raises(FreshnessPolicyError, match="FreshnessPolicy is required"):
+        evaluate_card_freshness(avail_1405_no_rec, cast(Any, None))
+    mismatched_policy = _prospective_fresh_policy(
+        max_source_age_seconds=1_800, policy_id="POL-R3-OTHER"
+    )
+    with pytest.raises(FreshnessPolicyError, match="freshness_policy_receipt_sha256 mismatch"):
+        score_frozen_prediction_batch(
+            batch_1405_b,
+            bound_exp_1405.model_copy(
+                update={
+                    "expected_freshness_policy_receipt_sha256": mismatched_policy.receipt_sha256()
+                }
+            ),
+        )
+
+    # Inclusive max age: exact 3600s passes; 3601s fails even under newer freeze (14:45).
+    exact_age_card = build_decision_card(
+        case_id="FICT-R3-EXACT-AGE",
+        source_identity="fictional-atelier-filings",
+        source_version="2026.08-synth-v1",
+        source_as_of_utc=stamp(13, 30, 0),
+        actual_availability_utc=stamp(14, 5, 0),
+        observation_cutoff_utc=cutoff,
+        fit_cutoff_utc=fit_cutoff,
+        question="Exact inclusive max age boundary check?",
+        choices=_BASE_CHOICES,
+        records=(),
+    )
+    exact_age_batch = evaluate_decision_card_batch(
+        ProspectiveSolverBatchInput(
+            batch_id="BATCH-R3-EXACT-AGE",
+            corpus_version="fictional-corpus-0.1.0",
+            evaluator_version="jev-eval-0.1.0",
+            source_authorization=auth,
+            freshness_policy=fresh_policy,
+            observation_cutoff_utc=cutoff,
+            fit_cutoff_utc=fit_cutoff,
+            cards=(exact_age_card,),
+        ),
+        frozen_at_utc=stamp(14, 45),
+    )
+    assert exact_age_batch.oldest_required_source_as_of_utc == stamp(13, 30, 0)
+
+    stale_card = build_decision_card(
+        case_id="FICT-R3-STALE-1S",
+        source_identity="fictional-atelier-filings",
+        source_version="2026.08-synth-v1",
+        source_as_of_utc=stamp(13, 29, 59),
+        actual_availability_utc=stamp(14, 29, 0),
+        observation_cutoff_utc=cutoff,
+        fit_cutoff_utc=fit_cutoff,
+        question="Stale by 1 second under newer freeze check?",
+        choices=_BASE_CHOICES,
+        records=(),
+    )
+    with pytest.raises(FreshnessPolicyError, match="exceeds registered maximum 3600s"):
+        evaluate_card_freshness(stale_card, fresh_policy)
+
+    # Explicitly declared historical replay passes with PIT/FIT seals & verified=False.
+    replay_policy = _historical_replay_policy()
+    replay_batch = evaluate_decision_card_batch(
+        ProspectiveSolverBatchInput(
+            batch_id="BATCH-R3-REPLAY",
+            corpus_version="fictional-corpus-0.1.0",
+            evaluator_version="jev-eval-0.1.0",
+            source_authorization=auth,
+            freshness_policy=replay_policy,
+            observation_cutoff_utc=cutoff,
+            fit_cutoff_utc=fit_cutoff,
+            cards=(stale_card, post_cutoff_card),
+        ),
+        frozen_at_utc=cutoff,
+    )
+    replay_exp = SyntheticScorerExpectationSet(
+        batch_id="BATCH-R3-REPLAY",
+        corpus_version="fictional-corpus-0.1.0",
+        evaluator_version="jev-eval-0.1.0",
+        source_authorization_id="AUTH-R3-FRESH",
+        observation_cutoff_utc=cutoff,
+        expected_freshness_mode="historical_offline_replay",
+        expected_freshness_policy_receipt_sha256=replay_policy.receipt_sha256(),
+        expected_payload_sha256=replay_batch.payload_sha256,
+        expectations=(
+            SyntheticScorerExpectation(
+                case_id="FICT-R3-1445",
+                expected_choice="cannot_tell",
+                expected_advisory_action="downsize",
+            ),
+            SyntheticScorerExpectation(
+                case_id="FICT-R3-STALE-1S",
+                expected_choice="cannot_tell",
+                expected_advisory_action="downsize",
+            ),
+        ),
+    )
+    replay_report = score_frozen_prediction_batch(replay_batch, replay_exp)
+    assert replay_report.prospective_freshness_verified is False
+    # Historical replay still enforces FIT seal.
+    with pytest.raises(SealedHoldoutViolationError, match="stricter FIT cutoff"):
+        evaluate_decision_card_batch(
+            ProspectiveSolverBatchInput(
+                batch_id="BATCH-R3-REPLAY-FIT",
+                corpus_version="fictional-corpus-0.1.0",
+                evaluator_version="jev-eval-0.1.0",
+                source_authorization=auth,
+                freshness_policy=replay_policy,
+                observation_cutoff_utc=cutoff,
+                fit_cutoff_utc=fit_cutoff,
+                cards=(stale_card,),
+            ),
+            frozen_at_utc=stamp(15, 1),
+        )
+
+
+def test_r3_role_appropriate_returned_ids_and_malformed_backend_results() -> None:
+    """R3 P2-1/P2-5: enforce role-bound returned IDs across all 3 adapters and typed errors."""
+    cutoff = datetime(2026, 8, 18, 14, 30, tzinfo=UTC)
+    card = build_decision_card(
+        case_id="FICT-R3-ROLES",
+        source_identity="fictional-atelier-filings",
+        source_version="2026.08-synth-v1",
+        source_as_of_utc=datetime(2026, 8, 18, 14, 0, tzinfo=UTC),
+        actual_availability_utc=datetime(2026, 8, 18, 14, 5, tzinfo=UTC),
+        observation_cutoff_utc=cutoff,
+        question="Does fictional credit memo support veto?",
+        choices=_BASE_CHOICES,
+        records=(
+            _fictional_record(
+                record_id="FICT-R3-ROLE-REC",
+                source_as_of_utc=datetime(2026, 8, 18, 14, 0, tzinfo=UTC),
+                actual_availability_utc=datetime(2026, 8, 18, 14, 5, tzinfo=UTC),
+                signal_stance="veto_risk",
+            ),
+        ),
+    )
+
+    # Valid distinct versioned returned IDs across all 3 real adapter boundaries.
+    ts_ok = OfflineTypeSafeJevBackend(
+        requested_model="jev-1.14.0",
+        returned_model="fictional-fixture:typesafe-sdk:jev-1.14.0-r2",
+    )
+    s1_ok = OfflineSystemOneAdapterBackend(
+        adapter_extra="anthropic",
+        provider="anthropic",
+        provider_model="claude-3-5-sonnet",
+        returned_model="fictional-fixture:system-one:anthropic:claude-3-5-sonnet-20260818",
+    )
+    oa_ok = OfflineOpenAIDecisionsBackend(
+        requested_model="openai-decisions-prospective-v1",
+        returned_model="fictional-fixture:openai-decisions:openai-decisions-prospective-v1-r2",
+    )
+    for backend in (ts_ok, s1_ok, oa_ok):
+        res = evaluate_decision_card(card, backend=backend)
+        assert res.requested_model != res.returned_model
+        assert res.returned_model_is_fictional_fixture is True
+
+    # Cross-role, provider-mismatch, and Jev-alias returned IDs MUST be refused.
+    with pytest.raises(
+        DecisionCardError, match="must start with 'fictional-fixture:typesafe-sdk:'"
+    ):
+        OfflineTypeSafeJevBackend(returned_model="fictional-fixture:system-one:openai:gpt-4o-mini")
+    with pytest.raises(DecisionCardError, match="hosted Jev model identifier"):
+        OfflineTypeSafeJevBackend(returned_model="fictional-fixture:typesafe-sdk:gpt-4o-mini")
+    with pytest.raises(DecisionCardError, match="must start with 'fictional-fixture:system-one:'"):
+        OfflineSystemOneAdapterBackend(
+            adapter_extra="openai",
+            provider="openai",
+            provider_model="gpt-4o-mini",
+            returned_model="fictional-fixture:typesafe-sdk:jev-1.14.0",
+        )
+    with pytest.raises(DecisionCardError, match="mismatches backend provider"):
+        OfflineSystemOneAdapterBackend(
+            adapter_extra="anthropic",
+            provider="anthropic",
+            provider_model="claude-3-5-sonnet",
+            returned_model="fictional-fixture:system-one:openai:gpt-4o-mini",
+        )
+    with pytest.raises(DecisionCardError, match="distinct from hosted Jev"):
+        OfflineSystemOneAdapterBackend(
+            adapter_extra="openai",
+            provider="openai",
+            provider_model="gpt-4o-mini",
+            returned_model="fictional-fixture:system-one:openai:jev-1.14.0",
+        )
+    with pytest.raises(
+        DecisionCardError, match="must start with 'fictional-fixture:openai-decisions:'"
+    ):
+        OfflineOpenAIDecisionsBackend(returned_model="fictional-fixture:typesafe-sdk:jev-1.14.0")
+    with pytest.raises(DecisionCardError, match="distinct from hosted Jev"):
+        OfflineOpenAIDecisionsBackend(
+            returned_model="fictional-fixture:openai-decisions:jev-1.14.0"
+        )
+    with pytest.raises((DecisionCardError, ValidationError), match="distinct from hosted Jev"):
+        OfflineOpenAIDecisionsBackend(requested_model="jev-1.14.0")
+
+    # Malformed backend objects/results MUST raise declared DecisionCardError.
+    class _DictBackend:
+        descriptor = OfflineTypeSafeJevBackend().descriptor
+
+        def evaluate(self, card: SolverDecisionCardView) -> Any:
+            del card
+            return {"selected_choice": "veto"}
+
+    class _NoEvalBackend:
+        descriptor = OfflineTypeSafeJevBackend().descriptor
+        evaluate = "not-callable"
+
+    class _BadDescriptorBackend:
+        descriptor = "not-a-descriptor"
+
+        def evaluate(self, card: SolverDecisionCardView) -> Any:
+            del card
+            return None
+
+    for malformed in (_DictBackend(), _NoEvalBackend(), _BadDescriptorBackend()):
+        with pytest.raises(DecisionCardError):
+            evaluate_decision_card(card, backend=cast(Any, malformed))
+
+
+def test_r3_audit_count_provenance_reconciliation_on_audit_side() -> None:
+    """R3 P2-3: audit-side withheld count must reconcile with provenance digests and envelope."""
+    cutoff = datetime(2026, 8, 18, 14, 30, tzinfo=UTC)
+    late_1 = _fictional_record(
+        record_id="FICT-R3-AUD-1",
+        source_as_of_utc=datetime(2026, 8, 18, 14, 31, tzinfo=UTC),
+        actual_availability_utc=datetime(2026, 8, 18, 14, 45, tzinfo=UTC),
+        signal_stance="veto_risk",
+    )
+    late_2 = _fictional_record(
+        record_id="FICT-R3-AUD-2",
+        source_as_of_utc=datetime(2026, 8, 18, 14, 35, tzinfo=UTC),
+        actual_availability_utc=datetime(2026, 8, 18, 14, 50, tzinfo=UTC),
+        signal_stance="clear_pass",
+    )
+    card_1 = build_decision_card(
+        case_id="FICT-R3-AUDIT",
+        source_identity="fictional-atelier-filings",
+        source_version="2026.08-synth-v1",
+        source_as_of_utc=datetime(2026, 8, 18, 14, 0, tzinfo=UTC),
+        actual_availability_utc=datetime(2026, 8, 18, 14, 5, tzinfo=UTC),
+        observation_cutoff_utc=cutoff,
+        question="Does fictional audit envelope reconcile withheld count?",
+        choices=_BASE_CHOICES,
+        records=(late_1,),
+    )
+    card_2 = build_decision_card(
+        case_id="FICT-R3-AUDIT",
+        source_identity="fictional-atelier-filings",
+        source_version="2026.08-synth-v1",
+        source_as_of_utc=datetime(2026, 8, 18, 14, 0, tzinfo=UTC),
+        actual_availability_utc=datetime(2026, 8, 18, 14, 5, tzinfo=UTC),
+        observation_cutoff_utc=cutoff,
+        question="Does fictional audit envelope reconcile withheld count?",
+        choices=_BASE_CHOICES,
+        records=(late_2, late_1),
+    )
+
+    assert card_1.withheld_future_record_count == 1
+    assert len(card_1.withheld_future_record_digests) == 1
+    assert card_2.withheld_future_record_count == 2
+    assert len(card_2.withheld_future_record_digests) == 2
+    assert card_1.audit_envelope_hash != card_2.audit_envelope_hash
+    # Solver view remains strictly identical and exposes zero audit provenance fields.
+    assert card_1.to_solver_view().canonical_json() == card_2.to_solver_view().canonical_json()
+    assert not hasattr(card_1.to_solver_view(), "withheld_future_record_digests")
+    assert not hasattr(card_1.to_solver_view(), "audit_envelope_hash")
+
+    # Exact count (1) passes round-trip validation; tampered count (9) fails closed!
+    roundtrip = DecisionCard.model_validate(card_1.model_dump())
+    assert roundtrip.withheld_future_record_count == 1
+    with pytest.raises(
+        (DecisionCardError, ValidationError),
+        match="does not reconcile with withheld_future_record_digests",
+    ):
+        DecisionCard.model_validate({**card_1.model_dump(), "withheld_future_record_count": 9})
+
+    # Tampered audit_envelope_hash or forged digests also fail closed.
+    with pytest.raises((DecisionCardError, ValidationError), match="audit_envelope_hash mismatch"):
+        DecisionCard.model_validate({**card_1.model_dump(), "audit_envelope_hash": "0" * 64})
+    with pytest.raises((DecisionCardError, ValidationError), match="unique canonically sorted"):
+        DecisionCard.model_validate(
+            {
+                **card_2.model_dump(),
+                "withheld_future_record_digests": (
+                    card_2.withheld_future_record_digests[1],
+                    card_2.withheld_future_record_digests[0],
+                ),
+            }
+        )
