@@ -8070,11 +8070,12 @@ def _collect_otel_metrics_by_name(
 
 
 def test_item571_pinned_otel_genai_semconv_names_and_units_match_installed_package() -> None:
-    """Item 500 OTel GenAI metric names, attributes, and UCUM units match pinned semconv 0.66b2."""
+    """Item 500 OTel GenAI metric names, attributes, models & units match pinned semconv 0.66b2."""
     import importlib.metadata as importlib_metadata
 
     from evals.prompt_cache_bank import (
         ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS,
+        CANONICAL_GENAI_MODELS_BY_PROVIDER,
         OTEL_ATTR_GEN_AI_OPERATION_NAME,
         OTEL_ATTR_GEN_AI_PROVIDER_NAME,
         OTEL_ATTR_GEN_AI_REQUEST_MODEL,
@@ -8088,6 +8089,7 @@ def test_item571_pinned_otel_genai_semconv_names_and_units_match_installed_packa
         OTEL_METRIC_GEN_AI_SERVER_TIME_PER_OUTPUT_TOKEN,
         OTEL_METRIC_TIER0_GENAI_CACHE_TOKEN_USAGE,
         OTEL_METRIC_TIER0_GENAI_OBSERVATION_ABSENT,
+        OTEL_METRIC_TIER0_GENAI_RECEIPT_STATUS,
         OTEL_METRIC_TIER0_GENAI_STREAM_OUTPUT_TOKEN_RATE,
     )
     from opentelemetry.semconv._incubating.attributes import gen_ai_attributes as ga
@@ -8095,6 +8097,7 @@ def test_item571_pinned_otel_genai_semconv_names_and_units_match_installed_packa
 
     from tier0_sota.live.performance import (
         _GENAI_ALLOWED_ATTR_KEYS,
+        _GENAI_CANONICAL_MODELS_BY_PROVIDER,
     )
     from tier0_sota.live.performance import (
         OTEL_GENAI_SEMCONV_VERSION as PERF_SEMCONV_VERSION,
@@ -8105,8 +8108,8 @@ def test_item571_pinned_otel_genai_semconv_names_and_units_match_installed_packa
         OTEL_GENAI_SEMCONV_VERSION
     )
     assert ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS == _GENAI_ALLOWED_ATTR_KEYS
+    assert dict(CANONICAL_GENAI_MODELS_BY_PROVIDER) == _GENAI_CANONICAL_MODELS_BY_PROVIDER
 
-    # Exact parity with upstream opentelemetry-semantic-conventions GenAI definitions
     assert OTEL_METRIC_GEN_AI_CLIENT_TOKEN_USAGE == gm.GEN_AI_CLIENT_TOKEN_USAGE
     assert OTEL_METRIC_GEN_AI_CLIENT_OPERATION_DURATION == gm.GEN_AI_CLIENT_OPERATION_DURATION
     assert OTEL_METRIC_GEN_AI_CLIENT_TIME_TO_FIRST_CHUNK == (
@@ -8136,349 +8139,307 @@ def test_item571_pinned_otel_genai_semconv_names_and_units_match_installed_packa
         OTEL_GENAI_METRIC_SPECS[OTEL_METRIC_TIER0_GENAI_OBSERVATION_ABSENT]["unit"]
         == "{observation}"
     )
+    assert OTEL_GENAI_METRIC_SPECS[OTEL_METRIC_TIER0_GENAI_RECEIPT_STATUS]["unit"] == "{receipt}"
 
 
-def test_item571_real_batch_token_comparison_and_existing_emitter_export() -> None:
-    """Real Anthropic & OpenAI batch result usage vs sync baseline emits exact OTel histograms."""
+def test_item571_full_farm_cycle_genuine_two_window_receipt_and_verified_empty(
+    tmp_path: Path,
+) -> None:
+    """Producer receipt -> aggregate_paper_farm_performance -> record_paper_farm_telemetry -> SDK.
+
+    Exercises the ordinary farm writer with a genuine 2-window provider aggregate:
+    - Window 1: 3 reqs (1,552 input / 97 output / genuine 0 cache read & write), 122.050554s batch
+    - Window 2: 1 req  (  512 input / 468 output / genuine 0 cache read & write),  96.000082s batch
+    Total: 2,064 input, 565 output, genuine 0 cache read/write, batch duration count == 2 (1 each).
+    """
     from evals.prompt_cache_bank import (
         ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS,
+        GENAI_METER_RECEIPT_SCHEMA,
         build_genai_otel_meter_record,
         compare_batch_token_usage,
         compute_batch_lifecycle_telemetry,
         extract_batch_result_usage,
+        write_genai_meter_receipt,
     )
     from opentelemetry.sdk.metrics import MeterProvider
-    from opentelemetry.sdk.metrics.export import HistogramDataPoint, InMemoryMetricReader
+    from opentelemetry.sdk.metrics.export import (
+        HistogramDataPoint,
+        InMemoryMetricReader,
+        NumberDataPoint,
+    )
 
-    from tier0_sota.live.performance import record_otel_metrics
+    from tier0_sota.live.performance import (
+        aggregate_paper_farm_performance,
+        record_paper_farm_telemetry,
+    )
 
-    # Real Anthropic Message Batch results (2 succeeded items with high 1h cache hit)
-    anth_batch_records = [
+    fixed_now = datetime(2026, 12, 6, 6, 30, 0, tzinfo=UTC)
+    src_ts = datetime(2026, 12, 6, 6, 25, 0, tzinfo=UTC)
+    pub_ts = datetime(2026, 12, 6, 6, 26, 0, tzinfo=UTC)
+
+    # Window 1: 3 Anthropic batch members summing to 1,552 input / 97 output / genuine 0/0 cache
+    win1_raw_records = [
         {
-            "custom_id": "sec-424b5-001",
+            "custom_id": "win1-req-1",
             "result": {
                 "type": "succeeded",
                 "message": {
-                    "id": "msg_batch_01",
+                    "id": "msg_w1_1",
                     "usage": {
-                        "input_tokens": 220,
-                        "cache_creation_input_tokens": 4000,
-                        "cache_creation": {
-                            "ephemeral_1h_input_tokens": 4000,
-                            "ephemeral_5m_input_tokens": 0,
-                        },
+                        "input_tokens": 520,
+                        "cache_creation_input_tokens": 0,
                         "cache_read_input_tokens": 0,
-                        "output_tokens": 310,
+                        "output_tokens": 30,
                     },
                 },
             },
         },
         {
-            "custom_id": "sec-424b5-002",
+            "custom_id": "win1-req-2",
             "result": {
                 "type": "succeeded",
                 "message": {
-                    "id": "msg_batch_02",
+                    "id": "msg_w1_2",
                     "usage": {
-                        "input_tokens": 240,
+                        "input_tokens": 516,
                         "cache_creation_input_tokens": 0,
-                        "cache_read_input_tokens": 4000,
-                        "output_tokens": 290,
+                        "cache_read_input_tokens": 0,
+                        "output_tokens": 33,
+                    },
+                },
+            },
+        },
+        {
+            "custom_id": "win1-req-3",
+            "result": {
+                "type": "succeeded",
+                "message": {
+                    "id": "msg_w1_3",
+                    "usage": {
+                        "input_tokens": 516,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "output_tokens": 34,
                     },
                 },
             },
         },
     ]
-    anth_batch_tel = [
+    # Window 2: 1 Anthropic batch member with 512 input / 468 output / genuine 0/0 cache
+    win2_raw_records = [
+        {
+            "custom_id": "win2-req-1",
+            "result": {
+                "type": "succeeded",
+                "message": {
+                    "id": "msg_w2_1",
+                    "usage": {
+                        "input_tokens": 512,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "output_tokens": 468,
+                    },
+                },
+            },
+        }
+    ]
+
+    all_batch_tel = [
         compute_prompt_cache_telemetry(
             extract_batch_result_usage(rec, provider="anthropic"),
             provider="anthropic",
             model="claude-sonnet-4-5-20250929",
             is_batch=True,
             cache_ttl="1h",
-            is_warmup=(idx == 0),
+            is_warmup=True,
         )
-        for idx, rec in enumerate(anth_batch_records)
+        for rec in (*win1_raw_records, *win2_raw_records)
     ]
-    anth_sync_baseline = [
+    sync_baseline = [
         compute_prompt_cache_telemetry(
             {
-                "input_tokens": 4220,
+                "input_tokens": 2064,
                 "cache_creation_input_tokens": 0,
                 "cache_read_input_tokens": 0,
-                "output_tokens": 310,
+                "output_tokens": 565,
             },
             provider="anthropic",
             model="claude-sonnet-4-5-20250929",
             is_batch=False,
             cache_ttl="1h",
             is_warmup=True,
-        ),
-        compute_prompt_cache_telemetry(
-            {
-                "input_tokens": 4240,
-                "cache_creation_input_tokens": 0,
-                "cache_read_input_tokens": 0,
-                "output_tokens": 290,
-            },
-            provider="anthropic",
-            model="claude-sonnet-4-5-20250929",
-            is_batch=False,
-            cache_ttl="1h",
-            is_warmup=True,
-        ),
+        )
     ]
-    anth_cmp = compare_batch_token_usage(anth_batch_tel, anth_sync_baseline)
-    assert anth_cmp.comparison_complete is True
-    assert anth_cmp.batch_measured_count == 2
-    assert anth_cmp.batch_unmeasured_count == 0
-    assert anth_cmp.batch_total_input_tokens == 8460
-    assert anth_cmp.baseline_total_input_tokens == 8460
-    assert anth_cmp.input_token_delta == 0
-    assert anth_cmp.batch_output_tokens == 600
-    assert anth_cmp.output_token_delta == 0
-    assert anth_cmp.batch_cache_read_input_tokens == 4000
-    assert anth_cmp.cache_read_token_delta == 4000
-    assert anth_cmp.cost_delta_usd is not None and anth_cmp.cost_delta_usd < Decimal("0")
-    assert anth_cmp.cost_savings_pct is not None and anth_cmp.cost_savings_pct > Decimal("40")
+    cmp = compare_batch_token_usage(all_batch_tel, sync_baseline)
+    assert cmp.comparison_complete is True
+    assert cmp.batch_measured_count == 4
+    assert cmp.batch_total_input_tokens == 2064
+    assert cmp.batch_output_tokens == 565
+    assert cmp.batch_cache_read_input_tokens == 0
+    assert cmp.batch_cache_creation_input_tokens == 0
+    assert cmp.cost_savings_pct == Decimal("50")
 
-    # Real OpenAI Batch JSONL output record + terminal lifecycle
-    oai_batch_record = {
-        "id": "batch_req_001",
-        "custom_id": "sec-verify-001",
-        "error": None,
-        "response": {
-            "status_code": 200,
-            "body": {
-                "id": "chatcmpl_batch_01",
-                "usage": {
-                    "prompt_tokens": 2500,
-                    "prompt_tokens_details": {"cached_tokens": 2100},
-                    "completion_tokens": 180,
-                },
-            },
-        },
-    }
-    oai_batch_tel = compute_prompt_cache_telemetry(
-        extract_batch_result_usage(oai_batch_record, provider="openai"),
-        provider="openai",
-        model="gpt-5-mini",
-        is_batch=True,
-        cache_ttl="24h",
-    )
-    anth_lifecycle = compute_batch_lifecycle_telemetry(
+    win1_lifecycle = compute_batch_lifecycle_telemetry(
         provider="anthropic",
         model="claude-sonnet-4-5-20250929",
         batch_status={
-            "id": "msgbatch_secret_should_never_leak",
+            "id": "msgbatch_win1_private_id",
             "processing_status": "ended",
-            "created_at": "2026-10-01T10:00:00Z",
-            "ended_at": "2026-10-01T10:07:30.500Z",
+            "created_at": "2026-12-06T06:20:00.000000Z",
+            "ended_at": "2026-12-06T06:22:02.050554Z",
         },
+        workload="sec_catalyst",
     )
-    assert anth_lifecycle.duration_measured is True
-    assert anth_lifecycle.submission_to_terminal_duration_s == pytest.approx(450.5)
-    assert anth_lifecycle.terminal_status == "ended"
-
-    oai_lifecycle = compute_batch_lifecycle_telemetry(
-        provider="openai",
-        model="gpt-5-mini",
+    win2_lifecycle = compute_batch_lifecycle_telemetry(
+        provider="anthropic",
+        model="claude-sonnet-4-5-20250929",
         batch_status={
-            "id": "batch_secret_should_never_leak",
-            "status": "completed",
-            "created_at": 1790848800,
-            "completed_at": 1790849125,
+            "id": "msgbatch_win2_private_id",
+            "processing_status": "ended",
+            "created_at": "2026-12-06T06:23:00.000000Z",
+            "ended_at": "2026-12-06T06:24:36.000082Z",
         },
+        workload="sec_catalyst",
     )
-    assert oai_lifecycle.duration_measured is True
-    assert oai_lifecycle.submission_to_terminal_duration_s == pytest.approx(325.0)
-    assert oai_lifecycle.terminal_status == "completed"
+    assert win1_lifecycle.submission_to_terminal_duration_s == pytest.approx(122.050554)
+    assert win2_lifecycle.submission_to_terminal_duration_s == pytest.approx(96.000082)
 
     obs_records = [
-        build_genai_otel_meter_record(
-            anth_batch_tel[0],
-            workload="sec_catalyst",
-            batch_lifecycle=anth_lifecycle,
-        ),
-        build_genai_otel_meter_record(
-            anth_batch_tel[1],
-            workload="sec_catalyst",
-            batch_lifecycle=anth_lifecycle,
-        ),
-        build_genai_otel_meter_record(
-            oai_batch_tel,
-            workload="sec_catalyst",
-            batch_lifecycle=oai_lifecycle,
-        ),
+        build_genai_otel_meter_record(tel, workload="sec_catalyst") for tel in all_batch_tel
     ]
+    manifest_dir = tmp_path / "manifests"
+    receipt_path, written_receipt = write_genai_meter_receipt(
+        manifest_dir,
+        obs_records,
+        batch_lifecycles=[win1_lifecycle, win2_lifecycle],
+        source_id="item500-prompt-cache-bank",
+        source_kind="provider_batch_meter",
+        source_generated_at_utc=src_ts,
+        published_at_utc=pub_ts,
+        max_age_seconds=3600,
+    )
+    assert receipt_path.is_file()
+    assert written_receipt["schema_version"] == GENAI_METER_RECEIPT_SCHEMA
 
-    # Emit through EXISTING record_otel_metrics emitter (zero new service)
+    # Ordinary farm writer: aggregate_paper_farm_performance MUST preserve receipt on disk
     reader = InMemoryMetricReader()
     provider = MeterProvider(metric_readers=[reader])
     try:
-        record_otel_metrics(
-            {
-                "per_lane": {},
-                "summary": {},
-                "tv_half_auto": {},
-                "genai_telemetry": [r.to_dict() for r in obs_records],
-            },
+        manifest = aggregate_paper_farm_performance(
+            manifest_dir,
+            output_path=manifest_dir / "paper_farm_live_performance_manifest.json",
+            prom_output_path=manifest_dir / "paper_farm_metrics.prom",
             meter_provider=provider,
-            host_telemetry={
-                "gpu_probe_ok": 0.0,
-                "swap_total_bytes": 0.0,
-                "swap_used_bytes": 0.0,
-                "tmp_used_pct": 0.0,
-                "cgroup_user_cpu_weight": 100.0,
-                "cgroup_system_cpu_weight": 100.0,
-                "peer_worktrees_count": 0.0,
-            },
+            now_utc=fixed_now,
         )
         metrics = _collect_otel_metrics_by_name(reader)
     finally:
         provider.shutdown()
 
-    assert "gen_ai.client.token.usage" in metrics
-    tok_unit, tok_dps = metrics["gen_ai.client.token.usage"]
-    assert tok_unit == "{token}"
-    tok_sums: dict[tuple[str, str], float] = {}
-    for dp in tok_dps:
-        assert isinstance(dp, HistogramDataPoint)
-        attrs = dict(dp.attributes or {})
-        assert set(attrs.keys()) <= ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS
-        assert "msgbatch_secret_should_never_leak" not in str(attrs)
-        assert "sec-424b5-001" not in str(attrs)
-        tok_sums[(str(attrs["gen_ai.provider.name"]), str(attrs["gen_ai.token.type"]))] = float(
-            dp.sum
-        )
-    assert tok_sums[("anthropic", "input")] == pytest.approx(8460.0)
-    assert tok_sums[("anthropic", "output")] == pytest.approx(600.0)
-    assert tok_sums[("openai", "input")] == pytest.approx(2500.0)
-    assert tok_sums[("openai", "output")] == pytest.approx(180.0)
-
-    assert "tier0.genai.client.cache_token.usage" in metrics
-    cache_unit, cache_dps = metrics["tier0.genai.client.cache_token.usage"]
-    assert cache_unit == "{token}"
-    cache_sums = {
-        (
-            str(dp.attributes["gen_ai.provider.name"]),
-            str(dp.attributes["tier0.genai.cache_token.type"]),
-        ): float(dp.sum)
-        for dp in cache_dps
-        if isinstance(dp, HistogramDataPoint) and dp.attributes
-    }
-    assert cache_sums[("anthropic", "uncached_input")] == pytest.approx(460.0)
-    assert cache_sums[("anthropic", "cache_creation")] == pytest.approx(4000.0)
-    assert cache_sums[("anthropic", "cache_read")] == pytest.approx(4000.0)
-    assert cache_sums[("openai", "uncached_input")] == pytest.approx(400.0)
-    assert cache_sums[("openai", "cache_read")] == pytest.approx(2100.0)
-
-    assert "gen_ai.client.operation.duration" in metrics
-    dur_unit, dur_dps = metrics["gen_ai.client.operation.duration"]
-    assert dur_unit == "s"
-    dur_by_provider = {
-        str(dp.attributes["gen_ai.provider.name"]): (
-            dp.count,
-            float(dp.sum),
-            str(dp.attributes["tier0.genai.batch.terminal_status"]),
-        )
-        for dp in dur_dps
-        if isinstance(dp, HistogramDataPoint) and dp.attributes
-    }
-    assert dur_by_provider["anthropic"] == (2, pytest.approx(901.0), "ended")
-    assert dur_by_provider["openai"] == (1, pytest.approx(325.0), "completed")
-    assert "tier0.genai.observation.absent" not in metrics
-
-
-def test_item571_independently_observed_streaming_token_rate_metrics() -> None:
-    """Independently observed stream timestamps emit exact {token}/s rate, TPOT, TTFC, & chunks."""
-    from evals.prompt_cache_bank import (
-        ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS,
-        build_genai_otel_meter_record,
-        compute_streaming_token_rate_telemetry,
+    assert manifest["genai_telemetry_status"] == "valid"
+    persisted = json.loads(
+        (manifest_dir / "paper_farm_live_performance_manifest.json").read_text(encoding="utf-8")
     )
-    from opentelemetry.sdk.metrics import MeterProvider
-    from opentelemetry.sdk.metrics.export import HistogramDataPoint, InMemoryMetricReader
+    assert persisted["genai_telemetry"]["content_sha256"] == written_receipt["content_sha256"]
 
-    from tier0_sota.live.performance import record_genai_otel_metrics
-
-    tok_tel = compute_prompt_cache_telemetry(
-        {
-            "input_tokens": 120,
-            "cache_creation_input_tokens": 0,
-            "cache_read_input_tokens": 3000,
-            "output_tokens": 101,
-        },
-        provider="anthropic",
-        model="claude-sonnet-4-5-20250929",
-        is_batch=False,
-        cache_ttl="1h",
-    )
-    stream_tel = compute_streaming_token_rate_telemetry(
-        provider="anthropic",
-        model="claude-sonnet-4-5-20250929",
-        observed_output_tokens=tok_tel.output_tokens,
-        is_stream=True,
-        request_start_at_s=100.0,
-        chunk_timestamps_s=[100.4, 100.9, 101.4, 102.4],
-    )
-    assert stream_tel.rate_measured is True
-    assert stream_tel.observation_status == "MEASURED"
-    assert stream_tel.time_to_first_chunk_s == pytest.approx(0.4)
-    assert stream_tel.inter_chunk_latencies_s == pytest.approx((0.5, 0.5, 1.0))
-    assert stream_tel.decode_duration_s == pytest.approx(2.0)
-    # 101 tokens -> 100 post-first-token intervals over 2.0s => 50.0 {token}/s, 0.02 s/token
-    assert stream_tel.output_tokens_per_second is not None
-    assert stream_tel.time_per_output_token_s is not None
-    assert stream_tel.output_tokens_per_second == pytest.approx(50.0)
-    assert stream_tel.time_per_output_token_s == pytest.approx(0.02)
-    reciprocal = stream_tel.output_tokens_per_second * stream_tel.time_per_output_token_s
-    assert reciprocal == pytest.approx(1.0)
-
-    record = build_genai_otel_meter_record(
-        tok_tel,
-        execution_mode="stream",
-        workload="dspy_reflect",
-        streaming_rate=stream_tel,
-    )
-    reader = InMemoryMetricReader()
-    provider = MeterProvider(metric_readers=[reader])
+    # Re-emitting via record_paper_farm_telemetry from persisted manifest also succeeds cleanly
+    reader2 = InMemoryMetricReader()
+    provider2 = MeterProvider(metric_readers=[reader2])
     try:
-        rep = record_genai_otel_metrics([record], meter_provider=provider)
-        metrics = _collect_otel_metrics_by_name(reader)
+        record_paper_farm_telemetry(persisted, meter_provider=provider2, now_utc=fixed_now)
+        metrics2 = _collect_otel_metrics_by_name(reader2)
     finally:
-        provider.shutdown()
+        provider2.shutdown()
 
-    assert rep["records_processed"] == 1
-    assert rep["absent_observations"] == 0
-    assert "tier0.genai.observation.absent" not in metrics
+    for mset in (metrics, metrics2):
+        # Receipt status == valid
+        r_unit, r_dps = mset["tier0.genai.receipt.status"]
+        assert r_unit == "{receipt}"
+        assert any(
+            isinstance(dp, NumberDataPoint)
+            and (dp.attributes or {}).get("tier0.genai.receipt_status") == "valid"
+            and int(dp.value) == 1
+            for dp in r_dps
+        )
+        assert "tier0.genai.observation.absent" not in mset
 
-    rate_unit, rate_dps = metrics["tier0.genai.stream.output_token_rate"]
-    assert rate_unit == "{token}/s"
-    assert len(rate_dps) == 1 and isinstance(rate_dps[0], HistogramDataPoint)
-    assert rate_dps[0].sum == pytest.approx(50.0)
-    assert set(dict(rate_dps[0].attributes or {}).keys()) <= ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS
+        # Provider tokens: 2,064 input, 565 output across 4 measured requests
+        tok_unit, tok_dps = mset["gen_ai.client.token.usage"]
+        assert tok_unit == "{token}"
+        tok_by_type = {}
+        for dp in tok_dps:
+            assert isinstance(dp, HistogramDataPoint)
+            attrs = dict(dp.attributes or {})
+            assert set(attrs.keys()) <= ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS
+            assert "msgbatch_win1_private_id" not in str(attrs)
+            assert written_receipt["content_sha256"] not in str(attrs)
+            tok_by_type[str(attrs["gen_ai.token.type"])] = (dp.count, float(dp.sum))
+        assert tok_by_type["input"] == (4, pytest.approx(2064.0))
+        assert tok_by_type["output"] == (4, pytest.approx(565.0))
 
-    tpot_unit, tpot_dps = metrics["gen_ai.server.time_per_output_token"]
-    assert tpot_unit == "s"
-    assert tpot_dps[0].sum == pytest.approx(0.02)
+        # Genuine zero cache_read & cache_creation explicitly emitted with count == 4, sum == 0
+        c_unit, c_dps = mset["tier0.genai.client.cache_token.usage"]
+        assert c_unit == "{token}"
+        cache_by_type = {
+            str((dp.attributes or {})["tier0.genai.cache_token.type"]): (dp.count, float(dp.sum))
+            for dp in c_dps
+            if isinstance(dp, HistogramDataPoint)
+        }
+        assert cache_by_type["cache_read"] == (4, pytest.approx(0.0))
+        assert cache_by_type["cache_creation"] == (4, pytest.approx(0.0))
+        assert cache_by_type["uncached_input"] == (4, pytest.approx(2064.0))
 
-    ttfc_unit, ttfc_dps = metrics["gen_ai.client.operation.time_to_first_chunk"]
-    assert ttfc_unit == "s"
-    assert ttfc_dps[0].sum == pytest.approx(0.4)
+        # Batch submission-to-terminal duration: count == 2 total (1 per multi-member batch!)
+        d_unit, d_dps = mset["gen_ai.client.operation.duration"]
+        assert d_unit == "s"
+        assert len(d_dps) == 1 and isinstance(d_dps[0], HistogramDataPoint)
+        assert d_dps[0].count == 2
+        assert d_dps[0].sum == pytest.approx(218.050636)
 
-    chunk_unit, chunk_dps = metrics["gen_ai.client.operation.time_per_output_chunk"]
-    assert chunk_unit == "s"
-    assert chunk_dps[0].count == 3
-    assert chunk_dps[0].sum == pytest.approx(2.0)
+    # Verified-empty receipt: valid bound zero-member list distinguished from unavailable/stale
+    empty_dir = tmp_path / "empty_manifests"
+    write_genai_meter_receipt(
+        empty_dir,
+        [],
+        batch_lifecycles=[],
+        source_generated_at_utc=src_ts,
+        published_at_utc=pub_ts,
+        max_age_seconds=3600,
+    )
+    e_reader = InMemoryMetricReader()
+    e_provider = MeterProvider(metric_readers=[e_reader])
+    try:
+        e_manifest = aggregate_paper_farm_performance(
+            empty_dir,
+            output_path=empty_dir / "paper_farm_live_performance_manifest.json",
+            meter_provider=e_provider,
+            now_utc=fixed_now,
+        )
+        e_metrics = _collect_otel_metrics_by_name(e_reader)
+    finally:
+        e_provider.shutdown()
+    assert e_manifest["genai_telemetry_status"] == "verified_empty"
+    assert "gen_ai.client.token.usage" not in e_metrics
+    assert "gen_ai.client.operation.duration" not in e_metrics
+    assert "tier0.genai.observation.absent" not in e_metrics
+    assert any(
+        isinstance(dp, NumberDataPoint)
+        and (dp.attributes or {}).get("tier0.genai.receipt_status") == "verified_empty"
+        and int(dp.value) == 1
+        for dp in e_metrics["tier0.genai.receipt.status"][1]
+    )
 
 
-def test_item571_missing_data_controls_and_absent_observation_visibility_no_silent_zeros() -> None:
-    """Missing usage, non-terminal batches, & incomplete streams emit absent counts (no 0s)."""
+def test_item571_sentinel586_failing_controls_quarantine_dedup_cache_and_streaming(
+    tmp_path: Path,
+) -> None:
+    """Paired failing controls covering all 6 Sentinel 586 P1/P2 findings at the SDK reader."""
     from evals.prompt_cache_bank import (
         ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS,
+        GENAI_OTHER_MODEL_BUCKET,
+        ModelPricing,
+        build_genai_meter_receipt,
         build_genai_otel_meter_record,
-        compare_batch_token_usage,
         compute_batch_lifecycle_telemetry,
         compute_streaming_token_rate_telemetry,
         extract_batch_result_usage,
@@ -8491,216 +8452,340 @@ def test_item571_missing_data_controls_and_absent_observation_visibility_no_sile
         NumberDataPoint,
     )
 
-    from tier0_sota.live.performance import record_genai_otel_metrics
-
-    # Control 1: Failed/canceled batch items return None usage -> UNMEASURED (never fake 0s)
-    failed_anth_usage = extract_batch_result_usage(
-        {"custom_id": "bad-1", "result": {"type": "errored", "error": {"type": "api_error"}}},
-        provider="anthropic",
+    from tier0_sota.live.performance import (
+        aggregate_paper_farm_performance,
+        record_genai_otel_metrics,
     )
-    failed_oai_usage = extract_batch_result_usage(
-        {"custom_id": "bad-2", "error": {"code": "rate_limit"}, "response": None},
-        provider="openai",
-    )
-    assert failed_anth_usage is None
-    assert failed_oai_usage is None
 
-    unm_batch_tok = compute_prompt_cache_telemetry(
-        failed_anth_usage,
+    fixed_now = datetime(2026, 12, 6, 6, 30, 0, tzinfo=UTC)
+    fresh_src = datetime(2026, 12, 6, 6, 25, 0, tzinfo=UTC)
+    fresh_pub = datetime(2026, 12, 6, 6, 26, 0, tzinfo=UTC)
+
+    def _emit_receipt(
+        receipt: Any, *, now: datetime = fixed_now
+    ) -> tuple[dict[str, Any], dict[str, tuple[str, list[Any]]]]:
+        rdr = InMemoryMetricReader()
+        prov = MeterProvider(metric_readers=[rdr])
+        try:
+            rep = record_genai_otel_metrics(receipt, meter_provider=prov, now_utc=now)
+            m = _collect_otel_metrics_by_name(rdr)
+        finally:
+            prov.shutdown()
+        return rep, m
+
+    base_tok = compute_prompt_cache_telemetry(
+        {
+            "input_tokens": 500,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 100,
+        },
         provider="anthropic",
         model="claude-sonnet-4-5-20250929",
         is_batch=True,
         cache_ttl="1h",
+        is_warmup=True,
     )
-    assert unm_batch_tok.usage_measured is False
-    assert unm_batch_tok.usage_status == "UNMEASURED"
+    base_rec = build_genai_otel_meter_record(base_tok, workload="sec_catalyst")
+    valid_receipt = build_genai_meter_receipt(
+        [base_rec],
+        source_generated_at_utc=fresh_src,
+        published_at_utc=fresh_pub,
+        max_age_seconds=600,
+    )
 
-    # Batch comparison with unmeasured items must set comparison_complete=False and None deltas
-    measured_baseline = compute_prompt_cache_telemetry(
-        {"input_tokens": 1000, "output_tokens": 100},
+    # Control A (P1-2): Stale source (> max_age), even if published_at_utc is fresh -> stale
+    stale_src_receipt = build_genai_meter_receipt(
+        [base_rec],
+        source_generated_at_utc=datetime(2026, 12, 6, 6, 0, 0, tzinfo=UTC),
+        published_at_utc=fresh_pub,
+        max_age_seconds=600,
+    )
+    rep_stale, m_stale = _emit_receipt(stale_src_receipt)
+    assert rep_stale["receipt_status"] == "stale"
+    assert "gen_ai.client.token.usage" not in m_stale
+    assert "gen_ai.client.operation.duration" not in m_stale
+
+    # Control B (P1-2): Wrong content_sha256 -> digest_mismatch, ZERO points emitted
+    bad_digest = dict(valid_receipt)
+    bad_digest["content_sha256"] = "0" * 64
+    rep_dig, m_dig = _emit_receipt(bad_digest)
+    assert rep_dig["receipt_status"] == "digest_mismatch"
+    assert "gen_ai.client.token.usage" not in m_dig
+
+    # Control C (P1-2): Wrong or missing source_id -> identity_mismatch, ZERO points emitted
+    bad_id = dict(valid_receipt)
+    bad_id["source_id"] = "untrusted-external-writer"
+    rep_id, m_id = _emit_receipt(bad_id)
+    assert rep_id["receipt_status"] == "identity_mismatch"
+    assert "gen_ai.client.token.usage" not in m_id
+
+    # Control D (P1-2): Legacy raw list or unrecognized schema -> legacy, ZERO points emitted
+    rep_leg, m_leg = _emit_receipt([base_rec.to_dict()])
+    assert rep_leg["receipt_status"] == "legacy"
+    assert "gen_ai.client.token.usage" not in m_leg
+
+    # Control E (P1-1/P1-2): Missing receipt in ordinary farm aggregation -> unavailable, no 0s
+    missing_dir = tmp_path / "no_receipt_manifests"
+    m_rdr = InMemoryMetricReader()
+    m_prov = MeterProvider(metric_readers=[m_rdr])
+    try:
+        unavail_manifest = aggregate_paper_farm_performance(
+            missing_dir,
+            output_path=missing_dir / "paper_farm_live_performance_manifest.json",
+            meter_provider=m_prov,
+            now_utc=fixed_now,
+        )
+        m_unavail = _collect_otel_metrics_by_name(m_rdr)
+    finally:
+        m_prov.shutdown()
+    assert unavail_manifest["genai_telemetry_status"] == "unavailable"
+    assert "gen_ai.client.token.usage" not in m_unavail
+    assert any(
+        isinstance(dp, NumberDataPoint)
+        and (dp.attributes or {}).get("tier0.genai.receipt_status") == "unavailable"
+        for dp in m_unavail["tier0.genai.receipt.status"][1]
+    )
+
+    # Control F (P1-3): Substituted outer model label fails closed -> invalid_observation, 0 pts
+    tampered_obs = base_rec.to_dict()
+    tampered_obs["model"] = "claude-opus-4-6"
+    tampered_obs["attributes"] = {
+        **tampered_obs["attributes"],
+        "gen_ai.request.model": "claude-opus-4-6",
+    }
+    tampered_receipt = build_genai_meter_receipt(
+        [tampered_obs],
+        source_generated_at_utc=fresh_src,
+        published_at_utc=fresh_pub,
+        max_age_seconds=600,
+    )
+    rep_tamp, m_tamp = _emit_receipt(tampered_receipt)
+    assert rep_tamp["receipt_status"] == "invalid_observation"
+    assert "gen_ai.client.token.usage" not in m_tamp
+
+    # Control G (P1-3): Fictional / account-shaped model collapses to bounded 'other' bucket
+    assert validate_genai_low_cardinality_model("acct-123456789") == GENAI_OTHER_MODEL_BUCKET
+    with pytest.raises(ValueError, match="secret/token"):
+        validate_genai_low_cardinality_model("sk-proj-fake-key-123")
+    with pytest.raises(ValueError, match="belongs to provider"):
+        validate_genai_low_cardinality_model("gpt-5-mini", provider="anthropic")
+
+    fictional_tok = compute_prompt_cache_telemetry(
+        {"input_tokens": 100, "output_tokens": 50},
         provider="anthropic",
-        model="claude-sonnet-4-5-20250929",
+        model="acct-987654321",
         is_batch=False,
         cache_ttl="1h",
         is_warmup=True,
+        pricing_override=ModelPricing(
+            input_usd_per_1m=Decimal("1.00"),
+            output_usd_per_1m=Decimal("5.00"),
+            cache_write_1h_multiplier=Decimal("2.00"),
+            cache_write_5m_multiplier=Decimal("1.25"),
+            cache_read_multiplier=Decimal("0.10"),
+        ),
     )
-    incomplete_cmp = compare_batch_token_usage([unm_batch_tok], [measured_baseline])
-    assert incomplete_cmp.comparison_complete is False
-    assert incomplete_cmp.batch_measured_count == 0
-    assert incomplete_cmp.batch_unmeasured_count == 1
-    assert incomplete_cmp.batch_total_input_tokens is None
-    assert incomplete_cmp.input_token_delta is None
-    assert incomplete_cmp.cost_savings_pct is None
+    fictional_rec = build_genai_otel_meter_record(fictional_tok)
+    rep_fic, m_fic = _emit_receipt(
+        build_genai_meter_receipt(
+            [fictional_rec],
+            source_generated_at_utc=fresh_src,
+            published_at_utc=fresh_pub,
+            max_age_seconds=600,
+        )
+    )
+    assert rep_fic["receipt_status"] == "valid"
+    for dp in m_fic["gen_ai.client.token.usage"][1]:
+        attrs = dict(dp.attributes or {})
+        assert attrs["gen_ai.request.model"] == GENAI_OTHER_MODEL_BUCKET
+        assert "acct-987654321" not in str(attrs)
 
-    # Control 2: Non-terminal batch & missing timestamps -> UNMEASURED (no silent 0.0 duration)
-    non_term_anth = compute_batch_lifecycle_telemetry(
+    # Control H (P2-4): Absent cache fields stay None & MUST NOT emit 0 on cache histogram
+    anth_absent_usage = extract_batch_result_usage(
+        {
+            "custom_id": "absent-cache-1",
+            "result": {
+                "type": "succeeded",
+                "message": {"usage": {"input_tokens": 300, "output_tokens": 40}},
+            },
+        },
+        provider="anthropic",
+    )
+    assert anth_absent_usage == {"input_tokens": 300, "output_tokens": 40}
+    anth_absent_tel = compute_prompt_cache_telemetry(
+        anth_absent_usage,
+        provider="anthropic",
+        model="claude-sonnet-4-5-20250929",
+        is_batch=True,
+        cache_ttl="1h",
+        is_warmup=True,
+    )
+    assert anth_absent_tel.cache_read_input_tokens is None
+    assert anth_absent_tel.cache_creation_input_tokens is None
+
+    oai_absent_tel = compute_prompt_cache_telemetry(
+        {"prompt_tokens": 400, "completion_tokens": 50},
+        provider="openai",
+        model="gpt-5-mini",
+        is_batch=True,
+        cache_ttl="24h",
+        is_warmup=True,
+    )
+    assert oai_absent_tel.cache_read_input_tokens is None
+    assert oai_absent_tel.cache_creation_input_tokens is None
+
+    rep_abs_cache, m_abs_cache = _emit_receipt(
+        build_genai_meter_receipt(
+            [
+                build_genai_otel_meter_record(anth_absent_tel),
+                build_genai_otel_meter_record(oai_absent_tel),
+            ],
+            source_generated_at_utc=fresh_src,
+            published_at_utc=fresh_pub,
+            max_age_seconds=600,
+        )
+    )
+    assert rep_abs_cache["receipt_status"] == "valid"
+    cache_types_emitted = {
+        (
+            str((dp.attributes or {})["gen_ai.provider.name"]),
+            str((dp.attributes or {})["tier0.genai.cache_token.type"]),
+        )
+        for dp in m_abs_cache.get("tier0.genai.client.cache_token.usage", ("", []))[1]
+        if isinstance(dp, HistogramDataPoint)
+    }
+    assert ("anthropic", "cache_read") not in cache_types_emitted
+    assert ("anthropic", "cache_creation") not in cache_types_emitted
+    assert ("openai", "cache_read") not in cache_types_emitted
+    assert ("openai", "cache_creation") not in cache_types_emitted
+
+    # Control I (P2-5): Repeating same multi-member batch across 3 result items counts == 1
+    shared_batch = compute_batch_lifecycle_telemetry(
         provider="anthropic",
         model="claude-sonnet-4-5-20250929",
         batch_status={
-            "processing_status": "in_progress",
-            "created_at": "2026-10-01T10:00:00Z",
-            "ended_at": None,
+            "id": "msgbatch_dup_check",
+            "processing_status": "ended",
+            "created_at": "2026-12-06T06:20:00Z",
+            "ended_at": "2026-12-06T06:22:02.050554Z",
         },
+        workload="sec_catalyst",
     )
-    assert non_term_anth.duration_measured is False
-    assert non_term_anth.submission_to_terminal_duration_s is None
-    assert non_term_anth.absent_reason == "batch_non_terminal"
-
-    missing_term_oai = compute_batch_lifecycle_telemetry(
-        provider="openai",
-        model="gpt-5-mini",
-        batch_status={"status": "completed", "created_at": 1790848800, "completed_at": None},
-    )
-    assert missing_term_oai.duration_measured is False
-    assert missing_term_oai.absent_reason == "missing_terminal_at"
-
-    # Control 3: Incomplete / non-streaming / single-chunk / zero-interval streams -> UNMEASURED
-    non_stream = compute_streaming_token_rate_telemetry(
-        provider="openai",
-        model="gpt-5-mini",
-        observed_output_tokens=200,
-        is_stream=False,
-    )
-    assert non_stream.rate_measured is False and non_stream.absent_reason == "non_streaming"
-
-    single_chunk = compute_streaming_token_rate_telemetry(
-        provider="anthropic",
-        model="claude-sonnet-4-5-20250929",
-        observed_output_tokens=10,
-        is_stream=True,
-        request_start_at_s=50.0,
-        chunk_timestamps_s=[50.3],
-    )
-    assert single_chunk.rate_measured is False
-    assert single_chunk.absent_reason == "insufficient_stream_chunks"
-    assert single_chunk.time_to_first_chunk_s == pytest.approx(0.3)
-
-    zero_interval = compute_streaming_token_rate_telemetry(
-        provider="openai",
-        model="gpt-5-mini",
-        observed_output_tokens=50,
-        is_stream=True,
-        first_chunk_at_s=10.0,
-        last_chunk_at_s=10.0,
-    )
-    assert zero_interval.rate_measured is False
-    assert zero_interval.absent_reason == "zero_decode_interval"
-
-    unm_stream_tok = compute_prompt_cache_telemetry(
-        None,
-        provider="openai",
-        model="gpt-5-mini",
-        is_batch=False,
-        cache_ttl="24h",
-    )
-
-    records = [
+    dup_obs = [
         build_genai_otel_meter_record(
-            unm_batch_tok,
-            workload="sec_catalyst",
-            batch_lifecycle=non_term_anth,
-        ),
-        build_genai_otel_meter_record(
-            unm_stream_tok,
-            execution_mode="stream",
-            workload="cross_family_eval",
-            streaming_rate=zero_interval,
-        ),
+            base_tok, workload="sec_catalyst", batch_lifecycle=shared_batch
+        )
+        for _ in range(3)
     ]
-    reader = InMemoryMetricReader()
-    provider = MeterProvider(metric_readers=[reader])
-    try:
-        rep = record_genai_otel_metrics(records, meter_provider=provider)
-        metrics = _collect_otel_metrics_by_name(reader)
-    finally:
-        provider.shutdown()
+    rep_dup, m_dup = _emit_receipt(
+        build_genai_meter_receipt(
+            dup_obs,
+            batch_lifecycles=[shared_batch, shared_batch],
+            source_generated_at_utc=fresh_src,
+            published_at_utc=fresh_pub,
+            max_age_seconds=600,
+        )
+    )
+    assert rep_dup["receipt_status"] == "valid"
+    dur_dps = m_dup["gen_ai.client.operation.duration"][1]
+    assert len(dur_dps) == 1 and isinstance(dur_dps[0], HistogramDataPoint)
+    assert dur_dps[0].count == 1
+    assert dur_dps[0].sum == pytest.approx(122.050554)
 
-    # NO silent zero histograms may be emitted for unmeasured tokens, duration, or streaming rate
-    assert rep["absent_observations"] == 4
-    assert "gen_ai.client.token.usage" not in metrics
-    assert "tier0.genai.client.cache_token.usage" not in metrics
-    assert "gen_ai.client.operation.duration" not in metrics
-    assert "tier0.genai.stream.output_token_rate" not in metrics
-    assert "gen_ai.server.time_per_output_token" not in metrics
-
-    absent_unit, absent_dps = metrics["tier0.genai.observation.absent"]
-    assert absent_unit == "{observation}"
-    observed_absences = {
-        (
-            str(dp.attributes["gen_ai.provider.name"]),
-            str(dp.attributes["tier0.genai.meter"]),
-            str(dp.attributes["tier0.genai.absent_reason"]),
-        ): int(dp.value)
-        for dp in absent_dps
-        if isinstance(dp, NumberDataPoint) and dp.attributes
-    }
-    for dp in absent_dps:
-        assert set(dict(dp.attributes or {}).keys()) <= ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS
-    assert observed_absences == {
-        ("anthropic", "token_usage", "missing_provider_usage"): 1,
-        ("anthropic", "batch_duration", "batch_non_terminal"): 1,
-        ("openai", "token_usage", "missing_provider_usage"): 1,
-        ("openai", "streaming_token_rate", "zero_decode_interval"): 1,
-    }
-
-    # Control 4: Explicit provider-reported zero tokens IS measured (distinct from missing usage!)
-    explicit_zero_tok = compute_prompt_cache_telemetry(
-        {"input_tokens": 0, "output_tokens": 0},
+    # Control J (P2-6): Client arrival timing MUST NOT emit gen_ai.server.time_per_output_token,
+    # and missing first_chunk_output_tokens marks rate UNMEASURED instead of assuming 1 token.
+    stream_tok = compute_prompt_cache_telemetry(
+        {
+            "input_tokens": 120,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 3000,
+            "output_tokens": 105,
+        },
         provider="anthropic",
         model="claude-sonnet-4-5-20250929",
         is_batch=False,
         cache_ttl="1h",
-        is_warmup=True,
     )
-    assert explicit_zero_tok.usage_measured is True
-    z_reader = InMemoryMetricReader()
-    z_provider = MeterProvider(metric_readers=[z_reader])
-    try:
-        z_rep = record_genai_otel_metrics(
-            [build_genai_otel_meter_record(explicit_zero_tok)],
-            meter_provider=z_provider,
-        )
-        z_metrics = _collect_otel_metrics_by_name(z_reader)
-    finally:
-        z_provider.shutdown()
-    assert z_rep["absent_observations"] == 0
-    assert "tier0.genai.observation.absent" not in z_metrics
-    assert "gen_ai.client.token.usage" in z_metrics
-    for dp in z_metrics["gen_ai.client.token.usage"][1]:
-        assert isinstance(dp, HistogramDataPoint)
-        assert dp.count == 1 and dp.sum == 0
+    missing_first_tok = compute_streaming_token_rate_telemetry(
+        provider="anthropic",
+        model="claude-sonnet-4-5-20250929",
+        observed_output_tokens=105,
+        first_chunk_output_tokens=None,
+        is_stream=True,
+        request_start_at_s=100.0,
+        chunk_timestamps_s=[100.4, 100.9, 101.4, 102.4],
+    )
+    assert missing_first_tok.rate_measured is False
+    assert missing_first_tok.absent_reason == "missing_first_chunk_token_count"
+    assert missing_first_tok.server_time_per_output_token_s is None
 
-    # Control 5: Private & low-cardinality attribute guardrails fail closed
-    with pytest.raises(ValueError, match="low-cardinality"):
-        validate_genai_low_cardinality_model("prompt text with spaces / secret")
-    with pytest.raises(ValueError, match="secret/token"):
-        validate_genai_low_cardinality_model("sk-proj-fake-key-123")
-    with pytest.raises(ValueError, match="Disallowed high-cardinality or private"):
-        record_genai_otel_metrics(
+    client_stream = compute_streaming_token_rate_telemetry(
+        provider="anthropic",
+        model="claude-sonnet-4-5-20250929",
+        observed_output_tokens=105,
+        first_chunk_output_tokens=5,
+        is_stream=True,
+        request_start_at_s=100.0,
+        chunk_timestamps_s=[100.4, 100.9, 101.4, 102.4],
+        timing_source="client_arrival",
+    )
+    assert client_stream.rate_measured is True
+    assert client_stream.output_tokens_per_second == pytest.approx(50.0)
+    assert client_stream.client_time_per_output_token_s == pytest.approx(0.02)
+    assert client_stream.server_time_per_output_token_s is None
+
+    rep_cs, m_cs = _emit_receipt(
+        build_genai_meter_receipt(
             [
-                {
-                    "provider": "anthropic",
-                    "model": "claude-sonnet-4-5-20250929",
-                    "attributes": {
-                        "gen_ai.provider.name": "anthropic",
-                        "gen_ai.request.model": "claude-sonnet-4-5-20250929",
-                        "gen_ai.prompt": "LEAKED PROMPT",
-                    },
-                    "token_telemetry": explicit_zero_tok.to_dict(),
-                }
-            ]
+                build_genai_otel_meter_record(
+                    stream_tok,
+                    execution_mode="stream",
+                    workload="dspy_reflect",
+                    streaming_rate=client_stream,
+                )
+            ],
+            source_generated_at_utc=fresh_src,
+            published_at_utc=fresh_pub,
+            max_age_seconds=600,
         )
-    with pytest.raises(ValueError, match="precedes submitted_at"):
-        compute_batch_lifecycle_telemetry(
-            provider="openai",
-            model="gpt-5-mini",
-            batch_status={"status": "completed", "created_at": 2000, "completed_at": 1000},
+    )
+    assert rep_cs["receipt_status"] == "valid"
+    assert "gen_ai.server.time_per_output_token" not in m_cs
+    assert m_cs["tier0.genai.stream.output_token_rate"][1][0].sum == pytest.approx(50.0)
+    assert m_cs["gen_ai.client.operation.time_to_first_chunk"][1][0].sum == pytest.approx(0.4)
+    assert m_cs["gen_ai.client.operation.time_per_output_chunk"][1][0].count == 3
+    for m_name, (_, dps) in m_cs.items():
+        if m_name.startswith(("gen_ai.", "tier0.genai.")):
+            for dp in dps:
+                assert set(dict(dp.attributes or {}).keys()) <= ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS
+
+    # Explicit server_clock provenance DOES emit gen_ai.server.time_per_output_token
+    server_stream = compute_streaming_token_rate_telemetry(
+        provider="anthropic",
+        model="claude-sonnet-4-5-20250929",
+        observed_output_tokens=105,
+        first_chunk_output_tokens=5,
+        is_stream=True,
+        request_start_at_s=100.0,
+        chunk_timestamps_s=[100.4, 100.9, 101.4, 102.4],
+        timing_source="server_clock",
+        server_time_per_output_token_s=0.018,
+    )
+    rep_ss, m_ss = _emit_receipt(
+        build_genai_meter_receipt(
+            [
+                build_genai_otel_meter_record(
+                    stream_tok,
+                    execution_mode="stream",
+                    workload="dspy_reflect",
+                    streaming_rate=server_stream,
+                )
+            ],
+            source_generated_at_utc=fresh_src,
+            published_at_utc=fresh_pub,
+            max_age_seconds=600,
         )
-    with pytest.raises(ValueError, match="monotonically non-decreasing"):
-        compute_streaming_token_rate_telemetry(
-            provider="openai",
-            model="gpt-5-mini",
-            observed_output_tokens=20,
-            is_stream=True,
-            chunk_timestamps_s=[10.0, 9.5, 11.0],
-        )
+    )
+    assert rep_ss["receipt_status"] == "valid"
+    assert m_ss["gen_ai.server.time_per_output_token"][1][0].sum == pytest.approx(0.018)

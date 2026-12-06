@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,6 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -2886,8 +2888,10 @@ def compute_prompt_cache_telemetry(
             )
 
         uncached_input = int(raw_in)
+        uncached_input_observed: int | None = uncached_input
         output_tokens = int(raw_out)
-        cache_read = int(raw_cr) if raw_cr is not None else 0
+        cache_read_observed: int | None = int(raw_cr) if raw_cr is not None else None
+        cache_read = cache_read_observed if cache_read_observed is not None else 0
 
         if raw_cc_breakdown is not None:
             if not isinstance(raw_cc_breakdown, Mapping):
@@ -2914,11 +2918,24 @@ def compute_prompt_cache_telemetry(
                     f"Anthropic usage.cache_creation sum ({breakdown_sum}) does not match "
                     f"cache_creation_input_tokens ({int(raw_cw)})"
                 )
+            cache_write_observed: int | None = breakdown_sum
             cache_write = breakdown_sum
-        else:
-            cache_write = int(raw_cw) if raw_cw is not None else 0
+            write_1h_observed: int | None = write_1h
+            write_5m_observed: int | None = write_5m
+        elif raw_cw is not None:
+            cache_write_observed = int(raw_cw)
+            cache_write = cache_write_observed
             write_1h = cache_write if cache_ttl == "1h" else 0
             write_5m = cache_write if cache_ttl == "5m" else 0
+            write_1h_observed = write_1h
+            write_5m_observed = write_5m
+        else:
+            cache_write_observed = None
+            cache_write = 0
+            write_1h = 0
+            write_5m = 0
+            write_1h_observed = None
+            write_5m_observed = None
 
         total_input = uncached_input + cache_write + cache_read
         pricing = resolve_model_pricing(
@@ -2997,11 +3014,18 @@ def compute_prompt_cache_telemetry(
         pricing = resolve_model_pricing(
             provider, model, pricing_override=pricing_override, total_input_tokens=total_input
         )
-        cache_read = int(raw_cached) if raw_cached is not None else 0
+        cache_read_observed = int(raw_cached) if raw_cached is not None else None
+        cache_read = cache_read_observed if cache_read_observed is not None else 0
+        cache_write_observed = None
         cache_write = 0
         write_1h = 0
         write_5m = 0
+        write_1h_observed = None
+        write_5m_observed = None
         uncached_input = total_input - cache_read
+        uncached_input_observed = (
+            total_input - cache_read_observed if cache_read_observed is not None else None
+        )
         output_tokens = int(raw_out)
         weighted_write_units = Decimal("0")
     else:
@@ -3065,9 +3089,9 @@ def compute_prompt_cache_telemetry(
         model=model,
         is_batch=is_batch,
         cache_ttl=cache_ttl,
-        uncached_input_tokens=uncached_input,
-        cache_creation_input_tokens=cache_write,
-        cache_read_input_tokens=cache_read,
+        uncached_input_tokens=uncached_input_observed,
+        cache_creation_input_tokens=cache_write_observed,
+        cache_read_input_tokens=cache_read_observed,
         total_input_tokens=total_input,
         output_tokens=output_tokens,
         cache_read_ratio=cache_read_ratio,
@@ -3083,8 +3107,8 @@ def compute_prompt_cache_telemetry(
         daily_budget_usd=daily_budget_usd,
         usage_measured=True,
         usage_status="MEASURED",
-        cache_creation_1h_input_tokens=write_1h,
-        cache_creation_5m_input_tokens=write_5m,
+        cache_creation_1h_input_tokens=write_1h_observed,
+        cache_creation_5m_input_tokens=write_5m_observed,
     )
 
 
@@ -3104,6 +3128,11 @@ OTEL_METRIC_GEN_AI_SERVER_TIME_PER_OUTPUT_TOKEN: str = "gen_ai.server.time_per_o
 OTEL_METRIC_TIER0_GENAI_CACHE_TOKEN_USAGE: str = "tier0.genai.client.cache_token.usage"  # noqa: S105
 OTEL_METRIC_TIER0_GENAI_STREAM_OUTPUT_TOKEN_RATE: str = "tier0.genai.stream.output_token_rate"  # noqa: S105
 OTEL_METRIC_TIER0_GENAI_OBSERVATION_ABSENT: str = "tier0.genai.observation.absent"
+OTEL_METRIC_TIER0_GENAI_RECEIPT_STATUS: str = "tier0.genai.receipt.status"
+
+GENAI_METER_RECEIPT_FILENAME: str = "genai_otel_meter_receipt.v1.json"
+GENAI_METER_RECEIPT_SCHEMA: str = "tier0.genai-otel-meter-receipt.v1"
+GENAI_OTHER_MODEL_BUCKET: str = "other"
 
 OTEL_GENAI_METRIC_SPECS: Mapping[str, Mapping[str, str]] = _deep_freeze(
     {
@@ -3147,6 +3176,11 @@ OTEL_GENAI_METRIC_SPECS: Mapping[str, Mapping[str, str]] = _deep_freeze(
             "unit": "{observation}",
             "description": "Explicit count of absent/unmeasured GenAI meter observations.",
         },
+        OTEL_METRIC_TIER0_GENAI_RECEIPT_STATUS: {
+            "instrument": "counter",
+            "unit": "{receipt}",
+            "description": "Versioned GenAI meter receipt verification and freshness status.",
+        },
     }
 )
 
@@ -3161,6 +3195,7 @@ OTEL_ATTR_TIER0_GENAI_CACHE_TOKEN_TYPE: str = "tier0.genai.cache_token.type"  # 
 OTEL_ATTR_TIER0_GENAI_BATCH_TERMINAL_STATUS: str = "tier0.genai.batch.terminal_status"
 OTEL_ATTR_TIER0_GENAI_METER: str = "tier0.genai.meter"
 OTEL_ATTR_TIER0_GENAI_ABSENT_REASON: str = "tier0.genai.absent_reason"
+OTEL_ATTR_TIER0_GENAI_RECEIPT_STATUS: str = "tier0.genai.receipt_status"
 
 ALLOWED_GENAI_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai"})
 ALLOWED_GENAI_OPERATION_NAMES: frozenset[str] = frozenset(
@@ -3181,7 +3216,34 @@ NON_TERMINAL_GENAI_BATCH_STATUSES: frozenset[str] = frozenset(
     {"in_progress", "canceling", "cancelling", "validating", "finalizing"}
 )
 ALLOWED_GENAI_METERS: frozenset[str] = frozenset(
-    {"token_usage", "batch_duration", "streaming_token_rate"}
+    {"token_usage", "batch_duration", "streaming_token_rate", "receipt"}
+)
+ALLOWED_GENAI_RECEIPT_SOURCE_IDS: frozenset[str] = frozenset(
+    {
+        "item500-prompt-cache-bank",
+        "item500-catalyst-eval",
+        "item500-dspy-reflect",
+    }
+)
+ALLOWED_GENAI_RECEIPT_SOURCE_KINDS: frozenset[str] = frozenset(
+    {
+        "provider_batch_and_stream_meter",
+        "provider_batch_meter",
+        "provider_stream_meter",
+        "provider_sync_meter",
+    }
+)
+ALLOWED_GENAI_RECEIPT_STATUSES: frozenset[str] = frozenset(
+    {
+        "valid",
+        "verified_empty",
+        "stale",
+        "digest_mismatch",
+        "identity_mismatch",
+        "unavailable",
+        "legacy",
+        "invalid_observation",
+    }
 )
 ALLOWED_GENAI_ABSENT_REASONS: frozenset[str] = frozenset(
     {
@@ -3193,8 +3255,15 @@ ALLOWED_GENAI_ABSENT_REASONS: frozenset[str] = frozenset(
         "missing_stream_timestamps",
         "insufficient_stream_chunks",
         "missing_output_tokens",
+        "missing_first_chunk_token_count",
         "insufficient_output_tokens",
         "zero_decode_interval",
+        "stale",
+        "digest_mismatch",
+        "identity_mismatch",
+        "unavailable",
+        "legacy",
+        "invalid_observation",
     }
 )
 ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS: frozenset[str] = frozenset(
@@ -3210,15 +3279,36 @@ ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS: frozenset[str] = frozenset(
         OTEL_ATTR_TIER0_GENAI_BATCH_TERMINAL_STATUS,
         OTEL_ATTR_TIER0_GENAI_METER,
         OTEL_ATTR_TIER0_GENAI_ABSENT_REASON,
+        OTEL_ATTR_TIER0_GENAI_RECEIPT_STATUS,
     }
+)
+
+CANONICAL_GENAI_MODELS_BY_PROVIDER: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        "anthropic": frozenset(
+            {
+                *DEFAULT_ANTHROPIC_PRICING_BY_MODEL.keys(),
+                *MIN_CACHEABLE_TOKENS_BY_MODEL.keys(),
+            }
+        ),
+        "openai": frozenset(DEFAULT_OPENAI_PRICING_BY_MODEL.keys()),
+    }
+)
+CANONICAL_GENAI_MODELS: frozenset[str] = frozenset().union(
+    *CANONICAL_GENAI_MODELS_BY_PROVIDER.values()
 )
 
 _LOW_CARDINALITY_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
 _FORBIDDEN_MODEL_SECRET_PREFIXES: tuple[str, ...] = ("sk-", "pk-", "ak-", "bearer", "ghp_", "gho_")
 
 
-def validate_genai_low_cardinality_model(model: str) -> str:
-    """Normalize and validate a low-cardinality model identifier for OTel attributes."""
+def validate_genai_low_cardinality_model(
+    model: str,
+    *,
+    provider: Literal["anthropic", "openai"] | None = None,
+    allow_other_fallback: bool = True,
+) -> str:
+    """Normalize and map a GenAI model ID onto the bounded canonical allowlist or 'other'."""
     if not isinstance(model, str):
         raise ValueError(f"model must be a non-empty string, got {type(model).__name__}")
     norm = model.strip().lower()
@@ -3229,7 +3319,21 @@ def validate_genai_low_cardinality_model(model: str) -> str:
         )
     if norm.startswith(_FORBIDDEN_MODEL_SECRET_PREFIXES):
         raise ValueError("model rejected: resembles secret/token material")
-    return norm
+    if provider is not None:
+        if provider not in ALLOWED_GENAI_PROVIDERS:
+            raise ValueError(f"Unsupported provider: {provider!r}")
+        for other_prov, other_models in CANONICAL_GENAI_MODELS_BY_PROVIDER.items():
+            if other_prov != provider and norm in other_models:
+                raise ValueError(
+                    f"model {norm!r} belongs to provider {other_prov!r}, not {provider!r}"
+                )
+        if norm in CANONICAL_GENAI_MODELS_BY_PROVIDER[provider]:
+            return norm
+    elif norm in CANONICAL_GENAI_MODELS:
+        return norm
+    if allow_other_fallback:
+        return GENAI_OTHER_MODEL_BUCKET
+    raise ValueError(f"model {norm!r} is not in CANONICAL_GENAI_MODELS allowlist")
 
 
 def _validate_finite_non_negative_float(value: Any, *, name: str) -> float:
@@ -3292,6 +3396,10 @@ class BatchLifecycleTelemetry:
     duration_measured: bool
     observation_status: Literal["MEASURED", "UNMEASURED"]
     absent_reason: str | None = None
+    batch_dedup_key: str | None = None
+    operation_name: str = "chat"
+    cache_ttl: str | None = None
+    workload: str = "unspecified"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -3305,6 +3413,10 @@ class BatchLifecycleTelemetry:
             "duration_measured": self.duration_measured,
             "observation_status": self.observation_status,
             "absent_reason": self.absent_reason,
+            "batch_dedup_key": self.batch_dedup_key,
+            "operation_name": self.operation_name,
+            "cache_ttl": self.cache_ttl,
+            "workload": self.workload,
         }
 
 
@@ -3316,6 +3428,10 @@ def compute_batch_lifecycle_telemetry(
     submitted_at: datetime | float | int | str | None = None,
     terminal_at: datetime | float | int | str | None = None,
     status: str | None = None,
+    batch_key: str | None = None,
+    operation_name: str = "chat",
+    cache_ttl: str | None = None,
+    workload: str = "unspecified",
 ) -> BatchLifecycleTelemetry:
     """Compute exact batch submission-to-terminal duration in seconds without silent zeros.
 
@@ -3323,19 +3439,36 @@ def compute_batch_lifecycle_telemetry(
     and OpenAI Batch objects (`status`, `created_at`, `completed_at`/`failed_at`/`expired_at`/
     `cancelled_at`), or explicit timestamps. Non-terminal or incomplete batches are marked
     `duration_measured=False` / `observation_status="UNMEASURED"` with an explicit
-    `absent_reason` rather than emitting a synthetic `0.0` duration.
+    `absent_reason` rather than emitting a synthetic `0.0` duration. A hashed internal
+    `batch_dedup_key` (never emitted as a metric label) prevents multi-member double counting.
     """
     if provider not in ALLOWED_GENAI_PROVIDERS:
         raise ValueError(f"Unsupported provider for batch lifecycle telemetry: {provider!r}")
-    norm_model = validate_genai_low_cardinality_model(model)
+    norm_model = validate_genai_low_cardinality_model(model, provider=provider)
+    if operation_name not in ALLOWED_GENAI_OPERATION_NAMES:
+        raise ValueError(f"Unsupported operation_name: {operation_name!r}")
+    if workload not in ALLOWED_GENAI_WORKLOADS:
+        raise ValueError(f"Unsupported workload: {workload!r}")
+    allowed_ttls = ALLOWED_ANTHROPIC_TTLS if provider == "anthropic" else ALLOWED_OPENAI_RETENTIONS
+    resolved_ttl = (
+        cache_ttl if cache_ttl is not None else ("1h" if provider == "anthropic" else "24h")
+    )
+    if resolved_ttl not in allowed_ttls:
+        raise ValueError(
+            f"Provider {provider!r} requires cache_ttl in {sorted(allowed_ttls)}, "
+            f"got {resolved_ttl!r}"
+        )
     if batch_status is not None and not isinstance(batch_status, Mapping):
         raise ValueError("batch_status must be a mapping or None")
 
     raw_status: Any = status
     raw_submitted: Any = submitted_at
     raw_terminal: Any = terminal_at
+    raw_batch_id: Any = batch_key
 
     if batch_status is not None:
+        if raw_batch_id is None and isinstance(batch_status.get("id"), str):
+            raw_batch_id = batch_status.get("id")
         if provider == "anthropic":
             if raw_status is None:
                 raw_status = batch_status.get("processing_status")
@@ -3379,6 +3512,13 @@ def compute_batch_lifecycle_telemetry(
     sub_epoch = _parse_utc_epoch_seconds(raw_submitted, name="submitted_at")
     term_epoch = _parse_utc_epoch_seconds(raw_terminal, name="terminal_at")
 
+    dedup_material = (
+        f"{provider}|{norm_model}|{raw_batch_id.strip()}"
+        if isinstance(raw_batch_id, str) and raw_batch_id.strip()
+        else f"{provider}|{norm_model}|{norm_status}|{sub_epoch}|{term_epoch}"
+    )
+    dedup_key = hashlib.sha256(dedup_material.encode("utf-8")).hexdigest()[:24]
+
     if norm_status in NON_TERMINAL_GENAI_BATCH_STATUSES:
         return BatchLifecycleTelemetry(
             provider=provider,
@@ -3391,6 +3531,10 @@ def compute_batch_lifecycle_telemetry(
             duration_measured=False,
             observation_status="UNMEASURED",
             absent_reason="batch_non_terminal",
+            batch_dedup_key=dedup_key,
+            operation_name=operation_name,
+            cache_ttl=resolved_ttl,
+            workload=workload,
         )
 
     resolved_if_terminal = (
@@ -3408,6 +3552,10 @@ def compute_batch_lifecycle_telemetry(
             duration_measured=False,
             observation_status="UNMEASURED",
             absent_reason="missing_submitted_at",
+            batch_dedup_key=dedup_key,
+            operation_name=operation_name,
+            cache_ttl=resolved_ttl,
+            workload=workload,
         )
 
     if term_epoch is None:
@@ -3422,6 +3570,10 @@ def compute_batch_lifecycle_telemetry(
             duration_measured=False,
             observation_status="UNMEASURED",
             absent_reason="missing_terminal_at",
+            batch_dedup_key=dedup_key,
+            operation_name=operation_name,
+            cache_ttl=resolved_ttl,
+            workload=workload,
         )
 
     duration_s = term_epoch - sub_epoch
@@ -3447,6 +3599,10 @@ def compute_batch_lifecycle_telemetry(
         duration_measured=True,
         observation_status="MEASURED",
         absent_reason=None,
+        batch_dedup_key=dedup_key,
+        operation_name=operation_name,
+        cache_ttl=resolved_ttl,
+        workload=workload,
     )
 
 
@@ -3462,11 +3618,14 @@ class StreamingTokenRateTelemetry:
     time_to_first_chunk_s: float | None
     inter_chunk_latencies_s: tuple[float, ...]
     decode_duration_s: float | None
-    time_per_output_token_s: float | None
+    client_time_per_output_token_s: float | None
     output_tokens_per_second: float | None
     rate_measured: bool
     observation_status: Literal["MEASURED", "UNMEASURED"]
     absent_reason: str | None = None
+    first_chunk_output_tokens: int | None = None
+    timing_source: Literal["client_arrival", "server_clock"] = "client_arrival"
+    server_time_per_output_token_s: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -3474,11 +3633,14 @@ class StreamingTokenRateTelemetry:
             "model": self.model,
             "is_stream": self.is_stream,
             "observed_output_tokens": self.observed_output_tokens,
+            "first_chunk_output_tokens": self.first_chunk_output_tokens,
             "chunk_count": self.chunk_count,
             "time_to_first_chunk_s": self.time_to_first_chunk_s,
             "inter_chunk_latencies_s": list(self.inter_chunk_latencies_s),
             "decode_duration_s": self.decode_duration_s,
-            "time_per_output_token_s": self.time_per_output_token_s,
+            "client_time_per_output_token_s": self.client_time_per_output_token_s,
+            "server_time_per_output_token_s": self.server_time_per_output_token_s,
+            "timing_source": self.timing_source,
             "output_tokens_per_second": self.output_tokens_per_second,
             "rate_measured": self.rate_measured,
             "observation_status": self.observation_status,
@@ -3491,28 +3653,51 @@ def compute_streaming_token_rate_telemetry(
     provider: Literal["anthropic", "openai"],
     model: str,
     observed_output_tokens: int | None,
+    first_chunk_output_tokens: int | None = None,
     is_stream: bool = True,
     chunk_timestamps_s: Sequence[float | int] | None = None,
     first_chunk_at_s: float | int | None = None,
     last_chunk_at_s: float | int | None = None,
     request_start_at_s: float | int | None = None,
+    timing_source: Literal["client_arrival", "server_clock"] = "client_arrival",
+    server_time_per_output_token_s: float | int | None = None,
 ) -> StreamingTokenRateTelemetry:
-    """Compute independently observed streaming output token rate (`{token}/s`) and TPOT (`s`).
+    """Compute independently observed client streaming token rate (`{token}/s`) cleanly.
 
-    Uses only independently observed monotonic chunk arrival timestamps and observed output tokens
-    (`(observed_output_tokens - 1) / (last_chunk_at_s - first_chunk_at_s)`), matching OTel's
-    `gen_ai.server.time_per_output_token` definition. Non-streaming calls or incomplete stream
-    observations are marked `rate_measured=False` / `observation_status="UNMEASURED"` with an
-    explicit `absent_reason` and `None` rate (never silent `0.0`).
+    Client chunk arrival timestamps remain strictly client-side (`time_to_first_chunk`,
+    `time_per_output_chunk`, `tier0.genai.stream.output_token_rate`). The
+    `server_time_per_output_token_s` field is populated ONLY when explicit
+    `timing_source="server_clock"` provenance is supplied, never derived from client arrival
+    timestamps. Post-first-chunk token rate requires a measured
+    `first_chunk_output_tokens` count (`(observed_output_tokens - first_chunk_output_tokens) /
+    (last_chunk_at_s - first_chunk_at_s)`) and is marked UNMEASURED/absent otherwise.
     """
     if provider not in ALLOWED_GENAI_PROVIDERS:
         raise ValueError(f"Unsupported provider for streaming token rate telemetry: {provider!r}")
-    norm_model = validate_genai_low_cardinality_model(model)
+    norm_model = validate_genai_low_cardinality_model(model, provider=provider)
     _validate_strict_bool(is_stream, name="is_stream")
+    if timing_source not in {"client_arrival", "server_clock"}:
+        raise ValueError(
+            f"timing_source must be 'client_arrival' or 'server_clock', got {timing_source!r}"
+        )
     if observed_output_tokens is not None:
         observed_output_tokens = _validate_non_negative_int(
             observed_output_tokens, name="observed_output_tokens"
         )
+    if first_chunk_output_tokens is not None:
+        first_chunk_output_tokens = _validate_positive_int(
+            first_chunk_output_tokens, name="first_chunk_output_tokens"
+        )
+    validated_server_tpot: float | None = None
+    if server_time_per_output_token_s is not None:
+        if timing_source != "server_clock":
+            raise ValueError("server_time_per_output_token_s requires timing_source='server_clock'")
+        sv = _validate_finite_non_negative_float(
+            server_time_per_output_token_s, name="server_time_per_output_token_s"
+        )
+        if sv <= 0.0:
+            raise ValueError("server_time_per_output_token_s must be > 0")
+        validated_server_tpot = sv
     req_start = (
         _validate_finite_non_negative_float(request_start_at_s, name="request_start_at_s")
         if request_start_at_s is not None
@@ -3525,11 +3710,14 @@ def compute_streaming_token_rate_telemetry(
             model=norm_model,
             is_stream=False,
             observed_output_tokens=observed_output_tokens,
+            first_chunk_output_tokens=first_chunk_output_tokens,
             chunk_count=0,
             time_to_first_chunk_s=None,
             inter_chunk_latencies_s=(),
             decode_duration_s=None,
-            time_per_output_token_s=None,
+            client_time_per_output_token_s=None,
+            server_time_per_output_token_s=None,
+            timing_source=timing_source,
             output_tokens_per_second=None,
             rate_measured=False,
             observation_status="UNMEASURED",
@@ -3561,11 +3749,14 @@ def compute_streaming_token_rate_telemetry(
                 model=norm_model,
                 is_stream=True,
                 observed_output_tokens=observed_output_tokens,
+                first_chunk_output_tokens=first_chunk_output_tokens,
                 chunk_count=0,
                 time_to_first_chunk_s=None,
                 inter_chunk_latencies_s=(),
                 decode_duration_s=None,
-                time_per_output_token_s=None,
+                client_time_per_output_token_s=None,
+                server_time_per_output_token_s=validated_server_tpot,
+                timing_source=timing_source,
                 output_tokens_per_second=None,
                 rate_measured=False,
                 observation_status="UNMEASURED",
@@ -3585,11 +3776,14 @@ def compute_streaming_token_rate_telemetry(
                 model=norm_model,
                 is_stream=True,
                 observed_output_tokens=observed_output_tokens,
+                first_chunk_output_tokens=first_chunk_output_tokens,
                 chunk_count=chunk_count,
                 time_to_first_chunk_s=ttfc,
                 inter_chunk_latencies_s=(),
                 decode_duration_s=None,
-                time_per_output_token_s=None,
+                client_time_per_output_token_s=None,
+                server_time_per_output_token_s=validated_server_tpot,
+                timing_source=timing_source,
                 output_tokens_per_second=None,
                 rate_measured=False,
                 observation_status="UNMEASURED",
@@ -3602,11 +3796,14 @@ def compute_streaming_token_rate_telemetry(
                 model=norm_model,
                 is_stream=True,
                 observed_output_tokens=observed_output_tokens,
+                first_chunk_output_tokens=first_chunk_output_tokens,
                 chunk_count=0,
                 time_to_first_chunk_s=None,
                 inter_chunk_latencies_s=(),
                 decode_duration_s=None,
-                time_per_output_token_s=None,
+                client_time_per_output_token_s=None,
+                server_time_per_output_token_s=validated_server_tpot,
+                timing_source=timing_source,
                 output_tokens_per_second=None,
                 rate_measured=False,
                 observation_status="UNMEASURED",
@@ -3632,27 +3829,52 @@ def compute_streaming_token_rate_telemetry(
             model=norm_model,
             is_stream=True,
             observed_output_tokens=None,
+            first_chunk_output_tokens=first_chunk_output_tokens,
             chunk_count=chunk_count,
             time_to_first_chunk_s=ttfc,
             inter_chunk_latencies_s=inter_chunks,
             decode_duration_s=decode_s,
-            time_per_output_token_s=None,
+            client_time_per_output_token_s=None,
+            server_time_per_output_token_s=validated_server_tpot,
+            timing_source=timing_source,
             output_tokens_per_second=None,
             rate_measured=False,
             observation_status="UNMEASURED",
             absent_reason="missing_output_tokens",
         )
-    if observed_output_tokens < 2:
+    if first_chunk_output_tokens is None:
         return StreamingTokenRateTelemetry(
             provider=provider,
             model=norm_model,
             is_stream=True,
             observed_output_tokens=observed_output_tokens,
+            first_chunk_output_tokens=None,
             chunk_count=chunk_count,
             time_to_first_chunk_s=ttfc,
             inter_chunk_latencies_s=inter_chunks,
             decode_duration_s=decode_s,
-            time_per_output_token_s=None,
+            client_time_per_output_token_s=None,
+            server_time_per_output_token_s=validated_server_tpot,
+            timing_source=timing_source,
+            output_tokens_per_second=None,
+            rate_measured=False,
+            observation_status="UNMEASURED",
+            absent_reason="missing_first_chunk_token_count",
+        )
+    if observed_output_tokens <= first_chunk_output_tokens:
+        return StreamingTokenRateTelemetry(
+            provider=provider,
+            model=norm_model,
+            is_stream=True,
+            observed_output_tokens=observed_output_tokens,
+            first_chunk_output_tokens=first_chunk_output_tokens,
+            chunk_count=chunk_count,
+            time_to_first_chunk_s=ttfc,
+            inter_chunk_latencies_s=inter_chunks,
+            decode_duration_s=decode_s,
+            client_time_per_output_token_s=None,
+            server_time_per_output_token_s=validated_server_tpot,
+            timing_source=timing_source,
             output_tokens_per_second=None,
             rate_measured=False,
             observation_status="UNMEASURED",
@@ -3664,30 +3886,41 @@ def compute_streaming_token_rate_telemetry(
             model=norm_model,
             is_stream=True,
             observed_output_tokens=observed_output_tokens,
+            first_chunk_output_tokens=first_chunk_output_tokens,
             chunk_count=chunk_count,
             time_to_first_chunk_s=ttfc,
             inter_chunk_latencies_s=inter_chunks,
             decode_duration_s=decode_s,
-            time_per_output_token_s=None,
+            client_time_per_output_token_s=None,
+            server_time_per_output_token_s=validated_server_tpot,
+            timing_source=timing_source,
             output_tokens_per_second=None,
             rate_measured=False,
             observation_status="UNMEASURED",
             absent_reason="zero_decode_interval",
         )
 
-    tokens_after_first = observed_output_tokens - 1
-    tpot_s = decode_s / tokens_after_first
+    tokens_after_first = observed_output_tokens - first_chunk_output_tokens
+    client_tpot_s = decode_s / tokens_after_first
     tps = tokens_after_first / decode_s
+    resolved_server_tpot = (
+        validated_server_tpot
+        if validated_server_tpot is not None
+        else (client_tpot_s if timing_source == "server_clock" else None)
+    )
     return StreamingTokenRateTelemetry(
         provider=provider,
         model=norm_model,
         is_stream=True,
         observed_output_tokens=observed_output_tokens,
+        first_chunk_output_tokens=first_chunk_output_tokens,
         chunk_count=chunk_count,
         time_to_first_chunk_s=ttfc,
         inter_chunk_latencies_s=inter_chunks,
         decode_duration_s=decode_s,
-        time_per_output_token_s=tpot_s,
+        client_time_per_output_token_s=client_tpot_s,
+        server_time_per_output_token_s=resolved_server_tpot,
+        timing_source=timing_source,
         output_tokens_per_second=tps,
         rate_measured=True,
         observation_status="MEASURED",
@@ -3807,9 +4040,33 @@ def _aggregate_measured_cohort(
     if not measured:
         return 0, unmeasured_count, None, None, None, None, None, None
     total_in = sum(int(item.total_input_tokens or 0) for item in measured)
-    uncached_in = sum(int(item.uncached_input_tokens or 0) for item in measured)
-    cache_create = sum(int(item.cache_creation_input_tokens or 0) for item in measured)
-    cache_read = sum(int(item.cache_read_input_tokens or 0) for item in measured)
+    uncached_in = (
+        sum(
+            int(item.uncached_input_tokens)
+            for item in measured
+            if item.uncached_input_tokens is not None
+        )
+        if all(item.uncached_input_tokens is not None for item in measured)
+        else None
+    )
+    cache_create = (
+        sum(
+            int(item.cache_creation_input_tokens)
+            for item in measured
+            if item.cache_creation_input_tokens is not None
+        )
+        if all(item.cache_creation_input_tokens is not None for item in measured)
+        else None
+    )
+    cache_read = (
+        sum(
+            int(item.cache_read_input_tokens)
+            for item in measured
+            if item.cache_read_input_tokens is not None
+        )
+        if all(item.cache_read_input_tokens is not None for item in measured)
+        else None
+    )
     out_tok = sum(int(item.output_tokens or 0) for item in measured)
     cost_usd = sum(
         (item.estimated_total_cost_usd or Decimal("0") for item in measured), Decimal("0")
@@ -3865,11 +4122,12 @@ def compare_batch_token_usage(
     if complete:
         assert b_in is not None and base_in is not None
         assert b_out is not None and base_out is not None
-        assert b_read is not None and base_read is not None
         assert b_cost is not None and base_cost is not None
         in_delta: int | None = b_in - base_in
         out_delta: int | None = b_out - base_out
-        cr_delta: int | None = b_read - base_read
+        cr_delta: int | None = (
+            b_read - base_read if (b_read is not None and base_read is not None) else None
+        )
         cost_delta: Decimal | None = b_cost - base_cost
         savings_pct: Decimal | None = (
             ((base_cost - b_cost) / base_cost) * Decimal("100")
@@ -3957,7 +4215,9 @@ def build_genai_otel_meter_record(
         raise ValueError("token_telemetry must be a PromptCacheTelemetry instance")
     if token_telemetry.provider not in ALLOWED_GENAI_PROVIDERS:
         raise ValueError(f"Unsupported provider: {token_telemetry.provider!r}")
-    norm_model = validate_genai_low_cardinality_model(token_telemetry.model)
+    norm_model = validate_genai_low_cardinality_model(
+        token_telemetry.model, provider=token_telemetry.provider
+    )
     if operation_name not in ALLOWED_GENAI_OPERATION_NAMES:
         raise ValueError(
             f"operation_name must be in {sorted(ALLOWED_GENAI_OPERATION_NAMES)}, "
@@ -4026,6 +4286,158 @@ def build_genai_otel_meter_record(
         batch_lifecycle=batch_lifecycle,
         streaming_rate=streaming_rate,
     )
+
+
+def compute_genai_receipt_content_sha256(
+    observations: Sequence[Mapping[str, Any]],
+    batch_lifecycles: Sequence[Mapping[str, Any]] = (),
+) -> str:
+    """Compute canonical SHA-256 over the exact observations & batch_lifecycles payload."""
+    return canonical_json_sha256(
+        {
+            "observations": list(observations),
+            "batch_lifecycles": list(batch_lifecycles),
+        }
+    )
+
+
+def _format_utc_iso(value: datetime | str | None, *, fallback: datetime) -> str:
+    if value is None:
+        dt_obj = fallback
+    elif isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("Receipt timestamp datetime must be timezone-aware")
+        dt_obj = value.astimezone(UTC)
+    elif isinstance(value, str):
+        raw = value.strip()
+        iso = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
+        parsed = datetime.fromisoformat(iso)
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError("Receipt timestamp ISO string must include timezone")
+        dt_obj = parsed.astimezone(UTC)
+    else:
+        raise ValueError(f"Unsupported receipt timestamp type: {type(value).__name__}")
+    return dt_obj.isoformat().replace("+00:00", "Z")
+
+
+def build_genai_meter_receipt(
+    observations: Sequence[GenAiOtelMeterRecord | Mapping[str, Any]],
+    *,
+    batch_lifecycles: Sequence[BatchLifecycleTelemetry | Mapping[str, Any]] = (),
+    source_id: str = "item500-prompt-cache-bank",
+    source_kind: str = "provider_batch_and_stream_meter",
+    source_generated_at_utc: datetime | str | None = None,
+    published_at_utc: datetime | str | None = None,
+    max_age_seconds: int = 3600,
+) -> dict[str, Any]:
+    """Build a versioned, content-bound GenAI meter receipt for ordinary farm aggregation."""
+    if source_id not in ALLOWED_GENAI_RECEIPT_SOURCE_IDS:
+        raise ValueError(
+            f"source_id must be in {sorted(ALLOWED_GENAI_RECEIPT_SOURCE_IDS)}, got {source_id!r}"
+        )
+    if source_kind not in ALLOWED_GENAI_RECEIPT_SOURCE_KINDS:
+        raise ValueError(
+            f"source_kind must be in {sorted(ALLOWED_GENAI_RECEIPT_SOURCE_KINDS)}, "
+            f"got {source_kind!r}"
+        )
+    max_age = _validate_positive_int(max_age_seconds, name="max_age_seconds")
+    now = datetime.now(UTC)
+    src_iso = _format_utc_iso(source_generated_at_utc, fallback=now)
+    pub_iso = _format_utc_iso(published_at_utc, fallback=now)
+    src_epoch = _parse_utc_epoch_seconds(src_iso, name="source_generated_at_utc")
+    pub_epoch = _parse_utc_epoch_seconds(pub_iso, name="published_at_utc")
+    assert src_epoch is not None and pub_epoch is not None
+    if pub_epoch < src_epoch:
+        raise ValueError("published_at_utc cannot precede source_generated_at_utc")
+
+    serialized_obs: list[dict[str, Any]] = []
+    for idx, item in enumerate(observations):
+        if isinstance(item, GenAiOtelMeterRecord):
+            serialized_obs.append(item.to_dict())
+        elif isinstance(item, Mapping):
+            serialized_obs.append(dict(item))
+        else:
+            raise ValueError(f"observations[{idx}] must be GenAiOtelMeterRecord or Mapping")
+
+    serialized_batches: list[dict[str, Any]] = []
+    seen_batch_keys: set[str] = set()
+    for idx, bl in enumerate(batch_lifecycles):
+        if isinstance(bl, BatchLifecycleTelemetry):
+            bl_dict = bl.to_dict()
+        elif isinstance(bl, Mapping):
+            bl_dict = dict(bl)
+        else:
+            raise ValueError(f"batch_lifecycles[{idx}] must be BatchLifecycleTelemetry or Mapping")
+        dedup_k = str(
+            bl_dict.get("batch_dedup_key")
+            or canonical_json_sha256(
+                {
+                    "provider": bl_dict.get("provider"),
+                    "model": bl_dict.get("model"),
+                    "terminal_status": bl_dict.get("terminal_status"),
+                    "submitted_at_epoch_s": bl_dict.get("submitted_at_epoch_s"),
+                    "terminal_at_epoch_s": bl_dict.get("terminal_at_epoch_s"),
+                }
+            )
+        )
+        if dedup_k in seen_batch_keys:
+            continue
+        seen_batch_keys.add(dedup_k)
+        serialized_batches.append(bl_dict)
+
+    digest = compute_genai_receipt_content_sha256(serialized_obs, serialized_batches)
+    return {
+        "schema_version": GENAI_METER_RECEIPT_SCHEMA,
+        "semconv_version": OTEL_GENAI_SEMCONV_VERSION,
+        "source_id": source_id,
+        "source_kind": source_kind,
+        "source_generated_at_utc": src_iso,
+        "published_at_utc": pub_iso,
+        "max_age_seconds": max_age,
+        "content_sha256": digest,
+        "observations": serialized_obs,
+        "batch_lifecycles": serialized_batches,
+    }
+
+
+def write_genai_meter_receipt(
+    manifest_dir: Path | str,
+    observations: Sequence[GenAiOtelMeterRecord | Mapping[str, Any]],
+    *,
+    batch_lifecycles: Sequence[BatchLifecycleTelemetry | Mapping[str, Any]] = (),
+    source_id: str = "item500-prompt-cache-bank",
+    source_kind: str = "provider_batch_and_stream_meter",
+    source_generated_at_utc: datetime | str | None = None,
+    published_at_utc: datetime | str | None = None,
+    max_age_seconds: int = 3600,
+    filename: str = GENAI_METER_RECEIPT_FILENAME,
+) -> tuple[Path, dict[str, Any]]:
+    """Atomically write the versioned Item 500 GenAI meter receipt into manifest_dir."""
+    receipt = build_genai_meter_receipt(
+        observations,
+        batch_lifecycles=batch_lifecycles,
+        source_id=source_id,
+        source_kind=source_kind,
+        source_generated_at_utc=source_generated_at_utc,
+        published_at_utc=published_at_utc,
+        max_age_seconds=max_age_seconds,
+    )
+    target_dir = Path(manifest_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / filename
+    payload = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".genai-receipt-", suffix=".tmp", dir=str(target_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    return target_path, receipt
 
 
 # ---------------------------------------------------------------------------
@@ -6232,6 +6644,9 @@ __all__ = [
     "ALLOWED_GENAI_OPERATION_NAMES",
     "ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS",
     "ALLOWED_GENAI_PROVIDERS",
+    "ALLOWED_GENAI_RECEIPT_SOURCE_IDS",
+    "ALLOWED_GENAI_RECEIPT_SOURCE_KINDS",
+    "ALLOWED_GENAI_RECEIPT_STATUSES",
     "ALLOWED_GENAI_TOKEN_TYPES",
     "ALLOWED_GENAI_WORKLOADS",
     "ALLOWED_OPENAI_RETENTIONS",
@@ -6239,6 +6654,8 @@ __all__ = [
     "AnthropicBatchItem",
     "BatchLifecycleTelemetry",
     "BatchTokenComparison",
+    "CANONICAL_GENAI_MODELS",
+    "CANONICAL_GENAI_MODELS_BY_PROVIDER",
     "CachedPrefixBundle",
     "CrossFamilyEvalItem",
     "CrossFamilyEvalWorkloadBundle",
@@ -6260,6 +6677,9 @@ __all__ = [
     "FIT_END_CUTOFF_NY",
     "FIT_END_DATE",
     "FORBIDDEN_LIVE_PORTS",
+    "GENAI_METER_RECEIPT_FILENAME",
+    "GENAI_METER_RECEIPT_SCHEMA",
+    "GENAI_OTHER_MODEL_BUCKET",
     "GenAiOtelMeterRecord",
     "HttpResponse",
     "HttpTransport",
@@ -6288,6 +6708,7 @@ __all__ = [
     "OTEL_ATTR_TIER0_GENAI_CACHE_TTL",
     "OTEL_ATTR_TIER0_GENAI_EXECUTION_MODE",
     "OTEL_ATTR_TIER0_GENAI_METER",
+    "OTEL_ATTR_TIER0_GENAI_RECEIPT_STATUS",
     "OTEL_ATTR_TIER0_GENAI_WORKLOAD",
     "OTEL_GENAI_METRIC_SPECS",
     "OTEL_GENAI_SEMCONV_VERSION",
@@ -6298,6 +6719,7 @@ __all__ = [
     "OTEL_METRIC_GEN_AI_SERVER_TIME_PER_OUTPUT_TOKEN",
     "OTEL_METRIC_TIER0_GENAI_CACHE_TOKEN_USAGE",
     "OTEL_METRIC_TIER0_GENAI_OBSERVATION_ABSENT",
+    "OTEL_METRIC_TIER0_GENAI_RECEIPT_STATUS",
     "OTEL_METRIC_TIER0_GENAI_STREAM_OUTPUT_TOKEN_RATE",
     "OpenAICachedRequest",
     "OpenAIModelCapability",
@@ -6322,6 +6744,7 @@ __all__ = [
     "build_anthropic_message_batch_jsonl",
     "build_cached_prefix_blocks",
     "build_cross_family_eval_dspy_workload",
+    "build_genai_meter_receipt",
     "build_genai_otel_meter_record",
     "build_multi_breakpoint_corpus_audit_workload",
     "build_openai_batch_jsonl",
@@ -6331,6 +6754,7 @@ __all__ = [
     "canonical_json_sha256",
     "compare_batch_token_usage",
     "compute_batch_lifecycle_telemetry",
+    "compute_genai_receipt_content_sha256",
     "compute_prompt_cache_telemetry",
     "compute_streaming_token_rate_telemetry",
     "derive_issuer_alias",
@@ -6354,4 +6778,5 @@ __all__ = [
     "validate_genai_low_cardinality_model",
     "validate_provider_endpoint_url",
     "verify_immutable_response_format",
+    "write_genai_meter_receipt",
 ]
