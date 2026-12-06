@@ -1420,10 +1420,10 @@ def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
     """ADR pin-table pyproject.toml specs & locked versions must match pyproject/uv.lock."""
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
-    lock_vers = {
-        pkg["name"].lower().replace("_", "-"): str(pkg["version"])
-        for pkg in lock.get("package", [])
-    }
+    # A package locked in two conflict forks (`[tool.uv] conflicts`) has one entry per version.
+    lock_vers: dict[str, set[str]] = {}
+    for pkg in lock.get("package", []):
+        lock_vers.setdefault(pkg["name"].lower().replace("_", "-"), set()).add(str(pkg["version"]))
 
     declared_specs: set[str] = set(pyproject["project"]["dependencies"])
     for extra_specs in pyproject["project"].get("optional-dependencies", {}).values():
@@ -1454,10 +1454,10 @@ def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
             norm = pkg_raw.lower().replace("_", "-")
             if norm in lock_vers and re.fullmatch(r"[0-9][0-9A-Za-z.\-]+", ver_raw):
                 checked_versions += 1
-                if ver_raw != lock_vers[norm]:
+                if ver_raw not in lock_vers[norm]:
                     mismatches.append(
                         f"{adr_path.name}:{lineno} {pkg_raw} "
-                        f"adr={ver_raw} != uv.lock={lock_vers[norm]}"
+                        f"adr={ver_raw} not in uv.lock={sorted(lock_vers[norm])}"
                     )
 
     assert checked_specs >= 15, f"Expected >= 15 ADR pyproject specs, checked {checked_specs}"

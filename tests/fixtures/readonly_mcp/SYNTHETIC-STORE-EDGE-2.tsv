@@ -1,0 +1,27 @@
+# A third made-up store, added by Clarifications 02. Every value is invented. "(null)", "(empty)" and "(sp)" as in SYNTHETIC-STORE-EDGE.tsv; "(lf)" stands for one line feed character (U+000A); "(u0669)" stands for the one character U+0669, a digit that is not ASCII. The file itself is ASCII.
+# Build it as C25 says, in the pack folder of a synthetic data root (<root>/manifests/tv_sota_pack/), with no Parquet file and no second store. Columns not listed here hold any made-up value of their type.
+# The expected result is expected/accept-05-edge-2-spellings-of-a-stored-time-and-padded-labels.json.
+# Strings that must appear nowhere in the result (with observed_at_utc, release_identity and release_identity_reason removed): FQZA to FQZK, the thirteen alert ids, "tv_bridge(sp)", "ACTIVE_STAGED(sp)", "Minimal", "(sp)minimal", "tv_alert_v1(sp)", "TIER0.STAGED-PRESET-CONTRACT.V1", "tier0.staged-preset-contract.v1(sp)", and every stored time in its stored spelling.
+# tv_staged_presets: alert_id	symbol	qty	semi_auto_confirmed	source	status	staged_at_utc	what the row shows
+00000000000000e0	FQZA	1	false	tv_bridge	ACTIVE_STAGED	2026-12-01T15:00:40+00:00	usable; the minimum
+00000000000000e1	FQZB	1	false	tv_bridge(sp)	ACTIVE_STAGED	(sp)2026-12-01T15:00:45Z	trailing space makes the source other; a leading space makes the time unusable
+00000000000000e2	FQZC	1	false	tv_bridge	ACTIVE_STAGED(sp)	2026-12-01T15:00:46Z(sp)	trailing space makes the status other; a trailing space makes the time unusable
+00000000000000e3	FQZD	1	false	tv_bridge	ACTIVE_STAGED	2026-12-01T15:00:44Z(lf)	a final line break makes the time unusable
+00000000000000e4	FQZE	1	false	tv_bridge	ACTIVE_STAGED	2026-12-01t15:00:47z	lower-case t and z are unusable
+00000000000000e5	FQZF	1	false	tv_bridge	ACTIVE_STAGED	2026-02-30T15:00:00+00:00	no such date: unusable
+00000000000000e6	FQZG	1	false	tv_bridge	ACTIVE_STAGED	2026-12-01T15:00:60+00:00	second 60 is unusable
+00000000000000e7	FQZH	1	false	tv_bridge	ACTIVE_STAGED	2026-12-01T15:60:00+00:00	minute 60 is unusable
+00000000000000e8	FQZJ	1	false	tv_bridge	ACTIVE_STAGED	2026-12-01T15:00:48+24:00	offset hour 24 is unusable
+00000000000000e9	FQZK	1	false	tv_bridge	ACTIVE_STAGED	0001-01-01T00:30:00+01:00	in UTC this is year 0000: unusable
+00000000000000f1	FQZA	1	false	tv_bridge	ACTIVE_STAGED	2026-12-01T15:00:4(u0669)Z	a non-ASCII digit is unusable
+00000000000000f2	FQZB	1	false	tv_bridge	ACTIVE_STAGED	2026-12-01T15:00:49.5-00:00	offset -00:00 is usable; the maximum
+00000000000000f3	FQZC	1	false	tv_bridge	ACTIVE_STAGED	0000-12-31T23:59:59-00:01	a written year 0000 is unusable, although the instant is in year 0001 in UTC (C36)
+# tv_staged_preset_contracts: alert_id	input_form	contract_schema_version	updated_at_utc	what the row shows
+00000000000000e0	Minimal	tier0.staged-preset-contract.v1	2026-12-01T15:01:30+00:00	form in another case is other; the contract maximum
+00000000000000e1	(sp)minimal	(empty)	2026-12-01T15:01:58+0000	padded form is other; empty version is other; no colon in the offset: unusable
+00000000000000e2	tv_alert_v1	TIER0.STAGED-PRESET-CONTRACT.V1	2026-12-01(sp)15:01:59+00:00	version in another case is other; a space instead of T: unusable
+00000000000000e3	minimal	tier0.staged-preset-contract.v1(sp)	2026-12-01T15:01:57.1234567+00:00	padded version is other; seven fraction digits: unusable
+00000000000000e4	tv_alert_v1(sp)	tier0.staged-preset-contract.v1	2026-12-01T24:00:00+00:00	padded form is other; hour 24: unusable
+00000000000000e5	minimal	tier0.staged-preset-contract.v1	(sp)2026-12-01T15:01:40Z	a leading space makes the contract time unusable; a parser that trims would make it the maximum
+00000000000000e6	minimal	tier0.staged-preset-contract.v1	2026-12-01t15:01:41z	lower-case t and z make the contract time unusable; a parser that folds case would make it the maximum
+00000000000000e7	minimal	tier0.staged-preset-contract.v1	2026-12-01T15:01:42Z(lf)	a final line break makes the contract time unusable; a parser that lets it through would make it the maximum
