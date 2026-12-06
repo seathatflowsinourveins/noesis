@@ -567,3 +567,38 @@ def test_workstation_resource_telemetry_and_otel_host_gauges() -> None:
         got_val, got_attrs = recorded[name]
         assert got_val == pytest.approx(val)
         assert got_attrs == {"scope": "workstation"}
+
+
+def test_workstation_telemetry_dashboard_uses_per_target_cpu_count() -> None:
+    """Workstation Grafana dashboard must never hardcode 'of 48' and must query per-target CPUs."""
+    dash_path = (
+        Path(__file__).resolve().parent.parent
+        / "docker"
+        / "grafana"
+        / "dashboards"
+        / "tier0-workstation-telemetry.json"
+    )
+    raw_text = dash_path.read_text(encoding="utf-8")
+    assert "of 48" not in raw_text.lower(), "Hardcoded 'of 48' must be removed"
+
+    dash = json.loads(raw_text)
+    assert dash["uid"] == "tier0-workstation-telemetry"
+    assert dash["schemaVersion"] >= 39
+    assert len(dash["panels"]) == 7
+
+    panels_by_id = {p["id"]: p for p in dash["panels"]}
+    panel2 = panels_by_id[2]
+    assert "48" not in panel2["title"]
+    assert panel2["fieldConfig"]["defaults"].get("noValue") == "No data"
+    targets2 = {t["refId"]: t for t in panel2["targets"]}
+    assert "by (job, instance)" in targets2["A"]["expr"]
+    assert "system_cpu_time_seconds_total" in targets2["A"]["expr"]
+    assert "B" in targets2
+    cpu_count_expr = targets2["B"]["expr"]
+    assert "max by (job, instance) (system_cpu_logical_count)" in cpu_count_expr
+    assert "count by (job, instance)" in cpu_count_expr
+    assert "system_cpu_time_seconds_total" in cpu_count_expr
+
+    panel7_targets = {t["refId"]: t for t in panels_by_id[7]["targets"]}
+    assert "max by (job, instance) (system_cpu_logical_count)" in panel7_targets["D"]["expr"]
+    assert "count by (job, instance)" in panel7_targets["D"]["expr"]

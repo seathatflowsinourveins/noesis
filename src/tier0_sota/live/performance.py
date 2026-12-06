@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -1569,6 +1571,11 @@ class PaperPerformanceAggregator:
         finos_output_path: Path | None = None,
         prom_output_path: Path | None = None,
         otlp_endpoint: str | None = None,
+        meter_provider: MeterProvider | None = None,
+        now_utc: datetime | None = None,
+        genai_max_age_seconds: float | None = None,
+        genai_expected_source_ids: frozenset[str] | None = None,
+        genai_expected_content_sha256: str | None = None,
     ) -> dict[str, Any]:
         lanes: dict[str, dict[str, Any]] = {}
         all_is: list[Decimal] = []
@@ -1843,6 +1850,25 @@ class PaperPerformanceAggregator:
             rpm_activity_breakdown_60s=rpm_activity,
             multi_interval_sota_decisions=multi_interval_summary,
         )
+        resolved_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
+        eff_max_age = (
+            DEFAULT_GENAI_RECEIPT_MAX_AGE_SECONDS
+            if genai_max_age_seconds is None
+            else genai_max_age_seconds
+        )
+        eff_source_ids = (
+            _GENAI_ALLOWED_RECEIPT_SOURCE_IDS
+            if genai_expected_source_ids is None
+            else genai_expected_source_ids
+        )
+        genai_receipt = _load_genai_meter_receipt(self.manifest_dir)
+        genai_validation = validate_genai_meter_receipt(
+            genai_receipt,
+            now_utc=resolved_now,
+            consumer_max_age_seconds=eff_max_age,
+            expected_source_ids=eff_source_ids,
+            expected_content_sha256=genai_expected_content_sha256,
+        )
         manifest: dict[str, Any] = {
             "schema_version": "tier0.paper-farm-live-performance.v1",
             "generated_at_utc": now_iso,
@@ -1866,6 +1892,14 @@ class PaperPerformanceAggregator:
             "tv_half_auto": tv_half_auto,
             "live_tier1_telemetry": live_tier1,
             "persymbol_telemetry": persymbol_telemetry,
+            "genai_telemetry": genai_receipt
+            if genai_receipt is not None
+            else {
+                "schema_version": GENAI_METER_RECEIPT_SCHEMA,
+                "receipt_status": "unavailable",
+                "source_present": False,
+            },
+            "genai_telemetry_status": genai_validation["status"],
             "per_lane": lanes,
             "finos_openbb": finos_doc,
         }
@@ -1881,7 +1915,7 @@ class PaperPerformanceAggregator:
             _, live_perf_doc = write_live_lane_performance_manifest(
                 self.manifest_dir,
                 paper_perf=manifest,
-                now_utc=datetime.now(UTC),
+                now_utc=resolved_now,
             )
             manifest["live_lane_performance"] = live_perf_doc
             manifest["unified_performance_scoreboard"] = live_perf_doc.get(
@@ -1913,16 +1947,23 @@ class PaperPerformanceAggregator:
             _atomic_write_json(wf_path, wf_doc)
         else:
             live_perf_doc = build_live_lane_performance_manifest(
-                self.manifest_dir, paper_perf=manifest, now_utc=datetime.now(UTC)
+                self.manifest_dir, paper_perf=manifest, now_utc=resolved_now
             )
             manifest["live_lane_performance"] = live_perf_doc
             manifest["unified_performance_scoreboard"] = live_perf_doc.get(
                 "unified_performance_scoreboard", {}
             )
             _atomic_write_json(perf_target, manifest)
-        if prom_output_path is not None or otlp_endpoint is not None:
+        if prom_output_path is not None or otlp_endpoint is not None or meter_provider is not None:
             record_paper_farm_telemetry(
-                manifest, prom_output_path=prom_output_path, otlp_endpoint=otlp_endpoint
+                manifest,
+                prom_output_path=prom_output_path,
+                otlp_endpoint=otlp_endpoint,
+                meter_provider=meter_provider,
+                now_utc=resolved_now,
+                genai_max_age_seconds=eff_max_age,
+                genai_expected_source_ids=eff_source_ids,
+                genai_expected_content_sha256=genai_expected_content_sha256,
             )
         return manifest
 
@@ -2669,6 +2710,10 @@ def record_otel_metrics(
     otlp_endpoint: str | None = None,
     meter_provider: MeterProvider | None = None,
     host_telemetry: Mapping[str, float] | None = None,
+    now_utc: datetime | None = None,
+    genai_max_age_seconds: float | None = None,
+    genai_expected_source_ids: frozenset[str] | None = None,
+    genai_expected_content_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Record Paper Farm & TCA metrics using official opentelemetry-sdk (offline-safe)."""
     in_memory_reader = InMemoryMetricReader()
@@ -2941,6 +2986,27 @@ def record_otel_metrics(
 
         _emit_persymbol_otel_gauges(manifest, meter)
         _emit_catalyst_otel_gauges(manifest, meter)
+        raw_genai = (
+            manifest.get("genai_telemetry")
+            if "genai_telemetry" in manifest
+            else _MISSING_GENAI_MANIFEST_SECTION
+        )
+        _emit_genai_otel_receipt(
+            raw_genai,
+            meter,
+            now_utc=now_utc,
+            consumer_max_age_seconds=(
+                DEFAULT_GENAI_RECEIPT_MAX_AGE_SECONDS
+                if genai_max_age_seconds is None
+                else genai_max_age_seconds
+            ),
+            expected_source_ids=(
+                _GENAI_ALLOWED_RECEIPT_SOURCE_IDS
+                if genai_expected_source_ids is None
+                else genai_expected_source_ids
+            ),
+            expected_content_sha256=genai_expected_content_sha256,
+        )
 
         host_stats = (
             dict(host_telemetry)
@@ -2985,6 +3051,1082 @@ def record_otel_metrics(
         "otel_metric_names": sorted(set(recorded_names)),
         "otel_data_points": point_count,
         "otel_otlp_exported": otlp_exported,
+    }
+
+
+OTEL_GENAI_SEMCONV_VERSION: str = "0.66b2"
+GENAI_METER_RECEIPT_FILENAME: str = "genai_otel_meter_receipt.v1.json"
+GENAI_METER_RECEIPT_SCHEMA: str = "tier0.genai-otel-meter-receipt.v1"
+GENAI_OTHER_MODEL_BUCKET: str = "other"
+DEFAULT_GENAI_RECEIPT_MAX_AGE_SECONDS: float = 3600.0
+_MISSING_GENAI_MANIFEST_SECTION: Mapping[str, Any] = {"_missing_genai_section": True}
+
+_GENAI_ALLOWED_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai"})
+_GENAI_ALLOWED_OPERATIONS: frozenset[str] = frozenset(
+    {"chat", "generate_content", "text_completion", "embeddings"}
+)
+_GENAI_ALLOWED_EXECUTION_MODES: frozenset[str] = frozenset({"sync", "batch", "stream"})
+_GENAI_ALLOWED_CACHE_TTLS_BY_PROVIDER: dict[str, frozenset[str]] = {
+    "anthropic": frozenset({"1h", "5m"}),
+    "openai": frozenset({"24h", "in_memory"}),
+}
+_GENAI_ALLOWED_WORKLOADS: frozenset[str] = frozenset(
+    {"sec_catalyst", "cross_family_eval", "corpus_audit", "dspy_reflect", "unspecified"}
+)
+_GENAI_ALLOWED_BATCH_TERMINAL_STATUSES: frozenset[str] = frozenset(
+    {"ended", "completed", "failed", "expired", "cancelled"}
+)
+_GENAI_ALLOWED_RECEIPT_SOURCE_IDS: frozenset[str] = frozenset(
+    {
+        "item500-prompt-cache-bank",
+        "item500-catalyst-eval",
+        "item500-dspy-reflect",
+    }
+)
+_GENAI_ALLOWED_RECEIPT_SOURCE_KINDS: frozenset[str] = frozenset(
+    {
+        "provider_batch_and_stream_meter",
+        "provider_batch_meter",
+        "provider_stream_meter",
+        "provider_sync_meter",
+    }
+)
+_GENAI_ALLOWED_ABSENT_REASONS: frozenset[str] = frozenset(
+    {
+        "missing_provider_usage",
+        "batch_non_terminal",
+        "missing_submitted_at",
+        "missing_terminal_at",
+        "non_streaming",
+        "missing_stream_timestamps",
+        "insufficient_stream_chunks",
+        "missing_output_tokens",
+        "missing_first_chunk_token_count",
+        "insufficient_output_tokens",
+        "zero_decode_interval",
+        "stale",
+        "digest_mismatch",
+        "identity_mismatch",
+        "unavailable",
+        "legacy",
+        "invalid_observation",
+    }
+)
+_GENAI_ALLOWED_ATTR_KEYS: frozenset[str] = frozenset(
+    {
+        "gen_ai.provider.name",
+        "gen_ai.operation.name",
+        "gen_ai.request.model",
+        "gen_ai.token.type",
+        "tier0.genai.execution_mode",
+        "tier0.genai.cache_ttl",
+        "tier0.genai.workload",
+        "tier0.genai.cache_token.type",
+        "tier0.genai.batch.terminal_status",
+        "tier0.genai.meter",
+        "tier0.genai.absent_reason",
+        "tier0.genai.receipt_status",
+    }
+)
+_GENAI_CANONICAL_MODELS_BY_PROVIDER: dict[str, frozenset[str]] = {
+    "anthropic": frozenset(
+        {
+            "claude-opus-4-5",
+            "claude-opus-4-5-20251101",
+            "claude-opus-4-6",
+            "claude-opus-4-6-20260205",
+            "claude-opus-4-7",
+            "claude-opus-4-7-20260416",
+            "claude-opus-4-8",
+            "claude-opus-5-5",
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-5-20250929",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5",
+            "claude-haiku-4-5-20251001",
+            "claude-3-5-haiku-20241022",
+            "claude-3-5-haiku-latest",
+        }
+    ),
+    "openai": frozenset(
+        {
+            "gpt-5",
+            "gpt-5-2025-08-07",
+            "gpt-5-mini",
+            "gpt-5-mini-2025-08-07",
+            "gpt-5-nano",
+            "gpt-5-nano-2025-08-07",
+            "gpt-5.1",
+            "gpt-5.1-2025-11-13",
+            "gpt-5.2",
+            "gpt-5.2-2025-12-11",
+            "gpt-5.4",
+            "gpt-5.4-2026-03-05",
+            "gpt-5.4-mini",
+            "gpt-5.4-mini-2026-03-17",
+            "gpt-5.4-nano",
+            "gpt-5.4-nano-2026-03-17",
+            "gpt-5.5",
+            "gpt-5.5-2026-04-23",
+            "gpt-4.1",
+            "gpt-4.1-2025-04-14",
+            "gpt-4.1-mini",
+            "gpt-4.1-mini-2025-04-14",
+            "gpt-4.1-nano",
+            "gpt-4.1-nano-2025-04-14",
+            "gpt-4o",
+            "gpt-4o-2024-08-06",
+            "gpt-4o-2024-11-20",
+            "gpt-4o-mini",
+            "gpt-4o-mini-2024-07-18",
+            "o3",
+            "o3-2025-04-16",
+            "o3-mini",
+            "o3-mini-2025-01-31",
+            "o4-mini",
+            "o4-mini-2025-04-16",
+        }
+    ),
+}
+_GENAI_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
+_GENAI_FORBIDDEN_MODEL_PREFIXES: tuple[str, ...] = ("sk-", "pk-", "ak-", "bearer", "ghp_", "gho_")
+_GENAI_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_GENAI_MAX_FUTURE_CLOCK_SKEW_S: float = 60.0
+
+
+def _canonicalize_genai_model_label(raw_model: Any, *, provider: str) -> tuple[str, str]:
+    """Validate raw model string and return (normalized_raw, bounded_canonical_or_other)."""
+    if not isinstance(raw_model, str):
+        raise ValueError(f"GenAI model must be a non-empty string, got {type(raw_model).__name__}")
+    norm = raw_model.strip().lower()
+    if (
+        not norm
+        or not _GENAI_MODEL_RE.match(norm)
+        or norm.startswith(_GENAI_FORBIDDEN_MODEL_PREFIXES)
+    ):
+        raise ValueError(f"Rejected GenAI model attribute: {raw_model!r}")
+    for other_prov, other_models in _GENAI_CANONICAL_MODELS_BY_PROVIDER.items():
+        if other_prov != provider and norm in other_models:
+            raise ValueError(
+                f"GenAI model {norm!r} belongs to provider {other_prov!r}, not {provider!r}"
+            )
+    if norm in _GENAI_CANONICAL_MODELS_BY_PROVIDER.get(provider, frozenset()):
+        return norm, norm
+    return norm, GENAI_OTHER_MODEL_BUCKET
+
+
+def _coerce_genai_record_dict(record: Any) -> Mapping[str, Any]:
+    if isinstance(record, Mapping):
+        return record
+    to_dict = getattr(record, "to_dict", None)
+    if callable(to_dict):
+        converted = to_dict()
+        if isinstance(converted, Mapping):
+            return converted
+    raise ValueError(
+        f"GenAI telemetry observation must be a Mapping or expose .to_dict(), "
+        f"got {type(record).__name__}"
+    )
+
+
+def _validate_genai_base_attributes(rec: Mapping[str, Any]) -> dict[str, str]:
+    """Validate strict outer-vs-nested provider/model/mode agreement and bounded labels."""
+    raw_attrs = rec.get("attributes")
+    if raw_attrs is not None:
+        if not isinstance(raw_attrs, Mapping):
+            raise ValueError("GenAI telemetry 'attributes' must be a mapping when provided")
+        forbidden_keys = sorted(set(raw_attrs.keys()) - _GENAI_ALLOWED_ATTR_KEYS)
+        if forbidden_keys:
+            raise ValueError(
+                f"Disallowed high-cardinality or private GenAI OTel attributes: {forbidden_keys}"
+            )
+    else:
+        raw_attrs = {}
+
+    tok = rec.get("token_telemetry")
+    if tok is not None and not isinstance(tok, Mapping):
+        raise ValueError("token_telemetry must be a mapping or None")
+    tok_map: Mapping[str, Any] = tok if isinstance(tok, Mapping) else {}
+
+    bl = rec.get("batch_lifecycle")
+    if bl is not None and not isinstance(bl, Mapping):
+        raise ValueError("batch_lifecycle must be a mapping or None")
+    bl_map: Mapping[str, Any] = bl if isinstance(bl, Mapping) else {}
+
+    sr = rec.get("streaming_rate")
+    if sr is not None and not isinstance(sr, Mapping):
+        raise ValueError("streaming_rate must be a mapping or None")
+    sr_map: Mapping[str, Any] = sr if isinstance(sr, Mapping) else {}
+
+    # Strict provider agreement across nested measurements and outer labels (no outer override)
+    provider_sources: list[tuple[str, str]] = []
+    for label, val in (
+        ("token_telemetry.provider", tok_map.get("provider")),
+        ("batch_lifecycle.provider", bl_map.get("provider")),
+        ("streaming_rate.provider", sr_map.get("provider")),
+        ("provider", rec.get("provider")),
+        ("attributes.gen_ai.provider.name", raw_attrs.get("gen_ai.provider.name")),
+    ):
+        if val is not None:
+            norm_p = str(val).strip().lower()
+            if norm_p not in _GENAI_ALLOWED_PROVIDERS:
+                raise ValueError(f"Unsupported GenAI provider in {label}: {val!r}")
+            provider_sources.append((label, norm_p))
+    if not provider_sources:
+        raise ValueError("Missing GenAI provider attribute")
+    provider = provider_sources[0][1]
+    for label, p_val in provider_sources[1:]:
+        if p_val != provider:
+            raise ValueError(
+                f"GenAI provider mismatch between {provider_sources[0][0]}={provider!r} "
+                f"and {label}={p_val!r}"
+            )
+
+    # Strict model agreement across nested measurements and outer labels (bounded allowlist/other)
+    nested_models: list[tuple[str, str, str]] = []
+    for label, val in (
+        ("token_telemetry.model", tok_map.get("model")),
+        ("batch_lifecycle.model", bl_map.get("model")),
+        ("streaming_rate.model", sr_map.get("model")),
+    ):
+        if val is not None:
+            raw_m, canon_m = _canonicalize_genai_model_label(val, provider=provider)
+            nested_models.append((label, raw_m, canon_m))
+
+    outer_models: list[tuple[str, str, str]] = []
+    for label, val in (
+        ("model", rec.get("model")),
+        ("attributes.gen_ai.request.model", raw_attrs.get("gen_ai.request.model")),
+    ):
+        if val is not None:
+            raw_m, canon_m = _canonicalize_genai_model_label(val, provider=provider)
+            outer_models.append((label, raw_m, canon_m))
+
+    all_models = [*nested_models, *outer_models]
+    if not all_models:
+        raise ValueError("Missing GenAI model attribute")
+    anchor_label, anchor_raw, anchor_canon = all_models[0]
+    for label, raw_m, canon_m in all_models[1:]:
+        if canon_m != anchor_canon:
+            raise ValueError(
+                f"GenAI model mismatch between {anchor_label}={anchor_canon!r} "
+                f"and {label}={canon_m!r}"
+            )
+        if (
+            raw_m != GENAI_OTHER_MODEL_BUCKET
+            and anchor_raw != GENAI_OTHER_MODEL_BUCKET
+            and raw_m != anchor_raw
+        ):
+            raise ValueError(
+                f"GenAI raw model mismatch between {anchor_label}={anchor_raw!r} "
+                f"and {label}={raw_m!r}"
+            )
+
+    # Operation name agreement
+    op_sources = [
+        str(val).strip().lower()
+        for val in (rec.get("operation_name"), raw_attrs.get("gen_ai.operation.name"))
+        if val is not None
+    ]
+    operation_name = op_sources[0] if op_sources else "chat"
+    if any(op != operation_name for op in op_sources):
+        raise ValueError(f"GenAI operation_name mismatch: {op_sources!r}")
+    if operation_name not in _GENAI_ALLOWED_OPERATIONS:
+        raise ValueError(f"Unsupported GenAI operation attribute: {operation_name!r}")
+
+    # Execution mode agreement with nested is_batch / is_stream
+    mode_sources: list[str] = []
+    for val in (rec.get("execution_mode"), raw_attrs.get("tier0.genai.execution_mode")):
+        if val is not None:
+            norm_mode = str(val).strip().lower()
+            if norm_mode not in _GENAI_ALLOWED_EXECUTION_MODES:
+                raise ValueError(f"Unsupported GenAI execution_mode attribute: {val!r}")
+            mode_sources.append(norm_mode)
+    if len(set(mode_sources)) > 1:
+        raise ValueError(f"GenAI execution_mode mismatch: {mode_sources!r}")
+
+    is_batch_nested = tok_map.get("is_batch")
+    if is_batch_nested is not None and not isinstance(is_batch_nested, bool):
+        raise ValueError("token_telemetry.is_batch must be a bool")
+    if mode_sources:
+        execution_mode = mode_sources[0]
+    elif is_batch_nested is True:
+        execution_mode = "batch"
+    elif sr_map.get("is_stream") is True:
+        execution_mode = "stream"
+    else:
+        execution_mode = "sync"
+
+    if is_batch_nested is True and execution_mode != "batch":
+        raise ValueError("GenAI execution_mode mismatch: nested is_batch=True requires 'batch'")
+    if is_batch_nested is False and execution_mode == "batch":
+        raise ValueError("GenAI execution_mode mismatch: 'batch' requires nested is_batch=True")
+    if sr_map.get("is_stream") is True and execution_mode != "stream":
+        raise ValueError("GenAI execution_mode mismatch: nested is_stream=True requires 'stream'")
+
+    # Provider-specific cache_ttl agreement
+    allowed_ttls = _GENAI_ALLOWED_CACHE_TTLS_BY_PROVIDER[provider]
+    ttl_sources = [
+        str(val).strip()
+        for val in (tok_map.get("cache_ttl"), raw_attrs.get("tier0.genai.cache_ttl"))
+        if val is not None
+    ]
+    if len(set(ttl_sources)) > 1:
+        raise ValueError(f"GenAI cache_ttl mismatch: {ttl_sources!r}")
+    cache_ttl = ttl_sources[0] if ttl_sources else ("1h" if provider == "anthropic" else "24h")
+    if cache_ttl not in allowed_ttls:
+        raise ValueError(
+            f"Unsupported cache_ttl {cache_ttl!r} for provider {provider!r} "
+            f"(expected {sorted(allowed_ttls)})"
+        )
+
+    # Workload agreement
+    wl_sources = [
+        str(val).strip().lower()
+        for val in (rec.get("workload"), raw_attrs.get("tier0.genai.workload"))
+        if val is not None
+    ]
+    if len(set(wl_sources)) > 1:
+        raise ValueError(f"GenAI workload mismatch: {wl_sources!r}")
+    workload = wl_sources[0] if wl_sources else "unspecified"
+    if workload not in _GENAI_ALLOWED_WORKLOADS:
+        raise ValueError(f"Unsupported GenAI workload attribute: {workload!r}")
+
+    return {
+        "gen_ai.provider.name": provider,
+        "gen_ai.operation.name": operation_name,
+        "gen_ai.request.model": anchor_canon,
+        "tier0.genai.execution_mode": execution_mode,
+        "tier0.genai.cache_ttl": cache_ttl,
+        "tier0.genai.workload": workload,
+    }
+
+
+def _validate_genai_batch_lifecycle_entry(entry: Any) -> tuple[dict[str, str], Mapping[str, Any]]:
+    bl_map = _coerce_genai_record_dict(entry)
+    provider = str(bl_map.get("provider") or "").strip().lower()
+    if provider not in _GENAI_ALLOWED_PROVIDERS:
+        raise ValueError(f"Unsupported batch lifecycle provider: {provider!r}")
+    _, canon_model = _canonicalize_genai_model_label(bl_map.get("model"), provider=provider)
+    operation_name = str(bl_map.get("operation_name") or "chat").strip().lower()
+    if operation_name not in _GENAI_ALLOWED_OPERATIONS:
+        raise ValueError(f"Unsupported batch lifecycle operation_name: {operation_name!r}")
+    allowed_ttls = _GENAI_ALLOWED_CACHE_TTLS_BY_PROVIDER[provider]
+    cache_ttl = str(bl_map.get("cache_ttl") or ("1h" if provider == "anthropic" else "24h")).strip()
+    if cache_ttl not in allowed_ttls:
+        raise ValueError(f"Unsupported batch lifecycle cache_ttl {cache_ttl!r} for {provider!r}")
+    workload = str(bl_map.get("workload") or "unspecified").strip().lower()
+    if workload not in _GENAI_ALLOWED_WORKLOADS:
+        raise ValueError(f"Unsupported batch lifecycle workload: {workload!r}")
+    base_attrs = {
+        "gen_ai.provider.name": provider,
+        "gen_ai.operation.name": operation_name,
+        "gen_ai.request.model": canon_model,
+        "tier0.genai.execution_mode": "batch",
+        "tier0.genai.cache_ttl": cache_ttl,
+        "tier0.genai.workload": workload,
+    }
+    return base_attrs, bl_map
+
+
+def _parse_receipt_iso_utc(raw: Any) -> float | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    iso = f"{s[:-1]}+00:00" if s.endswith(("Z", "z")) else s
+    try:
+        dt_obj = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if dt_obj.tzinfo is None or dt_obj.utcoffset() is None:
+        return None
+    ts = dt_obj.timestamp()
+    return ts if math.isfinite(ts) and ts >= 0.0 else None
+
+
+def _compute_genai_receipt_digest(
+    observations: Sequence[Any],
+    batch_lifecycles: Sequence[Any],
+    *,
+    schema_version: str,
+    source_id: str,
+    source_kind: str,
+    provider_event_at_utc: str | None,
+    source_generated_at_utc: str,
+    published_at_utc: str,
+) -> str:
+    canonical = json.dumps(
+        {
+            "schema_version": schema_version,
+            "source_id": source_id,
+            "source_kind": source_kind,
+            "provider_event_at_utc": provider_event_at_utc,
+            "source_generated_at_utc": source_generated_at_utc,
+            "published_at_utc": published_at_utc,
+            "observations": list(observations),
+            "batch_lifecycles": list(batch_lifecycles),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _validate_genai_token_arithmetic(base_attrs: Mapping[str, str], rec: Mapping[str, Any]) -> None:
+    """Fail closed when measured provider token totals disagree with observed components."""
+    tok = rec.get("token_telemetry")
+    if tok is None:
+        return
+    if not isinstance(tok, Mapping):
+        raise ValueError("token_telemetry must be a mapping or None")
+    if tok.get("usage_measured") is not True:
+        return
+
+    def _require_non_neg_int(val: Any, name: str) -> int:
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"Invalid measured token field {name}: {val!r}")
+        return val
+
+    def _opt_strict_non_neg_int(val: Any, name: str) -> int | None:
+        if val is None:
+            return None
+        return _require_non_neg_int(val, name)
+
+    total_in = _require_non_neg_int(tok.get("total_input_tokens"), "total_input_tokens")
+    _require_non_neg_int(tok.get("output_tokens"), "output_tokens")
+
+    uncached_in = _opt_strict_non_neg_int(tok.get("uncached_input_tokens"), "uncached_input_tokens")
+    cache_create = _opt_strict_non_neg_int(
+        tok.get("cache_creation_input_tokens"), "cache_creation_input_tokens"
+    )
+    cache_read = _opt_strict_non_neg_int(
+        tok.get("cache_read_input_tokens"), "cache_read_input_tokens"
+    )
+    write_1h = _opt_strict_non_neg_int(
+        tok.get("cache_creation_1h_input_tokens"), "cache_creation_1h_input_tokens"
+    )
+    write_5m = _opt_strict_non_neg_int(
+        tok.get("cache_creation_5m_input_tokens"), "cache_creation_5m_input_tokens"
+    )
+
+    present_parts = [v for v in (uncached_in, cache_create, cache_read) if v is not None]
+    if sum(present_parts) > total_in:
+        raise ValueError(
+            f"Inconsistent token arithmetic: component sum ({sum(present_parts)}) "
+            f"exceeds total_input_tokens ({total_in})"
+        )
+
+    provider = base_attrs["gen_ai.provider.name"]
+    if provider == "anthropic":
+        if uncached_in is not None and cache_create is not None and cache_read is not None:
+            expected_total = uncached_in + cache_create + cache_read
+            if total_in != expected_total:
+                raise ValueError(
+                    f"Inconsistent Anthropic token arithmetic: total_input_tokens ({total_in}) "
+                    f"!= uncached+cache_creation+cache_read ({expected_total})"
+                )
+        if (
+            cache_create is not None
+            and write_1h is not None
+            and write_5m is not None
+            and cache_create != write_1h + write_5m
+        ):
+            raise ValueError(
+                f"Inconsistent Anthropic cache_creation breakdown: {cache_create} "
+                f"!= {write_1h} + {write_5m}"
+            )
+    elif provider == "openai" and uncached_in is not None and cache_read is not None:
+        expected_total = uncached_in + (cache_create or 0) + cache_read
+        if total_in != expected_total:
+            raise ValueError(
+                f"Inconsistent OpenAI token arithmetic: total_input_tokens ({total_in}) "
+                f"!= uncached+cache_creation+cache_read ({expected_total})"
+            )
+
+
+def _load_genai_meter_receipt(manifest_dir: Path) -> Any:
+    path = manifest_dir / GENAI_METER_RECEIPT_FILENAME
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"_corrupt_json": True}
+
+
+def validate_genai_meter_receipt(
+    raw_receipt: Any,
+    *,
+    now_utc: datetime | None = None,
+    consumer_max_age_seconds: float = DEFAULT_GENAI_RECEIPT_MAX_AGE_SECONDS,
+    expected_source_ids: frozenset[str] = _GENAI_ALLOWED_RECEIPT_SOURCE_IDS,
+    expected_content_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Validate versioned GenAI meter receipt identity, bound SHA-256, consumer TTL, & payloads."""
+    if raw_receipt is None:
+        return {
+            "status": "unavailable",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "receipt_absent",
+        }
+    if not isinstance(raw_receipt, Mapping):
+        return {
+            "status": "legacy",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "legacy_non_mapping_input",
+        }
+    if raw_receipt.get("_missing_genai_section") is True:
+        return {
+            "status": "legacy",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "legacy_manifest_missing_genai_section",
+        }
+    if (
+        raw_receipt.get("receipt_status") == "unavailable"
+        and raw_receipt.get("source_present") is False
+    ):
+        return {
+            "status": "unavailable",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "receipt_absent",
+        }
+    if raw_receipt.get("schema_version") != GENAI_METER_RECEIPT_SCHEMA:
+        return {
+            "status": "legacy",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": f"unsupported_schema:{raw_receipt.get('schema_version')!r}",
+        }
+
+    source_id = raw_receipt.get("source_id")
+    source_kind = raw_receipt.get("source_kind")
+    if (
+        not isinstance(source_id, str)
+        or source_id not in expected_source_ids
+        or not isinstance(source_kind, str)
+        or source_kind not in _GENAI_ALLOWED_RECEIPT_SOURCE_KINDS
+    ):
+        return {
+            "status": "identity_mismatch",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "disallowed_or_missing_source_identity",
+        }
+
+    raw_obs = raw_receipt.get("observations")
+    raw_batches = raw_receipt.get("batch_lifecycles")
+    if not isinstance(raw_obs, list) or not isinstance(raw_batches, list):
+        return {
+            "status": "legacy",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "invalid_payload_container_shape",
+        }
+
+    raw_src_iso = raw_receipt.get("source_generated_at_utc")
+    raw_pub_iso = raw_receipt.get("published_at_utc")
+    raw_prov_iso = raw_receipt.get("provider_event_at_utc")
+    if not isinstance(raw_src_iso, str) or not isinstance(raw_pub_iso, str):
+        return {
+            "status": "stale",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "missing_attested_source_or_published_clock",
+        }
+    if raw_prov_iso is not None and not isinstance(raw_prov_iso, str):
+        return {
+            "status": "stale",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "invalid_provider_event_clock_type",
+        }
+
+    claimed_sha = raw_receipt.get("content_sha256")
+    if not isinstance(claimed_sha, str) or not _GENAI_SHA256_RE.match(claimed_sha):
+        return {
+            "status": "digest_mismatch",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "missing_or_malformed_content_sha256",
+        }
+    try:
+        actual_sha = _compute_genai_receipt_digest(
+            raw_obs,
+            raw_batches,
+            schema_version=GENAI_METER_RECEIPT_SCHEMA,
+            source_id=source_id,
+            source_kind=source_kind,
+            provider_event_at_utc=raw_prov_iso,
+            source_generated_at_utc=raw_src_iso,
+            published_at_utc=raw_pub_iso,
+        )
+    except (TypeError, ValueError):
+        return {
+            "status": "digest_mismatch",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "unserializable_payload",
+        }
+    if actual_sha != claimed_sha:
+        return {
+            "status": "digest_mismatch",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "content_sha256_mismatch",
+        }
+    if expected_content_sha256 is not None and claimed_sha != expected_content_sha256:
+        return {
+            "status": "digest_mismatch",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "expected_content_sha256_mismatch",
+        }
+
+    # Consumer-controlled freshness ceiling: a receipt can only tighten, never extend TTL
+    if (
+        isinstance(consumer_max_age_seconds, bool)
+        or not isinstance(consumer_max_age_seconds, (int, float))
+        or not math.isfinite(float(consumer_max_age_seconds))
+        or float(consumer_max_age_seconds) <= 0.0
+    ):
+        return {
+            "status": "stale",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "invalid_consumer_max_age_seconds",
+        }
+    consumer_cap_s = float(consumer_max_age_seconds)
+
+    raw_max_age = raw_receipt.get("max_age_seconds")
+    if isinstance(raw_max_age, bool) or not isinstance(raw_max_age, (int, float)):
+        return {
+            "status": "stale",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "invalid_max_age_seconds",
+        }
+    receipt_max_age_s = float(raw_max_age)
+    if not math.isfinite(receipt_max_age_s) or receipt_max_age_s <= 0.0:
+        return {
+            "status": "stale",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "non_positive_max_age_seconds",
+        }
+    effective_max_age_s = min(consumer_cap_s, receipt_max_age_s)
+
+    src_ts = _parse_receipt_iso_utc(raw_src_iso)
+    pub_ts = _parse_receipt_iso_utc(raw_pub_iso)
+    prov_ts = _parse_receipt_iso_utc(raw_prov_iso) if raw_prov_iso is not None else None
+    if (
+        src_ts is None
+        or pub_ts is None
+        or (raw_prov_iso is not None and prov_ts is None)
+        or pub_ts < src_ts
+        or (prov_ts is not None and src_ts < prov_ts)
+    ):
+        return {
+            "status": "stale",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "invalid_or_inverted_receipt_clocks",
+        }
+    now_dt = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
+    now_ts = now_dt.timestamp()
+    clocks_to_check = [src_ts, pub_ts]
+    if prov_ts is not None:
+        clocks_to_check.append(prov_ts)
+    if any(
+        (now_ts - ts) > effective_max_age_s or (ts - now_ts) > _GENAI_MAX_FUTURE_CLOCK_SKEW_S
+        for ts in clocks_to_check
+    ):
+        return {
+            "status": "stale",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "receipt_exceeds_consumer_max_age_or_clock_skew",
+        }
+
+    # Pre-validate all observations (attributes + token arithmetic) & batch lifecycles fail-closed
+    validated_obs: list[tuple[dict[str, str], Mapping[str, Any]]] = []
+    validated_batches: list[tuple[dict[str, str], Mapping[str, Any]]] = []
+    try:
+        for item in raw_obs:
+            rec = _coerce_genai_record_dict(item)
+            base_attrs = _validate_genai_base_attributes(rec)
+            _validate_genai_token_arithmetic(base_attrs, rec)
+            validated_obs.append((base_attrs, rec))
+        for bl_entry in raw_batches:
+            validated_batches.append(_validate_genai_batch_lifecycle_entry(bl_entry))
+    except ValueError as exc:
+        return {
+            "status": "invalid_observation",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": str(exc),
+        }
+
+    if not validated_obs and not validated_batches:
+        return {
+            "status": "verified_empty",
+            "observations": [],
+            "batch_lifecycles": [],
+            "reason": "verified_empty_receipt",
+        }
+
+    return {
+        "status": "valid",
+        "observations": validated_obs,
+        "batch_lifecycles": validated_batches,
+        "reason": "ok",
+    }
+
+
+def _non_neg_int_or_none(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    return None
+
+
+def _non_neg_float_or_none(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        val = float(value)
+        if math.isfinite(val) and val >= 0.0:
+            return val
+    return None
+
+
+def _batch_dedup_fingerprint(base_attrs: Mapping[str, str], bl_map: Mapping[str, Any]) -> str:
+    raw_key = bl_map.get("batch_dedup_key")
+    if isinstance(raw_key, str) and raw_key.strip():
+        return f"key:{raw_key.strip()}"
+    return (
+        f"{base_attrs['gen_ai.provider.name']}|{base_attrs['gen_ai.request.model']}|"
+        f"{bl_map.get('terminal_status')}|{bl_map.get('submitted_at_epoch_s')}|"
+        f"{bl_map.get('terminal_at_epoch_s')}|{bl_map.get('submission_to_terminal_duration_s')}"
+    )
+
+
+def _emit_genai_otel_receipt(
+    raw_receipt: Any,
+    meter: Any,
+    *,
+    now_utc: datetime | None = None,
+    consumer_max_age_seconds: float = DEFAULT_GENAI_RECEIPT_MAX_AGE_SECONDS,
+    expected_source_ids: frozenset[str] = _GENAI_ALLOWED_RECEIPT_SOURCE_IDS,
+    expected_content_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Validate & emit pinned OTel GenAI meters with quarantine & deduplicated batch intervals."""
+    c_receipt_status = meter.create_counter(
+        "tier0.genai.receipt.status",
+        unit="{receipt}",
+        description="Versioned GenAI meter receipt verification and freshness status.",
+    )
+    c_absent = meter.create_counter(
+        "tier0.genai.observation.absent",
+        unit="{observation}",
+        description="Explicit count of absent/unmeasured GenAI meter observations.",
+    )
+
+    validation = validate_genai_meter_receipt(
+        raw_receipt,
+        now_utc=now_utc,
+        consumer_max_age_seconds=consumer_max_age_seconds,
+        expected_source_ids=expected_source_ids,
+        expected_content_sha256=expected_content_sha256,
+    )
+    status = str(validation["status"])
+    c_receipt_status.add(1, {"tier0.genai.receipt_status": status})
+
+    if status == "verified_empty":
+        return {
+            "receipt_status": status,
+            "receipt_reason": validation["reason"],
+            "records_processed": 0,
+            "batch_lifecycles_processed": 0,
+            "measured_points": 0,
+            "absent_observations": 0,
+        }
+
+    if status != "valid":
+        c_absent.add(
+            1,
+            {
+                "tier0.genai.meter": "receipt",
+                "tier0.genai.absent_reason": status,
+            },
+        )
+        return {
+            "receipt_status": status,
+            "receipt_reason": validation["reason"],
+            "records_processed": 0,
+            "batch_lifecycles_processed": 0,
+            "measured_points": 0,
+            "absent_observations": 1,
+        }
+
+    h_tokens = meter.create_histogram(
+        "gen_ai.client.token.usage",
+        unit="{token}",
+        description="Number of input and output tokens used.",
+    )
+    h_cache_tokens = meter.create_histogram(
+        "tier0.genai.client.cache_token.usage",
+        unit="{token}",
+        description="Prompt-cache breakdown of input tokens (uncached/creation/read).",
+    )
+    h_op_duration = meter.create_histogram(
+        "gen_ai.client.operation.duration",
+        unit="s",
+        description="GenAI operation duration (including batch submission-to-terminal).",
+    )
+    h_ttfc = meter.create_histogram(
+        "gen_ai.client.operation.time_to_first_chunk",
+        unit="s",
+        description="Time to receive the first chunk in a streaming GenAI response.",
+    )
+    h_tpoch = meter.create_histogram(
+        "gen_ai.client.operation.time_per_output_chunk",
+        unit="s",
+        description="Inter-chunk elapsed time for streaming GenAI chunks after the first.",
+    )
+    h_server_tpot = meter.create_histogram(
+        "gen_ai.server.time_per_output_token",
+        unit="s",
+        description="Time per output token generated after the first token.",
+    )
+    h_stream_rate = meter.create_histogram(
+        "tier0.genai.stream.output_token_rate",
+        unit="{token}/s",
+        description="Independently observed streaming output token generation rate.",
+    )
+
+    records_processed = 0
+    batch_lifecycles_processed = 0
+    measured_points = 0
+    absent_observations = 0
+    seen_batch_keys: set[str] = set()
+
+    def _record_batch_lifecycle_once(
+        base_attrs: Mapping[str, str], bl_map: Mapping[str, Any]
+    ) -> None:
+        nonlocal batch_lifecycles_processed, measured_points, absent_observations
+        fp = _batch_dedup_fingerprint(base_attrs, bl_map)
+        if fp in seen_batch_keys:
+            return
+        seen_batch_keys.add(fp)
+        batch_lifecycles_processed += 1
+
+        dur_measured = bl_map.get("duration_measured") is True
+        dur_s = _non_neg_float_or_none(bl_map.get("submission_to_terminal_duration_s"))
+        term_status = str(bl_map.get("terminal_status") or "").strip().lower()
+        if (
+            dur_measured
+            and dur_s is not None
+            and term_status in _GENAI_ALLOWED_BATCH_TERMINAL_STATUSES
+        ):
+            h_op_duration.record(
+                dur_s,
+                {**base_attrs, "tier0.genai.batch.terminal_status": term_status},
+            )
+            measured_points += 1
+        else:
+            raw_reason = str(bl_map.get("absent_reason") or "").strip().lower()
+            reason = (
+                raw_reason if raw_reason in _GENAI_ALLOWED_ABSENT_REASONS else "missing_terminal_at"
+            )
+            c_absent.add(
+                1,
+                {
+                    **base_attrs,
+                    "tier0.genai.meter": "batch_duration",
+                    "tier0.genai.absent_reason": reason,
+                },
+            )
+            absent_observations += 1
+
+    for base_attrs, bl_map in validation["batch_lifecycles"]:
+        _record_batch_lifecycle_once(base_attrs, bl_map)
+
+    for base_attrs, rec in validation["observations"]:
+        exec_mode = base_attrs["tier0.genai.execution_mode"]
+        records_processed += 1
+
+        # 1. Provider token usage (genuine 0 emitted; absent cache fields omitted, never 0)
+        tok = rec.get("token_telemetry")
+        tok_map = tok if isinstance(tok, Mapping) else {}
+        usage_measured = tok_map.get("usage_measured") is True
+        total_in = _non_neg_int_or_none(tok_map.get("total_input_tokens"))
+        out_tok = _non_neg_int_or_none(tok_map.get("output_tokens"))
+        if usage_measured and total_in is not None and out_tok is not None:
+            h_tokens.record(total_in, {**base_attrs, "gen_ai.token.type": "input"})
+            h_tokens.record(out_tok, {**base_attrs, "gen_ai.token.type": "output"})
+            measured_points += 2
+            for field_name, cache_type in (
+                ("uncached_input_tokens", "uncached_input"),
+                ("cache_creation_input_tokens", "cache_creation"),
+                ("cache_read_input_tokens", "cache_read"),
+            ):
+                c_val = _non_neg_int_or_none(tok_map.get(field_name))
+                if c_val is not None:
+                    h_cache_tokens.record(
+                        c_val, {**base_attrs, "tier0.genai.cache_token.type": cache_type}
+                    )
+                    measured_points += 1
+        else:
+            c_absent.add(
+                1,
+                {
+                    **base_attrs,
+                    "tier0.genai.meter": "token_usage",
+                    "tier0.genai.absent_reason": "missing_provider_usage",
+                },
+            )
+            absent_observations += 1
+
+        # 2. Inline batch lifecycle (deduplicated strictly by batch key so multi-member == 1)
+        batch_lc = rec.get("batch_lifecycle")
+        if isinstance(batch_lc, Mapping):
+            _record_batch_lifecycle_once(base_attrs, batch_lc)
+
+        # 3. Independently observed streaming token rate (client arrival != server clock)
+        stream_obs = rec.get("streaming_rate")
+        if stream_obs is not None or exec_mode == "stream":
+            sr_map = stream_obs if isinstance(stream_obs, Mapping) else {}
+            ttfc_s = _non_neg_float_or_none(sr_map.get("time_to_first_chunk_s"))
+            if ttfc_s is not None:
+                h_ttfc.record(ttfc_s, base_attrs)
+                measured_points += 1
+            raw_chunks = sr_map.get("inter_chunk_latencies_s")
+            if isinstance(raw_chunks, Sequence) and not isinstance(
+                raw_chunks, (str, bytes, bytearray)
+            ):
+                for raw_dt in raw_chunks:
+                    dt_val = _non_neg_float_or_none(raw_dt)
+                    if dt_val is not None:
+                        h_tpoch.record(dt_val, base_attrs)
+                        measured_points += 1
+
+            rate_measured = sr_map.get("rate_measured") is True
+            tps = _non_neg_float_or_none(sr_map.get("output_tokens_per_second"))
+            first_chunk_toks = _non_neg_int_or_none(sr_map.get("first_chunk_output_tokens"))
+            if (
+                rate_measured
+                and tps is not None
+                and tps > 0.0
+                and first_chunk_toks is not None
+                and first_chunk_toks >= 1
+            ):
+                h_stream_rate.record(tps, base_attrs)
+                measured_points += 1
+            else:
+                raw_reason = str(sr_map.get("absent_reason") or "").strip().lower()
+                reason = (
+                    raw_reason
+                    if raw_reason in _GENAI_ALLOWED_ABSENT_REASONS
+                    else "missing_stream_timestamps"
+                )
+                c_absent.add(
+                    1,
+                    {
+                        **base_attrs,
+                        "tier0.genai.meter": "streaming_token_rate",
+                        "tier0.genai.absent_reason": reason,
+                    },
+                )
+                absent_observations += 1
+
+            # Emit gen_ai.server.time_per_output_token ONLY with explicit server_clock provenance
+            if sr_map.get("timing_source") == "server_clock":
+                server_tpot = _non_neg_float_or_none(sr_map.get("server_time_per_output_token_s"))
+                if server_tpot is not None and server_tpot > 0.0:
+                    h_server_tpot.record(server_tpot, base_attrs)
+                    measured_points += 1
+
+    return {
+        "receipt_status": status,
+        "receipt_reason": validation["reason"],
+        "records_processed": records_processed,
+        "batch_lifecycles_processed": batch_lifecycles_processed,
+        "measured_points": measured_points,
+        "absent_observations": absent_observations,
+    }
+
+
+def record_genai_otel_metrics(
+    receipt: Any,
+    *,
+    otlp_endpoint: str | None = None,
+    meter_provider: MeterProvider | None = None,
+    now_utc: datetime | None = None,
+    consumer_max_age_seconds: float = DEFAULT_GENAI_RECEIPT_MAX_AGE_SECONDS,
+    expected_source_ids: frozenset[str] = _GENAI_ALLOWED_RECEIPT_SOURCE_IDS,
+    expected_content_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Validate & emit a versioned Item 500 GenAI receipt via the existing OTel/OTLP emitter."""
+    in_memory_reader = InMemoryMetricReader()
+    readers: list[MetricReader] = [in_memory_reader]
+    otlp_exported = False
+    if otlp_endpoint:
+        from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+
+        readers.append(PeriodicExportingMetricReader(OTLPMetricExporter(endpoint=otlp_endpoint)))
+        otlp_exported = True
+
+    owned_provider = meter_provider is None
+    provider = (
+        meter_provider
+        if meter_provider is not None
+        else MeterProvider(
+            resource=Resource.create(
+                {
+                    "service.name": "tier0-paper-farm",
+                    "service.instance.id": "noesis-paper-farm",
+                    "tier0.paper_only": True,
+                }
+            ),
+            metric_readers=readers,
+        )
+    )
+    try:
+        meter = provider.get_meter("tier0_sota.live.performance", version="1.0.0")
+        summary = _emit_genai_otel_receipt(
+            receipt,
+            meter,
+            now_utc=now_utc,
+            consumer_max_age_seconds=consumer_max_age_seconds,
+            expected_source_ids=expected_source_ids,
+            expected_content_sha256=expected_content_sha256,
+        )
+        recorded_names: list[str] = []
+        point_count = 0
+        if owned_provider:
+            metrics_data = in_memory_reader.get_metrics_data()
+            if metrics_data is not None:
+                for rm in metrics_data.resource_metrics:
+                    for sm in rm.scope_metrics:
+                        for metric in sm.metrics:
+                            recorded_names.append(metric.name)
+                            point_count += len(metric.data.data_points)
+    finally:
+        if owned_provider:
+            provider.shutdown()
+
+    return {
+        "semconv_version": OTEL_GENAI_SEMCONV_VERSION,
+        "otel_metric_names": sorted(set(recorded_names)),
+        "otel_data_points": point_count,
+        "otel_otlp_exported": otlp_exported,
+        **summary,
     }
 
 
@@ -3111,11 +4253,21 @@ def record_paper_farm_telemetry(
     prom_output_path: Path | None = None,
     otlp_endpoint: str | None = None,
     meter_provider: MeterProvider | None = None,
+    now_utc: datetime | None = None,
+    genai_max_age_seconds: float | None = None,
+    genai_expected_source_ids: frozenset[str] | None = None,
+    genai_expected_content_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Emit official Prometheus text exposition + OTel metrics with zero custom HTTP servers."""
     _, prom_text = export_prometheus_metrics(manifest, output_path=prom_output_path)
     otel_rep = record_otel_metrics(
-        manifest, otlp_endpoint=otlp_endpoint, meter_provider=meter_provider
+        manifest,
+        otlp_endpoint=otlp_endpoint,
+        meter_provider=meter_provider,
+        now_utc=now_utc,
+        genai_max_age_seconds=genai_max_age_seconds,
+        genai_expected_source_ids=genai_expected_source_ids,
+        genai_expected_content_sha256=genai_expected_content_sha256,
     )
     return {
         "paper_only": True,
@@ -3135,6 +4287,11 @@ def aggregate_paper_farm_performance(
     duckdb_glob: str | None = None,
     prom_output_path: Path | None = None,
     otlp_endpoint: str | None = None,
+    meter_provider: MeterProvider | None = None,
+    now_utc: datetime | None = None,
+    genai_max_age_seconds: float | None = None,
+    genai_expected_source_ids: frozenset[str] | None = None,
+    genai_expected_content_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Aggregate Paper Farm performance manifest, TCA summary, FINOS/OpenBB & telemetry."""
     return PaperPerformanceAggregator(manifest_dir, duckdb_glob=duckdb_glob).aggregate(
@@ -3142,6 +4299,11 @@ def aggregate_paper_farm_performance(
         finos_output_path=finos_output_path,
         prom_output_path=prom_output_path,
         otlp_endpoint=otlp_endpoint,
+        meter_provider=meter_provider,
+        now_utc=now_utc,
+        genai_max_age_seconds=genai_max_age_seconds,
+        genai_expected_source_ids=genai_expected_source_ids,
+        genai_expected_content_sha256=genai_expected_content_sha256,
     )
 
 
