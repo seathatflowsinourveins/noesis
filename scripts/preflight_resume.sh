@@ -478,14 +478,22 @@ if [[ "$RECONCILE" == "true" ]]; then
   record_action "wsl_systemd_reconcile" "$SYS_OK" "units=${SYSTEMD_UNITS[*]}"
 
   log_line "RECONCILE" "Running Docker Compose --profile alerting up -d --wait..."
-  TS_HOST="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
-  TS_SHORT="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
-  TS_IP="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
-  TS_HOST="${TS_HOST:-localhost}"
-  if [[ -z "$TS_SHORT" ]]; then
-    TS_SHORT="${TS_HOST%%.*}"
+  if [[ -f "${REPO_ROOT}/scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
+    _TS_OUT="$(python3 "${REPO_ROOT}/scripts/resolve_tailnet_host.py" --format lines)"
+    mapfile -t _TS_RESOLVED <<<"$_TS_OUT"
+    TS_HOST="${_TS_RESOLVED[0]}"
+    TS_SHORT="${_TS_RESOLVED[1]}"
+    TS_IP="${_TS_RESOLVED[2]}"
+  else
+    TS_HOST="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
+    TS_SHORT="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
+    TS_IP="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
+    TS_HOST="${TS_HOST:-localhost}"
+    if [[ -z "$TS_SHORT" ]]; then
+      TS_SHORT="${TS_HOST%%.*}"
+    fi
+    TS_IP="${TS_IP:-127.0.0.1}"
   fi
-  TS_IP="${TS_IP:-127.0.0.1}"
   COMPOSE_OK=false
   COMPOSE_ATTEMPTS=0
   for _attempt in 1 2 3; do
