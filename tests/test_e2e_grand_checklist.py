@@ -196,7 +196,7 @@ def _make_mac_sdk_evidence(
     role: str = "coordinator",
     transport_mode: str = "direct_official_sdk",
     auth_mode: str = "api_key_only",
-    consumer_oauth_relay: bool = False,
+    consumer_relay_enabled: bool = False,
     wsl_retains_banked_keys: bool = True,
     mac_holds_banked_keys: bool = False,
     project_id: str = SYNTH_PROJECT,
@@ -213,7 +213,7 @@ def _make_mac_sdk_evidence(
         "role": role,
         "transport_mode": transport_mode,
         "auth_mode": auth_mode,
-        "consumer_oauth_relay": consumer_oauth_relay,
+        "consumer_oauth_relay": consumer_relay_enabled,
         "wsl_retains_banked_keys": wsl_retains_banked_keys,
         "mac_holds_banked_keys": mac_holds_banked_keys,
         "issued_at": issued_at or _now_iso(-60),
@@ -245,14 +245,14 @@ def _make_wsl_attribution_doc(
     pool: str = SYNTH_POOL,
     key_id: str = SYNTH_KEY_ID,
     meter_sha256: str = SYNTH_METER_SHA,
-    consumer_oauth_relay: bool = False,
+    consumer_relay_enabled: bool = False,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "plane": plane,
         "issued_at": issued_at or _now_iso(-60),
         "transport_mode": "direct_official_sdk",
         "auth_mode": "api_key_only",
-        "consumer_oauth_relay": consumer_oauth_relay,
+        "consumer_oauth_relay": consumer_relay_enabled,
         "project_id": project_id,
         "pool": pool,
         "meter_sha256": meter_sha256,
@@ -1619,7 +1619,7 @@ def test_gate20_fail_controls(e2e_env: E2EFixtureEnv, case_name: str) -> None:
         e2e_env.mac_sdk_evidence.write_text(json.dumps(doc), encoding="utf-8")
     elif case_name == "consumer_oauth_relay_true":
         e2e_env.mac_sdk_evidence.write_text(
-            json.dumps(_make_mac_sdk_evidence(consumer_oauth_relay=True)), encoding="utf-8"
+            json.dumps(_make_mac_sdk_evidence(consumer_relay_enabled=True)), encoding="utf-8"
         )
     elif case_name == "nonzero_outstanding_usd":
         e2e_env.mac_sdk_evidence.write_text(
