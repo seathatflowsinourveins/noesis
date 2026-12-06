@@ -30,7 +30,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RESOLVER_PATH = REPO_ROOT / "scripts" / "resolve_tailnet_host.py"
 COMPOSE_SOTA_PATH = REPO_ROOT / "docker" / "compose.sota.yml"
-COMPOSE_FINOS_OVERLAY_PATH = REPO_ROOT / "docker" / "compose.finos-tailnet.yml"
+COMPOSE_FINOS_OVERLAY_PATH = REPO_ROOT / "docker" / "finos" / "compose.tailnet.yml"
 FINOS_VITE_OVERLAY_PATH = REPO_ROOT / "docker" / "finos" / "vite.tailnet.config.mjs"
 JUSTFILE_PATH = REPO_ROOT / "justfile"
 PREFLIGHT_SH_PATH = REPO_ROOT / "scripts" / "preflight_resume.sh"
@@ -118,10 +118,14 @@ def test_resolve_tailnet_host_precedence_cli_fallback_and_validation(tmp_path: P
     assert res_env.short == "profile-node"
     assert res_env.ip == "100.64.0.9"
     cors_env = json.loads(res_env.as_env_dict()["TIER0_FINOS_BACKEND_CORS_ORIGINS"])
-    assert "https://env-node.tail000000.ts.net:1420" in cors_env
-    assert "http://env-node.tail000000.ts.net:1420" in cors_env
-    assert "http://localhost:1420" in cors_env
-    assert "http://127.0.0.1:1420" in cors_env
+    assert cors_env == [
+        "http://localhost:3000",
+        "http://localhost:1420",
+        "http://127.0.0.1:3000",
+        "http://127.0.0.1:1420",
+        "https://env-node.tail000000.ts.net:1420",
+        "http://env-node.tail000000.ts.net:1420",
+    ]
 
     # 2. ~/.profile fallback wins over Tailscale CLI when env unset.
     res_profile = mod.resolve_tailnet_identity(
@@ -191,7 +195,7 @@ def test_resolve_tailnet_host_precedence_cli_fallback_and_validation(tmp_path: P
             )
 
 
-def test_tailnet_dashboard_configs_security_invariants() -> None:
+def test_tailnet_dashboard_configs_security_invariants(tmp_path: Path) -> None:
     """Verify zero private hostnames, zero wildcards, loopback binds, and FINOS pins."""
     for path in (
         COMPOSE_SOTA_PATH,
@@ -204,7 +208,7 @@ def test_tailnet_dashboard_configs_security_invariants() -> None:
         text = path.read_text(encoding="utf-8")
         assert ".ts.net" not in text, f"Hardcoded .ts.net domain forbidden in {path}"
 
-    # Verify compose.finos-tailnet.yml security & pin preservation.
+    # Verify docker/finos/compose.tailnet.yml security & pin preservation.
     finos_raw = COMPOSE_FINOS_OVERLAY_PATH.read_text(encoding="utf-8")
     # Strip Compose !override tag for standard PyYAML safe_load parsing.
     finos_doc = yaml.safe_load(finos_raw.replace("!override", ""))
@@ -222,11 +226,69 @@ def test_tailnet_dashboard_configs_security_invariants() -> None:
         assert svc_env["WIDGET_PLUGINS_REQUIRE_PINS"] == "true"
 
     for svc_name, svc in finos_doc["services"].items():
+        assert "image" not in svc, (
+            f"FINOS overlay service {svc_name!r} must not declare an image outside"
+            " docker/compose*.yml"
+        )
         for mapping in svc.get("ports", []):
             assert str(mapping).startswith("127.0.0.1:"), (svc_name, mapping)
             assert ":6900" not in str(mapping), "Must not touch :6900 openbb-tier0-backend"
             for excluded_port in (":5900", ":6080", ":4002"):
                 assert excluded_port not in str(mapping), (svc_name, mapping)
+
+    docker_exe = shutil.which("docker")
+    if docker_exe is not None:
+        synthetic_base = tmp_path / "compose.base.yaml"
+        synthetic_base.write_text(
+            "services:\n"
+            "  backend:\n"
+            "    image: finos-synthetic-backend:0.0.0\n"
+            "    ports:\n"
+            '      - "0.0.0.0:8000:8000"\n'
+            "  backend-worker:\n"
+            "    image: finos-synthetic-backend:0.0.0\n"
+            "  frontend:\n"
+            "    image: finos-synthetic-frontend:0.0.0\n"
+            "    ports:\n"
+            '      - "0.0.0.0:1420:1420"\n',
+            encoding="utf-8",
+        )
+        compose_env = os.environ.copy()
+        compose_env["TIER0_REPO_ROOT"] = str(REPO_ROOT)
+        compose_env["TIER0_TAILSCALE_HOST"] = TEST_TAILNET_HOST
+        rendered = subprocess.run(
+            [
+                docker_exe,
+                "compose",
+                "-f",
+                str(synthetic_base),
+                "-f",
+                str(COMPOSE_FINOS_OVERLAY_PATH),
+                "config",
+            ],
+            cwd=REPO_ROOT,
+            env=compose_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert rendered.returncode == 0, rendered.stderr
+        rendered_doc = yaml.safe_load(rendered.stdout)
+        rendered_ports = {
+            svc_name: [
+                (str(p.get("host_ip", "")), str(p.get("published", "")), int(p["target"]))
+                for p in svc.get("ports", [])
+            ]
+            for svc_name, svc in rendered_doc["services"].items()
+        }
+        assert rendered_ports["backend"] == [("127.0.0.1", "8000", 8000)]
+        assert rendered_ports["frontend"] == [("127.0.0.1", "1420", 1420)]
+        assert rendered_ports["backend-worker"] == []
+        for svc_name, ports in rendered_ports.items():
+            for host_ip, published, _target in ports:
+                assert host_ip == "127.0.0.1", (svc_name, host_ip, published)
+        assert "0.0.0.0:8000" not in rendered.stdout
+        assert "0.0.0.0:1420" not in rendered.stdout
 
     frontend_cmd = " ".join(str(x) for x in finos_doc["services"]["frontend"]["command"])
     assert "vite preview --config /etc/tier0-finos/vite.tailnet.config.mjs" in frontend_cmd
@@ -303,6 +365,7 @@ def test_justfile_launchers_resolve_tailnet_host_via_cli_and_pass_overlays(tmp_p
         encoding="utf-8",
     )
     docker_shim.chmod(docker_shim.stat().st_mode | stat.S_IXUSR)
+    (bin_dir / "python3").symlink_to(sys.executable)
 
     base_env = {
         "HOME": str(fake_home),
@@ -340,8 +403,17 @@ def test_justfile_launchers_resolve_tailnet_host_via_cli_and_pass_overlays(tmp_p
         logged = log_file.read_text(encoding="utf-8").strip()
         assert f"HOST={TEST_TAILNET_HOST}" in logged, (recipe_name, logged)
         if recipe_name == "finos-up":
-            assert f"https://{TEST_TAILNET_HOST}:1420" in logged, logged
-            assert "docker/compose.finos-tailnet.yml" in logged, logged
+            cors_match = re.search(r"CORS=(\[[^\s]+\])", logged)
+            assert cors_match is not None, logged
+            assert json.loads(cors_match.group(1)) == [
+                "http://localhost:3000",
+                "http://localhost:1420",
+                "http://127.0.0.1:3000",
+                "http://127.0.0.1:1420",
+                f"https://{TEST_TAILNET_HOST}:1420",
+                f"http://{TEST_TAILNET_HOST}:1420",
+            ]
+            assert "docker/finos/compose.tailnet.yml" in logged, logged
             assert "compose.loopback.yaml" in logged, logged
         else:
             assert f"SHORT={TEST_TAILNET_SHORT}" in logged, (recipe_name, logged)

@@ -671,7 +671,7 @@ finos-up:
     set -euo pipefail
     finos_dir="${TIER0_DATA_ROOT:-/mnt/z/sota-data}/finos-workspace/local"
     [[ -f "${finos_dir}/compose.yaml" ]] || { echo "finos-up FAIL: missing ${finos_dir}/compose.yaml" >&2; exit 1; }
-    if [[ -f "${PWD}/docker/compose.finos-tailnet.yml" ]]; then
+    if [[ -f "${PWD}/docker/finos/compose.tailnet.yml" ]]; then
       repo_root="$PWD"
     else
       repo_root="${TIER0_REPO_ROOT:-$PWD}"
@@ -686,7 +686,7 @@ finos-up:
     fi
     finos_args=(-p workspace-local -f "${finos_dir}/compose.yaml")
     [[ -f "${finos_dir}/compose.loopback.yaml" ]] && finos_args+=(-f "${finos_dir}/compose.loopback.yaml")
-    [[ -f "${repo_root}/docker/compose.finos-tailnet.yml" ]] && finos_args+=(-f "${repo_root}/docker/compose.finos-tailnet.yml")
+    [[ -f "${repo_root}/docker/finos/compose.tailnet.yml" ]] && finos_args+=(-f "${repo_root}/docker/finos/compose.tailnet.yml")
     TIER0_REPO_ROOT="$repo_root" \
       TIER0_TAILSCALE_HOST="$ts_host" \
       TIER0_FINOS_BACKEND_CORS_ORIGINS="$finos_cors" \

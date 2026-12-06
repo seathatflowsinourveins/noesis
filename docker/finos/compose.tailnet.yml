@@ -21,6 +21,6 @@ services:
     environment:
       TIER0_TAILSCALE_HOST: "${TIER0_TAILSCALE_HOST:-localhost}"
     volumes:
-      - ${TIER0_REPO_ROOT:-..}/docker/finos/vite.tailnet.config.mjs:/etc/tier0-finos/vite.tailnet.config.mjs:ro
+      - ${TIER0_REPO_ROOT:-../..}/docker/finos/vite.tailnet.config.mjs:/etc/tier0-finos/vite.tailnet.config.mjs:ro
     ports: !override
       - "127.0.0.1:1420:1420"
