@@ -10,7 +10,10 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import shutil
 import statistics
+import subprocess
+import tempfile
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -417,13 +420,667 @@ class WorkflowManifestV1(BaseModel):
     risk_kernel_sha256: str
 
 
+# Sealed Item 495 R4 rsync flag profiles:
+# WSL2 9p/drvfs raises EPERM (rsync exit 23) on chgrp/chown/chmod/utimensat,
+# so ext4 -> 9p copies drop metadata-preservation flags while keeping checksums.
+RSYNC_EXT4_TO_9P_ROOT_FLAGS: tuple[str, ...] = (
+    "-rl",
+    "--no-perms",
+    "--no-owner",
+    "--no-group",
+    "--no-times",
+    "--omit-dir-times",
+    "--delete",
+    "--checksum",
+)
+RSYNC_EXT4_TO_9P_PUBLIC_FLAGS: tuple[str, ...] = (
+    "-rl",
+    "--no-perms",
+    "--no-owner",
+    "--no-group",
+    "--no-times",
+    "--omit-dir-times",
+    "--checksum",
+)
+RSYNC_EXT4_TO_EXT4_ROOT_FLAGS: tuple[str, ...] = ("-aH", "--delete", "--checksum")
+RSYNC_EXT4_TO_EXT4_PUBLIC_FLAGS: tuple[str, ...] = ("-a", "--checksum")
+
+_FORBIDDEN_9P_RSYNC_LONG_FLAGS: frozenset[str] = frozenset(
+    {
+        "--archive",
+        "--hard-links",
+        "--perms",
+        "--owner",
+        "--group",
+        "--times",
+        "--devices",
+        "--specials",
+    }
+)
+_FORBIDDEN_9P_RSYNC_SHORT_CHARS: frozenset[str] = frozenset({"a", "H", "p", "o", "g", "t", "D"})
+_MISE_CONFIG_FILENAMES: frozenset[str] = frozenset({"mise.toml", ".mise.toml", "mise.local.toml"})
+_FORBIDDEN_OPERATIONAL_FSTYPES: frozenset[str] = frozenset(
+    {"9p", "drvfs", "cifs", "smb3", "fuse.9p"}
+)
+_ALLOWED_OPERATIONAL_FSTYPES: frozenset[str] = frozenset(
+    {"ext4", "xfs", "btrfs", "tmpfs", "overlay"}
+)
+DEFAULT_EXT4_TO_9P_ALLOWED_DST_ROOTS: tuple[Path, ...] = (
+    Path("/mnt/z/sota-data"),
+    Path("/mnt/z/noesis-backups"),
+)
+
+
+def _resolve_with_deepest_ancestor(path: Path | str) -> str:
+    """Resolve symlinks even when the target leaf does not yet exist."""
+    raw = str(path).strip().replace("\\", "/")
+    cur = Path(os.path.normpath(raw))
+    suffix_parts: list[str] = []
+    while not cur.exists() and not cur.is_symlink() and cur != cur.parent:
+        suffix_parts.append(cur.name)
+        cur = cur.parent
+    real_base = Path(os.path.realpath(str(cur)))
+    for part in reversed(suffix_parts):
+        real_base = real_base / part
+    return _normalize_posix_path(str(real_base))
+
+
+def _lookup_mount_fstype(
+    resolved_path: str,
+    *,
+    mountinfo_path: Path = Path("/proc/self/mountinfo"),
+) -> tuple[str | None, str | None, str | None]:
+    """Return (mount_point, fstype, error) for resolved_path from Linux mountinfo."""
+    try:
+        lines = mountinfo_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return (None, None, f"mountinfo_unreadable:{exc}")
+    best_mp: str | None = None
+    best_fs: str | None = None
+    norm_target = resolved_path.rstrip("/") or "/"
+    for line in lines:
+        if " - " not in line:
+            continue
+        left, right = line.split(" - ", 1)
+        left_fields = left.split()
+        right_fields = right.split()
+        if len(left_fields) < 5 or not right_fields:
+            continue
+        raw_mp = left_fields[4].replace("\\040", " ").replace("\\011", "\t")
+        mp = raw_mp.rstrip("/") or "/"
+        fstype = right_fields[0].strip().lower()
+        matches = (mp == "/") or (norm_target == mp) or norm_target.startswith(f"{mp}/")
+        if matches and (best_mp is None or len(mp) >= len(best_mp)):
+            best_mp = mp
+            best_fs = fstype
+    if best_mp is None or best_fs is None:
+        return (None, None, "mount_entry_not_found")
+    return (best_mp, best_fs, None)
+
+
+def validate_operational_data_root_filesystem(
+    target: Path | str,
+    *,
+    mountinfo_path: Path = Path("/proc/self/mountinfo"),
+    allowed_fstypes: frozenset[str] = _ALLOWED_OPERATIONAL_FSTYPES,
+) -> dict[str, Any]:
+    """Fail-closed check ensuring an active operational data root is on native ext4, never 9p."""
+    raw = str(target).strip()
+    if not raw or "\x00" in raw:
+        return {
+            "ok": False,
+            "reason": "empty_or_invalid_path",
+            "target": raw,
+            "resolved_path": "",
+            "mount_point": None,
+            "fstype": None,
+        }
+    resolved = _resolve_with_deepest_ancestor(raw)
+    mp, fstype, err = _lookup_mount_fstype(resolved, mountinfo_path=mountinfo_path)
+    if err is not None or fstype is None:
+        return {
+            "ok": False,
+            "reason": err or "fstype_unknown",
+            "target": raw,
+            "resolved_path": resolved,
+            "mount_point": mp,
+            "fstype": fstype,
+        }
+    if fstype in _FORBIDDEN_OPERATIONAL_FSTYPES or fstype not in allowed_fstypes:
+        return {
+            "ok": False,
+            "reason": f"non_native_operational_filesystem:{fstype}",
+            "target": raw,
+            "resolved_path": resolved,
+            "mount_point": mp,
+            "fstype": fstype,
+        }
+    return {
+        "ok": True,
+        "reason": "ok",
+        "target": raw,
+        "resolved_path": resolved,
+        "mount_point": mp,
+        "fstype": fstype,
+    }
+
+
+def default_native_data_root() -> Path:
+    """Return the canonical native ext4 data root on POSIX or Z:/sota-data on Windows."""
+    return Path("Z:/sota-data") if os.name == "nt" else Path.home() / "sota-data"
+
+
 def resolve_data_root(data_root: Path | None = None) -> Path:
     if data_root is not None:
         return Path(data_root)
     raw_env = os.environ.get("TIER0_DATA_ROOT", "").strip()
     if raw_env:
         return Path(raw_env)
-    return Path("Z:/sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+    return default_native_data_root()
+
+
+def validate_ext4_to_9p_rsync_flags(
+    flags: Sequence[str],
+    *,
+    mirrored: bool = True,
+) -> tuple[bool, list[str]]:
+    """Verify rsync flags match the sealed Item 495 R4 ext4->9p contract."""
+    expected = RSYNC_EXT4_TO_9P_ROOT_FLAGS if mirrored else RSYNC_EXT4_TO_9P_PUBLIC_FLAGS
+    errors: list[str] = []
+    flag_tuple = tuple(flags)
+    for flag in flag_tuple:
+        if flag in _FORBIDDEN_9P_RSYNC_LONG_FLAGS:
+            errors.append(f"forbidden_9p_flag:{flag}")
+        elif flag.startswith("-") and not flag.startswith("--") and len(flag) > 1:
+            bad_chars = sorted(ch for ch in flag[1:] if ch in _FORBIDDEN_9P_RSYNC_SHORT_CHARS)
+            if bad_chars:
+                errors.append(f"forbidden_9p_short_flag:{flag}({''.join(bad_chars)})")
+    if flag_tuple != expected:
+        errors.append(f"flag_profile_mismatch:expected={list(expected)} got={list(flag_tuple)}")
+    return (len(errors) == 0, errors)
+
+
+def build_ext4_to_9p_rsync_args(
+    src: Path | str,
+    dst: Path | str,
+    *,
+    mirrored: bool = True,
+    allowed_dst_roots: Sequence[Path | str] = DEFAULT_EXT4_TO_9P_ALLOWED_DST_ROOTS,
+    require_trailing_slash: bool = True,
+    verify_filesystems: bool = True,
+    mountinfo_path: Path | None = None,
+) -> list[str]:
+    """Construct the sealed Item 495 R4 ext4->9p rsync argv list with destination scoping."""
+    src_str = str(src).strip()
+    dst_str = str(dst).strip()
+    for label, raw in (("src", src_str), ("dst", dst_str)):
+        if not raw or "\x00" in raw or "\n" in raw or "\r" in raw or raw.startswith("-"):
+            raise ValueError(f"Unsafe rsync {label} path: {raw!r}")
+        if not raw.replace("\\", "/").startswith("/"):
+            raise ValueError(f"Rsync {label} path must be absolute: {raw!r}")
+    if require_trailing_slash and not (src_str.endswith("/") and dst_str.endswith("/")):
+        raise ValueError(
+            "Directory rsync requires trailing '/' on both src and dst to prevent "
+            f"nested-directory drift under --delete: src={src_str!r}, dst={dst_str!r}"
+        )
+    if src_str.endswith("/") != dst_str.endswith("/"):
+        raise ValueError(f"Mismatched trailing slash between src={src_str!r} and dst={dst_str!r}")
+
+    src_real = _resolve_with_deepest_ancestor(src_str)
+    dst_real = _resolve_with_deepest_ancestor(dst_str)
+    allowed_prefixes = tuple(sorted({_resolve_with_deepest_ancestor(r) for r in allowed_dst_roots}))
+    if not allowed_prefixes or not _path_matches_prefixes(dst_real, allowed_prefixes):
+        raise ValueError(
+            f"Refusing rsync destination outside authorized cold-backup scope: {dst_real!r} "
+            f"(allowed: {list(allowed_prefixes)})"
+        )
+    if _path_matches_prefixes(src_real, allowed_prefixes) or _path_matches_prefixes(
+        src_real, ("/mnt/z",)
+    ):
+        raise ValueError(f"Refusing cold/9p source path for ext4->9p rsync: {src_real!r}")
+    if _path_matches_prefixes(dst_real, (src_real,)) or _path_matches_prefixes(
+        src_real, (dst_real,)
+    ):
+        raise ValueError(
+            f"Refusing overlapping rsync src/dst paths: src={src_real!r}, dst={dst_real!r}"
+        )
+
+    eff_mountinfo = (
+        mountinfo_path
+        if mountinfo_path is not None
+        else Path(os.environ.get("TIER0_MOUNTINFO_PATH", "").strip() or "/proc/self/mountinfo")
+    )
+    if verify_filesystems:
+        src_fs = validate_operational_data_root_filesystem(src_real, mountinfo_path=eff_mountinfo)
+        if not src_fs["ok"]:
+            raise ValueError(f"Rsync src is not native ext4: {src_fs['reason']} ({src_real})")
+        _mp, dst_fstype, dst_err = _lookup_mount_fstype(dst_real, mountinfo_path=eff_mountinfo)
+        if dst_err is not None or dst_fstype not in _FORBIDDEN_OPERATIONAL_FSTYPES:
+            raise ValueError(
+                f"Rsync dst is not mounted on 9p/drvfs: fstype={dst_fstype!r} err={dst_err!r}"
+            )
+
+    flags = RSYNC_EXT4_TO_9P_ROOT_FLAGS if mirrored else RSYNC_EXT4_TO_9P_PUBLIC_FLAGS
+    return ["rsync", *flags, "--", src_str, dst_str]
+
+
+def _normalize_posix_path(raw: str) -> str:
+    return os.path.normpath(raw.replace("\\", "/"))
+
+
+def validate_narrow_mise_trust_path(
+    target: Path | str,
+    *,
+    home_dir: Path | None = None,
+    require_exists: bool = False,
+) -> tuple[bool, str]:
+    """Fail-closed guard ensuring `mise trust` targets only a single concrete checkout/config."""
+    raw = str(target).strip()
+    if not raw or "\x00" in raw or "\n" in raw or "\r" in raw:
+        return (False, "empty_or_control_char")
+    if raw.startswith("-"):
+        return (False, "flag_injection_rejected")
+    if any(tok in raw for tok in ("*", "?", "[", "]", "~")):
+        return (False, "wildcard_or_unexpanded_tilde_rejected")
+    unix_raw = raw.replace("\\", "/")
+    if not unix_raw.startswith("/"):
+        return (False, "relative_path_rejected")
+    raw_parts = [part for part in unix_raw.split("/") if part]
+    if ".." in raw_parts or "." in raw_parts:
+        return (False, "dot_traversal_rejected")
+
+    norm = _normalize_posix_path(unix_raw)
+    home_path = _normalize_posix_path(str(home_dir if home_dir is not None else Path.home()))
+    broad_roots: set[str] = {
+        "/",
+        "/home",
+        "/mnt",
+        "/mnt/z",
+        "/mnt/z/workspaces",
+        "/mnt/z/workspaces/noesis",
+        _normalize_posix_path(tempfile.gettempdir()),
+        "/var",
+        "/etc",
+        home_path,
+        f"{home_path}/workspaces",
+        f"{home_path}/workspaces/noesis",
+        f"{home_path}/orca",
+        f"{home_path}/orca/workspaces",
+        f"{home_path}/.config",
+        f"{home_path}/.config/mise",
+    }
+
+    norm_path = Path(norm)
+    is_config_leaf = norm_path.name in _MISE_CONFIG_FILENAMES
+    effective_dir = _normalize_posix_path(str(norm_path.parent)) if is_config_leaf else norm
+    if norm in broad_roots or effective_dir in broad_roots:
+        return (False, f"broad_ancestor_trust_rejected:{effective_dir}")
+
+    # Under container roots (e.g. $HOME/orca/workspaces/<group>/<wt>), require a concrete leaf.
+    for container in (f"{home_path}/orca/workspaces",):
+        prefix = f"{container}/"
+        if effective_dir.startswith(prefix):
+            rel_parts = [p for p in effective_dir[len(prefix) :].split("/") if p]
+            if len(rel_parts) < 2:
+                return (False, f"broad_workspace_group_rejected:{effective_dir}")
+
+    if require_exists:
+        if not norm_path.exists():
+            return (False, f"target_missing:{norm}")
+        real_target = _normalize_posix_path(os.path.realpath(norm))
+        real_dir = (
+            _normalize_posix_path(str(Path(real_target).parent))
+            if Path(real_target).name in _MISE_CONFIG_FILENAMES
+            else real_target
+        )
+        if real_target in broad_roots or real_dir in broad_roots:
+            return (False, f"symlink_escapes_to_broad_root:{real_target}")
+        if norm_path.is_symlink() and real_dir != effective_dir:
+            return (False, f"symlink_target_mismatch:{real_target}")
+        if is_config_leaf and not norm_path.is_file():
+            return (False, f"config_target_not_file:{norm}")
+        if not is_config_leaf and not norm_path.is_dir():
+            return (False, f"checkout_target_not_dir:{norm}")
+
+    return (True, "ok")
+
+
+def build_narrow_mise_trust_command(
+    target: Path | str,
+    *,
+    home_dir: Path | None = None,
+    require_exists: bool = False,
+) -> list[str]:
+    """Build a fail-closed narrow `mise trust` command for one concrete checkout/config."""
+    ok, reason = validate_narrow_mise_trust_path(
+        target,
+        home_dir=home_dir,
+        require_exists=require_exists,
+    )
+    if not ok:
+        raise ValueError(f"Refusing non-narrow mise trust target {target!r}: {reason}")
+    return ["mise", "trust", str(target).strip()]
+
+
+def _path_matches_prefixes(candidate: str, prefixes: tuple[str, ...]) -> bool:
+    norm = candidate.rstrip("/") or "/"
+    for prefix in prefixes:
+        clean = prefix.rstrip("/") or "/"
+        if norm == clean or norm.startswith(f"{clean}/"):
+            return True
+    return False
+
+
+def _resolve_git_metadata_dirs_readonly(target_path: Path) -> tuple[bool, list[Path], list[str]]:
+    """Resolve repo, worktree, and common Git metadata via read-only `git rev-parse`.
+
+    Fail-closed: rejects missing targets, empty `.git` dirs, broken `.git` pointers,
+    missing `commondir` in linked worktrees, and any non-zero `git rev-parse` exit.
+    """
+    if not target_path.is_dir():
+        return (False, [], [f"target_not_directory:{target_path}"])
+
+    git_exe = shutil.which("git")
+    if git_exe is None:
+        return (False, [], ["git_binary_missing"])
+
+    # Explicitly check broken linked-worktree pointers before rev-parse can climb upward.
+    dot_git = target_path / ".git"
+    is_linked_worktree = False
+    try:
+        if dot_git.is_file():
+            is_linked_worktree = True
+            lines = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
+            if not lines or not lines[0].startswith("gitdir:"):
+                return (False, [], [f"invalid_gitdir_file:{dot_git}"])
+            raw_gitdir = lines[0].split(":", 1)[1].strip()
+            if not raw_gitdir:
+                return (False, [], [f"empty_gitdir_pointer:{dot_git}"])
+            resolved_ptr = (target_path / raw_gitdir).resolve(strict=False)
+            if not resolved_ptr.is_dir():
+                return (False, [], [f"missing_gitdir_target:{resolved_ptr}"])
+            commondir_file = resolved_ptr / "commondir"
+            if not commondir_file.is_file():
+                return (False, [], [f"missing_worktree_commondir:{commondir_file}"])
+            raw_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+            if not raw_common:
+                return (False, [], [f"empty_worktree_commondir:{commondir_file}"])
+            resolved_common_ptr = (resolved_ptr / raw_common).resolve(strict=False)
+            if not resolved_common_ptr.is_dir():
+                return (False, [], [f"missing_commondir_target:{resolved_common_ptr}"])
+        elif dot_git.is_dir():
+            if not (dot_git / "HEAD").is_file() or not (dot_git / "objects").is_dir():
+                return (False, [], [f"incomplete_git_dir:{dot_git}"])
+        elif not ((target_path / "HEAD").is_file() and (target_path / "objects").is_dir()):
+            return (False, [], [f"not_a_git_repository:{target_path}"])
+    except OSError as exc:
+        return (False, [], [f"git_metadata_unreadable:{exc}"])
+
+    real_target = os.path.realpath(str(target_path))
+    ro_env = {
+        **os.environ,
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    proc = subprocess.run(  # noqa: S603
+        [
+            git_exe,
+            "-C",
+            str(target_path),
+            "-c",
+            f"safe.directory={real_target}",
+            "-c",
+            f"safe.directory={target_path}",
+            "rev-parse",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+        env=ro_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or proc.stdout).strip().splitlines()[:1]
+        detail = err_msg[0] if err_msg else f"exit_{proc.returncode}"
+        return (False, [], [f"git_rev_parse_failed:{proc.returncode}:{detail}"])
+
+    out_lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if len(out_lines) != 2:
+        return (False, [], [f"git_rev_parse_unexpected_output:{len(out_lines)}"])
+
+    resolved_dirs: list[Path] = []
+    for raw_dir in out_lines:
+        cand = Path(raw_dir)
+        if not cand.is_absolute():
+            cand = target_path / cand
+        cand_real = Path(os.path.realpath(str(cand)))
+        if not cand_real.is_dir():
+            return (False, [], [f"missing_discovered_git_dir:{cand_real}"])
+        resolved_dirs.append(cand_real)
+
+    git_dir, common_dir = resolved_dirs[0], resolved_dirs[1]
+    if not (git_dir / "HEAD").is_file() or not (common_dir / "objects").is_dir():
+        return (False, [], [f"incomplete_discovered_git_metadata:{git_dir}:{common_dir}"])
+    if is_linked_worktree and git_dir == common_dir:
+        return (False, [], [f"linked_worktree_missing_distinct_commondir:{git_dir}"])
+
+    deduped = list(dict.fromkeys((git_dir, common_dir)))
+    return (True, deduped, [])
+
+
+def _discover_git_lockfiles_readonly(git_dirs: Sequence[Path]) -> tuple[bool, list[str], list[str]]:
+    """Recursively inspect ALL *.lock entries under common & per-worktree Git metadata RO."""
+    found: list[str] = []
+    scan_errors: list[str] = []
+
+    def _on_walk_error(exc: OSError) -> None:
+        scan_errors.append(f"git_walk_error:{exc}")
+
+    for gdir in git_dirs:
+        if not gdir.is_dir():
+            scan_errors.append(f"missing_git_metadata_dir:{gdir}")
+            continue
+        for dirpath, dirnames, filenames in os.walk(
+            gdir, topdown=True, onerror=_on_walk_error, followlinks=False
+        ):
+            for name in filenames:
+                if name.endswith(".lock"):
+                    found.append(os.path.join(dirpath, name))
+            for dname in dirnames:
+                if dname.endswith(".lock"):
+                    found.append(os.path.join(dirpath, dname))
+    return (len(scan_errors) == 0, sorted(set(found)), scan_errors)
+
+
+def inspect_git_open_handles_readonly(
+    target_root: Path | str,
+    *,
+    proc_root: Path = Path("/proc"),
+    self_pid: int | None = None,
+) -> dict[str, Any]:
+    """Read-only preflight inspecting open /proc handles and Git lockfiles before drain.
+
+    Strictly fail-closed & read-only: never signals/kills processes, never mutates target_root,
+    verifies immutable risk.py SHA-256, rejects missing/non-Git targets, recursively checks all
+    common & worktree *.lock files (including ref-locks), and fails closed whenever any live
+    PID's /proc/<pid>/{cwd,fd} cannot be inspected.
+    """
+    risk_sha = verify_risk_kernel_sha256()
+    raw_target = str(target_root).strip()
+    if not raw_target or "\x00" in raw_target:
+        raise ValueError(f"Invalid target_root: {target_root!r}")
+
+    target_path = Path(raw_target)
+    valid_git_repo, git_dirs, fail_closed_reasons = _resolve_git_metadata_dirs_readonly(target_path)
+
+    prefixes_set = {_normalize_posix_path(raw_target)}
+    try:
+        if target_path.exists():
+            prefixes_set.add(_normalize_posix_path(os.path.realpath(raw_target)))
+        for gdir in git_dirs:
+            prefixes_set.add(_normalize_posix_path(str(gdir)))
+            if gdir.exists():
+                prefixes_set.add(_normalize_posix_path(os.path.realpath(str(gdir))))
+    except OSError as exc:
+        fail_closed_reasons.append(f"prefix_resolve_error:{exc}")
+    prefixes = tuple(sorted(prefixes_set))
+
+    skip_pid = os.getpid() if self_pid is None else self_pid
+    open_handles: list[dict[str, Any]] = []
+    incomplete_proc_pids: list[dict[str, Any]] = []
+    proc_scan_ok = proc_root.is_dir()
+    if not proc_scan_ok:
+        fail_closed_reasons.append(f"proc_root_missing:{proc_root}")
+
+    if proc_scan_ok:
+        try:
+            proc_entries = sorted(proc_root.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            proc_entries = []
+            proc_scan_ok = False
+            fail_closed_reasons.append(f"proc_root_unreadable:{exc}")
+
+        for entry in proc_entries:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if skip_pid >= 0 and pid == skip_pid:
+                continue
+
+            comm = ""
+            cmdline_args: list[str] = []
+            try:
+                comm_path = entry / "comm"
+                if comm_path.is_file():
+                    comm = comm_path.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                pass
+            try:
+                cmd_path = entry / "cmdline"
+                if cmd_path.is_file():
+                    raw_cmd = cmd_path.read_bytes()
+                    cmdline_args = [
+                        tok.decode("utf-8", errors="replace")
+                        for tok in raw_cmd.split(b"\x00")
+                        if tok
+                    ]
+            except OSError:
+                pass
+
+            is_git_proc = comm == "git" or any(Path(arg).name == "git" for arg in cmdline_args[:2])
+
+            # 1. Process current working directory (fail closed on unreadable live PID).
+            cwd_link = entry / "cwd"
+            try:
+                cwd_target = os.readlink(cwd_link)
+            except FileNotFoundError:
+                if entry.exists():
+                    incomplete_proc_pids.append({"pid": pid, "reason": "cwd_missing", "comm": comm})
+                continue
+            except OSError as exc:
+                if entry.exists():
+                    incomplete_proc_pids.append(
+                        {"pid": pid, "reason": f"cwd_unreadable:{exc.errno}", "comm": comm}
+                    )
+                cwd_target = ""
+            if cwd_target:
+                deleted = cwd_target.endswith(" (deleted)")
+                clean_cwd = cwd_target[: -len(" (deleted)")] if deleted else cwd_target
+                if _path_matches_prefixes(clean_cwd, prefixes):
+                    open_handles.append(
+                        {
+                            "pid": pid,
+                            "kind": "cwd",
+                            "path": clean_cwd,
+                            "deleted": deleted,
+                            "is_git_process": is_git_proc,
+                            "comm": comm,
+                        }
+                    )
+
+            # 2. Open file descriptors under /proc/<pid>/fd/* (fail closed on unreadable live PID).
+            fd_dir = entry / "fd"
+            try:
+                fd_entries = sorted(fd_dir.iterdir(), key=lambda p: p.name)
+            except FileNotFoundError:
+                if entry.exists():
+                    incomplete_proc_pids.append(
+                        {"pid": pid, "reason": "fd_dir_missing", "comm": comm}
+                    )
+                continue
+            except OSError as exc:
+                if entry.exists():
+                    incomplete_proc_pids.append(
+                        {"pid": pid, "reason": f"fd_dir_unreadable:{exc.errno}", "comm": comm}
+                    )
+                continue
+            for fd_entry in fd_entries:
+                try:
+                    fd_target = os.readlink(fd_entry)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    if entry.exists():
+                        incomplete_proc_pids.append(
+                            {
+                                "pid": pid,
+                                "reason": f"fd_link_unreadable:{fd_entry.name}:{exc.errno}",
+                                "comm": comm,
+                            }
+                        )
+                    continue
+                deleted = fd_target.endswith(" (deleted)")
+                clean_fd = fd_target[: -len(" (deleted)")] if deleted else fd_target
+                if _path_matches_prefixes(clean_fd, prefixes):
+                    open_handles.append(
+                        {
+                            "pid": pid,
+                            "kind": "fd",
+                            "fd": fd_entry.name,
+                            "path": clean_fd,
+                            "deleted": deleted,
+                            "is_git_process": is_git_proc,
+                            "comm": comm,
+                        }
+                    )
+
+    if valid_git_repo:
+        lockfile_scan_ok, git_lockfiles, lock_errors = _discover_git_lockfiles_readonly(git_dirs)
+        fail_closed_reasons.extend(lock_errors)
+    else:
+        lockfile_scan_ok = False
+        git_lockfiles = []
+
+    if incomplete_proc_pids:
+        fail_closed_reasons.append(f"incomplete_proc_inspection:{len(incomplete_proc_pids)}")
+
+    blocking_pids = sorted({int(h["pid"]) for h in open_handles})
+    inspection_complete = (
+        valid_git_repo and proc_scan_ok and lockfile_scan_ok and len(incomplete_proc_pids) == 0
+    )
+    drain_safe = inspection_complete and len(open_handles) == 0 and len(git_lockfiles) == 0
+    return {
+        "schema_version": "tier0.git-open-handle-drain-preflight.v1",
+        "read_only": True,
+        "target_root": _normalize_posix_path(raw_target),
+        "valid_git_repo": valid_git_repo,
+        "git_metadata_dirs": [str(g) for g in git_dirs],
+        "matched_prefixes": list(prefixes),
+        "proc_scan_ok": proc_scan_ok,
+        "lockfile_scan_ok": lockfile_scan_ok,
+        "complete": inspection_complete,
+        "inspection_complete": inspection_complete,
+        "incomplete_proc_pids": incomplete_proc_pids,
+        "fail_closed_reasons": fail_closed_reasons,
+        "drain_safe": drain_safe,
+        "open_handle_count": len(open_handles),
+        "git_lockfile_count": len(git_lockfiles),
+        "blocking_pids": blocking_pids,
+        "open_handles": open_handles,
+        "git_lockfiles": git_lockfiles,
+        "risk_kernel_sha256": risk_sha,
+    }
 
 
 def default_workflow_manifest_path(

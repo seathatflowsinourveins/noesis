@@ -374,7 +374,14 @@ def test_systemd_units_syntax_and_paper_only_guardrails() -> None:
     svc.read_string(svc_text)
     assert svc["Service"]["Type"] == "oneshot"
     assert svc["Service"]["User"] == "sota"
-    assert svc["Service"]["WorkingDirectory"] == "/mnt/z/noesis"
+    assert svc["Service"]["WorkingDirectory"] == "~"
+    assert "Environment=PYTHONDONTWRITEBYTECODE=1" in svc_text
+    assert 'TIER0_DATA_ROOT="$${TIER0_DATA_ROOT:-$$HOME/sota-data}"' in svc_text
+    mod = _load_loop_module()
+    assert (
+        'sha256sum "$${TIER0_REPO_ROOT:-$$HOME/noesis}/src/tier0_sota/risk.py"' in svc_text
+        and mod.EXPECTED_RISK_KERNEL_SHA256 in svc_text
+    )
     assert svc["Service"]["MemoryMax"] == "6G"
     assert svc["Service"]["Nice"] == "10"
     assert 'UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv"' in svc_text
@@ -903,3 +910,1150 @@ def test_playback_refresh_runs_on_its_own_budget_and_partial_progress_is_not_a_f
         == {"ok": "PASS", "warn": "WARN", "failed": "FAIL"}[stage_status]
     )
     assert heartbeat["stages"]["stage_4_parity_and_workflow_refresh"] == s4
+
+
+def test_tier0_data_root_ext4_defaults_and_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Allowed runtime modules default to ext4 ~/sota-data on POSIX and obey TIER0_DATA_ROOT."""
+    from tier0_sota import definitions as defs_mod
+    from tier0_sota import discovery as disc_mod
+    from tier0_sota.live import paper_farm as pf_mod
+    from tier0_sota.live import scanner as sc_mod
+    from tier0_sota.live import workflow_manifest as wf_mod
+
+    expected_default = Path("Z:/sota-data") if os.name == "nt" else Path.home() / "sota-data"
+    monkeypatch.delenv("TIER0_DATA_ROOT", raising=False)
+    assert wf_mod.default_native_data_root() == expected_default
+    assert wf_mod.resolve_data_root() == expected_default
+    assert defs_mod._resolve_data_root() == expected_default
+    assert pf_mod._default_stage4_receipt_path() == (
+        expected_default / "manifests" / "stage4_drills_receipt.json"
+    )
+    assert sc_mod._resolve_scanner_data_root() == expected_default
+    assert disc_mod._default_native_data_root() == expected_default
+
+    override = tmp_path / "custom-ext4-data"
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(override))
+    assert wf_mod.resolve_data_root() == override
+    assert defs_mod._resolve_data_root() == override
+    assert pf_mod._default_stage4_receipt_path() == (
+        override / "manifests" / "stage4_drills_receipt.json"
+    )
+    assert sc_mod._resolve_scanner_data_root() == override
+
+
+def test_risk_kernel_sha256_immutable_positive_and_negative_control(tmp_path: Path) -> None:
+    """Immutable risk.py SHA-256 check passes on canonical file and fails closed on tampering."""
+    from tier0_sota.live import workflow_manifest as wf_mod
+
+    digest = wf_mod.verify_risk_kernel_sha256(REPO_ROOT / "src" / "tier0_sota" / "risk.py")
+    assert digest == wf_mod.EXPECTED_RISK_SHA256
+
+    tampered = tmp_path / "risk.py"
+    tampered.write_text("# tampered\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        wf_mod.verify_risk_kernel_sha256(tampered)
+
+    with pytest.raises(RuntimeError, match="Missing immutable risk kernel"):
+        wf_mod.verify_risk_kernel_sha256(tmp_path / "nonexistent_risk.py")
+
+
+def test_narrow_mise_trust_positive_and_negative_controls(tmp_path: Path) -> None:
+    """Positive/negative narrow mise trust guard accepts checkouts and rejects broad roots."""
+    from tier0_sota.live import workflow_manifest as wf_mod
+
+    fake_home = tmp_path / "home" / "sota"
+    wt_dir = fake_home / "orca" / "workspaces" / "ci-525" / "feat-branch"
+    wt_dir.mkdir(parents=True)
+    wt_mise = wt_dir / "mise.toml"
+    wt_mise.write_text('[env]\nPYTHONDONTWRITEBYTECODE = "1"\n', encoding="utf-8")
+
+    # Positive controls: concrete checkout directory and concrete mise.toml file.
+    for allowed in (wt_dir, wt_mise, fake_home / "noesis", fake_home / "noesis" / "mise.toml"):
+        ok, reason = wf_mod.validate_narrow_mise_trust_path(allowed, home_dir=fake_home)
+        assert ok is True, f"expected narrow target allowed: {allowed} ({reason})"
+    built_cmd = wf_mod.build_narrow_mise_trust_command(
+        wt_mise, home_dir=fake_home, require_exists=True
+    )
+    assert built_cmd == ["mise", "trust", str(wt_mise)]
+
+    # Negative controls: broad roots, ancestor groups, globs, traversal, flags, and symlink escapes.
+    bad_targets: tuple[str, ...] = (
+        "",
+        "/",
+        "/home",
+        "/mnt",
+        "/mnt/z",
+        "/mnt/z/workspaces",
+        str(fake_home),
+        str(fake_home / "workspaces"),
+        str(fake_home / "orca"),
+        str(fake_home / "orca" / "workspaces"),
+        str(fake_home / "orca" / "workspaces" / "ci-525"),
+        str(fake_home / ".config" / "mise"),
+        "--all",
+        "mise.toml",
+        str(fake_home / "workspaces" / "*"),
+        str(wt_dir / ".." / "mise.toml"),
+        "~/noesis/mise.toml",
+    )
+    for bad in bad_targets:
+        ok, _reason = wf_mod.validate_narrow_mise_trust_path(bad, home_dir=fake_home)
+        assert ok is False, f"expected broad/unsafe mise trust target rejected: {bad!r}"
+        with pytest.raises(ValueError, match="Refusing non-narrow mise trust target"):
+            wf_mod.build_narrow_mise_trust_command(bad, home_dir=fake_home)
+
+    # Symlink escaping into a broad root must fail closed when require_exists=True.
+    escape_link = wt_dir / "mise.local.toml"
+    escape_link.symlink_to(fake_home)
+    ok_esc, reason_esc = wf_mod.validate_narrow_mise_trust_path(
+        escape_link, home_dir=fake_home, require_exists=True
+    )
+    assert ok_esc is False and "symlink" in reason_esc
+
+    # Isolated live mise CLI smoke (strict allowlist env excluding CI/GITHUB_ACTIONS).
+    mise_exe = shutil.which("mise")
+    if mise_exe is not None and os.name != "nt":
+        sibling_dir = fake_home / "orca" / "workspaces" / "ci-525" / "sibling-branch"
+        sibling_dir.mkdir(parents=True)
+        sibling_mise = sibling_dir / "mise.toml"
+        sibling_mise.write_text('[env]\nPYTHONDONTWRITEBYTECODE = "1"\n', encoding="utf-8")
+
+        iso_env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": str(fake_home),
+            "USER": "sota",
+            "LANG": "C.UTF-8",
+            "MISE_CONFIG_DIR": str(tmp_path / "mise-cfg"),
+            "MISE_DATA_DIR": str(tmp_path / "mise-data"),
+            "MISE_STATE_DIR": str(tmp_path / "mise-state"),
+            "MISE_CACHE_DIR": str(tmp_path / "mise-cache"),
+        }
+        before = subprocess.run(  # noqa: S603
+            [mise_exe, "trust", "--show", str(wt_mise)],
+            cwd=str(wt_dir),
+            env=iso_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert before.returncode == 0
+        assert "untrusted" in (before.stdout + before.stderr).lower()
+
+        sib_before = subprocess.run(  # noqa: S603
+            [mise_exe, "trust", "--show", str(sibling_mise)],
+            cwd=str(sibling_dir),
+            env=iso_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sib_before.returncode == 0
+        assert "untrusted" in (sib_before.stdout + sib_before.stderr).lower()
+
+        cmd = wf_mod.build_narrow_mise_trust_command(
+            wt_mise, home_dir=fake_home, require_exists=True
+        )
+        cmd[0] = mise_exe
+        trust_proc = subprocess.run(  # noqa: S603
+            cmd,
+            cwd=str(wt_dir),
+            env=iso_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert trust_proc.returncode == 0, trust_proc.stdout + trust_proc.stderr
+
+        after = subprocess.run(  # noqa: S603
+            [mise_exe, "trust", "--show", str(wt_mise)],
+            cwd=str(wt_dir),
+            env=iso_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert after.returncode == 0
+        assert "trusted" in (after.stdout + after.stderr).lower()
+        assert "untrusted" not in (after.stdout + after.stderr).lower()
+
+        # Unrelated sibling config must remain untrusted after trusting wt_mise.
+        sib_after = subprocess.run(  # noqa: S603
+            [mise_exe, "trust", "--show", str(sibling_mise)],
+            cwd=str(sibling_dir),
+            env=iso_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sib_after.returncode == 0
+        assert "untrusted" in (sib_after.stdout + sib_after.stderr).lower()
+
+        # Paired negative control: inheriting CI=true/GITHUB_ACTIONS=true auto-trusts untrusted cfg.
+        ci_env = {**iso_env, "CI": "true", "GITHUB_ACTIONS": "true"}
+        ci_before = subprocess.run(  # noqa: S603
+            [mise_exe, "trust", "--show", str(sibling_mise)],
+            cwd=str(sibling_dir),
+            env=ci_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ci_before.returncode == 0
+        assert "trusted" in (ci_before.stdout + ci_before.stderr).lower()
+        assert "untrusted" not in (ci_before.stdout + ci_before.stderr).lower()
+
+
+def test_sealed_495_r4_ext4_to_9p_rsync_flags_positive_and_negative(tmp_path: Path) -> None:
+    """Verify exact Item 495 R4 sealed rsync flag profiles and destination scoping."""
+    from tier0_sota.live import workflow_manifest as wf_mod
+
+    expected_root = (
+        "-rl",
+        "--no-perms",
+        "--no-owner",
+        "--no-group",
+        "--no-times",
+        "--omit-dir-times",
+        "--delete",
+        "--checksum",
+    )
+    expected_pub = (
+        "-rl",
+        "--no-perms",
+        "--no-owner",
+        "--no-group",
+        "--no-times",
+        "--omit-dir-times",
+        "--checksum",
+    )
+    assert expected_root == wf_mod.RSYNC_EXT4_TO_9P_ROOT_FLAGS
+    assert expected_pub == wf_mod.RSYNC_EXT4_TO_9P_PUBLIC_FLAGS
+    assert wf_mod.RSYNC_EXT4_TO_EXT4_ROOT_FLAGS == ("-aH", "--delete", "--checksum")
+    assert wf_mod.RSYNC_EXT4_TO_EXT4_PUBLIC_FLAGS == ("-a", "--checksum")
+
+    assert wf_mod.validate_ext4_to_9p_rsync_flags(expected_root, mirrored=True) == (True, [])
+    assert wf_mod.validate_ext4_to_9p_rsync_flags(expected_pub, mirrored=False) == (True, [])
+    # Default verify_filesystems=True: mountinfo-backed positive & negative controls.
+    bind_9p_src = tmp_path / "bind-9p-src"
+    bind_9p_src.mkdir()
+    fake_mountinfo = tmp_path / "mountinfo"
+    fake_mountinfo.write_text(
+        "22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n"
+        "45 22 0:39 / /mnt/z rw,noatime - 9p drvfs rw\n"
+        f"46 22 0:39 / {bind_9p_src} rw,noatime - 9p drvfs rw\n",
+        encoding="utf-8",
+    )
+    ext4_src = str(tmp_path / "ext4-sota-data") + "/"
+    ext4_pub = str(tmp_path / "ext4-sota-data" / "pub") + "/"
+    # Default call (without passing verify_filesystems) enforces ext4->9p mount check.
+    root_args = wf_mod.build_ext4_to_9p_rsync_args(
+        ext4_src, "/mnt/z/sota-data/", mirrored=True, mountinfo_path=fake_mountinfo
+    )
+    assert root_args == [
+        "rsync",
+        *expected_root,
+        "--",
+        ext4_src,
+        "/mnt/z/sota-data/",
+    ]
+    pub_args = wf_mod.build_ext4_to_9p_rsync_args(
+        ext4_pub, "/mnt/z/sota-data/pub/", mirrored=False, mountinfo_path=fake_mountinfo
+    )
+    assert pub_args == [
+        "rsync",
+        *expected_pub,
+        "--",
+        ext4_pub,
+        "/mnt/z/sota-data/pub/",
+    ]
+    # Negative control under DEFAULT verify_filesystems=True: 9p source bind alias is refused!
+    with pytest.raises(ValueError, match="not native ext4"):
+        wf_mod.build_ext4_to_9p_rsync_args(
+            str(bind_9p_src) + "/", "/mnt/z/sota-data/", mountinfo_path=fake_mountinfo
+        )
+
+    # Negative controls: metadata-preserving flags that trigger 9p/drvfs EPERM exit 23 fail closed.
+    for bad_flags in (
+        ("-aH", "--delete", "--checksum"),
+        ("-a", "--checksum"),
+        ("-rlptgoD", "--delete", "--checksum"),
+        ("-rl", "--perms", "--checksum"),
+        ("-rl", "--times", "--checksum"),
+    ):
+        ok, errs = wf_mod.validate_ext4_to_9p_rsync_flags(bad_flags, mirrored=True)
+        assert ok is False and errs
+
+    # Destination scoping, trailing-slash, and filesystem negative controls.
+    with pytest.raises(ValueError, match="Unsafe rsync src path"):
+        wf_mod.build_ext4_to_9p_rsync_args("--delete", "/mnt/z/sota-data/")
+    with pytest.raises(ValueError, match="trailing '/'"):
+        wf_mod.build_ext4_to_9p_rsync_args(ext4_src.rstrip("/"), "/mnt/z/sota-data/")
+    with pytest.raises(ValueError, match="outside authorized cold-backup scope"):
+        wf_mod.build_ext4_to_9p_rsync_args(
+            ext4_src, str(tmp_path / "other-ext4") + "/", mountinfo_path=fake_mountinfo
+        )
+    with pytest.raises(ValueError, match="outside authorized cold-backup scope"):
+        wf_mod.build_ext4_to_9p_rsync_args(
+            ext4_src, "/mnt/z/unauthorized/", mountinfo_path=fake_mountinfo
+        )
+    with pytest.raises(ValueError, match="cold/9p source path"):
+        wf_mod.build_ext4_to_9p_rsync_args(
+            "/mnt/z/other/", "/mnt/z/sota-data/", mountinfo_path=fake_mountinfo
+        )
+    with pytest.raises(ValueError, match="not mounted on 9p/drvfs"):
+        wf_mod.build_ext4_to_9p_rsync_args(
+            ext4_src,
+            str(tmp_path / "ext4-dst") + "/",
+            allowed_dst_roots=(tmp_path / "ext4-dst",),
+            mountinfo_path=fake_mountinfo,
+        )
+
+    # Read-only CLI mirror entry (--prepare-r4-mirror-rsync) positive & negative controls.
+    conv_script = REPO_ROOT / "scripts" / "run_multi_runtime_convergence.py"
+    cli_mirror_ok = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-B",
+            str(conv_script),
+            "--prepare-r4-mirror-rsync",
+            ext4_src,
+            "/mnt/z/sota-data/",
+            "--mountinfo-path",
+            str(fake_mountinfo),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_mirror_ok.returncode == 0, cli_mirror_ok.stderr
+    mirror_doc = json.loads(cli_mirror_ok.stdout)
+    assert mirror_doc["ok"] is True
+    assert mirror_doc["executed"] is False
+    assert mirror_doc["argv"] == root_args
+
+    cli_mirror_alias_bad = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-B",
+            str(conv_script),
+            "--prepare-r4-mirror-rsync",
+            str(bind_9p_src) + "/",
+            "/mnt/z/sota-data/",
+            "--mountinfo-path",
+            str(fake_mountinfo),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_mirror_alias_bad.returncode == 1
+    assert json.loads(cli_mirror_alias_bad.stdout)["ok"] is False
+
+
+def test_ro_git_open_handle_drain_preflight_positive_and_negative(tmp_path: Path) -> None:
+    """RO Git drain uses git rev-parse and fails closed on empty .git, missing commondir, locks."""
+    from tier0_sota.live import workflow_manifest as wf_mod
+
+    git_exe = shutil.which("git")
+    assert git_exe is not None
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Tier0 Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Tier0 Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+    repo_dir = tmp_path / "legacy-repo"
+    repo_dir.mkdir()
+    subprocess.run([git_exe, "-C", str(repo_dir), "init", "-q"], env=git_env, check=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_exe, "-C", str(repo_dir), "commit", "--allow-empty", "-q", "-m", "init"],
+        env=git_env,
+        check=True,
+    )
+    git_dir = repo_dir / ".git"
+    conv_script = REPO_ROOT / "scripts" / "run_multi_runtime_convergence.py"
+
+    # 1. Clean real Git repo -> drain_safe=True, complete=True.
+    fake_proc = tmp_path / "proc"
+    fake_proc.mkdir()
+    clean = wf_mod.inspect_git_open_handles_readonly(repo_dir, proc_root=fake_proc, self_pid=-1)
+    assert clean["read_only"] is True
+    assert clean["valid_git_repo"] is True
+    assert clean["proc_scan_ok"] is True
+    assert clean["lockfile_scan_ok"] is True
+    assert clean["complete"] is True
+    assert clean["inspection_complete"] is True
+    assert clean["drain_safe"] is True
+    assert clean["open_handle_count"] == 0
+    assert clean["git_lockfile_count"] == 0
+    assert clean["risk_kernel_sha256"] == wf_mod.EXPECTED_RISK_SHA256
+
+    # 2. Negative controls: missing target, non-git dir, empty .git dir -> blocked (exit 1).
+    missing_res = wf_mod.inspect_git_open_handles_readonly(
+        tmp_path / "does-not-exist", proc_root=fake_proc, self_pid=-1
+    )
+    assert missing_res["valid_git_repo"] is False
+    assert missing_res["complete"] is False
+    assert missing_res["drain_safe"] is False
+
+    plain_dir = tmp_path / "plain-non-git"
+    plain_dir.mkdir()
+    nongit_res = wf_mod.inspect_git_open_handles_readonly(
+        plain_dir, proc_root=fake_proc, self_pid=-1
+    )
+    assert nongit_res["valid_git_repo"] is False
+    assert nongit_res["drain_safe"] is False
+
+    empty_git_repo = tmp_path / "empty-dot-git"
+    (empty_git_repo / ".git").mkdir(parents=True)
+    empty_git_res = wf_mod.inspect_git_open_handles_readonly(
+        empty_git_repo, proc_root=fake_proc, self_pid=-1
+    )
+    assert empty_git_res["valid_git_repo"] is False
+    assert empty_git_res["complete"] is False
+    assert empty_git_res["drain_safe"] is False
+    cli_empty_git = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-B",
+            str(conv_script),
+            "--drain-preflight",
+            str(empty_git_repo),
+            "--drain-proc-root",
+            str(fake_proc),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_empty_git.returncode == 1
+    assert json.loads(cli_empty_git.stdout)["drain_safe"] is False
+
+    # 3. Synthetic /proc negative control: git cwd + open fd + index.lock -> drain_safe=False.
+    pid_dir = fake_proc / "4242"
+    fd_dir = pid_dir / "fd"
+    fd_dir.mkdir(parents=True)
+    (pid_dir / "comm").write_text("git\n", encoding="utf-8")
+    (pid_dir / "cmdline").write_bytes(b"/usr/bin/git\x00status\x00")
+    (pid_dir / "cwd").symlink_to(repo_dir)
+    (fd_dir / "3").symlink_to(git_dir / "objects" / "pack" / "pack-test.pack")
+    lock_file = git_dir / "index.lock"
+    lock_file.write_text("locked\n", encoding="utf-8")
+
+    blocked = wf_mod.inspect_git_open_handles_readonly(repo_dir, proc_root=fake_proc, self_pid=-1)
+    assert blocked["read_only"] is True
+    assert blocked["drain_safe"] is False
+    assert blocked["blocking_pids"] == [4242]
+    assert blocked["open_handle_count"] == 2
+    assert blocked["git_lockfile_count"] == 1
+    assert any(h["kind"] == "cwd" and h["is_git_process"] is True for h in blocked["open_handles"])
+    assert any(h["kind"] == "fd" and h["fd"] == "3" for h in blocked["open_handles"])
+    assert lock_file.is_file()
+    lock_file.unlink()
+    shutil.rmtree(pid_dir)
+
+    # 4. Real linked worktree paired controls:
+    #    (a) clean linked worktree -> exit 0
+    #    (b) held common refs/heads/held.lock -> exit 1
+    #    (c) incomplete linked worktree with missing commondir while common lock exists -> exit 1!
+    wt_dir = tmp_path / "linked-wt"
+    subprocess.run(  # noqa: S603
+        [git_exe, "-C", str(repo_dir), "worktree", "add", "-q", "-b", "wt-branch", str(wt_dir)],
+        env=git_env,
+        check=True,
+    )
+    cli_wt_clean = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-B",
+            str(conv_script),
+            "--drain-preflight",
+            str(wt_dir),
+            "--drain-proc-root",
+            str(fake_proc),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_wt_clean.returncode == 0, cli_wt_clean.stdout + cli_wt_clean.stderr
+    assert json.loads(cli_wt_clean.stdout)["drain_safe"] is True
+
+    held_ref_lock = git_dir / "refs" / "heads" / "held.lock"
+    held_ref_lock.write_text("reflock\n", encoding="utf-8")
+    cli_wt_held = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-B",
+            str(conv_script),
+            "--drain-preflight",
+            str(wt_dir),
+            "--drain-proc-root",
+            str(fake_proc),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_wt_held.returncode == 1
+    held_doc = json.loads(cli_wt_held.stdout)
+    assert held_doc["drain_safe"] is False
+    assert str(held_ref_lock) in held_doc["git_lockfiles"]
+
+    # Remove commondir from the linked worktree while held_ref_lock still exists -> MUST fail!
+    wt_gitdir_line = (wt_dir / ".git").read_text(encoding="utf-8").splitlines()[0]
+    wt_meta = Path(wt_gitdir_line.split(":", 1)[1].strip())
+    (wt_meta / "commondir").unlink()
+    cli_wt_missing_common = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-B",
+            str(conv_script),
+            "--drain-preflight",
+            str(wt_dir),
+            "--drain-proc-root",
+            str(fake_proc),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_wt_missing_common.returncode == 1
+    missing_common_doc = json.loads(cli_wt_missing_common.stdout)
+    assert missing_common_doc["valid_git_repo"] is False
+    assert missing_common_doc["complete"] is False
+    assert missing_common_doc["drain_safe"] is False
+    held_ref_lock.unlink()
+
+    # 5. Incomplete /proc negative control: unreadable live PID fd directory fails closed.
+    unreadable_pid = fake_proc / "9999"
+    unreadable_fd = unreadable_pid / "fd"
+    unreadable_fd.mkdir(parents=True)
+    (unreadable_pid / "comm").write_text("other\n", encoding="utf-8")
+    (unreadable_pid / "cwd").symlink_to(tmp_path)
+    if os.name != "nt" and os.geteuid() != 0:
+        unreadable_fd.chmod(0o000)
+        try:
+            inc = wf_mod.inspect_git_open_handles_readonly(
+                repo_dir, proc_root=fake_proc, self_pid=-1
+            )
+            assert inc["inspection_complete"] is False
+            assert inc["drain_safe"] is False
+            assert any(p["pid"] == 9999 for p in inc["incomplete_proc_pids"])
+        finally:
+            unreadable_fd.chmod(0o700)
+    shutil.rmtree(unreadable_pid)
+
+    # 6. Live Linux /proc verification via symlinked live child PID dir (deterministic non-root).
+    if os.name != "nt" and Path("/proc").is_dir():
+        probe_file = repo_dir / "open_probe.txt"
+        probe_file.write_text("probe\n", encoding="utf-8")
+        holder_script = (
+            "import sys; f = open(sys.argv[1]); "
+            "print('READY', flush=True); sys.stdin.readline(); f.close()"
+        )
+        holder = subprocess.Popen(  # noqa: S603
+            [sys.executable, "-c", holder_script, str(probe_file)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        live_proc = tmp_path / "live-proc"
+        live_proc.mkdir()
+        (live_proc / str(holder.pid)).symlink_to(Path("/proc") / str(holder.pid))
+        try:
+            assert holder.stdout is not None and holder.stdout.readline().strip() == "READY"
+            live_blocked = wf_mod.inspect_git_open_handles_readonly(
+                repo_dir, proc_root=live_proc, self_pid=-1
+            )
+            assert live_blocked["inspection_complete"] is True
+            assert live_blocked["drain_safe"] is False
+            assert holder.pid in live_blocked["blocking_pids"]
+        finally:
+            if holder.stdin is not None:
+                holder.stdin.write("\n")
+                holder.stdin.flush()
+            holder.wait(timeout=10)
+
+        live_clean = wf_mod.inspect_git_open_handles_readonly(
+            repo_dir, proc_root=live_proc, self_pid=-1
+        )
+        assert live_clean["inspection_complete"] is True
+        assert live_clean["drain_safe"] is True
+        assert live_clean["open_handle_count"] == 0
+
+
+def test_nautilus_mcp_stdio_tier0_data_root_positive_and_negative_control(tmp_path: Path) -> None:
+    """FastMCP stdio positive/negative TIER0_DATA_ROOT control on unmodified MCP server."""
+    now_iso = datetime.now(UTC).isoformat()
+    seeded_root = tmp_path / "ext4-sota-data"
+    obs_dir = seeded_root / "manifests"
+    live_dir = seeded_root / "live" / "manifests"
+    obs_dir.mkdir(parents=True)
+    live_dir.mkdir(parents=True)
+    (obs_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.live-account-tier1-telemetry.v1",
+                "generated_at_utc": now_iso,
+                "live_execution_enabled": False,
+                "live_unprotected_shares_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "environment": "LIVE",
+                "paper_only": False,
+                "generated_at_utc": now_iso,
+                "live_execution_enabled": False,
+                "complete": True,
+                "all_shares_protected": True,
+                "unprotected_shares_count": 0,
+                "orders_unreadable_accounts": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "live_promotion_state.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.live-promotion-state.v1",
+                "updated_at": now_iso,
+                "legs": {
+                    "LONG": {
+                        "status": "HOLD",
+                        "live_entry_eligible": False,
+                        "latched": False,
+                        "hold_reasons": ["TIER3_REQUIRES_LIVE_EVIDENCE"],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    empty_root = tmp_path / "empty-stale-root"
+    empty_root.mkdir(parents=True)
+
+    def _call_stdio_tier_status(data_root: Path) -> dict[str, Any]:
+        import asyncio
+
+        from mcp.client.session import ClientSession
+        from mcp.client.stdio import StdioServerParameters, stdio_client
+
+        env = {
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": str(REPO_ROOT / "src"),
+            "TIER0_DATA_ROOT": str(data_root),
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "POLARS_MAX_THREADS": "1",
+            "RAYON_NUM_THREADS": "1",
+        }
+        server_params = StdioServerParameters(
+            command=sys.executable,
+            args=["-B", str(REPO_ROOT / "scripts" / "nautilus_mcp_server.py")],
+            env=env,
+            cwd=str(REPO_ROOT),
+        )
+
+        async def _invoke() -> dict[str, Any]:
+            async with (
+                stdio_client(server_params) as (read_stream, write_stream),
+                ClientSession(read_stream, write_stream) as session,
+            ):
+                await session.initialize()
+                res = await session.call_tool("get_live_tier_status_manifest", {})
+                if isinstance(res.structuredContent, dict):
+                    return dict(res.structuredContent)
+                return json.loads(getattr(res.content[0], "text", "{}"))
+
+        return asyncio.run(_invoke())
+
+    # Positive control: scoped ext4 TIER0_DATA_ROOT resolves all 3 manifests with 0 broker calls.
+    pos = _call_stdio_tier_status(seeded_root)
+    assert pos["ok"] is True
+    assert pos["read_only"] is True
+    assert pos["broker_calls"] == 0
+    assert pos["missing"] == []
+    assert pos["lossless_coverage_complete"] is True
+    assert pos["lossless_coverage_fresh"] is True
+    assert pos["unprotected_shares_count"] == 0
+    for key in ("observer", "lossless_coverage", "live_promotion_state"):
+        assert str(seeded_root.resolve()) in pos["paths"][key]
+
+    # Negative control: unseeded/stale root fails closed with all 3 required manifests missing.
+    neg = _call_stdio_tier_status(empty_root)
+    assert neg["ok"] is False
+    assert neg["broker_calls"] == 0
+    assert neg["missing"] == ["observer", "lossless_coverage", "live_promotion_state"]
+    for key in ("observer", "lossless_coverage", "live_promotion_state"):
+        assert str(empty_root.resolve()) in neg["paths"][key]
+
+
+def _systemd_replace_env_arg(arg: str, env: dict[str, str]) -> str:
+    """Faithful systemd replace_env_arg implementation ($$ -> $, ${VAR}/$VAR expanded)."""
+    out: list[str] = []
+    idx = 0
+    n = len(arg)
+    while idx < n:
+        ch = arg[idx]
+        if ch != "$":
+            out.append(ch)
+            idx += 1
+            continue
+        if idx + 1 < n and arg[idx + 1] == "$":
+            out.append("$")
+            idx += 2
+            continue
+        if idx + 1 < n and arg[idx + 1] == "{":
+            close = arg.find("}", idx + 2)
+            if close != -1:
+                var = arg[idx + 2 : close]
+                out.append(env.get(var, ""))
+                idx = close + 1
+                continue
+        if idx + 1 < n and (arg[idx + 1].isalpha() or arg[idx + 1] == "_"):
+            end = idx + 2
+            while end < n and (arg[end].isalnum() or arg[end] == "_"):
+                end += 1
+            var = arg[idx + 1 : end]
+            out.append(env.get(var, ""))
+            idx = end
+            continue
+        out.append("$")
+        idx += 1
+    return "".join(out)
+
+
+def test_migrated_ext4_systemd_units_guardrails_and_analyze(tmp_path: Path) -> None:
+    """All 8 migrated ext4 systemd units survive systemd replace_env_arg without path collapse."""
+    import shlex
+
+    from tier0_sota.live.workflow_manifest import EXPECTED_RISK_SHA256
+
+    systemd_dir = REPO_ROOT / "docker" / "systemd"
+    system_units = (
+        "tier0-compounding-loop.service",
+        "tier0-early-mover-compound.service",
+        "tier0-live-tier1-telemetry.service",
+        "tier0-node-pilot-sandbox.service",
+        "tier0-paper-farm-execution.service",
+        "tier0-paper-farm-observe.service",
+        "tier0-multi-runtime-convergence.service",
+    )
+    user_units = ("tier0-marimo-workbench.service",)
+    all_units = (*system_units, *user_units)
+    risk_guarded_units = set(system_units) - {"tier0-node-pilot-sandbox.service"}
+
+    fake_home = str(tmp_path / "userhome")
+    custom_repo = str(tmp_path / "custom-repo")
+    custom_data = str(tmp_path / "custom-data")
+
+    for name in all_units:
+        raw = (systemd_dir / name).read_bytes()
+        assert b"\r\n" not in raw, f"CRLF detected in {name}"
+        text = raw.decode("utf-8")
+        cfg = configparser.ConfigParser(strict=False, interpolation=None)
+        cfg.optionxform = lambda optionstr: optionstr
+        cfg.read_string(text)
+        assert "/mnt/z/" not in text, f"unexpected legacy /mnt/z/ reference in {name}"
+        if name in system_units:
+            assert cfg["Service"]["WorkingDirectory"] == "~", name
+            assert 'TIER0_DATA_ROOT="$${TIER0_DATA_ROOT:-$$HOME/sota-data}"' in text, name
+        else:
+            assert cfg["Service"]["WorkingDirectory"] == "%h/noesis/docker/marimo", name
+            assert "Environment=TIER0_DATA_ROOT=%h/sota-data" in text, name
+        if name in risk_guarded_units:
+            assert EXPECTED_RISK_SHA256 in text, name
+            expected_sha_cmd = (
+                'sha256sum "$${TIER0_REPO_ROOT:-$$HOME/noesis}/src/tier0_sota/risk.py"'
+            )
+            assert expected_sha_cmd in text
+
+        # Render every ExecStartPre / ExecStart / ExecStartPost via systemd replace_env_arg
+        # under absent, empty, and explicit TIER0_DATA_ROOT / TIER0_REPO_ROOT.
+        exec_lines = [
+            line.split("=", 1)[1].lstrip("-:@+")
+            for line in text.splitlines()
+            if line.startswith(("ExecStartPre=", "ExecStart=", "ExecStartPost="))
+        ]
+        assert exec_lines, name
+        for mode, extra_env in (
+            ("absent", {}),
+            ("empty", {"TIER0_DATA_ROOT": "", "TIER0_REPO_ROOT": ""}),
+            ("explicit", {"TIER0_DATA_ROOT": custom_data, "TIER0_REPO_ROOT": custom_repo}),
+        ):
+            systemd_env = {"HOME": fake_home, **extra_env}
+            for raw_cmd in exec_lines:
+                rendered_argv = [
+                    _systemd_replace_env_arg(a, systemd_env) for a in shlex.split(raw_cmd)
+                ]
+                shell_script = rendered_argv[-1]
+                # Never collapsed by systemd prior to shell execution.
+                for collapsed in (
+                    '"/manifests"',
+                    '"/scripts/',
+                    '"/src/tier0_sota/risk.py"',
+                    '"/docker/marimo/scratchpad.py"',
+                    'cd ""',
+                    'mkdir -p ""',
+                    '=""',
+                ):
+                    assert collapsed not in shell_script, (
+                        f"{name} ({mode}) collapsed path token {collapsed}: {shell_script}"
+                    )
+                bash_exe = shutil.which("bash")
+                if os.name != "nt" and bash_exe:
+                    # Verify resolved bash evaluation produces expected ext4 paths.
+                    exp_repo = custom_repo if mode == "explicit" else f"{fake_home}/noesis"
+                    exp_data = custom_data if mode == "explicit" else f"{fake_home}/sota-data"
+                    probe = (
+                        'TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$HOME/noesis}"; '
+                        'TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}"; '
+                        'printf "%s|%s|%s\\n" "$TIER0_REPO_ROOT/src/tier0_sota/risk.py" '
+                        '"$TIER0_DATA_ROOT/manifests" "$TIER0_REPO_ROOT/scripts/x.py"'
+                    )
+                    pr = subprocess.run(  # noqa: S603
+                        [bash_exe, "-c", probe],
+                        env={"PATH": "/usr/bin:/bin", **systemd_env},
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    assert pr.stdout.strip() == (
+                        f"{exp_repo}/src/tier0_sota/risk.py|{exp_data}/manifests|{exp_repo}/scripts/x.py"
+                    )
+
+    sa_exe = shutil.which("systemd-analyze")
+    if os.name != "nt" and sa_exe is not None and Path("/run/systemd").is_dir():
+        sa = subprocess.run(  # noqa: S603
+            [sa_exe, "verify", "--man=no", *(str(systemd_dir / u) for u in system_units)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sa.returncode == 0, sa.stdout + sa.stderr
+
+
+def test_dagster_compose_env_matches_container_mount_and_definitions_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compose Dagster services export TIER0_DATA_ROOT matching container mount and definitions."""
+    import yaml
+
+    from tier0_sota import definitions as defs_mod
+
+    compose = yaml.safe_load(
+        (REPO_ROOT / "docker" / "compose.sota.yml").read_text(encoding="utf-8")
+    )
+    for svc_name in ("dagster-code-server", "dagster-webserver", "dagster-daemon"):
+        svc = compose["services"][svc_name]
+        env_map = svc["environment"]
+        assert env_map["TIER0_DATA_ROOT"] == "/mnt/z/sota-data", svc_name
+        assert env_map["TIER0_MARKET_DATA_ROOT"] == "/mnt/z/sota-data/prewall-lake", svc_name
+        vols = svc["volumes"]
+        assert any(
+            str(v).endswith(":/mnt/z/sota-data/manifests")
+            or str(v).endswith(":/mnt/z/sota-data/manifests:ro")
+            for v in vols
+        ), svc_name
+
+    # Writer/reader round-trip via definitions._resolve_data_root() + performance snapshot.
+    container_root = tmp_path / "mounted-sota-data"
+    manifests_dir = container_root / "manifests"
+    manifests_dir.mkdir(parents=True)
+    (manifests_dir / "paper_farm_live_performance_manifest.json").write_text(
+        json.dumps(
+            {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "summary": {"combined_equity_usd": 312500.0},
+                "per_lane": {"ALPACA_PA1": {"equity": 100000.0}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(container_root))
+    assert defs_mod._resolve_data_root() == container_root
+    snap = defs_mod.paper_farm_performance_snapshot()
+    assert isinstance(snap, dict)
+    assert snap["present"] is True
+    assert snap["combined_equity_usd"] == 312500.0
+    assert snap["accounts_count"] == 1
+
+
+def test_operational_data_root_filesystem_guard_and_no_drvfs_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Active operational paths reject 9p/drvfs (incl. symlinks) and drop legacy fallbacks."""
+    from tier0_sota.live import paper_farm as pf_mod
+    from tier0_sota.live import scanner as sc_mod
+    from tier0_sota.live import workflow_manifest as wf_mod
+
+    # 1. paper_farm.default_manifest_dir uses ~/sota-data on POSIX (never Windows Z:\sota-data).
+    monkeypatch.delenv("TIER0_DATA_ROOT", raising=False)
+    expected_default = (
+        Path(r"Z:\sota-data") / "manifests"
+        if os.name == "nt"
+        else Path.home() / "sota-data" / "manifests"
+    )
+    assert pf_mod.default_manifest_dir() == expected_default
+
+    # 2. scanner._resolve_df10_baselines_path no longer falls back to /mnt/z/sota-data.
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "empty-data"))
+    monkeypatch.setenv("TIER0_MARKET_DATA_ROOT", str(tmp_path / "empty-market"))
+    monkeypatch.setattr(sc_mod, "_default_native_data_root", lambda: tmp_path / "empty-native")
+    monkeypatch.setattr(sc_mod.disc, "DEFAULT_MARKET_DATA_ROOT", tmp_path / "empty-disc")
+    assert sc_mod._resolve_df10_baselines_path() is None
+
+    # 3. Operational filesystem guard: native ext4 passes; direct, symlink, bind, & default-alias
+    #    9p/drvfs fail closed.
+    bind_9p = tmp_path / "bind-9p-alias"
+    bind_9p.mkdir()
+    fake_home_alias = tmp_path / "home-with-9p-default"
+    fake_home_alias.mkdir()
+    default_alias = fake_home_alias / "sota-data"
+    default_alias.symlink_to("/mnt/z/sota-data")
+    fake_mountinfo = tmp_path / "mountinfo"
+    fake_mountinfo.write_text(
+        "22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n"
+        "45 22 0:39 / /mnt/z rw,noatime - 9p drvfs rw\n"
+        f"46 22 0:39 / {bind_9p} rw,noatime - 9p drvfs rw\n",
+        encoding="utf-8",
+    )
+    ext4_root = tmp_path / "native-sota-data"
+    ext4_root.mkdir()
+    ok_res = wf_mod.validate_operational_data_root_filesystem(
+        ext4_root, mountinfo_path=fake_mountinfo
+    )
+    assert ok_res["ok"] is True and ok_res["fstype"] == "ext4"
+
+    direct_9p = wf_mod.validate_operational_data_root_filesystem(
+        "/mnt/z/sota-data", mountinfo_path=fake_mountinfo
+    )
+    assert direct_9p["ok"] is False and direct_9p["fstype"] == "9p"
+
+    symlink_to_9p = tmp_path / "alias-to-9p"
+    symlink_to_9p.symlink_to("/mnt/z/sota-data")
+    sym_res = wf_mod.validate_operational_data_root_filesystem(
+        symlink_to_9p, mountinfo_path=fake_mountinfo
+    )
+    assert sym_res["ok"] is False and sym_res["fstype"] == "9p"
+    assert sym_res["resolved_path"].startswith("/mnt/z")
+
+    bind_res = wf_mod.validate_operational_data_root_filesystem(
+        bind_9p, mountinfo_path=fake_mountinfo
+    )
+    assert bind_res["ok"] is False and bind_res["fstype"] == "9p"
+
+    # 4. Operational CLI wiring: require_exists=True on narrow mise trust (existing 0, missing 1,
+    #    fixture HOME 1) + --verify-operational-data-root.
+    conv_script = REPO_ROOT / "scripts" / "run_multi_runtime_convergence.py"
+    fixture_home = tmp_path / "fixture-home"
+    wt_cfg_dir = fixture_home / "orca" / "workspaces" / "ci-525" / "wt-ok"
+    wt_cfg_dir.mkdir(parents=True)
+    existing_mise = wt_cfg_dir / "mise.toml"
+    existing_mise.write_text('[env]\nPYTHONDONTWRITEBYTECODE = "1"\n', encoding="utf-8")
+    trust_env = {**os.environ, "HOME": str(fixture_home)}
+
+    cli_ok = subprocess.run(  # noqa: S603
+        [sys.executable, "-B", str(conv_script), "--verify-narrow-mise-trust", str(existing_mise)],
+        cwd=str(REPO_ROOT),
+        env=trust_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_ok.returncode == 0, cli_ok.stdout + cli_ok.stderr
+    assert json.loads(cli_ok.stdout)["ok"] is True
+
+    cli_missing = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-B",
+            str(conv_script),
+            "--verify-narrow-mise-trust",
+            str(wt_cfg_dir / "missing.toml"),
+        ],
+        cwd=str(REPO_ROOT),
+        env=trust_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_missing.returncode == 1
+    assert json.loads(cli_missing.stdout)["ok"] is False
+
+    cli_home_bad = subprocess.run(  # noqa: S603
+        [sys.executable, "-B", str(conv_script), "--verify-narrow-mise-trust", str(fixture_home)],
+        cwd=str(REPO_ROOT),
+        env=trust_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_home_bad.returncode == 1
+    assert json.loads(cli_home_bad.stdout)["ok"] is False
+
+    cli_drain_bad = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-B",
+            str(conv_script),
+            "--drain-preflight",
+            str(tmp_path / "missing-repo"),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_drain_bad.returncode == 1
+    assert json.loads(cli_drain_bad.stdout)["drain_safe"] is False
+
+    # 5. Normal Compose launch (just docker-up, just ibkr-up) & release (just prod-sync) mount
+    #    guards: native ext4 accepted; direct, symlink, bind, & absent-override default-alias
+    #    DrvFs rejected before docker runs.
+    just_exe = shutil.which("just")
+    mise_bin = shutil.which("mise")
+    if just_exe and "mise/shims" in just_exe and mise_bin:
+        which_proc = subprocess.run(  # noqa: S603
+            [mise_bin, "which", "just"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if which_proc.returncode == 0 and which_proc.stdout.strip():
+            just_exe = which_proc.stdout.strip()
+    bash_exe = shutil.which("bash")
+    if os.name != "nt" and just_exe and bash_exe:
+        shim_bin = tmp_path / "shim-bin"
+        shim_bin.mkdir()
+        docker_log = tmp_path / "docker.log"
+        docker_shim = shim_bin / "docker"
+        docker_shim.write_text(
+            f'#!/usr/bin/env bash\nprintf "DOCKER_OK:%s\\n" "$TIER0_DATA_ROOT" >> "{docker_log}"\n',
+            encoding="utf-8",
+        )
+        docker_shim.chmod(0o755)
+        ss_shim = shim_bin / "ss"
+        ss_shim.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        ss_shim.chmod(0o755)
+
+        ext4_home = tmp_path / "home-ext4"
+        (ext4_home / "sota-data").mkdir(parents=True)
+        base_launch_env = {
+            "PATH": f"{shim_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(ext4_home),
+            "TIER0_MOUNTINFO_PATH": str(fake_mountinfo),
+        }
+
+        # Positive controls: native ext4 accepted by docker-up & ibkr-up.
+        for recipe in ("docker-up", "ibkr-up"):
+            docker_log.unlink(missing_ok=True)
+            proc = subprocess.run(  # noqa: S603
+                [just_exe, recipe],
+                cwd=str(REPO_ROOT),
+                env=base_launch_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"{recipe}: {proc.stderr}"
+            assert docker_log.is_file() and f"DOCKER_OK:{ext4_home / 'sota-data'}" in (
+                docker_log.read_text(encoding="utf-8")
+            )
+
+        # Negative controls: direct 9p, symlink-to-9p, bind-mount-to-9p, and absent override with
+        # default $HOME/sota-data symlinked to 9p are all rejected before docker executes.
+        bad_cases: tuple[tuple[str, dict[str, str]], ...] = (
+            ("direct_9p", {**base_launch_env, "TIER0_DATA_ROOT": "/mnt/z/sota-data"}),
+            ("symlink_9p", {**base_launch_env, "TIER0_DATA_ROOT": str(symlink_to_9p)}),
+            ("bind_9p", {**base_launch_env, "TIER0_DATA_ROOT": str(bind_9p)}),
+            ("default_home_alias_9p", {**base_launch_env, "HOME": str(fake_home_alias)}),
+        )
+        for recipe in ("docker-up", "ibkr-up"):
+            for label, bad_env in bad_cases:
+                docker_log.unlink(missing_ok=True)
+                proc = subprocess.run(  # noqa: S603
+                    [just_exe, recipe],
+                    cwd=str(REPO_ROOT),
+                    env=bad_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert proc.returncode != 0, f"{recipe} accepted {label}"
+                assert not docker_log.exists(), f"{recipe} invoked docker for {label}"
+
+        # Release recipe (prod-sync) check: native ext4 default + validate_prod_sync_data_root
+        # guard (no /mnt/z/sota-data fallback in compose_up_wait/build).
+        prod_sync_body = subprocess.run(  # noqa: S603
+            [just_exe, "--show", "prod-sync"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert "validate_prod_sync_data_root" in prod_sync_body
+        assert 'prod_data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"' in prod_sync_body
+        assert "/mnt/z/sota-data" not in prod_sync_body
+
+        # Extract the clean validate_prod_sync_data_root function directly from justfile.
+        jf_lines = (REPO_ROOT / "justfile").read_text(encoding="utf-8").splitlines()
+        fn_start = next(
+            i for i, ln in enumerate(jf_lines) if "validate_prod_sync_data_root() {" in ln
+        )
+        fn_end = next(
+            i
+            for i in range(fn_start + 1, len(jf_lines))
+            if 'validate_prod_sync_data_root "$prod_data_root"' in jf_lines[i]
+        )
+        prod_guard_script = "\n".join(ln[4:] for ln in jf_lines[fn_start : fn_end + 1])
+        ok_prod = subprocess.run(  # noqa: S603
+            [bash_exe, "-euo", "pipefail", "-c", prod_guard_script],
+            env=base_launch_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ok_prod.returncode == 0, ok_prod.stderr
+        for label, bad_env in bad_cases:
+            bad_prod = subprocess.run(  # noqa: S603
+                [bash_exe, "-euo", "pipefail", "-c", prod_guard_script],
+                env=bad_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert bad_prod.returncode != 0, f"prod-sync guard accepted {label}"
+
+        # configure_paper_farm_ui.sh fails closed on all 4 DrvFs cases too.
+        ui_script = REPO_ROOT / "scripts" / "configure_paper_farm_ui.sh"
+        for label, bad_env in bad_cases:
+            bad_ui = subprocess.run(  # noqa: S603
+                [bash_exe, str(ui_script)],
+                cwd=str(REPO_ROOT),
+                env=bad_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert bad_ui.returncode != 0, f"configure_paper_farm_ui.sh accepted {label}"
+            assert "FAIL-CLOSED" in bad_ui.stderr

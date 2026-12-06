@@ -6,15 +6,13 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 User=sota
-WorkingDirectory=/mnt/z/noesis
+WorkingDirectory=~
 Environment=WSL_DISTRO_NAME=Noesis-SOTA
-Environment=TIER0_REPO_ROOT=/mnt/z/noesis
-Environment=TIER0_DATA_ROOT=/mnt/z/sota-data
 Environment=PYTHONDONTWRITEBYTECODE=1
 Nice=15
 IOSchedulingClass=idle
 CPUQuota=35%
 MemoryMax=512M
 TimeoutStartSec=120
-ExecStartPre=/usr/bin/bash -c 'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && test "$(sha256sum /mnt/z/noesis/src/tier0_sota/risk.py | cut -d" " -f1)" = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"'
-ExecStart=/usr/bin/bash -lc 'export PATH="$HOME/noesis/.venv/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" && uv run --no-sync python /mnt/z/noesis/scripts/run_multi_runtime_convergence.py && uv run --no-sync python /mnt/z/noesis/scripts/build_sota_tracking_manifest.py --strict'
+ExecStartPre=/usr/bin/bash -c 'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && test "$(sha256sum "$${TIER0_REPO_ROOT:-$$HOME/noesis}/src/tier0_sota/risk.py" | cut -d" " -f1)" = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"'
+ExecStart=/usr/bin/bash -lc 'export PATH="$HOME/noesis/.venv/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" TIER0_REPO_ROOT="$${TIER0_REPO_ROOT:-$$HOME/noesis}" TIER0_DATA_ROOT="$${TIER0_DATA_ROOT:-$$HOME/sota-data}" UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" && cd "$$TIER0_REPO_ROOT" && uv run --no-sync python scripts/run_multi_runtime_convergence.py && uv run --no-sync python scripts/build_sota_tracking_manifest.py --strict'
