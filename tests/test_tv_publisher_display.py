@@ -28,12 +28,48 @@ def test_missing_heading_refused():
         project_memberships(((), ()), disarmed=set())
 
 
-def test_static_display_matches_legacy_lists():
+def test_static_display_matches_governed_bytes():
     from tier0_sota.tv.publisher import build_sections, render_watchlist
-    from tier0_sota.tv.tickets import render_tv_watchlist
 
+    expected = b"""###01_MACRO_REGIME_BREADTH
+AMEX:SPY
+NASDAQ:QQQ
+AMEX:IWM
+AMEX:RSP
+NASDAQ:SOXX
+CBOE:VIX
+NASDAQ:TLT
+###02_CRASH_DEFENSIVE_HEDGES
+AMEX:SOXS
+NASDAQ:SQQQ
+AMEX:SPXS
+AMEX:SDOW
+###03_LIVE_MOVERS_TOP15
+###04_DARKPOOL_UNUSUAL_VOL
+###05_BIDIRECTIONAL_PAIRS
+AMEX:SOXL
+AMEX:SOXS
+NASDAQ:TQQQ
+NASDAQ:SQQQ
+AMEX:UPRO
+AMEX:SPXS
+###06_OVERNIGHT_24X5_LEADERS
+NASDAQ:NVDA
+NASDAQ:TSLA
+NASDAQ:AMD
+NASDAQ:PLTR
+NASDAQ:SMCI
+NASDAQ:MSTR
+NASDAQ:COIN
+NASDAQ:AVGO
+NASDAQ:META
+"""
     projection = build_sections([], [], disarmed=set(), source_available=False)
-    assert render_watchlist(projection) == render_tv_watchlist([]).encode()
+    assert len(expected) == 445
+    assert hashlib.sha256(expected).hexdigest() == (
+        "ec93a46e7a007ffefed8f5b8220f4d1b6e8d5f0fe5a429e07d84ee2cbf533d7b"
+    )
+    assert render_watchlist(projection) == expected
 
 
 def test_uncapped_display_uses_shared_eligibility_and_full_disarm():

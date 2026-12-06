@@ -136,13 +136,7 @@ function tv-watchlist-payload {
         [string]$OutDir = $script:Tier0PackDir,
         [ValidateSet('ALPACA', 'IBKR')][string]$Venue = 'ALPACA'
     )
-    $payloadPath = Join-Path $OutDir 'tv_watchlist_sync_payload.json'
-    if (-not (Test-Path -LiteralPath $payloadPath)) {
-        tv-tickets -OutDir $OutDir -Venue $Venue | Out-Null
-    }
-    if (Test-Path -LiteralPath $payloadPath) {
-        Get-Content -LiteralPath $payloadPath -Encoding UTF8
-    }
+    throw "Use the display publisher's private watchlist and sync payload with their matching receipts."
 }
 
 function tv-sync-pine {
@@ -192,14 +186,7 @@ function tv-copy-watchlist {
         [ValidateSet('ALPACA', 'IBKR')][string]$Venue = 'ALPACA',
         [ValidateSet('', 'IBKR_PAPER_4002', 'ALPACA_PAPER_200', 'ALPACA_PAPER_1000', 'IBKR_LIVE_3000', 'ALPACA_LIVE_PRO_LINE_1000', 'ALPACA_LIVE_ELITE_SMART_ROUTER')][string]$VenueProfile = ''
     )
-    $wArgs = @('-B', '-m', 'tier0_sota.tv.tickets', '--manifest-dir', $ManifestDir, '--out-dir', $OutDir, '--venue', $Venue)
-    if ($VenueProfile) { $wArgs += @('--venue-profile', $VenueProfile) }
-    Invoke-Tier0Python -Arguments $wArgs | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "tier0_sota.tv.tickets exited with code $LASTEXITCODE" }
-    $wlPath = Join-Path $OutDir 'tier0_sota_tv_watchlists_live.txt'
-    $wlPath | Set-Clipboard
-    Write-Host "[OK] Refreshed and copied watchlist path to clipboard: $wlPath" -ForegroundColor Green
-    Write-Host "[TV] TradingView -> Watchlist menu (...) -> Import list... -> Ctrl+V -> Open" -ForegroundColor Cyan
+    throw "Use the display publisher's private watchlist and sync payload with their matching receipts."
 }
 
 function tv-ingest {
@@ -404,7 +391,7 @@ function tv-land {
     Write-Host "[TV-LAND] 3-Click TradingView Landing Checklist (display-only, qty=1, semi_auto_confirmed=false):" -ForegroundColor Cyan
     Write-Host "  1. Pine Editor Ctrl+V -> Save (tier0_omni_sota_24x5.pine is on your clipboard; NOT the watchlist path)" -ForegroundColor Yellow
     Write-Host "  2. tv-copy-regime -> Macro pane (paste tier0_market_regime.pine into Pane 1)" -ForegroundColor Yellow
-    Write-Host "  3. tv-copy-watchlist -> Watchlist ... Import list... Ctrl+V -> Open (copies tier0_sota_tv_watchlists_live.txt path)" -ForegroundColor Yellow
+    Write-Host "  3. Obtain the private governed display pair and verify both receipts before import." -ForegroundColor Yellow
     Write-Host "  4. Optional: tv-copy-strategy (Strategy Tester), tv-copy-darkpool (Pane 2 UV/DP), tv-presets (Order Cards), tv-handles (1000/3000rpm), tv-confirm-paper -AlertId <id> -DryRun" -ForegroundColor DarkCyan
 }
 

@@ -1500,9 +1500,11 @@
     "tests/test_tv_publisher_integration.py",
     "tests/test_tv_publisher_ledger.py",
     "tests/test_tv_publisher_previews.py",
+    "tests/test_tv_publisher_step2.py",
     "tests/test_tv_publisher_tick.py",
     "tests/test_xerj_ollama_config.py",
     "tests/test_zero_self_invention_strategies.py",
+    "tests/tv_pack_fixtures.py",
     "upstream-map.toml",
     "uv.lock",
     "zensical.toml"

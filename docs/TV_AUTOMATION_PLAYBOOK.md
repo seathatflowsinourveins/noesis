@@ -31,11 +31,11 @@ Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & p
 
 ---
 
-## 3. Complete 15-File `tv_sota_pack/` Outputs & Auto-Synced Portals
+## 3. Ticket Pack Outputs & Auto-Synced Portals
 
-Every 60s via WSL2 systemd `tier0-paper-farm-observe.timer` (or on demand via `just tv-sync` / `just paper-farm`), `src/tier0_sota/live/runner.py` invokes `src/tier0_sota/tv/tickets.py:refresh_tickets_from_paths()` and atomically writes all 15 files into `Z:\sota-data\manifests\tv_sota_pack\` (served read-only at `http://127.0.0.1:8793/tv_sota_pack/`):
+Every 60s via WSL2 systemd `tier0-paper-farm-observe.timer` (or on demand via `just tv-sync` / `just paper-farm`), `src/tier0_sota/live/runner.py` invokes `src/tier0_sota/tv/tickets.py:refresh_tickets_from_paths()` and writes the ticket pack into `Z:\sota-data\manifests\tv_sota_pack\` (served read-only at `http://127.0.0.1:8793/tv_sota_pack/`):
 
-1. `tier0_sota_tv_watchlists_live.txt` — TradingView-importable `EXCHANGE:SYMBOL` sectioned watchlist (`###01_MACRO_REGIME_BREADTH` through `###06_OVERNIGHT_24X5_LEADERS`, plus manual staged preservation).
+1. The ticket pack retains the movers-first, landscape extreme movers and high-liquidity mid/large cap section files. The display publisher owns the private six-section watchlist and v2 sync payload. A reader must verify both files and their matching receipts before using the display.
 2. `live_half_auto_tickets.json` + `LIVE_HALF_AUTO_ORDER_TICKETS.md` — Active extreme-mover tickets (strict `<60s` bar freshness + XNYS session match, `TvAlertV1`-validated) + standby Rule-612 presets + manual Pine staged section.
 3. `tv_order_presets.json` + `TV_ORDER_PRESET_CARDS.md` — `3 x 4` NATR×Session matrix, 8 Omni presets, 4-tier R-lock ladder, copy-ready TV Order Panel cards, and venue order-handle parity metadata (`6,000 rpm` Paper Farm with `ALPACA_PAPER_1000` + `IBKR_PAPER_4002` / `3,600 rpm` at `ALPACA_PAPER_200`; `ALPACA_LIVE_PRO_LINE_1000` `1,000 rpm` ADR-0029 Tier 1–2 standing / Tier 3 gated).
 4. `staged_scan_presets.json` — Scanner-owned `tier0.staged-tv-presets.v1` snapshot (isolated from manual history).
@@ -99,8 +99,7 @@ just tv-sync
 # 2. Land tv_sota_pack, SHA-sync all 4 Pine scripts, and copy tier0_omni_sota_24x5.pine to clipboard
 bash scripts/tv_console.sh land ALPACA
 
-# 3. Copy Windows Z:\... watchlist path (via wslpath -w + clip.exe) -> TV Watchlist (...) -> Import list... -> Ctrl+V -> Open
-bash scripts/tv_console.sh watchlist ALPACA
+# 3. For the six-section watchlist, use the private display publisher handoff with both receipts.
 
 # 4. Copy any of the 4 Pine v6 scripts or view copy-ready Order Panel cards
 bash scripts/tv_console.sh copy-omni      # Pane 0 Omni indicator
@@ -135,7 +134,7 @@ just tv-e2e
 ```powershell
 . .\scripts\tv_console.ps1
 tv-land                                        # Refresh tickets + sync 4 Pine scripts + copy Omni Pine
-tv-copy-watchlist                              # Refresh & copy Z:\...\tier0_sota_tv_watchlists_live.txt
+# Use the private display publisher handoff for the governed watchlist.
 tv-copy-omni; tv-copy-strategy; tv-copy-regime; tv-copy-darkpool
 tv-presets                                     # Display copy-ready TV Order Preset cards
 tv-ingest -Clipboard -Venue IBKR -LiveIntake   # Validate & stage TV alert JSON from clipboard
@@ -155,7 +154,7 @@ tv-e2e                                         # Run ruff, ty, and pytest tests/
 
 - **Transport, Auth & Plan:** Official TradingView hosted **Streamable HTTP + OAuth 2.1** MCP (`https://mcp.tradingview.com/mcp`, **Essential+ paid plans**, **zero CDP**, zero scraping).
 - **Supported Capabilities:**
-  - **Watchlists CRUD:** `list_watchlists`, `get_watchlist`, `get_active_watchlist`, `create_watchlist`, `delete_watchlist`, `add_to_watchlist`, `remove_from_watchlist`, `update_watchlist` (syncs exchange-qualified watchlists directly alongside `tier0_sota_tv_watchlists_live.txt` import).
+  - **Watchlists CRUD:** `list_watchlists`, `get_watchlist`, `get_active_watchlist`, `create_watchlist`, `delete_watchlist`, `add_to_watchlist`, `remove_from_watchlist`, `update_watchlist`.
   - **Alerts CRUD + Logs:** Create, read, update, delete TradingView alerts and inspect trigger logs.
   - **Official Pine v6 Compiler & Backtest Lifecycle:** `validate_pine_script`, `run_pine_indicator`, `run_pine_backtest` (including **Deep Backtesting**), `search_pine_scripts`, `get_pine_script_source`, `create_pine_script`, `update_pine_script`.
 - **Explicit Execution & Order-Preset Boundary:** TradingView's official MCP does **NOT** expose native Supercharts Order Panel Presets or direct broker order execution. Executable multi-situation 24/5 lossless trailing order presets therefore remain locked inside our local `nautilus-engine` + `src/tier0_sota/tv/tickets.py` + `src/tier0_sota/live/execution.py` (`paper_only = True`, `live_execution_enabled = False`, `qty = 1`, `semi_auto_confirmed = False`).

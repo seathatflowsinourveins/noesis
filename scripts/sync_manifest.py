@@ -2567,7 +2567,7 @@ def build_llm_harness_manifest(
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\LIVE_HALF_AUTO_ORDER_TICKETS.md",
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_order_presets.json",
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\TV_ORDER_PRESET_CARDS.md",
-                "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_sota_tv_watchlists_live.txt",
+                "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_sota_tv_movers_first_live.txt",
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\finos_tv_cockpit.json",
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_compounding_manifest.json",
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\staged_scan_presets.json",
