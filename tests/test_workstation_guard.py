@@ -5,12 +5,25 @@ import shlex
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux workstation guard")
+
+
+def _fresh_paper_farm_manifest(**overrides: object) -> str:
+    doc: dict[str, object] = {
+        "schema_version": "tier0.paper-farm-live-performance.v1",
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "paper_only": True,
+        "live_execution_enabled": False,
+    }
+    doc.update(overrides)
+    return json.dumps(doc)
+
 
 # Only these simulated peers are visible inside the private mount/network namespace.
 SYSTEMCTL = r"""
@@ -158,7 +171,7 @@ def workstation(tmp_path):
         executable(repo / ".venv/bin/python", "echo PREFLIGHT_OK")
         (data / "manifests").mkdir(parents=True)
         (data / "manifests/paper_farm_live_performance_manifest.json").write_text(
-            '{"paper_only":true,"live_execution_enabled":false}'
+            _fresh_paper_farm_manifest(), encoding="utf-8"
         )
         (base / "workspaces").mkdir()
         subprocess.run([git, "init", "--template=", "-q", str(repo)], check=True)
@@ -326,6 +339,13 @@ echo "systemctl $*" >> "$CALLS_LOG"
 unit=${!#}
 case "$*" in
   *is-enabled*)
+    if [[ -n "${TIMER_ENABLED_OVERRIDE:-}" ]]; then
+      IFS=':' read -r ov_unit ov_state ov_rc <<<"$TIMER_ENABLED_OVERRIDE"
+      if [[ "$unit" == "$ov_unit" ]]; then
+        [[ -n "$ov_state" ]] && echo "$ov_state"
+        exit "${ov_rc:-0}"
+      fi
+    fi
     case "$unit" in
       tier0-compounding-loop.timer|tier0-early-mover-compound.timer)
         if [[ ! -f /etc/noesis/item111-d5-research-authorized ]]; then
@@ -336,6 +356,13 @@ case "$*" in
     esac
     echo enabled ;;
   *is-active*)
+    if [[ -n "${IS_ACTIVE_ERR_UNIT:-}" && "$unit" == "$IS_ACTIVE_ERR_UNIT" ]]; then
+      [[ -n "${IS_ACTIVE_ERR_OUT:-}" ]] && echo "$IS_ACTIVE_ERR_OUT"
+      exit "${IS_ACTIVE_ERR_RC:-1}"
+    fi
+    if [[ -n "${REPAIR_TIMER:-}" && "$unit" == "$REPAIR_TIMER" && ! -e "$STARTED_FILE" ]]; then
+      echo inactive; exit 3
+    fi
     if [[ -n "${STOPPED_UNIT:-}" && "$unit" == "$STOPPED_UNIT" ]]; then
       echo inactive; exit 3
     fi
@@ -355,9 +382,32 @@ case "$*" in
         echo inactive; exit 3 ;;
       *) echo active ;;
     esac ;;
-  *"show -p ActiveState"*) echo inactive ;;
-  *"show -p Result"*) echo success ;;
+  *"show -p ActiveState"*)
+    if [[ -n "${SVC_ACTIVE_OVERRIDE:-}" ]]; then
+      IFS=':' read -r ov_unit ov_state ov_rc <<<"$SVC_ACTIVE_OVERRIDE"
+      if [[ "$unit" == "$ov_unit" ]]; then
+        [[ -n "$ov_state" ]] && echo "$ov_state"
+        exit "${ov_rc:-0}"
+      fi
+    fi
+    echo inactive ;;
+  *"show -p Result"*)
+    if [[ -n "${SVC_RESULT_OVERRIDE:-}" ]]; then
+      IFS=':' read -r ov_unit ov_state ov_rc <<<"$SVC_RESULT_OVERRIDE"
+      if [[ "$unit" == "$ov_unit" ]]; then
+        [[ -n "$ov_state" ]] && echo "$ov_state"
+        exit "${ov_rc:-0}"
+      fi
+    fi
+    echo success ;;
   *"show -p LoadState"*)
+    if [[ -n "${SVC_LOAD_OVERRIDE:-}" ]]; then
+      IFS=':' read -r ov_unit ov_state ov_rc <<<"$SVC_LOAD_OVERRIDE"
+      if [[ "$unit" == "$ov_unit" ]]; then
+        [[ -n "$ov_state" ]] && echo "$ov_state"
+        exit "${ov_rc:-0}"
+      fi
+    fi
     if [[ -n "${MISSING_LOAD_SVC:-}" && "$unit" == "$MISSING_LOAD_SVC" ]]; then
       echo not-found
     else
@@ -374,8 +424,22 @@ case "$*" in
     if [[ "$unit" == tier0-openbb-docker-bridge* ]]; then
       echo "RefuseManualStart=yes: cannot start $unit" >&2
       exit 1
+    fi
+    if [[ -n "${REPAIR_TIMER:-}" && "$unit" == "$REPAIR_TIMER" ]]; then
+      touch "$STARTED_FILE"
     fi ;;
 esac
+"""
+
+DIRECT_SS = r"""
+if [[ "$*" == *-lntH* ]]; then
+  echo "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*"
+  exit 0
+fi
+if [[ -n "${SS_BROKER_OUTPUT:-}" ]]; then
+  printf '%s\n' "$SS_BROKER_OUTPUT"
+fi
+exit "${SS_BROKER_EXIT:-0}"
 """
 
 
@@ -398,7 +462,7 @@ def preflight_entry(tmp_path: Path):
     for cmd, body in {
         "systemctl": DIRECT_SYSTEMCTL,
         "curl": CURL,
-        "ss": '[[ "$*" != *-lntH* ]] || echo "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*"',
+        "ss": DIRECT_SS,
         "sleep": "exit 0",
         "mountpoint": "exit 1",
         "nvidia-smi": "exit 1",
@@ -457,9 +521,8 @@ def preflight_entry(tmp_path: Path):
     (repo / ".venv/bin").mkdir(parents=True)
     executable(repo / ".venv/bin/python", "echo PREFLIGHT_OK")
     (data / "manifests").mkdir(parents=True)
-    (data / "manifests/paper_farm_live_performance_manifest.json").write_text(
-        '{"paper_only":true,"live_execution_enabled":false}', encoding="utf-8"
-    )
+    perf_manifest_path = data / "manifests/paper_farm_live_performance_manifest.json"
+    perf_manifest_path.write_text(_fresh_paper_farm_manifest(), encoding="utf-8")
     (home / "workspaces").mkdir()
     subprocess.run([git, "init", "--template=", "-q", str(repo)], check=True)
     subprocess.run(
@@ -496,11 +559,17 @@ def preflight_entry(tmp_path: Path):
         check=True,
     )
 
-    def run(*, reconcile: bool = False, **overrides: str):
+    def run(*, reconcile: bool = False, perf_manifest: str | None = None, **overrides: str):
         calls_log = root / "calls.log"
         calls_log.write_text("", encoding="utf-8")
+        started_file = root / "started.flag"
+        started_file.unlink(missing_ok=True)
         receipt = root / "receipt.json"
         receipt.unlink(missing_ok=True)
+        perf_manifest_path.write_text(
+            _fresh_paper_farm_manifest() if perf_manifest is None else perf_manifest,
+            encoding="utf-8",
+        )
         env = {
             "PATH": f"{bin_dir}:/usr/bin:/bin",
             "HOME": str(home),
@@ -510,10 +579,21 @@ def preflight_entry(tmp_path: Path):
             "TIER0_WORKSPACES_DIR": str(home / "workspaces"),
             "ORCA_CLI_COMMAND": str(bin_dir / "orca-fixture"),
             "CALLS_LOG": str(calls_log),
+            "STARTED_FILE": str(started_file),
             "HOLD_UI": "no",
             "BRIDGE_STATE": "inactive",
             "STOPPED_UNIT": "",
             "MISSING_LOAD_SVC": "",
+            "REPAIR_TIMER": "",
+            "TIMER_ENABLED_OVERRIDE": "",
+            "IS_ACTIVE_ERR_UNIT": "",
+            "IS_ACTIVE_ERR_OUT": "",
+            "IS_ACTIVE_ERR_RC": "1",
+            "SVC_ACTIVE_OVERRIDE": "",
+            "SVC_LOAD_OVERRIDE": "",
+            "SVC_RESULT_OVERRIDE": "",
+            "SS_BROKER_EXIT": "0",
+            "SS_BROKER_OUTPUT": "",
         }
         env.update(overrides)
         cmd = [bash, str(repo / "scripts/preflight_resume.sh")]
@@ -635,3 +715,275 @@ RECONCILE=true
         check=False,
     )
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
+
+
+# --- Finding 1 (P1): Reconcile timer eligibility, broker port gating & is-active read hygiene ---
+
+
+def test_reconcile_refuses_static_inactive_paper_observer(preflight_entry) -> None:
+    timer = "tier0-paper-farm-observe.timer"
+    proc, receipt, calls = preflight_entry(
+        reconcile=True,
+        REPAIR_TIMER=timer,
+        TIMER_ENABLED_OVERRIDE=f"{timer}:static:0",
+    )
+    assert proc.returncode == 1
+    assert receipt["verdict"] == "FAIL"
+    assert receipt["gates_passed"] == 15 and receipt["gates_total"] == 16
+    assert receipt["gates"]["wsl_systemd_timers"]["ok"] is False
+    assert not any(" start " in cmd for cmd in calls)
+    reconcile_actions = [
+        a for a in receipt["reconcile_actions"] if a["action"] == "wsl_systemd_reconcile"
+    ]
+    assert len(reconcile_actions) == 1 and reconcile_actions[0]["ok"] is False
+    assert "skip_ineligible" in reconcile_actions[0]["detail"]
+
+
+@pytest.mark.parametrize(
+    ("ss_exit", "ss_output"),
+    [
+        ("17", ""),
+        ("0", "LISTEN 0 128 127.0.0.1:4001 0.0.0.0:*"),
+    ],
+)
+def test_reconcile_blocks_paper_observer_start_when_broker_ports_unverified_or_live(
+    preflight_entry, ss_exit: str, ss_output: str
+) -> None:
+    timer = "tier0-paper-farm-observe.timer"
+    proc, receipt, calls = preflight_entry(
+        reconcile=True,
+        REPAIR_TIMER=timer,
+        SS_BROKER_EXIT=ss_exit,
+        SS_BROKER_OUTPUT=ss_output,
+    )
+    assert proc.returncode == 1
+    assert receipt["verdict"] == "FAIL"
+    assert receipt["gates"]["live_broker_ports_zero"]["ok"] is False
+    assert not any(" start " in cmd for cmd in calls)
+    reconcile_actions = [
+        a for a in receipt["reconcile_actions"] if a["action"] == "wsl_systemd_reconcile"
+    ]
+    assert len(reconcile_actions) == 1 and reconcile_actions[0]["ok"] is False
+    assert "blocked" in reconcile_actions[0]["detail"]
+
+
+@pytest.mark.parametrize(
+    ("err_out", "err_rc"),
+    [
+        ("", "1"),
+        ("unknown", "4"),
+    ],
+)
+def test_reconcile_refuses_start_on_is_active_read_error(
+    preflight_entry, err_out: str, err_rc: str
+) -> None:
+    timer = "tier0-paper-farm-observe.timer"
+    proc, receipt, calls = preflight_entry(
+        reconcile=True,
+        IS_ACTIVE_ERR_UNIT=timer,
+        IS_ACTIVE_ERR_OUT=err_out,
+        IS_ACTIVE_ERR_RC=err_rc,
+    )
+    assert proc.returncode == 1
+    assert receipt["verdict"] == "FAIL"
+    assert receipt["gates_passed"] == 15 and receipt["gates_total"] == 16
+    assert receipt["gates"]["wsl_systemd_timers"]["ok"] is False
+    assert not any(" start " in cmd for cmd in calls)
+    reconcile_actions = [
+        a for a in receipt["reconcile_actions"] if a["action"] == "wsl_systemd_reconcile"
+    ]
+    assert len(reconcile_actions) == 1 and reconcile_actions[0]["ok"] is False
+
+
+@pytest.mark.parametrize(
+    "timer",
+    ["tier0-wsl-cache-reclaim.timer", "tier0-paper-farm-observe.timer"],
+)
+def test_reconcile_starts_enabled_inactive_timer_with_clear_ports_and_skips_disabled_control(
+    preflight_entry, timer: str
+) -> None:
+    # Positive control: enabled inactive eligible timer with clear ss (exit 0) -> single start.
+    proc, receipt, calls = preflight_entry(
+        reconcile=True,
+        REPAIR_TIMER=timer,
+        TIMER_ENABLED_OVERRIDE=f"{timer}:enabled:0",
+    )
+    assert proc.returncode == 0, (receipt.get("failures"), proc.stderr)
+    assert receipt["verdict"] == "PASS"
+    assert receipt["gates_passed"] == receipt["gates_total"] == 16
+    assert [cmd for cmd in calls if cmd.startswith("systemctl start ")] == [
+        f"systemctl start {timer}"
+    ]
+    reconcile_actions = [
+        a for a in receipt["reconcile_actions"] if a["action"] == "wsl_systemd_reconcile"
+    ]
+    assert len(reconcile_actions) == 1 and reconcile_actions[0]["ok"] is True
+
+    # Disabled control: issues no start and fails 15/16.
+    proc_dis, receipt_dis, calls_dis = preflight_entry(
+        reconcile=True,
+        REPAIR_TIMER=timer,
+        TIMER_ENABLED_OVERRIDE=f"{timer}:disabled:1",
+    )
+    assert proc_dis.returncode == 1
+    assert receipt_dis["verdict"] == "FAIL"
+    assert receipt_dis["gates_passed"] == 15 and receipt_dis["gates_total"] == 16
+    assert not any(" start " in cmd for cmd in calls_dis)
+
+
+# --- Finding 2 (P2-1): Operational timer branch requires LoadState=loaded & clean ActiveState ---
+
+
+def test_operational_timer_rejects_not_found_load_and_unknown_active_with_cached_success(
+    preflight_entry,
+) -> None:
+    svc = "tier0-wsl-cache-reclaim.service"
+    proc, receipt, _ = preflight_entry(
+        reconcile=False,
+        SVC_LOAD_OVERRIDE=f"{svc}:not-found:0",
+        SVC_ACTIVE_OVERRIDE=f"{svc}:unknown:0",
+        SVC_RESULT_OVERRIDE=f"{svc}:success:0",
+    )
+    assert proc.returncode == 1
+    assert receipt["verdict"] == "FAIL"
+    assert receipt["gates_passed"] == 15 and receipt["gates_total"] == 16
+    timer_gate = receipt["gates"]["wsl_systemd_timers"]
+    assert timer_gate["ok"] is False
+    assert "load=not-found" in timer_gate["detail"]
+    assert "active=unknown" in timer_gate["detail"]
+
+
+@pytest.mark.parametrize(
+    "override_key",
+    ["SVC_LOAD_OVERRIDE", "SVC_ACTIVE_OVERRIDE", "SVC_RESULT_OVERRIDE"],
+)
+def test_operational_timer_rejects_unsuccessful_systemctl_show_read(
+    preflight_entry, override_key: str
+) -> None:
+    svc = "tier0-wsl-cache-reclaim.service"
+    proc, receipt, _ = preflight_entry(
+        reconcile=False,
+        **{override_key: f"{svc}::1"},
+    )
+    assert proc.returncode == 1
+    assert receipt["verdict"] == "FAIL"
+    assert receipt["gates_passed"] == 15 and receipt["gates_total"] == 16
+    timer_gate = receipt["gates"]["wsl_systemd_timers"]
+    assert timer_gate["ok"] is False
+    assert "show_read_error=true" in timer_gate["detail"]
+
+
+@pytest.mark.parametrize("active_state", ["inactive", "active"])
+def test_operational_timer_passes_with_loaded_service_and_clean_active_state(
+    preflight_entry, active_state: str
+) -> None:
+    svc = "tier0-wsl-cache-reclaim.service"
+    proc, receipt, _ = preflight_entry(
+        reconcile=False,
+        SVC_LOAD_OVERRIDE=f"{svc}:loaded:0",
+        SVC_ACTIVE_OVERRIDE=f"{svc}:{active_state}:0",
+        SVC_RESULT_OVERRIDE=f"{svc}:success:0",
+    )
+    assert proc.returncode == 0, (receipt.get("failures"), proc.stderr)
+    assert receipt["verdict"] == "PASS"
+    assert receipt["gates_passed"] == receipt["gates_total"] == 16
+
+
+def test_parked_guard_self_observation_preserved_while_convergence_activating_rejected(
+    preflight_entry,
+) -> None:
+    proc_ok, receipt_ok, _ = preflight_entry(
+        reconcile=False,
+        SVC_ACTIVE_OVERRIDE="tier0-workstation-sota-guard.service:activating:0",
+    )
+    assert proc_ok.returncode == 0, (receipt_ok.get("failures"), proc_ok.stderr)
+    assert receipt_ok["gates_passed"] == receipt_ok["gates_total"] == 16
+
+    proc_bad, receipt_bad, _ = preflight_entry(
+        reconcile=False,
+        SVC_ACTIVE_OVERRIDE="tier0-multi-runtime-convergence.service:activating:0",
+    )
+    assert proc_bad.returncode == 1
+    assert receipt_bad["gates_passed"] == 15 and receipt_bad["gates_total"] == 16
+    assert receipt_bad["gates"]["wsl_systemd_timers"]["ok"] is False
+
+
+# --- Finding 3 (P2-2): Paper Farm readiness manifest producer identity & freshness ---
+
+
+def test_paper_farm_manifest_rejects_bare_two_field_document(preflight_entry) -> None:
+    proc, receipt, _ = preflight_entry(
+        reconcile=False,
+        perf_manifest='{"paper_only": true, "live_execution_enabled": false}',
+    )
+    assert proc.returncode == 1
+    assert receipt["verdict"] == "FAIL"
+    assert receipt["gates_passed"] == 15 and receipt["gates_total"] == 16
+    assert receipt["gates"]["paper_farm_preflight"]["ok"] is False
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"schema_version": None},
+        {"schema_version": "tier0.wrong-producer.v1"},
+        {"paper_only": 1},
+        {"live_execution_enabled": 0},
+    ],
+)
+def test_paper_farm_manifest_rejects_missing_or_mismatched_identity_and_non_bool_flags(
+    preflight_entry, overrides: dict[str, object]
+) -> None:
+    doc = json.loads(_fresh_paper_farm_manifest())
+    for key, value in overrides.items():
+        if value is None:
+            doc.pop(key, None)
+        else:
+            doc[key] = value
+    proc, receipt, _ = preflight_entry(reconcile=False, perf_manifest=json.dumps(doc))
+    assert proc.returncode == 1
+    assert receipt["verdict"] == "FAIL"
+    assert receipt["gates_passed"] == 15 and receipt["gates_total"] == 16
+    assert receipt["gates"]["paper_farm_preflight"]["ok"] is False
+
+
+@pytest.mark.parametrize(
+    "timestamp_kind",
+    ["stale", "future", "naive", "unparseable", "empty"],
+)
+def test_paper_farm_manifest_rejects_stale_future_naive_or_unparseable_timestamp(
+    preflight_entry, timestamp_kind: str
+) -> None:
+    now = datetime.now(UTC)
+    timestamps = {
+        "stale": (now - timedelta(seconds=900)).isoformat(),
+        "future": (now + timedelta(seconds=180)).isoformat(),
+        "naive": now.replace(tzinfo=None).isoformat(),
+        "unparseable": "not-a-timestamp",
+        "empty": "",
+    }
+    proc, receipt, _ = preflight_entry(
+        reconcile=False,
+        perf_manifest=_fresh_paper_farm_manifest(generated_at_utc=timestamps[timestamp_kind]),
+        PAPER_FARM_MANIFEST_MAX_AGE_SECONDS="600",
+    )
+    assert proc.returncode == 1
+    assert receipt["verdict"] == "FAIL"
+    assert receipt["gates_passed"] == 15 and receipt["gates_total"] == 16
+    assert receipt["gates"]["paper_farm_preflight"]["ok"] is False
+
+
+def test_paper_farm_manifest_passes_with_matching_producer_identity_and_fresh_utc_timestamp(
+    preflight_entry,
+) -> None:
+    proc, receipt, _ = preflight_entry(
+        reconcile=False,
+        perf_manifest=_fresh_paper_farm_manifest(),
+        PAPER_FARM_MANIFEST_MAX_AGE_SECONDS="600",
+    )
+    assert proc.returncode == 0, (receipt.get("failures"), proc.stderr)
+    assert receipt["verdict"] == "PASS"
+    assert receipt["gates_passed"] == receipt["gates_total"] == 16
+    pf_gate = receipt["gates"]["paper_farm_preflight"]
+    assert pf_gate["ok"] is True
+    assert "schema=tier0.paper-farm-live-performance.v1" in pf_gate["detail"]

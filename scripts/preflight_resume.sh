@@ -190,6 +190,52 @@ print(f"{lane} unprotected_shares_count=0 generated_at_utc={stamp}")
 ' "$1" "$2" "${TIER0_RECEIPT_MAX_AGE_SECS:-120}"
 }
 
+check_paper_farm_performance_manifest() {
+  python3 -I -S -c '
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import sys
+
+path, max_age = sys.argv[1:]
+def unsafe(reason):
+    sys.exit(f"invalid or unsafe paper farm performance manifest: {reason}")
+
+if not max_age.isascii() or not max_age.isdecimal() or int(max_age) <= 0:
+    unsafe("PAPER_FARM_MANIFEST_MAX_AGE_SECONDS must be a positive integer")
+try:
+    doc = json.loads(Path(path).read_bytes())
+except (OSError, ValueError) as exc:
+    unsafe(f"{path}: {exc}")
+if not isinstance(doc, dict):
+    unsafe("manifest root must be a JSON object")
+schema = doc.get("schema_version")
+if schema != "tier0.paper-farm-live-performance.v1":
+    unsafe(f"unexpected schema_version={schema!r}")
+if doc.get("paper_only") is not True or doc.get("live_execution_enabled") is not False:
+    unsafe("paper_only must be true and live_execution_enabled must be false")
+stamp = doc.get("generated_at_utc")
+if (
+    not isinstance(stamp, str)
+    or not stamp
+    or stamp != stamp.strip()
+    or ("T" not in stamp and "t" not in stamp and " " not in stamp)
+):
+    unsafe("missing or invalid generated_at_utc")
+try:
+    parsed_stamp = stamp[:-1] + "+00:00" if stamp.endswith(("Z", "z")) else stamp
+    generated = datetime.fromisoformat(parsed_stamp)
+except ValueError:
+    unsafe("generated_at_utc must be a valid UTC ISO-8601 timestamp")
+if generated.tzinfo is None or generated.utcoffset() != timedelta(0):
+    unsafe("generated_at_utc must be a UTC ISO-8601 timestamp")
+age = (datetime.now(timezone.utc) - generated).total_seconds()
+if not -60 <= age <= int(max_age):
+    unsafe(f"manifest age {age:.3f}s outside [-60, {max_age}] seconds")
+print(f"schema={schema} generated_at_utc={stamp} age_s={age:.1f}")
+' "$1" "${PAPER_FARM_MANIFEST_MAX_AGE_SECONDS:-600}"
+}
+
 probe_all_portals() {
   local -a PORTAL_SPECS=(
     "xerj|http://127.0.0.1:9200/"
@@ -446,11 +492,16 @@ fi
 export TIER0_REPO_ROOT="$REPO_ROOT" TIER0_DATA_ROOT="$DATA_ROOT"
 
 # 1. Fail-closed zero live broker ports (:4001/:7496/:8798/:8796)
+LIVE_BROKER_PORTS_CLEAR=false
+LIVE_BROKER_PORTS_REASON="WSL TCP socket inspection failed"
 if ! LIVE_HITS=$(wsl_tcp_sockets_on_ports "${FORBIDDEN_LIVE_PORTS[@]}"); then
   record_gate "live_broker_ports_zero" "false" "WSL TCP socket inspection failed"
 elif [[ -z $LIVE_HITS ]]; then
+  LIVE_BROKER_PORTS_CLEAR=true
+  LIVE_BROKER_PORTS_REASON="clear"
   record_gate "live_broker_ports_zero" "true" "listeners=0 forbidden=4001,7496,8798,8796"
 else
+  LIVE_BROKER_PORTS_REASON="forbidden_sockets_detected"
   record_gate "live_broker_ports_zero" "false" "forbidden_sockets=$LIVE_HITS"
 fi
 
@@ -470,19 +521,49 @@ fi
 
 # Published listeners (including tier0-marimo-workbench.service), trading
 # producers and Compose bindings have separate operating owners. Observe them
-# below. Only restart an already-enabled, non-parkable internal timer here.
+# below. Only restart an already-enabled, non-parkable internal timer here,
+# and only after live broker port observation succeeded with zero traffic.
 if [[ "$RECONCILE" == "true" ]]; then
-  SYS_OK=true
-  for tmr in tier0-live-tier1-telemetry.timer tier0-paper-farm-observe.timer tier0-wsl-cache-reclaim.timer; do
-    if systemctl is-enabled --quiet "$tmr" && ! systemctl is-active --quiet "$tmr"; then
-      if [[ "$(id -u)" -eq 0 ]]; then
-        systemctl start "$tmr" || SYS_OK=false
-      else
-        sudo -n systemctl start "$tmr" || SYS_OK=false
+  if [[ "$LIVE_BROKER_PORTS_CLEAR" != "true" ]]; then
+    record_action "wsl_systemd_reconcile" "false" "blocked: live_broker_ports_zero not clear (${LIVE_BROKER_PORTS_REASON}); no timers started"
+  else
+    SYS_OK=true
+    RECONCILE_NOTES=()
+    for tmr in tier0-live-tier1-telemetry.timer tier0-paper-farm-observe.timer tier0-wsl-cache-reclaim.timer; do
+      tenabled_rc=0
+      tenabled_state="$(systemctl is-enabled "$tmr" 2>/dev/null)" || tenabled_rc=$?
+      if [[ "$tenabled_rc" -ne 0 || ( "$tenabled_state" != "enabled" && "$tenabled_state" != "enabled-runtime" ) ]]; then
+        SYS_OK=false
+        RECONCILE_NOTES+=("${tmr}:skip_ineligible(rc=${tenabled_rc},enabled=${tenabled_state:-empty})")
+        continue
       fi
+      tactive_rc=0
+      tactive_state="$(systemctl is-active "$tmr" 2>/dev/null)" || tactive_rc=$?
+      if [[ "$tactive_rc" -eq 0 && "$tactive_state" == "active" ]]; then
+        continue
+      elif [[ "$tactive_rc" -eq 3 && "$tactive_state" == "inactive" ]]; then
+        if [[ "$(id -u)" -eq 0 ]]; then
+          if ! systemctl start "$tmr"; then
+            SYS_OK=false
+            RECONCILE_NOTES+=("${tmr}:start_failed")
+          fi
+        else
+          if ! sudo -n systemctl start "$tmr"; then
+            SYS_OK=false
+            RECONCILE_NOTES+=("${tmr}:start_failed")
+          fi
+        fi
+      else
+        SYS_OK=false
+        RECONCILE_NOTES+=("${tmr}:skip_unreadable_or_non_inactive(rc=${tactive_rc},active=${tactive_state:-empty})")
+      fi
+    done
+    if [[ "${#RECONCILE_NOTES[@]}" -eq 0 ]]; then
+      record_action "wsl_systemd_reconcile" "$SYS_OK" "enabled operational timers only; services and Compose bindings observed"
+    else
+      record_action "wsl_systemd_reconcile" "$SYS_OK" "enabled operational timers only; issues=${RECONCILE_NOTES[*]}"
     fi
-  done
-  record_action "wsl_systemd_reconcile" "$SYS_OK" "enabled operational timers only; services and Compose bindings observed"
+  fi
 
   if [[ -b /dev/sdc && -r /proc/swaps ]]; then
     if ! awk 'NR>1 {print $1}' /proc/swaps | grep -qx '/dev/sdc'; then
@@ -552,15 +633,23 @@ TMR_OK=0
 TMR_ISSUES=()
 TMR_HELD=()
 for tmr in "${SYSTEMD_TIMERS[@]}"; do
-  tstate="$(systemctl is-active "$tmr" 2>/dev/null)" || :
-  tenabled="$(systemctl is-enabled "$tmr" 2>/dev/null)" || :
+  tstate_rc=0
+  tstate="$(systemctl is-active "$tmr" 2>/dev/null)" || tstate_rc=$?
+  tstate="${tstate:-unknown}"
+  tenabled_rc=0
+  tenabled="$(systemctl is-enabled "$tmr" 2>/dev/null)" || tenabled_rc=$?
+  tenabled="${tenabled:-unknown}"
   svc="${tmr%.timer}.service"
-  sactive="$(systemctl show -p ActiveState --value "$svc" 2>/dev/null)" || sactive="unknown"
-  sload="$(systemctl show -p LoadState --value "$svc" 2>/dev/null)" || sload="unknown"
+  sactive_rc=0
+  sactive="$(systemctl show -p ActiveState --value "$svc" 2>/dev/null)" || { sactive="unknown"; sactive_rc=1; }
+  [[ -n "$sactive" ]] || sactive="empty"
+  sload_rc=0
+  sload="$(systemctl show -p LoadState --value "$svc" 2>/dev/null)" || { sload="unknown"; sload_rc=1; }
+  [[ -n "$sload" ]] || sload="empty"
   case "$tmr" in
     tier0-compounding-loop.timer|tier0-early-mover-compound.timer)
       if [[ ! -f /etc/noesis/item111-d5-research-authorized ]]; then
-        if [[ "$tstate" == inactive && "$tenabled" =~ ^(disabled|masked|masked-runtime)$ && "$sactive" == inactive && "$sload" == loaded ]]; then
+        if [[ "$tstate" == inactive && "$tenabled" =~ ^(disabled|masked|masked-runtime)$ && "$sactive_rc" -eq 0 && "$sload_rc" -eq 0 && "$sactive" == inactive && "$sload" == loaded ]]; then
           TMR_HELD+=("$tmr(frozen)")
           TMR_OK=$((TMR_OK + 1))
         else
@@ -570,6 +659,7 @@ for tmr in "${SYSTEMD_TIMERS[@]}"; do
       fi ;;
     tier0-multi-runtime-convergence.timer|tier0-workstation-sota-guard.timer)
       if [[ "$tstate" == inactive && "$tenabled" =~ ^(disabled|masked|masked-runtime)$ &&
+            "$sactive_rc" -eq 0 && "$sload_rc" -eq 0 &&
             ( "$sactive" == inactive || ( "$tmr" == tier0-workstation-sota-guard.timer && "$sactive" == activating ) ) &&
             "$sload" == loaded ]]; then
         TMR_HELD+=("$tmr(parked)")
@@ -581,16 +671,26 @@ for tmr in "${SYSTEMD_TIMERS[@]}"; do
   sresult="$(systemctl show -p Result --value "$svc" 2>/dev/null)" || { sresult="unknown"; sresult_rc=1; }
   sexec_rc=0
   sexec_ts="$(systemctl show -p ExecMainStartTimestampMonotonic --value "$svc" 2>/dev/null)" || { sexec_ts="unknown"; sexec_rc=1; }
+  svc_state_ok=false
+  if [[ "$sload_rc" -eq 0 && "$sactive_rc" -eq 0 && "$sload" == "loaded" ]]; then
+    case "$sactive" in
+      inactive|active|activating) svc_state_ok=true ;;
+    esac
+  fi
   svc_result_ok=false
-  if [[ "$sresult_rc" -eq 0 && "$sactive" != "failed" ]]; then
+  if [[ "$svc_state_ok" == "true" && "$sresult_rc" -eq 0 ]]; then
     if [[ "$sresult" == "success" ]] || [[ -z "$sresult" && "$sexec_rc" -eq 0 && "$sexec_ts" == "0" ]]; then
       svc_result_ok=true
     fi
   fi
-  if [[ "$tstate" == "active" && "$tenabled" == "enabled" && "$svc_result_ok" == "true" ]]; then
+  if [[ "$tstate_rc" -eq 0 && "$tstate" == "active" && "$tenabled_rc" -eq 0 && ( "$tenabled" == "enabled" || "$tenabled" == "enabled-runtime" ) && "$svc_result_ok" == "true" ]]; then
     TMR_OK=$((TMR_OK + 1))
   else
-    TMR_ISSUES+=("${tmr}(active=${tstate},enabled=${tenabled},svc_state=${sactive},svc_result=${sresult},exec_ts=${sexec_ts})")
+    show_err=""
+    if [[ "$sload_rc" -ne 0 || "$sactive_rc" -ne 0 || "$sresult_rc" -ne 0 || "$sexec_rc" -ne 0 ]]; then
+      show_err=",show_read_error=true"
+    fi
+    TMR_ISSUES+=("${tmr}(timer_active=${tstate},enabled=${tenabled},load=${sload},active=${sactive},svc_result=${sresult},exec_ts=${sexec_ts}${show_err})")
   fi
 done
 if [[ "$TMR_OK" -eq "${#SYSTEMD_TIMERS[@]}" ]]; then
@@ -854,20 +954,21 @@ PF_OK=false
 PF_OUT="python_venv_missing"
 PERF_MANIFEST="${DATA_ROOT}/manifests/paper_farm_live_performance_manifest.json"
 PERF_OK=false
+PERF_DETAIL="manifest_missing"
 if [[ -n "$PY_BIN" ]]; then
   if PF_OUT=$(paper_farm_preflight "$PY_BIN" "$REPO_ROOT" "$DATA_ROOT/manifests" 2>&1); then
     PF_OK=true
   fi
 fi
 if [[ -f "$PERF_MANIFEST" ]]; then
-  if jq -e '.paper_only == true and .live_execution_enabled == false' "$PERF_MANIFEST" >/dev/null 2>&1; then
+  if PERF_DETAIL=$(check_paper_farm_performance_manifest "$PERF_MANIFEST" 2>&1); then
     PERF_OK=true
   fi
 fi
 if [[ "$PF_OK" == "true" && "$PERF_OK" == "true" ]]; then
-  record_gate "paper_farm_preflight" "true" "preflight=true manifest_safe=true output=${PF_OUT}"
+  record_gate "paper_farm_preflight" "true" "preflight=true manifest_safe=true manifest=${PERF_DETAIL} output=${PF_OUT}"
 else
-  record_gate "paper_farm_preflight" "false" "preflight=${PF_OK} manifest_safe=${PERF_OK} output=${PF_OUT}"
+  record_gate "paper_farm_preflight" "false" "preflight=${PF_OK} manifest_safe=${PERF_OK} manifest=${PERF_DETAIL} output=${PF_OUT}"
 fi
 
 # 12. OmniRoute local router (:20128)
