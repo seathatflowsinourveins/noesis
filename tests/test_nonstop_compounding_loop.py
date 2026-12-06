@@ -1774,6 +1774,8 @@ def test_dagster_compose_env_matches_container_mount_and_definitions_roundtrip(
         ), svc_name
 
     # Writer/reader round-trip via definitions._resolve_data_root() + performance snapshot.
+    import hashlib
+
     from tier0_sota.live.performance import compute_paper_farm_performance_payload_sha256
 
     container_root = tmp_path / "mounted-sota-data"
@@ -1788,8 +1790,11 @@ def test_dagster_compose_env_matches_container_mount_and_definitions_roundtrip(
         "per_lane": {"ALPACA_PA1": {"equity": 100000.0}},
     }
     perf_doc["payload_sha256"] = compute_paper_farm_performance_payload_sha256(perf_doc)
-    (manifests_dir / "paper_farm_live_performance_manifest.json").write_text(
-        json.dumps(perf_doc),
+    perf_path = manifests_dir / "paper_farm_live_performance_manifest.json"
+    perf_path.write_text(json.dumps(perf_doc), encoding="utf-8")
+    perf_sha = hashlib.sha256(perf_path.read_bytes()).hexdigest()
+    (manifests_dir / "paper_farm_live_performance_manifest.json.sha256").write_text(
+        f"{perf_sha}  {perf_path.name}\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("TIER0_DATA_ROOT", str(container_root))
@@ -1799,6 +1804,9 @@ def test_dagster_compose_env_matches_container_mount_and_definitions_roundtrip(
     assert snap["present"] is True
     assert snap["valid"] is True
     assert snap["status"] == "valid"
+    assert snap["canonical_payload_integrity_verified"] is True
+    assert snap["raw_producer_witness_verified"] is True
+    assert snap["witness_status"] == "matched"
     assert snap["combined_equity_usd"] == 312500.0
     assert snap["accounts_count"] == 1
 
@@ -2346,6 +2354,9 @@ def test_dagster_paper_farm_performance_snapshot_materialize_six_fixtures(
     assert fresh_out["present"] is True
     assert fresh_out["valid"] is True
     assert fresh_out["status"] == "valid"
+    assert fresh_out["canonical_payload_integrity_verified"] is True
+    assert fresh_out["raw_producer_witness_verified"] is True
+    assert fresh_out["witness_status"] == "matched"
     assert fresh_out["generated_at_utc"] == produced["generated_at_utc"]
     assert fresh_out["content_sha256"] == independent_sha
     assert fresh_out["payload_sha256"] == produced["payload_sha256"]

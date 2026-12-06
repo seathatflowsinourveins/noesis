@@ -85,11 +85,15 @@ def test_paper_farm_performance_snapshot_nested_and_legacy_schemas(
         "live_execution_enabled": False,
         "generated_at_utc": None,
         "content_sha256": None,
+        "canonical_payload_integrity_verified": False,
+        "raw_producer_witness_verified": False,
+        "witness_status": "missing",
     }
 
     manifests_dir = tmp_path / "manifests"
     manifests_dir.mkdir(parents=True, exist_ok=True)
     perf_path = manifests_dir / "paper_farm_live_performance_manifest.json"
+    witness_path = manifests_dir / "paper_farm_live_performance_manifest.json.sha256"
 
     now_iso = datetime.now(UTC).isoformat()
     valid_doc: dict[str, object] = {
@@ -108,6 +112,7 @@ def test_paper_farm_performance_snapshot_nested_and_legacy_schemas(
     valid_doc["payload_sha256"] = compute_paper_farm_performance_payload_sha256(valid_doc)
     perf_path.write_text(json.dumps(valid_doc), encoding="utf-8")
     expected_sha = hashlib.sha256(perf_path.read_bytes()).hexdigest()
+    witness_path.write_text(f"{expected_sha}  {perf_path.name}\n", encoding="utf-8")
     nested_rep = paper_farm_performance_snapshot()
     assert isinstance(nested_rep, dict)
     assert nested_rep["present"] is True
@@ -117,6 +122,9 @@ def test_paper_farm_performance_snapshot_nested_and_legacy_schemas(
     assert nested_rep["live_execution_enabled"] is False
     assert nested_rep["generated_at_utc"] == now_iso
     assert nested_rep["content_sha256"] == expected_sha
+    assert nested_rep["canonical_payload_integrity_verified"] is True
+    assert nested_rep["raw_producer_witness_verified"] is True
+    assert nested_rep["witness_status"] == "matched"
     assert nested_rep["combined_equity_usd"] == 400000.0
     assert nested_rep["accounts_count"] == 4
 
@@ -138,6 +146,9 @@ def test_paper_farm_performance_snapshot_nested_and_legacy_schemas(
     assert legacy_rep["status"] == "legacy"
     assert legacy_rep["paper_only"] is True
     assert legacy_rep["live_execution_enabled"] is False
+    assert legacy_rep["canonical_payload_integrity_verified"] is False
+    assert legacy_rep["raw_producer_witness_verified"] is False
+    assert legacy_rep["witness_status"] == "missing"
 
 
 def test_active_dagster_compounding_assets_and_frontier_telemetry(
@@ -849,3 +860,125 @@ def test_unified_manifest_discovers_prewall_dossiers_in_hypothesis_order(
     assert res_dry["conviction_leverage_dossier"]["verdict"] == "DRY_RUN"
     assert res_dry["conviction_leverage_dossier"]["dry_run"] is True
     assert res_dry["nautilus_v2"]["hypotheses_dossiers"]["h118"]["selected_arm_id"] == "H118_A"
+
+
+def test_paper_farm_performance_snapshot_sentinel590_companion_controls(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Paired Sentinel 590 controls separating canonical payload integrity and raw byte witness."""
+    import hashlib
+
+    from dagster import materialize
+
+    from tier0_sota.live.performance import PaperPerformanceAggregator
+
+    monkeypatch.delenv("TIER0_PAPER_PERF_EXPECTED_SHA256", raising=False)
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+
+    manifests_dir = tmp_path / "manifests"
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    agg = PaperPerformanceAggregator(manifest_dir=manifests_dir)
+    produced = agg.aggregate(accounts=("ALPACA_PA1",))
+
+    perf_path = manifests_dir / "paper_farm_live_performance_manifest.json"
+    witness_path = manifests_dir / "paper_farm_live_performance_manifest.json.sha256"
+    assert perf_path.is_file() and witness_path.is_file()
+    orig_bytes = perf_path.read_bytes()
+    orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+    orig_witness_text = witness_path.read_text(encoding="utf-8")
+
+    def _run_both() -> tuple[dict[str, object], dict[str, object]]:
+        direct = paper_farm_performance_snapshot()
+        assert isinstance(direct, dict)
+        mat = materialize([paper_farm_performance_snapshot])
+        assert mat.success is True
+        mat_out = mat.output_for_node("paper_farm_performance_snapshot")
+        assert isinstance(mat_out, dict)
+        return direct, mat_out
+
+    # (a) Valid producer output + matching companion -> valid=True, raw witness verified.
+    for out in _run_both():
+        assert out["present"] is True
+        assert out["valid"] is True
+        assert out["status"] == "valid"
+        assert out["canonical_payload_integrity_verified"] is True
+        assert out["raw_producer_witness_verified"] is True
+        assert out["witness_status"] == "matched"
+        assert out["content_sha256"] == orig_sha
+        assert out["payload_sha256"] == produced["payload_sha256"]
+
+    # (b) Missing companion (and no TIER0_PAPER_PERF_EXPECTED_SHA256) -> missing_witness.
+    witness_path.unlink()
+    for out in _run_both():
+        assert out["present"] is False
+        assert out["valid"] is False
+        assert out["status"] == "missing_witness"
+        assert out["canonical_payload_integrity_verified"] is True
+        assert out["raw_producer_witness_verified"] is False
+        assert out["witness_status"] == "missing"
+        assert out["content_sha256"] == orig_sha
+
+    # Explicit env witness without companion passes only on exact digest match; fails on mismatch.
+    monkeypatch.setenv("TIER0_PAPER_PERF_EXPECTED_SHA256", orig_sha)
+    env_ok = paper_farm_performance_snapshot()
+    assert isinstance(env_ok, dict)
+    assert env_ok["present"] is True
+    assert env_ok["valid"] is True
+    assert env_ok["status"] == "valid"
+    assert env_ok["raw_producer_witness_verified"] is True
+    assert env_ok["witness_status"] == "matched"
+
+    monkeypatch.setenv("TIER0_PAPER_PERF_EXPECTED_SHA256", "0" * 64)
+    env_bad = paper_farm_performance_snapshot()
+    assert isinstance(env_bad, dict)
+    assert env_bad["present"] is False
+    assert env_bad["valid"] is False
+    assert env_bad["status"] == "digest_mismatch"
+    assert env_bad["canonical_payload_integrity_verified"] is True
+    assert env_bad["raw_producer_witness_verified"] is False
+    assert env_bad["witness_status"] == "mismatch"
+    monkeypatch.delenv("TIER0_PAPER_PERF_EXPECTED_SHA256", raising=False)
+
+    # (c1) Format-only re-serialization with missing companion (format-only-change-no-companion):
+    # canonical payload hash still matches, raw bytes changed, companion absent -> missing_witness.
+    parsed_doc = json.loads(orig_bytes.decode("utf-8"))
+    reformatted_bytes = json.dumps(parsed_doc, separators=(",", ":"), sort_keys=True).encode(
+        "utf-8"
+    )
+    assert reformatted_bytes != orig_bytes
+    perf_path.write_bytes(reformatted_bytes)
+    reformatted_sha = hashlib.sha256(reformatted_bytes).hexdigest()
+    assert reformatted_sha != orig_sha
+    for out in _run_both():
+        assert out["present"] is False
+        assert out["valid"] is False
+        assert out["status"] == "missing_witness"
+        assert out["canonical_payload_integrity_verified"] is True
+        assert out["raw_producer_witness_verified"] is False
+        assert out["witness_status"] == "missing"
+        assert out["content_sha256"] == reformatted_sha
+
+    # (c2) Format-only re-serialization with original companion -> digest_mismatch.
+    witness_path.write_text(orig_witness_text, encoding="utf-8")
+    for out in _run_both():
+        assert out["present"] is False
+        assert out["valid"] is False
+        assert out["status"] == "digest_mismatch"
+        assert out["canonical_payload_integrity_verified"] is True
+        assert out["raw_producer_witness_verified"] is False
+        assert out["witness_status"] == "mismatch"
+        assert out["content_sha256"] == reformatted_sha
+
+    # (d) Non-UTF-8 binary 0xff (and malformed/empty) companion -> fail-closed digest_mismatch,
+    # never raises UnicodeDecodeError.
+    perf_path.write_bytes(orig_bytes)
+    for bad_companion in (b"\xff", b"\xff\xfe\x00not-utf8", b"", b"not-a-valid-sha256\n"):
+        witness_path.write_bytes(bad_companion)
+        for out in _run_both():
+            assert out["present"] is False
+            assert out["valid"] is False
+            assert out["status"] == "digest_mismatch"
+            assert out["canonical_payload_integrity_verified"] is True
+            assert out["raw_producer_witness_verified"] is False
+            assert out["witness_status"] == "mismatch"
+            assert out["content_sha256"] == orig_sha

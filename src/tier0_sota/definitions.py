@@ -294,11 +294,13 @@ def _parse_utc_iso_timestamp(raw: object) -> datetime | None:
 
 
 def _read_companion_sha256(witness_path: Path) -> tuple[bool, str | None]:
-    if not witness_path.is_file():
+    if not witness_path.exists() and not witness_path.is_symlink():
         return False, None
+    if not witness_path.is_file():
+        return True, None
     try:
         first_token = witness_path.read_text(encoding="utf-8").strip().split()[0].lower()
-    except (OSError, IndexError):
+    except (OSError, IndexError, UnicodeDecodeError):
         return True, None
     return True, first_token if _SHA256_HEX_RE.fullmatch(first_token) else None
 
@@ -323,6 +325,9 @@ def paper_farm_performance_snapshot() -> dict[str, object]:
             "live_execution_enabled": False,
             "generated_at_utc": None,
             "content_sha256": None,
+            "canonical_payload_integrity_verified": False,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
         }
     try:
         raw_bytes = manifest_path.read_bytes()
@@ -335,6 +340,9 @@ def paper_farm_performance_snapshot() -> dict[str, object]:
             "live_execution_enabled": False,
             "generated_at_utc": None,
             "content_sha256": None,
+            "canonical_payload_integrity_verified": False,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
         }
     content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     try:
@@ -348,6 +356,9 @@ def paper_farm_performance_snapshot() -> dict[str, object]:
             "live_execution_enabled": False,
             "generated_at_utc": None,
             "content_sha256": content_sha256,
+            "canonical_payload_integrity_verified": False,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
         }
     if not isinstance(payload, dict) or len(payload) == 0:
         return {
@@ -358,6 +369,9 @@ def paper_farm_performance_snapshot() -> dict[str, object]:
             "live_execution_enabled": False,
             "generated_at_utc": None,
             "content_sha256": content_sha256,
+            "canonical_payload_integrity_verified": False,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
         }
 
     raw_ts = payload.get("generated_at_utc")
@@ -381,6 +395,9 @@ def paper_farm_performance_snapshot() -> dict[str, object]:
             "live_execution_enabled": False,
             "generated_at_utc": ts_str,
             "content_sha256": content_sha256,
+            "canonical_payload_integrity_verified": False,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
         }
 
     parsed_ts = _parse_utc_iso_timestamp(ts_str)
@@ -394,6 +411,9 @@ def paper_farm_performance_snapshot() -> dict[str, object]:
             "live_execution_enabled": False,
             "generated_at_utc": ts_str,
             "content_sha256": content_sha256,
+            "canonical_payload_integrity_verified": False,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
         }
     age_seconds = (datetime.now(UTC) - parsed_ts).total_seconds()
     if age_seconds > max_age_s or age_seconds < -_MAX_PAPER_PERF_FUTURE_SKEW_SECONDS:
@@ -406,6 +426,9 @@ def paper_farm_performance_snapshot() -> dict[str, object]:
             "generated_at_utc": ts_str,
             "content_sha256": content_sha256,
             "age_seconds": round(age_seconds, 3),
+            "canonical_payload_integrity_verified": False,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
         }
 
     stored_payload_sha = payload.get(PAPER_FARM_PERFORMANCE_DIGEST_FIELD)
@@ -413,7 +436,7 @@ def paper_farm_performance_snapshot() -> dict[str, object]:
         computed_payload_sha = compute_paper_farm_performance_payload_sha256(payload)
     except (TypeError, ValueError):
         computed_payload_sha = ""
-    digest_ok = (
+    canonical_ok = (
         isinstance(stored_payload_sha, str)
         and bool(_SHA256_HEX_RE.fullmatch(stored_payload_sha.strip().lower()))
         and stored_payload_sha.strip().lower() == computed_payload_sha
@@ -421,13 +444,21 @@ def paper_farm_performance_snapshot() -> dict[str, object]:
     witness_present, witness_sha = _read_companion_sha256(
         manifest_path.with_name(f"{manifest_path.name}.sha256")
     )
-    if witness_present and witness_sha != content_sha256:
-        digest_ok = False
     expected_env_sha = os.environ.get("TIER0_PAPER_PERF_EXPECTED_SHA256", "").strip().lower()
-    if expected_env_sha and expected_env_sha != content_sha256:
-        digest_ok = False
+    env_witness_present = bool(expected_env_sha)
 
-    if not digest_ok:
+    witness_status: Literal["matched", "mismatch", "missing"]
+    if not witness_present and not env_witness_present:
+        witness_status = "missing"
+    else:
+        companion_ok = (not witness_present) or (witness_sha == content_sha256)
+        env_ok = (not env_witness_present) or (
+            bool(_SHA256_HEX_RE.fullmatch(expected_env_sha)) and expected_env_sha == content_sha256
+        )
+        witness_status = "matched" if (companion_ok and env_ok) else "mismatch"
+    raw_witness_ok = witness_status == "matched"
+
+    if not canonical_ok or witness_status == "mismatch":
         return {
             "present": False,
             "valid": False,
@@ -436,6 +467,23 @@ def paper_farm_performance_snapshot() -> dict[str, object]:
             "live_execution_enabled": False,
             "generated_at_utc": ts_str,
             "content_sha256": content_sha256,
+            "canonical_payload_integrity_verified": canonical_ok,
+            "raw_producer_witness_verified": raw_witness_ok,
+            "witness_status": witness_status,
+        }
+
+    if witness_status == "missing":
+        return {
+            "present": False,
+            "valid": False,
+            "status": "missing_witness",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": ts_str,
+            "content_sha256": content_sha256,
+            "canonical_payload_integrity_verified": canonical_ok,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
         }
 
     combined_equity_usd = summary.get("combined_equity_usd", payload.get("combined_equity_usd"))
@@ -450,6 +498,9 @@ def paper_farm_performance_snapshot() -> dict[str, object]:
         "generated_at_utc": ts_str,
         "content_sha256": content_sha256,
         "payload_sha256": computed_payload_sha,
+        "canonical_payload_integrity_verified": True,
+        "raw_producer_witness_verified": True,
+        "witness_status": "matched",
         "combined_equity_usd": combined_equity_usd,
         "accounts_count": accounts_count,
         "tv_half_auto": _summarize_tv_half_auto(manifests_dir, payload),

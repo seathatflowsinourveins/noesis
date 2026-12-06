@@ -427,8 +427,16 @@ docker-up:
       fi
       local resolved
       resolved="$(realpath -m -- "$target")"
-      local fstype
-      fstype="$(awk -v t="$resolved" '
+      local check_out check_status check_fs check_path
+      check_out="$(awk -v t="$resolved" '
+        function is_native(fs) {
+          return (fs == "ext4" || fs == "xfs" || fs == "btrfs" || fs == "tmpfs" || fs == "overlay")
+        }
+        BEGIN {
+          if (t != "/" && substr(t, length(t), 1) == "/") t = substr(t, 1, length(t) - 1)
+          best_len = 0
+          best_fs = ""
+        }
         {
           sep = index($0, " - ")
           if (sep == 0) next
@@ -437,17 +445,37 @@ docker-up:
           mp = lf[5]
           gsub(/\\040/, " ", mp)
           if (mp != "/" && substr(mp, length(mp), 1) == "/") mp = substr(mp, 1, length(mp) - 1)
-          if (t != "/" && substr(t, length(t), 1) == "/") t = substr(t, 1, length(t) - 1)
+          fs = tolower(rf[1])
           if (mp == "/" || t == mp || index(t, mp "/") == 1) {
-            if (length(mp) >= best_len) { best_len = length(mp); best_fs = tolower(rf[1]) }
+            if (length(mp) >= best_len) { best_len = length(mp); best_fs = fs }
+          }
+          if (t != "/" && index(mp, t "/") == 1) {
+            child_fs[mp] = fs
           }
         }
-        END { print best_fs }
+        END {
+          if (!is_native(best_fs)) {
+            printf "ROOT\t%s\t%s\n", (best_fs == "" ? "unknown" : best_fs), t
+            exit 0
+          }
+          for (c in child_fs) {
+            if (!is_native(child_fs[c])) {
+              printf "CHILD\t%s\t%s\n", (child_fs[c] == "" ? "unknown" : child_fs[c]), c
+              exit 0
+            }
+          }
+          printf "OK\t%s\t%s\n", best_fs, t
+        }
       ' "$mountinfo")"
-      case "$fstype" in
-        ext4|xfs|btrfs|tmpfs|overlay) return 0 ;;
+      IFS=$'\t' read -r check_status check_fs check_path <<< "$check_out"
+      case "$check_status" in
+        OK) return 0 ;;
+        CHILD)
+          echo "FAIL-CLOSED: active ${label} contains non-native child mount '${check_fs:-unknown}' at ${check_path:-$resolved} (under ${resolved})" >&2
+          return 1
+          ;;
         *)
-          echo "FAIL-CLOSED: active ${label} must reside on native ext4, got '${fstype:-unknown}' ($resolved)" >&2
+          echo "FAIL-CLOSED: active ${label} must reside on native ext4, got '${check_fs:-unknown}' (${check_path:-$resolved})" >&2
           return 1
           ;;
       esac
@@ -456,12 +484,16 @@ docker-up:
     data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
     state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
     validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
+    validate_native_data_root "TIER0_REPO_ROOT/docker" "${repo_root}/docker"
+    if [[ "$(realpath -m -- "$PWD")" != "$(realpath -m -- "$repo_root")" ]]; then
+      validate_native_data_root "COMPOSE_DOCKER_DIR" "${PWD}/docker"
+    fi
     validate_native_data_root "TIER0_STATE_ROOT" "$state_root"
     for state_sub in dagster_home mlflow mlflow-assistant inspect-logs zensical-site zensical-cache xerj-data; do
       validate_native_data_root "TIER0_STATE_ROOT/${state_sub}" "${state_root}/${state_sub}"
     done
     validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
-    for data_sub in manifests prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks; do
+    for data_sub in manifests manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks; do
       validate_native_data_root "TIER0_DATA_ROOT/${data_sub}" "${data_root}/${data_sub}"
     done
     TIER0_REPO_ROOT="$repo_root" \
@@ -632,12 +664,55 @@ docker-restart svc:
       fi
       local resolved
       resolved="$(realpath -m -- "$target")"
-      local fstype
-      fstype="$(awk -v t="$resolved" '{sep=index($0," - "); if(sep==0) next; split(substr($0,1,sep-1),lf," "); split(substr($0,sep+3),rf," "); mp=lf[5]; gsub(/\\040/," ",mp); if(mp!="/"&&substr(mp,length(mp),1)=="/") mp=substr(mp,1,length(mp)-1); if(t!="/"&&substr(t,length(t),1)=="/") t=substr(t,1,length(t)-1); if(mp=="/"||t==mp||index(t,mp "/")==1){if(length(mp)>=bl){bl=length(mp); bf=tolower(rf[1])}}} END{print bf}' "$mountinfo")"
-      case "$fstype" in
-        ext4|xfs|btrfs|tmpfs|overlay) return 0 ;;
+      local check_out check_status check_fs check_path
+      check_out="$(awk -v t="$resolved" '
+        function is_native(fs) {
+          return (fs == "ext4" || fs == "xfs" || fs == "btrfs" || fs == "tmpfs" || fs == "overlay")
+        }
+        BEGIN {
+          if (t != "/" && substr(t, length(t), 1) == "/") t = substr(t, 1, length(t) - 1)
+          best_len = 0
+          best_fs = ""
+        }
+        {
+          sep = index($0, " - ")
+          if (sep == 0) next
+          split(substr($0, 1, sep - 1), lf, " ")
+          split(substr($0, sep + 3), rf, " ")
+          mp = lf[5]
+          gsub(/\\040/, " ", mp)
+          if (mp != "/" && substr(mp, length(mp), 1) == "/") mp = substr(mp, 1, length(mp) - 1)
+          fs = tolower(rf[1])
+          if (mp == "/" || t == mp || index(t, mp "/") == 1) {
+            if (length(mp) >= best_len) { best_len = length(mp); best_fs = fs }
+          }
+          if (t != "/" && index(mp, t "/") == 1) {
+            child_fs[mp] = fs
+          }
+        }
+        END {
+          if (!is_native(best_fs)) {
+            printf "ROOT\t%s\t%s\n", (best_fs == "" ? "unknown" : best_fs), t
+            exit 0
+          }
+          for (c in child_fs) {
+            if (!is_native(child_fs[c])) {
+              printf "CHILD\t%s\t%s\n", (child_fs[c] == "" ? "unknown" : child_fs[c]), c
+              exit 0
+            }
+          }
+          printf "OK\t%s\t%s\n", best_fs, t
+        }
+      ' "$mountinfo")"
+      IFS=$'\t' read -r check_status check_fs check_path <<< "$check_out"
+      case "$check_status" in
+        OK) return 0 ;;
+        CHILD)
+          echo "FAIL-CLOSED: active ${label} contains non-native child mount '${check_fs:-unknown}' at ${check_path:-$resolved} (under ${resolved})" >&2
+          return 1
+          ;;
         *)
-          echo "FAIL-CLOSED: active ${label} must reside on native ext4, got '${fstype:-unknown}' ($resolved)" >&2
+          echo "FAIL-CLOSED: active ${label} must reside on native ext4, got '${check_fs:-unknown}' (${check_path:-$resolved})" >&2
           return 1
           ;;
       esac
@@ -646,12 +721,16 @@ docker-restart svc:
     data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
     state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
     validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
+    validate_native_data_root "TIER0_REPO_ROOT/docker" "${repo_root}/docker"
+    if [[ "$(realpath -m -- "$PWD")" != "$(realpath -m -- "$repo_root")" ]]; then
+      validate_native_data_root "COMPOSE_DOCKER_DIR" "${PWD}/docker"
+    fi
     validate_native_data_root "TIER0_STATE_ROOT" "$state_root"
     for state_sub in dagster_home mlflow mlflow-assistant inspect-logs zensical-site zensical-cache xerj-data; do
       validate_native_data_root "TIER0_STATE_ROOT/${state_sub}" "${state_root}/${state_sub}"
     done
     validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
-    for data_sub in manifests prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks; do
+    for data_sub in manifests manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks; do
       validate_native_data_root "TIER0_DATA_ROOT/${data_sub}" "${data_root}/${data_sub}"
     done
     TIER0_REPO_ROOT="$repo_root" \
@@ -687,19 +766,69 @@ ibkr-up:
       fi
       local resolved
       resolved="$(realpath -m -- "$target")"
-      local fstype
-      fstype="$(awk -v t="$resolved" '{sep=index($0," - "); if(sep==0) next; split(substr($0,1,sep-1),lf," "); split(substr($0,sep+3),rf," "); mp=lf[5]; gsub(/\\040/," ",mp); if(mp!="/"&&substr(mp,length(mp),1)=="/") mp=substr(mp,1,length(mp)-1); if(t!="/"&&substr(t,length(t),1)=="/") t=substr(t,1,length(t)-1); if(mp=="/"||t==mp||index(t,mp "/")==1){if(length(mp)>=bl){bl=length(mp); bf=tolower(rf[1])}}} END{print bf}' "$mountinfo")"
-      case "$fstype" in
-        ext4|xfs|btrfs|tmpfs|overlay) return 0 ;;
+      local check_out check_status check_fs check_path
+      check_out="$(awk -v t="$resolved" '
+        function is_native(fs) {
+          return (fs == "ext4" || fs == "xfs" || fs == "btrfs" || fs == "tmpfs" || fs == "overlay")
+        }
+        BEGIN {
+          if (t != "/" && substr(t, length(t), 1) == "/") t = substr(t, 1, length(t) - 1)
+          best_len = 0
+          best_fs = ""
+        }
+        {
+          sep = index($0, " - ")
+          if (sep == 0) next
+          split(substr($0, 1, sep - 1), lf, " ")
+          split(substr($0, sep + 3), rf, " ")
+          mp = lf[5]
+          gsub(/\\040/, " ", mp)
+          if (mp != "/" && substr(mp, length(mp), 1) == "/") mp = substr(mp, 1, length(mp) - 1)
+          fs = tolower(rf[1])
+          if (mp == "/" || t == mp || index(t, mp "/") == 1) {
+            if (length(mp) >= best_len) { best_len = length(mp); best_fs = fs }
+          }
+          if (t != "/" && index(mp, t "/") == 1) {
+            child_fs[mp] = fs
+          }
+        }
+        END {
+          if (!is_native(best_fs)) {
+            printf "ROOT\t%s\t%s\n", (best_fs == "" ? "unknown" : best_fs), t
+            exit 0
+          }
+          for (c in child_fs) {
+            if (!is_native(child_fs[c])) {
+              printf "CHILD\t%s\t%s\n", (child_fs[c] == "" ? "unknown" : child_fs[c]), c
+              exit 0
+            }
+          }
+          printf "OK\t%s\t%s\n", best_fs, t
+        }
+      ' "$mountinfo")"
+      IFS=$'\t' read -r check_status check_fs check_path <<< "$check_out"
+      case "$check_status" in
+        OK) return 0 ;;
+        CHILD)
+          echo "ibkr-up FAIL-CLOSED: active ${label} contains non-native child mount '${check_fs:-unknown}' at ${check_path:-$resolved} (under ${resolved})" >&2
+          return 1
+          ;;
         *)
-          echo "ibkr-up FAIL-CLOSED: active ${label} must reside on native ext4, got '${fstype:-unknown}' ($resolved)" >&2
+          echo "ibkr-up FAIL-CLOSED: active ${label} must reside on native ext4, got '${check_fs:-unknown}' (${check_path:-$resolved})" >&2
           return 1
           ;;
       esac
     }
+    repo_root="${TIER0_REPO_ROOT:-$PWD}"
     data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
+    validate_native_data_root "TIER0_REPO_ROOT/docker" "${repo_root}/docker"
+    if [[ "$(realpath -m -- "$PWD")" != "$(realpath -m -- "$repo_root")" ]]; then
+      validate_native_data_root "COMPOSE_DOCKER_DIR" "${PWD}/docker"
+    fi
     validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
     validate_native_data_root "TIER0_DATA_ROOT/ib-gateway-paper" "${data_root}/ib-gateway-paper"
+    validate_native_data_root "TIER0_DATA_ROOT/manifests/paper_farm_ui" "${data_root}/manifests/paper_farm_ui"
     if ! TIER0_DATA_ROOT="$data_root" docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml up -d --wait --wait-timeout 60; then
       novnc_url="http://127.0.0.1:6080/vnc.html?autoconnect=true"
       ibkr_state="$(docker inspect -f '{{ "{{.State.Status}}" }}' ibkr-paper 2>/dev/null || echo "missing")"
@@ -943,12 +1072,55 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       fi
       local resolved
       resolved="$(realpath -m -- "$target")"
-      local fstype
-      fstype="$(awk -v t="$resolved" '{sep=index($0," - "); if(sep==0) next; split(substr($0,1,sep-1),lf," "); split(substr($0,sep+3),rf," "); mp=lf[5]; gsub(/\\040/," ",mp); if(mp!="/"&&substr(mp,length(mp),1)=="/") mp=substr(mp,1,length(mp)-1); if(t!="/"&&substr(t,length(t),1)=="/") t=substr(t,1,length(t)-1); if(mp=="/"||t==mp||index(t,mp "/")==1){if(length(mp)>=bl){bl=length(mp); bf=tolower(rf[1])}}} END{print bf}' "$mountinfo")"
-      case "$fstype" in
-        ext4|xfs|btrfs|tmpfs|overlay) return 0 ;;
+      local check_out check_status check_fs check_path
+      check_out="$(awk -v t="$resolved" '
+        function is_native(fs) {
+          return (fs == "ext4" || fs == "xfs" || fs == "btrfs" || fs == "tmpfs" || fs == "overlay")
+        }
+        BEGIN {
+          if (t != "/" && substr(t, length(t), 1) == "/") t = substr(t, 1, length(t) - 1)
+          best_len = 0
+          best_fs = ""
+        }
+        {
+          sep = index($0, " - ")
+          if (sep == 0) next
+          split(substr($0, 1, sep - 1), lf, " ")
+          split(substr($0, sep + 3), rf, " ")
+          mp = lf[5]
+          gsub(/\\040/, " ", mp)
+          if (mp != "/" && substr(mp, length(mp), 1) == "/") mp = substr(mp, 1, length(mp) - 1)
+          fs = tolower(rf[1])
+          if (mp == "/" || t == mp || index(t, mp "/") == 1) {
+            if (length(mp) >= best_len) { best_len = length(mp); best_fs = fs }
+          }
+          if (t != "/" && index(mp, t "/") == 1) {
+            child_fs[mp] = fs
+          }
+        }
+        END {
+          if (!is_native(best_fs)) {
+            printf "ROOT\t%s\t%s\n", (best_fs == "" ? "unknown" : best_fs), t
+            exit 0
+          }
+          for (c in child_fs) {
+            if (!is_native(child_fs[c])) {
+              printf "CHILD\t%s\t%s\n", (child_fs[c] == "" ? "unknown" : child_fs[c]), c
+              exit 0
+            }
+          }
+          printf "OK\t%s\t%s\n", best_fs, t
+        }
+      ' "$mountinfo")"
+      IFS=$'\t' read -r check_status check_fs check_path <<< "$check_out"
+      case "$check_status" in
+        OK) return 0 ;;
+        CHILD)
+          echo "prod-sync FAIL-CLOSED: active ${label} contains non-native child mount '${check_fs:-unknown}' at ${check_path:-$resolved} (under ${resolved})" >&2
+          return 1
+          ;;
         *)
-          echo "prod-sync FAIL-CLOSED: active ${label} must reside on native ext4, got '${fstype:-unknown}' ($resolved)" >&2
+          echo "prod-sync FAIL-CLOSED: active ${label} must reside on native ext4, got '${check_fs:-unknown}' (${check_path:-$resolved})" >&2
           return 1
           ;;
       esac
@@ -956,12 +1128,13 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
     prod_data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
     state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
     validate_prod_sync_data_root "TIER0_REPO_ROOT" "$repo"
+    validate_prod_sync_data_root "TIER0_REPO_ROOT/docker" "${repo}/docker"
     validate_prod_sync_data_root "TIER0_STATE_ROOT" "$state_root"
     for prod_state_sub in dagster_home mlflow mlflow-assistant inspect-logs zensical-site zensical-cache xerj-data; do
       validate_prod_sync_data_root "TIER0_STATE_ROOT/${prod_state_sub}" "${state_root}/${prod_state_sub}"
     done
     validate_prod_sync_data_root "TIER0_DATA_ROOT" "$prod_data_root"
-    for prod_data_sub in manifests prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks ib-gateway-paper; do
+    for prod_data_sub in manifests manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks ib-gateway-paper; do
       validate_prod_sync_data_root "TIER0_DATA_ROOT/${prod_data_sub}" "${prod_data_root}/${prod_data_sub}"
     done
     ss_out="$(ss -lntH)"

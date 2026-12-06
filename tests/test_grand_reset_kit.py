@@ -8898,3 +8898,263 @@ def test_r6_p1_sentinel_379_controls_dated_buckets_and_native_failures_unchanged
         failover, tmp_path, monkeypatch, capsys, payload=payload, strategy="pre-reset-drain"
     )
     _s379_assert_all_paths(observed, human, expect=expect)
+
+
+def test_active_storage_mountinfo_controls_docker_up_and_prod_sync(tmp_path: Path) -> None:
+    """Paired docker-up / docker-restart / ibkr-up / prod-sync mountinfo controls (Sentinel 590).
+
+    Proves:
+    (a) valid ext4 passes exit 0 (including sibling-prefix 9p mount & native nested tmpfs),
+    (b) redirected manifests root rejects exit 1 (symlink & mountinfo 9p),
+    (c) redirected source/docker Compose config dir rejects exit 1 (symlink & mountinfo 9p),
+    (d) nested manifests/paper_farm_ui 9p mount (and arbitrary nested cifs/symlink) rejects exit 1,
+    (e) redirected state/dagster_home rejects exit 1 (symlink & mountinfo 9p).
+    """
+    if os.name == "nt":
+        pytest.skip("POSIX mountinfo storage guards apply to Linux/WSL2 recipes")
+
+    just_exe = shutil.which("just")
+    mise_bin = shutil.which("mise")
+    if just_exe and "mise/shims" in just_exe and mise_bin:
+        which_proc = subprocess.run(  # noqa: S603
+            [mise_bin, "which", "just"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if which_proc.returncode == 0 and which_proc.stdout.strip():
+            just_exe = which_proc.stdout.strip()
+    git_exe = shutil.which("git")
+    assert just_exe is not None, "just executable is required"
+    assert git_exe is not None, "git executable is required"
+
+    shim_bin = tmp_path / "shim-bin"
+    shim_bin.mkdir()
+    docker_log = tmp_path / "docker.log"
+    docker_shim = shim_bin / "docker"
+    docker_shim.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "DOCKER_OK:%s\\n" "${{TIER0_DATA_ROOT:-}}" >> "{docker_log}"\n',
+        encoding="utf-8",
+    )
+    docker_shim.chmod(0o755)
+    ss_shim = shim_bin / "ss"
+    ss_shim.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    ss_shim.chmod(0o755)
+
+    def _git(cwd: Path, *args: str) -> str:
+        res = subprocess.run(  # noqa: S603
+            [git_exe, *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"git {args}: {res.stdout}\n{res.stderr}"
+        return res.stdout.strip()
+
+    origin_bare = tmp_path / "origin.git"
+    seed_repo = tmp_path / "seed"
+    source_ext4 = tmp_path / "source-ext4"
+    source_docker_sym = tmp_path / "source-docker-sym"
+    source_docker_mnt = tmp_path / "source-docker-mnt"
+
+    _git(tmp_path, "init", "--bare", "-b", "main", str(origin_bare))
+    _git(tmp_path, "clone", str(origin_bare), str(seed_repo))
+    _git(seed_repo, "config", "user.email", "test@example.com")
+    _git(seed_repo, "config", "user.name", "Test")
+    (seed_repo / "src" / "tier0_sota").mkdir(parents=True)
+    shutil.copyfile(
+        REPO_ROOT / "src" / "tier0_sota" / "risk.py",
+        seed_repo / "src" / "tier0_sota" / "risk.py",
+    )
+    (seed_repo / "docker").mkdir(parents=True)
+    (seed_repo / "docker" / "compose.sota.yml").write_text("services: {}\n", encoding="utf-8")
+    (seed_repo / "marker.txt").write_text("commit-A\n", encoding="utf-8")
+    _git(seed_repo, "add", ".")
+    _git(seed_repo, "commit", "-m", "commit A")
+    _git(seed_repo, "push", "-u", "origin", "main")
+    sha_a = _git(seed_repo, "rev-parse", "HEAD")
+
+    _git(tmp_path, "clone", "-b", "main", str(origin_bare), str(source_ext4))
+    _git(tmp_path, "clone", "-b", "main", str(origin_bare), str(source_docker_sym))
+    _git(tmp_path, "clone", "-b", "main", str(origin_bare), str(source_docker_mnt))
+    shutil.rmtree(source_docker_sym / "docker")
+    (source_docker_sym / "docker").symlink_to("/mnt/z/noesis/docker")
+
+    # Advance origin/main to commit B so any bypassed prod-sync guard would fetch/advance HEAD.
+    (seed_repo / "marker.txt").write_text("commit-B\n", encoding="utf-8")
+    _git(seed_repo, "add", "marker.txt")
+    _git(seed_repo, "commit", "-m", "commit B")
+    _git(seed_repo, "push", "origin", "main")
+    sha_b = _git(seed_repo, "rev-parse", "HEAD")
+    assert sha_b != sha_a
+
+    valid_data = tmp_path / "data-ext4"
+    (valid_data / "manifests" / "paper_farm_ui").mkdir(parents=True)
+    valid_state = tmp_path / "state-ext4"
+    (valid_state / "dagster_home").mkdir(parents=True)
+    valid_home = tmp_path / "home-ext4"
+    valid_home.mkdir()
+
+    # Symlink-redirected fixture trees
+    sym_manifests_data = tmp_path / "data-sym-manifests"
+    sym_manifests_data.mkdir()
+    (sym_manifests_data / "manifests").symlink_to("/mnt/z/sota-data/manifests")
+
+    sym_ui_data = tmp_path / "data-sym-ui"
+    (sym_ui_data / "manifests").mkdir(parents=True)
+    (sym_ui_data / "manifests" / "paper_farm_ui").symlink_to(
+        "/mnt/z/sota-data/manifests/paper_farm_ui"
+    )
+
+    sym_dagster_state = tmp_path / "state-sym-dagster"
+    sym_dagster_state.mkdir()
+    (sym_dagster_state / "dagster_home").symlink_to("/mnt/z/tier0-sota-state/dagster_home")
+
+    # Mountinfo-redirected fixture trees (pure directories whose mountinfo entries are non-native)
+    mnt_manifests_data = tmp_path / "data-mnt-manifests"
+    (mnt_manifests_data / "manifests").mkdir(parents=True)
+
+    mnt_ui_data = tmp_path / "data-mnt-ui"
+    (mnt_ui_data / "manifests" / "paper_farm_ui").mkdir(parents=True)
+
+    mnt_cifs_data = tmp_path / "data-mnt-cifs"
+    (mnt_cifs_data / "manifests" / "custom_nested_cifs").mkdir(parents=True)
+
+    mnt_dagster_state = tmp_path / "state-mnt-dagster"
+    (mnt_dagster_state / "dagster_home").mkdir(parents=True)
+
+    mountinfo_path = tmp_path / "mountinfo"
+    mountinfo_path.write_text(
+        "22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n"
+        "45 22 0:39 / /mnt/z rw,noatime - 9p drvfs rw\n"
+        # Sibling prefix & native nested tmpfs must NOT false-reject valid_data.
+        f"46 22 0:39 / {valid_data}-cold-mirror rw,noatime - 9p drvfs rw\n"
+        f"47 22 0:40 / {valid_data}/manifests/ephemeral_tmpfs rw,noatime - tmpfs tmpfs rw\n"
+        # Non-native nested / redirected mounts.
+        f"48 22 0:39 / {mnt_manifests_data}/manifests rw,noatime - 9p drvfs rw\n"
+        f"49 22 0:39 / {source_docker_mnt}/docker rw,noatime - 9p drvfs rw\n"
+        f"50 22 0:39 / {mnt_ui_data}/manifests/paper_farm_ui rw,noatime - 9p drvfs rw\n"
+        f"51 22 0:41 / {mnt_cifs_data}/manifests/custom_nested_cifs "
+        "rw,noatime - cifs //nas/share rw\n"
+        f"52 22 0:39 / {mnt_dagster_state}/dagster_home rw,noatime - 9p drvfs rw\n",
+        encoding="utf-8",
+    )
+
+    base_env = {
+        "PATH": f"{shim_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(valid_home),
+        "TIER0_REPO_ROOT": str(source_ext4),
+        "TIER0_STATE_ROOT": str(valid_state),
+        "TIER0_DATA_ROOT": str(valid_data),
+        "TIER0_MOUNTINFO_PATH": str(mountinfo_path),
+    }
+
+    def _run_just(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603
+            [just_exe, "--no-dotenv", *args],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # (a) Valid ext4 passes exit 0 across docker-up, docker-restart, ibkr-up, and prod-sync dry-run.
+    for compose_args in (["docker-up"], ["docker-restart", "dagster-webserver"], ["ibkr-up"]):
+        docker_log.unlink(missing_ok=True)
+        ok_proc = _run_just(compose_args, base_env)
+        assert ok_proc.returncode == 0, f"{compose_args}: {ok_proc.stdout}\n{ok_proc.stderr}"
+        assert docker_log.is_file() and f"DOCKER_OK:{valid_data}" in docker_log.read_text("utf-8")
+
+    ok_sync = _run_just(["prod-sync", str(source_ext4), "dry-run"], base_env)
+    assert ok_sync.returncode == 0, ok_sync.stdout + ok_sync.stderr
+    assert "PROD_SYNC_DRY_RUN_OK=1" in ok_sync.stdout
+    assert _git(source_ext4, "rev-parse", "HEAD") == sha_a
+    assert not (valid_state / "prod_sync_last_applied_sha").exists()
+
+    # (b)-(e) Redirected / nested non-native mounts reject exit 1 across compose & prod-sync.
+    rejected_controls: tuple[tuple[str, Path, dict[str, str], bool], ...] = (
+        (
+            "b_redirected_manifests_symlink",
+            source_ext4,
+            {**base_env, "TIER0_DATA_ROOT": str(sym_manifests_data)},
+            False,
+        ),
+        (
+            "b_redirected_manifests_mount",
+            source_ext4,
+            {**base_env, "TIER0_DATA_ROOT": str(mnt_manifests_data)},
+            True,
+        ),
+        (
+            "c_redirected_source_docker_symlink",
+            source_docker_sym,
+            {**base_env, "TIER0_REPO_ROOT": str(source_docker_sym)},
+            True,
+        ),
+        (
+            "c_redirected_source_docker_mount",
+            source_docker_mnt,
+            {**base_env, "TIER0_REPO_ROOT": str(source_docker_mnt)},
+            True,
+        ),
+        (
+            "d_nested_paper_farm_ui_9p_mount",
+            source_ext4,
+            {**base_env, "TIER0_DATA_ROOT": str(mnt_ui_data)},
+            True,
+        ),
+        (
+            "d_nested_paper_farm_ui_symlink",
+            source_ext4,
+            {**base_env, "TIER0_DATA_ROOT": str(sym_ui_data)},
+            True,
+        ),
+        (
+            "d_nested_arbitrary_cifs_mount",
+            source_ext4,
+            {**base_env, "TIER0_DATA_ROOT": str(mnt_cifs_data)},
+            True,
+        ),
+        (
+            "e_redirected_dagster_home_symlink",
+            source_ext4,
+            {**base_env, "TIER0_STATE_ROOT": str(sym_dagster_state)},
+            False,
+        ),
+        (
+            "e_redirected_dagster_home_mount",
+            source_ext4,
+            {**base_env, "TIER0_STATE_ROOT": str(mnt_dagster_state)},
+            False,
+        ),
+    )
+
+    for label, sync_repo, bad_env, check_ibkr in rejected_controls:
+        compose_targets: list[list[str]] = [
+            ["docker-up"],
+            ["docker-restart", "dagster-webserver"],
+        ]
+        if check_ibkr:
+            compose_targets.append(["ibkr-up"])
+        for recipe_args in compose_targets:
+            docker_log.unlink(missing_ok=True)
+            bad_proc = _run_just(recipe_args, bad_env)
+            assert bad_proc.returncode == 1, f"{recipe_args} accepted {label}: {bad_proc.stderr}"
+            assert "FAIL-CLOSED" in bad_proc.stderr, f"{recipe_args} {label}: {bad_proc.stderr}"
+            assert not docker_log.exists(), f"{recipe_args} invoked docker for {label}"
+
+        for mode in ("dry-run", "apply"):
+            bad_sync = _run_just(["prod-sync", str(sync_repo), mode], bad_env)
+            assert bad_sync.returncode == 1, f"prod-sync {mode} accepted {label}: {bad_sync.stderr}"
+            assert "PROD_SYNC_DRY_RUN_OK=1" not in bad_sync.stdout
+            assert "FAIL-CLOSED" in bad_sync.stderr, f"prod-sync {mode} {label}: {bad_sync.stderr}"
+            assert _git(sync_repo, "rev-parse", "HEAD") == sha_a
+            state_dir = Path(bad_env["TIER0_STATE_ROOT"])
+            assert not (state_dir / "prod_sync_last_applied_sha").exists()
+        if sync_repo in (source_docker_sym, source_docker_mnt):
+            # Confirm git fetch never ran on rejected source/docker repos.
+            assert _git(sync_repo, "rev-parse", "origin/main") == sha_a

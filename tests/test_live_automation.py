@@ -3420,6 +3420,8 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
     pack_dir = manifests_dir / "tv_sota_pack"
     pack_dir.mkdir(parents=True, exist_ok=True)
 
+    import hashlib
+
     from tier0_sota.live.performance import compute_paper_farm_performance_payload_sha256
 
     perf_doc: dict[str, Any] = {
@@ -3442,8 +3444,11 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
         },
     }
     perf_doc["payload_sha256"] = compute_paper_farm_performance_payload_sha256(perf_doc)
-    (manifests_dir / "paper_farm_live_performance_manifest.json").write_text(
-        json.dumps(perf_doc),
+    perf_path = manifests_dir / "paper_farm_live_performance_manifest.json"
+    perf_path.write_text(json.dumps(perf_doc), encoding="utf-8")
+    perf_sha = hashlib.sha256(perf_path.read_bytes()).hexdigest()
+    (manifests_dir / "paper_farm_live_performance_manifest.json.sha256").write_text(
+        f"{perf_sha}  {perf_path.name}\n",
         encoding="utf-8",
     )
     (manifests_dir / "paper_farm_execution_status.json").write_text(
@@ -3506,6 +3511,11 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
     assert len(asset_names) == 14
     snap = paper_farm_performance_snapshot()
     assert isinstance(snap, dict)
+    assert snap["present"] is True
+    assert snap["valid"] is True
+    assert snap["canonical_payload_integrity_verified"] is True
+    assert snap["raw_producer_witness_verified"] is True
+    assert snap["witness_status"] == "matched"
     tv_snap = snap["tv_half_auto"]
     assert isinstance(tv_snap, dict)
     assert tv_snap["darkpool_hits_count"] == 2
