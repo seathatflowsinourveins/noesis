@@ -11487,6 +11487,320 @@ def test_supervisor_r18_p1_3_a_second_breach_never_moves_a_pending_obligation(
     assert deferred_after_second == [True]  # the second print kept A's obligation
 
 
+# R19 (independent review of 186d4a04, two P1s). LONG prices; a SHORT mirrors them at 100.
+# A pending deferred stop is settled only by its own per-order evidence: its fill notice, a
+# by-ID read, or the broker's FILL activities for its lineage beyond the baseline at the breach.
+# A position fall, a complete page and another order's cumulative fill never decide ownership.
+# Samples record (separately): seconds since the timer, exits submitted, owner orders
+# cancelled, exit shares filled (auto-fill off), whole shares held and working stop cover.
+
+
+def _r19_supervise_origin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    *,
+    filled: str,
+    cover: int,
+    notice: str = "absent",
+    page: str = "complete",
+    transition: str = "",
+) -> dict[str, Any]:
+    """One breach defers to A50 (L50 working); then ``filled`` (A or L) really fills 50.
+
+    The other order is cancelled unfilled, owner B``cover`` and limit R``50 - cover`` work on the
+    50 left, and every by-ID read of A answers 404. ``notice``: the filled order's notice is
+    ``absent``, ``early`` (before print 3), ``late`` (before print 12) or ``verylate`` (print 16);
+    ``recover_late`` restores A's by-ID service before print 16. ``page``: ``complete``,
+    ``saturated`` throughout, or ``recover`` (complete from print 14). ``transition``:
+    ``keep_full``/``release_full`` replace B/R with an owner F50 after the timer, and
+    ``release_full`` swaps F50 for a limit Q50 before print 14. 18 prints follow at 100.
+    """
+    sign = 1 if side == "LONG" else -1
+    sim, orders = _r18_adopt(tmp_path, side)
+    clock = _PrintClock(monkeypatch)
+    real_by_id, real_page = sim.get_order_by_id, sim.get_orders
+    ctl = {"missing": False, "saturated": False}
+
+    def by_id(order_id: Any) -> Any:
+        if ctl["missing"] and str(order_id) == str(orders["A"].id):
+            sim.fail_next("get_order_by_id", 404)
+        return real_by_id(order_id)
+
+    def listing(*args: Any, **kwargs: Any) -> Any:
+        result = real_page(*args, **kwargs)
+        return _r11_saturated_open_orders(list(result)) if ctl["saturated"] else result
+
+    monkeypatch.setattr(sim, "get_order_by_id", by_id)
+    monkeypatch.setattr(sim, "get_orders", listing)
+    rows: list[dict[str, Any]] = []
+    sample = _r18_sampler(sim, orders, clock, rows)
+    out: dict[str, Any] = {"rows": rows}
+
+    def tick(ctx: SimpleNamespace, raw: str, seconds: float) -> None:
+        clock.advance(sim, seconds)
+        target = _mirrored(raw, side)
+        sim.set_price("NVDA", target)
+        ctx.sip.deliver("NVDA", target)
+
+    def emit(ctx: SimpleNamespace) -> None:
+        _emit_r7_trade_update(
+            ctx,
+            "fill",
+            sim.inspect_order(orders[filled].id),
+            position_qty=50 * sign,
+            execution_id=f"r19-{filled}",
+        )
+
+    def breach_and_fill(ctx: SimpleNamespace) -> None:
+        sim.reset_call_log()
+        tick(ctx, "94", 2)
+        out["deferred"] = ctx.guards["NVDA"].deferred_breach_child_id == str(orders["A"].id)
+        sample(ctx, "breach")
+        sim.external_cancel(orders["L" if filled == "A" else "A"].id)
+        sim.fill(orders[filled].id, price=_mirrored("99.90" if filled == "A" else "103", side))
+        if cover:
+            orders["B"] = sim.submit_order(
+                _owner_stop("NVDA", side, _mirrored("99.90", side), qty=cover)
+            )
+        if cover < 50:
+            orders["R"] = sim.submit_order(_owner_limit(side, 50 - cover))
+        ctl["missing"] = True
+        sim.reset_call_log()
+
+    def prints(ctx: SimpleNamespace) -> None:
+        sample(ctx, "timer")
+        out["pending_at_timer"] = ctx.guards["NVDA"].deferred_breach_owner_pending
+        if transition:
+            for key in ("B", "R"):
+                if key in orders:
+                    sim.external_cancel(orders[key].id)
+            orders["F"] = sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), 50))
+            sim.reset_call_log()
+        ctl["saturated"] = page != "complete"
+        for i in range(18):
+            if transition == "release_full" and i == 13:
+                sim.external_cancel(orders["F"].id)
+                orders["Q"] = sim.submit_order(_owner_limit(side, 50))
+                sim.reset_call_log()
+            if (notice, i) in {("early", 2), ("late", 11), ("verylate", 15)}:
+                emit(ctx)
+            if notice == "recover_late" and i == 15:
+                ctl["missing"] = False
+            if page == "recover" and i == 13:
+                ctl["saturated"] = False
+            tick(ctx, "100", 0.2 if i < 12 else 2)
+            sample(ctx, f"print{i + 1}")
+
+    _run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=3,
+        cadence=0.0,
+        trade_updates=True,
+        script={1: breach_and_fill, 2: prints},
+    )
+    assert out["deferred"] is True
+    # With an owner stop covering all 50 from the start, the coverage pass adopts it and no
+    # pending obligation arises; otherwise the timer leaves A pending.
+    assert out["pending_at_timer"] is (cover < 50)
+    assert rows[1]["sent"] == [] and rows[1]["cancelled"] == []  # the timer itself acts on nothing
+    out["sent"] = [(r["label"], r["t"], q) for r in rows for q in r["sent"]]
+    out["cancelled"] = [(r["label"], r["t"], name) for r in rows for name in r["cancelled"]]
+    return out
+
+
+_R19_FOREIGN_CASES = {
+    # (cover, notice, page, transition); all with L really filling 50 and A cancelled unfilled
+    "zero_cover_no_notice": (0, "absent", "complete", ""),
+    "partial_cover_no_notice": (20, "absent", "complete", ""),
+    "partial_cover_late_notice": (20, "late", "complete", ""),
+    "partial_cover_very_late_notice": (20, "verylate", "complete", ""),
+    "partial_cover_read_recovers_late": (20, "recover_late", "complete", ""),
+    "partial_cover_page_recovers": (20, "absent", "recover", ""),
+    "full_cover_released_later": (20, "absent", "complete", "release_full"),
+    "partial_cover_early_notice": (20, "early", "complete", ""),  # control
+    "full_cover_kept": (20, "absent", "complete", "keep_full"),  # control
+}
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("case", list(_R19_FOREIGN_CASES))
+def test_supervisor_r19_p1_1_an_unrelated_limit_fill_never_releases_owner_protection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, case: str
+) -> None:
+    # R19 P1-1: A50 is cancelled unfilled and the unrelated owner limit L50 really fills; A's
+    # by-ID reads keep answering 404 and L's notice is absent or late. The 50-share fall, a
+    # complete page and a working-stop shortfall are the same as for a genuine A fill, but none
+    # names the order that filled. A's own FILL activities show nothing, so 18 prints cancel no
+    # owner order and submit no exit, whatever the cover, notice timing, page or read recovery.
+    cover, notice, page, transition = _R19_FOREIGN_CASES[case]
+    out = _r19_supervise_origin(
+        tmp_path,
+        monkeypatch,
+        side,
+        filled="L",
+        cover=cover,
+        notice=notice,
+        page=page,
+        transition=transition,
+    )
+    last = out["rows"][-1]
+    assert out["sent"] == [] and out["cancelled"] == []
+    assert last["held"] == Decimal("50") and last["exit_filled"] == []
+    expected_cover = {"keep_full": 50, "release_full": 0}.get(transition, cover)
+    assert last["cover"] == Decimal(expected_cover)
+
+
+_R19_GENUINE_CASES = {
+    # (cover, page, transition, exit expected); A really fills 50, L cancelled, A reads 404
+    "zero_cover": (0, "complete", "", True),
+    "partial_cover": (20, "complete", "", True),
+    "partial_cover_page_recovers": (20, "recover", "", True),
+    "full_cover_released_later": (20, "complete", "release_full", True),
+    "full_cover": (50, "complete", "", False),
+    "full_cover_kept": (20, "complete", "keep_full", False),
+    "partial_cover_page_saturated": (20, "saturated", "", False),
+}
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("case", list(_R19_GENUINE_CASES))
+def test_supervisor_r19_p1_1_a_genuine_unreadable_stop_fill_still_exits_the_uncovered_residual(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, case: str
+) -> None:
+    # R19 P1-1 paired controls: A50 really fills 50 and every by-ID read of A answers 404, with
+    # no notice. A's own FILL activity (cumulative 50 beyond its 0 at the breach) confirms the
+    # fill on the first paced read; the 50 held then exit with one market 50 (not filled) when
+    # working stops cover less than 50 on a complete page (at once, or once full cover is
+    # withdrawn or the page becomes complete). Full working stop cover, or a page that never
+    # shows the cover, keeps every order.
+    cover, page, transition, needed = _R19_GENUINE_CASES[case]
+    out = _r19_supervise_origin(
+        tmp_path, monkeypatch, side, filled="A", cover=cover, page=page, transition=transition
+    )
+    last = out["rows"][-1]
+    assert last["held"] == Decimal("50")
+    if not needed:
+        assert out["sent"] == [] and out["cancelled"] == []
+        assert last["exit_filled"] == []
+        return
+    assert [q for _, _, q in out["sent"]] == [Decimal("50")]
+    assert last["exit_filled"] == [Decimal("0")]  # submitted, not filled
+    assert last["cover"] == Decimal("0") and last["triggered"] is True
+    first_cancel_t = out["cancelled"][0][1] if out["cancelled"] else out["sent"][0][1]
+    if case in ("zero_cover", "partial_cover"):
+        # Within the paced reads after the timer (R19 settles on the first, at 0.2 s).
+        assert first_cancel_t <= 2.2
+    else:
+        assert first_cancel_t >= 6.4  # not before the page or the cover change allows it
+
+
+_R19_MIXED_CASES = {
+    # (L before the breach, A after it, L after it, A's read recovers at print 16)
+    "pre10_stop10_limit5": (10, 10, 5, False),
+    "pre10_stop10_limit5_read_recovers": (10, 10, 5, True),
+    "pre0_stop10_limit5": (0, 10, 5, False),  # control
+    "pre10_stop0_limit15": (10, 0, 15, False),  # control: no stop fill
+}
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("case", list(_R19_MIXED_CASES))
+def test_supervisor_r19_p1_2_a_cumulative_limit_notice_never_hides_the_stops_fill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, case: str
+) -> None:
+    # R19 P1-2: L filled 10 before the breach (90 held at it). After it A fills 10 and its rest
+    # is cancelled, and L fills 5 more; its notice states a cumulative 15 (75 held). Owner B20
+    # and limit R55 work. A's by-ID reads answer 404. L's 15 is never set against the 15-share
+    # fall: A's own FILL activity (cumulative 10) settles the breach, B20 then R55 are
+    # cancelled and one market 75 is submitted (not filled). Controls: no pre-breach L fill
+    # (market 85), A's read recovering at print 16, and no A fill at all (nothing sent).
+    pre, stop_part, limit_part, recovery = _R19_MIXED_CASES[case]
+    sign = 1 if side == "LONG" else -1
+    sim, orders = _r18_adopt(tmp_path, side)
+    clock = _PrintClock(monkeypatch)
+    if pre:
+        sim.fill_partial(orders["L"].id, pre, price=_mirrored("103", side))
+    before = 100 - pre
+    held = before - stop_part - limit_part
+    real_by_id = sim.get_order_by_id
+    missing = [False]
+
+    def by_id(order_id: Any) -> Any:
+        if missing[0] and str(order_id) == str(orders["A"].id):
+            sim.fail_next("get_order_by_id", 404)
+        return real_by_id(order_id)
+
+    monkeypatch.setattr(sim, "get_order_by_id", by_id)
+    rows: list[dict[str, Any]] = []
+    sample = _r18_sampler(sim, orders, clock, rows)
+    limit_snapshot: list[Any] = []
+    out: dict[str, Any] = {}
+
+    def tick(ctx: SimpleNamespace, raw: str, seconds: float) -> None:
+        clock.advance(sim, seconds)
+        target = _mirrored(raw, side)
+        sim.set_price("NVDA", target)
+        ctx.sip.deliver("NVDA", target)
+
+    def breach_and_fills(ctx: SimpleNamespace) -> None:
+        sim.reset_call_log()
+        tick(ctx, "94", 2)
+        out["baseline"] = ctx.guards["NVDA"].deferred_breach_position_qty
+        sample(ctx, "breach")
+        if stop_part:
+            sim.fill_partial(orders["A"].id, stop_part, price=_mirrored("99.90", side))
+        sim.external_cancel(orders["A"].id)
+        sim.fill_partial(orders["L"].id, limit_part, price=_mirrored("103", side))
+        limit_snapshot.append(sim.inspect_order(orders["L"].id))
+        sim.external_cancel(orders["L"].id)
+        orders["B"] = sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), 20))
+        orders["R"] = sim.submit_order(_owner_limit(side, held - 20))
+        missing[0] = True
+        sim.reset_call_log()
+
+    def prints(ctx: SimpleNamespace) -> None:
+        sample(ctx, "timer")
+        out["limit_cumulative"] = Decimal(str(limit_snapshot[0].filled_qty))
+        _emit_r7_trade_update(
+            ctx,
+            "partial_fill",
+            limit_snapshot[0],
+            position_qty=held * sign,
+            execution_id="r19-limit",
+        )
+        for i in range(18):
+            if i == 15 and recovery:
+                missing[0] = False
+            tick(ctx, "100", 0.2 if i < 12 else 2)
+            sample(ctx, f"print{i + 1}")
+
+    _run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=3,
+        cadence=0.0,
+        trade_updates=True,
+        script={1: breach_and_fills, 2: prints},
+    )
+    assert out["baseline"] == Decimal(before)
+    assert out["limit_cumulative"] == Decimal(pre + limit_part)
+    sent = [q for r in rows for q in r["sent"]]
+    cancelled = [name for r in rows for name in r["cancelled"]]
+    last = rows[-1]
+    assert last["held"] == Decimal(held)
+    if not stop_part:
+        assert sent == [] and cancelled == []
+        assert last["cover"] == Decimal("20") and last["exit_filled"] == []
+        return
+    assert sent == [Decimal(held)]
+    assert cancelled == ["B", "R"]
+    assert last["cover"] == Decimal("0") and last["exit_filled"] == [Decimal("0")]
+
+
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 @pytest.mark.parametrize("case", ["span", "span_new_limit", "span_truth", "span_confirmed"])
 def test_supervisor_r17_p1_2_pre_breach_limit_fills_never_hide_the_stops_fill(
