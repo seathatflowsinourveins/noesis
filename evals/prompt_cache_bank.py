@@ -1638,6 +1638,11 @@ def send_anthropic_message(
     daily_budget_usd: Decimal | None = None,
     prior_daily_spend_usd: Decimal = Decimal("0"),
     http_transport: HttpTransport | None = None,
+    receipt_manifest_dir: Path | str | None = None,
+    receipt_source_id: str = "item500-prompt-cache-bank",
+    receipt_workload: str = "unspecified",
+    receipt_source_generated_at_utc: datetime | str | None = None,
+    receipt_published_at_utc: datetime | str | None = None,
 ) -> dict[str, Any]:
     """Send a single cached Anthropic Messages request via direct API or loopback gateway."""
     endpoint = validate_provider_endpoint_url(base_url, provider="anthropic")
@@ -1679,6 +1684,49 @@ def send_anthropic_message(
     if not isinstance(parsed, dict):
         raise RuntimeError(
             f"Expected JSON object from Anthropic Messages API, got {type(parsed).__name__}"
+        )
+    target_receipt_dir = (
+        receipt_manifest_dir
+        if receipt_manifest_dir is not None
+        else (os.environ.get("TIER0_GENAI_RECEIPT_MANIFEST_DIR", "").strip() or None)
+    )
+    if target_receipt_dir is not None:
+        completed_at = datetime.now(UTC)
+        raw_model = parsed.get("model")
+        actual_model = (
+            raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else bundle.model
+        )
+        raw_usage = parsed.get("usage")
+        tok_tel = compute_prompt_cache_telemetry(
+            raw_usage if isinstance(raw_usage, Mapping) else None,
+            provider="anthropic",
+            model=actual_model,
+            is_batch=False,
+            cache_ttl=bundle.ttl,
+            is_warmup=True,
+            allow_unpriced=True,
+        )
+        meter_rec = build_genai_otel_meter_record(
+            tok_tel,
+            execution_mode="sync",
+            workload=receipt_workload,
+        )
+        src_clock = (
+            receipt_source_generated_at_utc
+            if receipt_source_generated_at_utc is not None
+            else completed_at
+        )
+        pub_clock = (
+            receipt_published_at_utc if receipt_published_at_utc is not None else completed_at
+        )
+        write_genai_meter_receipt(
+            target_receipt_dir,
+            [meter_rec],
+            source_id=receipt_source_id,
+            source_kind="provider_sync_meter",
+            provider_event_at_utc=src_clock,
+            source_generated_at_utc=src_clock,
+            published_at_utc=pub_clock,
         )
     return parsed
 
@@ -2196,6 +2244,11 @@ def send_openai_cached_request(
     daily_budget_usd: Decimal | None = None,
     prior_daily_spend_usd: Decimal = Decimal("0"),
     http_transport: HttpTransport | None = None,
+    receipt_manifest_dir: Path | str | None = None,
+    receipt_source_id: str = "item500-prompt-cache-bank",
+    receipt_workload: str = "unspecified",
+    receipt_source_generated_at_utc: datetime | str | None = None,
+    receipt_published_at_utc: datetime | str | None = None,
 ) -> dict[str, Any]:
     """Send a single OpenAI 24h-cached Structured Outputs request via direct API or OmniRoute."""
     endpoint = validate_provider_endpoint_url(base_url, provider="openai")
@@ -2256,6 +2309,66 @@ def send_openai_cached_request(
     parsed = resp.json()
     if not isinstance(parsed, dict):
         raise RuntimeError(f"Expected JSON object from OpenAI API, got {type(parsed).__name__}")
+    target_receipt_dir = (
+        receipt_manifest_dir
+        if receipt_manifest_dir is not None
+        else (os.environ.get("TIER0_GENAI_RECEIPT_MANIFEST_DIR", "").strip() or None)
+    )
+    if target_receipt_dir is not None:
+        completed_at = datetime.now(UTC)
+        raw_model = parsed.get("model")
+        actual_model = (
+            raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else request.model
+        )
+        raw_created = parsed.get("created")
+        provider_event_clock: datetime | str = (
+            datetime.fromtimestamp(float(raw_created), tz=UTC)
+            if isinstance(raw_created, (int, float))
+            and not isinstance(raw_created, bool)
+            and math.isfinite(float(raw_created))
+            and float(raw_created) >= 0.0
+            else (
+                receipt_source_generated_at_utc
+                if receipt_source_generated_at_utc is not None
+                else completed_at
+            )
+        )
+        raw_usage = parsed.get("usage")
+        tok_tel = compute_prompt_cache_telemetry(
+            raw_usage if isinstance(raw_usage, Mapping) else None,
+            provider="openai",
+            model=actual_model,
+            is_batch=False,
+            cache_ttl=request.prompt_cache_retention,
+            is_warmup=True,
+            allow_unpriced=True,
+        )
+        meter_rec = build_genai_otel_meter_record(
+            tok_tel,
+            execution_mode="sync",
+            workload=receipt_workload,
+        )
+        src_clock = (
+            receipt_source_generated_at_utc
+            if receipt_source_generated_at_utc is not None
+            else completed_at
+        )
+        pub_clock = (
+            receipt_published_at_utc if receipt_published_at_utc is not None else completed_at
+        )
+        src_ts = _parse_utc_epoch_seconds(src_clock, name="receipt_source_generated_at_utc")
+        ev_ts = _parse_utc_epoch_seconds(provider_event_clock, name="provider_event_at_utc")
+        if src_ts is not None and ev_ts is not None and ev_ts > src_ts:
+            provider_event_clock = src_clock
+        write_genai_meter_receipt(
+            target_receipt_dir,
+            [meter_rec],
+            source_id=receipt_source_id,
+            source_kind="provider_sync_meter",
+            provider_event_at_utc=provider_event_clock,
+            source_generated_at_utc=src_clock,
+            published_at_utc=pub_clock,
+        )
     return parsed
 
 
@@ -2813,6 +2926,7 @@ def compute_prompt_cache_telemetry(
     daily_budget_usd: Decimal | None = None,
     prior_daily_spend_usd: Decimal = Decimal("0"),
     pricing_override: ModelPricing | None = None,
+    allow_unpriced: bool = False,
 ) -> PromptCacheTelemetry:
     """Compute exact Decimal cache-hit ratio, effective cost multiplier, USD spend, & drift alert.
 
@@ -2827,12 +2941,15 @@ def compute_prompt_cache_telemetry(
       recorded as a `$0` free call or `0`-token cache miss).
     - Flags `prefix_drift_alert=True` whenever steady-state `cache_read_ratio < alert_threshold`
       (default `0.80`) or usage is unmeasured.
+    - When `allow_unpriced=True`, retains measured token counts honestly with `None` USD costs if
+      the model is not yet in the local pricing table (unless `daily_budget_usd` is enforced).
     - Fails closed with `DailyBudgetExceededError` if cumulative spend exceeds `daily_budget_usd`.
     """
     if usage is not None and not isinstance(usage, Mapping):
         raise ValueError("usage must be a mapping or None")
     _validate_strict_bool(is_batch, name="is_batch")
     _validate_strict_bool(is_warmup, name="is_warmup")
+    _validate_strict_bool(allow_unpriced, name="allow_unpriced")
     _validate_finite_non_negative_decimal(alert_threshold, name="alert_threshold")
     if alert_threshold > Decimal("1"):
         raise ValueError(f"alert_threshold must be Decimal in [0, 1], got {alert_threshold!r}")
@@ -2840,7 +2957,20 @@ def compute_prompt_cache_telemetry(
     if daily_budget_usd is not None:
         _validate_finite_non_negative_decimal(daily_budget_usd, name="daily_budget_usd")
 
-    pricing = resolve_model_pricing(provider, model, pricing_override=pricing_override)
+    def _maybe_resolve_pricing(total_input_tokens: int | None = None) -> ModelPricing | None:
+        try:
+            return resolve_model_pricing(
+                provider,
+                model,
+                pricing_override=pricing_override,
+                total_input_tokens=total_input_tokens,
+            )
+        except ValueError:
+            if allow_unpriced and daily_budget_usd is None:
+                return None
+            raise
+
+    pricing: ModelPricing | None = _maybe_resolve_pricing()
 
     if provider == "anthropic":
         if cache_ttl not in ALLOWED_ANTHROPIC_TTLS:
@@ -2938,12 +3068,12 @@ def compute_prompt_cache_telemetry(
             write_5m_observed = None
 
         total_input = uncached_input + cache_write + cache_read
-        pricing = resolve_model_pricing(
-            provider, model, pricing_override=pricing_override, total_input_tokens=total_input
-        )
+        pricing = _maybe_resolve_pricing(total_input_tokens=total_input)
         weighted_write_units = (
             Decimal(write_1h) * pricing.cache_write_1h_multiplier
             + Decimal(write_5m) * pricing.cache_write_5m_multiplier
+            if pricing is not None
+            else Decimal("0")
         )
     elif provider == "openai":
         if cache_ttl not in ALLOWED_OPENAI_RETENTIONS:
@@ -3011,9 +3141,7 @@ def compute_prompt_cache_telemetry(
             )
 
         total_input = int(raw_in)
-        pricing = resolve_model_pricing(
-            provider, model, pricing_override=pricing_override, total_input_tokens=total_input
-        )
+        pricing = _maybe_resolve_pricing(total_input_tokens=total_input)
         cache_read_observed = int(raw_cached) if raw_cached is not None else None
         cache_read = cache_read_observed if cache_read_observed is not None else 0
         cache_write_observed = None
@@ -3031,56 +3159,78 @@ def compute_prompt_cache_telemetry(
     else:
         raise ValueError(f"Unsupported provider for telemetry: {provider!r}")
 
-    batch_mult = pricing.batch_discount_multiplier if is_batch else Decimal("1")
+    cache_read_ratio = (
+        Decimal(cache_read) / Decimal(total_input) if total_input > 0 else Decimal("0")
+    )
+    effective_input_cost_multiplier: Decimal | None
+    input_savings_pct: Decimal | None
+    est_input_cost: Decimal | None
+    est_output_cost: Decimal | None
+    est_total_cost: Decimal | None
+    cumulative_spend: Decimal | None
 
-    if total_input > 0:
-        cache_read_ratio = Decimal(cache_read) / Decimal(total_input)
-        if is_batch and pricing.batch_cache_read_usd_per_1m is not None:
-            non_cache_read_cost = (
-                (Decimal(uncached_input) + weighted_write_units)
-                * batch_mult
-                * pricing.input_usd_per_1m
-                / _ONE_MILLION
-            )
-            cache_read_cost = (
-                Decimal(cache_read) * pricing.batch_cache_read_usd_per_1m / _ONE_MILLION
-            )
-            est_input_cost = non_cache_read_cost + cache_read_cost
-            full_uncached_cost = Decimal(total_input) * pricing.input_usd_per_1m / _ONE_MILLION
-            effective_input_cost_multiplier = (
-                est_input_cost / full_uncached_cost
-                if full_uncached_cost > Decimal("0")
-                else Decimal("0")
-            )
-            input_savings_pct = (Decimal("1") - effective_input_cost_multiplier) * Decimal("100")
-        else:
-            weighted_input_units = (
-                Decimal(uncached_input)
-                + weighted_write_units
-                + Decimal(cache_read) * pricing.cache_read_multiplier
-            )
-            effective_input_cost_multiplier = (weighted_input_units * batch_mult) / Decimal(
-                total_input
-            )
-            input_savings_pct = (Decimal("1") - effective_input_cost_multiplier) * Decimal("100")
-            est_input_cost = (
-                weighted_input_units * batch_mult * pricing.input_usd_per_1m / _ONE_MILLION
-            )
+    if pricing is None:
+        effective_input_cost_multiplier = None
+        input_savings_pct = None
+        est_input_cost = None
+        est_output_cost = None
+        est_total_cost = None
+        cumulative_spend = None
     else:
-        cache_read_ratio = Decimal("0")
-        effective_input_cost_multiplier = Decimal("0")
-        input_savings_pct = Decimal("0")
-        est_input_cost = Decimal("0")
+        batch_mult = pricing.batch_discount_multiplier if is_batch else Decimal("1")
 
-    est_output_cost = Decimal(output_tokens) * batch_mult * pricing.output_usd_per_1m / _ONE_MILLION
-    est_total_cost = est_input_cost + est_output_cost
-    cumulative_spend = prior_daily_spend_usd + est_total_cost
+        if total_input > 0:
+            if is_batch and pricing.batch_cache_read_usd_per_1m is not None:
+                non_cache_read_cost = (
+                    (Decimal(uncached_input) + weighted_write_units)
+                    * batch_mult
+                    * pricing.input_usd_per_1m
+                    / _ONE_MILLION
+                )
+                cache_read_cost = (
+                    Decimal(cache_read) * pricing.batch_cache_read_usd_per_1m / _ONE_MILLION
+                )
+                est_input_cost = non_cache_read_cost + cache_read_cost
+                full_uncached_cost = Decimal(total_input) * pricing.input_usd_per_1m / _ONE_MILLION
+                effective_input_cost_multiplier = (
+                    est_input_cost / full_uncached_cost
+                    if full_uncached_cost > Decimal("0")
+                    else Decimal("0")
+                )
+                input_savings_pct = (Decimal("1") - effective_input_cost_multiplier) * Decimal(
+                    "100"
+                )
+            else:
+                weighted_input_units = (
+                    Decimal(uncached_input)
+                    + weighted_write_units
+                    + Decimal(cache_read) * pricing.cache_read_multiplier
+                )
+                effective_input_cost_multiplier = (weighted_input_units * batch_mult) / Decimal(
+                    total_input
+                )
+                input_savings_pct = (Decimal("1") - effective_input_cost_multiplier) * Decimal(
+                    "100"
+                )
+                est_input_cost = (
+                    weighted_input_units * batch_mult * pricing.input_usd_per_1m / _ONE_MILLION
+                )
+        else:
+            effective_input_cost_multiplier = Decimal("0")
+            input_savings_pct = Decimal("0")
+            est_input_cost = Decimal("0")
 
-    if daily_budget_usd is not None and cumulative_spend > daily_budget_usd:
-        raise DailyBudgetExceededError(
-            f"Daily budget cap exceeded: cumulative_daily_spend_usd={cumulative_spend} > "
-            f"daily_budget_usd={daily_budget_usd}"
+        est_output_cost = (
+            Decimal(output_tokens) * batch_mult * pricing.output_usd_per_1m / _ONE_MILLION
         )
+        est_total_cost = est_input_cost + est_output_cost
+        cumulative_spend = prior_daily_spend_usd + est_total_cost
+
+        if daily_budget_usd is not None and cumulative_spend > daily_budget_usd:
+            raise DailyBudgetExceededError(
+                f"Daily budget cap exceeded: cumulative_daily_spend_usd={cumulative_spend} > "
+                f"daily_budget_usd={daily_budget_usd}"
+            )
 
     prefix_drift_alert = (not is_warmup) and total_input > 0 and cache_read_ratio < alert_threshold
 
@@ -3289,6 +3439,7 @@ CANONICAL_GENAI_MODELS_BY_PROVIDER: Mapping[str, frozenset[str]] = MappingProxyT
             {
                 *DEFAULT_ANTHROPIC_PRICING_BY_MODEL.keys(),
                 *MIN_CACHEABLE_TOKENS_BY_MODEL.keys(),
+                "claude-opus-5-5",
             }
         ),
         "openai": frozenset(DEFAULT_OPENAI_PRICING_BY_MODEL.keys()),
@@ -4068,8 +4219,17 @@ def _aggregate_measured_cohort(
         else None
     )
     out_tok = sum(int(item.output_tokens or 0) for item in measured)
-    cost_usd = sum(
-        (item.estimated_total_cost_usd or Decimal("0") for item in measured), Decimal("0")
+    cost_usd = (
+        sum(
+            (
+                item.estimated_total_cost_usd
+                for item in measured
+                if item.estimated_total_cost_usd is not None
+            ),
+            Decimal("0"),
+        )
+        if all(item.estimated_total_cost_usd is not None for item in measured)
+        else None
     )
     return (
         len(measured),
@@ -4122,16 +4282,17 @@ def compare_batch_token_usage(
     if complete:
         assert b_in is not None and base_in is not None
         assert b_out is not None and base_out is not None
-        assert b_cost is not None and base_cost is not None
         in_delta: int | None = b_in - base_in
         out_delta: int | None = b_out - base_out
         cr_delta: int | None = (
             b_read - base_read if (b_read is not None and base_read is not None) else None
         )
-        cost_delta: Decimal | None = b_cost - base_cost
+        cost_delta: Decimal | None = (
+            b_cost - base_cost if (b_cost is not None and base_cost is not None) else None
+        )
         savings_pct: Decimal | None = (
             ((base_cost - b_cost) / base_cost) * Decimal("100")
-            if base_cost > Decimal("0")
+            if (b_cost is not None and base_cost is not None and base_cost > Decimal("0"))
             else None
         )
     else:
@@ -4291,18 +4452,35 @@ def build_genai_otel_meter_record(
 def compute_genai_receipt_content_sha256(
     observations: Sequence[Mapping[str, Any]],
     batch_lifecycles: Sequence[Mapping[str, Any]] = (),
+    *,
+    schema_version: str = GENAI_METER_RECEIPT_SCHEMA,
+    source_id: str,
+    source_kind: str,
+    source_generated_at_utc: str,
+    published_at_utc: str,
+    provider_event_at_utc: str | None = None,
 ) -> str:
-    """Compute canonical SHA-256 over the exact observations & batch_lifecycles payload."""
+    """Compute canonical SHA-256 binding identity, attested clocks, observations, & lifecycles."""
     return canonical_json_sha256(
         {
+            "schema_version": schema_version,
+            "source_id": source_id,
+            "source_kind": source_kind,
+            "provider_event_at_utc": provider_event_at_utc,
+            "source_generated_at_utc": source_generated_at_utc,
+            "published_at_utc": published_at_utc,
             "observations": list(observations),
             "batch_lifecycles": list(batch_lifecycles),
         }
     )
 
 
-def _format_utc_iso(value: datetime | str | None, *, fallback: datetime) -> str:
+def _format_utc_iso(value: datetime | str | None, *, fallback: datetime | None) -> str:
     if value is None:
+        if fallback is None:
+            raise ValueError(
+                "source_generated_at_utc is required and must be an attested timezone-aware clock"
+            )
         dt_obj = fallback
     elif isinstance(value, datetime):
         if value.tzinfo is None or value.utcoffset() is None:
@@ -4310,6 +4488,8 @@ def _format_utc_iso(value: datetime | str | None, *, fallback: datetime) -> str:
         dt_obj = value.astimezone(UTC)
     elif isinstance(value, str):
         raw = value.strip()
+        if not raw:
+            raise ValueError("Receipt timestamp ISO string must be non-empty")
         iso = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
         parsed = datetime.fromisoformat(iso)
         if parsed.tzinfo is None or parsed.utcoffset() is None:
@@ -4326,11 +4506,17 @@ def build_genai_meter_receipt(
     batch_lifecycles: Sequence[BatchLifecycleTelemetry | Mapping[str, Any]] = (),
     source_id: str = "item500-prompt-cache-bank",
     source_kind: str = "provider_batch_and_stream_meter",
+    provider_event_at_utc: datetime | str | None = None,
     source_generated_at_utc: datetime | str | None = None,
     published_at_utc: datetime | str | None = None,
     max_age_seconds: int = 3600,
 ) -> dict[str, Any]:
-    """Build a versioned, content-bound GenAI meter receipt for ordinary farm aggregation."""
+    """Build a versioned, cryptographically bound GenAI meter receipt for farm aggregation.
+
+    Requires an explicit attested `source_generated_at_utc` (never defaults to `now()`), keeps
+    provider event time, issuer read time, and publication time distinct, and binds `source_id`,
+    `source_kind`, clocks, observations, and batch lifecycles inside `content_sha256`.
+    """
     if source_id not in ALLOWED_GENAI_RECEIPT_SOURCE_IDS:
         raise ValueError(
             f"source_id must be in {sorted(ALLOWED_GENAI_RECEIPT_SOURCE_IDS)}, got {source_id!r}"
@@ -4342,11 +4528,23 @@ def build_genai_meter_receipt(
         )
     max_age = _validate_positive_int(max_age_seconds, name="max_age_seconds")
     now = datetime.now(UTC)
-    src_iso = _format_utc_iso(source_generated_at_utc, fallback=now)
+    src_iso = _format_utc_iso(source_generated_at_utc, fallback=None)
     pub_iso = _format_utc_iso(published_at_utc, fallback=now)
+    prov_iso = (
+        _format_utc_iso(provider_event_at_utc, fallback=None)
+        if provider_event_at_utc is not None
+        else None
+    )
     src_epoch = _parse_utc_epoch_seconds(src_iso, name="source_generated_at_utc")
     pub_epoch = _parse_utc_epoch_seconds(pub_iso, name="published_at_utc")
+    prov_epoch = (
+        _parse_utc_epoch_seconds(prov_iso, name="provider_event_at_utc")
+        if prov_iso is not None
+        else None
+    )
     assert src_epoch is not None and pub_epoch is not None
+    if prov_epoch is not None and src_epoch < prov_epoch:
+        raise ValueError("source_generated_at_utc cannot precede provider_event_at_utc")
     if pub_epoch < src_epoch:
         raise ValueError("published_at_utc cannot precede source_generated_at_utc")
 
@@ -4385,12 +4583,22 @@ def build_genai_meter_receipt(
         seen_batch_keys.add(dedup_k)
         serialized_batches.append(bl_dict)
 
-    digest = compute_genai_receipt_content_sha256(serialized_obs, serialized_batches)
+    digest = compute_genai_receipt_content_sha256(
+        serialized_obs,
+        serialized_batches,
+        schema_version=GENAI_METER_RECEIPT_SCHEMA,
+        source_id=source_id,
+        source_kind=source_kind,
+        provider_event_at_utc=prov_iso,
+        source_generated_at_utc=src_iso,
+        published_at_utc=pub_iso,
+    )
     return {
         "schema_version": GENAI_METER_RECEIPT_SCHEMA,
         "semconv_version": OTEL_GENAI_SEMCONV_VERSION,
         "source_id": source_id,
         "source_kind": source_kind,
+        "provider_event_at_utc": prov_iso,
         "source_generated_at_utc": src_iso,
         "published_at_utc": pub_iso,
         "max_age_seconds": max_age,
@@ -4407,6 +4615,7 @@ def write_genai_meter_receipt(
     batch_lifecycles: Sequence[BatchLifecycleTelemetry | Mapping[str, Any]] = (),
     source_id: str = "item500-prompt-cache-bank",
     source_kind: str = "provider_batch_and_stream_meter",
+    provider_event_at_utc: datetime | str | None = None,
     source_generated_at_utc: datetime | str | None = None,
     published_at_utc: datetime | str | None = None,
     max_age_seconds: int = 3600,
@@ -4418,6 +4627,7 @@ def write_genai_meter_receipt(
         batch_lifecycles=batch_lifecycles,
         source_id=source_id,
         source_kind=source_kind,
+        provider_event_at_utc=provider_event_at_utc,
         source_generated_at_utc=source_generated_at_utc,
         published_at_utc=published_at_utc,
         max_age_seconds=max_age_seconds,
@@ -4438,6 +4648,184 @@ def write_genai_meter_receipt(
             os.unlink(tmp_name)
         raise
     return target_path, receipt
+
+
+def ingest_completed_provider_batch_results(
+    *,
+    provider: Literal["anthropic", "openai"],
+    batch_windows: Sequence[Mapping[str, Any]],
+    manifest_dir: Path | str,
+    source_generated_at_utc: datetime | str,
+    published_at_utc: datetime | str | None = None,
+    source_id: str = "item500-prompt-cache-bank",
+    source_kind: str = "provider_batch_meter",
+    max_age_seconds: int = 3600,
+    filename: str = GENAI_METER_RECEIPT_FILENAME,
+) -> tuple[Path, dict[str, Any]]:
+    """Offline issuer-500-completed batch results consumer -> versioned GenAI meter receipt.
+
+    Verifies SHA-256 of each window's raw results bytes against an independently supplied
+    `expected_results_sha256` BEFORE decoding/parsing any line, extracts actual model and
+    provider usage via `extract_batch_result_usage`, preserves provider `created_at`/`ended_at`,
+    distinct issuer read clock (`source_generated_at_utc`), and publication clock, and writes
+    the receipt atomically via `write_genai_meter_receipt`.
+    """
+    if provider not in ALLOWED_GENAI_PROVIDERS:
+        raise ValueError(f"Unsupported provider for batch completion ingest: {provider!r}")
+    if isinstance(batch_windows, (str, bytes, bytearray)):
+        raise ValueError("batch_windows must be a sequence of window mappings")
+
+    observations: list[GenAiOtelMeterRecord] = []
+    batch_lifecycles: list[BatchLifecycleTelemetry] = []
+    latest_provider_event_epoch: float | None = None
+
+    for w_idx, window in enumerate(batch_windows):
+        if not isinstance(window, Mapping):
+            raise ValueError(f"batch_windows[{w_idx}] must be a mapping")
+        batch_status = window.get("batch_status")
+        if not isinstance(batch_status, Mapping):
+            raise ValueError(f"batch_windows[{w_idx}].batch_status must be a mapping")
+        raw_bytes = window.get("raw_results_bytes")
+        if not isinstance(raw_bytes, (bytes, bytearray)):
+            raise ValueError(
+                f"batch_windows[{w_idx}].raw_results_bytes must be raw bytes before parsing"
+            )
+        expected_sha = window.get("expected_results_sha256")
+        if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+            raise PromptCacheBankError(
+                f"batch_windows[{w_idx}].expected_results_sha256 must be a 64-hex SHA-256"
+            )
+        actual_sha = hashlib.sha256(bytes(raw_bytes)).hexdigest()
+        if actual_sha != expected_sha:
+            raise PromptCacheBankError(
+                f"Batch results artifact SHA-256 mismatch for batch_windows[{w_idx}]: "
+                f"expected {expected_sha}, got {actual_sha}"
+            )
+
+        raw_ttl = window.get("cache_ttl")
+        cache_ttl: Literal["1h", "5m", "24h", "in_memory"] = (
+            raw_ttl
+            if isinstance(raw_ttl, str)
+            and raw_ttl
+            in (ALLOWED_ANTHROPIC_TTLS if provider == "anthropic" else ALLOWED_OPENAI_RETENTIONS)
+            else ("1h" if provider == "anthropic" else "24h")
+        )
+        workload = str(window.get("workload") or "unspecified").strip().lower()
+        model_fallback = window.get("model_fallback")
+
+        # Parse JSONL only AFTER raw bytes SHA-256 verification succeeded
+        decoded_text = bytes(raw_bytes).decode("utf-8")
+        window_models: list[str] = []
+        for line_no, raw_line in enumerate(decoded_text.splitlines(), start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                rec_obj = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise PromptCacheBankError(
+                    f"Malformed JSONL at batch_windows[{w_idx}] line {line_no}: {exc}"
+                ) from exc
+            if not isinstance(rec_obj, Mapping):
+                raise PromptCacheBankError(
+                    f"Expected JSON object at batch_windows[{w_idx}] line {line_no}"
+                )
+
+            rec_model: str | None = None
+            if provider == "anthropic":
+                res = rec_obj.get("result")
+                if isinstance(res, Mapping):
+                    msg = res.get("message")
+                    if isinstance(msg, Mapping) and isinstance(msg.get("model"), str):
+                        rec_model = msg["model"].strip()
+            else:
+                resp_obj = rec_obj.get("response")
+                if isinstance(resp_obj, Mapping):
+                    body_obj = resp_obj.get("body")
+                    if isinstance(body_obj, Mapping) and isinstance(body_obj.get("model"), str):
+                        rec_model = body_obj["model"].strip()
+
+            resolved_model = (
+                rec_model
+                if rec_model
+                else (
+                    model_fallback.strip()
+                    if isinstance(model_fallback, str) and model_fallback.strip()
+                    else None
+                )
+            )
+            if not resolved_model:
+                raise PromptCacheBankError(
+                    f"Missing provider model at batch_windows[{w_idx}] line {line_no}"
+                )
+            window_models.append(resolved_model)
+
+            usage = extract_batch_result_usage(rec_obj, provider=provider)
+            tok_tel = compute_prompt_cache_telemetry(
+                usage,
+                provider=provider,
+                model=resolved_model,
+                is_batch=True,
+                cache_ttl=cache_ttl,
+                is_warmup=True,
+                allow_unpriced=True,
+            )
+            observations.append(
+                build_genai_otel_meter_record(
+                    tok_tel,
+                    execution_mode="batch",
+                    workload=workload,
+                )
+            )
+
+        batch_model = (
+            window_models[0]
+            if window_models
+            else (
+                model_fallback.strip()
+                if isinstance(model_fallback, str) and model_fallback.strip()
+                else None
+            )
+        )
+        if not batch_model:
+            raise PromptCacheBankError(
+                f"Cannot determine model for batch_windows[{w_idx}] lifecycle"
+            )
+        lifecycle = compute_batch_lifecycle_telemetry(
+            provider=provider,
+            model=batch_model,
+            batch_status=batch_status,
+            cache_ttl=cache_ttl,
+            workload=workload,
+        )
+        batch_lifecycles.append(lifecycle)
+        cand_epoch = (
+            lifecycle.terminal_at_epoch_s
+            if lifecycle.terminal_at_epoch_s is not None
+            else lifecycle.submitted_at_epoch_s
+        )
+        if cand_epoch is not None and (
+            latest_provider_event_epoch is None or cand_epoch > latest_provider_event_epoch
+        ):
+            latest_provider_event_epoch = cand_epoch
+
+    provider_event_dt = (
+        datetime.fromtimestamp(latest_provider_event_epoch, tz=UTC)
+        if latest_provider_event_epoch is not None
+        else None
+    )
+    return write_genai_meter_receipt(
+        manifest_dir,
+        observations,
+        batch_lifecycles=batch_lifecycles,
+        source_id=source_id,
+        source_kind=source_kind,
+        provider_event_at_utc=provider_event_dt,
+        source_generated_at_utc=source_generated_at_utc,
+        published_at_utc=published_at_utc,
+        max_age_seconds=max_age_seconds,
+        filename=filename,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -6762,6 +7150,7 @@ __all__ = [
     "estimate_token_count",
     "estimate_token_upper_bound",
     "extract_batch_result_usage",
+    "ingest_completed_provider_batch_results",
     "make_anthropic_cache_control",
     "min_cacheable_tokens_for_model",
     "normalize_v1_api_base",
