@@ -47,7 +47,7 @@ from scripts.sync_manifest import EXPECTED_RISK_SHA256, codex_normal_speed_defau
 SCHEMA_VERSION = "tier0.sota-multi-runtime-tracking.v1"
 _DEFAULT_DATA_ROOT = Path(
     os.environ.get("TIER0_DATA_ROOT", "").strip()
-    or (r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+    or (r"Z:\sota-data" if os.name == "nt" else str(Path.home() / "sota-data"))
 )
 DEFAULT_OUTPUT_PATH = _DEFAULT_DATA_ROOT / "manifests" / "sota_multi_runtime_tracking_manifest.json"
 DEFAULT_TAB_MANIFEST_PATH = _DEFAULT_DATA_ROOT / "manifests" / "orca_sota_codex_tab_manifest.json"

@@ -149,23 +149,34 @@ INVERSE_ETF_ANNUAL_EXPENSE_RATES: dict[str, float] = {
 CORE_REGIME_BENCHMARKS = ("SPY", "QQQ", "SOXX")
 EQUITY_BENCHMARKS = ("SPY", "QQQ", "SOXX", "RSP")
 PREWALL_PIT_WALL_DATE = "2026-10-15"
-DEFAULT_HISTORICAL_CALIBRATION_MANIFEST = Path(
-    "/mnt/z/sota-data/manifests/historical_extreme_mover_calibration_manifest.json"
+
+
+def _default_native_data_root() -> Path:
+    return Path(r"Z:\sota-data") if os.name == "nt" else Path.home() / "sota-data"
+
+
+def _resolve_scanner_data_root() -> Path:
+    raw = os.environ.get("TIER0_DATA_ROOT", "").strip()
+    return Path(raw) if raw else _default_native_data_root()
+
+
+DEFAULT_HISTORICAL_CALIBRATION_MANIFEST = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / "historical_extreme_mover_calibration_manifest.json"
 )
-DEFAULT_PREWALL_CALIBRATION_MANIFEST = Path(
-    "/mnt/z/sota-data/manifests/prewall_early_mover_calibration_manifest.json"
+DEFAULT_PREWALL_CALIBRATION_MANIFEST = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_early_mover_calibration_manifest.json"
 )
-DEFAULT_PERSYMBOL_SUMMARY_PARQUET = Path(
-    "/mnt/z/sota-data/manifests/persymbol_unified_summary.parquet"
+DEFAULT_PERSYMBOL_SUMMARY_PARQUET = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / "persymbol_unified_summary.parquet"
 )
 DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME = "persymbol_mtf_volume_playback_quality_manifest.json"
-DEFAULT_PERSYMBOL_MTF_PLAYBACK_MANIFEST = Path(
-    f"/mnt/z/sota-data/manifests/{DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME}"
+DEFAULT_PERSYMBOL_MTF_PLAYBACK_MANIFEST = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
 )
 DEFAULT_MULTI_INTERVAL_MANIFEST_FILENAME = "multi_interval_sota_decision_manifest.json"
 DEFAULT_GRAND_MARKET_RANKING_FILENAME = "grand_market_ranking_manifest.json"
-DEFAULT_GRAND_REVERSAL_PLAYBACK_STUDY = Path(
-    "/mnt/z/sota-data/manifests/grand_reversal_playback_study.json"
+DEFAULT_GRAND_REVERSAL_PLAYBACK_STUDY = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / "grand_reversal_playback_study.json"
 )
 GRAND_MARKET_RANKING_SCHEMA_VERSION = "tier0.grand-market-ranking.v1"
 RISK_KERNEL_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -1543,24 +1554,47 @@ def build_mtf_sync_frame(
     return pl.concat(frames, how="vertical").sort(["symbol", "interval", "timestamp_ns"])
 
 
+def _is_native_operational_path(path: Path) -> bool:
+    if os.name == "nt":
+        return True
+    from tier0_sota.live.workflow_manifest import validate_operational_data_root_filesystem
+
+    res = validate_operational_data_root_filesystem(path)
+    return bool(res.get("ok"))
+
+
 def _resolve_df10_baselines_path(explicit: Path | None = None) -> Path | None:
     if explicit is not None:
-        return explicit if explicit.is_file() else None
-    candidates: list[Path] = []
+        if not explicit.is_file():
+            return None
+        return explicit if _is_native_operational_path(explicit) else None
+
+    env_candidates: list[Path] = []
     if market_root := os.environ.get("TIER0_MARKET_DATA_ROOT", "").strip():
-        candidates.append(Path(market_root) / "derived" / "df10_daily_20d_baselines.parquet")
+        env_candidates.append(Path(market_root) / "derived" / "df10_daily_20d_baselines.parquet")
     if data_root := os.environ.get("TIER0_DATA_ROOT", "").strip():
-        candidates.append(
+        env_candidates.append(
             Path(data_root) / "prewall-lake" / "derived" / "df10_daily_20d_baselines.parquet"
         )
-    candidates.append(
-        disc.DEFAULT_MARKET_DATA_ROOT / "derived" / "df10_daily_20d_baselines.parquet"
-    )
-    linux_fallback = Path("/mnt/z/sota-data/prewall-lake/derived/df10_daily_20d_baselines.parquet")
-    if linux_fallback not in candidates:
-        candidates.append(linux_fallback)
-    for cand in candidates:
+    for cand in env_candidates:
+        if not _is_native_operational_path(cand):
+            return None
         if cand.is_file():
+            return cand
+
+    fallback_candidates: list[Path] = [
+        disc.DEFAULT_MARKET_DATA_ROOT / "derived" / "df10_daily_20d_baselines.parquet"
+    ]
+    native_ext4_fallback = (
+        _default_native_data_root()
+        / "prewall-lake"
+        / "derived"
+        / "df10_daily_20d_baselines.parquet"
+    )
+    if native_ext4_fallback not in fallback_candidates:
+        fallback_candidates.append(native_ext4_fallback)
+    for cand in fallback_candidates:
+        if cand.is_file() and _is_native_operational_path(cand):
             return cand
     return None
 
@@ -4812,8 +4846,7 @@ def _default_tuning_manifest_path() -> Path:
     env_p = os.environ.get("TIER0_EARLY_MOVER_TUNING_MANIFEST", "").strip()
     if env_p:
         return Path(env_p)
-    default_root = r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data"
-    data_root = Path(os.environ.get("TIER0_DATA_ROOT", "").strip() or default_root)
+    data_root = _resolve_scanner_data_root()
     return data_root / "manifests" / DEFAULT_EARLY_MOVER_TUNING_FILENAME
 
 
@@ -5871,8 +5904,7 @@ class ExtremeMoverScanner:
         ny_day = now_utc.astimezone(_NY_TZ).date().isoformat()
         cache_p = self.universe_cache_path
         if cache_p is None:
-            default_root = r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data"
-            data_root = Path(os.environ.get("TIER0_DATA_ROOT", "").strip() or default_root)
+            data_root = _resolve_scanner_data_root()
             if data_root.exists():
                 cache_p = data_root / "manifests" / ".nms_equity_universe_cache.json"
         if cache_p is not None and cache_p.is_file():
@@ -5926,8 +5958,7 @@ class ExtremeMoverScanner:
             return explicit
         if self.universe_cache_path is not None:
             return self.universe_cache_path.parent / filename
-        default_root = r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data"
-        data_root = Path(os.environ.get("TIER0_DATA_ROOT", "").strip() or default_root)
+        data_root = _resolve_scanner_data_root()
         if data_root.exists():
             return data_root / "manifests" / filename
         return None

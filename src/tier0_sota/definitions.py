@@ -152,7 +152,7 @@ def _evaluate_upstream_watch_triggers(*, today_utc: date | None = None) -> dict[
 
 
 def _resolve_data_root() -> Path:
-    default_root = r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data"
+    default_root = r"Z:\sota-data" if os.name == "nt" else str(Path.home() / "sota-data")
     return Path(os.environ.get("TIER0_DATA_ROOT", "").strip() or default_root)
 
 
@@ -260,30 +260,196 @@ def _summarize_tv_half_auto(
     }
 
 
+_DEFAULT_PAPER_PERF_MAX_AGE_SECONDS = 900.0
+_MAX_PAPER_PERF_FUTURE_SKEW_SECONDS = 60.0
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _paper_perf_max_age_seconds() -> float:
+    raw = os.environ.get("TIER0_PAPER_PERF_MAX_AGE_SECONDS", "").strip()
+    if not raw:
+        return _DEFAULT_PAPER_PERF_MAX_AGE_SECONDS
+    try:
+        val = float(raw)
+    except ValueError:
+        return 0.0
+    if not (val >= 0.0) or val == float("inf"):
+        return 0.0
+    return val
+
+
+def _parse_utc_iso_timestamp(raw: object) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _read_companion_sha256(witness_path: Path) -> tuple[bool, str | None]:
+    if not witness_path.is_file():
+        return False, None
+    try:
+        first_token = witness_path.read_text(encoding="utf-8").strip().split()[0].lower()
+    except (OSError, IndexError):
+        return True, None
+    return True, first_token if _SHA256_HEX_RE.fullmatch(first_token) else None
+
+
 @asset
 def paper_farm_performance_snapshot() -> dict[str, object]:
     """Read fail-closed Paper Farm performance manifest without touching live brokers."""
+    from tier0_sota.live.performance import (
+        PAPER_FARM_PERFORMANCE_DIGEST_FIELD,
+        PAPER_FARM_PERFORMANCE_SCHEMA_VERSION,
+        compute_paper_farm_performance_payload_sha256,
+    )
+
     manifests_dir = _resolve_data_root() / "manifests"
     manifest_path = manifests_dir / "paper_farm_live_performance_manifest.json"
     if not manifest_path.is_file():
-        return {"present": False, "paper_only": True, "live_execution_enabled": False}
-    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-    summary = payload.get("summary") or {}
-    per_lane = payload.get("per_lane") or {}
-    combined_equity_usd = (
-        summary.get("combined_equity_usd", payload.get("combined_equity_usd"))
-        if isinstance(summary, dict)
-        else payload.get("combined_equity_usd")
+        return {
+            "present": False,
+            "valid": False,
+            "status": "missing",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": None,
+            "content_sha256": None,
+        }
+    try:
+        raw_bytes = manifest_path.read_bytes()
+    except OSError:
+        return {
+            "present": False,
+            "valid": False,
+            "status": "missing",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": None,
+            "content_sha256": None,
+        }
+    content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {
+            "present": False,
+            "valid": False,
+            "status": "invalid_json",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": None,
+            "content_sha256": content_sha256,
+        }
+    if not isinstance(payload, dict) or len(payload) == 0:
+        return {
+            "present": False,
+            "valid": False,
+            "status": "empty",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": None,
+            "content_sha256": content_sha256,
+        }
+
+    raw_ts = payload.get("generated_at_utc")
+    ts_str = raw_ts.strip() if isinstance(raw_ts, str) and raw_ts.strip() else None
+
+    schema_ver = payload.get("schema_version")
+    summary = payload.get("summary")
+    per_lane = payload.get("per_lane")
+    if (
+        schema_ver != PAPER_FARM_PERFORMANCE_SCHEMA_VERSION
+        or not isinstance(summary, dict)
+        or not isinstance(per_lane, dict)
+        or payload.get("paper_only") is not True
+        or payload.get("live_execution_enabled") is not False
+    ):
+        return {
+            "present": False,
+            "valid": False,
+            "status": "legacy",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": ts_str,
+            "content_sha256": content_sha256,
+        }
+
+    parsed_ts = _parse_utc_iso_timestamp(ts_str)
+    max_age_s = _paper_perf_max_age_seconds()
+    if parsed_ts is None:
+        return {
+            "present": False,
+            "valid": False,
+            "status": "stale",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": ts_str,
+            "content_sha256": content_sha256,
+        }
+    age_seconds = (datetime.now(UTC) - parsed_ts).total_seconds()
+    if age_seconds > max_age_s or age_seconds < -_MAX_PAPER_PERF_FUTURE_SKEW_SECONDS:
+        return {
+            "present": False,
+            "valid": False,
+            "status": "stale",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": ts_str,
+            "content_sha256": content_sha256,
+            "age_seconds": round(age_seconds, 3),
+        }
+
+    stored_payload_sha = payload.get(PAPER_FARM_PERFORMANCE_DIGEST_FIELD)
+    try:
+        computed_payload_sha = compute_paper_farm_performance_payload_sha256(payload)
+    except (TypeError, ValueError):
+        computed_payload_sha = ""
+    digest_ok = (
+        isinstance(stored_payload_sha, str)
+        and bool(_SHA256_HEX_RE.fullmatch(stored_payload_sha.strip().lower()))
+        and stored_payload_sha.strip().lower() == computed_payload_sha
     )
-    accounts_count = (
-        len(per_lane)
-        if isinstance(per_lane, dict) and per_lane
-        else len(payload.get("accounts", {}))
+    witness_present, witness_sha = _read_companion_sha256(
+        manifest_path.with_name(f"{manifest_path.name}.sha256")
     )
+    if witness_present and witness_sha != content_sha256:
+        digest_ok = False
+    expected_env_sha = os.environ.get("TIER0_PAPER_PERF_EXPECTED_SHA256", "").strip().lower()
+    if expected_env_sha and expected_env_sha != content_sha256:
+        digest_ok = False
+
+    if not digest_ok:
+        return {
+            "present": False,
+            "valid": False,
+            "status": "digest_mismatch",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": ts_str,
+            "content_sha256": content_sha256,
+        }
+
+    combined_equity_usd = summary.get("combined_equity_usd", payload.get("combined_equity_usd"))
+    accounts_count = len(per_lane)
     return {
         "present": True,
-        "paper_only": bool(payload.get("paper_only", True)),
-        "live_execution_enabled": bool(payload.get("live_execution_enabled", False)),
+        "valid": True,
+        "status": "valid",
+        "schema_version": PAPER_FARM_PERFORMANCE_SCHEMA_VERSION,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "generated_at_utc": ts_str,
+        "content_sha256": content_sha256,
+        "payload_sha256": computed_payload_sha,
         "combined_equity_usd": combined_equity_usd,
         "accounts_count": accounts_count,
         "tv_half_auto": _summarize_tv_half_auto(manifests_dir, payload),

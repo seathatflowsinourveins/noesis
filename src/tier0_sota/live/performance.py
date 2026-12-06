@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -42,9 +43,33 @@ from tier0_sota.live.paper_farm import (
 )
 
 ALL_FARM_ACCOUNTS: tuple[str, ...] = (*ALPACA_LANE_PROFILES.keys(), IBKR_PAPER_ACCOUNT)
+PAPER_FARM_PERFORMANCE_SCHEMA_VERSION = "tier0.paper-farm-live-performance.v1"
+PAPER_FARM_PERFORMANCE_DIGEST_FIELD = "payload_sha256"
 LIVE_LANE_PERFORMANCE_MANIFEST_SCHEMA = "tier0.live-lane-performance-manifest.v1"
 LIVE_LANE_PERFORMANCE_MANIFEST_FILENAME = "live_lane_performance_manifest.json"
 _DEC_ZERO = Decimal("0")
+
+
+def compute_paper_farm_performance_payload_sha256(payload: Mapping[str, Any]) -> str:
+    """Compute deterministic SHA-256 over canonical manifest JSON excluding the digest field."""
+    body = {k: v for k, v in payload.items() if k != PAPER_FARM_PERFORMANCE_DIGEST_FIELD}
+    canonical = json.dumps(
+        body, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _write_performance_manifest_with_digest(path: Path, payload: dict[str, Any]) -> str:
+    """Attach canonical `payload_sha256`, write manifest atomically, and emit SHA-256 witness."""
+    payload[PAPER_FARM_PERFORMANCE_DIGEST_FIELD] = compute_paper_farm_performance_payload_sha256(
+        payload
+    )
+    rendered = json.dumps(payload, indent=2) + "\n"
+    _atomic_write_text(path, rendered)
+    file_sha256 = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+    witness_path = path.with_name(f"{path.name}.sha256")
+    _atomic_write_text(witness_path, f"{file_sha256}  {path.name}\n")
+    return file_sha256
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -1875,7 +1900,7 @@ class PaperPerformanceAggregator:
         finos_target = finos_output_path or (
             self.manifest_dir / "finos_paper_farm_performance.json"
         )
-        _atomic_write_json(perf_target, manifest)
+        _write_performance_manifest_with_digest(perf_target, manifest)
         _atomic_write_json(finos_target, finos_doc)
         if output_path is None:
             _, live_perf_doc = write_live_lane_performance_manifest(
@@ -1887,7 +1912,7 @@ class PaperPerformanceAggregator:
             manifest["unified_performance_scoreboard"] = live_perf_doc.get(
                 "unified_performance_scoreboard", {}
             )
-            _atomic_write_json(perf_target, manifest)
+            _write_performance_manifest_with_digest(perf_target, manifest)
             from tier0_sota.live.workflow_manifest import (
                 WORKFLOW_MANIFEST_FILENAME,
                 WorkflowManifestV1,
@@ -1919,7 +1944,7 @@ class PaperPerformanceAggregator:
             manifest["unified_performance_scoreboard"] = live_perf_doc.get(
                 "unified_performance_scoreboard", {}
             )
-            _atomic_write_json(perf_target, manifest)
+            _write_performance_manifest_with_digest(perf_target, manifest)
         if prom_output_path is not None or otlp_endpoint is not None:
             record_paper_farm_telemetry(
                 manifest, prom_output_path=prom_output_path, otlp_endpoint=otlp_endpoint

@@ -4,7 +4,7 @@
 #   - PAPER ONLY (TRADING_MODE=paper); NEVER exposes forbidden live ports (4001/7496/8798/8796).
 #   - Loopback-only port bindings (127.0.0.1:4002 API, 127.0.0.1:5900 VNC).
 #   - ZERO IBKR credentials stored on disk or in compose YAML; user signs in once interactively via VNC/noVNC,
-#     and AUTO_RESTART_TIME maintains the Paper session 24/5 with persisted settings under /mnt/z/sota-data/ib-gateway-paper.
+#     and AUTO_RESTART_TIME maintains the Paper session 24/5 with persisted settings under ${TIER0_DATA_ROOT:-${HOME}/sota-data}/ib-gateway-paper.
 
 name: ibkr-paper
 
@@ -54,7 +54,7 @@ services:
       # Loopback-only VNC for one-time interactive Paper Trading login + 2FA
       - "127.0.0.1:5900:5900"
     volumes:
-      - /mnt/z/sota-data/ib-gateway-paper:/var/lib/ibgateway-settings
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/ib-gateway-paper:/var/lib/ibgateway-settings
     healthcheck:
       test:
         [

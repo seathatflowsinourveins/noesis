@@ -6,10 +6,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=sota
-WorkingDirectory=/mnt/z/noesis
+WorkingDirectory=~
 Environment=PYTHONDONTWRITEBYTECODE=1
-Environment=PYTHONPATH=/mnt/z/noesis/src
-Environment=TIER0_DATA_ROOT=/mnt/z/sota-data
 Environment=TIER0_ALPACA_RPM=1000
 Environment=LIVE_EXECUTION_ENABLED=false
 Environment=OMP_NUM_THREADS=2
@@ -29,8 +27,8 @@ CPUQuota=200%
 Restart=always
 RestartSec=5
 SuccessExitStatus=143
-ExecStartPre=/usr/bin/env bash -lc 'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && test "$(sha256sum /mnt/z/noesis/src/tier0_sota/risk.py | cut -d" " -f1)" = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"'
-ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" FNOX_AGE_KEY_FILE="$HOME/.config/fnox/age.txt" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 NUMEXPR_NUM_THREADS=2 BLIS_NUM_THREADS=2 POLARS_MAX_THREADS=2 RAYON_NUM_THREADS=2 NUMBA_NUM_THREADS=2 TOKIO_WORKER_THREADS=2 TIER0_DUCKDB_THREADS=2 TIER0_DUCKDB_MEMORY_LIMIT=1GB DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp" && mkdir -p "$DUCKDB_TEMP_DIRECTORY" && exec fnox exec --profile paper -- uv run --no-sync python -c "import pathlib, sys; from tier0_sota.live.execution import run_execution; run_execution(pathlib.Path(sys.argv[1]))" /mnt/z/sota-data/manifests'
+ExecStartPre=/usr/bin/env bash -lc 'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && test "$(sha256sum "$${TIER0_REPO_ROOT:-$$HOME/noesis}/src/tier0_sota/risk.py" | cut -d" " -f1)" = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"'
+ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" TIER0_REPO_ROOT="$${TIER0_REPO_ROOT:-$$HOME/noesis}" TIER0_DATA_ROOT="$${TIER0_DATA_ROOT:-$$HOME/sota-data}" PYTHONPATH="$${TIER0_REPO_ROOT:-$$HOME/noesis}/src" UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" FNOX_AGE_KEY_FILE="$HOME/.config/fnox/age.txt" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 NUMEXPR_NUM_THREADS=2 BLIS_NUM_THREADS=2 POLARS_MAX_THREADS=2 RAYON_NUM_THREADS=2 NUMBA_NUM_THREADS=2 TOKIO_WORKER_THREADS=2 TIER0_DUCKDB_THREADS=2 TIER0_DUCKDB_MEMORY_LIMIT=1GB DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp" && cd "$$TIER0_REPO_ROOT" && mkdir -p "$$DUCKDB_TEMP_DIRECTORY" && exec fnox exec --profile paper -- uv run --no-sync python -c "import pathlib, sys; from tier0_sota.live.execution import run_execution; run_execution(pathlib.Path(sys.argv[1]))" "$${TIER0_DATA_ROOT}/manifests"'
 
 [Install]
 WantedBy=multi-user.target

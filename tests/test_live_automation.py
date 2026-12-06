@@ -3420,27 +3420,30 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
     pack_dir = manifests_dir / "tv_sota_pack"
     pack_dir.mkdir(parents=True, exist_ok=True)
 
+    from tier0_sota.live.performance import compute_paper_farm_performance_payload_sha256
+
+    perf_doc: dict[str, Any] = {
+        "schema_version": "tier0.paper-farm-live-performance.v1",
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "summary": {"combined_equity_usd": 500_000.0},
+        "per_lane": {"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        "tv_half_auto": {
+            "active_session": "OVERNIGHT",
+            "tickets_count": 2,
+            "ready_tickets_count": 1,
+            "standby_presets_count": 4,
+            "staged_presets_total": 3,
+            "duckdb_audit_rows": 12,
+            "unusual_vol_count": 3,
+            "darkpool_hits_count": 2,
+            "darkpool_trf_covered_count": 5,
+        },
+    }
+    perf_doc["payload_sha256"] = compute_paper_farm_performance_payload_sha256(perf_doc)
     (manifests_dir / "paper_farm_live_performance_manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "tier0.paper-farm-live-performance.v1",
-                "paper_only": True,
-                "live_execution_enabled": False,
-                "summary": {"combined_equity_usd": 500_000.0},
-                "per_lane": {"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
-                "tv_half_auto": {
-                    "active_session": "OVERNIGHT",
-                    "tickets_count": 2,
-                    "ready_tickets_count": 1,
-                    "standby_presets_count": 4,
-                    "staged_presets_total": 3,
-                    "duckdb_audit_rows": 12,
-                    "unusual_vol_count": 3,
-                    "darkpool_hits_count": 2,
-                    "darkpool_trf_covered_count": 5,
-                },
-            }
-        ),
+        json.dumps(perf_doc),
         encoding="utf-8",
     )
     (manifests_dir / "paper_farm_execution_status.json").write_text(

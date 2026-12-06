@@ -204,7 +204,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         assert "${TIER0_REPO_ROOT:-..}:/workspace:ro" in services[ro_svc].get("volumes", []), ro_svc
     assert services["dagster-code-server"]["mem_limit"] == "4g"
     assert (
-        "${TIER0_DATA_ROOT:-/mnt/z/sota-data}/nautilus-catalog:/mnt/z/sota-data/nautilus-catalog"
+        "${TIER0_DATA_ROOT:-${HOME}/sota-data}/nautilus-catalog:/mnt/z/sota-data/nautilus-catalog"
         in services["dagster-code-server"]["volumes"]
     )
     for hardened_name, hardened_svc in services.items():
@@ -215,7 +215,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         assert hardened_svc.get("stop_grace_period") == "30s", hardened_name
     assert "alertmanager_data:/alertmanager" in services["alertmanager"].get("volumes", [])
     assert (
-        "${TIER0_DATA_ROOT:-/mnt/z/sota-data}/live/manifests:/mnt/z/sota-data/live/manifests:ro"
+        "${TIER0_DATA_ROOT:-${HOME}/sota-data}/live/manifests:/mnt/z/sota-data/live/manifests:ro"
         in services["telemetry-exporter"].get("volumes", [])
     )
 
@@ -704,7 +704,9 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         assert tok in marimo_unit, f"tier0-marimo-workbench.service missing {tok!r}"
     assert "--token-password-file" not in marimo_unit
     assert "marimo_token" not in marimo_unit
-    assert "/mnt/z/noesis/docker/marimo/scratchpad.py" in marimo_unit
+    assert "WorkingDirectory=%h/noesis/docker/marimo" in marimo_unit
+    assert '"$${TIER0_REPO_ROOT:-$$HOME/noesis}/docker/marimo/scratchpad.py"' in marimo_unit
+    assert "/mnt/z/" not in marimo_unit
     assert "tier0_sota_workbench.py" not in marimo_unit
     assert "--with altair" not in marimo_unit
     assert "User=" not in marimo_unit
