@@ -852,11 +852,11 @@ def test_capital_ladder_enforcement_and_exemptions(tmp_path: pathlib.Path) -> No
         ) -> dict[str, dict[str, Any]]:
             inv: dict[str, dict[str, Any]] = {}
             for acct, ln in farm.lanes.items():
+                acct_obj = ln.trading_client.get_account()
+                ln.broker_account_id = str(acct_obj.id).strip()
                 ln.start_equity = Decimal("100000")
                 ln.equity_verified_at = now.timestamp()
-                ln.margin_snapshot = conv.extract_broker_margin_snapshot(
-                    ln.trading_client.get_account()
-                )
+                ln.margin_snapshot = conv.extract_broker_margin_snapshot(acct_obj)
                 inv[acct] = {p.symbol: p for p in ln.trading_client.get_all_positions()}
             return inv
 
