@@ -598,6 +598,21 @@ def assert_no_secret_leaks(serialized_text: str) -> None:
             raise ValueError(f"Secret-redaction guard blocked potential leak pattern: {label}")
 
 
+_GIT_ENV_ISOLATION_KEYS: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Return process env without ambient GIT_* overrides so ``cwd`` governs discovery."""
+    return {k: v for k, v in os.environ.items() if k not in _GIT_ENV_ISOLATION_KEYS}
+
+
 def _resolve_git_head_sha(repo_root: Path) -> str:
     git_bin = shutil.which("git")
     if not git_bin:
@@ -606,6 +621,7 @@ def _resolve_git_head_sha(repo_root: Path) -> str:
         proc = subprocess.run(  # noqa: S603
             [git_bin, "-c", f"safe.directory={repo_root.as_posix()}", "rev-parse", "HEAD"],
             cwd=str(repo_root),
+            env=_clean_git_env(),
             capture_output=True,
             text=True,
             check=False,
@@ -615,6 +631,34 @@ def _resolve_git_head_sha(repo_root: Path) -> str:
         return sha if proc.returncode == 0 and _FULL_SHA_RE.fullmatch(sha) else "unknown"
     except (OSError, subprocess.SubprocessError):
         return "unknown"
+
+
+def _is_git_worktree(path: Path) -> bool:
+    """Return True iff ``path`` is a Git checkout or inside a Git worktree."""
+    if (path / ".git").exists():
+        return True
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return False
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [
+                git_bin,
+                "-c",
+                f"safe.directory={path.as_posix()}",
+                "rev-parse",
+                "--is-inside-work-tree",
+            ],
+            cwd=str(path),
+            env=_clean_git_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def _collect_repo_manifests(repo_root: Path) -> list[RepoManifestRecordV1]:
@@ -1126,7 +1170,8 @@ def _validate_tab_output_artifact(
     if art_ts_err is not None:
         errors.append(f"tab[{idx}]:{art_ts_err}")
 
-    # 4. Revision binding (attested output_artifact_commit_sha vs evaluated repo git_head_sha).
+    # 4. Revision binding (attested output_artifact_commit_sha vs evaluated repo git_head_sha
+    #    and declared producing worktree Git HEAD when the producing worktree is a Git checkout).
     valid_expected_sha = (
         expected_commit_sha
         if isinstance(expected_commit_sha, str) and _FULL_SHA_RE.fullmatch(expected_commit_sha)
@@ -1135,15 +1180,34 @@ def _validate_tab_output_artifact(
     if valid_expected_sha is None:
         errors.append(f"tab[{idx}]:repo_git_head_sha_unavailable:{expected_commit_sha}")
     rec_commit = (tab_rec.output_artifact_commit_sha or "").strip()
+    valid_rec_commit = rec_commit if _FULL_SHA_RE.fullmatch(rec_commit) else None
     if not rec_commit:
         errors.append(f"tab[{idx}]:output_artifact_missing_commit_sha")
-    elif _FULL_SHA_RE.fullmatch(rec_commit) is None:
+    elif valid_rec_commit is None:
         errors.append(f"tab[{idx}]:output_artifact_invalid_commit_sha:{rec_commit}")
-    elif valid_expected_sha is not None and rec_commit != valid_expected_sha:
+    elif valid_expected_sha is not None and valid_rec_commit != valid_expected_sha:
         errors.append(
             f"tab[{idx}]:output_artifact_commit_sha_mismatch:"
-            f"expected={valid_expected_sha}:actual={rec_commit}"
+            f"expected={valid_expected_sha}:actual={valid_rec_commit}"
         )
+
+    valid_worktree_head_sha: str | None = None
+    if worktree_resolved is not None and _is_git_worktree(worktree_resolved):
+        wt_head_sha = _resolve_git_head_sha(worktree_resolved)
+        if _FULL_SHA_RE.fullmatch(wt_head_sha) is None:
+            errors.append(f"tab[{idx}]:output_artifact_worktree_head_unavailable:{wt_head_sha}")
+        else:
+            valid_worktree_head_sha = wt_head_sha
+            if valid_rec_commit is not None and wt_head_sha != valid_rec_commit:
+                errors.append(
+                    f"tab[{idx}]:output_artifact_worktree_head_mismatch:"
+                    f"worktree_head={wt_head_sha}:receipt={valid_rec_commit}"
+                )
+            elif valid_expected_sha is not None and wt_head_sha != valid_expected_sha:
+                errors.append(
+                    f"tab[{idx}]:output_artifact_worktree_head_mismatch:"
+                    f"worktree_head={wt_head_sha}:expected={valid_expected_sha}"
+                )
 
     in_worktree = worktree_resolved is not None and resolved_art.is_relative_to(worktree_resolved)
 
@@ -1161,25 +1225,22 @@ def _validate_tab_output_artifact(
             )
         return errors
 
-    # Parse JSON when artifact is JSON (mandatory for .json suffix, optional for JSON-object text).
+    # Nonempty artifacts must be valid UTF-8 JSON object receipts carrying producer identity.
     artifact_doc: Mapping[str, Any] | None = None
-    is_json_suffix = resolved_art.suffix.lower() == ".json"
-    art_text = ""
+    art_text: str | None = None
     try:
         art_text = art_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        if is_json_suffix:
-            errors.append(f"tab[{idx}]:output_artifact_invalid_utf8_json:{exc}")
-    if art_text and (is_json_suffix or art_text.lstrip().startswith("{")):
+        errors.append(f"tab[{idx}]:output_artifact_invalid_utf8_json:{exc}")
+    if art_text is not None:
         try:
             parsed_art = json.loads(art_text)
         except json.JSONDecodeError as exc:
-            if is_json_suffix:
-                errors.append(f"tab[{idx}]:output_artifact_invalid_json:{exc}")
+            errors.append(f"tab[{idx}]:output_artifact_invalid_json:{exc}")
         else:
             if isinstance(parsed_art, Mapping):
                 artifact_doc = parsed_art
-            elif is_json_suffix:
+            else:
                 errors.append(f"tab[{idx}]:output_artifact_json_not_mapping")
 
     # 3. Outcome binding.
@@ -1204,7 +1265,8 @@ def _validate_tab_output_artifact(
     elif tab_rec.output_artifact_ok is not True:
         errors.append(f"tab[{idx}]:output_artifact_missing_passing_outcome")
 
-    # 2c, 4b, 5. Embedded JSON freshness, revision & worktree/tab identity binding.
+    # 2c, 4b, 5. Embedded JSON freshness, revision & complete producer identity binding.
+    emb_revision_matches = False
     emb_worktree_matches = False
     emb_tab_id_matches = False
     if artifact_doc is not None:
@@ -1217,18 +1279,54 @@ def _validate_tab_output_artifact(
         if emb_ts_err is not None:
             errors.append(f"tab[{idx}]:{emb_ts_err}")
 
+        rev_keys_present = 0
+        rev_keys_all_match = True
         for rev_key in ("git_head_sha", "commit", "head_sha", "revision"):
             if rev_key in artifact_doc and artifact_doc[rev_key] is not None:
+                rev_keys_present += 1
                 emb_rev = artifact_doc[rev_key]
                 if not isinstance(emb_rev, str) or _FULL_SHA_RE.fullmatch(emb_rev.strip()) is None:
+                    rev_keys_all_match = False
                     errors.append(f"tab[{idx}]:output_artifact_json_invalid_{rev_key}:{emb_rev}")
-                elif valid_expected_sha is not None and emb_rev.strip() != valid_expected_sha:
-                    errors.append(
-                        f"tab[{idx}]:output_artifact_json_revision_mismatch:"
-                        f"{rev_key}={emb_rev.strip()}:expected={valid_expected_sha}"
-                    )
+                else:
+                    emb_rev_clean = emb_rev.strip()
+                    rev_key_ok = True
+                    if valid_expected_sha is not None and emb_rev_clean != valid_expected_sha:
+                        rev_key_ok = False
+                        errors.append(
+                            f"tab[{idx}]:output_artifact_json_revision_mismatch:"
+                            f"{rev_key}={emb_rev_clean}:expected={valid_expected_sha}"
+                        )
+                    if (
+                        valid_rec_commit is not None
+                        and valid_rec_commit != valid_expected_sha
+                        and emb_rev_clean != valid_rec_commit
+                    ):
+                        rev_key_ok = False
+                        errors.append(
+                            f"tab[{idx}]:output_artifact_json_revision_mismatch:"
+                            f"{rev_key}={emb_rev_clean}:receipt={valid_rec_commit}"
+                        )
+                    if (
+                        valid_worktree_head_sha is not None
+                        and valid_worktree_head_sha not in {valid_expected_sha, valid_rec_commit}
+                        and emb_rev_clean != valid_worktree_head_sha
+                    ):
+                        rev_key_ok = False
+                        errors.append(
+                            f"tab[{idx}]:output_artifact_json_revision_mismatch:"
+                            f"{rev_key}={emb_rev_clean}:worktree_head={valid_worktree_head_sha}"
+                        )
+                    if not rev_key_ok or valid_expected_sha is None or valid_rec_commit is None:
+                        rev_keys_all_match = False
+        if rev_keys_present == 0:
+            errors.append(f"tab[{idx}]:output_artifact_json_missing_revision")
+        elif rev_keys_all_match:
+            emb_revision_matches = True
 
-        if "worktree" in artifact_doc and artifact_doc["worktree"] is not None:
+        if "worktree" not in artifact_doc or artifact_doc["worktree"] is None:
+            errors.append(f"tab[{idx}]:output_artifact_json_missing_worktree")
+        else:
             emb_wt = artifact_doc["worktree"]
             if not isinstance(emb_wt, str) or not emb_wt.strip():
                 errors.append(f"tab[{idx}]:output_artifact_json_invalid_worktree")
@@ -1245,20 +1343,30 @@ def _validate_tab_output_artifact(
                         f"embedded={emb_wt.strip()}:tab={tab_rec.worktree}"
                     )
 
+        id_keys_present = 0
+        id_keys_all_match = True
+        tab_id_expected = tab_rec.id.strip()
         for id_key in ("tab_id", "id"):
             if id_key in artifact_doc and artifact_doc[id_key] is not None:
+                id_keys_present += 1
                 emb_id = artifact_doc[id_key]
                 if not isinstance(emb_id, str) or not emb_id.strip():
+                    id_keys_all_match = False
                     errors.append(f"tab[{idx}]:output_artifact_json_invalid_{id_key}")
-                elif emb_id.strip() == tab_rec.id.strip():
-                    emb_tab_id_matches = True
+                elif tab_id_expected and emb_id.strip() == tab_id_expected:
+                    pass
                 else:
+                    id_keys_all_match = False
                     errors.append(
                         f"tab[{idx}]:output_artifact_tab_id_mismatch:"
                         f"{id_key}={emb_id.strip()}:tab={tab_rec.id}"
                     )
+        if id_keys_present == 0:
+            errors.append(f"tab[{idx}]:output_artifact_json_missing_tab_id")
+        elif id_keys_all_match:
+            emb_tab_id_matches = True
 
-    if not (in_worktree or emb_worktree_matches or emb_tab_id_matches):
+    if not (emb_worktree_matches and emb_tab_id_matches and emb_revision_matches):
         errors.append(f"tab[{idx}]:output_artifact_unbound_identity:{tab_rec.output_artifact}")
 
     return errors
