@@ -1,0 +1,22 @@
+# A second original synthetic audit store, for the edge cases Clarifications 01 settles. Every value is made up. Build it like the first one (v1, SYNTHETIC-STORE.tsv): the bridge module's own DDL constants and raw INSERT statements, the pack location of a synthetic data root, no Parquet file, no second store.
+# "(null)" is SQL NULL and "(empty)" is the empty string. "(sp)" stands for one space character. Columns not listed hold any made-up value of their type; a price, if you plant one, has three or more digits before the point.
+# tv_staged_presets: alert_id	symbol	qty	semi_auto_confirmed	source	status	staged_at_utc	what the row shows
+00000000000000b1	FQZA	1	false	tv_bridge	(empty)	2026-12-01T15:00:50Z	empty status counts as other; Z is an accepted offset
+00000000000000b2	FQZB	1	false	tv_bridge	(sp)ACTIVE_STAGED	2026-12-01(sp)15:00:55+00:00	a leading space makes the status other; a space instead of T is unusable
+00000000000000b3	FQZC	1	false	tv_bridge	active_staged	2026-12-01T15:00:57	another case is other; no offset is unusable
+00000000000000b4	FQZD	1	false	tv_bridge	ACTIVE_STAGED	2026-12-01T15:00:58.1234567+00:00	seven fraction digits are unusable
+00000000000000b5	FQZE	1	false	(empty)	ACTIVE_STAGED	2026-12-01T15:00:59.5+00:00	empty source counts as other; one fraction digit is usable and this is the maximum
+00000000000000b6	FQZF	1	false	TV_BRIDGE	ACTIVE_STAGED	2026-12-01T24:00:00+00:00	another case is other; hour 24 is unusable, also where a library rolls it over to the next day
+00000000000000b7	FQZG	1	true	tv_bridge	ACTIVE_STAGED	2026-12-01T15:01:10+0000	semi_auto_confirmed true is a violation; an offset without a colon is unusable
+00000000000000b8	FQZH	(null)	false	tv_bridge	ACTIVE_STAGED	2026-12-01T15:01:20+05:30	a null qty is a violation; the instant is 09:31:20 UTC and is the minimum
+00000000000000c1	FQZJ	1	false	scanner_early_ignition	EXECUTED_ARCHIVED	(null)	two labels no other row uses; a null instant is unusable and is counted
+00000000000000c2	FQZK	1	false	tv_bridge	ACTIVE_STAGED	2026-12-01T15:01:30+00:60	offset minutes 60 are unusable, also where a library reads them as one hour
+# tv_staged_preset_contracts: alert_id	input_form	contract_schema_version	updated_at_utc	what the row shows
+00000000000000b1	(empty)	(null)	2026-12-01T15:01:25Z	empty form counts as other; null version counts as unset
+00000000000000b2	tv_alert_v1	tier0.staged-preset-contract.v1	2026-12-01T10:01:50-05:00	15:01:50 UTC: the contract maximum, although its text sorts before the row above
+00000000000000b3	minimal	tier0.staged-preset-contract.v1	2099-01-01T00:00:00+00:00	later than any observation: unusable
+00000000000000b4	(null)	tier0.staged-preset-contract.v1	2026-12-01T15:01:00+00:00	null form counts as unset
+00000000000000b5	minimal	tier0.staged-preset-contract.v1	(null)	a null instant is unusable
+00000000000000b9	tv_alert_v1	tier0.staged-preset-contract.v1	2026-12-01T15:01:55+00:00	no presets row has this alert_id: the row is ignored everywhere, although its instant is the latest
+# Strings that must appear nowhere in the result (scan it with observed_at_utc, release_identity and release_identity_reason removed): FQZA to FQZK, the eleven alert ids, "active_staged", "TV_BRIDGE", and every stored instant text in its stored spelling.
+# The expected result is expected/accept-04-edge-labels-instants-and-orphan-contract-row.json.
