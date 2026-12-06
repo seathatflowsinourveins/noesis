@@ -345,8 +345,13 @@ function Invoke-ScrubClaudeSettingsLegacyHooks {
         }
     }
     if ($result.Changed -and -not $CheckOnly) {
+        $jsonWarn = $null
+        $serialized = ConvertTo-Json -InputObject $obj -Depth 100 -WarningVariable jsonWarn -WarningAction SilentlyContinue
+        if ($null -ne $jsonWarn -and @($jsonWarn).Count -gt 0) {
+            throw "Refused to write ${SettingsPath}: JSON serialization truncated at depth 100 ($($jsonWarn[0].Message))"
+        }
         Save-BackupIfExists -TargetPath $SettingsPath
-        Write-Utf8NoBom -Path $SettingsPath -Content (($obj | ConvertTo-Json -Depth 10) + "`n")
+        Write-Utf8NoBom -Path $SettingsPath -Content ($serialized + "`n")
     }
     return $result
 }
@@ -427,6 +432,40 @@ function Write-Utf8NoBom {
     }
 }
 
+function ConvertTo-JsonStrict {
+    param(
+        [Parameter(Mandatory = $true)]
+        [object]$InputObject,
+        [string]$TargetPath = "<json>"
+    )
+    $jsonWarn = $null
+    $serialized = ConvertTo-Json -InputObject $InputObject -Depth 100 -WarningVariable jsonWarn -WarningAction SilentlyContinue
+    if ($null -ne $jsonWarn -and @($jsonWarn).Count -gt 0) {
+        throw "Refused to write ${TargetPath}: JSON serialization truncated at depth 100 ($($jsonWarn[0].Message))"
+    }
+    return ($serialized + "`n")
+}
+
+function Write-Utf8NoBomIfChanged {
+    param(
+        [string]$Path,
+        [string]$Content,
+        [switch]$SkipBackup
+    )
+    $targetBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($Content)
+    if (Test-Path -LiteralPath $Path) {
+        $existingBytes = [System.IO.File]::ReadAllBytes($Path)
+        if ([System.Linq.Enumerable]::SequenceEqual([byte[]]$existingBytes, [byte[]]$targetBytes)) {
+            return $false
+        }
+        if (-not $SkipBackup) {
+            Save-BackupIfExists -TargetPath $Path
+        }
+    }
+    Write-Utf8NoBom -Path $Path -Content $Content
+    return $true
+}
+
 # 1. Sync AGY (~/.gemini/settings.json preserving native/Orca hooks, safe plugins & user keys; ~/.gemini/config/mcp_config.json, & ~/.gemini/config/skills.json)
 $PurgedLegacyCount = 0
 New-Item -ItemType Directory -Path $AgyConfigDir -Force | Out-Null
@@ -469,24 +508,12 @@ if ($null -eq $AgySettingsObj) {
 $AgySettingsScrub = Invoke-ScrubClaudeSettingsLegacyHooks -SettingsObject $AgySettingsObj -CheckOnly
 $PurgedLegacyCount += [int]$AgySettingsScrub.LegacyFound
 $AgySettingsObj | Add-Member -MemberType NoteProperty -Name "mcpServers" -Value $CleanMcpServers -Force
-$AgySettingsContent = (($AgySettingsObj | ConvertTo-Json -Depth 10) + "`n")
-$AgySettingsNeedsWrite = $true
-if (Test-Path -LiteralPath $AgySettingsTarget) {
-    $ExistingAgyRaw = [System.IO.File]::ReadAllText($AgySettingsTarget, [System.Text.UTF8Encoding]::new($false))
-    if ($ExistingAgyRaw -ceq $AgySettingsContent) {
-        $AgySettingsNeedsWrite = $false
-    }
-}
-if ($AgySettingsNeedsWrite) {
-    if (-not $AgySettingsBackedUpInvalid) {
-        Save-BackupIfExists -TargetPath $AgySettingsTarget
-    }
-    Write-Utf8NoBom -Path $AgySettingsTarget -Content $AgySettingsContent
-}
+$AgySettingsContent = ConvertTo-JsonStrict -InputObject $AgySettingsObj -TargetPath $AgySettingsTarget
+[void](Write-Utf8NoBomIfChanged -Path $AgySettingsTarget -Content $AgySettingsContent -SkipBackup:$AgySettingsBackedUpInvalid)
 
 $AgyMcpPayload = [ordered]@{ mcpServers = $CleanMcpServers }
-Save-BackupIfExists -TargetPath $AgyMcpTarget
-Write-Utf8NoBom -Path $AgyMcpTarget -Content (($AgyMcpPayload | ConvertTo-Json -Depth 10) + "`n")
+$AgyMcpContent = ConvertTo-JsonStrict -InputObject $AgyMcpPayload -TargetPath $AgyMcpTarget
+[void](Write-Utf8NoBomIfChanged -Path $AgyMcpTarget -Content $AgyMcpContent)
 
 $GlobalGovernanceSpineSkills = @(
     "orca-cli",
@@ -505,12 +532,13 @@ $AgySkillsPayload = [ordered]@{
         }
     )
 }
-Save-BackupIfExists -TargetPath $AgySkillsConfigTarget
-Write-Utf8NoBom -Path $AgySkillsConfigTarget -Content (($AgySkillsPayload | ConvertTo-Json -Depth 5) + "`n")
+$AgySkillsContent = ConvertTo-JsonStrict -InputObject $AgySkillsPayload -TargetPath $AgySkillsConfigTarget
+[void](Write-Utf8NoBomIfChanged -Path $AgySkillsConfigTarget -Content $AgySkillsContent)
 
 # 1a. Idempotently provision ~/.gemini/antigravity-cli/settings.json with Orchestrator (Neon) defaults (preserve user keys; never touch AGY Desktop config store)
 New-Item -ItemType Directory -Path $AgyCliDir -Force | Out-Null
 $AgyCliObj = [ordered]@{}
+$AgyCliBackedUpInvalid = $false
 if (Test-Path -LiteralPath $AgyCliSettingsTarget) {
     $ValidAgyCliObj = $false
     try {
@@ -533,6 +561,7 @@ if (Test-Path -LiteralPath $AgyCliSettingsTarget) {
         $AgyCliObj = [ordered]@{}
         $InvalidBak = "$AgyCliSettingsTarget.bak-invalid-$Timestamp"
         Copy-Item -LiteralPath $AgyCliSettingsTarget -Destination $InvalidBak -Force
+        $AgyCliBackedUpInvalid = $true
     }
 }
 $ExistingOrch = [ordered]@{}
@@ -555,17 +584,16 @@ $AgyCliObj["agentMode"] = "auto"
 $AgyCliObj["enableTerminalSandbox"] = $true
 $AgyCliObj["allowNonWorkspaceAccess"] = $false
 $AgyCliObj["orchestrator"] = $ExistingOrch
-Save-BackupIfExists -TargetPath $AgyCliSettingsTarget
-Write-Utf8NoBom -Path $AgyCliSettingsTarget -Content (($AgyCliObj | ConvertTo-Json -Depth 10) + "`n")
+$AgyCliContent = ConvertTo-JsonStrict -InputObject $AgyCliObj -TargetPath $AgyCliSettingsTarget
+[void](Write-Utf8NoBomIfChanged -Path $AgyCliSettingsTarget -Content $AgyCliContent -SkipBackup:$AgyCliBackedUpInvalid)
 
 # 2. Preserve global OpenCode user config (do not overwrite ~/.config/opencode/opencode.json with workspace-relative repo paths)
 New-Item -ItemType Directory -Path $OpenCodeConfigDir -Force | Out-Null
 
 # 2a. Provision pi 1.7.0 global MCP config cleanly from tracked .pi/mcp.json (6/6 stdio MCP parity)
 New-Item -ItemType Directory -Path $PiAgentDir -Force | Out-Null
-Save-BackupIfExists -TargetPath $PiMcpTarget
 $RepoPiMcpRaw = Get-Content -LiteralPath $RepoPiMcpJson -Raw -Encoding UTF8
-Write-Utf8NoBom -Path $PiMcpTarget -Content $RepoPiMcpRaw
+[void](Write-Utf8NoBomIfChanged -Path $PiMcpTarget -Content $RepoPiMcpRaw)
 
 # 2b. Purge legacy OMC/OMX/codex@openai-codex hook caches & scrub legacy hooks/plugin keys (never touching ~/.orca/agent-hooks, native hooks, or omp)
 foreach ($hookSpec in $UserHookConfigSpecs) {

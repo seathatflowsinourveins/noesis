@@ -78,6 +78,8 @@ CANONICAL_REPO_MANIFESTS: tuple[str, ...] = (
 )
 
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 _WORKFLOW_CALL_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _SCHEDULE_ENTRY_KEYS: frozenset[str] = frozenset({"cron", "timezone"})
@@ -473,6 +475,11 @@ class OrcaTabRecordV1(BaseModel):
     effort: str
     bound_skills: list[str] = Field(default_factory=list)
     output_artifact: str
+    output_artifact_sha256: str | None = None
+    output_artifact_generated_at_utc: str | None = None
+    output_artifact_commit_sha: str | None = None
+    output_artifact_ok: bool | None = None
+    output_artifact_allow_empty: bool = False
     status: str
 
 
@@ -991,6 +998,35 @@ def _audit_github_automation(
     )
 
 
+def _validate_iso_utc_timestamp(
+    raw_ts: Any,
+    *,
+    now_utc: datetime,
+    max_age_hours: float,
+    prefix: str = "tab_manifest",
+) -> tuple[str | None, str | None]:
+    """Validate an ISO-8601 UTC timestamp within freshness and future-skew bounds."""
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None, f"{prefix}_missing_generated_at_utc"
+    ts_str = raw_ts.strip()
+    try:
+        parsed = datetime.fromisoformat(ts_str)
+    except ValueError:
+        return None, f"{prefix}_invalid_generated_at_utc:{ts_str}"
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None, f"{prefix}_naive_generated_at_utc:{ts_str}"
+    parsed_utc = parsed.astimezone(UTC)
+    if isinstance(max_age_hours, bool) or not math.isfinite(max_age_hours) or max_age_hours <= 0:
+        return None, f"{prefix}_invalid_max_age_hours:{max_age_hours}"
+    future_skew_secs = (parsed_utc - now_utc).total_seconds()
+    if future_skew_secs > TAB_MANIFEST_MAX_FUTURE_SKEW_SECONDS:
+        return None, f"{prefix}_future_generated_at_utc:{ts_str}"
+    age_secs = (now_utc - parsed_utc).total_seconds()
+    if age_secs > max_age_hours * 3600.0:
+        return None, f"{prefix}_stale_generated_at_utc:{ts_str}"
+    return parsed_utc.isoformat(), None
+
+
 def _validate_tab_manifest_timestamp(
     raw_ts: Any,
     *,
@@ -998,25 +1034,234 @@ def _validate_tab_manifest_timestamp(
     max_age_hours: float,
 ) -> tuple[str | None, str | None]:
     """Validate ISO-8601 UTC ``generated_at_utc`` within freshness and future-skew bounds."""
-    if not isinstance(raw_ts, str) or not raw_ts.strip():
-        return None, "tab_manifest_missing_generated_at_utc"
-    ts_str = raw_ts.strip()
+    return _validate_iso_utc_timestamp(
+        raw_ts,
+        now_utc=now_utc,
+        max_age_hours=max_age_hours,
+        prefix="tab_manifest",
+    )
+
+
+def _validate_tab_output_artifact(
+    *,
+    idx: int,
+    tab_rec: OrcaTabRecordV1,
+    worktree_resolved: Path | None,
+    now_utc: datetime,
+    max_age_hours: float,
+    expected_commit_sha: str | None,
+    seen_artifact_paths: dict[Path, int],
+) -> list[str]:
+    """Verify digest, freshness, outcome, revision, identity & empty-output contract."""
+    errors: list[str] = []
+    artifact_str = tab_rec.output_artifact.strip()
+    resolved_art: Path | None = None
+    if artifact_str:
+        art_path = Path(artifact_str)
+        candidate: Path | None = None
+        if art_path.is_absolute():
+            if art_path.is_file():
+                candidate = art_path
+        elif worktree_resolved is not None and (worktree_resolved / art_path).is_file():
+            candidate = worktree_resolved / art_path
+        elif art_path.is_file():
+            candidate = art_path
+        if candidate is not None:
+            try:
+                cand_resolved = candidate.resolve()
+                if cand_resolved.is_file():
+                    resolved_art = cand_resolved
+            except OSError:
+                resolved_art = None
+    if resolved_art is None:
+        errors.append(f"tab[{idx}]:output_artifact_missing:{tab_rec.output_artifact}")
+        return errors
+
+    prev_idx = seen_artifact_paths.get(resolved_art)
+    if prev_idx is not None:
+        errors.append(
+            f"tab[{idx}]:output_artifact_reused_across_tabs:prev_tab={prev_idx}:{resolved_art}"
+        )
+    else:
+        seen_artifact_paths[resolved_art] = idx
+
     try:
-        parsed = datetime.fromisoformat(ts_str)
-    except ValueError:
-        return None, f"tab_manifest_invalid_generated_at_utc:{ts_str}"
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        return None, f"tab_manifest_naive_generated_at_utc:{ts_str}"
-    parsed_utc = parsed.astimezone(UTC)
+        art_stat = resolved_art.stat()
+        art_bytes = resolved_art.read_bytes()
+    except OSError as exc:
+        errors.append(f"tab[{idx}]:output_artifact_read_error:{exc}")
+        return errors
+
+    # 1. Cryptographic digest binding.
+    actual_sha256 = hashlib.sha256(art_bytes).hexdigest()
+    rec_sha256 = (tab_rec.output_artifact_sha256 or "").strip()
+    if not rec_sha256:
+        errors.append(f"tab[{idx}]:output_artifact_missing_sha256")
+    elif _SHA256_HEX_RE.fullmatch(rec_sha256) is None:
+        errors.append(f"tab[{idx}]:output_artifact_invalid_sha256:{rec_sha256}")
+    elif rec_sha256 != actual_sha256:
+        errors.append(
+            f"tab[{idx}]:output_artifact_sha256_mismatch:"
+            f"expected={rec_sha256}:actual={actual_sha256}"
+        )
+
+    # 2. Freshness binding (filesystem mtime + attested output_artifact_generated_at_utc).
+    mtime_utc = datetime.fromtimestamp(art_stat.st_mtime, tz=UTC)
     if isinstance(max_age_hours, bool) or not math.isfinite(max_age_hours) or max_age_hours <= 0:
-        return None, f"tab_manifest_invalid_max_age_hours:{max_age_hours}"
-    future_skew_secs = (parsed_utc - now_utc).total_seconds()
-    if future_skew_secs > TAB_MANIFEST_MAX_FUTURE_SKEW_SECONDS:
-        return None, f"tab_manifest_future_generated_at_utc:{ts_str}"
-    age_secs = (now_utc - parsed_utc).total_seconds()
-    if age_secs > max_age_hours * 3600.0:
-        return None, f"tab_manifest_stale_generated_at_utc:{ts_str}"
-    return parsed_utc.isoformat(), None
+        errors.append(f"tab[{idx}]:output_artifact_invalid_max_age_hours:{max_age_hours}")
+    else:
+        mtime_future_secs = (mtime_utc - now_utc).total_seconds()
+        if mtime_future_secs > TAB_MANIFEST_MAX_FUTURE_SKEW_SECONDS:
+            errors.append(f"tab[{idx}]:output_artifact_future_mtime:{mtime_utc.isoformat()}")
+        mtime_age_secs = (now_utc - mtime_utc).total_seconds()
+        if mtime_age_secs > max_age_hours * 3600.0:
+            errors.append(f"tab[{idx}]:output_artifact_stale_mtime:{mtime_utc.isoformat()}")
+
+    _art_ts_norm, art_ts_err = _validate_iso_utc_timestamp(
+        tab_rec.output_artifact_generated_at_utc,
+        now_utc=now_utc,
+        max_age_hours=max_age_hours,
+        prefix="output_artifact",
+    )
+    if art_ts_err is not None:
+        errors.append(f"tab[{idx}]:{art_ts_err}")
+
+    # 4. Revision binding (attested output_artifact_commit_sha vs evaluated repo git_head_sha).
+    valid_expected_sha = (
+        expected_commit_sha
+        if isinstance(expected_commit_sha, str) and _FULL_SHA_RE.fullmatch(expected_commit_sha)
+        else None
+    )
+    if valid_expected_sha is None:
+        errors.append(f"tab[{idx}]:repo_git_head_sha_unavailable:{expected_commit_sha}")
+    rec_commit = (tab_rec.output_artifact_commit_sha or "").strip()
+    if not rec_commit:
+        errors.append(f"tab[{idx}]:output_artifact_missing_commit_sha")
+    elif _FULL_SHA_RE.fullmatch(rec_commit) is None:
+        errors.append(f"tab[{idx}]:output_artifact_invalid_commit_sha:{rec_commit}")
+    elif valid_expected_sha is not None and rec_commit != valid_expected_sha:
+        errors.append(
+            f"tab[{idx}]:output_artifact_commit_sha_mismatch:"
+            f"expected={valid_expected_sha}:actual={rec_commit}"
+        )
+
+    in_worktree = worktree_resolved is not None and resolved_art.is_relative_to(worktree_resolved)
+
+    # 6. Valid empty-output producer contract (reject unbound zero-byte outputs).
+    if len(art_bytes) == 0:
+        if tab_rec.output_artifact_allow_empty is not True:
+            errors.append(f"tab[{idx}]:output_artifact_empty_not_allowed:{tab_rec.output_artifact}")
+        if rec_sha256 != _EMPTY_SHA256:
+            errors.append(f"tab[{idx}]:output_artifact_empty_sha256_not_attested")
+        if tab_rec.output_artifact_ok is not True:
+            errors.append(f"tab[{idx}]:output_artifact_empty_requires_ok_true")
+        if not in_worktree:
+            errors.append(
+                f"tab[{idx}]:output_artifact_empty_outside_worktree:{tab_rec.output_artifact}"
+            )
+        return errors
+
+    # Parse JSON when artifact is JSON (mandatory for .json suffix, optional for JSON-object text).
+    artifact_doc: Mapping[str, Any] | None = None
+    is_json_suffix = resolved_art.suffix.lower() == ".json"
+    art_text = ""
+    try:
+        art_text = art_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if is_json_suffix:
+            errors.append(f"tab[{idx}]:output_artifact_invalid_utf8_json:{exc}")
+    if art_text and (is_json_suffix or art_text.lstrip().startswith("{")):
+        try:
+            parsed_art = json.loads(art_text)
+        except json.JSONDecodeError as exc:
+            if is_json_suffix:
+                errors.append(f"tab[{idx}]:output_artifact_invalid_json:{exc}")
+        else:
+            if isinstance(parsed_art, Mapping):
+                artifact_doc = parsed_art
+            elif is_json_suffix:
+                errors.append(f"tab[{idx}]:output_artifact_json_not_mapping")
+
+    # 3. Outcome binding.
+    if tab_rec.output_artifact_ok is False:
+        errors.append(f"tab[{idx}]:output_artifact_ok_false")
+    if artifact_doc is not None:
+        if artifact_doc.get("ok") is False:
+            errors.append(f"tab[{idx}]:output_artifact_json_ok_false")
+        raw_art_status = artifact_doc.get("status")
+        if isinstance(raw_art_status, str) and raw_art_status.strip().lower() in {
+            "failed",
+            "error",
+        }:
+            errors.append(f"tab[{idx}]:output_artifact_json_status_failed:{raw_art_status.strip()}")
+        for code_key in ("exit_code", "returncode"):
+            if code_key in artifact_doc and artifact_doc[code_key] is not None:
+                code_val = artifact_doc[code_key]
+                if isinstance(code_val, bool) or not isinstance(code_val, int) or code_val != 0:
+                    errors.append(f"tab[{idx}]:output_artifact_json_nonzero_{code_key}:{code_val}")
+        if tab_rec.output_artifact_ok is not True and artifact_doc.get("ok") is not True:
+            errors.append(f"tab[{idx}]:output_artifact_missing_passing_outcome")
+    elif tab_rec.output_artifact_ok is not True:
+        errors.append(f"tab[{idx}]:output_artifact_missing_passing_outcome")
+
+    # 2c, 4b, 5. Embedded JSON freshness, revision & worktree/tab identity binding.
+    emb_worktree_matches = False
+    emb_tab_id_matches = False
+    if artifact_doc is not None:
+        _emb_ts_norm, emb_ts_err = _validate_iso_utc_timestamp(
+            artifact_doc.get("generated_at_utc"),
+            now_utc=now_utc,
+            max_age_hours=max_age_hours,
+            prefix="output_artifact_json",
+        )
+        if emb_ts_err is not None:
+            errors.append(f"tab[{idx}]:{emb_ts_err}")
+
+        for rev_key in ("git_head_sha", "commit", "head_sha", "revision"):
+            if rev_key in artifact_doc and artifact_doc[rev_key] is not None:
+                emb_rev = artifact_doc[rev_key]
+                if not isinstance(emb_rev, str) or _FULL_SHA_RE.fullmatch(emb_rev.strip()) is None:
+                    errors.append(f"tab[{idx}]:output_artifact_json_invalid_{rev_key}:{emb_rev}")
+                elif valid_expected_sha is not None and emb_rev.strip() != valid_expected_sha:
+                    errors.append(
+                        f"tab[{idx}]:output_artifact_json_revision_mismatch:"
+                        f"{rev_key}={emb_rev.strip()}:expected={valid_expected_sha}"
+                    )
+
+        if "worktree" in artifact_doc and artifact_doc["worktree"] is not None:
+            emb_wt = artifact_doc["worktree"]
+            if not isinstance(emb_wt, str) or not emb_wt.strip():
+                errors.append(f"tab[{idx}]:output_artifact_json_invalid_worktree")
+            else:
+                try:
+                    emb_wt_resolved: Path | None = Path(emb_wt.strip()).resolve()
+                except OSError:
+                    emb_wt_resolved = None
+                if worktree_resolved is not None and emb_wt_resolved == worktree_resolved:
+                    emb_worktree_matches = True
+                else:
+                    errors.append(
+                        f"tab[{idx}]:output_artifact_worktree_mismatch:"
+                        f"embedded={emb_wt.strip()}:tab={tab_rec.worktree}"
+                    )
+
+        for id_key in ("tab_id", "id"):
+            if id_key in artifact_doc and artifact_doc[id_key] is not None:
+                emb_id = artifact_doc[id_key]
+                if not isinstance(emb_id, str) or not emb_id.strip():
+                    errors.append(f"tab[{idx}]:output_artifact_json_invalid_{id_key}")
+                elif emb_id.strip() == tab_rec.id.strip():
+                    emb_tab_id_matches = True
+                else:
+                    errors.append(
+                        f"tab[{idx}]:output_artifact_tab_id_mismatch:"
+                        f"{id_key}={emb_id.strip()}:tab={tab_rec.id}"
+                    )
+
+    if not (in_worktree or emb_worktree_matches or emb_tab_id_matches):
+        errors.append(f"tab[{idx}]:output_artifact_unbound_identity:{tab_rec.output_artifact}")
+
+    return errors
 
 
 def _probe_orca_fleet(
@@ -1024,6 +1269,7 @@ def _probe_orca_fleet(
     offline: bool,
     tab_manifest_path: Path | None,
     max_tab_manifest_age_hours: float = DEFAULT_TAB_MANIFEST_MAX_AGE_HOURS,
+    expected_commit_sha: str | None = None,
 ) -> dict[str, Any]:
     if offline:
         return {"skipped": True}
@@ -1116,16 +1362,29 @@ def _probe_orca_fleet(
         tab_errors.append(f"tab_manifest_missing:{tab_manifest_path}")
     else:
         tab_manifest_present = True
+        now_utc = datetime.now(UTC)
         try:
-            tab_doc = json.loads(tab_manifest_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raw_manifest_bytes = tab_manifest_path.read_bytes()
+        except OSError as exc:
             tab_manifest_ok = False
-            tab_errors.append(f"tab_manifest_json_error:{exc}")
+            tab_errors.append(f"tab_manifest_read_error:{exc}")
             tab_doc = None
+        else:
+            if len(raw_manifest_bytes) == 0:
+                tab_manifest_ok = False
+                tab_errors.append(f"tab_manifest_empty_file:{tab_manifest_path}")
+                tab_doc = None
+            else:
+                try:
+                    tab_doc = json.loads(raw_manifest_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    tab_manifest_ok = False
+                    tab_errors.append(f"tab_manifest_json_error:{exc}")
+                    tab_doc = None
         if isinstance(tab_doc, Mapping):
             tab_manifest_generated_at_utc, ts_err = _validate_tab_manifest_timestamp(
                 tab_doc.get("generated_at_utc"),
-                now_utc=datetime.now(UTC),
+                now_utc=now_utc,
                 max_age_hours=max_tab_manifest_age_hours,
             )
             if ts_err is not None:
@@ -1139,6 +1398,8 @@ def _probe_orca_fleet(
                 tab_manifest_ok = False
                 tab_errors.append("tab_manifest_empty_tabs")
             else:
+                seen_tab_ids: dict[str, int] = {}
+                seen_artifact_paths: dict[Path, int] = {}
                 for idx, raw_tab in enumerate(raw_tabs):
                     if not isinstance(raw_tab, Mapping):
                         tab_manifest_ok = False
@@ -1151,29 +1412,38 @@ def _probe_orca_fleet(
                         tab_errors.append(f"tab[{idx}]:{exc}")
                         continue
                     tab_item_errors: list[str] = []
+                    tab_id_clean = tab_rec.id.strip()
+                    if not tab_id_clean:
+                        tab_item_errors.append(f"tab[{idx}]:empty_tab_id")
+                    elif tab_id_clean in seen_tab_ids:
+                        tab_item_errors.append(
+                            f"tab[{idx}]:duplicate_tab_id:{tab_id_clean}:prev_tab={seen_tab_ids[tab_id_clean]}"
+                        )
+                    else:
+                        seen_tab_ids[tab_id_clean] = idx
                     if tab_rec.status not in ALLOWED_ORCA_TAB_STATUSES:
                         tab_item_errors.append(f"tab[{idx}]:invalid_status:{tab_rec.status}")
+                    elif tab_rec.status == "failed":
+                        tab_item_errors.append(f"tab[{idx}]:tab_status_failed")
                     worktree_str = tab_rec.worktree.strip()
                     worktree_path = Path(worktree_str) if worktree_str else None
                     worktree_exists = worktree_path is not None and worktree_path.is_dir()
+                    worktree_resolved: Path | None = None
                     if not worktree_exists:
                         tab_item_errors.append(f"tab[{idx}]:worktree_missing:{tab_rec.worktree}")
-                    artifact_str = tab_rec.output_artifact.strip()
-                    artifact_exists = False
-                    if artifact_str:
-                        art_path = Path(artifact_str)
-                        if art_path.is_absolute():
-                            artifact_exists = art_path.is_file()
-                        else:
-                            artifact_exists = art_path.is_file() or (
-                                worktree_exists
-                                and worktree_path is not None
-                                and (worktree_path / art_path).is_file()
-                            )
-                    if not artifact_exists:
-                        tab_item_errors.append(
-                            f"tab[{idx}]:output_artifact_missing:{tab_rec.output_artifact}"
+                    elif worktree_path is not None:
+                        worktree_resolved = worktree_path.resolve()
+                    tab_item_errors.extend(
+                        _validate_tab_output_artifact(
+                            idx=idx,
+                            tab_rec=tab_rec,
+                            worktree_resolved=worktree_resolved,
+                            now_utc=now_utc,
+                            max_age_hours=max_tab_manifest_age_hours,
+                            expected_commit_sha=expected_commit_sha,
+                            seen_artifact_paths=seen_artifact_paths,
                         )
+                    )
                     if tab_item_errors:
                         tab_manifest_ok = False
                         tab_errors.extend(tab_item_errors)
@@ -1307,10 +1577,12 @@ def build_sota_tracking_manifest(
         for drift_item in host_drift_items:
             violations.append(f"convergence_host_drift:{drift_item}")
 
+    git_head_sha = _resolve_git_head_sha(repo_root)
     orca_fleet = _probe_orca_fleet(
         offline=offline,
         tab_manifest_path=tab_manifest_path,
         max_tab_manifest_age_hours=max_tab_manifest_age_hours,
+        expected_commit_sha=git_head_sha,
     )
     if not offline and not orca_fleet.get("tab_manifest_ok"):
         for tab_err in orca_fleet.get("tab_errors") or ["tab_manifest_invalid"]:
@@ -1322,7 +1594,7 @@ def build_sota_tracking_manifest(
         generated_at_utc=datetime.now(UTC).isoformat(),
         mode="offline" if offline else "live",
         repo_root="." if offline else str(repo_root),
-        git_head_sha=_resolve_git_head_sha(repo_root),
+        git_head_sha=git_head_sha,
         risk_kernel_sha256=risk_sha,
         risk_kernel_ok=risk_ok,
         live_execution_enabled=live_exec_enabled,

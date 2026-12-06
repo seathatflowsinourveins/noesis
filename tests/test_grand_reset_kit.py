@@ -1830,10 +1830,14 @@ def test_agy_mcp_payload_matches_repo_servers() -> None:
     assert "bash" not in payload and not re.search(r"\b[A-Za-z]:[\\/]", payload)
     assert "$AgyMcpPayload = [ordered]@{ mcpServers = $CleanMcpServers }" in ps1
     assert '$AgyMcpTarget = Join-Path $AgyConfigDir "mcp_config.json"' in ps1
-    # the payload is written to that target
+    # the payload is written to that target via fail-closed ConvertTo-JsonStrict + write-if-changed
+    assert (
+        "$AgyMcpContent = ConvertTo-JsonStrict -InputObject $AgyMcpPayload "
+        "-TargetPath $AgyMcpTarget" in ps1
+    )
     assert re.search(
-        r"(?m)^Write-Utf8NoBom -Path \$AgyMcpTarget "
-        r"-Content \(\(\$AgyMcpPayload \| ConvertTo-Json\b",
+        r"(?m)^(?:\[void\]\()?Write-Utf8NoBomIfChanged -Path \$AgyMcpTarget "
+        r"-Content \$AgyMcpContent\)?$",
         ps1,
     )
 
@@ -1905,11 +1909,23 @@ def test_grand_reset_writes_agy_skills_json_with_repo_path() -> None:
         assert payload is not None, script
         fields = dict(re.findall(r"(?m)^\s*(\w+)\s*=\s*(\S+)\s*$", payload.group(1)))
         assert fields == {"path": "$SkillsSourceSlash", "include_only": f"${spine_var}"}, script
-        assert re.search(
-            r"\$AgySkillsConfigTarget,?\s+(?:-Content\s+)?\(\(\$agySkillsPayload \| ConvertTo-Json",
-            text,
-            re.IGNORECASE,
-        ), script
+        if script.startswith("02_"):
+            assert (
+                "$AgySkillsContent = ConvertTo-JsonStrict -InputObject $AgySkillsPayload "
+                "-TargetPath $AgySkillsConfigTarget" in text
+            )
+            assert re.search(
+                r"(?m)^(?:\[void\]\()?Write-Utf8NoBomIfChanged -Path \$AgySkillsConfigTarget "
+                r"-Content \$AgySkillsContent\)?$",
+                text,
+            ), script
+        else:
+            assert re.search(
+                r"\$AgySkillsConfigTarget,?\s+(?:-Content\s+)?"
+                r"\(\(\$agySkillsPayload \| ConvertTo-Json",
+                text,
+                re.IGNORECASE,
+            ), script
 
     bootstrap = (reset_dir / "01_wsl_bootstrap.sh").read_text(encoding="utf-8")
     assert 'REPO_ROOT="${1:-${TIER0_REPO_ROOT:-/mnt/z/noesis}}"' in bootstrap
@@ -3059,6 +3075,14 @@ def test_full_powershell_setup_and_bash_ordinary_entry_parity(tmp_path: Path) ->
         ".config/opencode/opencode.json",
     )
 
+    def _build_nested_obj(depth: int, leaf: str) -> dict[str, Any]:
+        node: Any = leaf
+        for level in range(depth, 0, -1):
+            node = {f"level_{level}": node}
+        return cast(dict[str, Any], node)
+
+    deep_user_obj = _build_nested_obj(14, "preserved-depth-14-leaf")
+
     def _seed_home(home: Path) -> dict[str, bytes]:
         (home / ".claude").mkdir(parents=True)
         (home / ".codex").mkdir(parents=True)
@@ -3169,7 +3193,7 @@ def test_full_powershell_setup_and_bash_ordinary_entry_parity(tmp_path: Path) ->
         }
         gemini_cfg = {
             "theme": "dark",
-            "userMeta": {"owner": "parity-check"},
+            "userMeta": {"owner": "parity-check", "deepNest": deep_user_obj},
             "enabledPlugins": {
                 "codex@openai-codex": True,
                 "oh-my-claudecode@omc": True,
@@ -3260,7 +3284,10 @@ def test_full_powershell_setup_and_bash_ordinary_entry_parity(tmp_path: Path) ->
 
         cleaned_gemini = json.loads((home / ".gemini/settings.json").read_text(encoding="utf-8"))
         assert cleaned_gemini["theme"] == "dark"
-        assert cleaned_gemini["userMeta"] == {"owner": "parity-check"}
+        assert cleaned_gemini["userMeta"] == {
+            "owner": "parity-check",
+            "deepNest": deep_user_obj,
+        }
         assert cleaned_gemini["enabledPlugins"] == {"safe@test": True, "oh-my-pi@omp": True}
         gem_hooks = cleaned_gemini["hooks"]["SessionEnd"][0]["hooks"]
         assert len(gem_hooks) == 2
@@ -3331,7 +3358,7 @@ def test_full_powershell_setup_and_bash_ordinary_entry_parity(tmp_path: Path) ->
         for rel, orig_bytes in bash_native_before.items():
             assert (bash_home / rel).read_bytes() == orig_bytes
 
-        bash_after_1 = _snapshot_files(bash_home, exclude_backups=True)
+        bash_after_1_all = _snapshot_files(bash_home, exclude_backups=False)
         apply_bash_2 = subprocess.run(  # noqa: S603
             [bash_exe, str(clean_sh), "--apply", "--home", str(bash_home)],
             capture_output=True,
@@ -3342,7 +3369,7 @@ def test_full_powershell_setup_and_bash_ordinary_entry_parity(tmp_path: Path) ->
         assert "files_changed=0 legacy_entries_found=0 orca_hooks_preserved=4 dirs_found=0" in (
             apply_bash_2.stdout
         )
-        assert _snapshot_files(bash_home, exclude_backups=True) == bash_after_1
+        assert _snapshot_files(bash_home, exclude_backups=False) == bash_after_1_all
         checked_homes.append(bash_home)
 
     if pwsh_exe is not None:
@@ -3398,6 +3425,12 @@ def test_full_powershell_setup_and_bash_ordinary_entry_parity(tmp_path: Path) ->
         assert apply_ps_1.returncode == 0, apply_ps_1.stdout + apply_ps_1.stderr
         assert "[GRAND-RESET 02 OK]" in apply_ps_1.stdout
         assert "PurgedLegacy=23" in apply_ps_1.stdout, apply_ps_1.stdout
+        assert "WARNING:" not in (apply_ps_1.stdout + apply_ps_1.stderr), (
+            apply_ps_1.stdout + apply_ps_1.stderr
+        )
+        assert "truncated" not in (apply_ps_1.stdout + apply_ps_1.stderr).lower(), (
+            apply_ps_1.stdout + apply_ps_1.stderr
+        )
         _assert_cleaned_profiles(
             ps_home,
             ps_originals,
@@ -3407,7 +3440,15 @@ def test_full_powershell_setup_and_bash_ordinary_entry_parity(tmp_path: Path) ->
         for rel, orig_bytes in ps_native_before.items():
             assert (ps_home / rel).read_bytes() == orig_bytes
 
-        ps_after_1 = _snapshot_files(ps_home, exclude_backups=True)
+        # P3-1: Full-home snapshot (active files AND backup file set + mtimes) must be a
+        # 100% byte-and-file-set no-op on repeat apply (zero extra .bak-* files).
+        ps_after_1_all = _snapshot_files(ps_home, exclude_backups=False)
+        ps_after_1_mtimes = {rel: (ps_home / rel).stat().st_mtime_ns for rel in ps_after_1_all}
+        ps_baks_after_1 = sorted(
+            p.relative_to(ps_home).as_posix() for p in ps_home.rglob("*.bak-grand-reset-*")
+        )
+        assert len(ps_baks_after_1) == 4, ps_baks_after_1
+
         apply_ps_2 = subprocess.run(  # noqa: S603
             [pwsh_exe, "-NoProfile", "-File", str(ps_runner)],
             env=ps_env,
@@ -3418,10 +3459,65 @@ def test_full_powershell_setup_and_bash_ordinary_entry_parity(tmp_path: Path) ->
         assert apply_ps_2.returncode == 0, apply_ps_2.stdout + apply_ps_2.stderr
         assert "[GRAND-RESET 02 OK]" in apply_ps_2.stdout
         assert "PurgedLegacy=0" in apply_ps_2.stdout, apply_ps_2.stdout
-        assert _snapshot_files(ps_home, exclude_backups=True) == ps_after_1
+        assert "WARNING:" not in (apply_ps_2.stdout + apply_ps_2.stderr), (
+            apply_ps_2.stdout + apply_ps_2.stderr
+        )
+        ps_after_2_all = _snapshot_files(ps_home, exclude_backups=False)
+        second_all_identical = ps_after_2_all == ps_after_1_all
+        assert second_all_identical is True, (
+            set(ps_after_2_all) ^ set(ps_after_1_all),
+            [k for k in ps_after_1_all if ps_after_2_all.get(k) != ps_after_1_all[k]],
+        )
+        ps_after_2_mtimes = {rel: (ps_home / rel).stat().st_mtime_ns for rel in ps_after_2_all}
+        assert ps_after_2_mtimes == ps_after_1_mtimes
+        ps_baks_after_2 = sorted(
+            p.relative_to(ps_home).as_posix() for p in ps_home.rglob("*.bak-grand-reset-*")
+        )
+        assert ps_baks_after_2 == ps_baks_after_1
         gemini_baks = list((ps_home / ".gemini").glob("settings.json.bak-grand-reset-*"))
         assert len(gemini_baks) == 1, gemini_baks
         checked_homes.append(ps_home)
+
+        # P2-2 fail-closed negative control: nesting deeper than 100 throws before overwriting.
+        over_depth_home = tmp_path / "ps_over_depth_home"
+        (over_depth_home / ".gemini").mkdir(parents=True)
+        over_depth_target = over_depth_home / ".gemini" / "settings.json"
+        over_depth_payload = {
+            "theme": "dark",
+            "tooDeep": _build_nested_obj(105, "over-100-leaf"),
+        }
+        over_depth_raw = (json.dumps(over_depth_payload) + "\n").encode("utf-8")
+        over_depth_target.write_bytes(over_depth_raw)
+        over_depth_runner = tmp_path / "run_over_depth_setup_02.ps1"
+        over_depth_runner.write_text(
+            "\n".join(
+                [
+                    "Set-StrictMode -Version Latest",
+                    "$ErrorActionPreference = 'Stop'",
+                    "function Get-NetTCPConnection { @() }",
+                    "function orca {",
+                    "    param([Parameter(ValueFromRemainingArguments=$true)]$Args)",
+                    '    \'{"ok":true,"result":{"totalCount":0}}\'',
+                    "}",
+                    (
+                        f"& '{setup_ps1}' -RepoRoot '{REPO_ROOT}' "
+                        f"-HomeDir '{over_depth_home}' -SkipSkillsSync"
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        over_depth_proc = subprocess.run(  # noqa: S603
+            [pwsh_exe, "-NoProfile", "-File", str(over_depth_runner)],
+            env=ps_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert over_depth_proc.returncode != 0, over_depth_proc.stdout + over_depth_proc.stderr
+        assert "truncated at depth 100" in (over_depth_proc.stdout + over_depth_proc.stderr)
+        assert over_depth_target.read_bytes() == over_depth_raw
 
         # Verify verify_grand_reset.ps1 reports clean on both cleaned homes.
         verify_harness = tmp_path / "run_verify_clean.ps1"
