@@ -84,10 +84,26 @@ PINNED_TOKENIZER_VOCAB_SHA256: Final[str] = (
 )
 
 TYPESAFE_HOSTED_MODEL_ID: Final[str] = "jev-1.14.0"
-DEFAULT_SYSTEM_ONE_EXTRA: Final[str] = "typesafe"
-DEFAULT_SYSTEM_ONE_ENTRY_METHOD: Final[str] = "system_one_adapter.typesafe.evaluate_decision_card"
+SYSTEM_ONE_ALLOWED_EXTRAS: Final[tuple[str, ...]] = ("openai", "anthropic", "gemini")
+SYSTEM_ONE_ALLOWED_ENTRY_METHODS: Final[tuple[str, ...]] = (
+    "SystemOneAdapterClient.system_one",
+    "AsyncSystemOneAdapterClient.system_one",
+)
+DEFAULT_SYSTEM_ONE_EXTRA: Final[Literal["openai", "anthropic", "gemini"]] = "openai"
+DEFAULT_SYSTEM_ONE_PROVIDER: Final[Literal["openai", "anthropic", "gemini"]] = "openai"
+DEFAULT_SYSTEM_ONE_PROVIDER_MODEL: Final[str] = "gpt-4o-mini"
+DEFAULT_SYSTEM_ONE_ENTRY_METHOD: Final[
+    Literal["SystemOneAdapterClient.system_one", "AsyncSystemOneAdapterClient.system_one"]
+] = "SystemOneAdapterClient.system_one"
+FICTIONAL_RETURNED_MODEL_PREFIX: Final[str] = "fictional-fixture:"
 OPENAI_DECISIONS_HTTP_METHOD: Final[Literal["POST"]] = "POST"
 OPENAI_DECISIONS_ENDPOINT_PATH: Final[Literal["/v1/decisions"]] = "/v1/decisions"
+
+SystemOneExtra = Literal["openai", "anthropic", "gemini"]
+SystemOneEntryMethod = Literal[
+    "SystemOneAdapterClient.system_one",
+    "AsyncSystemOneAdapterClient.system_one",
+]
 
 AdvisoryAction = Literal["none", "downsize", "veto"]
 EvidenceRegime = Literal["sufficient", "absent", "conflicting", "future_only"]
@@ -130,9 +146,13 @@ class UpstreamDependencyRole(BaseModel):
     scope: str = Field(min_length=1)
     license_notice: str = Field(min_length=1)
     offline_fixture_only: Literal[True] = True
+    hosted_jev_backend: bool = False
     separately_governed_access: bool = False
     default_requested_model: str | None = None
+    supported_extras: tuple[str, ...] = ()
     adapter_extra: str | None = None
+    provider: str | None = None
+    provider_model: str | None = None
     entry_method: str | None = None
     http_method: str | None = None
     endpoint_path: str | None = None
@@ -155,6 +175,7 @@ UPSTREAM_ROLE_REGISTRY: Final[Mapping[UpstreamRoleId, UpstreamDependencyRole]] =
                 "(typesafe-ai/typesafe-sdk-python@023fdc925d740a6ab4a7a31488b75c90e6bd289e). "
                 "Preserve upstream MIT copyright and permission notice."
             ),
+            hosted_jev_backend=True,
             default_requested_model=TYPESAFE_HOSTED_MODEL_ID,
         ),
         "system_one_adapter": UpstreamDependencyRole(
@@ -166,8 +187,9 @@ UPSTREAM_ROLE_REGISTRY: Final[Mapping[UpstreamRoleId, UpstreamDependencyRole]] =
                 "typesafe-ai/system-one-adapter-python@e1d4cc938204b22fc5a3c3aca7044072fe3f712d"
             ),
             scope=(
-                "Distinct comparison backend. Identify the extra and entry method explicitly "
-                "whenever used."
+                "Distinct non-Jev comparison backend exposing extras openai, anthropic, and "
+                "gemini via SystemOneAdapterClient.system_one with explicit provider and "
+                "provider model."
             ),
             license_notice=(
                 "MIT License — Official System One adapter 0.2.1 "
@@ -175,8 +197,12 @@ UPSTREAM_ROLE_REGISTRY: Final[Mapping[UpstreamRoleId, UpstreamDependencyRole]] =
                 "e1d4cc938204b22fc5a3c3aca7044072fe3f712d). "
                 "Preserve upstream MIT copyright and permission notice."
             ),
-            default_requested_model=TYPESAFE_HOSTED_MODEL_ID,
+            hosted_jev_backend=False,
+            default_requested_model=DEFAULT_SYSTEM_ONE_PROVIDER_MODEL,
+            supported_extras=SYSTEM_ONE_ALLOWED_EXTRAS,
             adapter_extra=DEFAULT_SYSTEM_ONE_EXTRA,
+            provider=DEFAULT_SYSTEM_ONE_PROVIDER,
+            provider_model=DEFAULT_SYSTEM_ONE_PROVIDER_MODEL,
             entry_method=DEFAULT_SYSTEM_ONE_ENTRY_METHOD,
         ),
         "docjev": UpstreamDependencyRole(
@@ -219,6 +245,31 @@ UPSTREAM_ROLE_REGISTRY: Final[Mapping[UpstreamRoleId, UpstreamDependencyRole]] =
 def _format_utc_iso(dt: datetime) -> str:
     utc_dt = dt.astimezone(UTC)
     return utc_dt.isoformat().replace("+00:00", "Z")
+
+
+def _parse_utc_iso_strict(raw: Any, *, field_name: str) -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        raise TimestampOrderingError(f"{field_name} must be a non-empty ISO-8601 UTC timestamp")
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise TimestampOrderingError(
+            f"{field_name} is not a valid ISO-8601 timestamp: {raw!r}"
+        ) from exc
+    return normalize_aware_utc(parsed, field_name=field_name)
+
+
+def _validate_fictional_returned_model(value: str, *, field_name: str = "returned_model") -> str:
+    cleaned = _validate_non_empty_str(value, field_name=field_name)
+    if not cleaned.startswith(FICTIONAL_RETURNED_MODEL_PREFIX):
+        raise DecisionCardError(
+            f"{field_name} for offline fixture backends must be clearly marked with prefix "
+            f"{FICTIONAL_RETURNED_MODEL_PREFIX!r}, got {cleaned!r}"
+        )
+    return cleaned
 
 
 def _format_canonical_decimal(value: Decimal) -> str:
@@ -631,6 +682,48 @@ class DecisionCard(BaseModel):
                 f"Card {self.case_id!r} actual_availability_utc ({_format_utc_iso(avail)}) "
                 f"exceeds observation_cutoff_utc ({_format_utc_iso(cutoff)})"
             )
+        if as_of > cutoff:
+            raise TimestampOrderingError(
+                f"Card {self.case_id!r} source_as_of_utc ({_format_utc_iso(as_of)}) "
+                f"exceeds observation_cutoff_utc ({_format_utc_iso(cutoff)})"
+            )
+        raw_admitted = self.feature_state.get("admitted_evidence", [])
+        if not isinstance(raw_admitted, list):
+            raise DecisionCardError("feature_state.admitted_evidence must be a list")
+        if self.evidence_regime == "future_only" and (raw_admitted or self.admitted_record_ids):
+            raise TimestampOrderingError(
+                f"future_only card {self.case_id!r} must not carry admitted evidence"
+            )
+        for idx, item in enumerate(raw_admitted):
+            if not isinstance(item, Mapping):
+                raise DecisionCardError(f"feature_state.admitted_evidence[{idx}] must be a mapping")
+            rec_as_of = assert_research_timestamp_allowed(
+                _parse_utc_iso_strict(
+                    item.get("source_as_of_utc"),
+                    field_name=f"admitted_evidence[{idx}].source_as_of_utc",
+                ),
+                field_name=f"admitted_evidence[{idx}].source_as_of_utc",
+                fit_cutoff_utc=fit_cutoff,
+            )
+            rec_avail = assert_research_timestamp_allowed(
+                _parse_utc_iso_strict(
+                    item.get("actual_availability_utc"),
+                    field_name=f"admitted_evidence[{idx}].actual_availability_utc",
+                ),
+                field_name=f"admitted_evidence[{idx}].actual_availability_utc",
+                fit_cutoff_utc=fit_cutoff,
+            )
+            if rec_avail < rec_as_of:
+                raise TimestampOrderingError(
+                    f"Card {self.case_id!r} admitted_evidence[{idx}] actual_availability_utc "
+                    f"precedes source_as_of_utc"
+                )
+            if rec_avail > cutoff:
+                raise TimestampOrderingError(
+                    f"Card {self.case_id!r} admitted_evidence[{idx}] actual_availability_utc "
+                    f"({_format_utc_iso(rec_avail)}) exceeds observation_cutoff_utc "
+                    f"({_format_utc_iso(cutoff)})"
+                )
         object.__setattr__(self, "fit_cutoff_utc", fit_cutoff)
         object.__setattr__(self, "source_as_of_utc", as_of)
         object.__setattr__(self, "actual_availability_utc", avail)
@@ -946,8 +1039,10 @@ class TypedProbabilityResult(BaseModel):
     abstention_reason: AbstentionReason
     advisory: AdvisoryDirective
     backend_role_id: BackendRoleId
+    hosted_jev_backend: bool
     requested_model: str = Field(min_length=1)
     returned_model: str = Field(min_length=1)
+    returned_model_is_fictional_fixture: Literal[True] = True
     backend_metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator(
@@ -1006,6 +1101,13 @@ class TypedProbabilityResult(BaseModel):
                 f"Non-abstained result must have abstention_reason='none', "
                 f"got {self.abstention_reason!r}"
             )
+        expected_hosted_jev = self.backend_role_id == "typesafe_sdk"
+        if self.hosted_jev_backend != expected_hosted_jev:
+            raise DecisionCardError(
+                f"hosted_jev_backend={self.hosted_jev_backend} inconsistent with "
+                f"backend_role_id={self.backend_role_id!r}"
+            )
+        _validate_fictional_returned_model(self.returned_model)
         object.__setattr__(self, "probabilities", canonical_probs)
         return self
 
@@ -1030,12 +1132,65 @@ class BackendDescriptor(BaseModel):
     spdx_license: str = Field(min_length=1)
     pin_ref: str = Field(min_length=1)
     requested_model: str = Field(min_length=1)
+    hosted_jev_backend: bool
     offline_fixture_only: Literal[True] = True
     separately_governed_access: bool = False
     adapter_extra: str | None = None
+    provider: str | None = None
+    provider_model: str | None = None
     entry_method: str | None = None
     http_method: str | None = None
     endpoint_path: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_backend_identity(self) -> Self:
+        if self.role_id == "typesafe_sdk":
+            if self.hosted_jev_backend is not True:
+                raise DecisionCardError("typesafe_sdk descriptor must set hosted_jev_backend=True")
+        elif self.role_id == "system_one_adapter":
+            if self.hosted_jev_backend is not False:
+                raise DecisionCardError(
+                    "system_one_adapter is a distinct comparator backend (hosted_jev_backend=False)"
+                )
+            if self.adapter_extra not in SYSTEM_ONE_ALLOWED_EXTRAS:
+                raise DecisionCardError(
+                    f"system_one_adapter extra must be one of {SYSTEM_ONE_ALLOWED_EXTRAS}, "
+                    f"got {self.adapter_extra!r}"
+                )
+            if self.provider != self.adapter_extra:
+                raise DecisionCardError(
+                    f"system_one_adapter provider ({self.provider!r}) must match "
+                    f"adapter_extra ({self.adapter_extra!r})"
+                )
+            if self.entry_method not in SYSTEM_ONE_ALLOWED_ENTRY_METHODS:
+                raise DecisionCardError(
+                    f"system_one_adapter entry_method must be one of "
+                    f"{SYSTEM_ONE_ALLOWED_ENTRY_METHODS}, got {self.entry_method!r}"
+                )
+            if not self.provider_model or self.provider_model != self.requested_model:
+                raise DecisionCardError(
+                    "system_one_adapter requires explicit provider_model matching requested_model"
+                )
+            if self.provider_model.lower().startswith("jev-"):
+                raise DecisionCardError(
+                    f"system_one_adapter comparator must specify a provider model distinct from "
+                    f"hosted Jev, got {self.provider_model!r}"
+                )
+        elif self.role_id == "openai_decisions":
+            if self.hosted_jev_backend is not False:
+                raise DecisionCardError(
+                    "openai_decisions descriptor must set hosted_jev_backend=False"
+                )
+            if self.separately_governed_access is not True:
+                raise DecisionCardError(
+                    "openai_decisions descriptor must set separately_governed_access=True"
+                )
+            if (
+                self.http_method != OPENAI_DECISIONS_HTTP_METHOD
+                or self.endpoint_path != OPENAI_DECISIONS_ENDPOINT_PATH
+            ):
+                raise DecisionCardError("openai_decisions descriptor must bind POST /v1/decisions")
+        return self
 
 
 class OfflineDecisionBackend(Protocol):
@@ -1179,9 +1334,9 @@ class OfflineTypeSafeJevBackend:
     ) -> None:
         cleaned_req = _validate_non_empty_str(requested_model, field_name="requested_model")
         cleaned_ret = (
-            _validate_non_empty_str(returned_model, field_name="returned_model")
+            _validate_fictional_returned_model(returned_model)
             if returned_model is not None
-            else cleaned_req
+            else f"{FICTIONAL_RETURNED_MODEL_PREFIX}typesafe-sdk:{cleaned_req}"
         )
         role = UPSTREAM_ROLE_REGISTRY["typesafe_sdk"]
         self._requested_model = cleaned_req
@@ -1193,6 +1348,7 @@ class OfflineTypeSafeJevBackend:
             spdx_license=role.spdx_license,
             pin_ref=role.pin_ref,
             requested_model=cleaned_req,
+            hosted_jev_backend=True,
         )
 
     @property
@@ -1215,33 +1371,54 @@ class OfflineTypeSafeJevBackend:
             abstention_reason=reason,
             advisory=advisory,
             backend_role_id="typesafe_sdk",
+            hosted_jev_backend=True,
             requested_model=self._requested_model,
             returned_model=self._returned_model,
+            returned_model_is_fictional_fixture=True,
             backend_metadata={
+                "hosted_jev_backend": True,
                 "offline_fixture_only": True,
                 "pin_ref": self._descriptor.pin_ref,
+                "returned_model_is_fictional_fixture": True,
                 "spdx_license": self._descriptor.spdx_license,
             },
         )
 
 
 class OfflineSystemOneAdapterBackend:
-    """Offline fixture backend for Official System One adapter 0.2.1 (MIT)."""
+    """Offline fixture backend for Official System One adapter 0.2.1 (MIT).
+
+    Matches pinned upstream `typesafe-ai/system-one-adapter-python` at commit
+    `e1d4cc938204b22fc5a3c3aca7044072fe3f712d`: extras `openai`, `anthropic`, `gemini` and
+    entry `SystemOneAdapterClient.system_one` (or async mirror
+    `AsyncSystemOneAdapterClient.system_one`) with explicit provider and provider model distinct
+    from hosted Jev (`jev-1.14.0`).
+    """
 
     def __init__(
         self,
         *,
         adapter_extra: str = DEFAULT_SYSTEM_ONE_EXTRA,
+        provider: str | None = None,
+        provider_model: str = DEFAULT_SYSTEM_ONE_PROVIDER_MODEL,
         entry_method: str = DEFAULT_SYSTEM_ONE_ENTRY_METHOD,
-        requested_model: str = TYPESAFE_HOSTED_MODEL_ID,
-        returned_model: str = "system-one/jev-1.14.0",
+        returned_model: str | None = None,
     ) -> None:
         cleaned_extra = _validate_non_empty_str(adapter_extra, field_name="adapter_extra")
+        cleaned_provider = (
+            _validate_non_empty_str(provider, field_name="provider")
+            if provider is not None
+            else cleaned_extra
+        )
+        cleaned_model = _validate_non_empty_str(provider_model, field_name="provider_model")
         cleaned_method = _validate_non_empty_str(entry_method, field_name="entry_method")
-        cleaned_req = _validate_non_empty_str(requested_model, field_name="requested_model")
-        cleaned_ret = _validate_non_empty_str(returned_model, field_name="returned_model")
+        cleaned_ret = (
+            _validate_fictional_returned_model(returned_model)
+            if returned_model is not None
+            else f"{FICTIONAL_RETURNED_MODEL_PREFIX}system-one:{cleaned_provider}:{cleaned_model}"
+        )
         role = UPSTREAM_ROLE_REGISTRY["system_one_adapter"]
-        self._requested_model = cleaned_req
+        self._requested_model = cleaned_model
         self._returned_model = cleaned_ret
         self._descriptor = BackendDescriptor(
             role_id="system_one_adapter",
@@ -1249,8 +1426,11 @@ class OfflineSystemOneAdapterBackend:
             version=role.version,
             spdx_license=role.spdx_license,
             pin_ref=role.pin_ref,
-            requested_model=cleaned_req,
+            requested_model=cleaned_model,
+            hosted_jev_backend=False,
             adapter_extra=cleaned_extra,
+            provider=cleaned_provider,
+            provider_model=cleaned_model,
             entry_method=cleaned_method,
         )
 
@@ -1274,13 +1454,19 @@ class OfflineSystemOneAdapterBackend:
             abstention_reason=reason,
             advisory=advisory,
             backend_role_id="system_one_adapter",
+            hosted_jev_backend=False,
             requested_model=self._requested_model,
             returned_model=self._returned_model,
+            returned_model_is_fictional_fixture=True,
             backend_metadata={
                 "adapter_extra": self._descriptor.adapter_extra,
                 "entry_method": self._descriptor.entry_method,
+                "hosted_jev_backend": False,
                 "offline_fixture_only": True,
                 "pin_ref": self._descriptor.pin_ref,
+                "provider": self._descriptor.provider,
+                "provider_model": self._descriptor.provider_model,
+                "returned_model_is_fictional_fixture": True,
                 "spdx_license": self._descriptor.spdx_license,
             },
         )
@@ -1293,10 +1479,14 @@ class OfflineOpenAIDecisionsBackend:
         self,
         *,
         requested_model: str = "openai-decisions-prospective-v1",
-        returned_model: str = "openai-decisions-prospective-v1-fixture",
+        returned_model: str | None = None,
     ) -> None:
         cleaned_req = _validate_non_empty_str(requested_model, field_name="requested_model")
-        cleaned_ret = _validate_non_empty_str(returned_model, field_name="returned_model")
+        cleaned_ret = (
+            _validate_fictional_returned_model(returned_model)
+            if returned_model is not None
+            else f"{FICTIONAL_RETURNED_MODEL_PREFIX}openai-decisions:{cleaned_req}"
+        )
         role = UPSTREAM_ROLE_REGISTRY["openai_decisions"]
         self._requested_model = cleaned_req
         self._returned_model = cleaned_ret
@@ -1307,6 +1497,7 @@ class OfflineOpenAIDecisionsBackend:
             spdx_license=role.spdx_license,
             pin_ref=role.pin_ref,
             requested_model=cleaned_req,
+            hosted_jev_backend=False,
             separately_governed_access=True,
             http_method=OPENAI_DECISIONS_HTTP_METHOD,
             endpoint_path=OPENAI_DECISIONS_ENDPOINT_PATH,
@@ -1332,12 +1523,16 @@ class OfflineOpenAIDecisionsBackend:
             abstention_reason=reason,
             advisory=advisory,
             backend_role_id="openai_decisions",
+            hosted_jev_backend=False,
             requested_model=self._requested_model,
             returned_model=self._returned_model,
+            returned_model_is_fictional_fixture=True,
             backend_metadata={
                 "endpoint_path": OPENAI_DECISIONS_ENDPOINT_PATH,
+                "hosted_jev_backend": False,
                 "http_method": OPENAI_DECISIONS_HTTP_METHOD,
                 "offline_fixture_only": True,
+                "returned_model_is_fictional_fixture": True,
                 "separately_governed_access": True,
             },
         )
@@ -1348,12 +1543,72 @@ class OfflineOpenAIDecisionsBackend:
 # ---------------------------------------------------------------------------
 
 
+def _effective_card_availability_utc(card: DecisionCard) -> datetime | None:
+    """Return the latest UTC instant at which admitted evidence in `card` became available.
+
+    For `future_only` abstention cards, zero evidence is admitted (`admitted_evidence == []`),
+    so `None` is returned and no future fact constrains evaluation at `observation_cutoff_utc`.
+    """
+    raw_admitted = card.feature_state.get("admitted_evidence", [])
+    if card.evidence_regime == "future_only":
+        if raw_admitted:
+            raise TimestampOrderingError(
+                f"future_only card {card.case_id!r} cannot carry admitted evidence"
+            )
+        return None
+    avail_points: list[datetime] = [card.actual_availability_utc]
+    for idx, item in enumerate(raw_admitted):
+        if isinstance(item, Mapping) and "actual_availability_utc" in item:
+            avail_points.append(
+                _parse_utc_iso_strict(
+                    item["actual_availability_utc"],
+                    field_name=f"card[{card.case_id}].admitted_evidence[{idx}].actual_availability_utc",
+                )
+            )
+    return max(avail_points)
+
+
+def _assert_card_causal_at_time(
+    card: DecisionCard,
+    *,
+    instant_utc: datetime,
+    instant_name: str,
+) -> datetime | None:
+    """Verify `card` uses only evidence available at or before `instant_utc` and cutoff."""
+    if instant_utc < card.source_as_of_utc:
+        raise TimestampOrderingError(
+            f"{instant_name} ({_format_utc_iso(instant_utc)}) precedes card {card.case_id!r} "
+            f"source_as_of_utc ({_format_utc_iso(card.source_as_of_utc)})"
+        )
+    effective_avail = _effective_card_availability_utc(card)
+    if effective_avail is not None and instant_utc < effective_avail:
+        raise TimestampOrderingError(
+            f"{instant_name} ({_format_utc_iso(instant_utc)}) precedes card {card.case_id!r} "
+            f"actual_availability_utc ({_format_utc_iso(effective_avail)}); prospective "
+            "evaluation cannot use evidence not yet available"
+        )
+    if instant_utc < card.observation_cutoff_utc:
+        raise TimestampOrderingError(
+            f"{instant_name} ({_format_utc_iso(instant_utc)}) precedes card {card.case_id!r} "
+            f"observation_cutoff_utc ({_format_utc_iso(card.observation_cutoff_utc)})"
+        )
+    return effective_avail
+
+
 def evaluate_decision_card(
     card: DecisionCard,
     *,
     backend: OfflineDecisionBackend | None = None,
+    evaluation_time_utc: datetime | None = None,
 ) -> TypedProbabilityResult:
     """Ordinary offline evaluation entry point for a single reproducible decision card."""
+    if evaluation_time_utc is not None:
+        eval_ts = assert_research_timestamp_allowed(
+            evaluation_time_utc,
+            field_name="evaluation_time_utc",
+            fit_cutoff_utc=card.fit_cutoff_utc,
+        )
+        _assert_card_causal_at_time(card, instant_utc=eval_ts, instant_name="evaluation_time_utc")
     active_backend: OfflineDecisionBackend = (
         backend if backend is not None else OfflineTypeSafeJevBackend()
     )
@@ -1457,6 +1712,11 @@ class ProspectiveSolverBatchInput(BaseModel):
                 raise BatchBindingMismatchError(
                     f"Card {card.case_id!r} fit_cutoff_utc mismatches batch fit_cutoff_utc"
                 )
+            _assert_card_causal_at_time(
+                card,
+                instant_utc=cutoff,
+                instant_name="observation_cutoff_utc",
+            )
         object.__setattr__(self, "fit_cutoff_utc", fit_cutoff)
         object.__setattr__(self, "observation_cutoff_utc", cutoff)
         return self
@@ -1477,12 +1737,60 @@ class FrozenPredictionBatch(BaseModel):
     source_authorization: SourceAuthorization
     observation_cutoff_utc: datetime
     fit_cutoff_utc: datetime | None = None
+    max_admitted_availability_utc: datetime | None = None
     frozen_at_utc: datetime
     tokenizer: TokenizerSpec
     backend: BackendDescriptor
     predictions: tuple[TypedProbabilityResult, ...]
     payload_bytes: bytes
     payload_sha256: str = Field(min_length=64, max_length=64)
+
+    @model_validator(mode="after")
+    def _validate_freeze_chronology(self) -> Self:
+        fit_cutoff = (
+            assert_research_timestamp_allowed(self.fit_cutoff_utc, field_name="fit_cutoff_utc")
+            if self.fit_cutoff_utc is not None
+            else None
+        )
+        cutoff = assert_research_timestamp_allowed(
+            self.observation_cutoff_utc,
+            field_name="observation_cutoff_utc",
+            fit_cutoff_utc=fit_cutoff,
+        )
+        freeze_ts = assert_research_timestamp_allowed(
+            self.frozen_at_utc,
+            field_name="frozen_at_utc",
+            fit_cutoff_utc=fit_cutoff,
+        )
+        max_avail = (
+            assert_research_timestamp_allowed(
+                self.max_admitted_availability_utc,
+                field_name="max_admitted_availability_utc",
+                fit_cutoff_utc=fit_cutoff,
+            )
+            if self.max_admitted_availability_utc is not None
+            else None
+        )
+        if max_avail is not None and max_avail > cutoff:
+            raise TimestampOrderingError(
+                f"max_admitted_availability_utc ({_format_utc_iso(max_avail)}) exceeds "
+                f"observation_cutoff_utc ({_format_utc_iso(cutoff)})"
+            )
+        if max_avail is not None and freeze_ts < max_avail:
+            raise TimestampOrderingError(
+                f"frozen_at_utc ({_format_utc_iso(freeze_ts)}) precedes "
+                f"max_admitted_availability_utc ({_format_utc_iso(max_avail)})"
+            )
+        if freeze_ts < cutoff:
+            raise TimestampOrderingError(
+                f"frozen_at_utc ({_format_utc_iso(freeze_ts)}) precedes "
+                f"observation_cutoff_utc ({_format_utc_iso(cutoff)})"
+            )
+        object.__setattr__(self, "fit_cutoff_utc", fit_cutoff)
+        object.__setattr__(self, "observation_cutoff_utc", cutoff)
+        object.__setattr__(self, "max_admitted_availability_utc", max_avail)
+        object.__setattr__(self, "frozen_at_utc", freeze_ts)
+        return self
 
     def verify_integrity(self) -> dict[str, Any]:
         """Verify frozen payload bytes against `payload_sha256` and all bound batch metadata."""
@@ -1510,6 +1818,11 @@ class FrozenPredictionBatch(BaseModel):
                 _format_utc_iso(self.fit_cutoff_utc) if self.fit_cutoff_utc is not None else None
             ),
             "frozen_at_utc": _format_utc_iso(self.frozen_at_utc),
+            "max_admitted_availability_utc": (
+                _format_utc_iso(self.max_admitted_availability_utc)
+                if self.max_admitted_availability_utc is not None
+                else None
+            ),
             "observation_cutoff_utc": _format_utc_iso(self.observation_cutoff_utc),
             "schema_version": self.schema_version,
             "source_authorization": canonicalize_value(self.source_authorization),
@@ -1518,6 +1831,29 @@ class FrozenPredictionBatch(BaseModel):
             if decoded.get(key) != expected_val:
                 raise FrozenBatchIntegrityError(
                     f"Frozen payload field {key!r} drifted from bound metadata"
+                )
+        decoded_cutoff = _parse_utc_iso_strict(
+            decoded.get("observation_cutoff_utc"), field_name="decoded.observation_cutoff_utc"
+        )
+        decoded_freeze = _parse_utc_iso_strict(
+            decoded.get("frozen_at_utc"), field_name="decoded.frozen_at_utc"
+        )
+        if decoded_freeze < decoded_cutoff:
+            raise TimestampOrderingError(
+                f"Decoded frozen_at_utc ({_format_utc_iso(decoded_freeze)}) precedes "
+                f"observation_cutoff_utc ({_format_utc_iso(decoded_cutoff)})"
+            )
+        raw_max_avail = decoded.get("max_admitted_availability_utc")
+        if raw_max_avail is not None:
+            decoded_max_avail = _parse_utc_iso_strict(
+                raw_max_avail, field_name="decoded.max_admitted_availability_utc"
+            )
+            if decoded_max_avail > decoded_cutoff or decoded_freeze < decoded_max_avail:
+                raise TimestampOrderingError(
+                    "Decoded chronology violated: "
+                    f"max_admitted_availability_utc={_format_utc_iso(decoded_max_avail)}, "
+                    f"cutoff={_format_utc_iso(decoded_cutoff)}, "
+                    f"frozen_at={_format_utc_iso(decoded_freeze)}"
                 )
         raw_preds = decoded.get("predictions")
         if not isinstance(raw_preds, list) or len(raw_preds) != len(self.case_ids):
@@ -1565,8 +1901,25 @@ def evaluate_decision_card_batch(
         fit_cutoff_utc=solver_input.fit_cutoff_utc,
     )
     ordered_cards = tuple(sorted(solver_input.cards, key=lambda c: c.case_id))
+    max_admitted_avail: datetime | None = None
+    for card in ordered_cards:
+        eff_avail = _assert_card_causal_at_time(
+            card,
+            instant_utc=freeze_ts,
+            instant_name="frozen_at_utc",
+        )
+        if eff_avail is not None:
+            max_admitted_avail = (
+                eff_avail if max_admitted_avail is None else max(max_admitted_avail, eff_avail)
+            )
+    if freeze_ts < solver_input.observation_cutoff_utc:
+        raise TimestampOrderingError(
+            f"frozen_at_utc ({_format_utc_iso(freeze_ts)}) precedes batch "
+            f"observation_cutoff_utc ({_format_utc_iso(solver_input.observation_cutoff_utc)})"
+        )
     predictions = tuple(
-        evaluate_decision_card(card, backend=active_backend) for card in ordered_cards
+        evaluate_decision_card(card, backend=active_backend, evaluation_time_utc=freeze_ts)
+        for card in ordered_cards
     )
     case_ids = tuple(card.case_id for card in ordered_cards)
     tokenizer_spec = get_pinned_tokenizer_spec()
@@ -1584,6 +1937,9 @@ def evaluate_decision_card_batch(
             else None
         ),
         "frozen_at_utc": _format_utc_iso(freeze_ts),
+        "max_admitted_availability_utc": (
+            _format_utc_iso(max_admitted_avail) if max_admitted_avail is not None else None
+        ),
         "observation_cutoff_utc": _format_utc_iso(solver_input.observation_cutoff_utc),
         "predictions": [canonicalize_value(pred) for pred in predictions],
         "schema_version": "tier0.jev-frozen-prediction-batch.v1",
@@ -1601,6 +1957,7 @@ def evaluate_decision_card_batch(
         source_authorization=solver_input.source_authorization,
         observation_cutoff_utc=solver_input.observation_cutoff_utc,
         fit_cutoff_utc=solver_input.fit_cutoff_utc,
+        max_admitted_availability_utc=max_admitted_avail,
         frozen_at_utc=freeze_ts,
         tokenizer=tokenizer_spec,
         backend=active_backend.descriptor,
@@ -1833,10 +2190,13 @@ __all__ = [
     "ChoiceContractError",
     "DEFAULT_SYSTEM_ONE_ENTRY_METHOD",
     "DEFAULT_SYSTEM_ONE_EXTRA",
+    "DEFAULT_SYSTEM_ONE_PROVIDER",
+    "DEFAULT_SYSTEM_ONE_PROVIDER_MODEL",
     "DecisionCard",
     "DecisionCardError",
     "DocjevSegment",
     "EvidenceRegime",
+    "FICTIONAL_RETURNED_MODEL_PREFIX",
     "FIT_END_DATE",
     "FeatureStateTokenLimitError",
     "FictionalSourceRecord",
@@ -1858,10 +2218,14 @@ __all__ = [
     "ProspectiveSolverBatchInput",
     "SEALED_HOLDOUT_END_DATE",
     "SEALED_HOLDOUT_START_DATE",
+    "SYSTEM_ONE_ALLOWED_ENTRY_METHODS",
+    "SYSTEM_ONE_ALLOWED_EXTRAS",
     "SealedHoldoutViolationError",
     "SourceAuthorization",
     "SyntheticScorerExpectation",
     "SyntheticScorerExpectationSet",
+    "SystemOneEntryMethod",
+    "SystemOneExtra",
     "TYPESAFE_HOSTED_MODEL_ID",
     "TimestampOrderingError",
     "TokenMeasurement",
