@@ -1700,11 +1700,15 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
             os.environ.get("TIER0_OTLP_METRICS_URL", "http://127.0.0.1:4318/v1/metrics").strip()
             or None
         )
+        expected_genai_sha = (
+            os.environ.get("TIER0_GENAI_EXPECTED_CONTENT_SHA256", "").strip().lower() or None
+        )
         prom_path = manifest_dir / "paper_farm_metrics.prom"
         perf = aggregate_paper_farm_performance(
             manifest_dir,
             prom_output_path=prom_path,
             otlp_endpoint=otlp_url,
+            genai_expected_content_sha256=expected_genai_sha,
         )
         tv_meta = perf.get("tv_half_auto") or {}
         venue_handles = coord.get("venue_order_handles") or {}

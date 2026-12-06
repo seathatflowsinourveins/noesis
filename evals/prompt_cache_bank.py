@@ -17,6 +17,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -25,6 +26,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    _fcntl = None
 
 # ---------------------------------------------------------------------------
 # Exceptions (all subclass ValueError so fail-closed callers catch cleanly)
@@ -1710,6 +1716,11 @@ def send_anthropic_message(
             tok_tel,
             execution_mode="sync",
             workload=receipt_workload,
+            observation_id=_make_genai_observation_id(
+                "anthropic",
+                mode="sync",
+                provider_response_id=parsed.get("id"),
+            ),
         )
         src_clock = (
             receipt_source_generated_at_utc
@@ -1719,14 +1730,30 @@ def send_anthropic_message(
         pub_clock = (
             receipt_published_at_utc if receipt_published_at_utc is not None else completed_at
         )
+        raw_created_at = parsed.get("created_at")
+        provider_event_clock: str | None = None
+        if raw_created_at is not None:
+            if not isinstance(raw_created_at, str) or not raw_created_at.strip():
+                raise PromptCacheBankError(
+                    f"Invalid Anthropic provider created_at timestamp: {raw_created_at!r}"
+                )
+            provider_event_clock = _format_utc_iso(raw_created_at, fallback=None)
+            src_ts = _parse_utc_epoch_seconds(src_clock, name="receipt_source_generated_at_utc")
+            ev_ts = _parse_utc_epoch_seconds(provider_event_clock, name="provider_event_at_utc")
+            if src_ts is not None and ev_ts is not None and ev_ts > src_ts:
+                raise PromptCacheBankError(
+                    "Anthropic provider created_at timestamp exceeds issuer clock; "
+                    f"provider_event_at_utc={ev_ts} > source_generated_at_utc={src_ts}"
+                )
         write_genai_meter_receipt(
             target_receipt_dir,
             [meter_rec],
             source_id=receipt_source_id,
             source_kind="provider_sync_meter",
-            provider_event_at_utc=src_clock,
+            provider_event_at_utc=provider_event_clock,
             source_generated_at_utc=src_clock,
             published_at_utc=pub_clock,
+            merge_existing=True,
         )
     return parsed
 
@@ -2321,18 +2348,20 @@ def send_openai_cached_request(
             raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else request.model
         )
         raw_created = parsed.get("created")
-        provider_event_clock: datetime | str = (
-            datetime.fromtimestamp(float(raw_created), tz=UTC)
-            if isinstance(raw_created, (int, float))
+        provider_event_clock: datetime | None
+        if raw_created is None:
+            provider_event_clock = None
+        elif (
+            isinstance(raw_created, (int, float))
             and not isinstance(raw_created, bool)
             and math.isfinite(float(raw_created))
             and float(raw_created) >= 0.0
-            else (
-                receipt_source_generated_at_utc
-                if receipt_source_generated_at_utc is not None
-                else completed_at
+        ):
+            provider_event_clock = datetime.fromtimestamp(float(raw_created), tz=UTC)
+        else:
+            raise PromptCacheBankError(
+                f"Invalid OpenAI provider created timestamp: {raw_created!r}"
             )
-        )
         raw_usage = parsed.get("usage")
         tok_tel = compute_prompt_cache_telemetry(
             raw_usage if isinstance(raw_usage, Mapping) else None,
@@ -2347,6 +2376,11 @@ def send_openai_cached_request(
             tok_tel,
             execution_mode="sync",
             workload=receipt_workload,
+            observation_id=_make_genai_observation_id(
+                "openai",
+                mode="sync",
+                provider_response_id=parsed.get("id"),
+            ),
         )
         src_clock = (
             receipt_source_generated_at_utc
@@ -2357,9 +2391,16 @@ def send_openai_cached_request(
             receipt_published_at_utc if receipt_published_at_utc is not None else completed_at
         )
         src_ts = _parse_utc_epoch_seconds(src_clock, name="receipt_source_generated_at_utc")
-        ev_ts = _parse_utc_epoch_seconds(provider_event_clock, name="provider_event_at_utc")
+        ev_ts = (
+            _parse_utc_epoch_seconds(provider_event_clock, name="provider_event_at_utc")
+            if provider_event_clock is not None
+            else None
+        )
         if src_ts is not None and ev_ts is not None and ev_ts > src_ts:
-            provider_event_clock = src_clock
+            raise PromptCacheBankError(
+                "OpenAI provider created timestamp exceeds issuer clock; "
+                f"provider_event_at_utc={ev_ts} > source_generated_at_utc={src_ts}"
+            )
         write_genai_meter_receipt(
             target_receipt_dir,
             [meter_rec],
@@ -2368,6 +2409,7 @@ def send_openai_cached_request(
             provider_event_at_utc=provider_event_clock,
             source_generated_at_utc=src_clock,
             published_at_utc=pub_clock,
+            merge_existing=True,
         )
     return parsed
 
@@ -3391,6 +3433,7 @@ ALLOWED_GENAI_RECEIPT_STATUSES: frozenset[str] = frozenset(
         "digest_mismatch",
         "identity_mismatch",
         "unavailable",
+        "corrupt",
         "legacy",
         "invalid_observation",
     }
@@ -3412,6 +3455,7 @@ ALLOWED_GENAI_ABSENT_REASONS: frozenset[str] = frozenset(
         "digest_mismatch",
         "identity_mismatch",
         "unavailable",
+        "corrupt",
         "legacy",
         "invalid_observation",
     }
@@ -3440,17 +3484,101 @@ CANONICAL_GENAI_MODELS_BY_PROVIDER: Mapping[str, frozenset[str]] = MappingProxyT
                 *DEFAULT_ANTHROPIC_PRICING_BY_MODEL.keys(),
                 *MIN_CACHEABLE_TOKENS_BY_MODEL.keys(),
                 "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-haiku-5-5",
+                "claude-fable-5-2",
             }
         ),
-        "openai": frozenset(DEFAULT_OPENAI_PRICING_BY_MODEL.keys()),
+        "openai": frozenset(
+            {
+                *DEFAULT_OPENAI_PRICING_BY_MODEL.keys(),
+                "gpt-5.6",
+            }
+        ),
     }
 )
 CANONICAL_GENAI_MODELS: frozenset[str] = frozenset().union(
     *CANONICAL_GENAI_MODELS_BY_PROVIDER.values()
 )
 
+CANONICAL_GENAI_MODEL_FAMILY_PATTERNS_BY_PROVIDER: Mapping[str, tuple[re.Pattern[str], ...]] = (
+    MappingProxyType(
+        {
+            "anthropic": (
+                re.compile(
+                    r"^claude-(?:opus|sonnet|haiku|fable)-[45](?:-[0-9]{1,2})?"
+                    r"(?:-20[2-9][0-9](?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])|-latest)?$"
+                ),
+                re.compile(
+                    r"^claude-3(?:-[57])?-(?:opus|sonnet|haiku)"
+                    r"(?:-202[4-9](?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])|-latest)?$"
+                ),
+            ),
+            "openai": (
+                re.compile(
+                    r"^gpt-5(?:\.[1-9])?(?:-(?:mini|nano|pro|codex))?"
+                    r"(?:-20[2-9][0-9]-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01]))?$"
+                ),
+                re.compile(
+                    r"^gpt-(?:4\.1|4o)(?:-(?:mini|nano))?"
+                    r"(?:-202[4-9]-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01]))?$"
+                ),
+                re.compile(
+                    r"^o[134](?:-(?:mini|pro))?"
+                    r"(?:-202[4-9]-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01]))?$"
+                ),
+            ),
+        }
+    )
+)
+
 _LOW_CARDINALITY_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
 _FORBIDDEN_MODEL_SECRET_PREFIXES: tuple[str, ...] = ("sk-", "pk-", "ak-", "bearer", "ghp_", "gho_")
+MAX_GENAI_RECEIPT_OBSERVATIONS: int = 512
+MAX_GENAI_RECEIPT_BATCH_LIFECYCLES: int = 128
+
+
+def _is_canonical_genai_model_for_provider(norm_model: str, provider: str) -> bool:
+    if norm_model in CANONICAL_GENAI_MODELS_BY_PROVIDER.get(provider, frozenset()):
+        return True
+    patterns = CANONICAL_GENAI_MODEL_FAMILY_PATTERNS_BY_PROVIDER.get(provider, ())
+    return any(pat.fullmatch(norm_model) is not None for pat in patterns)
+
+
+def canonicalize_genai_model_label(
+    raw_model: Any,
+    *,
+    provider: Literal["anthropic", "openai"] | None = None,
+    allow_other_fallback: bool = True,
+) -> tuple[str, str]:
+    """Shared producer+consumer rule: validate model and return (normalized, canonical|'other')."""
+    if not isinstance(raw_model, str):
+        raise ValueError(f"model must be a non-empty string, got {type(raw_model).__name__}")
+    norm = raw_model.strip().lower()
+    if not norm or not _LOW_CARDINALITY_MODEL_RE.match(norm):
+        raise ValueError(
+            f"model {raw_model!r} rejected by low-cardinality GenAI attribute policy "
+            "(expected ^[a-z0-9][a-z0-9._:-]{0,63}$)"
+        )
+    if norm.startswith(_FORBIDDEN_MODEL_SECRET_PREFIXES):
+        raise ValueError("model rejected: resembles secret/token material")
+    if provider is not None:
+        if provider not in ALLOWED_GENAI_PROVIDERS:
+            raise ValueError(f"Unsupported provider: {provider!r}")
+        for other_prov in ALLOWED_GENAI_PROVIDERS:
+            if other_prov != provider and _is_canonical_genai_model_for_provider(norm, other_prov):
+                raise ValueError(
+                    f"model {norm!r} belongs to provider {other_prov!r}, not {provider!r}"
+                )
+        if _is_canonical_genai_model_for_provider(norm, provider):
+            return norm, norm
+    elif any(
+        _is_canonical_genai_model_for_provider(norm, prov) for prov in ALLOWED_GENAI_PROVIDERS
+    ):
+        return norm, norm
+    if allow_other_fallback:
+        return norm, GENAI_OTHER_MODEL_BUCKET
+    raise ValueError(f"model {norm!r} is not in CANONICAL_GENAI_MODELS allowlist")
 
 
 def validate_genai_low_cardinality_model(
@@ -3459,32 +3587,13 @@ def validate_genai_low_cardinality_model(
     provider: Literal["anthropic", "openai"] | None = None,
     allow_other_fallback: bool = True,
 ) -> str:
-    """Normalize and map a GenAI model ID onto the bounded canonical allowlist or 'other'."""
-    if not isinstance(model, str):
-        raise ValueError(f"model must be a non-empty string, got {type(model).__name__}")
-    norm = model.strip().lower()
-    if not norm or not _LOW_CARDINALITY_MODEL_RE.match(norm):
-        raise ValueError(
-            f"model {model!r} rejected by low-cardinality GenAI attribute policy "
-            "(expected ^[a-z0-9][a-z0-9._:-]{0,63}$)"
-        )
-    if norm.startswith(_FORBIDDEN_MODEL_SECRET_PREFIXES):
-        raise ValueError("model rejected: resembles secret/token material")
-    if provider is not None:
-        if provider not in ALLOWED_GENAI_PROVIDERS:
-            raise ValueError(f"Unsupported provider: {provider!r}")
-        for other_prov, other_models in CANONICAL_GENAI_MODELS_BY_PROVIDER.items():
-            if other_prov != provider and norm in other_models:
-                raise ValueError(
-                    f"model {norm!r} belongs to provider {other_prov!r}, not {provider!r}"
-                )
-        if norm in CANONICAL_GENAI_MODELS_BY_PROVIDER[provider]:
-            return norm
-    elif norm in CANONICAL_GENAI_MODELS:
-        return norm
-    if allow_other_fallback:
-        return GENAI_OTHER_MODEL_BUCKET
-    raise ValueError(f"model {norm!r} is not in CANONICAL_GENAI_MODELS allowlist")
+    """Normalize and map a GenAI model ID onto the bounded canonical family rule or 'other'."""
+    _, canon = canonicalize_genai_model_label(
+        model,
+        provider=provider,
+        allow_other_fallback=allow_other_fallback,
+    )
+    return canon
 
 
 def _validate_finite_non_negative_float(value: Any, *, name: str) -> float:
@@ -4328,6 +4437,27 @@ def compare_batch_token_usage(
     )
 
 
+def _make_genai_observation_id(
+    provider: str,
+    *,
+    mode: str,
+    provider_response_id: Any = None,
+    extra_parts: Sequence[str] = (),
+) -> str:
+    """Derive a privacy-safe, opaque observation identity for receipt accumulation & OTel dedup."""
+    norm_id = (
+        provider_response_id.strip()
+        if isinstance(provider_response_id, str) and provider_response_id.strip()
+        else ""
+    )
+    cleaned_extra = [p.strip() for p in extra_parts if isinstance(p, str) and p.strip()]
+    if norm_id or cleaned_extra:
+        material = "|".join([provider, mode, norm_id, *cleaned_extra])
+    else:
+        material = f"{provider}|{mode}|anon|{uuid.uuid4().hex}"
+    return f"obs-{hashlib.sha256(material.encode('utf-8')).hexdigest()[:32]}"
+
+
 @dataclass(frozen=True, slots=True)
 class GenAiOtelMeterRecord:
     """Private, low-cardinality Item 500 OTel GenAI observation record for existing emitters."""
@@ -4342,9 +4472,10 @@ class GenAiOtelMeterRecord:
     token_telemetry: PromptCacheTelemetry
     batch_lifecycle: BatchLifecycleTelemetry | None = None
     streaming_rate: StreamingTokenRateTelemetry | None = None
+    observation_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "semconv_version": self.semconv_version,
             "provider": self.provider,
             "model": self.model,
@@ -4360,6 +4491,9 @@ class GenAiOtelMeterRecord:
                 self.streaming_rate.to_dict() if self.streaming_rate is not None else None
             ),
         }
+        if self.observation_id is not None:
+            out["observation_id"] = self.observation_id
+        return out
 
 
 def build_genai_otel_meter_record(
@@ -4370,6 +4504,7 @@ def build_genai_otel_meter_record(
     workload: str = "unspecified",
     batch_lifecycle: BatchLifecycleTelemetry | None = None,
     streaming_rate: StreamingTokenRateTelemetry | None = None,
+    observation_id: str | None = None,
 ) -> GenAiOtelMeterRecord:
     """Assemble a validated, private, low-cardinality Item 500 GenAI OTel meter record."""
     if not isinstance(token_telemetry, PromptCacheTelemetry):
@@ -4425,6 +4560,16 @@ def build_genai_otel_meter_record(
         if streaming_rate.model != norm_model:
             raise ValueError("streaming_rate.model must match normalized token_telemetry.model")
 
+    norm_obs_id: str | None = None
+    if observation_id is not None:
+        if not isinstance(observation_id, str) or not observation_id.strip():
+            raise ValueError("observation_id must be a non-empty string when provided")
+        norm_obs_id = observation_id.strip()
+        if len(norm_obs_id) > 128 or norm_obs_id.lower().startswith(
+            _FORBIDDEN_MODEL_SECRET_PREFIXES
+        ):
+            raise ValueError("observation_id rejected: exceeds length or resembles secret material")
+
     attrs = MappingProxyType(
         {
             OTEL_ATTR_GEN_AI_PROVIDER_NAME: token_telemetry.provider,
@@ -4446,6 +4591,7 @@ def build_genai_otel_meter_record(
         token_telemetry=token_telemetry,
         batch_lifecycle=batch_lifecycle,
         streaming_rate=streaming_rate,
+        observation_id=norm_obs_id,
     )
 
 
@@ -4549,13 +4695,24 @@ def build_genai_meter_receipt(
         raise ValueError("published_at_utc cannot precede source_generated_at_utc")
 
     serialized_obs: list[dict[str, Any]] = []
+    obs_index_by_id: dict[str, int] = {}
     for idx, item in enumerate(observations):
         if isinstance(item, GenAiOtelMeterRecord):
-            serialized_obs.append(item.to_dict())
+            obs_dict = item.to_dict()
         elif isinstance(item, Mapping):
-            serialized_obs.append(dict(item))
+            obs_dict = dict(item)
         else:
             raise ValueError(f"observations[{idx}] must be GenAiOtelMeterRecord or Mapping")
+        raw_obs_id = obs_dict.get("observation_id")
+        if isinstance(raw_obs_id, str) and raw_obs_id.strip():
+            obs_key = raw_obs_id.strip()
+            if obs_key in obs_index_by_id:
+                serialized_obs[obs_index_by_id[obs_key]] = obs_dict
+            else:
+                obs_index_by_id[obs_key] = len(serialized_obs)
+                serialized_obs.append(obs_dict)
+        else:
+            serialized_obs.append(obs_dict)
 
     serialized_batches: list[dict[str, Any]] = []
     seen_batch_keys: set[str] = set()
@@ -4608,6 +4765,81 @@ def build_genai_meter_receipt(
     }
 
 
+def _load_valid_existing_genai_receipt(
+    target_path: Path,
+    *,
+    expected_source_id: str,
+) -> dict[str, Any] | None:
+    """Return an intact, verified existing v1 receipt for merging, or None if absent/invalid."""
+    if not target_path.is_file():
+        return None
+    try:
+        raw = json.loads(target_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    if raw.get("schema_version") != GENAI_METER_RECEIPT_SCHEMA:
+        return None
+    source_id = raw.get("source_id")
+    source_kind = raw.get("source_kind")
+    if (
+        source_id != expected_source_id
+        or not isinstance(source_kind, str)
+        or source_kind not in ALLOWED_GENAI_RECEIPT_SOURCE_KINDS
+    ):
+        return None
+    obs = raw.get("observations")
+    batches = raw.get("batch_lifecycles")
+    src_iso = raw.get("source_generated_at_utc")
+    pub_iso = raw.get("published_at_utc")
+    prov_iso = raw.get("provider_event_at_utc")
+    claimed_sha = raw.get("content_sha256")
+    raw_max_age = raw.get("max_age_seconds")
+    if (
+        not isinstance(obs, list)
+        or not isinstance(batches, list)
+        or not isinstance(src_iso, str)
+        or not isinstance(pub_iso, str)
+        or (prov_iso is not None and not isinstance(prov_iso, str))
+        or not isinstance(claimed_sha, str)
+        or isinstance(raw_max_age, bool)
+        or not isinstance(raw_max_age, int)
+        or raw_max_age <= 0
+    ):
+        return None
+    try:
+        actual_sha = compute_genai_receipt_content_sha256(
+            obs,
+            batches,
+            schema_version=GENAI_METER_RECEIPT_SCHEMA,
+            source_id=source_id,
+            source_kind=source_kind,
+            provider_event_at_utc=prov_iso,
+            source_generated_at_utc=src_iso,
+            published_at_utc=pub_iso,
+        )
+    except (TypeError, ValueError):
+        return None
+    if actual_sha != claimed_sha:
+        return None
+    return dict(raw)
+
+
+@contextlib.contextmanager
+def _genai_receipt_file_lock(lock_path: Path) -> Any:
+    if _fcntl is None:
+        yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_handle:
+        _fcntl.flock(lock_handle.fileno(), _fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            _fcntl.flock(lock_handle.fileno(), _fcntl.LOCK_UN)
+
+
 def write_genai_meter_receipt(
     manifest_dir: Path | str,
     observations: Sequence[GenAiOtelMeterRecord | Mapping[str, Any]],
@@ -4620,9 +4852,15 @@ def write_genai_meter_receipt(
     published_at_utc: datetime | str | None = None,
     max_age_seconds: int = 3600,
     filename: str = GENAI_METER_RECEIPT_FILENAME,
+    merge_existing: bool = True,
+    max_observations: int = MAX_GENAI_RECEIPT_OBSERVATIONS,
+    max_batch_lifecycles: int = MAX_GENAI_RECEIPT_BATCH_LIFECYCLES,
 ) -> tuple[Path, dict[str, Any]]:
-    """Atomically write the versioned Item 500 GenAI meter receipt into manifest_dir."""
-    receipt = build_genai_meter_receipt(
+    """Atomically write (and optionally accumulate) the versioned Item 500 GenAI meter receipt."""
+    max_obs_cap = _validate_positive_int(max_observations, name="max_observations")
+    max_batch_cap = _validate_positive_int(max_batch_lifecycles, name="max_batch_lifecycles")
+    # Validate inputs and clocks eagerly before touching disk.
+    new_receipt = build_genai_meter_receipt(
         observations,
         batch_lifecycles=batch_lifecycles,
         source_id=source_id,
@@ -4635,18 +4873,156 @@ def write_genai_meter_receipt(
     target_dir = Path(manifest_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     target_path = target_dir / filename
-    payload = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=".genai-receipt-", suffix=".tmp", dir=str(target_dir))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, target_path)
-    except Exception:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_name)
-        raise
+    lock_path = target_dir / f".{filename}.lock"
+
+    with _genai_receipt_file_lock(lock_path):
+        receipt = new_receipt
+        if merge_existing and (new_receipt["observations"] or new_receipt["batch_lifecycles"]):
+            existing = _load_valid_existing_genai_receipt(
+                target_path,
+                expected_source_id=source_id,
+            )
+            if existing is not None:
+                new_src_epoch = _parse_utc_epoch_seconds(
+                    new_receipt["source_generated_at_utc"], name="source_generated_at_utc"
+                )
+                ex_src_epoch = _parse_utc_epoch_seconds(
+                    existing["source_generated_at_utc"], name="existing.source_generated_at_utc"
+                )
+                new_pub_epoch = _parse_utc_epoch_seconds(
+                    new_receipt["published_at_utc"], name="published_at_utc"
+                )
+                ex_pub_epoch = _parse_utc_epoch_seconds(
+                    existing["published_at_utc"], name="existing.published_at_utc"
+                )
+                eff_max_age = min(
+                    int(existing["max_age_seconds"]), int(new_receipt["max_age_seconds"])
+                )
+                if (
+                    new_src_epoch is not None
+                    and ex_src_epoch is not None
+                    and new_pub_epoch is not None
+                    and ex_pub_epoch is not None
+                    and (new_src_epoch - ex_src_epoch) <= float(eff_max_age)
+                ):
+                    merged_src_iso = (
+                        existing["source_generated_at_utc"]
+                        if ex_src_epoch > new_src_epoch
+                        else new_receipt["source_generated_at_utc"]
+                    )
+                    merged_src_epoch = max(ex_src_epoch, new_src_epoch)
+                    merged_pub_iso = (
+                        existing["published_at_utc"]
+                        if ex_pub_epoch > new_pub_epoch
+                        else new_receipt["published_at_utc"]
+                    )
+                    if max(ex_pub_epoch, new_pub_epoch) < merged_src_epoch:
+                        merged_pub_iso = merged_src_iso
+
+                    prov_candidates: list[tuple[float, str]] = []
+                    for cand_iso in (
+                        existing.get("provider_event_at_utc"),
+                        new_receipt.get("provider_event_at_utc"),
+                    ):
+                        if isinstance(cand_iso, str):
+                            cand_ep = _parse_utc_epoch_seconds(
+                                cand_iso, name="provider_event_at_utc"
+                            )
+                            if cand_ep is not None and cand_ep <= merged_src_epoch:
+                                prov_candidates.append((cand_ep, cand_iso))
+                    merged_prov_iso = (
+                        max(prov_candidates, key=lambda pair: pair[0])[1]
+                        if prov_candidates
+                        else None
+                    )
+
+                    cutoff_epoch = merged_src_epoch - float(eff_max_age)
+                    retained_existing_obs: list[dict[str, Any]] = []
+                    for ex_obs in existing["observations"]:
+                        if not isinstance(ex_obs, Mapping):
+                            continue
+                        ex_obs_ts = _parse_utc_epoch_seconds(
+                            ex_obs.get("observed_at_utc") or existing["source_generated_at_utc"],
+                            name="observed_at_utc",
+                        )
+                        if ex_obs_ts is None or ex_obs_ts < cutoff_epoch:
+                            continue
+                        ex_obs_copy = dict(ex_obs)
+                        ex_obs_copy.setdefault(
+                            "observed_at_utc", existing["source_generated_at_utc"]
+                        )
+                        retained_existing_obs.append(ex_obs_copy)
+
+                    stamped_new_obs: list[dict[str, Any]] = []
+                    for n_obs in new_receipt["observations"]:
+                        obs_copy = dict(n_obs)
+                        obs_copy.setdefault(
+                            "observed_at_utc", new_receipt["source_generated_at_utc"]
+                        )
+                        stamped_new_obs.append(obs_copy)
+
+                    combined_obs = [*retained_existing_obs, *stamped_new_obs]
+                    combined_batches = [
+                        *existing["batch_lifecycles"],
+                        *new_receipt["batch_lifecycles"],
+                    ]
+                    merged_source_kind = (
+                        source_kind
+                        if existing["source_kind"] == source_kind
+                        else "provider_batch_and_stream_meter"
+                    )
+                    receipt = build_genai_meter_receipt(
+                        combined_obs,
+                        batch_lifecycles=combined_batches,
+                        source_id=source_id,
+                        source_kind=merged_source_kind,
+                        provider_event_at_utc=merged_prov_iso,
+                        source_generated_at_utc=merged_src_iso,
+                        published_at_utc=merged_pub_iso,
+                        max_age_seconds=eff_max_age,
+                    )
+                    if (
+                        len(receipt["observations"]) > max_obs_cap
+                        or len(receipt["batch_lifecycles"]) > max_batch_cap
+                    ):
+                        receipt = build_genai_meter_receipt(
+                            receipt["observations"][-max_obs_cap:],
+                            batch_lifecycles=receipt["batch_lifecycles"][-max_batch_cap:],
+                            source_id=source_id,
+                            source_kind=merged_source_kind,
+                            provider_event_at_utc=merged_prov_iso,
+                            source_generated_at_utc=merged_src_iso,
+                            published_at_utc=merged_pub_iso,
+                            max_age_seconds=eff_max_age,
+                        )
+        if (
+            len(receipt["observations"]) > max_obs_cap
+            or len(receipt["batch_lifecycles"]) > max_batch_cap
+        ):
+            receipt = build_genai_meter_receipt(
+                receipt["observations"][-max_obs_cap:],
+                batch_lifecycles=receipt["batch_lifecycles"][-max_batch_cap:],
+                source_id=receipt["source_id"],
+                source_kind=receipt["source_kind"],
+                provider_event_at_utc=receipt["provider_event_at_utc"],
+                source_generated_at_utc=receipt["source_generated_at_utc"],
+                published_at_utc=receipt["published_at_utc"],
+                max_age_seconds=receipt["max_age_seconds"],
+            )
+        payload = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".genai-receipt-", suffix=".tmp", dir=str(target_dir)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, target_path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
     return target_path, receipt
 
 
@@ -4770,11 +5146,35 @@ def ingest_completed_provider_batch_results(
                 is_warmup=True,
                 allow_unpriced=True,
             )
+            rec_msg_id: str | None = None
+            if provider == "anthropic":
+                res_obj = rec_obj.get("result")
+                if isinstance(res_obj, Mapping):
+                    msg_obj = res_obj.get("message")
+                    if isinstance(msg_obj, Mapping) and isinstance(msg_obj.get("id"), str):
+                        rec_msg_id = msg_obj["id"].strip()
+            else:
+                resp_inner = rec_obj.get("response")
+                if isinstance(resp_inner, Mapping):
+                    body_inner = resp_inner.get("body")
+                    if isinstance(body_inner, Mapping) and isinstance(body_inner.get("id"), str):
+                        rec_msg_id = body_inner["id"].strip()
+            obs_id = _make_genai_observation_id(
+                provider,
+                mode="batch",
+                provider_response_id=rec_msg_id,
+                extra_parts=(
+                    str(batch_status.get("id") or ""),
+                    str(rec_obj.get("custom_id") or ""),
+                    str(line_no),
+                ),
+            )
             observations.append(
                 build_genai_otel_meter_record(
                     tok_tel,
                     execution_mode="batch",
                     workload=workload,
+                    observation_id=obs_id,
                 )
             )
 
@@ -7044,6 +7444,7 @@ __all__ = [
     "BatchTokenComparison",
     "CANONICAL_GENAI_MODELS",
     "CANONICAL_GENAI_MODELS_BY_PROVIDER",
+    "CANONICAL_GENAI_MODEL_FAMILY_PATTERNS_BY_PROVIDER",
     "CachedPrefixBundle",
     "CrossFamilyEvalItem",
     "CrossFamilyEvalWorkloadBundle",
@@ -7072,6 +7473,8 @@ __all__ = [
     "HttpResponse",
     "HttpTransport",
     "MAX_ANTHROPIC_CACHE_BREAKPOINTS",
+    "MAX_GENAI_RECEIPT_BATCH_LIFECYCLES",
+    "MAX_GENAI_RECEIPT_OBSERVATIONS",
     "MIN_CACHEABLE_TOKENS_BY_MODEL",
     "MIN_CACHEABLE_TOKENS_HAIKU",
     "MIN_CACHEABLE_TOKENS_OPUS_HAIKU_45",
@@ -7140,6 +7543,7 @@ __all__ = [
     "build_sec_dilution_catalyst_workload",
     "canonical_json_dumps",
     "canonical_json_sha256",
+    "canonicalize_genai_model_label",
     "compare_batch_token_usage",
     "compute_batch_lifecycle_telemetry",
     "compute_genai_receipt_content_sha256",
