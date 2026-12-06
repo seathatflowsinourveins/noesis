@@ -12907,6 +12907,10 @@ def test_supervisor_r22_p1_2_a_pre_timer_fill_notice_respects_split_full_cover(
         assert all(r["stops"] == expected and r["accepted"] == [] for r in rows[1:])
         assert all(rows[-1]["owner"][n] == "new" for n in names)
         assert rows[-1]["triggered"] is False and got["exit_filled"] == []
+        # Never latched against full cover: the cover check counts the 50 shares A's own fill
+        # left (the broker's position on its notice), not the guard's older record of 100.
+        assert all(r["fault"] != "DEFERRED_STOP_FILLED_UNCOVERED" for r in rows)
+        assert rows[-1]["pending"] is (timing == "before_timer")
         return
     assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("50")]
     assert sorted(got["cancelled"]) == sorted(names)

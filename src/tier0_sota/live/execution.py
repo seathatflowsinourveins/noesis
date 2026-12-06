@@ -1491,6 +1491,9 @@ class Guard:
     # R20 P1-3: the event time of the stop's own fill notice, until the paced resolver has
     # placed it against the breach (``_resolve_pending_deferred_owner``).
     deferred_owner_notice_ts: datetime | None = None
+    # R22: the shares the stop's own fill event attests were held after it (the broker's
+    # position on that event); the cover check never counts more than these.
+    deferred_owner_held_hint: Decimal | None = None
     # R20 P1-2: the last FILL activity read for this breach by a scan the page bound stopped.
     # The next paced scan resumes after it (oldest first from the breach); a scan that reaches
     # the newest execution clears it, so the next starts again from the breach.
@@ -2674,6 +2677,7 @@ class Guard:
             self.deferred_breach_mono = None
             self.deferred_breach_broker_ts = None
             self.deferred_owner_notice_ts = None
+            self.deferred_owner_held_hint = None
             self.deferred_activity_cursor = ""
             self.child_fill_event_lineage_ids.clear()
 
@@ -2713,6 +2717,7 @@ class Guard:
         self.deferred_breach_owner_pending = False
         self.deferred_owner_fill_confirmed = False
         self.deferred_owner_notice_ts = None
+        self.deferred_owner_held_hint = None
 
     def _drop_deferred_breach(self) -> None:
         """Forget a retained breach whose stop ended without filling (R17)."""
@@ -2727,6 +2732,7 @@ class Guard:
         self.deferred_breach_mono = None
         self.deferred_breach_broker_ts = None
         self.deferred_owner_notice_ts = None
+        self.deferred_owner_held_hint = None
         self.deferred_activity_cursor = ""
 
     def _read_broker_clock(self) -> datetime | None:
@@ -3062,6 +3068,10 @@ class Guard:
         if held is None:
             return
         whole = held.to_integral_value(rounding=ROUND_FLOOR)
+        if self.deferred_owner_held_hint is not None:
+            # R22: the guard's record may predate the stop's own fill; the fill event's own
+            # position (the broker's, after it) bounds the shares left to cover.
+            whole = min(whole, self.deferred_owner_held_hint)
         if whole < 1:
             return
         now_s = time.time()
@@ -3791,9 +3801,18 @@ class Guard:
             return True  # another order's shares: only the whole working-stop book can say
         return self._after_deferred_breach(self.child_fill_event_ts) is False
 
+    def _note_deferred_held_hint(self, post_qty: Decimal | None) -> None:
+        """Keep the fewest shares an own fill event attests were held after it (R22)."""
+        if post_qty is None:
+            return
+        whole = abs(post_qty).to_integral_value(rounding=ROUND_FLOOR)
+        hint = self.deferred_owner_held_hint
+        self.deferred_owner_held_hint = whole if hint is None else min(hint, whole)
+
     def _hold_retained_fill_for_cover_check(self) -> None:
         """Hand a fill event against the retained breach to the paced resolver (R22)."""
         fill_ts = self.child_fill_event_ts
+        self._note_deferred_held_hint(self.child_fill_event_post_qty)
         self._clear_child_fill_event(keep_breach_check=True)
         self.deferred_breach_owner_pending = True
         self._confirm_deferred_own_fill(fill_ts)
@@ -4087,6 +4106,7 @@ class Guard:
                             # and no evidence of its own, keep it pending: not latched, and no
                             # owner order released, until the stop's own evidence settles it.
                             ended_fill_ts = self.child_fill_event_ts
+                            ended_post_qty = self.child_fill_event_post_qty
                             # R22: a breach already latched from the stop's own confirmed fill
                             # (the cover check found shares uncovered) stays latched; this read
                             # of the same ended stop never demotes it to pending.
@@ -4102,6 +4122,7 @@ class Guard:
                                 # print latches it only if working stops leave shares uncovered.
                                 # R22: its event time is kept, so the resolver can still place
                                 # it against the breach if the anchor was unreadable here.
+                                self._note_deferred_held_hint(ended_post_qty)
                                 self._confirm_deferred_own_fill(ended_fill_ts)
                             if ended_how == "pending" and self.deferred_breach_owner_pending:
                                 self._note_protection_fault(
@@ -10079,6 +10100,7 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard.deferred_breach_mono = prev.deferred_breach_mono
         guard.deferred_breach_broker_ts = prev.deferred_breach_broker_ts
         guard.deferred_owner_notice_ts = prev.deferred_owner_notice_ts
+        guard.deferred_owner_held_hint = prev.deferred_owner_held_hint
         guard.deferred_activity_cursor = prev.deferred_activity_cursor
     if (
         guard.child is not None
