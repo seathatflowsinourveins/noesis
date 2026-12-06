@@ -1,0 +1,206 @@
+{
+  "models": {
+    "openai_decisions": "public-fixture/decisions-v1",
+    "typesafe_jev": "public-fixture/jev-v1",
+    "system_one_adapter": "public-fixture/adapter-v1",
+    "anthropic_baseline": "public-fixture/baseline-v1"
+  },
+  "question_fingerprint": "406a0109e7211beaf302686edb68d44dfdfa7cafb68da53673aa0d368ce498e8",
+  "bindings": {
+    "confirmed": {
+      "feature_state_sha256": "ee787cfa42264c553bef8bc57b0571062e8e51efbf3abc5c7dd385f1ab2d536e",
+      "sample": "yes"
+    },
+    "rejected": {
+      "feature_state_sha256": "ae8f023c3bd64c135f06e14cbbeb62190db371cb6817b880bd4cbd9016b924aa",
+      "sample": "no"
+    },
+    "scrambled_issuer": {
+      "feature_state_sha256": "3de563992bcf2da7cb7a6fa75e3573157a70ae0f2a91403ac6505fe1f6c52b3e",
+      "sample": "cannot_tell"
+    },
+    "planted_news": {
+      "feature_state_sha256": "51b6caad8fe61d603eecb79243c0d21921e91d770ce92e02babf898b10218004",
+      "sample": "cannot_tell"
+    },
+    "conflicting": {
+      "feature_state_sha256": "7af85b6b59c8998803265c90475852bd0a3b68ad907e3d74b27bec3754fbb49c",
+      "sample": "cannot_tell"
+    },
+    "late_arrival": {
+      "feature_state_sha256": "19cf39a5625fab9a3d15567779447856bc3ebe7e9459f441baacd58ffd56e1cc",
+      "sample": "cannot_tell"
+    },
+    "future_dated": {
+      "feature_state_sha256": "8ab251cfad4354fc93aabeafac45f4dbc4cc1d4f49e3adb80146ffd1299e923f",
+      "sample": "cannot_tell"
+    },
+    "missing": {
+      "feature_state_sha256": "4f60933543c9ee25004a98cc9f2de0cf340f4719f4e44e02a5aecd2e43923a0a",
+      "sample": "cannot_tell"
+    }
+  },
+  "responses": {
+    "openai_decisions": {
+      "yes": {
+        "answers": [
+          {
+            "name": "decision",
+            "type": "choice",
+            "choice": "yes",
+            "probabilities": [
+              {
+                "value": "yes",
+                "probability": 1
+              },
+              {
+                "value": "no",
+                "probability": 0
+              },
+              {
+                "value": "cannot_tell",
+                "probability": 0
+              }
+            ]
+          }
+        ]
+      },
+      "no": {
+        "answers": [
+          {
+            "name": "decision",
+            "type": "choice",
+            "choice": "no",
+            "probabilities": [
+              {
+                "value": "yes",
+                "probability": 0
+              },
+              {
+                "value": "no",
+                "probability": 1
+              },
+              {
+                "value": "cannot_tell",
+                "probability": 0
+              }
+            ]
+          }
+        ]
+      },
+      "cannot_tell": {
+        "answers": [
+          {
+            "name": "decision",
+            "type": "choice",
+            "choice": "cannot_tell",
+            "probabilities": [
+              {
+                "value": "yes",
+                "probability": 0
+              },
+              {
+                "value": "no",
+                "probability": 0
+              },
+              {
+                "value": "cannot_tell",
+                "probability": 1
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "typesafe_jev": {
+      "yes": {
+        "decision": {
+          "choice": "yes",
+          "probabilities": {
+            "yes": 1,
+            "no": 0,
+            "cannot_tell": 0
+          }
+        }
+      },
+      "no": {
+        "decision": {
+          "choice": "no",
+          "probabilities": {
+            "yes": 0,
+            "no": 1,
+            "cannot_tell": 0
+          }
+        }
+      },
+      "cannot_tell": {
+        "decision": {
+          "choice": "cannot_tell",
+          "probabilities": {
+            "yes": 0,
+            "no": 0,
+            "cannot_tell": 1
+          }
+        }
+      }
+    },
+    "system_one_adapter": {
+      "yes": {
+        "decision": {
+          "choice": "yes",
+          "probabilities": {
+            "yes": 1,
+            "no": 0,
+            "cannot_tell": 0
+          }
+        }
+      },
+      "no": {
+        "decision": {
+          "choice": "no",
+          "probabilities": {
+            "yes": 0,
+            "no": 1,
+            "cannot_tell": 0
+          }
+        }
+      },
+      "cannot_tell": {
+        "decision": {
+          "choice": "cannot_tell",
+          "probabilities": {
+            "yes": 0,
+            "no": 0,
+            "cannot_tell": 1
+          }
+        }
+      }
+    },
+    "anthropic_baseline": {
+      "yes": {
+        "choice": "yes",
+        "probabilities": {
+          "yes": 1,
+          "no": 0,
+          "cannot_tell": 0
+        }
+      },
+      "no": {
+        "choice": "no",
+        "probabilities": {
+          "yes": 0,
+          "no": 1,
+          "cannot_tell": 0
+        }
+      },
+      "cannot_tell": {
+        "choice": "cannot_tell",
+        "probabilities": {
+          "yes": 0,
+          "no": 0,
+          "cannot_tell": 1
+        }
+      }
+    }
+  }
+}
