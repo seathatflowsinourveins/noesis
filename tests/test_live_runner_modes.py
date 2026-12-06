@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import wait as futures_wait
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -143,6 +143,17 @@ def _fuse_rows(lane: pf.AlpacaPaperLane) -> list[bool]:
         return [
             bool(row[0])
             for row in db.execute("SELECT tripped FROM paper_daily_fuse ORDER BY day").fetchall()
+        ]
+
+
+def _fuse_day_rows(lane: pf.AlpacaPaperLane) -> list[tuple[date, bool]]:
+    """``(day, tripped)`` of every persisted daily-fuse row of the lane's ledger."""
+    with duckdb.connect(str(lane.duckdb_path), read_only=True) as db:
+        return [
+            (row[0], bool(row[1]))
+            for row in db.execute(
+                "SELECT day, tripped FROM paper_daily_fuse ORDER BY day"
+            ).fetchall()
         ]
 
 
@@ -608,7 +619,7 @@ def test_refresh_accounts_gates_entries_only_and_lifts_by_itself(
         )
 
     # Healthy: every lane admits entries and carries the time its equity was read.
-    t0 = datetime.now(UTC)
+    t0 = datetime(2026, 12, 1, 10, tzinfo=runner.NY)
     inventory = runner.refresh_accounts(farm, t0, "RTH", publish=False)
     assert set(inventory) == set(lanes) and set(inventory["ALPACA_PA3"]) == {"NVDA"}
     assert runner.account_entry_gates(farm) == {}
@@ -640,6 +651,70 @@ def test_refresh_accounts_gates_entries_only_and_lifts_by_itself(
     assert all(lane.equity_verified_at == t2.timestamp() for lane in lanes.values())
     assert enter() is not None
     assert [call.outcome for call in sims["ALPACA_PA3"].calls("submit_order")] == ["ok"]
+
+
+@pytest.mark.parametrize(
+    ("fields", "gate"), [case[1:] for case in _GATED_ACCOUNTS], ids=[c[0] for c in _GATED_ACCOUNTS]
+)
+def test_refresh_accounts_gates_entries_across_et_midnight_keeps_per_day_fuse_rows(
+    tmp_path: Path, fields: dict[str, Any], gate: str
+) -> None:
+    farm, sims = _paper_farm(tmp_path)
+    sims["ALPACA_PA3"].open_position("NVDA", 10, "100.00")
+    sims["ALPACA_PA3"].set_price("AMD", "100.00")
+    lanes = farm.lanes
+    day0 = date(2026, 12, 5)
+    day1 = date(2026, 12, 6)
+
+    def enter() -> dict[str, Any] | None:
+        return lanes["ALPACA_PA3"].submit_guarded_entry(
+            symbol="AMD", side="LONG", ref_price=Decimal("100.00")
+        )
+
+    # Healthy 2 seconds before ET midnight: 1 untripped daily-fuse row for 2026-12-05 per lane.
+    t0 = datetime(2026, 12, 5, 23, 59, 58, tzinfo=runner.NY)
+    inventory = runner.refresh_accounts(farm, t0, "RTH", publish=False)
+    assert set(inventory) == set(lanes) and set(inventory["ALPACA_PA3"]) == {"NVDA"}
+    assert runner.account_entry_gates(farm) == {}
+    assert all(lane.breaker.allow_entry() for lane in lanes.values())
+    assert all(lane.equity_verified_at == t0.timestamp() for lane in lanes.values())
+    assert all(_fuse_day_rows(lane) == [(day0, False)] for lane in lanes.values())
+    assert all(_fuse_rows(lane) == [False] for lane in lanes.values())
+
+    # 5 seconds later (2026-12-06 00:00:03 ET): gated across ET midnight; protective inventory
+    # remains available, entries are blocked, and per-day fuse rows stay untripped (never latched).
+    sims["ALPACA_PA2"].set_account(**fields)
+    t1 = t0 + timedelta(seconds=5)
+    inventory = runner.refresh_accounts(farm, t1, "RTH", publish=False)
+    assert set(inventory) == set(lanes) and set(inventory["ALPACA_PA3"]) == {"NVDA"}
+    assert farm.symbol_lock.snapshot() == {"NVDA": "ALPACA_PA3"}
+    assert runner.account_entry_gates(farm) == {"ALPACA_PA2": (gate,)}
+    assert not any(lane.breaker.allow_entry() for lane in lanes.values())
+    assert all(lane.equity_verified_at is None for lane in lanes.values())
+    assert pf.select_situation_lane(lanes, natr_pct=Decimal("0.012")) is None
+    assert enter() is None
+    assert all(sim.mutating_call_count == 0 for sim in sims.values())
+    for name, lane in lanes.items():
+        if name == "ALPACA_PA2" and gate == _EQUITY:
+            # Unverified equity writes no fuse row for the new ET day while keeping day0 untripped.
+            assert _fuse_day_rows(lane) == [(day0, False)]
+            assert _fuse_rows(lane) == [False]
+        else:
+            assert _fuse_day_rows(lane) == [(day0, False), (day1, False)]
+            assert _fuse_rows(lane) == [False, False]
+
+    # 5 seconds later (2026-12-06 00:00:08 ET): healthy again on the new ET day; the gate lifts
+    # by itself and every lane retains exact 2 untripped per-day rows for day0 and day1.
+    sims["ALPACA_PA2"].set_account(**_HEALTHY_ACCOUNT)
+    t2 = t1 + timedelta(seconds=5)
+    runner.refresh_accounts(farm, t2, "RTH", publish=False)
+    assert runner.account_entry_gates(farm) == {}
+    assert all(lane.breaker.allow_entry() for lane in lanes.values())
+    assert all(lane.equity_verified_at == t2.timestamp() for lane in lanes.values())
+    assert enter() is not None
+    assert [call.outcome for call in sims["ALPACA_PA3"].calls("submit_order")] == ["ok"]
+    assert all(_fuse_day_rows(lane) == [(day0, False), (day1, False)] for lane in lanes.values())
+    assert all(_fuse_rows(lane) == [False, False] for lane in lanes.values())
 
 
 def test_refresh_accounts_full_order_book_gates_entries_only(tmp_path: Path) -> None:
