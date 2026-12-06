@@ -1,0 +1,13 @@
+# The original synthetic audit store of the acceptance pair. Every value is made up. Build it in the test's temporary folder with the bridge module's own DDL constants; never copy it from a real store.
+# "(null)" is SQL NULL. Columns of tv_staged_presets not listed here hold any made-up value of their type; the planted ones are listed under the rows.
+# alert_id	symbol	qty	semi_auto_confirmed	source	status	staged_at_utc	contract.input_form	contract.contract_schema_version	contract.updated_at_utc
+00000000000000a1	FQZA	1	false	tv_bridge	ACTIVE_STAGED	2026-12-01T15:00:10.250000+00:00	tv_alert_v1	tier0.staged-preset-contract.v1	2026-12-01T15:00:10.300000+00:00
+00000000000000a2	FQZB	1	false	mcp_minimal	ACTIVE_STAGED	2026-12-01T15:00:40+00:00	minimal	tier0.staged-preset-contract.v1	2026-12-01T15:00:40.100000+00:00
+00000000000000a3	FQZC	1	false	tv_bridge_prune	EXPIRED_SESSION	2026-12-01T10:01:00-05:00	minimal	tier0.staged-preset-contract.v1	2026-12-01T15:01:30.412000+00:00
+00000000000000a4	FQZD	1	false	free text from a caller	SOMETHING_ELSE	2026-12-01T15:01:30+00:00	(no contract row)	(no contract row)	(no contract row)
+00000000000000a5	FQZE	1	(null)	scanner_tickets	(null)	2026-12-01	another form	some.other.version	not a time
+00000000000000a6	FQZF	2	false	(null)	LEGACY_PRUNED	2099-01-01T00:00:00+00:00	(no contract row)	(no contract row)	(no contract row)
+# Planted in the other columns of every row: trigger_price 12.34, stop_price 12.10, venue SYNTHVENUE, session RTH, order_type LIMIT, side BUY.
+# Strings that must appear nowhere in any result built from this store: FQZA FQZB FQZC FQZD FQZE FQZF, the six alert ids, "free text from a caller", "SOMETHING_ELSE", "another form", "some.other.version", "not a time", 12.34, 12.10, SYNTHVENUE.
+# Row a3 carries its instant with a -05:00 offset: it is 15:01:00 UTC and is usable. Row a5 has a date without a time: unusable. Row a6 is later than any real observation: unusable.
+# No Parquet snapshot beside the store. The store is in the pack folder; no second store exists. The expected result is expected/accept-01-synthetic-store.json.

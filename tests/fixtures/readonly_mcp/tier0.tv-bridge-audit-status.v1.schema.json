@@ -1,0 +1,663 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tier0:tv-bridge-audit-status:v1",
+  "title": "Content-free status of the TV bridge's audit store",
+  "description": "Specification by NOESIS-TV-META for MASTER's item 505. Counts under fixed labels, aggregate instants, fixed enumerations and one code digest. No symbol, alert id, price, payload, path or free text. A stored label outside the fixed keys is counted under 'other' and never echoed.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "ok",
+    "read_only",
+    "broker_calls",
+    "paper_only",
+    "live_execution_enabled",
+    "observed_at_utc",
+    "source_class",
+    "unavailable_reason",
+    "store_present",
+    "store_location",
+    "second_store_present",
+    "parquet_snapshot_present",
+    "tables_present",
+    "column_count",
+    "rows_total",
+    "rows_by_status",
+    "rows_by_source",
+    "rows_by_input_form",
+    "rows_without_contract",
+    "contract_schema_versions",
+    "staged_at_utc_min",
+    "staged_at_utc_max",
+    "staged_at_utc_unusable",
+    "contracts_updated_at_utc_max",
+    "invariant_violations",
+    "release_identity",
+    "release_identity_reason",
+    "receipt_status",
+    "receipt_status_reason"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "tier0.tv-bridge-audit-status.v1"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "read_only": {
+      "const": true
+    },
+    "broker_calls": {
+      "const": 0
+    },
+    "paper_only": {
+      "const": true
+    },
+    "live_execution_enabled": {
+      "const": false
+    },
+    "observed_at_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}\\+00:00$"
+    },
+    "source_class": {
+      "enum": [
+        "ORIGINAL_SYNTHETIC",
+        "LOCAL_BRIDGE_AUDIT"
+      ]
+    },
+    "unavailable_reason": {
+      "enum": [
+        null,
+        "UNAVAILABLE_UNAUTHORIZED",
+        "UNAVAILABLE_MISSING",
+        "UNAVAILABLE_PATH_REFUSED",
+        "UNAVAILABLE_INVALID",
+        "UNAVAILABLE_UNREADABLE"
+      ]
+    },
+    "store_present": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "store_location": {
+      "enum": [
+        null,
+        "PACK_DIR",
+        "MANIFEST_DIR"
+      ]
+    },
+    "second_store_present": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "parquet_snapshot_present": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "tables_present": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "tv_staged_presets",
+        "tv_staged_preset_contracts"
+      ],
+      "properties": {
+        "tv_staged_presets": {
+          "type": "boolean"
+        },
+        "tv_staged_preset_contracts": {
+          "type": "boolean"
+        }
+      }
+    },
+    "column_count": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "rows_total": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "rows_by_status": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "ACTIVE_STAGED",
+        "EXECUTED_ARCHIVED",
+        "LEGACY_PRUNED",
+        "EXPIRED_SESSION",
+        "unset",
+        "other"
+      ],
+      "properties": {
+        "ACTIVE_STAGED": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "EXECUTED_ARCHIVED": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "LEGACY_PRUNED": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "EXPIRED_SESSION": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "other": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "rows_by_source": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "tv_bridge",
+        "tv_bridge_prune",
+        "mcp_minimal",
+        "scanner_tickets",
+        "scanner_early_ignition",
+        "unset",
+        "other"
+      ],
+      "properties": {
+        "tv_bridge": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tv_bridge_prune": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mcp_minimal": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scanner_tickets": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scanner_early_ignition": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "other": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "rows_by_input_form": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "tv_alert_v1",
+        "minimal",
+        "unset",
+        "other"
+      ],
+      "properties": {
+        "tv_alert_v1": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "minimal": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "other": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "rows_without_contract": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "contract_schema_versions": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "tier0.staged-preset-contract.v1",
+        "unset",
+        "other"
+      ],
+      "properties": {
+        "tier0.staged-preset-contract.v1": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "other": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "staged_at_utc_min": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}\\+00:00$"
+    },
+    "staged_at_utc_max": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}\\+00:00$"
+    },
+    "staged_at_utc_unusable": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "contracts_updated_at_utc_max": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}\\+00:00$"
+    },
+    "invariant_violations": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "semi_auto_confirmed_not_false",
+        "qty_not_one"
+      ],
+      "properties": {
+        "semi_auto_confirmed_not_false": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "qty_not_one": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "release_identity": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "release_identity_reason": {
+      "enum": [
+        null,
+        "RELEASE_DIGEST_UNAVAILABLE"
+      ]
+    },
+    "receipt_status": {
+      "const": "UNAVAILABLE"
+    },
+    "receipt_status_reason": {
+      "const": "NO_RECEIPT_SOURCE"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      },
+      "then": {
+        "properties": {
+          "unavailable_reason": {
+            "const": null
+          },
+          "store_present": {
+            "const": true
+          },
+          "store_location": {
+            "type": "string"
+          },
+          "second_store_present": {
+            "type": "boolean"
+          },
+          "parquet_snapshot_present": {
+            "type": "boolean"
+          },
+          "tables_present": {
+            "type": "object",
+            "properties": {
+              "tv_staged_presets": {
+                "const": true
+              }
+            }
+          },
+          "column_count": {
+            "type": "integer"
+          },
+          "rows_total": {
+            "type": "integer"
+          },
+          "rows_without_contract": {
+            "type": "integer"
+          },
+          "staged_at_utc_unusable": {
+            "type": "integer"
+          },
+          "rows_by_status": {
+            "type": "object"
+          },
+          "rows_by_source": {
+            "type": "object"
+          },
+          "rows_by_input_form": {
+            "type": "object"
+          },
+          "contract_schema_versions": {
+            "type": "object"
+          },
+          "invariant_violations": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": false
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      },
+      "then": {
+        "properties": {
+          "unavailable_reason": {
+            "type": "string"
+          },
+          "rows_total": {
+            "type": "null"
+          },
+          "rows_by_status": {
+            "type": "null"
+          },
+          "rows_by_source": {
+            "type": "null"
+          },
+          "rows_by_input_form": {
+            "type": "null"
+          },
+          "rows_without_contract": {
+            "type": "null"
+          },
+          "contract_schema_versions": {
+            "type": "null"
+          },
+          "staged_at_utc_min": {
+            "type": "null"
+          },
+          "staged_at_utc_max": {
+            "type": "null"
+          },
+          "staged_at_utc_unusable": {
+            "type": "null"
+          },
+          "contracts_updated_at_utc_max": {
+            "type": "null"
+          },
+          "invariant_violations": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "unavailable_reason": {
+            "enum": [
+              "UNAVAILABLE_UNAUTHORIZED",
+              "UNAVAILABLE_PATH_REFUSED"
+            ]
+          }
+        },
+        "required": [
+          "unavailable_reason"
+        ]
+      },
+      "then": {
+        "properties": {
+          "ok": {
+            "const": false
+          },
+          "store_present": {
+            "type": "null"
+          },
+          "store_location": {
+            "type": "null"
+          },
+          "second_store_present": {
+            "type": "null"
+          },
+          "parquet_snapshot_present": {
+            "type": "null"
+          },
+          "tables_present": {
+            "type": "null"
+          },
+          "column_count": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "unavailable_reason": {
+            "const": "UNAVAILABLE_MISSING"
+          }
+        },
+        "required": [
+          "unavailable_reason"
+        ]
+      },
+      "then": {
+        "properties": {
+          "ok": {
+            "const": false
+          },
+          "store_present": {
+            "const": false
+          },
+          "store_location": {
+            "const": null
+          },
+          "second_store_present": {
+            "type": "boolean"
+          },
+          "parquet_snapshot_present": {
+            "type": "boolean"
+          },
+          "tables_present": {
+            "type": "null"
+          },
+          "column_count": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "unavailable_reason": {
+            "const": "UNAVAILABLE_UNREADABLE"
+          }
+        },
+        "required": [
+          "unavailable_reason"
+        ]
+      },
+      "then": {
+        "properties": {
+          "ok": {
+            "const": false
+          },
+          "store_present": {
+            "const": true
+          },
+          "store_location": {
+            "type": "string"
+          },
+          "second_store_present": {
+            "type": "boolean"
+          },
+          "parquet_snapshot_present": {
+            "type": "boolean"
+          },
+          "tables_present": {
+            "type": "null"
+          },
+          "column_count": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "unavailable_reason": {
+            "const": "UNAVAILABLE_INVALID"
+          }
+        },
+        "required": [
+          "unavailable_reason"
+        ]
+      },
+      "then": {
+        "properties": {
+          "ok": {
+            "const": false
+          },
+          "store_present": {
+            "const": true
+          },
+          "store_location": {
+            "type": "string"
+          },
+          "second_store_present": {
+            "type": "boolean"
+          },
+          "parquet_snapshot_present": {
+            "type": "boolean"
+          },
+          "tables_present": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "release_identity": {
+            "type": "null"
+          }
+        },
+        "required": [
+          "release_identity"
+        ]
+      },
+      "then": {
+        "properties": {
+          "release_identity_reason": {
+            "const": "RELEASE_DIGEST_UNAVAILABLE"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "release_identity": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "release_identity"
+        ]
+      },
+      "then": {
+        "properties": {
+          "release_identity_reason": {
+            "const": null
+          }
+        }
+      }
+    }
+  ]
+}

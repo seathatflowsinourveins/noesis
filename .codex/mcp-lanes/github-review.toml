@@ -1,0 +1,28 @@
+# Project-scoped read-only GitHub PR and check-runs MCP binding for Codex 0.173.0.
+#
+# Safety invariants:
+# - Ships disabled (`enabled = false`) and non-required (`required = false`) so ordinary
+#   stdio users remain completely unaffected and no unauthenticated handshake blocks startup.
+# - Narrow capability: single tool `pull_request_read` (`get`, `get_check_runs`) enforced
+#   both server-side (`/readonly` + `X-MCP-Readonly` + `X-MCP-Tools`) and client-side
+#   (`enabled_tools`).
+# - Zero shared profile or merge credentials: NEVER set `bearer_token_env_var` to
+#   `GH_TOKEN`, `GITHUB_TOKEN`, or `GITHUB_PERSONAL_ACCESS_TOKEN`, and NEVER reuse
+#   `~/.config/gh/hosts.yml`.
+#
+# Qualified operator per-session opt-in (after binding a separately authorized read-only
+# fine-grained PAT in `GITHUB_REVIEW_READONLY_TOKEN` or a pre-registered read-only GitHub
+# OAuth App client ID):
+#   codex \
+#     -c mcp_servers.github-review.enabled=true \
+#     -c 'mcp_servers.github-review.bearer_token_env_var="GITHUB_REVIEW_READONLY_TOKEN"'
+
+[mcp_servers.github-review]
+url = "https://api.githubcopilot.com/mcp/readonly"
+enabled = false
+required = false
+enabled_tools = ["pull_request_read"]
+
+[mcp_servers.github-review.http_headers]
+X-MCP-Readonly = "true"
+X-MCP-Tools = "pull_request_read"

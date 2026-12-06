@@ -48,6 +48,7 @@
         "stdio"
       ],
       "env": {
+        "ALPACA_TOOLSETS": "stock-data,crypto-data,options-data,corporate-actions,news,fixed-income-data",
         "ALPACA_PAPER_TRADE": "True",
         "ALPACA_PAPER": "true",
         "APCA_API_BASE_URL": "https://paper-api.alpaca.markets",
@@ -64,10 +65,6 @@
         "pinescript-mcp==0.7.7",
         "pinescript-mcp"
       ]
-    },
-    "tradingview-official": {
-      "type": "http",
-      "url": "https://mcp.tradingview.com/mcp"
     }
   }
 }
