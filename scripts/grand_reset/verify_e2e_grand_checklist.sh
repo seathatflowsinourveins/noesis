@@ -3375,7 +3375,7 @@ if [ -z "$ts_bin" ] || [ ! -x "$ts_bin" ]; then
   exit 1
 fi
 
-ts_serve_json="$("$ts_bin" serve status --json | tr -d '\r')"
+ts_serve_json="$("$ts_bin" serve status --json < /dev/null | tr -d '\r')"
 python3 - "$ts_serve_json" "$headless_port" "$legacy_port" "$want_ts_tcp_count" "$want_ts_web_count" "$want_ts_sha256" <<'PY'
 import hashlib
 import json

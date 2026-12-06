@@ -1239,6 +1239,7 @@ s = json.load(open({st!r}))
 assert sys.argv[1:] == ["serve", "status", "--json"], (
     f"Expected serve status --json, got {{sys.argv[1:]}}"
 )
+assert sys.stdin.read() == "", "tailscale.exe must not inherit bash -s stdin"
 print(json.dumps(s["ts_serve_json"]))
 """,
         )
@@ -1456,6 +1457,15 @@ def test_public_repo_sanitization_zero_private_data() -> None:
             assert tok not in txt, f"Private operator token {tok!r} leaked into {target.name}"
         m = home_path_rx.search(txt)
         assert m is None, f"Hardcoded home path {m.group(0)!r} leaked into {target.name}"
+
+
+def test_gate36_tailscale_stdin_isolated_and_example_env_wsl_noesis_repo() -> None:
+    script_txt = SCRIPT_PATH.read_text(encoding="utf-8")
+    assert '"$ts_bin" serve status --json < /dev/null' in script_txt
+
+    example_txt = EXAMPLE_ENV_PATH.read_text(encoding="utf-8")
+    assert 'WSL_NOESIS_REPO="/path/to/wsl/noesis"' in example_txt
+    assert "/mnt/z/noesis" not in example_txt
 
 
 def test_live_mode_fail_closed_without_config_and_no_env_sysroot_bypass(tmp_path: Path) -> None:
