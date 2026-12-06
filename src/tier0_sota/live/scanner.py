@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 import os
 import re
 import statistics
+import subprocess
+import sys
 import threading
 import time
 import weakref
@@ -55,6 +58,9 @@ from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.enums import AssetBorrowStatus, AssetClass, AssetStatus
 from alpaca.trading.requests import GetAssetsRequest, GetOptionContractsRequest
 from nautilus_trader.indicators import AverageTrueRange
+from requests import Response
+from requests.adapters import HTTPAdapter
+from requests.exceptions import RequestException, Timeout
 
 from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
@@ -609,6 +615,124 @@ def resolve_session_market_feed(session: str, ts_utc_ns: int) -> DataFeed:
     return DataFeed.SIP
 
 
+class ObserverCycle:
+    """One activation's wall-clock evidence and monotonic I/O cutoff, shared by its workers."""
+
+    def __init__(self, activated: datetime, start: float, previous: Sequence[Any]) -> None:
+        stamps = [stamp for raw in previous if (stamp := _parse_utc_iso_opt(raw))]
+        age = max(0.0, (activated - min(stamps)).total_seconds()) if stamps else 45.0
+        self.previous_age = age
+        # The Mac single-fallback control used 28s for ranking. Reserve 32s for ranking
+        # and writes where feasible. An already stale source still needs a recovery scan.
+        remaining = 90.0 - age
+        io_budget = min(32.0, max(remaining / 3, remaining - 32.0)) if remaining > 0 else 14.0
+        self.io_deadline = start + io_budget
+        self.deadline = self.io_deadline
+        self.activated = activated
+        self.timings: dict[str, float] = {}
+        self.status: dict[str, str] = {}
+        self.visible: dict[str, str] = {}
+        self.failure: RequestException | None = None
+
+    def remaining(self) -> float:
+        if self.failure is not None:
+            raise self.failure
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise Timeout("Observer stage deadline expired")
+        return remaining
+
+    def call[T](self, name: str, seconds: float, fn: Callable[[], T]) -> T:
+        started = time.monotonic()
+        self.deadline = min(self.io_deadline, started + seconds)
+        self.failure = None
+        try:
+            self.remaining()
+            result = fn()
+            self.remaining()
+            self.status[name] = "ok"
+            return result
+        except Exception as exc:
+            self.status[name] = "timeout" if isinstance(exc, Timeout) else "unavailable"
+            raise
+        finally:
+            self.timings[name] = time.monotonic() - started
+            self.deadline = self.io_deadline
+            self.failure = None
+            logging.getLogger(__name__).info(
+                "observer stage=%s status=%s elapsed_s=%.4f",
+                name,
+                self.status[name],
+                self.timings[name],
+            )
+
+    def evidence(self) -> dict[str, Any]:
+        return {
+            "activation_utc": self.activated.isoformat(),
+            "previous_source_age_s": self.previous_age,
+            "stage_timings_s": self.timings,
+            "stage_status": self.status,
+            "timeout_count": list(self.status.values()).count("timeout"),
+            "degraded_count": sum(value != "ok" for value in self.status.values()),
+            "replacement_visible_utc": self.visible,
+        }
+
+    def mount(self, client: Any) -> None:
+        adapter = ObserverDeadlineHTTPAdapter(self)
+        for prefix in ("https://", "http://"):
+            client._session.mount(prefix, adapter)
+        # Run after the quota hook, before alpaca-py can enter its fixed retry sleep.
+        client._session.hooks["response"].append(self._check_response)
+
+    def _check_response(self, response: Response, **_ignored: Any) -> None:
+        try:
+            response.raise_for_status()
+        except RequestException as exc:
+            response.close()
+            self.failure = exc
+            raise
+
+
+class ObserverDeadlineHTTPAdapter(HTTPAdapter):
+    def __init__(self, cycle: ObserverCycle) -> None:
+        super().__init__(max_retries=0)
+        self.cycle = cycle
+
+    def send(
+        self,
+        request: Any,
+        stream: bool = False,
+        timeout: Any = None,
+        verify: Any = True,
+        cert: Any = None,
+        proxies: Any = None,
+    ) -> Response:
+        if request.method != "GET":
+            raise PermissionError("Observer transport accepts only read-only GET requests")
+        remaining = self.cycle.remaining()
+        # Allocate both phases from one absolute budget. Explicit shorter caller
+        # timeouts must also survive the mount.
+        connect, read = timeout if isinstance(timeout, tuple) else (timeout, timeout)
+        connect = min(2.0, remaining / 3, connect if connect is not None else remaining)
+        read = min(5.0, remaining - connect, read if read is not None else remaining)
+        try:
+            response = super().send(request, stream, (connect, read), verify, cert, proxies)
+            if not stream:
+                _ = response.content
+            self.cycle.remaining()
+            return response
+        except RequestException as exc:
+            # Requests wraps a body socket timeout in ConnectionError after headers.
+            cause: BaseException | None = exc
+            while cause is not None:
+                if isinstance(cause, TimeoutError):
+                    self.cycle.failure = Timeout("Observer response body timed out")
+                    raise self.cycle.failure from exc
+                cause = cause.__cause__ or cause.__context__
+            self.cycle.failure = exc
+            raise
+
+
 class AlgoTraderPlusBudgeter:
     """Dedicated 10,000 rpm Market Data REST budgeter decoupled from ProtectiveExitRateBudget."""
 
@@ -622,6 +746,7 @@ class AlgoTraderPlusBudgeter:
         wall_fn: Callable[[], float] | None = None,
         wait_fn: Callable[[float], Any] | None = None,
     ) -> None:
+        self.observer: ObserverCycle | None = None
         self._limit_rpm = max(1, int(limit_rpm))
         self._remaining = self._limit_rpm
         self._reset_epoch_s = 0.0
@@ -762,6 +887,8 @@ class AlgoTraderPlusBudgeter:
         eff_cost = max(1, int(cost))
         total_waited = 0.0
         for _ in range(self._max_wait_cycles):
+            if self.observer:
+                self.observer.remaining()
             wait_secs = 0.0
             with self._lock:
                 now_mono = self._mono_fn()
@@ -784,6 +911,9 @@ class AlgoTraderPlusBudgeter:
                     if self._remaining > 0:
                         self._remaining = max(0, self._remaining - eff_cost)
                     return total_waited
+                if self.observer and wait_secs >= self.observer.remaining():
+                    self.observer.failure = Timeout("Quota reset exceeds observer deadline")
+                    raise self.observer.failure
                 self.throttle_waits += 1
                 self.throttle_wait_secs += wait_secs
             if stop_event is not None and stop_event.is_set():
@@ -5196,6 +5326,85 @@ def enrich_catalyst_and_corp_actions(
     return out
 
 
+def _observer_enrichment(
+    cycle: ObserverCycle, stage: str, account: str | None, now: datetime, **inputs: Any
+) -> Any:
+    """Reap even a resolver, trickling body or local Parquet reader that exceeds the cutoff."""
+    payload = json.dumps([stage, account, now.isoformat(), cycle.deadline, inputs])
+    try:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from tier0_sota.live.scanner import _observer_enrichment_main as run; run()",
+            ],
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=cycle.remaining(),
+            check=True,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise Timeout(f"{stage} worker exceeded the observer deadline") from exc
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"{stage} worker failed") from exc
+    status, value = json.loads(completed.stdout)
+    if status == "timeout":
+        raise Timeout(f"{stage} transport timed out")
+    if status != "ok":
+        raise RuntimeError(f"{stage} source unavailable")
+    return value
+
+
+def _observer_enrichment_main() -> None:
+    stage, account, stamp, deadline, inputs = json.load(sys.stdin)
+    now = datetime.fromisoformat(stamp)
+    cycle = ObserverCycle(now, time.monotonic(), [])
+    cycle.deadline = deadline
+    try:
+        cycle.remaining()
+        if stage == "sec":
+            directory = inputs.pop("parquet_dir")
+            value = enrich_sec_pit_catalysts(
+                **inputs,
+                now_utc=now,
+                parquet_dir=Path(directory) if directory else None,
+                allow_network=False,
+            )
+            if value[1].get("source") == "fail_closed_error":
+                raise RuntimeError("SEC source unavailable")
+        else:
+            key, secret = resolve_alpaca_env_creds(account)
+            if stage == "opra":
+                option_client = OptionHistoricalDataClient(key, secret)
+                trading_client = at.TradingClient(key, secret, paper=True)
+                cycle.mount(option_client)
+                cycle.mount(trading_client)
+                value = enrich_opra_uoa_gex(
+                    **inputs,
+                    now_utc=now,
+                    option_client=option_client,
+                    trading_client=trading_client,
+                )
+            elif stage == "news_and_corporate_actions":
+                news = NewsClient(key, secret)
+                actions = CorporateActionsClient(key, secret)
+                cycle.mount(news)
+                cycle.mount(actions)
+                value = enrich_catalyst_and_corp_actions(
+                    **inputs, now_utc=now, news_client=news, corp_actions_client=actions
+                )
+            else:
+                raise ValueError("Unknown observer enrichment")
+        cycle.remaining()
+    except Timeout:
+        print(json.dumps(["timeout", None]))
+    except (APIError, ValueError, OSError, RuntimeError):
+        print(json.dumps(["unavailable", None]))
+    else:
+        print(json.dumps(["ok", value]))
+
+
 def enrich_sec_pit_catalysts(
     symbols: Sequence[str],
     *,
@@ -5334,6 +5543,9 @@ class ExtremeMoverScanner:
     market_data_budgeter: AlgoTraderPlusBudgeter | None = None
     df10_baselines_path: Path | None = None
 
+    observer: ObserverCycle | None = None
+    observer_account: str | None = None
+
     def _market_data_budgeter(self) -> AlgoTraderPlusBudgeter:
         budgeter = self.market_data_budgeter or _DEFAULT_MARKET_DATA_BUDGETER
         budgeter.attach_to_client(self.data_client)
@@ -5355,12 +5567,28 @@ class ExtremeMoverScanner:
         budgeter.attach_to_client(ca_cli)
         budgeter.attach_to_client(opt_cli)
         budgeter.attach_to_client(news_cli)
-        return cls(
+        scanner = cls(
+            observer_account=account if kw.get("observer") else None,
             screener_client=ad.ScreenerClient(key, sec),
             data_client=data_cli,
             trading_client=at.TradingClient(key, sec, paper=True),
             **kw,
         )
+
+        if scanner.observer:
+            budgeter.observer = scanner.observer
+            for client in (
+                scanner.data_client,
+                scanner.screener_client,
+                scanner.trading_client,
+                opt_cli,
+                news_cli,
+                ca_cli,
+            ):
+                if client is not None:
+                    budgeter.attach_to_client(client)
+                    scanner.observer.mount(client)
+        return scanner
 
     def _discover_raw(
         self, *, include_screener: bool = True, extra_symbols: Sequence[str] = ()
@@ -5380,6 +5608,8 @@ class ExtremeMoverScanner:
                 try:
                     act_trd = act_trd_fut.result()
                 except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
+                    if self.observer:
+                        raise
                     act_trd = None
                 mov = mov_fut.result()
             for src, attr, tag in (
@@ -5522,6 +5752,8 @@ class ExtremeMoverScanner:
                     max_total_per_symbol=limit,
                 )
             except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
+                if self.observer:
+                    raise
                 return []
             t_list = data_map.get(sym) or ()
             out_trades: list[Any] = []
@@ -5627,6 +5859,8 @@ class ExtremeMoverScanner:
             )
             return fetch_stock_bars_paginated(dc, req, budgeter=self._market_data_budgeter())
         except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
+            if self.observer:
+                raise
             return {}
 
     def _load_nms_universe(self, now_utc: datetime) -> dict[str, str]:
@@ -5658,6 +5892,8 @@ class ExtremeMoverScanner:
                 GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY)
             )
         except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
+            if self.observer:
+                raise
             return {}
         out: dict[str, str] = {}
         for asset in assets or ():
@@ -5736,6 +5972,8 @@ class ExtremeMoverScanner:
                 budgeter=self._market_data_budgeter(),
             )
         except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
+            if self.observer:
+                raise
             return {}
         out: dict[str, dict[str, Any]] = {}
         for bucket in ("reverse_splits", "forward_splits"):
@@ -5823,6 +6061,8 @@ class ExtremeMoverScanner:
                     )
                     data_map = fetch_stock_bars_paginated(dc, req, budgeter=budgeter)
                 except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
+                    if self.observer:
+                        raise
                     return {}
                 if not isinstance(data_map, Mapping):
                     return {}
@@ -5947,6 +6187,8 @@ class ExtremeMoverScanner:
                 )
                 return res if isinstance(res, Mapping) else {}
             except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
+                if self.observer:
+                    raise
                 return {}
 
         if len(chunks) == 1:
@@ -6390,6 +6632,8 @@ class ExtremeMoverScanner:
                     StockSnapshotRequest(symbol_or_symbols=chunk, feed=feed)
                 )
             except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
+                if self.observer:
+                    raise
                 continue
             if not isinstance(snaps, Mapping):
                 continue
@@ -6434,6 +6678,8 @@ class ExtremeMoverScanner:
                     if v_px > 0.0 and v_pc > 0.0:
                         return round(((v_px / v_pc) - 1.0) * 100.0, 3)
             except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
+                if self.observer:
+                    raise
                 return None
         return None
 
@@ -6597,13 +6843,29 @@ class ExtremeMoverScanner:
             if sess == "OVERNIGHT"
             else (FLAGSHIP_LIQUID_SYMBOLS if sess != "CLOSED" else ())
         )
-        raw_cands = self._discover_raw(
-            include_screener=(sess != "CLOSED"),
-            extra_symbols=overnight_seeds,
+        observer = self.observer
+
+        def required[T](name: str, fn: Callable[[], T]) -> T:
+            return observer.call(name, 20.0, fn) if observer else fn()
+
+        def optional[T](name: str, seconds: float, fn: Callable[[], T], fallback: T) -> T:
+            if observer is None:
+                return fn()
+            try:
+                return observer.call(name, seconds, fn)
+            except (APIError, OSError, ValueError, RuntimeError):
+                return fallback
+
+        raw_cands = required(
+            "discover",
+            lambda: self._discover_raw(
+                include_screener=(sess != "CLOSED"),
+                extra_symbols=overnight_seeds,
+            ),
         )
         feed = resolve_session_market_feed(sess, now_ns)
-        full_market_top, early_stage_top, sweep_summary, sweep_snap_meta = (
-            self._sweep_full_market_movers(now, sess, feed)
+        full_market_top, early_stage_top, sweep_summary, sweep_snap_meta = required(
+            "sweep", lambda: self._sweep_full_market_movers(now, sess, feed)
         )
         # Inject liquid (>= min_price) whole-market movers (SHORT, flagship & large-cap)
         # into raw_cands so warrant/micro-cap sweeps never hide flagship leaders like TQQQ.
@@ -6678,13 +6940,22 @@ class ExtremeMoverScanner:
             | (set(overnight_seeds) if sess == "OVERNIGHT" else set())
         )
         cands = self._bound_enrichment_candidates(raw_cands, priority_enrichment)
-        bars_map, trf_stats = self._enrich_sip(
-            sorted(cands),
-            now,
-            feed,
-            fetch_trades=(sess != "CLOSED"),
-            priority_symbols=sorted(pins),
+        if observer and sess != "CLOSED" and not sweep_snap_meta:
+            observer.status["sweep"] = "unavailable"
+            raise RuntimeError("Required whole-market snapshots unavailable")
+        bars_map, trf_stats = required(
+            "sip",
+            lambda: self._enrich_sip(
+                sorted(cands),
+                now,
+                feed,
+                fetch_trades=(sess != "CLOSED"),
+                priority_symbols=sorted(pins),
+            ),
         )
+        if observer and sess != "CLOSED" and not any(bars_map.values()):
+            observer.status["sip"] = "unavailable"
+            raise RuntimeError("Required SIP bars unavailable")
 
         prev_closes: dict[str, float] = {
             sym: float(m["prev_close"])
@@ -6693,7 +6964,9 @@ class ExtremeMoverScanner:
         }
         missing_prev = sorted((set(cands) | set(EQUITY_BENCHMARKS)) - set(prev_closes))
         if missing_prev:
-            prev_closes.update(self._fetch_prev_closes(missing_prev, feed))
+            prev_closes.update(
+                required("previous_closes", lambda: self._fetch_prev_closes(missing_prev, feed))
+            )
 
         last_open = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
 
@@ -6780,7 +7053,10 @@ class ExtremeMoverScanner:
                 )
                 <= WARMUP_BARS
             ):
-                warmup = self._fetch_regime_warmup_bars(regime_ready, last_open, feed)
+                warmup = required(
+                    "regime_warmup",
+                    lambda: self._fetch_regime_warmup_bars(regime_ready, last_open, feed),
+                )
                 for sym in regime_ready:
                     merged_by_ts: dict[datetime, Any] = {
                         b.timestamp: b
@@ -6826,7 +7102,9 @@ class ExtremeMoverScanner:
                 else "core_3_spy_qqq_soxx"
             )
 
-        vix_proxy_daily_pct = self._resolve_vix_proxy_daily_pct(sweep_snap_meta, feed, sess)
+        vix_proxy_daily_pct = required(
+            "vix", lambda: self._resolve_vix_proxy_daily_pct(sweep_snap_meta, feed, sess)
+        )
         raw_intraday_regime = macro_regime
         macro_regime, regime_substate, regime_reason = _reconcile_causal_macro_regime(
             raw_intraday_regime=raw_intraday_regime,
@@ -7469,7 +7747,12 @@ class ExtremeMoverScanner:
 
         selected = _select_balanced_top_k(scored, top_k)
         selected_syms = [r["symbol"] for r in selected]
-        b_map = lookup_alpaca_paper_borrow(selected_syms, self.trading_client, as_of=now)
+        b_map = optional(
+            "borrow",
+            3.0,
+            lambda: lookup_alpaca_paper_borrow(selected_syms, self.trading_client, as_of=now),
+            {},
+        )
         selected_with_borrow = [row | b_map.get(row["symbol"], _UNVERIFIED) for row in selected]
 
         opra_map: dict[str, dict[str, Any]] = {}
@@ -7479,9 +7762,23 @@ class ExtremeMoverScanner:
             or self.news_client is not None
             or (self.corp_actions_client is not None)
         ):
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                opra_fut = pool.submit(
-                    enrich_opra_uoa_gex,
+
+            def fetch_opra() -> dict[str, dict[str, Any]]:
+                if observer and self.observer_account:
+                    targets = [
+                        {k: row[k] for k in ("symbol", "last_price", "has_options") if k in row}
+                        for row in selected_with_borrow
+                    ]
+                    return _observer_enrichment(
+                        observer,
+                        "opra",
+                        self.observer_account,
+                        now,
+                        candidates=targets,
+                        max_symbols=self.opra_max_symbols,
+                        time_budget_secs=self.opra_time_budget_secs,
+                    )
+                return enrich_opra_uoa_gex(
                     selected_with_borrow,
                     option_client=self.option_client,
                     trading_client=self.trading_client,
@@ -7489,15 +7786,31 @@ class ExtremeMoverScanner:
                     max_symbols=self.opra_max_symbols,
                     time_budget_secs=self.opra_time_budget_secs,
                 )
-                cat_fut = pool.submit(
-                    enrich_catalyst_and_corp_actions,
+
+            def catalysts() -> dict[str, dict[str, Any]]:
+                if observer and self.observer_account:
+                    return _observer_enrichment(
+                        observer,
+                        "news_and_corporate_actions",
+                        self.observer_account,
+                        now,
+                        symbols=selected_syms,
+                    )
+                return enrich_catalyst_and_corp_actions(
                     selected_syms,
                     news_client=self.news_client,
                     corp_actions_client=self.corp_actions_client,
                     now_utc=now,
                 )
-                opra_map = opra_fut.result()
-                cat_map = cat_fut.result()
+
+            if observer:
+                opra_map = optional("opra", min(3.0, self.opra_time_budget_secs), fetch_opra, {})
+                cat_map = optional("news_and_corporate_actions", 3.0, catalysts, {})
+            else:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    opra_fut = pool.submit(fetch_opra)
+                    cat_fut = pool.submit(catalysts)
+                    opra_map, cat_map = opra_fut.result(), cat_fut.result()
 
         sec_map: dict[str, dict[str, Any]] = {}
         sec_meta: dict[str, Any] = {
@@ -7510,12 +7823,29 @@ class ExtremeMoverScanner:
             "excluded_future_filings": 0,
         }
         if self.enable_sec_pit_catalysts and selected_syms:
-            sec_map, sec_meta = enrich_sec_pit_catalysts(
-                selected_syms,
-                now_utc=now,
-                offline_filings=self.sec_offline_filings,
-                allow_network=self.sec_allow_network,
-                parquet_dir=self.sec_parquet_dir,
+            sec_map, sec_meta = optional(
+                "sec",
+                3.0,
+                lambda: (
+                    _observer_enrichment(
+                        observer,
+                        "sec",
+                        None,
+                        now,
+                        symbols=selected_syms,
+                        offline_filings=self.sec_offline_filings,
+                        parquet_dir=str(self.sec_parquet_dir) if self.sec_parquet_dir else None,
+                    )
+                    if observer
+                    else enrich_sec_pit_catalysts(
+                        selected_syms,
+                        now_utc=now,
+                        offline_filings=self.sec_offline_filings,
+                        allow_network=self.sec_allow_network,
+                        parquet_dir=self.sec_parquet_dir,
+                    )
+                ),
+                ({}, {**sec_meta, "source": "unavailable"}),
             )
 
         # One policy read for this scan's entries, taken here rather than at the top of the
@@ -7803,6 +8133,7 @@ class ExtremeMoverScanner:
         grand_ranking_out_path = self.grand_market_ranking_path
         if grand_ranking_out_path is None and output_path is not None:
             grand_ranking_out_path = output_path.parent / DEFAULT_GRAND_MARKET_RANKING_FILENAME
+        ranking_started = time.monotonic()
         grand_market_ranking = build_grand_market_ranking(
             [
                 *entries,
@@ -7825,8 +8156,12 @@ class ExtremeMoverScanner:
             top_n=max(15, int(top_k)),
             scan_code_digest=scan_code_digest,
             scan_clock_evidence=scan_clock_evidence,
+            observer=observer,
         )
+        if observer:
+            observer.timings["ranking_and_write"] = time.monotonic() - ranking_started
         manifest = {
+            **({"observer": observer.evidence()} if observer else {}),
             "schema_version": "tier0.whole-market-movers.v2",
             "generated_at_utc": now.isoformat(),
             SCAN_CODE_DIGEST_FIELD: scan_code_digest,
@@ -7902,6 +8237,11 @@ class ExtremeMoverScanner:
             tmp = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
             tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
             tmp.replace(output_path)
+            if observer:
+                observer.visible["movers"] = datetime.now(UTC).isoformat()
+                logging.getLogger(__name__).info(
+                    "observer generated_at_utc=%s %s", now.isoformat(), observer.evidence()
+                )
         return manifest
 
 
@@ -8787,6 +9127,7 @@ def build_grand_market_ranking(
     policy_snapshot: CompoundingFeedbackPolicySnapshot | None = None,
     scan_clock_evidence: Mapping[str, Any] | None = None,
     calibration_pin: Mapping[str, Any] | None = None,
+    observer: ObserverCycle | None = None,
 ) -> dict[str, Any]:
     """Build `tier0.grand-market-ranking.v1` across momentum ignition & decisive reversals."""
     eff_scan_code_digest = (
@@ -9357,6 +9698,8 @@ def build_grand_market_ranking(
         tmp = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
         tmp.replace(output_path)
+        if observer:
+            observer.visible["ranking"] = datetime.now(UTC).isoformat()
     return doc
 
 
