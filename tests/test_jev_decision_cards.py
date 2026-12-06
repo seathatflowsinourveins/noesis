@@ -43,7 +43,10 @@ from evals.jev_decision_cards import (
     DecisionCardError,
     FeatureStateTokenLimitError,
     FictionalSourceRecord,
+    FreshnessPolicy,
+    FreshnessPolicyError,
     FrozenBatchIntegrityError,
+    FrozenPredictionBatch,
     OfflineOpenAIDecisionsBackend,
     OfflineSystemOneAdapterBackend,
     OfflineTypeSafeJevBackend,
@@ -72,6 +75,39 @@ EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19e
 
 _BASE_CHOICES: tuple[str, ...] = ("veto", "downsize", "no_veto", "cannot_tell")
 _ET_SUMMER = timezone(timedelta(hours=-4))
+
+
+def _prospective_fresh_policy(
+    *,
+    max_source_age_seconds: int = 86_400,
+    policy_id: str = "POL-SYNTH-FRESH-567",
+    policy_version: str = "1.0.0",
+    effective_from_utc: datetime = datetime(2026, 7, 1, 0, 0, tzinfo=UTC),
+    effective_until_utc: datetime | None = datetime(2026, 10, 1, 20, 0, tzinfo=UTC),
+) -> FreshnessPolicy:
+    return FreshnessPolicy(
+        policy_id=policy_id,
+        policy_version=policy_version,
+        effective_from_utc=effective_from_utc,
+        effective_until_utc=effective_until_utc,
+        mode="prospective_fresh",
+        max_source_age_seconds=max_source_age_seconds,
+    )
+
+
+def _historical_replay_policy(
+    *,
+    policy_id: str = "POL-SYNTH-HIST-567",
+    policy_version: str = "1.0.0",
+    effective_from_utc: datetime = datetime(2026, 7, 1, 0, 0, tzinfo=UTC),
+) -> FreshnessPolicy:
+    return FreshnessPolicy(
+        policy_id=policy_id,
+        policy_version=policy_version,
+        effective_from_utc=effective_from_utc,
+        mode="historical_offline_replay",
+        max_source_age_seconds=None,
+    )
 
 
 def _fictional_record(
@@ -321,19 +357,20 @@ def test_every_choice_requires_cannot_tell() -> None:
 
 
 @pytest.mark.parametrize(
-    ("abstention_case", "expected_regime", "expected_reason"),
+    ("abstention_case", "expected_causal_regime", "expected_audit_regime", "expected_reason"),
     [
-        ("absent", "absent", "absent_evidence"),
-        ("conflicting", "conflicting", "conflicting_evidence"),
-        ("future", "future_only", "future_evidence"),
+        ("absent", "absent", "absent", "absent_evidence"),
+        ("conflicting", "conflicting", "conflicting", "conflicting_evidence"),
+        ("future", "absent", "future_only", "absent_evidence"),
     ],
 )
 def test_parameterized_abstention_for_absent_conflicting_and_future_evidence(
     abstention_case: str,
-    expected_regime: str,
+    expected_causal_regime: str,
+    expected_audit_regime: str,
     expected_reason: str,
 ) -> None:
-    """Abstain deterministically to `cannot_tell` for absent, conflicting, and future evidence."""
+    """Abstain causally to `cannot_tell`; keep withheld-future metadata off solver feature_state."""
     as_of = datetime(2026, 8, 20, 14, 0, tzinfo=UTC)
     avail = datetime(2026, 8, 20, 14, 10, tzinfo=UTC)
     cutoff = datetime(2026, 8, 20, 14, 30, tzinfo=UTC)
@@ -384,12 +421,19 @@ def test_parameterized_abstention_for_absent_conflicting_and_future_evidence(
         records=records,
     )
 
-    assert card.evidence_regime == expected_regime
+    assert card.evidence_regime == expected_causal_regime
+    assert card.audit_evidence_regime == expected_audit_regime
+    assert "withheld_future_record_count" not in card.feature_state
+    assert "audit_evidence_regime" not in card.feature_state
     if abstention_case == "future":
         assert card.withheld_future_record_count == 1
+        assert card.withheld_future_reason == "post_cutoff_future_evidence"
         assert card.admitted_record_ids == ()
         assert "UNOBSERVABLE_POST_CUTOFF_EVENT" not in card.feature_state_canonical_json
         assert "FICT-FUTURE-ONLY" not in card.feature_state_canonical_json
+    else:
+        assert card.withheld_future_record_count == 0
+        assert card.withheld_future_reason == "none"
 
     result = evaluate_decision_card(card)
     assert result.selected_choice == ABSTAIN_CHOICE == "cannot_tell"
@@ -565,6 +609,7 @@ def test_frozen_prospective_prediction_bytes_digest_and_independent_scoring_sepa
     )
 
     # Solver input rejects ground-truth labels via extra='forbid'.
+    fresh_policy = _prospective_fresh_policy(max_source_age_seconds=7_200)
     with pytest.raises(ValidationError):
         ProspectiveSolverBatchInput.model_validate(
             {
@@ -572,6 +617,7 @@ def test_frozen_prospective_prediction_bytes_digest_and_independent_scoring_sepa
                 "corpus_version": "fictional-corpus-0.1.0",
                 "evaluator_version": "jev-eval-0.1.0",
                 "source_authorization": auth,
+                "freshness_policy": fresh_policy,
                 "observation_cutoff_utc": cutoff,
                 "fit_cutoff_utc": fit_cutoff,
                 "cards": (card_veto,),
@@ -584,6 +630,7 @@ def test_frozen_prospective_prediction_bytes_digest_and_independent_scoring_sepa
         corpus_version="fictional-corpus-0.1.0",
         evaluator_version="jev-eval-0.1.0",
         source_authorization=auth,
+        freshness_policy=fresh_policy,
         observation_cutoff_utc=cutoff,
         fit_cutoff_utc=fit_cutoff,
         cards=(card_abstain, card_veto, card_downsize),
@@ -606,19 +653,25 @@ def test_frozen_prospective_prediction_bytes_digest_and_independent_scoring_sepa
     assert decoded["corpus_version"] == "fictional-corpus-0.1.0"
     assert decoded["evaluator_version"] == "jev-eval-0.1.0"
     assert decoded["source_authorization"]["authorization_id"] == "AUTH-SYNTH-567-V1"
+    assert decoded["freshness_mode"] == "prospective_fresh"
+    assert decoded["freshness_policy_receipt_sha256"] == fresh_policy.receipt_sha256()
     assert decoded["observation_cutoff_utc"] == "2026-09-10T16:00:00Z"
+    assert decoded["oldest_required_source_as_of_utc"] == "2026-09-10T14:00:00Z"
     assert decoded["max_admitted_availability_utc"] == "2026-09-10T15:05:00Z"
     assert decoded["frozen_at_utc"] == "2026-09-10T16:00:00Z"
     assert decoded["fit_cutoff_utc"] == "2026-09-25T20:00:00Z"
     assert "expected_choice" not in pre_score_bytes.decode("utf-8")
 
-    # Separate synthetic scorer expectations (fictional labels only).
+    # Separate synthetic scorer expectations anchored to independently recorded freeze digests.
     expectations = SyntheticScorerExpectationSet(
         batch_id="BATCH-FICT-567",
         corpus_version="fictional-corpus-0.1.0",
         evaluator_version="jev-eval-0.1.0",
         source_authorization_id="AUTH-SYNTH-567-V1",
         observation_cutoff_utc=cutoff,
+        expected_freshness_mode="prospective_fresh",
+        expected_freshness_policy_receipt_sha256=fresh_policy.receipt_sha256(),
+        expected_payload_sha256=pre_score_digest,
         expectations=(
             SyntheticScorerExpectation(
                 case_id="FICT-BATCH-001",
@@ -642,6 +695,8 @@ def test_frozen_prospective_prediction_bytes_digest_and_independent_scoring_sepa
     assert frozen_batch.payload_bytes == pre_score_bytes
     assert frozen_batch.payload_sha256 == pre_score_digest
     assert report.frozen_payload_sha256 == pre_score_digest
+    assert report.freshness_mode == "prospective_fresh"
+    assert report.prospective_freshness_verified is True
     assert report.total_cases == 3
     assert report.exact_choice_matches == 3
     assert report.advisory_action_matches == 3
@@ -653,7 +708,7 @@ def test_frozen_prospective_prediction_bytes_digest_and_independent_scoring_sepa
     # Single-byte tamper on frozen bytes fails closed before scoring.
     tampered_bytes = pre_score_bytes.replace(b'"veto"', b'"VETO"', 1)
     tampered_batch = frozen_batch.model_copy(update={"payload_bytes": tampered_bytes})
-    with pytest.raises(FrozenBatchIntegrityError, match="digest mismatch"):
+    with pytest.raises(FrozenBatchIntegrityError, match="mismatches independently"):
         score_frozen_prediction_batch(tampered_batch, expectations)
 
     # Mismatched batch bindings (corpus_version, evaluator_version, auth, cutoff, case_ids) fail.
@@ -945,11 +1000,13 @@ def test_prospective_freeze_chronology_rejects_early_freeze_and_preserves_equali
         choices=_BASE_CHOICES,
         records=(rec,),
     )
+    fresh_policy = _prospective_fresh_policy(max_source_age_seconds=3_600)
     solver_input = ProspectiveSolverBatchInput(
         batch_id="BATCH-CHRONO-567",
         corpus_version="fictional-corpus-0.1.0",
         evaluator_version="jev-eval-0.1.0",
         source_authorization=auth,
+        freshness_policy=fresh_policy,
         observation_cutoff_utc=cutoff,
         fit_cutoff_utc=fit_cutoff,
         cards=(card,),
@@ -1038,6 +1095,7 @@ def test_prospective_freeze_chronology_rejects_early_freeze_and_preserves_equali
         corpus_version="fictional-corpus-0.1.0",
         evaluator_version="jev-eval-0.1.0",
         source_authorization=auth,
+        freshness_policy=fresh_policy,
         observation_cutoff_utc=eq_instant,
         fit_cutoff_utc=eq_instant,
         cards=(eq_card,),
@@ -1077,6 +1135,7 @@ def test_prospective_freeze_chronology_rejects_early_freeze_and_preserves_equali
         corpus_version="fictional-corpus-0.1.0",
         evaluator_version="jev-eval-0.1.0",
         source_authorization=auth,
+        freshness_policy=fresh_policy,
         observation_cutoff_utc=cutoff,
         fit_cutoff_utc=fit_cutoff,
         cards=(future_only_card,),
@@ -1089,7 +1148,565 @@ def test_prospective_freeze_chronology_rejects_early_freeze_and_preserves_equali
     future_frozen = evaluate_decision_card_batch(future_batch_in, frozen_at_utc=cutoff)
     assert future_frozen.max_admitted_availability_utc is None
     assert future_frozen.predictions[0].selected_choice == "cannot_tell"
-    assert future_frozen.predictions[0].abstention_reason == "future_evidence"
+    assert future_frozen.predictions[0].abstention_reason == "absent_evidence"
+    assert future_only_card.audit_evidence_regime == "future_only"
+    assert future_only_card.withheld_future_record_count == 1
+    assert future_only_card.withheld_future_reason == "post_cutoff_future_evidence"
+
+
+def test_p1_zero_future_lookahead_solver_and_frozen_batch_invariance_with_positive_control() -> (
+    None
+):
+    """P1-1: future records must not alter solver-visible bytes, hash, tokens, or frozen batch."""
+
+    def stamp(minute: int) -> datetime:
+        return datetime(2026, 8, 18, 14, minute, tzinfo=UTC)
+
+    past = _fictional_record(
+        record_id="FICT-PAST",
+        source_as_of_utc=stamp(0),
+        actual_availability_utc=stamp(5),
+        signal_stance="veto_risk",
+        confidence_weight=Decimal("0.85"),
+    )
+    in_window = _fictional_record(
+        record_id="FICT-IN-WINDOW",
+        source_as_of_utc=stamp(10),
+        actual_availability_utc=stamp(20),
+        signal_stance="clear_pass",
+        confidence_weight=Decimal("0.80"),
+        summary_facts={"in_window_update": True},
+    )
+    later_1 = _fictional_record(
+        record_id="FICT-LATER-1",
+        source_as_of_utc=stamp(0),
+        actual_availability_utc=stamp(45),
+        signal_stance="veto_risk",
+        summary_facts={"secret_future_1": "POST_CUTOFF_1"},
+    )
+    later_2 = _fictional_record(
+        record_id="FICT-LATER-2",
+        source_as_of_utc=stamp(10),
+        actual_availability_utc=stamp(55),
+        signal_stance="clear_pass",
+        summary_facts={"secret_future_2": "POST_CUTOFF_2"},
+    )
+
+    def make_card(rows: tuple[FictionalSourceRecord, ...]) -> DecisionCard:
+        return build_decision_card(
+            case_id="FICT-PAIR",
+            source_identity="fictional-atelier-filings",
+            source_version="2026.08-synth-v1",
+            source_as_of_utc=stamp(0),
+            actual_availability_utc=stamp(5),
+            observation_cutoff_utc=stamp(30),
+            question="Does the admissible evidence support a veto?",
+            choices=_BASE_CHOICES,
+            records=rows,
+        )
+
+    auth = SourceAuthorization(
+        authorization_id="AUTH-PIT-PAIR",
+        authorized_by="offline-pit-harness",
+        allowed_sources=("fictional-atelier-filings",),
+    )
+    policy = _prospective_fresh_policy(max_source_age_seconds=3_600)
+
+    def freeze_one(card: DecisionCard) -> FrozenPredictionBatch:
+        return evaluate_decision_card_batch(
+            ProspectiveSolverBatchInput(
+                batch_id="BATCH-PIT-PAIR",
+                corpus_version="fictional-corpus-0.1.0",
+                evaluator_version="jev-eval-0.1.0",
+                source_authorization=auth,
+                freshness_policy=policy,
+                observation_cutoff_utc=stamp(30),
+                cards=(card,),
+            ),
+            frozen_at_utc=stamp(30),
+        )
+
+    # 1. Absent past vs post-cutoff-only (1 future and 2 futures).
+    c_empty = make_card(())
+    c_later_1 = make_card((later_1,))
+    c_later_2 = make_card((later_1, later_2))
+    r_empty = evaluate_decision_card(c_empty)
+    r_later_1 = evaluate_decision_card(c_later_1)
+    r_later_2 = evaluate_decision_card(c_later_2)
+    b_empty = freeze_one(c_empty)
+    b_later_1 = freeze_one(c_later_1)
+    b_later_2 = freeze_one(c_later_2)
+
+    for c_fut, r_fut, b_fut, expected_withheld in (
+        (c_later_1, r_later_1, b_later_1, 1),
+        (c_later_2, r_later_2, b_later_2, 2),
+    ):
+        assert c_empty.feature_state_canonical_json == c_fut.feature_state_canonical_json
+        assert c_empty.feature_state_hash == c_fut.feature_state_hash
+        assert c_empty.measured_feature_state_tokens == c_fut.measured_feature_state_tokens
+        assert r_empty.canonical_json() == r_fut.canonical_json()
+        assert r_empty.probabilities["cannot_tell"] == r_fut.probabilities["cannot_tell"]
+        assert r_empty.abstention_reason == r_fut.abstention_reason == "absent_evidence"
+        assert b_empty.payload_bytes == b_fut.payload_bytes
+        assert b_empty.payload_sha256 == b_fut.payload_sha256
+        # Audit envelope retains withheld-future visibility without leaking to solver.
+        assert c_empty.withheld_future_record_count == 0
+        assert c_empty.audit_evidence_regime == "absent"
+        assert c_fut.withheld_future_record_count == expected_withheld
+        assert c_fut.audit_evidence_regime == "future_only"
+        assert c_fut.withheld_future_reason == "post_cutoff_future_evidence"
+
+    # 2. Present visible past vs same past plus 1 or 2 future records.
+    c_past = make_card((past,))
+    c_past_later_1 = make_card((past, later_1))
+    c_past_later_2 = make_card((past, later_1, later_2))
+    r_past = evaluate_decision_card(c_past)
+    r_past_later_1 = evaluate_decision_card(c_past_later_1)
+    r_past_later_2 = evaluate_decision_card(c_past_later_2)
+    b_past = freeze_one(c_past)
+    b_past_later_1 = freeze_one(c_past_later_1)
+    b_past_later_2 = freeze_one(c_past_later_2)
+
+    for c_fut, r_fut, b_fut, expected_withheld in (
+        (c_past_later_1, r_past_later_1, b_past_later_1, 1),
+        (c_past_later_2, r_past_later_2, b_past_later_2, 2),
+    ):
+        assert c_past.feature_state_canonical_json == c_fut.feature_state_canonical_json
+        assert c_past.feature_state_hash == c_fut.feature_state_hash
+        assert c_past.measured_feature_state_tokens == c_fut.measured_feature_state_tokens
+        assert r_past.canonical_json() == r_fut.canonical_json()
+        assert b_past.payload_bytes == b_fut.payload_bytes
+        assert b_past.payload_sha256 == b_fut.payload_sha256
+        assert c_past.withheld_future_record_count == 0
+        assert c_fut.withheld_future_record_count == expected_withheld
+        assert c_fut.withheld_future_reason == "post_cutoff_future_evidence"
+
+    # 3. Positive control: a genuinely available in-window record DOES change state & decision.
+    c_in_window = make_card((past, in_window))
+    r_in_window = evaluate_decision_card(c_in_window)
+    b_in_window = freeze_one(c_in_window)
+    assert c_in_window.feature_state_hash != c_past.feature_state_hash
+    assert c_in_window.measured_feature_state_tokens != c_past.measured_feature_state_tokens
+    assert r_in_window.selected_choice == "cannot_tell"
+    assert r_in_window.abstention_reason == "conflicting_evidence"
+    assert r_in_window.canonical_json() != r_past.canonical_json()
+    assert b_in_window.payload_sha256 != b_past.payload_sha256
+    assert b_in_window.max_admitted_availability_utc == stamp(20)
+
+
+def test_p2_backend_identity_frozen_revalidation_card_metadata_and_hardening() -> None:
+    """Disposition P2-1, P2-2, P2-3, and P2-5 via adverse controls through ordinary entry points."""
+    cutoff = datetime(2026, 8, 18, 14, 30, tzinfo=UTC)
+    card = build_decision_card(
+        case_id="FICT-P2-CASE",
+        source_identity="fictional-atelier-filings",
+        source_version="2026.08-synth-v1",
+        source_as_of_utc=datetime(2026, 8, 18, 14, 0, tzinfo=UTC),
+        actual_availability_utc=datetime(2026, 8, 18, 14, 5, tzinfo=UTC),
+        observation_cutoff_utc=cutoff,
+        question="Does fictional evidence support a veto?",
+        choices=_BASE_CHOICES,
+        records=(
+            _fictional_record(
+                record_id="FICT-P2-REC",
+                source_as_of_utc=datetime(2026, 8, 18, 14, 0, tzinfo=UTC),
+                actual_availability_utc=datetime(2026, 8, 18, 14, 5, tzinfo=UTC),
+                signal_stance="veto_risk",
+            ),
+        ),
+    )
+
+    # P2-1a: TypeSafe SDK rejects non-pinned hosted model.
+    with pytest.raises((DecisionCardError, ValidationError), match="pinned hosted model"):
+        OfflineTypeSafeJevBackend(requested_model="gpt-4o-mini")
+
+    # P2-1b: Lying backend mismatching descriptor role, model, or tokenizer is rejected.
+    honest_s1_result = evaluate_decision_card(card, backend=OfflineSystemOneAdapterBackend())
+
+    class _LyingRoleBackend:
+        descriptor = OfflineTypeSafeJevBackend().descriptor
+
+        def evaluate(self, card: DecisionCard) -> TypedProbabilityResult:
+            del card
+            return honest_s1_result
+
+    with pytest.raises(DecisionCardError, match="backend_role_id"):
+        evaluate_decision_card(card, backend=_LyingRoleBackend())
+
+    bad_tok_result = evaluate_decision_card(card).model_copy(
+        update={"tokenizer_id": "tiktoken==0.14.0:cl100k_base"}
+    )
+
+    class _LyingTokenizerBackend:
+        descriptor = OfflineTypeSafeJevBackend().descriptor
+
+        def evaluate(self, card: DecisionCard) -> TypedProbabilityResult:
+            del card
+            return bad_tok_result
+
+    with pytest.raises(DecisionCardError, match="tokenizer_id"):
+        evaluate_decision_card(card, backend=_LyingTokenizerBackend())
+
+    # P2-5: Jev alias spellings rejected on System One comparator; None backend result typed error.
+    for jev_alias in ("jev_1.14.0", "jev-latest", "JEV_latest", "jev", "typesafe/jev-1.14.0"):
+        with pytest.raises((DecisionCardError, ValidationError), match="distinct from hosted Jev"):
+            OfflineSystemOneAdapterBackend(
+                adapter_extra="openai",
+                provider="openai",
+                provider_model=jev_alias,
+            )
+
+    class _NullBackend:
+        descriptor = OfflineTypeSafeJevBackend().descriptor
+
+        def evaluate(self, card: DecisionCard) -> Any:
+            del card
+            return None
+
+    with pytest.raises(DecisionCardError, match="invalid result type NoneType"):
+        evaluate_decision_card(card, backend=_NullBackend())
+
+    # P2-3: Unhashed card metadata drift against hashed feature_state is rejected.
+    with pytest.raises((DecisionCardError, ValidationError), match="evidence_regime"):
+        DecisionCard.model_validate({**card.model_dump(), "evidence_regime": "absent"})
+    with pytest.raises((DecisionCardError, ValidationError), match="admitted_record_ids"):
+        DecisionCard.model_validate({**card.model_dump(), "admitted_record_ids": ("ZZZ",)})
+    leaked_state = {**card.feature_state, "withheld_future_record_count": 1}
+    leaked_json = canonical_serialize(leaked_state)
+    with pytest.raises((DecisionCardError, ValidationError), match="withheld_future_record_count"):
+        DecisionCard.model_validate(
+            {
+                **card.model_dump(),
+                "feature_state": leaked_state,
+                "feature_state_canonical_json": leaked_json,
+                "feature_state_hash": hashlib.sha256(leaked_json.encode("utf-8")).hexdigest(),
+                "measured_feature_state_tokens": measure_feature_state_tokens(
+                    leaked_json
+                ).token_count,
+            }
+        )
+
+    # P2-2: Re-validation catches recomputed-digest payload tampering and requires expected digest.
+    auth = SourceAuthorization(
+        authorization_id="AUTH-P2-FREEZE",
+        authorized_by="offline-p2-harness",
+        allowed_sources=("fictional-atelier-filings",),
+    )
+    policy = _prospective_fresh_policy(max_source_age_seconds=3_600)
+    batch = evaluate_decision_card_batch(
+        ProspectiveSolverBatchInput(
+            batch_id="BATCH-P2",
+            corpus_version="fictional-corpus-0.1.0",
+            evaluator_version="jev-eval-0.1.0",
+            source_authorization=auth,
+            freshness_policy=policy,
+            observation_cutoff_utc=cutoff,
+            cards=(card,),
+        ),
+        frozen_at_utc=cutoff,
+    )
+
+    def _rehash_tampered(mutator: Any) -> FrozenPredictionBatch:
+        doc = json.loads(batch.payload_bytes.decode("utf-8"))
+        mutator(doc)
+        new_bytes = canonical_serialize(doc).encode("utf-8")
+        new_sha = hashlib.sha256(new_bytes).hexdigest()
+        return batch.model_copy(update={"payload_bytes": new_bytes, "payload_sha256": new_sha})
+
+    bad_simplex = _rehash_tampered(
+        lambda d: d["predictions"][0]["probabilities"].update({"veto": "3.0"})
+    )
+    with pytest.raises(FrozenBatchIntegrityError, match="re-validation"):
+        bad_simplex.verify_integrity()
+
+    bad_mult = _rehash_tampered(
+        lambda d: d["predictions"][0]["advisory"].update({"size_multiplier": "5"})
+    )
+    with pytest.raises(FrozenBatchIntegrityError, match="re-validation"):
+        bad_mult.verify_integrity()
+
+    bad_backend_role = _rehash_tampered(
+        lambda d: d["backend"].update({"role_id": "system_one_adapter"})
+    )
+    with pytest.raises(FrozenBatchIntegrityError, match="backend"):
+        bad_backend_role.verify_integrity()
+
+    expectations_no_digest = SyntheticScorerExpectationSet(
+        batch_id="BATCH-P2",
+        corpus_version="fictional-corpus-0.1.0",
+        evaluator_version="jev-eval-0.1.0",
+        source_authorization_id="AUTH-P2-FREEZE",
+        observation_cutoff_utc=cutoff,
+        expected_freshness_mode="prospective_fresh",
+        expected_freshness_policy_receipt_sha256=policy.receipt_sha256(),
+        expectations=(
+            SyntheticScorerExpectation(
+                case_id="FICT-P2-CASE",
+                expected_choice="veto",
+                expected_advisory_action="veto",
+            ),
+        ),
+    )
+    with pytest.raises(FrozenBatchIntegrityError, match="expected_payload_sha256"):
+        score_frozen_prediction_batch(batch, expectations_no_digest)
+    with pytest.raises(FrozenBatchIntegrityError, match="mismatches independently"):
+        score_frozen_prediction_batch(
+            batch, expectations_no_digest, expected_payload_sha256="0" * 64
+        )
+
+
+def test_p2_4_freshness_policy_prospective_controls_and_declared_historical_replay() -> None:
+    """Enforce P2-4 freshness ruling: in-window, boundary, stale-under-new-freeze, historical."""
+    cutoff = datetime(2026, 8, 18, 14, 30, tzinfo=UTC)
+    auth = SourceAuthorization(
+        authorization_id="AUTH-FRESH-567",
+        authorized_by="offline-freshness-harness",
+        allowed_sources=("fictional-atelier-filings",),
+    )
+
+    # 1. No universal default numeric age; missing/inapplicable policies fail closed.
+    with pytest.raises((FreshnessPolicyError, ValidationError), match="max_source_age_seconds"):
+        FreshnessPolicy(
+            policy_id="POL-NO-AGE",
+            policy_version="1.0.0",
+            effective_from_utc=datetime(2026, 7, 1, 0, 0, tzinfo=UTC),
+            mode="prospective_fresh",
+            max_source_age_seconds=None,
+        )
+    with pytest.raises(
+        (FreshnessPolicyError, ValidationError), match="max_source_age_seconds=None"
+    ):
+        FreshnessPolicy(
+            policy_id="POL-HIST-BOUNDED",
+            policy_version="1.0.0",
+            effective_from_utc=datetime(2026, 7, 1, 0, 0, tzinfo=UTC),
+            mode="historical_offline_replay",
+            max_source_age_seconds=3_600,
+        )
+    future_effective_policy = _prospective_fresh_policy(
+        max_source_age_seconds=3_600,
+        effective_from_utc=datetime(2026, 9, 1, 0, 0, tzinfo=UTC),
+    )
+
+    # 2. In-window (age 1800s <= 3600s) and exact boundary (age 3600s == 3600s) PASS.
+    policy_1h = _prospective_fresh_policy(max_source_age_seconds=3_600)
+    card_in_window = build_decision_card(
+        case_id="FICT-FRESH-INWIN",
+        source_identity="fictional-atelier-filings",
+        source_version="2026.08-synth-v1",
+        source_as_of_utc=datetime(2026, 8, 18, 14, 0, tzinfo=UTC),
+        actual_availability_utc=datetime(2026, 8, 18, 14, 10, tzinfo=UTC),
+        observation_cutoff_utc=cutoff,
+        question="In-window freshness control?",
+        choices=_BASE_CHOICES,
+        records=(
+            _fictional_record(
+                record_id="FICT-FW-1",
+                source_as_of_utc=datetime(2026, 8, 18, 14, 0, tzinfo=UTC),
+                actual_availability_utc=datetime(2026, 8, 18, 14, 10, tzinfo=UTC),
+            ),
+        ),
+    )
+    card_at_boundary = build_decision_card(
+        case_id="FICT-FRESH-BOUNDARY",
+        source_identity="fictional-atelier-filings",
+        source_version="2026.08-synth-v1",
+        source_as_of_utc=datetime(2026, 8, 18, 13, 30, tzinfo=UTC),
+        actual_availability_utc=datetime(2026, 8, 18, 14, 10, tzinfo=UTC),
+        observation_cutoff_utc=cutoff,
+        question="Exact boundary freshness control?",
+        choices=_BASE_CHOICES,
+        records=(
+            _fictional_record(
+                record_id="FICT-FB-1",
+                source_as_of_utc=datetime(2026, 8, 18, 13, 30, tzinfo=UTC),
+                actual_availability_utc=datetime(2026, 8, 18, 14, 10, tzinfo=UTC),
+            ),
+        ),
+    )
+
+    with pytest.raises((FreshnessPolicyError, ValidationError), match="not effective yet"):
+        ProspectiveSolverBatchInput(
+            batch_id="BATCH-INAPPLICABLE",
+            corpus_version="fictional-corpus-0.1.0",
+            evaluator_version="jev-eval-0.1.0",
+            source_authorization=auth,
+            freshness_policy=future_effective_policy,
+            observation_cutoff_utc=cutoff,
+            cards=(card_in_window,),
+        )
+    with pytest.raises(ValidationError):
+        ProspectiveSolverBatchInput.model_validate(
+            {
+                "batch_id": "BATCH-MISSING-POL",
+                "corpus_version": "fictional-corpus-0.1.0",
+                "evaluator_version": "jev-eval-0.1.0",
+                "source_authorization": auth,
+                "observation_cutoff_utc": cutoff,
+                "cards": (card_in_window,),
+            }
+        )
+
+    fresh_batch = evaluate_decision_card_batch(
+        ProspectiveSolverBatchInput(
+            batch_id="BATCH-FRESH-OK",
+            corpus_version="fictional-corpus-0.1.0",
+            evaluator_version="jev-eval-0.1.0",
+            source_authorization=auth,
+            freshness_policy=policy_1h,
+            observation_cutoff_utc=cutoff,
+            cards=(card_in_window, card_at_boundary),
+        ),
+        frozen_at_utc=cutoff,
+    )
+    fresh_expectations = SyntheticScorerExpectationSet(
+        batch_id="BATCH-FRESH-OK",
+        corpus_version="fictional-corpus-0.1.0",
+        evaluator_version="jev-eval-0.1.0",
+        source_authorization_id="AUTH-FRESH-567",
+        observation_cutoff_utc=cutoff,
+        expected_freshness_mode="prospective_fresh",
+        expected_freshness_policy_receipt_sha256=policy_1h.receipt_sha256(),
+        expected_payload_sha256=fresh_batch.payload_sha256,
+        expectations=(
+            SyntheticScorerExpectation(
+                case_id="FICT-FRESH-BOUNDARY",
+                expected_choice="veto",
+                expected_advisory_action="veto",
+            ),
+            SyntheticScorerExpectation(
+                case_id="FICT-FRESH-INWIN",
+                expected_choice="veto",
+                expected_advisory_action="veto",
+            ),
+        ),
+    )
+    fresh_report = score_frozen_prediction_batch(fresh_batch, fresh_expectations)
+    assert fresh_report.prospective_freshness_verified is True
+    assert fresh_report.freshness_mode == "prospective_fresh"
+
+    # Mismatched policy receipt fails scoring closed.
+    bad_receipt_expectations = fresh_expectations.model_copy(
+        update={"expected_freshness_policy_receipt_sha256": "a" * 64}
+    )
+    with pytest.raises(FreshnessPolicyError, match="freshness_policy_receipt_sha256 mismatch"):
+        score_frozen_prediction_batch(fresh_batch, bad_receipt_expectations)
+
+    # 3. Stale required source (1s over boundary, and 2019 stale source) CANNOT be refreshed by
+    #    a later freeze, fresh publication/availability timestamp, or a newer companion record.
+    card_one_sec_stale = build_decision_card(
+        case_id="FICT-STALE-1S",
+        source_identity="fictional-atelier-filings",
+        source_version="2026.08-synth-v1",
+        source_as_of_utc=datetime(2026, 8, 18, 14, 0, tzinfo=UTC),
+        actual_availability_utc=datetime(2026, 8, 18, 14, 25, tzinfo=UTC),
+        observation_cutoff_utc=cutoff,
+        question="Stale required source with newer companion?",
+        choices=_BASE_CHOICES,
+        records=(
+            _fictional_record(
+                record_id="FICT-STALE-REQ",
+                source_as_of_utc=datetime(2026, 8, 18, 13, 29, 59, tzinfo=UTC),
+                actual_availability_utc=datetime(2026, 8, 18, 14, 25, tzinfo=UTC),
+            ),
+            _fictional_record(
+                record_id="FICT-FRESH-COMPANION",
+                source_as_of_utc=datetime(2026, 8, 18, 14, 20, tzinfo=UTC),
+                actual_availability_utc=datetime(2026, 8, 18, 14, 25, tzinfo=UTC),
+            ),
+        ),
+    )
+    with pytest.raises((FreshnessPolicyError, ValidationError), match="exceeds registered maximum"):
+        evaluate_decision_card(
+            card_one_sec_stale,
+            evaluation_time_utc=datetime(2026, 8, 18, 14, 45, tzinfo=UTC),
+            freshness_policy=policy_1h,
+        )
+    with pytest.raises((FreshnessPolicyError, ValidationError), match="exceeds registered maximum"):
+        ProspectiveSolverBatchInput(
+            batch_id="BATCH-STALE-COMPANION",
+            corpus_version="fictional-corpus-0.1.0",
+            evaluator_version="jev-eval-0.1.0",
+            source_authorization=auth,
+            freshness_policy=policy_1h,
+            observation_cutoff_utc=cutoff,
+            cards=(card_one_sec_stale,),
+        )
+
+    # 4. Stale 2019 source under fresh freeze (23:00Z) rejected in prospective_fresh mode,
+    #    allowed ONLY under explicitly declared historical_offline_replay mode.
+    card_2019 = build_decision_card(
+        case_id="FICT-STALE-2019",
+        source_identity="fictional-atelier-filings",
+        source_version="2026.08-synth-v1",
+        source_as_of_utc=datetime(2019, 1, 15, 12, 0, tzinfo=UTC),
+        actual_availability_utc=datetime(2026, 8, 18, 14, 5, tzinfo=UTC),
+        observation_cutoff_utc=cutoff,
+        question="Historical 2019 source replay?",
+        choices=_BASE_CHOICES,
+        records=(
+            _fictional_record(
+                record_id="FICT-2019-REC",
+                source_as_of_utc=datetime(2019, 1, 15, 12, 0, tzinfo=UTC),
+                actual_availability_utc=datetime(2026, 8, 18, 14, 5, tzinfo=UTC),
+            ),
+        ),
+    )
+    with pytest.raises((FreshnessPolicyError, ValidationError), match="exceeds registered maximum"):
+        ProspectiveSolverBatchInput(
+            batch_id="BATCH-2019-PROSPECTIVE",
+            corpus_version="fictional-corpus-0.1.0",
+            evaluator_version="jev-eval-0.1.0",
+            source_authorization=auth,
+            freshness_policy=policy_1h,
+            observation_cutoff_utc=cutoff,
+            cards=(card_2019,),
+        )
+
+    hist_policy = _historical_replay_policy()
+    hist_batch = evaluate_decision_card_batch(
+        ProspectiveSolverBatchInput(
+            batch_id="BATCH-2019-HISTORICAL",
+            corpus_version="fictional-corpus-0.1.0",
+            evaluator_version="jev-eval-0.1.0",
+            source_authorization=auth,
+            freshness_policy=hist_policy,
+            observation_cutoff_utc=cutoff,
+            cards=(card_2019,),
+        ),
+        frozen_at_utc=datetime(2026, 8, 18, 23, 0, tzinfo=UTC),
+    )
+    assert hist_batch.freshness_mode == "historical_offline_replay"
+    assert hist_batch.oldest_required_source_as_of_utc == datetime(2019, 1, 15, 12, 0, tzinfo=UTC)
+
+    # Cannot score a historical replay batch as prospective_fresh.
+    wrong_mode_expectations = SyntheticScorerExpectationSet(
+        batch_id="BATCH-2019-HISTORICAL",
+        corpus_version="fictional-corpus-0.1.0",
+        evaluator_version="jev-eval-0.1.0",
+        source_authorization_id="AUTH-FRESH-567",
+        observation_cutoff_utc=cutoff,
+        expected_freshness_mode="prospective_fresh",
+        expected_freshness_policy_receipt_sha256=hist_policy.receipt_sha256(),
+        expected_payload_sha256=hist_batch.payload_sha256,
+        expectations=(
+            SyntheticScorerExpectation(
+                case_id="FICT-STALE-2019",
+                expected_choice="veto",
+                expected_advisory_action="veto",
+            ),
+        ),
+    )
+    with pytest.raises(FreshnessPolicyError, match="freshness_mode mismatch"):
+        score_frozen_prediction_batch(hist_batch, wrong_mode_expectations)
+
+    hist_expectations = wrong_mode_expectations.model_copy(
+        update={"expected_freshness_mode": "historical_offline_replay"}
+    )
+    hist_report = score_frozen_prediction_batch(hist_batch, hist_expectations)
+    assert hist_report.freshness_mode == "historical_offline_replay"
+    assert hist_report.prospective_freshness_verified is False
+    assert hist_report.accuracy == Decimal("1.000000")
 
 
 def test_advisory_boundaries_zero_execution_zero_l8_and_immutable_risk_hash() -> None:

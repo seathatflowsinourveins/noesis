@@ -14,14 +14,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol, Self
 
 import tiktoken
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from evals.prompt_cache_bank import (
     FIT_END_DATE,
@@ -69,6 +70,10 @@ class AdvisoryBoundaryViolationError(DecisionCardError):
     """Raised when an advisory output attempts non-veto/non-downsize or execution semantics."""
 
 
+class FreshnessPolicyError(DecisionCardError):
+    """Raised on missing/inapplicable freshness policy, expired source, or receipt mismatch."""
+
+
 # ---------------------------------------------------------------------------
 # Pinned Constants & Upstream Role Registry (Licenses & Notices Preserved)
 # ---------------------------------------------------------------------------
@@ -106,13 +111,11 @@ SystemOneEntryMethod = Literal[
 ]
 
 AdvisoryAction = Literal["none", "downsize", "veto"]
-EvidenceRegime = Literal["sufficient", "absent", "conflicting", "future_only"]
-AbstentionReason = Literal[
-    "none",
-    "absent_evidence",
-    "conflicting_evidence",
-    "future_evidence",
-]
+EvidenceRegime = Literal["sufficient", "absent", "conflicting"]
+AuditEvidenceRegime = Literal["sufficient", "absent", "conflicting", "future_only"]
+WithheldFutureReason = Literal["none", "post_cutoff_future_evidence"]
+AbstentionReason = Literal["none", "absent_evidence", "conflicting_evidence"]
+FreshnessMode = Literal["prospective_fresh", "historical_offline_replay"]
 UpstreamRoleId = Literal[
     "typesafe_sdk",
     "system_one_adapter",
@@ -128,6 +131,10 @@ DocumentKind = Literal[
 ]
 SignalStance = Literal["veto_risk", "downsize_risk", "clear_pass", "neutral_unclear"]
 
+_JEV_MODEL_ALIAS_RE: Final[re.Pattern[str]] = re.compile(r"(?i)(?:^|[/:\s._-])jev(?:$|[^a-z])")
+_FORBIDDEN_SOLVER_STATE_KEYS: Final[frozenset[str]] = frozenset(
+    {"withheld_future_record_count", "audit_evidence_regime", "withheld_future_reason"}
+)
 _QUANT_PROB = Decimal("0.000001")
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
@@ -474,6 +481,7 @@ class FictionalSourceRecord(BaseModel):
     document_kind: DocumentKind
     signal_stance: SignalStance
     confidence_weight: Decimal
+    required_source: bool = True
     summary_facts: dict[str, str | int | bool] = Field(default_factory=dict)
     is_fictional_record: Literal[True] = True
 
@@ -635,8 +643,10 @@ class DecisionCard(BaseModel):
     tokenizer: TokenizerSpec
     measured_feature_state_tokens: int = Field(ge=1, le=MAX_FEATURE_STATE_TOKENS)
     evidence_regime: EvidenceRegime
+    audit_evidence_regime: AuditEvidenceRegime | None = None
     admitted_record_ids: tuple[str, ...] = ()
     withheld_future_record_count: int = Field(default=0, ge=0)
+    withheld_future_reason: WithheldFutureReason = "none"
     docjev_applied: bool = False
     is_fictional_card: Literal[True] = True
 
@@ -677,26 +687,45 @@ class DecisionCard(BaseModel):
                 f"Card {self.case_id!r} actual_availability_utc ({_format_utc_iso(avail)}) "
                 f"precedes source_as_of_utc ({_format_utc_iso(as_of)})"
             )
-        if self.evidence_regime != "future_only" and avail > cutoff:
-            raise TimestampOrderingError(
-                f"Card {self.case_id!r} actual_availability_utc ({_format_utc_iso(avail)}) "
-                f"exceeds observation_cutoff_utc ({_format_utc_iso(cutoff)})"
-            )
         if as_of > cutoff:
             raise TimestampOrderingError(
                 f"Card {self.case_id!r} source_as_of_utc ({_format_utc_iso(as_of)}) "
                 f"exceeds observation_cutoff_utc ({_format_utc_iso(cutoff)})"
             )
+
+        # P1-1 structural enforcement: forbidden future/audit keys must never enter feature_state.
+        leaked_keys = sorted(set(self.feature_state.keys()) & _FORBIDDEN_SOLVER_STATE_KEYS)
+        if leaked_keys:
+            raise DecisionCardError(
+                f"Solver-visible feature_state must not expose future/audit keys {leaked_keys!r}"
+            )
+
         raw_admitted = self.feature_state.get("admitted_evidence", [])
         if not isinstance(raw_admitted, list):
             raise DecisionCardError("feature_state.admitted_evidence must be a list")
-        if self.evidence_regime == "future_only" and (raw_admitted or self.admitted_record_ids):
-            raise TimestampOrderingError(
-                f"future_only card {self.case_id!r} must not carry admitted evidence"
-            )
+
+        extracted_record_ids: list[str] = []
+        extracted_stances: list[str] = []
         for idx, item in enumerate(raw_admitted):
             if not isinstance(item, Mapping):
                 raise DecisionCardError(f"feature_state.admitted_evidence[{idx}] must be a mapping")
+            rid = item.get("record_id")
+            if not isinstance(rid, str) or not rid.strip():
+                raise DecisionCardError(
+                    f"feature_state.admitted_evidence[{idx}].record_id must be a non-empty str"
+                )
+            extracted_record_ids.append(rid.strip())
+            stance = item.get("signal_stance")
+            if stance not in {"veto_risk", "downsize_risk", "clear_pass", "neutral_unclear"}:
+                raise DecisionCardError(
+                    f"feature_state.admitted_evidence[{idx}].signal_stance invalid: {stance!r}"
+                )
+            extracted_stances.append(str(stance))
+            req_flag = item.get("required_source", True)
+            if not isinstance(req_flag, bool):
+                raise DecisionCardError(
+                    f"feature_state.admitted_evidence[{idx}].required_source must be a bool"
+                )
             rec_as_of = assert_research_timestamp_allowed(
                 _parse_utc_iso_strict(
                     item.get("source_as_of_utc"),
@@ -724,6 +753,65 @@ class DecisionCard(BaseModel):
                     f"({_format_utc_iso(rec_avail)}) exceeds observation_cutoff_utc "
                     f"({_format_utc_iso(cutoff)})"
                 )
+
+        # P2-3: Bind solver-consumed card metadata strictly to the hashed canonical feature_state.
+        if tuple(extracted_record_ids) != self.admitted_record_ids:
+            raise DecisionCardError(
+                f"admitted_record_ids {self.admitted_record_ids!r} does not match "
+                f"feature_state admitted_evidence ids {tuple(extracted_record_ids)!r}"
+            )
+        recomputed_causal_regime = _classify_causal_regime_from_stances(extracted_stances)
+        if self.feature_state.get("evidence_regime") != recomputed_causal_regime:
+            raise DecisionCardError(
+                f"feature_state.evidence_regime ({self.feature_state.get('evidence_regime')!r}) "
+                f"does not match admitted evidence ({recomputed_causal_regime!r})"
+            )
+        if self.evidence_regime != recomputed_causal_regime:
+            raise DecisionCardError(
+                f"Card evidence_regime ({self.evidence_regime!r}) does not match canonical "
+                f"feature_state regime ({recomputed_causal_regime!r})"
+            )
+        for key, expected_val in (
+            ("case_id", self.case_id),
+            ("observation_cutoff_utc", _format_utc_iso(cutoff)),
+            ("source_identity", self.source_identity),
+            ("source_version", self.source_version),
+        ):
+            if self.feature_state.get(key) != expected_val:
+                raise DecisionCardError(
+                    f"feature_state[{key!r}] ({self.feature_state.get(key)!r}) does not match "
+                    f"card field ({expected_val!r})"
+                )
+
+        expected_audit_regime: AuditEvidenceRegime = (
+            "future_only"
+            if (not extracted_record_ids and self.withheld_future_record_count > 0)
+            else recomputed_causal_regime
+        )
+        resolved_audit_regime = (
+            self.audit_evidence_regime
+            if self.audit_evidence_regime is not None
+            else expected_audit_regime
+        )
+        if resolved_audit_regime != expected_audit_regime:
+            raise DecisionCardError(
+                f"audit_evidence_regime ({resolved_audit_regime!r}) inconsistent with "
+                f"admitted evidence and withheld_future_record_count ({expected_audit_regime!r})"
+            )
+        expected_withheld_reason: WithheldFutureReason = (
+            "post_cutoff_future_evidence" if self.withheld_future_record_count > 0 else "none"
+        )
+        if self.withheld_future_reason != expected_withheld_reason:
+            raise DecisionCardError(
+                f"withheld_future_reason ({self.withheld_future_reason!r}) inconsistent with "
+                f"withheld_future_record_count={self.withheld_future_record_count}"
+            )
+        if resolved_audit_regime != "future_only" and avail > cutoff:
+            raise TimestampOrderingError(
+                f"Card {self.case_id!r} actual_availability_utc ({_format_utc_iso(avail)}) "
+                f"exceeds observation_cutoff_utc ({_format_utc_iso(cutoff)})"
+            )
+        object.__setattr__(self, "audit_evidence_regime", resolved_audit_regime)
         object.__setattr__(self, "fit_cutoff_utc", fit_cutoff)
         object.__setattr__(self, "source_as_of_utc", as_of)
         object.__setattr__(self, "actual_availability_utc", avail)
@@ -778,20 +866,20 @@ class DecisionCard(BaseModel):
         return canonical_serialize(self)
 
 
-def _classify_evidence_regime(
-    admitted: Sequence[FictionalSourceRecord],
-    withheld_future: Sequence[FictionalSourceRecord],
-) -> EvidenceRegime:
-    if not admitted:
-        return "future_only" if withheld_future else "absent"
-    directional_stances = {
-        rec.signal_stance for rec in admitted if rec.signal_stance != "neutral_unclear"
-    }
+def _classify_causal_regime_from_stances(stances: Sequence[str]) -> EvidenceRegime:
+    directional_stances = {s for s in stances if s != "neutral_unclear"}
     if not directional_stances:
         return "absent"
     if len(directional_stances) > 1:
         return "conflicting"
     return "sufficient"
+
+
+def _classify_evidence_regime(
+    admitted: Sequence[FictionalSourceRecord],
+) -> EvidenceRegime:
+    """Compute strictly causal solver-visible regime using ONLY admitted pre-cutoff records."""
+    return _classify_causal_regime_from_stances([rec.signal_stance for rec in admitted])
 
 
 def build_decision_card(
@@ -894,13 +982,20 @@ def build_decision_card(
         )
     )
 
-    evidence_regime = _classify_evidence_regime(admitted, withheld_future)
-    if evidence_regime != "future_only" and avail > cutoff:
+    evidence_regime = _classify_evidence_regime(admitted)
+    audit_evidence_regime: AuditEvidenceRegime = (
+        "future_only" if (not admitted and withheld_future) else evidence_regime
+    )
+    withheld_future_reason: WithheldFutureReason = (
+        "post_cutoff_future_evidence" if withheld_future else "none"
+    )
+    if audit_evidence_regime != "future_only" and avail > cutoff:
         raise TimestampOrderingError(
             f"Card {cleaned_case_id!r} actual_availability_utc ({_format_utc_iso(avail)}) "
             f"exceeds observation_cutoff_utc ({_format_utc_iso(cutoff)})"
         )
 
+    # Strictly causal solver-visible feature_state: contains ZERO post-cutoff counts or flags.
     feature_state: dict[str, Any] = {
         "admitted_evidence": [
             {
@@ -909,6 +1004,7 @@ def build_decision_card(
                 "document_kind": rec.document_kind,
                 "issuer_alias": rec.issuer_alias,
                 "record_id": rec.record_id,
+                "required_source": rec.required_source,
                 "signal_stance": rec.signal_stance,
                 "source_as_of_utc": _format_utc_iso(rec.source_as_of_utc),
                 "source_identity": rec.source_identity,
@@ -922,7 +1018,6 @@ def build_decision_card(
         "observation_cutoff_utc": _format_utc_iso(cutoff),
         "source_identity": cleaned_source_id,
         "source_version": cleaned_source_ver,
-        "withheld_future_record_count": len(withheld_future),
     }
 
     docjev_applied = False
@@ -942,7 +1037,7 @@ def build_decision_card(
             context=f"DecisionCard[{cleaned_case_id}].extra_feature_fields",
         )
         for key in sorted(extra_feature_fields.keys()):
-            if key in feature_state:
+            if key in feature_state or key in _FORBIDDEN_SOLVER_STATE_KEYS:
                 raise DecisionCardError(
                     f"extra_feature_fields may not overwrite reserved key {key!r}"
                 )
@@ -975,8 +1070,10 @@ def build_decision_card(
         tokenizer=measurement.tokenizer,
         measured_feature_state_tokens=measurement.token_count,
         evidence_regime=evidence_regime,
+        audit_evidence_regime=audit_evidence_regime,
         admitted_record_ids=tuple(rec.record_id for rec in admitted),
         withheld_future_record_count=len(withheld_future),
+        withheld_future_reason=withheld_future_reason,
         docjev_applied=docjev_applied,
     )
 
@@ -1144,9 +1241,31 @@ class BackendDescriptor(BaseModel):
 
     @model_validator(mode="after")
     def _validate_backend_identity(self) -> Self:
+        expected_role = UPSTREAM_ROLE_REGISTRY[self.role_id]
+        if self.version != expected_role.version:
+            raise DecisionCardError(
+                f"{self.role_id} version must match pinned {expected_role.version!r}, "
+                f"got {self.version!r}"
+            )
+        if self.spdx_license != expected_role.spdx_license:
+            raise DecisionCardError(
+                f"{self.role_id} spdx_license must match pinned {expected_role.spdx_license!r}, "
+                f"got {self.spdx_license!r}"
+            )
+        if self.pin_ref != expected_role.pin_ref:
+            raise DecisionCardError(
+                f"{self.role_id} pin_ref must match pinned {expected_role.pin_ref!r}, "
+                f"got {self.pin_ref!r}"
+            )
+
         if self.role_id == "typesafe_sdk":
             if self.hosted_jev_backend is not True:
                 raise DecisionCardError("typesafe_sdk descriptor must set hosted_jev_backend=True")
+            if self.requested_model != TYPESAFE_HOSTED_MODEL_ID:
+                raise DecisionCardError(
+                    f"typesafe_sdk descriptor must specify pinned hosted model "
+                    f"{TYPESAFE_HOSTED_MODEL_ID!r}, got {self.requested_model!r}"
+                )
         elif self.role_id == "system_one_adapter":
             if self.hosted_jev_backend is not False:
                 raise DecisionCardError(
@@ -1171,7 +1290,7 @@ class BackendDescriptor(BaseModel):
                 raise DecisionCardError(
                     "system_one_adapter requires explicit provider_model matching requested_model"
                 )
-            if self.provider_model.lower().startswith("jev-"):
+            if _JEV_MODEL_ALIAS_RE.search(self.provider_model):
                 raise DecisionCardError(
                     f"system_one_adapter comparator must specify a provider model distinct from "
                     f"hosted Jev, got {self.provider_model!r}"
@@ -1236,8 +1355,12 @@ def _derive_deterministic_decision(
     *,
     primary_confidence_bias: Decimal,
 ) -> tuple[dict[str, Decimal], str, AbstentionReason, AdvisoryDirective]:
-    """Pure offline fixture solver operating solely on `card.feature_state` and `card.choices`."""
-    if card.evidence_regime == "absent":
+    """Pure causal offline fixture solver operating solely on hashed `card.feature_state`."""
+    admitted = card.feature_state.get("admitted_evidence", [])
+    causal_regime = _classify_causal_regime_from_stances(
+        [str(item.get("signal_stance", "")) for item in admitted if isinstance(item, Mapping)]
+    )
+    if causal_regime == "absent":
         probs = _build_simplex_probabilities(
             card.choices, primary_choice=ABSTAIN_CHOICE, primary_mass=Decimal("0.880000")
         )
@@ -1247,7 +1370,7 @@ def _derive_deterministic_decision(
             "absent_evidence",
             AdvisoryDirective(action="downsize", size_multiplier=Decimal("0.50")),
         )
-    if card.evidence_regime == "conflicting":
+    if causal_regime == "conflicting":
         probs = _build_simplex_probabilities(
             card.choices, primary_choice=ABSTAIN_CHOICE, primary_mass=Decimal("0.820000")
         )
@@ -1257,18 +1380,7 @@ def _derive_deterministic_decision(
             "conflicting_evidence",
             AdvisoryDirective(action="downsize", size_multiplier=Decimal("0.50")),
         )
-    if card.evidence_regime == "future_only":
-        probs = _build_simplex_probabilities(
-            card.choices, primary_choice=ABSTAIN_CHOICE, primary_mass=Decimal("0.920000")
-        )
-        return (
-            probs,
-            ABSTAIN_CHOICE,
-            "future_evidence",
-            AdvisoryDirective(action="downsize", size_multiplier=Decimal("0.50")),
-        )
 
-    admitted = card.feature_state.get("admitted_evidence", [])
     stances = {
         str(item.get("signal_stance", ""))
         for item in admitted
@@ -1543,29 +1655,177 @@ class OfflineOpenAIDecisionsBackend:
 # ---------------------------------------------------------------------------
 
 
+class FreshnessPolicy(BaseModel):
+    """Workload-declared freshness policy registered before freezing and scoring.
+
+    - `prospective_fresh`: requires an explicit non-negative `max_source_age_seconds`
+      (no universal default) and evaluates each required source's `source_as_of_utc`
+      against `observation_cutoff_utc`, separately from `actual_availability_utc <= cutoff`.
+    - `historical_offline_replay`: explicitly declared historical offline replay allowing
+      unbounded source age (`max_source_age_seconds=None`) while preserving PIT/FIT seals.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    policy_id: str = Field(min_length=1)
+    policy_version: str = Field(min_length=1)
+    effective_from_utc: datetime
+    effective_until_utc: datetime | None = None
+    mode: FreshnessMode
+    max_source_age_seconds: int | None = None
+
+    @field_validator("policy_id", "policy_version")
+    @classmethod
+    def _clean_policy_strings(cls, value: str, info: Any) -> str:
+        return _validate_non_empty_str(value, field_name=str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_policy_contract(self) -> Self:
+        eff_from = assert_research_timestamp_allowed(
+            self.effective_from_utc, field_name="effective_from_utc"
+        )
+        eff_until = (
+            assert_research_timestamp_allowed(
+                self.effective_until_utc, field_name="effective_until_utc"
+            )
+            if self.effective_until_utc is not None
+            else None
+        )
+        if eff_until is not None and eff_until < eff_from:
+            raise FreshnessPolicyError(
+                f"FreshnessPolicy {self.policy_id!r} effective_until_utc "
+                f"({_format_utc_iso(eff_until)}) precedes effective_from_utc "
+                f"({_format_utc_iso(eff_from)})"
+            )
+        if self.mode == "prospective_fresh":
+            if (
+                self.max_source_age_seconds is None
+                or isinstance(self.max_source_age_seconds, bool)
+                or self.max_source_age_seconds < 0
+            ):
+                raise FreshnessPolicyError(
+                    "prospective_fresh mode requires an explicit non-negative integer "
+                    "max_source_age_seconds (no universal default age)"
+                )
+        elif self.max_source_age_seconds is not None:
+            raise FreshnessPolicyError(
+                "historical_offline_replay mode must set max_source_age_seconds=None "
+                "(unbounded age applies only to explicitly declared historical replay)"
+            )
+        object.__setattr__(self, "effective_from_utc", eff_from)
+        object.__setattr__(self, "effective_until_utc", eff_until)
+        return self
+
+    def assert_applicable_at(self, observation_cutoff_utc: datetime) -> None:
+        """Require this dated policy to be effective at `observation_cutoff_utc`."""
+        cutoff = normalize_aware_utc(observation_cutoff_utc, field_name="observation_cutoff_utc")
+        if cutoff < self.effective_from_utc:
+            raise FreshnessPolicyError(
+                f"FreshnessPolicy {self.policy_id!r} is not effective yet at "
+                f"{_format_utc_iso(cutoff)} (effective_from_utc="
+                f"{_format_utc_iso(self.effective_from_utc)})"
+            )
+        if self.effective_until_utc is not None and cutoff > self.effective_until_utc:
+            raise FreshnessPolicyError(
+                f"FreshnessPolicy {self.policy_id!r} expired before "
+                f"{_format_utc_iso(cutoff)} (effective_until_utc="
+                f"{_format_utc_iso(self.effective_until_utc)})"
+            )
+
+    def receipt_sha256(self) -> str:
+        """Return deterministic SHA-256 receipt digest for this freshness policy."""
+        return canonical_sha256(self)
+
+
 def _effective_card_availability_utc(card: DecisionCard) -> datetime | None:
     """Return the latest UTC instant at which admitted evidence in `card` became available.
 
-    For `future_only` abstention cards, zero evidence is admitted (`admitted_evidence == []`),
-    so `None` is returned and no future fact constrains evaluation at `observation_cutoff_utc`.
+    Depends strictly on admitted evidence and causal card availability (`<= cutoff`),
+    never on withheld post-cutoff future records.
     """
     raw_admitted = card.feature_state.get("admitted_evidence", [])
-    if card.evidence_regime == "future_only":
-        if raw_admitted:
-            raise TimestampOrderingError(
-                f"future_only card {card.case_id!r} cannot carry admitted evidence"
-            )
-        return None
-    avail_points: list[datetime] = [card.actual_availability_utc]
+    avail_points: list[datetime] = []
+    if card.actual_availability_utc <= card.observation_cutoff_utc:
+        avail_points.append(card.actual_availability_utc)
     for idx, item in enumerate(raw_admitted):
         if isinstance(item, Mapping) and "actual_availability_utc" in item:
             avail_points.append(
                 _parse_utc_iso_strict(
                     item["actual_availability_utc"],
-                    field_name=f"card[{card.case_id}].admitted_evidence[{idx}].actual_availability_utc",
+                    field_name=(
+                        f"card[{card.case_id}].admitted_evidence[{idx}].actual_availability_utc"
+                    ),
                 )
             )
+    if not avail_points:
+        return None
     return max(avail_points)
+
+
+def _oldest_required_source_as_of_utc(card: DecisionCard) -> datetime:
+    """Return oldest required-source `source_as_of_utc` for `card` (causal, pre-cutoff only)."""
+    as_of_points: list[datetime] = [card.source_as_of_utc]
+    raw_admitted = card.feature_state.get("admitted_evidence", [])
+    for idx, item in enumerate(raw_admitted):
+        if isinstance(item, Mapping) and item.get("required_source", True) is True:
+            as_of_points.append(
+                _parse_utc_iso_strict(
+                    item.get("source_as_of_utc"),
+                    field_name=f"card[{card.case_id}].admitted_evidence[{idx}].source_as_of_utc",
+                )
+            )
+    return min(as_of_points)
+
+
+def evaluate_card_freshness(
+    card: DecisionCard,
+    policy: FreshnessPolicy,
+) -> datetime:
+    """Validate `policy` applicability and required-source age against `observation_cutoff_utc`.
+
+    - Separately evaluates each required source's `source_as_of_utc` age against
+      `card.observation_cutoff_utc` (equality at `max_source_age_seconds` passes).
+    - Neither a later freeze timestamp, publication/availability timestamp, nor a newer
+      companion record can refresh an expired required source.
+    - Returns the oldest required-source `source_as_of_utc` for cryptographic batch binding.
+    """
+    if not isinstance(policy, FreshnessPolicy):
+        raise FreshnessPolicyError(
+            f"A registered FreshnessPolicy is required, got {type(policy).__name__}"
+        )
+    policy.assert_applicable_at(card.observation_cutoff_utc)
+    oldest_as_of = _oldest_required_source_as_of_utc(card)
+    if policy.mode == "historical_offline_replay":
+        return oldest_as_of
+
+    assert policy.max_source_age_seconds is not None
+    max_age = timedelta(seconds=policy.max_source_age_seconds)
+    card_age = card.observation_cutoff_utc - card.source_as_of_utc
+    if card_age > max_age:
+        raise FreshnessPolicyError(
+            f"Card {card.case_id!r} required source_as_of_utc "
+            f"({_format_utc_iso(card.source_as_of_utc)}) age ({card_age.total_seconds():.0f}s) "
+            f"at observation_cutoff_utc ({_format_utc_iso(card.observation_cutoff_utc)}) exceeds "
+            f"registered maximum {policy.max_source_age_seconds}s"
+        )
+    raw_admitted = card.feature_state.get("admitted_evidence", [])
+    for idx, item in enumerate(raw_admitted):
+        if not isinstance(item, Mapping) or item.get("required_source", True) is not True:
+            continue
+        rec_id = str(item.get("record_id", f"index-{idx}"))
+        rec_as_of = _parse_utc_iso_strict(
+            item.get("source_as_of_utc"),
+            field_name=f"card[{card.case_id}].admitted_evidence[{idx}].source_as_of_utc",
+        )
+        rec_age = card.observation_cutoff_utc - rec_as_of
+        if rec_age > max_age:
+            raise FreshnessPolicyError(
+                f"Card {card.case_id!r} required record {rec_id!r} source_as_of_utc "
+                f"({_format_utc_iso(rec_as_of)}) age ({rec_age.total_seconds():.0f}s) at "
+                f"observation_cutoff_utc ({_format_utc_iso(card.observation_cutoff_utc)}) exceeds "
+                f"registered maximum {policy.max_source_age_seconds}s"
+            )
+    return oldest_as_of
 
 
 def _assert_card_causal_at_time(
@@ -1600,6 +1860,7 @@ def evaluate_decision_card(
     *,
     backend: OfflineDecisionBackend | None = None,
     evaluation_time_utc: datetime | None = None,
+    freshness_policy: FreshnessPolicy | None = None,
 ) -> TypedProbabilityResult:
     """Ordinary offline evaluation entry point for a single reproducible decision card."""
     if evaluation_time_utc is not None:
@@ -1609,10 +1870,23 @@ def evaluate_decision_card(
             fit_cutoff_utc=card.fit_cutoff_utc,
         )
         _assert_card_causal_at_time(card, instant_utc=eval_ts, instant_name="evaluation_time_utc")
+    if freshness_policy is not None:
+        evaluate_card_freshness(card, freshness_policy)
+
     active_backend: OfflineDecisionBackend = (
         backend if backend is not None else OfflineTypeSafeJevBackend()
     )
+    descriptor = getattr(active_backend, "descriptor", None)
+    if not isinstance(descriptor, BackendDescriptor):
+        raise DecisionCardError(
+            f"Backend descriptor must be a BackendDescriptor, got {type(descriptor).__name__}"
+        )
     result = active_backend.evaluate(card)
+    if not isinstance(result, TypedProbabilityResult):
+        raise DecisionCardError(
+            f"Backend {descriptor.role_id!r} returned invalid result type "
+            f"{type(result).__name__}; expected TypedProbabilityResult"
+        )
     if set(result.probabilities.keys()) != set(card.choices):
         raise ChoiceContractError(
             f"Backend probability keys {sorted(result.probabilities)} do not match "
@@ -1628,6 +1902,49 @@ def evaluate_decision_card(
         raise DecisionCardError("Result feature_state_hash mismatches card")
     if result.measured_feature_state_tokens != card.measured_feature_state_tokens:
         raise DecisionCardError("Result measured_feature_state_tokens mismatches card")
+    if result.tokenizer_id != card.tokenizer.identifier:
+        raise DecisionCardError(
+            f"Result tokenizer_id {result.tokenizer_id!r} mismatches card tokenizer "
+            f"{card.tokenizer.identifier!r}"
+        )
+    if result.backend_role_id != descriptor.role_id:
+        raise DecisionCardError(
+            f"Result backend_role_id {result.backend_role_id!r} mismatches backend descriptor "
+            f"{descriptor.role_id!r}"
+        )
+    if result.hosted_jev_backend != descriptor.hosted_jev_backend:
+        raise DecisionCardError(
+            f"Result hosted_jev_backend ({result.hosted_jev_backend}) mismatches backend "
+            f"descriptor ({descriptor.hosted_jev_backend})"
+        )
+    if result.requested_model != descriptor.requested_model:
+        raise DecisionCardError(
+            f"Result requested_model {result.requested_model!r} mismatches backend descriptor "
+            f"{descriptor.requested_model!r}"
+        )
+    if descriptor.role_id == "system_one_adapter":
+        for meta_key, expected_val in (
+            ("adapter_extra", descriptor.adapter_extra),
+            ("provider", descriptor.provider),
+            ("provider_model", descriptor.provider_model),
+            ("entry_method", descriptor.entry_method),
+        ):
+            if result.backend_metadata.get(meta_key) != expected_val:
+                raise DecisionCardError(
+                    f"Result backend_metadata[{meta_key!r}] "
+                    f"({result.backend_metadata.get(meta_key)!r}) mismatches descriptor "
+                    f"({expected_val!r})"
+                )
+    elif descriptor.role_id == "openai_decisions":
+        for meta_key, expected_val in (
+            ("http_method", OPENAI_DECISIONS_HTTP_METHOD),
+            ("endpoint_path", OPENAI_DECISIONS_ENDPOINT_PATH),
+            ("separately_governed_access", True),
+        ):
+            if result.backend_metadata.get(meta_key) != expected_val:
+                raise DecisionCardError(
+                    f"Result backend_metadata[{meta_key!r}] mismatches openai_decisions descriptor"
+                )
     return result
 
 
@@ -1667,6 +1984,7 @@ class ProspectiveSolverBatchInput(BaseModel):
     corpus_version: str = Field(min_length=1)
     evaluator_version: str = Field(min_length=1)
     source_authorization: SourceAuthorization
+    freshness_policy: FreshnessPolicy
     observation_cutoff_utc: datetime
     fit_cutoff_utc: datetime | None = None
     cards: tuple[DecisionCard, ...]
@@ -1688,6 +2006,7 @@ class ProspectiveSolverBatchInput(BaseModel):
             field_name="observation_cutoff_utc",
             fit_cutoff_utc=fit_cutoff,
         )
+        self.freshness_policy.assert_applicable_at(cutoff)
         if not self.cards:
             raise DecisionCardError("ProspectiveSolverBatchInput.cards must be non-empty")
 
@@ -1717,6 +2036,7 @@ class ProspectiveSolverBatchInput(BaseModel):
                 instant_utc=cutoff,
                 instant_name="observation_cutoff_utc",
             )
+            evaluate_card_freshness(card, self.freshness_policy)
         object.__setattr__(self, "fit_cutoff_utc", fit_cutoff)
         object.__setattr__(self, "observation_cutoff_utc", cutoff)
         return self
@@ -1735,8 +2055,12 @@ class FrozenPredictionBatch(BaseModel):
     corpus_version: str
     evaluator_version: str
     source_authorization: SourceAuthorization
+    freshness_mode: FreshnessMode
+    freshness_policy: FreshnessPolicy
+    freshness_policy_receipt_sha256: str = Field(min_length=64, max_length=64)
     observation_cutoff_utc: datetime
     fit_cutoff_utc: datetime | None = None
+    oldest_required_source_as_of_utc: datetime
     max_admitted_availability_utc: datetime | None = None
     frozen_at_utc: datetime
     tokenizer: TokenizerSpec
@@ -1762,6 +2086,11 @@ class FrozenPredictionBatch(BaseModel):
             field_name="frozen_at_utc",
             fit_cutoff_utc=fit_cutoff,
         )
+        oldest_as_of = assert_research_timestamp_allowed(
+            self.oldest_required_source_as_of_utc,
+            field_name="oldest_required_source_as_of_utc",
+            fit_cutoff_utc=fit_cutoff,
+        )
         max_avail = (
             assert_research_timestamp_allowed(
                 self.max_admitted_availability_utc,
@@ -1771,6 +2100,11 @@ class FrozenPredictionBatch(BaseModel):
             if self.max_admitted_availability_utc is not None
             else None
         )
+        if oldest_as_of > cutoff:
+            raise TimestampOrderingError(
+                f"oldest_required_source_as_of_utc ({_format_utc_iso(oldest_as_of)}) exceeds "
+                f"observation_cutoff_utc ({_format_utc_iso(cutoff)})"
+            )
         if max_avail is not None and max_avail > cutoff:
             raise TimestampOrderingError(
                 f"max_admitted_availability_utc ({_format_utc_iso(max_avail)}) exceeds "
@@ -1786,14 +2120,37 @@ class FrozenPredictionBatch(BaseModel):
                 f"frozen_at_utc ({_format_utc_iso(freeze_ts)}) precedes "
                 f"observation_cutoff_utc ({_format_utc_iso(cutoff)})"
             )
+        if self.freshness_mode != self.freshness_policy.mode:
+            raise FreshnessPolicyError(
+                f"freshness_mode ({self.freshness_mode!r}) does not match "
+                f"freshness_policy.mode ({self.freshness_policy.mode!r})"
+            )
+        expected_receipt = self.freshness_policy.receipt_sha256()
+        if self.freshness_policy_receipt_sha256 != expected_receipt:
+            raise FreshnessPolicyError(
+                f"freshness_policy_receipt_sha256 mismatch: expected {expected_receipt}, "
+                f"got {self.freshness_policy_receipt_sha256}"
+            )
+        self.freshness_policy.assert_applicable_at(cutoff)
+        if self.freshness_mode == "prospective_fresh":
+            assert self.freshness_policy.max_source_age_seconds is not None
+            max_age = timedelta(seconds=self.freshness_policy.max_source_age_seconds)
+            if (cutoff - oldest_as_of) > max_age:
+                raise FreshnessPolicyError(
+                    f"Batch oldest_required_source_as_of_utc ({_format_utc_iso(oldest_as_of)}) "
+                    f"exceeds registered max_source_age_seconds="
+                    f"{self.freshness_policy.max_source_age_seconds} at cutoff "
+                    f"({_format_utc_iso(cutoff)})"
+                )
         object.__setattr__(self, "fit_cutoff_utc", fit_cutoff)
         object.__setattr__(self, "observation_cutoff_utc", cutoff)
+        object.__setattr__(self, "oldest_required_source_as_of_utc", oldest_as_of)
         object.__setattr__(self, "max_admitted_availability_utc", max_avail)
         object.__setattr__(self, "frozen_at_utc", freeze_ts)
         return self
 
     def verify_integrity(self) -> dict[str, Any]:
-        """Verify frozen payload bytes against `payload_sha256` and all bound batch metadata."""
+        """Verify frozen bytes digest and re-validate every bound model, policy, and prediction."""
         actual_sha256 = hashlib.sha256(self.payload_bytes).hexdigest()
         if actual_sha256 != self.payload_sha256:
             raise FrozenBatchIntegrityError(
@@ -1809,7 +2166,11 @@ class FrozenPredictionBatch(BaseModel):
         if not isinstance(decoded, dict):
             raise FrozenBatchIntegrityError("Frozen prediction payload root must be a JSON object")
 
+        if decoded.get("advisory_only") is not True:
+            raise AdvisoryBoundaryViolationError("Frozen payload must assert advisory_only=True")
+
         expected_bindings = {
+            "backend": canonicalize_value(self.backend),
             "batch_id": self.batch_id,
             "case_ids": list(self.case_ids),
             "corpus_version": self.corpus_version,
@@ -1817,6 +2178,9 @@ class FrozenPredictionBatch(BaseModel):
             "fit_cutoff_utc": (
                 _format_utc_iso(self.fit_cutoff_utc) if self.fit_cutoff_utc is not None else None
             ),
+            "freshness_mode": self.freshness_mode,
+            "freshness_policy": canonicalize_value(self.freshness_policy),
+            "freshness_policy_receipt_sha256": self.freshness_policy_receipt_sha256,
             "frozen_at_utc": _format_utc_iso(self.frozen_at_utc),
             "max_admitted_availability_utc": (
                 _format_utc_iso(self.max_admitted_availability_utc)
@@ -1824,25 +2188,67 @@ class FrozenPredictionBatch(BaseModel):
                 else None
             ),
             "observation_cutoff_utc": _format_utc_iso(self.observation_cutoff_utc),
+            "oldest_required_source_as_of_utc": _format_utc_iso(
+                self.oldest_required_source_as_of_utc
+            ),
             "schema_version": self.schema_version,
             "source_authorization": canonicalize_value(self.source_authorization),
+            "tokenizer": canonicalize_value(self.tokenizer),
         }
         for key, expected_val in expected_bindings.items():
             if decoded.get(key) != expected_val:
                 raise FrozenBatchIntegrityError(
                     f"Frozen payload field {key!r} drifted from bound metadata"
                 )
+
+        try:
+            decoded_backend = BackendDescriptor.model_validate(decoded["backend"])
+            decoded_tokenizer = TokenizerSpec.model_validate(decoded["tokenizer"])
+            decoded_policy = FreshnessPolicy.model_validate(decoded["freshness_policy"])
+        except (ValidationError, DecisionCardError) as exc:
+            raise FrozenBatchIntegrityError(
+                f"Frozen payload metadata failed typed re-validation: {exc}"
+            ) from exc
+
+        if decoded_backend != self.backend:
+            raise FrozenBatchIntegrityError("Decoded backend descriptor drifted from batch")
+        if decoded_tokenizer != self.tokenizer:
+            raise FrozenBatchIntegrityError("Decoded tokenizer spec drifted from batch")
+        if decoded_policy != self.freshness_policy:
+            raise FrozenBatchIntegrityError("Decoded freshness policy drifted from batch")
+        if decoded_policy.receipt_sha256() != self.freshness_policy_receipt_sha256:
+            raise FreshnessPolicyError("Decoded freshness policy receipt digest mismatch")
+
         decoded_cutoff = _parse_utc_iso_strict(
             decoded.get("observation_cutoff_utc"), field_name="decoded.observation_cutoff_utc"
         )
         decoded_freeze = _parse_utc_iso_strict(
             decoded.get("frozen_at_utc"), field_name="decoded.frozen_at_utc"
         )
+        decoded_oldest_as_of = _parse_utc_iso_strict(
+            decoded.get("oldest_required_source_as_of_utc"),
+            field_name="decoded.oldest_required_source_as_of_utc",
+        )
+        decoded_policy.assert_applicable_at(decoded_cutoff)
         if decoded_freeze < decoded_cutoff:
             raise TimestampOrderingError(
                 f"Decoded frozen_at_utc ({_format_utc_iso(decoded_freeze)}) precedes "
                 f"observation_cutoff_utc ({_format_utc_iso(decoded_cutoff)})"
             )
+        if decoded_oldest_as_of > decoded_cutoff:
+            raise TimestampOrderingError(
+                f"Decoded oldest_required_source_as_of_utc "
+                f"({_format_utc_iso(decoded_oldest_as_of)}) exceeds cutoff "
+                f"({_format_utc_iso(decoded_cutoff)})"
+            )
+        if decoded_policy.mode == "prospective_fresh":
+            assert decoded_policy.max_source_age_seconds is not None
+            max_age = timedelta(seconds=decoded_policy.max_source_age_seconds)
+            if (decoded_cutoff - decoded_oldest_as_of) > max_age:
+                raise FreshnessPolicyError(
+                    "Decoded oldest_required_source_as_of_utc exceeds registered "
+                    f"max_source_age_seconds={decoded_policy.max_source_age_seconds}"
+                )
         raw_max_avail = decoded.get("max_admitted_availability_utc")
         if raw_max_avail is not None:
             decoded_max_avail = _parse_utc_iso_strict(
@@ -1855,32 +2261,63 @@ class FrozenPredictionBatch(BaseModel):
                     f"cutoff={_format_utc_iso(decoded_cutoff)}, "
                     f"frozen_at={_format_utc_iso(decoded_freeze)}"
                 )
+
         raw_preds = decoded.get("predictions")
         if not isinstance(raw_preds, list) or len(raw_preds) != len(self.case_ids):
             raise FrozenBatchIntegrityError(
                 "Frozen payload predictions count does not match bound case_ids"
+            )
+        if len(self.predictions) != len(self.case_ids):
+            raise FrozenBatchIntegrityError(
+                "Batch predictions tuple count does not match bound case_ids"
             )
         pred_ids = [item.get("case_id") if isinstance(item, dict) else None for item in raw_preds]
         if pred_ids != list(self.case_ids):
             raise FrozenBatchIntegrityError(
                 "Frozen payload prediction case_ids do not match bound case_ids order"
             )
-        for item in raw_preds:
+        for idx, item in enumerate(raw_preds):
             if not isinstance(item, dict):
                 raise FrozenBatchIntegrityError("Frozen prediction entry must be an object")
-            advisory = item.get("advisory")
-            if not isinstance(advisory, dict):
+            advisory_raw = item.get("advisory")
+            if not isinstance(advisory_raw, dict):
                 raise FrozenBatchIntegrityError("Frozen prediction missing advisory directive")
             if (
-                advisory.get("advisory_only") is not True
-                or advisory.get("order_eligible") is not False
-                or advisory.get("alert_eligible") is not False
-                or advisory.get("broker_eligible") is not False
-                or advisory.get("live_risk_mutation_allowed") is not False
-                or advisory.get("l8_integration_enabled") is not False
+                advisory_raw.get("advisory_only") is not True
+                or advisory_raw.get("order_eligible") is not False
+                or advisory_raw.get("alert_eligible") is not False
+                or advisory_raw.get("broker_eligible") is not False
+                or advisory_raw.get("live_risk_mutation_allowed") is not False
+                or advisory_raw.get("l8_integration_enabled") is not False
             ):
                 raise AdvisoryBoundaryViolationError(
                     "Frozen prediction violates advisory-only non-execution boundaries"
+                )
+            try:
+                validated_pred = TypedProbabilityResult.model_validate(item)
+            except (ValidationError, DecisionCardError) as exc:
+                raise FrozenBatchIntegrityError(
+                    f"Frozen prediction[{idx}] failed typed re-validation: {exc}"
+                ) from exc
+            if validated_pred.backend_role_id != decoded_backend.role_id:
+                raise FrozenBatchIntegrityError(
+                    f"Frozen prediction[{idx}] backend_role_id mismatches batch backend"
+                )
+            if validated_pred.hosted_jev_backend != decoded_backend.hosted_jev_backend:
+                raise FrozenBatchIntegrityError(
+                    f"Frozen prediction[{idx}] hosted_jev_backend mismatches batch backend"
+                )
+            if validated_pred.requested_model != decoded_backend.requested_model:
+                raise FrozenBatchIntegrityError(
+                    f"Frozen prediction[{idx}] requested_model mismatches batch backend"
+                )
+            if validated_pred.tokenizer_id != decoded_tokenizer.identifier:
+                raise FrozenBatchIntegrityError(
+                    f"Frozen prediction[{idx}] tokenizer_id mismatches batch tokenizer"
+                )
+            if validated_pred.canonical_json() != self.predictions[idx].canonical_json():
+                raise FrozenBatchIntegrityError(
+                    f"Frozen prediction[{idx}] drifted from batch.predictions[{idx}]"
                 )
         return decoded
 
@@ -1895,13 +2332,21 @@ def evaluate_decision_card_batch(
     active_backend: OfflineDecisionBackend = (
         backend if backend is not None else OfflineTypeSafeJevBackend()
     )
+    descriptor = getattr(active_backend, "descriptor", None)
+    if not isinstance(descriptor, BackendDescriptor):
+        raise DecisionCardError(
+            f"Backend descriptor must be a BackendDescriptor, got {type(descriptor).__name__}"
+        )
     freeze_ts = assert_research_timestamp_allowed(
         frozen_at_utc if frozen_at_utc is not None else solver_input.observation_cutoff_utc,
         field_name="frozen_at_utc",
         fit_cutoff_utc=solver_input.fit_cutoff_utc,
     )
+    solver_input.freshness_policy.assert_applicable_at(solver_input.observation_cutoff_utc)
+
     ordered_cards = tuple(sorted(solver_input.cards, key=lambda c: c.case_id))
     max_admitted_avail: datetime | None = None
+    oldest_required_as_of: datetime | None = None
     for card in ordered_cards:
         eff_avail = _assert_card_causal_at_time(
             card,
@@ -1912,21 +2357,34 @@ def evaluate_decision_card_batch(
             max_admitted_avail = (
                 eff_avail if max_admitted_avail is None else max(max_admitted_avail, eff_avail)
             )
+        card_oldest_as_of = evaluate_card_freshness(card, solver_input.freshness_policy)
+        oldest_required_as_of = (
+            card_oldest_as_of
+            if oldest_required_as_of is None
+            else min(oldest_required_as_of, card_oldest_as_of)
+        )
+    assert oldest_required_as_of is not None
     if freeze_ts < solver_input.observation_cutoff_utc:
         raise TimestampOrderingError(
             f"frozen_at_utc ({_format_utc_iso(freeze_ts)}) precedes batch "
             f"observation_cutoff_utc ({_format_utc_iso(solver_input.observation_cutoff_utc)})"
         )
     predictions = tuple(
-        evaluate_decision_card(card, backend=active_backend, evaluation_time_utc=freeze_ts)
+        evaluate_decision_card(
+            card,
+            backend=active_backend,
+            evaluation_time_utc=freeze_ts,
+            freshness_policy=solver_input.freshness_policy,
+        )
         for card in ordered_cards
     )
     case_ids = tuple(card.case_id for card in ordered_cards)
     tokenizer_spec = get_pinned_tokenizer_spec()
+    freshness_receipt = solver_input.freshness_policy.receipt_sha256()
 
     frozen_manifest: dict[str, Any] = {
         "advisory_only": True,
-        "backend": canonicalize_value(active_backend.descriptor),
+        "backend": canonicalize_value(descriptor),
         "batch_id": solver_input.batch_id,
         "case_ids": list(case_ids),
         "corpus_version": solver_input.corpus_version,
@@ -1936,11 +2394,15 @@ def evaluate_decision_card_batch(
             if solver_input.fit_cutoff_utc is not None
             else None
         ),
+        "freshness_mode": solver_input.freshness_policy.mode,
+        "freshness_policy": canonicalize_value(solver_input.freshness_policy),
+        "freshness_policy_receipt_sha256": freshness_receipt,
         "frozen_at_utc": _format_utc_iso(freeze_ts),
         "max_admitted_availability_utc": (
             _format_utc_iso(max_admitted_avail) if max_admitted_avail is not None else None
         ),
         "observation_cutoff_utc": _format_utc_iso(solver_input.observation_cutoff_utc),
+        "oldest_required_source_as_of_utc": _format_utc_iso(oldest_required_as_of),
         "predictions": [canonicalize_value(pred) for pred in predictions],
         "schema_version": "tier0.jev-frozen-prediction-batch.v1",
         "source_authorization": canonicalize_value(solver_input.source_authorization),
@@ -1955,12 +2417,16 @@ def evaluate_decision_card_batch(
         corpus_version=solver_input.corpus_version,
         evaluator_version=solver_input.evaluator_version,
         source_authorization=solver_input.source_authorization,
+        freshness_mode=solver_input.freshness_policy.mode,
+        freshness_policy=solver_input.freshness_policy,
+        freshness_policy_receipt_sha256=freshness_receipt,
         observation_cutoff_utc=solver_input.observation_cutoff_utc,
         fit_cutoff_utc=solver_input.fit_cutoff_utc,
+        oldest_required_source_as_of_utc=oldest_required_as_of,
         max_admitted_availability_utc=max_admitted_avail,
         frozen_at_utc=freeze_ts,
         tokenizer=tokenizer_spec,
-        backend=active_backend.descriptor,
+        backend=descriptor,
         predictions=predictions,
         payload_bytes=payload_bytes,
         payload_sha256=payload_sha256,
@@ -1991,7 +2457,7 @@ class SyntheticScorerExpectation(BaseModel):
 
 
 class SyntheticScorerExpectationSet(BaseModel):
-    """Separate synthetic scorer expectations bound to a specific frozen batch."""
+    """Separate synthetic scorer expectations bound to an independently recorded freeze receipt."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -2000,10 +2466,19 @@ class SyntheticScorerExpectationSet(BaseModel):
     evaluator_version: str = Field(min_length=1)
     source_authorization_id: str = Field(min_length=1)
     observation_cutoff_utc: datetime
+    expected_freshness_mode: FreshnessMode
+    expected_freshness_policy_receipt_sha256: str = Field(min_length=64, max_length=64)
+    expected_payload_sha256: str | None = Field(default=None, min_length=64, max_length=64)
     fictional_labels_only: Literal[True] = True
     expectations: tuple[SyntheticScorerExpectation, ...]
 
-    @field_validator("batch_id", "corpus_version", "evaluator_version", "source_authorization_id")
+    @field_validator(
+        "batch_id",
+        "corpus_version",
+        "evaluator_version",
+        "source_authorization_id",
+        "expected_freshness_policy_receipt_sha256",
+    )
     @classmethod
     def _clean_strings(cls, value: str, info: Any) -> str:
         return _validate_non_empty_str(value, field_name=str(info.field_name))
@@ -2052,6 +2527,9 @@ class FrozenBatchScoreReport(BaseModel):
     evaluator_version: str
     source_authorization_id: str
     observation_cutoff_utc: datetime
+    freshness_mode: FreshnessMode
+    freshness_policy_receipt_sha256: str = Field(min_length=64, max_length=64)
+    prospective_freshness_verified: bool
     total_cases: int = Field(ge=1)
     exact_choice_matches: int = Field(ge=0)
     advisory_action_matches: int = Field(ge=0)
@@ -2066,8 +2544,32 @@ class FrozenBatchScoreReport(BaseModel):
 def score_frozen_prediction_batch(
     frozen_batch: FrozenPredictionBatch,
     expectations: SyntheticScorerExpectationSet,
+    *,
+    expected_payload_sha256: str | None = None,
 ) -> FrozenBatchScoreReport:
-    """Independently score a frozen prediction batch strictly from verified frozen bytes."""
+    """Independently score a frozen prediction batch against externally anchored digests."""
+    resolved_expected_sha: str | None = expected_payload_sha256
+    if expectations.expected_payload_sha256 is not None:
+        if (
+            resolved_expected_sha is not None
+            and resolved_expected_sha != expectations.expected_payload_sha256
+        ):
+            raise FrozenBatchIntegrityError(
+                "Conflicting expected_payload_sha256 between argument and expectations"
+            )
+        resolved_expected_sha = expectations.expected_payload_sha256
+    if not resolved_expected_sha or len(resolved_expected_sha) != 64:
+        raise FrozenBatchIntegrityError(
+            "Independent scoring requires an externally recorded expected_payload_sha256"
+        )
+
+    actual_bytes_sha = hashlib.sha256(frozen_batch.payload_bytes).hexdigest()
+    if actual_bytes_sha != resolved_expected_sha:
+        raise FrozenBatchIntegrityError(
+            f"Frozen payload bytes digest ({actual_bytes_sha}) mismatches independently "
+            f"expected_payload_sha256 ({resolved_expected_sha})"
+        )
+
     decoded = frozen_batch.verify_integrity()
 
     if decoded["batch_id"] != expectations.batch_id:
@@ -2096,6 +2598,20 @@ def score_frozen_prediction_batch(
         raise BatchBindingMismatchError(
             f"observation_cutoff_utc mismatch: frozen={decoded['observation_cutoff_utc']!r}, "
             f"expectations={expected_cutoff_iso!r}"
+        )
+    if decoded["freshness_mode"] != expectations.expected_freshness_mode:
+        raise FreshnessPolicyError(
+            f"freshness_mode mismatch: frozen={decoded['freshness_mode']!r}, "
+            f"expectations={expectations.expected_freshness_mode!r}"
+        )
+    if (
+        decoded["freshness_policy_receipt_sha256"]
+        != expectations.expected_freshness_policy_receipt_sha256
+    ):
+        raise FreshnessPolicyError(
+            f"freshness_policy_receipt_sha256 mismatch: "
+            f"frozen={decoded['freshness_policy_receipt_sha256']!r}, "
+            f"expectations={expectations.expected_freshness_policy_receipt_sha256!r}"
         )
 
     exp_by_case = {exp.case_id: exp for exp in expectations.expectations}
@@ -2160,14 +2676,18 @@ def score_frozen_prediction_batch(
     total_cases = len(case_scores)
     accuracy = (Decimal(exact_matches) / Decimal(total_cases)).quantize(_QUANT_PROB)
     mean_brier = (total_brier / Decimal(total_cases)).quantize(_QUANT_PROB)
+    freshness_mode: FreshnessMode = decoded["freshness_mode"]
 
     return FrozenBatchScoreReport(
         batch_id=expectations.batch_id,
-        frozen_payload_sha256=frozen_batch.payload_sha256,
+        frozen_payload_sha256=resolved_expected_sha,
         corpus_version=expectations.corpus_version,
         evaluator_version=expectations.evaluator_version,
         source_authorization_id=expectations.source_authorization_id,
         observation_cutoff_utc=expectations.observation_cutoff_utc,
+        freshness_mode=freshness_mode,
+        freshness_policy_receipt_sha256=expectations.expected_freshness_policy_receipt_sha256,
+        prospective_freshness_verified=freshness_mode == "prospective_fresh",
         total_cases=total_cases,
         exact_choice_matches=exact_matches,
         advisory_action_matches=advisory_matches,
@@ -2180,10 +2700,11 @@ def score_frozen_prediction_batch(
 
 __all__ = [
     "ABSTAIN_CHOICE",
+    "AbstentionReason",
     "AdvisoryAction",
     "AdvisoryBoundaryViolationError",
     "AdvisoryDirective",
-    "AbstentionReason",
+    "AuditEvidenceRegime",
     "BackendDescriptor",
     "BackendRoleId",
     "BatchBindingMismatchError",
@@ -2200,6 +2721,9 @@ __all__ = [
     "FIT_END_DATE",
     "FeatureStateTokenLimitError",
     "FictionalSourceRecord",
+    "FreshnessMode",
+    "FreshnessPolicy",
+    "FreshnessPolicyError",
     "FrozenBatchIntegrityError",
     "FrozenBatchScoreReport",
     "FrozenPredictionBatch",
@@ -2235,6 +2759,7 @@ __all__ = [
     "UPSTREAM_ROLE_REGISTRY",
     "UpstreamDependencyRole",
     "UpstreamRoleId",
+    "WithheldFutureReason",
     "apply_conditional_docjev_split_classify",
     "assert_research_timestamp_allowed",
     "build_decision_card",
@@ -2242,6 +2767,7 @@ __all__ = [
     "canonical_sha256",
     "canonicalize_value",
     "compute_question_fingerprint",
+    "evaluate_card_freshness",
     "evaluate_decision_card",
     "evaluate_decision_card_batch",
     "get_pinned_tokenizer_spec",
