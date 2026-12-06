@@ -1052,6 +1052,10 @@ _DEFERRED_OWNER_CHAIN_LIMIT = 4
 # pending deferred stop reads for its own executions, and the page size.
 _DEFERRED_OWNER_ACTIVITY_PAGES = 5
 _DEFERRED_OWNER_ACTIVITY_PAGE_SIZE = 100
+# R20: an execution of the deferred stop's lineage counts for its breach only when it happened at
+# or after the first breached print, on the broker's own clock, less this allowance for a stop
+# triggered by the same move and executed just before the print reached the supervisor.
+_DEFERRED_BREACH_FILL_LEAD = timedelta(seconds=1)
 _WORKING_ORDER_STATUSES = frozenset(
     {"new", "accepted", "partially_filled", "pending_new", "pending_replace"}
 )
@@ -1477,6 +1481,20 @@ class Guard:
     # held (or the page could not tell), so the breach was not latched. Each paced cycle checks
     # the cover again and latches once it falls short.
     deferred_owner_fill_confirmed: bool = False
+    # R20 P1-1: the broker's clock when the breach was first deferred: read then from a spare
+    # read slot (never the exit reserve), else derived on first need from one paced clock read
+    # less the monotonic time elapsed since (the print's own timestamp if the clock cannot be
+    # read). Executions and notices of the lineage before it, less
+    # ``_DEFERRED_BREACH_FILL_LEAD``, are history, never the breach's fill.
+    deferred_breach_mono: float | None = None
+    deferred_breach_broker_ts: datetime | None = None
+    # R20 P1-3: the event time of the stop's own fill notice, until the paced resolver has
+    # placed it against the breach (``_resolve_pending_deferred_owner``).
+    deferred_owner_notice_ts: datetime | None = None
+    # R20 P1-2: the last FILL activity read for this breach by a scan the page bound stopped.
+    # The next paced scan resumes after it (oldest first from the breach); a scan that reaches
+    # the newest execution clears it, so the next starts again from the breach.
+    deferred_activity_cursor: str = ""
     _last_fetch_child_missing_by_id: bool = False
     seen_fallback_fill_keys: dict[tuple[str, ...], None] = field(default_factory=dict)
     observed_position_qty: Decimal | None = None
@@ -2653,6 +2671,10 @@ class Guard:
             self.deferred_breach_owner_pending = False
             self.deferred_owner_fill_confirmed = False
             self.deferred_lineage_filled.clear()
+            self.deferred_breach_mono = None
+            self.deferred_breach_broker_ts = None
+            self.deferred_owner_notice_ts = None
+            self.deferred_activity_cursor = ""
             self.child_fill_event_lineage_ids.clear()
 
     def _defer_breach_to_child(
@@ -2682,9 +2704,15 @@ class Guard:
                 else None
             )
             self.deferred_lineage_filled = {child_id: baseline or Decimal(0)}
+            self.deferred_breach_mono = time.monotonic()
+            self.deferred_breach_broker_ts = None
+            self.deferred_activity_cursor = ""
+            if self.lane.rate_budget.try_consume(time.time(), is_exit=False):
+                self.deferred_breach_broker_ts = self._read_broker_clock()
         self.deferred_breach_stop_gone = False
         self.deferred_breach_owner_pending = False
         self.deferred_owner_fill_confirmed = False
+        self.deferred_owner_notice_ts = None
 
     def _drop_deferred_breach(self) -> None:
         """Forget a retained breach whose stop ended without filling (R17)."""
@@ -2696,23 +2724,88 @@ class Guard:
         self.deferred_breach_owner_pending = False
         self.deferred_owner_fill_confirmed = False
         self.deferred_lineage_filled.clear()
+        self.deferred_breach_mono = None
+        self.deferred_breach_broker_ts = None
+        self.deferred_owner_notice_ts = None
+        self.deferred_activity_cursor = ""
 
-    def _note_deferred_stop_exit_fill(self, order_id: str, replaces: str) -> bool:
-        """Whether an exit fill notice is the deferred stop's own fill (R16 P1-3, R17).
+    def _read_broker_clock(self) -> datetime | None:
+        """The broker's clock now (the caller holds the slot); ``None`` if unreadable (R20)."""
+        reader = getattr(self.lane.trading_client, "get_clock", None)
+        if not callable(reader):
+            return None
+        try:
+            return _as_utc(getattr(reader(), "timestamp", None))
+        except Exception as exc:  # noqa: BLE001 - an unreadable clock leaves the print's
+            self._note_protection_fault("DEFERRED_BREACH_CLOCK_UNREADABLE", exc)
+            return None
 
-        Such a notice is the stop's own evidence: it settles a pending breach as filled, even
-        when the guard now tracks another stop. A foreign notice settles nothing (R17 P1-3): its
-        position is historical, and only the stop's own fill identifies the stop's shares.
+    def _deferred_breach_anchor(self) -> datetime | None:
+        """The broker-clock time of the first deferred breach (R20 P1-1).
+
+        Read at the breach itself when a read slot is spare (``_defer_breach_to_child``; the
+        exit reserve is never spent on it, so a stop working through the print costs nothing
+        from it). Otherwise the first evidence that needs timing takes one paced read of the
+        broker clock, less the monotonic time elapsed since the breach. An unreadable clock
+        falls back to the print's own timestamp; no slot leaves it unknown (``None``) for a
+        later cycle.
+        """
+        if self.deferred_breach_broker_ts is not None or self.deferred_breach_ts is None:
+            return self.deferred_breach_broker_ts
+        if self.deferred_breach_mono is None:
+            self.deferred_breach_broker_ts = _as_utc(self.deferred_breach_ts)
+            return self.deferred_breach_broker_ts
+        now_s = time.time()
+        if not (
+            _consume_read_slot(self.lane, now_s)
+            or self.lane.rate_budget.try_consume(now_s, is_exit=True)
+        ):
+            return None
+        broker_now = self._read_broker_clock()
+        if broker_now is None:
+            self.deferred_breach_broker_ts = _as_utc(self.deferred_breach_ts)
+        else:
+            elapsed = max(time.monotonic() - self.deferred_breach_mono, 0.0)
+            self.deferred_breach_broker_ts = broker_now - timedelta(seconds=elapsed)
+        return self.deferred_breach_broker_ts
+
+    def _after_deferred_breach(self, moment: Any) -> bool | None:
+        """Whether a lineage execution at ``moment`` belongs to the breach (R20 P1-1).
+
+        ``None`` when either time is unknown. Executions before the first breached print (less
+        ``_DEFERRED_BREACH_FILL_LEAD``) are history the cached baseline may have missed.
+        """
+        when = moment if isinstance(moment, datetime) else _parse_activity_time(moment)
+        when = _as_utc(when)
+        if when is None:
+            return None
+        anchor = self._deferred_breach_anchor()
+        if anchor is None:
+            return None
+        return when >= anchor - _DEFERRED_BREACH_FILL_LEAD
+
+    def _note_deferred_stop_exit_fill(
+        self, order_id: str, replaces: str, event_ts: datetime | None = None
+    ) -> bool:
+        """Whether an exit fill notice is the deferred stop's own fill (R16 P1-3, R17, R20).
+
+        Such a notice is the stop's own evidence, even when the guard now tracks another stop.
+        A foreign notice settles nothing (R17 P1-3): its position is historical, and only the
+        stop's own fill identifies the stop's shares. R20: an own notice is placed against the
+        breach by the paced resolver on the next print (no read here): one of an execution
+        before the breach is history and settles nothing (P1-1); one at or after it confirms
+        ownership, and the breach then latches through the same working-cover check as every
+        other confirmation (P1-3).
         """
         deferred = self.deferred_breach_child_id
         if deferred is None or not order_id:
             return False
         lineage = {deferred, *self.deferred_lineage_filled}
         if order_id in lineage or (replaces and replaces in lineage):
-            if self.deferred_breach_owner_pending:
-                self.deferred_breach_owner_pending = False
-                self.deferred_owner_fill_confirmed = False
-                self.deferred_breach_stop_gone = True
+            if self.deferred_breach_owner_pending and not self.deferred_owner_fill_confirmed:
+                self.deferred_owner_fill_confirmed = True
+                self.deferred_owner_notice_ts = _as_utc(event_ts) if event_ts else None
+                self.deferred_owner_read_mono = 0.0  # the next print settles it at once
             return True
         return False
 
@@ -2743,6 +2836,19 @@ class Guard:
         ):
             return
         self.deferred_owner_read_mono = time.monotonic()
+        if self.deferred_owner_fill_confirmed and self.deferred_owner_notice_ts is not None:
+            # R20 P1-1/P1-3: an own notice confirms only an execution at or after the breach.
+            notice_ts = self.deferred_owner_notice_ts
+            belongs = self._after_deferred_breach(notice_ts)
+            if belongs is None and self.deferred_breach_broker_ts is None:
+                self.deferred_owner_read_mono = 0.0
+                return  # no clock slot yet: placed against the breach on the next cycle
+            self.deferred_owner_notice_ts = None
+            if belongs is False:
+                self.deferred_owner_fill_confirmed = False
+                return  # history: the stop is read by ID on the next cycle
+            self._latch_confirmed_deferred_fill(slot_taken=False)
+            return
         if self.deferred_owner_fill_confirmed:
             self._latch_confirmed_deferred_fill(slot_taken=True)
             return
@@ -2755,7 +2861,7 @@ class Guard:
             except (APIError, OSError) as exc:
                 status_code = getattr(exc, "status_code", None)
                 self._note_protection_fault(f"DEFERRED_OWNER_READ_{status_code or 'IO'}", exc)
-                if self._deferred_lineage_filled_in_activities():
+                if self._deferred_lineage_filled_in_activities() is True:
                     self._latch_confirmed_deferred_fill(slot_taken=False)
                 return
             if str(getattr(snap, "id", "") or "") != deferred:
@@ -2764,8 +2870,16 @@ class Guard:
             status = _enum_text(getattr(snap, "status", ""))
             successor = str(getattr(snap, "replaced_by", None) or "")
             if filled > self.deferred_lineage_filled.get(deferred, Decimal(0)):
-                self._latch_confirmed_deferred_fill(slot_taken=False)
-                return
+                # R20 P1-1: a cumulative fill above a possibly stale baseline says the stop
+                # filled, not when. Its executions decide: one at or after the breach confirms;
+                # only earlier ones make it history, read on as unfilled since the breach; an
+                # unreadable or unfinished feed decides nothing yet.
+                timed = self._deferred_lineage_filled_in_activities()
+                if timed is True or (timed is None and self.deferred_breach_mono is None):
+                    self._latch_confirmed_deferred_fill(slot_taken=False)
+                    return
+                if timed is None:
+                    return
             if status == "replaced" and successor and successor not in seen:
                 # R18 P1-2: the obligation follows the stop's lineage to its successor.
                 self.deferred_lineage_filled.setdefault(successor, Decimal(0))
@@ -2790,57 +2904,77 @@ class Guard:
             )
             return
 
-    def _deferred_lineage_filled_in_activities(self) -> bool:
-        """Whether the broker's FILL activities show the deferred lineage's own fill (R19).
+    def _deferred_lineage_filled_in_activities(self) -> bool | None:
+        """Whether the broker's FILL activities show the lineage's own fill of this breach.
 
-        Newest first, the first execution seen of each lineage order carries its current
-        cumulative quantity; one beyond that order's baseline at the breach is the stop's own
-        fill. Executions of other orders are never counted, so an owner's limit filling (before
-        or after the breach) cannot stand in for or hide the stop's fill. Nothing found, an
-        unreadable feed or the page bound reached settles nothing.
+        ``True``: an execution of a lineage order at or after the first breached print (R20
+        P1-1; with no clock anchor, one beyond that order's baseline, as in R19). ``False``: the
+        feed was read through to its newest execution with none. ``None``: unreadable, or the
+        page bound was reached first. The feed is read oldest first from the breach (``after``),
+        so the stop's execution is on the first page however many newer ones follow it (R20
+        P1-2). A scan stopped by the page bound resumes after the last activity it read; one
+        that reaches the newest starts again from the breach, so an execution the feed shows
+        late is still found. Each paced cycle reads at most ``_DEFERRED_OWNER_ACTIVITY_PAGES``
+        pages. Executions of other orders are never counted, so an owner's limit filling before
+        or after the breach neither stands in for nor hides the stop's fill (R19).
         """
         getter = getattr(self.lane.trading_client, "get", None)
         if not callable(getter) or not self.deferred_lineage_filled:
-            return False
+            return None
         exit_side = "sell" if self.side == "LONG" else "buy"
+        anchor = self._deferred_breach_anchor()
+        if anchor is None and self.deferred_breach_mono is not None:
+            return None  # no clock slot yet: nothing can be placed against the breach
         params: dict[str, str] = {
-            "direction": "desc",
+            "direction": "asc",
             "page_size": str(_DEFERRED_OWNER_ACTIVITY_PAGE_SIZE),
         }
-        seen: set[str] = set()
+        if anchor is not None:
+            after = anchor - _DEFERRED_BREACH_FILL_LEAD - timedelta(milliseconds=1)
+            params["after"] = after.isoformat()
         for _ in range(_DEFERRED_OWNER_ACTIVITY_PAGES):
+            if self.deferred_activity_cursor:
+                params["page_token"] = self.deferred_activity_cursor
             now_s = time.time()
             if not (
                 _consume_read_slot(self.lane, now_s)
                 or self.lane.rate_budget.try_consume(now_s, is_exit=True)
             ):
-                return False
+                return None
             try:
                 page = getter("/account/activities/FILL", dict(params))
             except Exception as exc:  # noqa: BLE001 - an unreadable feed settles nothing
                 self._note_protection_fault("DEFERRED_OWNER_ACTIVITIES_UNREADABLE", exc)
-                return False
-            if not isinstance(page, list) or not page:
-                return False
+                return None
+            if not isinstance(page, list):
+                return None
             for act in page:
                 if not isinstance(act, dict):
                     continue
                 order_id = str(act.get("order_id") or "")
-                if order_id not in self.deferred_lineage_filled or order_id in seen:
+                if order_id not in self.deferred_lineage_filled:
                     continue
                 if str(act.get("symbol") or "").strip().upper() != self.symbol:
                     continue
                 if str(act.get("side") or "").removesuffix("_short") != exit_side:
                     continue
-                seen.add(order_id)
-                cum = _parse_finite_decimal(act.get("cum_qty"))
-                if cum is not None and cum > self.deferred_lineage_filled[order_id]:
+                belongs = self._after_deferred_breach(act.get("transaction_time"))
+                if belongs is True:
                     return True
-            token = str(page[-1].get("id") or "") if isinstance(page[-1], dict) else ""
+                if belongs is None:
+                    cum = _parse_finite_decimal(act.get("cum_qty"))
+                    if cum is not None and cum > self.deferred_lineage_filled[order_id]:
+                        return True
+            last = page[-1] if page else None
+            token = str(last.get("id") or "") if isinstance(last, dict) else ""
+            if token:
+                self.deferred_activity_cursor = token
             if len(page) < _DEFERRED_OWNER_ACTIVITY_PAGE_SIZE or not token:
+                # The newest execution is read: the next scan starts again from the breach, so
+                # an execution the feed shows late is still reached.
+                self.deferred_activity_cursor = ""
                 return False
-            params["page_token"] = token
-        return False
+        return None
 
     def _latch_confirmed_deferred_fill(self, *, slot_taken: bool) -> None:
         """Latch a breach whose stop's own fill is confirmed, unless working cover is full (R19).
@@ -2929,7 +3063,9 @@ class Guard:
             return ""
         baseline = self.deferred_lineage_filled.get(self.deferred_breach_child_id, Decimal(0))
         if snapshot_filled_qty is not None and snapshot_filled_qty > baseline:
-            return "filled"
+            # R20 P1-1: a cumulative snapshot says the stop filled, not when. With the breach's
+            # clock anchor known, its executions decide in the paced resolver (``pending``).
+            return "filled" if self.deferred_breach_mono is None else "pending"
         own_fill_source = self.child_fill_event_source_id or self.child_fill_event_id
         if self.child_fill_event_confirmed_chain and own_fill_source in ids:
             return "filled"
@@ -5260,6 +5396,16 @@ def protection_fault_alerts(code: str | None, consecutive: int) -> bool:
     if not code:
         return False
     return consecutive >= PROTECTION_FAULT_ALERT_COUNT or code in _IMMEDIATE_ALERT_FAULT_CODES
+
+
+def _parse_activity_time(raw: Any) -> datetime | None:
+    """A broker activity's ``transaction_time`` as an aware datetime; ``None`` if unparseable."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return _as_utc(datetime.fromisoformat(raw.strip().replace("Z", "+00:00")))
+    except ValueError:
+        return None
 
 
 def _consume_read_slot(lane: AlpacaPaperLane, now_s: float) -> bool:
@@ -9768,6 +9914,10 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard.deferred_owner_fill_confirmed = prev.deferred_owner_fill_confirmed
     if guard.deferred_breach_child_id is not None:
         guard.deferred_lineage_filled = dict(prev.deferred_lineage_filled)
+        guard.deferred_breach_mono = prev.deferred_breach_mono
+        guard.deferred_breach_broker_ts = prev.deferred_breach_broker_ts
+        guard.deferred_owner_notice_ts = prev.deferred_owner_notice_ts
+        guard.deferred_activity_cursor = prev.deferred_activity_cursor
     if (
         guard.child is not None
         and prev.child_fill_event_id is not None
@@ -14569,7 +14719,9 @@ def run_execution(
                         not in_chain
                         and ev.order_id
                         and ev.side == exit_side
-                        and guard._note_deferred_stop_exit_fill(ev.order_id, ev.replaces)
+                        and guard._note_deferred_stop_exit_fill(
+                            ev.order_id, ev.replaces, ev.event_ts
+                        )
                     ):
                         # R16 P1-3 / R17: the ended deferred stop's (or its successor's) own late
                         # fill notice settles its fill; the guard now tracks another stop, so it
