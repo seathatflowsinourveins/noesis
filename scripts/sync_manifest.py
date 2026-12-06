@@ -34,19 +34,19 @@ RISK_REL_PATH = "src/tier0_sota/risk.py"
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 
 HOSTED_PORTALS: list[dict[str, str]] = [
-    {"name": "xerj", "url": "http://127.0.0.1:9200/"},
-    {"name": "zensical", "url": "http://127.0.0.1:8010/"},
-    {"name": "mlflow", "url": "http://127.0.0.1:5000/"},
-    {"name": "dagster", "url": "http://127.0.0.1:3000/"},
-    {"name": "optuna-dashboard", "url": "http://127.0.0.1:8080/"},
-    {"name": "inspect-view", "url": "http://127.0.0.1:7575/"},
-    {"name": "prometheus", "url": "http://127.0.0.1:9090/"},
-    {"name": "grafana", "url": "http://127.0.0.1:3001/"},
+    {"name": "xerj", "url": "http://127.0.0.1:19200/"},
+    {"name": "zensical", "url": "http://127.0.0.1:18010/"},
+    {"name": "mlflow", "url": "http://127.0.0.1:15000/"},
+    {"name": "dagster", "url": "http://127.0.0.1:13000/"},
+    {"name": "optuna-dashboard", "url": "http://127.0.0.1:18080/"},
+    {"name": "inspect-view", "url": "http://127.0.0.1:17575/"},
+    {"name": "prometheus", "url": "http://127.0.0.1:19090/"},
+    {"name": "grafana", "url": "http://127.0.0.1:13001/"},
     {"name": "otel-telemetry", "url": "http://127.0.0.1:9464/metrics"},
-    {"name": "tearsheets", "url": "http://127.0.0.1:8793/"},
-    {"name": "finos-workspace", "url": "http://127.0.0.1:1420/"},
+    {"name": "tearsheets", "url": "http://127.0.0.1:18793/"},
+    {"name": "finos-workspace", "url": "http://127.0.0.1:11420/"},
     {"name": "finos-api", "url": "http://127.0.0.1:8000/health"},
-    {"name": "openbb-backend", "url": "http://127.0.0.1:6900/"},
+    {"name": "openbb-backend", "url": "http://127.0.0.1:16900/"},
 ]
 
 COMPANION_PORTALS: list[dict[str, str]] = [
@@ -55,10 +55,10 @@ COMPANION_PORTALS: list[dict[str, str]] = [
 ]
 
 EXTENDED_PORTALS: list[dict[str, str]] = [
-    {"name": "alertmanager", "url": "http://127.0.0.1:9093/-/healthy", "profile": "alerting"},
+    {"name": "alertmanager", "url": "http://127.0.0.1:19093/-/healthy", "profile": "alerting"},
     {
         "name": "allure-test-reports",
-        "url": "http://127.0.0.1:8793/test-reports/allure/",
+        "url": "http://127.0.0.1:18793/test-reports/allure/",
         "served_by": "tearsheets",
     },
     {

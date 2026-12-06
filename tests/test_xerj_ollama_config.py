@@ -58,5 +58,5 @@ def test_compose_sota_mounts_xerj_toml_readonly_and_preserves_loopback() -> None
     assert all("XERJ_EMBEDDING_API_KEY" not in e for e in env_list)
 
     ports = [str(p) for p in xerj.get("ports", [])]
-    assert ports == ["127.0.0.1:9200:9200"]
+    assert ports == ["127.0.0.1:19200:9200"]
     assert xerj.get("user") == "1000:1000"

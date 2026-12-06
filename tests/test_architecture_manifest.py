@@ -1352,7 +1352,7 @@ def test_dual_ecosystem_zero_rebuild_resolution_and_grafana_agpl_carveout() -> N
     assert carveout["spdx"] == "AGPL-3.0-only"
     compose_text = (REPO_ROOT / "docker" / "compose.sota.yml").read_text(encoding="utf-8")
     assert "grafana/grafana:13.3.2" in compose_text
-    assert "127.0.0.1:3001:3000" in compose_text
+    assert "127.0.0.1:13001:3000" in compose_text
 
 
 def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None:

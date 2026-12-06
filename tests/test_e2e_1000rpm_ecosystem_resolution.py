@@ -3596,13 +3596,13 @@ def test_live_ecosystem_f5_tv_compounding_manifest_qty1_unconfirmed_and_boats_re
 
 @pytest.mark.skipif(not _LIVE_ENABLED, reason="Requires TIER0_E2E_LIVE=1")
 def test_live_ecosystem_f6_openbb_6900_widgets_paper_farm_and_live_tier1_health() -> None:
-    st_health, health = _http_get_json("127.0.0.1", 6900, "/health")
+    st_health, health = _http_get_json("127.0.0.1", 16900, "/health")
     assert st_health == 200 and health["ok"] is True and health["zero_self_built_charts"] is True
 
-    st_widgets, widgets = _http_get_json("127.0.0.1", 6900, "/widgets.json")
+    st_widgets, widgets = _http_get_json("127.0.0.1", 16900, "/widgets.json")
     assert st_widgets == 200 and len(widgets) >= 20
 
-    st_pf, pf = _http_get_json("127.0.0.1", 6900, "/tier0/paper-farm")
+    st_pf, pf = _http_get_json("127.0.0.1", 16900, "/tier0/paper-farm")
     assert st_pf == 200 and isinstance(pf, list) and len(pf) == 4
     for row in pf:
         assert row["paper_only"] is True
@@ -3610,7 +3610,7 @@ def test_live_ecosystem_f6_openbb_6900_widgets_paper_farm_and_live_tier1_health(
         if str(row.get("account", "")).startswith("ALPACA_PA"):
             assert row["max_rpm"] == 1000
 
-    st_t1, t1 = _http_get_json("127.0.0.1", 6900, "/tier0/finos-live-tier1")
+    st_t1, t1 = _http_get_json("127.0.0.1", 16900, "/tier0/finos-live-tier1")
     assert st_t1 == 200 and isinstance(t1, dict)
     assert isinstance(t1.get("columnDefs"), list) and len(t1["columnDefs"]) > 0
     row_data = t1.get("rowData")
@@ -3715,7 +3715,7 @@ def test_live_ecosystem_f8_zero_forbidden_ports_systemd_units_and_convergence_au
     reason="Requires TIER0_E2E_LIVE=1 and TIER0_E2E_LIVE_STRICT=1 (post-resolution)",
 )
 def test_live_ecosystem_strict_post_resolution_acceptance() -> None:
-    st_t1, t1 = _http_get_json("127.0.0.1", 6900, "/tier0/finos-live-tier1")
+    st_t1, t1 = _http_get_json("127.0.0.1", 16900, "/tier0/finos-live-tier1")
     assert st_t1 == 200
     code = (
         "import json; from scripts.nautilus_mcp_server import get_live_tier_status_manifest; "

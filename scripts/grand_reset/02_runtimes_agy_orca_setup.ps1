@@ -191,7 +191,7 @@ $CleanMcpServers = [ordered]@{
         command = "xerj"
         args    = @("mcp")
         env     = [ordered]@{
-            XERJ_URL              = "http://127.0.0.1:9200"
+            XERJ_URL              = "http://127.0.0.1:19200"
             XERJ_DISABLE_FEEDBACK = "true"
         }
     }

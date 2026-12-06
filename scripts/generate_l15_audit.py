@@ -359,8 +359,8 @@ def generate_l15_audit(
     repo_root: Path | None = None,
     offline: bool = False,
     run_crosshair_cli: bool = False,
-    alertmanager_url: str = "http://127.0.0.1:9093",
-    prometheus_url: str = "http://127.0.0.1:9090",
+    alertmanager_url: str = "http://127.0.0.1:19093",
+    prometheus_url: str = "http://127.0.0.1:19090",
 ) -> dict[str, Any]:
     """Assemble and atomically write `l15_supply_chain_and_formal_audit.json`."""
     from evals.formal_risk_z3 import prove_all_risk_invariants
@@ -591,12 +591,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--alertmanager-url",
-        default="http://127.0.0.1:9093",
+        default="http://127.0.0.1:19093",
         help="Loopback Alertmanager base URL.",
     )
     parser.add_argument(
         "--prometheus-url",
-        default="http://127.0.0.1:9090",
+        default="http://127.0.0.1:19090",
         help="Loopback Prometheus base URL.",
     )
     args = parser.parse_args(argv)

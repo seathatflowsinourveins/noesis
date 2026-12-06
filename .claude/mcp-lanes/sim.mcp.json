@@ -14,7 +14,7 @@
       "type": "stdio",
       "command": "xerj",
       "args": ["mcp"],
-      "env": {"XERJ_URL": "http://127.0.0.1:9200", "XERJ_DISABLE_FEEDBACK": "true"}
+      "env": {"XERJ_URL": "http://127.0.0.1:19200", "XERJ_DISABLE_FEEDBACK": "true"}
     },
     "codebase-memory": {
       "type": "stdio",
@@ -38,7 +38,7 @@
         "run"
       ],
       "env": {
-        "MLFLOW_TRACKING_URI": "http://127.0.0.1:5000",
+        "MLFLOW_TRACKING_URI": "http://127.0.0.1:15000",
         "MLFLOW_MCP_TOOLS": "ml",
         "MLFLOW_TRACKING_DISABLE_TELEMETRY": "true"
       }

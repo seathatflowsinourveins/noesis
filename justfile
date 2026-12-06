@@ -203,7 +203,7 @@ test-report *args:
     PATH="$HOME/.local/bin:$PATH" npx --yes allure@3.33.0 awesome "$allure_res" --output "$allure_out" --single-file --report-name "noesis Tier-0 SOTA Verification"
     chmod 755 "$report_root" "$allure_out"
     find "$report_root" -type f -exec chmod 644 {} +
-    echo "TEST_REPORT_OK=1 rc=${rc} url=http://127.0.0.1:8793/test-reports/allure/"
+    echo "TEST_REPORT_OK=1 rc=${rc} url=http://127.0.0.1:18793/test-reports/allure/"
     exit "$rc"
 
 # Run pytest with JUnit XML + Allure Report 3 single-file HTML dashboard served via Caddy :8793/test-reports/allure/
@@ -226,7 +226,7 @@ test-report *args:
         $rc = $LASTEXITCODE
         npx --yes allure@3.33.0 awesome "$allureRes" --output "$allureOut" --single-file --report-name 'noesis Tier-0 SOTA Verification'
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Write-Host "TEST_REPORT_OK=1 rc=$rc url=http://127.0.0.1:8793/test-reports/allure/"
+        Write-Host "TEST_REPORT_OK=1 rc=$rc url=http://127.0.0.1:18793/test-reports/allure/"
         exit $rc
     } finally {
         Remove-Item -LiteralPath $allureRes -Recurse -Force
@@ -677,7 +677,7 @@ finos-up:
       repo_root="${TIER0_REPO_ROOT:-$PWD}"
     fi
     ts_host="${TIER0_TAILSCALE_HOST:-localhost}"
-    finos_cors='["http://localhost:3000","http://localhost:1420","http://127.0.0.1:3000","http://127.0.0.1:1420"]'
+    finos_cors='["http://localhost:3000","http://localhost:1420","http://localhost:11420","http://127.0.0.1:3000","http://127.0.0.1:1420","http://127.0.0.1:11420"]'
     if [[ -f "${repo_root}/scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
       _ts_out="$(python3 "${repo_root}/scripts/resolve_tailnet_host.py" --format lines)"
       mapfile -t _ts_resolved <<<"$_ts_out"
@@ -1233,7 +1233,7 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
     done
     if [[ "$openbb_restarted" -eq 1 ]]; then
       for _ in $(seq 1 30); do
-        if curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:6900/; then
+        if curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:16900/; then
           break
         fi
         sleep 1
@@ -1523,19 +1523,19 @@ cockpit:
     echo "Attach: tmux attach -t ${session}"
     echo "=== Live Local Portals (loopback, zero password bypass) ==="
     printf '%s\n' \
-      "  FINOS Workspace       : http://localhost:1420/" \
-      "  OpenBB Backend        : http://127.0.0.1:6900/widgets.json" \
-      "  Grafana Dashboards    : http://127.0.0.1:3001/" \
-      "  Prometheus            : http://127.0.0.1:9090/" \
-      "  Caddy Tearsheets      : http://127.0.0.1:8793/" \
-      "  Allure Test Report    : http://127.0.0.1:8793/test-reports/allure/" \
-      "  MLflow Tracking       : http://127.0.0.1:5000/" \
-      "  Optuna Dashboard      : http://127.0.0.1:8080/dashboard" \
-      "  Dagster UI            : http://127.0.0.1:3000/" \
+      "  FINOS Workspace       : http://localhost:11420/" \
+      "  OpenBB Backend        : http://127.0.0.1:16900/widgets.json" \
+      "  Grafana Dashboards    : http://127.0.0.1:13001/" \
+      "  Prometheus            : http://127.0.0.1:19090/" \
+      "  Caddy Tearsheets      : http://127.0.0.1:18793/" \
+      "  Allure Test Report    : http://127.0.0.1:18793/test-reports/allure/" \
+      "  MLflow Tracking       : http://127.0.0.1:15000/" \
+      "  Optuna Dashboard      : http://127.0.0.1:18080/dashboard" \
+      "  Dagster UI            : http://127.0.0.1:13000/" \
       "  DuckDB SQL UI         : http://127.0.0.1:4213/" \
-      "  Zensical ADR Docs     : http://127.0.0.1:8010/" \
-      "  Inspect AI Viewer     : http://127.0.0.1:7575/" \
-      "  XERJ Memory Engine    : http://127.0.0.1:9200/" \
+      "  Zensical ADR Docs     : http://127.0.0.1:18010/" \
+      "  Inspect AI Viewer     : http://127.0.0.1:17575/" \
+      "  XERJ Memory Engine    : http://127.0.0.1:19200/" \
       "  OmniRoute Router      : http://127.0.0.1:20128/" \
       "  IBKR Paper noVNC      : http://127.0.0.1:6080/vnc.html"
     echo "COCKPIT_OK=1 session=${session} state=${session_state}"
@@ -1581,7 +1581,7 @@ login-launch mode="needed" *args:
     ibkr_url="http://127.0.0.1:6080/vnc.html?autoconnect=true"
     tv_url="https://www.tradingview.com/chart/"
     alpaca_url="https://app.alpaca.markets/"
-    finos_url="http://localhost:1420/"
+    finos_url="http://localhost:11420/"
     ibkr_needed=0
     if [[ -n "${NOESIS_LOGIN_IBKR_HEALTH:-}" ]]; then
       ibkr_health="${NOESIS_LOGIN_IBKR_HEALTH}"
@@ -1739,7 +1739,7 @@ login-launch mode="needed" *args:
     $ibkrUrl = 'http://127.0.0.1:6080/vnc.html?autoconnect=true'
     $tvUrl = 'https://www.tradingview.com/chart/'
     $alpacaUrl = 'https://app.alpaca.markets/'
-    $finosUrl = 'http://localhost:1420/'
+    $finosUrl = 'http://localhost:11420/'
     $ibkrNeeded = 0
     if ($env:NOESIS_LOGIN_IBKR_HEALTH) {
         $ibkrHealth = $env:NOESIS_LOGIN_IBKR_HEALTH.Trim()
@@ -3694,11 +3694,11 @@ persymbol-inspect symbol="NVDA":
         "tv_staged": (doc.get("per_symbol_tv_staged") or {}).get(sym),
         "live_tier1": (doc.get("per_symbol_live_tier1") or {}).get(sym),
         "portal_urls": {
-            "finos_workspace": "http://localhost:1420/",
-            "grafana_persymbol": f"http://127.0.0.1:3001/d/tier0-persymbol-performance-manifest?var-symbol={sym}",
+            "finos_workspace": "http://localhost:11420/",
+            "grafana_persymbol": f"http://127.0.0.1:13001/d/tier0-persymbol-performance-manifest?var-symbol={sym}",
             "duckdb_ui": "http://127.0.0.1:4213/",
-            "caddy_tearsheet": row.get("tearsheet_html_url") or "http://127.0.0.1:8793/tearsheets/",
-            "mlflow_run": row.get("mlflow_run_url") or "http://127.0.0.1:5000/",
+            "caddy_tearsheet": row.get("tearsheet_html_url") or "http://127.0.0.1:18793/tearsheets/",
+            "mlflow_run": row.get("mlflow_run_url") or "http://127.0.0.1:15000/",
         },
     }
     print(json.dumps(scorecard, indent=2, default=str))

@@ -189,19 +189,19 @@ print(f"{lane} unprotected_shares_count=0 generated_at_utc={stamp}")
 
 probe_all_portals() {
   local -a PORTAL_SPECS=(
-    "xerj|http://127.0.0.1:9200/"
-    "zensical|http://127.0.0.1:8010/"
-    "mlflow|http://127.0.0.1:5000/"
-    "dagster|http://127.0.0.1:3000/"
-    "optuna-dashboard|http://127.0.0.1:8080/"
-    "inspect-view|http://127.0.0.1:7575/"
-    "prometheus|http://127.0.0.1:9090/"
-    "grafana|http://127.0.0.1:3001/"
+    "xerj|http://127.0.0.1:19200/"
+    "zensical|http://127.0.0.1:18010/"
+    "mlflow|http://127.0.0.1:15000/"
+    "dagster|http://127.0.0.1:13000/"
+    "optuna-dashboard|http://127.0.0.1:18080/"
+    "inspect-view|http://127.0.0.1:17575/"
+    "prometheus|http://127.0.0.1:19090/"
+    "grafana|http://127.0.0.1:13001/"
     "otel-telemetry|http://127.0.0.1:9464/metrics"
-    "tearsheets|http://127.0.0.1:8793/"
-    "finos-workspace|http://127.0.0.1:1420/"
+    "tearsheets|http://127.0.0.1:18793/"
+    "finos-workspace|http://127.0.0.1:11420/"
     "finos-api|http://127.0.0.1:8000/health"
-    "openbb-backend|http://127.0.0.1:6900/"
+    "openbb-backend|http://127.0.0.1:16900/"
     "duckdb-ui|http://127.0.0.1:4213/"
     "otel-health|http://127.0.0.1:13133/"
   )
@@ -266,7 +266,7 @@ probe_all_portals() {
           ;;
         openbb-backend)
           local obb_widgets
-          obb_widgets="$(curl --noproxy '*' -sS -m 3 http://127.0.0.1:6900/widgets.json 2>/dev/null | jq -r 'if type=="object" then length else 0 end' 2>/dev/null || echo "0")"
+          obb_widgets="$(curl --noproxy '*' -sS -m 3 http://127.0.0.1:16900/widgets.json 2>/dev/null | jq -r 'if type=="object" then length else 0 end' 2>/dev/null || echo "0")"
           if [[ ! "$obb_widgets" =~ ^[0-9]+$ || "$obb_widgets" -lt 10 ]]; then
             pok="false"
           fi
@@ -649,11 +649,11 @@ else
   record_gate "local_portals_15" "false" "healthy=${PORTALS_HEALTHY}/15 ${OTEL_NOTE} ${CADDY_NOTE} down=${PORTALS_DOWN[*]}"
 fi
 
-# Companion extended loopback portals (non-blocking observability & off-repo Marimo :2718)
+# Companion extended loopback portals (non-blocking observability & off-repo Marimo :12718)
 EXTENDED_PORTAL_SPECS=(
-  "marimo-workbench|http://127.0.0.1:2718/"
-  "alertmanager|http://127.0.0.1:9093/-/healthy"
-  "ntfy|http://127.0.0.1:8090/v1/health"
+  "marimo-workbench|http://127.0.0.1:12718/"
+  "alertmanager|http://127.0.0.1:19093/-/healthy"
+  "ntfy|http://127.0.0.1:18090/v1/health"
   "loki|http://127.0.0.1:3100/ready"
 )
 EXTENDED_PORTALS_JSON="[]"

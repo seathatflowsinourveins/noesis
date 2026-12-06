@@ -54,7 +54,7 @@ PREWALL_BASKET_TRADED: tuple[str, ...] = ("NVDA", "AMD", "TSLA", "PLTR", "SMCI",
 PREWALL_BASKET_ALL: tuple[str, ...] = PREWALL_BASKET_BENCHMARKS + PREWALL_BASKET_TRADED
 INVERSE_HEDGE_SYMBOLS: frozenset[str] = frozenset({"SOXS", "SQQQ"})
 DEFAULT_SESSIONS_COUNT = 60
-DEFAULT_MLFLOW_URI = "http://127.0.0.1:5000"
+DEFAULT_MLFLOW_URI = "http://127.0.0.1:15000"
 MLFLOW_EXPERIMENT = "tier0-sota-sim-tearsheet-suite"
 SCHEMA_VERSION = "tier0.sim-backtest-coverage-manifest.v1"
 
@@ -958,7 +958,7 @@ def _log_to_mlflow(
                 "risk_kernel_sha256": EXPECTED_RISK_SHA256,
                 "tearsheet_generator": "nautilus_trader.analysis.tearsheet.create_tearsheet",
                 "tearsheet_caddy_url": (
-                    "http://127.0.0.1:8793/tearsheets/nautilus_prewall_empirical_tearsheet.html"
+                    "http://127.0.0.1:18793/tearsheets/nautilus_prewall_empirical_tearsheet.html"
                 ),
                 "tearsheet_sha256": (
                     _sha256_file(primary_tearsheet)
@@ -1218,8 +1218,8 @@ def run_sim_backtest_tearsheet_suite(
         "empirical_backtest": backtest_meta,
         "mlflow": mlflow_meta,
         "caddy_tearsheet_urls": [
-            "http://127.0.0.1:8793/tearsheets/nautilus_prewall_empirical_tearsheet.html",
-            "http://127.0.0.1:8793/tearsheets/nautilus_prewall_tearsheet.html",
+            "http://127.0.0.1:18793/tearsheets/nautilus_prewall_empirical_tearsheet.html",
+            "http://127.0.0.1:18793/tearsheets/nautilus_prewall_tearsheet.html",
         ],
         "total_elapsed_secs": round(time.monotonic() - t_total, 2),
     }
