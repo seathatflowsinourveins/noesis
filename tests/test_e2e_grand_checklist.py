@@ -273,6 +273,59 @@ def _make_wsl_attribution_doc(
     return payload
 
 
+CURRENT_DOCTOR_CHECK_NAMES: tuple[str, ...] = (
+    "wsl_sshd_loopback_2222",
+    "systemd_linger",
+    "orca_serve_loopback_6768",
+    "tmux_installed",
+    "login_shell_toolchain",
+    "loopback_portals_15",
+    "live_broker_and_cdp_ports_zero",
+    "zero_wildcard_tcp_exposures",
+    "orca_headless_browser_ready",
+    "orca_worktree_base_path",
+    "orca_agent_permission_safe",
+)
+
+
+def _current_doctor_stdout_script() -> str:
+    lines = ["#!/usr/bin/env bash", "set -euo pipefail"]
+    for chk in CURRENT_DOCTOR_CHECK_NAMES:
+        lines.append(f"printf '[OK]   {chk}: synthetic=ok\\n'")
+    lines.append("printf '[VERDICT: PASS] Noesis Remote Doctor (11/11 checks passed)\\n'")
+    return "\n".join(lines) + "\n"
+
+
+def _make_wsl_doctor_receipt(
+    *,
+    workspace_root: str,
+    doctor_path: str,
+    mount_fstype: str = "ext4",
+    selection_method: str = "repo-remote",
+    timestamp_utc: str | None = None,
+    passed: int = 11,
+    failed: int = 0,
+    tamper_digest: bool = False,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "schema_version": "tier0.noesis-remote-doctor-receipt.v1",
+        "verdict": "PASS",
+        "passed": passed,
+        "failed": failed,
+        "timestamp_utc": timestamp_utc or _now_iso(-45),
+        "workspace_root": workspace_root,
+        "doctor_path": doctor_path,
+        "mount_fstype": mount_fstype,
+        "selection_method": selection_method,
+    }
+    if extra:
+        payload.update(extra)
+    digest = _canonical_sha256(payload)
+    payload["receipt_sha256"] = ("0" * 64) if tamper_digest else digest
+    return payload
+
+
 def _default_state() -> dict[str, Any]:
     return {
         # Network ports
@@ -317,6 +370,8 @@ def _default_state() -> dict[str, Any]:
         "wsl_tcp_cc": "bbr",
         "wsl_qdisc": "fq",
         "wsl_workspaces_fstype": "ext4",
+        "wsl_workspaces_source": "/dev/sdc",
+        "wsl_mount_table": [],
         "wsl_orca_serve_active": "active",
         "wsl_gui_active": "inactive",
         "wsl_sup_cpu_weight": "500",
@@ -477,12 +532,23 @@ class E2EFixtureEnv:
         shutil.copytree(self.mac_agy_repo, self.wsl_agy_repo)
         shutil.copytree(self.mac_eco_repo, self.wsl_eco_repo)
 
-        # 4. WSL workspaces/noesis/scripts/remote/noesis_remote_doctor.sh
+        # 4. WSL workspaces/noesis/scripts/remote/noesis_remote_doctor.sh + authenticated receipt
         self.wsl_workspaces = self.wsl_home / "workspaces"
         self.wsl_doctor = (
             self.wsl_workspaces / "noesis" / "scripts" / "remote" / "noesis_remote_doctor.sh"
         )
-        _write_exec(self.wsl_doctor, "#!/usr/bin/env bash\necho 'PASS=11 FAIL=0 (11/11)'\n")
+        _write_exec(self.wsl_doctor, _current_doctor_stdout_script())
+        self.wsl_doctor_receipt = self.wsl_home / "remote-doctor-receipt.json"
+        self.wsl_doctor_receipt.write_text(
+            json.dumps(
+                _make_wsl_doctor_receipt(
+                    workspace_root=str(self.wsl_workspaces.resolve()),
+                    doctor_path=str(self.wsl_doctor.resolve()),
+                ),
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
         # 5. WSL ~/.codex/config.toml
         codex_cfg = self.wsl_home / ".codex" / "config.toml"
@@ -632,6 +698,8 @@ class E2EFixtureEnv:
             f'WSL_AGY_REPO="{self.wsl_agy_repo}"',
             f'WSL_ECO_REPO="{self.wsl_eco_repo}"',
             f'WSL_WORKSPACES_ROOT="{self.wsl_workspaces}"',
+            f'WSL_REMOTE_DOCTOR_RECEIPT_PATH="{self.wsl_doctor_receipt}"',
+            'MAX_RECEIPT_AGE_SECONDS="86400"',
             f'MIRROR_SPEC_PATH="{self.mirror_spec}"',
             f'EXPECTED_MIRROR_SPEC_SHA256="{mirror_sha}"',
             f'EXPECTED_AGY_HEAD_SHA="{agy_sha}"',
@@ -997,11 +1065,80 @@ else:
 """,
         )
 
+        ws_root_real = str(self.wsl_workspaces.resolve())
         _write_exec(
             self.wsl_bin / "findmnt",
             f"""#!/usr/bin/env python3
-import json
-print(json.load(open({st!r})).get("wsl_workspaces_fstype", "ext4"))
+import json, os, re, sys
+
+s = json.load(open({st!r}))
+args = sys.argv[1:]
+cols = ["FSTYPE"]
+target = ""
+i = 0
+while i < len(args):
+    tok = args[i]
+    if tok in ("-o", "--output") and i + 1 < len(args):
+        cols = [c.strip().upper() for c in args[i + 1].split(",") if c.strip()]
+        i += 2
+        continue
+    if tok.startswith("-no") and len(tok) > 3:
+        cols = [c.strip().upper() for c in tok[3:].split(",") if c.strip()]
+        i += 1
+        continue
+    if tok == "-no" and i + 1 < len(args):
+        cols = [c.strip().upper() for c in args[i + 1].split(",") if c.strip()]
+        i += 2
+        continue
+    if tok in ("-T", "--target") and i + 1 < len(args):
+        target = args[i + 1]
+        i += 2
+        continue
+    if tok.startswith("--target="):
+        target = tok.split("=", 1)[1]
+        i += 1
+        continue
+    if not tok.startswith("-") and not target:
+        target = tok
+    i += 1
+
+if not target:
+    sys.stderr.write("findmnt: missing target\\n")
+    sys.exit(1)
+
+query = os.path.realpath(target) if os.path.exists(target) else os.path.normpath(target)
+ws_real = {ws_root_real!r}
+
+best_len = -1
+chosen = None
+for entry in s.get("wsl_mount_table", []):
+    mt = os.path.normpath(str(entry.get("target", "")))
+    if not mt:
+        continue
+    if query == mt or query.startswith(mt.rstrip("/") + "/") or mt == "/":
+        if len(mt) > best_len:
+            best_len = len(mt)
+            chosen = (
+                str(entry.get("fstype", "ext4")),
+                str(entry.get("source", "/dev/sdc")),
+                mt,
+            )
+
+if chosen is None:
+    if query == ws_real or query.startswith(ws_real.rstrip("/") + "/"):
+        chosen = (
+            str(s.get("wsl_workspaces_fstype", "ext4")),
+            str(s.get("wsl_workspaces_source", "/dev/sdc")),
+            "/",
+        )
+    elif re.match(r"^/mnt/[A-Za-z](?:/|$)", query):
+        drive = query.split("/")[2].upper()
+        chosen = ("9p", f"{{drive}}:\\\\", f"/mnt/{{drive.lower()}}")
+    else:
+        chosen = ("ext4", "/dev/sdc", "/")
+
+col_map = {{"FSTYPE": chosen[0], "SOURCE": chosen[1], "TARGET": chosen[2]}}
+print(" ".join(col_map.get(c, "") for c in cols))
 """,
         )
 
@@ -1497,10 +1634,30 @@ def test_public_repo_sanitization_zero_private_data() -> None:
 def test_gate36_tailscale_stdin_isolated_and_example_env_wsl_noesis_repo() -> None:
     script_txt = SCRIPT_PATH.read_text(encoding="utf-8")
     assert '"$ts_bin" serve status --json < /dev/null' in script_txt
+    assert 'WSL_NOESIS_REPO="${WSL_NOESIS_REPO:-/path/to/wsl/noesis}"' in script_txt
+    assert "/mnt/z/noesis" not in script_txt
 
     example_txt = EXAMPLE_ENV_PATH.read_text(encoding="utf-8")
     assert 'WSL_NOESIS_REPO="/path/to/wsl/noesis"' in example_txt
+    assert 'WSL_COLD_BACKUP_PATH=""' in example_txt
+    assert 'WSL_REMOTE_DOCTOR_RECEIPT_PATH=""' in example_txt
     assert "/mnt/z/noesis" not in example_txt
+
+    ls_proc = subprocess.run(
+        [
+            GIT_BIN,
+            "-C",
+            str(REPO_ROOT),
+            "ls-files",
+            "-s",
+            "--",
+            str(SCRIPT_PATH.relative_to(REPO_ROOT)),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert ls_proc.stdout.startswith("100755 "), f"Unexpected git index mode: {ls_proc.stdout!r}"
 
 
 def test_script_executable_bit_and_direct_invocation() -> None:
@@ -1622,10 +1779,13 @@ def test_gate20_pass_with_optional_bifrost_loopback_present(e2e_env: E2EFixtureE
     "case_name",
     [
         "absent_evidence",
+        "malformed_json_evidence",
+        "empty_file_evidence",
         "stale_issued_at",
         "stale_meter_receipt",
         "bare_wsl_only_receipt_rejected",
         "wrong_plane",
+        "wrong_issuer_plane",
         "unauthorized_role",
         "wrong_project",
         "wrong_pool",
@@ -1655,6 +1815,10 @@ def test_gate20_pass_with_optional_bifrost_loopback_present(e2e_env: E2EFixtureE
 def test_gate20_fail_controls(e2e_env: E2EFixtureEnv, case_name: str) -> None:
     if case_name == "absent_evidence":
         e2e_env.mac_sdk_evidence.unlink()
+    elif case_name == "malformed_json_evidence":
+        e2e_env.mac_sdk_evidence.write_text("{not-valid-json", encoding="utf-8")
+    elif case_name == "empty_file_evidence":
+        e2e_env.mac_sdk_evidence.write_text("", encoding="utf-8")
     elif case_name == "stale_issued_at":
         e2e_env.mac_sdk_evidence.write_text(
             json.dumps(_make_mac_sdk_evidence(issued_at=_now_iso(-100000))), encoding="utf-8"
@@ -1670,6 +1834,10 @@ def test_gate20_fail_controls(e2e_env: E2EFixtureEnv, case_name: str) -> None:
     elif case_name == "wrong_plane":
         e2e_env.mac_sdk_evidence.write_text(
             json.dumps(_make_mac_sdk_evidence(plane="wsl")), encoding="utf-8"
+        )
+    elif case_name == "wrong_issuer_plane":
+        e2e_env.mac_sdk_evidence.write_text(
+            json.dumps(_make_mac_sdk_evidence(issuer_plane="mac")), encoding="utf-8"
         )
     elif case_name == "unauthorized_role":
         e2e_env.mac_sdk_evidence.write_text(
@@ -1848,6 +2016,10 @@ def test_gate27_pass_with_distinct_source_commits_and_distinct_plane_digests(
     "case_name",
     [
         "absent_receipt",
+        "malformed_json_receipt",
+        "empty_file_receipt",
+        "malformed_json_attribution",
+        "stale_attribution_issued_at",
         "stale_ended_utc",
         "mismatched_pool",
         "mismatched_project_attribution",
@@ -1881,6 +2053,17 @@ def test_gate27_fail_controls(e2e_env: E2EFixtureEnv, case_name: str) -> None:
     extra_env: dict[str, str] = {}
     if case_name == "absent_receipt":
         e2e_env.wsl_meter_receipt.unlink()
+    elif case_name == "malformed_json_receipt":
+        e2e_env.wsl_meter_receipt.write_text("{not-valid-json", encoding="utf-8")
+    elif case_name == "empty_file_receipt":
+        e2e_env.wsl_meter_receipt.write_text("", encoding="utf-8")
+    elif case_name == "malformed_json_attribution":
+        e2e_env.wsl_attribution_path.write_text("{not-valid-json", encoding="utf-8")
+    elif case_name == "stale_attribution_issued_at":
+        e2e_env.wsl_attribution_path.write_text(
+            json.dumps(_make_wsl_attribution_doc(issued_at=_now_iso(-100000))),
+            encoding="utf-8",
+        )
     elif case_name == "stale_ended_utc":
         e2e_env.wsl_meter_receipt.write_text(
             json.dumps(_make_wsl_meter_receipt(ended_utc=_now_iso(-100000))), encoding="utf-8"
@@ -2017,6 +2200,328 @@ def test_gate27_fail_controls(e2e_env: E2EFixtureEnv, case_name: str) -> None:
     proc = e2e_env.run(extra_env=extra_env)
     assert proc.returncode != 0, f"Gate #27 unexpectedly passed for {case_name}"
     assert "[FAIL] #27 wsl_direct_sdk_key_attribution_meter_and_omniroute_retired" in proc.stdout
+
+
+def test_gates_20_24_27_valid_empty_optionals_paired_with_fresh_receipts(
+    e2e_env: E2EFixtureEnv,
+) -> None:
+    # Legitimately empty optional counters/publications (write_1h=0/write_5m=0/read=0, optional
+    # Bifrost absent on Mac & WSL, empty cold backup ref) MUST pass only when paired with fresh,
+    # valid, matching receipts — never allowing empty required settlement/metering fields.
+    e2e_env.state["mac_bifrost_present"] = False
+    e2e_env.state["wsl_bifrost_present"] = False
+    proc = e2e_env.run(extra_env={"WSL_COLD_BACKUP_PATH": ""})
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "[PASS] #20 mac_direct_sdk_wsl_evidence_and_omniroute_retired" in proc.stdout
+    assert "[PASS] #24 wsl_l0_ext4_and_remote_doctor_11_of_11" in proc.stdout
+    assert "[PASS] #27 wsl_direct_sdk_key_attribution_meter_and_omniroute_retired" in proc.stdout
+    assert "cold_backup_path=none" in proc.stdout
+    assert "cold_backup_executed=false" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# 4b. Gate #24 Pass & Fail Controls (Ext4 Workspace + Path-Aware Doctor Mount,
+#     Active-vs-Cold Isolation, and Authenticated Current Receipt Verification)
+# ---------------------------------------------------------------------------
+def test_gate24_pass_ext4_doctor_authenticated_receipt_and_non_executed_cold_backup(
+    e2e_env: E2EFixtureEnv, tmp_path: Path
+) -> None:
+    cold_backup_dir = tmp_path / "cold_backup_9p"
+    cold_canary = tmp_path / "cold_backup_executed.flag"
+    cold_doctor = cold_backup_dir / "scripts" / "remote" / "noesis_remote_doctor.sh"
+    _write_exec(
+        cold_doctor,
+        f"#!/usr/bin/env bash\ntouch {str(cold_canary)!r}\nexit 99\n",
+    )
+    e2e_env.state["wsl_mount_table"] = [
+        {"target": str(cold_backup_dir.resolve()), "fstype": "9p", "source": "Z:\\\\noesis"},
+    ]
+
+    proc = e2e_env.run(extra_env={"WSL_COLD_BACKUP_PATH": str(cold_backup_dir)})
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "[PASS] #24 wsl_l0_ext4_and_remote_doctor_11_of_11" in proc.stdout
+    assert f"workspace_realpath={e2e_env.wsl_workspaces.resolve()}" in proc.stdout
+    assert "workspace_fstype=ext4" in proc.stdout
+    assert "selection_method=repo-remote" in proc.stdout
+    assert f"doctor_realpath={e2e_env.wsl_doctor.resolve()}" in proc.stdout
+    assert "doctor_fstype=ext4" in proc.stdout
+    assert "cold_backup_fstype=9p" in proc.stdout
+    assert "cold_backup_executed=false" in proc.stdout
+    assert not cold_canary.exists(), "Cold backup doctor MUST NEVER be executed"
+
+
+def test_gate24_pass_inline_json_receipt_override_and_legacy_fallback_on_ext4(
+    e2e_env: E2EFixtureEnv, tmp_path: Path
+) -> None:
+    # (1) Inline authenticated JSON receipt on stdout (no external receipt file required)
+    inline_doc = _make_wsl_doctor_receipt(
+        workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+        doctor_path=str(e2e_env.wsl_doctor.resolve()),
+        selection_method="repo-remote",
+    )
+    _write_exec(
+        e2e_env.wsl_doctor,
+        f"#!/usr/bin/env bash\ncat <<'JSON'\n{json.dumps(inline_doc)}\nJSON\n",
+    )
+    proc_inline = e2e_env.run(extra_env={"WSL_REMOTE_DOCTOR_RECEIPT_PATH": ""})
+    assert proc_inline.returncode == 0, (
+        f"stdout:\n{proc_inline.stdout}\nstderr:\n{proc_inline.stderr}"
+    )
+    assert "[PASS] #24 wsl_l0_ext4_and_remote_doctor_11_of_11" in proc_inline.stdout
+    assert "selection_method=repo-remote" in proc_inline.stdout
+
+    # (2) Explicit override on ext4
+    override_doc_path = tmp_path / "ext4_override_doctor.sh"
+    _write_exec(override_doc_path, _current_doctor_stdout_script())
+    override_receipt = tmp_path / "override-receipt.json"
+    override_receipt.write_text(
+        json.dumps(
+            _make_wsl_doctor_receipt(
+                workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                doctor_path=str(override_doc_path.resolve()),
+                selection_method="override",
+            ),
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    proc_override = e2e_env.run(
+        extra_env={
+            "WSL_NOESIS_DOCTOR_PATH": str(override_doc_path),
+            "WSL_REMOTE_DOCTOR_RECEIPT_PATH": str(override_receipt),
+        }
+    )
+    assert proc_override.returncode == 0, (
+        f"stdout:\n{proc_override.stdout}\nstderr:\n{proc_override.stderr}"
+    )
+    assert "selection_method=override" in proc_override.stdout
+    assert f"doctor_realpath={override_doc_path.resolve()}" in proc_override.stdout
+
+    # (3) repo-legacy fallback (scripts/noesis_remote_doctor.sh on ext4)
+    e2e_env.wsl_doctor.unlink()
+    legacy_candidate = e2e_env.wsl_workspaces / "noesis" / "scripts" / "noesis_remote_doctor.sh"
+    _write_exec(legacy_candidate, _current_doctor_stdout_script())
+    legacy_receipt = tmp_path / "legacy-candidate-receipt.json"
+    legacy_receipt.write_text(
+        json.dumps(
+            _make_wsl_doctor_receipt(
+                workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                doctor_path=str(legacy_candidate.resolve()),
+                selection_method="repo-legacy",
+            ),
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    proc_legacy = e2e_env.run(extra_env={"WSL_REMOTE_DOCTOR_RECEIPT_PATH": str(legacy_receipt)})
+    assert proc_legacy.returncode == 0, (
+        f"stdout:\n{proc_legacy.stdout}\nstderr:\n{proc_legacy.stderr}"
+    )
+    assert "selection_method=repo-legacy" in proc_legacy.stdout
+    assert f"doctor_realpath={legacy_candidate.resolve()}" in proc_legacy.stdout
+
+
+@pytest.mark.parametrize(
+    "case_name",
+    [
+        "active_doctor_directly_on_9p",
+        "active_doctor_directly_on_drvfs_via_repo_fallback",
+        "active_doctor_symlink_to_9p",
+        "active_doctor_bind_mount_source_drvfs_bracket",
+        "active_doctor_bind_mount_backing_9p_path",
+        "doctor_override_pointing_to_cold_backup",
+        "doctor_empty_output",
+        "doctor_legacy_text_with_receipt",
+        "doctor_legacy_text_without_receipt",
+        "doctor_unauthenticated_text_only_without_receipt",
+        "doctor_receipt_stale",
+        "doctor_receipt_future",
+        "doctor_receipt_mismatched_workspace",
+        "doctor_receipt_mismatched_doctor_path",
+        "doctor_receipt_mismatched_fstype",
+        "doctor_receipt_bad_digest",
+        "doctor_receipt_wrong_counts",
+        "doctor_receipt_malformed_json_file",
+        "doctor_stdout_malformed_json",
+    ],
+)
+def test_gate24_fail_controls(e2e_env: E2EFixtureEnv, tmp_path: Path, case_name: str) -> None:
+    extra_env: dict[str, str] = {}
+    canary = tmp_path / "forbidden_doctor_executed.flag"
+
+    if case_name == "active_doctor_directly_on_9p":
+        drvfs_dir = tmp_path / "drvfs_9p_mount"
+        drvfs_doctor = drvfs_dir / "noesis" / "scripts" / "remote" / "noesis_remote_doctor.sh"
+        _write_exec(
+            drvfs_doctor,
+            f"#!/usr/bin/env bash\ntouch {str(canary)!r}\n"
+            + _current_doctor_stdout_script().split("\n", 1)[1],
+        )
+        e2e_env.state["wsl_mount_table"] = [
+            {"target": str(drvfs_dir.resolve()), "fstype": "9p", "source": "Z:\\\\"},
+        ]
+        extra_env["WSL_NOESIS_DOCTOR_PATH"] = str(drvfs_doctor)
+    elif case_name == "active_doctor_directly_on_drvfs_via_repo_fallback":
+        e2e_env.wsl_doctor.unlink()
+        drvfs_repo = tmp_path / "drvfs_repo_mount" / "noesis"
+        drvfs_doctor = drvfs_repo / "scripts" / "remote" / "noesis_remote_doctor.sh"
+        _write_exec(
+            drvfs_doctor,
+            f"#!/usr/bin/env bash\ntouch {str(canary)!r}\n"
+            + _current_doctor_stdout_script().split("\n", 1)[1],
+        )
+        e2e_env.state["wsl_mount_table"] = [
+            {"target": str(drvfs_repo.parent.resolve()), "fstype": "drvfs", "source": "Z:\\\\"},
+        ]
+        extra_env["WSL_NOESIS_REPO"] = str(drvfs_repo)
+    elif case_name == "active_doctor_symlink_to_9p":
+        drvfs_dir = tmp_path / "symlink_target_9p"
+        drvfs_doctor = drvfs_dir / "noesis_remote_doctor.sh"
+        _write_exec(
+            drvfs_doctor,
+            f"#!/usr/bin/env bash\ntouch {str(canary)!r}\n"
+            + _current_doctor_stdout_script().split("\n", 1)[1],
+        )
+        e2e_env.wsl_doctor.unlink()
+        e2e_env.wsl_doctor.symlink_to(drvfs_doctor)
+        e2e_env.state["wsl_mount_table"] = [
+            {"target": str(drvfs_dir.resolve()), "fstype": "9p", "source": "Z:\\\\"},
+        ]
+    elif case_name == "active_doctor_bind_mount_source_drvfs_bracket":
+        _write_exec(
+            e2e_env.wsl_doctor,
+            f"#!/usr/bin/env bash\ntouch {str(canary)!r}\n"
+            + _current_doctor_stdout_script().split("\n", 1)[1],
+        )
+        e2e_env.state["wsl_mount_table"] = [
+            {
+                "target": str(e2e_env.wsl_doctor.parent.resolve()),
+                "fstype": "ext4",
+                "source": "/dev/sdc[/mnt/z/noesis/scripts/remote]",
+            },
+        ]
+    elif case_name == "active_doctor_bind_mount_backing_9p_path":
+        backing_9p = tmp_path / "backing_9p_source"
+        backing_9p.mkdir(parents=True, exist_ok=True)
+        _write_exec(
+            e2e_env.wsl_doctor,
+            f"#!/usr/bin/env bash\ntouch {str(canary)!r}\n"
+            + _current_doctor_stdout_script().split("\n", 1)[1],
+        )
+        e2e_env.state["wsl_mount_table"] = [
+            {"target": str(backing_9p.resolve()), "fstype": "9p", "source": "Z:\\\\noesis"},
+            {
+                "target": str(e2e_env.wsl_doctor.parent.resolve()),
+                "fstype": "ext4",
+                "source": str(backing_9p.resolve()),
+            },
+        ]
+    elif case_name == "doctor_override_pointing_to_cold_backup":
+        # Even if cold backup resides on ext4, active doctor override MUST NOT target it.
+        cold_dir = tmp_path / "cold_backup_ext4"
+        cold_doctor = cold_dir / "scripts" / "remote" / "noesis_remote_doctor.sh"
+        _write_exec(
+            cold_doctor,
+            f"#!/usr/bin/env bash\ntouch {str(canary)!r}\n"
+            + _current_doctor_stdout_script().split("\n", 1)[1],
+        )
+        extra_env["WSL_COLD_BACKUP_PATH"] = str(cold_dir)
+        extra_env["WSL_NOESIS_DOCTOR_PATH"] = str(cold_doctor)
+    elif case_name == "doctor_empty_output":
+        _write_exec(e2e_env.wsl_doctor, "#!/usr/bin/env bash\nexit 0\n")
+    elif case_name == "doctor_legacy_text_with_receipt":
+        _write_exec(e2e_env.wsl_doctor, "#!/usr/bin/env bash\necho 'PASS=11 FAIL=0 (11/11)'\n")
+    elif case_name == "doctor_legacy_text_without_receipt":
+        _write_exec(e2e_env.wsl_doctor, "#!/usr/bin/env bash\necho 'PASS=11 FAIL=0 (11/11)'\n")
+        extra_env["WSL_REMOTE_DOCTOR_RECEIPT_PATH"] = ""
+    elif case_name == "doctor_unauthenticated_text_only_without_receipt":
+        extra_env["WSL_REMOTE_DOCTOR_RECEIPT_PATH"] = ""
+    elif case_name == "doctor_receipt_stale":
+        e2e_env.wsl_doctor_receipt.write_text(
+            json.dumps(
+                _make_wsl_doctor_receipt(
+                    workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                    doctor_path=str(e2e_env.wsl_doctor.resolve()),
+                    timestamp_utc=_now_iso(-100000),
+                )
+            ),
+            encoding="utf-8",
+        )
+    elif case_name == "doctor_receipt_future":
+        e2e_env.wsl_doctor_receipt.write_text(
+            json.dumps(
+                _make_wsl_doctor_receipt(
+                    workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                    doctor_path=str(e2e_env.wsl_doctor.resolve()),
+                    timestamp_utc=_now_iso(3600),
+                )
+            ),
+            encoding="utf-8",
+        )
+    elif case_name == "doctor_receipt_mismatched_workspace":
+        e2e_env.wsl_doctor_receipt.write_text(
+            json.dumps(
+                _make_wsl_doctor_receipt(
+                    workspace_root=str((tmp_path / "wrong-workspace").resolve()),
+                    doctor_path=str(e2e_env.wsl_doctor.resolve()),
+                )
+            ),
+            encoding="utf-8",
+        )
+    elif case_name == "doctor_receipt_mismatched_doctor_path":
+        e2e_env.wsl_doctor_receipt.write_text(
+            json.dumps(
+                _make_wsl_doctor_receipt(
+                    workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                    doctor_path=str((tmp_path / "other" / "noesis_remote_doctor.sh").resolve()),
+                )
+            ),
+            encoding="utf-8",
+        )
+    elif case_name == "doctor_receipt_mismatched_fstype":
+        e2e_env.wsl_doctor_receipt.write_text(
+            json.dumps(
+                _make_wsl_doctor_receipt(
+                    workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                    doctor_path=str(e2e_env.wsl_doctor.resolve()),
+                    mount_fstype="9p",
+                )
+            ),
+            encoding="utf-8",
+        )
+    elif case_name == "doctor_receipt_bad_digest":
+        e2e_env.wsl_doctor_receipt.write_text(
+            json.dumps(
+                _make_wsl_doctor_receipt(
+                    workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                    doctor_path=str(e2e_env.wsl_doctor.resolve()),
+                    tamper_digest=True,
+                )
+            ),
+            encoding="utf-8",
+        )
+    elif case_name == "doctor_receipt_wrong_counts":
+        e2e_env.wsl_doctor_receipt.write_text(
+            json.dumps(
+                _make_wsl_doctor_receipt(
+                    workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                    doctor_path=str(e2e_env.wsl_doctor.resolve()),
+                    passed=10,
+                    failed=1,
+                )
+            ),
+            encoding="utf-8",
+        )
+    elif case_name == "doctor_receipt_malformed_json_file":
+        e2e_env.wsl_doctor_receipt.write_text("{not-valid-json", encoding="utf-8")
+    elif case_name == "doctor_stdout_malformed_json":
+        _write_exec(e2e_env.wsl_doctor, "#!/usr/bin/env bash\necho '{not-valid-json'\n")
+        extra_env["WSL_REMOTE_DOCTOR_RECEIPT_PATH"] = ""
+
+    proc = e2e_env.run(extra_env=extra_env)
+    assert proc.returncode != 0, f"Gate #24 unexpectedly passed for {case_name}"
+    assert "[FAIL] #24 wsl_l0_ext4_and_remote_doctor_11_of_11" in proc.stdout
+    assert not canary.exists(), f"Forbidden doctor was executed in case {case_name}"
 
 
 # ---------------------------------------------------------------------------

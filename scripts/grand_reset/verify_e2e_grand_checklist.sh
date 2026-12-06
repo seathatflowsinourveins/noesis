@@ -306,9 +306,11 @@ parse_args() {
   MAC_ECO_REPO="${MAC_ECO_REPO:-}"
   WSL_AGY_REPO="${WSL_AGY_REPO:-}"
   WSL_ECO_REPO="${WSL_ECO_REPO:-}"
-  WSL_NOESIS_REPO="${WSL_NOESIS_REPO:-/mnt/z/noesis}"
+  WSL_NOESIS_REPO="${WSL_NOESIS_REPO:-/path/to/wsl/noesis}"
   WSL_WORKSPACES_ROOT="${WSL_WORKSPACES_ROOT:-}"
   WSL_NOESIS_DOCTOR_PATH="${WSL_NOESIS_DOCTOR_PATH:-}"
+  WSL_COLD_BACKUP_PATH="${WSL_COLD_BACKUP_PATH:-}"
+  WSL_REMOTE_DOCTOR_RECEIPT_PATH="${WSL_REMOTE_DOCTOR_RECEIPT_PATH:-}"
 
   MIRROR_SPEC_PATH="${MIRROR_SPEC_PATH:-}"
   EXPECTED_MIRROR_SPEC_SHA256="${EXPECTED_MIRROR_SPEC_SHA256:-}"
@@ -320,6 +322,7 @@ parse_args() {
   WSL_SDK_METER_RECEIPT_PATH="${WSL_SDK_METER_RECEIPT_PATH:-}"
   WSL_SDK_ATTRIBUTION_PATH="${WSL_SDK_ATTRIBUTION_PATH:-}"
   SDK_EVIDENCE_MAX_AGE_SECONDS="${SDK_EVIDENCE_MAX_AGE_SECONDS:-86400}"
+  MAX_RECEIPT_AGE_SECONDS="${MAX_RECEIPT_AGE_SECONDS:-${SDK_EVIDENCE_MAX_AGE_SECONDS}}"
   EXPECTED_SDK_PROJECT_ID="${EXPECTED_SDK_PROJECT_ID:-}"
   EXPECTED_WSL_POOL="${EXPECTED_WSL_POOL:-}"
   EXPECTED_MAC_EVIDENCE_PLANE="${EXPECTED_MAC_EVIDENCE_PLANE:-mac}"
@@ -1937,53 +1940,552 @@ REMOTE_EOF
 }
 
 gate_wsl_ext4_and_remote_doctor_11_of_11() {
-  run_wsl_ssh bash -s -- "$WSL_NOESIS_REPO" "$WSL_NOESIS_DOCTOR_PATH" "$WSL_WORKSPACES_ROOT" <<'REMOTE_EOF'
+  local proc_root="/proc"
+  if [[ -n "$FIXTURE_SYSROOT" ]]; then
+    proc_root="${FIXTURE_SYSROOT}/proc"
+  fi
+  run_wsl_ssh bash -s -- \
+    "$WSL_NOESIS_REPO" \
+    "$WSL_NOESIS_DOCTOR_PATH" \
+    "$WSL_WORKSPACES_ROOT" \
+    "$WSL_COLD_BACKUP_PATH" \
+    "$WSL_REMOTE_DOCTOR_RECEIPT_PATH" \
+    "$MAX_RECEIPT_AGE_SECONDS" \
+    "$proc_root" <<'REMOTE_EOF'
 set -euo pipefail
 export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 noesis_repo="$1"
 doctor_override="$2"
 ws_override="$3"
+cold_backup_path="$4"
+doctor_receipt_path="$5"
+max_receipt_age_s="$6"
+proc_root="$7"
 
 workspaces_root="${ws_override:-${NOESIS_WORKSPACES_ROOT:-${TIER0_WORKSPACES_DIR:-$HOME/workspaces}}}"
 if [ ! -d "$workspaces_root" ]; then
   echo "FAIL: workspaces root directory missing: $workspaces_root" >&2
   exit 1
 fi
-ws_fstype="$(findmnt -n -o FSTYPE --target "$workspaces_root")"
-if [ "$ws_fstype" != "ext4" ]; then
-  echo "FAIL: ${workspaces_root} fstype=$ws_fstype (want ext4)" >&2
+resolved_ws="$(readlink -f "$workspaces_root")"
+if [ -z "$resolved_ws" ] || [ ! -d "$resolved_ws" ]; then
+  echo "FAIL: unable to resolve workspaces root realpath: $workspaces_root" >&2
   exit 1
 fi
 
 doctor_script=""
+selection_method="none"
 if [ -n "$doctor_override" ]; then
   doctor_script="$doctor_override"
+  selection_method="override"
 else
-  for cand in \
-    "${workspaces_root}/noesis/scripts/remote/noesis_remote_doctor.sh" \
-    "${noesis_repo}/scripts/remote/noesis_remote_doctor.sh" \
-    "${workspaces_root}/noesis/scripts/noesis_remote_doctor.sh" \
-    "${noesis_repo}/scripts/noesis_remote_doctor.sh"; do
-    if [ -f "$cand" ]; then
-      doctor_script="$cand"
-      break
-    fi
-  done
+  if [ -f "${resolved_ws}/noesis/scripts/remote/noesis_remote_doctor.sh" ]; then
+    doctor_script="${resolved_ws}/noesis/scripts/remote/noesis_remote_doctor.sh"
+    selection_method="repo-remote"
+  elif [ -n "$noesis_repo" ] && [ -f "${noesis_repo}/scripts/remote/noesis_remote_doctor.sh" ]; then
+    doctor_script="${noesis_repo}/scripts/remote/noesis_remote_doctor.sh"
+    selection_method="repo-remote"
+  elif [ -f "${resolved_ws}/noesis/scripts/noesis_remote_doctor.sh" ]; then
+    doctor_script="${resolved_ws}/noesis/scripts/noesis_remote_doctor.sh"
+    selection_method="repo-legacy"
+  elif [ -n "$noesis_repo" ] && [ -f "${noesis_repo}/scripts/noesis_remote_doctor.sh" ]; then
+    doctor_script="${noesis_repo}/scripts/noesis_remote_doctor.sh"
+    selection_method="repo-legacy"
+  fi
 fi
-if [ -z "$doctor_script" ] || [ ! -f "$doctor_script" ]; then
-  echo "FAIL: noesis_remote_doctor.sh not found in merged main checkout (checked scripts/remote/ and scripts/)" >&2
+
+doctor_realpath=""
+if [ -n "$doctor_script" ] && [ -f "$doctor_script" ]; then
+  doctor_realpath="$(readlink -f "$doctor_script")"
+fi
+
+# Phase 1: Path-aware mount verification (workspace + chosen doctor + active-vs-cold isolation)
+# MUST pass completely BEFORE executing the chosen doctor.
+python3 - \
+  "$workspaces_root" \
+  "$resolved_ws" \
+  "$doctor_script" \
+  "$selection_method" \
+  "$doctor_realpath" \
+  "$cold_backup_path" \
+  "$proc_root" <<'PY'
+import os
+import re
+import subprocess
+import sys
+
+(
+    ws_raw,
+    resolved_ws,
+    doctor_candidate,
+    selection_method,
+    doctor_realpath,
+    cold_backup_raw,
+    proc_root,
+) = sys.argv[1:8]
+
+DRVFS_PATH_RX = re.compile(r"(?:^/mnt/[A-Za-z](?:/|$)|^[A-Za-z]:[\\/]|^//)")
+FORBIDDEN_SRC_FS_RX = re.compile(
+    r"(?:^|[^a-z0-9])(9p|drvfs|v9fs|wslfs|cifs|smb3?)(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+FORBIDDEN_SRC_PATH_RX = re.compile(
+    r"(?:/mnt/[A-Za-z](?:/|$|\])|[A-Za-z]:[\\/]|^//)",
+)
+BRACKET_BIND_RX = re.compile(r"^(.*)\[([^\]]+)\]$")
+
+
+def is_same_or_subpath(cand: str, base: str) -> bool:
+    if not cand or not base:
+        return False
+    c = os.path.normpath(cand)
+    b = os.path.normpath(base)
+    return c == b or c.startswith(b.rstrip("/") + "/")
+
+
+def query_findmnt(path: str) -> tuple[bool, str, str, str, str]:
+    proc = subprocess.run(
+        ["findmnt", "-no", "FSTYPE,SOURCE,TARGET", "-T", path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False, "", "", "", f"findmnt failed (rc={proc.returncode}): {proc.stderr.strip()}"
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if not lines:
+        return False, "", "", "", "findmnt returned empty output"
+    line = lines[0]
+    tokens = line.split()
+    if len(tokens) == 1:
+        return True, tokens[0], "", "", ""
+    if len(tokens) == 2:
+        return True, tokens[0], "", tokens[1], ""
+    fstype = tokens[0]
+    if tokens[-1].startswith("/"):
+        target = tokens[-1]
+        source = " ".join(tokens[1:-1])
+    else:
+        source = tokens[1]
+        target = " ".join(tokens[2:])
+    return True, fstype, source, target, ""
+
+
+def parse_mountinfo_for(path: str, proc_dir: str) -> tuple[str, str, str] | None:
+    mi_path = os.path.join(proc_dir, "self", "mountinfo")
+    if not os.path.isfile(mi_path):
+        return None
+    best_len = -1
+    best_entry: tuple[str, str, str] | None = None
+    norm = os.path.normpath(path)
+    try:
+        with open(mi_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                left, sep, right = line.partition(" - ")
+                if not sep:
+                    continue
+                lparts = left.split()
+                rparts = right.split()
+                if len(lparts) < 5 or len(rparts) < 2:
+                    continue
+                mnt_root = lparts[3].encode("utf-8").decode("unicode_escape")
+                mnt_point = lparts[4].encode("utf-8").decode("unicode_escape")
+                fstype = rparts[0]
+                mnt_source = rparts[1]
+                if norm == mnt_point or norm.startswith(mnt_point.rstrip("/") + "/") or mnt_point == "/":
+                    if len(mnt_point) > best_len:
+                        best_len = len(mnt_point)
+                        best_entry = (fstype, mnt_source, mnt_root)
+    except OSError:
+        return None
+    return best_entry
+
+
+def verify_ext4_mount(path: str, label: str, depth: int = 0) -> tuple[str, str, str, list[str]]:
+    errs: list[str] = []
+    norm = os.path.normpath(path)
+    if DRVFS_PATH_RX.search(norm):
+        errs.append(f"{label} resolves to Windows/DrvFs path: {norm}")
+
+    ok, fstype, source, target, qerr = query_findmnt(norm)
+    if not ok:
+        errs.append(f"{label} ({norm}): {qerr}")
+        return fstype or "unknown", source or "unknown", target or "unknown", errs
+
+    if fstype.lower() != "ext4":
+        errs.append(f"{label} ({norm}) fstype={fstype!r} (want 'ext4')")
+
+    if not source:
+        errs.append(f"{label} ({norm}) findmnt SOURCE is empty; refusing unverified mount source")
+    else:
+        if FORBIDDEN_SRC_FS_RX.search(source) or FORBIDDEN_SRC_PATH_RX.search(source):
+            errs.append(f"{label} ({norm}) mount source redirects to DrvFs/9p/Windows: {source!r}")
+
+        backing_candidates: list[str] = []
+        bm = BRACKET_BIND_RX.match(source)
+        if bm:
+            dev_part, bind_subpath = bm.group(1).strip(), bm.group(2).strip()
+            if FORBIDDEN_SRC_FS_RX.search(dev_part) or FORBIDDEN_SRC_PATH_RX.search(dev_part):
+                errs.append(f"{label} ({norm}) bind device redirects to DrvFs/9p: {dev_part!r}")
+            if FORBIDDEN_SRC_FS_RX.search(bind_subpath) or FORBIDDEN_SRC_PATH_RX.search(bind_subpath):
+                errs.append(f"{label} ({norm}) bind subpath redirects to DrvFs/9p: {bind_subpath!r}")
+            if bind_subpath.startswith("/") and not bind_subpath.startswith("/dev/"):
+                backing_candidates.append(bind_subpath)
+        elif source.startswith("/") and not source.startswith("/dev/"):
+            backing_candidates.append(source)
+
+        if depth < 3:
+            for bpath in backing_candidates:
+                bnorm = os.path.normpath(bpath)
+                if bnorm == norm:
+                    continue
+                if DRVFS_PATH_RX.search(bnorm):
+                    errs.append(f"{label} ({norm}) bind-mount backing path is DrvFs: {bnorm}")
+                    continue
+                if os.path.exists(bnorm):
+                    _, _, _, berrs = verify_ext4_mount(bnorm, f"{label} bind-source", depth + 1)
+                    errs.extend(berrs)
+
+    mi_entry = parse_mountinfo_for(norm, proc_root)
+    if mi_entry is not None:
+        mi_fs, mi_src, mi_root = mi_entry
+        if mi_fs.lower() != "ext4":
+            errs.append(f"{label} ({norm}) mountinfo fstype={mi_fs!r} (want 'ext4')")
+        if FORBIDDEN_SRC_FS_RX.search(mi_src) or FORBIDDEN_SRC_PATH_RX.search(mi_src):
+            errs.append(f"{label} ({norm}) mountinfo source={mi_src!r} redirects to DrvFs/9p")
+        if FORBIDDEN_SRC_PATH_RX.search(mi_root):
+            errs.append(f"{label} ({norm}) mountinfo root={mi_root!r} redirects to DrvFs/9p")
+
+    return fstype, source, target, errs
+
+
+errors: list[str] = []
+
+ws_fstype, ws_source, ws_target, ws_errs = verify_ext4_mount(resolved_ws, "workspaces_root")
+errors.extend(ws_errs)
+if DRVFS_PATH_RX.search(os.path.normpath(ws_raw)):
+    errors.append(f"workspaces_root raw path references DrvFs/9p: {ws_raw}")
+
+cold_realpath = ""
+cold_fstype = "none"
+cold_source = "none"
+if cold_backup_raw:
+    cold_realpath = os.path.realpath(cold_backup_raw)
+    if os.path.exists(cold_realpath):
+        c_ok, c_fs, c_src, _, _ = query_findmnt(cold_realpath)
+        cold_fstype = c_fs if c_ok and c_fs else "unknown"
+        cold_source = c_src if c_ok and c_src else "unknown"
+    else:
+        cold_fstype = "unmounted_ref"
+        cold_source = "none"
+    if is_same_or_subpath(ws_raw, cold_backup_raw) or is_same_or_subpath(resolved_ws, cold_realpath):
+        errors.append(
+            f"active workspaces_root ({resolved_ws}) overlaps cold backup ({cold_realpath})"
+        )
+
+doc_fstype = "missing"
+doc_source = "missing"
+if not doctor_candidate or not doctor_realpath or not os.path.isfile(doctor_realpath):
+    errors.append(
+        f"noesis_remote_doctor.sh not found (candidate={doctor_candidate!r}, selection_method={selection_method})"
+    )
+else:
+    if cold_backup_raw and (
+        is_same_or_subpath(doctor_candidate, cold_backup_raw)
+        or is_same_or_subpath(doctor_realpath, cold_realpath)
+    ):
+        errors.append(
+            f"active doctor ({doctor_candidate} -> {doctor_realpath}) targets cold backup ({cold_backup_raw} -> {cold_realpath}); refusing execution"
+        )
+    if DRVFS_PATH_RX.search(os.path.normpath(doctor_candidate)):
+        errors.append(f"active doctor candidate references DrvFs/9p path: {doctor_candidate}")
+    doc_fstype, doc_source, _, doc_errs = verify_ext4_mount(doctor_realpath, "chosen_doctor")
+    errors.extend(doc_errs)
+    doc_parent = os.path.dirname(doctor_realpath)
+    if doc_parent:
+        _, _, _, parent_errs = verify_ext4_mount(doc_parent, "chosen_doctor_parent")
+        errors.extend(parent_errs)
+    cand_parent = os.path.dirname(os.path.abspath(doctor_candidate))
+    if cand_parent and os.path.normpath(cand_parent) != os.path.normpath(doc_parent):
+        _, _, _, cand_parent_errs = verify_ext4_mount(cand_parent, "chosen_doctor_candidate_parent")
+        errors.extend(cand_parent_errs)
+
+print(
+    f"  [INFO] gate24 workspace_realpath={resolved_ws} workspace_fstype={ws_fstype} "
+    f"workspace_source={ws_source} workspace_target={ws_target} "
+    f"doctor_candidate={doctor_candidate or 'none'} selection_method={selection_method} "
+    f"doctor_realpath={doctor_realpath or 'none'} doctor_fstype={doc_fstype} "
+    f"doctor_source={doc_source} cold_backup_path={cold_backup_raw or 'none'} "
+    f"cold_backup_realpath={cold_realpath or 'none'} cold_backup_fstype={cold_fstype} "
+    f"cold_backup_source={cold_source} cold_backup_executed=false"
+)
+
+if errors:
+    for err in errors:
+        sys.stderr.write(f"FAIL: {err}\n")
+    sys.exit(1)
+PY
+
+# Derive verified ext4 repo root so upstream noesis_remote_doctor.sh never falls back to a DrvFs/9p default.
+case "$doctor_realpath" in
+  */scripts/remote/noesis_remote_doctor.sh)
+    doctor_repo_root="${doctor_realpath%/scripts/remote/noesis_remote_doctor.sh}"
+    ;;
+  */scripts/noesis_remote_doctor.sh)
+    doctor_repo_root="${doctor_realpath%/scripts/noesis_remote_doctor.sh}"
+    ;;
+  *)
+    doctor_repo_root="$(dirname "$doctor_realpath")"
+    ;;
+esac
+
+doctor_rc=0
+doctor_out="$(NOESIS_WORKSPACES_ROOT="$resolved_ws" NOESIS_REPO_ROOT="$doctor_repo_root" bash "$doctor_realpath" < /dev/null)" || doctor_rc=$?
+if [ "$doctor_rc" -ne 0 ]; then
+  echo "FAIL: chosen doctor ${doctor_realpath} exited non-zero (rc=${doctor_rc})" >&2
   exit 1
 fi
 
-doctor_out="$(bash "$doctor_script")"
-if printf '%s\n' "$doctor_out" | grep -E '\[FAIL\]|FAIL=[1-9]' >/dev/null; then
-  echo "FAIL: noesis_remote_doctor.sh reported failure lines" >&2
-  exit 1
-fi
-if ! printf '%s\n' "$doctor_out" | grep -E '11/11|PASS=11.*FAIL=0' >/dev/null; then
-  echo "FAIL: noesis_remote_doctor.sh did not report 11/11 PASS" >&2
-  exit 1
-fi
+# Phase 2: Fail-closed doctor output & authenticated current receipt validation.
+python3 - \
+  "$doctor_out" \
+  "$doctor_receipt_path" \
+  "$max_receipt_age_s" \
+  "$resolved_ws" \
+  "$doctor_realpath" \
+  "$selection_method" <<'PY'
+import datetime
+import hashlib
+import json
+import os
+import pathlib
+import re
+import sys
+
+(
+    doctor_out,
+    receipt_path,
+    max_age_raw,
+    resolved_ws,
+    doctor_realpath,
+    selection_method,
+) = sys.argv[1:7]
+
+try:
+    max_age_s = int(max_age_raw)
+    if max_age_s <= 0:
+        raise ValueError("non-positive")
+except ValueError:
+    sys.exit(f"FAIL: invalid MAX_RECEIPT_AGE_SECONDS={max_age_raw!r}")
+
+secret_rx = re.compile(
+    r"(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-proj-[A-Za-z0-9_-]{8,}|sk-live-[A-Za-z0-9_-]{8,}|"
+    r"AIzaSy[A-Za-z0-9_-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{16,}|"
+    r"github_pat_[A-Za-z0-9_]{16,}|oauth_refresh_token\s*[:=]\s*[\"']?[A-Za-z0-9._-]{12,})"
+)
+hex64_rx = re.compile(r"^[0-9a-f]{64}$")
+drvfs_rx = re.compile(r"(?:^/mnt/[A-Za-z](?:/|$)|^[A-Za-z]:[\\/]|^//)")
+
+stripped = doctor_out.strip()
+if not stripped:
+    sys.exit("FAIL: chosen doctor emitted empty stdout")
+if secret_rx.search(doctor_out):
+    sys.exit("FAIL: raw secret leakage detected in chosen doctor stdout")
+
+
+def parse_utc(ts_val: object, label: str) -> datetime.datetime:
+    if not isinstance(ts_val, str) or not ts_val.strip():
+        sys.exit(f"FAIL: {label} missing timestamp_utc/checked_utc")
+    norm = ts_val.strip()
+    if norm.endswith("Z"):
+        norm = norm[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(norm)
+    except ValueError as exc:
+        sys.exit(f"FAIL: {label} invalid ISO-8601 timestamp {ts_val!r}: {exc}")
+    if dt.tzinfo is None:
+        sys.exit(f"FAIL: {label} timestamp must be timezone-aware UTC: {ts_val!r}")
+    dt_utc = dt.astimezone(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    age_s = (now - dt_utc).total_seconds()
+    if age_s < -300:
+        sys.exit(f"FAIL: {label} timestamp is in the future ({age_s:.1f}s)")
+    if age_s > max_age_s:
+        sys.exit(f"FAIL: {label} is stale (age={age_s:.1f}s > max={max_age_s}s)")
+    return dt_utc
+
+
+def canonical_sha256(obj: dict[str, object]) -> str:
+    body = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(body).hexdigest()
+
+
+def check_11_of_11_counts(doc: dict[str, object], label: str) -> None:
+    if "verdict" in doc:
+        vv = doc["verdict"]
+        if not isinstance(vv, str) or vv.strip().lower() not in {"pass", "passed"}:
+            sys.exit(f"FAIL: {label} verdict={vv!r} is not PASS")
+    if "ok" in doc and doc["ok"] is not True:
+        sys.exit(f"FAIL: {label} ok={doc['ok']!r} must be true")
+    if "failures" in doc:
+        fails = doc["failures"]
+        if not isinstance(fails, list) or len(fails) != 0:
+            sys.exit(f"FAIL: {label} failures must be empty list, got {fails!r}")
+
+    passed_val = doc.get("passed")
+    checks_passed = doc.get("checks_passed")
+    checks_total = doc.get("checks_total")
+    if isinstance(passed_val, int) and not isinstance(passed_val, bool):
+        if passed_val != 11:
+            sys.exit(f"FAIL: {label} passed={passed_val!r} (want 11)")
+    elif isinstance(checks_passed, int) and not isinstance(checks_passed, bool):
+        if checks_passed != 11:
+            sys.exit(f"FAIL: {label} checks_passed={checks_passed!r} (want 11)")
+        if checks_total is not None and (isinstance(checks_total, bool) or checks_total != 11):
+            sys.exit(f"FAIL: {label} checks_total={checks_total!r} (want 11)")
+        if passed_val is not None and passed_val is not True:
+            sys.exit(f"FAIL: {label} passed={passed_val!r} must be true")
+    else:
+        sys.exit(f"FAIL: {label} missing integer passed==11 or checks_passed==11")
+
+    failed_val = doc.get("failed")
+    if isinstance(failed_val, bool) or not isinstance(failed_val, int) or failed_val != 0:
+        sys.exit(f"FAIL: {label} failed={failed_val!r} (want integer 0)")
+
+
+def validate_authenticated_receipt(doc: dict[str, object], label: str) -> None:
+    if doc.get("legacy") is True:
+        sys.exit(f"FAIL: {label} marked legacy=true; rejecting legacy receipt")
+    if "schema_version" in doc:
+        sv = doc["schema_version"]
+        if not isinstance(sv, str) or not sv.strip() or sv.strip().lower() in {"legacy", "v0", "0"}:
+            sys.exit(f"FAIL: {label} invalid/legacy schema_version={sv!r}")
+
+    parse_utc(doc.get("timestamp_utc") or doc.get("checked_utc"), label)
+    check_11_of_11_counts(doc, label)
+
+    ws_val = doc.get("workspace_root")
+    if not isinstance(ws_val, str) or not ws_val.strip():
+        sys.exit(f"FAIL: {label} missing workspace_root")
+    if drvfs_rx.search(os.path.normpath(ws_val)) or os.path.normpath(ws_val) != os.path.normpath(resolved_ws):
+        sys.exit(f"FAIL: {label} workspace_root={ws_val!r} != resolved ext4 workspace {resolved_ws!r}")
+
+    doc_val = doc.get("doctor_path")
+    if not isinstance(doc_val, str) or not doc_val.strip():
+        sys.exit(f"FAIL: {label} missing doctor_path")
+    if drvfs_rx.search(os.path.normpath(doc_val)) or os.path.normpath(doc_val) != os.path.normpath(doctor_realpath):
+        sys.exit(f"FAIL: {label} doctor_path={doc_val!r} != resolved ext4 doctor {doctor_realpath!r}")
+
+    fs_val = doc.get("mount_fstype")
+    if fs_val != "ext4":
+        sys.exit(f"FAIL: {label} mount_fstype={fs_val!r} != 'ext4'")
+    if "workspace_fstype" in doc and doc["workspace_fstype"] != "ext4":
+        sys.exit(f"FAIL: {label} workspace_fstype={doc['workspace_fstype']!r} != 'ext4'")
+    if "doctor_fstype" in doc and doc["doctor_fstype"] != "ext4":
+        sys.exit(f"FAIL: {label} doctor_fstype={doc['doctor_fstype']!r} != 'ext4'")
+    if "selection_method" in doc and doc["selection_method"] != selection_method:
+        sys.exit(
+            f"FAIL: {label} selection_method={doc['selection_method']!r} != {selection_method!r}"
+        )
+    if "doctor_sha256" in doc:
+        dsha = doc["doctor_sha256"]
+        actual_dsha = hashlib.sha256(pathlib.Path(doctor_realpath).read_bytes()).hexdigest()
+        if not isinstance(dsha, str) or not hex64_rx.match(dsha) or dsha != actual_dsha:
+            sys.exit(f"FAIL: {label} doctor_sha256={dsha!r} != actual {actual_dsha!r}")
+
+    has_receipt_sha = "receipt_sha256" in doc
+    has_binding_sha = "binding_sha256" in doc
+    if not has_receipt_sha and not has_binding_sha:
+        sys.exit(f"FAIL: {label} missing authenticated receipt_sha256 or binding_sha256 digest")
+
+    if has_receipt_sha:
+        rsha = doc["receipt_sha256"]
+        if not isinstance(rsha, str) or not hex64_rx.match(rsha):
+            sys.exit(f"FAIL: {label} receipt_sha256 invalid: {rsha!r}")
+        payload = {k: v for k, v in doc.items() if k not in {"receipt_sha256", "binding_sha256"}}
+        expected = canonical_sha256(payload)
+        if rsha != expected:
+            sys.exit(f"FAIL: {label} receipt_sha256 mismatch: got {rsha}, computed {expected}")
+
+    if has_binding_sha:
+        bsha = doc["binding_sha256"]
+        if not isinstance(bsha, str) or not hex64_rx.match(bsha):
+            sys.exit(f"FAIL: {label} binding_sha256 invalid: {bsha!r}")
+        payload = {k: v for k, v in doc.items() if k != "binding_sha256"}
+        expected = canonical_sha256(payload)
+        if bsha != expected:
+            sys.exit(f"FAIL: {label} binding_sha256 mismatch: got {bsha}, computed {expected}")
+
+
+def load_receipt_file(path_str: str) -> dict[str, object]:
+    fp = pathlib.Path(path_str)
+    if not fp.is_file():
+        sys.exit(f"FAIL: WSL remote doctor receipt missing: {path_str}")
+    try:
+        raw = fp.read_text(encoding="utf-8")
+    except OSError as exc:
+        sys.exit(f"FAIL: unable to read WSL remote doctor receipt {path_str}: {exc}")
+    if secret_rx.search(raw):
+        sys.exit(f"FAIL: raw secret leakage detected in WSL remote doctor receipt: {path_str}")
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        sys.exit(f"FAIL: malformed JSON in WSL remote doctor receipt ({path_str}): {exc}")
+    if not isinstance(doc, dict):
+        sys.exit("FAIL: WSL remote doctor receipt root must be a JSON object")
+    return doc
+
+
+if stripped.startswith("{"):
+    try:
+        stdout_doc = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        sys.exit(f"FAIL: malformed JSON in chosen doctor stdout: {exc}")
+    if not isinstance(stdout_doc, dict):
+        sys.exit("FAIL: chosen doctor JSON stdout must be a JSON object")
+
+    if receipt_path:
+        check_11_of_11_counts(stdout_doc, "chosen doctor stdout")
+        receipt_doc = load_receipt_file(receipt_path)
+        validate_authenticated_receipt(receipt_doc, "WSL remote doctor receipt")
+        for key in (
+            "workspace_root",
+            "doctor_path",
+            "mount_fstype",
+            "receipt_sha256",
+            "binding_sha256",
+            "timestamp_utc",
+            "checked_utc",
+        ):
+            if key in stdout_doc and key in receipt_doc and stdout_doc[key] != receipt_doc[key]:
+                sys.exit(
+                    f"FAIL: doctor stdout {key}={stdout_doc[key]!r} contradicts receipt {receipt_doc[key]!r}"
+                )
+    else:
+        validate_authenticated_receipt(stdout_doc, "chosen doctor stdout receipt")
+else:
+    if re.search(r"\[FAIL\]|\[VERDICT:\s*FAIL\]|\bFAIL=[1-9]", doctor_out):
+        sys.exit("FAIL: noesis_remote_doctor.sh reported failure lines")
+    if "[VERDICT: PASS] Noesis Remote Doctor (11/11 checks passed)" not in doctor_out:
+        sys.exit(
+            "FAIL: noesis_remote_doctor.sh emitted legacy/unrecognized text lacking current "
+            "'[VERDICT: PASS] Noesis Remote Doctor (11/11 checks passed)' marker"
+        )
+    ok_checks = re.findall(r"(?m)^\[OK\]\s+([a-z0-9_]+):", doctor_out)
+    unique_ok = set(ok_checks)
+    if len(unique_ok) != 11 or "orca_worktree_base_path" not in unique_ok or "orca_agent_permission_safe" not in unique_ok:
+        sys.exit(
+            f"FAIL: noesis_remote_doctor.sh emitted incomplete/legacy check set "
+            f"(unique [OK] checks={len(unique_ok)}, require 11 including orca_worktree_base_path and orca_agent_permission_safe)"
+        )
+    if not receipt_path:
+        sys.exit(
+            "FAIL: noesis_remote_doctor.sh emitted unauthenticated text-only output without "
+            "a current authenticated doctor receipt (set WSL_REMOTE_DOCTOR_RECEIPT_PATH or emit authenticated JSON receipt)"
+        )
+    receipt_doc = load_receipt_file(receipt_path)
+    validate_authenticated_receipt(receipt_doc, "WSL remote doctor receipt")
+PY
 REMOTE_EOF
 }
 
