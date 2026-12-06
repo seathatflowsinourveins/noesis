@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -2941,6 +2942,12 @@ def record_otel_metrics(
 
         _emit_persymbol_otel_gauges(manifest, meter)
         _emit_catalyst_otel_gauges(manifest, meter)
+        raw_genai = manifest.get("genai_telemetry")
+        genai_items = raw_genai.get("observations") if isinstance(raw_genai, Mapping) else raw_genai
+        if isinstance(genai_items, Sequence) and not isinstance(
+            genai_items, (str, bytes, bytearray)
+        ):
+            _emit_genai_otel_metrics(genai_items, meter)
 
         host_stats = (
             dict(host_telemetry)
@@ -2985,6 +2992,399 @@ def record_otel_metrics(
         "otel_metric_names": sorted(set(recorded_names)),
         "otel_data_points": point_count,
         "otel_otlp_exported": otlp_exported,
+    }
+
+
+OTEL_GENAI_SEMCONV_VERSION: str = "0.66b2"
+_GENAI_ALLOWED_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai"})
+_GENAI_ALLOWED_OPERATIONS: frozenset[str] = frozenset(
+    {"chat", "generate_content", "text_completion", "embeddings"}
+)
+_GENAI_ALLOWED_EXECUTION_MODES: frozenset[str] = frozenset({"sync", "batch", "stream"})
+_GENAI_ALLOWED_CACHE_TTLS: frozenset[str] = frozenset({"1h", "5m", "24h", "in_memory"})
+_GENAI_ALLOWED_WORKLOADS: frozenset[str] = frozenset(
+    {"sec_catalyst", "cross_family_eval", "corpus_audit", "dspy_reflect", "unspecified"}
+)
+_GENAI_ALLOWED_BATCH_TERMINAL_STATUSES: frozenset[str] = frozenset(
+    {"ended", "completed", "failed", "expired", "cancelled"}
+)
+_GENAI_ALLOWED_ABSENT_REASONS: frozenset[str] = frozenset(
+    {
+        "missing_provider_usage",
+        "batch_non_terminal",
+        "missing_submitted_at",
+        "missing_terminal_at",
+        "non_streaming",
+        "missing_stream_timestamps",
+        "insufficient_stream_chunks",
+        "missing_output_tokens",
+        "insufficient_output_tokens",
+        "zero_decode_interval",
+    }
+)
+_GENAI_ALLOWED_ATTR_KEYS: frozenset[str] = frozenset(
+    {
+        "gen_ai.provider.name",
+        "gen_ai.operation.name",
+        "gen_ai.request.model",
+        "gen_ai.token.type",
+        "tier0.genai.execution_mode",
+        "tier0.genai.cache_ttl",
+        "tier0.genai.workload",
+        "tier0.genai.cache_token.type",
+        "tier0.genai.batch.terminal_status",
+        "tier0.genai.meter",
+        "tier0.genai.absent_reason",
+    }
+)
+_GENAI_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
+_GENAI_FORBIDDEN_MODEL_PREFIXES: tuple[str, ...] = ("sk-", "pk-", "ak-", "bearer", "ghp_", "gho_")
+
+
+def _coerce_genai_record_dict(record: Any) -> Mapping[str, Any]:
+    if isinstance(record, Mapping):
+        return record
+    to_dict = getattr(record, "to_dict", None)
+    if callable(to_dict):
+        converted = to_dict()
+        if isinstance(converted, Mapping):
+            return converted
+    raise ValueError(
+        f"GenAI telemetry observation must be a Mapping or expose .to_dict(), "
+        f"got {type(record).__name__}"
+    )
+
+
+def _validate_genai_base_attributes(rec: Mapping[str, Any]) -> dict[str, str]:
+    raw_attrs = rec.get("attributes")
+    if raw_attrs is not None:
+        if not isinstance(raw_attrs, Mapping):
+            raise ValueError("GenAI telemetry 'attributes' must be a mapping when provided")
+        forbidden_keys = sorted(set(raw_attrs.keys()) - _GENAI_ALLOWED_ATTR_KEYS)
+        if forbidden_keys:
+            raise ValueError(
+                f"Disallowed high-cardinality or private GenAI OTel attributes: {forbidden_keys}"
+            )
+    else:
+        raw_attrs = {}
+
+    tok = rec.get("token_telemetry")
+    tok_map: Mapping[str, Any] = tok if isinstance(tok, Mapping) else {}
+
+    provider = (
+        str(
+            raw_attrs.get("gen_ai.provider.name")
+            or rec.get("provider")
+            or tok_map.get("provider")
+            or ""
+        )
+        .strip()
+        .lower()
+    )
+    if provider not in _GENAI_ALLOWED_PROVIDERS:
+        raise ValueError(f"Unsupported GenAI provider attribute: {provider!r}")
+
+    operation_name = (
+        str(raw_attrs.get("gen_ai.operation.name") or rec.get("operation_name") or "chat")
+        .strip()
+        .lower()
+    )
+    if operation_name not in _GENAI_ALLOWED_OPERATIONS:
+        raise ValueError(f"Unsupported GenAI operation attribute: {operation_name!r}")
+
+    raw_model = (
+        str(raw_attrs.get("gen_ai.request.model") or rec.get("model") or tok_map.get("model") or "")
+        .strip()
+        .lower()
+    )
+    if (
+        not raw_model
+        or not _GENAI_MODEL_RE.match(raw_model)
+        or raw_model.startswith(_GENAI_FORBIDDEN_MODEL_PREFIXES)
+    ):
+        raise ValueError(f"Rejected GenAI model attribute: {raw_model!r}")
+
+    execution_mode = (
+        str(
+            raw_attrs.get("tier0.genai.execution_mode")
+            or rec.get("execution_mode")
+            or ("batch" if tok_map.get("is_batch") is True else "sync")
+        )
+        .strip()
+        .lower()
+    )
+    if execution_mode not in _GENAI_ALLOWED_EXECUTION_MODES:
+        raise ValueError(f"Unsupported GenAI execution_mode attribute: {execution_mode!r}")
+
+    cache_ttl = str(
+        raw_attrs.get("tier0.genai.cache_ttl")
+        or tok_map.get("cache_ttl")
+        or ("1h" if provider == "anthropic" else "24h")
+    ).strip()
+    if cache_ttl not in _GENAI_ALLOWED_CACHE_TTLS:
+        raise ValueError(f"Unsupported GenAI cache_ttl attribute: {cache_ttl!r}")
+
+    workload = (
+        str(raw_attrs.get("tier0.genai.workload") or rec.get("workload") or "unspecified")
+        .strip()
+        .lower()
+    )
+    if workload not in _GENAI_ALLOWED_WORKLOADS:
+        raise ValueError(f"Unsupported GenAI workload attribute: {workload!r}")
+
+    return {
+        "gen_ai.provider.name": provider,
+        "gen_ai.operation.name": operation_name,
+        "gen_ai.request.model": raw_model,
+        "tier0.genai.execution_mode": execution_mode,
+        "tier0.genai.cache_ttl": cache_ttl,
+        "tier0.genai.workload": workload,
+    }
+
+
+def _non_neg_int_or_none(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    return None
+
+
+def _non_neg_float_or_none(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        val = float(value)
+        if math.isfinite(val) and val >= 0.0:
+            return val
+    return None
+
+
+def _emit_genai_otel_metrics(observations: Sequence[Any], meter: Any) -> dict[str, int]:
+    """Emit pinned OTel GenAI usage, batch lifecycle, streaming rate & absent-observation meters."""
+    if not observations:
+        return {"records_processed": 0, "measured_points": 0, "absent_observations": 0}
+
+    h_tokens = meter.create_histogram(
+        "gen_ai.client.token.usage",
+        unit="{token}",
+        description="Number of input and output tokens used.",
+    )
+    h_cache_tokens = meter.create_histogram(
+        "tier0.genai.client.cache_token.usage",
+        unit="{token}",
+        description="Prompt-cache breakdown of input tokens (uncached/creation/read).",
+    )
+    h_op_duration = meter.create_histogram(
+        "gen_ai.client.operation.duration",
+        unit="s",
+        description="GenAI operation duration (including batch submission-to-terminal).",
+    )
+    h_ttfc = meter.create_histogram(
+        "gen_ai.client.operation.time_to_first_chunk",
+        unit="s",
+        description="Time to receive the first chunk in a streaming GenAI response.",
+    )
+    h_tpoch = meter.create_histogram(
+        "gen_ai.client.operation.time_per_output_chunk",
+        unit="s",
+        description="Inter-chunk elapsed time for streaming GenAI chunks after the first.",
+    )
+    h_tpot = meter.create_histogram(
+        "gen_ai.server.time_per_output_token",
+        unit="s",
+        description="Time per output token generated after the first token.",
+    )
+    h_stream_rate = meter.create_histogram(
+        "tier0.genai.stream.output_token_rate",
+        unit="{token}/s",
+        description="Independently observed streaming output token generation rate.",
+    )
+    c_absent = meter.create_counter(
+        "tier0.genai.observation.absent",
+        unit="{observation}",
+        description="Explicit count of absent/unmeasured GenAI meter observations.",
+    )
+
+    records_processed = 0
+    measured_points = 0
+    absent_observations = 0
+
+    for item in observations:
+        rec = _coerce_genai_record_dict(item)
+        base_attrs = _validate_genai_base_attributes(rec)
+        exec_mode = base_attrs["tier0.genai.execution_mode"]
+        records_processed += 1
+
+        # 1. Provider token usage (no silent zeros when usage is unmeasured/absent)
+        tok = rec.get("token_telemetry")
+        tok_map = tok if isinstance(tok, Mapping) else {}
+        usage_measured = tok_map.get("usage_measured") is True
+        total_in = _non_neg_int_or_none(tok_map.get("total_input_tokens"))
+        out_tok = _non_neg_int_or_none(tok_map.get("output_tokens"))
+        if usage_measured and total_in is not None and out_tok is not None:
+            h_tokens.record(total_in, {**base_attrs, "gen_ai.token.type": "input"})
+            h_tokens.record(out_tok, {**base_attrs, "gen_ai.token.type": "output"})
+            measured_points += 2
+            for field_name, cache_type in (
+                ("uncached_input_tokens", "uncached_input"),
+                ("cache_creation_input_tokens", "cache_creation"),
+                ("cache_read_input_tokens", "cache_read"),
+            ):
+                c_val = _non_neg_int_or_none(tok_map.get(field_name))
+                if c_val is not None:
+                    h_cache_tokens.record(
+                        c_val, {**base_attrs, "tier0.genai.cache_token.type": cache_type}
+                    )
+                    measured_points += 1
+        else:
+            c_absent.add(
+                1,
+                {
+                    **base_attrs,
+                    "tier0.genai.meter": "token_usage",
+                    "tier0.genai.absent_reason": "missing_provider_usage",
+                },
+            )
+            absent_observations += 1
+
+        # 2. Batch submission-to-terminal duration (no silent zeros for non-terminal/missing)
+        batch_lc = rec.get("batch_lifecycle")
+        if batch_lc is not None or exec_mode == "batch":
+            bl_map = batch_lc if isinstance(batch_lc, Mapping) else {}
+            dur_measured = bl_map.get("duration_measured") is True
+            dur_s = _non_neg_float_or_none(bl_map.get("submission_to_terminal_duration_s"))
+            term_status = str(bl_map.get("terminal_status") or "").strip().lower()
+            if (
+                dur_measured
+                and dur_s is not None
+                and term_status in _GENAI_ALLOWED_BATCH_TERMINAL_STATUSES
+            ):
+                h_op_duration.record(
+                    dur_s,
+                    {**base_attrs, "tier0.genai.batch.terminal_status": term_status},
+                )
+                measured_points += 1
+            else:
+                raw_reason = str(bl_map.get("absent_reason") or "").strip().lower()
+                reason = (
+                    raw_reason
+                    if raw_reason in _GENAI_ALLOWED_ABSENT_REASONS
+                    else "missing_terminal_at"
+                )
+                c_absent.add(
+                    1,
+                    {
+                        **base_attrs,
+                        "tier0.genai.meter": "batch_duration",
+                        "tier0.genai.absent_reason": reason,
+                    },
+                )
+                absent_observations += 1
+
+        # 3. Independently observed streaming token rate (no silent zeros when unmeasured)
+        stream_obs = rec.get("streaming_rate")
+        if stream_obs is not None or exec_mode == "stream":
+            sr_map = stream_obs if isinstance(stream_obs, Mapping) else {}
+            ttfc_s = _non_neg_float_or_none(sr_map.get("time_to_first_chunk_s"))
+            if ttfc_s is not None:
+                h_ttfc.record(ttfc_s, base_attrs)
+                measured_points += 1
+            raw_chunks = sr_map.get("inter_chunk_latencies_s")
+            if isinstance(raw_chunks, Sequence) and not isinstance(
+                raw_chunks, (str, bytes, bytearray)
+            ):
+                for raw_dt in raw_chunks:
+                    dt_val = _non_neg_float_or_none(raw_dt)
+                    if dt_val is not None:
+                        h_tpoch.record(dt_val, base_attrs)
+                        measured_points += 1
+
+            rate_measured = sr_map.get("rate_measured") is True
+            tps = _non_neg_float_or_none(sr_map.get("output_tokens_per_second"))
+            tpot = _non_neg_float_or_none(sr_map.get("time_per_output_token_s"))
+            if rate_measured and tps is not None and tps > 0.0 and tpot is not None and tpot > 0.0:
+                h_stream_rate.record(tps, base_attrs)
+                h_tpot.record(tpot, base_attrs)
+                measured_points += 2
+            else:
+                raw_reason = str(sr_map.get("absent_reason") or "").strip().lower()
+                reason = (
+                    raw_reason
+                    if raw_reason in _GENAI_ALLOWED_ABSENT_REASONS
+                    else "missing_stream_timestamps"
+                )
+                c_absent.add(
+                    1,
+                    {
+                        **base_attrs,
+                        "tier0.genai.meter": "streaming_token_rate",
+                        "tier0.genai.absent_reason": reason,
+                    },
+                )
+                absent_observations += 1
+
+    return {
+        "records_processed": records_processed,
+        "measured_points": measured_points,
+        "absent_observations": absent_observations,
+    }
+
+
+def record_genai_otel_metrics(
+    observations: Sequence[Any],
+    *,
+    otlp_endpoint: str | None = None,
+    meter_provider: MeterProvider | None = None,
+) -> dict[str, Any]:
+    """Emit Item 500 OTel GenAI usage meters through the existing OTel SDK / OTLP emitter."""
+    in_memory_reader = InMemoryMetricReader()
+    readers: list[MetricReader] = [in_memory_reader]
+    otlp_exported = False
+    if otlp_endpoint:
+        from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+
+        readers.append(PeriodicExportingMetricReader(OTLPMetricExporter(endpoint=otlp_endpoint)))
+        otlp_exported = True
+
+    owned_provider = meter_provider is None
+    provider = (
+        meter_provider
+        if meter_provider is not None
+        else MeterProvider(
+            resource=Resource.create(
+                {
+                    "service.name": "tier0-paper-farm",
+                    "service.instance.id": "noesis-paper-farm",
+                    "tier0.paper_only": True,
+                }
+            ),
+            metric_readers=readers,
+        )
+    )
+    try:
+        meter = provider.get_meter("tier0_sota.live.performance", version="1.0.0")
+        summary = _emit_genai_otel_metrics(observations, meter)
+        recorded_names: list[str] = []
+        point_count = 0
+        if owned_provider:
+            metrics_data = in_memory_reader.get_metrics_data()
+            if metrics_data is not None:
+                for rm in metrics_data.resource_metrics:
+                    for sm in rm.scope_metrics:
+                        for metric in sm.metrics:
+                            recorded_names.append(metric.name)
+                            point_count += len(metric.data.data_points)
+    finally:
+        if owned_provider:
+            provider.shutdown()
+
+    return {
+        "semconv_version": OTEL_GENAI_SEMCONV_VERSION,
+        "otel_metric_names": sorted(set(recorded_names)),
+        "otel_data_points": point_count,
+        "otel_otlp_exported": otlp_exported,
+        **summary,
     }
 
 
