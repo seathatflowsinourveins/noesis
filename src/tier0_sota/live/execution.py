@@ -2687,13 +2687,13 @@ class Guard:
         """Retain a breached print against ``child_id`` with the whole shares held at the time.
 
         A later breach deferred to the same stop refreshes the print but keeps the shares held at
-        the first one, so a fill in between stays visible (R15). R18 P1-3: while a breach is held
-        for a stop that ended (pending its own evidence, or latched), a later breach never moves
-        it to another stop: that would erase the obligation the ended stop's notice settles.
+        the first one, so a fill in between stays visible (R15). R18 P1-3 / R23 P1-1: while a
+        breach is held pending resolution or already latched gone, a later breaching print never
+        moves or clears it (including on the same cached ``child_id`` before the coverage timer).
         """
         if (
             self.deferred_breach_owner_pending or self.deferred_breach_stop_gone
-        ) and self.deferred_breach_child_id not in (None, child_id):
+        ) and self.deferred_breach_child_id is not None:
             return
         same_stop = self.deferred_breach_child_id == child_id
         self.deferred_breach_child_id = child_id
@@ -3390,6 +3390,7 @@ class Guard:
                 self.breach_reconcile_allowed_attempts = _BREACH_UNRESOLVED_FILL_MAX_CHECKS
         if (
             self.deferred_breach_child_id is not None
+            and not (self.deferred_breach_owner_pending or self.deferred_breach_stop_gone)
             and cur_status in {"new", "accepted", "partially_filled", "filled"}
             and (
                 self.deferred_breach_child_id == prev_child_id
@@ -3499,7 +3500,10 @@ class Guard:
             )
             if self.breach_reconcile_unlinked_child_id == orig_child_id:
                 self.breach_reconcile_unlinked_child_id = cur_child_id
-            if self.deferred_breach_child_id == orig_child_id:
+            if (
+                not (self.deferred_breach_owner_pending or self.deferred_breach_stop_gone)
+                and self.deferred_breach_child_id == orig_child_id
+            ):
                 self.deferred_breach_child_id = cur_child_id
             if self.child_fill_event_id == orig_child_id:
                 self.child_fill_event_id = cur_child_id
@@ -3553,7 +3557,9 @@ class Guard:
                         prev_book_child_id,
                     }:
                         self.breach_reconcile_unlinked_child_id = cur_child_id
-                    if self.deferred_breach_child_id in {orig_child_id, prev_book_child_id}:
+                    if not (
+                        self.deferred_breach_owner_pending or self.deferred_breach_stop_gone
+                    ) and self.deferred_breach_child_id in {orig_child_id, prev_book_child_id}:
                         self.deferred_breach_child_id = cur_child_id
                     if self.child_fill_event_id in {orig_child_id, prev_book_child_id}:
                         self.child_fill_event_id = cur_child_id
@@ -3810,10 +3816,17 @@ class Guard:
         self.deferred_owner_held_hint = whole if hint is None else min(hint, whole)
 
     def _hold_retained_fill_for_cover_check(self) -> None:
-        """Hand a fill event against the retained breach to the paced resolver (R22)."""
+        """Hand a fill event against the retained breach to the paced resolver (R22/R23)."""
+        filled_order = self.child_fill_event_source_id or self.child_fill_event_id
         fill_ts = self.child_fill_event_ts
         self._note_deferred_held_hint(self.child_fill_event_post_qty)
         self._clear_child_fill_event(keep_breach_check=True)
+        if filled_order and filled_order != self.deferred_breach_child_id:
+            # R23 P1-2: keep deferred_breach_child_id bound to the stop that actually filled
+            # (not the replacement working stop adopted at the timer), so the resolver queries
+            # the filled stop and a subsequent coverage shortfall never strands gone dormant.
+            self.deferred_breach_child_id = filled_order
+            self.deferred_lineage_filled.setdefault(filled_order, Decimal(0))
         self.deferred_breach_owner_pending = True
         self._confirm_deferred_own_fill(fill_ts)
         self._note_protection_fault(
@@ -4258,13 +4271,13 @@ class Guard:
         cur_pre_status = (
             _enum_text(getattr(self.child, "status", "")) if self.child is not None else ""
         )
-        # R14 P1-4: The stop that owned a retained breach ended unseen while shares it left remain
-        # (Guard.fetch evaluated position and queued fill together); this print latches it.
+        # R14 P1-4 / R23 P1-2: The stop that owned a retained breach ended after filling while
+        # shares it left remain uncovered (Guard.fetch or _latch_confirmed_deferred_fill confirmed
+        # it against the complete open-order book); this print latches it.
         deferred_stop_gone = bool(
             self.deferred_breach_stop_gone
             and self.deferred_breach_child_id is not None
             and self._synthetic_parent
-            and cur_pre_id != self.deferred_breach_child_id
             and pre_effective_whole >= 1
         )
         if (
@@ -4301,17 +4314,16 @@ class Guard:
             not self.triggered
             and not deferred_stop_gone
             and retained_breach
-            and not breached_pre
             and self.deferred_breach_mono is not None
             and self._confirmed_uncovered_fill_pending(pre_effective_whole)
             and self._retained_fill_needs_cover_check(cur_pre_id)
         ):
-            # R22 P1-1/P1-2: on a print that breaches nothing, a fill event of another order
-            # than the current child (an owner's split cover took over), or one timed before the
-            # breach, never latches here. It is handed to the paced resolver like any notice:
-            # placed against the breach (history settles nothing) and latched only through the
-            # complete-page working-cover check, which sums every working stop. The retained
-            # stop's own fill since the breach still latches at once (R8 P1-6 / R10 P1-8).
+            # R22 P1-1/P1-2 / R23 P1-1: whether this print breaches or rebounds, a fill event of
+            # another order than the current child (an owner's split cover took over), or one timed
+            # strictly before the breach, never latches here. It is handed to the paced resolver
+            # like any notice: placed against the breach (history settles nothing) and latched only
+            # through the complete-page working-cover check, which sums every working stop. The
+            # retained stop's own fill since the breach still latches at once (R8 P1-6 / R10 P1-8).
             self._hold_retained_fill_for_cover_check()
         if not self.triggered and (
             deferred_stop_gone
@@ -4490,7 +4502,13 @@ class Guard:
                                 cur_child_id,
                                 getattr(self.child, "replaces", None),
                             )
-                            if self.deferred_breach_child_id == prev_child_id:
+                            if (
+                                not (
+                                    self.deferred_breach_owner_pending
+                                    or self.deferred_breach_stop_gone
+                                )
+                                and self.deferred_breach_child_id == prev_child_id
+                            ):
                                 self.deferred_breach_child_id = cur_child_id
                             if self.breach_reconcile_unlinked_child_id == prev_child_id:
                                 self.breach_reconcile_unlinked_child_id = cur_child_id
@@ -10062,7 +10080,8 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
             guard.breach_reconcile_attempts = 0
             guard.breach_reconcile_allowed_attempts = _BREACH_UNRESOLVED_FILL_MAX_CHECKS
     if (
-        guard.child is not None
+        not (prev.deferred_breach_stop_gone or prev.deferred_breach_owner_pending)
+        and guard.child is not None
         and prev.deferred_breach_child_id is not None
         and cur_child_status in {"new", "accepted", "partially_filled", "filled"}
         and (
@@ -10081,10 +10100,8 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard.deferred_breach_price = prev.deferred_breach_price
         guard.deferred_breach_position_qty = prev.deferred_breach_position_qty
     elif (
-        (prev.deferred_breach_stop_gone or prev.deferred_breach_owner_pending)
-        and prev.deferred_breach_child_id is not None
-        and cur_child_id != prev.deferred_breach_child_id
-    ):
+        prev.deferred_breach_stop_gone or prev.deferred_breach_owner_pending
+    ) and prev.deferred_breach_child_id is not None:
         # R14 P1-4: A breach whose stop ended with shares past it stays latched for the next print.
         # R17: one whose ended stop is still unconfirmed stays pending, with its read pacing.
         guard.deferred_breach_child_id = prev.deferred_breach_child_id

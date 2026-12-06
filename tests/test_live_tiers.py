@@ -12917,6 +12917,240 @@ def test_supervisor_r22_p1_2_a_pre_timer_fill_notice_respects_split_full_cover(
     assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
 
 
+def _r23_sampler(
+    sim: FaultInjectingAlpacaSim, orders: dict[str, Any], clock: _PrintClock, rows: list[Any]
+) -> Callable[[SimpleNamespace, str], dict[str, Any]]:
+    """The R22 ledger plus signed holdings and deferred-breach stop identity."""
+    sample = _r22_sampler(sim, orders, clock, rows)
+
+    def record(ctx: SimpleNamespace, label: str) -> dict[str, Any]:
+        row = sample(ctx, label)
+        guard = ctx.guards["NVDA"]
+        tags = {str(o.id): k for k, o in orders.items()}
+        row["signed_held"] = _position_qty(sim, "NVDA")
+        row["child"] = tags.get(str(getattr(guard.child, "id", "") or ""), "")
+        row["deferred"] = tags.get(
+            str(guard.deferred_breach_child_id or ""),
+            str(guard.deferred_breach_child_id or ""),
+        )
+        row["gone"] = guard.deferred_breach_stop_gone
+        return row
+
+    return record
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("when", ["pre", "post"])
+@pytest.mark.parametrize("breach_prints", [1, 3])
+def test_supervisor_r23_p1_1_breaching_print_before_timer_keeps_stale_pre_notice_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, when: str, breach_prints: int
+) -> None:
+    # R23 P1-1 Mode A (signed R22b probe 1): delayed pre-breach partial fill notice arrives while
+    # guard.child is still A, followed by one or three continued BREACHING prints (94/106) before
+    # the coverage timer. The cover-check hand-off must still hold pre-breach history without
+    # bypassing on breached_pre and without subsequent breaching prints wiping pending state;
+    # post-breach own fills still latch immediately (controls).
+    sign = Decimal("1") if side == "LONG" else Decimal("-1")
+    snaps: dict[str, Any] = {}
+
+    def setup(ctx, sim, orders, clock, ctl, sample, out) -> None:
+        def a_fills_and_b_replaces() -> None:
+            sim.fill_partial(orders["A"].id, 10, price=_mirrored("99.90", side))
+            snaps["A"] = sim.inspect_order(orders["A"].id)
+            sim.external_cancel(orders["A"].id)
+            orders["B"] = sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), 40))
+
+        clock.advance(sim, 0.1)
+        if when == "pre":
+            a_fills_and_b_replaces()
+        _r20_tick(ctx, sim, clock, side, "94", 2)
+        out["deferred"] = ctx.guards["NVDA"].deferred_breach_child_id == str(orders["A"].id)
+        sample(ctx, "breach")
+        clock.advance(sim, 0.1)
+        if when == "post":
+            a_fills_and_b_replaces()
+        sim.fill_partial(orders["L"].id, 10, price=_mirrored("103", side))
+        ctl["empty"] = True
+        _r21_notice(ctx, snaps["A"], 90, side, "partial_fill", f"r23-a-{when}")
+        out["in_chain"] = str(ctx.guards["NVDA"].child.id) == str(orders["A"].id)
+        ctl["missing"] = True
+        sample(ctx, "notice_before_timer")
+        for i in range(breach_prints):
+            _r20_tick(ctx, sim, clock, side, "94", 0.2)
+            sample(ctx, f"breach_before_timer{i + 1}")
+
+    rows, out = _r21_supervise(tmp_path, monkeypatch, side, setup, prints=12, sampler=_r23_sampler)
+    got = _r21_outcome(rows)
+    assert out["deferred"] is True and out["in_chain"] is True
+    assert all(r["signed_held"] == sign * Decimal("80") for r in rows[1:])
+    if when == "pre":
+        assert (got["sent"], got["cancelled"]) == ([], [])
+        assert all(r["stops"] == [("B", Decimal("40"))] for r in rows[1:])
+        assert all(r["cover"] == Decimal("40") for r in rows[1:])
+        assert rows[-1]["owner"]["B"] == "new" and rows[-1]["owner"]["L"] == "partially_filled"
+        assert rows[-1]["triggered"] is False and rows[-1]["pending"] is True
+        assert rows[-1]["exit_filled"] == []
+        return
+    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("80")]
+    assert sorted(got["cancelled"]) == ["B", "L"]
+    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
+
+
+_R23_SPLIT_BREACH_CASES = {
+    # (owner stops after A's fill, A's notice timing, breaching prints after timer)
+    "split_full_before_timer": ((30, 20), "before_timer", 1),
+    "split_full_after_timer": ((30, 20), "after_timer", 1),  # control
+    "split_three_full_before_timer_two_breaches": ((20, 20, 10), "before_timer", 2),
+    "split_short_before_timer": ((30, 10), "before_timer", 1),  # positive: 10 uncovered
+}
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("case", list(_R23_SPLIT_BREACH_CASES))
+def test_supervisor_r23_p1_1_breaching_print_after_timer_keeps_split_full_cover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, case: str
+) -> None:
+    # R23 P1-1 Mode B (signed R22b probe 2b): A fills 50 after the breach and the owner installs
+    # 100% split working stop cover (F30+G20 or F20+G20+H10). After the timer, the first print(s)
+    # are true breaches (94/106). Full split cover must stay intact with zero cancels and zero
+    # market exits (and deferred_breach_child_id restored to A); short cover (F30+G10) still exits.
+    sign = Decimal("1") if side == "LONG" else Decimal("-1")
+    sizes, timing, breach_prints = _R23_SPLIT_BREACH_CASES[case]
+    names = ("F", "G", "H")[: len(sizes)]
+    covered = sum(sizes) >= 50
+
+    def notice(ctx, sim, orders) -> None:
+        _r21_notice(ctx, sim.inspect_order(orders["A"].id), 50, side, "fill", "r23-split-breach")
+
+    def setup(ctx, sim, orders, clock, ctl, sample, out) -> None:
+        _r20_tick(ctx, sim, clock, side, "94", 2)
+        sample(ctx, "breach")
+        sim.external_cancel(orders["L"].id)
+        clock.advance(sim, 0.01)
+        sim.fill(orders["A"].id, price=_mirrored("99.90", side))
+        for name, qty in zip(names, sizes, strict=True):
+            orders[name] = sim.submit_order(
+                _owner_stop("NVDA", side, _mirrored("99.90", side), qty)
+            )
+        if timing == "before_timer":
+            notice(ctx, sim, orders)
+            out["in_chain"] = str(ctx.guards["NVDA"].child.id) == str(orders["A"].id)
+        ctl["missing"] = True
+        sample(ctx, "postfill_split_cover")
+
+    def after_timer(i, ctx, sim, orders, clock, ctl, sample, out) -> None:
+        if i == -1:
+            if timing == "after_timer":
+                notice(ctx, sim, orders)
+                sample(ctx, "notice_after_timer")
+            for k in range(breach_prints):
+                _r20_tick(ctx, sim, clock, side, "94", 0.2)
+                sample(ctx, f"breach_after_timer{k + 1}")
+
+    rows, out = _r21_supervise(
+        tmp_path, monkeypatch, side, setup, after_timer, prints=15, sampler=_r23_sampler
+    )
+    got = _r21_outcome(rows)
+    if timing == "before_timer":
+        assert out["in_chain"] is True
+    assert all(r["signed_held"] == sign * Decimal("50") for r in rows[1:])
+    if covered:
+        expected = sorted((n, Decimal(q)) for n, q in zip(names, sizes, strict=True))
+        assert (got["sent"], got["cancelled"]) == ([], [])
+        assert all(r["stops"] == expected and r["accepted"] == [] for r in rows[1:])
+        assert all(r["cover"] == Decimal("50") for r in rows[1:])
+        assert all(rows[-1]["owner"][n] == "new" for n in names)
+        assert rows[-1]["triggered"] is False and got["exit_filled"] == []
+        assert all(r["fault"] != "DEFERRED_STOP_FILLED_UNCOVERED" for r in rows)
+        assert rows[-1]["pending"] is (timing == "before_timer")
+        if timing == "before_timer":
+            assert rows[-1]["deferred"] == "A"
+        return
+    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("50")]
+    assert sorted(got["cancelled"]) == sorted(names)
+    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
+
+
+_R23_WITHDRAW_CASES = (
+    "withdraw_G20_rebound",
+    "withdraw_G20_after_breaching_print1",
+    "withdraw_G20_after_warm_restore",
+    "withdraw_F30_rebound",
+    "keep_G20_control",
+)
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("case", _R23_WITHDRAW_CASES)
+def test_supervisor_r23_p1_2_withdrawn_split_cover_leg_latches_corrective_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, case: str
+) -> None:
+    # R23 P1-2 (signed R22b probe 3): split full cover (F30+G20=50) is held by the cover-check
+    # hand-off; when the owner later withdraws G20 (or F30), working stop cover drops below 50 and
+    # the guard must latch deferred_stop_gone (not strand it dormant because deferred == child),
+    # cancel the remaining working leg, and submit/accept market 50 (0 filled in simulator).
+    sign = Decimal("1") if side == "LONG" else Decimal("-1")
+
+    def setup(ctx, sim, orders, clock, ctl, sample, out) -> None:
+        _r20_tick(ctx, sim, clock, side, "94", 2)
+        sample(ctx, "breach")
+        sim.external_cancel(orders["L"].id)
+        clock.advance(sim, 0.01)
+        sim.fill(orders["A"].id, price=_mirrored("99.90", side))
+        orders["F"] = sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), 30))
+        orders["G"] = sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), 20))
+        _r21_notice(ctx, sim.inspect_order(orders["A"].id), 50, side, "fill", "r23-withdraw")
+        out["in_chain"] = str(ctx.guards["NVDA"].child.id) == str(orders["A"].id)
+        ctl["missing"] = True
+        sample(ctx, "postfill_F30_G20")
+
+    def after_timer(i, ctx, sim, orders, clock, ctl, sample, out) -> None:
+        if i == -1 and case == "withdraw_G20_after_breaching_print1":
+            _r20_tick(ctx, sim, clock, side, "94", 0.2)
+            sample(ctx, "print1_breach94")
+        if i == 2 and case == "withdraw_G20_after_warm_restore":
+            existing = ctx.guards
+            restored = execution.restore_guards(
+                ctx.farm, _broker_positions(sim), existing_guards=existing
+            )
+            existing["NVDA"] = restored["NVDA"]
+            ctx.guards = existing
+            sample(ctx, "after_warm_restore")
+        if i == 8 and case != "keep_G20_control":
+            leg = "F" if case == "withdraw_F30_rebound" else "G"
+            sim.external_cancel(orders[leg].id)
+            sample(ctx, f"owner_cancels_{leg}")
+
+    rows, out = _r21_supervise(
+        tmp_path, monkeypatch, side, setup, after_timer, prints=18, sampler=_r23_sampler
+    )
+    got = _r21_outcome(rows)
+    assert out["in_chain"] is True
+    assert all(r["signed_held"] == sign * Decimal("50") for r in rows[1:])
+    if case == "keep_G20_control":
+        assert (got["sent"], got["cancelled"]) == ([], [])
+        assert all(r["cover"] == Decimal("50") for r in rows[1:])
+        assert rows[-1]["owner"]["F"] == "new" and rows[-1]["owner"]["G"] == "new"
+        assert rows[-1]["triggered"] is False and rows[-1]["pending"] is True
+        assert rows[-1]["deferred"] == "A"
+        assert all(r["fault"] != "DEFERRED_STOP_FILLED_UNCOVERED" for r in rows)
+        assert got["exit_filled"] == []
+        return
+    # Before the leg is withdrawn, neither stop is cancelled and no exit is submitted.
+    withdraw_idx = next(
+        idx for idx, r in enumerate(rows) if r["label"].startswith("owner_cancels_")
+    )
+    assert all(r["cancelled"] == [] and r["sent"] == [] for r in rows[:withdraw_idx])
+    assert all(r["cover"] == Decimal("50") for r in rows[1:withdraw_idx])
+    # After the leg is withdrawn, the remaining stop is cancelled and one market 50 is accepted
+    # (0 filled in auto_fill=False simulation).
+    remaining_leg = "G" if case == "withdraw_F30_rebound" else "F"
+    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("50")]
+    assert got["cancelled"] == [remaining_leg]
+    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
+    assert rows[-1]["triggered"] is True
+
+
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 @pytest.mark.parametrize("case", ["span", "span_new_limit", "span_truth", "span_confirmed"])
 def test_supervisor_r17_p1_2_pre_breach_limit_fills_never_hide_the_stops_fill(
