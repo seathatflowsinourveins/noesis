@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from alpaca.data.enums import DataFeed
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tests.test_live_runner_modes import _paper_farm
 from tests.test_live_tiers import (
@@ -861,8 +862,10 @@ def test_live_supervisor_honors_shared_lane_quarantine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quarantine_at: str
 ) -> None:
     monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    fixed_now = datetime(2026, 12, 4, 3, 0, 0, tzinfo=UTC)  # 2026-12-03 22:00 ET (BOATS)
     shared = tmp_path / "manifests"
     policy = _sample_policy_payload()
+    policy["generated_at_utc"] = fixed_now.isoformat()
     policy["symbol_rules"]["NVDA"]["lane_overrides"] = {"ALPACA_LIVE1": "QUARANTINED"}
     if quarantine_at == "rotation":
         _write_policy_manifest(shared, policy)
@@ -877,7 +880,38 @@ def test_live_supervisor_honors_shared_lane_quarantine(
         return result
 
     monkeypatch.setattr(execution, "evaluate_symbol_feedback_gate", feedback)
-    run = _drive_live_supervisor(tmp_path, opt_in=False, session="OVERNIGHT")
+    run = _drive_live_supervisor(tmp_path, opt_in=False, session="OVERNIGHT", now_utc=fixed_now)
+    assert run.feed == DataFeed.BOATS
+    assert not (run.live_dir / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).exists()
+    assert (shared, False) in seen
+    assert run.sim.mutating_call_count == 0
+    assert run.status["micro_live_1share_entries_total"] == 0
+
+
+def test_live_supervisor_honors_shared_lane_quarantine_post_cutover_sip_23x5(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Post-cutover 21:00 ET SIP 23x5 OVERNIGHT reaches submit-time quarantine on DataFeed.SIP."""
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    fixed_now = datetime(2026, 12, 7, 2, 0, 0, tzinfo=UTC)  # 2026-12-06 21:00 ET (SIP 23x5)
+    shared = tmp_path / "manifests"
+    policy = _sample_policy_payload()
+    policy["generated_at_utc"] = fixed_now.isoformat()
+    policy["symbol_rules"]["NVDA"]["lane_overrides"] = {"ALPACA_LIVE1": "QUARANTINED"}
+    seen: list[tuple[Path, bool]] = []
+
+    def feedback(directory: Path, symbol: str, **kwargs: Any) -> dict[str, Any]:
+        result = evaluate_symbol_feedback_gate(directory, symbol, **kwargs)
+        if symbol == "NVDA" and kwargs.get("lane_account") == "ALPACA_LIVE1":
+            seen.append((directory, result["allowed"]))
+            if len(seen) == 1:
+                _write_policy_manifest(shared, policy)
+        return result
+
+    monkeypatch.setattr(execution, "evaluate_symbol_feedback_gate", feedback)
+    run = _drive_live_supervisor(tmp_path, opt_in=False, session="OVERNIGHT", now_utc=fixed_now)
+    assert run.feed == DataFeed.SIP
+    assert list(run.status["last_trade_utc"]) == ["sip"]
     assert not (run.live_dir / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).exists()
     assert (shared, False) in seen
     assert run.sim.mutating_call_count == 0

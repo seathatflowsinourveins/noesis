@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import wait as futures_wait
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -1477,11 +1477,52 @@ def _dir_bytes(directory: Path) -> dict[str, bytes]:
     }
 
 
+_PRE_CUTOVER_OVERNIGHT_BOATS_UTC = datetime(2026, 12, 4, 3, 0, 0, tzinfo=UTC)
+
+
+def _utc_ns(moment: datetime) -> int:
+    utc = moment.astimezone(UTC)
+    return (
+        int((utc - datetime(1970, 1, 1, tzinfo=UTC)).total_seconds()) * 1_000_000_000
+        + utc.microsecond * 1_000
+    )
+
+
+class _AnchoredDateTimeMeta(type):
+    def __instancecheck__(cls, obj: object) -> bool:
+        return isinstance(obj, datetime)
+
+
+def _anchor_execution_clock(stack: contextlib.ExitStack, fixed_now: datetime) -> None:
+    """Anchor ``execution`` wall-clock reads to ``fixed_now`` without stubbing feed selection."""
+    utc_now = fixed_now.astimezone(UTC)
+    fixed_ns = _utc_ns(utc_now)
+    fixed_s = utc_now.timestamp()
+
+    class _AnchoredDateTime(datetime, metaclass=_AnchoredDateTimeMeta):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Any:
+            return utc_now.astimezone(tz) if tz is not None else utc_now.replace(tzinfo=None)
+
+    clock = SimpleNamespace(
+        time_ns=lambda: fixed_ns,
+        time=lambda: fixed_s,
+        monotonic=time.monotonic,
+        sleep=time.sleep,
+    )
+    stack.enter_context(mock.patch.object(execution, "time", clock))
+    stack.enter_context(mock.patch.object(execution, "datetime", _AnchoredDateTime))
+
+
 class _FreshQuotes:
     """Market-data client stand-in: a tight, fresh quote for whatever symbol is asked."""
 
+    def __init__(self, now_utc: datetime | None = None) -> None:
+        self.now_utc = now_utc
+
     def get_stock_latest_quote(self, request: Any) -> dict[str, Any]:
-        quote = SimpleNamespace(bid_price=100.0, ask_price=100.01, timestamp=datetime.now(UTC))
+        ts = self.now_utc if self.now_utc is not None else datetime.now(UTC)
+        quote = SimpleNamespace(bid_price=100.0, ask_price=100.01, timestamp=ts)
         return {request.symbol_or_symbols: quote}
 
 
@@ -1507,7 +1548,8 @@ class _ScriptedTradeStream:
             try:
                 assert self.callback is not None
                 for symbol in drive.prints:
-                    trade = SimpleNamespace(symbol=symbol, price=100.0, timestamp=datetime.now(UTC))
+                    trade_ts = drive.now_utc if drive.now_utc is not None else datetime.now(UTC)
+                    trade = SimpleNamespace(symbol=symbol, price=100.0, timestamp=trade_ts)
                     asyncio.run(self.callback(trade))
             finally:
                 drive.prints_delivered.set()
@@ -1526,9 +1568,16 @@ class _SupervisorDrive:
     when its ``run`` returns, the supervisor stops.
     """
 
-    def __init__(self, feed: DataFeed, prints: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        feed: DataFeed,
+        prints: tuple[str, ...],
+        *,
+        now_utc: datetime | None = None,
+    ) -> None:
         self.feed = feed
         self.prints = prints
+        self.now_utc = now_utc
         self.loop_ticks = 0
         self.candidates_built = threading.Event()
         self.prints_delivered = threading.Event()
@@ -1549,9 +1598,11 @@ class _SupervisorDrive:
         pf._atomic_write_json(path, payload)
 
 
-def _scan_with_one_mover(session: str, side: str) -> tuple[dict[str, Any], str, str]:
+def _scan_with_one_mover(
+    session: str, side: str, *, now_utc: datetime | None = None
+) -> tuple[dict[str, Any], str, str]:
     """A fresh scan manifest whose one eligible mover routes to ``(symbol, side)``."""
-    now_iso = datetime.now(UTC).isoformat()
+    now_iso = (now_utc if now_utc is not None else datetime.now(UTC)).isoformat()
     regime = 1 if side == "LONG" else -1
     mover: dict[str, Any] = {
         "symbol": "NVDA",
@@ -1582,18 +1633,33 @@ def _scan_with_one_mover(session: str, side: str) -> tuple[dict[str, Any], str, 
     return doc, route[0], route[1]
 
 
-def _seed_closed_round_trip(lane: pf.AlpacaPaperLane, symbol: str, side: str) -> None:
+def _seed_closed_round_trip(
+    lane: pf.AlpacaPaperLane,
+    symbol: str,
+    side: str,
+    *,
+    now_utc: datetime | None = None,
+) -> None:
     """An earlier, long-closed entry for ``symbol``: the next candidate is a re-entry or reverse."""
     lane.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
     with duckdb.connect(str(lane.duckdb_path)) as db:
         pf._ensure_entry_decisions_table(db)
-        db.execute(
-            "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, decision_price, "
-            "arrival_price, session, origin, annual_rate, initial_stop, natr_pct, closed_at) "
-            "VALUES ('noesis-earlier-round-trip', ?, ?, 100, 100, 'RTH', 'TREND_ALIGNED_LONG', "
-            "0, 98, 0.012, now() - INTERVAL '10 minutes')",
-            [symbol, side],
-        )
+        if now_utc is None:
+            db.execute(
+                "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, decision_price, "
+                "arrival_price, session, origin, annual_rate, initial_stop, natr_pct, closed_at) "
+                "VALUES ('noesis-earlier-round-trip', ?, ?, 100, 100, 'RTH', "
+                "'TREND_ALIGNED_LONG', 0, 98, 0.012, now() - INTERVAL '10 minutes')",
+                [symbol, side],
+            )
+        else:
+            db.execute(
+                "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, decision_price, "
+                "arrival_price, session, origin, annual_rate, initial_stop, natr_pct, closed_at) "
+                "VALUES ('noesis-earlier-round-trip', ?, ?, 100, 100, 'RTH', "
+                "'TREND_ALIGNED_LONG', 0, 98, 0.012, ?)",
+                [symbol, side, now_utc - timedelta(minutes=10)],
+            )
 
 
 def _open_ledger_rows(lane: pf.AlpacaPaperLane) -> int:
@@ -1623,6 +1689,7 @@ def _drive_live_supervisor(
     hold_check_raises: bool = False,
     tca_receipt: dict[str, Any] | None = _MEASURED_TCA_RECEIPT,
     live_dir: Path | None = None,
+    now_utc: datetime | None = None,
 ) -> SimpleNamespace:
     """Run ``run_execution`` once on a simulator-backed live coordinator with one scanner mover.
 
@@ -1635,7 +1702,12 @@ def _drive_live_supervisor(
     shared_dir = root / "manifests"
     live_dir = root / "live" / "manifests" if live_dir is None else live_dir
     shared_dir.mkdir(parents=True, exist_ok=True)
-    scan_doc, symbol, route_side = _scan_with_one_mover(session, side)
+    effective_now = (
+        now_utc
+        if now_utc is not None
+        else (_PRE_CUTOVER_OVERNIGHT_BOATS_UTC if session == "OVERNIGHT" else None)
+    )
+    scan_doc, symbol, route_side = _scan_with_one_mover(session, side, now_utc=effective_now)
     (shared_dir / _SCAN_MANIFEST).write_text(json.dumps(scan_doc), encoding="utf-8")
     if tca_receipt is not None:
         (shared_dir / _TCA_MANIFEST).write_text(json.dumps(tca_receipt), encoding="utf-8")
@@ -1645,7 +1717,12 @@ def _drive_live_supervisor(
     for quoted in ("NVDA", "NVDS"):
         sim.set_price(quoted, "100.00")
         sim.set_asset(quoted, attributes=["overnight_tradable"])
-    drive = _SupervisorDrive(DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP, (symbol,))
+    drive_feed = (
+        execution.resolve_session_market_feed(session, _utc_ns(effective_now))
+        if effective_now is not None
+        else DataFeed.SIP
+    )
+    drive = _SupervisorDrive(drive_feed, (symbol,), now_utc=effective_now)
     built: list[pf.AlpacaLiveVenueCoordinator] = []
     hold_checks: list[Any] = []
 
@@ -1678,7 +1755,7 @@ def _drive_live_supervisor(
             farm = pf.AlpacaLiveVenueCoordinator(
                 manifest_dir,
                 trading_client=sim,
-                data_client=_FreshQuotes(),
+                data_client=_FreshQuotes(now_utc=effective_now),
                 autonomous_opt_in=autonomous_opt_in,
                 market_streams=drive.streams,
             )
@@ -1687,7 +1764,10 @@ def _drive_live_supervisor(
             if candidate != "FIRST":
                 opposite = "SHORT" if route_side == "LONG" else "LONG"
                 _seed_closed_round_trip(
-                    lane, symbol, route_side if candidate == "REENTRY" else opposite
+                    lane,
+                    symbol,
+                    route_side if candidate == "REENTRY" else opposite,
+                    now_utc=effective_now,
                 )
             real_hold_reason = lane.entry_hold_reason
 
@@ -1703,17 +1783,23 @@ def _drive_live_supervisor(
             built.append(farm)
             return farm
 
-        for target, name, replacement in (
+        patches: list[tuple[Any, str, Any]] = [
             (pf, "LIVE_LINEAGE_ENTRIES_ENABLED", lineage_enabled),
             (execution, "build_live_venue_coordinator", build_coordinator),
             (execution, "refresh_accounts", refresh_accounts),
             (execution, "wait", drive.wait),
             (execution, "_atomic_write_json", drive.write_json),
-            (execution.engine, "classify_us_equity_session_et", _session_classifier(session)),
             # The simulator's virtual clock runs years ahead of the wall clock; these drives
             # are about the tiers, so the broker-clock comparison (R2) reads nothing here.
             (execution, "_measure_broker_clock_skew", lambda _broker: None),
-        ):
+        ]
+        if effective_now is not None:
+            _anchor_execution_clock(stack, effective_now)
+        else:
+            patches.append(
+                (execution.engine, "classify_us_equity_session_et", _session_classifier(session))
+            )
+        for target, name, replacement in patches:
             stack.enter_context(mock.patch.object(target, name, replacement))
         stack.enter_context(
             mock.patch.object(
@@ -4155,6 +4241,7 @@ def _run_p3_supervisor(
     socket_drops: dict[DataFeed, int] | None = None,
     update_drops: int = 0,
     quitting_feeds: tuple[DataFeed, ...] = (),
+    now_utc: datetime | None = None,
 ) -> SimpleNamespace:
     """Run ``run_execution`` on the simulator: one live sim, or a dict of paper sims per account.
 
@@ -4174,7 +4261,7 @@ def _run_p3_supervisor(
         quitting_feeds=quitting_feeds,
     )
     ctx = drive.ctx
-    data = _FreshQuotes() if data_client is None else data_client
+    data = _FreshQuotes(now_utc=now_utc) if data_client is None else data_client
     real_restore = execution.restore_guards
 
     def restore_guards(*args: Any, **kwargs: Any) -> dict[str, execution.Guard]:
@@ -4187,12 +4274,15 @@ def _run_p3_supervisor(
         (execution, "restore_guards", restore_guards),
         (execution, "STOP_COVERAGE_RECONCILE_SECS", cadence),
         (execution, "STREAM_RESTART_BACKOFF_BASE_SECS", 0.0),
-        (
-            execution.engine,
-            "classify_us_equity_session_et",
-            _session_classifier(host_session or session),
-        ),
     ]
+    if now_utc is None or host_session is not None:
+        patches.append(
+            (
+                execution.engine,
+                "classify_us_equity_session_et",
+                _session_classifier(host_session or session),
+            )
+        )
     patches += [(execution, name, value) for name, value in (constants or {}).items()]
     if not measure_skew:
         patches.append((execution, "_measure_broker_clock_skew", lambda _broker: None))
@@ -4260,6 +4350,8 @@ def _run_p3_supervisor(
                     lambda: SimpleNamespace(data_client=data),
                 ),
             ]
+        if now_utc is not None:
+            _anchor_execution_clock(stack, now_utc)
         for target, name, replacement in patches:
             stack.enter_context(mock.patch.object(target, name, replacement))
         if live:
@@ -6353,7 +6445,8 @@ def test_micro_live_1share_e2e_entry_reentry_reverse_and_zero_gaps(
     live_dir = tmp_path / "live" / "manifests"
     shared_dir.mkdir(parents=True)
     live_dir.mkdir(parents=True)
-    scan_doc, symbol, _side = _scan_with_one_mover("OVERNIGHT", "LONG")
+    fixed_now = _PRE_CUTOVER_OVERNIGHT_BOATS_UTC
+    scan_doc, symbol, _side = _scan_with_one_mover("OVERNIGHT", "LONG", now_utc=fixed_now)
     (shared_dir / _SCAN_MANIFEST).write_text(json.dumps(scan_doc), encoding="utf-8")
     (shared_dir / _TCA_MANIFEST).write_text(json.dumps(_MEASURED_TCA_RECEIPT), encoding="utf-8")
 
@@ -6362,7 +6455,7 @@ def test_micro_live_1share_e2e_entry_reentry_reverse_and_zero_gaps(
     sim.set_asset(symbol, attributes=["overnight_tradable"])
     sim.set_price("NVDS", "25.00")
     sim.set_asset("NVDS", attributes=["overnight_tradable"])
-    drive = _SupervisorDrive(DataFeed.BOATS, (symbol,))
+    drive = _SupervisorDrive(DataFeed.BOATS, (symbol,), now_utc=fixed_now)
     built: list[pf.AlpacaLiveVenueCoordinator] = []
 
     def refresh_accounts(
@@ -6388,7 +6481,7 @@ def test_micro_live_1share_e2e_entry_reentry_reverse_and_zero_gaps(
         farm = pf.AlpacaLiveVenueCoordinator(
             manifest_dir,
             trading_client=sim,
-            data_client=_FreshQuotes(),
+            data_client=_FreshQuotes(now_utc=fixed_now),
             autonomous_opt_in=autonomous_opt_in,
             market_streams=drive.streams,
         )
@@ -6401,7 +6494,6 @@ def test_micro_live_1share_e2e_entry_reentry_reverse_and_zero_gaps(
             (execution, "refresh_accounts", refresh_accounts),
             (execution, "wait", drive.wait),
             (execution, "_atomic_write_json", drive.write_json),
-            (execution.engine, "classify_us_equity_session_et", _session_classifier("OVERNIGHT")),
             (execution, "_measure_broker_clock_skew", lambda _broker: None),
         ):
             stack.enter_context(mock.patch.object(target, name, replacement))
@@ -6410,7 +6502,11 @@ def test_micro_live_1share_e2e_entry_reentry_reverse_and_zero_gaps(
                 execution.runner, "verify_live_environment", lambda: False, create=True
             )
         )
-        execution.run_execution(live_dir, venue_profile=LIVE_TIERED_VENUE_ID, shared_dir=shared_dir)
+        with contextlib.ExitStack() as clock_stack:
+            _anchor_execution_clock(clock_stack, fixed_now)
+            execution.run_execution(
+                live_dir, venue_profile=LIVE_TIERED_VENUE_ID, shared_dir=shared_dir
+            )
 
         (farm,) = built
         lane = farm.lanes[_LIVE_ACCOUNT]
@@ -6550,7 +6646,8 @@ def test_wave9_nbbo_quote_keepalive_and_synthetic_coverage_gap(tmp_path: Path) -
     for sym in ("NVDA", "AMD", "META"):
         sim.set_asset(sym, attributes=["overnight_tradable"])
 
-    now_q = datetime.now(UTC)
+    t_breach = _PRE_CUTOVER_OVERNIGHT_BOATS_UTC
+    now_q = t_breach - timedelta(seconds=1)
     data = _LatestQuotesAndTrades()
     # Idle initial quotes inside initial protective bands:
     data.quotes = {
@@ -6562,7 +6659,6 @@ def test_wave9_nbbo_quote_keepalive_and_synthetic_coverage_gap(tmp_path: Path) -
     data.trades = {"META": SimpleNamespace(price=100.05, timestamp=now_q)}
 
     def drive_breach_marks(_ctx: SimpleNamespace) -> None:
-        t_breach = datetime.now(UTC)
         sim.set_price("NVDA", "97.00")
         sim.set_price("AMD", "103.00")
         sim.set_price("META", "96.50")
@@ -6583,6 +6679,7 @@ def test_wave9_nbbo_quote_keepalive_and_synthetic_coverage_gap(tmp_path: Path) -
         ticks=5,
         constants={"GUARD_PRICE_REST_FALLBACK_SECS": 0.0, "GUARD_REST_POLL_SECS": 0.0},
         script={2: drive_breach_marks, 3: lift_exit_throttles, 4: lift_exit_throttles},
+        now_utc=t_breach,
     )
     assert data.quote_requests and all(req.feed == DataFeed.BOATS for req in data.quote_requests)
     assert data.trade_requests and {
