@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "noesis-openbb-readonly": {
+      "url": "http://127.0.0.1:16905/mcp",
+      "enabledTools": ["health_health", "tier0_upstream-tearsheets_options"]
+    },
+    "noesis-nautilus-readonly": {
+      "url": "http://127.0.0.1:16906/mcp",
+      "disabled": true,
+      "enabledTools": [
+        "get_tv_bridge_audit_status",
+        "get_options_surface_and_gex_snapshot"
+      ]
+    }
+  }
+}

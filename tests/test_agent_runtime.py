@@ -1250,7 +1250,6 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         "nautilus-engine",
         "optuna",
         "tradingview",
-        "tradingview-official",
         "xerj",
     ]
 
