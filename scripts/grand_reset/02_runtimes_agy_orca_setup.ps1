@@ -11,7 +11,7 @@
       - Codex (.codex/config.toml, .codex/agents/*.toml, ~/.codex/skills)
       - OpenCode (workspace opencode.json V2 + .opencode/commands; global ~/.config/opencode/opencode.json preserved)
       - oh-my-pi (.omp/agents/*.md) & pi (.pi/mcp.json -> ~/.pi/agent/mcp.json) CLI readiness
-      - Clean purge of legacy OMC/OMX/codex@openai-codex hook caches
+      - Clean purge of legacy OMC/OMX/codex@openai-codex hooks, plugin keys & caches (preserving Orca ~/.orca/agent-hooks/*, native Claude/Codex/AGY hooks, and omp)
       - Orca (orca.yaml + clean lane launch readiness)
       - All 46 vetted skills synced from $RepoRoot\.claude\skills to Claude/Codex and zero-copy referenced by AGY
 #>
@@ -223,12 +223,12 @@ foreach ($cmd in @("claude", "codex", "gemini", "agy", "opencode", "omp", "pi", 
 }
 
 $LegacyHookCaches = @(
-    (Join-Path $ClaudeDir "plugins\cache\omc"),
-    (Join-Path $ClaudeDir "plugins\cache\openai-codex"),
-    (Join-Path $CodexDir "plugins\cache\oh-my-codex-local"),
-    (Join-Path $HomeDir ".config\omc"),
-    (Join-Path $HomeDir ".config\claude-omc"),
-    (Join-Path $HomeDir ".cache\oh-my-codex")
+    (Join-Path $ClaudeDir "plugins" "cache" "omc"),
+    (Join-Path $ClaudeDir "plugins" "cache" "openai-codex"),
+    (Join-Path $CodexDir "plugins" "cache" "oh-my-codex-local"),
+    (Join-Path $HomeDir ".config" "omc"),
+    (Join-Path $HomeDir ".config" "claude-omc"),
+    (Join-Path $HomeDir ".cache" "oh-my-codex")
 )
 
 $OrcaHookPattern = '[/\\]\.orca[/\\]agent-hooks[/\\]|orca-agent-hook-form=2|ORCA_AGENT_HOOK_ROOT|orca-agent-hook'
@@ -236,10 +236,35 @@ $LegacyHookPattern = [string]::Join('|', @(
     'harness_directive_hook',
     ("tier0" + "-quant(?!-falsification)"),
     'codex@openai-codex',
+    'plugins[/\\]cache[/\\]openai-codex',
     'oh-my-claudecode',
+    'oh-my-claude-sisyphus',
     'oh-my-codex',
-    'rtk-rewrite'
+    'plugins[/\\]cache[/\\](?:omc|oh-my-codex-local)',
+    'rtk-rewrite',
+    '(?:^|[/\\\s"''])rtk(?:-[A-Za-z0-9_.-]+|\s+(?:hook|rewrite)|\.sh|\.py|\.exe)?(?:\s|$|["''])'
 ))
+$LegacyPluginKeyPattern = [string]::Join('|', @(
+    '^codex@openai-codex$',
+    '(?:^|@)openai-codex(?:$|@|-)',
+    '^(?:oh-my-claudecode|oh-my-claude-sisyphus)@omc$',
+    '^oh-my-codex@oh-my-codex-local$'
+))
+
+function Get-HookEntryCommandText {
+    param([object]$Entry)
+    if ($null -eq $Entry) { return "" }
+    if ($Entry -is [string]) { return $Entry }
+    foreach ($key in @("command", "cmd", "script", "path")) {
+        if ($Entry.PSObject.Properties.Name -contains $key) {
+            $val = $Entry.$key
+            if ($val -is [string] -and -not [string]::IsNullOrWhiteSpace($val)) {
+                return $val
+            }
+        }
+    }
+    return ""
+}
 
 function Test-IsLegacyUserHookCommand {
     param([string]$CommandText)
@@ -248,72 +273,116 @@ function Test-IsLegacyUserHookCommand {
     return ($CommandText -match $LegacyHookPattern)
 }
 
+function Test-IsLegacyPluginKey {
+    param([string]$PluginKey)
+    if ([string]::IsNullOrWhiteSpace($PluginKey)) { return $false }
+    return ($PluginKey -match $LegacyPluginKeyPattern)
+}
+
 function Invoke-ScrubClaudeSettingsLegacyHooks {
     param(
         [string]$SettingsPath,
-        [switch]$CheckOnly
+        [switch]$CheckOnly,
+        [switch]$IsDedicatedHooksFile
     )
-    $result = [ordered]@{ LegacyFound = 0; OrcaPreserved = 0; Changed = $false }
+    $result = [ordered]@{
+        LegacyFound        = 0
+        LegacyPluginsFound = 0
+        OrcaPreserved      = 0
+        Changed            = $false
+    }
     if (-not (Test-Path -LiteralPath $SettingsPath)) {
         return $result
     }
     $obj = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($null -eq $obj -or -not ($obj.PSObject.Properties.Name -contains "hooks") -or $null -eq $obj.hooks) {
+    if ($null -eq $obj) {
         return $result
     }
-    $newHooks = [ordered]@{}
-    foreach ($evtProp in $obj.hooks.PSObject.Properties) {
-        $keptMatchers = [System.Collections.Generic.List[object]]::new()
-        foreach ($matcherItem in @($evtProp.Value)) {
-            if ($null -eq $matcherItem) { continue }
-            if ($matcherItem.PSObject.Properties.Name -contains "hooks") {
-                $keptInner = [System.Collections.Generic.List[object]]::new()
-                foreach ($sub in @($matcherItem.hooks)) {
-                    $cmdStr = if ($sub -and ($sub.PSObject.Properties.Name -contains "command")) { [string]$sub.command } else { "" }
-                    if ($cmdStr -match $OrcaHookPattern) {
-                        $result.OrcaPreserved++
-                        $keptInner.Add($sub)
-                    } elseif (Test-IsLegacyUserHookCommand -CommandText $cmdStr) {
-                        $result.LegacyFound++
-                        $result.Changed = $true
-                    } else {
-                        $keptInner.Add($sub)
-                    }
-                }
-                if ($keptInner.Count -gt 0) {
-                    $copyMatcher = [ordered]@{}
-                    foreach ($mp in $matcherItem.PSObject.Properties) {
-                        if ($mp.Name -eq "hooks") {
-                            $copyMatcher["hooks"] = @($keptInner)
+    foreach ($hooksKey in @("hooks", "orca-status")) {
+        if (-not ($obj.PSObject.Properties.Name -contains $hooksKey) -or $null -eq $obj.$hooksKey) {
+            continue
+        }
+        $sectionDirty = $false
+        $newHooks = [ordered]@{}
+        foreach ($evtProp in $obj.$hooksKey.PSObject.Properties) {
+            $eventItems = @($evtProp.Value)
+            $keptMatchers = [System.Collections.Generic.List[object]]::new()
+            foreach ($matcherItem in $eventItems) {
+                if ($null -eq $matcherItem) { continue }
+                if (($matcherItem -isnot [string]) -and ($matcherItem.PSObject.Properties.Name -contains "hooks")) {
+                    $innerItems = @($matcherItem.hooks)
+                    $keptInner = [System.Collections.Generic.List[object]]::new()
+                    foreach ($sub in $innerItems) {
+                        $cmdStr = Get-HookEntryCommandText -Entry $sub
+                        if ($cmdStr -match $OrcaHookPattern) {
+                            $result.OrcaPreserved++
+                            $keptInner.Add($sub)
+                        } elseif (Test-IsLegacyUserHookCommand -CommandText $cmdStr) {
+                            $result.LegacyFound++
+                            $sectionDirty = $true
                         } else {
-                            $copyMatcher[$mp.Name] = $mp.Value
+                            $keptInner.Add($sub)
                         }
                     }
-                    $keptMatchers.Add([pscustomobject]$copyMatcher)
-                }
-            } else {
-                $cmdStr = if ($matcherItem.PSObject.Properties.Name -contains "command") { [string]$matcherItem.command } else { "" }
-                if ($cmdStr -match $OrcaHookPattern) {
-                    $result.OrcaPreserved++
-                    $keptMatchers.Add($matcherItem)
-                } elseif (Test-IsLegacyUserHookCommand -CommandText $cmdStr) {
-                    $result.LegacyFound++
-                    $result.Changed = $true
+                    if ($keptInner.Count -gt 0) {
+                        $copyMatcher = [ordered]@{}
+                        foreach ($mp in $matcherItem.PSObject.Properties) {
+                            if ($mp.Name -eq "hooks") {
+                                $copyMatcher["hooks"] = @($keptInner)
+                            } else {
+                                $copyMatcher[$mp.Name] = $mp.Value
+                            }
+                        }
+                        $keptMatchers.Add([pscustomobject]$copyMatcher)
+                    } elseif ($innerItems.Count -gt 0) {
+                        $sectionDirty = $true
+                    }
                 } else {
-                    $keptMatchers.Add($matcherItem)
+                    $cmdStr = Get-HookEntryCommandText -Entry $matcherItem
+                    if ($cmdStr -match $OrcaHookPattern) {
+                        $result.OrcaPreserved++
+                        $keptMatchers.Add($matcherItem)
+                    } elseif (Test-IsLegacyUserHookCommand -CommandText $cmdStr) {
+                        $result.LegacyFound++
+                        $sectionDirty = $true
+                    } else {
+                        $keptMatchers.Add($matcherItem)
+                    }
                 }
             }
+            if ($keptMatchers.Count -gt 0) {
+                $newHooks[$evtProp.Name] = @($keptMatchers)
+            } elseif ($eventItems.Count -gt 0) {
+                $sectionDirty = $true
+            }
         }
-        if ($keptMatchers.Count -gt 0) {
-            $newHooks[$evtProp.Name] = @($keptMatchers)
+        if ($sectionDirty) {
+            $result.Changed = $true
+            if ($newHooks.Count -gt 0 -or $IsDedicatedHooksFile) {
+                $obj | Add-Member -MemberType NoteProperty -Name $hooksKey -Value ([pscustomobject]$newHooks) -Force
+            } else {
+                $obj.PSObject.Properties.Remove($hooksKey)
+            }
+        }
+    }
+    if (($obj.PSObject.Properties.Name -contains "enabledPlugins") -and $null -ne $obj.enabledPlugins) {
+        $newEnabledPlugins = [ordered]@{}
+        $pluginsDirty = $false
+        foreach ($pkProp in $obj.enabledPlugins.PSObject.Properties) {
+            if (Test-IsLegacyPluginKey -PluginKey $pkProp.Name) {
+                $result.LegacyFound++
+                $result.LegacyPluginsFound++
+                $pluginsDirty = $true
+            } else {
+                $newEnabledPlugins[$pkProp.Name] = $pkProp.Value
+            }
+        }
+        if ($pluginsDirty) {
+            $result.Changed = $true
+            $obj | Add-Member -MemberType NoteProperty -Name "enabledPlugins" -Value ([pscustomobject]$newEnabledPlugins) -Force
         }
     }
     if ($result.Changed -and -not $CheckOnly) {
-        if ($newHooks.Count -gt 0) {
-            $obj | Add-Member -MemberType NoteProperty -Name "hooks" -Value ([pscustomobject]$newHooks) -Force
-        } else {
-            $obj.PSObject.Properties.Remove("hooks")
-        }
         Save-BackupIfExists -TargetPath $SettingsPath
         Write-Utf8NoBom -Path $SettingsPath -Content (($obj | ConvertTo-Json -Depth 10) + "`n")
     }
@@ -321,7 +390,21 @@ function Invoke-ScrubClaudeSettingsLegacyHooks {
 }
 
 $ClaudeSettingsTarget = Join-Path $ClaudeDir "settings.json"
+$CodexHooksTarget = Join-Path $CodexDir "hooks.json"
+$AgyHooksTarget = Join-Path $AgyConfigDir "hooks.json"
+$UserHookConfigSpecs = @(
+    @{ Path = $ClaudeSettingsTarget; IsDedicatedHooksFile = $false },
+    @{ Path = $CodexHooksTarget; IsDedicatedHooksFile = $true },
+    @{ Path = $AgyHooksTarget; IsDedicatedHooksFile = $true }
+)
 $ClaudeHookAudit = Invoke-ScrubClaudeSettingsLegacyHooks -SettingsPath $ClaudeSettingsTarget -CheckOnly
+$TotalHookAuditLegacy = 0
+$TotalHookAuditOrca = 0
+foreach ($hookSpec in $UserHookConfigSpecs) {
+    $specAudit = Invoke-ScrubClaudeSettingsLegacyHooks -SettingsPath $hookSpec.Path -CheckOnly -IsDedicatedHooksFile:([bool]$hookSpec.IsDedicatedHooksFile)
+    $TotalHookAuditLegacy += [int]$specAudit.LegacyFound
+    $TotalHookAuditOrca += [int]$specAudit.OrcaPreserved
+}
 
 if ($DryRun) {
     Write-Host "[DRY-RUN] Grand-Reset Step 02: Standalone Zero-Hook 8-Runtime + Fresh AGY + Orca Sync" -ForegroundColor Yellow
@@ -329,7 +412,7 @@ if ($DryRun) {
     Write-Host "  HomeDir         : $HomeDir" -ForegroundColor Cyan
     Write-Host "  MCP Parity      : OK (6/6 stdio repo configs -> $($ExpectedMcps -join ', '))" -ForegroundColor Green
     Write-Host "  Hooks Zero      : $HooksZero (no .codex/hooks.json, no custom repo runtime hooks)" -ForegroundColor Cyan
-    Write-Host "  Claude Hooks    : legacy=$($ClaudeHookAudit.LegacyFound) orca_preserved=$($ClaudeHookAudit.OrcaPreserved) ($ClaudeSettingsTarget)" -ForegroundColor Cyan
+    Write-Host "  User Hooks      : legacy=$TotalHookAuditLegacy (claude=$($ClaudeHookAudit.LegacyFound)) orca_preserved=$TotalHookAuditOrca ($ClaudeSettingsTarget, $CodexHooksTarget, $AgyHooksTarget)" -ForegroundColor Cyan
     Write-Host "  Locked Skills   : $($LockedSkills.Count) skill(s) in UPSTREAM_SKILLS_LOCK.json (source=$SkillsSourceDir)" -ForegroundColor Cyan
     Write-Host "  AGY Targets     : $AgySettingsTarget, $AgyMcpTarget, $AgySkillsConfigTarget, $AgyCliSettingsTarget" -ForegroundColor Cyan
     Write-Host "  Claude Targets  : $RepoRoot\.claude\, $($SkillTargets[0])" -ForegroundColor Cyan
@@ -370,7 +453,7 @@ function Write-Utf8NoBom {
             } catch {
                 # Best-effort ACL preservation where supported by the host filesystem
             }
-            [System.IO.File]::Replace($tmpPath, $Path, $null, $true)
+            [System.IO.File]::Replace($tmpPath, $Path, [NullString]::Value, $true)
         } else {
             [System.IO.File]::Move($tmpPath, $Path)
         }
@@ -486,9 +569,12 @@ Save-BackupIfExists -TargetPath $PiMcpTarget
 $RepoPiMcpRaw = Get-Content -LiteralPath $RepoPiMcpJson -Raw -Encoding UTF8
 Write-Utf8NoBom -Path $PiMcpTarget -Content $RepoPiMcpRaw
 
-# 2b. Purge legacy OMC/OMX/codex@openai-codex hook caches & scrub legacy ~/.claude/settings.json hooks (never touching ~/.orca/agent-hooks)
-$ClaudeScrubResult = Invoke-ScrubClaudeSettingsLegacyHooks -SettingsPath $ClaudeSettingsTarget
-$PurgedLegacyCount = [int]$ClaudeScrubResult.LegacyFound
+# 2b. Purge legacy OMC/OMX/codex@openai-codex hook caches & scrub legacy hooks/plugin keys (never touching ~/.orca/agent-hooks, native hooks, or omp)
+$PurgedLegacyCount = 0
+foreach ($hookSpec in $UserHookConfigSpecs) {
+    $scrubRes = Invoke-ScrubClaudeSettingsLegacyHooks -SettingsPath $hookSpec.Path -IsDedicatedHooksFile:([bool]$hookSpec.IsDedicatedHooksFile)
+    $PurgedLegacyCount += [int]$scrubRes.LegacyFound
+}
 foreach ($legacyPath in $LegacyHookCaches) {
     if (Test-Path -LiteralPath $legacyPath) {
         Remove-Item -LiteralPath $legacyPath -Recurse -Force -ErrorAction SilentlyContinue

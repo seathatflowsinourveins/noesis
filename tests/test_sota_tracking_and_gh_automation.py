@@ -79,6 +79,10 @@ def test_sota_tracking_manifest_offline_strict_passes(
         for rec in payload["tracked_repo_manifests"]
     )
     assert payload["sota_model_policy"]["codex"]["service_tier"] == "default"
+    assert payload["sota_model_policy"]["claude_code"]["framework"] == "claude-code"
+    assert payload["sota_model_policy"]["claude_code"]["framework_version"] == "2.1.333"
+    assert payload["sota_model_policy"]["codex"]["framework"] == "codex"
+    assert payload["sota_model_policy"]["codex"]["framework_version"] == "0.172.0"
     assert set(payload["sota_model_policy"]) == {
         "claude_code",
         "codex",
@@ -480,17 +484,14 @@ def test_premarket_wsl_fails_closed(tmp_path: Path) -> None:
     ]
 
 
-def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
-    """open-orca-wsl and omx-exec pass shellcheck and fail closed on unsafe profiles/flags."""
+def test_open_orca_wsl_recipe_fails_closed(tmp_path: Path) -> None:
+    """open-orca-wsl passes shellcheck and fails closed on unsafe profiles; omx-exec is retired."""
     just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     open_orca_body = _extract_just_unix_recipe(just_text, "open-orca-wsl")
-    omx_exec_body = _extract_just_unix_recipe(just_text, "omx-exec")
 
     assert "sota-tracking-manifest *args:" in just_text
     assert "scripts/build_sota_tracking_manifest.py" in just_text
-    assert 'model="gpt-6.2-astra"' in omx_exec_body
-    assert 'service_tier="default"' in omx_exec_body
-    assert "--disable fast_mode --disable ultrafast_mode" in omx_exec_body
+    assert "\nomx-exec " not in just_text
 
     if os.name == "nt":
         return
@@ -498,25 +499,20 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     bash_exe = shutil.which("bash")
     assert bash_exe is not None
     open_script = tmp_path / "open_orca_wsl.sh"
-    omx_script = tmp_path / "omx_exec.sh"
     open_script.write_text(
         "#!/usr/bin/env bash\nset -euo pipefail\n" + open_orca_body + "\n", encoding="utf-8"
     )
-    omx_script.write_text(
-        "#!/usr/bin/env bash\nset -euo pipefail\n" + omx_exec_body + "\n", encoding="utf-8"
-    )
 
-    for script_path in (open_script, omx_script):
-        syn = subprocess.run(
-            [bash_exe, "-n", str(script_path)], capture_output=True, text=True, check=False
+    syn = subprocess.run(
+        [bash_exe, "-n", str(open_script)], capture_output=True, text=True, check=False
+    )
+    assert syn.returncode == 0, syn.stderr
+    sc = shutil.which("shellcheck")
+    if sc is not None:
+        sc_proc = subprocess.run(
+            [sc, str(open_script)], capture_output=True, text=True, check=False
         )
-        assert syn.returncode == 0, syn.stderr
-        sc = shutil.which("shellcheck")
-        if sc is not None:
-            sc_proc = subprocess.run(
-                [sc, str(script_path)], capture_output=True, text=True, check=False
-            )
-            assert sc_proc.returncode == 0, sc_proc.stdout + sc_proc.stderr
+        assert sc_proc.returncode == 0, sc_proc.stdout + sc_proc.stderr
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -661,39 +657,6 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     )
     assert missing_bin.returncode != 0
     assert "GUI binary is missing or not executable" in missing_bin.stderr
-
-    # omx-exec refuses bypass flags and model override flags.
-    for bad_flag in (
-        "--madmax",
-        "--yolo",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "--sandbox=danger-full-access",
-    ):
-        bad_omx = subprocess.run(
-            [bash_exe, str(omx_script), "test prompt", "high", bad_flag],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert bad_omx.returncode == 2
-        assert "refusing forbidden bypass" in bad_omx.stderr
-
-    for bad_model_args in (
-        ["--model", "legacy"],
-        ["--model=legacy"],
-        ["-m", "legacy"],
-        ["-c", "model=legacy"],
-    ):
-        bad_mod = subprocess.run(
-            [bash_exe, str(omx_script), "test prompt", "high", *bad_model_args],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert bad_mod.returncode == 2
-        assert "cannot be overridden" in bad_mod.stderr
 
 
 def test_convergence_systemd_unit_allowlisted_and_refreshes_tracking_manifest() -> None:

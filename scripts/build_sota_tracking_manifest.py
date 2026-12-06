@@ -491,8 +491,8 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
             allowed_models=["claude-fable-5-2", "opus", "opusplan"],
             reasoning_effort="xhigh",
             service_tier="oauth-or-banked-sota",
-            framework="oh-my-claudecode",
-            framework_version="5.8.9",
+            framework="claude-code",
+            framework_version="2.1.333",
         ),
         "codex": SotaModelPolicyEntryV1(
             runtime="codex",
@@ -501,8 +501,8 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
             allowed_models=["gpt-6.2-astra"],
             reasoning_effort="xhigh",
             service_tier="default",
-            framework="oh-my-codex",
-            framework_version="0.22.29",
+            framework="codex",
+            framework_version="0.172.0",
         ),
         "antigravity": SotaModelPolicyEntryV1(
             runtime="antigravity",
