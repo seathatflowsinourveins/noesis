@@ -4217,17 +4217,37 @@ def test_chunked_left_profile_is_the_dense_one_and_the_oracle(
         disc._znorm_left_matrix_profile(np.zeros(20), 0)
 
 
-def _child(code: str, tmp_path: Path) -> dict[str, Any]:
-    """Run ``code`` in a fresh interpreter that can only import this checkout's source."""
+_ALLOWED_COLD_NUMBA_ROOTS: frozenset[str] = frozenset({"ml4t", "skchange", "numba"})
+_FORBIDDEN_NUMBA_ROOTS: frozenset[str] = frozenset({"stumpy", "tier0_sota"})
+
+
+def _child(
+    code: str,
+    tmp_path: Path,
+    *,
+    numba_cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Run ``code`` in a fresh interpreter with an explicit isolated ``NUMBA_CACHE_DIR``."""
+    cache_dir = numba_cache_dir if numba_cache_dir is not None else tmp_path / "numba_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
     env = {
         key: value
         for key, value in os.environ.items()
-        if key not in {"PYTHONPATH", "TIER0_MANIFEST_DIR", "TIER0_MARKET_DATA_ROOT"}
+        if key
+        not in {
+            "PYTHONPATH",
+            "TIER0_MANIFEST_DIR",
+            "TIER0_MARKET_DATA_ROOT",
+            "NUMBA_CACHE_DIR",
+        }
     }
     env.update(
         PYTHONPATH=str(SRC_DIR),
         TIER0_DATA_ROOT=str(tmp_path / "data"),
+        NUMBA_CACHE_DIR=str(cache_dir),
         OMP_NUM_THREADS="1",
+        OPENBLAS_NUM_THREADS="1",
+        MKL_NUM_THREADS="1",
         POLARS_MAX_THREADS="1",
         NUMBA_NUM_THREADS="1",
     )
@@ -4257,11 +4277,44 @@ import polars as pl
 from tier0_sota import discovery as disc
 """
 
+_CHILD_NUMBA_LISTENER = """
+numba_loaded_before = "numba" in sys.modules
+compile_events = []
+from numba.core import event as numba_event
 
-def test_a_fresh_process_never_imports_stumpy_for_the_reversal_state(tmp_path: Path) -> None:
-    code = (
-        _CHILD_PRELUDE
-        + """
+class _Compiles(numba_event.Listener):
+    def on_start(self, event):
+        data = event.data if isinstance(event.data, dict) else {}
+        dispatcher = data.get("dispatcher")
+        py_func = getattr(dispatcher, "py_func", None)
+        module = (
+            getattr(py_func, "__module__", None)
+            or getattr(dispatcher, "__module__", None)
+            or ""
+        )
+        qualname = (
+            getattr(py_func, "__qualname__", None)
+            or getattr(py_func, "__name__", None)
+            or getattr(dispatcher, "__qualname__", None)
+            or getattr(dispatcher, "__name__", None)
+            or ""
+        )
+        compile_events.append({
+            "module": str(module),
+            "qualname": str(qualname),
+            "raw": str(event.data),
+        })
+
+    def on_end(self, event):
+        pass
+
+numba_event.register("numba:compile", _Compiles())
+"""
+
+_REVERSAL_CHILD_CODE = (
+    _CHILD_PRELUDE
+    + _CHILD_NUMBA_LISTENER
+    + """
 import random
 start = datetime(2026, 10, 1, 14, 0, tzinfo=UTC)
 noise = random.Random(7)
@@ -4272,49 +4325,94 @@ rows = [
      "v": 10000.0 + 50 * i}
     for i in range(60)
 ]
-numba_loaded_before = "numba" in sys.modules
-compiles = []
-from numba.core import event as numba_event
-
-class _Compiles(numba_event.Listener):
-    def on_start(self, event):
-        compiles.append(str(event.data))
-
-    def on_end(self, event):
-        pass
-
-numba_event.register("numba:compile", _Compiles())
 started = time.perf_counter()
 state = disc.evaluate_causal_decisive_reversal_state(pl.DataFrame(rows), symbol="ZZZ")
 elapsed = time.perf_counter() - started
 print(json.dumps({
     "discovery_file": disc.__file__,
     "numba_loaded_before": numba_loaded_before,
-    "numba_compiles": len(compiles),
+    "numba_compiles": len(compile_events),
+    "numba_compile_events": compile_events,
     "stumpy_loaded": "stumpy" in sys.modules,
     "stumpy_modules": sorted(name for name in sys.modules if name.split(".")[0] == "stumpy"),
     "anomaly_is_bool": isinstance(state["stumpy_anomaly"], bool),
     "stage": state["reversal_stage"],
+    "state": state,
     "elapsed": elapsed,
 }))
 """
+)
+
+
+def _assert_warm_zero_compiles(warm: Mapping[str, Any]) -> None:
+    """Fail closed if a shared-cache fresh process compiles anything or loads stumpy."""
+    assert warm["numba_loaded_before"] is False
+    assert warm["stumpy_loaded"] is False and warm["stumpy_modules"] == []
+    events = warm.get("numba_compile_events", [])
+    assert isinstance(events, list)
+    assert warm["numba_compiles"] == 0, (
+        f"expected 0 Numba compilations on warm cache, got {warm['numba_compiles']}: {events[:5]}"
     )
-    report = _child(code, tmp_path)
-    # Importing the module loads no Numba, the call imports no stumpy, and Numba compiles
-    # nothing while the reversal state is evaluated.
-    assert report["numba_loaded_before"] is False
-    assert report["stumpy_loaded"] is False and report["stumpy_modules"] == []
-    assert report["numba_compiles"] == 0
-    assert report["anomaly_is_bool"] is True
-    assert report["stage"] in {"NONE", "APPROACHING_REVERSAL_POINT", "AT_DECISIVE_REVERSAL"}
+    assert events == []
+
+
+def _assert_cold_and_warm_numba_controls(
+    cold: Mapping[str, Any],
+    warm: Mapping[str, Any],
+    *,
+    allowed_cold_roots: frozenset[str] = _ALLOWED_COLD_NUMBA_ROOTS,
+) -> None:
+    """Verify cold-cache compile provenance (zero stumpy/tier0_sota) and warm zero-compile."""
+    assert cold["numba_loaded_before"] is False
+    assert cold["stumpy_loaded"] is False and cold["stumpy_modules"] == []
+    compile_events = cold["numba_compile_events"]
+    assert isinstance(compile_events, list)
+    assert cold["numba_compiles"] == len(compile_events)
+    assert cold["numba_compiles"] > 0, "cold empty NUMBA_CACHE_DIR must record upstream compiles"
+    for event in compile_events:
+        module = str(event.get("module") or "").strip()
+        qualname = str(event.get("qualname") or "").strip()
+        raw = str(event.get("raw") or "")
+        root = module.split(".", 1)[0] if module else ""
+        assert root, f"missing compile-event module provenance: {event!r}"
+        assert root not in _FORBIDDEN_NUMBA_ROOTS, (
+            f"forbidden Numba compile root {root!r}: {module}.{qualname}"
+        )
+        assert root in allowed_cold_roots, (
+            f"unexpected cold Numba compile root {root!r} "
+            f"(allowed={sorted(allowed_cold_roots)}): {module}.{qualname}"
+        )
+        combined = f"{module} {qualname} {raw}".lower()
+        for forbidden in _FORBIDDEN_NUMBA_ROOTS:
+            assert forbidden not in combined, (
+                f"forbidden provenance token {forbidden!r} in compile event: {event!r}"
+            )
+    _assert_warm_zero_compiles(warm)
+
+
+def test_a_fresh_process_never_imports_stumpy_for_the_reversal_state(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "numba_cache"
+    cold = _child(_REVERSAL_CHILD_CODE, tmp_path, numba_cache_dir=cache_dir)
+    assert any(cache_dir.rglob("*")), "cold run must populate isolated NUMBA_CACHE_DIR"
+    warm = _child(_REVERSAL_CHILD_CODE, tmp_path, numba_cache_dir=cache_dir)
+    # Cold empty cache may compile only pinned cacheable upstream ml4t/skchange/numba kernels
+    # (never stumpy or tier0_sota); a second fresh process sharing that cache compiles nothing
+    # and yields the exact same reversal state.
+    _assert_cold_and_warm_numba_controls(cold, warm)
+    assert cold["anomaly_is_bool"] is True and warm["anomaly_is_bool"] is True
+    assert cold["stage"] in {"NONE", "APPROACHING_REVERSAL_POINT", "AT_DECISIVE_REVERSAL"}
+    assert warm["state"] == cold["state"]
 
 
 def test_a_fresh_process_ranks_a_universe_with_bars_without_stumpy(tmp_path: Path) -> None:
-    """The cold-process shape of the live ranking at reduced size: snap rows plus 1m bars."""
+    """The cold- and warm-process shape of the live ranking at reduced size."""
     code = (
         _CHILD_PRELUDE
         + """
 from tier0_sota.live import scanner
+"""
+        + _CHILD_NUMBA_LISTENER
+        + """
 now = datetime(2026, 12, 3, 17, 30, tzinfo=UTC)
 n_snap, n_bar_syms, n_bars = 1200, 12, 180
 
@@ -4349,23 +4447,113 @@ elapsed = time.perf_counter() - started
 rows = [*doc["top_candidates"], *doc["disarmed_candidates"]]
 print(json.dumps({
     "discovery_file": disc.__file__,
+    "numba_loaded_before": numba_loaded_before,
+    "numba_compiles": len(compile_events),
+    "numba_compile_events": compile_events,
     "stumpy_loaded": "stumpy" in sys.modules,
+    "stumpy_modules": sorted(name for name in sys.modules if name.split(".")[0] == "stumpy"),
     "total_candidates": doc["summary"]["total_candidates"],
+    "summary": doc["summary"],
     "with_bars": sorted(row["symbol"] for row in rows if row["symbol"] in bars_map),
     "observed_minutes": sorted({row["mtf_bar_inventory"]["slots"]["1m"]["source_bar_close_utc"]
                                 for row in rows if row["symbol"] in bars_map}),
     "contract": doc["ranking_contract_version"],
+    "top_rows": [
+        [
+            row["symbol"],
+            row["grand_rank"],
+            row["grand_rank_score"],
+            row["reversal_convergence"]["reversal_stage"],
+        ]
+        for row in doc["top_candidates"]
+    ],
+    "disarmed_rows": [
+        [
+            row["symbol"],
+            row["reversal_convergence"]["reversal_stage"],
+            row["disarm_reasons"],
+        ]
+        for row in doc["disarmed_candidates"]
+    ],
+    "disarmed_symbols": doc["disarmed_symbols"],
     "elapsed": elapsed,
 }))
 """
     )
-    report = _child(code, tmp_path)
-    assert report["stumpy_loaded"] is False
-    assert report["total_candidates"] == 1200
-    assert len(report["with_bars"]) == 12
+    cache_dir = tmp_path / "numba_cache"
+    cold = _child(code, tmp_path, numba_cache_dir=cache_dir)
+    assert any(cache_dir.rglob("*")), "cold ranking run must populate isolated NUMBA_CACHE_DIR"
+    warm = _child(code, tmp_path, numba_cache_dir=cache_dir)
+    _assert_cold_and_warm_numba_controls(cold, warm)
+    assert cold["total_candidates"] == 1200
+    assert len(cold["with_bars"]) == 12
     # The last 1m bar started at 17:29, so its observed close is the scan instant.
-    assert report["observed_minutes"] == ["2026-12-03T17:30:00+00:00"]
-    assert report["contract"] == rc.RANKING_CONTRACT_VERSION
+    assert cold["observed_minutes"] == ["2026-12-03T17:30:00+00:00"]
+    assert cold["contract"] == rc.RANKING_CONTRACT_VERSION
+    assert warm["total_candidates"] == cold["total_candidates"]
+    assert warm["summary"] == cold["summary"]
+    assert warm["with_bars"] == cold["with_bars"]
+    assert warm["observed_minutes"] == cold["observed_minutes"]
+    assert warm["contract"] == cold["contract"]
+    assert warm["top_rows"] == cold["top_rows"]
+    assert warm["disarmed_rows"] == cold["disarmed_rows"]
+    assert warm["disarmed_symbols"] == cold["disarmed_symbols"]
+
+
+def test_repeated_numba_compilation_fails_warm_control(tmp_path: Path) -> None:
+    """Negative control: repeated compilation or forbidden provenance fails closed."""
+    clean_cold: dict[str, Any] = {
+        "numba_loaded_before": False,
+        "stumpy_loaded": False,
+        "stumpy_modules": [],
+        "numba_compiles": 1,
+        "numba_compile_events": [
+            {
+                "module": "ml4t.engineer.features.momentum.rsi",
+                "qualname": "_rsi_run",
+                "raw": "{'dispatcher': CPUDispatcher(<function _rsi_run>)}",
+            }
+        ],
+    }
+    clean_warm: dict[str, Any] = {
+        "numba_loaded_before": False,
+        "stumpy_loaded": False,
+        "stumpy_modules": [],
+        "numba_compiles": 0,
+        "numba_compile_events": [],
+    }
+    _assert_cold_and_warm_numba_controls(clean_cold, clean_warm)
+
+    # Synthetic non-zero compile count on the warm verifier must fail.
+    bad_warm = {
+        **clean_warm,
+        "numba_compiles": 1,
+        "numba_compile_events": clean_cold["numba_compile_events"],
+    }
+    with pytest.raises(AssertionError, match="expected 0 Numba compilations on warm cache"):
+        _assert_warm_zero_compiles(bad_warm)
+    with pytest.raises(AssertionError, match="expected 0 Numba compilations on warm cache"):
+        _assert_cold_and_warm_numba_controls(clean_cold, bad_warm)
+
+    # Forbidden or missing cold compile provenance must fail closed.
+    for bad_event in (
+        {"module": "stumpy.core", "qualname": "_stumpi", "raw": "stumpy"},
+        {"module": "tier0_sota.discovery", "qualname": "_fn", "raw": "tier0_sota"},
+        {"module": "numba.core", "qualname": "wrapper", "raw": "stumpy.stumpi"},
+        {"module": "", "qualname": "_unknown", "raw": "missing module"},
+        {"module": "unexpected_pkg.mod", "qualname": "_fn", "raw": "unexpected"},
+    ):
+        bad_cold = {**clean_cold, "numba_compile_events": [bad_event]}
+        with pytest.raises(AssertionError):
+            _assert_cold_and_warm_numba_controls(bad_cold, clean_warm)
+
+    # Real fresh child against an explicitly empty NUMBA_CACHE_DIR compiles again and fails
+    # the warm zero-compile control.
+    emptied_cache = tmp_path / "re_emptied_numba_cache"
+    recompiled = _child(_REVERSAL_CHILD_CODE, tmp_path, numba_cache_dir=emptied_cache)
+    assert recompiled["numba_compiles"] > 0
+    with pytest.raises(AssertionError, match="expected 0 Numba compilations on warm cache"):
+        _assert_warm_zero_compiles(recompiled)
 
 
 # --------------------------------------------------------------------------------------
