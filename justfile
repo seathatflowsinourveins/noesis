@@ -418,7 +418,8 @@ docker-up:
     ts_short="${ts_short:-${ts_host%%.*}}"
     ts_ip="${ts_ip:-127.0.0.1}"
     validate_native_data_root() {
-      local target="$1"
+      local label="$1"
+      local target="$2"
       local mountinfo="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
       if [[ ! -r "$mountinfo" ]]; then
         echo "FAIL-CLOSED: mountinfo unreadable ($mountinfo)" >&2
@@ -446,16 +447,26 @@ docker-up:
       case "$fstype" in
         ext4|xfs|btrfs|tmpfs|overlay) return 0 ;;
         *)
-          echo "FAIL-CLOSED: active TIER0_DATA_ROOT must reside on native ext4, got '${fstype:-unknown}' ($resolved)" >&2
+          echo "FAIL-CLOSED: active ${label} must reside on native ext4, got '${fstype:-unknown}' ($resolved)" >&2
           return 1
           ;;
       esac
     }
+    repo_root="${TIER0_REPO_ROOT:-$PWD}"
     data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
-    validate_native_data_root "$data_root"
-    TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" \
+    state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
+    validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
+    validate_native_data_root "TIER0_STATE_ROOT" "$state_root"
+    for state_sub in dagster_home mlflow mlflow-assistant inspect-logs zensical-site zensical-cache xerj-data; do
+      validate_native_data_root "TIER0_STATE_ROOT/${state_sub}" "${state_root}/${state_sub}"
+    done
+    validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
+    for data_sub in manifests prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks; do
+      validate_native_data_root "TIER0_DATA_ROOT/${data_sub}" "${data_root}/${data_sub}"
+    done
+    TIER0_REPO_ROOT="$repo_root" \
       TIER0_DATA_ROOT="$data_root" \
-      TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
+      TIER0_STATE_ROOT="$state_root" \
       TIER0_TAILSCALE_HOST="$ts_host" \
       TIER0_TAILSCALE_SHORT="$ts_short" \
       TIER0_TAILSCALE_IP="$ts_ip" \
@@ -611,14 +622,41 @@ docker-restart svc:
     ts_host="${ts_host:-localhost}"
     ts_short="${ts_short:-${ts_host%%.*}}"
     ts_ip="${ts_ip:-127.0.0.1}"
+    validate_native_data_root() {
+      local label="$1"
+      local target="$2"
+      local mountinfo="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
+      if [[ ! -r "$mountinfo" ]]; then
+        echo "FAIL-CLOSED: mountinfo unreadable ($mountinfo)" >&2
+        return 1
+      fi
+      local resolved
+      resolved="$(realpath -m -- "$target")"
+      local fstype
+      fstype="$(awk -v t="$resolved" '{sep=index($0," - "); if(sep==0) next; split(substr($0,1,sep-1),lf," "); split(substr($0,sep+3),rf," "); mp=lf[5]; gsub(/\\040/," ",mp); if(mp!="/"&&substr(mp,length(mp),1)=="/") mp=substr(mp,1,length(mp)-1); if(t!="/"&&substr(t,length(t),1)=="/") t=substr(t,1,length(t)-1); if(mp=="/"||t==mp||index(t,mp "/")==1){if(length(mp)>=bl){bl=length(mp); bf=tolower(rf[1])}}} END{print bf}' "$mountinfo")"
+      case "$fstype" in
+        ext4|xfs|btrfs|tmpfs|overlay) return 0 ;;
+        *)
+          echo "FAIL-CLOSED: active ${label} must reside on native ext4, got '${fstype:-unknown}' ($resolved)" >&2
+          return 1
+          ;;
+      esac
+    }
+    repo_root="${TIER0_REPO_ROOT:-$PWD}"
     data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
-    mountinfo="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
-    resolved="$(realpath -m -- "$data_root")"
-    fstype="$(awk -v t="$resolved" '{sep=index($0," - "); if(sep==0) next; split(substr($0,1,sep-1),lf," "); split(substr($0,sep+3),rf," "); mp=lf[5]; gsub(/\\040/," ",mp); if(mp!="/"&&substr(mp,length(mp),1)=="/") mp=substr(mp,1,length(mp)-1); if(t!="/"&&substr(t,length(t),1)=="/") t=substr(t,1,length(t)-1); if(mp=="/"||t==mp||index(t,mp "/")==1){if(length(mp)>=bl){bl=length(mp); bf=tolower(rf[1])}}} END{print bf}' "$mountinfo")"
-    case "$fstype" in ext4|xfs|btrfs|tmpfs|overlay) ;; *) echo "FAIL-CLOSED: active TIER0_DATA_ROOT must reside on native ext4, got '${fstype:-unknown}' ($resolved)" >&2; exit 1 ;; esac
-    TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" \
+    state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
+    validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
+    validate_native_data_root "TIER0_STATE_ROOT" "$state_root"
+    for state_sub in dagster_home mlflow mlflow-assistant inspect-logs zensical-site zensical-cache xerj-data; do
+      validate_native_data_root "TIER0_STATE_ROOT/${state_sub}" "${state_root}/${state_sub}"
+    done
+    validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
+    for data_sub in manifests prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks; do
+      validate_native_data_root "TIER0_DATA_ROOT/${data_sub}" "${data_root}/${data_sub}"
+    done
+    TIER0_REPO_ROOT="$repo_root" \
       TIER0_DATA_ROOT="$data_root" \
-      TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
+      TIER0_STATE_ROOT="$state_root" \
       TIER0_TAILSCALE_HOST="$ts_host" \
       TIER0_TAILSCALE_SHORT="$ts_short" \
       TIER0_TAILSCALE_IP="$ts_ip" \
@@ -639,15 +677,29 @@ ibkr-up:
       echo "ibkr-up FAIL: forbidden live IBKR or CDP port listening (4001/7496/8798/8796/9223)" >&2
       exit 1
     fi
+    validate_native_data_root() {
+      local label="$1"
+      local target="$2"
+      local mountinfo="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
+      if [[ ! -r "$mountinfo" ]]; then
+        echo "ibkr-up FAIL-CLOSED: mountinfo unreadable ($mountinfo)" >&2
+        return 1
+      fi
+      local resolved
+      resolved="$(realpath -m -- "$target")"
+      local fstype
+      fstype="$(awk -v t="$resolved" '{sep=index($0," - "); if(sep==0) next; split(substr($0,1,sep-1),lf," "); split(substr($0,sep+3),rf," "); mp=lf[5]; gsub(/\\040/," ",mp); if(mp!="/"&&substr(mp,length(mp),1)=="/") mp=substr(mp,1,length(mp)-1); if(t!="/"&&substr(t,length(t),1)=="/") t=substr(t,1,length(t)-1); if(mp=="/"||t==mp||index(t,mp "/")==1){if(length(mp)>=bl){bl=length(mp); bf=tolower(rf[1])}}} END{print bf}' "$mountinfo")"
+      case "$fstype" in
+        ext4|xfs|btrfs|tmpfs|overlay) return 0 ;;
+        *)
+          echo "ibkr-up FAIL-CLOSED: active ${label} must reside on native ext4, got '${fstype:-unknown}' ($resolved)" >&2
+          return 1
+          ;;
+      esac
+    }
     data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
-    mountinfo="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
-    if [[ ! -r "$mountinfo" ]]; then
-      echo "ibkr-up FAIL-CLOSED: mountinfo unreadable ($mountinfo)" >&2
-      exit 1
-    fi
-    resolved="$(realpath -m -- "$data_root")"
-    fstype="$(awk -v t="$resolved" '{sep=index($0," - "); if(sep==0) next; split(substr($0,1,sep-1),lf," "); split(substr($0,sep+3),rf," "); mp=lf[5]; gsub(/\\040/," ",mp); if(mp!="/"&&substr(mp,length(mp),1)=="/") mp=substr(mp,1,length(mp)-1); if(t!="/"&&substr(t,length(t),1)=="/") t=substr(t,1,length(t)-1); if(mp=="/"||t==mp||index(t,mp "/")==1){if(length(mp)>=bl){bl=length(mp); bf=tolower(rf[1])}}} END{print bf}' "$mountinfo")"
-    case "$fstype" in ext4|xfs|btrfs|tmpfs|overlay) ;; *) echo "ibkr-up FAIL-CLOSED: active TIER0_DATA_ROOT must reside on native ext4, got '${fstype:-unknown}' ($resolved)" >&2; exit 1 ;; esac
+    validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
+    validate_native_data_root "TIER0_DATA_ROOT/ib-gateway-paper" "${data_root}/ib-gateway-paper"
     if ! TIER0_DATA_ROOT="$data_root" docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml up -d --wait --wait-timeout 60; then
       novnc_url="http://127.0.0.1:6080/vnc.html?autoconnect=true"
       ibkr_state="$(docker inspect -f '{{ "{{.State.Status}}" }}' ibkr-paper 2>/dev/null || echo "missing")"
@@ -870,16 +922,48 @@ docker-proof tag="pr-proof": compose-config
 
 # Safely fast-forward production checkout on main, verify risk.py SHA-256, sync lockfiles/services & run preflight
 [unix]
-prod-sync repo="/mnt/z/noesis" mode="apply":
+prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesis')) mode="apply":
     #!/usr/bin/env bash
     set -euo pipefail
     repo="{{repo}}"
+    repo="${repo:-${TIER0_REPO_ROOT:-$HOME/noesis}}"
     mode="{{mode}}"
     expected_risk_sha="ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
     if [[ "$mode" != "apply" && "$mode" != "dry-run" ]]; then
       echo "prod-sync FAIL: mode must be 'apply' or 'dry-run' (got: '${mode}')" >&2
       exit 2
     fi
+    validate_prod_sync_data_root() {
+      local label="$1"
+      local target="$2"
+      local mountinfo="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
+      if [[ ! -r "$mountinfo" ]]; then
+        echo "prod-sync FAIL-CLOSED: mountinfo unreadable ($mountinfo)" >&2
+        return 1
+      fi
+      local resolved
+      resolved="$(realpath -m -- "$target")"
+      local fstype
+      fstype="$(awk -v t="$resolved" '{sep=index($0," - "); if(sep==0) next; split(substr($0,1,sep-1),lf," "); split(substr($0,sep+3),rf," "); mp=lf[5]; gsub(/\\040/," ",mp); if(mp!="/"&&substr(mp,length(mp),1)=="/") mp=substr(mp,1,length(mp)-1); if(t!="/"&&substr(t,length(t),1)=="/") t=substr(t,1,length(t)-1); if(mp=="/"||t==mp||index(t,mp "/")==1){if(length(mp)>=bl){bl=length(mp); bf=tolower(rf[1])}}} END{print bf}' "$mountinfo")"
+      case "$fstype" in
+        ext4|xfs|btrfs|tmpfs|overlay) return 0 ;;
+        *)
+          echo "prod-sync FAIL-CLOSED: active ${label} must reside on native ext4, got '${fstype:-unknown}' ($resolved)" >&2
+          return 1
+          ;;
+      esac
+    }
+    prod_data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
+    validate_prod_sync_data_root "TIER0_REPO_ROOT" "$repo"
+    validate_prod_sync_data_root "TIER0_STATE_ROOT" "$state_root"
+    for prod_state_sub in dagster_home mlflow mlflow-assistant inspect-logs zensical-site zensical-cache xerj-data; do
+      validate_prod_sync_data_root "TIER0_STATE_ROOT/${prod_state_sub}" "${state_root}/${prod_state_sub}"
+    done
+    validate_prod_sync_data_root "TIER0_DATA_ROOT" "$prod_data_root"
+    for prod_data_sub in manifests prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks ib-gateway-paper; do
+      validate_prod_sync_data_root "TIER0_DATA_ROOT/${prod_data_sub}" "${prod_data_root}/${prod_data_sub}"
+    done
     ss_out="$(ss -lntH)"
     if printf '%s\n' "$ss_out" | grep -Eq ':(4001|7496|8798|8796|9223)\b'; then
       echo "prod-sync FAIL: forbidden live broker or CDP port is listening (4001/7496/8798/8796/9223)" >&2
@@ -910,7 +994,6 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       echo "prod-sync FAIL: incoming origin/main risk.py SHA-256 mismatch (${incoming_risk_sha})" >&2
       exit 1
     fi
-    state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
     last_applied_file="${state_root}/prod_sync_last_applied_sha"
     diff_base="$before"
     if [[ -r "$last_applied_file" ]]; then
@@ -963,27 +1046,6 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       ts_short="${ts_host%%.*}"
     fi
     ts_ip="${ts_ip:-127.0.0.1}"
-    validate_prod_sync_data_root() {
-      local target="$1"
-      local mountinfo="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
-      if [[ ! -r "$mountinfo" ]]; then
-        echo "prod-sync FAIL-CLOSED: mountinfo unreadable ($mountinfo)" >&2
-        return 1
-      fi
-      local resolved
-      resolved="$(realpath -m -- "$target")"
-      local fstype
-      fstype="$(awk -v t="$resolved" '{sep=index($0," - "); if(sep==0) next; split(substr($0,1,sep-1),lf," "); split(substr($0,sep+3),rf," "); mp=lf[5]; gsub(/\\040/," ",mp); if(mp!="/"&&substr(mp,length(mp),1)=="/") mp=substr(mp,1,length(mp)-1); if(t!="/"&&substr(t,length(t),1)=="/") t=substr(t,1,length(t)-1); if(mp=="/"||t==mp||index(t,mp "/")==1){if(length(mp)>=bl){bl=length(mp); bf=tolower(rf[1])}}} END{print bf}' "$mountinfo")"
-      case "$fstype" in
-        ext4|xfs|btrfs|tmpfs|overlay) return 0 ;;
-        *)
-          echo "prod-sync FAIL-CLOSED: active TIER0_DATA_ROOT must reside on native ext4, got '${fstype:-unknown}' ($resolved)" >&2
-          return 1
-          ;;
-      esac
-    }
-    prod_data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
-    validate_prod_sync_data_root "$prod_data_root"
     compose_up_wait() {
       local max_attempts="${TIER0_PROD_SYNC_MAX_ATTEMPTS:-5}"
       local retry_sleep="${TIER0_PROD_SYNC_RETRY_SLEEP:-10}"

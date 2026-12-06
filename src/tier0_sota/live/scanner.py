@@ -1554,29 +1554,47 @@ def build_mtf_sync_frame(
     return pl.concat(frames, how="vertical").sort(["symbol", "interval", "timestamp_ns"])
 
 
+def _is_native_operational_path(path: Path) -> bool:
+    if os.name == "nt":
+        return True
+    from tier0_sota.live.workflow_manifest import validate_operational_data_root_filesystem
+
+    res = validate_operational_data_root_filesystem(path)
+    return bool(res.get("ok"))
+
+
 def _resolve_df10_baselines_path(explicit: Path | None = None) -> Path | None:
     if explicit is not None:
-        return explicit if explicit.is_file() else None
-    candidates: list[Path] = []
+        if not explicit.is_file():
+            return None
+        return explicit if _is_native_operational_path(explicit) else None
+
+    env_candidates: list[Path] = []
     if market_root := os.environ.get("TIER0_MARKET_DATA_ROOT", "").strip():
-        candidates.append(Path(market_root) / "derived" / "df10_daily_20d_baselines.parquet")
+        env_candidates.append(Path(market_root) / "derived" / "df10_daily_20d_baselines.parquet")
     if data_root := os.environ.get("TIER0_DATA_ROOT", "").strip():
-        candidates.append(
+        env_candidates.append(
             Path(data_root) / "prewall-lake" / "derived" / "df10_daily_20d_baselines.parquet"
         )
-    candidates.append(
+    for cand in env_candidates:
+        if not _is_native_operational_path(cand):
+            return None
+        if cand.is_file():
+            return cand
+
+    fallback_candidates: list[Path] = [
         disc.DEFAULT_MARKET_DATA_ROOT / "derived" / "df10_daily_20d_baselines.parquet"
-    )
+    ]
     native_ext4_fallback = (
         _default_native_data_root()
         / "prewall-lake"
         / "derived"
         / "df10_daily_20d_baselines.parquet"
     )
-    if native_ext4_fallback not in candidates:
-        candidates.append(native_ext4_fallback)
-    for cand in candidates:
-        if cand.is_file():
+    if native_ext4_fallback not in fallback_candidates:
+        fallback_candidates.append(native_ext4_fallback)
+    for cand in fallback_candidates:
+        if cand.is_file() and _is_native_operational_path(cand):
             return cand
     return None
 

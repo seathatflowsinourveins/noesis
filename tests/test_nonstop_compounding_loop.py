@@ -1774,18 +1774,22 @@ def test_dagster_compose_env_matches_container_mount_and_definitions_roundtrip(
         ), svc_name
 
     # Writer/reader round-trip via definitions._resolve_data_root() + performance snapshot.
+    from tier0_sota.live.performance import compute_paper_farm_performance_payload_sha256
+
     container_root = tmp_path / "mounted-sota-data"
     manifests_dir = container_root / "manifests"
     manifests_dir.mkdir(parents=True)
+    perf_doc: dict[str, object] = {
+        "schema_version": "tier0.paper-farm-live-performance.v1",
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "summary": {"combined_equity_usd": 312500.0},
+        "per_lane": {"ALPACA_PA1": {"equity": 100000.0}},
+    }
+    perf_doc["payload_sha256"] = compute_paper_farm_performance_payload_sha256(perf_doc)
     (manifests_dir / "paper_farm_live_performance_manifest.json").write_text(
-        json.dumps(
-            {
-                "paper_only": True,
-                "live_execution_enabled": False,
-                "summary": {"combined_equity_usd": 312500.0},
-                "per_lane": {"ALPACA_PA1": {"equity": 100000.0}},
-            }
-        ),
+        json.dumps(perf_doc),
         encoding="utf-8",
     )
     monkeypatch.setenv("TIER0_DATA_ROOT", str(container_root))
@@ -1793,6 +1797,8 @@ def test_dagster_compose_env_matches_container_mount_and_definitions_roundtrip(
     snap = defs_mod.paper_farm_performance_snapshot()
     assert isinstance(snap, dict)
     assert snap["present"] is True
+    assert snap["valid"] is True
+    assert snap["status"] == "valid"
     assert snap["combined_equity_usd"] == 312500.0
     assert snap["accounts_count"] == 1
 
@@ -1964,89 +1970,225 @@ def test_operational_data_root_filesystem_guard_and_no_drvfs_fallbacks(
             "TIER0_MOUNTINFO_PATH": str(fake_mountinfo),
         }
 
-        # Positive controls: native ext4 accepted by docker-up & ibkr-up.
-        for recipe in ("docker-up", "ibkr-up"):
+        # Positive controls: native ext4 accepted by docker-up, docker-restart & ibkr-up.
+        ext4_state = tmp_path / "state-ext4"
+        ext4_state.mkdir()
+        ext4_repo = tmp_path / "repo-ext4"
+        ext4_repo.mkdir()
+        base_launch_env = {
+            "PATH": f"{shim_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(ext4_home),
+            "TIER0_REPO_ROOT": str(ext4_repo),
+            "TIER0_STATE_ROOT": str(ext4_state),
+            "TIER0_MOUNTINFO_PATH": str(fake_mountinfo),
+        }
+        for recipe_args in (["docker-up"], ["docker-restart", "dagster-webserver"], ["ibkr-up"]):
             docker_log.unlink(missing_ok=True)
             proc = subprocess.run(  # noqa: S603
-                [just_exe, recipe],
+                [just_exe, "--no-dotenv", *recipe_args],
                 cwd=str(REPO_ROOT),
                 env=base_launch_env,
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            assert proc.returncode == 0, f"{recipe}: {proc.stderr}"
+            assert proc.returncode == 0, f"{recipe_args}: {proc.stderr}"
             assert docker_log.is_file() and f"DOCKER_OK:{ext4_home / 'sota-data'}" in (
                 docker_log.read_text(encoding="utf-8")
             )
 
-        # Negative controls: direct 9p, symlink-to-9p, bind-mount-to-9p, and absent override with
-        # default $HOME/sota-data symlinked to 9p are all rejected before docker executes.
-        bad_cases: tuple[tuple[str, dict[str, str]], ...] = (
-            ("direct_9p", {**base_launch_env, "TIER0_DATA_ROOT": "/mnt/z/sota-data"}),
-            ("symlink_9p", {**base_launch_env, "TIER0_DATA_ROOT": str(symlink_to_9p)}),
-            ("bind_9p", {**base_launch_env, "TIER0_DATA_ROOT": str(bind_9p)}),
-            ("default_home_alias_9p", {**base_launch_env, "HOME": str(fake_home_alias)}),
+        # Negative controls for docker-up & docker-restart: direct 9p-data, alias-data,
+        # bind-data, default $HOME/sota-data->9p, 9p-repository, alias-state, & nested-manifests.
+        nested_manifests_root = tmp_path / "nested-manifests-data"
+        nested_manifests_root.mkdir()
+        (nested_manifests_root / "manifests").symlink_to("/mnt/z/sota-data/manifests")
+        nested_ibkr_root = tmp_path / "nested-ibkr-data"
+        nested_ibkr_root.mkdir()
+        (nested_ibkr_root / "ib-gateway-paper").symlink_to("/mnt/z/sota-data/ib-gateway-paper")
+        alias_state = tmp_path / "alias-state-9p"
+        alias_state.symlink_to("/mnt/z/tier0-sota-state")
+        bad_data_cases: tuple[tuple[str, dict[str, str]], ...] = (
+            ("9p-data", {**base_launch_env, "TIER0_DATA_ROOT": "/mnt/z/sota-data"}),
+            ("alias-data", {**base_launch_env, "TIER0_DATA_ROOT": str(symlink_to_9p)}),
+            ("bind-data", {**base_launch_env, "TIER0_DATA_ROOT": str(bind_9p)}),
+            ("default-home-alias-9p", {**base_launch_env, "HOME": str(fake_home_alias)}),
         )
-        for recipe in ("docker-up", "ibkr-up"):
-            for label, bad_env in bad_cases:
+        compose_bad_cases: tuple[tuple[str, dict[str, str]], ...] = (
+            *bad_data_cases,
+            ("9p-repository", {**base_launch_env, "TIER0_REPO_ROOT": "/mnt/z/noesis"}),
+            ("alias-state", {**base_launch_env, "TIER0_STATE_ROOT": str(alias_state)}),
+            (
+                "nested-manifests",
+                {**base_launch_env, "TIER0_DATA_ROOT": str(nested_manifests_root)},
+            ),
+        )
+        for recipe_args in (["docker-up"], ["docker-restart", "dagster-webserver"]):
+            for label, bad_env in compose_bad_cases:
                 docker_log.unlink(missing_ok=True)
                 proc = subprocess.run(  # noqa: S603
-                    [just_exe, recipe],
+                    [just_exe, "--no-dotenv", *recipe_args],
                     cwd=str(REPO_ROOT),
                     env=bad_env,
                     capture_output=True,
                     text=True,
                     check=False,
                 )
-                assert proc.returncode != 0, f"{recipe} accepted {label}"
-                assert not docker_log.exists(), f"{recipe} invoked docker for {label}"
+                assert proc.returncode != 0, f"{recipe_args} accepted {label}"
+                assert not docker_log.exists(), f"{recipe_args} invoked docker for {label}"
 
-        # Release recipe (prod-sync) check: native ext4 default + validate_prod_sync_data_root
-        # guard (no /mnt/z/sota-data fallback in compose_up_wait/build).
-        prod_sync_body = subprocess.run(  # noqa: S603
-            [just_exe, "--show", "prod-sync"],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-        assert "validate_prod_sync_data_root" in prod_sync_body
-        assert 'prod_data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"' in prod_sync_body
-        assert "/mnt/z/sota-data" not in prod_sync_body
-
-        # Extract the clean validate_prod_sync_data_root function directly from justfile.
-        jf_lines = (REPO_ROOT / "justfile").read_text(encoding="utf-8").splitlines()
-        fn_start = next(
-            i for i, ln in enumerate(jf_lines) if "validate_prod_sync_data_root() {" in ln
+        ibkr_bad_cases: tuple[tuple[str, dict[str, str]], ...] = (
+            *bad_data_cases,
+            ("nested-ibkr", {**base_launch_env, "TIER0_DATA_ROOT": str(nested_ibkr_root)}),
         )
-        fn_end = next(
-            i
-            for i in range(fn_start + 1, len(jf_lines))
-            if 'validate_prod_sync_data_root "$prod_data_root"' in jf_lines[i]
-        )
-        prod_guard_script = "\n".join(ln[4:] for ln in jf_lines[fn_start : fn_end + 1])
-        ok_prod = subprocess.run(  # noqa: S603
-            [bash_exe, "-euo", "pipefail", "-c", prod_guard_script],
-            env=base_launch_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert ok_prod.returncode == 0, ok_prod.stderr
-        for label, bad_env in bad_cases:
-            bad_prod = subprocess.run(  # noqa: S603
-                [bash_exe, "-euo", "pipefail", "-c", prod_guard_script],
+        for label, bad_env in ibkr_bad_cases:
+            docker_log.unlink(missing_ok=True)
+            proc = subprocess.run(  # noqa: S603
+                [just_exe, "--no-dotenv", "ibkr-up"],
+                cwd=str(REPO_ROOT),
                 env=bad_env,
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            assert bad_prod.returncode != 0, f"prod-sync guard accepted {label}"
+            assert proc.returncode != 0, f"ibkr-up accepted {label}"
+            assert not docker_log.exists(), f"ibkr-up invoked docker for {label}"
+
+        # Release recipe (prod-sync): native ext4 default (zero /mnt/z/noesis default) and
+        # top-of-recipe mount guard before fetch, dry-run success, checkpoint, or HEAD advance.
+        prod_sync_body = subprocess.run(  # noqa: S603
+            [just_exe, "--no-dotenv", "--show", "prod-sync"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        first_header = next(ln for ln in prod_sync_body.splitlines() if ln.startswith("prod-sync "))
+        assert "/mnt/z/noesis" not in first_header
+        assert "validate_prod_sync_data_root" in prod_sync_body
+        assert 'prod_data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"' in prod_sync_body
+        assert "/mnt/z/sota-data" not in prod_sync_body
+
+        git_exe = shutil.which("git")
+        assert git_exe is not None
+        ps_origin = tmp_path / "ps-origin.git"
+        ps_seed = tmp_path / "ps-seed"
+        ps_native_clone = tmp_path / "ps-native-clone"
+        ps_9p_clone = tmp_path / "ps-9p-clone"
+
+        def _git(cwd: Path, *args: str) -> str:
+            res = subprocess.run(  # noqa: S603
+                [git_exe, *args],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"git {args}: {res.stdout}\n{res.stderr}"
+            return res.stdout.strip()
+
+        _git(tmp_path, "init", "--bare", "-b", "main", str(ps_origin))
+        _git(tmp_path, "clone", str(ps_origin), str(ps_seed))
+        _git(ps_seed, "config", "user.email", "test@example.com")
+        _git(ps_seed, "config", "user.name", "Test")
+        (ps_seed / "src" / "tier0_sota").mkdir(parents=True)
+        shutil.copyfile(
+            REPO_ROOT / "src" / "tier0_sota" / "risk.py",
+            ps_seed / "src" / "tier0_sota" / "risk.py",
+        )
+        (ps_seed / "marker.txt").write_text("commit-A\n", encoding="utf-8")
+        _git(ps_seed, "add", ".")
+        _git(ps_seed, "commit", "-m", "commit A")
+        _git(ps_seed, "push", "-u", "origin", "main")
+        sha_a = _git(ps_seed, "rev-parse", "HEAD")
+
+        _git(tmp_path, "clone", "-b", "main", str(ps_origin), str(ps_native_clone))
+        _git(tmp_path, "clone", "-b", "main", str(ps_origin), str(ps_9p_clone))
+
+        # Advance origin main to commit B so apply would advance HEAD if mount guard ran late.
+        (ps_seed / "marker.txt").write_text("commit-B\n", encoding="utf-8")
+        _git(ps_seed, "add", "marker.txt")
+        _git(ps_seed, "commit", "-m", "commit B")
+        _git(ps_seed, "push", "origin", "main")
+        sha_b = _git(ps_seed, "rev-parse", "HEAD")
+        assert sha_b != sha_a
+
+        ps_mountinfo = tmp_path / "ps-mountinfo"
+        ps_mountinfo.write_text(
+            "22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n"
+            "45 22 0:39 / /mnt/z rw,noatime - 9p drvfs rw\n"
+            f"46 22 0:39 / {bind_9p} rw,noatime - 9p drvfs rw\n"
+            f"47 22 0:39 / {ps_9p_clone} rw,noatime - 9p drvfs rw\n",
+            encoding="utf-8",
+        )
+        ps_state_root = tmp_path / "ps-state"
+        ps_base_env = {
+            **base_launch_env,
+            "TIER0_MOUNTINFO_PATH": str(ps_mountinfo),
+            "TIER0_STATE_ROOT": str(ps_state_root),
+        }
+
+        # 1. native_dry: exit 0, dry-run success marker, HEAD stays at A.
+        native_dry = subprocess.run(  # noqa: S603
+            [just_exe, "--no-dotenv", "prod-sync", str(ps_native_clone), "dry-run"],
+            cwd=str(REPO_ROOT),
+            env=ps_base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert native_dry.returncode == 0, native_dry.stdout + native_dry.stderr
+        assert "PROD_SYNC_DRY_RUN_OK=1" in native_dry.stdout
+        assert _git(ps_native_clone, "rev-parse", "HEAD") == sha_a
+        assert not (ps_state_root / "prod_sync_last_applied_sha").exists()
+
+        # 2. 9p_checkout_dry: exit non-zero, NO dry-run success, NO fetch/checkpoint/advance.
+        bad_9p_checkout = subprocess.run(  # noqa: S603
+            [just_exe, "--no-dotenv", "prod-sync", str(ps_9p_clone), "dry-run"],
+            cwd=str(REPO_ROOT),
+            env=ps_base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_9p_checkout.returncode != 0
+        assert "PROD_SYNC_DRY_RUN_OK=1" not in bad_9p_checkout.stdout
+        assert "FAIL-CLOSED" in bad_9p_checkout.stderr
+        assert _git(ps_9p_clone, "rev-parse", "HEAD") == sha_a
+        assert _git(ps_9p_clone, "rev-parse", "origin/main") == sha_a
+        assert not (ps_state_root / "prod_sync_last_applied_sha").exists()
+
+        # 3. 9p_data_dry: exit non-zero, NO dry-run success, NO checkpoint/advance.
+        bad_9p_data_dry = subprocess.run(  # noqa: S603
+            [just_exe, "--no-dotenv", "prod-sync", str(ps_native_clone), "dry-run"],
+            cwd=str(REPO_ROOT),
+            env={**ps_base_env, "TIER0_DATA_ROOT": str(bind_9p)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_9p_data_dry.returncode != 0
+        assert "PROD_SYNC_DRY_RUN_OK=1" not in bad_9p_data_dry.stdout
+        assert "FAIL-CLOSED" in bad_9p_data_dry.stderr
+        assert _git(ps_native_clone, "rev-parse", "HEAD") == sha_a
+        assert not (ps_state_root / "prod_sync_last_applied_sha").exists()
+
+        # 4. 9p_data_apply: exit non-zero, NO state checkpoint created, HEAD stays at A (NOT B).
+        bad_9p_data_apply = subprocess.run(  # noqa: S603
+            [just_exe, "--no-dotenv", "prod-sync", str(ps_native_clone), "apply"],
+            cwd=str(REPO_ROOT),
+            env={**ps_base_env, "TIER0_DATA_ROOT": str(bind_9p)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_9p_data_apply.returncode != 0
+        assert "FAIL-CLOSED" in bad_9p_data_apply.stderr
+        assert _git(ps_native_clone, "rev-parse", "HEAD") == sha_a
+        assert not (ps_state_root / "prod_sync_last_applied_sha").exists()
 
         # configure_paper_farm_ui.sh fails closed on all 4 DrvFs cases too.
         ui_script = REPO_ROOT / "scripts" / "configure_paper_farm_ui.sh"
-        for label, bad_env in bad_cases:
+        for label, bad_env in bad_data_cases:
             bad_ui = subprocess.run(  # noqa: S603
                 [bash_exe, str(ui_script)],
                 cwd=str(REPO_ROOT),
@@ -2057,3 +2199,235 @@ def test_operational_data_root_filesystem_guard_and_no_drvfs_fallbacks(
             )
             assert bad_ui.returncode != 0, f"configure_paper_farm_ui.sh accepted {label}"
             assert "FAIL-CLOSED" in bad_ui.stderr
+
+
+def test_scanner_df10_baselines_rejects_9p_aliases_and_preserves_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scanner DF10 baseline loader rejects 9p/drvfs fail-closed while preserving native ext4."""
+    from datetime import date
+
+    import polars as pl
+
+    from tier0_sota.live import scanner as sc_mod
+
+    def _write_df10(path: Path, vol: float) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(
+            {
+                "symbol": ["SPY"],
+                "trade_date": ["2026-10-15"],
+                "mean_20d_vol": [vol],
+                "mean_20d_dvol": [vol * 500.0],
+            }
+        ).write_parquet(path)
+        return path
+
+    ext4_data = tmp_path / "ext4-data"
+    ext4_mkt = tmp_path / "ext4-mkt"
+    ext4_fallback = tmp_path / "ext4-fallback"
+    bind_9p = tmp_path / "bind-9p-data"
+    bind_9p_mkt = tmp_path / "bind-9p-mkt"
+    for d in (ext4_data, ext4_mkt, ext4_fallback, bind_9p, bind_9p_mkt):
+        d.mkdir(parents=True, exist_ok=True)
+
+    ext4_data_pq = _write_df10(
+        ext4_data / "prewall-lake" / "derived" / "df10_daily_20d_baselines.parquet", 41_000_000.0
+    )
+    ext4_mkt_pq = _write_df10(
+        ext4_mkt / "derived" / "df10_daily_20d_baselines.parquet", 52_000_000.0
+    )
+    ext4_fb_pq = _write_df10(
+        ext4_fallback / "prewall-lake" / "derived" / "df10_daily_20d_baselines.parquet",
+        63_000_000.0,
+    )
+    p9_data_pq = _write_df10(
+        bind_9p / "prewall-lake" / "derived" / "df10_daily_20d_baselines.parquet", 99_000_000.0
+    )
+    _write_df10(bind_9p_mkt / "derived" / "df10_daily_20d_baselines.parquet", 88_000_000.0)
+
+    mi_path = tmp_path / "mountinfo"
+    mi_path.write_text(
+        "22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n"
+        f"46 22 0:39 / {bind_9p} rw,noatime - 9p drvfs rw\n"
+        f"47 22 0:39 / {bind_9p_mkt} rw,noatime - 9p drvfs rw\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TIER0_MOUNTINFO_PATH", str(mi_path))
+    monkeypatch.setattr(sc_mod, "_default_native_data_root", lambda: ext4_fallback)
+    monkeypatch.setattr(sc_mod.disc, "DEFAULT_MARKET_DATA_ROOT", tmp_path / "empty-disc")
+
+    # 1. Native ext4 via TIER0_DATA_ROOT succeeds.
+    monkeypatch.delenv("TIER0_MARKET_DATA_ROOT", raising=False)
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(ext4_data))
+    assert sc_mod._resolve_df10_baselines_path() == ext4_data_pq
+    assert sc_mod.reconcile_adv20_with_df10({}, ["SPY"], as_of_date=date(2026, 10, 15)) == {
+        "SPY": 41_000_000.0
+    }
+
+    # 2. Ordered priority: TIER0_MARKET_DATA_ROOT beats TIER0_DATA_ROOT; empty ext4 market root
+    #    falls back cleanly to ext4 TIER0_DATA_ROOT.
+    monkeypatch.setenv("TIER0_MARKET_DATA_ROOT", str(ext4_mkt))
+    assert sc_mod._resolve_df10_baselines_path() == ext4_mkt_pq
+    assert sc_mod.reconcile_adv20_with_df10({}, ["SPY"], as_of_date=date(2026, 10, 15)) == {
+        "SPY": 52_000_000.0
+    }
+    empty_ext4_mkt = tmp_path / "empty-ext4-mkt"
+    empty_ext4_mkt.mkdir()
+    monkeypatch.setenv("TIER0_MARKET_DATA_ROOT", str(empty_ext4_mkt))
+    assert sc_mod._resolve_df10_baselines_path() == ext4_data_pq
+
+    # 3. Empty env falls back to native ext4 default root.
+    monkeypatch.delenv("TIER0_MARKET_DATA_ROOT", raising=False)
+    monkeypatch.delenv("TIER0_DATA_ROOT", raising=False)
+    assert sc_mod._resolve_df10_baselines_path() == ext4_fb_pq
+
+    # 4. 9p-aliased TIER0_DATA_ROOT fails closed (never reads 9p OR silently falls back).
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(bind_9p))
+    assert sc_mod._resolve_df10_baselines_path() is None
+    assert sc_mod.reconcile_adv20_with_df10({}, ["SPY"], as_of_date=date(2026, 10, 15)) == {}
+
+    # 5. 9p-aliased TIER0_MARKET_DATA_ROOT fails closed.
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(ext4_data))
+    monkeypatch.setenv("TIER0_MARKET_DATA_ROOT", str(bind_9p_mkt))
+    assert sc_mod._resolve_df10_baselines_path() is None
+    assert sc_mod.reconcile_adv20_with_df10({}, ["SPY"], as_of_date=date(2026, 10, 15)) == {}
+
+    # 6. Explicit 9p file fails closed; explicit native ext4 file succeeds.
+    monkeypatch.delenv("TIER0_MARKET_DATA_ROOT", raising=False)
+    monkeypatch.delenv("TIER0_DATA_ROOT", raising=False)
+    assert sc_mod._resolve_df10_baselines_path(p9_data_pq) is None
+    assert (
+        sc_mod.reconcile_adv20_with_df10(
+            {}, ["SPY"], as_of_date=date(2026, 10, 15), parquet_path=p9_data_pq
+        )
+        == {}
+    )
+    assert sc_mod._resolve_df10_baselines_path(ext4_data_pq) == ext4_data_pq
+    assert sc_mod.reconcile_adv20_with_df10(
+        {}, ["SPY"], as_of_date=date(2026, 10, 15), parquet_path=ext4_data_pq
+    ) == {"SPY": 41_000_000.0}
+
+
+def test_dagster_paper_farm_performance_snapshot_materialize_six_fixtures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Actual Dagster materialize([paper_farm_performance_snapshot]) across all 6 controls."""
+    import hashlib
+
+    from dagster import materialize
+
+    from tier0_sota.definitions import paper_farm_performance_snapshot
+    from tier0_sota.live.performance import (
+        PaperPerformanceAggregator,
+        compute_paper_farm_performance_payload_sha256,
+    )
+
+    def _run_materialize(data_root: Path) -> dict[str, object]:
+        monkeypatch.setenv("TIER0_DATA_ROOT", str(data_root))
+        res = materialize([paper_farm_performance_snapshot])
+        assert res.success is True
+        out = res.output_for_node("paper_farm_performance_snapshot")
+        assert isinstance(out, dict)
+        return out
+
+    # 1. fresh_producer_zero_trades: real PaperPerformanceAggregator.aggregate single zero-trade
+    #    paper lane with independent SHA-256 witness match -> present=True, valid=True.
+    fresh_root = tmp_path / "fresh"
+    fresh_manifests = fresh_root / "manifests"
+    fresh_manifests.mkdir(parents=True)
+    agg = PaperPerformanceAggregator(manifest_dir=fresh_manifests)
+    produced = agg.aggregate(accounts=("ALPACA_PA1",))
+    perf_file = fresh_manifests / "paper_farm_live_performance_manifest.json"
+    witness_file = fresh_manifests / "paper_farm_live_performance_manifest.json.sha256"
+    assert perf_file.is_file() and witness_file.is_file()
+    independent_sha = hashlib.sha256(perf_file.read_bytes()).hexdigest()
+    fresh_out = _run_materialize(fresh_root)
+    assert fresh_out["present"] is True
+    assert fresh_out["valid"] is True
+    assert fresh_out["status"] == "valid"
+    assert fresh_out["generated_at_utc"] == produced["generated_at_utc"]
+    assert fresh_out["content_sha256"] == independent_sha
+    assert fresh_out["payload_sha256"] == produced["payload_sha256"]
+    assert fresh_out["accounts_count"] == 1
+    assert fresh_out["combined_equity_usd"] == 0.0
+    assert fresh_out["paper_only"] is True
+    assert fresh_out["live_execution_enabled"] is False
+
+    # 2. missing -> present=False, valid=False, status="missing", no timestamp/digest.
+    missing_root = tmp_path / "missing"
+    (missing_root / "manifests").mkdir(parents=True)
+    missing_out = _run_materialize(missing_root)
+    assert missing_out["present"] is False
+    assert missing_out["valid"] is False
+    assert missing_out["status"] == "missing"
+    assert missing_out["generated_at_utc"] is None
+    assert missing_out["content_sha256"] is None
+
+    # 3. empty_mapping ({}) -> present=False, valid=False, status="empty".
+    empty_root = tmp_path / "empty"
+    (empty_root / "manifests").mkdir(parents=True)
+    (empty_root / "manifests" / "paper_farm_live_performance_manifest.json").write_text(
+        "{}\n", encoding="utf-8"
+    )
+    empty_out = _run_materialize(empty_root)
+    assert empty_out["present"] is False
+    assert empty_out["valid"] is False
+    assert empty_out["status"] == "empty"
+
+    # 4. legacy_mapping -> present=False, valid=False, status="legacy".
+    legacy_root = tmp_path / "legacy"
+    (legacy_root / "manifests").mkdir(parents=True)
+    (legacy_root / "manifests" / "paper_farm_live_performance_manifest.json").write_text(
+        json.dumps(
+            {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "combined_equity_usd": 100000.0,
+                "accounts": {"PA1": {}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    legacy_out = _run_materialize(legacy_root)
+    assert legacy_out["present"] is False
+    assert legacy_out["valid"] is False
+    assert legacy_out["status"] == "legacy"
+
+    # 5. stale_producer_copy -> present=False, valid=False, status="stale".
+    stale_root = tmp_path / "stale"
+    (stale_root / "manifests").mkdir(parents=True)
+    stale_doc = json.loads(perf_file.read_text(encoding="utf-8"))
+    stale_doc["generated_at_utc"] = "2020-01-01T00:00:00+00:00"
+    stale_doc["payload_sha256"] = compute_paper_farm_performance_payload_sha256(stale_doc)
+    (stale_root / "manifests" / "paper_farm_live_performance_manifest.json").write_text(
+        json.dumps(stale_doc), encoding="utf-8"
+    )
+    stale_out = _run_materialize(stale_root)
+    assert stale_out["present"] is False
+    assert stale_out["valid"] is False
+    assert stale_out["status"] == "stale"
+
+    # 6. modified_after_witness -> present=False, valid=False, status="digest_mismatch".
+    altered_root = tmp_path / "altered"
+    (altered_root / "manifests").mkdir(parents=True)
+    altered_doc = json.loads(perf_file.read_text(encoding="utf-8"))
+    altered_doc["summary"]["combined_equity_usd"] = 999_999.0
+    (altered_root / "manifests" / "paper_farm_live_performance_manifest.json").write_text(
+        json.dumps(altered_doc), encoding="utf-8"
+    )
+    altered_out = _run_materialize(altered_root)
+    assert altered_out["present"] is False
+    assert altered_out["valid"] is False
+    assert altered_out["status"] == "digest_mismatch"
+
+    # Also verify tampering raw file bytes while companion .sha256 witness stays pinned fails.
+    rehashed_doc = dict(altered_doc)
+    rehashed_doc["payload_sha256"] = compute_paper_farm_performance_payload_sha256(rehashed_doc)
+    (fresh_manifests / "paper_farm_live_performance_manifest.json").write_text(
+        json.dumps(rehashed_doc), encoding="utf-8"
+    )
+    witness_mismatch_out = _run_materialize(fresh_root)
+    assert witness_mismatch_out["present"] is False
+    assert witness_mismatch_out["valid"] is False
+    assert witness_mismatch_out["status"] == "digest_mismatch"

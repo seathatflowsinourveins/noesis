@@ -521,7 +521,7 @@ def _lookup_mount_fstype(
 def validate_operational_data_root_filesystem(
     target: Path | str,
     *,
-    mountinfo_path: Path = Path("/proc/self/mountinfo"),
+    mountinfo_path: Path | None = None,
     allowed_fstypes: frozenset[str] = _ALLOWED_OPERATIONAL_FSTYPES,
 ) -> dict[str, Any]:
     """Fail-closed check ensuring an active operational data root is on native ext4, never 9p."""
@@ -535,8 +535,13 @@ def validate_operational_data_root_filesystem(
             "mount_point": None,
             "fstype": None,
         }
+    if mountinfo_path is None:
+        env_mi = os.environ.get("TIER0_MOUNTINFO_PATH", "").strip()
+        eff_mountinfo = Path(env_mi) if env_mi else Path("/proc/self/mountinfo")
+    else:
+        eff_mountinfo = mountinfo_path
     resolved = _resolve_with_deepest_ancestor(raw)
-    mp, fstype, err = _lookup_mount_fstype(resolved, mountinfo_path=mountinfo_path)
+    mp, fstype, err = _lookup_mount_fstype(resolved, mountinfo_path=eff_mountinfo)
     if err is not None or fstype is None:
         return {
             "ok": False,

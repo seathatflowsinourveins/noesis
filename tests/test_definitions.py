@@ -69,41 +69,54 @@ def test_dagster_definitions_schedule_and_risk_attestation() -> None:
 def test_paper_farm_performance_snapshot_nested_and_legacy_schemas(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import hashlib
+    from datetime import UTC, datetime
+
+    from tier0_sota.live.performance import compute_paper_farm_performance_payload_sha256
+
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
 
     missing_rep = paper_farm_performance_snapshot()
     assert missing_rep == {
         "present": False,
+        "valid": False,
+        "status": "missing",
         "paper_only": True,
         "live_execution_enabled": False,
+        "generated_at_utc": None,
+        "content_sha256": None,
     }
 
     manifests_dir = tmp_path / "manifests"
     manifests_dir.mkdir(parents=True, exist_ok=True)
     perf_path = manifests_dir / "paper_farm_live_performance_manifest.json"
 
-    perf_path.write_text(
-        json.dumps(
-            {
-                "schema_version": "tier0.paper-farm-live-performance.v1",
-                "paper_only": True,
-                "live_execution_enabled": False,
-                "summary": {"combined_equity_usd": 400000.0},
-                "per_lane": {
-                    "ALPACA_PA1": {},
-                    "ALPACA_PA2": {},
-                    "ALPACA_PA3": {},
-                    "IBKR_DU_4002": {},
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
+    now_iso = datetime.now(UTC).isoformat()
+    valid_doc: dict[str, object] = {
+        "schema_version": "tier0.paper-farm-live-performance.v1",
+        "generated_at_utc": now_iso,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "summary": {"combined_equity_usd": 400000.0},
+        "per_lane": {
+            "ALPACA_PA1": {},
+            "ALPACA_PA2": {},
+            "ALPACA_PA3": {},
+            "IBKR_DU_4002": {},
+        },
+    }
+    valid_doc["payload_sha256"] = compute_paper_farm_performance_payload_sha256(valid_doc)
+    perf_path.write_text(json.dumps(valid_doc), encoding="utf-8")
+    expected_sha = hashlib.sha256(perf_path.read_bytes()).hexdigest()
     nested_rep = paper_farm_performance_snapshot()
     assert isinstance(nested_rep, dict)
     assert nested_rep["present"] is True
+    assert nested_rep["valid"] is True
+    assert nested_rep["status"] == "valid"
     assert nested_rep["paper_only"] is True
     assert nested_rep["live_execution_enabled"] is False
+    assert nested_rep["generated_at_utc"] == now_iso
+    assert nested_rep["content_sha256"] == expected_sha
     assert nested_rep["combined_equity_usd"] == 400000.0
     assert nested_rep["accounts_count"] == 4
 
@@ -120,11 +133,11 @@ def test_paper_farm_performance_snapshot_nested_and_legacy_schemas(
     )
     legacy_rep = paper_farm_performance_snapshot()
     assert isinstance(legacy_rep, dict)
-    assert legacy_rep["present"] is True
+    assert legacy_rep["present"] is False
+    assert legacy_rep["valid"] is False
+    assert legacy_rep["status"] == "legacy"
     assert legacy_rep["paper_only"] is True
     assert legacy_rep["live_execution_enabled"] is False
-    assert legacy_rep["combined_equity_usd"] == 250000.0
-    assert legacy_rep["accounts_count"] == 2
 
 
 def test_active_dagster_compounding_assets_and_frontier_telemetry(
