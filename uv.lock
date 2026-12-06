@@ -2388,6 +2388,7 @@ dev = [
 evals = [
     { name = "dspy" },
     { name = "inspect-ai" },
+    { name = "tiktoken" },
     { name = "z3-solver" },
 ]
 observability = [
@@ -2461,6 +2462,7 @@ dev = [
 evals = [
     { name = "dspy", specifier = ">=3.0.0" },
     { name = "inspect-ai", specifier = ">=0.3.0" },
+    { name = "tiktoken", specifier = "==0.14.0" },
     { name = "z3-solver", specifier = ">=4.13.0" },
 ]
 observability = [
