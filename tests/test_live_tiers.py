@@ -10507,20 +10507,27 @@ def test_r15_p1_2b_frequent_prints_never_postpone_the_verification_read(
     sim, guard, a_id = _r15_canceled_own_stop_after_replace_race(
         tmp_path, monkeypatch, side, "saturated"
     )
-    clock = [time.monotonic() + 1000.0]
-    monkeypatch.setattr(execution.time, "monotonic", lambda: clock[0])
-    step = 0.2 if spacing == "200ms" else 1.2
+    anchor_sec = int(time.monotonic()) + 1000
+    step_ns = 200_000_000 if spacing == "200ms" else 1_200_000_000
+    elapsed_ns = 0
+    # Derive each timestamp from integer nanoseconds relative to a whole-second anchor so
+    # repeated sub-second steps never drift below 1.0 s across runner monotonic magnitudes.
+    monkeypatch.setattr(
+        execution.time,
+        "monotonic",
+        lambda: (anchor_sec * 1_000_000_000 + elapsed_ns) / 1_000_000_000,
+    )
     breach = _mirrored("94", side)
     _r14_script_page(sim, monkeypatch, "saturated", omit_id=a_id)
     sim.fail_next("get_order_by_id", 404)
     reads: list[int] = []
     sent: list[list[Decimal]] = []
-    for _ in range(12):
+    for tick in range(12):
+        elapsed_ns = tick * step_ns
         sim.reset_call_log()
         guard.on_price(breach, "RTH")
         reads.append(len(sim.calls("get_order_by_id")))
         sent.append([Decimal(str(c.payload["qty"])) for c in sim.calls("submit_order")])
-        clock[0] += step
     first_exit = next(i for i, qty in enumerate(sent) if qty)
     assert reads[0] == 1 and sent[0] == []  # the 404 read: held, nothing sent
     assert sent[first_exit] == [Decimal("100")]
