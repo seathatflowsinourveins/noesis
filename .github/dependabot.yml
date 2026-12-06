@@ -16,9 +16,9 @@ updates:
       # 2026-11-27: hftbacktest 2.4.4 requires numpy<2.3,>=2.0 (requires_dist, https://pypi.org/pypi/hftbacktest/2.4.4/json); re-open when an hftbacktest release allows numpy>=2.3
       - dependency-name: "numpy"
         versions: [">=2.3"]
-      # 2026-11-27: edgartools 6.4.0 [ai] requires mcp<2.0.0,>=1.28.1 (requires_dist, https://pypi.org/pypi/edgartools/6.4.0/json); re-open when edgartools ships its MCP server on mcp 2
+      # 2026-12-04: pyproject.toml caps mcp at <3: default groups lock SDK 1.x for edgartools 6.4.0 [ai] (requires_dist mcp<2.0.0, https://pypi.org/pypi/edgartools/6.4.0/json) and the readonly-mcp group pins SDK 2.3.0; re-open when mcp 3 is released
       - dependency-name: "mcp"
-        update-types: ["version-update:semver-major"]
+        versions: [">=3"]
     groups:
       # Patches get their own group: fetch-metadata reports the highest semver change of a pull
       # request, so one minor in a shared group would make the whole pull request a minor.

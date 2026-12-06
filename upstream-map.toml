@@ -415,6 +415,13 @@ secondary_upstreams = ["nautilus_trader", "duckdb"]
 feature = "Fail-closed TradingView Pine v6 alert contract (TvAlertV1, semi_auto_confirmed=False), 30-column DuckDB+Parquet audit archival (prune_and_archive_staged_presets), 4-session preset enrichment & live endpoint refusal"
 why = "Delegates schema validation directly to Pydantic v2 instead of hand-patched validators"
 
+[files."src/tier0_sota/tv/audit_status.py"]
+how = "integrate"
+upstream = "duckdb"
+secondary_upstreams = ["mcp"]
+feature = "Content-free TV bridge audit-store status (tier0.tv-bridge-audit-status.v1) for the read-only MCP entry"
+why = "Reads the bridge's own DuckDB audit store read-only through information_schema and fixed SELECTs and returns counts under fixed labels, never stored text"
+
 [files."src/tier0_sota/tv/publisher.py"]
 how = "integrate"
 upstream = "pydantic"

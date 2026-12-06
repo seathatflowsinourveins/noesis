@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "github-review": {
+      "url": "https://api.githubcopilot.com/mcp/readonly",
+      "headers": {
+        "X-MCP-Readonly": "true",
+        "X-MCP-Tools": "pull_request_read"
+      },
+      "enabledTools": [
+        "pull_request_read"
+      ],
+      "tools": {
+        "pull_request_read": {
+          "eager": false
+        }
+      }
+    }
+  }
+}

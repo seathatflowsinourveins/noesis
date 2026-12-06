@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Official FastMCP stdio server exposing Tier-0 NautilusTrader v2 & risk/research tools."""
+"""Official MCP stdio server exposing Tier-0 NautilusTrader v2 & risk/research tools.
+
+The same script also serves the Item 505 loopback read-only HTTP entry
+(`--readonly-http`): a separate SDK 2.x server with exactly two read-only projections.
+"""
 
 from __future__ import annotations
 
@@ -13,11 +17,12 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 
@@ -50,7 +55,17 @@ _apply_mcp_stdio_thread_bounds()
 
 import duckdb  # noqa: E402
 import polars as pl  # noqa: E402
-from mcp.server.fastmcp import FastMCP  # noqa: E402
+
+try:  # SDK 1.x: the default groups, where edgartools[ai] still pins mcp<2
+    from mcp.server.fastmcp import FastMCP  # noqa: E402
+
+    _MCP_SDK_V2 = False
+except ModuleNotFoundError:  # SDK 2.x renamed FastMCP to MCPServer (readonly-mcp, minimal)
+    from mcp.server.mcpserver import (  # noqa: E402  # ty: ignore[import-not-found]
+        MCPServer as FastMCP,
+    )
+
+    _MCP_SDK_V2 = True
 from mcp.types import ToolAnnotations  # noqa: E402
 from pydantic import StrictInt  # noqa: E402
 
@@ -78,19 +93,19 @@ from tier0_sota.engine import (  # noqa: E402
     run_nautilus_signal_backtest,
     validate_venue_order_capability,
 )
-from tier0_sota.live.compounding_feedback import (  # noqa: E402
-    read_json_dict_retry,
-    read_json_retry,
-)
-from tier0_sota.live.paper_farm import (  # noqa: E402
-    build_symbol_24x5_session_presets,
-    resolve_alpaca_paper_venue_profile,
-)
 from tier0_sota.risk import (  # noqa: E402
     MAX_STOP_LOSS_PCT,
     Side,
     compute_capped_stop_price,
     size_position_by_risk,
+)
+from tier0_sota.tv.audit_status import (  # noqa: E402
+    ORIGINAL_SYNTHETIC,
+    BridgeAuditSource,
+    ReleaseIdentity,
+    TvBridgeAuditProjection,
+    production_bridge_audit_source,
+    synthetic_bridge_audit_source,
 )
 from tier0_sota.tv.bridge import (  # noqa: E402
     DEFAULT_MANIFEST_DIR,
@@ -112,6 +127,50 @@ from tier0_sota.tv.tickets import (  # noqa: E402
     _extract_m4_early_mover_fields,
     _sort_by_m4_priority,
 )
+
+
+class LivePackageUnavailableError(RuntimeError):
+    """`tier0_sota.live` cannot load here; the tools that need it report so when invoked."""
+
+
+def _live(module: str) -> Any:
+    """Import `tier0_sota.live.<module>` on first use, not at server start.
+
+    The package's `__init__` imports `performance`, which needs `prometheus_client` from the
+    observability group. Deferring the import lets a strict `--no-default-groups` environment
+    start, initialize and list all twelve tools; a tool that needs the package then fails with
+    this error naming the missing module instead of the whole server failing to start.
+    """
+    import importlib
+
+    try:
+        # The package first, every time: after one failed `__init__`, submodules it had
+        # already loaded stay in `sys.modules`, and importing them directly would then
+        # succeed or fail depending on call order.
+        importlib.import_module("tier0_sota.live")
+        return importlib.import_module(f"tier0_sota.live.{module}")
+    except ModuleNotFoundError as exc:
+        raise LivePackageUnavailableError(
+            f"tier0_sota.live.{module} is unavailable in this environment: "
+            f"{exc.name or 'a dependency'} is not installed (dependency group: observability)"
+        ) from exc
+
+
+def read_json_retry(path: Path, **kwargs: Any) -> Any:
+    return _live("compounding_feedback").read_json_retry(path, **kwargs)
+
+
+def read_json_dict_retry(path: Path) -> dict[str, Any] | None:
+    return _live("compounding_feedback").read_json_dict_retry(path)
+
+
+def build_symbol_24x5_session_presets(**kwargs: Any) -> dict[str, Any]:
+    return _live("paper_farm").build_symbol_24x5_session_presets(**kwargs)
+
+
+def resolve_alpaca_paper_venue_profile(*args: Any, **kwargs: Any) -> tuple[str, int]:
+    return _live("paper_farm").resolve_alpaca_paper_venue_profile(*args, **kwargs)
+
 
 _NY_TZ = ZoneInfo("America/New_York")
 _DEFAULT_LAKE_ROOT = (
@@ -571,6 +630,8 @@ def get_live_watchlist_manifest(manifest_path: str | None = None) -> dict[str, A
         return {"ok": False, "error": str(exc)}
     try:
         data = read_json_retry(target)
+    except LivePackageUnavailableError as exc:
+        return {"ok": False, "error": str(exc)}
     except FileNotFoundError:
         return {"ok": False, "error": f"Watchlist manifest not found: {target}"}
     except (OSError, ValueError) as exc:
@@ -699,6 +760,8 @@ def get_live_performance_manifest(manifest_path: str | None = None) -> dict[str,
         return {"ok": False, "error": str(exc)}
     try:
         data = read_json_retry(target)
+    except LivePackageUnavailableError as exc:
+        return {"ok": False, "error": str(exc)}
     except FileNotFoundError:
         return {"ok": False, "error": f"Performance manifest not found: {target}"}
     except (OSError, ValueError) as exc:
@@ -888,7 +951,7 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
             )
             resolved_paths[label] = str(confined)
             loaded[label] = _read_optional_json_dict(confined)
-        except PermissionError as exc:
+        except (PermissionError, LivePackageUnavailableError) as exc:
             resolved_paths[label] = str(candidate)
             loaded[label] = None
             refused[label] = str(exc)
@@ -912,7 +975,7 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
                 allowed_roots=roots,
             )
             opt_loaded[label] = _read_optional_json_dict(confined)
-        except PermissionError as exc:
+        except (PermissionError, LivePackageUnavailableError) as exc:
             opt_loaded[label] = None
             refused[label] = str(exc)
 
@@ -1253,7 +1316,7 @@ def _load_confined_tv_ecosystem_docs() -> tuple[dict[str, dict[str, Any] | None]
                 allowed_roots=allowed_roots,
             )
             loaded[label] = _read_optional_json_dict(confined)
-        except PermissionError as exc:
+        except (PermissionError, LivePackageUnavailableError) as exc:
             loaded[label] = None
             refused[label] = str(exc)
     return loaded, refused
@@ -2455,6 +2518,8 @@ def stage_semi_auto_order_preset(
         PermissionError,
         InvalidOperation,
         duckdb.Error,
+        LivePackageUnavailableError,
+        ModuleNotFoundError,
     ) as exc:
         return {"ok": False, "error": str(exc), "semi_auto_confirmed": False}
     return {
@@ -2464,6 +2529,469 @@ def stage_semi_auto_order_preset(
         "order_preset": norm,
         "preset": norm,
     }
+
+
+# ---------------------------------------------------------------------------------------------
+# Item 505: loopback read-only HTTP entry (`noesis-nautilus-readonly`, 127.0.0.1:16906/mcp).
+#
+# A separate SDK 2.x `MCPServer` with native stateless Streamable HTTP (protocol 2026-07-28:
+# `server/discover`, no `initialize`, no `Mcp-Session-Id`) registers exactly the two
+# projections below. The twelve stdio tools above stay on `mcp` and are never registered there,
+# so `stage_semi_auto_order_preset` is an unknown tool on that entry and creates nothing.
+# Neither projection takes an argument: the operator fixes every source at launch, and no
+# caller can name a path, a clock or an entitlement.
+# ---------------------------------------------------------------------------------------------
+
+STAGER_TOOL_NAME = "stage_semi_auto_order_preset"
+READONLY_SERVER_NAME = "noesis-nautilus-readonly"
+READONLY_LOOPBACK_HOST = "127.0.0.1"
+READONLY_DEFAULT_PORT = 16906
+READONLY_HTTP_PATH = "/mcp"
+TV_BRIDGE_AUDIT_TOOL = "get_tv_bridge_audit_status"
+OPTIONS_GEX_TOOL = "get_options_surface_and_gex_snapshot"
+READONLY_TOOL_NAMES: tuple[str, ...] = (OPTIONS_GEX_TOOL, TV_BRIDGE_AUDIT_TOOL)
+
+
+# --- get_options_surface_and_gex_snapshot (Quant 512 `tier0.options-surface-gex.v1`) ----------
+
+OPTIONS_GEX_MANIFEST_FILENAME = "options_surface_gex_manifest.json"
+OPTIONS_GEX_SCHEMA = "tier0.options-surface-gex.v1"
+OPTIONS_GEX_RESPONSE_SCHEMA = "tier0.readonly-options-surface-gex-projection.v1"
+GEX_FIELD = "gex_usd_delta_change_per_1pct_spot_move"
+VEX_FIELD = "vex_usd_per_1pct_iv_move"
+CEX_FIELD = "cex_usd_per_calendar_day"
+_OPTIONS_CONVENTIONS_EXACT = {
+    "gex_unit": "usd_delta_change_per_1pct_spot_move",
+    "vex_unit": "usd_per_1pct_iv_move",
+    "cex_unit": "usd_per_calendar_day_delta_bleed",
+    "sign_convention": "dealer_long_call_short_put_assumption",
+    "multiplier_policy": "explicit_contract_multiplier",
+    "iv_units": "annualized_decimal",
+}
+_OPTIONS_NO_ARB_CHECKS = (
+    "butterfly_ok",
+    "calendar_ok",
+    "put_call_parity_ok",
+    "right_wing_asymptotic_ok",
+)
+_OPTIONS_REJECTION_REASONS = (
+    "crossed_quote",
+    "no_arb_violation",
+    "stale_bar",
+    "stale_quote",
+    "truncated_pagination",
+    "uninvertible_tail",
+    "wide_spread",
+    "zero_bid",
+)
+_SYNTHETIC_FEED = "SYNTHETIC_FIXTURE"
+OPTIONS_RECEIVING_AUDIENCE = READONLY_SERVER_NAME
+# Server-side freshness ceiling; a document may tighten it, never widen it.
+_OPTIONS_MAX_AGE_CEILING_SECS = 180.0
+# Producer id -> audiences its grant covers. No production producer is approved yet, so every
+# production read stays UNAVAILABLE_UNAUTHORIZED, whatever the document says about itself, until
+# an independently entitled producer and its grant are added here through review.
+APPROVED_OPTIONS_PRODUCERS: Mapping[str, frozenset[str]] = {}
+
+
+@dataclass(frozen=True, slots=True)
+class OptionsGexSource:
+    """Operator-fixed source of the options projection. Synthetic mode carries its own clock."""
+
+    mode: Literal["production", "synthetic"]
+    path: Path
+    synthetic_clock_utc: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if self.mode == "synthetic":
+            if self.synthetic_clock_utc is None or self.synthetic_clock_utc.tzinfo is None:
+                raise ValueError("the synthetic opt-in needs a timezone-aware fixture clock")
+        elif self.synthetic_clock_utc is not None:
+            raise ValueError("production reads the host clock only")
+
+
+def production_options_gex_source() -> OptionsGexSource:
+    return OptionsGexSource(
+        "production", _resolve_data_root() / "manifests" / OPTIONS_GEX_MANIFEST_FILENAME
+    )
+
+
+def synthetic_options_gex_source(path: Path, clock_utc: datetime) -> OptionsGexSource:
+    return OptionsGexSource("synthetic", path, clock_utc)
+
+
+class _OptionsUnavailable(Exception):
+    def __init__(self, status: str, reason: str) -> None:
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+
+
+def _opt_invalid(reason: str) -> _OptionsUnavailable:
+    return _OptionsUnavailable("UNAVAILABLE_INVALID", reason)
+
+
+def _opt_mapping(doc: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    value = doc.get(key)
+    if not isinstance(value, Mapping):
+        raise _opt_invalid(f"{key}_not_an_object")
+    return value
+
+
+def _opt_str(doc: Mapping[str, Any], key: str) -> str:
+    value = doc.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise _opt_invalid(f"{key}_missing")
+    return value
+
+
+def _opt_exact(doc: Mapping[str, Any], key: str, expected: str) -> str:
+    if _opt_str(doc, key) != expected:
+        raise _opt_invalid(f"{key}_unexpected")
+    return expected
+
+
+def _opt_bool(doc: Mapping[str, Any], key: str) -> bool:
+    value = doc.get(key)
+    if not isinstance(value, bool):
+        raise _opt_invalid(f"{key}_not_boolean")
+    return value
+
+
+def _opt_finite(doc: Mapping[str, Any], key: str) -> float:
+    value = doc.get(key)
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise _opt_invalid(f"{key}_not_finite")
+    return float(value)
+
+
+def _opt_count(doc: Mapping[str, Any], key: str) -> int:
+    value = doc.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise _opt_invalid(f"{key}_not_a_count")
+    return value
+
+
+def _opt_utc(doc: Mapping[str, Any], key: str) -> datetime:
+    raw = _opt_str(doc, key)
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise _opt_invalid(f"{key}_not_iso8601") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != UTC.utcoffset(None):
+        raise _opt_invalid(f"{key}_not_utc")
+    return parsed
+
+
+def _opt_date(doc: Mapping[str, Any], key: str) -> str:
+    raw = _opt_str(doc, key)
+    try:
+        datetime.strptime(raw, "%Y-%m-%d")  # noqa: DTZ007 (a calendar date, no instant)
+    except ValueError as exc:
+        raise _opt_invalid(f"{key}_not_iso_date") from exc
+    return raw
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {token}")
+
+
+def _read_options_document(path: Path) -> Mapping[str, Any]:
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError as exc:
+        raise _OptionsUnavailable("UNAVAILABLE_MISSING", "source_missing") from exc
+    except OSError as exc:
+        raise _OptionsUnavailable("UNAVAILABLE_MISSING", "source_unreadable") from exc
+    try:
+        doc = json.loads(raw, parse_constant=_reject_json_constant)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise _opt_invalid("source_malformed_json") from exc
+    if not isinstance(doc, Mapping):
+        raise _opt_invalid("source_not_an_object")
+    return doc
+
+
+def _project_options_symbol(entry: Any, greeks_model: str) -> tuple[dict[str, Any], bool]:
+    if not isinstance(entry, Mapping):
+        raise _opt_invalid("symbol_entry_not_an_object")
+    if _opt_str(entry, "greeks_model") != greeks_model:
+        raise _opt_invalid("symbol_greeks_model_differs_from_conventions")
+    checks_doc = _opt_mapping(entry, "no_arbitrage_checks")
+    checks = {name: _opt_bool(checks_doc, name) for name in _OPTIONS_NO_ARB_CHECKS}
+    rejected_doc = _opt_mapping(entry, "contracts_rejected_by_reason")
+    skew_doc = _opt_mapping(entry, "iv_skew_25d_by_expiry")
+    skew: dict[str, float] = {}
+    for expiry in sorted(skew_doc):
+        skew[_opt_date({"expiry": expiry}, "expiry")] = _opt_finite(skew_doc, expiry)
+    projected = {
+        "symbol": _opt_str(entry, "symbol"),
+        "open_interest_date": _opt_date(entry, "open_interest_date"),
+        "greeks_model": greeks_model,
+        "sign_convention": _opt_exact(
+            entry, "sign_convention", _OPTIONS_CONVENTIONS_EXACT["sign_convention"]
+        ),
+        "spot_reference": _opt_finite(entry, "spot_reference"),
+        "spot_timestamp_utc": _opt_utc(entry, "spot_timestamp_utc").isoformat(),
+        GEX_FIELD: _opt_finite(entry, GEX_FIELD),
+        VEX_FIELD: _opt_finite(entry, VEX_FIELD),
+        CEX_FIELD: _opt_finite(entry, CEX_FIELD),
+        "iv_skew_25d_by_expiry": skew,
+        "uoa_active": _opt_bool(entry, "uoa_active"),
+        "uoa_call_put_ratio": _opt_finite(entry, "uoa_call_put_ratio"),
+        "uoa_vol_oi_ratio": _opt_finite(entry, "uoa_vol_oi_ratio"),
+        "contracts_included": _opt_count(entry, "contracts_included"),
+        "contracts_rejected_by_reason": {
+            name: _opt_count(rejected_doc, name) for name in _OPTIONS_REJECTION_REASONS
+        },
+        "no_arbitrage_checks": checks,
+    }
+    return projected, all(checks.values())
+
+
+def _authorize_options_document(
+    doc: Mapping[str, Any], source: OptionsGexSource, producer_id: str
+) -> dict[str, Any]:
+    entitlement_doc = _opt_mapping(doc, "entitlement")
+    entitlement = {
+        "entitled": _opt_bool(entitlement_doc, "entitled"),
+        "feed": _opt_str(entitlement_doc, "feed"),
+        "entitlement_ref": _opt_str(entitlement_doc, "entitlement_ref"),
+        "redistribution_allowed": _opt_bool(entitlement_doc, "redistribution_allowed"),
+    }
+    synthetic_doc = (
+        _opt_str(doc, "source_class") == ORIGINAL_SYNTHETIC
+        or entitlement["feed"] == _SYNTHETIC_FEED
+    )
+    if source.mode == "synthetic":
+        if doc["source_class"] != ORIGINAL_SYNTHETIC or entitlement["feed"] != _SYNTHETIC_FEED:
+            raise _OptionsUnavailable(
+                "UNAVAILABLE_UNAUTHORIZED", "synthetic_opt_in_needs_original_synthetic_source"
+            )
+    elif synthetic_doc:
+        raise _OptionsUnavailable(
+            "UNAVAILABLE_SYNTHETIC_NOT_OPTED_IN", "synthetic_source_without_operator_opt_in"
+        )
+    else:
+        # The document's own entitlement flag never confers access; only a reviewed grant does.
+        audiences = APPROVED_OPTIONS_PRODUCERS.get(producer_id)
+        if audiences is None:
+            raise _OptionsUnavailable("UNAVAILABLE_UNAUTHORIZED", "producer_not_approved")
+        if OPTIONS_RECEIVING_AUDIENCE not in audiences:
+            raise _OptionsUnavailable(
+                "UNAVAILABLE_UNAUTHORIZED", "grant_excludes_receiving_audience"
+            )
+    if not entitlement["entitled"]:
+        raise _OptionsUnavailable("UNAVAILABLE_UNAUTHORIZED", "entitlement_not_granted")
+    return entitlement
+
+
+def _options_base(source: OptionsGexSource | None) -> dict[str, Any]:
+    return {
+        "schema_version": OPTIONS_GEX_RESPONSE_SCHEMA,
+        "source_schema_version": OPTIONS_GEX_SCHEMA,
+        "source_mode": source.mode if source is not None else None,
+        "read_only": True,
+        "real_data": False,
+        "broker_calls": 0,
+        "live_execution_enabled": False,
+    }
+
+
+def project_options_surface_and_gex(
+    source: OptionsGexSource | None, *, host_now_utc: datetime | None = None
+) -> dict[str, Any]:
+    """Documented aggregates of `options_surface_gex_manifest.json`, or UNAVAILABLE_* with none.
+
+    Missing, stale, future-dated, unauthorized, invalid and no-arbitrage-failed sources return
+    empty symbols and the reason. Synthetic mode uses the operator's fixture clock and is
+    always `real_data: false`; production uses the host clock (`host_now_utc` is a test seam).
+    """
+    try:
+        if source is None:
+            raise _OptionsUnavailable("UNAVAILABLE_MISSING", "source_not_configured")
+        doc = _read_options_document(source.path)
+        _opt_exact(doc, "schema_version", OPTIONS_GEX_SCHEMA)
+        if doc.get("live_execution_enabled") is not False:
+            raise _opt_invalid("live_execution_enabled_not_false")
+        if doc.get("paper_only") is not True:
+            raise _opt_invalid("paper_only_not_true")
+        conventions_doc = _opt_mapping(doc, "conventions")
+        conventions: dict[str, Any] = {
+            "greeks_model": _opt_str(conventions_doc, "greeks_model"),
+            **{
+                key: _opt_exact(conventions_doc, key, value)
+                for key, value in _OPTIONS_CONVENTIONS_EXACT.items()
+            },
+            "bsm_carry_db_dr": _opt_finite(conventions_doc, "bsm_carry_db_dr"),
+        }
+        as_of = _opt_utc(doc, "as_of_utc")
+        declared_max_age = _opt_finite(doc, "max_age_seconds")
+        if declared_max_age <= 0:
+            raise _opt_invalid("max_age_seconds_not_positive")
+        max_age = min(declared_max_age, _OPTIONS_MAX_AGE_CEILING_SECS)
+        producer_id = _opt_str(doc, "producer_id")
+        producer_code_digest = _opt_str(doc, "producer_code_digest")
+        raw_symbols = doc.get("symbols")
+        if not isinstance(raw_symbols, list) or not raw_symbols:
+            raise _opt_invalid("symbols_missing")
+        checked = [
+            _project_options_symbol(entry, conventions["greeks_model"]) for entry in raw_symbols
+        ]
+        entitlement = _authorize_options_document(doc, source, producer_id)
+        now = (
+            source.synthetic_clock_utc
+            if source.mode == "synthetic"
+            else (host_now_utc or datetime.now(UTC))
+        )
+        if now is None:
+            raise _opt_invalid("clock_unavailable")
+        age = (now - as_of).total_seconds()
+        if age < 0:
+            raise _OptionsUnavailable("UNAVAILABLE_FUTURE", "as_of_after_clock")
+        if age > max_age:
+            raise _OptionsUnavailable("UNAVAILABLE_STALE", "age_exceeds_max_age")
+        if not all(passed for _, passed in checked):
+            raise _OptionsUnavailable("UNAVAILABLE_NO_ARB_FAILED", "no_arbitrage_check_false")
+    except _OptionsUnavailable as exc:
+        return {
+            **_options_base(source),
+            "ok": False,
+            "status": exc.status,
+            "reason": exc.reason,
+            "symbols": [],
+        }
+    synthetic = source.mode == "synthetic"
+    return {
+        **_options_base(source),
+        "ok": True,
+        "status": "OK_SYNTHETIC" if synthetic else "OK",
+        "reason": "synthetic_fixture_opt_in" if synthetic else "approved_producer",
+        "real_data": not synthetic,
+        "as_of_utc": as_of.isoformat(),
+        "clock_source": "operator_fixture_clock" if synthetic else "host_clock",
+        "age_seconds": age,
+        "max_age_seconds": max_age,
+        "source_class": doc["source_class"],
+        "producer_id": producer_id,
+        "producer_code_digest": producer_code_digest,
+        "entitlement": entitlement,
+        "conventions": conventions,
+        "symbols": [projected for projected, _ in checked],
+    }
+
+
+# --- The SDK 2.x loopback entry ------------------------------------------------------------------
+
+
+def build_readonly_http_server(
+    options_source: OptionsGexSource | None,
+    bridge_source: BridgeAuditSource,
+    release: ReleaseIdentity | None = None,
+) -> Any:
+    """Build the read-only `MCPServer` with exactly `READONLY_TOOL_NAMES` and nothing else."""
+    if not _MCP_SDK_V2:
+        raise RuntimeError(
+            "the read-only HTTP entry needs MCP SDK 2.x (uv sync --no-default-groups "
+            "--group readonly-mcp); SDK 1.x keeps serving the stdio tools"
+        )
+    # Built once with the server object: the release identity is read here from the module that
+    # serves the call (MASTER 505/e7935, C37), and the three production roots come from the
+    # default provider at each call (Clarifications 02 C31, C39).
+    bridge_projection = TvBridgeAuditProjection(bridge_source, release=release)
+    server = FastMCP(
+        READONLY_SERVER_NAME,
+        instructions=(
+            "Read-only Noesis projections over loopback. Each tool returns documented "
+            "aggregates or an UNAVAILABLE_* reason. No tool calls a broker, writes a file or "
+            "stages an order."
+        ),
+    )
+
+    @server.tool(name=TV_BRIDGE_AUDIT_TOOL, annotations=_READ_ONLY_LOCAL)
+    def get_tv_bridge_audit_status() -> dict[str, Any]:
+        """Content-free status of the TV bridge audit store (tier0.tv-bridge-audit-status.v1).
+
+        Counts under fixed labels, aggregate instants, the serving code's release identity and
+        receipt status UNAVAILABLE/NO_RECEIPT_SOURCE. No symbol, alert id, price or path.
+        """
+        return bridge_projection()
+
+    @server.tool(name=OPTIONS_GEX_TOOL, annotations=_READ_ONLY_LOCAL)
+    def get_options_surface_and_gex_snapshot() -> dict[str, Any]:
+        """Documented aggregates of options_surface_gex_manifest.json (options-surface-gex v1).
+
+        Per symbol: GEX, VEX and CEX exposures, 25-delta skew, UOA ratios, rejection counts and
+        the four no-arbitrage checks, with the declared Greeks model, dealer sign assumption,
+        multiplier policy, age, source class and entitlement. Missing, stale, future-dated,
+        unauthorized, invalid or no-arbitrage-failed sources return UNAVAILABLE_* and no symbols.
+        """
+        return project_options_surface_and_gex(options_source)
+
+    return server
+
+
+def readonly_transport_security(port: int) -> Any:
+    """DNS-rebinding protection pinned to this loopback listener's Host and Origin."""
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    hosts = [f"{READONLY_LOOPBACK_HOST}:{port}", f"localhost:{port}"]
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=[f"http://{host}" for host in hosts],
+    )
+
+
+def _parse_synthetic_clock(raw: str) -> datetime:
+    parsed = datetime.fromisoformat(raw)
+    if parsed.tzinfo is None:
+        raise argparse.ArgumentTypeError("the synthetic clock needs an explicit UTC offset")
+    return parsed
+
+
+def run_readonly_http(args: argparse.Namespace) -> int:
+    """Serve the two projections over stateless Streamable HTTP on 127.0.0.1 only."""
+    if (args.synthetic_options_fixture is None) != (args.synthetic_clock is None):
+        print("--synthetic-options-fixture and --synthetic-clock go together", file=sys.stderr)
+        return 2
+    if not 0 < args.port < 65536:
+        print("--port must be a TCP port", file=sys.stderr)
+        return 2
+    if not _MCP_SDK_V2:
+        print(
+            json.dumps({"ok": False, "reason": "MCP_SDK_2_REQUIRED", "mcp_sdk_major": 1}),
+            file=sys.stderr,
+        )
+        return 2
+    options_source = (
+        synthetic_options_gex_source(args.synthetic_options_fixture, args.synthetic_clock)
+        if args.synthetic_options_fixture is not None
+        else production_options_gex_source()
+    )
+    bridge_source = (
+        synthetic_bridge_audit_source(args.synthetic_bridge_data_root)
+        if args.synthetic_bridge_data_root is not None
+        else production_bridge_audit_source()
+    )
+    server = build_readonly_http_server(options_source, bridge_source)
+    names = sorted(tool.name for tool in asyncio.run(server.list_tools()))
+    if names != sorted(READONLY_TOOL_NAMES):
+        print(json.dumps({"ok": False, "tools": names}), file=sys.stderr)
+        return 1
+    if args.list_readonly_tools:
+        print(json.dumps({"ok": True, "server": READONLY_SERVER_NAME, "tools": names}))
+        return 0
+    server.run(
+        transport="streamable-http",
+        host=READONLY_LOOPBACK_HOST,
+        port=args.port,
+        streamable_http_path=READONLY_HTTP_PATH,
+        json_response=True,
+        stateless_http=True,
+        transport_security=readonly_transport_security(args.port),
+    )
+    return 0
 
 
 def run_smoke_check() -> dict[str, Any]:
@@ -2493,96 +3021,143 @@ def run_smoke_check() -> dict[str, Any]:
     except RuntimeError:
         tools = _list_tools()
 
-    st = get_engine_backbone_status()
-    vp = inspect_venue_profile()
-    vp_alp1000 = inspect_venue_profile("ALPACA_PAPER_1000")
-    vp_live_t1 = inspect_venue_profile("ALPACA_LIVE_PRO_LINE_1000", intent="PROTECTIVE")
-    vp_live_t3 = inspect_venue_profile("ALPACA_LIVE_PRO_LINE_1000")
-    vp_ibkr_live = inspect_venue_profile("IBKR_LIVE_3000", intent="PROTECTIVE")
-    stop = compute_risk_sized_stop("100.00", "LONG", "100000")
-    pit = check_prewall_pit_session("2026-10-15")
-    par = run_prewall_native_backbone_parity()
-    with TemporaryDirectory() as tmp:
-        staged = stage_semi_auto_order_preset(
-            symbol="NVDA",
-            side="BUY",
-            session="RTH",
-            staged_path=str(Path(tmp) / "staged.json"),
-        )
-        wl_miss = get_live_watchlist_manifest(str(Path(tmp) / "missing_wl.json"))
-        pf_miss = get_live_performance_manifest(str(Path(tmp) / "missing_perf.json"))
-        wl_refused = get_live_watchlist_manifest("~/.codex/auth.json")
-        pf_refused = get_live_performance_manifest("~/.claude/.credentials.json")
-        prev_data_root = os.environ.get("TIER0_DATA_ROOT")
-        os.environ["TIER0_DATA_ROOT"] = tmp
-        try:
-            lt_miss = get_live_tier_status_manifest()
-            tv_miss = get_tv_ecosystem_and_first_hint_snapshot()
-        finally:
-            if prev_data_root is None:
-                os.environ.pop("TIER0_DATA_ROOT", None)
-            else:
-                os.environ["TIER0_DATA_ROOT"] = prev_data_root
-        l1_miss = evaluate_l1_queue_markout("NVDA", day="2026-10-15", root=tmp)
-        rk_miss = rank_symbols_advisory(day="2026-10-15", root=tmp)
+    try:
+        _live("paper_farm")  # the staging and manifest checks below need the package
+        st = get_engine_backbone_status()
+        vp = inspect_venue_profile()
+        vp_alp1000 = inspect_venue_profile("ALPACA_PAPER_1000")
+        vp_live_t1 = inspect_venue_profile("ALPACA_LIVE_PRO_LINE_1000", intent="PROTECTIVE")
+        vp_live_t3 = inspect_venue_profile("ALPACA_LIVE_PRO_LINE_1000")
+        vp_ibkr_live = inspect_venue_profile("IBKR_LIVE_3000", intent="PROTECTIVE")
+        stop = compute_risk_sized_stop("100.00", "LONG", "100000")
+        pit = check_prewall_pit_session("2026-10-15")
+        par = run_prewall_native_backbone_parity()
+        with TemporaryDirectory() as tmp:
+            staged = stage_semi_auto_order_preset(
+                symbol="NVDA",
+                side="BUY",
+                session="RTH",
+                staged_path=str(Path(tmp) / "staged.json"),
+            )
+            wl_miss = get_live_watchlist_manifest(str(Path(tmp) / "missing_wl.json"))
+            pf_miss = get_live_performance_manifest(str(Path(tmp) / "missing_perf.json"))
+            wl_refused = get_live_watchlist_manifest("~/.codex/auth.json")
+            pf_refused = get_live_performance_manifest("~/.claude/.credentials.json")
+            prev_data_root = os.environ.get("TIER0_DATA_ROOT")
+            os.environ["TIER0_DATA_ROOT"] = tmp
+            try:
+                lt_miss = get_live_tier_status_manifest()
+                tv_miss = get_tv_ecosystem_and_first_hint_snapshot()
+            finally:
+                if prev_data_root is None:
+                    os.environ.pop("TIER0_DATA_ROOT", None)
+                else:
+                    os.environ["TIER0_DATA_ROOT"] = prev_data_root
+            l1_miss = evaluate_l1_queue_markout("NVDA", day="2026-10-15", root=tmp)
+            rk_miss = rank_symbols_advisory(day="2026-10-15", root=tmp)
 
-    ok = (
-        tools == sorted(expected)
-        and st["environment"] == "SANDBOX"
-        and st["broker_ports_open"] == 0
-        and st["live_execution_enabled"] is False
-        and vp["allowed"] is True
-        and vp_alp1000["allowed"] is True
-        and vp_alp1000["max_rpm"] == 1000
-        and vp_alp1000["exit_reserve_rpm"] == 100
-        and vp_alp1000["live_execution_enabled"] is False
-        and vp_alp1000["order_handle_spec"]["trailing_modify_cadence_secs"] >= 1.0
-        and vp_live_t1["allowed"] is True
-        and vp_live_t1["executable_now"] is True
-        and vp_live_t1["live_execution_enabled"] is False
-        and vp_live_t3["allowed"] is False
-        and vp_live_t3["executable_now"] is False
-        and vp_ibkr_live["allowed"] is False
-        and vp_ibkr_live["executable_now"] is False
-        and int(stop["shares"]) > 0
-        and pit["pre_wall_ok"] is True
-        and par["overall_ok"] is True
-        and staged["ok"] is True
-        and staged["semi_auto_confirmed"] is False
-        and wl_miss["ok"] is False
-        and pf_miss["ok"] is False
-        and wl_refused["ok"] is False
-        and pf_refused["ok"] is False
-        and lt_miss["ok"] is False
-        and lt_miss["read_only"] is True
-        and lt_miss["broker_calls"] == 0
-        and tv_miss["ok"] is False
-        and tv_miss["read_only"] is True
-        and tv_miss["broker_calls"] == 0
-        and tv_miss["live_execution_enabled"] is False
-        and l1_miss["ok"] is False
-        and rk_miss["ok"] is False
-    )
-    return {
-        "ok": ok,
-        "tools_count": len(tools),
-        "tools": tools,
-        "environment": st["environment"],
-        "live_execution_enabled": st["live_execution_enabled"],
-        "stop_shares": stop["shares"],
-    }
+        ok = (
+            tools == sorted(expected)
+            and st["environment"] == "SANDBOX"
+            and st["broker_ports_open"] == 0
+            and st["live_execution_enabled"] is False
+            and vp["allowed"] is True
+            and vp_alp1000["allowed"] is True
+            and vp_alp1000["max_rpm"] == 1000
+            and vp_alp1000["exit_reserve_rpm"] == 100
+            and vp_alp1000["live_execution_enabled"] is False
+            and vp_alp1000["order_handle_spec"]["trailing_modify_cadence_secs"] >= 1.0
+            and vp_live_t1["allowed"] is True
+            and vp_live_t1["executable_now"] is True
+            and vp_live_t1["live_execution_enabled"] is False
+            and vp_live_t3["allowed"] is False
+            and vp_live_t3["executable_now"] is False
+            and vp_ibkr_live["allowed"] is False
+            and vp_ibkr_live["executable_now"] is False
+            and int(stop["shares"]) > 0
+            and pit["pre_wall_ok"] is True
+            and par["overall_ok"] is True
+            and staged["ok"] is True
+            and staged["semi_auto_confirmed"] is False
+            and wl_miss["ok"] is False
+            and pf_miss["ok"] is False
+            and wl_refused["ok"] is False
+            and pf_refused["ok"] is False
+            and lt_miss["ok"] is False
+            and lt_miss["read_only"] is True
+            and lt_miss["broker_calls"] == 0
+            and tv_miss["ok"] is False
+            and tv_miss["read_only"] is True
+            and tv_miss["broker_calls"] == 0
+            and tv_miss["live_execution_enabled"] is False
+            and l1_miss["ok"] is False
+            and rk_miss["ok"] is False
+        )
+        return {
+            "ok": ok,
+            "tools_count": len(tools),
+            "tools": tools,
+            "environment": st["environment"],
+            "live_execution_enabled": st["live_execution_enabled"],
+            "stop_shares": stop["shares"],
+        }
+    except LivePackageUnavailableError as exc:
+        # Initialization and listing still succeeded; report the missing capability.
+        return {"ok": False, "tools_count": len(tools), "tools": tools, "unavailable": str(exc)}
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint supporting --smoke/--self-check or stdio MCP transport."""
-    ap = argparse.ArgumentParser(description="Tier-0 native NautilusTrader v2 FastMCP server")
+    ap = argparse.ArgumentParser(description="Tier-0 native NautilusTrader v2 MCP server")
     ap.add_argument("--smoke", action="store_true", help="Verify all 12 tools offline and exit")
     ap.add_argument("--self-check", action="store_true", help="Alias for --smoke")
+    ap.add_argument(
+        "--readonly-http",
+        action="store_true",
+        help="Serve only the two read-only projections over stateless HTTP on 127.0.0.1 (SDK 2.x)",
+    )
+    ap.add_argument("--port", type=int, default=READONLY_DEFAULT_PORT, help="Loopback port")
+    ap.add_argument(
+        "--synthetic-options-fixture",
+        type=Path,
+        default=None,
+        help="Opt in to an original synthetic options fixture (review and tests only)",
+    )
+    ap.add_argument(
+        "--synthetic-clock",
+        type=_parse_synthetic_clock,
+        default=None,
+        help="ISO-8601 clock with offset that belongs to the synthetic options fixture",
+    )
+    ap.add_argument(
+        "--synthetic-bridge-data-root",
+        type=Path,
+        default=None,
+        help="Opt in to an original synthetic TV bridge audit store under this data root",
+    )
+    ap.add_argument(
+        "--list-readonly-tools",
+        action="store_true",
+        help="With --readonly-http: print the registered read-only tools and exit",
+    )
+    ap.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Stdio with the eleven read tools; stage_semi_auto_order_preset is not registered",
+    )
     args = ap.parse_args(argv)
+    if args.read_only and (args.readonly_http or args.smoke or args.self_check):
+        ap.error("--read-only selects the stdio transport and takes no other mode")
+    if args.readonly_http:
+        return run_readonly_http(args)
     if args.smoke or args.self_check:
         res = run_smoke_check()
         print(json.dumps(res, indent=2))
         return 0 if res["ok"] else 1
+    if args.read_only:
+        # Server-side omission (Hygiene 448/e7940): a call to the stager is an unknown tool
+        # at the protocol layer and never reaches its handler.
+        mcp.remove_tool(STAGER_TOOL_NAME)
     mcp.run(transport="stdio")
     return 0
 
