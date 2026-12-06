@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import math
 import os
@@ -340,12 +341,17 @@ GATE1_ORDER_QUANTITY_KEYS: tuple[str, ...] = (*GATE1_REQUESTED_QTY_KEYS, "fill_r
 def _gate1_quantity(val: Any) -> float | None:
     """R10 P2-1: a finite real quantity as a Python float, else `None`.
 
-    Accepts built-in `int`/`float`, `Decimal` and finite NumPy integer/floating scalars
-    (programmatic receipts); rejects `bool`/`numpy.bool_`, strings, `None`, other types, NaN/inf.
+    Accepts built-in `int`/`float`, `Decimal` and finite NumPy scalars of real numeric kind
+    (`i`/`u`/`f`, programmatic receipts); rejects `bool`/`numpy.bool_`, NumPy durations/datetimes
+    and other kinds, strings, `None`, other types and NaN/inf.
     """
-    if isinstance(val, (bool, np.bool_)) or not isinstance(
-        val, (int, float, Decimal, np.integer, np.floating)
-    ):
+    if isinstance(val, np.generic):
+        # R11 P1-2: only real numeric NumPy kinds (signed, unsigned, floating). `timedelta64` is
+        # an `np.integer` subclass but a duration ("m"), never a quantity; datetime ("M"), bool
+        # ("b"), complex, string and object scalars are rejected before any float conversion.
+        if val.dtype.kind not in ("i", "u", "f"):
+            return None
+    elif isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
         return None
     try:
         out = float(val)
@@ -1105,6 +1111,17 @@ def evaluate_hftbacktest_multi_order_markout(
         _assert_prewall_request(ts_e, horizon_ns if ts_e is not None else None)
 
     signal_conditioned_cnt = sum(1 for _s, _q, _t, ts_e in tasks if ts_e is not None)
+    # R11 P1-1: bind each order receipt to the exact replayed market-frame content.
+    frame_digest: dict[int, str] = {}
+    task_digests = [
+        _l1_replay_input_sha256(
+            sym_d,
+            ts_d,
+            frame_digest.setdefault(id(q_d), _l1_frame_sha256(q_d)),
+            frame_digest.setdefault(id(t_d), _l1_frame_sha256(t_d)),
+        )
+        for sym_d, q_d, t_d, ts_d in tasks
+    ]
 
     def _run_model(
         qm: Literal["risk_adverse", "power_prob"],
@@ -1119,7 +1136,7 @@ def evaluate_hftbacktest_multi_order_markout(
         markouts: list[float] = []
         events_total = 0
         order_receipts: list[dict[str, Any]] = []
-        for sym_t, qdf, tdf, ts_e in tasks:
+        for task_i, (sym_t, qdf, tdf, ts_e) in enumerate(tasks):
             r: dict[str, Any]
             if qdf.is_empty() or tdf.is_empty():
                 # R7 P1-2: no tape for this requested order -> fail-closed receipt, no engine run.
@@ -1173,6 +1190,7 @@ def evaluate_hftbacktest_multi_order_markout(
                     "passive_filled": bool(r.get("passive_filled") is True),
                     "exec_qty": r.get("exec_qty"),
                     "clock_after_initial_elapse_ns": r.get("clock_after_initial_elapse_ns"),
+                    "replay_input_sha256": task_digests[task_i],
                 }
                 | {k: r.get(k) for k in GATE1_ORDER_EVIDENCE_KEYS}
                 | {
@@ -2786,6 +2804,8 @@ def evaluate_six_gate_falsification(
     f2 = falsify_trade_returns(np.asarray(bt2.trade_returns, float), **kw)
     l1: dict[str, Any] | None = None
     if precomputed_l1_markout is not None:
+        # R11 P1-1: supplied raw frames are preflighted before any precomputed reuse.
+        _preflight_l1_inputs(None, l1_quotes_df, l1_trades_df, None)
         l1 = dict(precomputed_l1_markout)
     elif l1_quotes_df is not None and l1_trades_df is not None:
         sym = str(bars_df["symbol"][0] if "symbol" in bars_df.columns else "TEST").upper()
@@ -2858,6 +2878,59 @@ def evaluate_six_gate_falsification(
     return rep
 
 
+def _l1_frame_sha256(df: pl.DataFrame) -> str:
+    """R11 P1-1: content digest of one market frame (schema + values, chunk-layout independent)."""
+    buf = io.BytesIO()
+    df.rechunk().write_ipc(buf, compression="uncompressed")
+    return hashlib.sha256(buf.getvalue()).hexdigest()
+
+
+def _l1_replay_input_sha256(symbol: str, entry_ts_ns: int | None, quotes: str, trades: str) -> str:
+    """R11 P1-1: digest binding one replayed order to its symbol, decision and frame contents."""
+    body = json.dumps([symbol, entry_ts_ns, quotes, trades], separators=(",", ":"))
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _preflight_l1_inputs(
+    slices: Any,
+    quotes_df: pl.DataFrame | None,
+    trades_df: pl.DataFrame | None,
+    horizon_ns: int | None,
+) -> None:
+    """R11 P1-1: lossless pre-wall preflight of every supplied market frame and requested label.
+
+    Runs before any precomputed-cache reuse, so a supplied frame or decision past the cutoff
+    raises `PreWallViolationError` whether or not a cache is also supplied.
+    """
+    frames: list[tuple[str, Any]] = [("quotes_df", quotes_df), ("trades_df", trades_df)]
+    requests: list[int] = []
+    for item in slices if slices is not None else ():
+        if isinstance(item, (tuple, list)) and len(item) in (3, 4):
+            frames += [("quotes_df", item[1]), ("trades_df", item[2])]
+            if len(item) == 4 and item[3] is not None:
+                requests.append(int(item[3]))
+    checked: set[int] = set()
+    for name, frame in frames:
+        if isinstance(frame, pl.DataFrame) and frame.height > 0 and id(frame) not in checked:
+            _lossless_prewall_t_ns(frame, frame=name)
+            checked.add(id(frame))
+    for entry in requests:
+        _assert_prewall_request(entry, horizon_ns)
+
+
+def _l1_cached_horizon_is(doc: Any, horizon_ns: int) -> bool:
+    """R11 P1-1: a cached side and every one of its orders carry exactly the requested horizon."""
+    if not isinstance(doc, Mapping):
+        return False
+    raw = doc.get("order_receipts", [doc])
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return False
+    horizons = [doc.get("markout_horizon_ns")] + [
+        o.get("markout_horizon_ns") if isinstance(o, Mapping) else None for o in raw
+    ]
+    return all(_is_strict_int(h) and int(h) == horizon_ns for h in horizons)
+
+
 def _l1_selection_identities(slices: Any) -> list[tuple[str, int]] | None:
     """R10 P1-1: `(SYMBOL, decision ns)` per explicitly selected slice, `None` if unresolvable."""
     out: list[tuple[str, int]] = []
@@ -2871,9 +2944,38 @@ def _l1_selection_identities(slices: Any) -> list[tuple[str, int]] | None:
     return out
 
 
-def _l1_receipt_matches_selection(doc: Any, wanted: list[tuple[str, int]] | None) -> bool:
-    """R10 P1-1: a cached side represents exactly the selected signals (identity, order, count)."""
+def _l1_selection_digests(slices: Any) -> list[str] | None:
+    """R11 P1-1: replay-input digest per explicitly selected slice, `None` if unresolvable."""
+    out: list[str] = []
+    memo: dict[int, str] = {}
+    try:
+        for item in slices:
+            sym, quotes, trades, entry = item
+            if not (isinstance(quotes, pl.DataFrame) and isinstance(trades, pl.DataFrame)):
+                return None
+            q_d = memo.setdefault(id(quotes), _l1_frame_sha256(quotes))
+            t_d = memo.setdefault(id(trades), _l1_frame_sha256(trades))
+            out.append(_l1_replay_input_sha256(str(sym).upper(), int(entry), q_d, t_d))
+    except (TypeError, ValueError):
+        return None
+    return out
+
+
+def _l1_receipt_matches_selection(
+    doc: Any,
+    wanted: list[tuple[str, int]] | None,
+    digests: list[str] | None = None,
+    horizon_ns: int | None = None,
+) -> bool:
+    """R10/R11 P1-1: a cached side is exactly the selected replay.
+
+    Identity, order and count of the selected signals (R10), plus (R11) the requested horizon on
+    the side and every order, and each order's recorded `replay_input_sha256` equal to the digest
+    of the explicitly supplied market frames.
+    """
     if wanted is None or not isinstance(doc, Mapping):
+        return False
+    if horizon_ns is not None and not _l1_cached_horizon_is(doc, horizon_ns):
         return False
     raw = doc.get("order_receipts", [doc])
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
@@ -2884,6 +2986,12 @@ def _l1_receipt_matches_selection(doc: Any, wanted: list[tuple[str, int]] | None
             return False
         got.append((str(o.get("symbol", "")).upper(), int(o["entry_ts_ns"])))
     n_eval = doc.get("orders_evaluated", len(got))
+    if (
+        digests is not None
+        and [o.get("replay_input_sha256") if isinstance(o, Mapping) else None for o in raw]
+        != digests
+    ):
+        return False
     return got == wanted and _is_strict_int(n_eval) and int(n_eval) == len(wanted)
 
 
@@ -2906,9 +3014,9 @@ def evaluate_early_second_six_gate_falsification(
     ]
     | None = None,
     l1_symbol: str = "MRNA",
-    l1_side: Literal["BUY", "SELL", "BOTH"] = "BUY",
+    l1_side: Literal["BUY", "SELL", "BOTH", "LONG", "SHORT"] | None = None,
     min_l1_fills: int = MIN_CPCV_SAMPLES,
-    l1_markout_horizon_ns: int = 30_000_000_000,
+    l1_markout_horizon_ns: int | None = None,
     cost_delta_2x_bps: float = 4.0,
     precomputed_l1_markout: Mapping[str, Any] | None = None,
     precomputed_l1_markout_by_leg: Mapping[str, Mapping[str, Any] | None] | None = None,
@@ -2954,6 +3062,20 @@ def evaluate_early_second_six_gate_falsification(
         )
         return l_doc, s_doc
 
+    # R11 P1-1: a requested direction / horizon (explicit argument) binds every cached side; the
+    # replay paths keep their historical defaults (BUY, 30 s) when the argument is omitted.
+    side_requested = l1_side is not None
+    side_eff = (
+        {"LONG": "BUY", "SHORT": "SELL"}.get(str(l1_side).upper(), str(l1_side).upper())
+        if l1_side is not None
+        else "BUY"
+    )
+    horizon_eff = int(l1_markout_horizon_ns) if l1_markout_horizon_ns is not None else 30 * 10**9
+    has_cache = precomputed_l1_markout_by_leg is not None or precomputed_l1_markout is not None
+    if has_cache:
+        # R11 P1-1: every supplied market frame and requested label is preflighted BEFORE reuse.
+        _preflight_l1_inputs(l1_slices, l1_quotes_df, l1_trades_df, horizon_eff)
+
     l1_long: dict[str, Any]
     l1_short: dict[str, Any]
     if precomputed_l1_markout_by_leg is not None:
@@ -2969,7 +3091,7 @@ def evaluate_early_second_six_gate_falsification(
             if side_norm == "BUY":
                 l1_long = (
                     dict(precomputed_l1_markout)
-                    if l1_side in ("BUY", "BOTH")
+                    if side_eff in ("BUY", "BOTH")
                     else _missing_dir_l1("BUY", "l1_side_mismatch")
                 )
                 l1_short = _missing_dir_l1("SELL", "missing_short_l1_evidence")
@@ -2977,13 +3099,13 @@ def evaluate_early_second_six_gate_falsification(
                 l1_long = _missing_dir_l1("BUY", "missing_long_l1_evidence")
                 l1_short = (
                     dict(precomputed_l1_markout)
-                    if l1_side in ("SELL", "BOTH")
+                    if side_eff in ("SELL", "BOTH")
                     else _missing_dir_l1("SELL", "l1_side_mismatch")
                 )
-            elif side_norm is None and l1_side == "BUY":
+            elif side_norm is None and side_eff == "BUY":
                 l1_long = dict(precomputed_l1_markout)
                 l1_short = _missing_dir_l1("SELL", "missing_short_l1_evidence")
-            elif side_norm is None and l1_side == "SELL":
+            elif side_norm is None and side_eff == "SELL":
                 l1_long = _missing_dir_l1("BUY", "missing_long_l1_evidence")
                 l1_short = dict(precomputed_l1_markout)
             else:
@@ -2995,24 +3117,20 @@ def evaluate_early_second_six_gate_falsification(
     elif l1_slices is not None:
         # R9 P1-1: an explicitly supplied selection (including `[]` / `()`) is replayed exactly as
         # given (zero orders when empty); raw-tape fallback applies ONLY when it is omitted (None).
-        if l1_side not in ("BUY", "SELL", "BOTH"):
+        if side_eff not in ("BUY", "SELL", "BOTH"):
             raise ValueError(f"Unsupported l1_side {l1_side!r}; expected 'BUY', 'SELL', or 'BOTH'")
         l1_long = (
-            evaluate_hftbacktest_multi_order_markout(
-                l1_slices, side="BUY", horizon_ns=l1_markout_horizon_ns
-            )
-            if l1_side in ("BUY", "BOTH")
+            evaluate_hftbacktest_multi_order_markout(l1_slices, side="BUY", horizon_ns=horizon_eff)
+            if side_eff in ("BUY", "BOTH")
             else _missing_dir_l1("BUY", "missing_long_l1_evidence")
         )
         l1_short = (
-            evaluate_hftbacktest_multi_order_markout(
-                l1_slices, side="SELL", horizon_ns=l1_markout_horizon_ns
-            )
-            if l1_side in ("SELL", "BOTH")
+            evaluate_hftbacktest_multi_order_markout(l1_slices, side="SELL", horizon_ns=horizon_eff)
+            if side_eff in ("SELL", "BOTH")
             else _missing_dir_l1("SELL", "missing_short_l1_evidence")
         )
     elif l1_quotes_df is not None and l1_trades_df is not None:
-        if l1_side not in ("BUY", "SELL", "BOTH"):
+        if side_eff not in ("BUY", "SELL", "BOTH"):
             raise ValueError(f"Unsupported l1_side {l1_side!r}; expected 'BUY', 'SELL', or 'BOTH'")
         l1_long = (
             evaluate_hftbacktest_multi_order_markout(
@@ -3020,9 +3138,9 @@ def evaluate_early_second_six_gate_falsification(
                 trades_df=l1_trades_df,
                 symbol=l1_symbol,
                 side="BUY",
-                horizon_ns=l1_markout_horizon_ns,
+                horizon_ns=horizon_eff,
             )
-            if l1_side in ("BUY", "BOTH")
+            if side_eff in ("BUY", "BOTH")
             else _missing_dir_l1("BUY", "missing_long_l1_evidence")
         )
         l1_short = (
@@ -3031,9 +3149,9 @@ def evaluate_early_second_six_gate_falsification(
                 trades_df=l1_trades_df,
                 symbol=l1_symbol,
                 side="SELL",
-                horizon_ns=l1_markout_horizon_ns,
+                horizon_ns=horizon_eff,
             )
-            if l1_side in ("SELL", "BOTH")
+            if side_eff in ("SELL", "BOTH")
             else _missing_dir_l1("SELL", "missing_short_l1_evidence")
         )
     elif l1_quotes_df is not None or l1_trades_df is not None:
@@ -3043,32 +3161,47 @@ def evaluate_early_second_six_gate_falsification(
         l1_long = _missing_dir_l1("BUY", "missing_l1_evidence")
         l1_short = _missing_dir_l1("SELL", "missing_l1_evidence")
 
-    # R10 P1-1: an explicit selection (including `[]` / `()` or a narrowed list) outranks a
-    # competing precomputed cache. A cached side is reused only when its receipts are exactly the
-    # selected signals (symbol and decision time, in order, same count); otherwise the explicit
-    # selection itself is replayed, so a cache can never widen, narrow or replace it.
-    if l1_slices is not None and (
-        precomputed_l1_markout_by_leg is not None or precomputed_l1_markout is not None
-    ):
-        if l1_side not in ("BUY", "SELL", "BOTH"):
+    # R10/R11 P1-1: an explicit selection (including `[]` / `()` or a narrowed list) outranks a
+    # competing precomputed cache. A cached side is reused only when it is exactly the selected
+    # replay -- the same signals (symbol, decision, order, count), the requested horizon on every
+    # order, and orders whose `replay_input_sha256` matches the supplied market frames -- otherwise
+    # the explicit selection itself is replayed, so a cache can never substitute for it.
+    if l1_slices is not None and has_cache:
+        if side_eff not in ("BUY", "SELL", "BOTH"):
             raise ValueError(f"Unsupported l1_side {l1_side!r}; expected 'BUY', 'SELL', or 'BOTH'")
         wanted = _l1_selection_identities(l1_slices)
-        if not _l1_receipt_matches_selection(l1_long, wanted):
+        digests = _l1_selection_digests(l1_slices)
+        if digests is None or not _l1_receipt_matches_selection(
+            l1_long, wanted, digests, horizon_eff
+        ):
             l1_long = (
                 evaluate_hftbacktest_multi_order_markout(
-                    l1_slices, side="BUY", horizon_ns=l1_markout_horizon_ns
+                    l1_slices, side="BUY", horizon_ns=horizon_eff
                 )
-                if l1_side in ("BUY", "BOTH")
+                if side_eff in ("BUY", "BOTH")
                 else _missing_dir_l1("BUY", "missing_long_l1_evidence")
             )
-        if not _l1_receipt_matches_selection(l1_short, wanted):
+        if digests is None or not _l1_receipt_matches_selection(
+            l1_short, wanted, digests, horizon_eff
+        ):
             l1_short = (
                 evaluate_hftbacktest_multi_order_markout(
-                    l1_slices, side="SELL", horizon_ns=l1_markout_horizon_ns
+                    l1_slices, side="SELL", horizon_ns=horizon_eff
                 )
-                if l1_side in ("SELL", "BOTH")
+                if side_eff in ("SELL", "BOTH")
                 else _missing_dir_l1("SELL", "missing_short_l1_evidence")
             )
+    elif has_cache and l1_markout_horizon_ns is not None:
+        # R11 P1-1: an omitted selection reuses a cached side only at the requested horizon.
+        if not l1_long.get("error") and not _l1_cached_horizon_is(l1_long, horizon_eff):
+            l1_long = _missing_dir_l1("BUY", "precomputed_l1_horizon_mismatch")
+        if not l1_short.get("error") and not _l1_cached_horizon_is(l1_short, horizon_eff):
+            l1_short = _missing_dir_l1("SELL", "precomputed_l1_horizon_mismatch")
+    if side_requested and side_eff == "BUY":
+        # R11 P1-1: a requested direction never admits the other side, cached or replayed.
+        l1_short = _missing_dir_l1("SELL", "missing_short_l1_evidence")
+    elif side_requested and side_eff == "SELL":
+        l1_long = _missing_dir_l1("BUY", "missing_long_l1_evidence")
 
     g1_long, fills_long = _evaluate_l1_gate1(
         l1_long, min_l1_fills=min_l1_fills, expected_side="BUY", require_side=True

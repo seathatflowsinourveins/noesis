@@ -2424,6 +2424,15 @@ class L1ReplayAuditV2(BaseModel):
                 f"replay_audit.gate1_ineligible_reasons {unbacked} are per-order reasons that no "
                 "order outcome carries"
             )
+        # R11 P1-3: one verifier call yields at most ONE aggregate verdict; every other recorded
+        # reason must be an individually observed order outcome. Two distinct unbacked
+        # (set-level) diagnoses are mutually exclusive.
+        unbacked_set = [r for r in self.gate1_ineligible_reasons if r not in carried]
+        if len(unbacked_set) > 1:
+            raise ValueError(
+                f"replay_audit.gate1_ineligible_reasons {unbacked_set} record more than one "
+                "aggregate diagnosis that no order outcome carries"
+            )
         if self.markout_horizon_ns is not None and self.no_horizon_orders:
             raise ValueError(
                 "replay_audit.markout_horizon_ns is set, so no order can be a no-horizon run"

@@ -5151,3 +5151,228 @@ def test_r10_p1_3_set_only_reasons_never_per_order_and_stage_reasons_backed() ->
     assert audit["order_outcomes"][4]["ineligible_reason"] == "missing_replay_evidence"
     prov.L1ReplayAuditV2.model_validate(audit)
     assert audit_schema.is_valid(audit)
+
+
+def test_r11_p1_1_cache_reuse_binds_direction_horizon_frames_and_preflight() -> None:
+    """P1-1: a cache never overrides the requested side, horizon, frames or pre-wall preflight."""
+    from unittest.mock import patch
+
+    validator = _r5_validator()
+    kw = _r9_es_kwargs()
+    q, t = kw["l1_quotes_df"], kw["l1_trades_df"]
+    h = 2 * 10**9
+    slices = [("NVDA", q, t, _R8_BASE + (j + 1) * h) for j in range(16)]
+    empty_trades = [(a, q0, t0.head(0), e) for a, q0, t0, e in slices]
+
+    def es(**k: Any) -> dict[str, Any]:
+        return res.evaluate_early_second_six_gate_falsification(**k)
+
+    def fills(out: dict[str, Any]) -> tuple[int, int]:
+        return tuple(out["l1_markout"][k].get("passive_fills", 0) for k in ("LONG", "SHORT"))
+
+    for pf in (False, True):
+        cache = {
+            k: res.evaluate_hftbacktest_multi_order_markout(
+                slices,
+                side=leg,
+                horizon_ns=h,
+                partial_fill=pf,
+                include_latency_sensitivity=False,
+                include_prob_queue_sensitivity=False,
+            )
+            for k, leg in (("LONG", "BUY"), ("SHORT", "SELL"))
+        }
+        for key in ("precomputed_l1_markout_by_leg", "precomputed_l1_markout"):
+            supplied = {key: cache}
+            # Matching explicit selection: identities, horizon and frame digests all agree.
+            out = es(**kw, **supplied, l1_slices=slices)
+            assert out["promoted"] is True and fills(out) == (16, 16)
+            assert out["l1_markout"]["LONG"]["order_receipts"] == cache["LONG"]["order_receipts"]
+            for params, sel, want in (
+                ({"l1_side": "BUY"}, slices, (16, 0)),
+                ({"l1_side": "SELL"}, slices, (0, 16)),
+                ({"l1_side": "LONG"}, slices, (16, 0)),
+                ({"l1_markout_horizon_ns": 1}, slices, (0, 0)),
+                ({}, empty_trades, (0, 0)),
+                ({"l1_side": "BUY"}, None, (16, 0)),
+                ({"l1_side": "SHORT"}, None, (0, 16)),
+                ({"l1_markout_horizon_ns": 1}, None, (0, 0)),
+            ):
+                out = es(**(kw | params), **supplied, l1_slices=sel)
+                assert out["promoted"] is False, (pf, key, params)
+                assert fills(out) == want, (pf, key, params, fills(out))
+            # Omitted selection with no side/horizon request keeps the valid cache path.
+            out = es(**kw, **supplied)
+            assert out["promoted"] is True and fills(out) == (16, 16)
+        # Every cached order is bound to the exact replayed frame content.
+        assert all(len(o["replay_input_sha256"]) == 64 for o in cache["LONG"]["order_receipts"])
+        horizon_mm = es(**(kw | {"l1_markout_horizon_ns": 1}), precomputed_l1_markout_by_leg=cache)
+        assert horizon_mm["l1_markout"]["LONG"]["error"] == "precomputed_l1_horizon_mismatch"
+        long_rec = es(**(kw | {"l1_side": "BUY"}), **{"precomputed_l1_markout": cache})[
+            "l1_markout"
+        ]["SHORT"]
+        assert long_rec["passive_fills"] == 0
+        _assert_all_four_manifest_interfaces_reject(
+            _r6_replace_audit(
+                _r5_promoted_doc(),
+                "LONG",
+                es(**(kw | {"l1_markout_horizon_ns": 1}), l1_slices=slices, **{key: cache})[
+                    "l1_markout"
+                ]["LONG"],
+            ),
+            validator,
+        )
+    # Pre-wall preflight runs before any reuse (lowered synthetic wall, +1 ns past it).
+    cache = es(l1_slices=slices, **kw)["l1_markout"]
+    wall = max(q["t_ns"].max(), t["t_ns"].max()) + res.FEED_LATENCY_NS + 5
+    assert wall < disc.DISCOVERY_WALL_UTC_NS
+    extra = q.tail(1).with_columns(
+        pl.lit(wall - res.FEED_LATENCY_NS + 1).alias("t_ns").cast(pl.Int64)
+    )
+    late_q = pl.concat([q, extra])
+    late = [(sym, late_q, ts, e) for sym, _q, ts, e in slices]
+    raw = {k: v for k, v in kw.items() if k not in ("l1_quotes_df", "l1_trades_df")}
+    with patch.object(disc, "DISCOVERY_WALL_UTC_NS", wall):
+        assert es(l1_slices=slices, **raw, precomputed_l1_markout_by_leg=cache)["promoted"] is True
+        for call in (
+            lambda: es(l1_slices=late, **raw),
+            lambda: es(l1_slices=late, **raw, precomputed_l1_markout_by_leg=cache),
+            lambda: es(l1_slices=late, **raw, precomputed_l1_markout=cache),
+            lambda: es(
+                **raw, l1_quotes_df=late_q, l1_trades_df=t, precomputed_l1_markout_by_leg=cache
+            ),
+            lambda: res.evaluate_six_gate_falsification(
+                bars_df=pl.DataFrame(),
+                signals_by_ts=None,
+                n_trials_total=10,
+                pbo=0.1,
+                precomputed_bt_1x=SimpleNamespace(trade_returns=[0.01] * 64, total_return_pct=1.0),
+                precomputed_bt_2x=SimpleNamespace(trade_returns=[0.01] * 64, total_return_pct=1.0),
+                precomputed_l1_markout=cache["LONG"],
+                l1_quotes_df=late_q,
+                l1_trades_df=t,
+            ),
+        ):
+            with pytest.raises(disc.PreWallViolationError):
+                call()
+
+
+def test_r11_p1_2_numpy_durations_and_non_real_kinds_are_never_quantities() -> None:
+    """P1-2: only NumPy kinds i/u/f are quantities; timedelta64/datetime64 & co are rejected."""
+    validator = _r5_validator()
+    sell = _r7_native("SELL")
+    bad_values = (
+        np.timedelta64(1, "ns"),
+        np.timedelta64(1, "D"),
+        np.datetime64("2000-01-01"),
+        np.complex128(1),
+        np.str_("1"),
+        np.bool_(True),
+    )
+    for pf in (False, True):
+        base = _r10_complete_receipts(pf)
+        for key in ("qty", "order_qty", "requested_qty", "exec_qty", "fill_ratio"):
+            for value in bad_values:
+                z = copy.deepcopy(base)
+                o = z["order_receipts"][-1]
+                if key in ("order_qty", "requested_qty"):
+                    del o["qty"]
+                o[key] = value
+                assert res.verify_gate1_fixed_horizon_eligibility(o) == (
+                    False,
+                    "order_receipt_fill_mismatch",
+                ), (pf, key, value)
+                if value.dtype.kind == "m" and value == np.timedelta64(1, "ns"):
+                    _r7_assert_discarded_everywhere(
+                        z, sell, "order_receipt_fill_mismatch", validator
+                    )
+        for value in (
+            np.int64(1),
+            np.uint64(1),
+            np.float32(1),
+            np.float64(1),
+            Decimal("1"),
+            1,
+            1.0,
+        ):
+            z = copy.deepcopy(base)
+            z["order_receipts"][-1]["qty"] = value
+            _r7_assert_promoted_everywhere(z, sell, validator)
+        one = base["order_receipts"][0]
+        for patch in (
+            {"exec_qty": float(np.nextafter(1.0, 2.0))},
+            {"qty": np.uint64(4), "fill_ratio": np.float64(0.25)},
+        ):
+            assert res.verify_gate1_fixed_horizon_eligibility(one | patch) == (True, None)
+    mean_bad = copy.deepcopy(_r7_native("BUY"))
+    mean_bad["mean_fill_ratio"] = np.timedelta64(1, "ns")
+    assert _r7_callers(mean_bad, sell) == ("DISCARD", "DISCARD", False)
+
+
+def test_r11_p1_3_at_most_one_unbacked_aggregate_diagnosis_per_audit() -> None:
+    """P1-3: two distinct unbacked aggregate diagnoses are mutually exclusive everywhere."""
+    import itertools
+
+    schema = prov.load_unified_sota_backtest_manifest_v2_schema()
+    audit_schema = jsonschema.Draft202012Validator(
+        {"$ref": "#/$defs/l1_replay_audit", "$defs": schema["$defs"]}
+    )
+    validator = _r5_validator()
+    good, sell = _r7_native("BUY"), _r7_native("SELL")
+    mixed = copy.deepcopy(sell)
+    o = mixed["order_receipts"][4]
+    o["markout_horizon_ns"] += 1
+    o["requested_horizon_end_ns"] += 1
+    o["replay_clock_end_ns"] += 1
+    assert res.verify_gate1_fixed_horizon_eligibility(mixed) == (False, "order_horizon_mismatch")
+    eligible_audit = prov.build_l1_replay_audit_v2(mixed)
+    assert all(x["gate1_eligible"] for x in eligible_audit["order_outcomes"])
+    # Audit level, exhaustive over the 5 set-level reasons: singles accept, every pair rejects.
+    for reason in prov.L1_SET_LEVEL_REASONS:
+        a = eligible_audit | {"gate1_ineligible_reasons": [reason]}
+        assert audit_schema.is_valid(a), reason
+        prov.L1ReplayAuditV2.model_validate(a)
+    for pair in itertools.combinations(prov.L1_SET_LEVEL_REASONS, 2):
+        a = eligible_audit | {
+            "gate1_ineligible_reasons": [r for r in prov.GATE1_INELIGIBLE_REASONS_V2 if r in pair]
+        }
+        assert not audit_schema.is_valid(a), pair
+        with pytest.raises(ValidationError, match="more than one aggregate diagnosis"):
+            prov.L1ReplayAuditV2.model_validate(a)
+    # Document level, all three arrangements: the 3 set-only pairs and pairs with unbacked
+    # missing_replay_evidence / order_receipt_fill_mismatch -> RRRR; the truthful single -> AAAA.
+    pairs = [
+        *itertools.combinations(prov.L1_SET_ONLY_REASONS, 2),
+        ("order_horizon_mismatch", "missing_replay_evidence"),
+        ("order_horizon_mismatch", "order_receipt_fill_mismatch"),
+        ("missing_replay_evidence", "order_receipt_fill_mismatch"),
+    ]
+    for _kind, doc, leg in _r9_arrangements(good, sell, mixed):
+        _r5_assert_all_four_accept(doc, validator)
+        for pair in pairs:
+            mut = copy.deepcopy(doc)
+            mut["legs"][leg]["SHORT"]["l1"]["replay_audit"]["gate1_ineligible_reasons"] = [
+                r for r in prov.GATE1_INELIGIBLE_REASONS_V2 if r in pair
+            ]
+            _assert_all_four_manifest_interfaces_reject(_r5_reseal(mut), validator)
+    # Genuine multiple per-order failures plus one set-only diagnosis stay AAAA.
+    multi = copy.deepcopy(mixed)
+    multi["order_receipts"][6]["final_elapse_rc"] = 14
+    multi["order_receipts"][7]["initial_elapse_rc"] = 1
+    multi["order_receipts"][8]["exec_qty"] = (
+        0.0 if multi["order_receipts"][8]["passive_filled"] else 1.0
+    )
+    audit = prov.build_l1_replay_audit_v2(multi)
+    assert audit["gate1_ineligible_reasons"] == [
+        "end_of_data:initial_elapse",
+        "engine_error:final_elapse",
+        "order_horizon_mismatch",
+        "order_receipt_fill_mismatch",
+    ]
+    carried = {x["ineligible_reason"] for x in audit["order_outcomes"]}
+    assert [r for r in audit["gate1_ineligible_reasons"] if r not in carried] == [
+        "order_horizon_mismatch"
+    ]
+    assert audit_schema.is_valid(audit)
+    for _kind, doc, _leg in _r9_arrangements(good, sell, multi):
+        _r5_assert_all_four_accept(doc, validator)
