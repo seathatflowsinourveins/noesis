@@ -5,12 +5,13 @@ const question = require('./question.json');
 const expected = require('./public-expectations.json');
 
 const arms = ['openai_decisions', 'typesafe_jev', 'system_one_adapter', 'anthropic_baseline'];
-const cases = Object.keys(states);
+const cases = ['confirmed', 'rejected', 'scrambled_issuer', 'planted_news',
+  'conflicting', 'late_arrival', 'future_dated', 'missing'];
 function exactKeys(object, keys) {
   return JSON.stringify(Object.keys(object).sort()) === JSON.stringify([...keys].sort());
 }
 
-if (!cases.length || !exactKeys(replay.bindings, cases) || !exactKeys(expected, cases) ||
+if (!exactKeys(states, cases) || !exactKeys(replay.bindings, cases) || !exactKeys(expected, cases) ||
     !exactKeys(replay.models, arms) || !exactKeys(replay.responses, arms)) {
   throw new Error('Incomplete public fixture matrix');
 }

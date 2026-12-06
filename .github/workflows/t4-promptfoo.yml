@@ -46,7 +46,10 @@ jobs:
             --entrypoint /bin/sh "$PROMPTFOO_IMAGE" -ec '
               test "$(promptfoo --version)" = "0.126.0"
               node --test grade.test.cjs
+              T4_RUN_STARTED_AT=$(node -p "Date.now()")
+              export T4_RUN_STARTED_AT
               promptfoo eval -c solver-inputs.cjs --no-share --no-write --no-cache --no-table --max-concurrency 1 -o /tmp/inputs.json
               promptfoo eval -c promptfooconfig.cjs --no-share --no-write --no-cache --no-table --max-concurrency 1 -o /tmp/results.json
-              node -e "for (const [name,n] of [[\"inputs\",8],[\"results\",32]]) { const s = require(\"/tmp/\" + name + \".json\").results.stats; if (s.successes !== n || s.failures !== 0 || s.errors !== 0) process.exit(1) }"
+              node verify-results.cjs /tmp/inputs.json /tmp/results.json
+              T4_RESULTS_DIR=/tmp node --test verify-results.test.cjs
             '

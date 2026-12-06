@@ -1,6 +1,7 @@
 const { createHash } = require('node:crypto');
 const expected = require('./public-expectations.json');
 const models = require('./public-replays.json').models;
+const frozenQuestion = require('./question.json');
 
 function digest(value) {
   return createHash('sha256').update(JSON.stringify(value), 'utf8').digest('hex');
@@ -13,7 +14,7 @@ function grade(output, context) {
   if (!Object.hasOwn(expected, caseId) || !Object.hasOwn(models, arm) ||
       card?.kind !== 'public_synthetic' || card.case_id !== caseId ||
       card.backend !== arm || card.model_id !== models[arm] ||
-      card.feature_state_sha256 !== digest(state) ||
+      card.feature_state_sha256 !== digest(state) || question.version !== frozenQuestion.version ||
       card.question_fingerprint !== digest([question.text, question.options])) return false;
 
   const options = question.options;
@@ -38,7 +39,7 @@ function grade(output, context) {
   const values = options.map(option => distribution[option]);
   return values.every(p => Number.isFinite(p) && p >= 0 && p <= 1) &&
     Math.abs(values.reduce((sum, p) => sum + p, 0) - 1) <= 1e-6 &&
-    distribution[choice] === Math.max(...values);
+    options.every(option => option === choice || distribution[option] < distribution[choice]);
 }
 
 module.exports = function assertion(output, context) {

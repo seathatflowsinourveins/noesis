@@ -1228,6 +1228,8 @@
     "evals/t4_promptfoo/solver-inputs.cjs",
     "evals/t4_promptfoo/solver.txt",
     "evals/t4_promptfoo/states.json",
+    "evals/t4_promptfoo/verify-results.cjs",
+    "evals/t4_promptfoo/verify-results.test.cjs",
     "evals/tier0_inspect_eval.py",
     "fnox.toml",
     "justfile",

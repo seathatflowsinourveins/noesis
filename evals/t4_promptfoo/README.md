@@ -1,6 +1,18 @@
 # T4 public synthetic controls
 
-Run `promptfoo eval -c solver-inputs.cjs` to check the eight rendered solver inputs, `promptfoo eval -c promptfooconfig.cjs` to grade the response matrix and `node --test grade.test.cjs` to check the grader's refusal cases. CI runs Promptfoo 0.126.0 in its official image, with the suite mounted read-only and networking disabled.
+CI runs Promptfoo 0.126.0 in its official image, with the suite mounted read-only and networking disabled. To reproduce its checks locally from this directory, use a fresh output directory and record the start before running either evaluation.
+
+```sh
+export T4_RESULTS_DIR="$(mktemp -d)"
+export T4_RUN_STARTED_AT="$(node -p 'Date.now()')"
+node --test grade.test.cjs
+promptfoo eval -c solver-inputs.cjs --no-share --no-write --no-cache -o "$T4_RESULTS_DIR/inputs.json"
+promptfoo eval -c promptfooconfig.cjs --no-share --no-write --no-cache -o "$T4_RESULTS_DIR/results.json"
+node verify-results.cjs "$T4_RESULTS_DIR/inputs.json" "$T4_RESULTS_DIR/results.json"
+node --test verify-results.test.cjs
+```
+
+The file check requires a passing row for every expected identity within this run. It compares each rendered solver input with the frozen template, question and state. For replays it checks the full versioned question separately from the registered fingerprint and grades the returned card against the frozen fixture. Promptfoo redacts hash fields in serialized card variables. The original digests are available in `response.output`. A public fixture choice must have a unique highest probability.
 
 Eight fictional cases exercise an approval, a rejection, swapped issuer evidence, a planted newsletter, conflicting minutes, late delivery, a future record and missing evidence. The public oracle requires `cannot_tell` for the last six. Each case runs through four explicitly synthetic response fixtures. The grader checks the case, backend, fixture model ID, state hash, ordered-question hash, choice and complete probability distribution. The refusal tests change one input or receipt at a time.
 
