@@ -1506,3 +1506,201 @@ def test_strict_cli_fails_closed_when_forbidden_live_ports_active(
         "convergence_audit_failed:['forbidden_live_ports_active:[4001, 7496, 8796, 8798]']"
         in doc["sota_policy_violations"]
     )
+
+
+def test_live_strict_tab_manifest_receipt_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Live --strict --tab-manifest passes valid fresh receipts and fails closed on invalid ones."""
+    orig_run_conv = track_mod.run_convergence_audit
+    orig_which = track_mod.shutil.which
+
+    def _isolated_run_conv(
+        *,
+        repo_root: Path = REPO_ROOT,
+        offline: bool = False,
+        output_path: Path | None = None,
+    ) -> dict[str, Any]:
+        del offline
+        return orig_run_conv(repo_root=repo_root, offline=True, output_path=output_path)
+
+    def _isolated_which(cmd: str) -> str | None:
+        if cmd == "gh":
+            return None
+        return orig_which(cmd)
+
+    def _missing_orca() -> str:
+        raise FileNotFoundError("isolated test: no live orca daemon")
+
+    monkeypatch.setattr(track_mod, "run_convergence_audit", _isolated_run_conv)
+    monkeypatch.setattr(track_mod.shutil, "which", _isolated_which)
+    monkeypatch.setattr(track_mod, "_resolve_orca_executable", _missing_orca)
+
+    worktree_dir = tmp_path / "valid_wt"
+    worktree_dir.mkdir()
+    artifact_file = tmp_path / "valid_artifact.json"
+    artifact_file.write_text('{"ok": true}\n', encoding="utf-8")
+
+    now = datetime.now(UTC)
+    fresh_ts = now.isoformat()
+
+    def _make_tab(**overrides: Any) -> dict[str, Any]:
+        base: dict[str, Any] = {
+            "id": "tab-589",
+            "title": "Item 589 Track 4A",
+            "terminal_handle": "term-589",
+            "worktree": str(worktree_dir),
+            "pr": 280,
+            "framework": "codex",
+            "model": "gpt-6.2-astra",
+            "sandbox": "workspace-write",
+            "effort": "xhigh",
+            "bound_skills": ["verification-before-completion"],
+            "output_artifact": str(artifact_file),
+            "status": "completed",
+        }
+        base.update(overrides)
+        return base
+
+    # 1. Valid fresh receipt passes live --strict with zero errors/violations.
+    valid_path = tmp_path / "valid_tabs.json"
+    valid_path.write_text(
+        json.dumps({"generated_at_utc": fresh_ts, "tabs": [_make_tab()]}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    rc, out, err = _run_strict_cli_isolated(
+        ["--strict", "--json", "--no-output", "--tab-manifest", str(valid_path)],
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert rc == 0, out + err
+    valid_doc = json.loads(out)
+    assert valid_doc["mode"] == "live"
+    assert valid_doc["ok"] is True
+    assert valid_doc["sota_policy_violations"] == []
+    assert valid_doc["orca_fleet"]["tab_manifest_present"] is True
+    assert valid_doc["orca_fleet"]["tab_manifest_ok"] is True
+    assert valid_doc["orca_fleet"]["tab_errors"] == []
+    assert valid_doc["orca_fleet"]["tabs_count"] == 1
+
+    # 2. Offline --strict stays deterministic and green even when tab manifest is absent.
+    absent_path = tmp_path / "does_not_exist_tabs.json"
+    off_rc, off_out, off_err = _run_strict_cli_isolated(
+        ["--offline", "--strict", "--json", "--no-output", "--tab-manifest", str(absent_path)],
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert off_rc == 0, off_out + off_err
+    off_doc = json.loads(off_out)
+    assert off_doc["mode"] == "offline"
+    assert off_doc["ok"] is True
+    assert off_doc["orca_fleet"] == {"skipped": True}
+
+    # 3. Invalid live receipts MUST all fail closed (rc=1, ok=False, tab_manifest_ok=False).
+    invalid_fixtures: list[tuple[str, Path, bool, tuple[str, ...]]] = [
+        ("absent_file", absent_path, False, ("tab_manifest_missing:",)),
+    ]
+
+    md_path = tmp_path / "legacy_markdown.md"
+    md_path.write_text("# Orca Tab Manifest\n\n## Active Tabs\n- tab-1\n", encoding="utf-8")
+    invalid_fixtures.append(("legacy_markdown", md_path, True, ("tab_manifest_json_error:",)))
+
+    json_cases: list[tuple[str, Any, tuple[str, ...]]] = [
+        (
+            "missing_tabs_list",
+            {"generated_at_utc": fresh_ts},
+            ("tab_manifest_missing_tabs_list",),
+        ),
+        (
+            "empty_tabs_missing_ts",
+            {"tabs": []},
+            ("tab_manifest_missing_generated_at_utc", "tab_manifest_empty_tabs"),
+        ),
+        (
+            "stale_generated_at_utc",
+            {"generated_at_utc": "2000-01-01T00:00:00Z", "tabs": [_make_tab()]},
+            ("tab_manifest_stale_generated_at_utc:2000-01-01T00:00:00Z",),
+        ),
+        (
+            "future_generated_at_utc",
+            {
+                "generated_at_utc": (now + timedelta(minutes=10)).isoformat(),
+                "tabs": [_make_tab()],
+            },
+            ("tab_manifest_future_generated_at_utc:",),
+        ),
+        (
+            "naive_generated_at_utc",
+            {
+                "generated_at_utc": now.replace(tzinfo=None).isoformat(),
+                "tabs": [_make_tab()],
+            },
+            ("tab_manifest_naive_generated_at_utc:",),
+        ),
+        (
+            "nonexistent_worktree",
+            {"generated_at_utc": fresh_ts, "tabs": [_make_tab(worktree="/unrelated")]},
+            ("tab[0]:worktree_missing:/unrelated",),
+        ),
+        (
+            "nonexistent_output_artifact",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [_make_tab(output_artifact="does-not-exist")],
+            },
+            ("tab[0]:output_artifact_missing:does-not-exist",),
+        ),
+        (
+            "invalid_status",
+            {"generated_at_utc": fresh_ts, "tabs": [_make_tab(status="unknown")]},
+            ("tab[0]:invalid_status:unknown",),
+        ),
+        (
+            "combined_stale_mismatched_receipt",
+            {
+                "generated_at_utc": "2000-01-01T00:00:00Z",
+                "tabs": [
+                    _make_tab(
+                        worktree="/unrelated",
+                        output_artifact="does-not-exist",
+                        status="unknown",
+                    )
+                ],
+            },
+            (
+                "tab_manifest_stale_generated_at_utc:2000-01-01T00:00:00Z",
+                "tab[0]:invalid_status:unknown",
+                "tab[0]:worktree_missing:/unrelated",
+                "tab[0]:output_artifact_missing:does-not-exist",
+            ),
+        ),
+    ]
+    for case_name, payload, expected_tokens in json_cases:
+        fixture_path = tmp_path / f"{case_name}.json"
+        fixture_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        invalid_fixtures.append((case_name, fixture_path, True, expected_tokens))
+
+    for case_name, fixture_path, expected_present, expected_tokens in invalid_fixtures:
+        bad_rc, bad_out, bad_err = _run_strict_cli_isolated(
+            ["--strict", "--json", "--no-output", "--tab-manifest", str(fixture_path)],
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+        assert bad_rc == 1, (case_name, bad_out, bad_err)
+        bad_doc = json.loads(bad_out)
+        assert bad_doc["mode"] == "live", case_name
+        assert bad_doc["ok"] is False, (case_name, bad_doc)
+        fleet = bad_doc["orca_fleet"]
+        assert fleet["tab_manifest_present"] is expected_present, (case_name, fleet)
+        assert fleet["tab_manifest_ok"] is False, (case_name, fleet)
+        tab_errors = fleet["tab_errors"]
+        violations = bad_doc["sota_policy_violations"]
+        assert tab_errors, (case_name, fleet)
+        assert violations, (case_name, bad_doc)
+        for token in expected_tokens:
+            assert any(token in item for item in tab_errors), (case_name, token, tab_errors)
+            assert any(
+                item.startswith("orca_tab_manifest_error:") and token in item for item in violations
+            ), (case_name, token, violations)

@@ -124,53 +124,6 @@ function Get-PersistedEnvVar {
     return ""
 }
 
-function Get-PreservedOrcaHooks {
-    param([object]$SettingsObj)
-    if ($null -eq $SettingsObj -or -not ($SettingsObj.PSObject.Properties.Name -contains "hooks")) {
-        return $null
-    }
-    $hooksObj = $SettingsObj.hooks
-    if ($null -eq $hooksObj) {
-        return $null
-    }
-    $preserved = [ordered]@{}
-    foreach ($evtProp in $hooksObj.PSObject.Properties) {
-        $keptMatchers = [System.Collections.Generic.List[object]]::new()
-        foreach ($matcherItem in @($evtProp.Value)) {
-            if ($null -eq $matcherItem) { continue }
-            $innerHooks = @()
-            if ($matcherItem.PSObject.Properties.Name -contains "hooks") {
-                $innerHooks = @(
-                    $matcherItem.hooks | Where-Object {
-                        $_ -and ([string]$_.command -match '[/\\]\.orca[/\\]agent-hooks[/\\]')
-                    }
-                )
-            } elseif ($matcherItem.PSObject.Properties.Name -contains "command" -and ([string]$matcherItem.command -match '[/\\]\.orca[/\\]agent-hooks[/\\]')) {
-                $keptMatchers.Add($matcherItem)
-                continue
-            }
-            if ($innerHooks.Count -gt 0) {
-                $copyMatcher = [ordered]@{}
-                foreach ($mp in $matcherItem.PSObject.Properties) {
-                    if ($mp.Name -eq "hooks") {
-                        $copyMatcher["hooks"] = @($innerHooks)
-                    } else {
-                        $copyMatcher[$mp.Name] = $mp.Value
-                    }
-                }
-                $keptMatchers.Add([pscustomobject]$copyMatcher)
-            }
-        }
-        if ($keptMatchers.Count -gt 0) {
-            $preserved[$evtProp.Name] = @($keptMatchers)
-        }
-    }
-    if ($preserved.Count -gt 0) {
-        return [pscustomobject]$preserved
-    }
-    return $null
-}
-
 $EdgarServerSpec = [ordered]@{
     command = "$RepoRootSlash/.venv/Scripts/edgartools-mcp.exe"
     args    = @()
@@ -281,9 +234,10 @@ function Test-IsLegacyPluginKey {
 
 function Invoke-ScrubClaudeSettingsLegacyHooks {
     param(
-        [string]$SettingsPath,
+        [string]$SettingsPath = "",
         [switch]$CheckOnly,
-        [switch]$IsDedicatedHooksFile
+        [switch]$IsDedicatedHooksFile,
+        [object]$SettingsObject = $null
     )
     $result = [ordered]@{
         LegacyFound        = 0
@@ -291,15 +245,23 @@ function Invoke-ScrubClaudeSettingsLegacyHooks {
         OrcaPreserved      = 0
         Changed            = $false
     }
-    if (-not (Test-Path -LiteralPath $SettingsPath)) {
-        return $result
+    if ($null -ne $SettingsObject) {
+        $obj = $SettingsObject
+    } else {
+        if (-not (Test-Path -LiteralPath $SettingsPath)) {
+            return $result
+        }
+        try {
+            $obj = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        } catch {
+            return $result
+        }
     }
-    $obj = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($null -eq $obj) {
+    if ($null -eq $obj -or -not ($obj -is [System.Management.Automation.PSCustomObject])) {
         return $result
     }
     foreach ($hooksKey in @("hooks", "orca-status")) {
-        if (-not ($obj.PSObject.Properties.Name -contains $hooksKey) -or $null -eq $obj.$hooksKey) {
+        if (-not ($obj.PSObject.Properties.Name -contains $hooksKey) -or -not ($obj.$hooksKey -is [System.Management.Automation.PSCustomObject])) {
             continue
         }
         $sectionDirty = $false
@@ -365,7 +327,7 @@ function Invoke-ScrubClaudeSettingsLegacyHooks {
             }
         }
     }
-    if (($obj.PSObject.Properties.Name -contains "enabledPlugins") -and $null -ne $obj.enabledPlugins) {
+    if (($obj.PSObject.Properties.Name -contains "enabledPlugins") -and ($obj.enabledPlugins -is [System.Management.Automation.PSCustomObject])) {
         $newEnabledPlugins = [ordered]@{}
         $pluginsDirty = $false
         foreach ($pkProp in $obj.enabledPlugins.PSObject.Properties) {
@@ -394,6 +356,7 @@ $CodexHooksTarget = Join-Path $CodexDir "hooks.json"
 $AgyHooksTarget = Join-Path $AgyConfigDir "hooks.json"
 $UserHookConfigSpecs = @(
     @{ Path = $ClaudeSettingsTarget; IsDedicatedHooksFile = $false },
+    @{ Path = $AgySettingsTarget; IsDedicatedHooksFile = $false },
     @{ Path = $CodexHooksTarget; IsDedicatedHooksFile = $true },
     @{ Path = $AgyHooksTarget; IsDedicatedHooksFile = $true }
 )
@@ -412,7 +375,7 @@ if ($DryRun) {
     Write-Host "  HomeDir         : $HomeDir" -ForegroundColor Cyan
     Write-Host "  MCP Parity      : OK (6/6 stdio repo configs -> $($ExpectedMcps -join ', '))" -ForegroundColor Green
     Write-Host "  Hooks Zero      : $HooksZero (no .codex/hooks.json, no custom repo runtime hooks)" -ForegroundColor Cyan
-    Write-Host "  User Hooks      : legacy=$TotalHookAuditLegacy (claude=$($ClaudeHookAudit.LegacyFound)) orca_preserved=$TotalHookAuditOrca ($ClaudeSettingsTarget, $CodexHooksTarget, $AgyHooksTarget)" -ForegroundColor Cyan
+    Write-Host "  User Hooks      : legacy=$TotalHookAuditLegacy (claude=$($ClaudeHookAudit.LegacyFound)) orca_preserved=$TotalHookAuditOrca ($ClaudeSettingsTarget, $AgySettingsTarget, $CodexHooksTarget, $AgyHooksTarget)" -ForegroundColor Cyan
     Write-Host "  Locked Skills   : $($LockedSkills.Count) skill(s) in UPSTREAM_SKILLS_LOCK.json (source=$SkillsSourceDir)" -ForegroundColor Cyan
     Write-Host "  AGY Targets     : $AgySettingsTarget, $AgyMcpTarget, $AgySkillsConfigTarget, $AgyCliSettingsTarget" -ForegroundColor Cyan
     Write-Host "  Claude Targets  : $RepoRoot\.claude\, $($SkillTargets[0])" -ForegroundColor Cyan
@@ -464,27 +427,62 @@ function Write-Utf8NoBom {
     }
 }
 
-# 1. Sync AGY (~/.gemini/settings.json preserving Orca hooks, ~/.gemini/config/mcp_config.json, & ~/.gemini/config/skills.json)
+# 1. Sync AGY (~/.gemini/settings.json preserving native/Orca hooks, safe plugins & user keys; ~/.gemini/config/mcp_config.json, & ~/.gemini/config/skills.json)
+$PurgedLegacyCount = 0
 New-Item -ItemType Directory -Path $AgyConfigDir -Force | Out-Null
-$ExistingOrcaHooks = $null
+$RepoAgyObj = Get-Content -LiteralPath $RepoGeminiSettings -Raw -Encoding UTF8 | ConvertFrom-Json
+$AgySettingsObj = $null
+$AgySettingsBackedUpInvalid = $false
 if (Test-Path -LiteralPath $AgySettingsTarget) {
+    $ValidAgySettingsObj = $false
     try {
         $ExistingAgyObj = Get-Content -LiteralPath $AgySettingsTarget -Raw -Encoding UTF8 | ConvertFrom-Json
-        $ExistingOrcaHooks = Get-PreservedOrcaHooks -SettingsObj $ExistingAgyObj
+        if ($ExistingAgyObj -is [System.Management.Automation.PSCustomObject]) {
+            $AgySettingsObj = $ExistingAgyObj
+            $ValidAgySettingsObj = $true
+        } elseif ($ExistingAgyObj -is [System.Collections.IDictionary]) {
+            $AgySettingsObj = [pscustomobject]$ExistingAgyObj
+            $ValidAgySettingsObj = $true
+        }
     } catch {
-        $ExistingOrcaHooks = $null
+        $ValidAgySettingsObj = $false
+    }
+    if (-not $ValidAgySettingsObj) {
+        $InvalidAgyBak = "$AgySettingsTarget.bak-invalid-$Timestamp"
+        Copy-Item -LiteralPath $AgySettingsTarget -Destination $InvalidAgyBak -Force
+        $AgySettingsBackedUpInvalid = $true
     }
 }
-$AgySettingsObj = Get-Content -LiteralPath $RepoGeminiSettings -Raw -Encoding UTF8 | ConvertFrom-Json
-if ($AgySettingsObj.PSObject.Properties.Name -contains "hooks") {
-    $AgySettingsObj.PSObject.Properties.Remove("hooks")
+if ($null -eq $AgySettingsObj) {
+    $AgySettingsObj = $RepoAgyObj
+    if ($AgySettingsObj.PSObject.Properties.Name -contains "hooks") {
+        $AgySettingsObj.PSObject.Properties.Remove("hooks")
+    }
+} else {
+    foreach ($prop in $RepoAgyObj.PSObject.Properties) {
+        if ($prop.Name -in @("hooks", "mcpServers")) { continue }
+        if (-not ($AgySettingsObj.PSObject.Properties.Name -contains $prop.Name) -or $null -eq $AgySettingsObj.($prop.Name)) {
+            $AgySettingsObj | Add-Member -MemberType NoteProperty -Name $prop.Name -Value $prop.Value -Force
+        }
+    }
 }
-if ($null -ne $ExistingOrcaHooks) {
-    $AgySettingsObj | Add-Member -MemberType NoteProperty -Name "hooks" -Value $ExistingOrcaHooks -Force
-}
+$AgySettingsScrub = Invoke-ScrubClaudeSettingsLegacyHooks -SettingsObject $AgySettingsObj -CheckOnly
+$PurgedLegacyCount += [int]$AgySettingsScrub.LegacyFound
 $AgySettingsObj | Add-Member -MemberType NoteProperty -Name "mcpServers" -Value $CleanMcpServers -Force
-Save-BackupIfExists -TargetPath $AgySettingsTarget
-Write-Utf8NoBom -Path $AgySettingsTarget -Content (($AgySettingsObj | ConvertTo-Json -Depth 10) + "`n")
+$AgySettingsContent = (($AgySettingsObj | ConvertTo-Json -Depth 10) + "`n")
+$AgySettingsNeedsWrite = $true
+if (Test-Path -LiteralPath $AgySettingsTarget) {
+    $ExistingAgyRaw = [System.IO.File]::ReadAllText($AgySettingsTarget, [System.Text.UTF8Encoding]::new($false))
+    if ($ExistingAgyRaw -ceq $AgySettingsContent) {
+        $AgySettingsNeedsWrite = $false
+    }
+}
+if ($AgySettingsNeedsWrite) {
+    if (-not $AgySettingsBackedUpInvalid) {
+        Save-BackupIfExists -TargetPath $AgySettingsTarget
+    }
+    Write-Utf8NoBom -Path $AgySettingsTarget -Content $AgySettingsContent
+}
 
 $AgyMcpPayload = [ordered]@{ mcpServers = $CleanMcpServers }
 Save-BackupIfExists -TargetPath $AgyMcpTarget
@@ -570,8 +568,8 @@ $RepoPiMcpRaw = Get-Content -LiteralPath $RepoPiMcpJson -Raw -Encoding UTF8
 Write-Utf8NoBom -Path $PiMcpTarget -Content $RepoPiMcpRaw
 
 # 2b. Purge legacy OMC/OMX/codex@openai-codex hook caches & scrub legacy hooks/plugin keys (never touching ~/.orca/agent-hooks, native hooks, or omp)
-$PurgedLegacyCount = 0
 foreach ($hookSpec in $UserHookConfigSpecs) {
+    if ($hookSpec.Path -eq $AgySettingsTarget) { continue }
     $scrubRes = Invoke-ScrubClaudeSettingsLegacyHooks -SettingsPath $hookSpec.Path -IsDedicatedHooksFile:([bool]$hookSpec.IsDedicatedHooksFile)
     $PurgedLegacyCount += [int]$scrubRes.LegacyFound
 }

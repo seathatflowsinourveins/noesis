@@ -16,6 +16,7 @@ import argparse
 import functools
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -51,6 +52,22 @@ _DEFAULT_DATA_ROOT = Path(
 )
 DEFAULT_OUTPUT_PATH = _DEFAULT_DATA_ROOT / "manifests" / "sota_multi_runtime_tracking_manifest.json"
 DEFAULT_TAB_MANIFEST_PATH = _DEFAULT_DATA_ROOT / "manifests" / "orca_sota_codex_tab_manifest.json"
+DEFAULT_TAB_MANIFEST_MAX_AGE_HOURS = 168.0
+TAB_MANIFEST_MAX_FUTURE_SKEW_SECONDS = 300.0
+ALLOWED_ORCA_TAB_STATUSES: frozenset[str] = frozenset(
+    {
+        "active",
+        "running",
+        "idle",
+        "waiting",
+        "queued",
+        "completed",
+        "done",
+        "verified",
+        "stopped",
+        "failed",
+    }
+)
 
 CANONICAL_REPO_MANIFESTS: tuple[str, ...] = (
     "ARCHITECTURE_MANIFEST.json",
@@ -974,10 +991,39 @@ def _audit_github_automation(
     )
 
 
+def _validate_tab_manifest_timestamp(
+    raw_ts: Any,
+    *,
+    now_utc: datetime,
+    max_age_hours: float,
+) -> tuple[str | None, str | None]:
+    """Validate ISO-8601 UTC ``generated_at_utc`` within freshness and future-skew bounds."""
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None, "tab_manifest_missing_generated_at_utc"
+    ts_str = raw_ts.strip()
+    try:
+        parsed = datetime.fromisoformat(ts_str)
+    except ValueError:
+        return None, f"tab_manifest_invalid_generated_at_utc:{ts_str}"
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None, f"tab_manifest_naive_generated_at_utc:{ts_str}"
+    parsed_utc = parsed.astimezone(UTC)
+    if isinstance(max_age_hours, bool) or not math.isfinite(max_age_hours) or max_age_hours <= 0:
+        return None, f"tab_manifest_invalid_max_age_hours:{max_age_hours}"
+    future_skew_secs = (parsed_utc - now_utc).total_seconds()
+    if future_skew_secs > TAB_MANIFEST_MAX_FUTURE_SKEW_SECONDS:
+        return None, f"tab_manifest_future_generated_at_utc:{ts_str}"
+    age_secs = (now_utc - parsed_utc).total_seconds()
+    if age_secs > max_age_hours * 3600.0:
+        return None, f"tab_manifest_stale_generated_at_utc:{ts_str}"
+    return parsed_utc.isoformat(), None
+
+
 def _probe_orca_fleet(
     *,
     offline: bool,
     tab_manifest_path: Path | None,
+    max_tab_manifest_age_hours: float = DEFAULT_TAB_MANIFEST_MAX_AGE_HOURS,
 ) -> dict[str, Any]:
     if offline:
         return {"skipped": True}
@@ -1060,20 +1106,38 @@ def _probe_orca_fleet(
     validated_tabs: list[dict[str, Any]] = []
     tab_manifest_present = False
     tab_manifest_ok = True
+    tab_manifest_generated_at_utc: str | None = None
     tab_errors: list[str] = []
-    if tab_manifest_path is not None and tab_manifest_path.is_file():
+    if tab_manifest_path is None:
+        tab_manifest_ok = False
+        tab_errors.append("tab_manifest_missing:<none>")
+    elif not tab_manifest_path.is_file():
+        tab_manifest_ok = False
+        tab_errors.append(f"tab_manifest_missing:{tab_manifest_path}")
+    else:
         tab_manifest_present = True
         try:
             tab_doc = json.loads(tab_manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             tab_manifest_ok = False
             tab_errors.append(f"tab_manifest_json_error:{exc}")
             tab_doc = None
         if isinstance(tab_doc, Mapping):
+            tab_manifest_generated_at_utc, ts_err = _validate_tab_manifest_timestamp(
+                tab_doc.get("generated_at_utc"),
+                now_utc=datetime.now(UTC),
+                max_age_hours=max_tab_manifest_age_hours,
+            )
+            if ts_err is not None:
+                tab_manifest_ok = False
+                tab_errors.append(ts_err)
             raw_tabs = tab_doc.get("tabs")
             if not isinstance(raw_tabs, list):
                 tab_manifest_ok = False
                 tab_errors.append("tab_manifest_missing_tabs_list")
+            elif len(raw_tabs) == 0:
+                tab_manifest_ok = False
+                tab_errors.append("tab_manifest_empty_tabs")
             else:
                 for idx, raw_tab in enumerate(raw_tabs):
                     if not isinstance(raw_tab, Mapping):
@@ -1081,10 +1145,40 @@ def _probe_orca_fleet(
                         tab_errors.append(f"tab[{idx}]:not_mapping")
                         continue
                     try:
-                        validated_tabs.append(OrcaTabRecordV1(**dict(raw_tab)).model_dump())
+                        tab_rec = OrcaTabRecordV1(**dict(raw_tab))
                     except Exception as exc:  # noqa: BLE001
                         tab_manifest_ok = False
                         tab_errors.append(f"tab[{idx}]:{exc}")
+                        continue
+                    tab_item_errors: list[str] = []
+                    if tab_rec.status not in ALLOWED_ORCA_TAB_STATUSES:
+                        tab_item_errors.append(f"tab[{idx}]:invalid_status:{tab_rec.status}")
+                    worktree_str = tab_rec.worktree.strip()
+                    worktree_path = Path(worktree_str) if worktree_str else None
+                    worktree_exists = worktree_path is not None and worktree_path.is_dir()
+                    if not worktree_exists:
+                        tab_item_errors.append(f"tab[{idx}]:worktree_missing:{tab_rec.worktree}")
+                    artifact_str = tab_rec.output_artifact.strip()
+                    artifact_exists = False
+                    if artifact_str:
+                        art_path = Path(artifact_str)
+                        if art_path.is_absolute():
+                            artifact_exists = art_path.is_file()
+                        else:
+                            artifact_exists = art_path.is_file() or (
+                                worktree_exists
+                                and worktree_path is not None
+                                and (worktree_path / art_path).is_file()
+                            )
+                    if not artifact_exists:
+                        tab_item_errors.append(
+                            f"tab[{idx}]:output_artifact_missing:{tab_rec.output_artifact}"
+                        )
+                    if tab_item_errors:
+                        tab_manifest_ok = False
+                        tab_errors.extend(tab_item_errors)
+                    else:
+                        validated_tabs.append(tab_rec.model_dump())
         elif tab_doc is not None:
             tab_manifest_ok = False
             tab_errors.append("tab_manifest_not_mapping")
@@ -1098,6 +1192,7 @@ def _probe_orca_fleet(
         "worktrees": worktrees_safe,
         "tab_manifest_present": tab_manifest_present,
         "tab_manifest_ok": tab_manifest_ok,
+        "tab_manifest_generated_at_utc": tab_manifest_generated_at_utc,
         "tab_errors": tab_errors,
         "tabs_count": len(validated_tabs),
         "tabs": validated_tabs,
@@ -1163,6 +1258,7 @@ def build_sota_tracking_manifest(
     offline: bool = False,
     output_path: Path | None = None,
     tab_manifest_path: Path | None = DEFAULT_TAB_MANIFEST_PATH,
+    max_tab_manifest_age_hours: float = DEFAULT_TAB_MANIFEST_MAX_AGE_HOURS,
 ) -> dict[str, Any]:
     """Build, validate, redact-check, and optionally atomically write the tracking manifest."""
     violations: list[str] = []
@@ -1211,13 +1307,13 @@ def build_sota_tracking_manifest(
         for drift_item in host_drift_items:
             violations.append(f"convergence_host_drift:{drift_item}")
 
-    orca_fleet = _probe_orca_fleet(offline=offline, tab_manifest_path=tab_manifest_path)
-    if (
-        not offline
-        and orca_fleet.get("tab_manifest_present")
-        and not orca_fleet.get("tab_manifest_ok")
-    ):
-        for tab_err in orca_fleet.get("tab_errors") or []:
+    orca_fleet = _probe_orca_fleet(
+        offline=offline,
+        tab_manifest_path=tab_manifest_path,
+        max_tab_manifest_age_hours=max_tab_manifest_age_hours,
+    )
+    if not offline and not orca_fleet.get("tab_manifest_ok"):
+        for tab_err in orca_fleet.get("tab_errors") or ["tab_manifest_invalid"]:
             violations.append(f"orca_tab_manifest_error:{tab_err}")
 
     model_policy = canonical_sota_model_policy()
@@ -1319,6 +1415,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional Orca SOTA tab manifest JSON path",
     )
     parser.add_argument(
+        "--max-tab-manifest-age-hours",
+        type=float,
+        default=DEFAULT_TAB_MANIFEST_MAX_AGE_HOURS,
+        help="Maximum allowed age in hours for live tab manifest generated_at_utc (default: 168)",
+    )
+    parser.add_argument(
         "--summary-md",
         default="",
         help="Optional output path for rendered Markdown scorecard",
@@ -1337,6 +1439,7 @@ def main(argv: list[str] | None = None) -> int:
         offline=args.offline,
         output_path=out_path,
         tab_manifest_path=tab_path,
+        max_tab_manifest_age_hours=args.max_tab_manifest_age_hours,
     )
     summary_md = render_markdown_summary(manifest)
     if args.summary_md:
