@@ -303,7 +303,7 @@ def _make_wsl_doctor_receipt(
     mount_fstype: str = "ext4",
     selection_method: str = "repo-remote",
     timestamp_utc: str | None = None,
-    passed: int = 11,
+    passed: int | bool = 11,
     failed: int = 0,
     tamper_digest: bool = False,
     extra: dict[str, Any] | None = None,
@@ -2322,6 +2322,92 @@ def test_gate24_pass_inline_json_receipt_override_and_legacy_fallback_on_ext4(
 
 
 @pytest.mark.parametrize(
+    ("shape_name", "passed_val", "extra_fields", "inline_json"),
+    [
+        (
+            "shape_a_passed_11_failed_0",
+            11,
+            None,
+            False,
+        ),
+        (
+            "shape_b_all_counts_11_and_0",
+            11,
+            {
+                "checks_passed": 11,
+                "checks_total": 11,
+                "total": 11,
+                "checks_failed": 0,
+                "skipped": 0,
+                "checks_skipped": 0,
+                "errors": 0,
+            },
+            False,
+        ),
+        (
+            "shape_c_file_passed_true_checks_passed_11_with_checks_list",
+            True,
+            {
+                "checks_passed": 11,
+                "checks_total": 11,
+                "errors": [],
+                "checks": [
+                    {"name": f"check_{idx + 1}", "passed": True, "ok": True, "status": "PASS"}
+                    for idx in range(11)
+                ],
+            },
+            False,
+        ),
+        (
+            "shape_c_inline_passed_true_checks_passed_11_with_checks_list",
+            True,
+            {
+                "checks_passed": 11,
+                "checks_total": 11,
+                "errors": [],
+                "checks": [
+                    {"name": f"check_{idx + 1}", "passed": True, "ok": True, "status": "PASS"}
+                    for idx in range(11)
+                ],
+            },
+            True,
+        ),
+    ],
+)
+def test_gate24_pass_consistent_11_of_11_receipt_shapes(
+    e2e_env: E2EFixtureEnv,
+    shape_name: str,
+    passed_val: int | bool,
+    extra_fields: dict[str, Any] | None,
+    inline_json: bool,
+) -> None:
+    receipt = _make_wsl_doctor_receipt(
+        workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+        doctor_path=str(e2e_env.wsl_doctor.resolve()),
+        passed=passed_val,
+        failed=0,
+        extra=extra_fields,
+    )
+    extra_env: dict[str, str] = {}
+    if inline_json:
+        _write_exec(
+            e2e_env.wsl_doctor,
+            f"#!/usr/bin/env bash\ncat <<'JSON'\n{json.dumps(receipt)}\nJSON\n",
+        )
+        extra_env["WSL_REMOTE_DOCTOR_RECEIPT_PATH"] = ""
+    else:
+        e2e_env.wsl_doctor_receipt.write_text(json.dumps(receipt), encoding="utf-8")
+
+    proc = e2e_env.run(extra_env=extra_env)
+    assert proc.returncode == 0, (
+        f"Gate #24 unexpectedly failed for {shape_name}\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    assert "=== E2E Gate Summary: PASS=36 FAIL=0 SKIP=1 TOTAL=37 ===" in proc.stdout
+    assert "[PASS] #24 wsl_l0_ext4_and_remote_doctor_11_of_11" in proc.stdout
+
+
+@pytest.mark.parametrize(
     "case_name",
     [
         "active_doctor_directly_on_9p",
@@ -2341,6 +2427,15 @@ def test_gate24_pass_inline_json_receipt_override_and_legacy_fallback_on_ext4(
         "doctor_receipt_mismatched_fstype",
         "doctor_receipt_bad_digest",
         "doctor_receipt_wrong_counts",
+        "doctor_receipt_contradictory_passed_11_checks_passed_10",
+        "doctor_receipt_contradictory_passed_11_checks_total_12",
+        "doctor_receipt_contradictory_passed_11_total_12",
+        "doctor_receipt_contradictory_passed_11_checks_failed_1",
+        "doctor_receipt_contradictory_passed_11_skipped_1",
+        "doctor_receipt_contradictory_passed_false_checks_passed_11",
+        "doctor_receipt_contradictory_checks_list_mismatch",
+        "doctor_inline_json_contradictory_passed_11_checks_total_12",
+        "doctor_inline_json_stdout_contradictory_with_valid_receipt",
         "doctor_receipt_malformed_json_file",
         "doctor_stdout_malformed_json",
     ],
@@ -2511,6 +2606,128 @@ def test_gate24_fail_controls(e2e_env: E2EFixtureEnv, tmp_path: Path, case_name:
                 )
             ),
             encoding="utf-8",
+        )
+    elif case_name == "doctor_receipt_contradictory_passed_11_checks_passed_10":
+        e2e_env.wsl_doctor_receipt.write_text(
+            json.dumps(
+                _make_wsl_doctor_receipt(
+                    workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                    doctor_path=str(e2e_env.wsl_doctor.resolve()),
+                    passed=11,
+                    failed=0,
+                    extra={"checks_passed": 10, "checks_total": 11},
+                )
+            ),
+            encoding="utf-8",
+        )
+    elif case_name == "doctor_receipt_contradictory_passed_11_checks_total_12":
+        e2e_env.wsl_doctor_receipt.write_text(
+            json.dumps(
+                _make_wsl_doctor_receipt(
+                    workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                    doctor_path=str(e2e_env.wsl_doctor.resolve()),
+                    passed=11,
+                    failed=0,
+                    extra={"checks_total": 12},
+                )
+            ),
+            encoding="utf-8",
+        )
+    elif case_name == "doctor_receipt_contradictory_passed_11_total_12":
+        e2e_env.wsl_doctor_receipt.write_text(
+            json.dumps(
+                _make_wsl_doctor_receipt(
+                    workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                    doctor_path=str(e2e_env.wsl_doctor.resolve()),
+                    passed=11,
+                    failed=0,
+                    extra={"total": 12},
+                )
+            ),
+            encoding="utf-8",
+        )
+    elif case_name == "doctor_receipt_contradictory_passed_11_checks_failed_1":
+        e2e_env.wsl_doctor_receipt.write_text(
+            json.dumps(
+                _make_wsl_doctor_receipt(
+                    workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                    doctor_path=str(e2e_env.wsl_doctor.resolve()),
+                    passed=11,
+                    failed=0,
+                    extra={"checks_failed": 1},
+                )
+            ),
+            encoding="utf-8",
+        )
+    elif case_name == "doctor_receipt_contradictory_passed_11_skipped_1":
+        e2e_env.wsl_doctor_receipt.write_text(
+            json.dumps(
+                _make_wsl_doctor_receipt(
+                    workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                    doctor_path=str(e2e_env.wsl_doctor.resolve()),
+                    passed=11,
+                    failed=0,
+                    extra={"skipped": 1},
+                )
+            ),
+            encoding="utf-8",
+        )
+    elif case_name == "doctor_receipt_contradictory_passed_false_checks_passed_11":
+        e2e_env.wsl_doctor_receipt.write_text(
+            json.dumps(
+                _make_wsl_doctor_receipt(
+                    workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                    doctor_path=str(e2e_env.wsl_doctor.resolve()),
+                    passed=False,
+                    failed=0,
+                    extra={"checks_passed": 11, "checks_total": 11},
+                )
+            ),
+            encoding="utf-8",
+        )
+    elif case_name == "doctor_receipt_contradictory_checks_list_mismatch":
+        e2e_env.wsl_doctor_receipt.write_text(
+            json.dumps(
+                _make_wsl_doctor_receipt(
+                    workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                    doctor_path=str(e2e_env.wsl_doctor.resolve()),
+                    passed=11,
+                    failed=0,
+                    extra={
+                        "checks": [
+                            {"name": f"check_{idx + 1}", "passed": True, "status": "PASS"}
+                            for idx in range(10)
+                        ]
+                        + [{"name": "check_11", "passed": False, "status": "FAIL"}]
+                    },
+                )
+            ),
+            encoding="utf-8",
+        )
+    elif case_name == "doctor_inline_json_contradictory_passed_11_checks_total_12":
+        inline_bad = _make_wsl_doctor_receipt(
+            workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+            doctor_path=str(e2e_env.wsl_doctor.resolve()),
+            passed=11,
+            failed=0,
+            extra={"checks_total": 12},
+        )
+        _write_exec(
+            e2e_env.wsl_doctor,
+            f"#!/usr/bin/env bash\ncat <<'JSON'\n{json.dumps(inline_bad)}\nJSON\n",
+        )
+        extra_env["WSL_REMOTE_DOCTOR_RECEIPT_PATH"] = ""
+    elif case_name == "doctor_inline_json_stdout_contradictory_with_valid_receipt":
+        inline_bad = _make_wsl_doctor_receipt(
+            workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+            doctor_path=str(e2e_env.wsl_doctor.resolve()),
+            passed=11,
+            failed=0,
+            extra={"checks_passed": 10, "checks_total": 11},
+        )
+        _write_exec(
+            e2e_env.wsl_doctor,
+            f"#!/usr/bin/env bash\ncat <<'JSON'\n{json.dumps(inline_bad)}\nJSON\n",
         )
     elif case_name == "doctor_receipt_malformed_json_file":
         e2e_env.wsl_doctor_receipt.write_text("{not-valid-json", encoding="utf-8")

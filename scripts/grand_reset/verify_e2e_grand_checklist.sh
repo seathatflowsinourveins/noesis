@@ -2320,6 +2320,10 @@ def canonical_sha256(obj: dict[str, object]) -> str:
     return hashlib.sha256(body).hexdigest()
 
 
+def is_strict_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def check_11_of_11_counts(doc: dict[str, object], label: str) -> None:
     if "verdict" in doc:
         vv = doc["verdict"]
@@ -2332,25 +2336,98 @@ def check_11_of_11_counts(doc: dict[str, object], label: str) -> None:
         if not isinstance(fails, list) or len(fails) != 0:
             sys.exit(f"FAIL: {label} failures must be empty list, got {fails!r}")
 
-    passed_val = doc.get("passed")
-    checks_passed = doc.get("checks_passed")
-    checks_total = doc.get("checks_total")
-    if isinstance(passed_val, int) and not isinstance(passed_val, bool):
-        if passed_val != 11:
-            sys.exit(f"FAIL: {label} passed={passed_val!r} (want 11)")
-    elif isinstance(checks_passed, int) and not isinstance(checks_passed, bool):
-        if checks_passed != 11:
-            sys.exit(f"FAIL: {label} checks_passed={checks_passed!r} (want 11)")
-        if checks_total is not None and (isinstance(checks_total, bool) or checks_total != 11):
-            sys.exit(f"FAIL: {label} checks_total={checks_total!r} (want 11)")
-        if passed_val is not None and passed_val is not True:
-            sys.exit(f"FAIL: {label} passed={passed_val!r} must be true")
-    else:
+    has_passed_int = False
+    has_checks_passed_int = False
+
+    if "passed" in doc and doc["passed"] is not None:
+        passed_val = doc["passed"]
+        if is_strict_int(passed_val):
+            if passed_val != 11:
+                sys.exit(f"FAIL: {label} passed={passed_val!r} (want 11)")
+            has_passed_int = True
+        elif passed_val is True:
+            cp_for_bool = doc.get("checks_passed")
+            if not is_strict_int(cp_for_bool) or cp_for_bool != 11:
+                sys.exit(
+                    f"FAIL: {label} passed=true requires integer checks_passed==11, got {cp_for_bool!r}"
+                )
+        else:
+            sys.exit(f"FAIL: {label} passed={passed_val!r} must be integer 11 or true")
+
+    if "checks_passed" in doc and doc["checks_passed"] is not None:
+        checks_passed = doc["checks_passed"]
+        if not is_strict_int(checks_passed) or checks_passed != 11:
+            sys.exit(f"FAIL: {label} checks_passed={checks_passed!r} (want integer 11)")
+        has_checks_passed_int = True
+
+    if not has_passed_int and not has_checks_passed_int:
         sys.exit(f"FAIL: {label} missing integer passed==11 or checks_passed==11")
 
-    failed_val = doc.get("failed")
-    if isinstance(failed_val, bool) or not isinstance(failed_val, int) or failed_val != 0:
+    if "checks_total" in doc and doc["checks_total"] is not None:
+        checks_total = doc["checks_total"]
+        if not is_strict_int(checks_total) or checks_total != 11:
+            sys.exit(f"FAIL: {label} checks_total={checks_total!r} (want integer 11)")
+
+    if "total" in doc and doc["total"] is not None:
+        total_val = doc["total"]
+        if not is_strict_int(total_val) or total_val != 11:
+            sys.exit(f"FAIL: {label} total={total_val!r} (want integer 11)")
+
+    if "failed" not in doc:
+        sys.exit(f"FAIL: {label} missing integer failed==0")
+    failed_val = doc["failed"]
+    if not is_strict_int(failed_val) or failed_val != 0:
         sys.exit(f"FAIL: {label} failed={failed_val!r} (want integer 0)")
+
+    if "checks_failed" in doc and doc["checks_failed"] is not None:
+        checks_failed = doc["checks_failed"]
+        if not is_strict_int(checks_failed) or checks_failed != 0:
+            sys.exit(f"FAIL: {label} checks_failed={checks_failed!r} (want integer 0)")
+
+    for skip_key in ("skipped", "checks_skipped"):
+        if skip_key in doc and doc[skip_key] is not None:
+            skip_val = doc[skip_key]
+            if not is_strict_int(skip_val) or skip_val != 0:
+                sys.exit(f"FAIL: {label} {skip_key}={skip_val!r} (want integer 0)")
+
+    if "errors" in doc and doc["errors"] is not None:
+        err_val = doc["errors"]
+        if not (
+            (is_strict_int(err_val) and err_val == 0)
+            or (isinstance(err_val, list) and len(err_val) == 0)
+        ):
+            sys.exit(f"FAIL: {label} errors={err_val!r} (want integer 0 or empty list)")
+
+    if "checks" in doc and doc["checks"] is not None:
+        checks_val = doc["checks"]
+        if not isinstance(checks_val, list) or len(checks_val) != 11:
+            sys.exit(
+                f"FAIL: {label} checks must be a list of length 11, got {type(checks_val).__name__}"
+                + (f" len={len(checks_val)}" if isinstance(checks_val, list) else "")
+            )
+        for idx, item in enumerate(checks_val):
+            if not isinstance(item, dict):
+                sys.exit(f"FAIL: {label} checks[{idx}] must be an object, got {item!r}")
+            has_pass_signal = False
+            for bool_key in ("passed", "ok"):
+                if bool_key in item:
+                    has_pass_signal = True
+                    if item[bool_key] is not True:
+                        sys.exit(
+                            f"FAIL: {label} checks[{idx}].{bool_key}={item[bool_key]!r} must be true"
+                        )
+            for status_key in ("status", "verdict", "result"):
+                if status_key in item:
+                    has_pass_signal = True
+                    sv = item[status_key]
+                    if not isinstance(sv, str) or sv.strip().lower() not in {"pass", "passed", "ok"}:
+                        sys.exit(
+                            f"FAIL: {label} checks[{idx}].{status_key}={sv!r} is not passing"
+                        )
+            if not has_pass_signal:
+                sys.exit(
+                    f"FAIL: {label} checks[{idx}] missing passing indicator (passed/ok/status/verdict/result)"
+                )
 
 
 def validate_authenticated_receipt(doc: dict[str, object], label: str) -> None:
