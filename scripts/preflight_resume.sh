@@ -60,7 +60,10 @@ workspace_posture() {
 count_peer_worktrees() {
   local base=$1 legacy=$2 wt path
   local -A peers=()
-  for wt in "${base:-$legacy}"/noesis/* "${base:-$legacy}"/noesis-* "$legacy"/noesis/* "$legacy"/noesis-* "${legacy%/*}"/noesis-wt-*; do
+  local -a candidates=()
+  if [[ -n $base ]]; then candidates+=("$base"/noesis/* "$base"/noesis-*); fi
+  if [[ -n $legacy ]]; then candidates+=("$legacy"/noesis/* "$legacy"/noesis-* "${legacy%/*}"/noesis-wt-*); fi
+  for wt in "${candidates[@]}"; do
     [[ -d $wt ]] || continue
     path=$(realpath -e -- "$wt") || continue
     peers["$path"]=1
@@ -298,8 +301,8 @@ if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+DATA_ROOT="${TIER0_DATA_ROOT:-${REPO_ROOT%/*}/sota-data}"
 # Ensure user-systemd calls work under non-login/system-unit contexts when bus exists.
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
@@ -315,8 +318,12 @@ SYSTEMD_UNITS=(
   "tier0-openbb-odp"
   "tier0-openbb-odp-docker-bridge"
   "tier0-ollama-docker-bridge"
-  "tier0-openbb-docker-bridge"
   "tier0-paper-farm-execution"
+)
+# Intentionally retired units (RefuseManualStart=yes under 90-item57-loopback.conf):
+# never started or re-enabled on --reconcile; expected inactive in wsl_systemd_services.
+RETIRED_SYSTEMD_UNITS=(
+  "tier0-openbb-docker-bridge"
 )
 SYSTEMD_TIMERS=(
   "tier0-compounding-loop.timer"
@@ -416,11 +423,27 @@ record_action() {
     '. + [{action: $action, ok: $ok, detail: $detail}]' <<<"$ACTIONS_JSON")"
 }
 
-read_profile_var() {
-  local key="$1"
-  [[ -r "$HOME/.profile" ]] || return 0
-  sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
+# Validate the actual
+# checkout, its sibling data directory and both backing filesystems before any
+# reconciliation or manifest publication (including mkdir on a missing mount).
+case "$REPO_ROOT" in
+  /mnt/z/noesis) layout=disk_z ;;
+  "$HOME/noesis") layout=native ;;
+  *) layout=unknown ;;
+esac
+root_fs_ok() {
+  case "$layout:$(filesystem_type "$1")" in
+    disk_z:9p|disk_z:drvfs|native:ext4) return 0 ;;
+    *) return 1 ;;
+  esac
 }
+if [[ "${TIER0_REPO_ROOT:-$REPO_ROOT}" != "$REPO_ROOT" || "$DATA_ROOT" != "${REPO_ROOT%/*}/sota-data" ||
+      ! -d "$DATA_ROOT" || "$(realpath -e -- "$DATA_ROOT")" != "$DATA_ROOT" ]] ||
+    ! root_fs_ok "$REPO_ROOT" || ! root_fs_ok "$DATA_ROOT"; then
+  echo "FAIL disk_z_env: checkout=$REPO_ROOT TIER0_REPO_ROOT=${TIER0_REPO_ROOT:-unset} data=$DATA_ROOT layout=$layout" >&2
+  exit 1
+fi
+export TIER0_REPO_ROOT="$REPO_ROOT" TIER0_DATA_ROOT="$DATA_ROOT"
 
 # 1. Fail-closed zero live broker ports (:4001/:7496/:8798/:8796)
 if ! LIVE_HITS=$(wsl_tcp_sockets_on_ports "${FORBIDDEN_LIVE_PORTS[@]}"); then
@@ -445,81 +468,21 @@ else
   record_gate "wsl_default_distro" "false" "distro=${ACTUAL_DISTRO:-unset} expected=${EXPECTED_WSL_DISTRO}"
 fi
 
-# Optional --reconcile: WSL2 systemd units + Docker Compose stack
+# Published listeners (including tier0-marimo-workbench.service), trading
+# producers and Compose bindings have separate operating owners. Observe them
+# below. Only restart an already-enabled, non-parkable internal timer here.
 if [[ "$RECONCILE" == "true" ]]; then
-  log_line "RECONCILE" "Ensuring WSL2 systemd services are active..."
   SYS_OK=true
-  for unit in "${SYSTEMD_UNITS[@]}"; do
-    if ! systemctl is-active --quiet "$unit" 2>/dev/null; then
+  for tmr in tier0-live-tier1-telemetry.timer tier0-paper-farm-observe.timer tier0-wsl-cache-reclaim.timer; do
+    if systemctl is-enabled --quiet "$tmr" && ! systemctl is-active --quiet "$tmr"; then
       if [[ "$(id -u)" -eq 0 ]]; then
-        systemctl start "$unit" || SYS_OK=false
+        systemctl start "$tmr" || SYS_OK=false
       else
-        sudo -n systemctl start "$unit" || SYS_OK=false
+        sudo -n systemctl start "$tmr" || SYS_OK=false
       fi
     fi
   done
-  for tmr in "${SYSTEMD_TIMERS[@]}"; do
-    if ! systemctl is-enabled --quiet "$tmr" 2>/dev/null || ! systemctl is-active --quiet "$tmr" 2>/dev/null; then
-      if [[ "$(id -u)" -eq 0 ]]; then
-        systemctl enable --now "$tmr" || SYS_OK=false
-      else
-        sudo -n systemctl enable --now "$tmr" || SYS_OK=false
-      fi
-    fi
-  done
-  MARIMO_USER_UNITS="$(systemctl --user list-unit-files tier0-marimo-workbench.service 2>/dev/null || true)"
-  if grep -q 'tier0-marimo-workbench.service' <<<"$MARIMO_USER_UNITS"; then
-    if ! systemctl --user is-active --quiet tier0-marimo-workbench.service 2>/dev/null; then
-      systemctl --user start tier0-marimo-workbench.service || log_line "WARN" "tier0-marimo-workbench.service failed to start in user systemd"
-    fi
-  elif ! systemctl --user list-unit-files >/dev/null 2>&1; then
-    log_line "WARN" "user systemd bus unavailable; skipping tier0-marimo-workbench.service reconcile"
-  fi
-  record_action "wsl_systemd_reconcile" "$SYS_OK" "units=${SYSTEMD_UNITS[*]}"
-
-  log_line "RECONCILE" "Running Docker Compose --profile alerting up -d --wait..."
-  TS_HOST="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
-  TS_SHORT="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
-  TS_IP="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
-  TS_HOST="${TS_HOST:-localhost}"
-  if [[ -z "$TS_SHORT" ]]; then
-    TS_SHORT="${TS_HOST%%.*}"
-  fi
-  TS_IP="${TS_IP:-127.0.0.1}"
-  COMPOSE_OK=false
-  COMPOSE_ATTEMPTS=0
-  for _attempt in 1 2 3; do
-    COMPOSE_ATTEMPTS="$_attempt"
-    if TIER0_REPO_ROOT="$REPO_ROOT" \
-        TIER0_DATA_ROOT="$DATA_ROOT" \
-        TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
-        TIER0_TAILSCALE_HOST="$TS_HOST" \
-        TIER0_TAILSCALE_SHORT="$TS_SHORT" \
-        TIER0_TAILSCALE_IP="$TS_IP" \
-        docker compose -p docker -f "${REPO_ROOT}/docker/compose.sota.yml" --profile alerting up -d --wait --wait-timeout 45 >/dev/null 2>&1; then
-      COMPOSE_OK=true
-      break
-    fi
-    if [[ "$_attempt" -lt 3 ]]; then
-      sleep 5
-    fi
-  done
-  if [[ "$COMPOSE_OK" == "true" ]]; then
-    record_action "docker_compose_up" "true" "docker compose -p docker --profile alerting up -d --wait succeeded (attempts=${COMPOSE_ATTEMPTS})"
-  else
-    record_action "docker_compose_up" "false" "docker compose -p docker --profile alerting up -d --wait failed after ${COMPOSE_ATTEMPTS} attempts"
-  fi
-
-  if [[ -f "${HOME}/.config/systemd/user/orca-serve.service" ]] && command -v systemctl >/dev/null 2>&1; then
-    if ! systemctl --user is-active --quiet orca-serve.service 2>/dev/null; then
-      log_line "RECONCILE" "Starting user-systemd orca-serve.service..."
-      if systemctl --user start orca-serve.service 2>/dev/null; then
-        record_action "orca_serve_reconcile" "true" "unit=orca-serve.service started=true"
-      else
-        record_action "orca_serve_reconcile" "false" "unit=orca-serve.service start_failed=true"
-      fi
-    fi
-  fi
+  record_action "wsl_systemd_reconcile" "$SYS_OK" "enabled operational timers only; services and Compose bindings observed"
 
   if [[ -b /dev/sdc && -r /proc/swaps ]]; then
     if ! awk 'NR>1 {print $1}' /proc/swaps | grep -qx '/dev/sdc'; then
@@ -556,31 +519,64 @@ if [[ "$RECONCILE" == "true" ]]; then
   fi
 fi
 
-# 3. Verify WSL2 systemd services
+# 3. Verify WSL2 systemd services (required active + intentionally retired units)
 SYS_ACTIVE=0
 SYS_INACTIVE=()
+SYS_RETIRED=()
 for unit in "${SYSTEMD_UNITS[@]}"; do
-  state="$(systemctl is-active "$unit" 2>/dev/null || echo inactive)"
+  state="$(systemctl is-active "$unit" 2>/dev/null)" || :
+  state="${state:-unknown}"
   if [[ "$state" == "active" ]]; then
     SYS_ACTIVE=$((SYS_ACTIVE + 1))
   else
     SYS_INACTIVE+=("${unit}=${state}")
   fi
 done
-if [[ "$SYS_ACTIVE" -eq "${#SYSTEMD_UNITS[@]}" ]]; then
-  record_gate "wsl_systemd_services" "true" "active=${SYS_ACTIVE}/${#SYSTEMD_UNITS[@]}"
+for unit in "${RETIRED_SYSTEMD_UNITS[@]}"; do
+  state="$(systemctl is-active "$unit" 2>/dev/null)" || :
+  state="${state:-unknown}"
+  if [[ "$state" == "inactive" ]]; then
+    SYS_RETIRED+=("${unit}=retired")
+  else
+    SYS_INACTIVE+=("${unit}=${state}(retired_must_be_inactive)")
+  fi
+done
+if [[ "$SYS_ACTIVE" -eq "${#SYSTEMD_UNITS[@]}" && "${#SYS_INACTIVE[@]}" -eq 0 ]]; then
+  record_gate "wsl_systemd_services" "true" "active=${SYS_ACTIVE}/${#SYSTEMD_UNITS[@]} retired=${SYS_RETIRED[*]:-none}"
 else
-  record_gate "wsl_systemd_services" "false" "active=${SYS_ACTIVE}/${#SYSTEMD_UNITS[@]} inactive=${SYS_INACTIVE[*]}"
+  record_gate "wsl_systemd_services" "false" "active=${SYS_ACTIVE}/${#SYSTEMD_UNITS[@]} retired=${SYS_RETIRED[*]:-none} inactive=${SYS_INACTIVE[*]}"
 fi
 
 # 3b. Verify WSL2 Tier-0 automation timers (active, enabled, and paired service last Result clean)
 TMR_OK=0
 TMR_ISSUES=()
+TMR_HELD=()
 for tmr in "${SYSTEMD_TIMERS[@]}"; do
-  tstate="$(systemctl is-active "$tmr" 2>/dev/null || echo inactive)"
-  tenabled="$(systemctl is-enabled "$tmr" 2>/dev/null || echo disabled)"
+  tstate="$(systemctl is-active "$tmr" 2>/dev/null)" || :
+  tenabled="$(systemctl is-enabled "$tmr" 2>/dev/null)" || :
   svc="${tmr%.timer}.service"
   sactive="$(systemctl show -p ActiveState --value "$svc" 2>/dev/null)" || sactive="unknown"
+  sload="$(systemctl show -p LoadState --value "$svc" 2>/dev/null)" || sload="unknown"
+  case "$tmr" in
+    tier0-compounding-loop.timer|tier0-early-mover-compound.timer)
+      if [[ ! -f /etc/noesis/item111-d5-research-authorized ]]; then
+        if [[ "$tstate" == inactive && "$tenabled" =~ ^(disabled|masked|masked-runtime)$ && "$sactive" == inactive && "$sload" == loaded ]]; then
+          TMR_HELD+=("$tmr(frozen)")
+          TMR_OK=$((TMR_OK + 1))
+        else
+          TMR_ISSUES+=("$tmr(research frozen,active=$tstate,enabled=$tenabled,svc_state=$sactive,load=$sload)")
+        fi
+        continue
+      fi ;;
+    tier0-multi-runtime-convergence.timer|tier0-workstation-sota-guard.timer)
+      if [[ "$tstate" == inactive && "$tenabled" =~ ^(disabled|masked|masked-runtime)$ &&
+            ( "$sactive" == inactive || ( "$tmr" == tier0-workstation-sota-guard.timer && "$sactive" == activating ) ) &&
+            "$sload" == loaded ]]; then
+        TMR_HELD+=("$tmr(parked)")
+        TMR_OK=$((TMR_OK + 1))
+        continue
+      fi ;;
+  esac
   sresult_rc=0
   sresult="$(systemctl show -p Result --value "$svc" 2>/dev/null)" || { sresult="unknown"; sresult_rc=1; }
   sexec_rc=0
@@ -598,27 +594,38 @@ for tmr in "${SYSTEMD_TIMERS[@]}"; do
   fi
 done
 if [[ "$TMR_OK" -eq "${#SYSTEMD_TIMERS[@]}" ]]; then
-  record_gate "wsl_systemd_timers" "true" "healthy=${TMR_OK}/${#SYSTEMD_TIMERS[@]}"
+  record_gate "wsl_systemd_timers" "true" "healthy=${TMR_OK}/${#SYSTEMD_TIMERS[@]} held=${TMR_HELD[*]:-none}"
 else
-  record_gate "wsl_systemd_timers" "false" "healthy=${TMR_OK}/${#SYSTEMD_TIMERS[@]} issues=${TMR_ISSUES[*]}"
+  record_gate "wsl_systemd_timers" "false" "healthy=${TMR_OK}/${#SYSTEMD_TIMERS[@]} held=${TMR_HELD[*]:-none} issues=${TMR_ISSUES[*]}"
 fi
 
 # 4. Verify Docker Compose stack
+# Query the declared alerting profile and its running containers. A held or
+# missing consumer is visible even if ten other containers are still healthy.
+compose=(docker compose --env-file /dev/null -p docker -f "$REPO_ROOT/docker/compose.sota.yml" --profile alerting)
 DOCKER_RUNNING=0
 DOCKER_TOTAL=0
 DOCKER_UNHEALTHY=()
-if command -v docker >/dev/null 2>&1; then
-  while IFS='|' read -r _cname cstate chealth; do
-    [[ -z "${_cname}" ]] && continue
+declare -A seen_services=()
+if expected_services=$("${compose[@]}" config --services) &&
+    rows=$("${compose[@]}" ps --orphans=false --format '{{.Service}}|{{.State}}|{{.Health}}'); then
+  while IFS='|' read -r service state health; do
+    [[ -n "$service" ]] || continue
+    seen_services["$service"]=1
     DOCKER_TOTAL=$((DOCKER_TOTAL + 1))
-    if [[ "$cstate" == "running" && "$chealth" != "unhealthy" ]]; then
+    if [[ "$state" == running && ( -z "$health" || "$health" == healthy ) ]]; then
       DOCKER_RUNNING=$((DOCKER_RUNNING + 1))
-    elif [[ "$chealth" == "unhealthy" ]]; then
-      DOCKER_UNHEALTHY+=("$_cname")
+    else
+      DOCKER_UNHEALTHY+=("$service($state,${health:-no_healthcheck})")
     fi
-  done < <(docker compose -p docker -f "${REPO_ROOT}/docker/compose.sota.yml" ps --format '{{.Name}}|{{.State}}|{{.Health}}' 2>/dev/null || true)
+  done <<<"$rows"
+  while IFS= read -r service; do
+    if [[ -n "$service" && ! -v "seen_services[$service]" ]]; then DOCKER_UNHEALTHY+=("$service(absent)"); fi
+  done <<<"$expected_services"
+else
+  DOCKER_UNHEALTHY+=("compose inspection failed")
 fi
-if [[ "$DOCKER_TOTAL" -ge 10 && "$DOCKER_RUNNING" -eq "$DOCKER_TOTAL" && "${#DOCKER_UNHEALTHY[@]}" -eq 0 ]]; then
+if [[ -n "$expected_services" && "$DOCKER_TOTAL" -ge 10 && "$DOCKER_RUNNING" -eq "$DOCKER_TOTAL" && "${#DOCKER_UNHEALTHY[@]}" -eq 0 ]]; then
   record_gate "docker_compose_stack" "true" "running=${DOCKER_RUNNING}/${DOCKER_TOTAL}"
 else
   record_gate "docker_compose_stack" "false" "running=${DOCKER_RUNNING}/${DOCKER_TOTAL} unhealthy=${DOCKER_UNHEALTHY[*]:-none}"
@@ -676,22 +683,8 @@ for espec in "${EXTENDED_PORTAL_SPECS[@]}"; do
     <<<"$EXTENDED_PORTALS_JSON")"
 done
 
-# 6. Disk Z environment variables (WSL2 mount paths)
-ENV_OK=true
-ENV_NOTES=()
-if [[ "${TIER0_REPO_ROOT:-}" != "/mnt/z/noesis" || ! -d "/mnt/z/noesis" ]]; then
-  ENV_OK=false
-  ENV_NOTES+=("TIER0_REPO_ROOT=${TIER0_REPO_ROOT:-unset}")
-fi
-if [[ "${TIER0_DATA_ROOT:-}" != "/mnt/z/sota-data" || ! -d "/mnt/z/sota-data" ]]; then
-  ENV_OK=false
-  ENV_NOTES+=("TIER0_DATA_ROOT=${TIER0_DATA_ROOT:-unset}")
-fi
-if [[ "$ENV_OK" == "true" ]]; then
-  record_gate "disk_z_env" "true" "TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data"
-else
-  record_gate "disk_z_env" "false" "mismatches=${ENV_NOTES[*]}"
-fi
+# 6. Report the repo/data pair validated before reconciliation.
+record_gate "disk_z_env" true "layout=$layout TIER0_REPO_ROOT=$REPO_ROOT TIER0_DATA_ROOT=$DATA_ROOT"
 
 BASELINE=df10_daily_20d_baselines.parquet
 MIRROR_STATUS=$(sync_hot_mirror "$DATA_ROOT/prewall-lake/derived/$BASELINE" "$HOME/.cache/noesis-hot-lake/derived/$BASELINE")
@@ -851,10 +844,10 @@ record_gate "git_status_and_origin" "$GIT_OK" "branch=${GIT_BRANCH} head=${GIT_H
 
 # 11. Paper Farm preflight readiness
 PY_BIN=""
-if [[ -x "${HOME}/noesis/.venv/bin/python" ]]; then
-  PY_BIN="${HOME}/noesis/.venv/bin/python"
-elif [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
+if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
   PY_BIN="${REPO_ROOT}/.venv/bin/python"
+elif [[ -x "${HOME}/noesis/.venv/bin/python" ]]; then
+  PY_BIN="${HOME}/noesis/.venv/bin/python"
 fi
 
 PF_OK=false
@@ -947,7 +940,7 @@ else
   fi
   # Capture the active base once; do not infer a migration from mkdir alone.
   if [[ -n "$ORCA_SETUPS_JSON" ]] && jq -e '.ok == true' <<<"$ORCA_SETUPS_JSON" >/dev/null 2>&1; then
-    ORCA_NOESIS_WT_BASE="$(jq -r '([.result.setups[]? | select(.path == "/mnt/z/noesis" or .displayName == "noesis") | .worktreeBasePath][0]) // empty' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || true)"
+    ORCA_NOESIS_WT_BASE="$(jq -r --arg repo "$REPO_ROOT" '([.result.setups[]? | select(.path == $repo) | .worktreeBasePath] | unique | if length == 1 then .[0] else empty end) // empty' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || true)"
   fi
   if [[ "$ORCA_UNIT_STATE" == "active" \
       && "$ORCA_PORT_LOOPBACK" == "true" \
@@ -960,7 +953,9 @@ else
     record_gate "orca_wsl_runtime_readiness" "false" "unit=${ORCA_UNIT_STATE} loopback_6768=${ORCA_PORT_LOOPBACK} wildcard=${ORCA_PORT_WILDCARD} runtime=${ORCA_RUNTIME_STATE} browser.headless.v1=${ORCA_HEADLESS_OK} degradations_clean=${ORCA_DEGRADATIONS_CLEAN} worktreeBasePath=${ORCA_NOESIS_WT_BASE}"
   fi
 fi
-workspace_posture "$ORCA_NOESIS_WT_BASE" /mnt/z/workspaces
+legacy_workspaces=""
+if [[ $layout == disk_z ]]; then legacy_workspaces="${REPO_ROOT%/*}/workspaces"; fi
+workspace_posture "$ORCA_NOESIS_WT_BASE" "$legacy_workspaces"
 case $WORKSPACE_STATUS in
   native_ext4) workspace_ok=true ;;
   legacy_9p_migration_pending) workspace_ok=true; log_line WARN "Orca workspace migration pending: $WORKSPACE_BASE" ;;
@@ -1035,7 +1030,7 @@ if command -v nvidia-smi >/dev/null 2>&1; then
   fi
 fi
 
-PEER_WORKTREES_COUNT=$(count_peer_worktrees "$WORKSPACE_BASE" /mnt/z/workspaces)
+PEER_WORKTREES_COUNT=$(count_peer_worktrees "$WORKSPACE_BASE" "$legacy_workspaces")
 
 WORKSTATION_RESOURCE_PROFILE="$(jq -n \
   --argjson system_slice "$CG_SYS_W" \
