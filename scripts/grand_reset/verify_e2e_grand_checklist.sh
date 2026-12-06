@@ -443,8 +443,24 @@ skip_gate() {
   SKIP=$((SKIP + 1))
 }
 
+shell_quote_posix() {
+  local s="$1"
+  local sq="'\\''"
+  printf "'%s'" "${s//"'"/"$sq"}"
+}
+
 run_wsl_ssh() {
   require_non_empty WSL_SSH_TARGET || return 1
+  local remote_cmd=""
+  local arg quoted
+  for arg in "$@"; do
+    quoted="$(shell_quote_posix "$arg")"
+    if [[ -z "$remote_cmd" ]]; then
+      remote_cmd="$quoted"
+    else
+      remote_cmd+=" $quoted"
+    fi
+  done
   ssh \
     -o BatchMode=yes \
     -o ConnectTimeout=5 \
@@ -452,7 +468,7 @@ run_wsl_ssh() {
     -o ServerAliveCountMax=2 \
     -p "$WSL_SSH_PORT" \
     "$WSL_SSH_TARGET" \
-    "$@"
+    "$remote_cmd"
 }
 
 # ---------------------------------------------------------------------------
@@ -1448,6 +1464,77 @@ if data.get("wsl_retains_banked_keys") is not True:
 if data.get("mac_holds_banked_keys") is not False:
     sys.exit("  [DETAIL] Mac evidence must attest mac_holds_banked_keys=false")
 
+DIRECT_ROUTES = {"direct_official_sdk", "direct_sdk", "direct"}
+TERMINAL_SETTLED_STATES = {
+    "settled",
+    "completed",
+    "complete",
+    "ended",
+    "final",
+    "finalized",
+    "closed",
+    "graded",
+    "passed",
+    "pass",
+    "ok",
+    "succeeded",
+    "terminal",
+    "terminal_settled",
+}
+
+def check_no_proxy_or_relay_contradiction(obj, label):
+    if "transport_mode" in obj and obj["transport_mode"] != "direct_official_sdk":
+        sys.exit(f"  [DETAIL] {label}.transport_mode={obj['transport_mode']!r} contradicts direct_official_sdk")
+    if "auth_mode" in obj and obj["auth_mode"] != "api_key_only":
+        sys.exit(f"  [DETAIL] {label}.auth_mode={obj['auth_mode']!r} contradicts api_key_only")
+    if "consumer_oauth_relay" in obj and obj["consumer_oauth_relay"] is not False:
+        sys.exit(f"  [DETAIL] {label}.consumer_oauth_relay must be false, got {obj['consumer_oauth_relay']!r}")
+    for rk in ("route", "sdk_route"):
+        if rk in obj:
+            rv = obj[rk]
+            if not isinstance(rv, str) or rv.strip().lower() not in DIRECT_ROUTES:
+                sys.exit(f"  [DETAIL] {label}.{rk}={rv!r} contradicts direct official SDK route")
+    for pk in ("proxy", "via_proxy", "uses_proxy", "proxy_url", "relay", "oauth_relay", "relay_mode"):
+        if pk in obj:
+            pv = obj[pk]
+            if pv is False or pv is None:
+                continue
+            if isinstance(pv, str) and pv.strip().lower() in {"", "none", "false", "direct"}:
+                continue
+            sys.exit(f"  [DETAIL] {label}.{pk}={pv!r} declares prohibited proxy or relay route")
+
+def check_terminal_settlement_fields(obj, label):
+    for sk in (
+        "disposition",
+        "status",
+        "settlement_status",
+        "settlement_state",
+        "state",
+        "batch_status",
+        "processing_status",
+        "terminal_status",
+        "outcome",
+    ):
+        if sk in obj:
+            sv = obj[sk]
+            if not isinstance(sv, str) or sv.strip().lower() not in TERMINAL_SETTLED_STATES:
+                sys.exit(f"  [DETAIL] {label}.{sk}={sv!r} is not an affirmative terminal settled state")
+    for bk in ("settled", "is_settled", "finalized", "completed", "complete", "terminal"):
+        if bk in obj and obj[bk] is not True:
+            sys.exit(f"  [DETAIL] {label}.{bk}={obj[bk]!r} must be true")
+    if "settlement" in obj:
+        st = obj["settlement"]
+        if isinstance(st, dict):
+            check_terminal_settlement_fields(st, f"{label}.settlement")
+        elif isinstance(st, str):
+            if st.strip().lower() not in TERMINAL_SETTLED_STATES:
+                sys.exit(f"  [DETAIL] {label}.settlement={st!r} is not an affirmative terminal settled state")
+        elif st is not True:
+            sys.exit(f"  [DETAIL] {label}.settlement={st!r} is not an affirmative terminal settled state")
+
+check_no_proxy_or_relay_contradiction(data, "Mac evidence")
+check_terminal_settlement_fields(data, "Mac evidence")
+
 def parse_utc(ts_val, label):
     if not isinstance(ts_val, str) or not ts_val.strip():
         sys.exit(f"  [DETAIL] Mac evidence missing timestamp {label}")
@@ -1460,14 +1547,16 @@ def parse_utc(ts_val, label):
         sys.exit(f"  [DETAIL] Mac evidence invalid ISO-8601 {label}={ts_val!r}: {exc}")
     if dt.tzinfo is None:
         sys.exit(f"  [DETAIL] Mac evidence {label} must be timezone-aware UTC")
+    dt_utc = dt.astimezone(datetime.timezone.utc)
     now = datetime.datetime.now(datetime.timezone.utc)
-    age_s = (now - dt.astimezone(datetime.timezone.utc)).total_seconds()
+    age_s = (now - dt_utc).total_seconds()
     if age_s < -300:
         sys.exit(f"  [DETAIL] Mac evidence {label} is in the future ({age_s:.1f}s)")
     if age_s > max_age_s:
         sys.exit(f"  [DETAIL] Mac evidence {label} is stale (age={age_s:.1f}s > max={max_age_s}s)")
+    return dt_utc
 
-parse_utc(data.get("issued_at") or data.get("ended_utc"), "issued_at")
+issued_dt = parse_utc(data.get("issued_at"), "issued_at")
 
 if data.get("project_id") != want_project_id:
     sys.exit(f"  [DETAIL] Mac evidence project_id={data.get('project_id')!r} != {want_project_id!r}")
@@ -1491,30 +1580,74 @@ if want_key_id and key_id != want_key_id:
 receipt = data.get("meter_receipt")
 if not isinstance(receipt, dict):
     sys.exit("  [DETAIL] Mac evidence missing meter_receipt object")
+check_no_proxy_or_relay_contradiction(receipt, "Mac evidence meter_receipt")
+check_terminal_settlement_fields(receipt, "Mac evidence meter_receipt")
+
 rid = receipt.get("batch_id") or receipt.get("receipt_id")
 if not isinstance(rid, str) or not rid.strip():
     sys.exit("  [DETAIL] Mac evidence meter_receipt missing batch_id/receipt_id")
+if not isinstance(receipt.get("operator_record"), str) or not receipt["operator_record"].strip():
+    sys.exit("  [DETAIL] Mac evidence meter_receipt missing non-empty operator_record")
+if not isinstance(receipt.get("model"), str) or not receipt["model"].strip():
+    sys.exit("  [DETAIL] Mac evidence meter_receipt missing non-empty model")
 if receipt.get("pool") != want_pool:
     sys.exit(f"  [DETAIL] Mac evidence meter_receipt.pool={receipt.get('pool')!r} != {want_pool!r}")
-parse_utc(receipt.get("ended_utc") or receipt.get("recorded_at"), "meter_receipt.ended_utc")
+if "plane" in receipt and receipt["plane"] not in {want_plane, want_issuer_plane}:
+    sys.exit(
+        f"  [DETAIL] Mac evidence meter_receipt.plane={receipt['plane']!r} "
+        f"contradicts planes {sorted({want_plane, want_issuer_plane})}"
+    )
+if "project_id" in receipt and receipt["project_id"] != want_project_id:
+    sys.exit(
+        f"  [DETAIL] Mac evidence meter_receipt.project_id={receipt['project_id']!r} != {want_project_id!r}"
+    )
+if "key_id" in receipt and receipt["key_id"] != key_id:
+    sys.exit(f"  [DETAIL] Mac evidence meter_receipt.key_id={receipt['key_id']!r} != {key_id!r}")
+if "key_attribution" in receipt:
+    rka = receipt["key_attribution"]
+    if not isinstance(rka, dict):
+        sys.exit("  [DETAIL] Mac evidence meter_receipt.key_attribution must be an object")
+    if "project_scope" in rka and rka["project_scope"] != want_project_id:
+        sys.exit(f"  [DETAIL] Mac evidence meter_receipt.key_attribution.project_scope={rka['project_scope']!r} != {want_project_id!r}")
+    if "pool" in rka and rka["pool"] != want_pool:
+        sys.exit(f"  [DETAIL] Mac evidence meter_receipt.key_attribution.pool={rka['pool']!r} != {want_pool!r}")
+    if "custody_plane" in rka and rka["custody_plane"] != want_issuer_plane:
+        sys.exit(f"  [DETAIL] Mac evidence meter_receipt.key_attribution.custody_plane={rka['custody_plane']!r} != {want_issuer_plane!r}")
+    if "key_id" in rka and rka["key_id"] != key_id:
+        sys.exit(f"  [DETAIL] Mac evidence meter_receipt.key_attribution.key_id={rka['key_id']!r} != {key_id!r}")
+
+receipt_end_ts = receipt.get("ended_utc") or receipt.get("completed_utc")
+receipt_ended_dt = parse_utc(receipt_end_ts, "meter_receipt.ended_utc")
+if issued_dt < receipt_ended_dt:
+    sys.exit(
+        f"  [DETAIL] Mac evidence issued_at ({issued_dt.isoformat()}) precedes "
+        f"meter_receipt.ended_utc ({receipt_ended_dt.isoformat()})"
+    )
 
 hex64_rx = re.compile(r"^[0-9a-f]{64}$")
 meter_sha = receipt.get("meter_sha256")
 if not isinstance(meter_sha, str) or not hex64_rx.match(meter_sha):
     sys.exit(f"  [DETAIL] Mac evidence meter_receipt.meter_sha256 invalid: {meter_sha!r}")
+if "meter_sha256" in data and data["meter_sha256"] != meter_sha:
+    sys.exit(
+        f"  [DETAIL] Mac evidence outer meter_sha256={data['meter_sha256']!r} != receipt {meter_sha!r}"
+    )
+ga_sha = receipt.get("grading_artifact_sha256")
+if not isinstance(ga_sha, str) or not hex64_rx.match(ga_sha):
+    sys.exit(f"  [DETAIL] Mac evidence meter_receipt.grading_artifact_sha256 invalid/missing: {ga_sha!r}")
 
 usage = receipt.get("usage_totals")
 if not isinstance(usage, dict):
     sys.exit("  [DETAIL] Mac evidence meter_receipt missing usage_totals object")
-total_tokens = 0
-for tok_key in ("input", "output", "write_1h", "write_5m", "read"):
-    if tok_key in usage:
-        v = usage[tok_key]
-        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
-            sys.exit(f"  [DETAIL] Mac evidence meter_receipt.usage_totals.{tok_key} invalid: {v!r}")
-        total_tokens += v
-if total_tokens <= 0:
-    sys.exit("  [DETAIL] Mac evidence meter_receipt.usage_totals must record > 0 metered tokens")
+required_tok_keys = ("input", "output", "write_1h", "write_5m", "read")
+for tok_key in required_tok_keys:
+    if tok_key not in usage:
+        sys.exit(f"  [DETAIL] Mac evidence meter_receipt.usage_totals missing required counter {tok_key!r}")
+    v = usage[tok_key]
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        sys.exit(f"  [DETAIL] Mac evidence meter_receipt.usage_totals.{tok_key} invalid: {v!r}")
+if usage["input"] + usage["output"] <= 0:
+    sys.exit("  [DETAIL] Mac evidence meter_receipt.usage_totals must record input + output > 0")
 
 def parse_dec(val, label):
     if isinstance(val, bool) or val is None:
@@ -1530,13 +1663,18 @@ def parse_dec(val, label):
 metered_usd = parse_dec(receipt.get("metered_usd"), "meter_receipt.metered_usd")
 if metered_usd <= Decimal("0"):
     sys.exit(f"  [DETAIL] Mac evidence meter_receipt.metered_usd must be > 0, got {metered_usd}")
+if "released_unspent_usd" in receipt:
+    released_unspent_usd = parse_dec(receipt.get("released_unspent_usd"), "meter_receipt.released_unspent_usd")
+    if released_unspent_usd < Decimal("0"):
+        sys.exit(f"  [DETAIL] Mac evidence meter_receipt.released_unspent_usd must be >= 0, got {released_unspent_usd}")
 outstanding_usd = parse_dec(receipt.get("outstanding_usd"), "meter_receipt.outstanding_usd")
 if outstanding_usd != Decimal("0"):
     sys.exit(f"  [DETAIL] Mac evidence meter_receipt.outstanding_usd must be 0, got {outstanding_usd}")
-if "paid_card_usd" in receipt:
-    paid_card_usd = parse_dec(receipt.get("paid_card_usd"), "meter_receipt.paid_card_usd")
-    if paid_card_usd != Decimal("0"):
-        sys.exit(f"  [DETAIL] Mac evidence meter_receipt.paid_card_usd must be 0, got {paid_card_usd}")
+if "paid_card_usd" not in receipt:
+    sys.exit("  [DETAIL] Mac evidence meter_receipt missing explicit paid_card_usd")
+paid_card_usd = parse_dec(receipt.get("paid_card_usd"), "meter_receipt.paid_card_usd")
+if paid_card_usd != Decimal("0"):
+    sys.exit(f"  [DETAIL] Mac evidence meter_receipt.paid_card_usd must be 0, got {paid_card_usd}")
 
 # Canonical binding digest verification
 binding_sha = data.get("binding_sha256")
@@ -1584,16 +1722,35 @@ PY
     return 1
   fi
 
-  # 4. Optional Bifrost :8080 on Mac (NO LONGER mandatory; PASS if absent, loopback-only if present).
+  # 4. Optional Bifrost :8080 on Mac (NO LONGER mandatory; PASS if absent, EVERY listener strictly loopback if present).
   local lsof_bifrost
   lsof_bifrost="$(printf '%s\n' "$lsof_all" | awk -v p=":${MAC_BIFROST_PORT}" 'NR > 1 { for (i=1; i<=NF; i++) if (length($i) >= length(p) && substr($i, length($i)-length(p)+1) == p) { print $0; break } }')"
   if [[ -n "$lsof_bifrost" ]]; then
-    if printf '%s\n' "$lsof_bifrost" | grep -qE '(\*|0\.0\.0\.0|\[::\]):'"$MAC_BIFROST_PORT"'\b'; then
-      printf '  [DETAIL] Optional Mac Bifrost :%s bound to wildcard interface instead of loopback\n' "$MAC_BIFROST_PORT" >&2
-      return 1
-    fi
-    if ! printf '%s\n' "$lsof_bifrost" | grep -qE '(127\.0\.0\.1|\[::1\]):'"$MAC_BIFROST_PORT"'\b'; then
-      printf '  [DETAIL] Optional Mac Bifrost :%s must bind strictly loopback\n' "$MAC_BIFROST_PORT" >&2
+    if ! python3 - "$lsof_bifrost" "$MAC_BIFROST_PORT" <<'PY'
+import sys
+
+rows_text, port = sys.argv[1], sys.argv[2]
+suffix = f":{port}"
+loopback_hosts = {"127.0.0.1", "[::1]", "::1", "localhost"}
+matched = 0
+for raw_line in rows_text.splitlines():
+    line = raw_line.strip()
+    if not line:
+        continue
+    tokens = [tok for tok in line.split() if tok.endswith(suffix)]
+    if not tokens:
+        sys.exit(f"  [DETAIL] Optional Mac Bifrost :{port} unparseable listener row: {line}")
+    for tok in tokens:
+        matched += 1
+        host = tok[: -len(suffix)]
+        if host not in loopback_hosts:
+            sys.exit(
+                f"  [DETAIL] Optional Mac Bifrost :{port} has non-loopback listener {tok!r} (every listener must bind strictly loopback)"
+            )
+if matched < 1:
+    sys.exit(f"  [DETAIL] Optional Mac Bifrost :{port} listener check matched 0 rows")
+PY
+    then
       return 1
     fi
     local models_json
@@ -1617,7 +1774,7 @@ gate_wsl_ssh_2222_connectivity() {
   require_non_empty WSL_SSH_TARGET || return 1
   nc -z -w 3 "$WIN_HOST" "$WSL_SSH_PORT" >/dev/null 2>&1 || return 1
   local os_name
-  os_name="$(run_wsl_ssh 'uname -s')" || return 1
+  os_name="$(run_wsl_ssh uname -s)" || return 1
   [[ "$os_name" == "Linux" ]]
 }
 
@@ -2202,12 +2359,14 @@ def parse_utc(ts_val, label):
         sys.exit(f"FAIL: invalid ISO-8601 {label}={ts_val!r}: {exc}")
     if dt.tzinfo is None:
         sys.exit(f"FAIL: {label} must be timezone-aware UTC")
+    dt_utc = dt.astimezone(datetime.timezone.utc)
     now = datetime.datetime.now(datetime.timezone.utc)
-    age_s = (now - dt.astimezone(datetime.timezone.utc)).total_seconds()
+    age_s = (now - dt_utc).total_seconds()
     if age_s < -300:
         sys.exit(f"FAIL: {label} is in the future ({age_s:.1f}s)")
     if age_s > max_age_s:
         sys.exit(f"FAIL: {label} is stale (age={age_s:.1f}s > max={max_age_s}s)")
+    return dt_utc
 
 def parse_dec(val, label):
     if isinstance(val, bool) or val is None:
@@ -2220,13 +2379,95 @@ def parse_dec(val, label):
         sys.exit(f"FAIL: non-finite decimal {label}={val!r}")
     return d
 
+DIRECT_ROUTES = {"direct_official_sdk", "direct_sdk", "direct"}
+TERMINAL_SETTLED_STATES = {
+    "settled",
+    "completed",
+    "complete",
+    "ended",
+    "final",
+    "finalized",
+    "closed",
+    "graded",
+    "passed",
+    "pass",
+    "ok",
+    "succeeded",
+    "terminal",
+    "terminal_settled",
+}
+
+def check_no_proxy_or_relay_contradiction(obj, label):
+    if "transport_mode" in obj and obj["transport_mode"] != "direct_official_sdk":
+        sys.exit(f"FAIL: {label} transport_mode={obj['transport_mode']!r} != 'direct_official_sdk'")
+    if "auth_mode" in obj and obj["auth_mode"] != "api_key_only":
+        sys.exit(f"FAIL: {label} auth_mode={obj['auth_mode']!r} != 'api_key_only'")
+    if "consumer_oauth_relay" in obj and obj["consumer_oauth_relay"] is not False:
+        sys.exit(f"FAIL: {label} consumer_oauth_relay must be false, got {obj['consumer_oauth_relay']!r}")
+    for rk in ("route", "sdk_route"):
+        if rk in obj:
+            rv = obj[rk]
+            if not isinstance(rv, str) or rv.strip().lower() not in DIRECT_ROUTES:
+                sys.exit(f"FAIL: {label} {rk}={rv!r} contradicts direct official SDK route")
+    for pk in ("proxy", "via_proxy", "uses_proxy", "proxy_url", "relay", "oauth_relay", "relay_mode"):
+        if pk in obj:
+            pv = obj[pk]
+            if pv is False or pv is None:
+                continue
+            if isinstance(pv, str) and pv.strip().lower() in {"", "none", "false", "direct"}:
+                continue
+            sys.exit(f"FAIL: {label} {pk}={pv!r} declares prohibited proxy or relay route")
+
+def check_terminal_settlement_fields(obj, label):
+    for sk in (
+        "disposition",
+        "status",
+        "settlement_status",
+        "settlement_state",
+        "state",
+        "batch_status",
+        "processing_status",
+        "terminal_status",
+        "outcome",
+    ):
+        if sk in obj:
+            sv = obj[sk]
+            if not isinstance(sv, str) or sv.strip().lower() not in TERMINAL_SETTLED_STATES:
+                sys.exit(f"FAIL: {label} {sk}={sv!r} is not an affirmative terminal settled state")
+    for bk in ("settled", "is_settled", "finalized", "completed", "complete", "terminal"):
+        if bk in obj and obj[bk] is not True:
+            sys.exit(f"FAIL: {label} {bk}={obj[bk]!r} must be true")
+    if "settlement" in obj:
+        st = obj["settlement"]
+        if isinstance(st, dict):
+            check_terminal_settlement_fields(st, f"{label} settlement")
+        elif isinstance(st, str):
+            if st.strip().lower() not in TERMINAL_SETTLED_STATES:
+                sys.exit(f"FAIL: {label} settlement={st!r} is not an affirmative terminal settled state")
+        elif st is not True:
+            sys.exit(f"FAIL: {label} settlement={st!r} is not an affirmative terminal settled state")
+
+def has_explicit_direct_sdk_route(obj):
+    if obj.get("consumer_oauth_relay") is not False:
+        return False
+    if obj.get("auth_mode") != "api_key_only":
+        return False
+    if obj.get("transport_mode") == "direct_official_sdk":
+        return True
+    for rk in ("sdk_route", "route"):
+        rv = obj.get(rk)
+        if isinstance(rv, str) and rv.strip().lower() in DIRECT_ROUTES:
+            return True
+    return False
+
 receipt = load_clean_json(receipt_path, "WSL meter receipt")
 
 # Validate terminal-grade.json / banked meter receipt core fields
 batch_id = receipt.get("batch_id") or receipt.get("receipt_id")
 if not isinstance(batch_id, str) or not batch_id.strip():
     sys.exit("FAIL: WSL meter receipt missing non-empty batch_id/receipt_id")
-parse_utc(receipt.get("ended_utc") or receipt.get("recorded_at") or receipt.get("issued_at"), "ended_utc")
+receipt_end_ts = receipt.get("ended_utc") or receipt.get("completed_utc")
+parse_utc(receipt_end_ts, "ended_utc")
 
 if not isinstance(receipt.get("operator_record"), str) or not receipt["operator_record"].strip():
     sys.exit("FAIL: WSL meter receipt missing non-empty operator_record")
@@ -2237,12 +2478,8 @@ if receipt.get("pool") != want_pool:
 if "plane" in receipt and receipt["plane"] != want_plane:
     sys.exit(f"FAIL: WSL meter receipt plane={receipt['plane']!r} != {want_plane!r}")
 
-if "transport_mode" in receipt and receipt["transport_mode"] != "direct_official_sdk":
-    sys.exit(f"FAIL: WSL meter receipt transport_mode={receipt['transport_mode']!r} != 'direct_official_sdk'")
-if "auth_mode" in receipt and receipt["auth_mode"] != "api_key_only":
-    sys.exit(f"FAIL: WSL meter receipt auth_mode={receipt['auth_mode']!r} != 'api_key_only'")
-if "consumer_oauth_relay" in receipt and receipt["consumer_oauth_relay"] is not False:
-    sys.exit(f"FAIL: WSL meter receipt consumer_oauth_relay must be false, got {receipt['consumer_oauth_relay']!r}")
+check_no_proxy_or_relay_contradiction(receipt, "WSL meter receipt")
+check_terminal_settlement_fields(receipt, "WSL meter receipt")
 
 meter_sha = receipt.get("meter_sha256")
 if not isinstance(meter_sha, str) or not hex64_rx.match(meter_sha):
@@ -2250,34 +2487,38 @@ if not isinstance(meter_sha, str) or not hex64_rx.match(meter_sha):
 if want_meter_sha and meter_sha != want_meter_sha:
     sys.exit(f"FAIL: WSL meter receipt meter_sha256={meter_sha} != {want_meter_sha}")
 
-if "grading_artifact_sha256" in receipt:
-    ga_sha = receipt["grading_artifact_sha256"]
-    if not isinstance(ga_sha, str) or not hex64_rx.match(ga_sha):
-        sys.exit(f"FAIL: WSL meter receipt grading_artifact_sha256 invalid: {ga_sha!r}")
+ga_sha = receipt.get("grading_artifact_sha256")
+if not isinstance(ga_sha, str) or not hex64_rx.match(ga_sha):
+    sys.exit(f"FAIL: WSL meter receipt grading_artifact_sha256 invalid/missing: {ga_sha!r}")
 
 usage = receipt.get("usage_totals")
 if not isinstance(usage, dict):
     sys.exit("FAIL: WSL meter receipt missing usage_totals object")
-total_tokens = 0
-for tok_key in ("input", "output", "write_1h", "write_5m", "read"):
-    if tok_key in usage:
-        v = usage[tok_key]
-        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
-            sys.exit(f"FAIL: WSL meter receipt usage_totals.{tok_key} invalid: {v!r}")
-        total_tokens += v
-if total_tokens <= 0:
-    sys.exit("FAIL: WSL meter receipt usage_totals must record > 0 metered tokens")
+required_tok_keys = ("input", "output", "write_1h", "write_5m", "read")
+for tok_key in required_tok_keys:
+    if tok_key not in usage:
+        sys.exit(f"FAIL: WSL meter receipt usage_totals missing required counter {tok_key!r}")
+    v = usage[tok_key]
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        sys.exit(f"FAIL: WSL meter receipt usage_totals.{tok_key} invalid: {v!r}")
+if usage["input"] + usage["output"] <= 0:
+    sys.exit("FAIL: WSL meter receipt usage_totals must record input + output > 0")
 
 metered_usd = parse_dec(receipt.get("metered_usd"), "metered_usd")
 if metered_usd <= Decimal("0"):
     sys.exit(f"FAIL: WSL meter receipt metered_usd must be > 0, got {metered_usd}")
+if "released_unspent_usd" in receipt:
+    released_unspent_usd = parse_dec(receipt.get("released_unspent_usd"), "released_unspent_usd")
+    if released_unspent_usd < Decimal("0"):
+        sys.exit(f"FAIL: WSL meter receipt released_unspent_usd must be >= 0, got {released_unspent_usd}")
 outstanding_usd = parse_dec(receipt.get("outstanding_usd"), "outstanding_usd")
 if outstanding_usd != Decimal("0"):
     sys.exit(f"FAIL: WSL meter receipt outstanding_usd must be 0, got {outstanding_usd}")
-if "paid_card_usd" in receipt:
-    paid_card_usd = parse_dec(receipt.get("paid_card_usd"), "paid_card_usd")
-    if paid_card_usd != Decimal("0"):
-        sys.exit(f"FAIL: WSL meter receipt paid_card_usd must be 0, got {paid_card_usd}")
+if "paid_card_usd" not in receipt:
+    sys.exit("FAIL: WSL meter receipt missing explicit paid_card_usd")
+paid_card_usd = parse_dec(receipt.get("paid_card_usd"), "paid_card_usd")
+if paid_card_usd != Decimal("0"):
+    sys.exit(f"FAIL: WSL meter receipt paid_card_usd must be 0, got {paid_card_usd}")
 
 if "binding_sha256" in receipt:
     b_sha = receipt["binding_sha256"]
@@ -2290,36 +2531,51 @@ if "binding_sha256" in receipt:
     if b_sha != computed:
         sys.exit(f"FAIL: WSL meter receipt binding_sha256 mismatch: got {b_sha}, computed {computed}")
 
-# Validate project-scoped key attribution (either via dedicated attribution file or embedded)
+def validate_key_attribution_obj(ka, label):
+    if not isinstance(ka, dict):
+        sys.exit(f"FAIL: {label} missing key_attribution object")
+    if ka.get("project_scope") != want_project_id:
+        sys.exit(f"FAIL: {label} key_attribution.project_scope={ka.get('project_scope')!r} != {want_project_id!r}")
+    if ka.get("pool") != want_pool:
+        sys.exit(f"FAIL: {label} key_attribution.pool={ka.get('pool')!r} != {want_pool!r}")
+    if ka.get("custody_plane") != want_plane:
+        sys.exit(f"FAIL: {label} key_attribution.custody_plane={ka.get('custody_plane')!r} != {want_plane!r}")
+    kid = ka.get("key_id")
+    if not isinstance(kid, str) or not kid.strip():
+        sys.exit(f"FAIL: {label} key_attribution.key_id must be non-empty")
+    if want_key_id and kid != want_key_id:
+        sys.exit(f"FAIL: {label} key_id={kid!r} != {want_key_id!r}")
+    return kid
+
+# Validate project-scoped key attribution & direct SDK route in EVERY supported representation:
+# (1) Dedicated supplemental attribution file paired with historical plain receipt, OR
+# (2) Complete embedded key_attribution + direct official SDK route inside the receipt itself.
+# Project source_commits alone CANNOT establish key attribution or direct official SDK route.
 if attribution_path:
     attr_doc = load_clean_json(attribution_path, "WSL SDK attribution evidence")
     parse_utc(attr_doc.get("issued_at") or attr_doc.get("recorded_at"), "attribution.issued_at")
     if attr_doc.get("plane") != want_plane:
         sys.exit(f"FAIL: WSL attribution plane={attr_doc.get('plane')!r} != {want_plane!r}")
-    if attr_doc.get("transport_mode") != "direct_official_sdk":
-        sys.exit(f"FAIL: WSL attribution transport_mode={attr_doc.get('transport_mode')!r} != 'direct_official_sdk'")
-    if attr_doc.get("auth_mode") != "api_key_only":
-        sys.exit(f"FAIL: WSL attribution auth_mode={attr_doc.get('auth_mode')!r} != 'api_key_only'")
-    if attr_doc.get("consumer_oauth_relay") is not False:
-        sys.exit("FAIL: WSL attribution consumer_oauth_relay must be false")
+    check_no_proxy_or_relay_contradiction(attr_doc, "WSL attribution")
+    check_terminal_settlement_fields(attr_doc, "WSL attribution")
+    if not has_explicit_direct_sdk_route(attr_doc):
+        sys.exit(
+            "FAIL: WSL attribution missing explicit direct official SDK route evidence "
+            "(require transport_mode='direct_official_sdk', auth_mode='api_key_only', consumer_oauth_relay=false)"
+        )
     if attr_doc.get("project_id") != want_project_id:
         sys.exit(f"FAIL: WSL attribution project_id={attr_doc.get('project_id')!r} != {want_project_id!r}")
     if attr_doc.get("pool") != want_pool:
         sys.exit(f"FAIL: WSL attribution pool={attr_doc.get('pool')!r} != {want_pool!r}")
     if attr_doc.get("meter_sha256") != meter_sha:
         sys.exit(f"FAIL: WSL attribution meter_sha256={attr_doc.get('meter_sha256')!r} != receipt {meter_sha!r}")
-    ka = attr_doc.get("key_attribution")
-    if not isinstance(ka, dict):
-        sys.exit("FAIL: WSL attribution missing key_attribution object")
-    if ka.get("project_scope") != want_project_id:
-        sys.exit(f"FAIL: WSL attribution key_attribution.project_scope={ka.get('project_scope')!r} != {want_project_id!r}")
-    if ka.get("custody_plane") != want_plane:
-        sys.exit(f"FAIL: WSL attribution key_attribution.custody_plane={ka.get('custody_plane')!r} != {want_plane!r}")
-    kid = ka.get("key_id")
-    if not isinstance(kid, str) or not kid.strip():
-        sys.exit("FAIL: WSL attribution key_attribution.key_id must be non-empty")
-    if want_key_id and kid != want_key_id:
-        sys.exit(f"FAIL: WSL attribution key_id={kid!r} != {want_key_id!r}")
+    attr_kid = validate_key_attribution_obj(attr_doc.get("key_attribution"), "WSL attribution")
+    if "project_id" in receipt and receipt["project_id"] != want_project_id:
+        sys.exit(f"FAIL: WSL receipt project_id={receipt['project_id']!r} != {want_project_id!r}")
+    if "key_attribution" in receipt:
+        rec_kid = validate_key_attribution_obj(receipt["key_attribution"], "WSL receipt")
+        if rec_kid != attr_kid:
+            sys.exit(f"FAIL: WSL receipt key_id={rec_kid!r} != attribution key_id={attr_kid!r}")
     if "binding_sha256" in attr_doc:
         ab_sha = attr_doc["binding_sha256"]
         if not isinstance(ab_sha, str) or not hex64_rx.match(ab_sha):
@@ -2331,34 +2587,21 @@ if attribution_path:
         if ab_sha != acomp:
             sys.exit(f"FAIL: WSL attribution binding_sha256 mismatch: got {ab_sha}, computed {acomp}")
 else:
-    # Support both embedded project_id/key_attribution and pure terminal-grade.json with source_commits
-    ka = receipt.get("key_attribution")
-    if isinstance(ka, dict):
-        if receipt.get("project_id") != want_project_id:
-            sys.exit(f"FAIL: WSL receipt project_id={receipt.get('project_id')!r} != {want_project_id!r}")
-        if ka.get("project_scope") != want_project_id:
-            sys.exit(f"FAIL: WSL receipt key_attribution.project_scope={ka.get('project_scope')!r} != {want_project_id!r}")
-        if ka.get("custody_plane") != want_plane:
-            sys.exit(f"FAIL: WSL receipt key_attribution.custody_plane={ka.get('custody_plane')!r} != {want_plane!r}")
-        kid = ka.get("key_id")
-        if not isinstance(kid, str) or not kid.strip():
-            sys.exit("FAIL: WSL receipt key_attribution.key_id must be non-empty")
-        if want_key_id and kid != want_key_id:
-            sys.exit(f"FAIL: WSL receipt key_id={kid!r} != {want_key_id!r}")
-    else:
-        src_commits = receipt.get("source_commits")
-        if receipt.get("project_id") == want_project_id:
-            pass
-        elif isinstance(src_commits, dict) and want_project_id in src_commits and isinstance(src_commits[want_project_id], str) and src_commits[want_project_id].strip():
-            pass
-        else:
-            sys.exit(
-                f"FAIL: WSL receipt missing project attribution matching {want_project_id!r} "
-                "(provide key_attribution/project_id, matching source_commits key, or WSL_SDK_ATTRIBUTION_PATH)"
-            )
+    if receipt.get("project_id") != want_project_id:
+        sys.exit(
+            f"FAIL: WSL receipt project_id={receipt.get('project_id')!r} != {want_project_id!r} "
+            "(plain receipt without WSL_SDK_ATTRIBUTION_PATH requires embedded project_id, key_attribution, and direct SDK route)"
+        )
+    validate_key_attribution_obj(receipt.get("key_attribution"), "WSL receipt")
+    if not has_explicit_direct_sdk_route(receipt):
+        sys.exit(
+            "FAIL: WSL receipt missing explicit direct official SDK route evidence "
+            "(require transport_mode='direct_official_sdk', auth_mode='api_key_only', consumer_oauth_relay=false, "
+            "or pair historical receipt with WSL_SDK_ATTRIBUTION_PATH)"
+        )
 PY
 
-# Verify listeners: OmniRoute :20128 absent, :8080 never wildcard, optional Bifrost :20129 loopback-only if present.
+# Verify listeners: OmniRoute :20128 absent, :8080 never wildcard, EVERY optional Bifrost :20129 listener strictly loopback.
 ss_out="$(ss -tln)"
 bifrost_present=0
 py_rc=0
@@ -2369,16 +2612,19 @@ import sys
 ss_text, bifrost_port, omni_port = sys.argv[1], sys.argv[2], sys.argv[3]
 listen_rows = 0
 bifrost_loopback = False
+loopback_hosts = {"127.0.0.1", "[::1]", "::1", "localhost"}
+bifrost_suffix = f":{bifrost_port}"
 for line in ss_text.splitlines():
     cols = line.split()
     if len(cols) < 4 or cols[0] != "LISTEN":
         continue
     listen_rows += 1
     local_addr = cols[3]
-    if re.search(rf'(?:^0\.0\.0\.0|\*|\[\:\:\]):{re.escape(bifrost_port)}$', local_addr):
-        sys.exit(f"FAIL: WSL Bifrost bound to wildcard {local_addr}")
-    if re.search(rf':{re.escape(bifrost_port)}$', local_addr):
-        if re.search(rf'(?:^127\.0\.0\.1|\[\:\:1\]):{re.escape(bifrost_port)}$', local_addr):
+    if local_addr.endswith(bifrost_suffix):
+        host = local_addr[: -len(bifrost_suffix)]
+        if host in {"0.0.0.0", "*", "[::]", "::"}:
+            sys.exit(f"FAIL: WSL Bifrost bound to wildcard {local_addr}")
+        if host in loopback_hosts:
             bifrost_loopback = True
         else:
             sys.exit(f"FAIL: WSL Bifrost bound to non-loopback {local_addr}")
@@ -2416,9 +2662,19 @@ if curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:${omni_port}/v1/models
   exit 1
 fi
 
-# Reject active OmniRoute or consumer-OAuth relay systemd services.
-sys_units="$(systemctl list-units --type=service --state=active --no-legend --no-pager 2>/dev/null || true)"
-usr_units="$(systemctl --user list-units --type=service --state=active --no-legend --no-pager 2>/dev/null || true)"
+# Reject active OmniRoute or consumer-OAuth relay systemd services (fail-closed if inventory fails).
+sys_rc=0
+sys_units="$(systemctl list-units --type=service --state=active --no-legend --no-pager)" || sys_rc=$?
+if [ "$sys_rc" -ne 0 ]; then
+  echo "FAIL: system systemd service enumeration failed (rc=$sys_rc); cannot attest OmniRoute retirement" >&2
+  exit 1
+fi
+usr_rc=0
+usr_units="$(systemctl --user list-units --type=service --state=active --no-legend --no-pager)" || usr_rc=$?
+if [ "$usr_rc" -ne 0 ]; then
+  echo "FAIL: user systemd service enumeration failed (rc=$usr_rc); cannot attest OmniRoute retirement" >&2
+  exit 1
+fi
 if printf '%s\n%s\n' "$sys_units" "$usr_units" | grep -qiE 'omniroute|consumer-oauth-relay|oauth-relay'; then
   echo "FAIL: active omniroute or consumer-OAuth relay systemd unit detected on WSL" >&2
   exit 1
@@ -3190,22 +3446,44 @@ function Test-IsAccessDeniedError {
   return ($msg -match "Access is denied|UnauthorizedAccess|PermissionDenied|0x80070005")
 }
 
+function Test-IsSchtasksNotFound {
+  param([string]$Text)
+  if ([string]::IsNullOrWhiteSpace($Text)) {
+    return $false
+  }
+  if ($Text -match "Access is denied|UnauthorizedAccess|PermissionDenied|0x80070005|RPC server is unavailable|service is not running|service cannot be started|not available|unavailable|not recognized|command not found|cannot execute|timed out|subsystem|Class not registered") {
+    return $false
+  }
+  return ($Text -match "cannot find the (file|path) specified|task.*(does not exist|not found)|does not exist|TaskNotFound|ObjectNotFound|No MSFT_ScheduledTask|0x80070002|0x80070003")
+}
+
 function Get-SchtasksStatus {
   param([string]$TaskFullName)
-  $out = & schtasks.exe /Query /TN $TaskFullName /FO LIST 2>&1
-  $rc = $LASTEXITCODE
-  $text = ($out -join "`n")
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $global:LASTEXITCODE = 0
+    $out = & schtasks.exe /Query /TN $TaskFullName /FO LIST 2>&1
+    $rc = if ($null -eq $LASTEXITCODE) { 1 } else { [int]$LASTEXITCODE }
+  } catch {
+    $ErrorActionPreference = $prevEap
+    return @{ Found = $false; ConfirmedNotFound = $false; Rc = 1; Text = "$($_.Exception.Message)"; Status = "" }
+  }
+  $ErrorActionPreference = $prevEap
+  $lines = @($out | ForEach-Object { "$_" })
+  $text = ($lines -join "`n")
   if ($rc -ne 0) {
-    return @{ Found = $false; Rc = $rc; Text = $text; Status = "" }
+    $confirmedNotFound = Test-IsSchtasksNotFound $text
+    return @{ Found = $false; ConfirmedNotFound = $confirmedNotFound; Rc = $rc; Text = $text; Status = "" }
   }
   $status = ""
-  foreach ($ln in $out) {
+  foreach ($ln in $lines) {
     if ($ln -match "^\s*Status:\s*(.+?)\s*$") {
       $status = $Matches[1].Trim()
       break
     }
   }
-  return @{ Found = $true; Rc = 0; Text = $text; Status = $status }
+  return @{ Found = $true; ConfirmedNotFound = $false; Rc = 0; Text = $text; Status = $status }
 }
 
 # 1a. \Noesis Paper Farm Observation MUST be Disabled (Settings.Enabled=false; post-cutover safety invariant).
@@ -3231,13 +3509,16 @@ if ($pfState -ne "Disabled" -or $pfEnabled -ne $false) {
   throw "Paper farm task must be Disabled (Settings.Enabled=false); found state=$pfState enabled=$pfEnabled"
 }
 
-# 1b. \Noesis-Paper-Farm-Observe-Resilient MUST be ABSENT (schtasks exit 1 / not found).
+# 1b. \Noesis-Paper-Farm-Observe-Resilient MUST be ABSENT (confirmed task-not-found; fail closed on access denied or unavailable subsystem).
 $resQ = Get-SchtasksStatus "\$resilientTask"
 if ($resQ.Found) {
   throw "Legacy resilient paper farm task \$resilientTask must be absent, found Status=$($resQ.Status)"
 }
 if ($resQ.Rc -eq 0) {
   throw "schtasks unexpectedly exited 0 for \$resilientTask (expected non-zero / absent)"
+}
+if (-not $resQ.ConfirmedNotFound) {
+  throw "Unable to confirm absence of \$resilientTask (rc=$($resQ.Rc); inaccessible or indeterminate task-query result): $($resQ.Text)"
 }
 
 # 1c. \Noesis Orca Mesh Keep-Up MUST be Disabled (Settings.Enabled=false).

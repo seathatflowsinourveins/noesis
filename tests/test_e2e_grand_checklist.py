@@ -99,6 +99,12 @@ def _canonical_sha256(obj: dict[str, Any]) -> str:
     return hashlib.sha256(body).hexdigest()
 
 
+def _rebind_sha256(doc: dict[str, Any]) -> dict[str, Any]:
+    payload = {k: v for k, v in doc.items() if k != "binding_sha256"}
+    payload["binding_sha256"] = _canonical_sha256(payload)
+    return payload
+
+
 def _now_iso(offset_seconds: int = 0) -> str:
     dt = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=offset_seconds)
     return dt.isoformat()
@@ -286,6 +292,7 @@ def _default_state() -> dict[str, Any]:
         "mac_omniroute_launchd": False,
         "mac_bifrost_present": False,
         "mac_bifrost_wildcard": False,
+        "mac_bifrost_mixed_non_loopback": False,
         "mac_bifrost_models_ok": True,
         # Orca status / bots / automations / runtimes
         "mac_env_has_6771": False,
@@ -320,9 +327,12 @@ def _default_state() -> dict[str, Any]:
         "wsl_omniroute_listener": False,
         "wsl_omniroute_http": False,
         "wsl_omniroute_unit": False,
+        "wsl_systemctl_sys_fail": False,
+        "wsl_systemctl_user_fail": False,
         "wsl_optuna_8080_wildcard": False,
         "wsl_bifrost_present": False,
         "wsl_bifrost_wildcard": False,
+        "wsl_bifrost_mixed_non_loopback": False,
         "wsl_bifrost_models_ok": True,
         "wsl_ollama_non_embed": False,
         "wsl_ollama_stale_venv": False,
@@ -349,6 +359,7 @@ def _default_state() -> dict[str, Any]:
         "win_paper_farm_state": "Disabled",
         "win_paper_farm_enabled": False,
         "win_resilient_task_present": False,
+        "win_resilient_task_query_mode": "not_found",
         "win_keepup_state": "Disabled",
         "win_keepup_enabled": False,
         "win_cutover_state": "Ready",
@@ -575,6 +586,9 @@ class E2EFixtureEnv:
             json.dumps(_make_wsl_meter_receipt(), indent=2), encoding="utf-8"
         )
         self.wsl_attribution_path = self.wsl_home / "wsl-sdk-attribution.json"
+        self.wsl_attribution_path.write_text(
+            json.dumps(_make_wsl_attribution_doc(), indent=2), encoding="utf-8"
+        )
 
         self.win_phase3b_receipt = self.wsl_home / "phase3b-finalize-receipt.json"
         self.win_phase3b_receipt.write_text(
@@ -624,9 +638,11 @@ class E2EFixtureEnv:
             f'EXPECTED_MAC_ECO_HEAD_SHA="{eco_sha}"',
             f'MAC_SDK_EVIDENCE_PATH="{self.mac_sdk_evidence}"',
             f'WSL_SDK_METER_RECEIPT_PATH="{self.wsl_meter_receipt}"',
+            f'WSL_SDK_ATTRIBUTION_PATH="{self.wsl_attribution_path}"',
             f'EXPECTED_SDK_PROJECT_ID="{SYNTH_PROJECT}"',
             f'EXPECTED_WSL_POOL="{SYNTH_POOL}"',
             f'EXPECTED_MAC_KEY_ID="{SYNTH_KEY_ID}"',
+            f'EXPECTED_WSL_KEY_ID="{SYNTH_KEY_ID}"',
             f'EXPECTED_MAC_EVIDENCE_ISSUER_DIGEST="{SYNTH_ISSUER_DIGEST}"',
             f'MAC_BANKED_KEY_FORBIDDEN_PATHS_CSV="{self.mac_forbidden_banked_key}"',
             'EXPECTED_WSL_VCPUS="16"',
@@ -713,6 +729,8 @@ if "-iTCP:6768" not in args:
     if s.get("mac_bifrost_present"):
         addr = "0.0.0.0:8080" if s.get("mac_bifrost_wildcard") else "127.0.0.1:8080"
         rows.append(f"bifrost 4444 op 13u IPv4 0x4 0t0 TCP {{addr}} (LISTEN)")
+        if s.get("mac_bifrost_mixed_non_loopback"):
+            rows.append("bifrost 4444 op 14u IPv4 0x5 0t0 TCP 192.168.1.50:8080 (LISTEN)")
 print("\\n".join(rows))
 """,
         )
@@ -897,7 +915,7 @@ else:
 """,
         )
 
-        # Mock ssh: executes remote command locally with HOME=wsl_home and WSL shims on PATH
+        # Mock ssh: emulates OpenSSH space-joined remote login shell transport (/bin/sh -c)
         _write_exec(
             self.mac_bin / "ssh",
             f"""#!/usr/bin/env python3
@@ -915,13 +933,11 @@ while i < len(args):
     i += 1
     break
 remote_cmd = args[i:]
+joined_cmd = " ".join(remote_cmd)
 env = dict(os.environ)
 env["HOME"] = {str(self.wsl_home)!r}
 env["PATH"] = {str(self.wsl_bin)!r} + ":{SAFE_SYSTEM_PATH}"
-if len(remote_cmd) == 1:
-    proc = subprocess.run(["{BASH_BIN}", "-c", remote_cmd[0]], env=env)
-else:
-    proc = subprocess.run(remote_cmd, env=env)
+proc = subprocess.run(["/bin/sh", "-c", joined_cmd], env=env)
 sys.exit(proc.returncode)
 """,
         )
@@ -1000,6 +1016,12 @@ if "is-active" in args:
     print(s.get("wsl_oomd_active", "active"))
     sys.exit(0 if s.get("wsl_oomd_active", "active") == "active" else 3)
 if "list-units" in args:
+    if is_user and s.get("wsl_systemctl_user_fail"):
+        print("Failed to connect to bus: No such file or directory", file=sys.stderr)
+        sys.exit(1)
+    if (not is_user) and s.get("wsl_systemctl_sys_fail"):
+        print("System has not been booted with systemd as init system", file=sys.stderr)
+        sys.exit(1)
     if s.get("wsl_omniroute_unit"):
         print("omniroute.service loaded active running Legacy OmniRoute")
     sys.exit(0)
@@ -1075,6 +1097,8 @@ if s.get("wsl_omniroute_listener"):
 if s.get("wsl_bifrost_present"):
     addr = "0.0.0.0:20129" if s.get("wsl_bifrost_wildcard") else "127.0.0.1:20129"
     print(f"LISTEN 0 128 {{addr}} 0.0.0.0:*")
+    if s.get("wsl_bifrost_mixed_non_loopback"):
+        print("LISTEN 0 128 192.168.1.50:20129 0.0.0.0:*")
 """,
         )
 
@@ -1313,10 +1337,21 @@ if gate == "gate36_win_safety_tasks_smb":
     assert "Get-SmbShare" in ps_code
     assert "net.exe share" in ps_code
     assert "triggers_enabled=0" in ps_code
+    assert "Test-IsSchtasksNotFound" in ps_code
+    assert "ConfirmedNotFound" in ps_code
+    assert os.environ.get("E2E_PAPER_FARM_TASK", "") == "\\\\Noesis Paper Farm Observation"
+    assert os.environ.get("E2E_KEEPUP_TASK", "") == "\\\\Noesis Orca Mesh Keep-Up"
     if s.get("win_paper_farm_state") != "Disabled" or s.get("win_paper_farm_enabled") is not False:
         sys.exit("Paper farm task not Disabled")
-    if s.get("win_resilient_task_present"):
+    res_mode = s.get("win_resilient_task_query_mode", "not_found")
+    if s.get("win_resilient_task_present") or res_mode == "exists":
         sys.exit("Resilient paper farm task still present")
+    if res_mode == "access_denied":
+        sys.exit("Unable to confirm absence of resilient task: Access is denied")
+    if res_mode == "unavailable":
+        sys.exit("Unable to confirm absence of resilient task: subsystem unavailable")
+    if res_mode != "not_found":
+        sys.exit(f"Unexpected resilient task query mode: {{res_mode!r}}")
     if s.get("win_keepup_state") != "Disabled" or s.get("win_keepup_enabled") is not False:
         sys.exit("Keep-Up task not Disabled")
     if s.get("win_cutover_state") != "Ready" or int(s.get("win_cutover_triggers_enabled", 0)) != 0:
@@ -1468,6 +1503,41 @@ def test_gate36_tailscale_stdin_isolated_and_example_env_wsl_noesis_repo() -> No
     assert "/mnt/z/noesis" not in example_txt
 
 
+def test_script_executable_bit_and_direct_invocation() -> None:
+    assert os.access(SCRIPT_PATH, os.X_OK), "verify_e2e_grand_checklist.sh must be executable"
+    proc = subprocess.run(
+        [str(SCRIPT_PATH), "--list-gates"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Direct invocation failed (rc={proc.returncode}): {proc.stderr}"
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    assert len(lines) == 37
+
+
+def test_openssh_space_joined_transport_preserves_spaces_backslashes_and_empty_args(
+    e2e_env: E2EFixtureEnv,
+) -> None:
+    # C30: Real OpenSSH concatenates remote args with spaces and invokes /bin/sh -c.
+    # Verify all 37 gates (incl. #08, #11, #24, #35, #36) preserve spaces, backslashes, empty args.
+    proc = e2e_env.run(
+        ["--with-live-smoke"],
+        extra_env={
+            "WSL_NOESIS_DOCTOR_PATH": "",
+            "WIN_USERPROFILE_WSL": "",
+            "WIN_ORCA_BOTS_DIR": "",
+            "EXPECTED_TS_SERVE_SHA256": "",
+            "WIN_PAPER_FARM_TASK": "\\Noesis Paper Farm Observation",
+            "WIN_KEEPUP_TASK": "\\Noesis Orca Mesh Keep-Up",
+            "WIN_ORCA_EXE": "C:\\Program Files\\Orca\\Orca.exe",
+            "WIN_EXPECTED_DISPLAY": "Example Display 4K",
+        },
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "=== E2E Gate Summary: PASS=37 FAIL=0 SKIP=0 TOTAL=37 ===" in proc.stdout
+
+
 def test_live_mode_fail_closed_without_config_and_no_env_sysroot_bypass(tmp_path: Path) -> None:
     # Without --config or operator env vars, live run MUST fail closed.
     proc = subprocess.run(
@@ -1568,9 +1638,18 @@ def test_gate20_pass_with_optional_bifrost_loopback_present(e2e_env: E2EFixtureE
         "consumer_oauth_relay_true",
         "nonzero_outstanding_usd",
         "bad_meter_sha256",
+        "missing_paid_card_usd",
+        "negative_released_unspent_usd",
+        "observation_timestamp_replacing_ended_utc",
+        "pending_disposition_with_zero_outstanding",
+        "missing_grading_artifact_sha256",
+        "partial_usage_totals",
+        "embedded_receipt_proxy_and_consumer_relay",
+        "envelope_issued_before_receipt_ended",
         "legacy_omniroute_listener_on_mac",
         "legacy_omniroute_launchd_on_mac",
         "optional_bifrost_wildcard_8080",
+        "optional_bifrost_mixed_loopback_and_lan_8080",
     ],
 )
 def test_gate20_fail_controls(e2e_env: E2EFixtureEnv, case_name: str) -> None:
@@ -1639,6 +1718,40 @@ def test_gate20_fail_controls(e2e_env: E2EFixtureEnv, case_name: str) -> None:
         e2e_env.mac_sdk_evidence.write_text(
             json.dumps(_make_mac_sdk_evidence(meter_sha256="not-a-sha")), encoding="utf-8"
         )
+    elif case_name == "missing_paid_card_usd":
+        doc = _make_mac_sdk_evidence()
+        doc["meter_receipt"].pop("paid_card_usd", None)
+        e2e_env.mac_sdk_evidence.write_text(json.dumps(_rebind_sha256(doc)), encoding="utf-8")
+    elif case_name == "negative_released_unspent_usd":
+        doc = _make_mac_sdk_evidence()
+        doc["meter_receipt"]["released_unspent_usd"] = "-0.01"
+        e2e_env.mac_sdk_evidence.write_text(json.dumps(_rebind_sha256(doc)), encoding="utf-8")
+    elif case_name == "observation_timestamp_replacing_ended_utc":
+        doc = _make_mac_sdk_evidence()
+        doc["meter_receipt"].pop("ended_utc", None)
+        doc["meter_receipt"]["recorded_at"] = _now_iso(-90)
+        doc["meter_receipt"]["observed_utc"] = _now_iso(-90)
+        e2e_env.mac_sdk_evidence.write_text(json.dumps(_rebind_sha256(doc)), encoding="utf-8")
+    elif case_name == "pending_disposition_with_zero_outstanding":
+        doc = _make_mac_sdk_evidence(outstanding_usd="0")
+        doc["meter_receipt"]["disposition"] = "pending"
+        e2e_env.mac_sdk_evidence.write_text(json.dumps(_rebind_sha256(doc)), encoding="utf-8")
+    elif case_name == "missing_grading_artifact_sha256":
+        doc = _make_mac_sdk_evidence()
+        doc["meter_receipt"].pop("grading_artifact_sha256", None)
+        e2e_env.mac_sdk_evidence.write_text(json.dumps(_rebind_sha256(doc)), encoding="utf-8")
+    elif case_name == "partial_usage_totals":
+        doc = _make_mac_sdk_evidence()
+        doc["meter_receipt"]["usage_totals"] = {"input": 1200, "output": 110}
+        e2e_env.mac_sdk_evidence.write_text(json.dumps(_rebind_sha256(doc)), encoding="utf-8")
+    elif case_name == "embedded_receipt_proxy_and_consumer_relay":
+        doc = _make_mac_sdk_evidence()
+        doc["meter_receipt"]["consumer_oauth_relay"] = True
+        doc["meter_receipt"]["proxy"] = "http://127.0.0.1:20128"
+        e2e_env.mac_sdk_evidence.write_text(json.dumps(_rebind_sha256(doc)), encoding="utf-8")
+    elif case_name == "envelope_issued_before_receipt_ended":
+        doc = _make_mac_sdk_evidence(issued_at=_now_iso(-3600), receipt_ended_utc=_now_iso(-60))
+        e2e_env.mac_sdk_evidence.write_text(json.dumps(doc), encoding="utf-8")
     elif case_name == "legacy_omniroute_listener_on_mac":
         e2e_env.state["mac_omniroute_listener"] = True
     elif case_name == "legacy_omniroute_launchd_on_mac":
@@ -1646,6 +1759,10 @@ def test_gate20_fail_controls(e2e_env: E2EFixtureEnv, case_name: str) -> None:
     elif case_name == "optional_bifrost_wildcard_8080":
         e2e_env.state["mac_bifrost_present"] = True
         e2e_env.state["mac_bifrost_wildcard"] = True
+    elif case_name == "optional_bifrost_mixed_loopback_and_lan_8080":
+        e2e_env.state["mac_bifrost_present"] = True
+        e2e_env.state["mac_bifrost_wildcard"] = False
+        e2e_env.state["mac_bifrost_mixed_non_loopback"] = True
 
     proc = e2e_env.run(["--mac-only"], use_sysroot=False)
     assert proc.returncode != 0, f"Gate #20 unexpectedly passed for {case_name}"
@@ -1674,6 +1791,59 @@ def test_gate27_pass_with_attribution_file_and_optional_bifrost_loopback(
     assert "[PASS] #27 wsl_direct_sdk_key_attribution_meter_and_omniroute_retired" in proc.stdout
 
 
+def test_gate27_pass_with_complete_embedded_attribution_and_no_separate_file(
+    e2e_env: E2EFixtureEnv,
+) -> None:
+    # C23: Complete embedded WSL key attribution + direct SDK route passes without separate file.
+    embedded_receipt = _make_wsl_meter_receipt(
+        extra={
+            "plane": "wsl",
+            "project_id": SYNTH_PROJECT,
+            "transport_mode": "direct_official_sdk",
+            "auth_mode": "api_key_only",
+            "consumer_oauth_relay": False,
+            "key_attribution": {
+                "project_scope": SYNTH_PROJECT,
+                "pool": SYNTH_POOL,
+                "key_id": SYNTH_KEY_ID,
+                "custody_plane": "wsl",
+            },
+        }
+    )
+    e2e_env.wsl_meter_receipt.write_text(
+        json.dumps(_rebind_sha256(embedded_receipt), indent=2), encoding="utf-8"
+    )
+    proc = e2e_env.run(extra_env={"WSL_SDK_ATTRIBUTION_PATH": ""})
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "[PASS] #27 wsl_direct_sdk_key_attribution_meter_and_omniroute_retired" in proc.stdout
+
+
+def test_gate27_pass_with_distinct_source_commits_and_distinct_plane_digests(
+    e2e_env: E2EFixtureEnv,
+) -> None:
+    # C10 & C26: Distinct source_commits repo alongside matching separate attribution passes,
+    # and distinct legitimate Mac vs WSL meter_sha256 digests pass across the two planes.
+    distinct_wsl_sha = "7" * 64
+    e2e_env.wsl_meter_receipt.write_text(
+        json.dumps(
+            _make_wsl_meter_receipt(
+                source_commits={"other-repo": "1" * 40},
+                meter_sha256=distinct_wsl_sha,
+            ),
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    e2e_env.wsl_attribution_path.write_text(
+        json.dumps(_make_wsl_attribution_doc(meter_sha256=distinct_wsl_sha), indent=2),
+        encoding="utf-8",
+    )
+    proc = e2e_env.run()
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "[PASS] #20 mac_direct_sdk_wsl_evidence_and_omniroute_retired" in proc.stdout
+    assert "[PASS] #27 wsl_direct_sdk_key_attribution_meter_and_omniroute_retired" in proc.stdout
+
+
 @pytest.mark.parametrize(
     "case_name",
     [
@@ -1684,15 +1854,27 @@ def test_gate27_pass_with_attribution_file_and_optional_bifrost_loopback(
         "bad_meter_sha256",
         "nonzero_outstanding_usd",
         "nonzero_paid_card_usd",
+        "missing_paid_card_usd",
+        "negative_released_unspent_usd",
+        "observation_timestamp_replacing_ended_utc",
+        "pending_disposition_with_zero_outstanding",
+        "missing_grading_artifact_sha256",
+        "partial_usage_totals",
         "zero_metered_usage",
         "consumer_oauth_relay_true",
         "raw_secret_in_receipt",
         "mismatched_attribution_meter_sha",
+        "separate_attribution_conflicting_nested_pool",
+        "plain_receipt_unmatched_required_key_no_attribution",
+        "embedded_attribution_missing_direct_sdk_route",
+        "embedded_attribution_conflicting_nested_pool",
         "legacy_omniroute_listener_on_wsl",
         "legacy_omniroute_http_on_wsl",
         "legacy_omniroute_unit_on_wsl",
+        "systemd_enumeration_failed_both_buses",
         "optuna_8080_wildcard",
         "optional_bifrost_wildcard_20129",
+        "optional_bifrost_mixed_loopback_and_lan_20129",
     ],
 )
 def test_gate27_fail_controls(e2e_env: E2EFixtureEnv, case_name: str) -> None:
@@ -1708,8 +1890,8 @@ def test_gate27_fail_controls(e2e_env: E2EFixtureEnv, case_name: str) -> None:
             json.dumps(_make_wsl_meter_receipt(pool="WRONG-POOL")), encoding="utf-8"
         )
     elif case_name == "mismatched_project_attribution":
-        e2e_env.wsl_meter_receipt.write_text(
-            json.dumps(_make_wsl_meter_receipt(source_commits={"other-repo": "1" * 40})),
+        e2e_env.wsl_attribution_path.write_text(
+            json.dumps(_make_wsl_attribution_doc(project_id="other-repo")),
             encoding="utf-8",
         )
     elif case_name == "bad_meter_sha256":
@@ -1724,6 +1906,29 @@ def test_gate27_fail_controls(e2e_env: E2EFixtureEnv, case_name: str) -> None:
         e2e_env.wsl_meter_receipt.write_text(
             json.dumps(_make_wsl_meter_receipt(paid_card_usd="0.50")), encoding="utf-8"
         )
+    elif case_name == "missing_paid_card_usd":
+        doc = _make_wsl_meter_receipt()
+        doc.pop("paid_card_usd", None)
+        e2e_env.wsl_meter_receipt.write_text(json.dumps(doc), encoding="utf-8")
+    elif case_name == "negative_released_unspent_usd":
+        doc = _make_wsl_meter_receipt(extra={"released_unspent_usd": "-0.01"})
+        e2e_env.wsl_meter_receipt.write_text(json.dumps(doc), encoding="utf-8")
+    elif case_name == "observation_timestamp_replacing_ended_utc":
+        doc = _make_wsl_meter_receipt()
+        doc.pop("ended_utc", None)
+        doc["recorded_at"] = _now_iso(-90)
+        doc["observed_utc"] = _now_iso(-90)
+        e2e_env.wsl_meter_receipt.write_text(json.dumps(doc), encoding="utf-8")
+    elif case_name == "pending_disposition_with_zero_outstanding":
+        doc = _make_wsl_meter_receipt(outstanding_usd="0", extra={"disposition": "pending"})
+        e2e_env.wsl_meter_receipt.write_text(json.dumps(doc), encoding="utf-8")
+    elif case_name == "missing_grading_artifact_sha256":
+        doc = _make_wsl_meter_receipt()
+        doc.pop("grading_artifact_sha256", None)
+        e2e_env.wsl_meter_receipt.write_text(json.dumps(doc), encoding="utf-8")
+    elif case_name == "partial_usage_totals":
+        doc = _make_wsl_meter_receipt(usage_totals={"input": 1200, "output": 110})
+        e2e_env.wsl_meter_receipt.write_text(json.dumps(doc), encoding="utf-8")
     elif case_name == "zero_metered_usage":
         e2e_env.wsl_meter_receipt.write_text(
             json.dumps(
@@ -1750,17 +1955,64 @@ def test_gate27_fail_controls(e2e_env: E2EFixtureEnv, case_name: str) -> None:
             json.dumps(_make_wsl_attribution_doc(meter_sha256="9" * 64)), encoding="utf-8"
         )
         extra_env["WSL_SDK_ATTRIBUTION_PATH"] = str(e2e_env.wsl_attribution_path)
+    elif case_name == "separate_attribution_conflicting_nested_pool":
+        attr_doc = _make_wsl_attribution_doc()
+        attr_doc["key_attribution"]["pool"] = "WRONG-POOL"
+        e2e_env.wsl_attribution_path.write_text(
+            json.dumps(_rebind_sha256(attr_doc)), encoding="utf-8"
+        )
+    elif case_name == "plain_receipt_unmatched_required_key_no_attribution":
+        extra_env["WSL_SDK_ATTRIBUTION_PATH"] = ""
+        extra_env["EXPECTED_WSL_KEY_ID"] = "required-key-99"
+    elif case_name == "embedded_attribution_missing_direct_sdk_route":
+        extra_env["WSL_SDK_ATTRIBUTION_PATH"] = ""
+        doc = _make_wsl_meter_receipt(
+            extra={
+                "project_id": SYNTH_PROJECT,
+                "key_attribution": {
+                    "project_scope": SYNTH_PROJECT,
+                    "pool": SYNTH_POOL,
+                    "key_id": SYNTH_KEY_ID,
+                    "custody_plane": "wsl",
+                },
+            }
+        )
+        e2e_env.wsl_meter_receipt.write_text(json.dumps(doc), encoding="utf-8")
+    elif case_name == "embedded_attribution_conflicting_nested_pool":
+        extra_env["WSL_SDK_ATTRIBUTION_PATH"] = ""
+        doc = _make_wsl_meter_receipt(
+            extra={
+                "project_id": SYNTH_PROJECT,
+                "transport_mode": "direct_official_sdk",
+                "auth_mode": "api_key_only",
+                "consumer_oauth_relay": False,
+                "key_attribution": {
+                    "project_scope": SYNTH_PROJECT,
+                    "pool": "WRONG-POOL",
+                    "key_id": SYNTH_KEY_ID,
+                    "custody_plane": "wsl",
+                },
+            }
+        )
+        e2e_env.wsl_meter_receipt.write_text(json.dumps(doc), encoding="utf-8")
     elif case_name == "legacy_omniroute_listener_on_wsl":
         e2e_env.state["wsl_omniroute_listener"] = True
     elif case_name == "legacy_omniroute_http_on_wsl":
         e2e_env.state["wsl_omniroute_http"] = True
     elif case_name == "legacy_omniroute_unit_on_wsl":
         e2e_env.state["wsl_omniroute_unit"] = True
+    elif case_name == "systemd_enumeration_failed_both_buses":
+        e2e_env.state["wsl_systemctl_sys_fail"] = True
+        e2e_env.state["wsl_systemctl_user_fail"] = True
     elif case_name == "optuna_8080_wildcard":
         e2e_env.state["wsl_optuna_8080_wildcard"] = True
     elif case_name == "optional_bifrost_wildcard_20129":
         e2e_env.state["wsl_bifrost_present"] = True
         e2e_env.state["wsl_bifrost_wildcard"] = True
+    elif case_name == "optional_bifrost_mixed_loopback_and_lan_20129":
+        e2e_env.state["wsl_bifrost_present"] = True
+        e2e_env.state["wsl_bifrost_wildcard"] = False
+        e2e_env.state["wsl_bifrost_mixed_non_loopback"] = True
 
     proc = e2e_env.run(extra_env=extra_env)
     assert proc.returncode != 0, f"Gate #27 unexpectedly passed for {case_name}"
@@ -1784,6 +2036,16 @@ def test_gate27_fail_controls(e2e_env: E2EFixtureEnv, case_name: str) -> None:
         (36, "windows_safety_paper_farm_keepup_shares_tailscale", "paper_farm_ready_fails"),
         (36, "windows_safety_paper_farm_keepup_shares_tailscale", "paper_farm_running_fails"),
         (36, "windows_safety_paper_farm_keepup_shares_tailscale", "resilient_task_present_fails"),
+        (
+            36,
+            "windows_safety_paper_farm_keepup_shares_tailscale",
+            "resilient_task_access_denied_fails",
+        ),
+        (
+            36,
+            "windows_safety_paper_farm_keepup_shares_tailscale",
+            "resilient_task_subsystem_unavailable_fails",
+        ),
         (36, "windows_safety_paper_farm_keepup_shares_tailscale", "keepup_ready_fails"),
         (36, "windows_safety_paper_farm_keepup_shares_tailscale", "cutover_triggers_enabled_fails"),
         (36, "windows_safety_paper_farm_keepup_shares_tailscale", "unprotected_smb_fails"),
@@ -1820,6 +2082,10 @@ def test_windows_51_receiver_controls_fail_closed(
         e2e_env.state["win_paper_farm_enabled"] = True
     elif case_name == "resilient_task_present_fails":
         e2e_env.state["win_resilient_task_present"] = True
+    elif case_name == "resilient_task_access_denied_fails":
+        e2e_env.state["win_resilient_task_query_mode"] = "access_denied"
+    elif case_name == "resilient_task_subsystem_unavailable_fails":
+        e2e_env.state["win_resilient_task_query_mode"] = "unavailable"
     elif case_name == "keepup_ready_fails":
         e2e_env.state["win_keepup_state"] = "Ready"
         e2e_env.state["win_keepup_enabled"] = True
