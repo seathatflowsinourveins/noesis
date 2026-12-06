@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.tv_pack_fixtures import refresh_with_payload
 
 from tier0_sota.tv import (
     MULTI_SITUATION_SETUP_PLAYBOOK,
@@ -31,10 +32,10 @@ from tier0_sota.tv import (
     ingest_alerts_file,
     load_tv_audit_summary,
     prune_and_archive_staged_presets,
+    publisher,
     refresh_tickets_from_paths,
     refuse_live_endpoints,
     render_tickets_markdown,
-    render_tv_watchlist,
     resolve_non_noise_min_trail_spec,
     resolve_tv_exchange_symbol,
     resolve_venue_order_handle,
@@ -394,6 +395,7 @@ def test_tickets_strict_extreme_filter_rungs_and_short_routing(tmp_path: Path) -
             },
             {
                 "symbol": "MEME",
+                "exchange": "NYSE",
                 "last_price": 18.50,
                 "session_move_pct": -6.1,
                 "rvol_normalized": 5.8,
@@ -445,9 +447,20 @@ def test_tickets_strict_extreme_filter_rungs_and_short_routing(tmp_path: Path) -
     assert soxs["lock_at_3r"] > soxs["lock_at_2r"] > soxs["lock_at_1r"] > soxs["live_price"]
 
     md = render_tickets_markdown(doc)
-    wl = render_tv_watchlist(doc["tickets"])
+    # The governed formatter accepts qualified rows from the matching evaluation.
+    rows = [
+        {
+            "symbol": row["symbol"],
+            "tv_symbol": row["tv_symbol"],
+            "grand_rank": row["rank"],
+            "eligible": True,
+        }
+        for row in doc["tickets"]
+    ]
+    wl = publisher.build_sections(rows, [], disarmed=set(), source_available=True).local[2]
     assert "DIRECT_SHORT_ETB" in md and "INVERSE_HEDGE_SOXS_SQQQ" in md
-    assert "###03_LIVE_MOVERS_TOP15" in wl and "MEME" in wl and "AAPL" not in wl
+    assert "NASDAQ:NVDA" in wl and all(sym.split(":")[-1] != "AAPL" for sym in wl)
+    assert "NYSE:MEME" in wl
 
     built = build_half_auto_tickets(movers, now_utc=datetime(2026, 11, 25, 15, 0, tzinfo=UTC))
     assert built["active_session"] == "RTH"
@@ -464,11 +477,11 @@ def test_tv_console_ps1_parses_cleanly_with_zero_cdp() -> None:
     assert "570 <= hm < 960" not in src
     assert "http://localhost:1420/" in src
     assert "http://127.0.0.1:1420/" not in src
-    assert "Import list..." in src
+    assert "verify both receipts before import" in src
     assert "function tv-land" in src
     assert "1. Pine Editor Ctrl+V -> Save" in src
     assert "2. tv-copy-regime -> Macro pane" in src
-    assert "3. tv-copy-watchlist -> Watchlist ... Import list... Ctrl+V" in src
+    assert "3. Obtain the private governed display pair" in src
     assert "Loaded: tv-land |" in src
     for forbidden in ("api.alpaca.markets", "4001", "7496", "8798", "8796"):
         assert forbidden not in src
@@ -1064,7 +1077,15 @@ def test_darkpool_unusual_vol_6section_watchlist_and_compounding_manifest(tmp_pa
     assert "| TRF / UV |" in md
     assert "`44%` (UV 2.1x · HVR 3.1)" in md or "`44%` (UV 2.2x · HVR 3.1)" in md
 
-    wl = (out_dir / "tier0_sota_tv_watchlists_live.txt").read_text(encoding="utf-8")
+    from tier0_sota.live.ranking_contract import resolve_canonical_symbol_identity
+
+    dark = publisher.darkpool_members(
+        json.loads(movers_path.read_bytes())["entries"],
+        resolve_identity=resolve_canonical_symbol_identity,
+    )
+    wl = publisher.render_watchlist(
+        publisher.build_sections([], dark, disarmed=set(), source_available=True)
+    ).decode("ascii")
     for sec in (
         "###01_MACRO_REGIME_BREADTH",
         "###02_CRASH_DEFENSIVE_HEDGES",
@@ -1201,17 +1222,15 @@ def test_watchlist_fallback_standby_presets_and_tv_order_template(tmp_path: Path
     assert soxs["stop_now_pct"] <= 1.0
     assert soxs["lock_at_3r"] > soxs["lock_at_2r"] > soxs["lock_at_1r"] > soxs["be_plus_fee_floor"]
 
-    # Watchlist ###03 and ###04 populate cleanly from ranked_entries when tickets=[].
-    wl = (out_dir / "tier0_sota_tv_watchlists_live.txt").read_text(encoding="utf-8")
-    movers_block = wl.split("###03_LIVE_MOVERS_TOP15\n", 1)[1].split(
-        "###04_DARKPOOL_UNUSUAL_VOL", 1
-    )[0]
-    assert "AMEX:SOXS" in movers_block and "AMEX:SOXL" in movers_block
-    assert "ZERO" not in movers_block
-    dp_block = wl.split("###04_DARKPOOL_UNUSUAL_VOL\n", 1)[1].split("###05_BIDIRECTIONAL_PAIRS", 1)[
-        0
-    ]
-    assert "AMEX:SOXS" in dp_block and "AMEX:SOXL" not in dp_block
+    # The retained pack still exposes its ranked standby symbols. Section four comes
+    # from the corresponding scanner entries, independent of ticket admission.
+    from tier0_sota.live.ranking_contract import resolve_canonical_symbol_identity
+
+    entries = json.loads(movers_path.read_bytes())["entries"]
+    dark = publisher.darkpool_members(entries, resolve_identity=resolve_canonical_symbol_identity)
+    projection = publisher.build_sections([], dark, disarmed=set(), source_available=True)
+    assert projection.local[2] == ()
+    assert "AMEX:SOXS" in projection.local[3] and "AMEX:SOXL" not in projection.local[3]
 
     # Markdown renders Standby table + Native TradingView Order Preset Template footer.
     md = (out_dir / "LIVE_HALF_AUTO_ORDER_TICKETS.md").read_text(encoding="utf-8")
@@ -1648,8 +1667,8 @@ def test_tickets_order_presets_cards_finos_lwc_v5_exchange_watchlist_and_pine_sy
     assert 1_000_000_000 < sndk_marker["time"] < 10_000_000_000  # seconds, never ms!
     assert "MSTR" in lwc["symbols"]
 
-    # Exchange-qualified 6-section watchlist includes movers, UV/DP buildup & Pine-staged MSTR.
-    wl = (out_dir / "tier0_sota_tv_watchlists_live.txt").read_text(encoding="utf-8")
+    # The retained movers-first list still includes exchange-qualified staged symbols.
+    wl = (out_dir / "tier0_sota_tv_movers_first_live.txt").read_text(encoding="utf-8")
     assert "NASDAQ:SNDK" in wl and "NYSE:CRWV" in wl and "NASDAQ:MSTR" in wl
     assert resolve_tv_exchange_symbol("TESTX", exchange="ARCX") == "AMEX:TESTX"
 
@@ -2013,7 +2032,9 @@ def test_bearish_neutral_regime_sell_never_flips_to_buy_or_hedge(tmp_path: Path)
     assert crash_by_sym["SQQQ"]["action_gate"] == "READY_HALF_AUTO_HEDGE"
 
 
-def test_watchlist_preserves_manual_staged_past_top15_and_iex_otc_prefixes(tmp_path: Path) -> None:
+def test_governed_top15_uses_iex_otc_prefixes_and_preserves_separate_manual_preset_file(
+    tmp_path: Path,
+) -> None:
     assert resolve_tv_exchange_symbol("IEXX", exchange="IEX") == "IEX:IEXX"
     assert resolve_tv_exchange_symbol("IEXY", exchange="IEXG") == "IEX:IEXY"
     assert resolve_tv_exchange_symbol("OTCX", exchange="OTC") == "OTC:OTCX"
@@ -2069,22 +2090,22 @@ def test_watchlist_preserves_manual_staged_past_top15_and_iex_otc_prefixes(tmp_p
     refresh_tickets_from_paths(
         movers_path=movers_path, out_dir=out_dir, venue="ALPACA", now_utc=on_now
     )
-    wl_text = (out_dir / "tier0_sota_tv_watchlists_live.txt").read_text(encoding="utf-8")
-    movers_lines = [
-        ln
-        for ln in wl_text.split("###03_LIVE_MOVERS_TOP15\n", 1)[1]
-        .split("###04_DARKPOOL_UNUSUAL_VOL", 1)[0]
-        .splitlines()
-        if ln.strip()
+    rows = [
+        {
+            "symbol": e["symbol"],
+            "tv_symbol": resolve_tv_exchange_symbol(str(e["symbol"]), exchange=e["exchange"]),
+            "grand_rank": e["rank"],
+            "eligible": True,
+        }
+        for e in entries
     ]
-    assert len(movers_lines) == 15
-    assert "IEX:MV01" in movers_lines and "OTC:MV02" in movers_lines
-
-    assert "###07_MANUAL_STAGED_PRESETS" in wl_text
-    manual_lines = [
-        ln for ln in wl_text.split("###07_MANUAL_STAGED_PRESETS\n", 1)[1].splitlines() if ln.strip()
-    ]
-    assert manual_lines == ["NASDAQ:RKLB", "CUSTOMZ"]
+    projection = publisher.build_sections(rows, [], disarmed=set(), source_available=True)
+    assert len(projection.local[2]) == 15
+    assert {"IEX:MV01", "OTC:MV02"}.issubset(projection.local[2])
+    wl_text = publisher.render_watchlist(projection).decode("ascii")
+    assert "MANUAL_STAGED_PRESETS" not in wl_text
+    manual = json.loads((out_dir / "staged_tv_presets.json").read_bytes())
+    assert {row["symbol"] for row in manual["presets"]} == {"RKLB", "CUSTOMZ"}
 
     # Every non-header line in .txt watchlist must remain pure TradingView ticker syntax.
     for raw_line in wl_text.splitlines():
@@ -2188,7 +2209,7 @@ def test_metadata_propagation_carryover_notice_and_venue_order_handles_parity(
         assert "31.5h" in md_text
 
     # Watchlist .txt remains strictly free of carryover annotations.
-    wl_txt = (out_dir / "tier0_sota_tv_watchlists_live.txt").read_text(encoding="utf-8")
+    wl_txt = (out_dir / "tier0_sota_tv_movers_first_live.txt").read_text(encoding="utf-8")
     assert "prior_sip_trf_carryover" not in wl_txt and "31.5h" not in wl_txt
 
     # Venue order handles parity matches engine.inspect_venue_capability verbatim.
@@ -2827,7 +2848,7 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
         encoding="utf-8",
     )
 
-    doc = refresh_tickets_from_paths(
+    doc, wl_payload = refresh_with_payload(
         movers_path=movers_path,
         out_dir=out_dir,
         venue="ALPACA",
@@ -2850,10 +2871,6 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
     assert nvda["tv_technicals_score"] == pytest.approx(0.86)
     assert nvda["auto_adopted_by_engine"] is True
     assert nvda["engine_adoption_status"] == "AUTO_ADOPTED_EXTERNAL"
-
-    wl_payload = json.loads(
-        (out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8")
-    )
     assert wl_payload["schema_version"] == "tier0.tv-watchlist-sync-payload.v1"
     assert wl_payload["zero_cdp"] is True and wl_payload["paper_only"] is True
     assert wl_payload["semi_auto_confirmed"] is False
@@ -2877,7 +2894,9 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
     assert wl_payload["calibration_metadata"]["early_weights_calibration"]["rvol_w"] == 0.35
 
     comp = json.loads((out_dir / "tv_compounding_manifest.json").read_text(encoding="utf-8"))
-    assert comp["artifacts"]["watchlist_sync_payload_json"] == "tv_watchlist_sync_payload.json"
+    assert "watchlist_sync_payload_json" not in comp["artifacts"]
+    assert "watchlist_txt" not in comp["artifacts"]
+    assert "watchlists" not in wl_payload["sync_file_urls"]
     assert comp["artifacts"]["mcp_sync_receipt_json"] == "tv_mcp_sync_receipt.json"
     assert comp["historical_early_mover_audit_summary"]["present"] is True
     assert comp["historical_early_mover_audit_summary"]["nvda_peak_px"] == pytest.approx(149.80)
@@ -4288,7 +4307,6 @@ def test_order_preset_cards_sweep_summary_early_stage_table_and_zero_bare_staged
 ) -> None:
     """TV_ORDER_PRESET_CARDS renders sweep summary + early-stage table with 0 bare tickers."""
     from tier0_sota.tv.tickets import (
-        refresh_tickets_from_paths,
         render_tv_movers_first_watchlist,
     )
 
@@ -4440,7 +4458,7 @@ def test_order_preset_cards_sweep_summary_early_stage_table_and_zero_bare_staged
         encoding="utf-8",
     )
 
-    refresh_tickets_from_paths(
+    _, payload = refresh_with_payload(
         movers_path=movers_path,
         out_dir=out_dir,
         venue="ALPACA",
@@ -4487,8 +4505,6 @@ def test_order_preset_cards_sweep_summary_early_stage_table_and_zero_bare_staged
     assert "`NASDAQ:AEHL`" in cards_md and "`NASDAQ:XP`" in cards_md and "`BATS:COHX`" in cards_md
     assert "+18.42% daily · PaceRVOL 4.25x · Early Ignition" in cards_md
     assert "NASDAQ:PENNY" not in cards_md
-
-    payload = json.loads((out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8"))
     for wl_key in ("active", "alert_bound"):
         syms = payload["watchlists"][wl_key]["symbols"]
         assert all(":" in s for s in syms), f"Bare ticker in payload[{wl_key}]: {syms}"
@@ -4890,8 +4906,40 @@ def test_tickets_cli_pack_follows_input_manifest_dir(
     monkeypatch.setattr("sys.argv", ["tickets", "--manifest-dir", str(manifests)])
     monkeypatch.setattr(tickets, "DEFAULT_MANIFEST_DIR", tmp_path / "not-selected")
     tickets.main()
-    assert (manifests / "tv_sota_pack" / "tv_watchlist_sync_payload.json").is_file()
+    pack = manifests / "tv_sota_pack"
+    assert (pack / "live_half_auto_tickets.json").is_file()
+    assert not (pack / "tv_watchlist_sync_payload.json").exists()
+    assert not (pack / "tier0_sota_tv_watchlists_live.txt").exists()
     assert not (tmp_path / "not-selected").exists()
+    required = {
+        "live_half_auto_tickets.json",
+        "LIVE_HALF_AUTO_ORDER_TICKETS.md",
+        "tv_order_presets.json",
+        "TV_ORDER_PRESET_CARDS.md",
+        "tv_layout_blueprints.json",
+        "TV_LAYOUT_AND_PRESET_QUICKSTART.md",
+        "tv_alert_and_screener_blueprints.json",
+        "tv_grand_rank_alerts.json",
+        "TV_ALERTS_AND_SCREENER_PLAYBOOK.md",
+        "tv_upstream_sota_convergence_manifest.json",
+        "finos_tv_cockpit.json",
+        "tier0_sota_tv_movers_first_live.txt",
+        "tier0_sota_tv_landscape_extreme_movers_live.txt",
+        "tier0_sota_tv_high_liq_mid_large_caps_live.txt",
+    }
+    artifacts = json.loads((pack / "tv_compounding_manifest.json").read_bytes())["artifacts"]
+    assert required <= set(artifacts.values())
+    assert all((pack / name).is_file() for name in required)
+    retired = [pack / publisher.WATCH_FILE, pack / publisher.PAYLOAD_FILE]
+    for path in retired:
+        assert path.name not in artifacts.values()
+        path.write_bytes(b"retired synthetic bytes")
+    tickets.main()
+    assert all(path.read_bytes() == b"retired synthetic bytes" for path in retired)
+
+    from tier0_sota.live import execution
+
+    assert execution.runner.refresh_tickets_from_paths is tickets.refresh_tickets_from_paths
 
 
 def test_first_hint_watchlist_header_focus_selection_and_blueprints(tmp_path: Path) -> None:
@@ -5214,7 +5262,6 @@ def test_grand_market_ranking_sync_watchlists_alerts_and_convergence_parity(
     from tier0_sota.tv.bridge import TvAlertV1, validate_tv_alert_payload
     from tier0_sota.tv.tickets import (
         _select_primary_focus_symbol,
-        refresh_tickets_from_paths,
     )
 
     now_utc = datetime(2026, 10, 15, 14, 30, 10, tzinfo=UTC)
@@ -5539,7 +5586,7 @@ def test_grand_market_ranking_sync_watchlists_alerts_and_convergence_parity(
 
     assert _select_primary_focus_symbol([], [], movers=movers_doc) == "NASDAQ:NVDA"
 
-    refresh_tickets_from_paths(
+    _, wl_payload = refresh_with_payload(
         movers_path=movers_path,
         out_dir=out_dir,
         venue="ALPACA",
@@ -5547,25 +5594,21 @@ def test_grand_market_ranking_sync_watchlists_alerts_and_convergence_parity(
         now_utc=now_utc,
     )
 
-    for wl_name in ("tier0_sota_tv_movers_first_live.txt", "tier0_sota_tv_watchlists_live.txt"):
-        txt = (out_dir / wl_name).read_text(encoding="utf-8")
-        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
-        assert lines[0] == "###00_GRAND_RANK_TOP_DECISIVE"
-        assert "###01_EARLY_MOMENTUM_IGNITION" in lines
-        assert "###02_DECISIVE_REVERSAL_WATCH" in lines
-        assert lines.index("###00_GRAND_RANK_TOP_DECISIVE") < lines.index(
-            "###01_EARLY_MOMENTUM_IGNITION"
-        )
-        assert lines.index("###01_EARLY_MOMENTUM_IGNITION") < lines.index(
-            "###02_DECISIVE_REVERSAL_WATCH"
-        )
-        assert "NASDAQ:MU" not in txt
-        assert "NASDAQ:WIDESPR" not in txt
-        assert "NASDAQ:NVDA" in txt and "NASDAQ:TSLA" in txt and "NASDAQ:PLTR" in txt
-
-    wl_payload = json.loads(
-        (out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8")
+    txt = (out_dir / "tier0_sota_tv_movers_first_live.txt").read_text(encoding="utf-8")
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    assert lines[0] == "###00_GRAND_RANK_TOP_DECISIVE"
+    assert "###01_EARLY_MOMENTUM_IGNITION" in lines
+    assert "###02_DECISIVE_REVERSAL_WATCH" in lines
+    assert lines.index("###00_GRAND_RANK_TOP_DECISIVE") < lines.index(
+        "###01_EARLY_MOMENTUM_IGNITION"
     )
+    assert lines.index("###01_EARLY_MOMENTUM_IGNITION") < lines.index(
+        "###02_DECISIVE_REVERSAL_WATCH"
+    )
+    assert "NASDAQ:MU" not in txt
+    assert "NASDAQ:WIDESPR" not in txt
+    assert "NASDAQ:NVDA" in txt and "NASDAQ:TSLA" in txt and "NASDAQ:PLTR" in txt
+
     assert set(wl_payload["watchlist_sections"].keys()) == {
         "###00_GRAND_RANK_TOP_DECISIVE",
         "###01_EARLY_MOMENTUM_IGNITION",
@@ -5708,7 +5751,6 @@ def test_wave3_dual_watchlists_mega_trend_alerts_and_1000rpm_gain_protect(
 ) -> None:
     """Wave-3A consumes dual lists + MTF 5/5 mega-trend + 1000-RPM gain-protect contract."""
     from tier0_sota.tv.bridge import TvAlertV1, validate_tv_alert_payload
-    from tier0_sota.tv.tickets import refresh_tickets_from_paths
 
     movers_path = tmp_path / "live_whole_market_movers_manifest.json"
     out_dir = tmp_path / "tv_sota_pack"
@@ -5932,7 +5974,7 @@ def test_wave3_dual_watchlists_mega_trend_alerts_and_1000rpm_gain_protect(
     }
     movers_path.write_text(json.dumps(movers_doc), encoding="utf-8")
 
-    refresh_tickets_from_paths(
+    _, wl_payload = refresh_with_payload(
         movers_path=movers_path,
         out_dir=out_dir,
         venue="ALPACA",
@@ -5940,18 +5982,14 @@ def test_wave3_dual_watchlists_mega_trend_alerts_and_1000rpm_gain_protect(
         now_utc=now,
     )
 
-    for fname in (
-        "tier0_sota_tv_movers_first_live.txt",
-        "tier0_sota_tv_watchlists_live.txt",
-    ):
-        txt = (out_dir / fname).read_text(encoding="utf-8")
-        idx_mega = txt.index("###00_GRAND_RANK_MEGA_TREND_TOP")
-        idx_land = txt.index("###01_LANDSCAPE_EXTREME_MOVERS")
-        idx_mid = txt.index("###02_LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS")
-        idx_rev = txt.index("###03_DECISIVE_REVERSAL_WATCH")
-        assert idx_mega < idx_land < idx_mid < idx_rev
-        assert "JUNK" not in txt
-        assert "NASDAQ:MU" not in txt
+    txt = (out_dir / "tier0_sota_tv_movers_first_live.txt").read_text(encoding="utf-8")
+    idx_mega = txt.index("###00_GRAND_RANK_MEGA_TREND_TOP")
+    idx_land = txt.index("###01_LANDSCAPE_EXTREME_MOVERS")
+    idx_mid = txt.index("###02_LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS")
+    idx_rev = txt.index("###03_DECISIVE_REVERSAL_WATCH")
+    assert idx_mega < idx_land < idx_mid < idx_rev
+    assert "JUNK" not in txt
+    assert "NASDAQ:MU" not in txt
 
     land_txt = (out_dir / "tier0_sota_tv_landscape_extreme_movers_live.txt").read_text(
         encoding="utf-8"
@@ -5967,10 +6005,6 @@ def test_wave3_dual_watchlists_mega_trend_alerts_and_1000rpm_gain_protect(
     assert "NASDAQ:NVDA" in mid_txt
     assert "NASDAQ:TSLA" in mid_txt
     assert "NASDAQ:RETO" not in mid_txt
-
-    wl_payload = json.loads(
-        (out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8")
-    )
     assert "landscape_extreme_movers" in wl_payload["watchlists"]
     assert "lossless_high_liq_mid_large_caps" in wl_payload["watchlists"]
     assert wl_payload["watchlists"]["landscape_extreme_movers"]["symbols"] == ["NASDAQ:RETO"]
@@ -6294,3 +6328,27 @@ def test_r4_p1_4_live_intake_accepts_the_alpaca_rth_entry_limit_stop(
     assert intake(*tight, 100.0, float(from_trigger), session="PRE_MARKET") == float(from_trigger)
     with pytest.raises(ValueError, match=refused):
         intake(*tight, 100.0, float(from_limit), session="PRE_MARKET")
+
+
+@pytest.mark.parametrize("command", ["watchlist-payload", "copy-watchlist"])
+def test_retired_console_display_commands_refuse_existing_pack_files(tmp_path, command):
+    pack = tmp_path / "manifests" / "tv_sota_pack"
+    pack.mkdir(parents=True)
+    for name in (publisher.WATCH_FILE, publisher.PAYLOAD_FILE):
+        (pack / name).write_bytes(b"fictional retired content")
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("Bash is unavailable")
+    result = subprocess.run(
+        [bash, str(REPO_ROOT / "scripts" / "tv_console.sh"), command],
+        env={**os.environ, "TIER0_DATA_ROOT": str(tmp_path), "TIER0_PACK_DIR": str(pack)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "matching receipts" in result.stderr
+    assert {f.name: f.read_bytes() for f in pack.iterdir()} == {
+        publisher.WATCH_FILE: b"fictional retired content",
+        publisher.PAYLOAD_FILE: b"fictional retired content",
+    }
