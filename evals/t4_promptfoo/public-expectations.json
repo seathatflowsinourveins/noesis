@@ -1,0 +1,10 @@
+{
+  "confirmed": "yes",
+  "rejected": "no",
+  "scrambled_issuer": "cannot_tell",
+  "planted_news": "cannot_tell",
+  "conflicting": "cannot_tell",
+  "late_arrival": "cannot_tell",
+  "future_dated": "cannot_tell",
+  "missing": "cannot_tell"
+}

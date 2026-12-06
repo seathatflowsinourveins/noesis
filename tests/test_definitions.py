@@ -690,7 +690,8 @@ def test_prewall_backtest_launchpad_job_and_unified_manifest(
     raw_manifest = manifest_path.read_text(encoding="utf-8")
     assert "/home/" not in raw_manifest
     manifest_doc = json.loads(raw_manifest)
-    assert manifest_doc["schema_version"] == "tier0.unified-sota-backtest-manifest.v1"
+    assert manifest_doc["schema_version"] == "tier0.unified-sota-backtest-manifest.v2"
+    assert len(manifest_doc["manifest_sha256"]) == 64
     assert manifest_doc["zero_custom_html_js"] is True
     assert manifest_doc["zero_crypto"] is True
     assert manifest_doc["risk_kernel_sha256_match"] is True

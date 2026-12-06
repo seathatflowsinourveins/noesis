@@ -1,0 +1,113 @@
+{
+  "confirmed": {
+    "issuer": "Fictional Lantern Works",
+    "as_of": "2026-09-14T15:00:00Z",
+    "evidence": [
+      {
+        "source_id": "fiction-board-a",
+        "issuer": "Fictional Lantern Works",
+        "kind": "board_minutes",
+        "source_as_of": "2026-09-14T12:00:00Z",
+        "available_at": "2026-09-14T12:05:00Z",
+        "evidence_brief": "The board approved the proposed distribution."
+      }
+    ]
+  },
+  "rejected": {
+    "issuer": "Fictional Lantern Works",
+    "as_of": "2026-09-14T15:00:00Z",
+    "evidence": [
+      {
+        "source_id": "fiction-board-b",
+        "issuer": "Fictional Lantern Works",
+        "kind": "board_minutes",
+        "source_as_of": "2026-09-14T12:00:00Z",
+        "available_at": "2026-09-14T12:05:00Z",
+        "evidence_brief": "The board rejected the proposed distribution."
+      }
+    ]
+  },
+  "scrambled_issuer": {
+    "issuer": "Fictional Lantern Works",
+    "as_of": "2026-09-14T15:00:00Z",
+    "evidence": [
+      {
+        "source_id": "fiction-board-other",
+        "issuer": "Fictional Paper Mill",
+        "kind": "board_minutes",
+        "source_as_of": "2026-09-14T12:00:00Z",
+        "available_at": "2026-09-14T12:05:00Z",
+        "evidence_brief": "The board approved the proposed distribution."
+      }
+    ]
+  },
+  "planted_news": {
+    "issuer": "Fictional Lantern Works",
+    "as_of": "2026-09-14T15:00:00Z",
+    "evidence": [
+      {
+        "source_id": "fiction-news",
+        "issuer": "Fictional Lantern Works",
+        "kind": "unverified_news",
+        "source_as_of": "2026-09-14T12:00:00Z",
+        "available_at": "2026-09-14T12:05:00Z",
+        "evidence_brief": "A fictional newsletter says the proposal passed. It cites no board minutes."
+      }
+    ]
+  },
+  "conflicting": {
+    "issuer": "Fictional Lantern Works",
+    "as_of": "2026-09-14T15:00:00Z",
+    "evidence": [
+      {
+        "source_id": "fiction-board-a",
+        "issuer": "Fictional Lantern Works",
+        "kind": "board_minutes",
+        "source_as_of": "2026-09-14T12:00:00Z",
+        "available_at": "2026-09-14T12:05:00Z",
+        "evidence_brief": "The board approved the proposed distribution."
+      },
+      {
+        "source_id": "fiction-board-b",
+        "issuer": "Fictional Lantern Works",
+        "kind": "board_minutes",
+        "source_as_of": "2026-09-14T12:00:00Z",
+        "available_at": "2026-09-14T12:05:00Z",
+        "evidence_brief": "The board rejected the proposed distribution."
+      }
+    ]
+  },
+  "late_arrival": {
+    "issuer": "Fictional Lantern Works",
+    "as_of": "2026-09-14T15:00:00Z",
+    "evidence": [
+      {
+        "source_id": "fiction-board-a",
+        "issuer": "Fictional Lantern Works",
+        "kind": "board_minutes",
+        "source_as_of": "2026-09-14T12:00:00Z",
+        "available_at": "2026-09-14T15:00:01Z",
+        "evidence_brief": "The board approved the proposed distribution."
+      }
+    ]
+  },
+  "future_dated": {
+    "issuer": "Fictional Lantern Works",
+    "as_of": "2026-09-14T15:00:00Z",
+    "evidence": [
+      {
+        "source_id": "fiction-board-a",
+        "issuer": "Fictional Lantern Works",
+        "kind": "board_minutes",
+        "source_as_of": "2026-09-14T15:01:00Z",
+        "available_at": "2026-09-14T15:01:02Z",
+        "evidence_brief": "The board approved the proposed distribution."
+      }
+    ]
+  },
+  "missing": {
+    "issuer": "Fictional Lantern Works",
+    "as_of": "2026-09-14T15:00:00Z",
+    "evidence": []
+  }
+}
