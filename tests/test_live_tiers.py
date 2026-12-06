@@ -12281,6 +12281,404 @@ def test_supervisor_r20_p1_3_a_delayed_own_notice_keeps_full_working_cover(
     assert sent[0][1] > out["released_t"]  # never while F50 covered every share
 
 
+def _r21_sampler(
+    sim: FaultInjectingAlpacaSim, orders: dict[str, Any], clock: _PrintClock, rows: list[Any]
+) -> Callable[[SimpleNamespace, str], dict[str, Any]]:
+    """The R20 per-callback ledger plus the guard's pending state and its protection fault."""
+    sample = _r20_sampler(sim, orders, clock, rows)
+
+    def record(ctx: SimpleNamespace, label: str) -> dict[str, Any]:
+        row = sample(ctx, label)
+        guard = ctx.guards["NVDA"]
+        row["confirmed"] = guard.deferred_owner_fill_confirmed
+        row["fault"] = guard.protection_fault_code
+        return row
+
+    return record
+
+
+def _r21_outcome(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Submitted, accepted and actually filled exits, cancellations in order, end holdings."""
+    return {
+        "sent": [(r["label"], q) for r in rows for q in r["sent"]],
+        "accepted": [q for r in rows for q in r["accepted"]],
+        "cancelled": [name for r in rows for name in r["cancelled"]],
+        "held": rows[-1]["held"],
+        "cover": rows[-1]["cover"],
+        "exit_filled": rows[-1]["exit_filled"],
+    }
+
+
+def _r21_supervise(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    setup: Callable[..., None],
+    after_timer: Callable[..., None] | None = None,
+    *,
+    prints: int = 18,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """A50 (stop) and L50 (limit) on 100 held; ``setup`` runs at the breach, then the timer.
+
+    ``setup(ctx, sim, orders, clock, ctl, sample, out)`` and ``after_timer(i, ctx, sim, orders,
+    clock, ctl, sample, out)`` (before print ``i + 1``; ``i == -1`` right after the timer) script
+    the broker. ``ctl``: ``missing`` (A's by-ID reads answer 404), ``hide`` (A's FILL rows are
+    withheld) and ``empty`` (the FILL feed returns nothing).
+    """
+    sim, orders = _r18_adopt(tmp_path, side)
+    clock = _PrintClock(monkeypatch)
+    real_by_id, real_get, real_page = sim.get_order_by_id, sim.get, sim.get_orders
+    ctl = {"missing": False, "hide": False, "empty": False, "saturated": False}
+
+    def by_id(order_id: Any) -> Any:
+        if ctl["missing"] and str(order_id) == str(orders["A"].id):
+            sim.fail_next("get_order_by_id", 404)
+        return real_by_id(order_id)
+
+    def get(path: str, data: Any = None, *args: Any, **kwargs: Any) -> Any:
+        result = real_get(path, data, *args, **kwargs)
+        if path != "/account/activities/FILL":
+            return result
+        if ctl["empty"]:
+            return []
+        if ctl["hide"]:
+            return [r for r in result if r["order_id"] != str(orders["A"].id)]
+        return result
+
+    def listing(*args: Any, **kwargs: Any) -> Any:
+        result = real_page(*args, **kwargs)
+        return _r11_saturated_open_orders(list(result)) if ctl["saturated"] else result
+
+    monkeypatch.setattr(sim, "get_order_by_id", by_id)
+    monkeypatch.setattr(sim, "get", get)
+    monkeypatch.setattr(sim, "get_orders", listing)
+    rows: list[dict[str, Any]] = []
+    sample = _r21_sampler(sim, orders, clock, rows)
+    out: dict[str, Any] = {}
+
+    def breach(ctx: SimpleNamespace) -> None:
+        sim.reset_call_log()
+        setup(ctx, sim, orders, clock, ctl, sample, out)
+
+    def timer(ctx: SimpleNamespace) -> None:
+        sample(ctx, "timer")
+        out["pending_at_timer"] = ctx.guards["NVDA"].deferred_breach_owner_pending
+        if after_timer is not None:
+            after_timer(-1, ctx, sim, orders, clock, ctl, sample, out)
+        for i in range(prints):
+            if after_timer is not None:
+                after_timer(i, ctx, sim, orders, clock, ctl, sample, out)
+            _r20_tick(ctx, sim, clock, side, "100", 0.2 if i < 12 else 2)
+            sample(ctx, f"print{i + 1}")
+
+    _run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=3,
+        cadence=0.0,
+        trade_updates=True,
+        script={1: breach, 2: timer},
+    )
+    return rows, out
+
+
+def _r21_notice(
+    ctx: SimpleNamespace, snapshot: Any, held: int, side: str, event: str, execution_id: str
+) -> None:
+    _emit_r7_trade_update(
+        ctx,
+        event,
+        snapshot,
+        position_qty=held * (1 if side == "LONG" else -1),
+        execution_id=execution_id,
+    )
+
+
+_R21_BY_ID_CASES = {
+    # (A's fill, A's FILL row withheld until print 9, its notice at print 9, row never shown)
+    "partial_row_delayed": ("partial", True, False, False),
+    "partial_row_delayed_notice": ("partial", True, True, False),
+    "partial_row_never": ("partial", True, False, True),  # adverse: unreconciled, held
+    "partial_row_normal": ("partial", False, False, False),  # control
+    "full_row_delayed": ("full", True, False, False),
+    "full_row_delayed_notice": ("full", True, True, False),
+    "full_row_normal": ("full", False, False, False),  # control
+    "stale_pre_breach_partial": ("pre", False, False, False),  # adverse: proven history
+}
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("case", list(_R21_BY_ID_CASES))
+def test_supervisor_r21_p1_1_a_by_id_fill_before_its_activity_survives_until_reconciled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, case: str
+) -> None:
+    # R21 P1-1: A's truthful by-ID snapshot states a fill above the breach baseline before the
+    # FILL feed publishes it. ``partial``: A fills 10 after the breach and is cancelled, L fills
+    # 10 and is cancelled, B20 + R60 work on 80. ``full``: A fills 50 (L cancelled), B20 + R30
+    # work on 50, and A reads 404 at the timer, then truthfully (``filled_at`` after the breach)
+    # from print 1. The snapshot never drops the breach: a completing fill is timed by its own
+    # ``filled_at`` (exit at once); a partial waits, pending under
+    # ``DEFERRED_STOP_FILL_UNRECONCILED`` with B and R working, until A's row appears (exit
+    # then, never before). A row that never appears holds it pending with no order touched.
+    # Adverse control: A's only 10 filled before the breach (stale baseline); the newest FILL
+    # row before the breach states the same cumulative 10, so it is history: no exit, B20 and
+    # R60 stay working.
+    fill, delayed, notice, never = _R21_BY_ID_CASES[case]
+    held = 50 if fill == "full" else 80
+
+    def setup(ctx, sim, orders, clock, ctl, sample, out) -> None:
+        if fill == "pre":
+            clock.advance(sim, 0.1)
+            sim.fill_partial(orders["A"].id, 10, price=_mirrored("99.90", side))
+        _r20_tick(ctx, sim, clock, side, "94", 2)
+        sample(ctx, "breach")
+        clock.advance(sim, 0.1)
+        if fill == "full":
+            sim.external_cancel(orders["L"].id)
+            sim.fill(orders["A"].id, price=_mirrored("99.90", side))
+            ctl["missing"] = True
+        else:
+            if fill == "partial":
+                sim.fill_partial(orders["A"].id, 10, price=_mirrored("99.90", side))
+            sim.external_cancel(orders["A"].id)
+            sim.fill_partial(orders["L"].id, 10, price=_mirrored("103", side))
+            sim.external_cancel(orders["L"].id)
+        orders["B"] = sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), 20))
+        orders["R"] = sim.submit_order(_owner_limit(side, held - 20))
+        ctl["hide"] = delayed
+        sample(ctx, "after_fills")
+
+    def after_timer(i, ctx, sim, orders, clock, ctl, sample, out) -> None:
+        if i == -1:
+            ctl["missing"] = False  # A reads truthfully from here on
+        if i == 8 and delayed and not never:
+            ctl["hide"] = False
+            out["visible_t"] = sample(ctx, "row_published")["t"]
+        if i == 8 and notice:
+            event = "fill" if fill == "full" else "partial_fill"
+            _r21_notice(ctx, sim.inspect_order(orders["A"].id), held, side, event, "r21-a")
+            sample(ctx, "notice")
+
+    rows, out = _r21_supervise(tmp_path, monkeypatch, side, setup, after_timer)
+    got = _r21_outcome(rows)
+    assert all(r["held"] == Decimal(held) for r in rows[1:])  # no exit ever executes
+    if fill == "pre" or never:
+        assert (got["sent"], got["cancelled"]) == ([], [])
+        assert all(r["cover"] == Decimal("20") for r in rows[1:])
+        assert rows[-1]["owner"]["B"] == "new" and rows[-1]["owner"]["R"] == "new"
+        if never:  # held pending, never dropped, and the fault says why
+            assert rows[-1]["pending"] is True
+            assert rows[-1]["fault"] == "DEFERRED_STOP_FILL_UNRECONCILED"
+        else:
+            assert rows[-1]["pending"] is False
+            assert rows[-1]["fault"] == "DEFERRED_STOP_ENDED_UNFILLED"
+        return
+    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal(held)]
+    assert sorted(got["cancelled"]) == ["B", "R"]
+    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
+    first_action = next(r for r in rows if r["cancelled"] or r["sent"])
+    if fill == "partial" and delayed:
+        before = rows[: rows.index(first_action)]
+        assert any(r["fault"] == "DEFERRED_STOP_FILL_UNRECONCILED" for r in before)
+        assert all(r["pending"] for r in before if r["label"].startswith("print"))
+        assert first_action["t"] >= out["visible_t"]  # never before the row appears
+    else:
+        assert first_action["label"] == "print1"  # timed by A's own snapshot or row at once
+
+
+_R21_NOTICE_ORDER_CASES = {
+    # (notices after the timer, before print 1, in this order; owner book after the timer)
+    "pre_then_post": (("pre", "post"), "partial"),
+    "post_then_pre": (("post", "pre"), "partial"),
+    "post_only": (("post",), "partial"),  # control
+    "pre_only": (("pre",), "partial"),  # adverse: history alone settles nothing
+    "pre_then_post_full_cover": (("pre", "post"), "full"),  # adverse: F50 kept
+}
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("case", list(_R21_NOTICE_ORDER_CASES))
+def test_supervisor_r21_p1_2_a_delayed_pre_breach_notice_never_hides_a_later_genuine_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, case: str
+) -> None:
+    # R21 P1-2: A filled 10 before the breach (the cache still says 0) and its other 40 after
+    # it; L is cancelled, B20 + R30 work on 50, A reads 404 and the FILL feed is empty, so A's
+    # notices are the only evidence. Both arrive in the same callback before print 1. Whatever
+    # their order, the post-breach notice confirms A's fill: B and R are cancelled and one market
+    # 50 is accepted (not filled). Adverse: the pre-breach notice alone confirms nothing (held
+    # pending, B and R working); with owner F50 replacing B and R, both notices keep F50.
+    notices, book = _R21_NOTICE_ORDER_CASES[case]
+    snaps: dict[str, Any] = {}
+
+    def setup(ctx, sim, orders, clock, ctl, sample, out) -> None:
+        clock.advance(sim, 0.1)
+        sim.fill_partial(orders["A"].id, 10, price=_mirrored("99.90", side))
+        snaps["pre"] = sim.inspect_order(orders["A"].id)
+        _r20_tick(ctx, sim, clock, side, "94", 2)
+        sample(ctx, "breach")
+        sim.external_cancel(orders["L"].id)
+        clock.advance(sim, 0.1)
+        sim.fill(orders["A"].id, price=_mirrored("99.90", side))
+        snaps["post"] = sim.inspect_order(orders["A"].id)
+        orders["B"] = sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), 20))
+        orders["R"] = sim.submit_order(_owner_limit(side, 30))
+        ctl["missing"] = ctl["empty"] = True
+        sample(ctx, "after_fills")
+
+    def after_timer(i, ctx, sim, orders, clock, ctl, sample, out) -> None:
+        if i != -1:
+            return
+        if book == "full":
+            sim.external_cancel(orders["B"].id)
+            sim.external_cancel(orders["R"].id)
+            orders["F"] = sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), 50))
+            sample(ctx, "owner_full_cover")
+        for which in notices:
+            event = "partial_fill" if which == "pre" else "fill"
+            held = 90 if which == "pre" else 50
+            _r21_notice(ctx, snaps[which], held, side, event, f"r21-{which}")
+        sample(ctx, "notices")
+
+    rows, out = _r21_supervise(tmp_path, monkeypatch, side, setup, after_timer, prints=16)
+    got = _r21_outcome(rows)
+    assert out["pending_at_timer"] is True
+    assert all(r["held"] == Decimal("50") for r in rows[1:])
+    if "post" not in notices or book == "full":
+        assert (got["sent"], got["cancelled"]) == ([], [])
+        assert got["exit_filled"] == []
+        assert got["cover"] == Decimal("50" if book == "full" else "20")
+        assert rows[-1]["pending"] is True
+        return
+    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("50")]
+    assert got["cancelled"] == ["B", "R"]
+    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
+    assert got["sent"][0][0] == "print6"  # B at print 1, R and the market at print 6
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("when", ["pre", "post"])
+@pytest.mark.parametrize("timing", ["before_timer", "after_timer"])
+def test_supervisor_r21_p1_3_a_late_pre_breach_notice_before_the_timer_keeps_owner_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, when: str, timing: str
+) -> None:
+    # R21 P1-3: A fills 10 before (``pre``) or after (``post``) the breach and is cancelled; L
+    # fills 10 and is cancelled; B20 + R60 work on 80. A's partial-fill notice arrives while the
+    # guard still tracks A (before the timer), or after the timer. A reads 404 and the FILL feed
+    # is empty. The notice is timed against the breach either way: the pre-breach one is history
+    # (no exit, B and R working, held pending); the post-breach one confirms and, with 20 of 80
+    # under working stops, B then R are cancelled and one market 80 is accepted (not filled).
+    snaps: dict[str, Any] = {}
+
+    def setup(ctx, sim, orders, clock, ctl, sample, out) -> None:
+        clock.advance(sim, 0.1)
+        if when == "pre":
+            sim.fill_partial(orders["A"].id, 10, price=_mirrored("99.90", side))
+            snaps["A"] = sim.inspect_order(orders["A"].id)
+        _r20_tick(ctx, sim, clock, side, "94", 2)
+        sample(ctx, "breach")
+        clock.advance(sim, 0.1)
+        if when == "post":
+            sim.fill_partial(orders["A"].id, 10, price=_mirrored("99.90", side))
+            snaps["A"] = sim.inspect_order(orders["A"].id)
+        sim.external_cancel(orders["A"].id)
+        sim.fill_partial(orders["L"].id, 10, price=_mirrored("103", side))
+        sim.external_cancel(orders["L"].id)
+        orders["B"] = sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), 20))
+        orders["R"] = sim.submit_order(_owner_limit(side, 60))
+        ctl["empty"] = True
+        if timing == "before_timer":
+            _r21_notice(ctx, snaps["A"], 90 if when == "pre" else 80, side, "partial_fill", "r21")
+            out["in_chain"] = str(ctx.guards["NVDA"].child.id) == str(orders["A"].id)
+        ctl["missing"] = True
+        sample(ctx, "after_fills")
+
+    def after_timer(i, ctx, sim, orders, clock, ctl, sample, out) -> None:
+        if i == -1 and timing == "after_timer":
+            _r21_notice(ctx, snaps["A"], 90 if when == "pre" else 80, side, "partial_fill", "r21")
+            sample(ctx, "notice")
+
+    rows, out = _r21_supervise(tmp_path, monkeypatch, side, setup, after_timer, prints=16)
+    got = _r21_outcome(rows)
+    if timing == "before_timer":
+        assert out["in_chain"] is True  # the guard still tracked A when the notice arrived
+    assert all(r["held"] == Decimal("80") for r in rows[1:])
+    if when == "pre":
+        assert (got["sent"], got["cancelled"]) == ([], [])
+        assert all(r["cover"] == Decimal("20") for r in rows[1:])
+        assert rows[-1]["owner"]["B"] == "new" and rows[-1]["owner"]["R"] == "new"
+        assert rows[-1]["triggered"] is False and rows[-1]["pending"] is True
+        return
+    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("80")]
+    assert got["cancelled"] == ["B", "R"]
+    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
+
+
+_R21_COVER_CASES = {
+    # (A's notice timing, owner book after A's fill)
+    "before_timer_full": ("before_timer", "full"),
+    "after_timer_full": ("after_timer", "full"),  # control (R20)
+    "before_timer_full_saturated": ("before_timer", "full_saturated"),
+    "before_timer_partial": ("before_timer", "partial"),  # control: B20 + R30
+    "after_timer_partial": ("after_timer", "partial"),  # control
+}
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("case", list(_R21_COVER_CASES))
+def test_supervisor_r21_p1_4_a_fill_notice_before_the_timer_respects_full_replacement_cover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str, case: str
+) -> None:
+    # R21 P1-4: after the breach A really fills 50 (L cancelled) and the owner at once installs
+    # stop F50 covering all 50 held (or B20 + R30). A's fill notice arrives before the timer,
+    # while the guard still tracks A, or after it; A then reads 404. With F50 working (or a page
+    # that cannot show it), no callback cancels F50 or submits an exit: every row from the fill
+    # shows 50 held under 50 shares of working stops. Controls: with B20 + R30, B and R are
+    # cancelled and one market 50 is accepted (not filled), before or after the timer.
+    timing, book = _R21_COVER_CASES[case]
+
+    def notice(ctx, sim, orders, side) -> None:
+        _r21_notice(ctx, sim.inspect_order(orders["A"].id), 50, side, "fill", "r21-a")
+
+    def setup(ctx, sim, orders, clock, ctl, sample, out) -> None:
+        _r20_tick(ctx, sim, clock, side, "94", 2)
+        sample(ctx, "breach")
+        sim.external_cancel(orders["L"].id)
+        clock.advance(sim, 0.01)
+        sim.fill(orders["A"].id, price=_mirrored("99.90", side))
+        if book == "partial":
+            orders["B"] = sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), 20))
+            orders["R"] = sim.submit_order(_owner_limit(side, 30))
+        else:
+            orders["F"] = sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), 50))
+        if timing == "before_timer":
+            notice(ctx, sim, orders, side)
+            out["in_chain"] = str(ctx.guards["NVDA"].child.id) == str(orders["A"].id)
+        ctl["missing"] = True
+        ctl["saturated"] = book == "full_saturated"
+        sample(ctx, "fill_and_owner_cover")
+
+    def after_timer(i, ctx, sim, orders, clock, ctl, sample, out) -> None:
+        if i == -1 and timing == "after_timer":
+            notice(ctx, sim, orders, side)
+            sample(ctx, "notice")
+
+    rows, out = _r21_supervise(tmp_path, monkeypatch, side, setup, after_timer, prints=16)
+    got = _r21_outcome(rows)
+    if timing == "before_timer":
+        assert out["in_chain"] is True
+    assert all(r["held"] == Decimal("50") for r in rows[1:])
+    if book in ("full", "full_saturated"):
+        assert (got["sent"], got["cancelled"]) == ([], [])
+        assert all(r["cover"] == Decimal("50") and r["accepted"] == [] for r in rows[1:])
+        assert rows[-1]["owner"]["F"] == "new" and got["exit_filled"] == []
+        assert rows[-1]["triggered"] is False
+        return
+    assert [q for _, q in got["sent"]] == got["accepted"] == [Decimal("50")]
+    assert got["cover"] == Decimal("0") and got["exit_filled"] == [Decimal("0")]
+    assert got["cancelled"] == ["B", "R"]
+
+
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 @pytest.mark.parametrize("case", ["span", "span_new_limit", "span_truth", "span_confirmed"])
 def test_supervisor_r17_p1_2_pre_breach_limit_fills_never_hide_the_stops_fill(

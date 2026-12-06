@@ -2795,16 +2795,24 @@ class Guard:
         breach by the paced resolver on the next print (no read here): one of an execution
         before the breach is history and settles nothing (P1-1); one at or after it confirms
         ownership, and the breach then latches through the same working-cover check as every
-        other confirmation (P1-3).
+        other confirmation (P1-3). R21 P1-2: of several own notices before that print, the
+        latest decides, so a delayed pre-breach notice never hides a later genuine one; an
+        untimed notice confirms as in R19.
         """
         deferred = self.deferred_breach_child_id
         if deferred is None or not order_id:
             return False
         lineage = {deferred, *self.deferred_lineage_filled}
         if order_id in lineage or (replaces and replaces in lineage):
-            if self.deferred_breach_owner_pending and not self.deferred_owner_fill_confirmed:
-                self.deferred_owner_fill_confirmed = True
-                self.deferred_owner_notice_ts = _as_utc(event_ts) if event_ts else None
+            if self.deferred_breach_owner_pending:
+                when = _as_utc(event_ts) if event_ts else None
+                if not self.deferred_owner_fill_confirmed:
+                    self.deferred_owner_fill_confirmed = True
+                    self.deferred_owner_notice_ts = when
+                elif self.deferred_owner_notice_ts is not None and (
+                    when is None or when > self.deferred_owner_notice_ts
+                ):
+                    self.deferred_owner_notice_ts = when
                 self.deferred_owner_read_mono = 0.0  # the next print settles it at once
             return True
         return False
@@ -2871,14 +2879,26 @@ class Guard:
             successor = str(getattr(snap, "replaced_by", None) or "")
             if filled > self.deferred_lineage_filled.get(deferred, Decimal(0)):
                 # R20 P1-1: a cumulative fill above a possibly stale baseline says the stop
-                # filled, not when. Its executions decide: one at or after the breach confirms;
-                # only earlier ones make it history, read on as unfilled since the breach; an
-                # unreadable or unfinished feed decides nothing yet.
-                timed = self._deferred_lineage_filled_in_activities()
+                # filled, not when. R21 P1-1: the snapshot's own ``filled_at`` (its completing
+                # fill) decides first. Else its executions decide: one at or after the breach
+                # confirms; none since the breach is history only once the newest execution
+                # before the breach states the same cumulative quantity. An execution not yet
+                # published, an unreadable or unfinished feed, or no such proof decides nothing:
+                # the breach stays pending, never dropped, until the evidence reconciles.
+                timed = self._after_deferred_breach(getattr(snap, "filled_at", None))
+                if timed is None:
+                    timed = self._deferred_lineage_filled_in_activities()
+                    if timed is False:
+                        timed = self._deferred_fill_history_proven(deferred, filled)
                 if timed is True or (timed is None and self.deferred_breach_mono is None):
                     self._latch_confirmed_deferred_fill(slot_taken=False)
                     return
                 if timed is None:
+                    self._note_protection_fault(
+                        "DEFERRED_STOP_FILL_UNRECONCILED",
+                        f"stop {deferred} states {filled} filled; no execution since the breach "
+                        "and no earlier one accounts for it yet; held pending",
+                    )
                     return
             if status == "replaced" and successor and successor not in seen:
                 # R18 P1-2: the obligation follows the stop's lineage to its successor.
@@ -2900,9 +2920,53 @@ class Guard:
             self._drop_deferred_breach()
             self._note_protection_fault(
                 "DEFERRED_STOP_ENDED_UNFILLED",
-                f"stop {deferred} ended {status or '-'} with no fill; the owner's orders stay",
+                f"stop {deferred} ended {status or '-'} with no fill since the breach; the "
+                "owner's orders stay",
             )
             return
+
+    def _deferred_fill_history_proven(self, order_id: str, filled: Decimal) -> bool | None:
+        """``False`` when the stop's fills all precede the breach; ``None`` when unproven (R21).
+
+        One paced read of the newest FILL page before the breach (``until``, newest first): the
+        stop's newest execution there states its cumulative quantity at the breach. When that
+        equals the quantity the stop states now, nothing of it filled since. Anything else (no
+        such row on the page, a smaller cumulative, an unreadable feed) proves nothing, so an
+        execution the feed has not yet published is never taken for history.
+        """
+        getter = getattr(self.lane.trading_client, "get", None)
+        anchor = self.deferred_breach_broker_ts
+        if not callable(getter) or anchor is None:
+            return None
+        now_s = time.time()
+        if not (
+            _consume_read_slot(self.lane, now_s)
+            or self.lane.rate_budget.try_consume(now_s, is_exit=True)
+        ):
+            return None
+        params = {
+            "direction": "desc",
+            "page_size": str(_DEFERRED_OWNER_ACTIVITY_PAGE_SIZE),
+            "until": (anchor - _DEFERRED_BREACH_FILL_LEAD).isoformat(),
+        }
+        try:
+            page = getter("/account/activities/FILL", params)
+        except Exception as exc:  # noqa: BLE001 - an unreadable feed proves nothing
+            self._note_protection_fault("DEFERRED_OWNER_ACTIVITIES_UNREADABLE", exc)
+            return None
+        if not isinstance(page, list):
+            return None
+        exit_side = "sell" if self.side == "LONG" else "buy"
+        for act in page:
+            if not isinstance(act, dict) or str(act.get("order_id") or "") != order_id:
+                continue
+            if str(act.get("symbol") or "").strip().upper() != self.symbol:
+                continue
+            if str(act.get("side") or "").removesuffix("_short") != exit_side:
+                continue
+            cum = _parse_finite_decimal(act.get("cum_qty"))
+            return False if cum is not None and cum >= filled else None
+        return None
 
     def _deferred_lineage_filled_in_activities(self) -> bool | None:
         """Whether the broker's FILL activities show the lineage's own fill of this breach.
@@ -3039,13 +3103,18 @@ class Guard:
         missing_by_id: bool,
         snapshot_filled_qty: Decimal | None = None,
     ) -> str:
-        """How the stop a retained breach was deferred to ended: ``filled``, ``pending`` or ``""``.
+        """How the deferred stop ended: ``filled``, ``confirmed``, ``pending`` or ``""``.
 
         Position, order lineage and queued fills are read together, and a reduction counts only
         when the stop's own evidence says it is the stop's (R15 P1-3/P1-4, R17):
 
-        - ``filled``: a terminal by-ID snapshot that states filled shares, or a fill event whose
-          source is the stop, proves the stop filled.
+        - ``filled``: with no breach clock anchor (a breach retained from before R20), a
+          terminal by-ID snapshot that states filled shares, or a fill event whose source is the
+          stop, proves the stop filled.
+        - ``confirmed`` (R21 P1-3/P1-4): the stop's own fill event, timed at or after the breach
+          (or untimed). The breach is held as a confirmed own fill that latches only through the
+          working-cover check (``_latch_confirmed_deferred_fill``); one timed before the breach
+          is history and settles nothing.
         - ``pending``: the stop went missing by ID (404, absent from a complete page) while fewer
           whole shares are held than at the breach. A complete page proves absence, not fill
           identity, and another order (an owner's limit) may hold the shares; no inference from
@@ -3068,7 +3137,13 @@ class Guard:
             return "filled" if self.deferred_breach_mono is None else "pending"
         own_fill_source = self.child_fill_event_source_id or self.child_fill_event_id
         if self.child_fill_event_confirmed_chain and own_fill_source in ids:
-            return "filled"
+            # R21 P1-3/P1-4: the stop's own fill event, timed like every other notice. One of
+            # an execution before the breach is history and settles nothing; any other confirms
+            # the fill, which latches only through the working-cover check (``confirmed``).
+            if self.deferred_breach_mono is None:
+                return "filled"
+            if self._after_deferred_breach(self.child_fill_event_ts) is not False:
+                return "confirmed"
         if any(oid in ids for oid in self.breach_reconcile_candidate_sources):
             return "filled"
         if not missing_by_id:
@@ -3701,8 +3776,15 @@ class Guard:
         self._record_child_fill_lineage(child_id, src_id, replaces_order_id)
 
     def _confirmed_uncovered_fill_pending(self, effective_whole: Decimal) -> bool:
-        """Whether confirmed fill evidence proves uncovered shares remain on ``self.child``."""
+        """Whether confirmed fill evidence proves uncovered shares remain on ``self.child``.
+
+        R21 P1-4: a fill event of another order (the stop the breach was deferred to) proves
+        nothing about a verified working child outside its lineage that covers every share held
+        (an owner's full replacement such as F50).
+        """
         if not (self.child_fill_event_confirmed_chain and self._fill_event_needs_reconcile()):
+            return False
+        if self._fill_event_beside_covering_child(effective_whole):
             return False
         if self.child_fill_event_terminal:
             return True
@@ -3743,6 +3825,28 @@ class Guard:
             and self._synthetic_parent
             and not _is_harness_stop(self.child)
         )
+
+    def _fill_event_beside_covering_child(self, effective_whole: Decimal) -> bool:
+        """Whether the pending fill event is another order's and ``self.child`` covers (R21)."""
+        child = self.child
+        if child is None or self._child_unverified() or effective_whole < 1:
+            return False
+        if _enum_text(getattr(child, "status", "")) not in {"new", "accepted"}:
+            return False
+        if _order_type_text(child) not in _STOP_ORDER_TYPES:
+            return False
+        child_id = str(getattr(child, "id", "") or "")
+        # The order that filled is the event's source; the event may since have been matched to
+        # the current child (R7), which says nothing about whose shares filled.
+        filled_order = self.child_fill_event_source_id or self.child_fill_event_id
+        replaces = str(getattr(child, "replaces", None) or "")
+        if not child_id or not filled_order or filled_order in {child_id, replaces}:
+            return False
+        # The fill event's own position (the broker's, after the fill) is the shares to cover;
+        # the guard's record may still predate it.
+        post = self.child_fill_event_post_qty
+        held = post.to_integral_value(rounding=ROUND_FLOOR) if post is not None else effective_whole
+        return held < 1 or _stop_covers_position(child, held)
 
     def _fill_event_needs_reconcile(self) -> bool:
         """Whether a pending fill event for ``self.child`` needs a protective exit-reserve read."""
@@ -3956,7 +4060,16 @@ class Guard:
                             # owner order released, until the stop's own evidence settles it.
                             self._clear_child_fill_event(keep_breach_check=True)
                             self.deferred_breach_stop_gone = ended_how == "filled"
-                            self.deferred_breach_owner_pending = ended_how == "pending"
+                            self.deferred_breach_owner_pending = ended_how in {
+                                "pending",
+                                "confirmed",
+                            }
+                            if ended_how == "confirmed":
+                                # R21 P1-3/P1-4: the stop's own fill is confirmed; the next
+                                # print latches it only if working stops leave shares uncovered.
+                                self.deferred_owner_fill_confirmed = True
+                                self.deferred_owner_notice_ts = None
+                                self.deferred_owner_read_mono = 0.0
                             if ended_how == "pending":
                                 self._note_protection_fault(
                                     "DEFERRED_STOP_OWNER_UNCONFIRMED",
