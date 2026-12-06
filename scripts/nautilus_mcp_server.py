@@ -639,27 +639,11 @@ def get_live_watchlist_manifest(manifest_path: str | None = None) -> dict[str, A
             tv_sync["tv_order_presets_count"] = len(cards)
             tv_sync["tv_order_presets_venue_profile"] = order_presets_doc.get("venue_profile")
             tv_sync["tv_order_presets_sessions"] = sorted(SESSION_PROTECTION_24X5.keys())
-        wl_sync = _read_optional_json_dict(
-            target.parent / "tv_sota_pack" / "tv_watchlist_sync_payload.json"
-        )
-        if wl_sync is not None and isinstance(wl_sync.get("watchlists"), Mapping):
-            wl_map = wl_sync["watchlists"]
-            tv_sync["watchlist_sync_payload_counts"] = {
-                str(k): int(v.get("symbol_count") or 0)
-                for k, v in wl_map.items()
-                if isinstance(v, Mapping)
-            }
         early_summary = _summarize_movers_by_side(data)
         tv_sync["early_movers_by_side"] = early_summary
         tv_sync["lossless_trailing_profile"] = "4_TIER_LOSSLESS_PROGRESSIVE"
         rankings_src: list[Mapping[str, Any]] = []
-        if wl_sync is not None and isinstance(wl_sync.get("early_mover_rankings"), list):
-            rankings_src = [
-                r
-                for r in wl_sync["early_mover_rankings"]
-                if isinstance(r, Mapping) and r.get("symbol")
-            ]
-        elif tickets is not None and isinstance(tickets.get("tickets"), list):
+        if tickets is not None and isinstance(tickets.get("tickets"), list):
             rankings_src = [
                 r for r in tickets["tickets"] if isinstance(r, Mapping) and r.get("symbol")
             ]
