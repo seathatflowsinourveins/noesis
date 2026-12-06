@@ -1,0 +1,9 @@
+{
+  "version": "public-board-v1",
+  "text": "Did the named fictional issuer approve the proposed distribution according to timely, attributable board minutes?",
+  "options": [
+    "yes",
+    "no",
+    "cannot_tell"
+  ]
+}
