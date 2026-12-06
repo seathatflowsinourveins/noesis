@@ -71,6 +71,7 @@ test-reports = [
 evals = [
     "dspy>=3.0.0",
     "inspect-ai>=0.3.0",
+    "tiktoken==0.14.0",
     "z3-solver>=4.13.0",
 ]
 portals = [

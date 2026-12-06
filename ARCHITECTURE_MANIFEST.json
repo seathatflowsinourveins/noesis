@@ -464,8 +464,8 @@
     "src_files_mapped_ratio": "34/34",
     "zero_paper_winners_audit": {
       "ok": true,
-      "checked_default_packages": 54,
-      "imported_packages_count": 42,
+      "checked_default_packages": 55,
+      "imported_packages_count": 43,
       "cli_mcp_portal_mapped": [
         "ast-grep-cli",
         "dagster-webserver",
@@ -1211,6 +1211,7 @@
     "evals/dspy_self_reflect.py",
     "evals/entry_hold.qnt",
     "evals/formal_risk_z3.py",
+    "evals/jev_decision_cards.py",
     "evals/live_promotion.qnt",
     "evals/mutants/gen_entry_hold.py",
     "evals/mutants/gen_live_promotion.py",
@@ -1471,6 +1472,7 @@
     "tests/test_h122_study.py",
     "tests/test_h124_h126_study.py",
     "tests/test_item501_observer_bounded_timeout.py",
+    "tests/test_jev_decision_cards.py",
     "tests/test_live_8pm_transition_drill.py",
     "tests/test_live_automation.py",
     "tests/test_live_e2e_stage_manifest.py",
