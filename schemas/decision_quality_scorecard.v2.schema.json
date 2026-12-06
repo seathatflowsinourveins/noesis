@@ -2,7 +2,7 @@
   "$defs": {
     "Cohort": {
       "additionalProperties": false,
-      "description": "Every decision of one kind, direction, session and quality tier, pooled over symbols.\n\n`leverage` is the cell's ceiling and what the cell has earned. A leveraged or inverse\nETF inside the cell is still capped at 1.00x by `leverage_ceiling(symbol=...)`;\n`leveraged_etf_samples` says how much of the cell's evidence comes from such symbols.\n\nShadow only. Outcome labels come from 1-minute bars, which cannot order a stop and a\nfavorable level touched in the same minute; they are booked adverse first. The cells\nsupport no ranking of sessions.",
+      "description": "Every decision of one kind, direction, session and quality tier, pooled over symbols.\n\n`leverage` is the cell's ceiling and what the cell has earned. A leveraged or inverse\nETF inside the cell is still capped at 1.00x by `leverage_ceiling(symbol=...)`;\n`leveraged_etf_samples` says how much of the cell's evidence comes from such symbols.\n\nShadow only. Historical Table-2 cells carry no managed exits (MANAGED_EXIT_UNAVAILABLE).\nHit-rate and Empirical-Bayes prior fields are research inputs from the exporter's\nadverse-first one-minute +1R labels, carry no per-row ambiguity mark, and supply no\npromotion evidence. The cells support no ranking of sessions.",
       "properties": {
         "candidate_mean_bps_2x": {
           "anyOf": [
@@ -56,7 +56,8 @@
           "$ref": "#/$defs/Metrics"
         },
         "prior_hit_rate": {
-          "$ref": "#/$defs/EB"
+          "$ref": "#/$defs/EB",
+          "description": "Empirical-Bayes prior research input from the exporter's adverse-first one-minute +1R labels; carries no per-row ambiguity mark and supplies no promotion evidence."
         },
         "quality_tier": {
           "enum": [
@@ -114,12 +115,15 @@
     },
     "EB": {
       "additionalProperties": false,
+      "description": "Empirical-Bayes prior fit on the exporter's adverse-first one-minute +1R labels.\n\nResearch input only: carries no per-row ambiguity mark and supplies no promotion evidence.",
       "properties": {
         "alpha": {
+          "description": "Empirical-Bayes Beta alpha parameter fitted on exporter adverse-first +1R labels (research input).",
           "title": "Alpha",
           "type": "number"
         },
         "beta": {
+          "description": "Empirical-Bayes Beta beta parameter fitted on exporter adverse-first +1R labels (research input).",
           "title": "Beta",
           "type": "number"
         },
@@ -141,13 +145,16 @@
               "type": "null"
             }
           ],
+          "description": "Buhlmann-Straub shrinkage constant over exporter adverse-first +1R labels (research input).",
           "title": "K Bs"
         },
         "posterior_hit_rate": {
+          "description": "Posterior hit-rate research input from exporter adverse-first +1R labels (ratio); supplies no promotion evidence.",
           "title": "Posterior Hit Rate",
           "type": "number"
         },
         "vhm": {
+          "description": "Between-group variance estimate over exporter adverse-first +1R labels (research input).",
           "title": "Vhm",
           "type": "number"
         }
@@ -268,6 +275,15 @@
           "title": "Spa P"
         },
         "verdict": {
+          "description": "Final six-gate verdict: PROMOTE iff all six gates pass; DISCARD_GATE1_CLOSED iff research gates 2-6 pass while Gate 1 stays closed; MANAGED_EXIT_UNAVAILABLE when triggered decisions lack verified native exits; else research discard reason.",
+          "enum": [
+            "PROMOTE",
+            "DISCARD",
+            "DISCARD_INSUFFICIENT_PATHS",
+            "DISCARD_INSUFFICIENT_TRADES",
+            "DISCARD_GATE1_CLOSED",
+            "MANAGED_EXIT_UNAVAILABLE"
+          ],
           "title": "Verdict",
           "type": "string"
         }
@@ -421,7 +437,8 @@
             "SIX_GATE_PROMOTED",
             "NOT_SIX_GATE_PROMOTED",
             "SCARCE_EVENTS",
-            "NO_POSITIVE_EDGE_AFTER_2X_COST"
+            "NO_POSITIVE_EDGE_AFTER_2X_COST",
+            "MANAGED_EXIT_UNAVAILABLE"
           ],
           "title": "Basis",
           "type": "string"
@@ -454,7 +471,7 @@
     },
     "Metrics": {
       "additionalProperties": false,
-      "description": "Decision metrics of one slice or cell.\n\nThe control is the same decision entered two minutes late, at the open of the bar that\nopens at exactly that minute. The three control numbers cover the triggered decisions\nwhose control is executable, as `control_state` defines it: the control enters strictly\nbefore the managed exit's time. The five counts place every triggered decision in one\nstate: `control_pairs` executable, `control_at_exit`, `control_after_exit`,\n`triggered_without_control` (no bar at the control minute) and `control_refused`. A\ndecision in any state stays in every number that is not a control number.",
+      "description": "Decision metrics of one slice or cell.\n\nThe control is the same decision entered two minutes late, at the open of the bar that\nopens at exactly that minute. Triggered decisions fall into six states: `control_pairs`\nexecutable, `control_at_exit`, `control_after_exit`, `control_without_managed_exit`\n(valid control with no managed exit), `triggered_without_control` (no bar at the control\nminute) and `control_refused`. Historical Table-2 rows report MANAGED_EXIT_UNAVAILABLE\nwhere triggered decisions lack native managed exits; `trigger_precision` is a research\ninput from the exporter's adverse-first one-minute +1R labels, carries no per-row\nambiguity mark, and supplies no promotion evidence.",
       "properties": {
         "adverse_cut_savings_bps": {
           "anyOf": [
@@ -500,6 +517,12 @@
         },
         "control_timing_sensitivity": {
           "$ref": "#/$defs/TimingSensitivity"
+        },
+        "control_without_managed_exit": {
+          "description": "Triggered decisions with a valid two-minute control open but no managed exit (count).",
+          "minimum": 0,
+          "title": "Control Without Managed Exit",
+          "type": "integer"
         },
         "disarm_precision": {
           "anyOf": [
@@ -625,7 +648,8 @@
         "status": {
           "enum": [
             "CALIBRATED",
-            "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"
+            "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+            "MANAGED_EXIT_UNAVAILABLE"
           ],
           "title": "Status",
           "type": "string"
@@ -650,6 +674,7 @@
               "type": "null"
             }
           ],
+          "description": "Research input from the exporter's adverse-first one-minute +1R labels (hit_1r / reversal_hit) over triggered decisions (ratio); carries no per-row ambiguity mark and supplies no promotion evidence.",
           "title": "Trigger Precision"
         },
         "triggered_without_control": {
@@ -666,6 +691,7 @@
         "control_pairs",
         "control_refused",
         "control_timing_sensitivity",
+        "control_without_managed_exit",
         "disarm_precision",
         "edge_vs_control_bps_2x",
         "edge_vs_control_hac_t",
@@ -775,6 +801,7 @@
     },
     "Shadow": {
       "additionalProperties": false,
+      "description": "Online shift monitor over the exporter's adverse-first one-minute +1R labels.\n\nResearch input only: carries no per-row ambiguity mark and supplies no promotion evidence.",
       "properties": {
         "harmful_shift_detected": {
           "anyOf": [
@@ -786,6 +813,7 @@
             }
           ],
           "default": null,
+          "description": "Whether shift monitor flagged exporter adverse-first +1R labels (research input); supplies no promotion evidence.",
           "title": "Harmful Shift Detected"
         },
         "mode": {
@@ -804,6 +832,7 @@
             }
           ],
           "default": null,
+          "description": "Online lower confidence bound on exporter adverse-first +1R labels (research input).",
           "title": "Online Lcb"
         },
         "reference_ucb": {
@@ -816,6 +845,7 @@
             }
           ],
           "default": null,
+          "description": "Reference upper confidence bound on exporter adverse-first +1R labels (research input).",
           "title": "Reference Ucb"
         },
         "threshold": {
@@ -828,6 +858,7 @@
             }
           ],
           "default": null,
+          "description": "MAPIE risk-monitoring threshold on exporter adverse-first +1R labels (research input).",
           "title": "Threshold"
         }
       },
@@ -979,7 +1010,7 @@
       "type": "object"
     }
   },
-  "$id": "https://noesis.invalid/schemas/decision_quality_scorecard.v1.schema.json",
+  "$id": "https://noesis.invalid/schemas/decision_quality_scorecard.v2.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
@@ -1006,7 +1037,7 @@
     },
     "holdout_outcome_reads": {
       "const": 0,
-      "description": "Decisions in this file whose label end, control entry or managed exit is stamped after the FIT cutoff (count). Counted when the file is built; a build whose count is not 0 cannot be published.",
+      "description": "Decisions in this file whose label end, control entry or fixture exit clock is stamped after the FIT cutoff (count). Counted when the file is built; a build whose count is not 0 cannot be published.",
       "title": "Holdout Outcome Reads",
       "type": "integer"
     },
@@ -1026,8 +1057,8 @@
       "type": "boolean"
     },
     "schema_version": {
-      "const": "tier0.decision-quality-scorecard.v1",
-      "default": "tier0.decision-quality-scorecard.v1",
+      "const": "tier0.decision-quality-scorecard.v2",
+      "default": "tier0.decision-quality-scorecard.v2",
       "title": "Schema Version",
       "type": "string"
     },
@@ -1039,7 +1070,7 @@
       "type": "array"
     },
     "source": {
-      "description": "TABLE2 for events of the Table-2 playback export; SYNTHETIC for fixture events, which select_preset never serves.",
+      "description": "TABLE2 for historical events of the Table-2 playback export (which carry no managed exits); SYNTHETIC for generated fixture events that substantiate nothing historical.",
       "enum": [
         "TABLE2",
         "SYNTHETIC"

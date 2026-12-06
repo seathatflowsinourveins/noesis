@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import typing
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
@@ -19,6 +20,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 import pytest
+from scripts import build_decision_quality_and_24x5_preset_manifest as builder
 from scripts import build_persymbol_mtf_playback_manifest as exporter
 from scripts import enrich_table2_playback_events as script
 from tests.test_decision_quality_and_24x5_presets import damage_pages
@@ -36,7 +38,7 @@ DECISION = (
     "mtf_1h", "mtf_1d", "decisive_score", "disarmed", "wick_fraction", "extension_natr",
     "climax_idx", "brk_idx", "entry_idx",
 )  # fmt: skip
-OUTCOME = ("exit_price", "exit_ns", "realized_r", "mae_r", "replay_mfe_r", "delayed_entry_price")
+OUTCOME = ("delayed_entry_ns", "delayed_entry_price")
 
 
 def _open_ns(day: date, minute: int) -> int:
@@ -148,6 +150,10 @@ def _event(row: dict[str, Any]) -> dq.Event:
 
 def test_enrichment_adds_columns_only_and_keeps_every_event(cases: dict[str, Case]) -> None:
     assert set(en.ENRICHMENT_SCHEMA) & set(exporter.TABLE2_EVENTS_COLUMNS) == {"event_id"}
+    assert not (set(en.ENRICHMENT_SCHEMA) & set(dq.ASSUMED_PATH_COLUMNS))
+    assert builder.EXPORT_COLUMNS == exporter.TABLE2_EVENTS_COLUMNS
+    assert tuple(en.ENRICHMENT_SCHEMA) == builder.ENRICHMENT_COLUMNS
+    assert typing.get_args(en.Status) == builder.STATUSES
     assert set(script.INPUT_COLUMNS) <= set(exporter.TABLE2_EVENTS_COLUMNS)
     assert not set(script.INPUT_COLUMNS) & {"hit_1r", "hit_2r", "survived", "mfe_r", "reversal_hit"}
     kinds: set[tuple[str, str]] = set()
@@ -159,15 +165,9 @@ def test_enrichment_adds_columns_only_and_keeps_every_event(cases: dict[str, Cas
                 x["enrichment_status"] == "OK" and x["feature_asof_ns"] == e["signal_bar_close_ns"]
             )
             assert e["signal_bar_close_ns"] < x["delayed_entry_ns"] < e["label_end_ns"]
-            assert x["exit_ns"] <= e["label_end_ns"] <= dq.FIT_NS
-            assert 0 < x["managed_stop_frac"] <= min(e["stop_frac"], float(MAX_STOP_LOSS_PCT))
-            # The replay's label path is the exporter's own: same excursion, same R.
             if e["event_kind"] == "IGNITION":
-                assert x["replay_mfe_r"] == pytest.approx(e["mfe_r"], abs=1e-9)
-                assert (x["replay_mfe_r"] >= 1.0) == e["hit_1r"]
                 assert x["climax_idx"] is None and x["wick_fraction"] is None
             else:
-                assert (x["replay_mfe_r"] >= 1.0) == e["reversal_hit"]
                 assert x["brk_idx"] == x["entry_idx"]
             kinds.add((e["event_kind"], e["direction"]))
     assert kinds == {(k, d) for k in ("IGNITION", "REVERSAL") for d in ("LONG", "SHORT")}
@@ -226,8 +226,8 @@ def test_no_decision_column_sees_a_bar_stamped_after_its_decision(
         assert_causal(lambda b: en.decision_frame(b, ctx=ctx), frame, cut, frame_cols)
         (after,) = en.enrich_symbol_day([event], _rewrite_after(frame, cut), ctx=ctx)
         assert {k: after[k] for k in DECISION} == {k: before[k] for k in DECISION}
-        moved += any(after[k] != before[k] for k in OUTCOME)
-    assert moved  # the rewrite does reach the outcome columns, so the check is not vacuous
+        moved += after["delayed_entry_price"] != before["delayed_entry_price"]
+    assert moved  # the rewrite moves the observed control open, so the check is not vacuous
 
 
 def test_the_causality_check_catches_a_leaky_feature() -> None:
@@ -339,99 +339,6 @@ def test_leverage_ceilings_and_calibration_never_exceed_them() -> None:
     assert (dq.CLIMAX_BVR_MIN, dq.CLIMAX_WICK_MIN, dq.CLIMAX_EXTENSION_NATR_MIN) == (3.5, 0.35, 2.0)
 
 
-Prices = list[tuple[float, float, float, float]]
-
-
-def _exit(
-    prices: Prices,
-    side: dq.Direction = "LONG",
-    session: str = "RTH",
-    *,
-    favorable_first: bool = False,
-) -> dict[str, Any]:
-    """Replay a hand-written path. Bar 0 is the signal bar; the entry is its close."""
-    o, h, low, c = (np.asarray(col, dtype=float) for col in zip(*prices, strict=True))
-    t_ns = np.asarray([_open_ns(DAY, 330 + i) for i in range(len(prices))], dtype=np.int64)
-    arrays = dict(o=o, h=h, l=low, c=c, t_ns=t_ns, t_close_ns=t_ns + dq.MINUTE, ema5_1m=c, vwap=c)
-    out = en.replay_exit(
-        symbol="SYNTH",
-        side=side,
-        signal_idx=0,
-        entry=float(c[0]),
-        stop_frac=0.02,
-        session=session,
-        natr_daily=0.02,
-        spread_bps=Decimal("8"),
-        arrays=arrays,
-        end_excl=len(prices),
-        favorable_first=favorable_first,
-    )
-    assert out is not None
-    return out
-
-
-def _mirror(prices: Prices, around: float = 100.0) -> Prices:
-    return [
-        (2 * around - o, 2 * around - low, 2 * around - h, 2 * around - c)
-        for o, h, low, c in prices
-    ]
-
-
-FLAT = (100.0, 100.05, 99.95, 100.0)
-RALLY = [FLAT] + [(100.0 + i, 101.0 + i, 99.9 + i, 101.0 + i) for i in range(4)]
-PATHS: dict[str, Prices] = {
-    "winner": [*RALLY, (104.0, 104.1, 102.0, 102.2), FLAT],
-    "loser": [FLAT, (100.0, 100.1, 97.0, 97.5), FLAT],
-    "cut": [FLAT, (100.0, 100.0, 99.2, 99.3)]
-    + [(99.3, 99.35, 99.2, 99.3)] * 3
-    + [(99.3, 99.3, 90.0, 90.0), FLAT],
-}
-
-
-def test_managed_exit_paths_on_both_legs() -> None:
-    winner = _exit(PATHS["winner"])
-    assert winner["exit_cause"] in ("TRAIL_STOP", "FAST_SELL_GAIN_PROTECT")
-    assert winner["replay_mfe_r"] >= 1 and winner["gain_protect_triggered"]
-    assert winner["realized_r"] > 0 and not winner["stop_first"]
-    assert winner["gain_protect_saved_bps"] > 0 and winner["gain_arm_r"] == "1"
-
-    loser = _exit(PATHS["loser"])
-    assert loser["exit_cause"] == "HARD_STOP" and loser["stop_first"]
-    assert loser["realized_r"] == pytest.approx(-1.0, abs=0.02)
-    assert "trail_required_pct" not in loser and loser["replay_mfe_r"] < 1
-
-    cut = _exit(PATHS["cut"])
-    assert cut["exit_cause"] == "ADVERSE_CUT" and cut["adverse_cut_saved_bps"] > 0
-    assert -1.0 < cut["realized_r"] < 0
-
-    # A short on the mirrored path has the same outcome in R, with signs and extremes swapped.
-    # Trails are a percent of the favorable extreme, which sits at 104 on one leg and 96 on
-    # the other, so the two exits differ by a few cents: 0.05R is that geometry, not a sign.
-    for name, path in PATHS.items():
-        long, short = _exit(path), _exit(_mirror(path), side="SHORT")
-        assert short["exit_cause"] == long["exit_cause"], name
-        for key in ("realized_r", "mae_r", "replay_mfe_r"):
-            assert short[key] == pytest.approx(long[key], abs=0.05), (name, key)
-        for key in (
-            "stop_first",
-            "gain_protect_triggered",
-            "fast_sell",
-            "adverse_flip",
-            "lead_bars",
-        ):
-            assert short[key] == long[key], (name, key)
-        assert (short["gain_protect_saved_bps"] > 0) == (long["gain_protect_saved_bps"] > 0)
-
-    # The managed stop is the engine's session cap: tighter than the exporter's 2% after hours.
-    after = _exit(PATHS["loser"], session="AFTER_HOURS")
-    assert after["managed_stop_frac"] == pytest.approx(0.015)
-    assert after["realized_r"] == pytest.approx(-0.75, abs=0.02)  # in the exporter's R
-
-    from tier0_sota.live import execution
-
-    assert en.ADVERSE_CUT_MIN_CLOSES == execution.ADVERSE_BELOW_ENTRY_MIN_TICKS
-
-
 def test_situation_presets_stay_inside_risk_caps_and_name_missing_sessions(
     cases: dict[str, Case],
 ) -> None:
@@ -452,7 +359,9 @@ def test_situation_presets_stay_inside_risk_caps_and_name_missing_sessions(
             range(int(row["signal_bar_close_ns"]), int(row["signal_bar_close_ns"]) + 9)
         )
     ]
-    _, presets = dq.build(many, source="TABLE2")
+    with pytest.raises(ValueError, match="TABLE2 rows cannot carry assumed-path"):
+        dq.build(many, source="TABLE2")
+    _, presets = dq.build(many, source="SYNTHETIC")
     by_status: dict[str, list[dq.SituationPreset]] = {}
     for s in presets.situations:
         by_status.setdefault(s.status, []).append(s)
@@ -464,6 +373,21 @@ def test_situation_presets_stay_inside_risk_caps_and_name_missing_sessions(
     assert Decimal(meta.min_trailing_pct) <= MAX_STOP_LOSS_PCT
     assert meta.spread_evidence == "NONE_TIER_OR_COLLAR_CEILING" and meta.winners == 9
     assert all(s.calibration_metadata is None for s in by_status[dq.MISSING])
+    # Enrichment-only historical TABLE2 rows report MANAGED_EXIT_UNAVAILABLE where sampled.
+    hist_many = [
+        row | {"event_id": f"{row['event_id']}-h-{i}", "signal_bar_close_ns": ts}
+        for i, ts in enumerate(
+            range(int(row["signal_bar_close_ns"]), int(row["signal_bar_close_ns"]) + 9)
+        )
+    ]
+    _, hist_presets = dq.build(hist_many, source="TABLE2")
+    hist_by: dict[str, list[dq.SituationPreset]] = {}
+    for s in hist_presets.situations:
+        hist_by.setdefault(s.status, []).append(s)
+    assert {s.session for s in hist_by["NOT_VALIDATED_NO_PREWALL_BARS"]} >= {"OVERNIGHT"}
+    assert len(hist_by[dq.UNAVAILABLE]) == 1 and all(
+        s.calibration_metadata is None for s in hist_presets.situations
+    )
 
 
 def _write_lake(root: Path, symbols: dict[str, tuple[bool, float]], sessions: list[date]) -> None:
@@ -545,7 +469,7 @@ def test_enrichment_of_a_real_exporter_run_reads_nothing_after_fit(tmp_path: Pat
     cut = finra.off_exchange_volume(sessions[0], sessions[3], ["UPPER"])
     assert cut["day"].max() == sessions[3].isoformat() and cut.height == 4
 
-    frame, opposite, stats = script.build_enrichment(lake, events, code_commit="x")
+    frame, stats = script.build_enrichment(lake, events, code_commit="x")
     assert frame["event_id"].to_list() == sorted(events["event_id"].to_list())
     assert frame.columns == list(en.ENRICHMENT_SCHEMA)
     assert stats["event_days"] == events["trade_date"].n_unique()
@@ -563,29 +487,13 @@ def test_enrichment_of_a_real_exporter_run_reads_nothing_after_fit(tmp_path: Pat
     assert bars_seen["max_timestamp_read"] == "2026-09-30T20:00:00-04:00"
     assert bars_seen["files_read"] == len(sessions)
     assert lake.receipt[str(tmp_path / script.SHORT_VOLUME)]["max_timestamp_read"] == "2026-09-30"
-    # The sensitivity file: same events and decision columns, the opposite same-bar booking.
-    assert opposite["event_id"].to_list() == frame["event_id"].to_list()
-    assert set(done["same_bar_booking"]) == {"ADVERSE_FIRST"}
-    assert set(opposite["same_bar_booking"].drop_nulls()) == {"FAVORABLE_FIRST"}
-    assert opposite.select(DECISION).equals(frame.select(DECISION))
-    shares = script.same_bar_dependence(events, frame)
-    assert {(r["session"], r["direction"]) for r in shares} == set(
-        events.filter(pl.col("trade_date") == last).select("session", "direction").iter_rows()
-    )
-    assert sum(r["events"] for r in shares) == done.height
-    assert sum(r["rule_dependent"] for r in shares) == int(done["same_bar_rule_dependent"].sum())
-    for r in shares:
-        assert 0 <= r["label_hit_dependent"] <= r["rule_dependent"] <= r["events"]
-        assert 0 <= r["exit_dependent"] <= r["rule_dependent"]
-    check = script.crosscheck(events, events.select(script.OUTCOME_COLUMNS), frame)
-    assert check["ignition_replay_mfe_r_max_abs_diff"] < 1e-9
-    assert check["reversal_hit_agreement"] == 1.0
+    check = script.crosscheck(events, frame)
     assert check["reversal_climax_bar_located"] > 0
 
     # A symbol with too little history is kept, marked and left out by the consumer.
     short_lake = tmp_path / "short"
     _write_lake(short_lake, symbols, sessions[-5:])
-    few, _, _ = script.build_enrichment(script.Lake(short_lake), events, code_commit="x")
+    few, _ = script.build_enrichment(script.Lake(short_lake), events, code_commit="x")
     assert {"THIN_HISTORY"} <= set(few["enrichment_status"]) <= {"THIN_HISTORY", "NO_BARS"}
     assert few.drop("event_id", "enrichment_status", "enrichment_code_commit").null_count().row(
         0
@@ -593,108 +501,44 @@ def test_enrichment_of_a_real_exporter_run_reads_nothing_after_fit(tmp_path: Pat
 
     added = tmp_path / "enrichment.parquet"
     frame.write_parquet(added)
-    from scripts.build_decision_quality_and_24x5_preset_manifest import (
-        read_joined,
-        sensitivity_evidence,
-    )
 
-    assert read_joined(out, added).same_bar_booking == "ADVERSE_FIRST"
-    assert read_joined(out).same_bar_booking == "ADVERSE_FIRST"
-    other = tmp_path / "sensitivity.parquet"
-    opposite.write_parquet(other)
-    flipped = read_joined(out, other)
-    assert flipped.same_bar_booking == "FAVORABLE_FIRST"
-    # A file whose rows name both bookings is refused.
-    every_other = pl.int_range(pl.len()) % 2 == 0
-    frame.with_columns(
-        pl.when(every_other & pl.col("same_bar_booking").is_not_null())
-        .then(pl.lit("FAVORABLE_FIRST"))
-        .otherwise(pl.col("same_bar_booking"))
-        .alias("same_bar_booking")
-    ).write_parquet(tmp_path / "mixed.parquet")
-    with pytest.raises(ValueError, match="mixes or misnames"):
-        read_joined(out, tmp_path / "mixed.parquet")
-    rebooked, _ = dq.build(flipped.rows, source="TABLE2", n_trials_total=4)
-    summary = sensitivity_evidence(rebooked, None, flipped)
-    assert summary["sensitivity_only"] is True and summary["same_bar_booking"] == "FAVORABLE_FIRST"
-    assert "presets" not in summary and "situations" not in summary
-    assert not any({"leverage", "prior_hit_rate"} & set(cell) for cell in summary["cohorts"])
-    assert summary["guard_counts"]["rows_checked"] == events.height
-    assert not any(n for name, n in summary["guard_counts"].items() if name != "rows_checked")
-    assert sum(summary["control_pair_counts"].values()) == summary["triggered"]
-    rows, skipped, guards, *_ = read_joined(out, added)
+    def make_receipt(en_path: Path) -> dict[str, str]:
+        return dict(
+            schema_version=builder.RECEIPT_SCHEMA,
+            events_parquet_sha256=hashlib.sha256(out.read_bytes()).hexdigest(),
+            enrichment_parquet_sha256=hashlib.sha256(en_path.read_bytes()).hexdigest(),
+        )
+
+    rows, skipped, guards, _ = builder.read_joined(out, added, receipt=make_receipt(added))
     assert len(rows) == len(busy) and sum(skipped.values()) == len(early)
     assert set(skipped) <= {"THIN_HISTORY"} and guards["rows_checked"] == events.height
     few.write_parquet(added)
-    none, left_out, *_ = read_joined(out, added)
+    none, left_out, *_ = builder.read_joined(out, added, receipt=make_receipt(added))
     assert none == [] and sum(left_out.values()) == events.height
-    # An enrichment that renames an exporter column or misses an event is refused.
+    # An enrichment with a retired assumed-path column, extra column, or missing event is refused.
+    frame.with_columns(pl.lit(100.0).alias("exit_price")).write_parquet(added)
+    with pytest.raises(ValueError, match="retired assumed-path columns"):
+        builder.read_joined(out, added, receipt=make_receipt(added))
     frame.with_columns(pl.lit(1.0).alias("natr_pit")).write_parquet(added)
-    with pytest.raises(ValueError, match="share only event_id"):
-        read_joined(out, added)
+    with pytest.raises(ValueError, match="unexpected columns outside enrichment schema"):
+        builder.read_joined(out, added, receipt=make_receipt(added))
     frame.head(frame.height - 1).write_parquet(added)
     with pytest.raises(ValueError, match="exactly the export's event ids"):
-        read_joined(out, added)
+        builder.read_joined(out, added, receipt=make_receipt(added))
 
     score, presets = dq.build(rows, source="TABLE2", n_trials_total=4)
     assert score.n_trials_total == 4 and {c.direction for c in score.cohorts} == {"LONG", "SHORT"}
     assert {c.kind for c in score.cohorts} == {"IGNITION", "REVERSAL"}
     for cell in score.cohorts:
-        assert Decimal(cell.leverage.calibrated_multiple) <= Decimal(cell.leverage.ceiling)
+        assert Decimal(cell.leverage.calibrated_multiple) == Decimal("0.0000")
         assert Decimal(cell.leverage.ceiling) == Decimal("0.50")
+        if cell.triggered:
+            assert cell.metrics.status == dq.UNAVAILABLE
+            assert cell.leverage.basis == dq.UNAVAILABLE
+            assert all(f.verdict == dq.UNAVAILABLE and f.n_trades == 0 for f in cell.falsification)
         assert not any(f.gates.hftbacktest_l1_markout or f.promoted for f in cell.falsification)
     assert presets.promotion_eligible is False
     json.dumps(score.model_dump(mode="json"), allow_nan=False)
-
-
-def test_same_bar_booking_is_adverse_first_and_the_opposite_is_only_a_sensitivity(
-    cases: dict[str, Case],
-) -> None:
-    # One bar touches both the 2% stop (98) and +1R (102): the order inside it is unknowable.
-    both = [FLAT, (100.0, 102.5, 97.5, 100.0), FLAT]
-    booked = _exit(both)
-    assert booked["exit_cause"] == "HARD_STOP" and booked["stop_first"] is True
-    assert booked["replay_hit_1r"] is False and booked["realized_r"] == pytest.approx(
-        -1.0, abs=0.02
-    )
-    rebooked = _exit(both, favorable_first=True)
-    assert rebooked["replay_hit_1r"] is True and rebooked["stop_first"] is False
-    assert rebooked["exit_cause"] == "TRAIL_STOP" and rebooked["realized_r"] > 0
-    short, short_rebooked = (
-        _exit(_mirror(both), side="SHORT", favorable_first=flag) for flag in (False, True)
-    )
-    assert (short["replay_hit_1r"], short_rebooked["replay_hit_1r"]) == (False, True)
-    assert short["exit_cause"] == "HARD_STOP" and short_rebooked["realized_r"] > 0
-    # A stop bar whose high is above entry moves only the excursion under the other booking;
-    # a path with no bar that touches both an adverse and a favorable level does not move.
-    moved = {"loser": {"replay_mfe_r", "lead_bars"}, "cut": set()}
-    for name, expected in moved.items():
-        first, second = _exit(PATHS[name]), _exit(PATHS[name], favorable_first=True)
-        assert {k for k in en.BOOKING_SENSITIVE if first[k] != second[k]} == expected, name
-
-    # On whole symbol-days the three flags say exactly what differs between the two files.
-    for frame, ctx, events, added in cases.values():
-        primary, opposite = en.enrich_symbol_day_both_bookings(events, frame, ctx=ctx)
-        assert [
-            {k: v for k, v in row.items() if k != "enrichment_code_commit"} for row in primary
-        ] == [{k: v for k, v in row.items() if k != "enrichment_code_commit"} for row in added]
-        for a, b in zip(primary, opposite, strict=True):
-            assert (a["same_bar_booking"], b["same_bar_booking"]) == (
-                "ADVERSE_FIRST",
-                "FAVORABLE_FIRST",
-            )
-            assert {k: a[k] for k in DECISION} == {k: b[k] for k in DECISION}
-            differs = any(a[k] != b[k] for k in en.BOOKING_SENSITIVE)
-            assert a["same_bar_rule_dependent"] is b["same_bar_rule_dependent"] is differs
-            exit_differs = any(a[k] != b[k] for k in ("exit_price", "exit_ns", "exit_cause"))
-            assert a["exit_depends_on_booking"] is b["exit_depends_on_booking"] is exit_differs
-            hit_differs = a["replay_hit_1r"] != b["replay_hit_1r"]
-            assert (
-                a["label_hit_depends_on_booking"]
-                is b["label_hit_depends_on_booking"]
-                is hit_differs
-            )
-            assert not hit_differs or differs
 
 
 def test_a_prewall_export_is_refused_on_metadata_before_any_row_is_decoded(
@@ -748,18 +592,16 @@ def test_a_prewall_export_is_refused_on_metadata_before_any_row_is_decoded(
         script.read_fit_export(late)
     assert decoded == []
 
-    # A FIT export: the row clocks first and alone, then the exporter's own verification
-    # (which decodes every column), then the inputs, and the exporter's outcomes last.
-    events, outcomes, sidecar, checked, named = script.read_fit_export(fit)
-    assert sidecar["window"] == "FIT" and events.height == outcomes.height > 0
+    # A FIT export: row clocks first and alone, then the exporter's own verification, then
+    # the inputs; no exporter outcome column is read.
+    events, sidecar, checked, named = script.read_fit_export(fit)
+    assert sidecar["window"] == "FIT" and events.height > 0
     assert checked == dict(rows_checked=events.height, rows_outside_fit=0)
     assert events.columns == list(script.INPUT_COLUMNS) and named == str(fit.resolve())
-    assert outcomes.columns == list(script.OUTCOME_COLUMNS)
     assert decoded == [
         ("read_parquet", script.CLOCK_COLUMNS),
         ("iter_batches", ()),
         ("read_parquet", script.INPUT_COLUMNS),
-        ("read_parquet", script.OUTCOME_COLUMNS),
     ]
     outcome_names = {"mfe_r", "reversal_hit", "hit_1r", "mae_r"}
     assert not outcome_names & {*script.CLOCK_COLUMNS, *script.INPUT_COLUMNS}
@@ -876,11 +718,10 @@ def test_a_partition_holding_another_day_or_a_bar_after_fit_is_rejected_on_its_c
             for i, day in enumerate((clean, mixed, last))
         ]
     )
-    frame, opposite, _ = script.build_enrichment(script.Lake(tmp_path), events, code_commit="x")
-    for booked in (frame, opposite):
-        assert dict(booked.select("event_id", "enrichment_status").iter_rows()) == dict(
-            e0="THIN_HISTORY", e1="PARTITION_REJECTED", e2="PARTITION_REJECTED"
-        )
+    frame, _ = script.build_enrichment(script.Lake(tmp_path), events, code_commit="x")
+    assert dict(frame.select("event_id", "enrichment_status").iter_rows()) == dict(
+        e0="THIN_HISTORY", e1="PARTITION_REJECTED", e2="PARTITION_REJECTED"
+    )
 
 
 def test_the_two_minute_control_enters_on_the_bar_at_that_minute_or_has_no_price(
@@ -893,26 +734,24 @@ def test_the_two_minute_control_enters_on_the_bar_at_that_minute_or_has_no_price
     assert exact.height == 1 and x["enrichment_status"] == "OK"
     assert (x["delayed_entry_ns"], x["delayed_entry_price"]) == (at, exact["o"][0])
 
-    # The reviewer's probe: no bar opens at the control minute. The decision is kept, and it
-    # has no control: the next bar's open is not a price at that clock.
+    # No bar opens at the control minute: the decision is kept with no control.
     gapped = frame.filter(pl.col("t_ns") != at)
     later = gapped.filter(pl.col("t_ns") > at)["o"][0]
-    for booked in en.enrich_symbol_day_both_bookings(events, gapped, ctx=ctx):
-        again = {y["event_id"]: y for y in booked}
-        y = again[e["event_id"]]
-        assert y["enrichment_status"] == "OK" and y["exit_price"] is not None
-        assert (y["delayed_entry_ns"], y["delayed_entry_price"]) == (None, None), later
-        # Every other decision whose own control minute still has its bar keeps its control.
-        kept = 0
-        for other in events:
-            minute = other["signal_bar_close_ns"] + en.CONTROL_DELAY_BARS * dq.MINUTE
-            row = again[other["event_id"]]
-            if row["enrichment_status"] == "OK" and minute != at:
-                assert row["delayed_entry_ns"] == minute and row["delayed_entry_price"] > 0
-                kept += 1
-        assert kept
+    again = {y["event_id"]: y for y in en.enrich_symbol_day(events, gapped, ctx=ctx)}
+    y = again[e["event_id"]]
+    assert y["enrichment_status"] == "OK"
+    assert (y["delayed_entry_ns"], y["delayed_entry_price"]) == (None, None), later
+    kept = 0
+    for other in events:
+        minute = other["signal_bar_close_ns"] + en.CONTROL_DELAY_BARS * dq.MINUTE
+        row = again[other["event_id"]]
+        if row["enrichment_status"] == "OK" and minute != at:
+            assert row["delayed_entry_ns"] == minute and row["delayed_entry_price"] > 0
+            kept += 1
+    assert kept
     parsed = _event(e | again[e["event_id"]])
-    assert dq.returns(parsed, 2) is not None and dq.returns(parsed, 2, delayed=True) is None
+    assert dq.control_state(parsed) == "NO_CONTROL_BAR"
+    assert dq.returns(parsed, 2) is None and dq.returns(parsed, 2, delayed=True) is None
 
 
 def test_a_missing_control_never_unscores_a_decision_that_has_a_forward_bar(
@@ -924,57 +763,37 @@ def test_a_missing_control_never_unscores_a_decision_that_has_a_forward_bar(
     at = signal + en.CONTROL_DELAY_BARS * dq.MINUTE
     assert added[0]["enrichment_status"] == "OK" and added[0]["delayed_entry_ns"] == at
 
-    def enriched(minutes: float, bars: pl.DataFrame = frame) -> list[dict[str, Any]]:
-        short = e | {"label_end_ns": signal + int(minutes * dq.MINUTE)}
-        first, second = en.enrich_symbol_day_both_bookings([short], bars, ctx=ctx)
-        return [short | first[0], short | second[0]]
+    def enriched(minutes: float, bars: pl.DataFrame = frame, **extra: Any) -> dict[str, Any]:
+        short = e | {"label_end_ns": signal + int(minutes * dq.MINUTE)} | extra
+        (row,) = en.enrich_symbol_day([short], bars, ctx=ctx)
+        return short | row
 
-    # The reviewer's first case: a four-minute label horizon with only the exact +2 minute
-    # bar deleted. Three forward bars are left; the decision is scored and has no control.
     gapped = frame.filter(pl.col("t_ns") != at)
     inside = gapped.filter(pl.col("t_ns").is_between(signal, signal + 3 * dq.MINUTE))
     assert inside.height == 3
-    for row in enriched(4, gapped):
-        assert row["enrichment_status"] == "OK" and row["exit_price"] > 0
-        assert signal <= row["exit_ns"] <= row["label_end_ns"]
-        assert (row["delayed_entry_ns"], row["delayed_entry_price"]) == (None, None)
-        assert dq.control_state(_event(row)) == "NO_CONTROL_BAR"
-        assert dq.returns(_event(row), 2) is not None
+    row = enriched(4, gapped)
+    assert row["enrichment_status"] == "OK"
+    assert (row["delayed_entry_ns"], row["delayed_entry_price"]) == (None, None)
+    assert dq.control_state(_event(row)) == "NO_CONTROL_BAR"
 
-    # The reviewer's second case: a three-minute horizon whose last bar is the exact control
-    # bar. The decision is scored, the control is recorded at that bar's open, and the shared
-    # predicate decides the pair from the two clocks.
     control_bar = frame.filter(pl.col("t_ns") == at)
-    for row in enriched(3):
-        assert row["enrichment_status"] == "OK" and row["exit_price"] > 0
-        assert (row["delayed_entry_ns"], row["delayed_entry_price"]) == (at, control_bar["o"][0])
-        state = dq.control_state(_event(row))
-        if row["exit_ns"] > at:
-            assert state == "EXECUTABLE" and dq.returns(_event(row), 2, delayed=True) is not None
-        else:
-            assert state == ("AT_EXIT" if row["exit_ns"] == at else "AFTER_EXIT")
-    held = enriched(3)[0]
-    assert (held["exit_cause"], held["exit_ns"]) == ("LABEL_END", held["label_end_ns"])
-    assert dq.control_state(_event(held)) == "EXECUTABLE"
+    row3 = enriched(3)
+    assert row3["enrichment_status"] == "OK"
+    assert (row3["delayed_entry_ns"], row3["delayed_entry_price"]) == (at, control_bar["o"][0])
+    assert dq.control_state(_event(row3)) == "NO_MANAGED_EXIT"
 
-    # A two-minute horizon ends before the control bar closes: scored, and no control, because
-    # that bar is outside the decision's own label window.
-    for row in enriched(2):
-        assert row["enrichment_status"] == "OK" and row["exit_ns"] <= row["label_end_ns"]
-        assert (row["delayed_entry_ns"], row["delayed_entry_price"]) == (None, None)
-    # One forward bar is enough for the replay, by its own requirement.
-    assert enriched(1)[0]["enrichment_status"] == "OK"
-    # No bar after the signal bar closes inside the window: nothing to replay. The status says
-    # that, not that a control is missing, and no outcome column is filled.
-    for row in enriched(0.5):
-        assert row["enrichment_status"] == "NO_REPLAY_PATH"
-        assert all(row[name] is None for name in (*OUTCOME, "delayed_entry_ns"))
-    # Whether a decision is scored is the replay's call alone: with every bar present and with
-    # its control bar deleted, this decision is held to the same label-end exit.
-    exit_columns = ("exit_price", "exit_ns", "exit_cause", "realized_r")
-    for whole, holed in zip(enriched(4), enriched(4, gapped), strict=True):
-        assert {k: whole[k] for k in exit_columns} == {k: holed[k] for k in exit_columns}
-        assert whole["delayed_entry_ns"] == at and whole["delayed_entry_price"] > 0
+    row2 = enriched(2)
+    assert row2["enrichment_status"] == "OK"
+    assert (row2["delayed_entry_ns"], row2["delayed_entry_price"]) == (None, None)
+    assert enriched(1)["enrichment_status"] == "OK"
+    # No forward bar or non-finite stop fraction gives NO_FORWARD_WINDOW with all columns null.
+    for bad in (enriched(0.5), enriched(4, stop_frac=float("nan")), enriched(4, stop_frac=0.0)):
+        assert bad["enrichment_status"] == "NO_FORWARD_WINDOW"
+        assert all(bad[name] is None for name in (*DECISION, *OUTCOME))
+    # Deleting the control bar changes only the control columns.
+    whole, holed = enriched(4), enriched(4, gapped)
+    assert {k: whole[k] for k in DECISION} == {k: holed[k] for k in DECISION}
+    assert whole["delayed_entry_ns"] == at and whole["delayed_entry_price"] > 0
 
 
 def _fit_export(root: Path, name: str = "fit") -> tuple[Path, Path, dict[str, Any]]:
@@ -1115,12 +934,10 @@ def test_the_receipt_names_the_generation_that_was_read_under_the_lock(
 
     def enrich(
         lake: script.Lake, events: pl.DataFrame, *, code_commit: str
-    ) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, Any]]:
+    ) -> tuple[pl.DataFrame, dict[str, Any]]:
         # Enrichment runs after the reader has released the export's lock. Right now another
         # process changes what the path names.
         if after_release == "replaced":
-            # A valid PREWALL generation, published by the exporter itself. Its publisher
-            # takes the exclusive lock, so it could not finish if the reader still held its own.
             exporter.export_table2_playback_events(
                 events_parquet=fit,
                 mode="smoke",
@@ -1133,12 +950,11 @@ def test_the_receipt_names_the_generation_that_was_read_under_the_lock(
             assert now["window"] == "PREWALL"
             assert now["events_parquet_sha256"] != original["events_parquet_sha256"]
         else:
-            # Nothing is left to open: a later read of the path could only fail.
             fit.unlink()
             sidecar_path.unlink()
         rows = [en.unenriched(e, "NO_BARS", code_commit) for e in events["event_id"]]
         frame = pl.DataFrame(rows, schema=en.ENRICHMENT_SCHEMA).sort("event_id")
-        return frame, frame, dict(days_read=0, event_days=0, symbol_days=0)
+        return frame, dict(days_read=0, event_days=0, symbol_days=0)
 
     monkeypatch.setattr(script, "_sha256", digest)
     monkeypatch.setattr(script, "build_enrichment", enrich)
@@ -1148,7 +964,7 @@ def test_the_receipt_names_the_generation_that_was_read_under_the_lock(
     monkeypatch.setattr("sys.argv", [*argv, "--events-parquet", str(fit)])
     assert script.main() == 0
     receipt = json.loads((dest / "table2_event_enrichment.receipt.json").read_text())
-    # The receipt describes the generation that was read: its digest, sidecar and clocks.
+    assert receipt["schema_version"] == "tier0.table2-event-enrichment-receipt.v2"
     assert receipt["events_parquet_sha256"] == original["events_parquet_sha256"]
     assert receipt["events_parquet"] == str(fit.resolve())
     for key, value in receipt["exporter_sidecar"].items():
@@ -1161,10 +977,8 @@ def test_the_receipt_names_the_generation_that_was_read_under_the_lock(
     assert receipt["events_last_trade_date"] == str(taken.events["trade_date"].max())
     latest = int(taken.events.select(pl.col("label_end_ns").max()).item())
     assert receipt["events_latest_label_end_ns"] == latest <= dq.FIT_NS
-    # After the release only this run's own outputs and code files were hashed: nothing in
-    # the export's folder, so neither the export nor its sidecar.
     outputs = [path for path in hashed if path.parent == dest.resolve()]
-    assert len(outputs) == 2 and not any(path.is_relative_to(fit.parent) for path in hashed)
+    assert len(outputs) == 1 and not any(path.is_relative_to(fit.parent) for path in hashed)
     assert all(path.suffix == ".py" for path in hashed if path not in outputs)
     # The code that ran is named by content, file by file.
     named = receipt["code_files_sha256"]

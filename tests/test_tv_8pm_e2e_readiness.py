@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 import duckdb
 import pytest
+from tests.tv_pack_fixtures import refresh_with_payload
 
 from tier0_sota.live.execution import RapidReentryCooldown, resolve_reverse_candidate_for_session
 from tier0_sota.tv import bridge
@@ -324,9 +325,13 @@ def test_console_replays_into_isolated_data_root(
         text=True,
         check=True,
     )
-    watchlist = json.loads((pack / "tv_watchlist_sync_payload.json").read_text())
-    assert watchlist["movers_generated_at_utc"] == movers["generated_at_utc"]
-    assert watchlist["zero_cdp"] is True and watchlist["live_execution_enabled"] is False
+    assert not (pack / "tv_watchlist_sync_payload.json").exists()
+    assert not (pack / "tier0_sota_tv_watchlists_live.txt").exists()
+    tickets = json.loads((pack / "live_half_auto_tickets.json").read_bytes())
+    assert tickets["movers_generated_at_utc"] == movers["generated_at_utc"]
+    assert tickets["charter_guards"]["live_execution_enabled"] is False
+    layout = json.loads((pack / "tv_layout_blueprints.json").read_bytes())
+    assert layout["zero_cdp_policy"] is True
 
 
 def test_preset_setup_filters_illiquid_spreads_sub10_and_non_overnight(
@@ -598,7 +603,6 @@ def test_tickets_and_tv_sota_pack_surface_oversold_avwap_parabolic_triggers_and_
     tmp_path: Path,
 ) -> None:
     """Tickets + TvAlertV1 + tv_sota_pack expose AVWAP/reversal triggers & tight min_trailing."""
-    from tier0_sota.tv.tickets import refresh_tickets_from_paths
 
     now_utc = datetime(2026, 10, 15, 14, 30, 10, tzinfo=UTC)
     bar_iso = "2026-10-15T14:30:00+00:00"
@@ -697,7 +701,7 @@ def test_tickets_and_tv_sota_pack_surface_oversold_avwap_parabolic_triggers_and_
     )
 
     out_dir = tmp_path / "tv_sota_pack"
-    doc = refresh_tickets_from_paths(
+    doc, pack = refresh_with_payload(
         movers_path=movers_path,
         out_dir=out_dir,
         venue="IBKR",
@@ -726,8 +730,6 @@ def test_tickets_and_tv_sota_pack_surface_oversold_avwap_parabolic_triggers_and_
     assert by_sym["PEAK"]["peak_confirmed"] is True
     assert by_sym["PEAK"]["reversal_trigger_price"] == pytest.approx(53.90)
     assert by_sym["PEAK"]["min_trailing_pct"] == pytest.approx(0.0040)
-
-    pack = json.loads((out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8"))
     cats = {r["symbol"]: r for r in pack["categorized_symbols"]}
     assert cats["OVSD"]["setup_signal"] == "OVERSOLD_CLIMAX_REVERSAL"
     assert cats["AVWP"]["setup_signal"] == "AVWAP_RECLAIM_PULLBACK"
@@ -738,7 +740,6 @@ def test_tickets_and_tv_sota_pack_surface_oversold_avwap_parabolic_triggers_and_
 
 def test_tickets_expose_multifeed_signals_summary_with_semi_auto_false(tmp_path: Path) -> None:
     """tickets.py propagates multifeed_conviction_boost & summary while preserving qty=1 safety."""
-    from tier0_sota.tv.tickets import refresh_tickets_from_paths
 
     now_utc = datetime(2026, 10, 15, 14, 30, 10, tzinfo=UTC)
     mf_summary = {
@@ -780,7 +781,7 @@ def test_tickets_expose_multifeed_signals_summary_with_semi_auto_false(tmp_path:
         encoding="utf-8",
     )
     out_dir = tmp_path / "tv_sota_pack"
-    doc = refresh_tickets_from_paths(
+    doc, pack = refresh_with_payload(
         movers_path=movers_path,
         out_dir=out_dir,
         venue="IBKR",
@@ -797,7 +798,6 @@ def test_tickets_expose_multifeed_signals_summary_with_semi_auto_false(tmp_path:
     assert t["multifeed_signals_summary"]["feeds_confirming_count"] == 3
     assert t["tv_alert_preset"]["semi_auto_confirmed"] is False
     assert t["tv_alert_preset"]["momentum_trigger_reason"]["multifeed_conviction_boost"] == 14.25
-    pack = json.loads((out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8"))
     tqqq_cat = next(r for r in pack["categorized_symbols"] if r["symbol"] == "TQQQ")
     assert tqqq_cat["multifeed_conviction_boost"] == pytest.approx(14.25)
     assert tqqq_cat["multifeed_signals_summary"]["active_feeds"] == [
@@ -811,7 +811,6 @@ def test_tickets_and_watchlist_sync_propagate_mtf_and_historical_bridge_safely(
     tmp_path: Path,
 ) -> None:
     """Wave 10 MTF + pre-wall historical bridge flow through tickets & pack with qty=1."""
-    from tier0_sota.tv.tickets import refresh_tickets_from_paths
 
     now_utc = datetime(2026, 10, 15, 14, 30, 10, tzinfo=UTC)
     mtf_sync = {
@@ -879,7 +878,7 @@ def test_tickets_and_watchlist_sync_propagate_mtf_and_historical_bridge_safely(
         encoding="utf-8",
     )
     out_dir = tmp_path / "tv_sota_pack"
-    doc = refresh_tickets_from_paths(
+    doc, pack = refresh_with_payload(
         movers_path=movers_path,
         out_dir=out_dir,
         venue="IBKR",
@@ -912,8 +911,6 @@ def test_tickets_and_watchlist_sync_propagate_mtf_and_historical_bridge_safely(
     nvda_card = next(c for c in cards_doc["symbol_order_cards"] if c["symbol"] == "NVDA")
     assert nvda_card["mtf_summary"]["mtf_alignment_score"] == pytest.approx(81.25)
     assert nvda_card["historical_context"]["historical_sharpe"] == pytest.approx(1.85)
-
-    pack = json.loads((out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8"))
     assert pack["qty"] == 1
     assert pack["semi_auto_confirmed"] is False
     assert pack["market_indicator_mtf_sync"]["mtf_sync_state"] == "PULLBACK_LONG_DIP"

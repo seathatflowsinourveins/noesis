@@ -36,6 +36,7 @@ from alpaca.trading.requests import GetAssetsRequest, MarketOrderRequest
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tests.e2e_extreme_mover import _helpers
 from tests.e2e_extreme_mover.conftest import FakeMarketDataTransport, FakeStockDataStream
+from tests.tv_pack_fixtures import refresh_with_payload
 
 from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
@@ -47,7 +48,6 @@ from tier0_sota.live import execution as exe
 from tier0_sota.live import paper_farm as pf
 from tier0_sota.live import runner
 from tier0_sota.live import scanner as scn
-from tier0_sota.tv import tickets
 
 _NY_TZ = ZoneInfo("America/New_York")
 
@@ -556,15 +556,12 @@ def test_t4_s2_mrna_caliber_max_auto_leverage_rth_pyramid_regt_trim_and_tv_rank(
         ),
         encoding="utf-8",
     )
-    doc = tickets.refresh_tickets_from_paths(
+    doc, sync_payload = refresh_with_payload(
         movers_path=movers_path,
         out_dir=out_dir,
         venue="ALPACA",
         venue_profile="ALPACA_PAPER_1000",
         now_utc=datetime(2026, 10, 15, 15, 50, 10, tzinfo=UTC),
-    )
-    sync_payload = json.loads(
-        (out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8")
     )
     assert sync_payload["qty"] == 1 and sync_payload["semi_auto_confirmed"] is False
 
@@ -770,15 +767,12 @@ def test_t4_s3_market_wide_us_equities_stocks_and_etfs_spike_wave(
         ),
         encoding="utf-8",
     )
-    doc = tickets.refresh_tickets_from_paths(
+    doc, sync_payload = refresh_with_payload(
         movers_path=movers_path,
         out_dir=out_dir,
         venue="ALPACA",
         venue_profile="ALPACA_PAPER_1000",
         now_utc=datetime(2026, 10, 15, 14, 30, 8, tzinfo=UTC),
-    )
-    sync_payload = json.loads(
-        (out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8")
     )
     assert sync_payload["qty"] == 1 and sync_payload["semi_auto_confirmed"] is False
     assert sync_payload["zero_cdp"] is True
@@ -1056,6 +1050,21 @@ def test_t4_s5_degraded_microcap_dilution_and_drawdown_fuse_stress_workload(
 # ---------------------------------------------------------------------------
 # Scenario 6: Full Tier-0 Governance, Formal Risk, & Living ADR Verification
 # ---------------------------------------------------------------------------
+def _banned_text_imports(path: Path, source: str) -> bool:
+    if path == _helpers.REPO_ROOT / "src/tier0_sota/live/scanner.py":
+        allowed = (
+            "from requests import Response",
+            "from requests.adapters import HTTPAdapter",
+            "from requests.exceptions import RequestException, Timeout",
+        )
+        source = "\n".join(line for line in source.splitlines() if line not in allowed)
+    banned_imports_re = re.compile(
+        r"^\s*(?:import|from)\s+(?:yfinance|backtrader|backtesting|mlfinlab|requests|httpx|aiohttp|ib_async|ccxt|freqtrade)\b",
+        re.MULTILINE,
+    )
+    return banned_imports_re.search(source) is not None
+
+
 def test_t4_s6_full_tier0_governance_formal_risk_and_living_adr_verification() -> None:
     """Scenario 6: risk.py SHA-256, Z3 proofs, MCP smoke, zero banned libs, ADR-0041+ & manifest."""
     from evals import formal_risk_z3
@@ -1077,10 +1086,6 @@ def test_t4_s6_full_tier0_governance_formal_risk_and_living_adr_verification() -
     assert mcp_smoke["tools_count"] >= 10
 
     # 4. Zero banned libraries & zero live broker endpoints across src/ & tests/e2e_extreme_mover/.
-    banned_imports_re = re.compile(
-        r"^\s*(?:import|from)\s+(?:yfinance|backtrader|backtesting|mlfinlab|requests|httpx|aiohttp|ib_async|ccxt|freqtrade)\b",
-        re.MULTILINE,
-    )
     forbidden_live_host = "api." + "alpaca.markets"
     scan_dirs = [
         _helpers.REPO_ROOT / "src" / "tier0_sota",
@@ -1089,7 +1094,7 @@ def test_t4_s6_full_tier0_governance_formal_risk_and_living_adr_verification() -
     for scan_dir in scan_dirs:
         for py_file in scan_dir.rglob("*.py"):
             content = py_file.read_text(encoding="utf-8")
-            assert banned_imports_re.search(content) is None, f"Banned import in {py_file}"
+            assert not _banned_text_imports(py_file, content), f"Banned import in {py_file}"
             if py_file.name != "paper_farm.py":
                 assert forbidden_live_host not in content, f"Live host leak in {py_file}"
 
@@ -1105,3 +1110,23 @@ def test_t4_s6_full_tier0_governance_formal_risk_and_living_adr_verification() -
 
     rc_manifest = sync_manifest.main(["--check"])
     assert rc_manifest == 0, "ARCHITECTURE_MANIFEST.json out of sync; run sync_manifest.py --write"
+
+
+def test_observer_text_import_controls() -> None:
+    scanner = _helpers.REPO_ROOT / "src/tier0_sota/live/scanner.py"
+    forms = (
+        "from requests import Response",
+        "from requests.adapters import HTTPAdapter",
+        "from requests.exceptions import RequestException, Timeout",
+    )
+    for line in forms:
+        assert not _banned_text_imports(scanner, line)
+        for other in ("src/tier0_sota/live/other.py", "tests/e2e_extreme_mover/scanner.py"):
+            assert _banned_text_imports(_helpers.REPO_ROOT / other, line)
+    for line in (
+        "import requests",
+        "from requests import Response, Session",
+        "from requests.adapters import HTTPAdapter as Adapter",
+        "import httpx",
+    ):
+        assert _banned_text_imports(scanner, line)

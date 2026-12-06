@@ -10,8 +10,7 @@ import sys
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, get_args
-from zoneinfo import ZoneInfo
+from typing import Any, get_args
 
 import duckdb
 import polars as pl
@@ -193,15 +192,19 @@ def test_l1_rust_and_fail_closed(direction: str) -> None:
     assert dq.own_gate1_conditions([], actual) == "NOT_MET"
 
 
-def test_real_stage_contract_and_selector(manifests: tuple[dq.Scorecard, dq.Presets]) -> None:
+def test_real_stage_contract_and_selector(
+    tmp_path: Path, manifests: tuple[dq.Scorecard, dq.Presets]
+) -> None:
     from scripts.nautilus_mcp_server import stage_semi_auto_order_preset
 
     _, presets = manifests
+    assert not hasattr(dq, "select_preset")
+    watchlist = str(tmp_path / "no_watchlist.json")
     for p in presets.presets:
         top = p.stage_kwargs
         meta = p.calibration_metadata
         assert top is not None and meta is not None
-        stage = stage_semi_auto_order_preset(**top.model_dump())
+        stage = stage_semi_auto_order_preset(**top.model_dump(), watchlist_path=watchlist)
         assert (
             stage["ok"] and not stage["semi_auto_confirmed"] and not stage["live_execution_enabled"]
         )
@@ -211,30 +214,8 @@ def test_real_stage_contract_and_selector(manifests: tuple[dq.Scorecard, dq.Pres
         assert meta.min_trailing_pct == "0.0070"
         # 48 synthetic decisions per situation, 32 of them with a true win flag.
         assert (p.samples, meta.winners, meta.spread_evidence) == (48, 32, "FIT_L1")
-        real = presets.model_copy(update={"source": "TABLE2"})
-
-        def pick(
-            manifest: dq.Presets,
-            p: dq.Preset = p,
-            *,
-            spread_bps: str = "5",
-            asof_ns: int = dq.FIT_NS,
-        ) -> dq.StageKwargs | None:
-            return dq.select_preset(
-                manifest,
-                symbol=p.symbol,
-                direction=p.direction,
-                session=p.session,
-                liq_cohort=p.liq_cohort,
-                natr_daily_pit="0.02",
-                spread_bps=spread_bps,
-                asof_ns=asof_ns,
-            )
-
-        assert pick(real) is not None
-        assert pick(presets) is None
-        assert pick(real, spread_bps="100") is None
-        assert pick(real, asof_ns=p.last_evidence_ns - 1) is None
+        with pytest.raises(ValidationError, match="TABLE2 preset"):
+            dq.Presets.model_validate(presets.model_dump(mode="json") | {"source": "TABLE2"})
         with pytest.raises(ValidationError):
             dq.Preset.model_validate(
                 p.model_dump()
@@ -266,9 +247,10 @@ def test_table2_projection_and_absent_enrichment(tmp_path: Path) -> None:
     with pytest.raises(ValidationError, match="outcome flag of its kind"):
         dq.Event.model_validate(base | {"hit_1r": None})
     pl.DataFrame([row | seal]).write_parquet(path)
+    with pytest.raises(ValueError, match="retired assumed-path columns"):
+        read_joined(path)
     assert (
-        dq.build(read_joined(path)[0], source="TABLE2")[0].slices[0].metrics.edge_vs_control_bps_2x
-        is not None
+        dq.build([row], source="SYNTHETIC")[0].slices[0].metrics.edge_vs_control_bps_2x is not None
     )
     # Deliberately omit all outcomes so date rejection must beat projection validation.
     for patch in ({"trade_date": date(2026, 10, 2)}, {"label_end_ns": dq.FIT_NS + 1}):
@@ -372,7 +354,7 @@ def test_schedule_bucket_reads_the_daily_natr_never_the_exporters_one_minute_nat
     # Twelve decisions, eight of them winners: the fewest that calibrate a preset.
     rows = [r for r in synthetic_events(12) if r["session"] == "RTH" and r["direction"] == "LONG"]
     wide = [r | {"natr_daily_pit": 0.04} for r in rows]
-    _, presets = dq.build(wide, source="TABLE2")
+    _, presets = dq.build(wide, source="SYNTHETIC")
     assert {p.natr_bucket for p in presets.presets} == {"HIGH"}
     assert {s.natr_bucket for s in presets.situations if s.samples} == {"HIGH"}
     for p in presets.presets:
@@ -380,7 +362,7 @@ def test_schedule_bucket_reads_the_daily_natr_never_the_exporters_one_minute_nat
     # The exporter's natr_pit is a 1-minute range near 0.002; it is rejected, not bucketed.
     with pytest.raises(ValidationError):
         dq.Event.model_validate(wide[0] | {"natr_pit": 0.002})
-    _, none = dq.build([r | {"natr_daily_pit": None} for r in rows], source="TABLE2")
+    _, none = dq.build([r | {"natr_daily_pit": None} for r in rows], source="SYNTHETIC")
     assert none.presets == [] and not any(s.samples for s in none.situations)
 
 
@@ -572,22 +554,41 @@ EXPORTED = (
 )  # fmt: skip
 
 
+def _receipt_for(export: Path, added: Path) -> dict[str, Any]:
+    return {
+        "schema_version": "tier0.table2-event-enrichment-receipt.v2",
+        "events_parquet_sha256": hashlib.sha256(export.read_bytes()).hexdigest(),
+        "enrichment_parquet_sha256": hashlib.sha256(added.read_bytes()).hexdigest(),
+    }
+
+
+def _clean_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: v for k, v in r.items() if k in dq.HISTORICAL_EVENT_FIELDS} for r in rows]
+
+
 def _write_pair(
     folder: Path, rows: list[dict[str, Any]], patches: list[dict[str, Any]] | None = None
-) -> tuple[Path, Path]:
-    """A synthetic FIT export and its enrichment, split the way the two scripts write them."""
+) -> tuple[Path, Path, dict[str, Any]]:
+    """A synthetic FIT export and its clean v2 enrichment, plus a matching v2 receipt."""
     folder.mkdir(parents=True, exist_ok=True)
     export, added = folder / "events.parquet", folder / "enrichment.parquet"
     pl.DataFrame([{k: r[k] for k in EXPORTED} | SEAL for r in rows]).write_parquet(export)
     extra = [
-        {k: v for k, v in r.items() if k == "event_id" or k not in EXPORTED}
+        {
+            k: v
+            for k, v in r.items()
+            if k == "event_id" or (k not in EXPORTED and k in builder.ENRICHMENT_COLUMNS)
+        }
         | {"enrichment_status": "OK"}
         | patch
         for r, patch in zip(rows, patches or [{}] * len(rows), strict=True)
     ]
     frame = pl.DataFrame(extra, infer_schema_length=None)
-    frame.with_columns(pl.col("exit_ns").cast(pl.Int64)).write_parquet(added)
-    return export, added
+    for col in ("feature_asof_ns", "delayed_entry_ns", "prior_exit_ns"):
+        if col in frame.columns:
+            frame = frame.with_columns(pl.col(col).cast(pl.Int64))
+    frame.write_parquet(added)
+    return export, added, _receipt_for(export, added)
 
 
 def test_a_managed_exit_needs_a_clock_inside_its_label_window_before_any_outcome_loads(
@@ -595,16 +596,16 @@ def test_a_managed_exit_needs_a_clock_inside_its_label_window_before_any_outcome
 ) -> None:
     rows = [r for r in synthetic_events(16) if r["direction"] == "LONG" and r["session"] == "RTH"]
     assert len(rows) == 16 and all(r["exit_ns"] == r["label_end_ns"] for r in rows)
-    good, skipped, guards, booking, digests = read_joined(*_write_pair(tmp_path / "good", rows))
-    assert len(good) == 16 and skipped == {} and booking == "ADVERSE_FIRST"
+    export, added, receipt = _write_pair(tmp_path / "good", rows)
+    good, skipped, guards, digests = read_joined(export, added, receipt=receipt)
+    assert len(good) == 16 and skipped == {}
     # Every guard is counted over the rows the clock pass read, and a file is scored only
     # when each of them is zero.
     assert guards == dict(
         rows_checked=16,
         rows_refused_on_a_clock=0,
-        exits_after_fit_or_outside_their_label_window=0,
         rows_outside_fit=0,
-        rows_whose_status_and_outcome_disagree=0,
+        skipped_rows_carrying_a_value=0,
     )
     assert set(digests) == {"events_parquet_sha256", "enrichment_parquet_sha256"}
     score, presets = dq.build(good, source="TABLE2")
@@ -630,24 +631,21 @@ def test_a_managed_exit_needs_a_clock_inside_its_label_window_before_any_outcome
             "outside its label window",
         ),
     }
-    for name, (patches, message) in cases.items():
-        pair = _write_pair(tmp_path / name.replace(" ", "-"), rows, patches)
+    for _name, (patches, message) in cases.items():
         with pytest.raises(ValueError, match=message):
-            read_joined(*pair)
-        with pytest.raises(ValueError, match=message):
-            dq.build([r | patch for r, patch in zip(rows, patches, strict=True)], source="TABLE2")
-    # The clock is refused before any outcome column is projected: a managed outcome that
-    # could not even be decoded as a price is never reached.
-    poison = [{"exit_ns": late, "exit_price": "not a price"}] * 16
-    with pytest.raises(ValueError, match="inside FIT"):
-        read_joined(*_write_pair(tmp_path / "poison", rows, poison))
-    # An exit at the open of the bar right after the signal bar carries the signal's own
-    # close time: that is inside the window.
-    at_open = [{"exit_ns": r["signal_bar_close_ns"]} for r in rows]
-    assert len(read_joined(*_write_pair(tmp_path / "at-open", rows, at_open))[0]) == 16
+            dq.build(
+                [r | patch for r, patch in zip(rows, patches, strict=True)], source="SYNTHETIC"
+            )
+
+    # Retired exit columns in a parquet file are refused at the footer before any row loads.
+    for col in ("exit_ns", "exit_price"):
+        e2, a2, _ = _write_pair(tmp_path / f"retired-{col}", rows)
+        pl.read_parquet(a2).with_columns(pl.lit(late).alias(col)).write_parquet(a2)
+        with pytest.raises(ValueError, match="retired assumed-path columns"):
+            read_joined(e2, a2, receipt=_receipt_for(e2, a2))
 
     # The counter itself, on decisions built past validation.
-    unchecked = [dq.Event.model_validate(r).model_copy(update={"exit_ns": late}) for r in good]
+    unchecked = [dq.Event.model_validate(r).model_copy(update={"exit_ns": late}) for r in rows]
     assert dq.holdout_outcome_reads(unchecked) == 16
     assert dq.holdout_outcome_reads([dq.Event.model_validate(r) for r in good]) == 0
 
@@ -701,140 +699,173 @@ def test_the_joined_reader_checks_every_clock_before_it_decodes_any_other_column
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rows = _long_rth()
-    booked = [{"same_bar_booking": "ADVERSE_FIRST"}] * 16
     late = dq.FIT_NS + 12 * 60 * dq.MINUTE
     monkeypatch.setenv("TIER0_DUCKDB_THREADS", "1")
     for name in ("TIER0_DATA_ROOT", "TIER0_MANIFEST_DIR"):
         monkeypatch.delenv(name, raising=False)
 
-    def unreadable(name: str, patches: list[dict[str, Any]], seal: dict[str, Any]) -> list[Path]:
+    def unreadable(
+        name: str, patches: list[dict[str, Any]], seal: dict[str, Any]
+    ) -> tuple[Path, Path, dict[str, Any]]:
         folder = tmp_path / name
-        pair = _write_pair(
-            folder, rows, [b | patch for b, patch in zip(booked, patches, strict=True)]
-        )
+        export, added, _ = _write_pair(folder, rows, patches)
         if seal:
-            pl.read_parquet(pair[0]).with_columns(
+            pl.read_parquet(export).with_columns(
                 [pl.lit(v).alias(k) for k, v in seal.items()]
-            ).write_parquet(pair[0])
-        damaged = [damage_pages(path, READABLE) for path in pair]
+            ).write_parquet(export)
+        damaged = [damage_pages(path, READABLE) for path in (export, added)]
         # Every exporter value, every outcome and every price is behind a damaged page.
         assert {"entry_price", "hit_1r", "mfe_r", "symbol", "session"} <= set(damaged[0])
-        assert {*dq.MANAGED_OUTCOMES, "delayed_entry_price", "same_bar_booking"} <= set(damaged[1])
+        assert {"delayed_entry_price", "natr_daily_pit", "quality_tier"} <= set(damaged[1])
         assert not READABLE & {*damaged[0], *damaged[1]}
-        return list(pair)
+        return export, added, _receipt_for(export, added)
 
-    same = [{}] * 16
+    same: list[dict[str, Any]] = [{}] * 16
     violations: dict[str, tuple[list[dict[str, Any]], dict[str, Any], str]] = {
-        # The reviewer's probe: sixteen exits twelve hours after the FIT cutoff.
-        "exit-after-fit": ([{"exit_ns": late}] * 16, {}, "managed exit is not a clock inside FIT"),
-        "exit-before-signal": (
-            [{"exit_ns": r["signal_bar_close_ns"] - 1} for r in rows],
+        "feature-after-signal": (
+            [{"feature_asof_ns": r["signal_bar_close_ns"] + 1} for r in rows],
             {},
-            "managed exit outside its label window",
+            "feature_asof_ns after signal",
         ),
-        "exit-after-label-end": (
-            [{"exit_ns": r["label_end_ns"] + 1} if i == 9 else {} for i, r in enumerate(rows)],
+        "delayed-after-fit": (
+            [{"delayed_entry_ns": late} for _ in rows],
             {},
-            "managed exit outside its label window",
+            "inside FIT",
         ),
-        "scored-without-exit-clock": (
-            [{"exit_ns": None} if i == 4 else {} for i in range(16)],
+        "prior-exit-after-signal": (
+            [{"prior_exit_ns": r["signal_bar_close_ns"]} for r in rows],
             {},
-            "managed outcome without its exit clock",
+            "prior_exit_ns",
         ),
-        "unscored-with-exit-clock": (
-            [{"enrichment_status": "THIN_HISTORY"} if i == 4 else {} for i in range(16)],
+        "ok-without-feature-clock": (
+            [{"feature_asof_ns": None} if i == 4 else {} for i in range(16)],
             {},
-            "exit clock on a row whose status carries no managed outcome",
+            "enriched row without its feature clock",
+        ),
+        "unscored-with-clock": (
+            [{"enrichment_status": "NO_BARS"} if i == 4 else {} for i in range(16)],
+            {},
+            "skipped row carrying an enrichment clock",
+        ),
+        "unknown-status": (
+            [{"enrichment_status": "OTHER"} if i == 4 else {} for i in range(16)],
+            {},
+            "enrichment status outside its vocabulary",
         ),
         "label-end-after-fit": (same, {"label_end_ns": dq.FIT_NS + 1}, "inside FIT"),
         "trade-date-after-fit": (same, {"trade_date": date(2026, 10, 2)}, "non-FIT Table-2 row"),
         "prewall-window": (same, {"window": "PREWALL"}, "non-FIT Table-2 row"),
     }
     for name, (patches, seal, message) in violations.items():
-        pair = unreadable(name, patches, seal)
+        export, added, receipt = unreadable(name, patches, seal)
+        receipt_path = export.parent / "receipt.json"
+        receipt_path.write_text(json.dumps(receipt))
         # The reader's own refusal, never a decompression or an I/O error.
         with pytest.raises(ValueError, match=message):
-            read_joined(*pair)
+            read_joined(export, added, receipt=receipt)
         # The command line reads nothing of the enrichment before that either.
-        argv = ["build", "--events-parquet", str(pair[0]), "--enrichment-parquet", str(pair[1])]
+        argv = [
+            "build",
+            "--events-parquet",
+            str(export),
+            "--enrichment-parquet",
+            str(added),
+            "--receipt-json",
+            str(receipt_path),
+        ]
         monkeypatch.setattr("sys.argv", [*argv, "--output-dir", "/tmp/noesis-never-made"])  # noqa: S108
         with pytest.raises(ValueError, match=message):
             builder.main()
 
     # The control: the same damage with every clock valid. The clock pass succeeds and the
     # first query that needs a value fails on the damaged pages, so the damage is real.
+    c_export, c_added, c_receipt = unreadable("valid-clocks", same, {})
     with pytest.raises(duckdb.Error) as broken:
-        read_joined(*unreadable("valid-clocks", same, {}))
+        read_joined(c_export, c_added, receipt=c_receipt)
     assert not isinstance(broken.value, ValueError)
     # The same pair undamaged is read whole.
-    assert len(read_joined(*_write_pair(tmp_path / "whole", rows, booked)).rows) == 16
+    w_export, w_added, w_receipt = _write_pair(tmp_path / "whole", rows)
+    assert len(read_joined(w_export, w_added, receipt=w_receipt).rows) == 16
 
 
-def test_a_row_whose_status_and_managed_outcomes_disagree_is_refused(tmp_path: Path) -> None:
+def test_a_row_whose_status_and_enrichment_values_disagree_is_refused(tmp_path: Path) -> None:
     rows = _long_rth()
     same: dict[str, Any] = {}
-    nothing = dict.fromkeys(("exit_ns", *dq.MANAGED_OUTCOMES))
-    disagreements = {
-        # Scored by its status, with a valid exit clock, and no exit price.
-        "scored-without-a-price": {"exit_price": None},
-        "scored-with-half-an-outcome": {"realized_r": None, "mae_r": None},
-        # Not scored by its status, no exit clock, and an outcome all the same.
-        "unscored-with-an-outcome": nothing | {"enrichment_status": "NO_BARS", "realized_r": 0.6},
-    }
-    for name, patch in disagreements.items():
-        patches = [patch if i == 11 else same for i in range(16)]
-        with pytest.raises(ValueError, match="1 rows whose status and managed outcomes disagree"):
-            read_joined(*_write_pair(tmp_path / name, rows, patches))
-    # A row the enrichment could not score carries neither a clock nor an outcome: it is
-    # counted and left out, and the rest is read.
-    unscored = nothing | {"enrichment_status": "NO_BARS"}
-    found = read_joined(
-        *_write_pair(
-            tmp_path / "unscored", rows, [unscored if i == 11 else same for i in range(16)]
-        )
+    clear_enrichment = dict.fromkeys(
+        set(builder.ENRICHMENT_COLUMNS) - {"event_id", "enrichment_status"}
     )
-    assert len(found.rows) == 15 and found.left_out == {"NO_BARS": 1}
-    assert found.guards["rows_whose_status_and_outcome_disagree"] == 0
 
-    # One file with managed outcome columns and no status column cannot say which rows were
-    # scored. A row of it with no exit clock is refused; the outcome column is not asked.
-    single = tmp_path / "single.parquet"
-    whole = pl.DataFrame([r | SEAL for r in rows], infer_schema_length=None)
-    whole.write_parquet(single)
-    assert len(read_joined(single).rows) == 16
-    blank = pl.when(pl.col("event_id") == rows[11]["event_id"]).then(None)
-    whole.with_columns(blank.otherwise(pl.col("exit_ns")).alias("exit_ns")).write_parquet(single)
-    with pytest.raises(ValueError, match="without a status or an exit clock"):
-        read_joined(single)
+    # Reviewer's Finding 2 probe: skipped row with no clocks, carrying a value column.
+    for col, val in (
+        ("delayed_entry_price", 100.5),
+        ("natr_daily_pit", 0.02),
+        ("quality_tier", dq.T1),
+    ):
+        patch = clear_enrichment | {"enrichment_status": "NO_BARS", col: val}
+        patches = [patch if i == 11 else same for i in range(16)]
+        export, added, receipt = _write_pair(tmp_path / f"skip-{col}", rows, patches)
+        with pytest.raises(ValueError, match="1 skipped rows carrying a value"):
+            read_joined(export, added, receipt=receipt)
+
+    # A row the enrichment skipped carries neither a clock nor any value: counted and left out.
+    unscored = clear_enrichment | {"enrichment_status": "NO_BARS"}
+    export, added, receipt = _write_pair(
+        tmp_path / "unscored", rows, [unscored if i == 11 else same for i in range(16)]
+    )
+    found = read_joined(export, added, receipt=receipt)
+    assert len(found.rows) == 15 and found.left_out == {"NO_BARS": 1}
+    assert found.guards["skipped_rows_carrying_a_value"] == 0
+
+    # Retired and unexpected columns are refused at footer across both export and enrichment.
+    for col in sorted(dq.ASSUMED_PATH_COLUMNS):
+        e2, a2, _ = _write_pair(tmp_path / f"ret-enr-{col}", rows)
+        pl.read_parquet(a2).with_columns(pl.lit(1).alias(col)).write_parquet(a2)
+        with pytest.raises(ValueError, match="retired assumed-path columns"):
+            read_joined(e2, a2, receipt=_receipt_for(e2, a2))
+    e3, a3, _ = _write_pair(tmp_path / "extra-enr", rows)
+    pl.read_parquet(a3).with_columns(pl.lit(1).alias("unlisted_col")).write_parquet(a3)
+    with pytest.raises(ValueError, match="unexpected columns outside enrichment schema"):
+        read_joined(e3, a3, receipt=_receipt_for(e3, a3))
+    e4 = tmp_path / "extra-exp.parquet"
+    pl.DataFrame(
+        [{k: r[k] for k in EXPORTED} | SEAL | {"unlisted_col": 1} for r in rows]
+    ).write_parquet(e4)
+    with pytest.raises(ValueError, match="unexpected columns outside Table-2 export schema"):
+        read_joined(e4)
 
 
 def test_the_scored_files_are_the_ones_the_receipt_names(tmp_path: Path) -> None:
     rows = _long_rth()
-    export, added = _write_pair(
-        tmp_path / "first", rows, [{"same_bar_booking": "ADVERSE_FIRST"}] * 16
-    )
-    digests = read_joined(export, added).inputs_sha256
-    receipt = dict(
-        events_parquet_sha256=digests["events_parquet_sha256"],
-        enrichment_parquet_sha256=digests["enrichment_parquet_sha256"],
-        favorable_first_sensitivity_parquet_sha256="0" * 64,
-    )
-    assert read_joined(export, added, receipt=receipt).inputs_sha256 == digests
+    export, added, receipt = _write_pair(tmp_path / "first", rows)
+    # Joined read without a receipt is refused before opening any file.
+    with pytest.raises(ValueError, match="requires a verified enrichment receipt"):
+        read_joined(export, added)
+    # A receipt without an enrichment file is refused before opening any file.
+    with pytest.raises(ValueError, match="names two files"):
+        read_joined(export, receipt=receipt)
+    # Malformed receipts (wrong schema_version, missing/non-string/non-hex digests) are refused.
+    for bad in (
+        receipt | {"schema_version": "tier0.table2-event-enrichment-receipt.v1"},
+        {k: v for k, v in receipt.items() if k != "schema_version"},
+        receipt | {"enrichment_parquet_sha256": "not-hex"},
+        receipt | {"events_parquet_sha256": 123},
+    ):
+        with pytest.raises(ValueError, match="malformed enrichment receipt"):
+            read_joined(export, added, receipt=bad)
+
+    digests = read_joined(export, added, receipt=receipt).inputs_sha256
+    assert digests == {
+        "events_parquet_sha256": receipt["events_parquet_sha256"],
+        "enrichment_parquet_sha256": receipt["enrichment_parquet_sha256"],
+    }
     # Another generation of the export at the same path: same event ids, another price.
     moved = [r | {"entry_price": 101.0} for r in rows]
     _write_pair(tmp_path / "second", moved)[0].replace(export)
     with pytest.raises(ValueError, match="not the files the enrichment receipt names"):
         read_joined(export, added, receipt=receipt)
-    assert len(read_joined(export, added).rows) == 16  # without a receipt nothing is claimed
-    # The enrichment file must be the one the receipt names for its own booking.
-    rebooked = receipt | {
-        "enrichment_parquet_sha256": "0" * 64,
-        "favorable_first_sensitivity_parquet_sha256": digests["enrichment_parquet_sha256"],
-        "events_parquet_sha256": read_joined(export, added).inputs_sha256["events_parquet_sha256"],
-    }
+    # Tampered enrichment digest is refused before DESCRIBE.
     with pytest.raises(ValueError, match="not the files the enrichment receipt names"):
-        read_joined(export, added, receipt=rebooked)
+        read_joined(export, added, receipt=receipt | {"enrichment_parquet_sha256": "0" * 64})
 
 
 def test_only_a_fully_eligible_cell_earns_leverage_and_a_non_finite_mean_is_refused() -> None:
@@ -875,7 +906,7 @@ def test_only_a_fully_eligible_cell_earns_leverage_and_a_non_finite_mean_is_refu
             for r in synthetic_events(16)
             if r["direction"] == direction and r["session"] == "RTH"
         ]
-        score, _ = dq.build(rows, source="TABLE2")
+        score, _ = dq.build(rows, source="SYNTHETIC")
         cells = [c for c in score.cohorts if c.triggered]
         assert cells and sum(c.triggered for c in cells) == 16
         for cell in cells:
@@ -890,7 +921,7 @@ def test_a_known_loss_never_counts_as_a_preset_winner() -> None:
     missing = "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"
 
     def fitted(rows: list[dict[str, Any]]) -> dq.Preset:
-        (preset,) = dq.build(rows, source="TABLE2")[1].presets
+        (preset,) = dq.build(rows, source="SYNTHETIC")[1].presets
         return preset
 
     # The reviewer's probe: sixteen losses, each carrying every calibration input.
@@ -928,7 +959,7 @@ def test_the_l1_gate_replays_exactly_the_triggered_decisions() -> None:
         trades = pl.DataFrame({"t_ns": [t + 20_000_000], "p": [99.99], "s": [20.0]})
         feeds[e.event_id] = (quotes, trades)
     for supplied in (feeds, {k: v for k, v in feeds.items() if k != idle["event_id"]}):
-        (part,) = dq.build(rows, source="TABLE2", l1_feeds=supplied)[0].slices
+        (part,) = dq.build(rows, source="SYNTHETIC", l1_feeds=supplied)[0].slices
         assert (part.samples, part.triggered) == (17, 16)
         assert part.l1 is not None and part.l1.orders_evaluated == part.l1.passive_fills == 16
         # Sixteen of the seventeen ids were replayed and the nine conditions hold on them.
@@ -937,7 +968,7 @@ def test_the_l1_gate_replays_exactly_the_triggered_decisions() -> None:
             _blocked(f, "MET")
     # A triggered decision without its feed leaves no replay at all.
     short = {k: v for k, v in feeds.items() if k != base[3]["event_id"]}
-    (part,) = dq.build(rows, source="TABLE2", l1_feeds=short)[0].slices
+    (part,) = dq.build(rows, source="SYNTHETIC", l1_feeds=short)[0].slices
     assert part.l1 is None
     for f in part.falsification:
         _blocked(f, "NO_L1_REPLAY")
@@ -957,8 +988,8 @@ def _measured(found: list[dict[str, Any]]) -> dq.Metrics:
 
 CONTROL = ("control_mean_bps_2x", "edge_vs_control_bps_2x", "edge_vs_control_hac_t")
 PAIR_COUNTS = (
-    "control_pairs", "control_at_exit", "control_after_exit", "triggered_without_control",
-    "control_refused",
+    "control_pairs", "control_at_exit", "control_after_exit", "control_without_managed_exit",
+    "triggered_without_control", "control_refused",
 )  # fmt: skip
 
 
@@ -980,13 +1011,13 @@ def test_a_decision_without_its_control_is_counted_and_stays_in_every_other_numb
     for name in CONTROL:
         assert getattr(part, name) == getattr(rest, name) is not None
         assert getattr(part, name) != getattr(full, name)
-    assert _pair_counts(full) == (16, 0, 0, 0, 0) and _pair_counts(part) == (15, 0, 0, 1, 0)
+    assert _pair_counts(full) == (16, 0, 0, 0, 0, 0) and _pair_counts(part) == (15, 0, 0, 0, 1, 0)
     assert part.status == full.status == "CALIBRATED"
     # Every other number is still the sixteen's.
     for name in dq.Metrics.model_fields:
         if name not in (*CONTROL, *PAIR_COUNTS, "control_timing_sensitivity"):
             assert getattr(part, name) == getattr(full, name), name
-    scored, holed = (dq.build(found, source="TABLE2")[0] for found in (rows, gap))
+    scored, holed = (dq.build(found, source="SYNTHETIC")[0] for found in (rows, gap))
     for a, b in zip(scored.cohorts, holed.cohorts, strict=True):
         assert (a.triggered, a.falsification, a.leverage) == (
             b.triggered,
@@ -997,7 +1028,7 @@ def test_a_decision_without_its_control_is_counted_and_stays_in_every_other_numb
     # With no control at all there is no control number, and the count says why.
     none = _measured([r | no_control for r in rows])
     assert [getattr(none, name) for name in CONTROL] == [None] * 3
-    assert _pair_counts(none) == (0, 0, 0, 16, 0) and none.status != "CALIBRATED"
+    assert _pair_counts(none) == (0, 0, 0, 0, 16, 0) and none.status != "CALIBRATED"
 
 
 def test_a_late_entry_is_paired_only_when_it_is_strictly_before_the_managed_exit() -> None:
@@ -1024,7 +1055,7 @@ def test_a_late_entry_is_paired_only_when_it_is_strictly_before_the_managed_exit
     assert dq.control_state(dq.Event.model_validate(exit_at(rows[0], 0))) == "AFTER_EXIT"
 
     found = _measured(moved)
-    assert _pair_counts(found) == (14, 1, 1, 0, 0)
+    assert _pair_counts(found) == (14, 1, 1, 0, 0, 0)
     without = lambda *dropped: [r for i, r in enumerate(rows) if i not in dropped]  # noqa: E731
     # The headline is the fourteen executable pairs, and it differs from all sixteen.
     assert _headline(found) == _headline(_measured(without(at, after)))
@@ -1054,7 +1085,7 @@ def test_a_late_entry_is_paired_only_when_it_is_strictly_before_the_managed_exit
 def test_a_control_needs_its_clock_and_its_price_or_the_pair_is_not_counted() -> None:
     rows = _long_rth()
     rest = _measured(rows[:5] + rows[6:])
-    assert _pair_counts(rest) == (15, 0, 0, 0, 0)
+    assert _pair_counts(rest) == (15, 0, 0, 0, 0, 0)
     # The reviewer's case, its mirror, and a clock inside the window at the wrong minute.
     broken = {
         "a price without its clock": {"delayed_entry_ns": None},
@@ -1070,13 +1101,19 @@ def test_a_control_needs_its_clock_and_its_price_or_the_pair_is_not_counted() ->
         found = _measured([r | (patch if i == 5 else {}) for i, r in enumerate(rows)])
         # The pair is not counted, it is not mistaken for a missing bar, and the other
         # fifteen still give a mean and a t statistic.
-        assert _pair_counts(found) == (15, 0, 0, 0, 1), name
+        assert _pair_counts(found) == (15, 0, 0, 0, 0, 1), name
         for number in CONTROL:
             assert getattr(found, number) == getattr(rest, number) is not None, (name, number)
         assert found.control_timing_sensitivity.all_pairs.pairs == 15, name
-    # A control with no managed exit to pair with is refused too, never priced.
-    alone = dq.Event.model_validate(rows[5]).model_copy(update={"exit_ns": None})
-    assert dq.control_state(alone) == "REFUSED"
+    # Half-exit (price without exit clock, or clock without price) is REFUSED.
+    half_exit = dq.Event.model_validate(rows[5]).model_copy(update={"exit_ns": None})
+    assert dq.control_state(half_exit) == "REFUSED"
+    # Neither exit clock nor exit price on a historical row is NO_MANAGED_EXIT.
+    no_exit = dq.Event.model_validate(rows[5]).model_copy(
+        update={"exit_ns": None, "exit_price": None}
+    )
+    assert dq.control_state(no_exit) == "NO_MANAGED_EXIT"
+    assert dq.returns(no_exit, 2, delayed=True) is None
     # No clock and no price is a decision without a control bar: counted, not refused.
     bare = dq.Event.model_validate(
         rows[5] | {"delayed_entry_ns": None, "delayed_entry_price": None}
@@ -1118,7 +1155,7 @@ def _unpromoted(cell: dq.Cohort) -> None:
 def test_a_feed_that_meets_all_nine_conditions_leaves_gate_1_closed_and_earns_nothing() -> None:
     rows, events = _earning()
     feeds = {e.event_id: _feed(e) for e in events}
-    score, _ = dq.build(rows, source="TABLE2", l1_feeds=feeds)
+    score, _ = dq.build(rows, source="SYNTHETIC", l1_feeds=feeds)
     (part,) = score.slices
     (cell,) = score.cohorts
     # The replay is complete: sixteen orders, sixteen full fills, a markout near +1 bps.
@@ -1197,7 +1234,7 @@ def test_a_tape_that_ends_before_the_markout_horizon_leaves_gate_1_closed() -> N
         assert not f.gates.hftbacktest_l1_markout and not f.promoted
         assert f.gate1.shared_eligibility.reason == BLOCKED
     # Through the build, this module's existing tape check refuses the feed: no replay.
-    score, _ = dq.build(rows, source="TABLE2", l1_feeds=short)
+    score, _ = dq.build(rows, source="SYNTHETIC", l1_feeds=short)
     (part,) = score.slices
     (cell,) = score.cohorts
     assert part.l1 is None
@@ -1210,7 +1247,7 @@ def test_no_open_gate_1_and_no_promotion_can_be_validated_published_or_read_back
     tmp_path: Path,
 ) -> None:
     rows, _ = _earning()
-    score, _ = dq.build(rows, source="TABLE2")
+    score, _ = dq.build(rows, source="SYNTHETIC")
     doc = score.model_dump(mode="json")
     cell = doc["cohorts"][0]
     block = cell["falsification"][0]
@@ -1289,7 +1326,7 @@ def test_nothing_but_a_change_of_code_at_the_seam_reopens_gate_1(
 ) -> None:
     rows, events = _earning()
     feeds = {e.event_id: _feed(e) for e in events}
-    (part,) = dq.build(rows, source="TABLE2", l1_feeds=feeds)[0].slices
+    (part,) = dq.build(rows, source="SYNTHETIC", l1_feeds=feeds)[0].slices
     for f in part.falsification:
         _blocked(f, "MET")
 
@@ -1353,86 +1390,126 @@ def test_nothing_but_a_change_of_code_at_the_seam_reopens_gate_1(
     forged = dq.SharedGate1Eligibility.model_construct(eligible=True, reason=BLOCKED)
     monkeypatch.setattr(dq, "shared_gate1_eligibility", lambda: forged)
     with pytest.raises(ValidationError):
-        dq.build(rows, source="TABLE2", l1_feeds=feeds)
+        dq.build(rows, source="SYNTHETIC", l1_feeds=feeds)
 
 
-# What the enrichment takes from `decision_quality_calibration`, by name and value. The
-# enrichment receipt names that module by the SHA-256 it had when the enrichment ran. The
-# module was changed afterwards (the Gate 1 block) and the enrichment was not run again.
-# That holds only while every name the enrichment reads from it is what it was then.
-ENRICHMENT_TAKES: dict[str, Any] = {
-    "CLIMAX_BVR_MIN": 3.5,
-    "CLIMAX_EXTENSION_NATR_MIN": 2.0,
-    "CLIMAX_WICK_MIN": 0.35,
-    "DISARM_BELOW": 65.0,
-    "FIT_DAY": date(2026, 10, 1),
-    "FIT_NS": 1790899200000000000,
-    "MINUTE": 60_000_000_000,
-    "NY": ZoneInfo("America/New_York"),
-    "T3": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
-    "TIERS": {
-        "TIER_1_MEGA_FLAGSHIP_LIQUID": "TIER_1_MEGA_FLAGSHIP_LIQUID",
-        "TIER_2_MID_INSTITUTIONAL_LIQUID": "TIER_2_MID_INSTITUTIONAL_LIQUID",
-        "TIER_3_SMALL_CAP_OR_WIDE_SPREAD": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
-    },
-    "TIER_SPREAD_LIMIT_BPS": {
-        "TIER_1_MEGA_FLAGSHIP_LIQUID": Decimal("8"),
-        "TIER_2_MID_INSTITUTIONAL_LIQUID": Decimal("18"),
-        "TIER_3_SMALL_CAP_OR_WIDE_SPREAD": Decimal("35"),
-    },
-    "WALL": "2026-10-15",
-    "Direction": Literal["LONG", "SHORT"],
-    "Tier": Literal[
-        "TIER_1_MEGA_FLAGSHIP_LIQUID",
-        "TIER_2_MID_INSTITUTIONAL_LIQUID",
-        "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
-    ],
-}
-ENRICHMENT_TAKES_FIT_NS = """
-def fit_ns(value: object) -> int:
-    if type(value) is not int or not 0 < value <= FIT_NS:
-        raise ValueError("expected UTC int64 epoch nanoseconds inside FIT")
-    return value
-"""
-
-
-def test_what_the_enrichment_takes_from_the_calibration_module_is_as_it_was_when_it_ran() -> None:
-    rerun = (
-        "the enrichment must be rerun and its receipt replaced: the committed receipt names "
-        "decision_quality_calibration.py by the SHA-256 it had when the enrichment ran, and "
-        "what the enrichment reads from that module is no longer what it read then"
+def test_historical_rows_carry_no_managed_exit() -> None:
+    # Exact partition of Event fields between historical inputs and assumed-path fields.
+    assert set(dq.HISTORICAL_EVENT_FIELDS) | set(dq.ASSUMED_PATH_FIELDS) == set(
+        dq.Event.model_fields
     )
-    leaf = "decision_quality_calibration"
-    module = f"tier0_sota.{leaf}"
-    path = f"src/tier0_sota/{leaf}.py"
-    evidence = REPO / "docs/evidence/prewall-early-entry/evidence.json"
-    loaded = json.loads(evidence.read_text())["receipt"]["code_files_sha256"]
-    assert path in loaded and len(loaded) == 20
-    # Every name any file the enrichment loaded takes from the module, by import or by
-    # attribute on the module.
-    taken: set[str] = set()
-    for file in sorted(set(loaded) - {path}):
-        tree = ast.parse((REPO / file).read_text())
-        aliases: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module == module:
-                taken |= {name.name for name in node.names}
-            elif isinstance(node, ast.ImportFrom) and node.module == "tier0_sota":
-                aliases |= {n.asname or n.name for n in node.names if n.name == leaf}
-            elif isinstance(node, ast.Import):
-                aliases |= {n.asname or n.name for n in node.names if n.name == module}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and ast.unparse(node.value) in aliases:
-                taken.add(node.attr)
-    assert "*" not in taken
-    assert taken == {*ENRICHMENT_TAKES, "fit_ns"}, rerun
-    for name, was in ENRICHMENT_TAKES.items():
-        now = getattr(dq, name)
-        assert (type(now), now) == (type(was), was), f"{name}: {rerun}"
-    # `fit_ns` reads one module name, `FIT_NS`, whose value is pinned above.
-    now, was = (
-        ast.parse(source.strip()).body[0]
-        for source in (inspect.getsource(dq.fit_ns), ENRICHMENT_TAKES_FIT_NS)
+    assert not (set(dq.HISTORICAL_EVENT_FIELDS) & set(dq.ASSUMED_PATH_FIELDS))
+
+    clean = _clean_rows(_long_rth(48))
+    score, presets = dq.build(clean, source="TABLE2")
+    assert score.source == presets.source == "TABLE2"
+    (part,) = score.slices
+    (cell,) = score.cohorts
+    assert part.metrics.status == dq.UNAVAILABLE
+    assert part.metrics.control_without_managed_exit == 48
+    assert part.metrics.control_pairs == 0
+    for name in dq.FILL_DERIVED_METRICS:
+        assert getattr(part.metrics, name) is None, name
+    assert part.metrics.trigger_precision == pytest.approx(2 / 3)
+    assert part.metrics.disarm_precision is None
+    assert part.risk_monitoring.mode == "SHADOW_ONLY"
+    for f in (*part.falsification, *cell.falsification):
+        assert f.verdict == dq.UNAVAILABLE
+        assert f.n_trades == 0 and f.mean_bps is None and not f.promoted
+    assert (cell.leverage.basis, cell.leverage.calibrated_multiple) == (dq.UNAVAILABLE, "0.0000")
+    assert all(p.status == dq.UNAVAILABLE and p.stage_kwargs is None for p in presets.presets)
+
+    # Every assumed-path field is refused when source="TABLE2".
+    for field in sorted(dq.ASSUMED_PATH_FIELDS):
+        bad_row = clean[0] | {field: _long_rth()[0][field]}
+        if bad_row[field] is None:
+            bad_row[field] = 1
+        with pytest.raises(
+            ValueError, match="TABLE2 rows cannot carry|managed outcome without its exit clock"
+        ):
+            dq.build([bad_row, *clean[1:]], source="TABLE2")
+
+    # Scorecard and Presets models refuse non-UNAVAILABLE fill-derived outputs on TABLE2.
+    syn_score, syn_presets = dq.build(synthetic_events(), source="SYNTHETIC")
+    with pytest.raises(ValidationError, match="TABLE2 metrics"):
+        dq.Scorecard.model_validate(syn_score.model_dump(mode="json") | {"source": "TABLE2"})
+    with pytest.raises(ValidationError, match="TABLE2 preset"):
+        dq.Presets.model_validate(syn_presets.model_dump(mode="json") | {"source": "TABLE2"})
+
+    # No assumed-path replay helper remains in the enrichment module.
+    from tier0_sota import table2_event_enrichment as enrich
+
+    assert not hasattr(enrich, "replay_exit")
+    assert not hasattr(enrich, "_winner_noise")
+    assert not (set(enrich.ENRICHMENT_SCHEMA) & set(dq.ASSUMED_PATH_COLUMNS))
+
+
+def test_displayed_verdict_and_mixed_return_guards() -> None:
+    rows = _long_rth()
+    score, _ = dq.build(rows, source="SYNTHETIC")
+    block = score.cohorts[0].falsification[0].model_dump(mode="json")
+    five = {k: (k != "hftbacktest_l1_markout") for k in block["gates"]}
+    # Research gates 2-6 all open while Gate 1 stays closed requires DISCARD_GATE1_CLOSED.
+    valid = dq.Falsification.model_validate(
+        block | {"gates": five, "promoted": False, "verdict": "DISCARD_GATE1_CLOSED"}
     )
-    assert ast.dump(now) == ast.dump(was), f"fit_ns: {rerun}"
-    assert dq.fit_ns.__code__.co_names == ("type", "int", "FIT_NS", "ValueError"), rerun
+    assert valid.verdict == "DISCARD_GATE1_CLOSED" and not valid.promoted
+    # Stating PROMOTE while promoted=False is refused.
+    with pytest.raises(ValidationError, match="verdict PROMOTE requires six-gate promoted=True"):
+        dq.Falsification.model_validate(
+            block | {"gates": five, "promoted": False, "verdict": "PROMOTE"}
+        )
+    # Stating DISCARD_GATE1_CLOSED when not all five research gates are open is refused.
+    with pytest.raises(ValidationError, match="DISCARD_GATE1_CLOSED"):
+        dq.Falsification.model_validate(block | {"verdict": "DISCARD_GATE1_CLOSED"})
+    # Stating MANAGED_EXIT_UNAVAILABLE with non-zero trades or non-null stats is refused.
+    with pytest.raises(ValidationError, match="MANAGED_EXIT_UNAVAILABLE"):
+        dq.Falsification.model_validate(block | {"verdict": dq.UNAVAILABLE})
+
+    # Finding 4 (D2): mixed exit availability raises inside falsification().
+    events = [dq.Event.model_validate(r) for r in rows]
+    mixed = [events[0].model_copy(update={"exit_ns": None, "exit_price": None}), *events[1:]]
+    with pytest.raises(ValueError, match="triggered decisions carry no return"):
+        dq.falsification(mixed, None, 1)
+
+
+def test_the_reconciled_public_display_evidence_and_provenance() -> None:
+    evidence_dir = REPO / "docs/evidence/prewall-early-entry"
+    ev_path = evidence_dir / "evidence.json"
+    sens_path = evidence_dir / "favorable_first_sensitivity.json"
+    wall_path = evidence_dir / "data_wall_receipt.json"
+    note_path = evidence_dir / "run-20261202.md"
+
+    ev = json.loads(ev_path.read_text())
+    sens = json.loads(sens_path.read_text())
+    wall = json.loads(wall_path.read_text())
+    note = note_path.read_text()
+
+    assert hashlib.sha256(ev_path.read_bytes()).hexdigest() == (
+        "69dadc9f3fe46c2557e71c048756a53675591f46db699602cdd24f5c0b6a02fd"
+    )
+    assert hashlib.sha256(sens_path.read_bytes()).hexdigest() == (
+        "d5d201222cb275bdfa37fb94e57ade097ef3997a67c52a34c807ef53d6a392b5"
+    )
+    assert hashlib.sha256(wall_path.read_bytes()).hexdigest() == (
+        "c5eb84125fb4b48185f4ac696a2dce429fbdcaaead4cc0c9836c3f12dd7d911b"
+    )
+    assert hashlib.sha256(note_path.read_bytes()).hexdigest() == (
+        "45b726f13ac9dd1f4edc3b55a2ae8b4b043e9b26455865dd4115c20b119276a8"
+    )
+
+    assert wall["round4_provenance_annotation"]["format"] == "public_display_projection.v1"
+    assert ev["public_display_projection"]["format"] == "public_display_projection.v1"
+    assert sens["public_display_projection"]["format"] == "public_display_projection.v1"
+    assert len(ev["receipt"]["code_files_sha256"]) == 20
+    assert len(sens["receipt"]["code_files_sha256"]) == 20
+    assert ev["promotion_eligible"] is False
+    assert "withheld" in note.lower()
+
+    # v2 schemas contrast with v1: no v1 schema files remain in schemas/.
+    assert not list(SCHEMAS.glob("*decision_quality_scorecard.v1*"))
+    assert not list(SCHEMAS.glob("*lossless_24x5_preset_calibration.v1*"))
+    assert set(dq.SCHEMA_FILES) == {
+        "tier0.decision-quality-scorecard.v2",
+        "tier0.lossless-24x5-preset-calibration.v2",
+    }

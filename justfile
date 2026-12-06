@@ -411,12 +411,20 @@ docker-up:
       [[ -r "$HOME/.profile" ]] || return 0
       sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
     }
-    ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
-    ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
-    ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
-    ts_host="${ts_host:-localhost}"
-    ts_short="${ts_short:-${ts_host%%.*}}"
-    ts_ip="${ts_ip:-127.0.0.1}"
+    if [[ -f "scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
+      _ts_out="$(python3 scripts/resolve_tailnet_host.py --format lines)"
+      mapfile -t _ts_resolved <<<"$_ts_out"
+      ts_host="${_ts_resolved[0]}"
+      ts_short="${_ts_resolved[1]}"
+      ts_ip="${_ts_resolved[2]}"
+    else
+      ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
+      ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
+      ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
+      ts_host="${ts_host:-localhost}"
+      ts_short="${ts_short:-${ts_host%%.*}}"
+      ts_ip="${ts_ip:-127.0.0.1}"
+    fi
     TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" \
       TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
       TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
@@ -569,12 +577,20 @@ docker-restart svc:
       [[ -r "$HOME/.profile" ]] || return 0
       sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
     }
-    ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
-    ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
-    ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
-    ts_host="${ts_host:-localhost}"
-    ts_short="${ts_short:-${ts_host%%.*}}"
-    ts_ip="${ts_ip:-127.0.0.1}"
+    if [[ -f "scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
+      _ts_out="$(python3 scripts/resolve_tailnet_host.py --format lines)"
+      mapfile -t _ts_resolved <<<"$_ts_out"
+      ts_host="${_ts_resolved[0]}"
+      ts_short="${_ts_resolved[1]}"
+      ts_ip="${_ts_resolved[2]}"
+    else
+      ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
+      ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
+      ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
+      ts_host="${ts_host:-localhost}"
+      ts_short="${ts_short:-${ts_host%%.*}}"
+      ts_ip="${ts_ip:-127.0.0.1}"
+    fi
     TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" \
       TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
       TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
@@ -648,16 +664,33 @@ ibkr-ps:
 ibkr-ps:
     wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just ibkr-ps'; exit $LASTEXITCODE
 
-# Start off-repo FINOS Workspace (-p workspace-local)
+# Start off-repo FINOS Workspace (-p workspace-local) with Tailscale host/CORS overlay
 [unix]
 finos-up:
     #!/usr/bin/env bash
     set -euo pipefail
     finos_dir="${TIER0_DATA_ROOT:-/mnt/z/sota-data}/finos-workspace/local"
     [[ -f "${finos_dir}/compose.yaml" ]] || { echo "finos-up FAIL: missing ${finos_dir}/compose.yaml" >&2; exit 1; }
+    if [[ -f "${PWD}/docker/finos/compose.tailnet.yml" ]]; then
+      repo_root="$PWD"
+    else
+      repo_root="${TIER0_REPO_ROOT:-$PWD}"
+    fi
+    ts_host="${TIER0_TAILSCALE_HOST:-localhost}"
+    finos_cors='["http://localhost:3000","http://localhost:1420","http://127.0.0.1:3000","http://127.0.0.1:1420"]'
+    if [[ -f "${repo_root}/scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
+      _ts_out="$(python3 "${repo_root}/scripts/resolve_tailnet_host.py" --format lines)"
+      mapfile -t _ts_resolved <<<"$_ts_out"
+      ts_host="${_ts_resolved[0]}"
+      finos_cors="${_ts_resolved[3]}"
+    fi
     finos_args=(-p workspace-local -f "${finos_dir}/compose.yaml")
     [[ -f "${finos_dir}/compose.loopback.yaml" ]] && finos_args+=(-f "${finos_dir}/compose.loopback.yaml")
-    docker compose "${finos_args[@]}" up -d --wait --wait-timeout 90
+    [[ -f "${repo_root}/docker/finos/compose.tailnet.yml" ]] && finos_args+=(-f "${repo_root}/docker/finos/compose.tailnet.yml")
+    TIER0_REPO_ROOT="$repo_root" \
+      TIER0_TAILSCALE_HOST="$ts_host" \
+      TIER0_FINOS_BACKEND_CORS_ORIGINS="$finos_cors" \
+      docker compose "${finos_args[@]}" up -d --wait --wait-timeout 90
 
 # Start off-repo FINOS Workspace (-p workspace-local)
 [windows]
@@ -905,14 +938,22 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       [[ -r "$HOME/.profile" ]] || return 0
       sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
     }
-    ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
-    ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
-    ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
-    ts_host="${ts_host:-localhost}"
-    if [[ -z "$ts_short" ]]; then
-      ts_short="${ts_host%%.*}"
+    if [[ -f "$repo/scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
+      _ts_out="$(python3 "$repo/scripts/resolve_tailnet_host.py" --format lines)"
+      mapfile -t _ts_resolved <<<"$_ts_out"
+      ts_host="${_ts_resolved[0]}"
+      ts_short="${_ts_resolved[1]}"
+      ts_ip="${_ts_resolved[2]}"
+    else
+      ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
+      ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
+      ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
+      ts_host="${ts_host:-localhost}"
+      if [[ -z "$ts_short" ]]; then
+        ts_short="${ts_host%%.*}"
+      fi
+      ts_ip="${ts_ip:-127.0.0.1}"
     fi
-    ts_ip="${ts_ip:-127.0.0.1}"
     compose_up_wait() {
       local max_attempts="${TIER0_PROD_SYNC_MAX_ATTEMPTS:-5}"
       local retry_sleep="${TIER0_PROD_SYNC_RETRY_SLEEP:-10}"
@@ -1312,12 +1353,12 @@ eod-audit-wsl:
     gitleaks git --redact --config .gitleaks.toml --log-opts="-m --since=24.hours.ago HEAD" .
     zizmor --offline --persona=pedantic .github/workflows
 
-# Run read-only Noesis WSL2 remote & Orca v1.4.281 readiness doctor (11/11 checks, ADR-0034)
+# Run read-only Noesis WSL2 remote & Orca readiness doctor (11/11 checks, ADR-0034)
 [unix]
 orca-doctor *args:
     bash scripts/remote/noesis_remote_doctor.sh {{args}}
 
-# Run read-only Noesis WSL2 remote & Orca v1.4.281 readiness doctor via WSL2 Noesis-SOTA (11/11 checks, ADR-0034)
+# Run read-only Noesis WSL2 remote & Orca readiness doctor via WSL2 Noesis-SOTA (11/11 checks, ADR-0034)
 [windows]
 orca-doctor *args:
     wsl.exe -d Noesis-SOTA -- bash -lc 'cd /mnt/z/noesis && bash scripts/remote/noesis_remote_doctor.sh {{args}}'
@@ -3032,7 +3073,7 @@ pr-review-full base="origin/main":
     done
     exit "$rc"
 
-# Read-only Orca 1.4.281 fleet inspection across worktrees, runs, workers, automations, accounts & memory
+# Read-only Orca 1.4.288 fleet inspection across worktrees, runs, workers, automations, accounts & memory
 [script("bash", "-euo", "pipefail")]
 [unix]
 orca-fleet-status:
@@ -3415,7 +3456,7 @@ agy-acp *args:
     fi
     exec agy acp --stdio --sandbox --process-per-session ${extra_args[@]+"${extra_args[@]}"}
 
-# Run local diagnostics across SOTA frameworks: Orca 1.4.281, Codex, OMX 0.22.29, OMC 5.8.9 & skill roots
+# Run local diagnostics across SOTA frameworks: Orca 1.4.288, Codex, OMX 0.22.29, OMC 5.8.9 & skill roots
 [script("bash", "-euo", "pipefail")]
 [unix]
 sota-frameworks-audit:
@@ -4006,7 +4047,7 @@ open-orca-wsl *args:
     fi
     if [[ "${ORCA_ALLOW_RETIRED_WSLG_GUI:-0}" != "1" ]]; then
       echo "open-orca-wsl FAIL: WSLg orca-wsl-gui ($gui_profile, orca-wsl-gui.service) is retired and masked (ADR-0034; 0.0.0.0:6771 closed)." >&2
-      echo "Use native Windows Orca (v1.4.285) paired to headless WSL orca-serve at 127.0.0.1:6768." >&2
+      echo "Use native Windows Orca (v1.4.288) paired to headless WSL orca-serve at 127.0.0.1:6768." >&2
       echo "For emergency non-serve recovery only, re-run with ORCA_ALLOW_RETIRED_WSLG_GUI=1." >&2
       exit 1
     fi

@@ -1,0 +1,6 @@
+{
+  "name": "github-review",
+  "version": "1.0.0",
+  "description": "Project-scoped read-only GitHub PR and check-runs MCP binding (pull_request_read only, lazy, opt-in).",
+  "disabled": true
+}

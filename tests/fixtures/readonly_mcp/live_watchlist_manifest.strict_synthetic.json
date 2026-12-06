@@ -1,0 +1,9 @@
+{
+  "schema_version": "tier0.watchlist-manifest.v1",
+  "fixture_id": "item505-strict-minimal-watchlist-original-synthetic-v1",
+  "generated_at_utc": "2026-12-05T00:00:00+00:00",
+  "entries": [
+    {"symbol": "ZQXA", "rank": 1, "note": "original synthetic row"},
+    {"symbol": "ZQXB", "rank": 2, "note": "original synthetic row"}
+  ]
+}

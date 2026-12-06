@@ -2,10 +2,11 @@
 """Build offline decision-quality and 24/5 preset manifests from a single local FIT export.
 
 The events are a Table-2 export of `scripts/build_persymbol_mtf_playback_manifest.py`.
-`--enrichment-parquet` joins the columns of `scripts/enrich_table2_playback_events.py` on
-`event_id`; a plain export is supported without imputing any absent outcome. Use a dedicated
-/tmp output directory; neither the scanner nor the broker is contacted.
-`--evidence-json` also writes the compact per-tier evidence that is kept in the repository.
+`--enrichment-parquet` joins the decision-time columns of
+`scripts/enrich_table2_playback_events.py` on `event_id` and requires its v2 `--receipt-json`;
+a plain export is supported without imputing any absent column. Historical TABLE2 rows carry
+no managed exits (`MANAGED_EXIT_UNAVAILABLE`). Use a dedicated /tmp output directory; neither
+the scanner nor the broker is contacted.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
@@ -25,9 +27,9 @@ import duckdb
 
 import tier0_sota
 from tier0_sota.decision_quality_calibration import (
+    ASSUMED_PATH_COLUMNS,
     FIT_DAY,
     FIT_NS,
-    MANAGED_OUTCOMES,
     MINUTE,
     NY,
     WALL,
@@ -43,14 +45,83 @@ REPO = Path(__file__).resolve().parents[1]
 SCHEMAS = REPO / "schemas"
 BATCH = 4096
 MAX_ROWS = 250_000
+RECEIPT_SCHEMA = "tier0.table2-event-enrichment-receipt.v2"
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
 CLOCKS = (
     "signal_bar_close_ns",
     "label_end_ns",
     "feature_asof_ns",
     "trf_available_ns",
-    "prior_exit_ns",
     "delayed_entry_ns",
-    "exit_ns",
+)
+ENRICHMENT_CLOCKS = ("feature_asof_ns", "trf_available_ns", "delayed_entry_ns")
+STATUSES = (
+    "OK",
+    "THIN_HISTORY",
+    "NO_BARS",
+    "PARTITION_REJECTED",
+    "NO_SIGNAL_BAR",
+    "ENTRY_PRICE_MISMATCH",
+    "SESSION_CLOSED",
+    "NO_FORWARD_WINDOW",
+)
+EXPORT_COLUMNS = (
+    "event_id",
+    "symbol",
+    "event_kind",
+    "direction",
+    "session",
+    "trade_date",
+    "signal_bar_close_ns",
+    "label_end_ns",
+    "entry_price",
+    "stop_frac",
+    "hit_1r",
+    "hit_2r",
+    "survived",
+    "mfe_r",
+    "reversal_hit",
+    "label_truncated_at_wall",
+    "natr_pit",
+    "dvol_20d_pit",
+    "dvol_definition",
+    "liq_cohort",
+    "code_commit",
+    "wall_date",
+    "fit_end_date",
+    "window",
+)
+ENRICHMENT_COLUMNS = (
+    "event_id",
+    "enrichment_status",
+    "feature_asof_ns",
+    "quality_tier",
+    "natr_daily_pit",
+    "trf_available_ns",
+    "trf_session",
+    "trf_ratio",
+    "volume_buildup_ratio",
+    "bar_vol_ratio",
+    "mtf_1m",
+    "mtf_5m",
+    "mtf_15m",
+    "mtf_1h",
+    "mtf_1d",
+    "decisive_score",
+    "disarmed",
+    "wick_fraction",
+    "extension_natr",
+    "climax_idx",
+    "brk_idx",
+    "entry_idx",
+    "delayed_entry_ns",
+    "delayed_entry_price",
+    "enrichment_code_commit",
+)
+ENRICHMENT_VALUE_COLUMNS = tuple(
+    c
+    for c in ENRICHMENT_COLUMNS
+    if c not in ("event_id", "enrichment_status", "enrichment_code_commit")
 )
 SYMBOL_PATTERN = Event.model_json_schema()["properties"]["symbol"]["pattern"]
 SEAL_COLS = ("trade_date", "window", "wall_date", "fit_end_date", "label_truncated_at_wall")
@@ -68,13 +139,29 @@ def _stable(fd: Any) -> tuple[int, int, int]:
     return now.st_size, now.st_mtime_ns, now.st_ctime_ns
 
 
+def _validate_receipt_shape(receipt: Any) -> tuple[str, str]:
+    if not isinstance(receipt, Mapping):
+        raise ValueError("the enrichment receipt must be a JSON object")
+    if receipt.get("schema_version") != RECEIPT_SCHEMA:
+        raise ValueError("malformed enrichment receipt: unexpected schema_version")
+    ev_sha = receipt.get("events_parquet_sha256")
+    en_sha = receipt.get("enrichment_parquet_sha256")
+    if (
+        not isinstance(ev_sha, str)
+        or not HEX64.fullmatch(ev_sha)
+        or not isinstance(en_sha, str)
+        or not HEX64.fullmatch(en_sha)
+    ):
+        raise ValueError("malformed enrichment receipt: invalid SHA-256 digests")
+    return ev_sha, en_sha
+
+
 class Joined(NamedTuple):
     """What `read_joined` hands on: the usable rows and what it counted on the way."""
 
     rows: list[dict[str, Any]]
     left_out: dict[str, int]  # rows not scored, by reason
     guards: dict[str, int]  # refusals counted before any value was read; each is 0 here
-    same_bar_booking: str
     inputs_sha256: dict[str, str]  # of the very bytes that were read
 
 
@@ -83,26 +170,29 @@ def read_joined(
 ) -> Joined:
     """Rows of one Table-2 FIT export, joined with its enrichment on `event_id` when given.
 
-    The enrichment may share only `event_id` with the export and must cover exactly its
-    event ids, so the join can neither add, drop nor overwrite anything the exporter wrote.
-    Returns the usable rows and a count of the rows left out, by reason: a `CLOSED` session
-    has no session preset, a symbol outside the event model's pattern has no slice, and an
-    event the enrichment could not complete carries its reason in `enrichment_status`.
-
-    Read order. Both files are opened once and every query reads those open files. Until
-    the clock pass has succeeded, a query touches only the footer, `event_id`, the clock
-    columns, the sealed dates and `enrichment_status`: no value or outcome column is in any
-    projection, predicate, join condition, null test or count before it. The clock pass
-    reads every row. `enrichment_status` says which rows carry a managed outcome: such a row
-    needs an exit clock inside its label window and inside FIT, and any other row may have
-    none. Without that column a file that has managed outcome columns must give every row
-    an exit clock. Only then are the outcome columns asked whether they agree with the
-    status, and a row that disagrees refuses the file.
-
-    With a `receipt`, the two files must be the ones the enrichment receipt names, by
-    SHA-256 of the bytes read here.
+    Read order:
+    1. Receipt shape and pairing (before any file is opened): a joined read requires a v2
+       enrichment receipt; a receipt without an enrichment file is refused.
+    2. Open and hold file descriptors, hash raw bytes, and verify file stamps did not move.
+    3. Compare both SHA-256 digests unsliced against the receipt before the first DESCRIBE.
+    4. Footer-only refusals: retired assumed-path column names, closed export/enrichment
+       column sets, exact `{event_id}` overlap, and expected column types.
+    5. Coverage counts decoding `event_id` only.
+    6. Clock-and-status pass projecting only clocks and `enrichment_status`: enforces `seal`,
+       status vocabulary, OK feature clock, and skipped rows carrying no enrichment clock.
+    7. Sealed dates and file stamp re-check.
+    8. If any non-OK row was seen, verify no skipped row carries any enrichment value.
+    9. Required `Event` columns, total reason counts, and bounded projection.
     """
     from tier0_sota.decision_quality_calibration import seal
+
+    if enrichment is not None and receipt is None:
+        raise ValueError("a joined enrichment read requires a verified enrichment receipt")
+    if enrichment is None and receipt is not None:
+        raise ValueError("an enrichment receipt names two files; give both")
+    expected_digests: list[str] | None = None
+    if receipt is not None:
+        expected_digests = list(_validate_receipt_shape(receipt))
 
     paths = [_explicit_parquet(p) for p in (path, enrichment) if p is not None]
     with ExitStack() as stack:
@@ -118,11 +208,15 @@ def read_joined(
                 },
             )
         )
-        # Pin the inodes across the clock pass and the bounded outcome projection.
+        # Pin the inodes across the raw-byte digest, clock pass and bounded projection.
         names = [f"/proc/self/fd/{fd.fileno()}" for fd in fds]
         stamps = [_stable(fd) for fd in fds]
         # Raw bytes only: a digest decodes no column.
         digests = [hashlib.file_digest(fd, "sha256").hexdigest() for fd in fds]
+        if stamps != [_stable(fd) for fd in fds]:
+            raise ValueError("FIT input changed while it was hashed")
+        if expected_digests is not None and digests != expected_digests:
+            raise ValueError("the inputs are not the files the enrichment receipt names")
         kinds = ("events_parquet_sha256", "enrichment_parquet_sha256")
         inputs = dict(zip(kinds[: len(digests)], digests, strict=True))
 
@@ -136,23 +230,33 @@ def read_joined(
             rows = db.execute("DESCRIBE SELECT * FROM read_parquet(?)", [name]).fetchall()
             return {column: typ for column, typ, *_ in rows}
 
+        # Footer-only refusals before any data page is decoded.
         schema = describe(names[0])
+        retired_export = sorted(set(schema) & set(ASSUMED_PATH_COLUMNS))
+        if retired_export:
+            raise ValueError(
+                f"retired assumed-path columns in Table-2 input: {', '.join(retired_export)}"
+            )
+        extra_export = sorted(set(schema) - set(EXPORT_COLUMNS))
+        if extra_export:
+            raise ValueError(
+                f"unexpected columns outside Table-2 export schema: {', '.join(extra_export)}"
+            )
         source = "read_parquet(?)"
         if enrichment is not None:
             added = describe(names[1])
+            retired_union = sorted((set(schema) | set(added)) & set(ASSUMED_PATH_COLUMNS))
+            if retired_union:
+                raise ValueError(
+                    f"retired assumed-path columns in Table-2 input: {', '.join(retired_union)}"
+                )
+            extra_enrichment = sorted(set(added) - set(ENRICHMENT_COLUMNS))
+            if extra_enrichment:
+                raise ValueError(
+                    f"unexpected columns outside enrichment schema: {', '.join(extra_enrichment)}"
+                )
             if set(schema) & set(added) != {"event_id"} or "enrichment_status" not in added:
                 raise ValueError("enrichment may share only event_id with the Table-2 export")
-            source = "read_parquet(?) AS e JOIN read_parquet(?) AS x USING (event_id)"
-            counts = one(
-                "SELECT (SELECT count(*) FROM read_parquet(?)),"
-                " (SELECT count(*) FROM read_parquet(?)),"
-                " (SELECT count(DISTINCT event_id) FROM read_parquet(?)),"
-                " (SELECT count(*) FROM read_parquet(?) AS e"
-                " JOIN read_parquet(?) AS x USING (event_id))",
-                [names[0], names[1], names[1], *names],
-            )
-            if len(set(counts)) != 1:
-                raise ValueError("enrichment must cover exactly the export's event ids")
             schema |= added
         expected = {
             "signal_bar_close_ns": "BIGINT",
@@ -169,9 +273,22 @@ def read_joined(
         if any(schema.get(col) != typ for col, typ in expected.items()):
             raise ValueError("invalid Table-2 FIT seal column types")
 
-        # The clock pass, first over the nanosecond clocks and the status of every row.
+        if enrichment is not None:
+            source = "read_parquet(?) AS e JOIN read_parquet(?) AS x USING (event_id)"
+            counts = one(
+                "SELECT (SELECT count(*) FROM read_parquet(?)),"
+                " (SELECT count(DISTINCT event_id) FROM read_parquet(?)),"
+                " (SELECT count(*) FROM read_parquet(?)),"
+                " (SELECT count(DISTINCT event_id) FROM read_parquet(?)),"
+                " (SELECT count(*) FROM read_parquet(?) AS e"
+                " JOIN read_parquet(?) AS x USING (event_id))",
+                [names[0], names[0], names[1], names[1], *names],
+            )
+            if len(set(counts)) != 1:
+                raise ValueError("enrichment must cover exactly the export's event ids")
+
+        # Clock-and-status pass projecting only clocks and status (zero value columns).
         scored_by_status = "enrichment_status" in schema
-        managed = [c for c in MANAGED_OUTCOMES if c in schema]  # names from the footer only
         clocks = [c for c in CLOCKS if c in schema]
         projected = clocks + ["enrichment_status"] * scored_by_status
         cursor = db.execute(
@@ -184,35 +301,38 @@ def read_joined(
                 seal([row])
             except ValueError as why:
                 return str(why)
-            has_exit = row.get("exit_ns") is not None
-            if scored_by_status and row["enrichment_status"] == "OK" and not has_exit:
-                return "managed outcome without its exit clock"
-            if scored_by_status and row["enrichment_status"] != "OK" and has_exit:
-                return "exit clock on a row whose status carries no managed outcome"
-            if managed and not scored_by_status and not has_exit:
-                return "managed outcome columns without a status or an exit clock"
+            if scored_by_status:
+                st = row["enrichment_status"]
+                if st is None or st not in STATUSES:
+                    return "enrichment status outside its vocabulary"
+                if st == "OK" and row.get("feature_asof_ns") is None:
+                    return "enriched row without its feature clock"
+                if st != "OK" and any(row.get(c) is not None for c in ENRICHMENT_CLOCKS):
+                    return "skipped row carrying an enrichment clock"
             return None
 
         count, refused = 0, Counter[str]()
+        saw_non_ok = False
         while batch := cursor.fetchmany(BATCH):
             count += len(batch)
             for values in batch:
-                why = refusal(dict(zip(projected, values, strict=True)))
+                row = dict(zip(projected, values, strict=True))
+                if scored_by_status and row["enrichment_status"] != "OK":
+                    saw_non_ok = True
+                why = refusal(row)
                 if why is not None:
                     refused[why] += 1
         if count == 0:
             raise ValueError("empty FIT export")
-        guards = dict(
+        guards: dict[str, int] = dict(
             rows_checked=count,
             rows_refused_on_a_clock=sum(refused.values()),
-            exits_after_fit_or_outside_their_label_window=sum(
-                n for why, n in refused.items() if why.startswith("managed exit ")
-            ),
         )
         if refused:
             listed = "; ".join(f"{why} ({n} rows)" for why, n in sorted(refused.items()))
-            raise ValueError(f"FIT clock rules refuse the input: {listed}")
-        # Then the sealed dates of every export row.
+            raise ValueError(f"FIT clock and status rules refuse the input: {listed}")
+
+        # Sealed dates of every export row.
         (guards["rows_outside_fit"],) = one(
             'SELECT count(*) FROM read_parquet(?) WHERE "trade_date" IS NULL'
             ' OR "trade_date" > ? OR "window" IS DISTINCT FROM \'FIT\''
@@ -228,41 +348,22 @@ def read_joined(
         if stamps != [_stable(fd) for fd in fds]:
             raise ValueError("FIT input changed during clock scan")
 
-        # The clock pass has succeeded. From here on a value column may be read.
-        carries = "\"enrichment_status\" = 'OK'" if scored_by_status else '"exit_ns" IS NOT NULL'
-        present = [f'"{c}" IS NOT NULL' for c in managed]
-        guards["rows_whose_status_and_outcome_disagree"] = (
-            one(
-                f"SELECT count(*) FROM {source} WHERE CASE WHEN {carries} "  # noqa: S608 - fixed text
-                f"THEN NOT ({' AND '.join(present)}) ELSE ({' OR '.join(present)}) END",
-                names,
-            )[0]
-            if present
-            else 0
-        )
-        if guards["rows_whose_status_and_outcome_disagree"]:
-            raise ValueError(
-                f"{guards['rows_whose_status_and_outcome_disagree']} rows whose status and "
-                "managed outcomes disagree"
-            )
-        booking = "ADVERSE_FIRST"
-        if "same_bar_booking" in schema:
-            said = db.execute(
-                "SELECT DISTINCT same_bar_booking FROM read_parquet(?)"
-                " WHERE same_bar_booking IS NOT NULL",
-                [names[-1]],
-            ).fetchall()
-            if len(said) > 1 or (said and said[0][0] not in ("ADVERSE_FIRST", "FAVORABLE_FIRST")):
-                raise ValueError("enrichment mixes or misnames its same-bar booking")
-            booking = str(said[0][0]) if said else booking
-        if receipt is not None:
-            named = (
-                "enrichment_parquet_sha256"
-                if booking == "ADVERSE_FIRST"
-                else "favorable_first_sensitivity_parquet_sha256"
-            )
-            if digests != [receipt.get("events_parquet_sha256"), receipt.get(named)][: len(fds)]:
-                raise ValueError("the inputs are not the files the enrichment receipt names")
+        # Verified skipped rows may carry no enrichment value.
+        guards["skipped_rows_carrying_a_value"] = 0
+        if saw_non_ok and enrichment is not None:
+            val_cols = [c for c in ENRICHMENT_VALUE_COLUMNS if c in schema]
+            if val_cols:
+                any_val = " OR ".join(f'"{c}" IS NOT NULL' for c in val_cols)
+                (guards["skipped_rows_carrying_a_value"],) = one(
+                    f"SELECT count(*) FROM read_parquet(?) "  # noqa: S608 - closed column literal
+                    f"WHERE \"enrichment_status\" IS DISTINCT FROM 'OK' AND ({any_val})",
+                    [names[1]],
+                )
+            if guards["skipped_rows_carrying_a_value"]:
+                raise ValueError(
+                    f"{guards['skipped_rows_carrying_a_value']} skipped rows carrying a value"
+                )
+
         columns = [
             c for c, field in Event.model_fields.items() if c in schema or field.is_required()
         ]
@@ -270,23 +371,27 @@ def read_joined(
             raise ValueError("missing required Table-2 event columns")
         status = '"enrichment_status"' if scored_by_status else "'OK'"
         reason = (
-            f"CASE WHEN \"session\" = 'CLOSED' THEN 'SESSION_CLOSED' "
+            f'CASE WHEN "session" IS NULL OR "symbol" IS NULL THEN \'NULL_IDENTITY\' '
+            f"WHEN \"session\" = 'CLOSED' THEN 'SESSION_CLOSED' "
             f"WHEN NOT regexp_full_match(\"symbol\", '{SYMBOL_PATTERN}') THEN 'UNSUPPORTED_SYMBOL' "
-            f"WHEN {status} <> 'OK' THEN {status} END"
+            f"WHEN {status} <> 'OK' THEN {status} ELSE 'SCORED' END"
         )
-        skipped = {
+        grouped = {
             str(why): int(n)
             for why, n in db.execute(
                 f"SELECT {reason} AS why, count(*) FROM {source} GROUP BY 1",  # noqa: S608 - fixed text
                 names,
             ).fetchall()
-            if why is not None
         }
-        kept = count - sum(skipped.values())
+        if grouped.get("NULL_IDENTITY", 0):
+            raise ValueError("FIT export carries a null session or symbol")
+        kept = grouped.pop("SCORED", 0)
+        skipped = grouped
         if kept > MAX_ROWS:
             raise ValueError("FIT input exceeds bounded decision budget")
         cursor = db.execute(
-            f"SELECT {', '.join(f'"{c}"' for c in columns)} FROM {source} WHERE {reason} IS NULL",  # noqa: S608 - model-defined projection names
+            f"SELECT {', '.join(f'"{c}"' for c in columns)} FROM {source} "  # noqa: S608 - model-defined projection names
+            f"WHERE {reason} = 'SCORED'",
             names,
         )
         out = []
@@ -296,7 +401,7 @@ def read_joined(
                 raise ValueError("FIT export changed during projection")
         if len(out) != kept or stamps != [_stable(fd) for fd in fds]:
             raise ValueError("FIT input changed during outcome projection")
-        return Joined(out, skipped, guards, booking, inputs)
+        return Joined(out, skipped, guards, inputs)
 
 
 def synthetic_events(samples: int = 48) -> list[dict[str, Any]]:
@@ -375,17 +480,22 @@ def synthetic_events(samples: int = 48) -> list[dict[str, Any]]:
     return rows
 
 
-SAME_BAR_CAVEAT = (
-    "Outcome labels come from 1-minute bars, which cannot order a stop and a favorable level "
-    "touched in the same minute. They are booked adverse first. These rows are shadow-only "
-    "and support no ranking of sessions."
+CAVEAT = (
+    "Managed exits are unavailable on historical Table-2 rows (MANAGED_EXIT_UNAVAILABLE) until "
+    "verified native engine fills exist in a separate preregistered study. Hit-rate fields, "
+    "the empirical-Bayes prior and risk monitoring use the exporter's adverse-first one-minute "
+    "+1R labels, carry no per-row ambiguity mark, and supply no promotion evidence. These rows "
+    "are shadow-only and support no ranking of sessions."
 )
 
-
 PAIR_COUNTS = (
-    "control_pairs", "control_at_exit", "control_after_exit", "triggered_without_control",
+    "control_pairs",
+    "control_at_exit",
+    "control_after_exit",
+    "control_without_managed_exit",
+    "triggered_without_control",
     "control_refused",
-)  # fmt: skip
+)
 
 
 def checked(score: Scorecard, joined: Joined | None) -> dict[str, Any]:
@@ -394,40 +504,10 @@ def checked(score: Scorecard, joined: Joined | None) -> dict[str, Any]:
     return dict(
         guard_counts=None
         if joined is None
-        # The predicate's refusals are counted over the triggered decisions it judged.
         else joined.guards | {"control_pairs_refused_by_the_predicate": pairs["control_refused"]},
         inputs_sha256=None if joined is None else joined.inputs_sha256,
         triggered=sum(s.triggered for s in score.slices),
         control_pair_counts=pairs,
-    )
-
-
-def sensitivity_evidence(
-    score: Scorecard, receipt: dict[str, Any] | None, joined: Joined
-) -> dict[str, Any]:
-    """Headline cells under the opposite booking. No preset, leverage or prior is carried."""
-    keep = ("kind", "direction", "session", "quality_tier", "samples", "symbols", "triggered")
-    numbers = ("candidate_mean_bps_2x", "metrics", "falsification")
-    return dict(
-        schema_version="tier0.prewall-early-entry-booking-sensitivity.v1",
-        generated_utc=datetime.now(UTC).isoformat(timespec="seconds"),
-        same_bar_booking="FAVORABLE_FIRST",
-        sensitivity_only=True,
-        note=(
-            "Opposite same-bar booking: the favorable extreme of a bar counts before its "
-            "adverse extreme. A sensitivity to the labelling rule, nothing else. Nothing is "
-            "calibrated or chosen from these numbers. Hit-rate fields still use the "
-            "exporter's adverse-first labels, which this run cannot rebook."
-        ),
-        caveat=SAME_BAR_CAVEAT,
-        source=score.source,
-        window=score.window,
-        n_trials_total=score.n_trials_total,
-        receipt=receipt,
-        decisions=sum(s.samples for s in score.slices),
-        rows_left_out_by_reason=joined.left_out,
-        **checked(score, joined),
-        cohorts=[c.model_dump(mode="json", include={*keep, *numbers}) for c in score.cohorts],
     )
 
 
@@ -440,9 +520,8 @@ def evidence(
     """Per-tier cells and situation presets; the per-symbol detail stays in the manifests."""
     calibrated = [p for p in presets.presets if p.status == "CALIBRATED_SHADOW"]
     return dict(
-        same_bar_booking="ADVERSE_FIRST",
-        caveat=SAME_BAR_CAVEAT,
-        schema_version="tier0.prewall-early-entry-evidence.v1",
+        caveat=CAVEAT,
+        schema_version="tier0.prewall-early-entry-evidence.v2",
         generated_utc=datetime.now(UTC).isoformat(timespec="seconds"),
         source=score.source,
         window=score.window,
@@ -485,6 +564,10 @@ def main() -> int:
         parser.error(f"tier0_sota resolves to {source}, outside {REPO}; set PYTHONPATH=src")
     if os.environ.get("TIER0_DUCKDB_THREADS", "1") != "1":
         parser.error("TIER0_DUCKDB_THREADS must be 1")
+    if args.synthetic_smoke and (
+        args.receipt_json is not None or args.enrichment_parquet is not None
+    ):
+        parser.error("--synthetic-smoke accepts neither --enrichment-parquet nor --receipt-json")
     dest = args.output_dir.resolve()
     root = Path("/tmp").resolve()  # noqa: S108 - explicit scratch boundary
     protected = [
@@ -498,12 +581,15 @@ def main() -> int:
         or any(dest.is_relative_to(p) or p.is_relative_to(dest) for p in protected)
     ):
         parser.error("use a dedicated directory under /tmp, outside scanner roots")
-    receipt = json.loads(args.receipt_json.read_text()) if args.receipt_json else None
+    receipt = None
+    if args.receipt_json is not None:
+        loaded = json.loads(args.receipt_json.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError("the enrichment receipt must be a JSON object")
+        receipt = loaded
     joined = None
     if not args.synthetic_smoke:
         joined = read_joined(args.events_parquet, args.enrichment_parquet, receipt=receipt)
-        if joined.same_bar_booking != "ADVERSE_FIRST" and args.evidence_json is None:
-            parser.error("a favorable-first sensitivity run needs --evidence-json; nothing else")
     rows = synthetic_events() if joined is None else joined.rows
     skipped = {} if joined is None else joined.left_out
     manifests = build(
@@ -512,16 +598,6 @@ def main() -> int:
         n_trials_total=args.n_trials_total,
     )
     dest.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if joined is not None and joined.same_bar_booking != "ADVERSE_FIRST":
-        # Sensitivity only: no scorecard or preset manifest is published from this booking.
-        summary = sensitivity_evidence(manifests[0], receipt, joined)
-        args.evidence_json.write_text(json.dumps(summary, indent=1, sort_keys=True) + "\n")
-        print(
-            f"sensitivity evidence ({joined.same_bar_booking}): {args.evidence_json}; "
-            "no manifest published"
-        )
-        print(f"rows used={len(rows)} left out={json.dumps(skipped, sort_keys=True)}")
-        return 0
     for name, manifest in zip(
         ("decision_quality_scorecard.json", "lossless_24x5_preset_calibration.json"),
         manifests,

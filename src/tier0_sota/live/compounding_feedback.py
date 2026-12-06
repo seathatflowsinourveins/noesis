@@ -21,9 +21,11 @@ import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final, Literal
 
 import duckdb
@@ -1500,6 +1502,40 @@ def _load_compounding_feedback_policy_status(
     return "CORRUPT", None
 
 
+@dataclass(frozen=True, slots=True)
+class CompoundingFeedbackPolicySnapshot:
+    """The persisted feedback policy as one scan read it: ABSENT, VALID or CORRUPT.
+
+    A snapshot belongs to the scan that took it. It is passed down that scan's per-symbol
+    gate calls so they share one read of the policy file, and is never kept for a later scan.
+    """
+
+    state: Literal["ABSENT", "VALID", "CORRUPT"]
+    policy: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        # An unknown state, or a VALID state with no policy, would read as "no policy" in the
+        # gate and lift a quarantine: refuse to build such a snapshot.
+        if self.state not in ("ABSENT", "VALID", "CORRUPT"):
+            raise ValueError(f"Unknown compounding feedback policy state: {self.state!r}")
+        if (self.state == "VALID") != (self.policy is not None):
+            raise ValueError(
+                f"Compounding feedback policy snapshot state {self.state!r} does not match "
+                f"policy presence ({self.policy is not None})"
+            )
+
+
+def snapshot_compounding_feedback_policy(
+    manifest_dir: Path | None,
+) -> CompoundingFeedbackPolicySnapshot:
+    """Read the persisted feedback policy once, for the per-symbol gate calls of one scan."""
+    state, policy = _load_compounding_feedback_policy_status(manifest_dir)
+    return CompoundingFeedbackPolicySnapshot(
+        state=state,
+        policy=MappingProxyType(policy) if policy is not None else None,
+    )
+
+
 def evaluate_symbol_feedback_gate(
     manifest_dir: Path | None,
     symbol: str,
@@ -1507,12 +1543,15 @@ def evaluate_symbol_feedback_gate(
     lane_account: str | None = None,
     side: str | None = None,
     policy_override: Mapping[str, Any] | None = None,
+    policy_snapshot: CompoundingFeedbackPolicySnapshot | None = None,
     _allow_legacy_status_only: bool = False,
 ) -> dict[str, Any]:
     """Evaluate per-symbol (and optional per-lane / per-side) feedback gate fail-safe."""
     if policy_override is not None:
         policy: Mapping[str, Any] | None = policy_override
         policy_state: Literal["ABSENT", "VALID", "CORRUPT"] = "VALID"
+    elif policy_snapshot is not None:
+        policy_state, policy = policy_snapshot.state, policy_snapshot.policy
     else:
         policy_state, policy = _load_compounding_feedback_policy_status(manifest_dir)
     if policy is None:

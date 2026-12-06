@@ -31,11 +31,30 @@ WSL_SETUP_SH = REMOTE_DIR / "setup_noesis_wsl_remote_host.sh"
 WIN_SERVE_PS1 = REMOTE_DIR / "setup_noesis_windows_tailscale_serve.ps1"
 DOCTOR_SH = REMOTE_DIR / "noesis_remote_doctor.sh"
 
-EXPECTED_ORCA_VERSION = "1.4.285"
-EXPECTED_ORCA_SHA256 = "30dc50246643550d3a9c1790df678f22116a651d341eb75da44569c8e73a8326"
+EXPECTED_ORCA_VERSION = "1.4.288"
+EXPECTED_ORCA_SHA256 = "a99094e13d24133f0957e1446ae64198d91a93575246da7b5f16bece497deaf6"
 EXPECTED_ORCA_DESKTOP_DEB_SHA256 = (
-    "27552e3a2852c7663b7b174713e36a8a60d29d225e5b2b253b4c3aad394dcc4b"
+    "95ae83e58aff9e8dafcebd10c3004b217efcd7a22500bb327aca3b1f60b7da7a"
 )
+# Windows installer digest: ADR-0034 records it; no script installs or verifies that installer.
+EXPECTED_ORCA_WINDOWS_SETUP_SHA256 = (
+    "413de2b88e4ead1a3c2783a1bdc98671d44b8c56545255d17d24cd7f59aa02fe"
+)
+# Previous release (v1.4.285), kept only in the ADR-0034 2026-12-03 addendum as the repository
+# half of the rollback record. None of these may return to the setup script or to the live pin
+# statements.
+PREVIOUS_ORCA_RELEASE_SHA256 = {
+    "server archive": "30dc50246643550d3a9c1790df678f22116a651d341eb75da44569c8e73a8326",
+    "desktop package": "27552e3a2852c7663b7b174713e36a8a60d29d225e5b2b253b4c3aad394dcc4b",
+    "Windows installer": "5bda93136193d1c607c9068ddb807e9afcd2fe4c10e9c4729af9cf627fb815ca",
+}
+# Superseded v1.4.287 pin (PR #252), kept only as historical attribution in the ADR-0034
+# 2026-12-03 addendum. None of these may remain in the setup script or in the live pin statements.
+SUPERSEDED_ORCA_14287_SHA256 = {
+    "server archive": "a3a0240109ff4d968b5916eb83ae33b7bac2922179357e68fcfe3556b6ab1e15",
+    "desktop package": "82c32d52a48053d8fa4f9e6572ffc7215ec5e686893d071c345f0b803fe8a99a",
+    "Windows installer": "b9935a0f646a3e9ca6ccaaaa9b5f4d4aeb17f1d0ba0c0f76705e438a5a9dda9d",
+}
 EXPECTED_TCP_PORTS = (2222, 6768)
 EXPECTED_HTTPS_PORTS = (
     8793,
@@ -559,19 +578,29 @@ def test_wsl_setup_converges_settings_workspace_dir_and_guards_running_orca(
     assert "/var/tmp/drop-me" not in segs  # noqa: S108
     assert "/opt/stub-bin" not in segs
 
-    # 4b. version_matches_exact accepts exact 1.4.285 / v1.4.285 and rejects 1.4.2850 / 11.4.285.
-    for good_ver in ("1.4.285", "v1.4.285", "orca 1.4.285", "orca-ide v1.4.285 (linux-x64)"):
+    # 4b. version_matches_exact accepts the exact pin (bare, v-prefixed, embedded) and rejects
+    # digit collisions, a four-part version, a pre-release suffix and earlier pins.
+    pin = EXPECTED_ORCA_VERSION
+    for good_ver in (pin, f"v{pin}", f"orca {pin}", f"orca-ide v{pin} (linux-x64)"):
         ok_ver = subprocess.run(
-            [bash, str(harness), "version_matches_exact", good_ver, "1.4.285"],
+            [bash, str(harness), "version_matches_exact", good_ver, pin],
             env=env,
             capture_output=True,
             text=True,
             check=False,
         )
         assert ok_ver.returncode == 0, good_ver
-    for bad_ver in ("1.4.2850", "11.4.285", "1.4.285.1", "1.4.285-rc1", "1.4.281"):
+    for bad_ver in (
+        f"{pin}0",
+        f"1{pin}",
+        f"{pin}.1",
+        f"{pin}-rc1",
+        "1.4.281",
+        "1.4.285",
+        "1.4.287",
+    ):
         rej_ver = subprocess.run(
-            [bash, str(harness), "version_matches_exact", bad_ver, "1.4.285"],
+            [bash, str(harness), "version_matches_exact", bad_ver, pin],
             env=env,
             capture_output=True,
             text=True,
@@ -2507,14 +2536,21 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
     assert by_id["unrelated-proj"] == "/mnt/z/other-workspaces"
     assert by_id["remote-noesis"] == "/mnt/z/remote-workspaces"
 
-    # --- [P1-2] + [P2-6]: Crossed service guards (ALL 4 combos + broken systemctl + 1.4.2850) ---
+    # --- [P1-2] + [P2-6]: Crossed service guards (ALL 4 combos + broken systemctl + pin + "0") ---
     guard_cases = [
         ("srv-active-srv-replace", "1.4.281", EXPECTED_ORCA_VERSION, True, False, False),
         ("gui-active-gui-replace", EXPECTED_ORCA_VERSION, "1.4.281", False, True, False),
         ("gui-active-srv-replace", "1.4.281", EXPECTED_ORCA_VERSION, False, True, False),
         ("srv-active-gui-replace", EXPECTED_ORCA_VERSION, "1.4.281", True, False, False),
         ("systemctl-broken-srv-replace", "1.4.281", EXPECTED_ORCA_VERSION, False, False, True),
-        ("ver-142850-rejected", "1.4.2850", EXPECTED_ORCA_VERSION, True, False, False),
+        (
+            "ver-pin-plus-zero-rejected",
+            f"{EXPECTED_ORCA_VERSION}0",
+            EXPECTED_ORCA_VERSION,
+            True,
+            False,
+            False,
+        ),
     ]
     for label, s_ver, d_ver, s_act, g_act, s_broken in guard_cases:
         cg = _build_env(
@@ -5130,7 +5166,7 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     # invalid state even if precheck is bypassed directly (zero revision bump).
     tx_marker = (
         '  run_as_target python3 - "$db_path" "$lock_path" "$profile_dir" "$canonical_ws" '
-        '"$unit_name" "$target_perm" "${ORCA_VERSION:-1.4.285}" "$overrides_out_file" <<\'PY\'\n'
+        '"$unit_name" "$target_perm" "${ORCA_VERSION:-1.4.288}" "$overrides_out_file" <<\'PY\'\n'
     )
     tx_start = script_text.index(tx_marker) + len(tx_marker)
     tx_end = script_text.index("\nPY\n}\n", tx_start)
@@ -7584,6 +7620,33 @@ def test_item57_adr_runbook_and_manifest_convergence() -> None:
     assert cooldown_ver not in adr34
     assert ".ts.net" not in adr34
 
+    # The live pin statements sit above the dated addendum; the previous release is recorded
+    # only inside it (the repository half of the rollback record).
+    pin_body, addendum_found, pin_addendum = adr34.partition("\n### Addendum (2026-12-03): ")
+    assert addendum_found, "ADR-0034 missing the 2026-12-03 pin addendum"
+    for token in (
+        f"`v{EXPECTED_ORCA_VERSION}`",
+        EXPECTED_ORCA_SHA256,
+        EXPECTED_ORCA_DESKTOP_DEB_SHA256,
+        EXPECTED_ORCA_WINDOWS_SETUP_SHA256,
+    ):
+        assert token in pin_body, f"ADR-0034 pin statements missing {token!r}"
+    assert "Previous release: `v1.4.285`" in pin_addendum
+    assert "ef8cac5d3286ccdee82a25714860b2834288699a" in pin_addendum
+    assert "9559e16dfa0dc21d230acb01e7ac85a18c7eb9d8" in pin_addendum
+    assert "2b532cbb78828706c43415fb5052adddca152c19" in pin_addendum
+    setup_text = WSL_SETUP_SH.read_text(encoding="utf-8")
+    for prev_name, prev_sha256 in PREVIOUS_ORCA_RELEASE_SHA256.items():
+        assert prev_sha256 not in pin_body, f"ADR-0034 still pins the previous {prev_name}"
+        assert prev_sha256 in pin_addendum, f"ADR-0034 addendum lacks the previous {prev_name}"
+        assert prev_sha256 not in setup_text, f"setup script still carries the previous {prev_name}"
+    for sup_name, sup_sha256 in SUPERSEDED_ORCA_14287_SHA256.items():
+        assert sup_sha256 not in pin_body, f"ADR-0034 still pins superseded v1.4.287 {sup_name}"
+        assert sup_sha256 in pin_addendum, f"ADR-0034 addendum lacks superseded v1.4.287 {sup_name}"
+        assert sup_sha256 not in setup_text, (
+            f"setup script still carries superseded v1.4.287 {sup_name}"
+        )
+
     runbook = (REPO_ROOT / "docs" / "AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
     for token in (
         EXPECTED_ORCA_VERSION,
@@ -7618,6 +7681,142 @@ def test_item57_adr_runbook_and_manifest_convergence() -> None:
     assert manifest["cross_session_messaging"]["tier1_cross_runtime"]["version"] == (
         EXPECTED_ORCA_VERSION
     )
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.geteuid() == 0, reason="requires an unprivileged Linux user"
+)
+@pytest.mark.parametrize("artifact", ["server-archive", "desktop-package"])
+def test_wsl_setup_pinned_digest_mismatch_refuses_install(tmp_path: Path, artifact: str) -> None:
+    """A download that does not match its pinned SHA-256 is never installed.
+
+    The sandbox's own ``sha256sum`` stub only compares strings. This case puts a logging
+    pass-through to the real ``sha256sum`` first on ``PATH``, so the synthetic archive genuinely
+    fails the digest the script pins. The script prints no message of its own on that failure:
+    it stops on the status of ``sha256sum -c`` under ``set -e``.
+    """
+    bash = shutil.which("bash")
+    real_sha256sum = shutil.which("sha256sum")
+    assert bash is not None
+    assert real_sha256sum is not None
+    build_env, _, _ = _wsl_setup_e2e_helpers()
+
+    real_bin = tmp_path / "real-sha256sum-bin"
+    real_bin.mkdir()
+    sha_log = tmp_path / "sha256sum-calls.log"
+    sha_wrapper = real_bin / "sha256sum"
+    sha_wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'line="$(cat)"\n'
+        f'printf \'%s\\n\' "$line" >> "{sha_log}"\n'
+        f'printf \'%s\\n\' "$line" | LC_ALL=C "{real_sha256sum}" "$@"\n',
+        encoding="utf-8",
+    )
+    sha_wrapper.chmod(0o755)
+
+    # The copying curl stub that `tarball_roots` enables serves the same synthetic archive for
+    # either download, so a stale desktop package reaches its own digest check too.
+    stale_ver = "1.4.281"
+    archive_roots = (f"orca-server-{EXPECTED_ORCA_VERSION}-linux-x64",)
+    if artifact == "server-archive":
+        sandbox = build_env(
+            tmp_path / "case",
+            server_ver=stale_ver,
+            tarball_roots=archive_roots,
+            extra_path_prefix=f"{real_bin}:",
+        )
+        pinned_digest = EXPECTED_ORCA_SHA256
+        asset_name = "orca-server-linux-x64.tar.gz"
+    else:
+        sandbox = build_env(
+            tmp_path / "case",
+            deb_ver=stale_ver,
+            tarball_roots=archive_roots,
+            extra_path_prefix=f"{real_bin}:",
+        )
+        pinned_digest = EXPECTED_ORCA_DESKTOP_DEB_SHA256
+        asset_name = f"orca-ide_{EXPECTED_ORCA_VERSION}_amd64.deb"
+    install_dir = sandbox["home"] / ".local" / "opt" / "orca-server"
+    sentinel = install_dir / "sentinel.txt"
+    sentinel.write_text("keep-existing", encoding="utf-8")
+    installed_before = (install_dir / "bin" / "orca-ide").read_bytes()
+
+    proc = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=sandbox["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode != 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "REMOTE HOST READY" not in proc.stdout
+    # Exactly one download ran, for this release's asset, and exactly one digest check ran on
+    # it, fed with the digest pinned for that asset (a swapped server/deb pin fails here).
+    curl_calls = sandbox["curl_log"].read_text(encoding="utf-8").splitlines()
+    assert len(curl_calls) == 1, curl_calls
+    assert curl_calls[0].endswith(f"/download/v{EXPECTED_ORCA_VERSION}/{asset_name}")
+    assert sha_log.exists(), "the script ran no digest check on the download"
+    sha_calls = sha_log.read_text(encoding="utf-8").splitlines()
+    assert len(sha_calls) == 1, sha_calls
+    fed_digest, _, checked_path = sha_calls[0].partition("  ")
+    assert fed_digest == pinned_digest
+    assert checked_path.endswith(f"/{asset_name}")
+    assert f"/{asset_name}: FAILED" in proc.stdout, proc.stdout
+    # Nothing was installed: the existing server tree is byte-identical, no staging tree is
+    # left behind and no package install was attempted.
+    assert sentinel.read_text(encoding="utf-8") == "keep-existing"
+    assert (install_dir / "bin" / "orca-ide").read_bytes() == installed_before
+    assert not install_dir.with_name("orca-server.new").exists()
+    assert not sandbox["dpkg_log"].exists(), "dpkg must not run after a digest mismatch"
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.geteuid() == 0, reason="requires an unprivileged Linux user"
+)
+def test_wsl_setup_installed_server_newer_than_pin_fails_closed_before_download(
+    tmp_path: Path,
+) -> None:
+    """Rollback direction: the installed server reports a version newer than the pin.
+
+    This is what a reverted pin meets on a host that has already cut over. While an Orca unit is
+    active the script must refuse to replace the binary and must not download anything. The
+    version is synthetic; it names no real release.
+    """
+    bash = shutil.which("bash")
+    assert bash is not None
+    build_env, _, _ = _wsl_setup_e2e_helpers()
+
+    newer_ver = "9.9.9"
+    sandbox = build_env(tmp_path / "case", server_ver=newer_ver, serve_active=True)
+    install_dir = sandbox["home"] / ".local" / "opt" / "orca-server"
+    installed_bin = install_dir / "bin" / "orca-ide"
+    installed_before = installed_bin.read_bytes()
+    reported = subprocess.run(
+        [str(installed_bin), "--version"],
+        env=sandbox["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert reported.stdout.strip() == newer_ver, "sandbox must model a newer installed server"
+
+    proc = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=sandbox["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == 2, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "FAIL-CLOSED: refusing to replace" in proc.stderr
+    assert "while orca-serve.service is active" in proc.stderr
+    assert "REMOTE HOST READY" not in proc.stdout
+    assert not sandbox["curl_log"].exists(), "no download may run before the units are stopped"
+    assert not sandbox["dpkg_log"].exists(), "no package install may run"
+    assert installed_bin.read_bytes() == installed_before
 
 
 def _parse_dockerfile_instructions(text: str) -> list[tuple[str, str]]:

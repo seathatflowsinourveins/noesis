@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
+from tests.fixed_horizon_l1_fixtures import fixed_horizon_l1_receipt
 
 from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
@@ -433,11 +434,9 @@ def test_research_levered_conviction_falsification_bridge_and_classifier(
         unlevered_trade_returns=[0.012] * 60,
         resolution=resolved,
         n_trials_total=10,
-        precomputed_l1_markout={
-            "passive_order_submitted": True,
-            "passive_fills": res_mod.MIN_CPCV_SAMPLES,
-            "markout_bps": 1.25,
-        },
+        precomputed_l1_markout=fixed_horizon_l1_receipt(
+            "BUY", fills=res_mod.MIN_CPCV_SAMPLES, markout_bps=1.25
+        ),
     )
     assert rep["gate1_l1_markout_passed"] is True
     assert rep["promoted_1x_and_2x"] is True

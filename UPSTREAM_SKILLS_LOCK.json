@@ -90,7 +90,7 @@
     },
     {
       "skill": "finos-administer-via-cli",
-      "origin": "UPSTREAM_VERBATIM",
+      "origin": "UPSTREAM_LOCAL_ADAPTATION",
       "upstream_repo": "https://github.com/openbq-org/finos-workspace",
       "commit_sha": "a0047d50d97c8db901eb802a224da890866dafba",
       "license": "Apache-2.0",
@@ -103,8 +103,21 @@
         "terminal",
         "admin"
       ],
-      "skill_sha256": "f3f5fceb2cca86b2f0728ac3ace65d95249fe609b6aabf6cd9a372234ffc602d",
-      "dir_sha256": "27dc54efdb800065f60d760f8f884990989720a2991321fa5f7e0ecb849258e9"
+      "local_adaptation": {
+        "kind": "frontmatter_only",
+        "adapted_fields": [
+          "description",
+          "name"
+        ],
+        "body_preserved": true,
+        "reason": "Shorten frontmatter description from 1170 chars to <=1024 chars for cross-runtime Agent Skills spec compliance (with local finos- name prefix) while preserving the upstream markdown body byte-for-byte.",
+        "upstream_skill_sha256": "f22513faacc532fb53efd0c9789d1c83ff8b963a86002ccf3c48839690749fef",
+        "upstream_body_sha256": "e39ae0b791e39bdc69f7419abb91d0a5defaa1364ecace9031484b0ea3f5b485",
+        "upstream_description_chars": 1170,
+        "local_description_chars": 794
+      },
+      "skill_sha256": "4cf5b1a68fb228b7f88af61add0d04fc32b85ab06d2e4f7f1bffb902d6294b69",
+      "dir_sha256": "0f8ee09363fc6147c839a474c4ca795ddbe6d126d24edcfb72bf311a135805cf"
     },
     {
       "skill": "finos-develop-plugins",
@@ -823,5 +836,5 @@
       "dir_sha256": "29d4bd654fdc57679501bf73b2821abf4ce035c536054a3e8e90ed7ed38644c7"
     }
   ],
-  "lock_sha256": "fb43cdd9c0e9a2e32f43f058049a7f6dc6487c255c8527405469d467533278fa"
+  "lock_sha256": "bcf777c06b2e833ed5ce8ba9b4c05563d250ef188b3b4cddb616052dd46f2161"
 }

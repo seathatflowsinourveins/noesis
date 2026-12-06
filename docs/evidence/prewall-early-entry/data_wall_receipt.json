@@ -2,7 +2,7 @@
   "schema_version": "tier0.prewall-early-entry-data-wall-receipt.v1",
   "how_this_file_was_made": "Assembled by the PR's author from the machine receipts embedded below: by hand on 2026-12-02 after the third run, and brought up to date by a script on 2026-12-03 after the scorecard was built again for the Gate 1 block. The enrichment was not run again: steps 1 and 2 and their receipts are the third run's, unchanged. Step 3, the code section and the path digests are the rescore's. The entries under 'incidental_reads_inside_2026-10-02_to_2026-10-15' are a hand-written disclosure about the first run's session, carried over from the first receipt; they are not machine output. The second run, the third run and the rescore displayed and listed nothing inside that window.",
   "path_redaction": {
-    "what": "The repository forbids home-directory paths in committed files. In every JSON file of this folder two local path prefixes are replaced by the placeholders <repo> (the worktree root) and <scratch> (the scratch directory of the session that made the export and the enrichment). Nothing else differs from the build outputs; putting the prefixes back reproduces them byte for byte.",
+    "what": "Local filesystem prefixes were replaced by <repo> and <data_root>, and the public display copies of the two summary JSON files additionally withhold restricted fields under public_display_projection.v1 while preserving original outputs privately.",
     "sha256_of_the_build_outputs_before_replacement": {
       "evidence.json": "1b29153ec86772bf2900fd46e2e3892ec8e383d0bf95737999743de4e37dbd39",
       "favorable_first_sensitivity.json": "938e8734800920de9d3ee9854dad92447fff9f2561119f1fca1f1488010414fb"
@@ -456,7 +456,7 @@
         "fit_cutoff_ns": 1790899200000000000,
         "git_dirty": true,
         "git_sha": "29a3105f3e0b8d88f4a83a1c06b701107795c56c",
-        "ignition_replay_mfe_r_max_abs_diff": 0.0,
+        "ignition_replay_mfe_r_max_abs_diff": "withheld",
         "ok_by_kind_direction": [
           [
             "IGNITION",
@@ -480,77 +480,77 @@
           ]
         ],
         "ok_rows": 205033,
-        "ok_rows_without_control": 27127,
-        "reversal_climax_bar_located": 115015,
-        "reversal_hit_agreement": 1.0,
+        "ok_rows_without_control": "withheld",
+        "reversal_climax_bar_located": "withheld",
+        "reversal_hit_agreement": "withheld",
         "reversal_ok_rows": 115020,
         "same_bar_booking": "ADVERSE_FIRST",
         "same_bar_booking_rule": "Inside one 1-minute bar the adverse extreme is booked before the favorable one: a bar that touches both the stop and a favorable level counts as stopped. This is the exporter's own label convention. The opposite booking is a sensitivity only; nothing is calibrated from it and no ranking of sessions follows from these labels.",
         "same_bar_dependence_by_session_direction": [
           {
             "direction": "LONG",
-            "events": 6735,
-            "exit_dependent": 391,
-            "exit_dependent_share": 0.05805493689680772,
-            "label_hit_dependent": 10,
-            "label_hit_dependent_share": 0.0014847809948032665,
-            "rule_dependent": 399,
-            "rule_dependent_share": 0.05924276169265033,
+            "events": "withheld",
+            "exit_dependent": "withheld",
+            "exit_dependent_share": "withheld",
+            "label_hit_dependent": "withheld",
+            "label_hit_dependent_share": "withheld",
+            "rule_dependent": "withheld",
+            "rule_dependent_share": "withheld",
             "session": "AFTER_HOURS"
           },
           {
             "direction": "SHORT",
-            "events": 6833,
-            "exit_dependent": 318,
-            "exit_dependent_share": 0.04653885555392946,
-            "label_hit_dependent": 7,
-            "label_hit_dependent_share": 0.0010244402165959315,
-            "rule_dependent": 336,
-            "rule_dependent_share": 0.04917313039660471,
+            "events": "withheld",
+            "exit_dependent": "withheld",
+            "exit_dependent_share": "withheld",
+            "label_hit_dependent": "withheld",
+            "label_hit_dependent_share": "withheld",
+            "rule_dependent": "withheld",
+            "rule_dependent_share": "withheld",
             "session": "AFTER_HOURS"
           },
           {
             "direction": "LONG",
-            "events": 46020,
-            "exit_dependent": 13630,
-            "exit_dependent_share": 0.29617557583659276,
-            "label_hit_dependent": 520,
-            "label_hit_dependent_share": 0.011299435028248588,
-            "rule_dependent": 16793,
-            "rule_dependent_share": 0.3649065623641895,
+            "events": "withheld",
+            "exit_dependent": "withheld",
+            "exit_dependent_share": "withheld",
+            "label_hit_dependent": "withheld",
+            "label_hit_dependent_share": "withheld",
+            "rule_dependent": "withheld",
+            "rule_dependent_share": "withheld",
             "session": "PRE_MARKET"
           },
           {
             "direction": "SHORT",
-            "events": 51127,
-            "exit_dependent": 16434,
-            "exit_dependent_share": 0.32143485829405205,
-            "label_hit_dependent": 640,
-            "label_hit_dependent_share": 0.012517847712558922,
-            "rule_dependent": 19822,
-            "rule_dependent_share": 0.38770121462241086,
+            "events": "withheld",
+            "exit_dependent": "withheld",
+            "exit_dependent_share": "withheld",
+            "label_hit_dependent": "withheld",
+            "label_hit_dependent_share": "withheld",
+            "rule_dependent": "withheld",
+            "rule_dependent_share": "withheld",
             "session": "PRE_MARKET"
           },
           {
             "direction": "LONG",
-            "events": 48358,
-            "exit_dependent": 10662,
-            "exit_dependent_share": 0.22048058232350387,
-            "label_hit_dependent": 47,
-            "label_hit_dependent_share": 0.0009719177798916415,
-            "rule_dependent": 11098,
-            "rule_dependent_share": 0.22949667066462634,
+            "events": "withheld",
+            "exit_dependent": "withheld",
+            "exit_dependent_share": "withheld",
+            "label_hit_dependent": "withheld",
+            "label_hit_dependent_share": "withheld",
+            "rule_dependent": "withheld",
+            "rule_dependent_share": "withheld",
             "session": "RTH"
           },
           {
             "direction": "SHORT",
-            "events": 45960,
-            "exit_dependent": 9536,
-            "exit_dependent_share": 0.20748476936466492,
-            "label_hit_dependent": 50,
-            "label_hit_dependent_share": 0.0010879025239338555,
-            "rule_dependent": 9992,
-            "rule_dependent_share": 0.21740644038294168,
+            "events": "withheld",
+            "exit_dependent": "withheld",
+            "exit_dependent_share": "withheld",
+            "label_hit_dependent": "withheld",
+            "label_hit_dependent_share": "withheld",
+            "rule_dependent": "withheld",
+            "rule_dependent_share": "withheld",
             "session": "RTH"
           }
         ],
@@ -576,8 +576,8 @@
         "1:12.34"
       ],
       "outputs_sha256": {
-        "evidence.json as committed": "00b89a7187845f86eccab601c41623264056ce3b7ddb8f4446b967a298fd4772",
-        "favorable_first_sensitivity.json as committed": "d60efcbcd1d221d4da336b966261e14352aebeb8b3d8bb212b9f843435257b83",
+        "evidence.json public_display_projection_sha256": "69dadc9f3fe46c2557e71c048756a53675591f46db699602cdd24f5c0b6a02fd",
+        "favorable_first_sensitivity.json public_display_projection_sha256": "d5d201222cb275bdfa37fb94e57ade097ef3997a67c52a34c807ef53d6a392b5",
         "decision_quality_scorecard.json (not committed, 5,715,851 bytes)": "88f1adab16c618f6b49b851462d30a2a78ffe91e43d8fb11bdd09f910cd4c972",
         "lossless_24x5_preset_calibration.json (not committed, 864,578 bytes)": "8389a286e08a76bc35e19cfe8c5fb5ad2f94ac944f4a489967c333e8192ec233"
       }
@@ -615,13 +615,13 @@
       "entry": "incidental read inside 2026-10-02 to 2026-10-15",
       "time": "2026-12-02 12:24:51 America/New_York",
       "file": "/mnt/z/sota-data/prewall-lake/public-tables/short_volume.parquet",
-      "row_group": "the last of 72 row groups",
-      "how": "During a schema check, pyarrow read_row_group on the last of 72 row groups decoded that row group in memory and the author printed its first three rows.",
-      "symbol": "XTND",
+      "row_group": "withheld: one row group of this file",
+      "how": "During a schema check, pyarrow read_row_group on one row group decoded that row group in memory and the author printed three of its rows.",
+      "symbol": "withheld: one symbol outside this PR's symbol set",
       "days": [
-        "2026-10-05",
-        "2026-10-06",
-        "2026-10-07"
+        "withheld",
+        "withheld",
+        "withheld"
       ],
       "columns_shown": [
         "day",
@@ -632,8 +632,8 @@
         "market"
       ],
       "used_in": "used in no computation",
-      "detail": "XTND is not in this PR's symbol set, and the values were used in no computation, fit, test or decision. Nothing else from that row group was displayed. This happened under the brief's earlier bound of 2026-10-15, before the rule was tightened to 2026-10-01.",
-      "redisplay": "At 14:05 ET the author searched this session's own log for a row count and the search output showed part of the same printed rows again (the 2026-10-07 row and the tail of the 2026-10-06 row). No lake file was read by that search and the values were again used in nothing."
+      "detail": "The symbol is not in this PR's symbol set, and the values were used in no computation, fit, test or decision. Nothing else from that row group was displayed. This happened under the brief's earlier bound of 2026-10-15, before the rule was tightened to 2026-10-01.",
+      "redisplay": "At 14:05 ET the author searched this session's own log for a row count and the search output showed part of the same printed rows again (one of the three rows and the tail of another). No lake file was read by that search and the values were again used in nothing."
     },
     {
       "entry": "names only, no partition opened",
@@ -654,5 +654,10 @@
     "how_it_is_counted": "Counted when the manifests are built: decisions whose label end, control entry or managed exit is stamped after the FIT cutoff. A build whose count is not 0 is refused. In this run the count over 205,033 decisions is 0 and the latest outcome clock is 1790899200000000000, the cutoff itself.",
     "what_it_does_not_say": "It does not say the window 2026-10-02 to 2026-10-15 was unopened; the entries above list what the first run's session displayed or listed inside it."
   },
-  "broker_calls": 0
+  "broker_calls": 0,
+  "round4_provenance_annotation": {
+    "date": "2026-12-05",
+    "format": "public_display_projection.v1",
+    "summary": "This folder is a frozen historical research record produced by the code as it stood before round 4 of this pull request (see runs[1].receipt.code_files_sha256). Both scenarios are assumed-path (adverse-first and favorable-first sensitivity) and neither supplies promotion evidence. Hit-rate fields, the empirical-Bayes prior and risk monitoring are research inputs from the exporter's adverse-first labels. Public display copies replace withheld statistics, small or linked counts, invertible rates and misclassified receipt metrics with the literal marker \"withheld\", while genuine null values remain null. Original unmodified outputs and their digests are preserved in private custody. With this annotation, the symbol, the three days and the position of the printed rows were withheld from the first entry under `incidental_reads_inside_2026-10-02_to_2026-10-15` of this public file. Its fields `row_group`, `how`, `symbol`, `days`, `detail` and `redisplay` carry new wording, and its other five fields are unchanged."
+  }
 }

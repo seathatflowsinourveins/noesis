@@ -130,7 +130,7 @@
           "type": "string"
         },
         "last_evidence_ns": {
-          "description": "Latest label end among the decisions behind this preset, in UTC epoch nanoseconds. select_preset refuses evidence more than 7 days old.",
+          "description": "Latest label end among the decisions behind this preset, in UTC epoch nanoseconds.",
           "title": "Last Evidence Ns",
           "type": "integer"
         },
@@ -185,10 +185,11 @@
           "description": "Arguments for staging one unconfirmed one-share ticket; null when uncalibrated."
         },
         "status": {
-          "description": "CALIBRATED_SHADOW when at least 8 winners carry every calibration input and the bounds hold; otherwise uncalibrated, with no parameters.",
+          "description": "CALIBRATED_SHADOW on synthetic fixtures when at least 8 winners carry every calibration input and the bounds hold; MANAGED_EXIT_UNAVAILABLE on historical Table-2 rows; otherwise uncalibrated, with no parameters.",
           "enum": [
             "CALIBRATED_SHADOW",
-            "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"
+            "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+            "MANAGED_EXIT_UNAVAILABLE"
           ],
           "title": "Status",
           "type": "string"
@@ -217,7 +218,7 @@
     },
     "SituationPreset": {
       "additionalProperties": false,
-      "description": "Exit parameters of one market situation, pooled over the symbols of a quality tier.\n\nShadow only. The outcomes behind it are 1-minute-bar labels booked adverse first inside\na bar; they support no ranking of sessions.",
+      "description": "Exit parameters of one market situation, pooled over the symbols of a quality tier.\n\nShadow only. Historical Table-2 cells with samples report MANAGED_EXIT_UNAVAILABLE;\nsessions with no pre-wall bars keep NOT_VALIDATED_NO_PREWALL_BARS.",
       "properties": {
         "calibration_metadata": {
           "anyOf": [
@@ -240,7 +241,7 @@
           "type": "string"
         },
         "natr_bucket": {
-          "description": "Pooled trailing schedule of the engine by daily NATR: LOW at or below 0.015, MEDIUM at or below 0.030, HIGH above (fractions of price).",
+          "description": "Pooled schedule bucket by daily NATR: LOW at or below 0.015, MEDIUM at or below 0.030, HIGH above (fractions of price).",
           "enum": [
             "LOW",
             "MEDIUM",
@@ -284,10 +285,11 @@
           "type": "string"
         },
         "status": {
-          "description": "CALIBRATED_SHADOW when at least 8 winners carry every calibration input and the bounds hold. NOT_VALIDATED_NO_PREWALL_BARS when the pre-wall lake has no bars in this session at all (OVERNIGHT): nothing about it is validated on real data.",
+          "description": "CALIBRATED_SHADOW on synthetic fixtures when at least 8 winners carry every calibration input and the bounds hold. MANAGED_EXIT_UNAVAILABLE on historical Table-2 cells with samples. NOT_VALIDATED_NO_PREWALL_BARS when the pre-wall lake has no bars in this session at all (OVERNIGHT): nothing about it is validated on real data.",
           "enum": [
             "CALIBRATED_SHADOW",
             "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+            "MANAGED_EXIT_UNAVAILABLE",
             "NOT_VALIDATED_NO_PREWALL_BARS"
           ],
           "title": "Status",
@@ -431,10 +433,10 @@
       "type": "object"
     }
   },
-  "$id": "https://noesis.invalid/schemas/lossless_24x5_preset_calibration.v1.schema.json",
+  "$id": "https://noesis.invalid/schemas/lossless_24x5_preset_calibration.v2.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Offline, shadow-only 24/5 exit presets calibrated on pre-wall FIT decisions.\n\nNo code on main reads `tier0.lossless-24x5-preset-calibration.v1`. `promotion_eligible`\nand every `live_intake` are false, and nothing here changes an order today.",
+  "description": "Offline, shadow-only 24/5 exit preset manifest contract.\n\nNo code on main reads `tier0.lossless-24x5-preset-calibration.v2`. Historical TABLE2\nmanifests carry no calibrated parameters (MANAGED_EXIT_UNAVAILABLE); `promotion_eligible`\nand every `live_intake` are false, and nothing here changes an order today.",
   "properties": {
     "broker_calls": {
       "const": 0,
@@ -452,7 +454,7 @@
     },
     "holdout_outcome_reads": {
       "const": 0,
-      "description": "Decisions in this file whose label end, control entry or managed exit is stamped after the FIT cutoff (count). Counted when the file is built; a build whose count is not 0 cannot be published.",
+      "description": "Decisions in this file whose label end, control entry or fixture exit clock is stamped after the FIT cutoff (count). Counted when the file is built; a build whose count is not 0 cannot be published.",
       "title": "Holdout Outcome Reads",
       "type": "integer"
     },
@@ -472,8 +474,8 @@
       "type": "boolean"
     },
     "schema_version": {
-      "const": "tier0.lossless-24x5-preset-calibration.v1",
-      "default": "tier0.lossless-24x5-preset-calibration.v1",
+      "const": "tier0.lossless-24x5-preset-calibration.v2",
+      "default": "tier0.lossless-24x5-preset-calibration.v2",
       "description": "Contract name of this file.",
       "title": "Schema Version",
       "type": "string"
@@ -487,7 +489,7 @@
       "type": "array"
     },
     "source": {
-      "description": "TABLE2 for events of the Table-2 playback export; SYNTHETIC for fixture events, which select_preset never serves.",
+      "description": "TABLE2 for historical events of the Table-2 playback export (which carry no managed exits); SYNTHETIC for generated fixture events that substantiate nothing historical.",
       "enum": [
         "TABLE2",
         "SYNTHETIC"

@@ -54,6 +54,9 @@ if int(datetime(2026, 10, 1, 20, tzinfo=NY).timestamp()) * 10**9 != FIT_NS:
 WALL = "2026-10-15"
 MINUTE = 60 * 10**9
 MISSING = "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"
+# Historical Table-2 rows carry no verified native managed exits until a separate
+# preregistered native-engine study produces them.
+UNAVAILABLE = "MANAGED_EXIT_UNAVAILABLE"
 COST_BPS = TCA_CALIBRATED_COST_BPS_1X * 2  # round trip at the engine's calibrated TCA cost
 MIN_EVENTS = DEFAULT_MIN_EVENTS_FOR_MAX_LEVERAGE  # 8
 K_PRIOR = DEFAULT_SCARCITY_PRIOR_STRENGTH  # 15
@@ -95,13 +98,105 @@ def fit_ns(value: object) -> int:
     return value
 
 
-# Outcome columns of the managed exit. A row that carries any of them must also carry the
-# time of that exit, `exit_ns`, so the exit can be placed inside the row's own label window.
+# Outcome columns of a managed exit (SYNTHETIC fixtures only). A row that carries any of
+# them must also carry `exit_ns`, so the exit can be placed inside the row's label window.
 MANAGED_OUTCOMES = (
     "exit_price", "realized_r", "mae_r", "gain_protect_triggered", "gain_protect_saved_bps",
     "adverse_cut_saved_bps", "fast_sell", "adverse_flip",
 )  # fmt: skip
 OUTCOME_CLOCKS = ("label_end_ns", "delayed_entry_ns", "exit_ns")
+
+# Exact partition of Event fields for historical TABLE2 rows:
+# - HISTORICAL_EVENT_FIELDS: admissible on TABLE2 rows (exporter columns + decision-time
+#   enrichment + observed 2-minute control open).
+# - ASSUMED_PATH_FIELDS: withheld from TABLE2 rows (18 fields from the deleted bar walk
+#   plus prior_exit_ns, cooldown_bars and spread_bps, which no historical producer emits).
+HISTORICAL_EVENT_FIELDS: tuple[str, ...] = (
+    "event_id",
+    "symbol",
+    "event_kind",
+    "direction",
+    "session",
+    "liq_cohort",
+    "quality_tier",
+    "signal_bar_close_ns",
+    "label_end_ns",
+    "entry_price",
+    "hit_1r",
+    "reversal_hit",
+    "mfe_r",
+    "natr_daily_pit",
+    "feature_asof_ns",
+    "trf_available_ns",
+    "trf_session",
+    "trf_ratio",
+    "volume_buildup_ratio",
+    "mtf_1m",
+    "mtf_5m",
+    "mtf_15m",
+    "mtf_1h",
+    "mtf_1d",
+    "bar_vol_ratio",
+    "decisive_score",
+    "delayed_entry_ns",
+    "delayed_entry_price",
+    "wick_fraction",
+    "extension_natr",
+    "climax_idx",
+    "brk_idx",
+    "entry_idx",
+    "disarmed",
+)
+ASSUMED_PATH_FIELDS: tuple[str, ...] = (
+    # Deleted bar-walk outcomes & winner-noise fields (18)
+    "replay_mfe_r",
+    "exit_price",
+    "exit_ns",
+    "lead_bars",
+    "realized_r",
+    "mae_r",
+    "gain_protect_triggered",
+    "gain_protect_saved_bps",
+    "adverse_cut_saved_bps",
+    "fast_sell",
+    "adverse_flip",
+    "stop_first",
+    "trail_required_pct",
+    "ema_vwap_break_bars",
+    "adverse_cut_r",
+    "fast_sell_trigger_r",
+    "gain_arm_r",
+    "gain_lock_r",
+    # Supplied by no historical TABLE2 producer (3)
+    "prior_exit_ns",
+    "cooldown_bars",
+    "spread_bps",
+)
+ASSUMED_PATH_COLUMNS: tuple[str, ...] = ASSUMED_PATH_FIELDS + (
+    "exit_cause",
+    "managed_stop_frac",
+    "replay_hit_1r",
+    "same_bar_booking",
+    "same_bar_rule_dependent",
+    "exit_depends_on_booking",
+    "label_hit_depends_on_booking",
+)
+FILL_DERIVED_METRICS: tuple[str, ...] = (
+    "control_mean_bps_2x",
+    "edge_vs_control_bps_2x",
+    "edge_vs_control_hac_t",
+    "lead_time_p05_bars",
+    "lead_time_p50_bars",
+    "mfe_capture_ratio",
+    "mae_adverse_ratio",
+    "gain_protect_capture_bps",
+    "gain_protect_trigger_rate",
+    "adverse_cut_savings_bps",
+    "fast_sell_precision",
+    "fast_sell_recall",
+    "disarm_precision",
+    "stop_first_rate",
+)
 
 
 def seal(rows: Sequence[Mapping[str, Any]]) -> None:
@@ -257,36 +352,25 @@ def holdout_outcome_reads(events: Sequence[Event]) -> int:
     )
 
 
-ControlState = Literal["EXECUTABLE", "AT_EXIT", "AFTER_EXIT", "NO_CONTROL_BAR", "REFUSED"]
+ControlState = Literal[
+    "EXECUTABLE", "AT_EXIT", "AFTER_EXIT", "NO_CONTROL_BAR", "NO_MANAGED_EXIT", "REFUSED"
+]
 CONTROL_DELAY_NS = 2 * MINUTE  # the control enters two minutes after the signal bar's close
 
 
 def control_state(e: Event) -> ControlState:
     """Whether a decision has a paired control. Every control number is decided here.
 
-    The control is the same decision entered two minutes late. `delayed_entry_ns` is the
-    open instant of the 1-minute bar that opens exactly two minutes after the signal bar's
-    close, and `delayed_entry_price` is that bar's open. `exit_ns` is the managed exit's
-    time: the open instant of a bar that opens beyond the stop, otherwise the close instant
-    of the bar in which the exit happened (a stop touched inside it, an exit on its close,
-    or the label end).
-
-    An exit stamped at the control's own clock has therefore happened no later than the
-    control could enter: it is either that same opening print, where the exit rule already
-    holds at the entry, or it lies inside the bar that closes at that instant. So the late
-    entry is executable only when its clock is strictly before the exit's:
-    `delayed_entry_ns < exit_ns`. That is the pair every headline control number uses.
+    The control is the same decision entered two minutes late, at the open of the 1-minute
+    bar opening exactly two minutes after the signal bar's close.
 
     - NO_CONTROL_BAR: no clock and no price; no bar opens at the control minute.
-    - REFUSED: a price without its clock, a clock without its price, a price that is not
-      finite and positive, a clock that is not exactly two minutes after the signal, or no
-      managed exit to pair with. Never priced.
+    - REFUSED: malformed control (price without clock, clock without price, non-finite or
+      non-positive price, clock not two minutes after signal, or half an exit). Never priced.
+    - NO_MANAGED_EXIT: well-formed control on a decision with neither exit clock nor exit
+      price (historical TABLE2 rows carry no managed exits).
     - AFTER_EXIT, AT_EXIT: a valid control whose entry is after, or at, the exit's time.
     - EXECUTABLE: a valid control that enters strictly before the exit's time.
-
-    Executable pairs are those whose early entry was still open at the control's clock. That
-    is known only afterwards, so their numbers describe late entry against early entry
-    among surviving decisions and are not an estimate of what entering late would earn.
     """
     clock, price = e.delayed_entry_ns, e.delayed_entry_price
     if clock is None and price is None:
@@ -297,9 +381,11 @@ def control_state(e: Event) -> ControlState:
         or not isfinite(price)
         or price <= 0
         or clock != e.signal_bar_close_ns + CONTROL_DELAY_NS
-        or e.exit_ns is None
-        or e.exit_price is None
     ):
+        return "REFUSED"
+    if e.exit_ns is None and e.exit_price is None:
+        return "NO_MANAGED_EXIT"
+    if e.exit_ns is None or e.exit_price is None:
         return "REFUSED"
     if clock < e.exit_ns:
         return "EXECUTABLE"
@@ -332,25 +418,42 @@ class Metrics(Strict):
     """Decision metrics of one slice or cell.
 
     The control is the same decision entered two minutes late, at the open of the bar that
-    opens at exactly that minute. The three control numbers cover the triggered decisions
-    whose control is executable, as `control_state` defines it: the control enters strictly
-    before the managed exit's time. The five counts place every triggered decision in one
-    state: `control_pairs` executable, `control_at_exit`, `control_after_exit`,
-    `triggered_without_control` (no bar at the control minute) and `control_refused`. A
-    decision in any state stays in every number that is not a control number.
+    opens at exactly that minute. Triggered decisions fall into six states: `control_pairs`
+    executable, `control_at_exit`, `control_after_exit`, `control_without_managed_exit`
+    (valid control with no managed exit), `triggered_without_control` (no bar at the control
+    minute) and `control_refused`. Historical Table-2 rows report MANAGED_EXIT_UNAVAILABLE
+    where triggered decisions lack native managed exits; `trigger_precision` is a research
+    input from the exporter's adverse-first one-minute +1R labels, carries no per-row
+    ambiguity mark, and supplies no promotion evidence.
     """
 
-    status: Literal["CALIBRATED", "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"]
+    status: Literal[
+        "CALIBRATED",
+        "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+        "MANAGED_EXIT_UNAVAILABLE",
+    ]
     control_mean_bps_2x: Metric
     edge_vs_control_bps_2x: Metric
     edge_vs_control_hac_t: Metric
     control_pairs: int = Field(ge=0)
     control_at_exit: int = Field(ge=0)
     control_after_exit: int = Field(ge=0)
+    control_without_managed_exit: int = Field(
+        ge=0,
+        description=(
+            "Triggered decisions with a valid two-minute control open but no managed exit (count)."
+        ),
+    )
     triggered_without_control: int = Field(ge=0)
     control_refused: int = Field(ge=0)
     control_timing_sensitivity: TimingSensitivity
-    trigger_precision: Metric
+    trigger_precision: Metric = Field(
+        description=(
+            "Research input from the exporter's adverse-first one-minute +1R labels (hit_1r / "
+            "reversal_hit) over triggered decisions (ratio); carries no per-row ambiguity mark "
+            "and supplies no promotion evidence."
+        )
+    )
     lead_time_p05_bars: Metric
     lead_time_p50_bars: Metric
     mfe_capture_ratio: Metric
@@ -428,7 +531,7 @@ def qualifies(e: Event) -> bool | None:
 
 def returns(e: Event, cost: int, *, delayed: bool = False) -> float | None:
     """Net return in bps of the decision, or of its two-minute control when `delayed`."""
-    if delayed and control_state(e) in ("NO_CONTROL_BAR", "REFUSED"):
+    if delayed and control_state(e) in ("NO_CONTROL_BAR", "NO_MANAGED_EXIT", "REFUSED"):
         return None
     entry = e.delayed_entry_price if delayed else e.entry_price
     if entry is None or e.exit_price is None:
@@ -534,6 +637,7 @@ def metrics(rows: Sequence[Event]) -> Metrics:
         control_pairs=headline.pairs,
         control_at_exit=controls.count("AT_EXIT"),
         control_after_exit=controls.count("AFTER_EXIT"),
+        control_without_managed_exit=controls.count("NO_MANAGED_EXIT"),
         triggered_without_control=controls.count("NO_CONTROL_BAR"),
         control_refused=controls.count("REFUSED"),
     )
@@ -542,21 +646,60 @@ def metrics(rows: Sequence[Event]) -> Metrics:
         exit_at_or_after_control_entry=over("EXECUTABLE", "AT_EXIT"),
         exit_after_control_entry=headline,
     )
+    if None in states:
+        status: Literal[
+            "CALIBRATED",
+            "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+            "MANAGED_EXIT_UNAVAILABLE",
+        ] = MISSING
+    elif triggered and all(e.exit_ns is None and e.exit_price is None for e in triggered):
+        status = UNAVAILABLE
+    elif None in values.values():
+        status = MISSING
+    else:
+        status = "CALIBRATED"
     return Metrics.model_validate(
-        {"status": MISSING if None in values.values() else "CALIBRATED"}
-        | values
-        | counts
-        | {"control_timing_sensitivity": sensitivity}
+        {"status": status} | values | counts | {"control_timing_sensitivity": sensitivity}
     )
 
 
 class EB(Strict):
-    alpha: FiniteFloat
-    beta: FiniteFloat
-    vhm: FiniteFloat
-    k_bs: Metric
+    """Empirical-Bayes prior fit on the exporter's adverse-first one-minute +1R labels.
+
+    Research input only: carries no per-row ambiguity mark and supplies no promotion evidence.
+    """
+
+    alpha: FiniteFloat = Field(
+        description=(
+            "Empirical-Bayes Beta alpha parameter fitted on exporter adverse-first +1R labels "
+            "(research input)."
+        )
+    )
+    beta: FiniteFloat = Field(
+        description=(
+            "Empirical-Bayes Beta beta parameter fitted on exporter adverse-first +1R labels "
+            "(research input)."
+        )
+    )
+    vhm: FiniteFloat = Field(
+        description=(
+            "Between-group variance estimate over exporter adverse-first +1R labels "
+            "(research input)."
+        )
+    )
+    k_bs: Metric = Field(
+        description=(
+            "Buhlmann-Straub shrinkage constant over exporter adverse-first +1R labels "
+            "(research input)."
+        )
+    )
     fallback: Literal["NONE", "NONPOSITIVE_VHM", "MLE_DID_NOT_CONVERGE"]
-    posterior_hit_rate: FiniteFloat
+    posterior_hit_rate: FiniteFloat = Field(
+        description=(
+            "Posterior hit-rate research input from exporter adverse-first +1R labels (ratio); "
+            "supplies no promotion evidence."
+        )
+    )
 
 
 def empirical_bayes(groups: Sequence[tuple[int, int]]) -> list[EB]:
@@ -606,11 +749,38 @@ def empirical_bayes(groups: Sequence[tuple[int, int]]) -> list[EB]:
 
 
 class Shadow(Strict):
+    """Online shift monitor over the exporter's adverse-first one-minute +1R labels.
+
+    Research input only: carries no per-row ambiguity mark and supplies no promotion evidence.
+    """
+
     mode: Literal["SHADOW_ONLY"] = "SHADOW_ONLY"
-    threshold: Metric = None
-    reference_ucb: Metric = None
-    online_lcb: Metric = None
-    harmful_shift_detected: bool | None = None
+    threshold: Metric = Field(
+        default=None,
+        description=(
+            "MAPIE risk-monitoring threshold on exporter adverse-first +1R labels (research input)."
+        ),
+    )
+    reference_ucb: Metric = Field(
+        default=None,
+        description=(
+            "Reference upper confidence bound on exporter adverse-first +1R labels "
+            "(research input)."
+        ),
+    )
+    online_lcb: Metric = Field(
+        default=None,
+        description=(
+            "Online lower confidence bound on exporter adverse-first +1R labels (research input)."
+        ),
+    )
+    harmful_shift_detected: bool | None = Field(
+        default=None,
+        description=(
+            "Whether shift monitor flagged exporter adverse-first +1R labels (research input); "
+            "supplies no promotion evidence."
+        ),
+    )
 
 
 def shadow(rows: Sequence[Event]) -> Shadow:
@@ -809,6 +979,20 @@ RESEARCH_GATE_KEYS: Mapping[str, str] = {
     "hansen_spa_significant": "5_hansen_spa_significant",
     "hac_t_stat_significant": "6_hac_t_stat_significant",
 }
+RESEARCH_VERDICTS = (
+    "PROMOTE",
+    "DISCARD",
+    "DISCARD_INSUFFICIENT_PATHS",
+    "DISCARD_INSUFFICIENT_TRADES",
+)
+Verdict = Literal[
+    "PROMOTE",
+    "DISCARD",
+    "DISCARD_INSUFFICIENT_PATHS",
+    "DISCARD_INSUFFICIENT_TRADES",
+    "DISCARD_GATE1_CLOSED",
+    "MANAGED_EXIT_UNAVAILABLE",
+]
 RESEARCH_L1_KEYS = ("passive_order_submitted", "partially_filled", "passive_filled")
 
 
@@ -857,7 +1041,13 @@ class Falsification(Strict):
     dsr: Metric
     hac_t: Metric
     spa_p: Metric
-    verdict: str
+    verdict: Verdict = Field(
+        description=(
+            "Final six-gate verdict: PROMOTE iff all six gates pass; DISCARD_GATE1_CLOSED iff "
+            "research gates 2-6 pass while Gate 1 stays closed; MANAGED_EXIT_UNAVAILABLE when "
+            "triggered decisions lack verified native exits; else research discard reason."
+        )
+    )
     cpcv_splits: int
     cpcv_oos_paths: int
     cpcv_min_samples: Literal[48]
@@ -871,6 +1061,36 @@ class Falsification(Strict):
             raise ValueError("Gate 1 needs its own conditions met and shared eligibility")
         if self.promoted != all(self.gates.model_dump().values()):
             raise ValueError("promoted must say exactly whether all six gates are open")
+        research_open = all(getattr(self.gates, k) for k in RESEARCH_GATE_KEYS)
+        if self.verdict == UNAVAILABLE:
+            if (
+                self.n_trades != 0
+                or any(
+                    v is not None
+                    for v in (
+                        self.mean_bps,
+                        self.cpcv_oos_mean_bps,
+                        self.dsr,
+                        self.hac_t,
+                        self.spa_p,
+                    )
+                )
+                or self.cpcv_splits != 0
+                or self.cpcv_oos_paths != 0
+                or any(getattr(self.gates, k) for k in RESEARCH_GATE_KEYS)
+                or self.promoted
+            ):
+                raise ValueError(
+                    "MANAGED_EXIT_UNAVAILABLE requires zero trades, null statistics "
+                    "and false research gates"
+                )
+            return self
+        if (self.verdict == "PROMOTE") != self.promoted:
+            raise ValueError("verdict PROMOTE requires six-gate promoted=True")
+        if (self.verdict == "DISCARD_GATE1_CLOSED") != (research_open and not self.promoted):
+            raise ValueError(
+                "DISCARD_GATE1_CLOSED requires all five research gates open with promoted=False"
+            )
         return self
 
 
@@ -878,16 +1098,56 @@ def falsification(
     rows: Sequence[Event], l1: L1 | None, cost: Literal[1, 2], *, n_trials_total: int = 1
 ) -> Falsification:
     values = [returns(e, cost) for e in rows]
-    sample = [v / 10_000 for v in values if v is not None] if None not in values else []
+    missing = sum(v is None for v in values)
     if cpcv_min_samples() != 48:
         raise ValueError("unexpected upstream CPCV contract")
-    result = falsify_trade_returns(np.asarray(sample), n_trials_total=n_trials_total)
     # The upstream optional-L1 wrapper treats None as passing. Never use it here.
     gate1 = Gate1(
         own_conditions=own_gate1_conditions(rows, l1),
         shared_eligibility=shared_gate1_eligibility(),
     )
-    gates = Gates(hftbacktest_l1_markout=gate1.open, **research_gates(result))
+    if rows and missing == len(rows):
+        gates = Gates(
+            hftbacktest_l1_markout=gate1.open,
+            **dict.fromkeys(RESEARCH_GATE_KEYS, False),
+        )
+        return Falsification(
+            cost_mult=cost,
+            round_trip_cost_bps=str(COST_BPS * cost),
+            n_trials_total=n_trials_total,
+            n_trades=0,
+            mean_bps=None,
+            cpcv_oos_mean_bps=None,
+            dsr=None,
+            hac_t=None,
+            spa_p=None,
+            verdict=UNAVAILABLE,
+            cpcv_min_samples=48,
+            cpcv_splits=0,
+            cpcv_oos_paths=0,
+            gate1=gate1,
+            gates=gates,
+            promoted=False,
+        )
+    if missing:
+        raise ValueError(
+            f"{missing} of {len(rows)} triggered decisions carry no return at {cost}x cost"
+        )
+    sample = [v / 10_000 for v in values if v is not None]
+    result = falsify_trade_returns(np.asarray(sample), n_trials_total=n_trials_total)
+    raw_verdict = result.get("verdict")
+    if raw_verdict not in RESEARCH_VERDICTS:
+        raise ValueError(f"unexpected research verdict: {raw_verdict!r}")
+    r_gates = research_gates(result)
+    gates = Gates(hftbacktest_l1_markout=gate1.open, **r_gates)
+    promoted = all(gates.model_dump().values())
+    research_open = all(r_gates.values())
+    if promoted:
+        verdict: Verdict = "PROMOTE"
+    elif research_open:
+        verdict = "DISCARD_GATE1_CLOSED"
+    else:
+        verdict = raw_verdict
     # No honest PBO estimate from one predeclared rule. Upstream Gate 4 stays closed.
     return Falsification(
         cost_mult=cost,
@@ -899,13 +1159,13 @@ def falsification(
         dsr=_finite(result.get("dsr")),
         hac_t=_finite(result.get("hac_t")),
         spa_p=_finite(result.get("spa_p")),
-        verdict=str(result["verdict"]),
+        verdict=verdict,
         cpcv_min_samples=48,
         cpcv_splits=int(result["cpcv_splits"]),
         cpcv_oos_paths=int(result["cpcv_oos_paths"]),
         gate1=gate1,
         gates=gates,
-        promoted=all(gates.model_dump().values()),
+        promoted=promoted,
     )
 
 
@@ -940,6 +1200,7 @@ class Leverage(Strict):
         "NOT_SIX_GATE_PROMOTED",
         "SCARCE_EVENTS",
         "NO_POSITIVE_EDGE_AFTER_2X_COST",
+        "MANAGED_EXIT_UNAVAILABLE",
     ]
 
     @model_validator(mode="after")
@@ -983,9 +1244,10 @@ class Cohort(Strict):
     ETF inside the cell is still capped at 1.00x by `leverage_ceiling(symbol=...)`;
     `leveraged_etf_samples` says how much of the cell's evidence comes from such symbols.
 
-    Shadow only. Outcome labels come from 1-minute bars, which cannot order a stop and a
-    favorable level touched in the same minute; they are booked adverse first. The cells
-    support no ranking of sessions.
+    Shadow only. Historical Table-2 cells carry no managed exits (MANAGED_EXIT_UNAVAILABLE).
+    Hit-rate and Empirical-Bayes prior fields are research inputs from the exporter's
+    adverse-first one-minute +1R labels, carry no per-row ambiguity mark, and supply no
+    promotion evidence. The cells support no ranking of sessions.
     """
 
     kind: Kind
@@ -999,7 +1261,12 @@ class Cohort(Strict):
     disarmed: int = Field(ge=0)
     candidate_mean_bps_2x: Metric
     metrics: Metrics
-    prior_hit_rate: EB
+    prior_hit_rate: EB = Field(
+        description=(
+            "Empirical-Bayes prior research input from the exporter's adverse-first one-minute "
+            "+1R labels; carries no per-row ambiguity mark and supplies no promotion evidence."
+        )
+    )
     falsification: list[Falsification]
     leverage: Leverage
 
@@ -1008,6 +1275,13 @@ class Cohort(Strict):
         promoted = {f.cost_mult for f in self.falsification if f.promoted}
         if self.leverage.basis == "SIX_GATE_PROMOTED" and promoted != {1, 2}:
             raise ValueError("leverage basis claims a promotion the gates do not show")
+        if len(self.falsification) == 2 and (self.leverage.basis == UNAVAILABLE) != (
+            self.falsification[1].verdict == UNAVAILABLE
+        ):
+            raise ValueError(
+                "leverage basis MANAGED_EXIT_UNAVAILABLE must agree with the 2x "
+                "falsification verdict"
+            )
         return self
 
 
@@ -1029,7 +1303,7 @@ class Manifest(Strict):
         WALL,
     )
     holdout_outcome_reads: Literal[0] = _doc(
-        "Decisions in this file whose label end, control entry or managed exit is stamped "
+        "Decisions in this file whose label end, control entry or fixture exit clock is stamped "
         "after the FIT cutoff (count). Counted when the file is built; a build whose count "
         "is not 0 cannot be published."
     )
@@ -1042,8 +1316,8 @@ class Manifest(Strict):
         False,
     )
     source: Literal["TABLE2", "SYNTHETIC"] = _doc(
-        "TABLE2 for events of the Table-2 playback export; SYNTHETIC for fixture events, "
-        "which select_preset never serves."
+        "TABLE2 for historical events of the Table-2 playback export (which carry no managed "
+        "exits); SYNTHETIC for generated fixture events that substantiate nothing historical."
     )
 
 
@@ -1055,13 +1329,42 @@ class PilotContract(Strict):
 
 
 class Scorecard(Manifest):
-    schema_version: Literal["tier0.decision-quality-scorecard.v1"] = (
-        "tier0.decision-quality-scorecard.v1"
+    schema_version: Literal["tier0.decision-quality-scorecard.v2"] = (
+        "tier0.decision-quality-scorecard.v2"
     )
     nautilus_pilot: PilotContract
     n_trials_total: int = Field(ge=1)
     slices: list[Slice]
     cohorts: list[Cohort]
+
+    @model_validator(mode="after")
+    def historical_carries_no_simulated_fills(self) -> Scorecard:
+        if self.source != "TABLE2":
+            return self
+        for s in self.slices:
+            _refuse_table2_metrics(s.metrics)
+            for f in s.falsification:
+                if f.n_trades > 0 or (s.triggered > 0 and f.verdict != UNAVAILABLE):
+                    raise ValueError("TABLE2 scorecard cannot carry fill-derived falsification")
+        for c in self.cohorts:
+            _refuse_table2_metrics(c.metrics)
+            if c.candidate_mean_bps_2x is not None:
+                raise ValueError("TABLE2 cohort cannot carry fill-derived candidate_mean_bps_2x")
+            for f in c.falsification:
+                if f.n_trades > 0 or (c.triggered > 0 and f.verdict != UNAVAILABLE):
+                    raise ValueError("TABLE2 cohort cannot carry fill-derived falsification")
+            if c.triggered > 0 and c.leverage.basis != UNAVAILABLE:
+                raise ValueError("TABLE2 cohort leverage must report MANAGED_EXIT_UNAVAILABLE")
+        return self
+
+
+def _refuse_table2_metrics(m: Metrics) -> None:
+    if m.status == "CALIBRATED":
+        raise ValueError("TABLE2 metrics cannot carry CALIBRATED status")
+    if any(getattr(m, name) is not None for name in FILL_DERIVED_METRICS):
+        raise ValueError("TABLE2 metrics cannot carry fill-derived numbers")
+    if m.control_pairs > 0 or m.control_at_exit > 0 or m.control_after_exit > 0:
+        raise ValueError("TABLE2 metrics cannot carry paired managed-exit control counts")
 
 
 class StagePreset(Strict):
@@ -1222,26 +1525,28 @@ def _check_metadata(meta: CalibrationMetadata, session: Session, natr: Decimal) 
 class SituationPreset(Strict):
     """Exit parameters of one market situation, pooled over the symbols of a quality tier.
 
-    Shadow only. The outcomes behind it are 1-minute-bar labels booked adverse first inside
-    a bar; they support no ranking of sessions.
+    Shadow only. Historical Table-2 cells with samples report MANAGED_EXIT_UNAVAILABLE;
+    sessions with no pre-wall bars keep NOT_VALIDATED_NO_PREWALL_BARS.
     """
 
     quality_tier: Tier = _doc("ADR-0039 liquidity and quality tier of the pooled symbols.")
     direction: Direction = _doc("LONG or SHORT leg.")
     session: Session = _doc("24/5 session of the entry.")
     natr_bucket: Literal["LOW", "MEDIUM", "HIGH"] = _doc(
-        "Pooled trailing schedule of the engine by daily NATR: LOW at or below 0.015, MEDIUM "
+        "Pooled schedule bucket by daily NATR: LOW at or below 0.015, MEDIUM "
         "at or below 0.030, HIGH above (fractions of price)."
     )
     samples: int = Field(ge=0, description="Decisions in this situation (count).")
     status: Literal[
         "CALIBRATED_SHADOW",
         "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+        "MANAGED_EXIT_UNAVAILABLE",
         "NOT_VALIDATED_NO_PREWALL_BARS",
     ] = _doc(
-        "CALIBRATED_SHADOW when at least 8 winners carry every calibration input and the "
-        "bounds hold. NOT_VALIDATED_NO_PREWALL_BARS when the pre-wall lake has no bars in "
-        "this session at all (OVERNIGHT): nothing about it is validated on real data."
+        "CALIBRATED_SHADOW on synthetic fixtures when at least 8 winners carry every calibration "
+        "input and the bounds hold. MANAGED_EXIT_UNAVAILABLE on historical Table-2 cells with "
+        "samples. NOT_VALIDATED_NO_PREWALL_BARS when the pre-wall lake has no bars in this "
+        "session at all (OVERNIGHT): nothing about it is validated on real data."
     )
     promotion_eligible: Literal[False] = _doc("Always false: shadow only.", False)
     calibration_metadata: CalibrationMetadata | None = _doc(
@@ -1283,13 +1588,17 @@ class Preset(Strict):
         "at or below 0.030, HIGH above (fractions of price). Part of the key."
     )
     last_evidence_ns: int = _doc(
-        "Latest label end among the decisions behind this preset, in UTC epoch nanoseconds. "
-        "select_preset refuses evidence more than 7 days old."
+        "Latest label end among the decisions behind this preset, in UTC epoch nanoseconds."
     )
     samples: int = Field(ge=1, description="Decisions behind this preset (count).")
-    status: Literal["CALIBRATED_SHADOW", "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"] = _doc(
-        "CALIBRATED_SHADOW when at least 8 winners carry every calibration input and the "
-        "bounds hold; otherwise uncalibrated, with no parameters."
+    status: Literal[
+        "CALIBRATED_SHADOW",
+        "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+        "MANAGED_EXIT_UNAVAILABLE",
+    ] = _doc(
+        "CALIBRATED_SHADOW on synthetic fixtures when at least 8 winners carry every calibration "
+        "input and the bounds hold; MANAGED_EXIT_UNAVAILABLE on historical Table-2 rows; "
+        "otherwise uncalibrated, with no parameters."
     )
     promotion_eligible: Literal[False] = _doc("Always false: shadow only.", False)
     stage_kwargs: StageKwargs | None = _doc(
@@ -1303,7 +1612,7 @@ class Preset(Strict):
     def invariants(self) -> Preset:
         fit_ns(self.last_evidence_ns)
         stage, meta = self.stage_kwargs, self.calibration_metadata
-        if self.status == MISSING:
+        if self.status in (MISSING, UNAVAILABLE):
             if stage is not None or meta is not None:
                 raise ValueError("uncalibrated preset cannot carry an actionable payload")
             return self
@@ -1322,14 +1631,15 @@ class Preset(Strict):
 
 
 class Presets(Manifest):
-    """Offline, shadow-only 24/5 exit presets calibrated on pre-wall FIT decisions.
+    """Offline, shadow-only 24/5 exit preset manifest contract.
 
-    No code on main reads `tier0.lossless-24x5-preset-calibration.v1`. `promotion_eligible`
+    No code on main reads `tier0.lossless-24x5-preset-calibration.v2`. Historical TABLE2
+    manifests carry no calibrated parameters (MANAGED_EXIT_UNAVAILABLE); `promotion_eligible`
     and every `live_intake` are false, and nothing here changes an order today.
     """
 
-    schema_version: Literal["tier0.lossless-24x5-preset-calibration.v1"] = _doc(
-        "Contract name of this file.", "tier0.lossless-24x5-preset-calibration.v1"
+    schema_version: Literal["tier0.lossless-24x5-preset-calibration.v2"] = _doc(
+        "Contract name of this file.", "tier0.lossless-24x5-preset-calibration.v2"
     )
     presets: list[Preset] = _doc(
         "Per-symbol presets, one per symbol, direction, session, liquidity cohort and "
@@ -1339,6 +1649,22 @@ class Presets(Manifest):
         "Per-situation presets pooled over the symbols of a quality tier, one per tier, "
         "direction, session and daily-NATR bucket, including the cells with no evidence."
     )
+
+    @model_validator(mode="after")
+    def historical_carries_no_calibrated_presets(self) -> Presets:
+        if self.source != "TABLE2":
+            return self
+        for p in self.presets:
+            if (
+                p.status == "CALIBRATED_SHADOW"
+                or p.calibration_metadata is not None
+                or p.stage_kwargs is not None
+            ):
+                raise ValueError("TABLE2 preset manifest cannot carry calibrated presets")
+        for s in self.situations:
+            if s.status == "CALIBRATED_SHADOW" or s.calibration_metadata is not None:
+                raise ValueError("TABLE2 preset manifest cannot carry calibrated situations")
+        return self
 
 
 _SCHEDULE_BUCKET: Mapping[str, Literal["LOW", "MEDIUM", "HIGH"]] = {
@@ -1446,8 +1772,16 @@ def calibrate_preset(rows: Sequence[Event]) -> Preset:
     )
     fitted = calibrate_metadata(rows, session=e.session, natr=natr, tier=e.quality_tier)
     if fitted is None:
+        uncal_status = (
+            UNAVAILABLE
+            if all(
+                x.feature_asof_ns is not None and x.exit_ns is None and x.exit_price is None
+                for x in rows
+            )
+            else MISSING
+        )
         return Preset.model_validate(
-            key | dict(status=MISSING, stage_kwargs=None, calibration_metadata=None)
+            key | dict(status=uncal_status, stage_kwargs=None, calibration_metadata=None)
         )
     meta, spread = fitted
     return Preset.model_validate(
@@ -1492,6 +1826,22 @@ def calibrate_situations(events: Sequence[Event]) -> list[SituationPreset]:
                         if rows
                         else None
                     )
+                    if fitted:
+                        sit_status: Literal[
+                            "CALIBRATED_SHADOW",
+                            "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+                            "MANAGED_EXIT_UNAVAILABLE",
+                            "NOT_VALIDATED_NO_PREWALL_BARS",
+                        ] = "CALIBRATED_SHADOW"
+                    elif session not in seen:
+                        sit_status = "NOT_VALIDATED_NO_PREWALL_BARS"
+                    elif rows and all(
+                        x.feature_asof_ns is not None and x.exit_ns is None and x.exit_price is None
+                        for x in rows
+                    ):
+                        sit_status = UNAVAILABLE
+                    else:
+                        sit_status = MISSING
                     out.append(
                         SituationPreset(
                             quality_tier=tier,
@@ -1499,58 +1849,11 @@ def calibrate_situations(events: Sequence[Event]) -> list[SituationPreset]:
                             session=session,
                             natr_bucket=natr_bucket,
                             samples=len(rows),
-                            status="CALIBRATED_SHADOW"
-                            if fitted
-                            else (MISSING if session in seen else "NOT_VALIDATED_NO_PREWALL_BARS"),
+                            status=sit_status,
                             calibration_metadata=fitted[0] if fitted else None,
                         )
                     )
     return out
-
-
-def select_preset(
-    manifest: Presets,
-    *,
-    symbol: str,
-    direction: Direction,
-    session: Session,
-    liq_cohort: str,
-    natr_daily_pit: Exact,
-    spread_bps: Exact,
-    asof_ns: int,
-) -> StageKwargs | None:
-    asof = fit_ns(asof_ns)
-    natr, spread = Decimal(natr_daily_pit), Decimal(spread_bps)
-    key = (symbol, direction, session, liq_cohort, bucket(natr))
-    if not spread.is_finite() or spread < 0 or manifest.source == "SYNTHETIC":
-        return None
-    matched = [
-        p
-        for p in manifest.presets
-        if (p.symbol, p.direction, p.session, p.liq_cohort, p.natr_bucket) == key
-    ]
-    if len(matched) != 1:
-        return None
-    p = matched[0]
-    if (
-        p.stage_kwargs is None
-        or p.calibration_metadata is None
-        or not 0 <= asof - p.last_evidence_ns <= 7 * 24 * 60 * MINUTE
-        or spread > Decimal(p.calibration_metadata.outside_hours_max_spread_bps)
-    ):
-        return None
-    _, schedules = select_pooled_trailing_schedule(natr)
-    prof = get_session_protection_profile(session, schedules)
-    if Decimal(p.calibration_metadata.min_trailing_pct) > min(
-        prof.initial_max_loss_pct, MAX_STOP_LOSS_PCT
-    ) or (session != "RTH" and spread > prof.limit_collar_bps):
-        return None
-    payload = p.stage_kwargs.preset.model_dump() | dict(
-        natr_pct=_decimal_str(natr),
-        spread_bps=_decimal_str(spread),
-        limit_collar_bps=_decimal_str(prof.limit_collar_bps),
-    )
-    return StageKwargs(preset=StagePreset.model_validate(payload))
 
 
 def _triggered(rows: Sequence[Event]) -> list[Event]:
@@ -1574,6 +1877,20 @@ def _cohort(
         falsification(taken, None, 1, n_trials_total=n_trials_total),
         falsification(taken, None, 2, n_trials_total=n_trials_total),
     ]
+    lev = calibrate_leverage(
+        tier=tier,
+        session=session,
+        triggered=len(taken),
+        mean_bps_2x=gates[1].mean_bps,
+        promoted=gates[0].promoted and gates[1].promoted,
+    )
+    if gates[1].verdict == UNAVAILABLE:
+        lev = Leverage(
+            ceiling=lev.ceiling,
+            credibility_weight=lev.credibility_weight,
+            calibrated_multiple=lev.calibrated_multiple,
+            basis=UNAVAILABLE,
+        )
     return Cohort(
         kind=kind,
         direction=direction,
@@ -1588,13 +1905,7 @@ def _cohort(
         metrics=metrics(rows),
         prior_hit_rate=prior,
         falsification=gates,
-        leverage=calibrate_leverage(
-            tier=tier,
-            session=session,
-            triggered=len(taken),
-            mean_bps_2x=gates[1].mean_bps,
-            promoted=gates[0].promoted and gates[1].promoted,
-        ),
+        leverage=lev,
     )
 
 
@@ -1607,6 +1918,15 @@ def build(
 ) -> tuple[Scorecard, Presets]:
     """Score every decision per symbol slice and per pooled tier cell; calibrate presets."""
     seal(rows)
+    if source == "TABLE2":
+        forbidden = sorted(
+            {field for row in rows for field in ASSUMED_PATH_FIELDS if row.get(field) is not None}
+        )
+        if forbidden:
+            raise ValueError(
+                "TABLE2 rows cannot carry assumed-path or non-historical fields: "
+                f"{', '.join(forbidden)}"
+            )
     events = sorted(
         (Event.model_validate(row) for row in rows),
         key=lambda e: (e.signal_bar_close_ns, e.event_id),
@@ -1679,10 +1999,10 @@ def build(
 
 
 SCHEMA_FILES: dict[str, tuple[type[Scorecard] | type[Presets], str]] = {
-    "tier0.decision-quality-scorecard.v1": (Scorecard, "decision_quality_scorecard.v1.schema.json"),
-    "tier0.lossless-24x5-preset-calibration.v1": (
+    "tier0.decision-quality-scorecard.v2": (Scorecard, "decision_quality_scorecard.v2.schema.json"),
+    "tier0.lossless-24x5-preset-calibration.v2": (
         Presets,
-        "lossless_24x5_preset_calibration.v1.schema.json",
+        "lossless_24x5_preset_calibration.v2.schema.json",
     ),
 }
 

@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Add enrichment columns to a verified Table-2 FIT export, keyed on `event_id`.
+"""Add decision-time enrichment columns to a verified Table-2 FIT export, keyed on `event_id`.
 
 Input: one Table-2 playback-event Parquet written by
 `scripts/build_persymbol_mtf_playback_manifest.py --events-parquet` (with its sidecar), and
-the pre-wall 1m bar lake. Output: one Parquet holding `event_id` plus the added columns, one
-row per input event, and a receipt naming every dataset read and the latest timestamp read
-from it. No event is created, dropped or re-timed, and no exporter column is rewritten.
+the pre-wall 1m bar lake. Output: one Parquet holding `event_id` plus the added decision-time
+and two-minute control columns, one row per input event, and a v2 receipt naming every dataset
+read and the latest timestamp read from it. No event is created, dropped or re-timed, no
+exporter column is rewritten, and no simulated fill or exit outcome is produced.
 
 The export is refused unless its sidecar and its Parquet footer both say FIT and the footer's
 clock statistics end inside FIT; that is decided before a row of it is decoded. Row clocks are
-then checked on a clock-only projection, before the exporter's verifier decodes anything else,
-and the exporter's outcome columns are read last. All of it is read from one open file under
-the exporter's shared lock and kept in memory: after the lock is released the export's path
-is not opened, read or hashed again, and the receipt names the generation that was read.
+then checked on a clock-only projection, before the exporter's verifier decodes anything else.
+No exporter outcome column is read. All of it is read from one open file under the exporter's
+shared lock and kept in memory: after the lock is released the export's path is not opened,
+read or hashed again, and the receipt names the generation that was read.
 
 Only day partitions dated at or before the latest event date are opened, and that date must
 be at or before the FIT end (2026-10-01). Each partition's bar clocks are read first, alone:
@@ -22,10 +23,7 @@ FINRA short-volume table is one file that also holds later days: it is read only
 scan whose day bound is a predicate inside the scan, never unfiltered, and the receipt
 records that predicate and the largest day returned.
 
-Outcomes are booked adverse first inside a bar. A second file, the favorable-first
-sensitivity, holds the same events under the opposite booking; nothing is calibrated from it.
-Run from the repository root with `PYTHONPATH=src:.`. Neither the scanner, a manifest
-directory nor a broker is contacted.
+Neither the scanner, a manifest directory nor a broker is contacted.
 """
 
 from __future__ import annotations
@@ -53,7 +51,7 @@ from tier0_sota.table2_event_enrichment import (
     MIN_PRIOR_SESSIONS,
     NATR_SESSIONS,
     PitContext,
-    enrich_symbol_day_both_bookings,
+    enrich_symbol_day,
     unenriched,
 )
 
@@ -71,8 +69,6 @@ INPUT_COLUMNS = (
 CLOCK_COLUMNS = (
     "window", "trade_date", "signal_bar_close_ns", "label_end_ns", "wall_date", "fit_end_date",
 )  # fmt: skip
-# The exporter's own outcomes. Read last, and only for the after-the-fact cross-check.
-OUTCOME_COLUMNS = ("event_id", "mfe_r", "reversal_hit")
 
 
 def _ns(day: date, hour: int) -> int:
@@ -133,14 +129,13 @@ class FitExport(NamedTuple):
     """One verified FIT generation, taken whole while its shared lock was held."""
 
     events: pl.DataFrame  # the input columns
-    outcomes: pl.DataFrame  # the exporter's own outcomes, for the after-the-fact cross-check
     sidecar: dict[str, Any]  # as the exporter's verifier returned it, digest included
     clock_check: dict[str, int]
     path: str  # where it was read: a name for the receipt, never opened again
 
 
 def read_fit_export(path: Path) -> FitExport:
-    """Inputs, the exporter's outcomes, the verified sidecar and the clock count of a FIT export.
+    """Inputs, verified sidecar and clock count of a FIT export. Reads no outcome column.
 
     All of it happens under the exporter's shared generation lock, on one open file, in this
     order. The sidecar and the Parquet footer must both say FIT, and the footer's clock
@@ -148,8 +143,7 @@ def read_fit_export(path: Path) -> FitExport:
     on a clock-only projection: no null, the signal before its label end, the sealed dates,
     and nothing past the cutoff the export declares. Only then does the exporter's verifier
     run, which decodes every column and accepts a PREWALL export. It must have verified the
-    very file whose clocks were checked. The input columns are read after that, and the
-    exporter's outcome columns last.
+    very file whose clocks were checked. The input columns are read after that.
 
     Everything a caller needs is returned in memory. The lock is not held past this call, so
     a caller must not go back to the path: another generation may be published there.
@@ -189,8 +183,7 @@ def read_fit_export(path: Path) -> FitExport:
             ):
                 raise ValueError("the Table-2 export changed between its clock check and its seal")
             inputs = pl.read_parquet(pinned, columns=list(INPUT_COLUMNS))
-            outcomes = pl.read_parquet(pinned, columns=list(OUTCOME_COLUMNS))
-    return FitExport(inputs, outcomes, payload, checked, str(resolved))
+    return FitExport(inputs, payload, checked, str(resolved))
 
 
 class Lake:
@@ -266,9 +259,6 @@ class Lake:
             return None
         files = sorted(folder.glob("*.parquet"))
         with ExitStack() as stack:
-            # Each file is opened once. The clock check and the price read both go through
-            # these open files, so the bars that are priced are the bars that were checked,
-            # whatever the paths name by then.
             held = [stack.enter_context(file.open("rb")) for file in files]
             pinned = [f"/proc/self/fd/{handle.fileno()}" for handle in held]
             if not self.clocks_hold(day, pinned):
@@ -358,11 +348,10 @@ def _pit_table(history: pl.DataFrame) -> pl.DataFrame:
 
 def build_enrichment(
     lake: Lake, events: pl.DataFrame, *, code_commit: str
-) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, Any]]:
-    """Enrich every event of a Table-2 export, booked adverse first and favorable first.
+) -> tuple[pl.DataFrame, dict[str, Any]]:
+    """Enrich every event of a Table-2 export with decision-time features and control price.
 
-    Both results have exactly the input's event ids. The first labels outcomes; the second
-    is the same-bar booking sensitivity and is used for nothing else.
+    The result has exactly the input's event ids. No simulated exit or outcome label is added.
     """
     if events.height == 0 or events["event_id"].n_unique() != events.height:
         raise ValueError("expected unique, nonempty events")
@@ -382,7 +371,6 @@ def build_enrichment(
     history = pl.DataFrame()
     previous: dict[str, pl.DataFrame] = {}
     rows: list[dict[str, Any]] = []
-    opposite: list[dict[str, Any]] = []
     stats = dict(days_read=0, event_days=0, symbol_days=0)
     for day in days:
         bars = lake.bars(day, symbols)
@@ -415,8 +403,7 @@ def build_enrichment(
                 found = group.to_dicts()
                 if symbol not in parts or known is None:
                     status = "NO_BARS" if symbol not in parts else "THIN_HISTORY"
-                    for booked in (rows, opposite):
-                        booked.extend(unenriched(e["event_id"], status, code_commit) for e in found)
+                    rows.extend(unenriched(e["event_id"], status, code_commit) for e in found)
                     continue
                 ratio = known.get("trf_ratio")
                 seen = ratio is not None and 0.0 <= ratio <= 1.0
@@ -424,86 +411,53 @@ def build_enrichment(
                 if symbol in previous:
                     frame = pl.concat([previous[symbol], frame])
                 stats["symbol_days"] += 1
-                first_booking, second_booking = enrich_symbol_day_both_bookings(
-                    found,
-                    frame,
-                    ctx=PitContext(
-                        symbol=symbol,
-                        trade_date=day,
-                        prior_close=float(known["prior_close"]),
-                        mean_20d_vol=float(known["mean_20d_vol"]),
-                        natr_daily_pit=float(known["natr_daily_pit"]),
-                        prior_sessions=int(known["prior_sessions"]),
-                        trf_ratio=float(ratio) if seen else None,
-                        trf_session=prior.isoformat() if seen else None,
-                        # FINRA posts a session's file that evening; T+1 pre-market open.
-                        trf_available_ns=_ns(day, 4) if seen else None,
-                    ),
-                    code_commit=code_commit,
+                rows.extend(
+                    enrich_symbol_day(
+                        found,
+                        frame,
+                        ctx=PitContext(
+                            symbol=symbol,
+                            trade_date=day,
+                            prior_close=float(known["prior_close"]),
+                            mean_20d_vol=float(known["mean_20d_vol"]),
+                            natr_daily_pit=float(known["natr_daily_pit"]),
+                            prior_sessions=int(known["prior_sessions"]),
+                            trf_ratio=float(ratio) if seen else None,
+                            trf_session=prior.isoformat() if seen else None,
+                            # FINRA posts a session's file that evening; T+1 pre-market open.
+                            trf_available_ns=_ns(day, 4) if seen else None,
+                        ),
+                        code_commit=code_commit,
+                    )
                 )
-                rows.extend(first_booking)
-                opposite.extend(second_booking)
         history = pl.concat([history, _daily(bars, day)]) if history.height else _daily(bars, day)
         floor = sorted(history["day"].unique().to_list())[-HISTORY_SESSIONS:][0]
         history = history.filter(pl.col("day") >= floor)
         previous = parts
     for day, left in by_day.items():  # event dates with no usable bar partition
         status = "PARTITION_REJECTED" if day in lake.rejected else "NO_BARS"
-        for booked in (rows, opposite):
-            booked.extend(unenriched(e, status, code_commit) for e in left["event_id"].to_list())
+        rows.extend(unenriched(e, status, code_commit) for e in left["event_id"].to_list())
     expected = sorted(events["event_id"].to_list())
-    frames = []
-    for booked in (rows, opposite):
-        frame = pl.DataFrame(booked, schema=ENRICHMENT_SCHEMA).sort("event_id")
-        if frame["event_id"].to_list() != expected:
-            raise RuntimeError("enrichment must return exactly the input event ids")
-        frames.append(frame)
-    return frames[0], frames[1], stats
+    frame = pl.DataFrame(rows, schema=ENRICHMENT_SCHEMA).sort("event_id")
+    if frame["event_id"].to_list() != expected:
+        raise RuntimeError("enrichment must return exactly the input event ids")
+    return frame, stats
 
 
-def same_bar_dependence(events: pl.DataFrame, enrichment: pl.DataFrame) -> list[dict[str, Any]]:
-    """Per session and direction: enriched events whose outcomes depend on the booking rule."""
-    c = pl.col
-    return (
-        events.select("event_id", "session", "direction")
-        .join(enrichment.filter(c("enrichment_status") == "OK"), on="event_id", how="inner")
-        .group_by("session", "direction")
-        .agg(
-            pl.len().alias("events"),
-            c("same_bar_rule_dependent").sum().alias("rule_dependent"),
-            c("same_bar_rule_dependent").mean().alias("rule_dependent_share"),
-            c("exit_depends_on_booking").sum().alias("exit_dependent"),
-            c("exit_depends_on_booking").mean().alias("exit_dependent_share"),
-            c("label_hit_depends_on_booking").sum().alias("label_hit_dependent"),
-            c("label_hit_depends_on_booking").mean().alias("label_hit_dependent_share"),
-        )
-        .sort("session", "direction")
-        .to_dicts()
-    )
-
-
-def crosscheck(
-    events: pl.DataFrame, outcomes: pl.DataFrame, enrichment: pl.DataFrame
-) -> dict[str, Any]:
-    """Compare the replay's label path with the exporter's own outcomes. Read after the fact."""
+def crosscheck(events: pl.DataFrame, enrichment: pl.DataFrame) -> dict[str, Any]:
+    """Counts of enriched status, reversal climax location, and control availability."""
     c = pl.col
     joined = (
         events.select("event_id", "event_kind", "direction")
-        .join(outcomes, on="event_id", how="inner")
         .join(enrichment, on="event_id", how="inner")
         .filter(c("enrichment_status") == "OK")
     )
-    ignition = joined.filter(c("event_kind") == "IGNITION")
     reversal = joined.filter(c("event_kind") == "REVERSAL")
-    diff = ignition.select((c("replay_mfe_r") - c("mfe_r")).abs().max()).item()
-    agree = reversal.select(((c("replay_mfe_r") >= 1.0) == c("reversal_hit")).mean()).item()
     return dict(
         enrichment_status_counts=dict(
             sorted(enrichment.group_by("enrichment_status").len().iter_rows())
         ),
         ok_by_kind_direction=sorted(joined.group_by("event_kind", "direction").len().iter_rows()),
-        ignition_replay_mfe_r_max_abs_diff=diff,
-        reversal_hit_agreement=agree,
         reversal_climax_bar_located=int(reversal.filter(c("climax_idx").is_not_null()).height),
         reversal_ok_rows=reversal.height,
         # Enriched decisions with no bar opening at exactly the two-minute control clock.
@@ -518,11 +472,7 @@ def _sha256(path: Path) -> str:
 
 
 def code_files_sha256() -> dict[str, str]:
-    """SHA-256 of every repository file this process loaded as a module, by repository path.
-
-    This names the code that ran by its content. A commit hash alone does not: the checkout
-    may hold uncommitted changes, and a local commit may not survive being regrouped.
-    """
+    """SHA-256 of every repository file this process loaded as a module, by repository path."""
     loaded = {
         Path(file).resolve()
         for module in list(sys.modules.values())
@@ -554,38 +504,28 @@ def main() -> int:
         export = read_fit_export(args.events_parquet)
     except ValueError as refused:
         parser.error(str(refused))
-    # The export's lock is released. From here on the run works from what was read under it
-    # and never goes back to the path, where another generation may be published meanwhile.
-    events, outcomes, sidecar = export.events, export.outcomes, export.sidecar
+    events, sidecar = export.events, export.sidecar
     commit, dirty = detect_git_provenance(REPO)
     lake = Lake(args.data_root.resolve())
-    frame, opposite, stats = build_enrichment(lake, events, code_commit=commit)
+    frame, stats = build_enrichment(lake, events, code_commit=commit)
     dest.mkdir(mode=0o700, parents=True, exist_ok=True)
     out = dest / "table2_event_enrichment.parquet"
     frame.write_parquet(out, compression="zstd", statistics=True)
-    sensitivity = dest / "table2_event_enrichment.favorable_first_sensitivity.parquet"
-    opposite.write_parquet(sensitivity, compression="zstd", statistics=True)
     receipt = dict(
-        schema_version="tier0.table2-event-enrichment-receipt.v1",
+        schema_version="tier0.table2-event-enrichment-receipt.v2",
         source_under_test=str(source),
-        # The commit checked out when this ran. With `git_dirty` the code is that commit plus
-        # uncommitted changes; `code_files_sha256` names the files that were loaded either way.
         git_sha=commit,
         git_dirty=dirty,
         code_files_sha256=code_files_sha256(),
         fit_cutoff_ns=FIT_NS,
         wall_date=WALL,
         events_parquet=export.path,
-        # The digest the exporter's verifier matched against the bytes, under the lock.
         events_parquet_sha256=sidecar["events_parquet_sha256"],
         events_rows=events.height,
         events_first_trade_date=str(events["trade_date"].min()),
         events_last_trade_date=str(events["trade_date"].max()),
         events_latest_label_end_ns=int(events.select(pl.col("label_end_ns").max()).item()),
-        # Counted on a clock-only projection before any other column was read. The reader
-        # refuses the whole export on one row outside FIT.
         events_clock_check=export.clock_check,
-        # What the exporter says it read; it refuses any bar closing after its cutoff.
         exporter_sidecar={
             key: sidecar.get(key)
             for key in (
@@ -605,22 +545,11 @@ def main() -> int:
         enrichment_parquet=str(out),
         enrichment_parquet_sha256=_sha256(out),
         enrichment_rows=frame.height,
-        same_bar_booking="ADVERSE_FIRST",
-        same_bar_booking_rule=(
-            "Inside one 1-minute bar the adverse extreme is booked before the favorable one: "
-            "a bar that touches both the stop and a favorable level counts as stopped. This "
-            "is the exporter's own label convention. The opposite booking is a sensitivity "
-            "only; nothing is calibrated from it and no ranking of sessions follows from "
-            "these labels."
-        ),
-        same_bar_dependence_by_session_direction=same_bar_dependence(events, frame),
-        favorable_first_sensitivity_parquet=str(sensitivity),
-        favorable_first_sensitivity_parquet_sha256=_sha256(sensitivity),
         added_columns=[name for name in ENRICHMENT_SCHEMA if name != "event_id"],
         datasets=lake.receipt,
         broker_calls=0,
         **stats,
-        **crosscheck(events, outcomes, frame),
+        **crosscheck(events, frame),
     )
     (dest / "table2_event_enrichment.receipt.json").write_text(
         json.dumps(receipt, indent=2, sort_keys=True, default=str) + "\n"

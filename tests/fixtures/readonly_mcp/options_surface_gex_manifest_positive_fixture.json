@@ -1,0 +1,63 @@
+{
+  "as_of_utc": "2026-09-15T15:00:00+00:00",
+  "conventions": {
+    "bsm_carry_db_dr": 1.0,
+    "cex_unit": "usd_per_calendar_day_delta_bleed",
+    "gex_unit": "usd_delta_change_per_1pct_spot_move",
+    "greeks_model": "european_bsm_approximation_nautilus_2_0_0rc9_scipy_1_18_1",
+    "iv_units": "annualized_decimal",
+    "multiplier_policy": "explicit_contract_multiplier",
+    "sign_convention": "dealer_long_call_short_put_assumption",
+    "vex_unit": "usd_per_1pct_iv_move"
+  },
+  "entitlement": {
+    "entitled": true,
+    "entitlement_ref": "original-synthetic-item506-v1",
+    "feed": "SYNTHETIC_FIXTURE",
+    "redistribution_allowed": false
+  },
+  "live_execution_enabled": false,
+  "max_age_seconds": 180.0,
+  "paper_only": true,
+  "producer_code_digest": "4884f7d877b6e34e9fded14902d6f9fdb678ab16228ef72328dd0b2596425535",
+  "producer_id": "tier0_sota.options.synthetic_fixture",
+  "schema_version": "tier0.options-surface-gex.v1",
+  "source_class": "ORIGINAL_SYNTHETIC",
+  "symbols": [
+    {
+      "cex_usd_per_calendar_day": -211535.27,
+      "contracts_included": 6,
+      "contracts_rejected_by_reason": {
+        "crossed_quote": 0,
+        "no_arb_violation": 0,
+        "stale_bar": 0,
+        "stale_quote": 0,
+        "truncated_pagination": 0,
+        "uninvertible_tail": 0,
+        "wide_spread": 0,
+        "zero_bid": 0
+      },
+      "gex_usd_delta_change_per_1pct_spot_move": 741295.54,
+      "greeks_model": "european_bsm_approximation_nautilus_2_0_0rc9_scipy_1_18_1",
+      "iv_skew_25d_by_expiry": {
+        "2026-10-06": 0.1,
+        "2026-11-14": 0.08
+      },
+      "no_arbitrage_checks": {
+        "butterfly_ok": true,
+        "calendar_ok": true,
+        "put_call_parity_ok": true,
+        "right_wing_asymptotic_ok": true
+      },
+      "open_interest_date": "2026-09-14",
+      "sign_convention": "dealer_long_call_short_put_assumption",
+      "spot_reference": 150.0,
+      "spot_timestamp_utc": "2026-09-15T15:00:00+00:00",
+      "symbol": "SYNTH",
+      "uoa_active": false,
+      "uoa_call_put_ratio": 1.7586,
+      "uoa_vol_oi_ratio": 1.3333,
+      "vex_usd_per_1pct_iv_move": 308328.1
+    }
+  ]
+}
