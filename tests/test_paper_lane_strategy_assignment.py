@@ -23,7 +23,7 @@ from tests.test_execution_auto_reverse_reentry import (
 from tests.test_live_tiers import _live_lane
 
 from tier0_sota import conviction, engine, risk
-from tier0_sota.live import execution
+from tier0_sota.live import execution, paper_farm
 from tier0_sota.live.paper_farm import (
     IBKR_PAPER_ACCOUNT,
     PaperFarmCoordinator,
@@ -34,6 +34,24 @@ from tier0_sota.live.paper_farm import (
 )
 
 D = Decimal
+# Legitimate pre-cutover OVERNIGHT BOATS instant: Thu 2026-12-03 22:00 ET.
+_PRE_CUTOVER_OVERNIGHT_BOATS_UTC = datetime(2026, 12, 4, 3, 0, 0, tzinfo=UTC)
+
+
+class _AnchoredDateTimeMeta(type):
+    def __instancecheck__(cls, obj: object) -> bool:
+        return isinstance(obj, datetime)
+
+
+def _anchored_datetime_cls(fixed_now: datetime) -> type[datetime]:
+    utc_now = fixed_now.astimezone(UTC)
+
+    class _AnchoredDateTime(datetime, metaclass=_AnchoredDateTimeMeta):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return utc_now.astimezone(tz) if tz is not None else utc_now.replace(tzinfo=None)
+
+    return _AnchoredDateTime
 
 
 @pytest.fixture
@@ -289,7 +307,7 @@ def test_live_tier_one_cannot_consume_paper_plans(farm, tmp_path):
 
 
 def test_flat_first_then_inverse_admission_and_cooldown(farm, tmp_path):
-    now = datetime.now(UTC)
+    now = _PRE_CUTOVER_OVERNIGHT_BOATS_UTC
     guard = _make_closed_or_open_guard(farm, symbol="NVDA", now_utc=now)
     guard.strategy_assignment = resolve_lane_entry_plan(
         farm.lanes,
@@ -339,8 +357,11 @@ def test_flat_first_then_inverse_admission_and_cooldown(farm, tmp_path):
     assert not pending
 
 
-def test_ibkr_reverse_is_only_a_plan_and_loses_preference_when_gateway_drops(farm, tmp_path):
-    now = datetime.now(UTC)
+def test_ibkr_reverse_is_only_a_plan_and_loses_preference_when_gateway_drops(
+    farm, tmp_path, monkeypatch
+):
+    now = _PRE_CUTOVER_OVERNIGHT_BOATS_UTC
+    monkeypatch.setattr(paper_farm, "datetime", _anchored_datetime_cls(now))
     broker = farm.lanes["ALPACA_PA1"].trading_client
     broker.overnight_symbols.add("NVDA")
     broker.etb_symbols.add("NVDA")
@@ -622,7 +643,7 @@ def test_restore_guards_preserves_ordinary_paper_min_trailing(farm):
 
 
 def test_inverse_reverse_uses_target_natr_and_spread(farm, tmp_path):
-    now = datetime.now(UTC)
+    now = _PRE_CUTOVER_OVERNIGHT_BOATS_UTC
     guard = _make_closed_or_open_guard(farm, symbol="NVDA", now_utc=now)
     guard.natr = D("0.045")
     positions = {acct: {} for acct in farm.lanes}
