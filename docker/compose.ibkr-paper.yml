@@ -12,7 +12,7 @@ services:
   ibkr-paper:
     # The upstream stable release: 10.50.1h has the digest of :stable and :10.50 (2026-11-28). A full
     # patch tag plus digest per ADR-0032 §4; Dependabot docker-compose updates the two together.
-    image: ghcr.io/gnzsnz/ib-gateway:10.53.1a@sha256:3a2fe376a1bb8c77026e41246ec5655f766d58e33404a5df28ba31964198963d
+    image: ghcr.io/gnzsnz/ib-gateway:10.53.1b@sha256:88c0ea5289518544f50b46af5f121f9d438c0af2d62572b9fc79c2a4f489512b
     container_name: ibkr-paper
     init: true
     security_opt:
