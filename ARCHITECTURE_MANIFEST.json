@@ -1513,6 +1513,7 @@
     "tests/test_sip_23x5_readiness.py",
     "tests/test_sizing_calibration.py",
     "tests/test_sota_tracking_and_gh_automation.py",
+    "tests/test_stage400_decision11_local_intake.py",
     "tests/test_stage400_ranking_contract_and_scanner_clock.py",
     "tests/test_stage4_drills.py",
     "tests/test_stage_manifest.py",
