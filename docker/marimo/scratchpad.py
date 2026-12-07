@@ -110,5 +110,1195 @@ def _(build_duckdb_config, catalog_picker, duckdb, mo, query, ui_dir):
     return
 
 
+@app.cell
+def _(mo):
+    live_refresh = mo.ui.refresh(
+        options=["60s", "5m"],
+        default_interval="60s",
+        label="Live 60s movers refresh",
+    )
+    live_side_filter = mo.ui.dropdown(
+        options=["ALL", "LONG", "SHORT"],
+        value="ALL",
+        label="Side filter",
+    )
+    live_min_dollar_vol = mo.ui.number(
+        start=0,
+        step=1_000_000,
+        value=0,
+        label="Min dollar_vol ($)",
+    )
+    mo.output.replace(
+        mo.vstack(
+            [
+                mo.md("## Live 60s Pure-Stock Per-Symbol DuckDB SQL Panel"),
+                mo.hstack([live_refresh, live_side_filter, live_min_dollar_vol]),
+            ]
+        )
+    )
+    return live_min_dollar_vol, live_refresh, live_side_filter
+
+
+@app.cell
+def _(build_duckdb_config, duckdb):
+    import json as _json
+    import math as _math
+    import os as _os
+    import re as _re
+    from collections.abc import Mapping as _Mapping
+    from pathlib import Path as _Path
+    from typing import Any as _Any
+
+    import pyarrow as _pa
+    import pyarrow.parquet as _pq
+
+    _ETF_EXCLUDED_SICS: frozenset[str] = frozenset({"6722", "6726", "6221"})
+    _MACRO_BENCHMARK_SYMBOLS: tuple[str, ...] = ("SPY", "QQQ", "SOXX", "RSP", "VIXY")
+    _ETF_DENYLIST_SYMBOLS: frozenset[str] = frozenset(
+        {
+            # Broad market & index ETFs
+            "SPY",
+            "QQQ",
+            "QQQM",
+            "IWM",
+            "DIA",
+            "RSP",
+            "MDY",
+            "VTI",
+            "VOO",
+            "IVV",
+            "VT",
+            "VEA",
+            "VWO",
+            "EEM",
+            "EFA",
+            "SCHD",
+            "SCHX",
+            "SCHG",
+            "VUG",
+            "VTV",
+            "VIG",
+            "OEF",
+            "IWB",
+            "IWF",
+            "IWD",
+            "IJH",
+            "IJR",
+            "VB",
+            "VO",
+            "VV",
+            # Sector & thematic ETFs
+            "SOXX",
+            "SMH",
+            "XLK",
+            "XLF",
+            "XLE",
+            "XLV",
+            "XLI",
+            "XLP",
+            "XLY",
+            "XLU",
+            "XLB",
+            "XLRE",
+            "XLC",
+            "XBI",
+            "XHB",
+            "XRT",
+            "XOP",
+            "XME",
+            "KRE",
+            "KBE",
+            "IBB",
+            "IGV",
+            "HACK",
+            "CIBR",
+            "BOTZ",
+            "AIQ",
+            "CLOU",
+            "SKYY",
+            "TAN",
+            "ICLN",
+            "JETS",
+            "ITA",
+            "PPA",
+            "XAR",
+            "VNQ",
+            "IYR",
+            "AMLP",
+            "ARKK",
+            "ARKW",
+            "ARKG",
+            "ARKF",
+            "ARKQ",
+            "ARKX",
+            "KWEB",
+            "FXI",
+            "MCHI",
+            "ASHR",
+            "EWJ",
+            "EWZ",
+            "EWY",
+            "EWT",
+            "INDA",
+            # Leveraged & inverse index/sector ETFs
+            "TQQQ",
+            "SQQQ",
+            "SOXL",
+            "SOXS",
+            "UPRO",
+            "SPXU",
+            "SPXS",
+            "SPXL",
+            "UDOW",
+            "SDOW",
+            "TNA",
+            "TZA",
+            "TECL",
+            "TECS",
+            "LABU",
+            "LABD",
+            "FAS",
+            "FAZ",
+            "FNGU",
+            "FNGD",
+            "BULZ",
+            "BERZ",
+            "QLD",
+            "QID",
+            "SSO",
+            "SDS",
+            "SH",
+            "PSQ",
+            "DOG",
+            "RWM",
+            "YANG",
+            "YINN",
+            "CURE",
+            "DPST",
+            "DRN",
+            "DRV",
+            "ERX",
+            "ERY",
+            "GUSH",
+            "DRIP",
+            "NAIL",
+            "HIBL",
+            "HIBS",
+            "WEBL",
+            "WEBS",
+            "WANT",
+            "RETL",
+            "MIDU",
+            "SRTY",
+            "URTY",
+            "USD",
+            # Volatility ETPs
+            "VIXY",
+            "VXX",
+            "UVXY",
+            "SVXY",
+            "UVIX",
+            "SVIX",
+            "VIXM",
+            # Bond & fixed-income ETFs
+            "TLT",
+            "TMF",
+            "TMV",
+            "TBT",
+            "TLH",
+            "IEF",
+            "IEI",
+            "SHY",
+            "AGG",
+            "BND",
+            "HYG",
+            "JNK",
+            "LQD",
+            "SGOV",
+            "BIL",
+            "SHV",
+            "TIP",
+            "MUB",
+            "EMB",
+            "USHY",
+            "VCIT",
+            "VCSH",
+            "JPST",
+            "MINT",
+            # Commodity & metals ETFs/trusts
+            "GLD",
+            "IAU",
+            "SLV",
+            "GDX",
+            "GDXJ",
+            "NUGT",
+            "DUST",
+            "JNUG",
+            "JDST",
+            "USO",
+            "UCO",
+            "SCO",
+            "UNG",
+            "BOIL",
+            "KOLD",
+            "DBC",
+            "PDBC",
+            "DBA",
+            "WEAT",
+            "CORN",
+            "COPX",
+            "URA",
+            "URNM",
+            "PPLT",
+            "PALL",
+            # Crypto ETFs/ETPs/trusts
+            "IBIT",
+            "FBTC",
+            "GBTC",
+            "BITB",
+            "ARKB",
+            "HODL",
+            "BTCO",
+            "EZBC",
+            "BRRR",
+            "BTCW",
+            "BITO",
+            "BITI",
+            "BITX",
+            "BITU",
+            "SBIT",
+            "ETHA",
+            "ETHE",
+            "FETH",
+            "ETHW",
+            "ETHV",
+            "ETHU",
+            "SETH",
+            "SOLT",
+            "SOLZ",
+            # Single-stock leveraged/inverse/income ETFs
+            "NVDL",
+            "NVDS",
+            "NVD",
+            "NVDX",
+            "NVDY",
+            "NVDD",
+            "NVDU",
+            "TSLL",
+            "TSLQ",
+            "TSLT",
+            "TSLZ",
+            "TSLY",
+            "TSDD",
+            "MSTU",
+            "MSTZ",
+            "MSTX",
+            "MSTY",
+            "MSTP",
+            "CONL",
+            "CONY",
+            "AMDL",
+            "AMDD",
+            "AMDY",
+            "AAPU",
+            "AAPD",
+            "AAPY",
+            "MSFU",
+            "MSFD",
+            "MSFO",
+            "GGLL",
+            "GGLS",
+            "GOOY",
+            "AMZU",
+            "AMZD",
+            "AMZY",
+            "METU",
+            "METD",
+            "FBY",
+            "PLTU",
+            "PLTD",
+            "PLTY",
+            "SMCX",
+            "SMCL",
+            "SMCZ",
+            "MUU",
+            "MUD",
+            "AVGU",
+            "AVGD",
+            "COINY",
+            "PYPY",
+            "ULTY",
+            "YMAX",
+            "YMAG",
+            "JEPI",
+            "JEPQ",
+            "QYLD",
+            "XYLD",
+            "RYLD",
+            "DIVO",
+        }
+    )
+    _ETF_NAME_RE = _re.compile(
+        r"\b(?:etf|etp|etn|trust|fund|ishares|proshares|direxion|invesco|spdr|vanguard|"
+        r"graniteshares|defiance|yieldmax|grayscale|sprott|wisdomtree|vaneck|t-rex|"
+        r"ultrashort|leveraged|inverse|daily\s+bull|daily\s+bear|2x|3x|-2x|-3x)\b",
+        _re.IGNORECASE,
+    )
+    _ETF_ASSET_TYPE_RE = _re.compile(
+        r"\b(?:etf|etp|etn|fund|trust|index|crypto|commodity|closed[- ]end)\b",
+        _re.IGNORECASE,
+    )
+    _CRYPTO_PAIR_RE = _re.compile(
+        r"^(?:BTC|ETH|SOL|DOGE|XRP|ADA|AVAX|DOT|LINK|LTC|SHIB|BNB|MATIC|UNI|ATOM|NEAR|SUI|PEPE)"
+        r"(?:[-/]?USD[TC]?|[-/]?PERP)?$",
+        _re.IGNORECASE,
+    )
+
+    _MOVERS_SCHEMA = _pa.schema(
+        [
+            ("symbol", _pa.string()),
+            ("side", _pa.string()),
+            ("stage", _pa.string()),
+            ("tod_rvol", _pa.float64()),
+            ("intraday_from_open_pct", _pa.float64()),
+            ("dollar_vol", _pa.float64()),
+            ("spread_bps", _pa.float64()),
+            ("vwap_dist_pct", _pa.float64()),
+            ("early_ignition_detected", _pa.bool_()),
+            ("hidden_volume_ratio", _pa.float64()),
+            ("vol_buildup_ratio", _pa.float64()),
+            ("darkpool_trf_ratio", _pa.float64()),
+            ("mtf_sync_state", _pa.string()),
+            ("mtf_alignment_score", _pa.float64()),
+            ("source_buckets", _pa.string()),
+        ]
+    )
+
+    _E2E_ROWS_SCHEMA = _pa.schema(
+        [
+            ("symbol", _pa.string()),
+            ("prewall_only", _pa.bool_()),
+            ("postwall_observational", _pa.bool_()),
+            ("leg", _pa.string()),
+            ("trades_count", _pa.int64()),
+            ("win_rate", _pa.float64()),
+            ("profit_factor", _pa.float64()),
+            ("payoff_ratio", _pa.float64()),
+            ("expectancy_usd", _pa.float64()),
+            ("exit_nn_trail", _pa.int64()),
+            ("exit_kernel_stop", _pa.int64()),
+            ("exit_flip_flatten", _pa.int64()),
+            ("exit_eod_flatten", _pa.int64()),
+            ("tearsheet_html_url", _pa.string()),
+            ("mlflow_run_url", _pa.string()),
+        ]
+    )
+
+    _PLAYBACK_SCHEMA = _pa.schema(
+        [
+            ("symbol", _pa.string()),
+            ("history_tier", _pa.string()),
+            ("symbol_quality_score", _pa.float64()),
+            ("opportunity_confidence", _pa.float64()),
+            ("early_extreme_volume_events", _pa.int64()),
+            ("early_extreme_volume_win_1r", _pa.float64()),
+            ("ignition_stop_survival_rate", _pa.float64()),
+            ("climax_reverse_win_1r", _pa.float64()),
+            ("scarcity_penalized", _pa.bool_()),
+            ("recommended_auto_leverage_tier", _pa.string()),
+        ]
+    )
+
+    _LIVE_JOIN_SQL = """
+    WITH filtered_movers AS (
+        SELECT
+            symbol,
+            side,
+            stage,
+            tod_rvol,
+            intraday_from_open_pct,
+            dollar_vol,
+            spread_bps,
+            vwap_dist_pct,
+            early_ignition_detected,
+            hidden_volume_ratio,
+            vol_buildup_ratio,
+            darkpool_trf_ratio,
+            mtf_sync_state,
+            mtf_alignment_score,
+            source_buckets,
+            CASE
+                WHEN side = 'SHORT' THEN 'SHORT'
+                ELSE 'LONG'
+            END AS matched_leg,
+            CASE
+                WHEN side = 'SHORT' THEN 'LONG'
+                ELSE 'SHORT'
+            END AS opposite_leg
+        FROM live_movers
+        WHERE (? = 'ALL' OR side = ?)
+          AND COALESCE(dollar_vol, 0.0) >= ?
+    ),
+    e2e_prewall AS (
+        SELECT
+            UPPER(TRIM(symbol)) AS symbol,
+            UPPER(TRIM(leg)) AS leg,
+            COALESCE(trades_count, 0) AS trades_count,
+            win_rate,
+            profit_factor,
+            payoff_ratio,
+            expectancy_usd,
+            COALESCE(exit_nn_trail, 0) AS exit_nn_trail,
+            COALESCE(exit_kernel_stop, 0) AS exit_kernel_stop,
+            COALESCE(exit_flip_flatten, 0) AS exit_flip_flatten,
+            COALESCE(exit_eod_flatten, 0) AS exit_eod_flatten,
+            NULLIF(TRIM(COALESCE(tearsheet_html_url, '')), '') AS tearsheet_html_url,
+            NULLIF(TRIM(COALESCE(mlflow_run_url, '')), '') AS mlflow_run_url
+        FROM e2e_rows
+        WHERE prewall_only = TRUE
+          AND COALESCE(postwall_observational, FALSE) = FALSE
+          AND UPPER(TRIM(leg)) IN ('LONG', 'SHORT')
+    ),
+    e2e_agg AS (
+        SELECT
+            symbol,
+            leg,
+            CAST(SUM(trades_count) AS BIGINT) AS trades_count,
+            CASE
+                WHEN SUM(CASE WHEN win_rate IS NOT NULL THEN trades_count ELSE 0 END) > 0
+                THEN ROUND(
+                    SUM(CASE WHEN win_rate IS NOT NULL THEN win_rate * trades_count ELSE 0.0 END)
+                    / SUM(CASE WHEN win_rate IS NOT NULL THEN trades_count ELSE 0 END),
+                    4
+                )
+                ELSE ROUND(AVG(win_rate), 4)
+            END AS win_rate,
+            CASE
+                WHEN SUM(CASE WHEN profit_factor IS NOT NULL THEN trades_count ELSE 0 END) > 0
+                THEN ROUND(
+                    SUM(
+                        CASE
+                            WHEN profit_factor IS NOT NULL THEN profit_factor * trades_count
+                            ELSE 0.0
+                        END
+                    )
+                    / SUM(CASE WHEN profit_factor IS NOT NULL THEN trades_count ELSE 0 END),
+                    4
+                )
+                ELSE ROUND(AVG(profit_factor), 4)
+            END AS profit_factor,
+            CASE
+                WHEN SUM(CASE WHEN payoff_ratio IS NOT NULL THEN trades_count ELSE 0 END) > 0
+                THEN ROUND(
+                    SUM(
+                        CASE
+                            WHEN payoff_ratio IS NOT NULL THEN payoff_ratio * trades_count
+                            ELSE 0.0
+                        END
+                    )
+                    / SUM(CASE WHEN payoff_ratio IS NOT NULL THEN trades_count ELSE 0 END),
+                    4
+                )
+                ELSE ROUND(AVG(payoff_ratio), 4)
+            END AS payoff_ratio,
+            CASE
+                WHEN SUM(CASE WHEN expectancy_usd IS NOT NULL THEN trades_count ELSE 0 END) > 0
+                THEN ROUND(
+                    SUM(
+                        CASE
+                            WHEN expectancy_usd IS NOT NULL THEN expectancy_usd * trades_count
+                            ELSE 0.0
+                        END
+                    )
+                    / SUM(CASE WHEN expectancy_usd IS NOT NULL THEN trades_count ELSE 0 END),
+                    4
+                )
+                ELSE ROUND(AVG(expectancy_usd), 4)
+            END AS expectancy_usd,
+            CAST(SUM(exit_nn_trail) AS BIGINT) AS exit_nn_trail,
+            CAST(SUM(exit_kernel_stop) AS BIGINT) AS exit_kernel_stop,
+            CAST(SUM(exit_flip_flatten) AS BIGINT) AS exit_flip_flatten,
+            CAST(SUM(exit_eod_flatten) AS BIGINT) AS exit_eod_flatten,
+            MAX(tearsheet_html_url) AS tearsheet_html_url,
+            MAX(mlflow_run_url) AS mlflow_run_url
+        FROM e2e_prewall
+        GROUP BY symbol, leg
+    )
+    SELECT
+        m.symbol,
+        m.side,
+        m.stage,
+        m.tod_rvol,
+        m.intraday_from_open_pct,
+        m.dollar_vol,
+        m.spread_bps,
+        m.vwap_dist_pct,
+        m.early_ignition_detected,
+        m.hidden_volume_ratio,
+        m.vol_buildup_ratio,
+        m.darkpool_trf_ratio,
+        m.mtf_sync_state,
+        m.mtf_alignment_score,
+        m.source_buckets,
+        m.matched_leg,
+        e_match.trades_count AS matched_trades_count,
+        e_match.win_rate AS matched_win_rate,
+        e_match.profit_factor AS matched_profit_factor,
+        e_match.payoff_ratio AS matched_payoff_ratio,
+        e_match.expectancy_usd AS matched_expectancy_usd,
+        e_match.exit_nn_trail AS matched_exit_nn_trail,
+        e_match.exit_kernel_stop AS matched_exit_kernel_stop,
+        e_match.exit_flip_flatten AS matched_exit_flip_flatten,
+        e_match.exit_eod_flatten AS matched_exit_eod_flatten,
+        e_match.tearsheet_html_url AS matched_tearsheet_html_url,
+        e_match.mlflow_run_url AS matched_mlflow_run_url,
+        m.opposite_leg,
+        e_opp.trades_count AS opposite_trades_count,
+        e_opp.win_rate AS opposite_win_rate,
+        e_opp.profit_factor AS opposite_profit_factor,
+        e_opp.payoff_ratio AS opposite_payoff_ratio,
+        e_opp.expectancy_usd AS opposite_expectancy_usd,
+        e_opp.exit_nn_trail AS opposite_exit_nn_trail,
+        e_opp.exit_kernel_stop AS opposite_exit_kernel_stop,
+        e_opp.exit_flip_flatten AS opposite_exit_flip_flatten,
+        e_opp.exit_eod_flatten AS opposite_exit_eod_flatten,
+        e_opp.tearsheet_html_url AS opposite_tearsheet_html_url,
+        e_opp.mlflow_run_url AS opposite_mlflow_run_url,
+        p.history_tier,
+        p.symbol_quality_score,
+        p.opportunity_confidence,
+        p.early_extreme_volume_events,
+        p.early_extreme_volume_win_1r,
+        p.ignition_stop_survival_rate,
+        p.climax_reverse_win_1r,
+        p.scarcity_penalized,
+        p.recommended_auto_leverage_tier
+    FROM filtered_movers AS m
+    LEFT JOIN e2e_agg AS e_match
+        ON m.symbol = e_match.symbol AND e_match.leg = m.matched_leg
+    LEFT JOIN e2e_agg AS e_opp
+        ON m.symbol = e_opp.symbol AND e_opp.leg = m.opposite_leg
+    LEFT JOIN playback_profiles AS p
+        ON m.symbol = p.symbol
+    ORDER BY
+        COALESCE(m.early_ignition_detected, FALSE) DESC,
+        COALESCE(m.tod_rvol, -1.0) DESC,
+        COALESCE(m.dollar_vol, 0.0) DESC,
+        m.symbol ASC
+    """
+
+    def _safe_float(val: _Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            out = float(val)
+        except (TypeError, ValueError):
+            return None
+        return out if _math.isfinite(out) else None
+
+    def _safe_int(val: _Any) -> int | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            return None
+        if not _math.isfinite(fval):
+            return None
+        return int(fval)
+
+    def _safe_str(val: _Any) -> str | None:
+        if val is None:
+            return None
+        text = str(val).strip()
+        return text if text else None
+
+    def _safe_bool(val: _Any) -> bool | None:
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return bool(val)
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in {"true", "1", "yes"}:
+                return True
+            if low in {"false", "0", "no"}:
+                return False
+        return None
+
+    def _normalize_side(raw: _Any, fallback_move: float | None = None) -> str:
+        text = str(raw or "").strip().upper()
+        if text in {"LONG", "BUY", "BULL", "UP"}:
+            return "LONG"
+        if text in {"SHORT", "SELL", "BEAR", "DOWN"}:
+            return "SHORT"
+        if fallback_move is not None:
+            return "SHORT" if fallback_move < 0.0 else "LONG"
+        return ""
+
+    def _parse_exit_cause_dist(raw: _Any) -> tuple[int, int, int, int]:
+        if not raw:
+            return (0, 0, 0, 0)
+        parsed: _Any = raw
+        if isinstance(raw, str):
+            stripped = raw.strip()
+            if not stripped:
+                return (0, 0, 0, 0)
+            try:
+                parsed = _json.loads(stripped)
+            except ValueError:
+                return (0, 0, 0, 0)
+        if not isinstance(parsed, _Mapping):
+            return (0, 0, 0, 0)
+        norm = {str(k).strip().upper(): v for k, v in parsed.items()}
+        return (
+            max(0, _safe_int(norm.get("NN_TRAIL")) or 0),
+            max(0, _safe_int(norm.get("KERNEL_STOP")) or 0),
+            max(0, _safe_int(norm.get("FLIP_FLATTEN")) or 0),
+            max(0, _safe_int(norm.get("EOD_FLATTEN")) or 0),
+        )
+
+    def _resolve_data_root(env: _Mapping[str, str] | None = None) -> _Path:
+        source = _os.environ if env is None else env
+        raw = source.get("TIER0_DATA_ROOT", "").strip()
+        return _Path(raw) if raw else _Path.home() / "sota-data"
+
+    def _read_json_safe(path: _Path, label: str) -> tuple[dict[str, _Any] | None, str | None]:
+        if not path.is_file():
+            return None, f"{label} missing at {path}"
+        try:
+            raw_text = path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            return None, f"{label} unreadable ({exc})"
+        if not raw_text:
+            return None, f"{label} is empty (possible mid-rotation snapshot)"
+        try:
+            parsed = _json.loads(raw_text)
+        except ValueError as exc:
+            return None, f"{label} invalid JSON ({exc}; possible mid-rotation snapshot)"
+        if not isinstance(parsed, dict):
+            return None, f"{label} root must be a JSON object"
+        return parsed, None
+
+    def _load_sec_symbols_index(data_root: _Path) -> tuple[dict[str, tuple[str, str, str]], bool]:
+        sec_path = data_root / "prewall-lake" / "public-tables" / "sec_symbols.parquet"
+        if not sec_path.is_file():
+            return {}, False
+        try:
+            table = _pq.read_table(sec_path)
+        except Exception:  # noqa: BLE001
+            return {}, False
+        names = set(table.column_names)
+        if "symbol" not in names:
+            return {}, False
+        cols = table.to_pydict()
+        syms = cols.get("symbol") or []
+        sics = cols.get("sic") or [None] * len(syms)
+        titles = cols.get("name") or cols.get("title") or [None] * len(syms)
+        etypes = cols.get("entity_type") or [None] * len(syms)
+        index: dict[str, tuple[str, str, str]] = {}
+        for idx, raw_sym in enumerate(syms):
+            sym = _safe_str(raw_sym)
+            if not sym:
+                continue
+            raw_sic = sics[idx] if idx < len(sics) else None
+            sic_clean = ""
+            if raw_sic is not None:
+                sic_str = str(raw_sic).strip()
+                if sic_str.endswith(".0"):
+                    sic_str = sic_str[:-2]
+                sic_clean = sic_str.zfill(4) if sic_str.isdigit() else sic_str
+            title_clean = str(titles[idx] or "").strip() if idx < len(titles) else ""
+            etype_clean = str(etypes[idx] or "").strip().lower() if idx < len(etypes) else ""
+            index[sym.upper()] = (sic_clean, title_clean, etype_clean)
+        return index, True
+
+    def is_pure_single_stock(
+        symbol: str,
+        row: _Mapping[str, _Any] | None = None,
+        sec_index: _Mapping[str, tuple[str, str, str]] | None = None,
+    ) -> bool:
+        """Return True iff symbol is a pure single operating stock (0 ETFs/ETPs/trusts/funds)."""
+        sym = str(symbol or "").strip().upper()
+        if not sym or sym in _ETF_DENYLIST_SYMBOLS or _CRYPTO_PAIR_RE.match(sym):
+            return False
+        if row is not None:
+            if (
+                _safe_bool(row.get("is_etf")) is True
+                or _safe_bool(row.get("is_inverse_etf")) is True
+            ):
+                return False
+            for key in ("asset_class", "instrument_type", "security_type", "vehicle_type"):
+                val = _safe_str(row.get(key))
+                if val and _ETF_ASSET_TYPE_RE.search(val):
+                    return False
+            for key in ("name", "company_name", "title", "security_name", "description"):
+                val = _safe_str(row.get(key))
+                if val and _ETF_NAME_RE.search(val):
+                    return False
+        if sec_index is not None and sym in sec_index:
+            sic_code, sec_name, entity_type = sec_index[sym]
+            if sic_code in _ETF_EXCLUDED_SICS:
+                return False
+            if sec_name and _ETF_NAME_RE.search(sec_name):
+                return False
+            if entity_type and _ETF_ASSET_TYPE_RE.search(entity_type):
+                return False
+        return True
+
+    def _empty_table(schema: _pa.Schema) -> _pa.Table:
+        return _pa.Table.from_arrays(
+            [_pa.array([], type=field.type) for field in schema],
+            schema=schema,
+        )
+
+    def _load_movers_and_macro(
+        manifests_dir: _Path,
+        sec_index: _Mapping[str, tuple[str, str, str]],
+    ) -> tuple[_pa.Table, dict[str, _Any], dict[str, _Any], list[str]]:
+        warnings: list[str] = []
+        movers_path = manifests_dir / "live_whole_market_movers_manifest.json"
+        doc, err = _read_json_safe(movers_path, "live_whole_market_movers_manifest.json")
+        if err or doc is None:
+            if err:
+                warnings.append(err)
+            return _empty_table(_MOVERS_SCHEMA), {}, {"excluded_etf_count": 0}, warnings
+
+        macro_regime: dict[str, _Any] = {}
+        raw_macro = doc.get("macro_regime")
+        if isinstance(raw_macro, _Mapping):
+            macro_regime = dict(raw_macro)
+
+        bucket_specs = (
+            ("full_market_top_movers", "full_market"),
+            ("early_stage_ignition_movers", "early_ignition"),
+            ("first_hint_unusual_volume_movers", "first_hint"),
+            ("entries", "entries"),
+        )
+        merged: dict[str, dict[str, _Any]] = {}
+        merged_buckets: dict[str, list[str]] = {}
+        benchmark_quotes: dict[str, dict[str, _Any]] = {}
+
+        for bucket_key, bucket_tag in bucket_specs:
+            raw_rows = doc.get(bucket_key)
+            if not isinstance(raw_rows, list):
+                continue
+            for item in raw_rows:
+                if not isinstance(item, _Mapping):
+                    continue
+                sym = _safe_str(item.get("symbol"))
+                if not sym:
+                    continue
+                sym_u = sym.upper()
+                if sym_u in _MACRO_BENCHMARK_SYMBOLS and sym_u not in benchmark_quotes:
+                    bm_chg = _safe_float(
+                        item.get("intraday_from_open_pct")
+                        if item.get("intraday_from_open_pct") is not None
+                        else (
+                            item.get("session_move_pct")
+                            if item.get("session_move_pct") is not None
+                            else item.get("daily_change_pct")
+                        )
+                    )
+                    benchmark_quotes[sym_u] = {
+                        "pct": bm_chg,
+                        "tod_rvol": _safe_float(
+                            item.get("tod_rvol")
+                            if item.get("tod_rvol") is not None
+                            else item.get("rvol")
+                        ),
+                    }
+                acc = merged.setdefault(sym_u, {"symbol": sym_u})
+                tags = merged_buckets.setdefault(sym_u, [])
+                if bucket_tag not in tags:
+                    tags.append(bucket_tag)
+
+                # Fill non-null fields across buckets while preserving richer values.
+                for key, val in item.items():
+                    if key == "symbol" or val is None:
+                        continue
+                    if key == "early_ignition_detected":
+                        if _safe_bool(val) is True:
+                            acc[key] = True
+                        elif key not in acc:
+                            acc[key] = False
+                    elif key not in acc or acc[key] is None or acc[key] == "":
+                        acc[key] = val
+                if bucket_tag == "early_ignition":
+                    acc["early_ignition_detected"] = True
+
+        if benchmark_quotes:
+            macro_regime = {**macro_regime, "benchmark_quotes": benchmark_quotes}
+
+        excluded_etf_count = 0
+        rows_out: list[dict[str, _Any]] = []
+        for sym_u, rec in merged.items():
+            if not is_pure_single_stock(sym_u, rec, sec_index):
+                excluded_etf_count += 1
+                continue
+            tod_rvol = _safe_float(
+                rec.get("tod_rvol") if rec.get("tod_rvol") is not None else rec.get("rvol")
+            )
+            intraday_pct = _safe_float(
+                rec.get("intraday_from_open_pct")
+                if rec.get("intraday_from_open_pct") is not None
+                else (
+                    rec.get("session_move_pct")
+                    if rec.get("session_move_pct") is not None
+                    else rec.get("daily_change_pct")
+                )
+            )
+            dvol = _safe_float(rec.get("dollar_vol"))
+            if dvol is None:
+                dvol_m = _safe_float(
+                    rec.get("cum_dollar_volume_m")
+                    if rec.get("cum_dollar_volume_m") is not None
+                    else rec.get("dollar_volume_m")
+                )
+                if dvol_m is not None:
+                    dvol = dvol_m * 1_000_000.0
+            hidden_vol = _safe_float(
+                rec.get("hidden_volume_ratio")
+                if rec.get("hidden_volume_ratio") is not None
+                else rec.get("hidden_vol_ratio")
+            )
+            raw_side = (
+                rec.get("side") if rec.get("side") is not None else rec.get("recommended_side")
+            )
+            rows_out.append(
+                {
+                    "symbol": sym_u,
+                    "side": _normalize_side(raw_side, fallback_move=intraday_pct),
+                    "stage": _safe_str(rec.get("stage")),
+                    "tod_rvol": tod_rvol,
+                    "intraday_from_open_pct": intraday_pct,
+                    "dollar_vol": dvol,
+                    "spread_bps": _safe_float(rec.get("spread_bps")),
+                    "vwap_dist_pct": _safe_float(rec.get("vwap_dist_pct")),
+                    "early_ignition_detected": bool(_safe_bool(rec.get("early_ignition_detected"))),
+                    "hidden_volume_ratio": hidden_vol,
+                    "vol_buildup_ratio": _safe_float(rec.get("vol_buildup_ratio")),
+                    "darkpool_trf_ratio": _safe_float(rec.get("darkpool_trf_ratio")),
+                    "mtf_sync_state": _safe_str(rec.get("mtf_sync_state")),
+                    "mtf_alignment_score": _safe_float(rec.get("mtf_alignment_score")),
+                    "source_buckets": ",".join(merged_buckets.get(sym_u, ())),
+                }
+            )
+
+        table = (
+            _pa.Table.from_pylist(rows_out, schema=_MOVERS_SCHEMA)
+            if rows_out
+            else _empty_table(_MOVERS_SCHEMA)
+        )
+        meta = {
+            "movers_generated_at_utc": _safe_str(doc.get("generated_at_utc")),
+            "movers_schema_version": _safe_str(doc.get("schema_version")),
+            "excluded_etf_count": excluded_etf_count,
+        }
+        return table, macro_regime, meta, warnings
+
+    def _load_e2e_rows_table(manifests_dir: _Path) -> tuple[_pa.Table, int, list[str]]:
+        warnings: list[str] = []
+        pq_path = manifests_dir / "persymbol_e2e_2020_2026_rows.parquet"
+        if not pq_path.is_file():
+            warnings.append(f"persymbol_e2e_2020_2026_rows.parquet missing at {pq_path}")
+            return _empty_table(_E2E_ROWS_SCHEMA), 0, warnings
+        try:
+            raw_table = _pq.read_table(pq_path)
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"persymbol_e2e_2020_2026_rows.parquet unreadable ({exc})")
+            return _empty_table(_E2E_ROWS_SCHEMA), 0, warnings
+        if raw_table.num_rows == 0:
+            return _empty_table(_E2E_ROWS_SCHEMA), 0, warnings
+
+        py_rows = raw_table.to_pylist()
+        norm_rows: list[dict[str, _Any]] = []
+        prewall_count = 0
+        for r in py_rows:
+            sym = _safe_str(r.get("symbol"))
+            if not sym:
+                continue
+            prewall_only = bool(_safe_bool(r.get("prewall_only")) is True)
+            postwall_obs = bool(_safe_bool(r.get("postwall_observational")) is True)
+            leg = str(r.get("leg") or "").strip().upper()
+            if prewall_only and not postwall_obs and leg in {"LONG", "SHORT"}:
+                prewall_count += 1
+            nn_trail, kernel_stop, flip_flatten, eod_flatten = _parse_exit_cause_dist(
+                r.get("exit_cause_dist_json")
+            )
+            norm_rows.append(
+                {
+                    "symbol": sym.upper(),
+                    "prewall_only": prewall_only,
+                    "postwall_observational": postwall_obs,
+                    "leg": leg,
+                    "trades_count": _safe_int(r.get("trades_count")) or 0,
+                    "win_rate": _safe_float(r.get("win_rate")),
+                    "profit_factor": _safe_float(r.get("profit_factor")),
+                    "payoff_ratio": _safe_float(r.get("payoff_ratio")),
+                    "expectancy_usd": _safe_float(r.get("expectancy_usd")),
+                    "exit_nn_trail": nn_trail,
+                    "exit_kernel_stop": kernel_stop,
+                    "exit_flip_flatten": flip_flatten,
+                    "exit_eod_flatten": eod_flatten,
+                    "tearsheet_html_url": _safe_str(r.get("tearsheet_html_url")),
+                    "mlflow_run_url": _safe_str(r.get("mlflow_run_url")),
+                }
+            )
+        table = (
+            _pa.Table.from_pylist(norm_rows, schema=_E2E_ROWS_SCHEMA)
+            if norm_rows
+            else _empty_table(_E2E_ROWS_SCHEMA)
+        )
+        return table, prewall_count, warnings
+
+    def _load_playback_profiles_table(
+        manifests_dir: _Path,
+    ) -> tuple[_pa.Table, dict[str, _Any], list[str]]:
+        warnings: list[str] = []
+        pb_path = manifests_dir / "persymbol_mtf_volume_playback_quality_manifest.json"
+        doc, err = _read_json_safe(pb_path, "persymbol_mtf_volume_playback_quality_manifest.json")
+        if err or doc is None:
+            if err:
+                warnings.append(err)
+            return (
+                _empty_table(_PLAYBACK_SCHEMA),
+                {
+                    "prewall_cutoff_iso": None,
+                    "playback_generated_at_utc": None,
+                    "playback_symbol_count": 0,
+                    "strict_causal_pit": None,
+                    "zero_postwall_data": None,
+                },
+                warnings,
+            )
+
+        raw_profiles = doc.get("per_symbol_profiles")
+        rows_out: list[dict[str, _Any]] = []
+        if isinstance(raw_profiles, _Mapping):
+            for sym_key, prof in raw_profiles.items():
+                if not isinstance(prof, _Mapping):
+                    continue
+                sym = _safe_str(sym_key)
+                if not sym:
+                    continue
+                rows_out.append(
+                    {
+                        "symbol": sym.upper(),
+                        "history_tier": _safe_str(prof.get("history_tier")),
+                        "symbol_quality_score": _safe_float(prof.get("symbol_quality_score")),
+                        "opportunity_confidence": _safe_float(prof.get("opportunity_confidence")),
+                        "early_extreme_volume_events": _safe_int(
+                            prof.get("early_extreme_volume_events")
+                        ),
+                        "early_extreme_volume_win_1r": _safe_float(
+                            prof.get("early_extreme_volume_win_1r")
+                        ),
+                        "ignition_stop_survival_rate": _safe_float(
+                            prof.get("ignition_stop_survival_rate")
+                        ),
+                        "climax_reverse_win_1r": _safe_float(prof.get("climax_reverse_win_1r")),
+                        "scarcity_penalized": _safe_bool(prof.get("scarcity_penalized")),
+                        "recommended_auto_leverage_tier": _safe_str(
+                            prof.get("recommended_auto_leverage_tier")
+                        ),
+                    }
+                )
+        table = (
+            _pa.Table.from_pylist(rows_out, schema=_PLAYBACK_SCHEMA)
+            if rows_out
+            else _empty_table(_PLAYBACK_SCHEMA)
+        )
+        meta = {
+            "prewall_cutoff_iso": _safe_str(doc.get("prewall_cutoff_iso")),
+            "playback_generated_at_utc": _safe_str(doc.get("generated_at_utc")),
+            "playback_symbol_count": len(rows_out),
+            "strict_causal_pit": _safe_bool(doc.get("strict_causal_pit")),
+            "zero_postwall_data": _safe_bool(doc.get("zero_postwall_data")),
+        }
+        return table, meta, warnings
+
+    def build_live_pure_stock_panel_snapshot(
+        *,
+        data_root: _Path | None = None,
+        side_filter: str = "ALL",
+        min_dollar_vol: float = 0.0,
+        env: _Mapping[str, str] | None = None,
+    ) -> dict[str, _Any]:
+        """Load read-only manifests/parquets and run bounded DuckDB 2.0.1 SQL pure-stock join."""
+        root = _resolve_data_root(env) if data_root is None else _Path(data_root)
+        manifests_dir = root / "manifests"
+        sec_index, sec_loaded = _load_sec_symbols_index(root)
+
+        movers_table, macro_regime, movers_meta, movers_warns = _load_movers_and_macro(
+            manifests_dir, sec_index
+        )
+        e2e_table, e2e_prewall_count, e2e_warns = _load_e2e_rows_table(manifests_dir)
+        playback_table, playback_meta, playback_warns = _load_playback_profiles_table(manifests_dir)
+        warnings = [*movers_warns, *e2e_warns, *playback_warns]
+
+        side_norm = str(side_filter or "ALL").strip().upper()
+        if side_norm not in {"ALL", "LONG", "SHORT"}:
+            side_norm = "ALL"
+        min_dvol = max(0.0, _safe_float(min_dollar_vol) or 0.0)
+
+        with duckdb.connect(":memory:", config=build_duckdb_config(env)) as _conn:
+            _conn.register("live_movers", movers_table)
+            _conn.register("e2e_rows", e2e_table)
+            _conn.register("playback_profiles", playback_table)
+            _conn.execute("SET python_enable_replacements = false")
+            _conn.execute("SET lock_configuration = true")
+            guard_row = (
+                _conn.sql(
+                    "SELECT "
+                    "current_setting('enable_external_access') AS enable_external_access, "
+                    "current_setting('python_enable_replacements') AS python_enable_replacements, "
+                    "current_setting('lock_configuration') AS lock_configuration"
+                )
+                .to_arrow_table()
+                .to_pylist()[0]
+            )
+            joined_table = _conn.sql(
+                _LIVE_JOIN_SQL,
+                params=[side_norm, side_norm, min_dvol],
+            ).to_arrow_table()
+
+        status = "OK"
+        if warnings:
+            status = "DEGRADED"
+        elif joined_table.num_rows == 0:
+            status = "EMPTY"
+
+        provenance = {
+            "prewall_cutoff_iso": playback_meta.get("prewall_cutoff_iso"),
+            "strict_causal_pit": playback_meta.get("strict_causal_pit"),
+            "zero_postwall_data": playback_meta.get("zero_postwall_data"),
+            "movers_generated_at_utc": movers_meta.get("movers_generated_at_utc"),
+            "movers_schema_version": movers_meta.get("movers_schema_version"),
+            "playback_generated_at_utc": playback_meta.get("playback_generated_at_utc"),
+            "playback_symbol_count": playback_meta.get("playback_symbol_count", 0),
+            "sec_symbols_loaded": sec_loaded,
+            "pure_stock_count": joined_table.num_rows,
+            "excluded_etf_count": movers_meta.get("excluded_etf_count", 0),
+            "e2e_prewall_rows_loaded": e2e_prewall_count,
+            "duckdb_settings": {
+                "enable_external_access": bool(guard_row["enable_external_access"]),
+                "python_enable_replacements": bool(guard_row["python_enable_replacements"]),
+                "lock_configuration": bool(guard_row["lock_configuration"]),
+            },
+        }
+        return {
+            "status": status,
+            "table": joined_table,
+            "macro_regime": macro_regime,
+            "provenance": provenance,
+            "warnings": warnings,
+        }
+
+    def format_provenance_banner(provenance: _Mapping[str, _Any]) -> str:
+        cutoff = provenance.get("prewall_cutoff_iso") or "UNAVAILABLE"
+        movers_ts = provenance.get("movers_generated_at_utc") or "n/a"
+        pb_ts = provenance.get("playback_generated_at_utc") or "n/a"
+        sec_flag = "loaded" if provenance.get("sec_symbols_loaded") else "optional-absent"
+        return (
+            f"**Pre-wall Provenance (`prewall_cutoff_iso`: `{cutoff}`)** | "
+            f"Pure single-stocks: `{provenance.get('pure_stock_count', 0)}` "
+            f"(ETFs/ETPs/trusts excluded: `{provenance.get('excluded_etf_count', 0)}`, "
+            f"SEC SIC cross-check: `{sec_flag}`) | "
+            f"E2E pre-wall rows: `{provenance.get('e2e_prewall_rows_loaded', 0)}` | "
+            f"Movers snapshot: `{movers_ts}` | Playback snapshot: `{pb_ts}`"
+        )
+
+    def format_macro_regime_banner(macro_regime: _Mapping[str, _Any]) -> str | None:
+        if not macro_regime:
+            return None
+        label = str(macro_regime.get("regime_label") or "UNKNOWN")
+        substate = macro_regime.get("regime_substate")
+        parts = [f"**Macro Regime Banner (benchmarks excluded from candidate rows):** `{label}`"]
+        if substate:
+            parts.append(f"substate=`{substate}`")
+        quotes = macro_regime.get("benchmark_quotes")
+        quote_map = quotes if isinstance(quotes, _Mapping) else {}
+        bm_bits: list[str] = []
+        field_fallbacks = {
+            "SPY": ("spy_intraday_pct", "spy_session_pct", "spy_daily_pct"),
+            "QQQ": ("qqq_intraday_pct", "qqq_session_pct", "qqq_daily_pct"),
+            "SOXX": ("soxx_intraday_pct", "soxx_session_pct", "soxx_daily_pct"),
+            "RSP": ("rsp_intraday_pct", "rsp_session_pct", "rsp_daily_pct"),
+            "VIXY": ("vix_proxy_daily_pct",),
+        }
+        for sym in _MACRO_BENCHMARK_SYMBOLS:
+            val: float | None = None
+            q_entry = quote_map.get(sym)
+            if isinstance(q_entry, _Mapping):
+                val = _safe_float(q_entry.get("pct"))
+            if val is None:
+                for key in field_fallbacks[sym]:
+                    val = _safe_float(macro_regime.get(key))
+                    if val is not None:
+                        break
+            if val is not None:
+                bm_bits.append(f"{sym}: {val:+.2f}%")
+        if bm_bits:
+            parts.append(" | ".join(bm_bits))
+        return " — ".join(parts)
+
+    return (
+        build_live_pure_stock_panel_snapshot,
+        format_macro_regime_banner,
+        format_provenance_banner,
+        is_pure_single_stock,
+    )
+
+
+@app.cell
+def _(
+    build_live_pure_stock_panel_snapshot,
+    format_macro_regime_banner,
+    format_provenance_banner,
+    live_min_dollar_vol,
+    live_refresh,
+    live_side_filter,
+    mo,
+):
+    _refresh_tick = live_refresh.value
+    _ = _refresh_tick
+    live_panel_snapshot = build_live_pure_stock_panel_snapshot(
+        side_filter=str(live_side_filter.value or "ALL"),
+        min_dollar_vol=float(live_min_dollar_vol.value or 0.0),
+    )
+    _elements: list[object] = [
+        mo.callout(
+            mo.md(format_provenance_banner(live_panel_snapshot["provenance"])),
+            kind="info",
+        )
+    ]
+    _macro_md = format_macro_regime_banner(live_panel_snapshot["macro_regime"])
+    if _macro_md:
+        _elements.append(mo.callout(mo.md(_macro_md), kind="neutral"))
+    if live_panel_snapshot["warnings"]:
+        _warn_lines = "\n".join(f"- {msg}" for msg in live_panel_snapshot["warnings"])
+        _elements.append(
+            mo.callout(
+                mo.md(f"**Snapshot status ({live_panel_snapshot['status']}):**\n{_warn_lines}"),
+                kind="warn",
+            )
+        )
+    _joined = live_panel_snapshot["table"]
+    if _joined.num_rows > 0:
+        _elements.append(mo.ui.table(_joined))
+    else:
+        _elements.append(
+            mo.callout(
+                mo.md("No pure single-stock mover rows match the current filter criteria."),
+                kind="neutral",
+            )
+        )
+    mo.output.replace(mo.vstack(_elements))
+    return (live_panel_snapshot,)
+
+
 if __name__ == "__main__":
     app.run()
