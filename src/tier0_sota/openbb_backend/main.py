@@ -6233,10 +6233,15 @@ async def _valkey_subscribe_loop(
                             else None
                         )
                         async with eff_lock:
+                            prev_auth_sig = (
+                                authoritative_state.get("sig")
+                                if authoritative_state is not None
+                                else None
+                            )
                             scan_unchanged = (
                                 cur_auth_sig is not None
                                 and authoritative_state is not None
-                                and cur_auth_sig == authoritative_state.get("sig")
+                                and cur_auth_sig == prev_auth_sig
                             )
                             overlay_snapshot = {
                                 k: (gen, dict(fields)) for k, (gen, fields) in eff_overlays.items()
@@ -6259,6 +6264,25 @@ async def _valkey_subscribe_loop(
                         merged_sym = str(merged_row.get("symbol") or "").strip().upper()
                         merged_gen = str(merged_row.get("generation_hash") or "").strip()
                         async with eff_lock:
+                            if not scan_unchanged:
+                                disk_row_gens = {
+                                    str(r.get(row_id_col) or r.get("symbol") or "")
+                                    .strip()
+                                    .upper(): str(r.get("generation_hash") or "").strip()
+                                    for r in disk_rows_with_overlay
+                                    if isinstance(r, dict)
+                                }
+                                for sym in list(eff_overlays.keys()):
+                                    ov_gen = str(eff_overlays[sym][0] or "").strip()
+                                    target_gen = disk_row_gens.get(sym)
+                                    if not ov_gen or not target_gen or ov_gen != target_gen:
+                                        eff_overlays.pop(sym, None)
+                                if (
+                                    authoritative_state is not None
+                                    and cur_auth_sig is not None
+                                    and authoritative_state.get("sig") == prev_auth_sig
+                                ):
+                                    authoritative_state["sig"] = cur_auth_sig
                             if merged_sym and merged_gen and partial_fields:
                                 prev_ov = eff_overlays.get(merged_sym)
                                 if prev_ov is not None and (
@@ -6430,7 +6454,24 @@ async def _manifest_mtime_watcher(
                 authoritative_quote_change = watch_triggered
             if partial_overlays is not None:
                 if authoritative_quote_change:
-                    partial_overlays.clear()
+                    row_gens = {
+                        str(r.get(row_id_col) or r.get("symbol") or "").strip().upper(): str(
+                            r.get("generation_hash") or ""
+                        ).strip()
+                        for r in rows
+                        if isinstance(r, dict)
+                    }
+                    for sym in list(partial_overlays.keys()):
+                        ov_gen = str(partial_overlays[sym][0] or "").strip()
+                        if not ov_gen or row_gens.get(sym) != ov_gen:
+                            partial_overlays.pop(sym, None)
+                    if partial_overlays:
+                        eff_rows = _apply_movers_partial_overlays(
+                            rows,
+                            partial_overlays,
+                            row_id_col=row_id_col,
+                            preserve_across_liveness=False,
+                        )
                 else:
                     eff_rows = _apply_movers_partial_overlays(
                         rows,

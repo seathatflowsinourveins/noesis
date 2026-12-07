@@ -1735,3 +1735,274 @@ def test_sentinel_638_f5_public_mcp_schema_and_40s_stale_read_under_server_utc(
     assert res["fully_evidenced_5tf"] is False
     for tf in MTF_TIMEFRAME_SLOTS:
         assert res["focused_slot_finality"][tf]["status"] == "STALE"
+
+
+def test_r3_f3_ws_finos_live_movers_preserves_new_gen_valkey_quote_across_watcher_poll(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 F3: Replacement scan (105) + new-generation Valkey quote (110) before watcher poll
+    stays at 110 on the next watcher poll while a second symbol updates, and a newer scan
+    supersedes 110."""
+    import json as _json
+    import socket
+    import threading
+    from datetime import timedelta
+
+    from fastapi.testclient import TestClient
+
+    from tier0_sota.openbb_backend import main as backend_main
+    from tier0_sota.terminal.manifest import build_terminal_generation_manifest
+
+    manifest_dir = tmp_path / "manifests"
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
+    base_dt = datetime.now(UTC).replace(microsecond=0)
+
+    def _write_scan(*, scan_id: str, nvda_price: float, amd_price: float, offset_sec: int) -> str:
+        ts_iso = (base_dt + timedelta(seconds=offset_sec)).isoformat()
+        doc = {
+            "scan_id": scan_id,
+            "generated_at_utc": ts_iso,
+            "as_of_utc": ts_iso,
+            "feed_sources": ["ALPACA_IEX"],
+            "full_market_top_movers": [
+                {
+                    "symbol": "NVDA",
+                    "exchange": "NASDAQ",
+                    "last_price": nvda_price,
+                    "prior_close": 95.0,
+                    "session_move_pct": 5.0,
+                    "session": "RTH",
+                    "stage": "IGNITION",
+                },
+                {
+                    "symbol": "AMD",
+                    "exchange": "NASDAQ",
+                    "last_price": amd_price,
+                    "prior_close": 190.0,
+                    "session_move_pct": 5.0,
+                    "session": "RTH",
+                    "stage": "IGNITION",
+                },
+            ],
+        }
+        movers_path.write_text(_json.dumps(doc, indent=2), encoding="utf-8")
+        return build_terminal_generation_manifest(manifest_dir=manifest_dir).generation_hash
+
+    gen1 = _write_scan(scan_id="scan-001", nvda_price=100.0, amd_price=200.0, offset_sec=0)
+
+    # Local RESP2 mock server so _valkey_subscribe_loop runs unmodified over 127.0.0.1.
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server_sock.bind(("127.0.0.1", 0))
+    server_sock.listen(2)
+    server_port = int(server_sock.getsockname()[1])
+
+    subscribed_event = threading.Event()
+    stop_server = threading.Event()
+    client_holder: list[socket.socket] = []
+
+    def _serve_valkey() -> None:
+        server_sock.settimeout(0.2)
+        while not stop_server.is_set():
+            try:
+                conn, _ = server_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            client_holder.append(conn)
+            conn.settimeout(2.0)
+            try:
+                data = conn.recv(4096)
+                if b"SUBSCRIBE" in data:
+                    conn.sendall(b"*3\r\n$9\r\nsubscribe\r\n$17\r\ntier0:live:movers\r\n:1\r\n")
+                    subscribed_event.set()
+            except OSError:
+                pass
+            break
+
+    srv_thread = threading.Thread(target=_serve_valkey, daemon=True)
+    srv_thread.start()
+
+    def _publish_valkey(payload: dict[str, object]) -> None:
+        raw = _json.dumps(payload).encode("utf-8")
+        frame = (
+            b"*3\r\n$7\r\nmessage\r\n$17\r\ntier0:live:movers\r\n$"
+            + str(len(raw)).encode("ascii")
+            + b"\r\n"
+            + raw
+            + b"\r\n"
+        )
+        assert client_holder, "mock Valkey server has no connected subscriber"
+        client_holder[0].sendall(frame)
+
+    watcher_gate = threading.Event()
+    watcher_gate.set()
+    orig_build_rows = backend_main._build_live_movers_stream_rows
+
+    def _gated_build_rows(*, source: str, channel: str, limit: int = 60) -> list[dict[str, object]]:
+        if source == "manifest_mtime_delta":
+            watcher_gate.wait(timeout=5.0)
+        return orig_build_rows(source=source, channel=channel, limit=limit)
+
+    monkeypatch.setattr(backend_main, "MANIFEST_DIR", manifest_dir)
+    monkeypatch.setattr(backend_main, "LIVE_MANIFEST_DIR", manifest_dir)
+    monkeypatch.setattr(backend_main, "VALKEY_HOST", "127.0.0.1")
+    monkeypatch.setattr(backend_main, "VALKEY_PORT", server_port)
+    monkeypatch.setattr(backend_main, "_build_live_movers_stream_rows", _gated_build_rows)
+    monkeypatch.setenv("TIER0_VALKEY_ENABLED", "1")
+
+    try:
+        with (
+            TestClient(backend_main.app) as client,
+            client.websocket_connect("/ws/finos_live_movers") as ws,
+        ):
+            snap = ws.receive_json()
+            assert snap["op"] == "snapshot"
+            snap_by_sym = {r["symbol"]: r for r in snap["rows"]}
+            assert snap_by_sym["NVDA"]["last_price"] == 100.0
+            assert snap_by_sym["AMD"]["last_price"] == 200.0
+            assert snap_by_sym["NVDA"]["generation_hash"] == gen1
+            assert subscribed_event.wait(timeout=3.0)
+
+            # Hold watcher poll so Scan 2 (105) + Valkey quote (110) arrive BEFORE watcher polls.
+            watcher_gate.clear()
+            gen2 = _write_scan(scan_id="scan-002", nvda_price=105.0, amd_price=205.0, offset_sec=5)
+            assert gen2 != gen1
+
+            _publish_valkey(
+                {
+                    "symbol": "NVDA",
+                    "last_price": 110.0,
+                    "generation_hash": gen2,
+                    "scan_id": "scan-002",
+                }
+            )
+            valkey_frame = ws.receive_json()
+            assert valkey_frame["op"] == "upsert"
+            valkey_by_sym = {r["symbol"]: r for r in valkey_frame["rows"]}
+            assert valkey_by_sym["NVDA"]["last_price"] == 110.0
+            assert valkey_by_sym["NVDA"]["generation_hash"] == gen2
+
+            # Release watcher: AMD must deliver 205 while NVDA MUST stay at 110
+            # (no rollback to 105).
+            watcher_gate.set()
+            watcher_frame = ws.receive_json()
+            assert watcher_frame["op"] == "upsert"
+            watcher_by_sym = {r["symbol"]: r for r in watcher_frame["rows"]}
+            assert watcher_by_sym["AMD"]["last_price"] == 205.0
+            assert watcher_by_sym["AMD"]["generation_hash"] == gen2
+            if "NVDA" in watcher_by_sym:
+                assert watcher_by_sym["NVDA"]["last_price"] == 110.0
+
+            # Newer authoritative Scan 3 must supersede the Valkey 110 quote.
+            gen3 = _write_scan(scan_id="scan-003", nvda_price=115.0, amd_price=205.0, offset_sec=10)
+            assert gen3 != gen2
+            scan3_frame = ws.receive_json()
+            assert scan3_frame["op"] == "upsert"
+            scan3_by_sym = {r["symbol"]: r for r in scan3_frame["rows"]}
+            assert scan3_by_sym["NVDA"]["last_price"] == 115.0
+            assert scan3_by_sym["NVDA"]["generation_hash"] == gen3
+    finally:
+        watcher_gate.set()
+        stop_server.set()
+        for conn in client_holder:
+            with contextlib.suppress(OSError):
+                conn.close()
+        with contextlib.suppress(OSError):
+            server_sock.close()
+        srv_thread.join(timeout=2.0)
+
+
+def test_r3_f4_terminal_feed_file_level_symlink_aliases_fail_closed_and_preserve_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 F4: File-level symlinks in a 9p dir -> ext4 referent AND in an ext4 dir -> 9p referent
+    both fail closed with PermissionError without mutating existing bytes, while ordinary ext4
+    zero-symbol publish/readback succeeds."""
+    ext4_dir = tmp_path / "ext4_root"
+    non_native_dir = tmp_path / "non_native_9p"
+    ext4_dir.mkdir(parents=True, exist_ok=True)
+    non_native_dir.mkdir(parents=True, exist_ok=True)
+
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        "\n".join(
+            [
+                "1 0 8:1 / / rw,relatime - ext4 /dev/sda1 rw",
+                f"2 1 8:1 / {ext4_dir.resolve()} rw,relatime - ext4 /dev/sda1 rw",
+                f"3 1 0:42 / {non_native_dir.resolve()} rw,relatime - 9p drvfs rw",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TIER0_MOUNTINFO_PATH", str(mountinfo))
+
+    asof_iso = datetime.now(UTC).isoformat()
+    zero_symbol_snapshot = {"subscribed_symbols": [], "symbols": {}}
+    ext4_target = ext4_dir / TERMINAL_FEED_MANIFEST_FILENAME
+
+    # 1. Ordinary ext4 zero-symbol publish and readback succeeds
+    published = publish_terminal_feed_snapshot(
+        zero_symbol_snapshot,
+        output_path=ext4_target,
+        as_of_utc=asof_iso,
+        session="RTH",
+        status="LIVE_READONLY",
+        emit_valkey=False,
+    )
+    assert published == ext4_target.resolve()
+    loaded = load_terminal_feed_snapshot(path=ext4_target)
+    assert loaded is not None
+    assert loaded["symbols"] == {}
+    orig_ext4_bytes = ext4_target.read_text(encoding="utf-8")
+
+    # 2. File-level symlink in 9p dir -> ext4 referent fails closed and preserves bytes + symlink
+    link_9p_to_ext4 = non_native_dir / TERMINAL_FEED_MANIFEST_FILENAME
+    link_9p_to_ext4.symlink_to(ext4_target)
+    mutated_snapshot = {
+        "subscribed_symbols": ["NVDA"],
+        "symbols": {"NVDA": {"subscribed": True, "feed": "ALPACA_IEX"}},
+    }
+    with pytest.raises(PermissionError, match="non_native_operational_filesystem:9p"):
+        publish_terminal_feed_snapshot(
+            mutated_snapshot,
+            output_path=link_9p_to_ext4,
+            as_of_utc=asof_iso,
+            session="RTH",
+            status="LIVE_READONLY",
+            emit_valkey=False,
+        )
+    with pytest.raises(PermissionError, match="non_native_operational_filesystem:9p"):
+        load_terminal_feed_snapshot(path=link_9p_to_ext4)
+    assert link_9p_to_ext4.is_symlink()
+    assert ext4_target.read_text(encoding="utf-8") == orig_ext4_bytes
+    assert not list(non_native_dir.glob("*.tmp"))
+    assert not list(ext4_dir.glob("*.tmp"))
+
+    # 3. File-level symlink in ext4 dir -> 9p referent fails closed and preserves bytes + symlink
+    ninep_referent = non_native_dir / "existing_9p_snapshot.json"
+    orig_9p_bytes = '{"sentinel": "untouched_9p_bytes"}\n'
+    ninep_referent.write_text(orig_9p_bytes, encoding="utf-8")
+    link_ext4_to_9p = ext4_dir / "alias_to_9p_snapshot.json"
+    link_ext4_to_9p.symlink_to(ninep_referent)
+    with pytest.raises(PermissionError, match="non_native_operational_filesystem:9p"):
+        publish_terminal_feed_snapshot(
+            mutated_snapshot,
+            output_path=link_ext4_to_9p,
+            as_of_utc=asof_iso,
+            session="RTH",
+            status="LIVE_READONLY",
+            emit_valkey=False,
+        )
+    with pytest.raises(PermissionError, match="non_native_operational_filesystem:9p"):
+        load_terminal_feed_snapshot(path=link_ext4_to_9p)
+    assert link_ext4_to_9p.is_symlink()
+    assert ninep_referent.read_text(encoding="utf-8") == orig_9p_bytes
+    assert ext4_target.read_text(encoding="utf-8") == orig_ext4_bytes
+    assert not list(non_native_dir.glob("*.tmp"))
+    assert not list(ext4_dir.glob("*.tmp"))

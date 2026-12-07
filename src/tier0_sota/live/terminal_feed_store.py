@@ -326,18 +326,44 @@ def _assert_native_operational_terminal_path(
         return target
     from tier0_sota.live.workflow_manifest import validate_operational_data_root_filesystem
 
+    expanded = target.expanduser()
+    parent_target = expanded.parent
+    parent_report = validate_operational_data_root_filesystem(
+        parent_target,
+        mountinfo_path=mountinfo_path,
+    )
+    if not parent_report.get("ok"):
+        reason = str(parent_report.get("reason") or "non_native_operational_filesystem")
+        resolved = str(parent_report.get("resolved_path") or parent_target)
+        raise PermissionError(
+            f"Refused active terminal snapshot {operation} on non-native operational "
+            f"filesystem parent ({reason}): {resolved}"
+        )
+
     report = validate_operational_data_root_filesystem(
-        target.expanduser(),
+        expanded,
         mountinfo_path=mountinfo_path,
     )
     if not report.get("ok"):
         reason = str(report.get("reason") or "non_native_operational_filesystem")
-        resolved = str(report.get("resolved_path") or target)
+        resolved = str(report.get("resolved_path") or expanded)
         raise PermissionError(
             f"Refused active terminal snapshot {operation} on non-native operational "
             f"filesystem ({reason}): {resolved}"
         )
-    return Path(str(report.get("resolved_path") or target))
+    resolved_target = Path(str(report.get("resolved_path") or expanded.resolve(strict=False)))
+    dest_parent_report = validate_operational_data_root_filesystem(
+        resolved_target.parent,
+        mountinfo_path=mountinfo_path,
+    )
+    if not dest_parent_report.get("ok"):
+        reason = str(dest_parent_report.get("reason") or "non_native_operational_filesystem")
+        resolved = str(dest_parent_report.get("resolved_path") or resolved_target.parent)
+        raise PermissionError(
+            f"Refused active terminal snapshot {operation} on non-native operational "
+            f"filesystem destination parent ({reason}): {resolved}"
+        )
+    return resolved_target
 
 
 def _atomic_write_json_ordered(
@@ -356,7 +382,7 @@ def _atomic_write_json_ordered(
     ts_key = int(order_ts_ns) if order_ts_ns is not None else 0
     version_key = (ts_key, seq)
     resolved = path.resolve(strict=False)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    resolved.parent.mkdir(parents=True, exist_ok=True)
 
     # Serialize and stage into a unique isolated temporary file BEFORE acquiring the commit lock.
     serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
@@ -365,8 +391,8 @@ def _atomic_write_json_ordered(
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
-            dir=str(path.parent),
-            prefix=f".{path.name}.{os.getpid()}.",
+            dir=str(resolved.parent),
+            prefix=f".{resolved.name}.{os.getpid()}.",
             suffix=".tmp",
             delete=False,
         ) as fh:
@@ -378,20 +404,20 @@ def _atomic_write_json_ordered(
         dest_lock = _get_destination_lock(resolved)
         with dest_lock:
             committed = _DEST_COMMITTED_STATE.get(resolved)
-            cur_stat = _stat_triple(path)
+            cur_stat = _stat_triple(resolved)
             if committed is not None:
                 last_ver, last_stat = committed
                 if cur_stat is None or cur_stat != last_stat:
                     # Target was removed or replaced externally; reset tracked baseline.
                     _DEST_COMMITTED_STATE.pop(resolved, None)
                 elif version_key < last_ver:
-                    return path, False
-            os.replace(tmp_path, path)
+                    return resolved, False
+            os.replace(tmp_path, resolved)
             tmp_path = None
-            new_stat = _stat_triple(path)
+            new_stat = _stat_triple(resolved)
             if new_stat is not None:
                 _DEST_COMMITTED_STATE[resolved] = (version_key, new_stat)
-            return path, True
+            return resolved, True
     finally:
         if tmp_path is not None:
             with contextlib.suppress(OSError):
@@ -662,7 +688,7 @@ def publish_terminal_feed_snapshot(
     """Atomically publish the dedicated terminal feed state manifest from a buffer snapshot."""
     seq = int(publish_seq) if publish_seq is not None else _next_publish_seq()
     target = output_path or resolve_terminal_feed_manifest_path(manifest_dir, plane=plane)
-    _assert_native_operational_terminal_path(target, operation="publish")
+    target = _assert_native_operational_terminal_path(target, operation="publish")
     pub_iso = as_of_utc or datetime.now(UTC).isoformat()
     pub_dt = _parse_utc_instant(pub_iso)
     pub_ts_ns = int(pub_dt.timestamp() * 1_000_000_000) if pub_dt is not None else 0
@@ -783,7 +809,7 @@ def load_terminal_feed_snapshot(
 ) -> dict[str, Any] | None:
     """Read the dedicated terminal feed state manifest if present and valid JSON."""
     target = path or resolve_terminal_feed_manifest_path(manifest_dir)
-    _assert_native_operational_terminal_path(target, operation="read")
+    target = _assert_native_operational_terminal_path(target, operation="read")
     if not target.is_file():
         return None
     try:
