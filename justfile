@@ -837,6 +837,7 @@ ibkr-up:
     }
     repo_root="${TIER0_REPO_ROOT:-$PWD}"
     data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    data_root="$(realpath -m -- "$data_root")"
     validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
     validate_native_data_root "TIER0_REPO_ROOT/docker" "${repo_root}/docker"
     if [[ "$(realpath -m -- "$PWD")" != "$(realpath -m -- "$repo_root")" ]]; then
@@ -845,7 +846,34 @@ ibkr-up:
     validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
     validate_native_data_root "TIER0_DATA_ROOT/ib-gateway-paper" "${data_root}/ib-gateway-paper"
     validate_native_data_root "TIER0_DATA_ROOT/manifests/paper_farm_ui" "${data_root}/manifests/paper_farm_ui"
-    if ! TIER0_DATA_ROOT="$data_root" docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml up -d --wait --wait-timeout 60; then
+    ibkr_env_file="${IBKR_PAPER_ENV_FILE:-${data_root}/ib-gateway-paper.env}"
+    ibkr_tws_userid="${TWS_USERID:-}"
+    ibkr_tws_password="${TWS_PASSWORD:-}"
+    if [[ ( -e "$ibkr_env_file" || -L "$ibkr_env_file" ) && ! -f "$ibkr_env_file" ]]; then
+      echo "ibkr credential file FAIL: ${ibkr_env_file} exists but is not a regular file" >&2
+      exit 1
+    fi
+    if [[ -f "$ibkr_env_file" ]]; then
+      while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        raw_line="${raw_line%$'\r'}"
+        [[ -z "${raw_line//[[:space:]]/}" || "$raw_line" == \#* ]] && continue
+        if [[ "$raw_line" != *=* ]]; then
+          echo "ibkr credential file FAIL: malformed line (expected KEY=value) in ${ibkr_env_file}" >&2
+          exit 1
+        fi
+        k="${raw_line%%=*}"
+        v="${raw_line#*=}"
+        case "$k" in
+          TWS_USERID) ibkr_tws_userid="$v" ;;
+          TWS_PASSWORD) ibkr_tws_password="$v" ;;
+          *)
+            echo "ibkr credential file FAIL: only TWS_USERID and TWS_PASSWORD are permitted (rejected key: ${k})" >&2
+            exit 1
+            ;;
+        esac
+      done < "$ibkr_env_file"
+    fi
+    if ! TIER0_DATA_ROOT="$data_root" TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml up -d --wait --wait-timeout 60; then
       novnc_url="http://127.0.0.1:6080/vnc.html?autoconnect=true"
       ibkr_state="$(docker inspect -f '{{ "{{.State.Status}}" }}' ibkr-paper 2>/dev/null || echo "missing")"
       if [[ "$ibkr_state" == "running" ]]; then
@@ -955,6 +983,7 @@ docker-audit:
     docker buildx build --check -f docker/Dockerfile.research .
     docker buildx build --check -f docker/Dockerfile.sandbox .
     docker buildx build --check -f docker/Dockerfile.xerj .
+    docker buildx build --check -f docker/Dockerfile.ibkr-paper .
     if command -v trivy >/dev/null 2>&1; then
       trivy config --severity HIGH,CRITICAL --exit-code 1 docker/
     fi
@@ -1075,12 +1104,13 @@ docker-proof tag="pr-proof": compose-config
     docker build -f docker/Dockerfile.research -t "tier0-sota-research:${tag}" .
     docker build -f docker/Dockerfile.sandbox -t "tier0-sota-aideml-sandbox:${tag}" .
     docker build -f docker/Dockerfile.xerj -t "tier0-sota-xerj:${tag}" .
-    echo "DOCKER_PROOF_OK=1 tag=${tag} images=tier0-sota-research,tier0-sota-aideml-sandbox,tier0-sota-xerj"
+    docker build -f docker/Dockerfile.ibkr-paper -t "tier0-sota-ibkr-paper:${tag}" .
+    echo "DOCKER_PROOF_OK=1 tag=${tag} images=tier0-sota-research,tier0-sota-aideml-sandbox,tier0-sota-xerj,tier0-sota-ibkr-paper"
 
 # Build custom Dockerfiles under disposable test tag (never :latest) + validate Compose configs (ADR-0032 container proof)
 [windows]
 docker-proof tag="pr-proof": compose-config
-    $ErrorActionPreference = 'Stop'; $tag = '{{tag}}'; if ([string]::IsNullOrWhiteSpace($tag) -or $tag -eq 'latest' -or $tag -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "docker-proof FAIL: tag must be a non-latest valid Docker tag (got: '$tag')" }; docker build -f docker/Dockerfile.research -t "tier0-sota-research:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.sandbox -t "tier0-sota-aideml-sandbox:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.xerj -t "tier0-sota-xerj:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Host "DOCKER_PROOF_OK=1 tag=$tag images=tier0-sota-research,tier0-sota-aideml-sandbox,tier0-sota-xerj"
+    $ErrorActionPreference = 'Stop'; $tag = '{{tag}}'; if ([string]::IsNullOrWhiteSpace($tag) -or $tag -eq 'latest' -or $tag -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "docker-proof FAIL: tag must be a non-latest valid Docker tag (got: '$tag')" }; docker build -f docker/Dockerfile.research -t "tier0-sota-research:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.sandbox -t "tier0-sota-aideml-sandbox:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.xerj -t "tier0-sota-xerj:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.ibkr-paper -t "tier0-sota-ibkr-paper:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Host "DOCKER_PROOF_OK=1 tag=$tag images=tier0-sota-research,tier0-sota-aideml-sandbox,tier0-sota-xerj,tier0-sota-ibkr-paper"
 
 # Safely fast-forward production checkout on main, verify risk.py SHA-256, sync lockfiles/services & run preflight
 [unix]
@@ -1159,6 +1189,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       esac
     }
     prod_data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    prod_data_root="$(realpath -m -- "$prod_data_root")"
     state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
     validate_prod_sync_data_root "TIER0_REPO_ROOT" "$repo"
     validate_prod_sync_data_root "TIER0_REPO_ROOT/docker" "${repo}/docker"
@@ -1318,10 +1349,40 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
     if [[ "$research_rebuilt" -eq 1 ]] || printf '%s\n' "$changed" | grep -Eq '^docker/compose\.sota\.yml$'; then
       compose_up_wait
     fi
-    if printf '%s\n' "$changed" | grep -Eq '^docker/compose\.ibkr-paper\.yml$'; then
+    if printf '%s\n' "$changed" | grep -Eq '^docker/compose\.ibkr-paper\.yml$|^docker/Dockerfile\.ibkr-paper$'; then
+      ibkr_env_file="${IBKR_PAPER_ENV_FILE:-${prod_data_root}/ib-gateway-paper.env}"
+      ibkr_tws_userid="${TWS_USERID:-}"
+      ibkr_tws_password="${TWS_PASSWORD:-}"
+      if [[ ( -e "$ibkr_env_file" || -L "$ibkr_env_file" ) && ! -f "$ibkr_env_file" ]]; then
+        echo "ibkr credential file FAIL: ${ibkr_env_file} exists but is not a regular file" >&2
+        exit 1
+      fi
+      if [[ -f "$ibkr_env_file" ]]; then
+        while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+          raw_line="${raw_line%$'\r'}"
+          [[ -z "${raw_line//[[:space:]]/}" || "$raw_line" == \#* ]] && continue
+          if [[ "$raw_line" != *=* ]]; then
+            echo "ibkr credential file FAIL: malformed line (expected KEY=value) in ${ibkr_env_file}" >&2
+            exit 1
+          fi
+          k="${raw_line%%=*}"
+          v="${raw_line#*=}"
+          case "$k" in
+            TWS_USERID) ibkr_tws_userid="$v" ;;
+            TWS_PASSWORD) ibkr_tws_password="$v" ;;
+            *)
+              echo "ibkr credential file FAIL: only TWS_USERID and TWS_PASSWORD are permitted (rejected key: ${k})" >&2
+              exit 1
+              ;;
+          esac
+        done < "$ibkr_env_file"
+      fi
+      if printf '%s\n' "$changed" | grep -Eq '^docker/Dockerfile\.ibkr-paper$'; then
+        TIER0_DATA_ROOT="$prod_data_root" docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" build ibkr-paper
+      fi
       ibkr_attempt=1
       while true; do
-        if TIER0_DATA_ROOT="$prod_data_root" docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" up -d --wait --wait-timeout 60; then
+        if TIER0_DATA_ROOT="$prod_data_root" TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" up -d --wait --wait-timeout 60; then
           break
         fi
         if [[ "$ibkr_attempt" -ge 3 ]]; then
