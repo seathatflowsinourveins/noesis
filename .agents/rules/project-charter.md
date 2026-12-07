@@ -1,10 +1,11 @@
 ---
-description: Noesis project operational charter implementing the 2026-12-06 17:48 EST and 17:55 EST owner directions (autonomy, proportionate hygiene, auth split, and lean upstream core).
+trigger: always_on
+description: Antigravity-only non-authoritative project charter companion implementing the 2026-12-06 17:48 EST and 17:55 EST owner directions (autonomy, proportionate hygiene, auth split, and lean upstream core).
 ---
 
 # Noesis Project Instructions Charter
 
-Canonical project charter companion to root `AGENTS.md` (which remains the AAIF SSOT across all 8 runtimes within `<= 45` lines, `<= 1,600` chars, and `<= 20,000` bytes). Preserve all native skill and MCP manifests (`.agents/skills.json`, `.agents/plugins.json`, `.agents/mcp_config.json`, `.agents/plugins/*`, `.claude/skills/*`, `.mcp.json`) and ADR-0007 `<= 3` eager MCP tools.
+Antigravity-only non-authoritative companion to root `AGENTS.md`. Root `AGENTS.md` remains the sole cross-runtime instruction source across all 8 runtimes (prevailing on any conflict, within `<= 45` lines, `<= 1,600` chars, and `<= 20,000` bytes). Preserve all native skill and MCP manifests (`.agents/skills.json`, `.agents/plugins.json`, `.agents/mcp_config.json`, `.agents/plugins/*`, `.claude/skills/*`, `.mcp.json`) and keep `<= 3` eager MCP tools under standing project-scoped MCP governance.
 
 ## 1. Autonomous Technical Resolution
 
@@ -25,7 +26,7 @@ Canonical project charter companion to root `AGENTS.md` (which remains the AAIF 
   - Run `gitleaks`,
   - Test both passing and rejecting behavior.
 - Preserve immutable `src/tier0_sota/risk.py` (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `docs/adr/ADR-0002.md` (`9ef91b5540e02e68b3716b9b1befb54c910b77ff680a67bda9ba7a0bb4b1c1f5`), source entitlements, the FIT/holdout boundary (`<= 2026-10-15`), the USD 25 floor in each credit pool, and zero card liability.
-- Respect installed trading exclusions (including December 6 18:00–20:30 EST).
+- Respect installed trading exclusions and the owner's declared attended or maintenance exclusion windows.
 - Hold a change only on a real functional failure; reuse valid evidence, resolve routine timing exceptions within owner authority, and land qualified source through the existing serial PR slot.
 
 ## 3. Native vs. Banked-API Authentication Split
@@ -82,4 +83,4 @@ Verify supported versions before adoption or upgrade and record whether each cap
 | Interactive | Lightweight Charts | v5 (`tradingview/lightweight-charts`, Apache-2.0) | `installed` | `.claude/skills/lightweight-charts/` |
 | Interactive | Mosaic | `uwdata/mosaic` (requires measured gap) | `staged` | `upstream-map.toml`, `SOTA_STARRED_AND_BEYOND_MANIFEST.json` |
 | Interactive | Perspective | `finos/perspective` (requires measured gap) | `staged` | `upstream-map.toml`, `SOTA_STARRED_AND_BEYOND_MANIFEST.json` |
-| Optional Gateway | Bifrost | optional (requires measured gap; no new server) | `staged` | `.agents/rules/project-charter.md` |
+| Optional Gateway | Bifrost | optional loopback `:20129` (requires measured gap; no new server) | `staged` | `scripts/orca_account_failover.py`, `docs/AGENT_HARNESS_RUNBOOK.md` |

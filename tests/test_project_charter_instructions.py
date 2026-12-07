@@ -9,57 +9,63 @@ import re
 from collections.abc import Callable
 
 import pytest
+import yaml
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 AGENTS_MD_PATH = REPO_ROOT / "AGENTS.md"
 PROJECT_CHARTER_PATH = REPO_ROOT / ".agents" / "rules" / "project-charter.md"
+ADR_0033_PATH = REPO_ROOT / "docs" / "adr" / "ADR-0033.md"
+LLM_HARNESS_MANIFEST_PATH = REPO_ROOT / "LLM_HARNESS_MANIFEST.json"
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 EXPECTED_ADR0002_SHA256 = "9ef91b5540e02e68b3716b9b1befb54c910b77ff680a67bda9ba7a0bb4b1c1f5"
 
-_REQUIRED_AGENTS_SNIPPETS: tuple[str, ...] = (
-    ".agents/rules/project-charter.md",
+_REQUIRED_AGENTS_CLAUSES: tuple[str, ...] = (
+    "Sole AAIF SSOT",
+    "docs/AGENT_HARNESS_RUNBOOK.md",
+    "AGY-only non-authoritative companion: .agents/rules/project-charter.md",
+    "Upstream Convergence",
+    "live IBKR ports unwired",
     "One tool/job",
     "Delete-to-Add",
     "127.0.0.1",
     "USD 25",
     "gitleaks",
     "OAuth off gateway",
-    "Pydantic AI/DBOS",
+    "staged Pydantic AI/DBOS",
     "Promptfoo",
     "Inspect AI",
     "DSPy+GEPA",
     "Bifrost optional",
+    "scripts/sync_manifest.py",
 )
 
-_REQUIRED_CHARTER_SNIPPETS: tuple[str, ...] = (
-    "Private login or 2FA",
-    "Live-capital limits or broker orders",
-    "Card liability",
-    "Destructive host or trading restarts",
-    "Consent for an attended physical window",
-    "127.0.0.1",
-    "gitleaks",
-    "passing and rejecting behavior",
-    EXPECTED_RISK_SHA256,
-    EXPECTED_ADR0002_SHA256,
-    "USD 25",
-    "zero card liability",
-    "December 6 18:00–20:30 EST",
-    "serial PR slot",
+_REQUIRED_AGENTS_WORD_TOKENS: tuple[str, ...] = (
+    "AGY",
+    "Codex",
+    "Claude",
+    "Gemini",
+    "OpenCode",
+    "Orca",
+    "omp",
+    "pi",
+    "Pi",
+    "ruff",
+    "ty",
+    "deptry",
+    "ast-grep",
+    "z3",
+    "zizmor",
+    "trivy",
+)
+
+_REQUIRED_CHARTER_WORD_TOKENS: tuple[str, ...] = (
     "Antigravity",
     "Codex",
     "Claude",
     "Pi",
-    "authorized issuer and direct provider SDKs",
-    "cache writes, cache reads, completed first responses, and actual cost",
-    "OAuth credentials strictly outside the API gateway",
-    "One tool per job",
-    "Delete-to-Add",
     "Orca",
-    "Pydantic AI / DBOS",
     "Promptfoo",
     "Inspect AI",
-    "DSPy / GEPA",
     "OTel",
     "MLflow",
     "Inspect View",
@@ -82,13 +88,198 @@ _REQUIRED_CHARTER_SNIPPETS: tuple[str, ...] = (
     "Perspective",
     "Lightweight Charts",
     "Bifrost",
-    "No new servers or overlapping frameworks",
 )
 
-_VALID_STATUSES = frozenset({"staged", "installed", "exercised"})
-_STATUS_ROW_RE = re.compile(
-    r"^\|\s*[^|]+\|\s*[^|]+\|\s*[^|]+\|\s*`(staged|installed|exercised)`\s*\|"
+_REQUIRED_CHARTER_AFFIRMATIVE_CLAUSES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "non_authoritative_companion_authority",
+        re.compile(
+            r"(?m)^Antigravity-only non-authoritative companion to root `AGENTS\.md`\. "
+            r"Root `AGENTS\.md` remains the sole cross-runtime instruction source across "
+            r"all 8 runtimes \(prevailing on any conflict,"
+        ),
+    ),
+    (
+        "eager_mcp_budget_without_false_adr",
+        re.compile(
+            r"keep `<= 3` eager MCP tools under standing project-scoped MCP governance\.$",
+            re.MULTILINE,
+        ),
+    ),
+    (
+        "owner_only_five_gates",
+        re.compile(
+            r"(?m)^- Involve the owner ONLY for:\n"
+            r"  1\. Private login or 2FA,\n"
+            r"  2\. Live-capital limits or broker orders,\n"
+            r"  3\. Card liability,\n"
+            r"  4\. Destructive host or trading restarts,\n"
+            r"  5\. Consent for an attended physical window\.$"
+        ),
+    ),
+    (
+        "loopback_listeners",
+        re.compile(r"(?m)^  - Keep local service listeners on `127\.0\.0\.1`,$"),
+    ),
+    (
+        "run_gitleaks",
+        re.compile(r"(?m)^  - Run `gitleaks`,$"),
+    ),
+    (
+        "pass_and_reject_tests",
+        re.compile(r"(?m)^  - Test both passing and rejecting behavior\.$"),
+    ),
+    (
+        "immutable_pins_and_floors",
+        re.compile(
+            rf"(?m)^- Preserve immutable `src/tier0_sota/risk\.py` \(`{EXPECTED_RISK_SHA256}`\), "
+            rf"`docs/adr/ADR-0002\.md` \(`{EXPECTED_ADR0002_SHA256}`\), "
+            r".*USD 25 floor.*zero card liability\.$"
+        ),
+    ),
+    (
+        "standing_exclusion_windows",
+        re.compile(
+            r"(?m)^- Respect installed trading exclusions and the owner's declared "
+            r"attended or maintenance exclusion windows\.$"
+        ),
+    ),
+    (
+        "serial_pr_slot",
+        re.compile(r"(?m)^- Hold a change only on a real functional failure; .*serial PR slot\.$"),
+    ),
+    (
+        "native_auth_runtimes",
+        re.compile(
+            r"(?m)^- Use \*\*native account authentication\*\* for interactive work, CLIs, "
+            r"skills, and specialist automation: \*\*Antigravity\*\* is primary, with "
+            r"normal-speed \*\*Codex\*\*, \*\*Claude\*\*, or \*\*Pi\*\* where appropriate\.$"
+        ),
+    ),
+    (
+        "banked_api_sdks",
+        re.compile(
+            r"(?m)^- Use the \*\*authorized issuer and direct provider SDKs\*\* for "
+            r"banked-API framework workloads\.$"
+        ),
+    ),
+    (
+        "meter_cache_and_cost",
+        re.compile(
+            r"(?m)^- Meter cache writes, cache reads, completed first responses, and actual cost\.$"
+        ),
+    ),
+    (
+        "oauth_outside_gateway",
+        re.compile(r"(?m)^- Keep OAuth credentials strictly outside the API gateway\.$"),
+    ),
+    (
+        "one_tool_delete_to_add",
+        re.compile(
+            r"(?m)^Enforce \*\*One tool per job\*\* and \*\*Delete-to-Add\*\*: "
+            r"no new servers and no overlapping frameworks\.$"
+        ),
+    ),
+    (
+        "pydantic_ai_dbos_off_hot_path",
+        re.compile(
+            r"(?m)^- \*\*Orchestration & Typed Workflows:\*\* Native \*\*Orca\*\* "
+            r"for orchestration; ONE typed \*\*Pydantic AI / DBOS\*\* workflow layer"
+        ),
+    ),
+    (
+        "bifrost_optional_measured_gap",
+        re.compile(
+            r"(?m)^  - \*\*Bifrost\*\* stays optional and requires a measured gap before adoption,$"
+        ),
+    ),
+    (
+        "no_new_servers_or_overlaps",
+        re.compile(r"(?m)^  - No new servers or overlapping frameworks\.$"),
+    ),
 )
+
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?i)(?:^|[.;:\(\[])\s*"
+    r"(?:do not|don't|never|not|disable|disabled|ignore|skip|omit|waive|bypass)"
+    r"(?:\s+\w+){0,3}\s*$"
+)
+_BARE_IBKR_UNWIRED_RE = re.compile(r"(?<!live )(?<!ports )IBKR unwired")
+_VALID_STATUSES = frozenset({"staged", "installed", "exercised"})
+_STATUS_HEADER = "| Domain | Capability | Verified Pin / Version | Status | Anchor |"
+_SEPARATOR_ROW_RE = re.compile(r"^\|(?:\s*:?-{3,}:?\s*\|)+$")
+_BACKTICK_TOKEN_RE = re.compile(r"^`([^`]+)`$")
+
+
+def _word_token_present(text: str, token: str) -> bool:
+    pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])")
+    return pattern.search(text) is not None
+
+
+def _has_affirmative_clause(text: str, clause: str) -> tuple[bool, bool]:
+    """Return (present, negated) for a clause inside text."""
+    idx = text.find(clause)
+    if idx < 0:
+        return (False, False)
+    line_start = text.rfind("\n", 0, idx) + 1
+    prefix = text[line_start:idx]
+    if _NEGATION_PREFIX_RE.search(prefix) is not None:
+        return (True, True)
+    return (True, False)
+
+
+def _parse_frontmatter(text: str) -> dict[str, object] | None:
+    normalized = text.replace("\r\n", "\n")
+    if not normalized.startswith("---\n"):
+        return None
+    end_idx = normalized.find("\n---\n", 4)
+    if end_idx < 0:
+        return None
+    parsed = yaml.safe_load(normalized[4:end_idx])
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _validate_status_table(charter_text: str) -> list[str]:
+    """Parse EVERY data row of the capability status table and validate every status cell."""
+    errors: list[str] = []
+    lines = charter_text.splitlines()
+    header_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if line.strip() == _STATUS_HEADER:
+            header_idx = idx
+            break
+    if header_idx is None or header_idx + 1 >= len(lines):
+        return ["charter_missing_verified_status_table"]
+    if _SEPARATOR_ROW_RE.match(lines[header_idx + 1].strip()) is None:
+        return ["charter_missing_verified_status_table"]
+
+    data_rows: list[str] = []
+    for line in lines[header_idx + 2 :]:
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            break
+        data_rows.append(stripped)
+
+    if len(data_rows) < 20:
+        errors.append("charter_missing_verified_status_table")
+
+    for row_idx, row in enumerate(data_rows, start=1):
+        if not row.endswith("|"):
+            errors.append(f"charter_malformed_status_row:{row_idx}")
+            continue
+        cells = [cell.strip() for cell in row[1:-1].split("|")]
+        if len(cells) != 5 or any(not cell for cell in cells):
+            errors.append(f"charter_malformed_status_row:{row_idx}")
+            continue
+        status_cell = cells[3]
+        anchor_cell = cells[4]
+        match = _BACKTICK_TOKEN_RE.match(status_cell)
+        if match is None or match.group(1) not in _VALID_STATUSES:
+            errors.append(f"charter_invalid_status_row:{row_idx}:{status_cell}")
+        if ".agents/rules/project-charter.md" in anchor_cell:
+            errors.append(f"charter_self_anchored_status_row:{row_idx}:{anchor_cell}")
+
+    return errors
 
 
 def _validate_charter_pair(agents_text: str, charter_text: str) -> list[str]:
@@ -103,33 +294,69 @@ def _validate_charter_pair(agents_text: str, charter_text: str) -> list[str]:
     if len(charter_text.encode("utf-8")) > 24_000:
         errors.append("charter_exceeds_agy_24000_bytes")
 
-    for snippet in _REQUIRED_AGENTS_SNIPPETS:
-        if snippet not in agents_text:
-            errors.append(f"agents_md_missing:{snippet}")
+    frontmatter = _parse_frontmatter(charter_text)
+    if frontmatter is None:
+        errors.append("charter_missing_frontmatter")
+    else:
+        if frontmatter.get("trigger") != "always_on":
+            errors.append("charter_invalid_trigger_frontmatter")
+        desc = frontmatter.get("description")
+        if not isinstance(desc, str) or "Antigravity-only non-authoritative" not in desc:
+            errors.append("charter_missing_non_authoritative_description")
 
-    for snippet in _REQUIRED_CHARTER_SNIPPETS:
-        if snippet not in charter_text:
-            errors.append(f"charter_missing:{snippet}")
+    for clause in _REQUIRED_AGENTS_CLAUSES:
+        present, negated = _has_affirmative_clause(agents_text, clause)
+        if not present:
+            errors.append(f"agents_md_missing:{clause}")
+        elif negated:
+            errors.append(f"agents_md_negated_clause:{clause}")
 
-    status_matches = [
-        m.group(1)
-        for line in charter_text.splitlines()
-        if (m := _STATUS_ROW_RE.match(line)) is not None
-    ]
-    if len(status_matches) < 20 or not set(status_matches).issubset(_VALID_STATUSES):
-        errors.append("charter_missing_verified_status_table")
+    if _BARE_IBKR_UNWIRED_RE.search(agents_text) is not None:
+        errors.append("agents_md_misleading_ibkr_unwired")
 
+    for token in _REQUIRED_AGENTS_WORD_TOKENS:
+        if not _word_token_present(agents_text, token):
+            errors.append(f"agents_md_missing_token:{token}")
+
+    for token in _REQUIRED_CHARTER_WORD_TOKENS:
+        if not _word_token_present(charter_text, token):
+            errors.append(f"charter_missing_token:{token}")
+
+    for clause_name, pattern in _REQUIRED_CHARTER_AFFIRMATIVE_CLAUSES:
+        if pattern.search(charter_text) is None:
+            errors.append(f"charter_missing_affirmative_clause:{clause_name}")
+
+    if "ADR-0007" in charter_text:
+        errors.append("charter_forbidden_false_adr0007")
+    if "December 6 18:00" in charter_text:
+        errors.append("charter_forbidden_expired_exclusion_date")
+
+    errors.extend(_validate_status_table(charter_text))
     return errors
 
 
 def test_project_charter_instructions_pass_and_preserve_manifests() -> None:
-    """Passing path: root AGENTS.md and .agents/rules/project-charter.md satisfy all invariants."""
+    """Passing path: AGENTS.md, project-charter.md, ADR-0033, and manifests satisfy invariants."""
     assert AGENTS_MD_PATH.is_file()
     assert PROJECT_CHARTER_PATH.is_file()
+    assert ADR_0033_PATH.is_file()
+    assert LLM_HARNESS_MANIFEST_PATH.is_file()
 
     agents_text = AGENTS_MD_PATH.read_text(encoding="utf-8")
     charter_text = PROJECT_CHARTER_PATH.read_text(encoding="utf-8")
     assert _validate_charter_pair(agents_text, charter_text) == []
+
+    # ADR-0033 and LLM_HARNESS_MANIFEST.json must agree on AGY-only non-authoritative companion.
+    adr33_text = ADR_0033_PATH.read_text(encoding="utf-8")
+    assert "while `.agents/rules/` and `.agents/hooks.json` stay unused" not in adr33_text
+    assert ".agents/rules/project-charter.md" in adr33_text
+    assert "Antigravity-only non-authoritative companion" in adr33_text
+    assert "sole cross-runtime instruction source" in adr33_text
+
+    llm_manifest = json.loads(LLM_HARNESS_MANIFEST_PATH.read_text(encoding="utf-8"))
+    ssot = llm_manifest["ssot_entrypoints"]
+    assert ssot["canonical_agents_md"] == "AGENTS.md"
+    assert ssot["agy_non_authoritative_companion_rule"] == ".agents/rules/project-charter.md"
 
     # Preserve native .agents manifests and immutable files untouched.
     skills_cfg = json.loads((REPO_ROOT / ".agents" / "skills.json").read_text(encoding="utf-8"))
@@ -163,25 +390,100 @@ def test_project_charter_instructions_pass_and_preserve_manifests() -> None:
             "agents_missing_charter_pointer",
             lambda a: a.replace(".agents/rules/project-charter.md", "docs/other.md"),
             lambda c: c,
-            "agents_md_missing:.agents/rules/project-charter.md",
+            "agents_md_missing:AGY-only non-authoritative companion:",
         ),
         (
-            "charter_missing_oauth_boundary",
-            lambda a: a,
-            lambda c: c.replace("OAuth credentials strictly outside the API gateway", "redacted"),
-            "charter_missing:OAuth credentials strictly outside the API gateway",
+            "agents_misleading_ibkr_unwired",
+            lambda a: a.replace("live IBKR ports unwired", "IBKR unwired"),
+            lambda c: c,
+            "agents_md_misleading_ibkr_unwired",
         ),
         (
-            "charter_missing_owner_2fa_gate",
+            "agents_negated_oauth_directive",
+            lambda a: a.replace("OAuth off gateway", "do not keep OAuth off gateway"),
+            lambda c: c,
+            "agents_md_negated_clause:OAuth off gateway",
+        ),
+        (
+            "charter_missing_trigger_frontmatter",
             lambda a: a,
-            lambda c: c.replace("Private login or 2FA", "redacted"),
-            "charter_missing:Private login or 2FA",
+            lambda c: c.replace("trigger: always_on\n", ""),
+            "charter_invalid_trigger_frontmatter",
+        ),
+        (
+            "charter_false_adr0007_citation",
+            lambda a: a,
+            lambda c: c.replace(
+                "standing project-scoped MCP governance",
+                "ADR-0007 governance",
+            ),
+            "charter_forbidden_false_adr0007",
+        ),
+        (
+            "charter_expired_dec6_date",
+            lambda a: a,
+            lambda c: c.replace(
+                "and the owner's declared attended or maintenance exclusion windows.",
+                "(including December 6 18:00–20:30 EST).",
+            ),
+            "charter_forbidden_expired_exclusion_date",
+        ),
+        (
+            "charter_invalid_status_on_single_row",
+            lambda a: a,
+            lambda c: c.replace(
+                "(requires measured gap; no new server) | `staged` |",
+                "(requires measured gap; no new server) | `deprecated` |",
+            ),
+            "charter_invalid_status_row:",
+        ),
+        (
+            "charter_unbackticked_status_on_single_row",
+            lambda a: a,
+            lambda c: c.replace(
+                "(requires measured gap; no new server) | `staged` |",
+                "(requires measured gap; no new server) | deployed |",
+            ),
+            "charter_invalid_status_row:",
+        ),
+        (
+            "charter_self_anchored_bifrost_row",
+            lambda a: a,
+            lambda c: c.replace(
+                "`scripts/orca_account_failover.py`, `docs/AGENT_HARNESS_RUNBOOK.md`",
+                "`.agents/rules/project-charter.md`",
+            ),
+            "charter_self_anchored_status_row:",
+        ),
+        (
+            "charter_missing_pi_while_pin_and_pine_remain",
+            lambda a: a,
+            lambda c: c.replace(", or **Pi**", ""),
+            "charter_missing_token:Pi",
+        ),
+        (
+            "charter_negated_oauth_directive",
+            lambda a: a,
+            lambda c: c.replace(
+                "- Keep OAuth credentials strictly outside the API gateway.",
+                "- Do not keep OAuth credentials strictly outside the API gateway.",
+            ),
+            "charter_missing_affirmative_clause:oauth_outside_gateway",
+        ),
+        (
+            "charter_negated_owner_2fa_gate",
+            lambda a: a,
+            lambda c: c.replace(
+                "- Involve the owner ONLY for:",
+                "- Never involve the owner ONLY for:",
+            ),
+            "charter_missing_affirmative_clause:owner_only_five_gates",
         ),
         (
             "charter_missing_status_table",
             lambda a: a,
             lambda c: "\n".join(
-                line for line in c.splitlines() if _STATUS_ROW_RE.match(line) is None
+                line for line in c.splitlines() if not line.strip().startswith("|")
             ),
             "charter_missing_verified_status_table",
         ),
@@ -193,11 +495,14 @@ def test_project_charter_rejects_missing_invariants_and_budget_breach(
     charter_override: Callable[[str], str],
     expected_error_prefix: str,
 ) -> None:
-    """Rejecting path: mutations that drop required charter clauses or breach budgets fail."""
+    """Rejecting path: mutations that drop required clauses, negate rules, or corrupt rows fail."""
     agents_text = AGENTS_MD_PATH.read_text(encoding="utf-8")
     charter_text = PROJECT_CHARTER_PATH.read_text(encoding="utf-8")
     mutated_agents = agents_override(agents_text)
     mutated_charter = charter_override(charter_text)
+
+    if mutation_name == "charter_missing_pi_while_pin_and_pine_remain":
+        assert "Pin" in mutated_charter and "Pine" in mutated_charter
 
     errors = _validate_charter_pair(mutated_agents, mutated_charter)
     assert any(err.startswith(expected_error_prefix) for err in errors), (mutation_name, errors)
