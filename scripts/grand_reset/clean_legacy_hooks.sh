@@ -6,10 +6,10 @@ set -euo pipefail
 # stale legacy caches without mutating anything until --apply is explicitly passed.
 #
 # Surgically removes ONLY truly stale/self-invented legacy hooks (harness_directive_hook.py,
-# prior-era repo slugs, rtk hook wrappers, stale codex@openai-codex plugin key/cache) and
-# migrates V1 OpenCode global configs to clean V2 (plugins: []), while strictly PRESERVING
-# all official upstream native hooks (Orca ~/.orca/agent-hooks/*, clean user-scope OMC
-# oh-my-claudecode/oh-my-claude-sisyphus, and clean user-scope OMX oh-my-codex).
+# prior-era repo slugs, rtk hook wrappers, stale codex@openai-codex, and retired legacy
+# OMC/OMX hook/plugin residue) and migrates V1 OpenCode global configs to clean V2 (plugins: []),
+# while strictly PRESERVING all official upstream native hooks (Orca ~/.orca/agent-hooks/*
+# and native Claude/Codex/AGY hooks).
 
 MODE="dry-run"
 TARGET_HOME="${HOME}"
@@ -109,11 +109,6 @@ ORCA_HOOK_RE = re.compile(
     r"[/\\]\.orca[/\\]agent-hooks[/\\]|orca-agent-hook-form=2|ORCA_AGENT_HOOK_ROOT|orca-agent-hook",
     re.IGNORECASE,
 )
-UPSTREAM_OMC_OMX_RE = re.compile(
-    r"oh-my-claudecode|oh-my-claude-sisyphus|oh-my-codex"
-    r"|plugins[/\\]cache[/\\](?:omc|oh-my-codex-local)",
-    re.IGNORECASE,
-)
 LEGACY_HOOK_RE = re.compile(
     r"harness_directive_hook"
     r"|" + re.escape(LEGACY_REPO_SLUG) + r"(?!-falsification)"
@@ -121,15 +116,14 @@ LEGACY_HOOK_RE = re.compile(
     + r"|" + re.escape(LEGACY_TV_NAME)
     + r"|codex@openai-codex"
     r"|plugins[/\\]cache[/\\]openai-codex"
+    r"|oh-my-claudecode|oh-my-claude-sisyphus|oh-my-codex"
+    r"|plugins[/\\]cache[/\\](?:omc|oh-my-codex-local)"
     r"|(?:^|[/\\\s\"'])rtk(?:-[A-Za-z0-9_.-]+|\s+(?:hook|rewrite)|\.sh|\.py|\.exe)?(?:\s|$|[\"'])",
     re.IGNORECASE,
 )
 LEGACY_PLUGIN_KEY_RE = re.compile(
-    r"^codex@openai-codex$|(?:^|@)openai-codex(?:$|@|-)",
-    re.IGNORECASE,
-)
-UPSTREAM_PLUGIN_KEY_RE = re.compile(
-    r"^(?:oh-my-claudecode@omc|oh-my-codex@oh-my-codex-local)$",
+    r"^codex@openai-codex$|(?:^|@)openai-codex(?:$|@|-)"
+    r"|^(?:(?:oh-my-claudecode|oh-my-claude-sisyphus)@omc|oh-my-codex@oh-my-codex-local)$",
     re.IGNORECASE,
 )
 
@@ -142,17 +136,16 @@ HOOK_CONFIG_SPECS: list[tuple[Path, bool]] = [
 
 LEGACY_CACHE_DIRS: list[Path] = [
     home / ".claude" / "plugins" / "cache" / "openai-codex",
+    home / ".claude" / "plugins" / "cache" / "omc",
+    home / ".codex" / "plugins" / "cache" / "oh-my-codex-local",
+    home / ".config" / "omc",
+    home / ".config" / "claude-omc",
+    home / ".cache" / "oh-my-codex",
 ]
 
 
 def is_official_orca_cmd(cmd: str) -> bool:
     return bool(ORCA_HOOK_RE.search(cmd))
-
-
-def is_upstream_omc_omx_cmd(cmd: str) -> bool:
-    if not cmd or is_official_orca_cmd(cmd) or LEGACY_HOOK_RE.search(cmd):
-        return False
-    return bool(UPSTREAM_OMC_OMX_RE.search(cmd))
 
 
 def is_legacy_cmd(cmd: str) -> bool:
@@ -183,12 +176,11 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 files_changed = 0
 legacy_entries_found = 0
 orca_hooks_preserved = 0
-upstream_omc_omx_preserved = 0
 dirs_found = 0
 
 
 def _scrub_hook_event_map(hooks_obj: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    global legacy_entries_found, orca_hooks_preserved, upstream_omc_omx_preserved
+    global legacy_entries_found, orca_hooks_preserved
     map_dirty = False
     new_hooks: dict[str, Any] = {}
     for event_name, event_items in hooks_obj.items():
@@ -203,9 +195,6 @@ def _scrub_hook_event_map(hooks_obj: dict[str, Any]) -> tuple[dict[str, Any], bo
                     cmd = extract_cmd(sub)
                     if is_official_orca_cmd(cmd):
                         orca_hooks_preserved += 1
-                        kept_inner.append(sub)
-                    elif is_upstream_omc_omx_cmd(cmd):
-                        upstream_omc_omx_preserved += 1
                         kept_inner.append(sub)
                     elif is_legacy_cmd(cmd):
                         legacy_entries_found += 1
@@ -222,9 +211,6 @@ def _scrub_hook_event_map(hooks_obj: dict[str, Any]) -> tuple[dict[str, Any], bo
                 cmd = extract_cmd(matcher_item)
                 if is_official_orca_cmd(cmd):
                     orca_hooks_preserved += 1
-                    kept_matchers.append(matcher_item)
-                elif is_upstream_omc_omx_cmd(cmd):
-                    upstream_omc_omx_preserved += 1
                     kept_matchers.append(matcher_item)
                 elif is_legacy_cmd(cmd):
                     legacy_entries_found += 1
@@ -264,9 +250,6 @@ for cfg_path, is_dedicated_hooks_file in HOOK_CONFIG_SPECS:
 
     enabled_plugins = doc.get("enabledPlugins")
     if isinstance(enabled_plugins, dict):
-        for pk, pval in enabled_plugins.items():
-            if UPSTREAM_PLUGIN_KEY_RE.search(str(pk)) and pval:
-                upstream_omc_omx_preserved += 1
         legacy_pkeys = [k for k in enabled_plugins if LEGACY_PLUGIN_KEY_RE.search(str(k))]
         if legacy_pkeys:
             legacy_entries_found += len(legacy_pkeys)
@@ -325,7 +308,6 @@ for cache_dir in LEGACY_CACHE_DIRS:
 print(
     f"CLEAN_LEGACY_HOOKS_OK=1 mode={mode} home={home} "
     f"files_changed={files_changed} legacy_entries_found={legacy_entries_found} "
-    f"orca_hooks_preserved={orca_hooks_preserved} dirs_found={dirs_found} "
-    f"upstream_omc_omx_preserved={upstream_omc_omx_preserved}"
+    f"orca_hooks_preserved={orca_hooks_preserved} dirs_found={dirs_found}"
 )
 PYEOF

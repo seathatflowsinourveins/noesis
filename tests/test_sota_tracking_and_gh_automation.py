@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -79,6 +80,10 @@ def test_sota_tracking_manifest_offline_strict_passes(
         for rec in payload["tracked_repo_manifests"]
     )
     assert payload["sota_model_policy"]["codex"]["service_tier"] == "default"
+    assert payload["sota_model_policy"]["claude_code"]["framework"] == "claude-code"
+    assert payload["sota_model_policy"]["claude_code"]["framework_version"] == "2.1.333"
+    assert payload["sota_model_policy"]["codex"]["framework"] == "codex"
+    assert payload["sota_model_policy"]["codex"]["framework_version"] == "0.172.0"
     assert set(payload["sota_model_policy"]) == {
         "claude_code",
         "codex",
@@ -480,17 +485,14 @@ def test_premarket_wsl_fails_closed(tmp_path: Path) -> None:
     ]
 
 
-def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
-    """open-orca-wsl and omx-exec pass shellcheck and fail closed on unsafe profiles/flags."""
+def test_open_orca_wsl_recipe_fails_closed(tmp_path: Path) -> None:
+    """open-orca-wsl passes shellcheck and fails closed on unsafe profiles; omx-exec is retired."""
     just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     open_orca_body = _extract_just_unix_recipe(just_text, "open-orca-wsl")
-    omx_exec_body = _extract_just_unix_recipe(just_text, "omx-exec")
 
     assert "sota-tracking-manifest *args:" in just_text
     assert "scripts/build_sota_tracking_manifest.py" in just_text
-    assert 'model="gpt-6.2-astra"' in omx_exec_body
-    assert 'service_tier="default"' in omx_exec_body
-    assert "--disable fast_mode --disable ultrafast_mode" in omx_exec_body
+    assert "\nomx-exec " not in just_text
 
     if os.name == "nt":
         return
@@ -498,25 +500,20 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     bash_exe = shutil.which("bash")
     assert bash_exe is not None
     open_script = tmp_path / "open_orca_wsl.sh"
-    omx_script = tmp_path / "omx_exec.sh"
     open_script.write_text(
         "#!/usr/bin/env bash\nset -euo pipefail\n" + open_orca_body + "\n", encoding="utf-8"
     )
-    omx_script.write_text(
-        "#!/usr/bin/env bash\nset -euo pipefail\n" + omx_exec_body + "\n", encoding="utf-8"
-    )
 
-    for script_path in (open_script, omx_script):
-        syn = subprocess.run(
-            [bash_exe, "-n", str(script_path)], capture_output=True, text=True, check=False
+    syn = subprocess.run(
+        [bash_exe, "-n", str(open_script)], capture_output=True, text=True, check=False
+    )
+    assert syn.returncode == 0, syn.stderr
+    sc = shutil.which("shellcheck")
+    if sc is not None:
+        sc_proc = subprocess.run(
+            [sc, str(open_script)], capture_output=True, text=True, check=False
         )
-        assert syn.returncode == 0, syn.stderr
-        sc = shutil.which("shellcheck")
-        if sc is not None:
-            sc_proc = subprocess.run(
-                [sc, str(script_path)], capture_output=True, text=True, check=False
-            )
-            assert sc_proc.returncode == 0, sc_proc.stdout + sc_proc.stderr
+        assert sc_proc.returncode == 0, sc_proc.stdout + sc_proc.stderr
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -661,39 +658,6 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     )
     assert missing_bin.returncode != 0
     assert "GUI binary is missing or not executable" in missing_bin.stderr
-
-    # omx-exec refuses bypass flags and model override flags.
-    for bad_flag in (
-        "--madmax",
-        "--yolo",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "--sandbox=danger-full-access",
-    ):
-        bad_omx = subprocess.run(
-            [bash_exe, str(omx_script), "test prompt", "high", bad_flag],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert bad_omx.returncode == 2
-        assert "refusing forbidden bypass" in bad_omx.stderr
-
-    for bad_model_args in (
-        ["--model", "legacy"],
-        ["--model=legacy"],
-        ["-m", "legacy"],
-        ["-c", "model=legacy"],
-    ):
-        bad_mod = subprocess.run(
-            [bash_exe, str(omx_script), "test prompt", "high", *bad_model_args],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert bad_mod.returncode == 2
-        assert "cannot be overridden" in bad_mod.stderr
 
 
 def test_convergence_systemd_unit_allowlisted_and_refreshes_tracking_manifest() -> None:
@@ -1543,3 +1507,1158 @@ def test_strict_cli_fails_closed_when_forbidden_live_ports_active(
         "convergence_audit_failed:['forbidden_live_ports_active:[4001, 7496, 8796, 8798]']"
         in doc["sota_policy_violations"]
     )
+
+
+def test_live_strict_tab_manifest_receipt_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Live --strict --tab-manifest passes valid fresh receipts and fails closed on invalid ones."""
+    orig_run_conv = track_mod.run_convergence_audit
+    orig_which = track_mod.shutil.which
+
+    def _isolated_run_conv(
+        *,
+        repo_root: Path = REPO_ROOT,
+        offline: bool = False,
+        output_path: Path | None = None,
+    ) -> dict[str, Any]:
+        del offline
+        return orig_run_conv(repo_root=repo_root, offline=True, output_path=output_path)
+
+    def _isolated_which(cmd: str) -> str | None:
+        if cmd == "gh":
+            return None
+        return orig_which(cmd)
+
+    def _missing_orca() -> str:
+        raise FileNotFoundError("isolated test: no live orca daemon")
+
+    monkeypatch.setattr(track_mod, "run_convergence_audit", _isolated_run_conv)
+    monkeypatch.setattr(track_mod.shutil, "which", _isolated_which)
+    monkeypatch.setattr(track_mod, "_resolve_orca_executable", _missing_orca)
+
+    worktree_dir = tmp_path / "valid_wt"
+    worktree_dir.mkdir()
+    other_worktree_dir = tmp_path / "other_wt"
+    other_worktree_dir.mkdir()
+
+    now = datetime.now(UTC)
+    fresh_ts = now.isoformat()
+    stale_ts = (now - timedelta(hours=240)).isoformat()
+    future_ts = (now + timedelta(minutes=10)).isoformat()
+    head_sha = track_mod._resolve_git_head_sha(REPO_ROOT)
+    assert track_mod._FULL_SHA_RE.fullmatch(head_sha) is not None
+    other_sha = ("1" if head_sha[0] != "1" else "2") + head_sha[1:]
+    empty_sha256 = hashlib.sha256(b"").hexdigest()
+
+    def _write_json_artifact(path: Path, doc: dict[str, Any], *, age_hours: float = 0.0) -> str:
+        raw = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+        path.write_bytes(raw)
+        if age_hours != 0.0:
+            ts = (now - timedelta(hours=age_hours)).timestamp()
+            os.utime(path, (ts, ts))
+        return hashlib.sha256(raw).hexdigest()
+
+    # Valid passing JSON artifact bound inside worktree.
+    artifact_file = worktree_dir / "valid_artifact.json"
+    valid_art_sha = _write_json_artifact(
+        artifact_file,
+        {
+            "ok": True,
+            "status": "completed",
+            "exit_code": 0,
+            "generated_at_utc": fresh_ts,
+            "git_head_sha": head_sha,
+            "worktree": str(worktree_dir),
+            "tab_id": "tab-589",
+        },
+    )
+
+    # Valid passing JSON artifact outside worktree, bound via matching embedded worktree & tab_id.
+    external_bound_art = tmp_path / "external_bound_artifact.json"
+    external_bound_sha = _write_json_artifact(
+        external_bound_art,
+        {
+            "ok": True,
+            "generated_at_utc": fresh_ts,
+            "git_head_sha": head_sha,
+            "worktree": str(worktree_dir),
+            "tab_id": "tab-589",
+        },
+    )
+
+    # Genuine valid empty (0-byte) output artifact inside worktree.
+    empty_in_wt_file = worktree_dir / "valid_empty.out"
+    empty_in_wt_file.write_bytes(b"")
+
+    # Empty (0-byte) output artifact outside worktree.
+    empty_outside_wt_file = tmp_path / "outside_empty.out"
+    empty_outside_wt_file.write_bytes(b"")
+
+    def _make_tab(**overrides: Any) -> dict[str, Any]:
+        base: dict[str, Any] = {
+            "id": "tab-589",
+            "title": "Item 589 Track 4A",
+            "terminal_handle": "term-589",
+            "worktree": str(worktree_dir),
+            "pr": 280,
+            "framework": "codex",
+            "model": "gpt-6.2-astra",
+            "sandbox": "workspace-write",
+            "effort": "xhigh",
+            "bound_skills": ["verification-before-completion"],
+            "output_artifact": str(artifact_file),
+            "output_artifact_sha256": valid_art_sha,
+            "output_artifact_generated_at_utc": fresh_ts,
+            "output_artifact_commit_sha": head_sha,
+            "output_artifact_ok": True,
+            "output_artifact_allow_empty": False,
+            "status": "completed",
+        }
+        base.update(overrides)
+        return base
+
+    # Positive control 1: Fresh containing receipt + matching fresh passing JSON output
+    # (tested both inside worktree and outside worktree with matching embedded identity).
+    for pos_name, tab_overrides in (
+        ("valid_in_worktree", {}),
+        (
+            "valid_external_embedded_identity",
+            {
+                "output_artifact": str(external_bound_art),
+                "output_artifact_sha256": external_bound_sha,
+            },
+        ),
+    ):
+        valid_path = tmp_path / f"{pos_name}_tabs.json"
+        valid_path.write_text(
+            json.dumps({"generated_at_utc": fresh_ts, "tabs": [_make_tab(**tab_overrides)]}) + "\n",
+            encoding="utf-8",
+        )
+        rc, out, err = _run_strict_cli_isolated(
+            ["--strict", "--json", "--no-output", "--tab-manifest", str(valid_path)],
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+        assert rc == 0, (pos_name, out + err)
+        valid_doc = json.loads(out)
+        assert valid_doc["mode"] == "live", pos_name
+        assert valid_doc["ok"] is True, (pos_name, valid_doc["sota_policy_violations"])
+        assert valid_doc["sota_policy_violations"] == [], pos_name
+        assert valid_doc["orca_fleet"]["tab_manifest_present"] is True, pos_name
+        assert valid_doc["orca_fleet"]["tab_manifest_ok"] is True, pos_name
+        assert valid_doc["orca_fleet"]["tab_errors"] == [], pos_name
+        assert valid_doc["orca_fleet"]["tabs_count"] == 1, pos_name
+
+    # Positive control 2: Fresh containing receipt + genuine valid empty (0-byte) output
+    # with attested SHA-256, allow_empty=True, ok=True, fresh timestamp/mtime, matching commit,
+    # and path bound inside the tab's worktree.
+    valid_empty_path = tmp_path / "valid_empty_output_tabs.json"
+    valid_empty_path.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [
+                    _make_tab(
+                        output_artifact=str(empty_in_wt_file),
+                        output_artifact_sha256=empty_sha256,
+                        output_artifact_allow_empty=True,
+                        output_artifact_ok=True,
+                    )
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    emp_rc, emp_out, emp_err = _run_strict_cli_isolated(
+        ["--strict", "--json", "--no-output", "--tab-manifest", str(valid_empty_path)],
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+    assert emp_rc == 0, emp_out + emp_err
+    emp_doc = json.loads(emp_out)
+    assert emp_doc["mode"] == "live"
+    assert emp_doc["ok"] is True, emp_doc["sota_policy_violations"]
+    assert emp_doc["orca_fleet"]["tab_manifest_ok"] is True
+    assert emp_doc["orca_fleet"]["tab_errors"] == []
+    assert emp_doc["orca_fleet"]["tabs_count"] == 1
+
+    # Positive control 3: Offline --strict stays deterministic and green even when containing
+    # file is absent OR malformed.
+    absent_path = tmp_path / "does_not_exist_tabs.json"
+    md_path = tmp_path / "legacy_markdown.md"
+    md_path.write_text("# Orca Tab Manifest\n\n## Active Tabs\n- tab-1\n", encoding="utf-8")
+    for off_name, off_tab_path in (("absent", absent_path), ("malformed", md_path)):
+        off_rc, off_out, off_err = _run_strict_cli_isolated(
+            [
+                "--offline",
+                "--strict",
+                "--json",
+                "--no-output",
+                "--tab-manifest",
+                str(off_tab_path),
+            ],
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+        assert off_rc == 0, (off_name, off_out + off_err)
+        off_doc = json.loads(off_out)
+        assert off_doc["mode"] == "offline", off_name
+        assert off_doc["ok"] is True, off_name
+        assert off_doc["orca_fleet"] == {"skipped": True}, off_name
+
+    # Build negative-control artifacts.
+    old_mtime_art = worktree_dir / "old_mtime_passing.json"
+    old_mtime_sha = _write_json_artifact(
+        old_mtime_art,
+        {
+            "ok": True,
+            "generated_at_utc": fresh_ts,
+            "git_head_sha": head_sha,
+            "worktree": str(worktree_dir),
+            "tab_id": "tab-589",
+        },
+        age_hours=240.0,
+    )
+
+    old_json_ts_art = worktree_dir / "old_json_ts_passing.json"
+    old_json_ts_sha = _write_json_artifact(
+        old_json_ts_art,
+        {
+            "ok": True,
+            "generated_at_utc": stale_ts,
+            "git_head_sha": head_sha,
+            "worktree": str(worktree_dir),
+            "tab_id": "tab-589",
+        },
+    )
+
+    future_json_ts_art = worktree_dir / "future_json_ts_passing.json"
+    future_json_ts_sha = _write_json_artifact(
+        future_json_ts_art,
+        {
+            "ok": True,
+            "generated_at_utc": future_ts,
+            "git_head_sha": head_sha,
+            "worktree": str(worktree_dir),
+            "tab_id": "tab-589",
+        },
+    )
+
+    failing_ok_art = worktree_dir / "fresh_failing_ok_false.json"
+    failing_ok_sha = _write_json_artifact(
+        failing_ok_art,
+        {
+            "ok": False,
+            "generated_at_utc": fresh_ts,
+            "git_head_sha": head_sha,
+            "worktree": str(worktree_dir),
+            "tab_id": "tab-589",
+        },
+    )
+
+    failing_status_art = worktree_dir / "fresh_failing_status.json"
+    failing_status_sha = _write_json_artifact(
+        failing_status_art,
+        {
+            "status": "failed",
+            "generated_at_utc": fresh_ts,
+            "git_head_sha": head_sha,
+            "worktree": str(worktree_dir),
+            "tab_id": "tab-589",
+        },
+    )
+
+    failing_exit_art = worktree_dir / "fresh_failing_exit_code.json"
+    failing_exit_sha = _write_json_artifact(
+        failing_exit_art,
+        {
+            "ok": True,
+            "exit_code": 2,
+            "generated_at_utc": fresh_ts,
+            "git_head_sha": head_sha,
+            "worktree": str(worktree_dir),
+            "tab_id": "tab-589",
+        },
+    )
+
+    other_rev_art = worktree_dir / "fresh_other_revision.json"
+    other_rev_sha = _write_json_artifact(
+        other_rev_art,
+        {
+            "ok": True,
+            "generated_at_utc": fresh_ts,
+            "git_head_sha": other_sha,
+            "worktree": str(worktree_dir),
+            "tab_id": "tab-589",
+        },
+    )
+
+    other_wt_unbound_art = other_worktree_dir / "other_wt_artifact.json"
+    other_wt_unbound_sha = _write_json_artifact(
+        other_wt_unbound_art,
+        {
+            "ok": True,
+            "generated_at_utc": fresh_ts,
+            "git_head_sha": head_sha,
+        },
+    )
+
+    other_wt_conflict_art = worktree_dir / "conflict_wt_artifact.json"
+    other_wt_conflict_sha = _write_json_artifact(
+        other_wt_conflict_art,
+        {
+            "ok": True,
+            "generated_at_utc": fresh_ts,
+            "git_head_sha": head_sha,
+            "worktree": str(other_worktree_dir),
+            "tab_id": "tab-589",
+        },
+    )
+
+    other_tab_conflict_art = worktree_dir / "conflict_tab_artifact.json"
+    other_tab_conflict_sha = _write_json_artifact(
+        other_tab_conflict_art,
+        {
+            "ok": True,
+            "generated_at_utc": fresh_ts,
+            "git_head_sha": head_sha,
+            "worktree": str(worktree_dir),
+            "tab_id": "tab-OTHER",
+        },
+    )
+
+    # Negative controls (all exit 1, ok=False, tab_manifest_ok=False, non-empty errors/violations).
+    zero_byte_manifest = tmp_path / "zero_byte_tabs.json"
+    zero_byte_manifest.write_bytes(b"")
+
+    invalid_fixtures: list[tuple[str, Path, bool, tuple[str, ...]]] = [
+        ("absent_file", absent_path, False, ("tab_manifest_missing:",)),
+        ("zero_byte_containing_file", zero_byte_manifest, True, ("tab_manifest_empty_file:",)),
+        ("legacy_markdown", md_path, True, ("tab_manifest_json_error:",)),
+    ]
+
+    json_cases: list[tuple[str, Any, tuple[str, ...]]] = [
+        (
+            "missing_tabs_list",
+            {"generated_at_utc": fresh_ts},
+            ("tab_manifest_missing_tabs_list",),
+        ),
+        (
+            "empty_tabs_missing_ts",
+            {"tabs": []},
+            ("tab_manifest_missing_generated_at_utc", "tab_manifest_empty_tabs"),
+        ),
+        (
+            "empty_tabs_fresh_ts",
+            {"generated_at_utc": fresh_ts, "tabs": []},
+            ("tab_manifest_empty_tabs",),
+        ),
+        (
+            "stale_containing_receipt_fresh_output",
+            {"generated_at_utc": "2000-01-01T00:00:00Z", "tabs": [_make_tab()]},
+            ("tab_manifest_stale_generated_at_utc:2000-01-01T00:00:00Z",),
+        ),
+        (
+            "future_generated_at_utc",
+            {"generated_at_utc": future_ts, "tabs": [_make_tab()]},
+            ("tab_manifest_future_generated_at_utc:",),
+        ),
+        (
+            "naive_generated_at_utc",
+            {
+                "generated_at_utc": now.replace(tzinfo=None).isoformat(),
+                "tabs": [_make_tab()],
+            },
+            ("tab_manifest_naive_generated_at_utc:",),
+        ),
+        (
+            "nonexistent_worktree",
+            {"generated_at_utc": fresh_ts, "tabs": [_make_tab(worktree="/unrelated")]},
+            ("tab[0]:worktree_missing:/unrelated",),
+        ),
+        (
+            "nonexistent_output_artifact",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [_make_tab(output_artifact="does-not-exist")],
+            },
+            ("tab[0]:output_artifact_missing:does-not-exist",),
+        ),
+        (
+            "invalid_status",
+            {"generated_at_utc": fresh_ts, "tabs": [_make_tab(status="unknown")]},
+            ("tab[0]:invalid_status:unknown",),
+        ),
+        (
+            "tab_status_failed",
+            {"generated_at_utc": fresh_ts, "tabs": [_make_tab(status="failed")]},
+            ("tab[0]:tab_status_failed",),
+        ),
+        (
+            "fresh_receipt_old_mtime_output",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [
+                    _make_tab(
+                        output_artifact=str(old_mtime_art),
+                        output_artifact_sha256=old_mtime_sha,
+                    )
+                ],
+            },
+            ("tab[0]:output_artifact_stale_mtime:",),
+        ),
+        (
+            "fresh_receipt_old_attested_ts_output",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [_make_tab(output_artifact_generated_at_utc=stale_ts)],
+            },
+            ("tab[0]:output_artifact_stale_generated_at_utc:",),
+        ),
+        (
+            "fresh_receipt_old_embedded_json_ts_output",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [
+                    _make_tab(
+                        output_artifact=str(old_json_ts_art),
+                        output_artifact_sha256=old_json_ts_sha,
+                    )
+                ],
+            },
+            ("tab[0]:output_artifact_json_stale_generated_at_utc:",),
+        ),
+        (
+            "fresh_receipt_future_embedded_json_ts_output",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [
+                    _make_tab(
+                        output_artifact=str(future_json_ts_art),
+                        output_artifact_sha256=future_json_ts_sha,
+                    )
+                ],
+            },
+            ("tab[0]:output_artifact_json_future_generated_at_utc:",),
+        ),
+        (
+            "fresh_receipt_failing_json_ok_false",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [
+                    _make_tab(
+                        output_artifact=str(failing_ok_art),
+                        output_artifact_sha256=failing_ok_sha,
+                    )
+                ],
+            },
+            ("tab[0]:output_artifact_json_ok_false",),
+        ),
+        (
+            "fresh_receipt_failing_json_status",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [
+                    _make_tab(
+                        output_artifact=str(failing_status_art),
+                        output_artifact_sha256=failing_status_sha,
+                    )
+                ],
+            },
+            ("tab[0]:output_artifact_json_status_failed:failed",),
+        ),
+        (
+            "fresh_receipt_failing_json_exit_code",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [
+                    _make_tab(
+                        output_artifact=str(failing_exit_art),
+                        output_artifact_sha256=failing_exit_sha,
+                    )
+                ],
+            },
+            ("tab[0]:output_artifact_json_nonzero_exit_code:2",),
+        ),
+        (
+            "fresh_receipt_attested_ok_false",
+            {"generated_at_utc": fresh_ts, "tabs": [_make_tab(output_artifact_ok=False)]},
+            ("tab[0]:output_artifact_ok_false",),
+        ),
+        (
+            "fresh_receipt_other_revision_tab_sha",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [_make_tab(output_artifact_commit_sha=other_sha)],
+            },
+            ("tab[0]:output_artifact_commit_sha_mismatch:",),
+        ),
+        (
+            "fresh_receipt_other_revision_embedded_json",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [
+                    _make_tab(
+                        output_artifact=str(other_rev_art),
+                        output_artifact_sha256=other_rev_sha,
+                    )
+                ],
+            },
+            ("tab[0]:output_artifact_json_revision_mismatch:",),
+        ),
+        (
+            "fresh_receipt_other_worktree_unbound_output",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [
+                    _make_tab(
+                        output_artifact=str(other_wt_unbound_art),
+                        output_artifact_sha256=other_wt_unbound_sha,
+                    )
+                ],
+            },
+            ("tab[0]:output_artifact_unbound_identity:",),
+        ),
+        (
+            "fresh_receipt_conflicting_embedded_worktree",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [
+                    _make_tab(
+                        output_artifact=str(other_wt_conflict_art),
+                        output_artifact_sha256=other_wt_conflict_sha,
+                    )
+                ],
+            },
+            ("tab[0]:output_artifact_worktree_mismatch:",),
+        ),
+        (
+            "fresh_receipt_conflicting_embedded_tab_id",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [
+                    _make_tab(
+                        output_artifact=str(other_tab_conflict_art),
+                        output_artifact_sha256=other_tab_conflict_sha,
+                    )
+                ],
+            },
+            ("tab[0]:output_artifact_tab_id_mismatch:",),
+        ),
+        (
+            "fresh_receipt_reused_artifact_across_tabs",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [
+                    _make_tab(id="tab-589"),
+                    _make_tab(id="tab-590"),
+                ],
+            },
+            ("tab[1]:output_artifact_reused_across_tabs:",),
+        ),
+        (
+            "fresh_receipt_unbound_zero_byte_output",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [
+                    _make_tab(
+                        output_artifact=str(empty_in_wt_file),
+                        output_artifact_sha256=None,
+                        output_artifact_allow_empty=False,
+                    )
+                ],
+            },
+            ("tab[0]:output_artifact_missing_sha256", "tab[0]:output_artifact_empty_not_allowed:"),
+        ),
+        (
+            "fresh_receipt_zero_byte_disallowed_even_with_digest",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [
+                    _make_tab(
+                        output_artifact=str(empty_in_wt_file),
+                        output_artifact_sha256=empty_sha256,
+                        output_artifact_allow_empty=False,
+                    )
+                ],
+            },
+            ("tab[0]:output_artifact_empty_not_allowed:",),
+        ),
+        (
+            "fresh_receipt_zero_byte_outside_worktree",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [
+                    _make_tab(
+                        output_artifact=str(empty_outside_wt_file),
+                        output_artifact_sha256=empty_sha256,
+                        output_artifact_allow_empty=True,
+                        output_artifact_ok=True,
+                    )
+                ],
+            },
+            ("tab[0]:output_artifact_empty_outside_worktree:",),
+        ),
+        (
+            "fresh_receipt_sha256_mismatch",
+            {
+                "generated_at_utc": fresh_ts,
+                "tabs": [_make_tab(output_artifact_sha256="0" * 64)],
+            },
+            ("tab[0]:output_artifact_sha256_mismatch:",),
+        ),
+        (
+            "combined_stale_mismatched_receipt",
+            {
+                "generated_at_utc": "2000-01-01T00:00:00Z",
+                "tabs": [
+                    _make_tab(
+                        worktree="/unrelated",
+                        output_artifact="does-not-exist",
+                        status="unknown",
+                    )
+                ],
+            },
+            (
+                "tab_manifest_stale_generated_at_utc:2000-01-01T00:00:00Z",
+                "tab[0]:invalid_status:unknown",
+                "tab[0]:worktree_missing:/unrelated",
+                "tab[0]:output_artifact_missing:does-not-exist",
+            ),
+        ),
+    ]
+    for case_name, payload, expected_tokens in json_cases:
+        fixture_path = tmp_path / f"{case_name}.json"
+        fixture_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        invalid_fixtures.append((case_name, fixture_path, True, expected_tokens))
+
+    for case_name, fixture_path, expected_present, expected_tokens in invalid_fixtures:
+        bad_rc, bad_out, bad_err = _run_strict_cli_isolated(
+            ["--strict", "--json", "--no-output", "--tab-manifest", str(fixture_path)],
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+        assert bad_rc == 1, (case_name, bad_out, bad_err)
+        bad_doc = json.loads(bad_out)
+        assert bad_doc["mode"] == "live", case_name
+        assert bad_doc["ok"] is False, (case_name, bad_doc)
+        fleet = bad_doc["orca_fleet"]
+        assert fleet["tab_manifest_present"] is expected_present, (case_name, fleet)
+        assert fleet["tab_manifest_ok"] is False, (case_name, fleet)
+        tab_errors = fleet["tab_errors"]
+        violations = bad_doc["sota_policy_violations"]
+        assert tab_errors, (case_name, fleet)
+        assert violations, (case_name, bad_doc)
+        for token in expected_tokens:
+            assert any(token in item for item in tab_errors), (case_name, token, tab_errors)
+            assert any(
+                item.startswith("orca_tab_manifest_error:") and token in item for item in violations
+            ), (case_name, token, violations)
+
+
+def test_live_strict_tab_manifest_complete_producer_identity_and_git_worktree_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Strict tab manifest requires complete producer identity (AND) and git worktree HEAD match."""
+    orig_run_conv = track_mod.run_convergence_audit
+    orig_which = track_mod.shutil.which
+
+    def _isolated_run_conv(
+        *,
+        repo_root: Path = REPO_ROOT,
+        offline: bool = False,
+        output_path: Path | None = None,
+    ) -> dict[str, Any]:
+        del offline
+        return orig_run_conv(repo_root=repo_root, offline=True, output_path=output_path)
+
+    def _isolated_which(cmd: str) -> str | None:
+        if cmd == "gh":
+            return None
+        return orig_which(cmd)
+
+    def _missing_orca() -> str:
+        raise FileNotFoundError("isolated test: no live orca daemon")
+
+    monkeypatch.setattr(track_mod, "run_convergence_audit", _isolated_run_conv)
+    monkeypatch.setattr(track_mod.shutil, "which", _isolated_which)
+    monkeypatch.setattr(track_mod, "_resolve_orca_executable", _missing_orca)
+
+    git_bin = orig_which("git")
+    assert git_bin is not None
+    clean_env = track_mod._clean_git_env()
+
+    head_sha = track_mod._resolve_git_head_sha(REPO_ROOT)
+    assert track_mod._FULL_SHA_RE.fullmatch(head_sha) is not None
+    raw_common_dir = subprocess.check_output(
+        [git_bin, "-C", str(REPO_ROOT), "rev-parse", "--git-common-dir"],
+        env=clean_env,
+        text=True,
+    ).strip()
+    common_dir = Path(raw_common_dir)
+    if not common_dir.is_absolute():
+        common_dir = (REPO_ROOT / common_dir).resolve()
+
+    # Disposable real `git init` producing worktree whose HEAD matches evaluated REPO_ROOT HEAD.
+    git_matching_wt = tmp_path / "git_matching_wt"
+    subprocess.run(
+        [git_bin, "init", "--quiet", str(git_matching_wt)],
+        env=clean_env,
+        check=True,
+    )
+    alt_file = git_matching_wt / ".git" / "objects" / "info" / "alternates"
+    alt_file.parent.mkdir(parents=True, exist_ok=True)
+    alt_file.write_text(f"{(common_dir / 'objects').as_posix()}\n", encoding="utf-8")
+    subprocess.run(
+        [git_bin, "-C", str(git_matching_wt), "update-ref", "--no-deref", "HEAD", head_sha],
+        env=clean_env,
+        check=True,
+    )
+    assert track_mod._is_git_worktree(git_matching_wt) is True
+    assert track_mod._resolve_git_head_sha(git_matching_wt) == head_sha
+
+    # Disposable real `git init` producing worktree checked out at a distinct commit A != HEAD.
+    git_mismatched_wt = tmp_path / "git_mismatched_wt"
+    subprocess.run(
+        [git_bin, "init", "--quiet", str(git_mismatched_wt)],
+        env=clean_env,
+        check=True,
+    )
+    subprocess.run(
+        [
+            git_bin,
+            "-C",
+            str(git_mismatched_wt),
+            "-c",
+            "user.name=Tier0Test",
+            "-c",
+            "user.email=tier0-test-local",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "disposable commit A",
+        ],
+        env=clean_env,
+        check=True,
+    )
+    commit_a = track_mod._resolve_git_head_sha(git_mismatched_wt)
+    assert track_mod._FULL_SHA_RE.fullmatch(commit_a) is not None
+    assert commit_a != head_sha
+
+    # Disposable real `git init` producing worktree with unborn HEAD (no commits).
+    git_unborn_wt = tmp_path / "git_unborn_wt"
+    subprocess.run(
+        [git_bin, "init", "--quiet", str(git_unborn_wt)],
+        env=clean_env,
+        check=True,
+    )
+
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+
+    fresh_ts = datetime.now(UTC).isoformat()
+    empty_sha256 = hashlib.sha256(b"").hexdigest()
+
+    def _write_json_art(path: Path, doc: Any) -> str:
+        raw = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+        path.write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+
+    def _make_tab(
+        *,
+        worktree: Path,
+        artifact: Path,
+        sha256: str,
+        allow_empty: bool = False,
+        tab_id: str = "tab-609",
+    ) -> dict[str, Any]:
+        return {
+            "id": tab_id,
+            "title": "Item 589 Sentinel 609 Producer Binding",
+            "terminal_handle": "term-609",
+            "worktree": str(worktree),
+            "pr": 280,
+            "framework": "codex",
+            "model": "gpt-6.2-astra",
+            "sandbox": "workspace-write",
+            "effort": "xhigh",
+            "bound_skills": ["verification-before-completion"],
+            "output_artifact": str(artifact),
+            "output_artifact_sha256": sha256,
+            "output_artifact_generated_at_utc": fresh_ts,
+            "output_artifact_commit_sha": head_sha,
+            "output_artifact_ok": True,
+            "output_artifact_allow_empty": allow_empty,
+            "status": "completed",
+        }
+
+    # Positive controls: complete producer-bound nonempty JSON (inside & outside real git worktree
+    # matching HEAD) and genuine independently attested empty output inside matching git worktree.
+    complete_in_git_art = git_matching_wt / "complete_bound.json"
+    complete_in_git_sha = _write_json_art(
+        complete_in_git_art,
+        {
+            "ok": True,
+            "status": "completed",
+            "exit_code": 0,
+            "generated_at_utc": fresh_ts,
+            "git_head_sha": head_sha,
+            "worktree": str(git_matching_wt),
+            "tab_id": "tab-609",
+        },
+    )
+    complete_outside_git_art = outside_dir / "complete_external_bound.json"
+    complete_outside_git_sha = _write_json_art(
+        complete_outside_git_art,
+        {
+            "ok": True,
+            "generated_at_utc": fresh_ts,
+            "git_head_sha": head_sha,
+            "worktree": str(git_matching_wt),
+            "tab_id": "tab-609",
+        },
+    )
+    valid_empty_in_git = git_matching_wt / "valid_empty_git.out"
+    valid_empty_in_git.write_bytes(b"")
+
+    for pos_name, tab_entry in (
+        (
+            "complete_in_matching_git_worktree",
+            _make_tab(
+                worktree=git_matching_wt,
+                artifact=complete_in_git_art,
+                sha256=complete_in_git_sha,
+            ),
+        ),
+        (
+            "complete_outside_matching_git_worktree",
+            _make_tab(
+                worktree=git_matching_wt,
+                artifact=complete_outside_git_art,
+                sha256=complete_outside_git_sha,
+            ),
+        ),
+        (
+            "attested_empty_in_matching_git_worktree",
+            _make_tab(
+                worktree=git_matching_wt,
+                artifact=valid_empty_in_git,
+                sha256=empty_sha256,
+                allow_empty=True,
+            ),
+        ),
+    ):
+        pos_manifest = tmp_path / f"pos_{pos_name}.json"
+        pos_manifest.write_text(
+            json.dumps({"generated_at_utc": fresh_ts, "tabs": [tab_entry]}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        rc, out, err = _run_strict_cli_isolated(
+            ["--strict", "--json", "--no-output", "--tab-manifest", str(pos_manifest)],
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+        assert rc == 0, (pos_name, out + err)
+        pos_doc = json.loads(out)
+        assert pos_doc["mode"] == "live", pos_name
+        assert pos_doc["ok"] is True, (pos_name, pos_doc["sota_policy_violations"])
+        assert pos_doc["sota_policy_violations"] == [], pos_name
+        assert pos_doc["orca_fleet"]["tab_manifest_ok"] is True, pos_name
+        assert pos_doc["orca_fleet"]["tab_errors"] == [], pos_name
+        assert pos_doc["orca_fleet"]["tabs_count"] == 1, pos_name
+
+    # Negative controls covering Sentinel 609/e14653 partial-identity bypasses,
+    # non-JSON nonempty artifacts, and producing git worktree HEAD mismatches.
+    outside_tab_id_only = outside_dir / "outside_tab_id_only.json"
+    outside_tab_id_only_sha = _write_json_art(
+        outside_tab_id_only,
+        {"ok": True, "generated_at_utc": fresh_ts, "tab_id": "tab-609"},
+    )
+    outside_tab_id_and_rev = outside_dir / "outside_tab_id_and_rev.json"
+    outside_tab_id_and_rev_sha = _write_json_art(
+        outside_tab_id_and_rev,
+        {
+            "ok": True,
+            "generated_at_utc": fresh_ts,
+            "tab_id": "tab-609",
+            "git_head_sha": head_sha,
+        },
+    )
+    outside_worktree_only = outside_dir / "outside_worktree_only.json"
+    outside_worktree_only_sha = _write_json_art(
+        outside_worktree_only,
+        {"ok": True, "generated_at_utc": fresh_ts, "worktree": str(git_matching_wt)},
+    )
+    outside_worktree_and_rev = outside_dir / "outside_worktree_and_rev.json"
+    outside_worktree_and_rev_sha = _write_json_art(
+        outside_worktree_and_rev,
+        {
+            "ok": True,
+            "generated_at_utc": fresh_ts,
+            "worktree": str(git_matching_wt),
+            "git_head_sha": head_sha,
+        },
+    )
+    inside_missing_tab_id = git_matching_wt / "inside_missing_tab_id.json"
+    inside_missing_tab_id_sha = _write_json_art(
+        inside_missing_tab_id,
+        {
+            "ok": True,
+            "generated_at_utc": fresh_ts,
+            "worktree": str(git_matching_wt),
+            "git_head_sha": head_sha,
+        },
+    )
+    inside_missing_revision = git_matching_wt / "inside_missing_revision.json"
+    inside_missing_revision_sha = _write_json_art(
+        inside_missing_revision,
+        {
+            "ok": True,
+            "generated_at_utc": fresh_ts,
+            "worktree": str(git_matching_wt),
+            "tab_id": "tab-609",
+        },
+    )
+    inside_missing_worktree = git_matching_wt / "inside_missing_worktree.json"
+    inside_missing_worktree_sha = _write_json_art(
+        inside_missing_worktree,
+        {
+            "ok": True,
+            "generated_at_utc": fresh_ts,
+            "tab_id": "tab-609",
+            "git_head_sha": head_sha,
+        },
+    )
+    inside_no_identity = git_matching_wt / "inside_no_identity.json"
+    inside_no_identity_sha = _write_json_art(
+        inside_no_identity,
+        {"ok": True, "generated_at_utc": fresh_ts},
+    )
+
+    mismatched_wt_art = git_mismatched_wt / "mismatched_wt_art.json"
+    mismatched_wt_art_sha = _write_json_art(
+        mismatched_wt_art,
+        {
+            "ok": True,
+            "generated_at_utc": fresh_ts,
+            "git_head_sha": head_sha,
+            "worktree": str(git_mismatched_wt),
+            "tab_id": "tab-609",
+        },
+    )
+    mismatched_wt_empty = git_mismatched_wt / "mismatched_wt_empty.out"
+    mismatched_wt_empty.write_bytes(b"")
+
+    unborn_wt_art = git_unborn_wt / "unborn_wt_art.json"
+    unborn_wt_art_sha = _write_json_art(
+        unborn_wt_art,
+        {
+            "ok": True,
+            "generated_at_utc": fresh_ts,
+            "git_head_sha": head_sha,
+            "worktree": str(git_unborn_wt),
+            "tab_id": "tab-609",
+        },
+    )
+
+    unstructured_txt = git_matching_wt / "unstructured_nonempty.txt"
+    unstructured_bytes = b"PASS: plain text without producer JSON receipt\n"
+    unstructured_txt.write_bytes(unstructured_bytes)
+    unstructured_txt_sha = hashlib.sha256(unstructured_bytes).hexdigest()
+
+    json_array_art = git_matching_wt / "array_non_mapping.json"
+    json_array_sha = _write_json_art(json_array_art, ["ok", "not-a-mapping"])
+
+    negative_cases: list[tuple[str, dict[str, Any], tuple[str, ...]]] = [
+        (
+            "partial_outside_tab_id_only",
+            _make_tab(
+                worktree=git_matching_wt,
+                artifact=outside_tab_id_only,
+                sha256=outside_tab_id_only_sha,
+            ),
+            (
+                "tab[0]:output_artifact_json_missing_worktree",
+                "tab[0]:output_artifact_json_missing_revision",
+                "tab[0]:output_artifact_unbound_identity:",
+            ),
+        ),
+        (
+            "partial_outside_tab_id_and_rev_no_worktree",
+            _make_tab(
+                worktree=git_matching_wt,
+                artifact=outside_tab_id_and_rev,
+                sha256=outside_tab_id_and_rev_sha,
+            ),
+            (
+                "tab[0]:output_artifact_json_missing_worktree",
+                "tab[0]:output_artifact_unbound_identity:",
+            ),
+        ),
+        (
+            "partial_outside_worktree_only",
+            _make_tab(
+                worktree=git_matching_wt,
+                artifact=outside_worktree_only,
+                sha256=outside_worktree_only_sha,
+            ),
+            (
+                "tab[0]:output_artifact_json_missing_tab_id",
+                "tab[0]:output_artifact_json_missing_revision",
+                "tab[0]:output_artifact_unbound_identity:",
+            ),
+        ),
+        (
+            "partial_outside_worktree_and_rev_no_tab_id",
+            _make_tab(
+                worktree=git_matching_wt,
+                artifact=outside_worktree_and_rev,
+                sha256=outside_worktree_and_rev_sha,
+            ),
+            (
+                "tab[0]:output_artifact_json_missing_tab_id",
+                "tab[0]:output_artifact_unbound_identity:",
+            ),
+        ),
+        (
+            "partial_inside_missing_tab_id",
+            _make_tab(
+                worktree=git_matching_wt,
+                artifact=inside_missing_tab_id,
+                sha256=inside_missing_tab_id_sha,
+            ),
+            (
+                "tab[0]:output_artifact_json_missing_tab_id",
+                "tab[0]:output_artifact_unbound_identity:",
+            ),
+        ),
+        (
+            "partial_inside_missing_revision",
+            _make_tab(
+                worktree=git_matching_wt,
+                artifact=inside_missing_revision,
+                sha256=inside_missing_revision_sha,
+            ),
+            (
+                "tab[0]:output_artifact_json_missing_revision",
+                "tab[0]:output_artifact_unbound_identity:",
+            ),
+        ),
+        (
+            "partial_inside_missing_worktree",
+            _make_tab(
+                worktree=git_matching_wt,
+                artifact=inside_missing_worktree,
+                sha256=inside_missing_worktree_sha,
+            ),
+            (
+                "tab[0]:output_artifact_json_missing_worktree",
+                "tab[0]:output_artifact_unbound_identity:",
+            ),
+        ),
+        (
+            "partial_inside_no_identity_fields",
+            _make_tab(
+                worktree=git_matching_wt,
+                artifact=inside_no_identity,
+                sha256=inside_no_identity_sha,
+            ),
+            (
+                "tab[0]:output_artifact_json_missing_worktree",
+                "tab[0]:output_artifact_json_missing_tab_id",
+                "tab[0]:output_artifact_json_missing_revision",
+                "tab[0]:output_artifact_unbound_identity:",
+            ),
+        ),
+        (
+            "git_worktree_head_mismatch_nonempty",
+            _make_tab(
+                worktree=git_mismatched_wt,
+                artifact=mismatched_wt_art,
+                sha256=mismatched_wt_art_sha,
+            ),
+            (
+                f"tab[0]:output_artifact_worktree_head_mismatch:worktree_head={commit_a}:receipt={head_sha}",
+            ),
+        ),
+        (
+            "git_worktree_head_mismatch_empty",
+            _make_tab(
+                worktree=git_mismatched_wt,
+                artifact=mismatched_wt_empty,
+                sha256=empty_sha256,
+                allow_empty=True,
+            ),
+            (
+                f"tab[0]:output_artifact_worktree_head_mismatch:worktree_head={commit_a}:receipt={head_sha}",
+            ),
+        ),
+        (
+            "git_worktree_unborn_head",
+            _make_tab(
+                worktree=git_unborn_wt,
+                artifact=unborn_wt_art,
+                sha256=unborn_wt_art_sha,
+            ),
+            ("tab[0]:output_artifact_worktree_head_unavailable:unknown",),
+        ),
+        (
+            "nonempty_unstructured_plain_text_inside_worktree",
+            _make_tab(
+                worktree=git_matching_wt,
+                artifact=unstructured_txt,
+                sha256=unstructured_txt_sha,
+            ),
+            (
+                "tab[0]:output_artifact_invalid_json:",
+                "tab[0]:output_artifact_unbound_identity:",
+            ),
+        ),
+        (
+            "nonempty_json_array_inside_worktree",
+            _make_tab(
+                worktree=git_matching_wt,
+                artifact=json_array_art,
+                sha256=json_array_sha,
+            ),
+            (
+                "tab[0]:output_artifact_json_not_mapping",
+                "tab[0]:output_artifact_unbound_identity:",
+            ),
+        ),
+    ]
+
+    for case_name, tab_entry, expected_tokens in negative_cases:
+        neg_manifest = tmp_path / f"neg_{case_name}.json"
+        neg_manifest.write_text(
+            json.dumps({"generated_at_utc": fresh_ts, "tabs": [tab_entry]}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        rc, out, err = _run_strict_cli_isolated(
+            ["--strict", "--json", "--no-output", "--tab-manifest", str(neg_manifest)],
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+        )
+        assert rc == 1, (case_name, out, err)
+        neg_doc = json.loads(out)
+        assert neg_doc["mode"] == "live", case_name
+        assert neg_doc["ok"] is False, (case_name, neg_doc)
+        fleet = neg_doc["orca_fleet"]
+        assert fleet["tab_manifest_present"] is True, (case_name, fleet)
+        assert fleet["tab_manifest_ok"] is False, (case_name, fleet)
+        tab_errors = fleet["tab_errors"]
+        violations = neg_doc["sota_policy_violations"]
+        assert tab_errors, (case_name, fleet)
+        assert violations, (case_name, neg_doc)
+        for token in expected_tokens:
+            assert any(token in item for item in tab_errors), (case_name, token, tab_errors)
+            assert any(
+                item.startswith("orca_tab_manifest_error:") and token in item for item in violations
+            ), (case_name, token, violations)
