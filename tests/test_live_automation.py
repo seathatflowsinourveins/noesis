@@ -3420,27 +3420,35 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
     pack_dir = manifests_dir / "tv_sota_pack"
     pack_dir.mkdir(parents=True, exist_ok=True)
 
-    (manifests_dir / "paper_farm_live_performance_manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "tier0.paper-farm-live-performance.v1",
-                "paper_only": True,
-                "live_execution_enabled": False,
-                "summary": {"combined_equity_usd": 500_000.0},
-                "per_lane": {"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
-                "tv_half_auto": {
-                    "active_session": "OVERNIGHT",
-                    "tickets_count": 2,
-                    "ready_tickets_count": 1,
-                    "standby_presets_count": 4,
-                    "staged_presets_total": 3,
-                    "duckdb_audit_rows": 12,
-                    "unusual_vol_count": 3,
-                    "darkpool_hits_count": 2,
-                    "darkpool_trf_covered_count": 5,
-                },
-            }
-        ),
+    import hashlib
+
+    from tier0_sota.live.performance import compute_paper_farm_performance_payload_sha256
+
+    perf_doc: dict[str, Any] = {
+        "schema_version": "tier0.paper-farm-live-performance.v1",
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "summary": {"combined_equity_usd": 500_000.0},
+        "per_lane": {"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        "tv_half_auto": {
+            "active_session": "OVERNIGHT",
+            "tickets_count": 2,
+            "ready_tickets_count": 1,
+            "standby_presets_count": 4,
+            "staged_presets_total": 3,
+            "duckdb_audit_rows": 12,
+            "unusual_vol_count": 3,
+            "darkpool_hits_count": 2,
+            "darkpool_trf_covered_count": 5,
+        },
+    }
+    perf_doc["payload_sha256"] = compute_paper_farm_performance_payload_sha256(perf_doc)
+    perf_path = manifests_dir / "paper_farm_live_performance_manifest.json"
+    perf_path.write_text(json.dumps(perf_doc), encoding="utf-8")
+    perf_sha = hashlib.sha256(perf_path.read_bytes()).hexdigest()
+    (manifests_dir / "paper_farm_live_performance_manifest.json.sha256").write_text(
+        f"{perf_sha}  {perf_path.name}\n",
         encoding="utf-8",
     )
     (manifests_dir / "paper_farm_execution_status.json").write_text(
@@ -3503,6 +3511,11 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
     assert len(asset_names) == 14
     snap = paper_farm_performance_snapshot()
     assert isinstance(snap, dict)
+    assert snap["present"] is True
+    assert snap["valid"] is True
+    assert snap["canonical_payload_integrity_verified"] is True
+    assert snap["raw_producer_witness_verified"] is True
+    assert snap["witness_status"] == "matched"
     tv_snap = snap["tv_half_auto"]
     assert isinstance(tv_snap, dict)
     assert tv_snap["darkpool_hits_count"] == 2

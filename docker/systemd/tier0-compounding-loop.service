@@ -5,10 +5,8 @@ After=network-online.target
 [Service]
 Type=oneshot
 User=sota
-WorkingDirectory=/mnt/z/noesis
+WorkingDirectory=~
 Environment=PYTHONDONTWRITEBYTECODE=1
-Environment=PYTHONPATH=/mnt/z/noesis/src
-Environment=TIER0_DATA_ROOT=/mnt/z/sota-data
 Environment=TIER0_ALPACA_RPM=1000
 Environment=OMP_NUM_THREADS=4
 Environment=OPENBLAS_NUM_THREADS=4
@@ -29,5 +27,6 @@ MemoryMax=6G
 Nice=10
 IOSchedulingClass=best-effort
 TimeoutStartSec=3600
-ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" FNOX_AGE_KEY_FILE="$HOME/.config/fnox/age.txt" OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 NUMEXPR_NUM_THREADS=4 BLIS_NUM_THREADS=4 POLARS_MAX_THREADS=4 RAYON_NUM_THREADS=4 NUMBA_NUM_THREADS=4 TOKIO_WORKER_THREADS=4 TIER0_DUCKDB_THREADS=4 TIER0_LGBM_THREADS=4 TIER0_CATBOOST_THREAD_COUNT=4 TIER0_DUCKDB_MEMORY_LIMIT=2GB DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp" && mkdir -p "$DUCKDB_TEMP_DIRECTORY" && test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && fnox exec --profile paper -- uv run --no-sync python scripts/run_nonstop_compounding_loop.py --once --manifest-dir /mnt/z/sota-data/manifests'
-ExecStartPost=-/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 NUMEXPR_NUM_THREADS=4 BLIS_NUM_THREADS=4 POLARS_MAX_THREADS=4 RAYON_NUM_THREADS=4 NUMBA_NUM_THREADS=4 TOKIO_WORKER_THREADS=4 TIER0_DUCKDB_THREADS=4 TIER0_LGBM_THREADS=4 TIER0_CATBOOST_THREAD_COUNT=4 TIER0_DUCKDB_MEMORY_LIMIT=2GB DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp" && mkdir -p "$DUCKDB_TEMP_DIRECTORY" && uv run --no-sync python scripts/build_persymbol_e2e_manifest.py --data-root /mnt/z/sota-data'
+ExecStartPre=/usr/bin/env bash -lc 'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && test "$(sha256sum "$${TIER0_REPO_ROOT:-$$HOME/noesis}/src/tier0_sota/risk.py" | cut -d" " -f1)" = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"'
+ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" TIER0_REPO_ROOT="$${TIER0_REPO_ROOT:-$$HOME/noesis}" TIER0_DATA_ROOT="$${TIER0_DATA_ROOT:-$$HOME/sota-data}" PYTHONPATH="$${TIER0_REPO_ROOT:-$$HOME/noesis}/src" UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" FNOX_AGE_KEY_FILE="$HOME/.config/fnox/age.txt" OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 NUMEXPR_NUM_THREADS=4 BLIS_NUM_THREADS=4 POLARS_MAX_THREADS=4 RAYON_NUM_THREADS=4 NUMBA_NUM_THREADS=4 TOKIO_WORKER_THREADS=4 TIER0_DUCKDB_THREADS=4 TIER0_LGBM_THREADS=4 TIER0_CATBOOST_THREAD_COUNT=4 TIER0_DUCKDB_MEMORY_LIMIT=2GB DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp" && cd "$$TIER0_REPO_ROOT" && mkdir -p "$$DUCKDB_TEMP_DIRECTORY" && test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && fnox exec --profile paper -- uv run --no-sync python scripts/run_nonstop_compounding_loop.py --once --manifest-dir "$${TIER0_DATA_ROOT}/manifests"'
+ExecStartPost=-/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" TIER0_REPO_ROOT="$${TIER0_REPO_ROOT:-$$HOME/noesis}" TIER0_DATA_ROOT="$${TIER0_DATA_ROOT:-$$HOME/sota-data}" PYTHONPATH="$${TIER0_REPO_ROOT:-$$HOME/noesis}/src" UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 NUMEXPR_NUM_THREADS=4 BLIS_NUM_THREADS=4 POLARS_MAX_THREADS=4 RAYON_NUM_THREADS=4 NUMBA_NUM_THREADS=4 TOKIO_WORKER_THREADS=4 TIER0_DUCKDB_THREADS=4 TIER0_LGBM_THREADS=4 TIER0_CATBOOST_THREAD_COUNT=4 TIER0_DUCKDB_MEMORY_LIMIT=2GB DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp" && cd "$$TIER0_REPO_ROOT" && mkdir -p "$$DUCKDB_TEMP_DIRECTORY" && uv run --no-sync python scripts/build_persymbol_e2e_manifest.py --data-root "$${TIER0_DATA_ROOT:-$$HOME/sota-data}"'

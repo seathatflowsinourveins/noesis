@@ -54,7 +54,15 @@ DISCOVERY_WALL_UTC_NS: int = (
     * 1_000_000_000
     + 999_999_999
 )
-DEFAULT_DATA_ROOT: Path = Path(os.environ.get("TIER0_DATA_ROOT", "").strip() or "Z:/sota-data")
+
+
+def _default_native_data_root() -> Path:
+    return Path("Z:/sota-data") if os.name == "nt" else Path.home() / "sota-data"
+
+
+DEFAULT_DATA_ROOT: Path = Path(
+    os.environ.get("TIER0_DATA_ROOT", "").strip() or str(_default_native_data_root())
+)
 DEFAULT_MARKET_DATA_ROOT: Path = Path(
     os.environ.get("TIER0_MARKET_DATA_ROOT", "").strip() or str(DEFAULT_DATA_ROOT / "prewall-lake")
 )

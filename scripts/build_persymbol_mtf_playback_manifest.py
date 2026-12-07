@@ -180,7 +180,7 @@ def _resolve_data_root(data_root: Path | None = None) -> Path:
     raw = os.environ.get("TIER0_DATA_ROOT", "").strip()
     if raw:
         return Path(raw)
-    return Path(r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+    return Path(r"Z:\sota-data") if os.name == "nt" else Path.home() / "sota-data"
 
 
 def verify_risk_kernel_sha256(repo_root: Path = REPO_ROOT) -> str:
@@ -1754,6 +1754,8 @@ def _validate_events_parquet_output_path(
         resolved_data_root / "prewall-lake",
         resolved_data_root / "postwall-lake",
         resolved_data_root / "nautilus-catalog",
+        (Path.home() / "sota-data" / "manifests").resolve(strict=False),
+        (Path.home() / "sota-data" / "prewall-lake").resolve(strict=False),
         Path("/mnt/z/sota-data/manifests").resolve(strict=False),
         Path("/mnt/z/sota-data/prewall-lake").resolve(strict=False),
         resolved_repo_root / "src",
