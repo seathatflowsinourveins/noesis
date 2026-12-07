@@ -6680,6 +6680,12 @@ class IbkrPaperAdapter:
         early_permission_verified: bool | None = None,
         overnight_permission_verified: bool | None = None,
         include_early_supported: bool = False,
+        synthetic_exit_route_verified: bool | None = None,
+        auto_start_transport: bool = True,
+        startup_timeout_secs: float = 2.0,
+        max_age_secs: float = 300.0,
+        now_utc: datetime | None = None,
+        session_id: str | None = None,
     ) -> IbkrNativePaperSubmitter | None:
         """Auto-wire the upstream Nautilus IBKR paper transport when DU* paper config is present.
 
@@ -6688,9 +6694,12 @@ class IbkrPaperAdapter:
           non-loopback hosts, forbidden live ports, or probe ``client_id=97``.
         - Leaves ``self.submitter is None`` (``IBKR_SUBMITTER_UNARMED``) when unconfigured or
           explicitly disabled via ``TIER0_IBKR_NATIVE_SUBMITTER_ENABLED=false``.
-        - ``early_permission_verified``, ``overnight_permission_verified``, and
-          ``synthetic_supervisor_armed`` default fail-closed to ``False`` unless backed by
-          truthful observed status evidence or explicit verified config.
+        - ``early_permission_verified``, ``overnight_permission_verified``,
+          ``synthetic_supervisor_armed``, and ``synthetic_exit_route_verified`` default
+          fail-closed to ``False`` unless backed by fresh, account-bound observed status
+          evidence or explicit independent config.
+        - Starts the designated transport cleanly in the ordinary lifecycle when
+          ``auto_start_transport=True`` and stops/disposes it on ``close()``.
         """
         if self.submitter is not None:
             return self.submitter
@@ -6726,6 +6735,10 @@ class IbkrPaperAdapter:
             env=env,
             host="127.0.0.1",
             port=self.port,
+            account_id=du_acct,
+            max_age_secs=max_age_secs,
+            now_utc=now_utc,
+            session_id=session_id,
         )
         eff_synth_armed = (
             bool(synthetic_supervisor_armed)
@@ -6743,9 +6756,9 @@ class IbkrPaperAdapter:
             else verified["overnight_permission_verified"]
         )
         eff_synth_route = (
-            verified["synthetic_exit_route_verified"]
-            if synthetic_supervisor_armed is None
-            else eff_synth_armed
+            bool(synthetic_exit_route_verified)
+            if synthetic_exit_route_verified is not None
+            else verified["synthetic_exit_route_verified"]
         )
         factory = (
             transport_factory
@@ -6760,6 +6773,17 @@ class IbkrPaperAdapter:
             paper_only=self.paper_only,
             live_execution_enabled=self.live_execution_enabled,
         )
+        if auto_start_transport:
+            start_fn = getattr(transport, "start", None)
+            if callable(start_fn) and not transport.is_connected():
+                try:
+                    start_fn(startup_timeout_secs=startup_timeout_secs)
+                except TypeError:
+                    start_fn()
+                except Exception as exc:  # noqa: BLE001
+                    logging.getLogger(__name__).warning(
+                        "IBKR native paper transport start failed fail-closed: %s", exc
+                    )
         return self.attach_native_submitter(
             account_id=du_acct,
             transport=transport,
@@ -6769,6 +6793,19 @@ class IbkrPaperAdapter:
             include_early_supported=include_early_supported,
             synthetic_exit_route_verified=eff_synth_route,
         )
+
+    def start(self, *, startup_timeout_secs: float = 10.0) -> bool:
+        """Start any attached Nautilus IBKR paper transport cleanly."""
+        sub = self.submitter
+        if sub is None:
+            return False
+        start_fn = getattr(sub.transport, "start", None)
+        if callable(start_fn) and not sub.transport.is_connected():
+            try:
+                return bool(start_fn(startup_timeout_secs=startup_timeout_secs))
+            except TypeError:
+                return bool(start_fn())
+        return bool(sub.transport.is_connected())
 
     def close(self) -> None:
         """Stop and dispose any attached Nautilus IBKR paper transport cleanly."""
@@ -7167,15 +7204,25 @@ class IbkrPaperAdapter:
         raw_orders = (
             open_orders if open_orders is not None else self.submitter.transport.fetch_open_orders()
         )
+        fetch_all_fn = getattr(self.submitter.transport, "fetch_all_orders", None)
+        raw_all_orders = (
+            open_orders
+            if open_orders is not None
+            else (fetch_all_fn() if callable(fetch_all_fn) else None)
+        )
         raw_execs = (
             executions if executions is not None else self.submitter.transport.fetch_executions()
         )
         raw_pos = positions if positions is not None else self.submitter.transport.fetch_positions()
         oo_ok, orders_in, oo_err = _normalize_transport_read(raw_orders)
+        if raw_all_orders is not None:
+            ao_ok, all_orders_in, ao_err = _normalize_transport_read(raw_all_orders)
+        else:
+            ao_ok, all_orders_in, ao_err = True, None, None
         ex_ok, execs_in, ex_err = _normalize_transport_read(raw_execs)
         pos_ok, pos_in, pos_err = _normalize_transport_read(raw_pos)
-        if not (oo_ok and ex_ok and pos_ok):
-            fail_reason = oo_err or ex_err or pos_err or "IBKR_TRANSPORT_READ_UNAVAILABLE"
+        if not (oo_ok and ao_ok and ex_ok and pos_ok):
+            fail_reason = oo_err or ao_err or ex_err or pos_err or "IBKR_TRANSPORT_READ_UNAVAILABLE"
             self.submitter.last_read_fault = fail_reason
             self.write_status(
                 gateway_ready=self.is_gateway_ready(now_utc=now_utc),
@@ -7188,12 +7235,14 @@ class IbkrPaperAdapter:
                 "read_available": False,
                 "reason": fail_reason,
                 "open_orders_available": oo_ok,
+                "all_orders_available": ao_ok,
                 "executions_available": ex_ok,
                 "positions_available": pos_ok,
                 "unprotected_shares_count": self.submitter.unprotected_shares_count,
             }
         summary = self.submitter.reconcile_broker_state(
             open_orders=orders_in,
+            all_orders=all_orders_in,
             executions=execs_in,
             positions=pos_in,
             record_tca_fn=self.record_broker_fill,

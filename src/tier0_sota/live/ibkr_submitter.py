@@ -51,6 +51,7 @@ from nautilus_trader.config import LiveNodeConfig, LiveRiskEngineConfig
 from nautilus_trader.core import UUID4
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import (
+    AccountId,
     ClientId,
     ClientOrderId,
     Currency,
@@ -65,6 +66,7 @@ from nautilus_trader.model import (
     TimeInForce,
     TraderId,
     TriggerType,
+    Venue,
 )
 from nautilus_trader.trading import Strategy, StrategyConfig
 
@@ -238,19 +240,30 @@ def resolve_ibkr_session_permissions_and_supervisor(
     env: Mapping[str, str] | None = None,
     host: str = "127.0.0.1",
     port: int = 4002,
+    account_id: str | None = None,
+    max_age_secs: float = 300.0,
+    now_utc: datetime | None = None,
+    session_id: str | None = None,
 ) -> dict[str, bool]:
     """Resolve verified EARLY/OVERNIGHT permissions & synthetic supervisor state fail-closed.
 
     All booleans default strictly to ``False`` unless backed by explicit verified env config
-    or a valid paper-only ``ibkr_du_4002_live_automation_status.json`` manifest for the
-    exact loopback endpoint and a valid ``DU*`` account.
+    or a fresh, live-session ``ibkr_du_4002_live_automation_status.json`` manifest bound to
+    the exact loopback endpoint and the selected ``DU*`` paper account. Each permission
+    (``early_permission_verified``, ``overnight_permission_verified``,
+    ``synthetic_supervisor_armed``, ``synthetic_exit_route_verified``) requires independent
+    explicit evidence; ``synthetic_supervisor_armed`` alone NEVER verifies the exit route.
     """
     source: Mapping[str, str] = os.environ if env is None else env
+    ref_now = now_utc or datetime.now(UTC)
     early_ok = _parse_truthy_env_flag(source, "TIER0_IBKR_EARLY_PERMISSION_VERIFIED")
     overnight_ok = _parse_truthy_env_flag(source, "TIER0_IBKR_OVERNIGHT_PERMISSION_VERIFIED")
     synth_armed = _parse_truthy_env_flag(source, "TIER0_IBKR_SYNTHETIC_SUPERVISOR_ARMED")
     synth_route = _parse_truthy_env_flag(source, "TIER0_IBKR_SYNTHETIC_EXIT_ROUTE_VERIFIED")
-    if manifest_dir is not None:
+    expected_acct: str | None = None
+    if account_id is not None and str(account_id).strip():
+        expected_acct = validate_ibkr_paper_account_id(account_id)
+    if manifest_dir is not None and expected_acct is not None:
         status_path = manifest_dir / "ibkr_du_4002_live_automation_status.json"
         if status_path.is_file():
             try:
@@ -260,38 +273,49 @@ def resolve_ibkr_session_permissions_and_supervisor(
             if isinstance(doc, Mapping):
                 raw_acct = str(doc.get("account_id") or "").strip().upper()
                 acct_code = raw_acct.split("-")[-1] if "-" in raw_acct else raw_acct
+                ts_raw = (
+                    doc.get("heartbeat_utc")
+                    or doc.get("generated_at_utc")
+                    or doc.get("updated_at_utc")
+                )
+                ts_fresh = False
+                if isinstance(ts_raw, str) and ts_raw.strip():
+                    try:
+                        ts_dt = datetime.fromisoformat(ts_raw.strip())
+                    except ValueError:
+                        ts_dt = None
+                    if ts_dt is not None and ts_dt.tzinfo is not None:
+                        age_s = (ref_now - ts_dt).total_seconds()
+                        ts_fresh = -5.0 <= age_s <= float(max_age_secs)
+                session_ok = True
+                if session_id is not None:
+                    session_ok = str(doc.get("session_id") or "").strip() == str(session_id).strip()
                 status_valid = (
                     doc.get("paper_only") is True
                     and doc.get("live_execution_enabled") is False
                     and doc.get("ready") is True
+                    and doc.get("gateway_ready") is not False
+                    and doc.get("worker_active") is not False
                     and doc.get("endpoint") == f"ibkr://{host}:{port}"
                     and bool(_DU_PAPER_ACCOUNT_RE.match(acct_code))
+                    and acct_code == expected_acct
+                    and ts_fresh
+                    and session_ok
                 )
                 if status_valid:
                     if doc.get("early_permission_verified") is True:
                         early_ok = True
                     if doc.get("overnight_permission_verified") is True:
                         overnight_ok = True
-                    if (
-                        doc.get("synthetic_supervisor_armed") is True
-                        and doc.get("synthetic_exit_route_verified") is True
-                    ):
+                    if doc.get("synthetic_supervisor_armed") is True:
                         synth_armed = True
+                    if doc.get("synthetic_exit_route_verified") is True:
                         synth_route = True
     return {
         "early_permission_verified": early_ok,
         "overnight_permission_verified": overnight_ok,
         "synthetic_supervisor_armed": synth_armed,
-        "synthetic_exit_route_verified": (
-            synth_armed
-            and (
-                synth_route
-                or (
-                    "TIER0_IBKR_SYNTHETIC_EXIT_ROUTE_VERIFIED" not in source
-                    and _parse_truthy_env_flag(source, "TIER0_IBKR_SYNTHETIC_SUPERVISOR_ARMED")
-                )
-            )
-        ),
+        "synthetic_exit_route_verified": synth_route,
     }
 
 
@@ -1080,13 +1104,40 @@ class IbkrPaperBridgeStrategy(Strategy):
         super().__init__(config=eff_config)
         self._event_lock = threading.RLock()
         self._on_event_hook = on_event
+        self._event_listeners: list[Callable[[dict[str, Any]], None]] = []
         self.started: bool = False
         self.stopped: bool = False
         self.disposed: bool = False
         self._order_states: dict[str, dict[str, Any]] = {}
+        self._order_quantities: dict[str, float] = {}
+        self._cum_fills_by_cid: dict[str, dict[str, float]] = {}
         self._executions_by_exec_id: dict[str, dict[str, Any]] = {}
         self._position_events: list[dict[str, Any]] = []
         self._event_history: list[dict[str, Any]] = []
+
+    def add_event_listener(self, listener: Callable[[dict[str, Any]], None]) -> None:
+        with self._event_lock:
+            if listener not in self._event_listeners:
+                self._event_listeners.append(listener)
+
+    def register_order_quantity(self, client_order_id: str, qty: float) -> None:
+        cid = str(client_order_id or "").strip()
+        if cid and qty > 0:
+            with self._event_lock:
+                self._order_quantities[cid] = float(qty)
+
+    def dispatch_paper_order(self, order: Any, *, client_id: ClientId) -> None:
+        """Route a paper order through Strategy.submit_order and record its ordered quantity."""
+        cid = str(getattr(order, "client_order_id", "") or "").strip()
+        qty_raw = getattr(order, "quantity", None)
+        if cid and qty_raw is not None:
+            try:
+                qty_val = float(str(qty_raw))
+                if qty_val > 0:
+                    self.register_order_quantity(cid, qty_val)
+            except (TypeError, ValueError):
+                pass
+        self.submit_order(order, client_id=client_id)
 
     def on_start(self) -> None:
         with self._event_lock:
@@ -1107,6 +1158,8 @@ class IbkrPaperBridgeStrategy(Strategy):
         hook = self._on_event_hook
         if hook is not None:
             hook(dict(payload))
+        for listener in tuple(self._event_listeners):
+            listener(dict(payload))
 
     def _update_order_state_locked(self, cid: str, update: dict[str, Any]) -> dict[str, Any]:
         prev = dict(self._order_states.get(cid, {"client_order_id": cid}))
@@ -1252,39 +1305,120 @@ class IbkrPaperBridgeStrategy(Strategy):
             self._update_order_state_locked(cid, payload)
             self._record_event_locked(payload)
 
+    def on_order_expired(self, event: Any) -> None:
+        cid = str(getattr(event, "client_order_id", ""))
+        vid_raw = getattr(event, "venue_order_id", None)
+        vid = str(vid_raw) if vid_raw is not None else ""
+        payload = {
+            "event_type": "OrderExpired",
+            "client_order_id": cid,
+            "venue_order_id": vid,
+            "instrument_id": str(getattr(event, "instrument_id", "")),
+            "symbol": _extract_symbol(event),
+            "status": "EXPIRED",
+            "expired": True,
+            "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
+        }
+        with self._event_lock:
+            self._update_order_state_locked(cid, payload)
+            self._record_event_locked(payload)
+
     def on_order_filled(self, event: Any) -> None:
         cid = str(getattr(event, "client_order_id", ""))
         vid = str(getattr(event, "venue_order_id", "") or "")
         fill_row = _serialize_nautilus_fill_event(event)
-        order_status = "FILLED"
+        last_qty = float(fill_row["filled_qty"]) if fill_row is not None else 0.0
+        exec_id = fill_row["exec_id"] if fill_row is not None else ""
+
+        def _opt_float(val: Any) -> float | None:
+            if val is None:
+                return None
+            try:
+                out = float(str(val))
+            except (TypeError, ValueError):
+                return None
+            return out if out == out else None
+
+        order_status: str | None = None
+        ordered_qty: float | None = None
+        leaves_qty: float | None = None
+        cum_qty_from_cache: float | None = None
         try:
             cache_obj = self.cache
             cached_order = cache_obj.order(ClientOrderId(cid)) if cache_obj is not None else None
             if cached_order is not None:
                 c_status = _normalize_nautilus_status(getattr(cached_order, "status", ""))
+                ordered_qty = _opt_float(getattr(cached_order, "quantity", None))
+                leaves_qty = _opt_float(getattr(cached_order, "leaves_qty", None))
+                cum_qty_from_cache = _opt_float(getattr(cached_order, "filled_qty", None))
                 if c_status in ("PARTIALLY_FILLED", "FILLED"):
                     order_status = c_status
+                elif leaves_qty is not None:
+                    order_status = "FILLED" if leaves_qty <= 1e-12 else "PARTIALLY_FILLED"
+                elif (
+                    ordered_qty is not None and ordered_qty > 0.0 and cum_qty_from_cache is not None
+                ):
+                    order_status = (
+                        "FILLED"
+                        if cum_qty_from_cache + 1e-12 >= ordered_qty
+                        else "PARTIALLY_FILLED"
+                    )
         except Exception as exc:  # noqa: BLE001
             LOG.debug("OrderFilled cache status lookup skipped for %s: %s", cid, exc)
-        payload = {
-            "event_type": "OrderFilled",
-            "client_order_id": cid,
-            "venue_order_id": vid,
-            "instrument_id": str(getattr(event, "instrument_id", "")),
-            "symbol": _extract_symbol(event),
-            "status": order_status,
-            "routed": True,
-            "broker_acked": True,
-            "accepted": True,
-            "filled": True,
-            "exec_id": fill_row["exec_id"] if fill_row is not None else "",
-            "filled_qty": fill_row["filled_qty"] if fill_row is not None else 0.0,
-            "fill_price": fill_row["fill_price"] if fill_row is not None else 0.0,
-            "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
-        }
+
         with self._event_lock:
             if fill_row is not None:
-                self._executions_by_exec_id[fill_row["exec_id"]] = fill_row
+                self._executions_by_exec_id[exec_id] = fill_row
+            if cid and exec_id and last_qty > 0.0:
+                per_cid = self._cum_fills_by_cid.setdefault(cid, {})
+                per_cid[exec_id] = last_qty
+            cum_filled_qty = sum(self._cum_fills_by_cid.get(cid, {}).values())
+            if cum_qty_from_cache is not None and cum_qty_from_cache > cum_filled_qty:
+                cum_filled_qty = cum_qty_from_cache
+            ev_cum = _opt_float(getattr(event, "cum_qty", None))
+            if ev_cum is not None and ev_cum > cum_filled_qty:
+                cum_filled_qty = ev_cum
+            if leaves_qty is None:
+                leaves_qty = _opt_float(getattr(event, "leaves_qty", None))
+            if ordered_qty is None:
+                ordered_qty = (
+                    _opt_float(getattr(event, "order_qty", None))
+                    or _opt_float(getattr(event, "quantity", None))
+                    or self._order_quantities.get(cid)
+                    or _opt_float((self._order_states.get(cid) or {}).get("ordered_qty"))
+                )
+            if order_status is None:
+                if leaves_qty is not None:
+                    order_status = "FILLED" if leaves_qty <= 1e-12 else "PARTIALLY_FILLED"
+                elif ordered_qty is not None and ordered_qty > 0.0:
+                    order_status = (
+                        "FILLED" if cum_filled_qty + 1e-12 >= ordered_qty else "PARTIALLY_FILLED"
+                    )
+                    leaves_qty = max(0.0, ordered_qty - cum_filled_qty)
+                else:
+                    # Missing cache & unknown ordered/remaining quantity: NEVER promote to FILLED.
+                    order_status = "FILL_UNRESOLVED"
+            payload = {
+                "event_type": "OrderFilled",
+                "client_order_id": cid,
+                "venue_order_id": vid,
+                "instrument_id": str(getattr(event, "instrument_id", "")),
+                "symbol": _extract_symbol(event),
+                "status": order_status,
+                "routed": True,
+                "broker_acked": True,
+                "accepted": True,
+                "filled": order_status == "FILLED",
+                "partially_filled": order_status == "PARTIALLY_FILLED",
+                "fill_status_resolved": order_status in ("PARTIALLY_FILLED", "FILLED"),
+                "exec_id": exec_id,
+                "filled_qty": last_qty,
+                "cum_filled_qty": cum_filled_qty,
+                "ordered_qty": ordered_qty,
+                "leaves_qty": leaves_qty,
+                "fill_price": fill_row["fill_price"] if fill_row is not None else 0.0,
+                "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
+            }
             self._update_order_state_locked(cid, payload)
             self._record_event_locked(payload)
 
@@ -1318,6 +1452,10 @@ class IbkrPaperBridgeStrategy(Strategy):
         with self._event_lock:
             row = self._order_states.get(str(client_order_id))
             return dict(row) if row is not None else None
+
+    def all_order_event_states(self) -> list[dict[str, Any]]:
+        with self._event_lock:
+            return [dict(row) for row in self._order_states.values()]
 
     def captured_executions(self) -> list[dict[str, Any]]:
         with self._event_lock:
@@ -1390,6 +1528,7 @@ class NautilusIbkrPaperTransport:
         mount_strategy: bool = True,
         exec_client_id: ClientId = _IBKR_EXEC_CLIENT_ID,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        registered_exec_clients: Sequence[str] | None = None,
     ) -> None:
         du_acct = validate_ibkr_paper_endpoint(
             host=host,
@@ -1422,6 +1561,11 @@ class NautilusIbkrPaperTransport:
             port=port,
             client_id=client_id,
         )
+        self._registered_exec_clients: tuple[str, ...] = self._resolve_registered_exec_clients(
+            live_node=self.live_node,
+            live_node_builder=live_node_builder,
+            explicit=registered_exec_clients,
+        )
         self.strategy: IbkrPaperBridgeStrategy | None = None
         self._strategy_mounted: bool = False
         if mount_strategy:
@@ -1451,6 +1595,93 @@ class NautilusIbkrPaperTransport:
         self._last_lifecycle_error: str | None = None
         self._disposed: bool = False
 
+    @staticmethod
+    def _resolve_registered_exec_clients(
+        *,
+        live_node: Any,
+        live_node_builder: Callable[..., Any],
+        explicit: Sequence[str] | None,
+    ) -> tuple[str, ...]:
+        if explicit is not None:
+            return tuple(str(c).strip() for c in explicit if str(c).strip())
+        for attr in ("exec_clients", "execution_clients", "registered_exec_clients"):
+            raw = getattr(live_node, attr, None)
+            if raw is None:
+                continue
+            if isinstance(raw, Mapping):
+                return tuple(str(k).strip() for k in raw if str(k).strip())
+            if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+                return tuple(str(x).strip() for x in raw if str(x).strip())
+            if isinstance(raw, int) and raw > 0:
+                return tuple(f"EXEC_CLIENT_{idx}" for idx in range(raw))
+        if live_node_builder is build_nautilus_ibkr_live_node:
+            return ("INTERACTIVE_BROKERS",)
+        builder_clients = getattr(live_node_builder, "registered_exec_clients", None)
+        if isinstance(builder_clients, Sequence) and not isinstance(builder_clients, (str, bytes)):
+            return tuple(str(x).strip() for x in builder_clients if str(x).strip())
+        return ()
+
+    @property
+    def registered_exec_clients(self) -> tuple[str, ...]:
+        return self._registered_exec_clients
+
+    @property
+    def registered_exec_client_count(self) -> int:
+        return len(self._registered_exec_clients)
+
+    def register_event_listener(self, listener: Callable[[dict[str, Any]], None]) -> None:
+        if self.strategy is not None:
+            self.strategy.add_event_listener(listener)
+
+    def _has_registered_exec_client(self) -> bool:
+        return len(self._registered_exec_clients) >= 1
+
+    def _has_synchronized_account(self) -> bool:
+        cache_obj = self._resolve_cache()
+        portfolio_obj = self._resolve_portfolio()
+        if cache_obj is None:
+            return False
+        venues: list[str] = []
+        for cand in (
+            str(self._exec_client_id),
+            "INTERACTIVE_BROKERS",
+            *self._registered_exec_clients,
+        ):
+            name = str(cand or "").strip()
+            if name and name not in venues:
+                venues.append(name)
+
+        def _acct_matches(acct: Any) -> bool:
+            if acct is None:
+                return False
+            raw_id = str(getattr(acct, "id", "") or "").strip().upper()
+            if not raw_id:
+                return True
+            code = raw_id.split("-")[-1] if "-" in raw_id else raw_id
+            return code == self.account_id
+
+        for v_name in venues:
+            try:
+                acct_by_id = cache_obj.account(AccountId(f"{v_name}-{self.account_id}"))
+                if _acct_matches(acct_by_id):
+                    return True
+            except Exception as exc:  # noqa: BLE001
+                LOG.debug("Cache account(%s-%s) lookup failed: %s", v_name, self.account_id, exc)
+            try:
+                acct_by_venue = cache_obj.account_for_venue(Venue(v_name))
+                if _acct_matches(acct_by_venue):
+                    return True
+            except Exception as exc:  # noqa: BLE001
+                LOG.debug("Cache account_for_venue(%s) lookup failed: %s", v_name, exc)
+            if portfolio_obj is not None:
+                try:
+                    p_acct = portfolio_obj.account(Venue(v_name))
+                    if _acct_matches(p_acct):
+                        return True
+                except Exception as exc:  # noqa: BLE001
+                    LOG.debug("Portfolio account(%s) lookup failed: %s", v_name, exc)
+        return False
+
     def _node_is_running(self) -> bool:
         if self._disposed:
             return False
@@ -1475,9 +1706,7 @@ class NautilusIbkrPaperTransport:
             return bool(strat.started and not strat.stopped)
 
     def is_connected(self) -> bool:
-        if self._disposed:
-            return False
-        return self._node_is_running() and self._strategy_is_running()
+        return self._unavailable_reason() is None
 
     def _unavailable_reason(self) -> str | None:
         if self._disposed:
@@ -1488,6 +1717,10 @@ class NautilusIbkrPaperTransport:
             return "NAUTILUS_LIVE_NODE_NOT_RUNNING"
         if not self._strategy_is_running():
             return "NAUTILUS_STRATEGY_NOT_RUNNING"
+        if not self._has_registered_exec_client():
+            return "NAUTILUS_NO_EXECUTION_CLIENT_REGISTERED"
+        if not self._has_synchronized_account():
+            return "NAUTILUS_ACCOUNT_NOT_SYNCHRONIZED"
         return None
 
     async def start_async(self, *, startup_timeout_secs: float = 10.0) -> bool:
@@ -1515,11 +1748,12 @@ class NautilusIbkrPaperTransport:
             if self._node_is_running() and (
                 not self._strategy_mounted or self._strategy_is_running()
             ):
-                return True
+                if not self._has_registered_exec_client():
+                    return False
+                if self._has_synchronized_account():
+                    return True
             await asyncio.sleep(0.01)
-        return self._node_is_running() and (
-            not self._strategy_mounted or self._strategy_is_running()
-        )
+        return self.is_connected()
 
     async def stop_async(self) -> None:
         """Gracefully stop the running ``LiveNode`` on the caller's asyncio event loop."""
@@ -1567,8 +1801,13 @@ class NautilusIbkrPaperTransport:
                     self._run_task = task
                     wait_deadline = time.monotonic() + max(0.1, float(startup_timeout_secs))
                     while time.monotonic() < wait_deadline and not task.done():
-                        if self._node_is_running() and (
-                            not self._strategy_mounted or self._strategy_is_running()
+                        if (
+                            self._node_is_running()
+                            and (not self._strategy_mounted or self._strategy_is_running())
+                            and (
+                                not self._has_registered_exec_client()
+                                or self._has_synchronized_account()
+                            )
                         ):
                             break
                         await asyncio.sleep(0.01)
@@ -1600,9 +1839,7 @@ class NautilusIbkrPaperTransport:
             t.start()
 
         ready_ev.wait(timeout=max(0.5, float(startup_timeout_secs) + 1.0))
-        return self._node_is_running() and (
-            not self._strategy_mounted or self._strategy_is_running()
-        )
+        return self.is_connected()
 
     def stop(self, *, timeout_secs: float = 10.0) -> None:
         """Request graceful ``LiveNode`` shutdown and wait for background loop exit."""
@@ -1684,7 +1921,7 @@ class NautilusIbkrPaperTransport:
         cid = str(order.client_order_id)
         try:
             self._call_on_strategy_loop(
-                lambda: strat.submit_order(order, client_id=self._exec_client_id)
+                lambda: strat.dispatch_paper_order(order, client_id=self._exec_client_id)
             )
         except Exception as exc:  # noqa: BLE001
             return {
@@ -1855,6 +2092,55 @@ class NautilusIbkrPaperTransport:
             )
         return IbkrTransportReadResult(available=True, items=rows, source="nautilus_cache")
 
+    def fetch_all_orders(self) -> IbkrTransportReadResult:
+        """Read all orders (open + terminal) from Nautilus cache + strategy callbacks."""
+        reason = self._unavailable_reason()
+        if reason is not None:
+            return IbkrTransportReadResult(available=False, reason=reason)
+        cache_obj = self._resolve_cache()
+        if cache_obj is None:
+            return IbkrTransportReadResult(available=False, reason="NAUTILUS_CACHE_UNAVAILABLE")
+        by_cid: dict[str, dict[str, Any]] = {}
+        try:
+            raw_orders = cache_obj.orders()
+            for order in raw_orders:
+                row = _serialize_nautilus_order(order)
+                cid = str(row.get("client_order_id") or "").strip()
+                if cid:
+                    by_cid[cid] = row
+        except Exception as exc:  # noqa: BLE001
+            return IbkrTransportReadResult(
+                available=False,
+                reason="NAUTILUS_CACHE_QUERY_FAILED",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        if self.strategy is not None:
+            terminal = {"DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"}
+            for ev_row in self.strategy.all_order_event_states():
+                cid = str(ev_row.get("client_order_id") or "").strip()
+                if not cid:
+                    continue
+                existing = by_cid.get(cid)
+                ev_status = str(ev_row.get("status") or "").upper()
+                if existing is None:
+                    by_cid[cid] = dict(ev_row)
+                elif (
+                    ev_status in terminal
+                    and str(existing.get("status") or "").upper() not in terminal
+                ):
+                    merged = dict(existing)
+                    merged["status"] = ev_status
+                    if ev_row.get("reason"):
+                        merged["reason"] = ev_row["reason"]
+                    if ev_row.get("venue_order_id"):
+                        merged["venue_order_id"] = ev_row["venue_order_id"]
+                    by_cid[cid] = merged
+        return IbkrTransportReadResult(
+            available=True,
+            items=tuple(by_cid.values()),
+            source="nautilus_strategy_and_cache",
+        )
+
     def fetch_executions(self) -> IbkrTransportReadResult:
         """Read unique executions from strategy callbacks + Nautilus cache; fail closed."""
         reason = self._unavailable_reason()
@@ -1873,7 +2159,9 @@ class NautilusIbkrPaperTransport:
         try:
             all_orders = cache_obj.orders()
             for order in all_orders:
-                for ev in getattr(order, "events", ()) or ():
+                raw_events = getattr(order, "events", None)
+                events_iter = raw_events() if callable(raw_events) else (raw_events or ())
+                for ev in events_iter or ():
                     if (
                         hasattr(ev, "trade_id")
                         and hasattr(ev, "last_qty")
@@ -1957,6 +2245,7 @@ def build_nautilus_ibkr_paper_transport(
     strategy: IbkrPaperBridgeStrategy | None = None,
     mount_strategy: bool = True,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    registered_exec_clients: Sequence[str] | None = None,
 ) -> NautilusIbkrPaperTransport:
     """Construct the concrete upstream NautilusTrader IBKR :4002 paper transport."""
     return NautilusIbkrPaperTransport(
@@ -1970,6 +2259,7 @@ def build_nautilus_ibkr_paper_transport(
         strategy=strategy,
         mount_strategy=mount_strategy,
         on_event=on_event,
+        registered_exec_clients=registered_exec_clients,
     )
 
 
@@ -2106,12 +2396,17 @@ class IbkrNativePaperSubmitter:
         }
         self._orders_by_cid: dict[str, dict[str, Any]] = {}
         self._seen_exec_ids: set[str] = set()
+        self._tca_recorded_exec_ids: set[str] = set()
         self._armed_protections: dict[str, dict[str, Any]] = {}
         self._last_known_positions: dict[str, int] = {}
+        self._last_known_position_sides: dict[str, str] = {}
         self._last_native_stop_qty_by_sym: dict[str, int] = {}
         self._last_coverage_by_symbol: dict[str, dict[str, Any]] = {}
         self._ensure_tables()
         self._load_persisted_state()
+        register_listener = getattr(self.transport, "register_event_listener", None)
+        if callable(register_listener):
+            register_listener(self.handle_order_event)
 
     def _connect_db(self) -> duckdb.DuckDBPyConnection:
         self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2154,9 +2449,14 @@ class IbkrNativePaperSubmitter:
                     fill_price DOUBLE NOT NULL,
                     commission_usd DOUBLE NOT NULL,
                     session VARCHAR NOT NULL,
-                    exec_time_utc VARCHAR NOT NULL
+                    exec_time_utc VARCHAR NOT NULL,
+                    tca_recorded BOOLEAN NOT NULL DEFAULT FALSE
                 )
                 """
+            )
+            conn.execute(
+                "ALTER TABLE ibkr_paper_executions "
+                "ADD COLUMN IF NOT EXISTS tca_recorded BOOLEAN DEFAULT FALSE"
             )
 
     def _load_persisted_state(self) -> None:
@@ -2193,8 +2493,13 @@ class IbkrNativePaperSubmitter:
                     "FILLED",
                 ):
                     self._acked_cids.add(str(row[0]))
-            for (eid,) in conn.execute("SELECT exec_id FROM ibkr_paper_executions").fetchall():
-                self._seen_exec_ids.add(str(eid))
+            for eid, tca_done in conn.execute(
+                "SELECT exec_id, COALESCE(tca_recorded, FALSE) FROM ibkr_paper_executions"
+            ).fetchall():
+                eid_s = str(eid)
+                self._seen_exec_ids.add(eid_s)
+                if bool(tca_done):
+                    self._tca_recorded_exec_ids.add(eid_s)
         self.counters["fills"] = max(self.counters["fills"], len(self._seen_exec_ids))
 
     def _persist_order(self, rec: Mapping[str, Any]) -> None:
@@ -2238,7 +2543,12 @@ class IbkrNativePaperSubmitter:
                 self._seen_exec_ids.add(eid)
                 return False
             conn.execute(
-                "INSERT INTO ibkr_paper_executions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                """
+                INSERT INTO ibkr_paper_executions (
+                    exec_id, client_order_id, venue_order_id, symbol, side,
+                    filled_qty, fill_price, commission_usd, session, exec_time_utc, tca_recorded
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
+                """,
                 [
                     eid,
                     str(rec["client_order_id"]),
@@ -2254,6 +2564,152 @@ class IbkrNativePaperSubmitter:
             )
         self._seen_exec_ids.add(eid)
         return True
+
+    def _mark_execution_tca_recorded(self, exec_id: str) -> None:
+        eid = str(exec_id).strip()
+        if not eid:
+            return
+        with self._connect_db() as conn:
+            conn.execute(
+                "UPDATE ibkr_paper_executions SET tca_recorded = TRUE WHERE exec_id = ?",
+                [eid],
+            )
+        self._tca_recorded_exec_ids.add(eid)
+
+    def _pending_tca_executions(self) -> list[dict[str, Any]]:
+        with self._connect_db() as conn:
+            rows = conn.execute(
+                "SELECT exec_id, client_order_id, venue_order_id, symbol, side, "
+                "filled_qty, fill_price, commission_usd, session, exec_time_utc "
+                "FROM ibkr_paper_executions "
+                "WHERE COALESCE(tca_recorded, FALSE) = FALSE "
+                "ORDER BY exec_time_utc, exec_id"
+            ).fetchall()
+        return [
+            {
+                "exec_id": str(r[0]),
+                "client_order_id": str(r[1]),
+                "venue_order_id": str(r[2] or ""),
+                "symbol": str(r[3]),
+                "side": str(r[4]),
+                "filled_qty": float(r[5]),
+                "fill_price": float(r[6]),
+                "commission_usd": float(r[7]),
+                "session": str(r[8]),
+                "exec_time_utc": str(r[9]),
+            }
+            for r in rows
+        ]
+
+    def broker_submit(
+        self,
+        order: LimitOrder | StopLimitOrder | StopMarketOrder,
+        contract: IbkrSessionRouteContract,
+        *,
+        is_exit: bool = False,
+    ) -> dict[str, Any]:
+        """Single approved IBKR paper lane choke point for all broker order submissions."""
+        validate_ibkr_paper_endpoint(
+            host=self.host,
+            port=self.port,
+            client_id=self.client_id,
+            account_id=self.account_id,
+            paper_only=self.paper_only,
+            live_execution_enabled=self.live_execution_enabled,
+        )
+        return self.transport.submit_order(
+            order, contract, account_id=self.account_id, is_exit=is_exit
+        )
+
+    def _apply_order_status_transition_locked(
+        self,
+        cid: str,
+        *,
+        new_status: str,
+        now_iso: str,
+        venue_order_id: str | None = None,
+        reason: str | None = None,
+    ) -> bool:
+        existing = self._orders_by_cid.get(cid)
+        if existing is None:
+            return False
+        prev_status = str(existing.get("status") or "").upper()
+        target_status = str(new_status or prev_status).upper()
+        if not target_status:
+            return False
+        terminal_non_fill = {"DENIED", "REJECTED", "CANCELED", "EXPIRED"}
+        terminal_all = terminal_non_fill | {"FILLED"}
+        # Never regress an already terminal order back to a non-terminal status.
+        if prev_status in terminal_all and target_status not in terminal_all:
+            return False
+        existing["status"] = target_status
+        if venue_order_id:
+            existing["broker_order_id"] = str(venue_order_id)
+        if reason:
+            existing["reason"] = str(reason)
+        if target_status in ("ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "FILLED"):
+            existing["broker_acked"] = True
+            if target_status == "FILLED":
+                existing["filled"] = True
+            if cid not in self._acked_cids:
+                self._acked_cids.add(cid)
+                self.counters["orders_accepted"] += 1
+                if existing.get("is_exit"):
+                    self.counters["protective_exits_accepted"] += 1
+        elif target_status in terminal_non_fill:
+            if target_status in ("DENIED", "REJECTED"):
+                existing["admitted"] = False
+                existing["broker_acked"] = False
+                if prev_status not in ("DENIED", "REJECTED"):
+                    self.counters["orders_rejected"] += 1
+                    if existing.get("is_exit"):
+                        self.counters["protective_exits_rejected"] += 1
+            if not existing.get("is_exit"):
+                sym = str(existing.get("symbol") or "").strip().upper()
+                if sym and self._last_known_positions.get(sym, 0) <= 0:
+                    self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
+                    self._armed_protections.pop(sym, None)
+        existing["updated_at_utc"] = now_iso
+        self._persist_order(existing)
+        return True
+
+    def handle_order_event(self, payload: Mapping[str, Any]) -> None:
+        """Reconcile live Nautilus strategy order callbacks into the durable DuckDB journal."""
+        cid = str(payload.get("client_order_id") or "").strip()
+        if not cid:
+            return
+        status = str(payload.get("status") or "").strip().upper()
+        if not status:
+            return
+        ts_iso = str(payload.get("ts_utc") or datetime.now(UTC).isoformat())
+        vid = str(payload.get("venue_order_id") or "").strip() or None
+        reason = str(payload.get("reason") or "").strip() or None
+        with self._lock:
+            existing = self._orders_by_cid.get(cid)
+            if existing is None:
+                return
+            if status == "FILL_UNRESOLVED":
+                cum_raw = payload.get("cum_filled_qty")
+                ord_qty = float(existing.get("qty") or 0)
+                if cum_raw is not None and ord_qty > 0:
+                    status = "FILLED" if float(cum_raw) + 1e-12 >= ord_qty else "PARTIALLY_FILLED"
+            self._apply_order_status_transition_locked(
+                cid,
+                new_status=status,
+                now_iso=ts_iso,
+                venue_order_id=vid,
+                reason=reason,
+            )
+
+    def pending_orders(self) -> list[dict[str, Any]]:
+        """Return durable orders still in non-terminal state (excludes DENIED/REJECTED/etc.)."""
+        terminal = {"DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"}
+        with self._lock:
+            return [
+                dict(rec)
+                for rec in self._orders_by_cid.values()
+                if str(rec.get("status") or "").upper() not in terminal
+            ]
 
     @property
     def synthetic_supervisor_armed(self) -> bool:
@@ -2682,9 +3138,7 @@ class IbkrNativePaperSubmitter:
             if contract.ibkr_session != "RTH":
                 self.counters["extended_hours_orders"] += 1
 
-            resp = self.transport.submit_order(
-                nt_order, contract, account_id=self.account_id, is_exit=False
-            )
+            resp = self.broker_submit(nt_order, contract, is_exit=False)
             status = str(resp.get("status") or "REJECTED").upper()
             err_code = resp.get("error_code")
             if err_code is not None:
@@ -2771,9 +3225,7 @@ class IbkrNativePaperSubmitter:
                 )
                 self.counters["orders_submitted"] += 1
                 self.counters["protective_exits_submitted"] += 1
-                p_resp = self.transport.submit_order(
-                    prot_order, contract, account_id=self.account_id, is_exit=True
-                )
+                p_resp = self.broker_submit(prot_order, contract, is_exit=True)
                 p_status = str(p_resp.get("status") or "REJECTED").upper()
                 p_acked = p_status in ("ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "FILLED")
                 p_routed = p_status == "SUBMITTED"
@@ -2936,9 +3388,7 @@ class IbkrNativePaperSubmitter:
             )
             self.counters["orders_submitted"] += 1
             self.counters["protective_exits_submitted"] += 1
-            resp = self.transport.submit_order(
-                nt_order, contract, account_id=self.account_id, is_exit=True
-            )
+            resp = self.broker_submit(nt_order, contract, is_exit=True)
             status = str(resp.get("status") or "REJECTED").upper()
             err_code = resp.get("error_code")
             if err_code is not None:
@@ -3147,9 +3597,7 @@ class IbkrNativePaperSubmitter:
             )
             self.counters["orders_submitted"] += 1
             self.counters["protective_exits_submitted"] += 1
-            resp = self.transport.submit_order(
-                nt_order, contract, account_id=self.account_id, is_exit=True
-            )
+            resp = self.broker_submit(nt_order, contract, is_exit=True)
             status = str(resp.get("status") or "REJECTED").upper()
             err_code = resp.get("error_code")
             if err_code is not None:
@@ -3256,13 +3704,19 @@ class IbkrNativePaperSubmitter:
                 "unprotected_shares_count": unprotected,
             }
         raw_open_orders = self.transport.fetch_open_orders()
+        fetch_all_fn = getattr(self.transport, "fetch_all_orders", None)
+        raw_all_orders = fetch_all_fn() if callable(fetch_all_fn) else None
         raw_executions = self.transport.fetch_executions()
         raw_positions = self.transport.fetch_positions()
         oo_ok, open_orders, oo_err = _normalize_transport_read(raw_open_orders)
+        if raw_all_orders is not None:
+            ao_ok, all_orders, ao_err = _normalize_transport_read(raw_all_orders)
+        else:
+            ao_ok, all_orders, ao_err = True, None, None
         ex_ok, executions, ex_err = _normalize_transport_read(raw_executions)
         pos_ok, positions, pos_err = _normalize_transport_read(raw_positions)
-        if not (oo_ok and ex_ok and pos_ok):
-            fail_reason = oo_err or ex_err or pos_err or "IBKR_TRANSPORT_READ_UNAVAILABLE"
+        if not (oo_ok and ao_ok and ex_ok and pos_ok):
+            fail_reason = oo_err or ao_err or ex_err or pos_err or "IBKR_TRANSPORT_READ_UNAVAILABLE"
             with self._lock:
                 self.last_read_fault = fail_reason
                 self._recompute_coverage_locked(ref_now)
@@ -3273,6 +3727,7 @@ class IbkrNativePaperSubmitter:
                 "read_available": False,
                 "reason": fail_reason,
                 "open_orders_available": oo_ok,
+                "all_orders_available": ao_ok,
                 "executions_available": ex_ok,
                 "positions_available": pos_ok,
                 "unprotected_shares_count": unprotected,
@@ -3285,6 +3740,7 @@ class IbkrNativePaperSubmitter:
                 self._synthetic_heartbeat_utc = ref_now.isoformat()
             summary = self._reconcile_broker_state_locked(
                 open_orders=open_orders,
+                all_orders=all_orders,
                 executions=executions,
                 positions=positions,
                 record_tca_fn=record_tca_fn,
@@ -3300,37 +3756,76 @@ class IbkrNativePaperSubmitter:
         positions: Sequence[Mapping[str, Any]],
         record_tca_fn: Callable[..., Any] | None,
         ref_now: datetime,
+        all_orders: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
         now_iso = ref_now.isoformat()
         new_fills = 0
         duplicate_execs = 0
+        tca_replayed = 0
         orders_synced = 0
-        for ord_row in open_orders:
-            cid = str(ord_row.get("client_order_id") or "").strip()
-            if not cid:
+
+        # Parse open positions with signed net quantity & side first so coverage checks bind side.
+        signed_pos_map: dict[str, int] = {}
+        for pos in positions:
+            p_sym = str(pos.get("symbol") or "").strip().upper()
+            if not p_sym:
                 continue
-            existing = self._orders_by_cid.get(cid)
-            if existing is not None:
-                new_status = str(ord_row.get("status") or existing["status"]).upper()
-                existing["status"] = new_status
-                if ord_row.get("venue_order_id"):
-                    existing["broker_order_id"] = str(ord_row["venue_order_id"])
-                if (
-                    new_status in ("ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "FILLED")
-                    and cid not in self._acked_cids
+            raw_qty = float(pos.get("qty") or 0)
+            p_mag = int(abs(raw_qty))
+            if p_mag <= 0:
+                continue
+            raw_side = str(pos.get("side") or "").strip().upper()
+            if raw_qty < 0 or raw_side in ("SHORT", "SELL", "SLD"):
+                signed_pos_map[p_sym] = signed_pos_map.get(p_sym, 0) - p_mag
+            else:
+                signed_pos_map[p_sym] = signed_pos_map.get(p_sym, 0) + p_mag
+        pos_map: dict[str, int] = {sym: abs(net) for sym, net in signed_pos_map.items() if net != 0}
+        pos_sides: dict[str, str] = {
+            sym: ("LONG" if net > 0 else "SHORT") for sym, net in signed_pos_map.items() if net != 0
+        }
+        self._last_known_positions = pos_map
+        self._last_known_position_sides = pos_sides
+
+        # Reconcile tracked orders against BOTH open orders AND full order history (incl. terminal
+        # DENIED / REJECTED / CANCELED / EXPIRED / FILLED) so denied/terminal orders leave pending.
+        sync_by_cid: dict[str, Mapping[str, Any]] = {}
+        terminal_statuses = {"DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"}
+        for source_seq in (open_orders, all_orders or ()):
+            for ord_row in source_seq:
+                cid = str(ord_row.get("client_order_id") or "").strip()
+                if not cid:
+                    continue
+                prior = sync_by_cid.get(cid)
+                new_st = str(ord_row.get("status") or "").upper()
+                if prior is None or (
+                    new_st in terminal_statuses
+                    and str(prior.get("status") or "").upper() not in terminal_statuses
                 ):
-                    self._acked_cids.add(cid)
-                    self.counters["orders_accepted"] += 1
-                    if existing.get("is_exit"):
-                        self.counters["protective_exits_accepted"] += 1
-                existing["updated_at_utc"] = now_iso
-                self._persist_order(existing)
+                    sync_by_cid[cid] = ord_row
+        for cid, ord_row in sync_by_cid.items():
+            existing = self._orders_by_cid.get(cid)
+            if existing is None:
+                continue
+            new_status = str(ord_row.get("status") or existing["status"]).upper()
+            vid = str(ord_row.get("venue_order_id") or "").strip() or None
+            reason = str(ord_row.get("reason") or "").strip() or None
+            if self._apply_order_status_transition_locked(
+                cid,
+                new_status=new_status,
+                now_iso=now_iso,
+                venue_order_id=vid,
+                reason=reason,
+            ):
                 orders_synced += 1
 
+        # Independently idempotent journal + TCA sinks: a transient TCA error NEVER traps an
+        # execId as permanently skipped on restart, while ordinary duplicate replays stay no-ops.
+        seen_in_batch: set[str] = set()
         for ex in executions:
             exec_id = str(ex.get("exec_id") or "").strip()
             if not exec_id:
                 continue
+            seen_in_batch.add(exec_id)
             cid = str(ex.get("client_order_id") or "").strip()
             sym = str(ex.get("symbol") or "").strip().upper()
             side = str(ex.get("side") or "LONG").strip().upper()
@@ -3359,12 +3854,14 @@ class IbkrNativePaperSubmitter:
                     "exec_time_utc": exec_ts,
                 }
             )
-            if not inserted:
+            if inserted:
+                new_fills += 1
+                self.counters["fills"] += 1
+            needs_tca = record_tca_fn is not None and exec_id not in self._tca_recorded_exec_ids
+            if not inserted and not needs_tca:
                 duplicate_execs += 1
                 continue
-            new_fills += 1
-            self.counters["fills"] += 1
-            if record_tca_fn is not None:
+            if needs_tca and record_tca_fn is not None:
                 tracked = self._orders_by_cid.get(cid, {})
                 arr_raw = ex.get("arrival_price") or tracked.get("limit_price") or px_val
                 arr_px = Decimal(str(arr_raw))
@@ -3380,37 +3877,111 @@ class IbkrNativePaperSubmitter:
                     session="OVERNIGHT" if sess == "EARLY" else sess,
                     ts_utc=exec_ts,
                 )
+                self._mark_execution_tca_recorded(exec_id)
+                if not inserted:
+                    tca_replayed += 1
 
-        # Count strictly resting venue stops (STOP_MARKET / STOP_LIMIT) for native_covered_shares.
+        # Replay any previously persisted journal executions whose TCA sink write was interrupted.
+        if record_tca_fn is not None:
+            for pending in self._pending_tca_executions():
+                p_eid = pending["exec_id"]
+                if p_eid in seen_in_batch or p_eid in self._tca_recorded_exec_ids:
+                    continue
+                p_cid = pending["client_order_id"]
+                p_qty = Decimal(str(pending["filled_qty"]))
+                p_px = Decimal(str(pending["fill_price"]))
+                p_comm = Decimal(str(pending["commission_usd"]))
+                p_sess = str(pending["session"] or "OVERNIGHT").strip().upper()
+                tracked = self._orders_by_cid.get(p_cid, {})
+                arr_px = Decimal(str(tracked.get("limit_price") or p_px))
+                record_tca_fn(
+                    broker_order_id=f"{pending.get('venue_order_id') or p_cid}:{p_eid}",
+                    symbol=pending["symbol"],
+                    side=pending["side"],
+                    order_qty=p_qty,
+                    filled_qty=p_qty,
+                    arrival_price=arr_px,
+                    fill_price=p_px,
+                    commission_usd=p_comm,
+                    session="OVERNIGHT" if p_sess == "EARLY" else p_sess,
+                    ts_utc=pending["exec_time_utc"],
+                )
+                self._mark_execution_tca_recorded(p_eid)
+                tca_replayed += 1
+
+        # Strict protective-exit native stop filter:
+        # Require matching open position ownership/symbol, closing/opposite side (SELL stop for
+        # LONG, BUY stop for SHORT; reject entry stops), working venue-acknowledged status
+        # (reject unacknowledged SUBMITTED-only stops), and remaining open quantity (leaves_qty).
+        working_stop_statuses = {"ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "TRIGGERED"}
+        stop_order_types = {
+            "STOP_MARKET",
+            "STOP_LIMIT",
+            "STOPMARKETORDER",
+            "STOPLIMITORDER",
+            "STP",
+            "STP LMT",
+        }
         open_stop_qty_by_sym: dict[str, int] = {}
         for ord_row in open_orders:
             o_sym = str(ord_row.get("symbol") or "").strip().upper()
-            o_status = str(ord_row.get("status") or "").upper()
-            o_type = str(ord_row.get("order_type") or "").upper()
-            if (
-                o_sym
-                and o_status in ("ACCEPTED", "SUBMITTED", "PRE_SUBMITTED")
-                and o_type
-                in (
-                    "STOP_MARKET",
-                    "STOP_LIMIT",
-                    "STOPMARKETORDER",
-                    "STOPLIMITORDER",
-                    "STP",
-                    "STP LMT",
-                )
-            ):
-                open_stop_qty_by_sym[o_sym] = open_stop_qty_by_sym.get(o_sym, 0) + int(
-                    abs(float(ord_row.get("qty") or 0))
-                )
-
-        pos_map: dict[str, int] = {}
-        for pos in positions:
-            p_sym = str(pos.get("symbol") or "").strip().upper()
-            p_qty = int(abs(float(pos.get("qty") or 0)))
-            if not p_sym or p_qty <= 0:
+            if not o_sym or o_sym not in pos_sides:
                 continue
-            pos_map[p_sym] = pos_map.get(p_sym, 0) + p_qty
+            o_status = str(ord_row.get("status") or "").strip().upper()
+            o_type = str(ord_row.get("order_type") or "").strip().upper()
+            if o_status not in working_stop_statuses or o_type not in stop_order_types:
+                continue
+            raw_o_side = str(ord_row.get("side") or "").strip().upper()
+            if not raw_o_side:
+                continue
+            o_side = _normalize_nautilus_side(raw_o_side)
+            required_exit_side = "SHORT" if pos_sides[o_sym] == "LONG" else "LONG"
+            if o_side != required_exit_side:
+                continue
+            # Account ownership binding when account_id is present on the broker order row.
+            raw_o_acct = str(ord_row.get("account_id") or "").strip().upper()
+            if raw_o_acct:
+                o_acct_code = raw_o_acct.split("-")[-1] if "-" in raw_o_acct else raw_o_acct
+                if o_acct_code != self.account_id:
+                    continue
+            # Reject explicit entry stops; require exit ownership or reduce-only/EXIT_TAG.
+            if ord_row.get("is_exit") is False:
+                continue
+            o_cid = str(ord_row.get("client_order_id") or "").strip()
+            o_vid = str(ord_row.get("venue_order_id") or "").strip()
+            tracked = self._orders_by_cid.get(o_cid) if o_cid else None
+            if tracked is not None and tracked.get("is_exit") is False:
+                continue
+            tags_raw = ord_row.get("tags") or ()
+            tags = {str(t) for t in tags_raw} if not isinstance(tags_raw, (str, bytes)) else set()
+            armed = self._armed_protections.get(o_sym) or {}
+            owned_exit = (
+                ord_row.get("is_exit") is True
+                or ord_row.get("reduce_only") is True
+                or ord_row.get("is_reduce_only") is True
+                or eng.EXIT_TAG in tags
+                or (tracked is not None and tracked.get("is_exit") is True)
+                or (bool(o_cid) and o_cid == str(armed.get("client_order_id") or ""))
+                or (bool(o_vid) and o_vid == str(armed.get("broker_order_id") or ""))
+            )
+            if not owned_exit:
+                continue
+            # Remaining open quantity (so partially filled 8-remaining stop covers 8 of 8 shares).
+            rem_raw = ord_row.get("leaves_qty")
+            if rem_raw is None:
+                rem_raw = ord_row.get("remaining_qty")
+            if rem_raw is not None:
+                rem_qty = max(0, int(float(rem_raw)))
+            elif ord_row.get("filled_qty") is not None:
+                rem_qty = max(
+                    0,
+                    int(abs(float(ord_row.get("qty") or 0)) - abs(float(ord_row["filled_qty"]))),
+                )
+            else:
+                rem_qty = max(0, int(abs(float(ord_row.get("qty") or 0))))
+            if rem_qty <= 0:
+                continue
+            open_stop_qty_by_sym[o_sym] = open_stop_qty_by_sym.get(o_sym, 0) + rem_qty
 
         self.last_read_fault = None
         self._last_native_stop_qty_by_sym = open_stop_qty_by_sym
@@ -3423,6 +3994,7 @@ class IbkrNativePaperSubmitter:
         return {
             "orders_synced": orders_synced,
             "new_fills": new_fills,
+            "tca_replayed": tca_replayed,
             "duplicate_execs_skipped": duplicate_execs,
             "open_positions": sorted(pos_map.keys()),
             "native_covered_shares": self.native_covered_shares,
@@ -3444,12 +4016,14 @@ class IbkrNativePaperSubmitter:
         positions: Sequence[Mapping[str, Any]],
         record_tca_fn: Callable[..., Any] | None = None,
         now_utc: datetime | None = None,
+        all_orders: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Reconcile broker orders, unique execId fills, and distinct native vs managed coverage."""
         ref_now = now_utc or datetime.now(UTC)
         with self._lock:
             return self._reconcile_broker_state_locked(
                 open_orders=open_orders,
+                all_orders=all_orders,
                 executions=executions,
                 positions=positions,
                 record_tca_fn=record_tca_fn,

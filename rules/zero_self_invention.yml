@@ -299,7 +299,7 @@ ignores: ['**/docs/**/*.md', '**/README.md']
 id: no-broker-mutation-outside-lane-choke-point
 language: python
 severity: error
-message: Broker order mutations go only through AlpacaPaperLane.broker_submit / broker_replace / broker_cancel / broker_flatten (the lane choke point).
+message: Broker order mutations go only through AlpacaPaperLane or IbkrNativePaperSubmitter broker_submit / broker_replace / broker_cancel / broker_flatten (the lane choke point).
 rule:
   all:
     - { kind: call }
@@ -314,7 +314,7 @@ rule:
           kind: function_definition
           stopBy: end
           has: { field: name, regex: '^broker_(?:submit|replace|cancel|flatten)$' }
-          inside: { kind: class_definition, stopBy: end, has: { field: name, regex: '^AlpacaPaperLane$' } }
+          inside: { kind: class_definition, stopBy: end, has: { field: name, regex: '^(?:AlpacaPaperLane|IbkrNativePaperSubmitter)$' } }
 files: [src/tier0_sota/**/*.py, scripts/**/*.py]
 ignores: [scripts/run_stage4_drills.py]
 ---
