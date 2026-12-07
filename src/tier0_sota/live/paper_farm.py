@@ -761,6 +761,7 @@ def compute_tca_record(
     protective_stop_mode: str = "NATIVE_OTO_STOP",
     markout_60s_bps: Decimal | None = None,
     ts_utc: str | None = None,
+    execution_id: str | None = None,
 ) -> TcaFillRecord:
     """Compute an exact Decimal Perold (1988) TCA record for a confirmed fill."""
     tca_side, sign = _normalize_tca_side(side)
@@ -847,6 +848,7 @@ def compute_tca_record(
         borrow_tier=borrow_tier,
         borrow_days=days,
         markout_60s_bps=mk60,
+        execution_id=execution_id.strip() if execution_id and execution_id.strip() else None,
     )
 
 
@@ -7295,6 +7297,7 @@ class IbkrPaperAdapter:
         session: str = "OVERNIGHT",
         markout_60s_bps: Decimal | None = None,
         ts_utc: str | None = None,
+        execution_id: str | None = None,
     ) -> TcaFillRecord:
         """Persist a confirmed IBKR Paper fill into isolated `paper_lane_ibkr.duckdb`."""
         record = compute_tca_record(
@@ -7323,6 +7326,7 @@ class IbkrPaperAdapter:
             ),
             markout_60s_bps=markout_60s_bps,
             ts_utc=ts_utc,
+            execution_id=execution_id,
         )
         persist_tca_record_duckdb(self.duckdb_path, record)
         return record

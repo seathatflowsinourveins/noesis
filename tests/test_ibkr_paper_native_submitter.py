@@ -14,9 +14,11 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
 
+import duckdb
 import pytest
 from alpaca.data.enums import DataFeed
 from nautilus_trader.adapters import sandbox as _sbx
+from nautilus_trader.backtest import BacktestEngine, BacktestEngineConfig
 from nautilus_trader.common import Environment, LoggerConfig, LogLevel
 from nautilus_trader.config import LiveRiskEngineConfig
 from nautilus_trader.core import UUID4
@@ -25,9 +27,12 @@ from nautilus_trader.live import LiveNode
 from nautilus_trader.model import (
     AccountId,
     AccountType,
+    BookType,
     ClientOrderId,
     Currency,
+    Equity,
     InstrumentId,
+    LimitOrder,
     LiquiditySide,
     Money,
     OmsType,
@@ -41,12 +46,16 @@ from nautilus_trader.model import (
     OrderType,
     Price,
     Quantity,
+    QuoteTick,
     StrategyId,
+    Symbol,
+    TimeInForce,
     TradeId,
     TraderId,
     Venue,
     VenueOrderId,
 )
+from nautilus_trader.trading import StrategyConfig
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
 
 from tier0_sota import engine as eng
@@ -971,8 +980,25 @@ def test_real_nautilus_200rc9_strategy_livenode_lifecycle_and_fail_closed_reads(
         on_event=captured_events.append,
     )
     try:
-        assert isinstance(transport.strategy, IbkrPaperBridgeStrategy)
+        # Lazy thread-bound LiveNode/Strategy creation defers PyO3 objects until start/start_async.
+        assert transport.strategy is None
         assert transport.is_connected() is False
+        # Eager explicit strategy inspection also works cleanly when supplied on the caller thread.
+        eager_strat = IbkrPaperBridgeStrategy(
+            config=StrategyConfig(strategy_id=StrategyId("TIER0-IBKR-EAGER-001"), order_id_tag="01")
+        )
+        eager_transport = NautilusIbkrPaperTransport(
+            account_id=acct,
+            port=4002,
+            client_id=IBKR_NATIVE_CLIENT_ID,
+            live_node_builder=_build_offline_sandbox_live_node,
+            strategy=eager_strat,
+        )
+        try:
+            assert isinstance(eager_transport.strategy, IbkrPaperBridgeStrategy)
+            assert eager_transport.strategy is eager_strat
+        finally:
+            eager_transport.dispose()
 
         # 1. Stopped LiveNode MUST fail closed on submit and all reads (never returning flat []).
         rth_contract = resolve_ibkr_session_order_contract("RTH")
@@ -1021,7 +1047,7 @@ def test_real_nautilus_200rc9_strategy_livenode_lifecycle_and_fail_closed_reads(
             try:
                 assert started is True
                 assert transport.is_connected() is True
-                assert transport.strategy is not None
+                assert isinstance(transport.strategy, IbkrPaperBridgeStrategy)
                 assert transport.strategy.is_running() is True
                 assert transport.strategy.started is True
 
@@ -1517,3 +1543,497 @@ def test_single_writer_flock_exclusivity_and_fail_closed_owner_checks(
     blocked_stale, info_stale = execution._has_live_external_farm_owner(farm, now)
     assert blocked_stale is True
     assert info_stale is not None and info_stale["reason"] == "STALE_HEARTBEAT_LIVE_EXTERNAL_PID"
+
+
+def test_real_nautilus_200rc9_livenode_start_in_background_live_read_and_stop(
+    tmp_path: Path,
+) -> None:
+    """P1-A: real Nautilus 2.0.0rc9 LiveNode start_in_background() -> live read -> stop()."""
+    acct = _du_test_account("5544332")
+    transport = NautilusIbkrPaperTransport(
+        account_id=acct,
+        port=4002,
+        client_id=IBKR_NATIVE_CLIENT_ID,
+        live_node_builder=_build_offline_sandbox_live_node,
+    )
+    try:
+        assert transport.strategy is None
+        assert transport.is_connected() is False
+
+        started = transport.start_in_background(startup_timeout_secs=5.0)
+        assert started is True
+        assert transport.is_connected() is True
+
+        # Cross-thread reads marshal strictly onto the owning LiveNode thread (zero SIGABRT -6).
+        oo = transport.fetch_open_orders()
+        ao = transport.fetch_all_orders()
+        ex = transport.fetch_executions()
+        pos = transport.fetch_positions()
+        assert oo.available is True and oo.items == ()
+        assert ao.available is True and ao.items == ()
+        assert ex.available is True and ex.items == ()
+        assert pos.available is True and pos.items == ()
+        assert pos.portfolio_net_flat is True
+
+        adapter = IbkrPaperAdapter(tmp_path / "bg_ok", port=4002, client_id=IBKR_NATIVE_CLIENT_ID)
+        adapter.attach_native_submitter(
+            account_id=acct,
+            transport=transport,
+            early_permission_verified=True,
+            overnight_permission_verified=True,
+            synthetic_supervisor_armed=True,
+        )
+        rec = adapter.reconcile_broker_state()
+        assert rec["reconciled"] is True
+        assert rec["read_available"] is True
+        assert rec["unprotected_shares_count"] == 0
+
+        transport.stop(timeout_secs=5.0)
+        assert transport.is_connected() is False
+        stopped_pos = transport.fetch_positions()
+        assert stopped_pos.available is False
+        assert stopped_pos.reason == "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+    finally:
+        transport.dispose()
+
+    # Coordinator/adapter ordinary lifecycle via auto_attach_native_submitter(auto_start=True):
+    # 1. Valid sandbox node starts cleanly on background thread and closes cleanly.
+    adapter_auto = IbkrPaperAdapter(
+        tmp_path / "auto_ok", port=4002, client_id=IBKR_NATIVE_CLIENT_ID
+    )
+    sub_auto = adapter_auto.auto_attach_native_submitter(
+        account_id=acct,
+        env={},
+        transport_factory=lambda **kw: NautilusIbkrPaperTransport(
+            **kw, live_node_builder=_build_offline_sandbox_live_node
+        ),
+        auto_start_transport=True,
+        startup_timeout_secs=5.0,
+    )
+    try:
+        assert sub_auto is not None
+        assert sub_auto.transport.is_connected() is True
+        rec_auto = adapter_auto.reconcile_broker_state()
+        assert rec_auto["reconciled"] is True
+        assert rec_auto["read_available"] is True
+    finally:
+        adapter_auto.close()
+    assert sub_auto.transport.is_connected() is False
+
+    # 2. Zero-exec-client LiveNode fails closed without SIGABRT (-6).
+    adapter_empty = IbkrPaperAdapter(
+        tmp_path / "auto_empty", port=4002, client_id=IBKR_NATIVE_CLIENT_ID
+    )
+    sub_empty = adapter_empty.auto_attach_native_submitter(
+        account_id=acct,
+        env={},
+        transport_factory=lambda **kw: NautilusIbkrPaperTransport(
+            **kw, live_node_builder=_build_empty_offline_sandbox_live_node
+        ),
+        auto_start_transport=True,
+        startup_timeout_secs=3.0,
+    )
+    try:
+        assert sub_empty is not None
+        assert sub_empty.transport.is_connected() is False
+        rec_empty = adapter_empty.reconcile_broker_state()
+        assert rec_empty["reconciled"] is False
+        assert rec_empty["read_available"] is False
+        assert rec_empty["reason"] == "NAUTILUS_NO_EXECUTION_CLIENT_REGISTERED"
+    finally:
+        adapter_empty.close()
+
+
+def test_p1c_nautilus_matching_engine_partial_fill_then_canceled_and_expired_preserves_protection(
+    tmp_path: Path,
+) -> None:
+    """P1-C: genuine rc9 matching-engine partial fill + CANCELED/EXPIRED keeps lock & protection."""
+
+    class _PartialFillEngineStrategy(IbkrPaperBridgeStrategy):
+        def __new__(
+            cls,
+            *,
+            config: StrategyConfig | None = None,
+            on_event: Any = None,
+            **_kw: Any,
+        ) -> _PartialFillEngineStrategy:
+            eff_cfg = config or StrategyConfig(
+                strategy_id=StrategyId("TIER0-P1C-ENGINE-001"),
+                order_id_tag="001",
+            )
+            return cast(
+                _PartialFillEngineStrategy,
+                super().__new__(cls, config=eff_cfg, on_event=on_event),
+            )
+
+        def __init__(
+            self,
+            *,
+            mode: str,
+            cid: str,
+            inst_id: InstrumentId,
+            on_event: Any,
+            trigger_partial: bool = True,
+        ) -> None:
+            eff_cfg = StrategyConfig(
+                strategy_id=StrategyId("TIER0-P1C-ENGINE-001"),
+                order_id_tag="001",
+            )
+            super().__init__(config=eff_cfg, on_event=on_event)
+            self._mode = mode
+            self._cid = cid
+            self._inst_id = inst_id
+            self._trigger_partial = trigger_partial
+            self._tick_n = 0
+
+        def on_start(self) -> None:
+            super().on_start()
+            self.subscribe_quotes(self._inst_id)
+
+        def on_quote(self, tick: QuoteTick) -> None:
+            self._tick_n += 1
+            if self._tick_n == 1:
+                tif = TimeInForce.GTD if self._mode == "EXPIRED" else TimeInForce.GTC
+                expire_ns = tick.ts_event + 2_000_000_000 if self._mode == "EXPIRED" else None
+                order = LimitOrder(
+                    trader_id=self.trader_id,
+                    strategy_id=StrategyId("TIER0-P1C-ENGINE-001"),
+                    instrument_id=self._inst_id,
+                    client_order_id=ClientOrderId(self._cid),
+                    order_side=OrderSide.SELL,
+                    quantity=Quantity.from_int(10),
+                    price=Price.from_str("140.00"),
+                    time_in_force=tif,
+                    post_only=False,
+                    reduce_only=False,
+                    quote_quantity=False,
+                    init_id=UUID4(),
+                    ts_init=tick.ts_event,
+                    expire_time=expire_ns,
+                )
+                self.dispatch_paper_order(order, client_id=None)
+            elif self._mode == "CANCELED" and self._tick_n == 3:
+                self.cancel_order(ClientOrderId(self._cid))
+
+    def _run_matching_engine(
+        *, mode: str, cid: str, submitter: IbkrNativePaperSubmitter, trigger_partial: bool
+    ) -> list[dict[str, Any]]:
+        delivered: list[dict[str, Any]] = []
+
+        def _sink(ev: dict[str, Any]) -> None:
+            delivered.append(ev)
+            submitter.handle_order_event(ev)
+
+        bt = BacktestEngine(
+            BacktestEngineConfig(
+                trader_id=TraderId("TIER0-BT-P1C"),
+                logging=LoggerConfig(stdout_level=LogLevel.ERROR, bypass_logging=True),
+            )
+        )
+        venue = Venue("OVERNIGHT")
+        usd = Currency.from_str("USD")
+        bt.add_venue(
+            venue=venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            starting_balances=[Money(100_000.0, usd)],
+            book_type=BookType.L1_MBP,
+            fee_model=MakerTakerFeeModel(Decimal("0.0004"), Decimal("0.0004")),
+        )
+        inst_id = InstrumentId(Symbol("NVDA"), venue)
+        bt.add_instrument(
+            Equity(
+                instrument_id=inst_id,
+                raw_symbol=Symbol("NVDA"),
+                currency=usd,
+                price_precision=2,
+                price_increment=Price.from_str("0.01"),
+                lot_size=Quantity.from_int(1),
+                ts_event=0,
+                ts_init=0,
+            )
+        )
+        t0 = 1_796_609_400_000_000_000  # 2026-12-07T02:10:00Z
+        mid_bid = "140.00" if trigger_partial else "139.80"
+        bt.add_data(
+            [
+                QuoteTick(
+                    inst_id,
+                    Price.from_str("139.90"),
+                    Price.from_str("140.10"),
+                    Quantity.from_int(2),
+                    Quantity.from_int(5),
+                    t0,
+                    t0,
+                ),
+                QuoteTick(
+                    inst_id,
+                    Price.from_str(mid_bid),
+                    Price.from_str("140.10"),
+                    Quantity.from_int(2),
+                    Quantity.from_int(5),
+                    t0 + 1_000_000_000,
+                    t0 + 1_000_000_000,
+                ),
+                QuoteTick(
+                    inst_id,
+                    Price.from_str("139.50"),
+                    Price.from_str("139.60"),
+                    Quantity.from_int(5),
+                    Quantity.from_int(5),
+                    t0 + 5_000_000_000,
+                    t0 + 5_000_000_000,
+                ),
+            ]
+        )
+        strat = _PartialFillEngineStrategy(
+            mode=mode,
+            cid=cid,
+            inst_id=inst_id,
+            on_event=_sink,
+            trigger_partial=trigger_partial,
+        )
+        bt.add_strategy(strat)
+        bt.run()
+        bt.dispose()
+        return delivered
+
+    acct = _du_test_account("6677889")
+    ovn_now = datetime(2026, 12, 7, 2, 10, tzinfo=UTC)
+
+    for mode in ("CANCELED", "EXPIRED"):
+        case_dir = tmp_path / f"partial_{mode.lower()}"
+        lock = CrossLaneSymbolLock()
+        transport = _StubIbkrTransport()
+        sub = IbkrNativePaperSubmitter(
+            manifest_dir=case_dir,
+            duckdb_path=case_dir / "paper_lane_ibkr.duckdb",
+            account_id=acct,
+            transport=transport,
+            rate_budget=rk.ProtectiveExitRateBudget(3000, rk.MIN_EXIT_RATE_RESERVE_FRACTION),
+            breaker=rk.DailyDrawdownBreaker(Decimal("200000"), Decimal("0.015")),
+            symbol_lock=lock,
+            overnight_permission_verified=True,
+            synthetic_supervisor_armed=True,
+        )
+        sub.heartbeat_synthetic_supervisor(now_utc=ovn_now)
+        cid = f"cid-p1c-partial-{mode.lower()}"
+        entry = sub.submit_entry(
+            symbol="NVDA",
+            side="SHORT",
+            qty=10,
+            limit_price=Decimal("140.00"),
+            stop_price=Decimal("143.00"),
+            stop_limit_price=Decimal("143.50"),
+            session="OVERNIGHT",
+            client_order_id=cid,
+            now_utc=ovn_now,
+        )
+        assert entry["admitted"] is True
+        assert lock.snapshot().get("NVDA") == IBKR_PAPER_ACCOUNT
+        assert "NVDA" in sub._armed_protections
+
+        events = _run_matching_engine(mode=mode, cid=cid, submitter=sub, trigger_partial=True)
+        ev_types = [e.get("event_type") for e in events]
+        assert "OrderFilled" in ev_types
+        assert ("OrderCanceled" if mode == "CANCELED" else "OrderExpired") in ev_types
+
+        # BEFORE any position snapshot refresh: lock MUST stay held and protection MUST stay armed!
+        assert sub._last_known_positions == {}
+        assert lock.snapshot().get("NVDA") == IBKR_PAPER_ACCOUNT
+        assert lock.try_claim("NVDA", "ALPACA_PA1") is False
+        assert "NVDA" in sub._armed_protections
+        assert sub._armed_protections["NVDA"]["synthetic_armed"] is True
+        assert sub._armed_protections["NVDA"]["qty"] == 2
+        assert sub._orders_by_cid[cid]["status"] == mode
+        assert sub._orders_by_cid[cid]["filled_qty"] == 2.0
+
+        # Persisted DuckDB order row also retains filled_qty == 2.0 across restarts.
+        with duckdb.connect(str(case_dir / "paper_lane_ibkr.duckdb"), read_only=True) as conn:
+            row = conn.execute(
+                "SELECT status, filled_qty FROM ibkr_paper_orders WHERE client_order_id = ?",
+                [cid],
+            ).fetchone()
+        assert row == (mode, 2.0)
+
+        # Subsequent reconcile feeding genuine -2 position keeps 0 unprotected shares and ready.
+        rec = sub.reconcile_broker_state(
+            open_orders=[],
+            all_orders=[{"client_order_id": cid, "status": mode, "filled_qty": 2.0}],
+            executions=[],
+            positions=[{"symbol": "NVDA", "side": "SHORT", "qty": -2}],
+            now_utc=ovn_now,
+        )
+        assert rec["unprotected_shares_count"] == 0
+        assert rec["enforceable_managed_covered_shares"] == 2
+        assert sub.is_ready(now_utc=ovn_now) is True
+        assert lock.snapshot().get("NVDA") == IBKR_PAPER_ACCOUNT
+
+    # Zero-fill control: confirmed 0-filled & flat order DOES release lock and pop protection.
+    zero_dir = tmp_path / "zero_fill_canceled"
+    zero_lock = CrossLaneSymbolLock()
+    zero_sub = IbkrNativePaperSubmitter(
+        manifest_dir=zero_dir,
+        duckdb_path=zero_dir / "paper_lane_ibkr.duckdb",
+        account_id=acct,
+        transport=_StubIbkrTransport(),
+        rate_budget=rk.ProtectiveExitRateBudget(3000, rk.MIN_EXIT_RATE_RESERVE_FRACTION),
+        breaker=rk.DailyDrawdownBreaker(Decimal("200000"), Decimal("0.015")),
+        symbol_lock=zero_lock,
+        overnight_permission_verified=True,
+        synthetic_supervisor_armed=True,
+    )
+    zero_sub.heartbeat_synthetic_supervisor(now_utc=ovn_now)
+    cid_zero = "cid-p1c-zero-canceled"
+    zero_entry = zero_sub.submit_entry(
+        symbol="NVDA",
+        side="SHORT",
+        qty=10,
+        limit_price=Decimal("140.00"),
+        stop_price=Decimal("143.00"),
+        stop_limit_price=Decimal("143.50"),
+        session="OVERNIGHT",
+        client_order_id=cid_zero,
+        now_utc=ovn_now,
+    )
+    assert zero_entry["admitted"] is True
+    zero_events = _run_matching_engine(
+        mode="CANCELED", cid=cid_zero, submitter=zero_sub, trigger_partial=False
+    )
+    assert "OrderFilled" not in [e.get("event_type") for e in zero_events]
+    assert "OrderCanceled" in [e.get("event_type") for e in zero_events]
+    assert zero_lock.snapshot().get("NVDA") is None
+    assert "NVDA" not in zero_sub._armed_protections
+    assert zero_sub._orders_by_cid[cid_zero]["filled_qty"] == 0.0
+
+
+def test_p1b_ibkr_tca_interrupted_mark_replay_idempotency_duckdb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-B: interrupted TCA mark replay hits ON CONFLICT (account, execution_id) DO NOTHING."""
+    acct = _du_test_account("9988776")
+    ovn_now = datetime(2026, 12, 7, 2, 10, tzinfo=UTC)
+    exec_1 = {
+        "exec_id": "IB-EXEC-REPLAY-001",
+        "client_order_id": "cid-p1b-1",
+        "venue_order_id": "IB-1",
+        "symbol": "NVDA",
+        "side": "SHORT",
+        "filled_qty": 5.0,
+        "fill_price": 140.25,
+        "commission_usd": 0.75,
+        "session": "OVERNIGHT",
+        "exec_time_utc": ovn_now.isoformat(),
+    }
+    exec_2 = {
+        "exec_id": "IB-EXEC-REPLAY-002",
+        "client_order_id": "cid-p1b-2",
+        "venue_order_id": "IB-2",
+        "symbol": "NVDA",
+        "side": "SHORT",
+        "filled_qty": 3.0,
+        "fill_price": 140.50,
+        "commission_usd": 0.50,
+        "session": "OVERNIGHT",
+        "exec_time_utc": (ovn_now + timedelta(seconds=5)).isoformat(),
+    }
+
+    # 1. Run 1: write TCA fill for exec_1, then simulate crash before tca_recorded mark.
+    adapter1 = IbkrPaperAdapter(tmp_path, port=4002, client_id=IBKR_NATIVE_CLIENT_ID)
+    transport1 = _StubIbkrTransport()
+    sub1 = adapter1.attach_native_submitter(
+        account_id=acct,
+        transport=transport1,
+        overnight_permission_verified=True,
+        synthetic_supervisor_armed=True,
+    )
+
+    def _boom_mark(_exec_id: str) -> None:
+        raise RuntimeError("simulated crash before marking tca_recorded")
+
+    monkeypatch.setattr(sub1, "_mark_execution_tca_recorded", _boom_mark)
+    with pytest.raises(RuntimeError, match="simulated crash before marking tca_recorded"):
+        adapter1.reconcile_broker_state(
+            open_orders=[],
+            executions=[exec_1],
+            positions=[],
+            now_utc=ovn_now,
+        )
+
+    # Journal has exec_1 (tca_recorded=FALSE); paper_tca_fills has 1 row with execution_id.
+    with duckdb.connect(str(adapter1.duckdb_path), read_only=True) as conn:
+        j_rows = conn.execute(
+            "SELECT exec_id, tca_recorded FROM ibkr_paper_executions ORDER BY exec_id"
+        ).fetchall()
+        tca_rows_after_crash = conn.execute(
+            "SELECT account, execution_id, broker_order_id FROM paper_tca_fills"
+        ).fetchall()
+    assert j_rows == [("IB-EXEC-REPLAY-001", False)]
+    assert tca_rows_after_crash == [
+        (IBKR_PAPER_ACCOUNT, "IB-EXEC-REPLAY-001", "IB-1:IB-EXEC-REPLAY-001")
+    ]
+
+    # 2. Restart fresh adapter/submitter on same DuckDB and replay exec_1 via broker & journal.
+    adapter2 = IbkrPaperAdapter(tmp_path, port=4002, client_id=IBKR_NATIVE_CLIENT_ID)
+    adapter2.attach_native_submitter(
+        account_id=acct,
+        transport=_StubIbkrTransport(),
+        overnight_permission_verified=True,
+        synthetic_supervisor_armed=True,
+    )
+    rec_replay = adapter2.reconcile_broker_state(
+        open_orders=[],
+        executions=[exec_1],
+        positions=[],
+        now_utc=ovn_now,
+    )
+    assert rec_replay["reconciled"] is True
+    assert rec_replay["tca_replayed"] == 1
+
+    # Direct replay of record_broker_fill with same execution_id must ALSO stay idempotent.
+    adapter2.record_broker_fill(
+        execution_id="IB-EXEC-REPLAY-001",
+        broker_order_id="IB-1:IB-EXEC-REPLAY-001",
+        symbol="NVDA",
+        side="SHORT",
+        order_qty=Decimal("5"),
+        filled_qty=Decimal("5"),
+        arrival_price=Decimal("140.25"),
+        fill_price=Decimal("140.25"),
+        commission_usd=Decimal("0.75"),
+        session="OVERNIGHT",
+        ts_utc=ovn_now.isoformat(),
+    )
+
+    with duckdb.connect(str(adapter2.duckdb_path), read_only=True) as conn:
+        tca_rows_after_replay = conn.execute(
+            "SELECT account, execution_id, broker_order_id FROM paper_tca_fills "
+            "ORDER BY execution_id"
+        ).fetchall()
+        j_rows_after_replay = conn.execute(
+            "SELECT exec_id, tca_recorded FROM ibkr_paper_executions ORDER BY exec_id"
+        ).fetchall()
+    assert len(tca_rows_after_replay) == 1
+    assert tca_rows_after_replay == [
+        (IBKR_PAPER_ACCOUNT, "IB-EXEC-REPLAY-001", "IB-1:IB-EXEC-REPLAY-001")
+    ]
+    assert j_rows_after_replay == [("IB-EXEC-REPLAY-001", True)]
+
+    # 3. Distinct execution_id persists a distinct row (total 2 rows).
+    rec_second = adapter2.reconcile_broker_state(
+        open_orders=[],
+        executions=[exec_1, exec_2],
+        positions=[],
+        now_utc=ovn_now + timedelta(seconds=5),
+    )
+    assert rec_second["reconciled"] is True
+    assert rec_second["new_fills"] == 1
+    with duckdb.connect(str(adapter2.duckdb_path), read_only=True) as conn:
+        tca_final = conn.execute(
+            "SELECT account, execution_id, broker_order_id FROM paper_tca_fills "
+            "ORDER BY execution_id"
+        ).fetchall()
+    assert tca_final == [
+        (IBKR_PAPER_ACCOUNT, "IB-EXEC-REPLAY-001", "IB-1:IB-EXEC-REPLAY-001"),
+        (IBKR_PAPER_ACCOUNT, "IB-EXEC-REPLAY-002", "IB-2:IB-EXEC-REPLAY-002"),
+    ]

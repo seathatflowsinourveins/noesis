@@ -24,6 +24,7 @@ Empirical protocol verification (nautilus_trader==2.0.0rc9, Rust `ibapi-5.0.0`, 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import hashlib
 import json
@@ -37,7 +38,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, Protocol, TypeVar, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -1272,23 +1273,52 @@ class IbkrPaperBridgeStrategy(Strategy):
             hook, listeners = self._record_event_locked(payload)
         self._dispatch_event_callbacks(payload, hook, listeners)
 
+    def _cum_filled_qty_locked(self, cid: str) -> float:
+        cum = sum(self._cum_fills_by_cid.get(cid, {}).values())
+        existing = self._order_states.get(cid)
+        if existing is not None:
+            for key in ("cum_filled_qty", "filled_qty"):
+                raw = existing.get(key)
+                if raw is not None:
+                    try:
+                        val = float(raw)
+                    except (TypeError, ValueError):
+                        val = 0.0
+                    if val > cum:
+                        cum = val
+        try:
+            cache_obj = self.cache
+            cached_order = cache_obj.order(ClientOrderId(cid)) if cache_obj is not None else None
+            if cached_order is not None:
+                c_filled = getattr(cached_order, "filled_qty", None)
+                if c_filled is not None:
+                    val = float(str(c_filled))
+                    if val > cum:
+                        cum = val
+        except Exception as exc:  # noqa: BLE001
+            LOG.debug("Order filled_qty cache lookup skipped for %s: %s", cid, exc)
+        return cum
+
     def on_order_canceled(self, event: Any) -> None:
         cid = str(getattr(event, "client_order_id", ""))
         vid_raw = getattr(event, "venue_order_id", None)
         vid = str(vid_raw) if vid_raw is not None else ""
         reason_raw = getattr(event, "reason", None)
-        payload = {
-            "event_type": "OrderCanceled",
-            "client_order_id": cid,
-            "venue_order_id": vid,
-            "instrument_id": str(getattr(event, "instrument_id", "")),
-            "symbol": _extract_symbol(event),
-            "status": "CANCELED",
-            "canceled": True,
-            "reason": str(reason_raw) if reason_raw is not None else None,
-            "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
-        }
         with self._event_lock:
+            cum_filled_qty = self._cum_filled_qty_locked(cid)
+            payload = {
+                "event_type": "OrderCanceled",
+                "client_order_id": cid,
+                "venue_order_id": vid,
+                "instrument_id": str(getattr(event, "instrument_id", "")),
+                "symbol": _extract_symbol(event),
+                "status": "CANCELED",
+                "canceled": True,
+                "filled_qty": cum_filled_qty,
+                "cum_filled_qty": cum_filled_qty,
+                "reason": str(reason_raw) if reason_raw is not None else None,
+                "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
+            }
             self._update_order_state_locked(cid, payload)
             hook, listeners = self._record_event_locked(payload)
         self._dispatch_event_callbacks(payload, hook, listeners)
@@ -1329,17 +1359,20 @@ class IbkrPaperBridgeStrategy(Strategy):
         cid = str(getattr(event, "client_order_id", ""))
         vid_raw = getattr(event, "venue_order_id", None)
         vid = str(vid_raw) if vid_raw is not None else ""
-        payload = {
-            "event_type": "OrderExpired",
-            "client_order_id": cid,
-            "venue_order_id": vid,
-            "instrument_id": str(getattr(event, "instrument_id", "")),
-            "symbol": _extract_symbol(event),
-            "status": "EXPIRED",
-            "expired": True,
-            "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
-        }
         with self._event_lock:
+            cum_filled_qty = self._cum_filled_qty_locked(cid)
+            payload = {
+                "event_type": "OrderExpired",
+                "client_order_id": cid,
+                "venue_order_id": vid,
+                "instrument_id": str(getattr(event, "instrument_id", "")),
+                "symbol": _extract_symbol(event),
+                "status": "EXPIRED",
+                "expired": True,
+                "filled_qty": cum_filled_qty,
+                "cum_filled_qty": cum_filled_qty,
+                "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
+            }
             self._update_order_state_locked(cid, payload)
             hook, listeners = self._record_event_locked(payload)
         self._dispatch_event_callbacks(payload, hook, listeners)
@@ -1520,6 +1553,9 @@ class IbkrPaperTransport(Protocol):
     def reconnect(self) -> bool: ...
 
 
+_T = TypeVar("_T")
+
+
 class NautilusIbkrPaperTransport:
     """Concrete upstream NautilusTrader 2.0.0rc9 SANDBOX LiveNode + Strategy IBKR transport.
 
@@ -1530,6 +1566,14 @@ class NautilusIbkrPaperTransport:
     ``node.handle()``, ``node.cache``, and ``node.portfolio`` prior to ``node.run_async()``,
     and routes orders/cancels strictly through ``Strategy.submit_order`` /
     ``Strategy.cancel_order``.
+
+    PyO3 thread-affinity invariant: ``PyLiveNode``, ``PyStrategy``, ``PyCache``, and
+    ``PyPortfolio`` are unsendable across OS threads in NautilusTrader 2.0.0rc9. This
+    transport therefore constructs, mounts, runs, queries, stops, and disposes the
+    ``LiveNode`` and its mounted strategy/cache/portfolio strictly on the SAME owning thread
+    (either the dedicated background asyncio thread created by ``start()`` or the caller
+    thread running ``start_async()``), marshaling cross-thread commands and reads onto the
+    owning loop and returning only plain Python dicts/tuples across threads.
 
     Construction never opens a live TCP socket. Submission, cancellation, and live state
     reads all fail closed whenever the node is stopped, disconnected, disposed, strategy is
@@ -1578,56 +1622,41 @@ class NautilusIbkrPaperTransport:
             paper_only=paper_only,
             live_execution_enabled=live_execution_enabled,
         )
+        self._live_node_builder = live_node_builder
+        self._explicit_strategy = strategy
+        self._explicit_strategy_thread_id: int | None = (
+            threading.get_ident() if strategy is not None else None
+        )
+        self._mount_strategy = bool(mount_strategy)
+        self._on_event = on_event
+        self._explicit_registered_exec_clients: tuple[str, ...] | None = (
+            tuple(str(c).strip() for c in registered_exec_clients if str(c).strip())
+            if registered_exec_clients is not None
+            else None
+        )
         self._lifecycle_lock = threading.RLock()
+        self._event_listeners: list[Callable[[dict[str, Any]], None]] = []
+        self._pending_calls: dict[threading.Event, list[BaseException]] = {}
         self._run_task: asyncio.Task[Any] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._bg_thread: threading.Thread | None = None
+        self._owner_thread_id: int | None = None
         self._bg_ready_event: threading.Event | None = None
         self._last_lifecycle_error: str | None = None
         self._startup_failure_reason: str | None = None
         self._disposed: bool = False
         self._live_node_released: bool = False
         self.live_node: Any = None
-        self._registered_exec_clients: tuple[str, ...] = ()
-        self.strategy: IbkrPaperBridgeStrategy | None = None
+        self._registered_exec_clients: tuple[str, ...] = self._resolve_registered_exec_clients(
+            live_node=None,
+            live_node_builder=live_node_builder,
+            explicit=self._explicit_registered_exec_clients,
+        )
+        self.strategy: IbkrPaperBridgeStrategy | None = strategy
         self._strategy_mounted: bool = False
         self._node_handle: Any = None
         self._cache: Any = None
         self._portfolio: Any = None
-        try:
-            self.live_node = live_node_builder(
-                account_id=du_acct,
-                host=host,
-                port=port,
-                client_id=client_id,
-            )
-            self._registered_exec_clients = self._resolve_registered_exec_clients(
-                live_node=self.live_node,
-                live_node_builder=live_node_builder,
-                explicit=registered_exec_clients,
-            )
-            if mount_strategy:
-                bridge = (
-                    strategy
-                    if strategy is not None
-                    else IbkrPaperBridgeStrategy(
-                        config=StrategyConfig(
-                            strategy_id=_IBKR_BRIDGE_STRATEGY_ID,
-                            order_id_tag="001",
-                        ),
-                        on_event=on_event,
-                    )
-                )
-                self.live_node.add_strategy(bridge)
-                self.strategy = bridge
-                self._strategy_mounted = True
-            # Capture handle, cache, and portfolio BEFORE run_async() takes ownership of LiveNode.
-            self._node_handle = self.live_node.handle()
-            self._cache = self.live_node.cache
-            self._portfolio = self.live_node.portfolio
-        except BaseException:
-            self._release_live_node()
-            raise
 
     @staticmethod
     def _resolve_registered_exec_clients(
@@ -1638,22 +1667,150 @@ class NautilusIbkrPaperTransport:
     ) -> tuple[str, ...]:
         if explicit is not None:
             return tuple(str(c).strip() for c in explicit if str(c).strip())
-        for attr in ("exec_clients", "execution_clients", "registered_exec_clients"):
-            raw = getattr(live_node, attr, None)
-            if raw is None:
-                continue
-            if isinstance(raw, Mapping):
-                return tuple(str(k).strip() for k in raw if str(k).strip())
-            if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-                return tuple(str(x).strip() for x in raw if str(x).strip())
-            if isinstance(raw, int) and raw > 0:
-                return tuple(f"EXEC_CLIENT_{idx}" for idx in range(raw))
+        if live_node is not None:
+            for attr in ("exec_clients", "execution_clients", "registered_exec_clients"):
+                raw = getattr(live_node, attr, None)
+                if raw is None:
+                    continue
+                if isinstance(raw, Mapping):
+                    return tuple(str(k).strip() for k in raw if str(k).strip())
+                if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+                    return tuple(str(x).strip() for x in raw if str(x).strip())
+                if isinstance(raw, int) and raw > 0:
+                    return tuple(f"EXEC_CLIENT_{idx}" for idx in range(raw))
         if live_node_builder is build_nautilus_ibkr_live_node:
             return ("INTERACTIVE_BROKERS",)
         builder_clients = getattr(live_node_builder, "registered_exec_clients", None)
         if isinstance(builder_clients, Sequence) and not isinstance(builder_clients, (str, bytes)):
             return tuple(str(x).strip() for x in builder_clients if str(x).strip())
         return ()
+
+    def _build_node_on_current_thread(self) -> None:
+        """Build & mount ``LiveNode`` and ``IbkrPaperBridgeStrategy`` on the current thread."""
+        current_tid = threading.get_ident()
+        if self.live_node is not None:
+            if self._owner_thread_id != current_tid:
+                raise RuntimeError(
+                    "NautilusTrader PyLiveNode is thread-bound and cannot be started on "
+                    "a different thread"
+                )
+            return
+        if self._explicit_strategy is not None and self._explicit_strategy_thread_id != current_tid:
+            raise RuntimeError(
+                "Explicit NautilusTrader Strategy is thread-bound and cannot be mounted on "
+                "a different thread"
+            )
+        node = self._live_node_builder(
+            account_id=self.account_id,
+            host=self.host,
+            port=self.port,
+            client_id=self.client_id,
+        )
+        bridge: IbkrPaperBridgeStrategy | None = None
+        try:
+            reg_clients = self._resolve_registered_exec_clients(
+                live_node=node,
+                live_node_builder=self._live_node_builder,
+                explicit=self._explicit_registered_exec_clients,
+            )
+            mounted = False
+            if self._mount_strategy:
+                bridge = (
+                    self._explicit_strategy
+                    if self._explicit_strategy is not None
+                    else IbkrPaperBridgeStrategy(
+                        config=StrategyConfig(
+                            strategy_id=_IBKR_BRIDGE_STRATEGY_ID,
+                            order_id_tag="001",
+                        ),
+                        on_event=self._on_event,
+                    )
+                )
+                with self._lifecycle_lock:
+                    pending_listeners = tuple(self._event_listeners)
+                for listener in pending_listeners:
+                    bridge.add_event_listener(listener)
+                node.add_strategy(bridge)
+                mounted = True
+            # Capture handle, cache, and portfolio BEFORE run_async() takes ownership of LiveNode.
+            handle = node.handle()
+            cache = node.cache
+            portfolio = node.portfolio
+        except BaseException:
+            try:
+                node.dispose()
+            except Exception as exc:  # noqa: BLE001
+                self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+            del node, bridge
+            gc.collect()
+            raise
+        with self._lifecycle_lock:
+            self.live_node = node
+            self._owner_thread_id = current_tid
+            self._registered_exec_clients = reg_clients
+            self.strategy = bridge
+            self._strategy_mounted = mounted
+            self._node_handle = handle
+            self._cache = cache
+            self._portfolio = portfolio
+            self._live_node_released = False
+
+    def _is_on_owner_thread(self) -> bool:
+        owner_tid = self._owner_thread_id
+        return owner_tid is None or owner_tid == threading.get_ident()
+
+    def _call_on_owner_thread(self, fn: Callable[[], _T], *, timeout_secs: float = 5.0) -> _T:
+        """Execute a PyO3 LiveNode/Strategy/Cache/Portfolio call strictly on the owning thread."""
+        if self._is_on_owner_thread():
+            return fn()
+        with self._lifecycle_lock:
+            loop = self._loop
+            bg = self._bg_thread
+            if (
+                bg is None
+                or not bg.is_alive()
+                or loop is None
+                or not loop.is_running()
+                or loop.is_closed()
+            ):
+                raise RuntimeError("NAUTILUS_LIVE_NODE_NOT_RUNNING")
+            done = threading.Event()
+            res_box: list[_T] = []
+            err_box: list[BaseException] = []
+            self._pending_calls[done] = err_box
+
+            def _invoke() -> None:
+                try:
+                    res_box.append(fn())
+                except BaseException as exc:  # noqa: BLE001
+                    err_box.append(exc)
+                finally:
+                    with self._lifecycle_lock:
+                        self._pending_calls.pop(done, None)
+                    done.set()
+
+            try:
+                loop.call_soon_threadsafe(_invoke)
+            except RuntimeError as exc:
+                self._pending_calls.pop(done, None)
+                raise RuntimeError("NAUTILUS_LIVE_NODE_NOT_RUNNING") from exc
+
+        if not done.wait(timeout=timeout_secs):
+            with self._lifecycle_lock:
+                self._pending_calls.pop(done, None)
+            raise TimeoutError("Timed out dispatching command to Nautilus LiveNode loop")
+        if err_box:
+            raise err_box[0]
+        return res_box[0]
+
+    def _fail_pending_calls(self, reason: str = "NAUTILUS_LIVE_NODE_NOT_RUNNING") -> None:
+        with self._lifecycle_lock:
+            pending = list(self._pending_calls.items())
+            self._pending_calls.clear()
+        for done, err_box in pending:
+            if not done.is_set():
+                err_box.append(RuntimeError(reason))
+                done.set()
 
     @property
     def registered_exec_clients(self) -> tuple[str, ...]:
@@ -1664,13 +1821,23 @@ class NautilusIbkrPaperTransport:
         return len(self._registered_exec_clients)
 
     def register_event_listener(self, listener: Callable[[dict[str, Any]], None]) -> None:
-        if self.strategy is not None:
-            self.strategy.add_event_listener(listener)
+        with self._lifecycle_lock:
+            if listener not in self._event_listeners:
+                self._event_listeners.append(listener)
+            has_live_strategy = self._owner_thread_id is not None or self.strategy is not None
+        if has_live_strategy:
+
+            def _attach() -> None:
+                if self.strategy is not None:
+                    self.strategy.add_event_listener(listener)
+
+            with contextlib.suppress(RuntimeError, TimeoutError):
+                self._call_on_owner_thread(_attach)
 
     def _has_registered_exec_client(self) -> bool:
         return len(self._registered_exec_clients) >= 1
 
-    def _has_synchronized_account(self) -> bool:
+    def _has_synchronized_account_on_owner_thread(self) -> bool:
         cache_obj = self._resolve_cache()
         portfolio_obj = self._resolve_portfolio()
         if cache_obj is None:
@@ -1716,6 +1883,12 @@ class NautilusIbkrPaperTransport:
                     LOG.debug("Portfolio account(%s) lookup failed: %s", v_name, exc)
         return False
 
+    def _has_synchronized_account(self) -> bool:
+        try:
+            return self._call_on_owner_thread(self._has_synchronized_account_on_owner_thread)
+        except (RuntimeError, TimeoutError):
+            return False
+
     def _node_is_running(self) -> bool:
         if self._disposed:
             return False
@@ -1725,6 +1898,8 @@ class NautilusIbkrPaperTransport:
                 return bool(handle.is_running)
             except Exception:  # noqa: BLE001
                 return False
+        if not self._is_on_owner_thread():
+            return False
         node = self.live_node
         if node is None:
             return False
@@ -1733,7 +1908,7 @@ class NautilusIbkrPaperTransport:
         except Exception:  # noqa: BLE001
             return False
 
-    def _strategy_is_running(self) -> bool:
+    def _strategy_is_running_on_owner_thread(self) -> bool:
         strat = self.strategy
         if not self._strategy_mounted or strat is None or strat.disposed or strat.stopped:
             return False
@@ -1742,49 +1917,92 @@ class NautilusIbkrPaperTransport:
         except Exception:  # noqa: BLE001
             return bool(strat.started and not strat.stopped)
 
-    def is_connected(self) -> bool:
-        return self._unavailable_reason() is None
+    def _strategy_is_running(self) -> bool:
+        try:
+            return self._call_on_owner_thread(self._strategy_is_running_on_owner_thread)
+        except (RuntimeError, TimeoutError):
+            return False
 
-    def _unavailable_reason(self) -> str | None:
+    def _precheck_unavailable_reason(self) -> str | None:
         if self._disposed:
             return "NAUTILUS_TRANSPORT_DISPOSED"
         if self._startup_failure_reason is not None and self.live_node is None:
             return self._startup_failure_reason
-        if not self._strategy_mounted or self.strategy is None:
+        if not self._mount_strategy:
             return "NAUTILUS_STRATEGY_NOT_MOUNTED"
         if not self._node_is_running():
             return "NAUTILUS_LIVE_NODE_NOT_RUNNING"
-        if not self._strategy_is_running():
+        return None
+
+    def _unavailable_reason_on_owner_thread(self) -> str | None:
+        pre = self._precheck_unavailable_reason()
+        if pre is not None:
+            return pre
+        if not self._strategy_mounted or self.strategy is None:
+            return "NAUTILUS_STRATEGY_NOT_MOUNTED"
+        if not self._strategy_is_running_on_owner_thread():
             return "NAUTILUS_STRATEGY_NOT_RUNNING"
         if not self._has_registered_exec_client():
             return "NAUTILUS_NO_EXECUTION_CLIENT_REGISTERED"
-        if not self._has_synchronized_account():
+        if not self._has_synchronized_account_on_owner_thread():
             return "NAUTILUS_ACCOUNT_NOT_SYNCHRONIZED"
         return None
 
+    def is_connected(self) -> bool:
+        return self._unavailable_reason() is None
+
+    def _unavailable_reason(self) -> str | None:
+        pre = self._precheck_unavailable_reason()
+        if pre is not None:
+            return pre
+        try:
+            return self._call_on_owner_thread(self._unavailable_reason_on_owner_thread)
+        except (RuntimeError, TimeoutError):
+            return "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+
     def _release_live_node(self) -> None:
         """Dispose and drop all references to the thread-local NautilusTrader LiveNode."""
+        current_tid = threading.get_ident()
         with self._lifecycle_lock:
+            owner_tid = self._owner_thread_id
+            if (
+                owner_tid is not None
+                and owner_tid != current_tid
+                and (
+                    self.live_node is not None
+                    or self.strategy is not None
+                    or self._cache is not None
+                    or self._portfolio is not None
+                )
+            ):
+                # Never touch or drop unsendable PyO3 objects off their owning thread.
+                return
             node = self.live_node
+            strat = self.strategy
+            cache = self._cache
+            portfolio = self._portfolio
             self.live_node = None
+            self.strategy = None
+            self._strategy_mounted = False
             self._node_handle = None
             self._cache = None
             self._portfolio = None
             self._run_task = None
             self._loop = None
+            self._owner_thread_id = None
             self._live_node_released = True
         if node is not None:
             try:
                 node.dispose()
             except Exception as exc:  # noqa: BLE001
                 self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
-            del node
+        del node, strat, cache, portfolio
         gc.collect()
 
     async def start_async(self, *, startup_timeout_secs: float = 10.0) -> bool:
-        """Start the pinned NautilusTrader ``LiveNode`` on the caller's asyncio event loop."""
+        """Build and start the pinned NautilusTrader ``LiveNode`` on the caller's asyncio loop."""
         with self._lifecycle_lock:
-            if self._disposed or self.live_node is None:
+            if self._disposed:
                 return False
             if self._node_is_running():
                 return self.is_connected()
@@ -1792,12 +2010,30 @@ class NautilusIbkrPaperTransport:
                 return self.is_connected()
             self._last_lifecycle_error = None
             self._startup_failure_reason = None
+
+        try:
+            self._build_node_on_current_thread()
+        except PermissionError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+            self._startup_failure_reason = "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+            self._release_live_node()
+            return False
+
+        with self._lifecycle_lock:
+            if self._disposed or self.live_node is None:
+                return False
             loop = asyncio.get_running_loop()
             self._loop = loop
             self._run_task = loop.create_task(self.live_node.run_async())
 
         async def _cleanup_failed_start(reason: str | None) -> bool:
-            fail_reason = reason or self._unavailable_reason() or "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+            fail_reason = (
+                reason
+                or self._unavailable_reason_on_owner_thread()
+                or "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+            )
             await self.stop_async()
             self._startup_failure_reason = fail_reason
             self._release_live_node()
@@ -1813,18 +2049,18 @@ class NautilusIbkrPaperTransport:
                         self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
                     return await _cleanup_failed_start("NAUTILUS_LIVE_NODE_NOT_RUNNING")
                 if self._node_is_running() and (
-                    not self._strategy_mounted or self._strategy_is_running()
+                    not self._strategy_mounted or self._strategy_is_running_on_owner_thread()
                 ):
                     if not self._has_registered_exec_client():
                         return await _cleanup_failed_start(
                             "NAUTILUS_NO_EXECUTION_CLIENT_REGISTERED"
                         )
-                    if self._has_synchronized_account():
+                    if self._has_synchronized_account_on_owner_thread():
                         return True
                 await asyncio.sleep(0.01)
-            if self.is_connected():
+            if self._unavailable_reason_on_owner_thread() is None:
                 return True
-            return await _cleanup_failed_start(self._unavailable_reason())
+            return await _cleanup_failed_start(self._unavailable_reason_on_owner_thread())
         except BaseException:
             await self.stop_async()
             self._release_live_node()
@@ -1850,19 +2086,27 @@ class NautilusIbkrPaperTransport:
                 with self._lifecycle_lock:
                     self._run_task = None
                     self._loop = None
-        elif not self._disposed and self.live_node is not None and self._node_is_running():
+        elif (
+            not self._disposed
+            and self.live_node is not None
+            and self._is_on_owner_thread()
+            and self._node_is_running()
+        ):
             self.live_node.stop()
 
     def start(self, *, startup_timeout_secs: float = 10.0) -> bool:
-        """Start ``LiveNode.run_async()`` on a dedicated background asyncio thread."""
+        """Build, mount, run, stop, and dispose ``LiveNode`` strictly on one background thread."""
         failure_reason_box: list[str | None] = [None]
         with self._lifecycle_lock:
-            if self._disposed or self.live_node is None:
+            if self._disposed:
                 return False
             if self._node_is_running():
                 return self.is_connected()
             if self._bg_thread is not None and self._bg_thread.is_alive():
                 return self.is_connected()
+            if self.live_node is not None and self._is_on_owner_thread():
+                # Dispose any stale caller-thread node cleanly before moving to a bg thread.
+                self._release_live_node()
             ready_ev = threading.Event()
             self._bg_ready_event = ready_ev
             self._last_lifecycle_error = None
@@ -1871,49 +2115,68 @@ class NautilusIbkrPaperTransport:
             def _runner() -> None:
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
-                self._loop = loop
+                with self._lifecycle_lock:
+                    self._loop = loop
+
+                async def _stop_and_drain(task: asyncio.Task[Any]) -> None:
+                    handle = self._node_handle
+                    if handle is not None:
+                        try:
+                            handle.stop()
+                        except Exception as exc:  # noqa: BLE001
+                            self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+                    if not task.done():
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.shield(task),
+                                timeout=max(2.0, float(startup_timeout_secs)),
+                            )
+                        except TimeoutError:
+                            task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+                    finally:
+                        with self._lifecycle_lock:
+                            self._run_task = None
 
                 async def _drive() -> None:
+                    try:
+                        self._build_node_on_current_thread()
+                    except Exception as exc:  # noqa: BLE001
+                        self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+                        failure_reason_box[0] = "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+                        return
                     node = self.live_node
                     if node is None:
                         failure_reason_box[0] = "NAUTILUS_LIVE_NODE_NOT_RUNNING"
-                        ready_ev.set()
                         return
                     task = loop.create_task(node.run_async())
                     del node
-                    self._run_task = task
+                    with self._lifecycle_lock:
+                        self._run_task = task
                     wait_deadline = time.monotonic() + max(0.1, float(startup_timeout_secs))
                     while time.monotonic() < wait_deadline and not task.done():
                         if (
                             self._node_is_running()
-                            and (not self._strategy_mounted or self._strategy_is_running())
+                            and (
+                                not self._strategy_mounted
+                                or self._strategy_is_running_on_owner_thread()
+                            )
                             and (
                                 not self._has_registered_exec_client()
-                                or self._has_synchronized_account()
+                                or self._has_synchronized_account_on_owner_thread()
                             )
                         ):
                             break
                         await asyncio.sleep(0.01)
-                    connected = self.is_connected()
-                    if not connected:
-                        failure_reason_box[0] = (
-                            self._unavailable_reason() or "NAUTILUS_LIVE_NODE_NOT_RUNNING"
-                        )
-                        handle = self._node_handle
-                        if handle is not None and self._node_is_running():
-                            try:
-                                handle.stop()
-                            except Exception as exc:  # noqa: BLE001
-                                self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
-                        try:
-                            await task
-                        except asyncio.CancelledError:
-                            pass
-                        except Exception as exc:  # noqa: BLE001
-                            self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
-                        finally:
-                            self._run_task = None
-                        ready_ev.set()
+                    reason = self._unavailable_reason_on_owner_thread()
+                    if reason is not None:
+                        failure_reason_box[0] = reason
+                        await _stop_and_drain(task)
                         return
                     ready_ev.set()
                     try:
@@ -1923,7 +2186,8 @@ class NautilusIbkrPaperTransport:
                     except Exception as exc:  # noqa: BLE001
                         self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
                     finally:
-                        self._run_task = None
+                        with self._lifecycle_lock:
+                            self._run_task = None
 
                 try:
                     loop.run_until_complete(_drive())
@@ -1932,10 +2196,14 @@ class NautilusIbkrPaperTransport:
                     failure_reason_box[0] = (
                         failure_reason_box[0] or "NAUTILUS_LIVE_NODE_NOT_RUNNING"
                     )
-                    ready_ev.set()
                 finally:
-                    self._loop = None
+                    with self._lifecycle_lock:
+                        self._loop = None
+                    self._fail_pending_calls("NAUTILUS_LIVE_NODE_NOT_RUNNING")
+                    # Dispose & drop all unsendable PyO3 objects strictly on this owning thread.
+                    self._release_live_node()
                     loop.close()
+                    ready_ev.set()
 
             t = threading.Thread(
                 target=_runner,
@@ -1945,19 +2213,22 @@ class NautilusIbkrPaperTransport:
             self._bg_thread = t
             t.start()
 
-        ready_ev.wait(timeout=max(0.5, float(startup_timeout_secs) + 1.0))
+        ready_ev.wait(timeout=max(0.5, float(startup_timeout_secs) + 2.0))
         if self.is_connected():
             return True
         fail_reason = (
             failure_reason_box[0] or self._unavailable_reason() or "NAUTILUS_LIVE_NODE_NOT_RUNNING"
         )
-        self.stop(timeout_secs=max(1.0, float(startup_timeout_secs)))
+        self.stop(timeout_secs=max(2.0, float(startup_timeout_secs) + 1.0))
         self._startup_failure_reason = fail_reason
-        self._release_live_node()
         return False
 
+    def start_in_background(self, *, startup_timeout_secs: float = 10.0) -> bool:
+        """Alias for ``start()`` running ``LiveNode`` strictly on one owning background thread."""
+        return self.start(startup_timeout_secs=startup_timeout_secs)
+
     def stop(self, *, timeout_secs: float = 10.0) -> None:
-        """Request graceful ``LiveNode`` shutdown and wait for background loop exit."""
+        """Request graceful ``LiveNode`` shutdown and wait for background thread disposal."""
         handle = self._node_handle
         if handle is not None and self._node_is_running():
             try:
@@ -1971,7 +2242,12 @@ class NautilusIbkrPaperTransport:
             with self._lifecycle_lock:
                 if not bg.is_alive():
                     self._bg_thread = None
-        elif self._run_task is None and not self._disposed and self.live_node is not None:
+        elif (
+            self._run_task is None
+            and not self._disposed
+            and self.live_node is not None
+            and self._is_on_owner_thread()
+        ):
             try:
                 if self.live_node.is_running:
                     self.live_node.stop()
@@ -1980,33 +2256,7 @@ class NautilusIbkrPaperTransport:
 
     def _call_on_strategy_loop(self, fn: Callable[[], None], *, timeout_secs: float = 5.0) -> None:
         """Invoke a strategy command on the owning asyncio loop when running on a bg thread."""
-        loop = self._loop
-        bg = self._bg_thread
-        if (
-            bg is not None
-            and bg.is_alive()
-            and bg is not threading.current_thread()
-            and loop is not None
-            and loop.is_running()
-        ):
-            done = threading.Event()
-            err_box: list[BaseException] = []
-
-            def _invoke() -> None:
-                try:
-                    fn()
-                except BaseException as exc:  # noqa: BLE001
-                    err_box.append(exc)
-                finally:
-                    done.set()
-
-            loop.call_soon_threadsafe(_invoke)
-            if not done.wait(timeout=timeout_secs):
-                raise TimeoutError("Timed out dispatching command to Nautilus LiveNode loop")
-            if err_box:
-                raise err_box[0]
-            return
-        fn()
+        self._call_on_owner_thread(fn, timeout_secs=timeout_secs)
 
     def submit_order(
         self,
@@ -2022,22 +2272,112 @@ class NautilusIbkrPaperTransport:
             raise PermissionError(
                 f"Account mismatch: transport bound to {self.account_id!r}, got {du_acct!r}"
             )
-        reason = self._unavailable_reason()
-        if reason is not None or self.strategy is None:
+        pre_reason = self._precheck_unavailable_reason()
+        if pre_reason is not None:
             return {
                 "accepted": False,
                 "routed": False,
                 "broker_acked": False,
                 "filled": False,
                 "status": "REJECTED",
-                "reason": reason or "NAUTILUS_STRATEGY_NOT_MOUNTED",
+                "reason": pre_reason,
             }
-        strat = self.strategy
         cid = str(order.client_order_id)
-        try:
-            self._call_on_strategy_loop(
-                lambda: strat.dispatch_paper_order(order, client_id=self._exec_client_id)
+
+        def _submit_on_owner_thread() -> dict[str, Any]:
+            reason = self._unavailable_reason_on_owner_thread()
+            strat = self.strategy
+            if reason is not None or strat is None:
+                return {
+                    "accepted": False,
+                    "routed": False,
+                    "broker_acked": False,
+                    "filled": False,
+                    "status": "REJECTED",
+                    "reason": reason or "NAUTILUS_STRATEGY_NOT_MOUNTED",
+                }
+            try:
+                strat.dispatch_paper_order(order, client_id=self._exec_client_id)
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "accepted": False,
+                    "routed": False,
+                    "broker_acked": False,
+                    "filled": False,
+                    "status": "REJECTED",
+                    "reason": f"NAUTILUS_SUBMIT_ERROR:{type(exc).__name__}:{exc}",
+                }
+
+            # Inspect strategy callbacks and cache without conflating SUBMITTED vs ACK.
+            ev_state = strat.order_event_state(cid)
+            cache_status = ""
+            cache_vid = ""
+            try:
+                cache_obj = self._resolve_cache()
+                cached = cache_obj.order(ClientOrderId(cid)) if cache_obj is not None else None
+                if cached is not None:
+                    cache_status = _normalize_nautilus_status(getattr(cached, "status", ""))
+                    vid_raw = getattr(cached, "venue_order_id", None)
+                    cache_vid = str(vid_raw) if vid_raw is not None else ""
+            except Exception as exc:  # noqa: BLE001
+                LOG.debug("Submit order cache status lookup skipped for %s: %s", cid, exc)
+
+            status = (
+                str(ev_state.get("status") or "").upper()
+                if ev_state is not None
+                else (cache_status or "SUBMITTED")
             )
+            vid = str((ev_state or {}).get("venue_order_id") or cache_vid or "")
+            if status == "DENIED":
+                return {
+                    "accepted": False,
+                    "routed": False,
+                    "broker_acked": False,
+                    "filled": False,
+                    "status": "DENIED",
+                    "venue_order_id": vid,
+                    "reason": str((ev_state or {}).get("reason") or "NAUTILUS_ORDER_DENIED"),
+                }
+            if status == "REJECTED":
+                return {
+                    "accepted": False,
+                    "routed": True,
+                    "broker_acked": False,
+                    "filled": False,
+                    "status": "REJECTED",
+                    "venue_order_id": vid,
+                    "reason": str((ev_state or {}).get("reason") or "IBKR_ORDER_REJECTED"),
+                }
+            if status in ("FILLED", "PARTIALLY_FILLED"):
+                return {
+                    "accepted": True,
+                    "routed": True,
+                    "broker_acked": True,
+                    "filled": True,
+                    "status": status,
+                    "venue_order_id": vid,
+                }
+            if status == "ACCEPTED":
+                return {
+                    "accepted": True,
+                    "routed": True,
+                    "broker_acked": True,
+                    "filled": False,
+                    "status": "ACCEPTED",
+                    "venue_order_id": vid,
+                }
+            # Routed locally to Strategy/LiveNode; broker ACK has NOT arrived yet.
+            return {
+                "accepted": False,
+                "routed": True,
+                "broker_acked": False,
+                "filled": False,
+                "status": "SUBMITTED",
+                "venue_order_id": vid,
+            }
+
+        try:
+            return self._call_on_owner_thread(_submit_on_owner_thread)
         except Exception as exc:  # noqa: BLE001
             return {
                 "accepted": False,
@@ -2048,93 +2388,78 @@ class NautilusIbkrPaperTransport:
                 "reason": f"NAUTILUS_SUBMIT_ERROR:{type(exc).__name__}:{exc}",
             }
 
-        # Inspect strategy event callbacks (and cache status) without conflating SUBMITTED vs ACK.
-        ev_state = strat.order_event_state(cid)
-        cache_status = ""
-        cache_vid = ""
-        try:
-            cache_obj = self._resolve_cache()
-            cached = cache_obj.order(ClientOrderId(cid)) if cache_obj is not None else None
-            if cached is not None:
-                cache_status = _normalize_nautilus_status(getattr(cached, "status", ""))
-                vid_raw = getattr(cached, "venue_order_id", None)
-                cache_vid = str(vid_raw) if vid_raw is not None else ""
-        except Exception as exc:  # noqa: BLE001
-            LOG.debug("Submit order cache status lookup skipped for %s: %s", cid, exc)
-
-        status = (
-            str(ev_state.get("status") or "").upper()
-            if ev_state is not None
-            else (cache_status or "SUBMITTED")
-        )
-        vid = str((ev_state or {}).get("venue_order_id") or cache_vid or "")
-        if status == "DENIED":
-            return {
-                "accepted": False,
-                "routed": False,
-                "broker_acked": False,
-                "filled": False,
-                "status": "DENIED",
-                "venue_order_id": vid,
-                "reason": str((ev_state or {}).get("reason") or "NAUTILUS_ORDER_DENIED"),
-            }
-        if status == "REJECTED":
-            return {
-                "accepted": False,
-                "routed": True,
-                "broker_acked": False,
-                "filled": False,
-                "status": "REJECTED",
-                "venue_order_id": vid,
-                "reason": str((ev_state or {}).get("reason") or "IBKR_ORDER_REJECTED"),
-            }
-        if status in ("FILLED", "PARTIALLY_FILLED"):
-            return {
-                "accepted": True,
-                "routed": True,
-                "broker_acked": True,
-                "filled": True,
-                "status": status,
-                "venue_order_id": vid,
-            }
-        if status == "ACCEPTED":
-            return {
-                "accepted": True,
-                "routed": True,
-                "broker_acked": True,
-                "filled": False,
-                "status": "ACCEPTED",
-                "venue_order_id": vid,
-            }
-        # Routed locally to Strategy/LiveNode; broker ACK has NOT arrived yet.
-        return {
-            "accepted": False,
-            "routed": True,
-            "broker_acked": False,
-            "filled": False,
-            "status": "SUBMITTED",
-            "venue_order_id": vid,
-        }
-
     def cancel_order(
         self, client_order_id: str, venue_order_id: str | None = None
     ) -> dict[str, Any]:
-        reason = self._unavailable_reason()
-        if reason is not None or self.strategy is None:
+        pre_reason = self._precheck_unavailable_reason()
+        if pre_reason is not None:
             return {
                 "canceled": False,
                 "routed": False,
                 "status": "REJECTED",
                 "client_order_id": client_order_id,
                 "venue_order_id": venue_order_id,
-                "reason": reason or "NAUTILUS_STRATEGY_NOT_MOUNTED",
+                "reason": pre_reason,
             }
-        strat = self.strategy
-        cid = ClientOrderId(client_order_id)
+
+        def _cancel_on_owner_thread() -> dict[str, Any]:
+            reason = self._unavailable_reason_on_owner_thread()
+            strat = self.strategy
+            if reason is not None or strat is None:
+                return {
+                    "canceled": False,
+                    "routed": False,
+                    "status": "REJECTED",
+                    "client_order_id": client_order_id,
+                    "venue_order_id": venue_order_id,
+                    "reason": reason or "NAUTILUS_STRATEGY_NOT_MOUNTED",
+                }
+            cid = ClientOrderId(client_order_id)
+            try:
+                strat.cancel_order(cid, client_id=self._exec_client_id)
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "canceled": False,
+                    "routed": False,
+                    "status": "REJECTED",
+                    "client_order_id": client_order_id,
+                    "venue_order_id": venue_order_id,
+                    "reason": f"NAUTILUS_CANCEL_ERROR:{type(exc).__name__}:{exc}",
+                }
+            ev_state = strat.order_event_state(client_order_id)
+            if ev_state is not None:
+                if ev_state.get("status") == "CANCELED":
+                    return {
+                        "canceled": True,
+                        "routed": True,
+                        "status": "CANCELED",
+                        "client_order_id": client_order_id,
+                        "venue_order_id": str(
+                            ev_state.get("venue_order_id") or venue_order_id or ""
+                        ),
+                    }
+                if ev_state.get("cancel_denied") or ev_state.get("cancel_rejected"):
+                    return {
+                        "canceled": False,
+                        "routed": bool(ev_state.get("cancel_rejected")),
+                        "status": (
+                            "CANCEL_DENIED" if ev_state.get("cancel_denied") else "CANCEL_REJECTED"
+                        ),
+                        "client_order_id": client_order_id,
+                        "venue_order_id": venue_order_id,
+                        "reason": str(ev_state.get("cancel_reason") or "NAUTILUS_CANCEL_REFUSED"),
+                    }
+            return {
+                "canceled": False,
+                "routed": True,
+                "cancel_requested": True,
+                "status": "PENDING_CANCEL",
+                "client_order_id": client_order_id,
+                "venue_order_id": venue_order_id,
+            }
+
         try:
-            self._call_on_strategy_loop(
-                lambda: strat.cancel_order(cid, client_id=self._exec_client_id)
-            )
+            return self._call_on_owner_thread(_cancel_on_owner_thread)
         except Exception as exc:  # noqa: BLE001
             return {
                 "canceled": False,
@@ -2144,35 +2469,6 @@ class NautilusIbkrPaperTransport:
                 "venue_order_id": venue_order_id,
                 "reason": f"NAUTILUS_CANCEL_ERROR:{type(exc).__name__}:{exc}",
             }
-        ev_state = strat.order_event_state(client_order_id)
-        if ev_state is not None:
-            if ev_state.get("status") == "CANCELED":
-                return {
-                    "canceled": True,
-                    "routed": True,
-                    "status": "CANCELED",
-                    "client_order_id": client_order_id,
-                    "venue_order_id": str(ev_state.get("venue_order_id") or venue_order_id or ""),
-                }
-            if ev_state.get("cancel_denied") or ev_state.get("cancel_rejected"):
-                return {
-                    "canceled": False,
-                    "routed": bool(ev_state.get("cancel_rejected")),
-                    "status": (
-                        "CANCEL_DENIED" if ev_state.get("cancel_denied") else "CANCEL_REJECTED"
-                    ),
-                    "client_order_id": client_order_id,
-                    "venue_order_id": venue_order_id,
-                    "reason": str(ev_state.get("cancel_reason") or "NAUTILUS_CANCEL_REFUSED"),
-                }
-        return {
-            "canceled": False,
-            "routed": True,
-            "cancel_requested": True,
-            "status": "PENDING_CANCEL",
-            "client_order_id": client_order_id,
-            "venue_order_id": venue_order_id,
-        }
 
     def _resolve_cache(self) -> Any:
         if self._cache is not None:
@@ -2190,146 +2486,188 @@ class NautilusIbkrPaperTransport:
 
     def fetch_open_orders(self) -> IbkrTransportReadResult:
         """Read open orders from pinned NautilusTrader cache; fail closed when unavailable."""
-        reason = self._unavailable_reason()
-        if reason is not None:
-            return IbkrTransportReadResult(available=False, reason=reason)
-        cache_obj = self._resolve_cache()
-        if cache_obj is None:
-            return IbkrTransportReadResult(available=False, reason="NAUTILUS_CACHE_UNAVAILABLE")
+        pre_reason = self._precheck_unavailable_reason()
+        if pre_reason is not None:
+            return IbkrTransportReadResult(available=False, reason=pre_reason)
+
+        def _read() -> IbkrTransportReadResult:
+            reason = self._unavailable_reason_on_owner_thread()
+            if reason is not None:
+                return IbkrTransportReadResult(available=False, reason=reason)
+            cache_obj = self._resolve_cache()
+            if cache_obj is None:
+                return IbkrTransportReadResult(available=False, reason="NAUTILUS_CACHE_UNAVAILABLE")
+            try:
+                raw_orders = cache_obj.orders_open()
+                rows = tuple(_serialize_nautilus_order(o) for o in raw_orders)
+            except Exception as exc:  # noqa: BLE001
+                return IbkrTransportReadResult(
+                    available=False,
+                    reason="NAUTILUS_CACHE_QUERY_FAILED",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            return IbkrTransportReadResult(available=True, items=rows, source="nautilus_cache")
+
         try:
-            raw_orders = cache_obj.orders_open()
-            rows = tuple(_serialize_nautilus_order(o) for o in raw_orders)
-        except Exception as exc:  # noqa: BLE001
-            return IbkrTransportReadResult(
-                available=False,
-                reason="NAUTILUS_CACHE_QUERY_FAILED",
-                error=f"{type(exc).__name__}: {exc}",
-            )
-        return IbkrTransportReadResult(available=True, items=rows, source="nautilus_cache")
+            return self._call_on_owner_thread(_read)
+        except (RuntimeError, TimeoutError):
+            return IbkrTransportReadResult(available=False, reason="NAUTILUS_LIVE_NODE_NOT_RUNNING")
 
     def fetch_all_orders(self) -> IbkrTransportReadResult:
         """Read all orders (open + terminal) from Nautilus cache + strategy callbacks."""
-        reason = self._unavailable_reason()
-        if reason is not None:
-            return IbkrTransportReadResult(available=False, reason=reason)
-        cache_obj = self._resolve_cache()
-        if cache_obj is None:
-            return IbkrTransportReadResult(available=False, reason="NAUTILUS_CACHE_UNAVAILABLE")
-        by_cid: dict[str, dict[str, Any]] = {}
-        try:
-            raw_orders = cache_obj.orders()
-            for order in raw_orders:
-                row = _serialize_nautilus_order(order)
-                cid = str(row.get("client_order_id") or "").strip()
-                if cid:
-                    by_cid[cid] = row
-        except Exception as exc:  # noqa: BLE001
+        pre_reason = self._precheck_unavailable_reason()
+        if pre_reason is not None:
+            return IbkrTransportReadResult(available=False, reason=pre_reason)
+
+        def _read() -> IbkrTransportReadResult:
+            reason = self._unavailable_reason_on_owner_thread()
+            if reason is not None:
+                return IbkrTransportReadResult(available=False, reason=reason)
+            cache_obj = self._resolve_cache()
+            if cache_obj is None:
+                return IbkrTransportReadResult(available=False, reason="NAUTILUS_CACHE_UNAVAILABLE")
+            by_cid: dict[str, dict[str, Any]] = {}
+            try:
+                raw_orders = cache_obj.orders()
+                for order in raw_orders:
+                    row = _serialize_nautilus_order(order)
+                    cid = str(row.get("client_order_id") or "").strip()
+                    if cid:
+                        by_cid[cid] = row
+            except Exception as exc:  # noqa: BLE001
+                return IbkrTransportReadResult(
+                    available=False,
+                    reason="NAUTILUS_CACHE_QUERY_FAILED",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            if self.strategy is not None:
+                terminal = {"DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"}
+                for ev_row in self.strategy.all_order_event_states():
+                    cid = str(ev_row.get("client_order_id") or "").strip()
+                    if not cid:
+                        continue
+                    existing = by_cid.get(cid)
+                    ev_status = str(ev_row.get("status") or "").upper()
+                    if existing is None:
+                        by_cid[cid] = dict(ev_row)
+                    elif (
+                        ev_status in terminal
+                        and str(existing.get("status") or "").upper() not in terminal
+                    ):
+                        merged = dict(existing)
+                        merged["status"] = ev_status
+                        if ev_row.get("reason"):
+                            merged["reason"] = ev_row["reason"]
+                        if ev_row.get("venue_order_id"):
+                            merged["venue_order_id"] = ev_row["venue_order_id"]
+                        by_cid[cid] = merged
             return IbkrTransportReadResult(
-                available=False,
-                reason="NAUTILUS_CACHE_QUERY_FAILED",
-                error=f"{type(exc).__name__}: {exc}",
+                available=True,
+                items=tuple(by_cid.values()),
+                source="nautilus_strategy_and_cache",
             )
-        if self.strategy is not None:
-            terminal = {"DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"}
-            for ev_row in self.strategy.all_order_event_states():
-                cid = str(ev_row.get("client_order_id") or "").strip()
-                if not cid:
-                    continue
-                existing = by_cid.get(cid)
-                ev_status = str(ev_row.get("status") or "").upper()
-                if existing is None:
-                    by_cid[cid] = dict(ev_row)
-                elif (
-                    ev_status in terminal
-                    and str(existing.get("status") or "").upper() not in terminal
-                ):
-                    merged = dict(existing)
-                    merged["status"] = ev_status
-                    if ev_row.get("reason"):
-                        merged["reason"] = ev_row["reason"]
-                    if ev_row.get("venue_order_id"):
-                        merged["venue_order_id"] = ev_row["venue_order_id"]
-                    by_cid[cid] = merged
-        return IbkrTransportReadResult(
-            available=True,
-            items=tuple(by_cid.values()),
-            source="nautilus_strategy_and_cache",
-        )
+
+        try:
+            return self._call_on_owner_thread(_read)
+        except (RuntimeError, TimeoutError):
+            return IbkrTransportReadResult(available=False, reason="NAUTILUS_LIVE_NODE_NOT_RUNNING")
 
     def fetch_executions(self) -> IbkrTransportReadResult:
         """Read unique executions from strategy callbacks + Nautilus cache; fail closed."""
-        reason = self._unavailable_reason()
-        if reason is not None or self.strategy is None:
+        pre_reason = self._precheck_unavailable_reason()
+        if pre_reason is not None:
+            return IbkrTransportReadResult(available=False, reason=pre_reason)
+
+        def _read() -> IbkrTransportReadResult:
+            reason = self._unavailable_reason_on_owner_thread()
+            if reason is not None or self.strategy is None:
+                return IbkrTransportReadResult(
+                    available=False, reason=reason or "NAUTILUS_STRATEGY_NOT_MOUNTED"
+                )
+            cache_obj = self._resolve_cache()
+            if cache_obj is None:
+                return IbkrTransportReadResult(available=False, reason="NAUTILUS_CACHE_UNAVAILABLE")
+            by_exec_id: dict[str, dict[str, Any]] = {}
+            for row in self.strategy.captured_executions():
+                eid = str(row.get("exec_id") or "").strip()
+                if eid:
+                    by_exec_id[eid] = row
+            try:
+                all_orders = cache_obj.orders()
+                for order in all_orders:
+                    raw_events = getattr(order, "events", None)
+                    events_iter = raw_events() if callable(raw_events) else (raw_events or ())
+                    for ev in events_iter or ():
+                        if (
+                            hasattr(ev, "trade_id")
+                            and hasattr(ev, "last_qty")
+                            and hasattr(ev, "last_px")
+                        ):
+                            fill_row = _serialize_nautilus_fill_event(ev)
+                            if fill_row is not None and fill_row["exec_id"] not in by_exec_id:
+                                by_exec_id[fill_row["exec_id"]] = fill_row
+            except Exception as exc:  # noqa: BLE001
+                return IbkrTransportReadResult(
+                    available=False,
+                    reason="NAUTILUS_CACHE_QUERY_FAILED",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
             return IbkrTransportReadResult(
-                available=False, reason=reason or "NAUTILUS_STRATEGY_NOT_MOUNTED"
+                available=True,
+                items=tuple(by_exec_id.values()),
+                source="nautilus_strategy_and_cache",
             )
-        cache_obj = self._resolve_cache()
-        if cache_obj is None:
-            return IbkrTransportReadResult(available=False, reason="NAUTILUS_CACHE_UNAVAILABLE")
-        by_exec_id: dict[str, dict[str, Any]] = {}
-        for row in self.strategy.captured_executions():
-            eid = str(row.get("exec_id") or "").strip()
-            if eid:
-                by_exec_id[eid] = row
+
         try:
-            all_orders = cache_obj.orders()
-            for order in all_orders:
-                raw_events = getattr(order, "events", None)
-                events_iter = raw_events() if callable(raw_events) else (raw_events or ())
-                for ev in events_iter or ():
-                    if (
-                        hasattr(ev, "trade_id")
-                        and hasattr(ev, "last_qty")
-                        and hasattr(ev, "last_px")
-                    ):
-                        fill_row = _serialize_nautilus_fill_event(ev)
-                        if fill_row is not None and fill_row["exec_id"] not in by_exec_id:
-                            by_exec_id[fill_row["exec_id"]] = fill_row
-        except Exception as exc:  # noqa: BLE001
-            return IbkrTransportReadResult(
-                available=False,
-                reason="NAUTILUS_CACHE_QUERY_FAILED",
-                error=f"{type(exc).__name__}: {exc}",
-            )
-        return IbkrTransportReadResult(
-            available=True,
-            items=tuple(by_exec_id.values()),
-            source="nautilus_strategy_and_cache",
-        )
+            return self._call_on_owner_thread(_read)
+        except (RuntimeError, TimeoutError):
+            return IbkrTransportReadResult(available=False, reason="NAUTILUS_LIVE_NODE_NOT_RUNNING")
 
     def fetch_positions(self) -> IbkrTransportReadResult:
         """Read open positions via Nautilus cache & portfolio; fail closed on mismatch/errors."""
-        reason = self._unavailable_reason()
-        if reason is not None:
-            return IbkrTransportReadResult(available=False, reason=reason)
-        cache_obj = self._resolve_cache()
-        portfolio_obj = self._resolve_portfolio()
-        if cache_obj is None:
-            return IbkrTransportReadResult(available=False, reason="NAUTILUS_CACHE_UNAVAILABLE")
-        if portfolio_obj is None:
-            return IbkrTransportReadResult(available=False, reason="NAUTILUS_PORTFOLIO_UNAVAILABLE")
+        pre_reason = self._precheck_unavailable_reason()
+        if pre_reason is not None:
+            return IbkrTransportReadResult(available=False, reason=pre_reason)
+
+        def _read() -> IbkrTransportReadResult:
+            reason = self._unavailable_reason_on_owner_thread()
+            if reason is not None:
+                return IbkrTransportReadResult(available=False, reason=reason)
+            cache_obj = self._resolve_cache()
+            portfolio_obj = self._resolve_portfolio()
+            if cache_obj is None:
+                return IbkrTransportReadResult(available=False, reason="NAUTILUS_CACHE_UNAVAILABLE")
+            if portfolio_obj is None:
+                return IbkrTransportReadResult(
+                    available=False, reason="NAUTILUS_PORTFOLIO_UNAVAILABLE"
+                )
+            try:
+                raw_positions = list(cache_obj.positions_open())
+                rows = tuple(_serialize_nautilus_position(p) for p in raw_positions)
+                net_flat = bool(portfolio_obj.is_completely_net_flat())
+            except Exception as exc:  # noqa: BLE001
+                return IbkrTransportReadResult(
+                    available=False,
+                    reason="NAUTILUS_POSITION_QUERY_FAILED",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            if not rows and not net_flat:
+                return IbkrTransportReadResult(
+                    available=False,
+                    reason="NAUTILUS_PORTFOLIO_CACHE_MISMATCH",
+                    portfolio_net_flat=False,
+                )
+            return IbkrTransportReadResult(
+                available=True,
+                items=rows,
+                source="nautilus_cache_and_portfolio",
+                portfolio_net_flat=net_flat,
+            )
+
         try:
-            raw_positions = list(cache_obj.positions_open())
-            rows = tuple(_serialize_nautilus_position(p) for p in raw_positions)
-            net_flat = bool(portfolio_obj.is_completely_net_flat())
-        except Exception as exc:  # noqa: BLE001
-            return IbkrTransportReadResult(
-                available=False,
-                reason="NAUTILUS_POSITION_QUERY_FAILED",
-                error=f"{type(exc).__name__}: {exc}",
-            )
-        if not rows and not net_flat:
-            return IbkrTransportReadResult(
-                available=False,
-                reason="NAUTILUS_PORTFOLIO_CACHE_MISMATCH",
-                portfolio_net_flat=False,
-            )
-        return IbkrTransportReadResult(
-            available=True,
-            items=rows,
-            source="nautilus_cache_and_portfolio",
-            portfolio_net_flat=net_flat,
-        )
+            return self._call_on_owner_thread(_read)
+        except (RuntimeError, TimeoutError):
+            return IbkrTransportReadResult(available=False, reason="NAUTILUS_LIVE_NODE_NOT_RUNNING")
 
     def reconnect(self) -> bool:
         """Return True iff the mounted Nautilus LiveNode + Strategy are actively running."""
@@ -2338,7 +2676,7 @@ class NautilusIbkrPaperTransport:
         return self.is_connected()
 
     def dispose(self) -> None:
-        if self._disposed and self.live_node is None:
+        if self._disposed and self.live_node is None and self._bg_thread is None:
             return
         self.stop()
         self._disposed = True
@@ -2510,6 +2848,8 @@ class IbkrNativePaperSubmitter:
         self._orders_by_cid: dict[str, dict[str, Any]] = {}
         self._seen_exec_ids: set[str] = set()
         self._tca_recorded_exec_ids: set[str] = set()
+        self._exec_filled_qty_by_cid: dict[str, float] = {}
+        self._event_fills_by_cid: dict[str, dict[str, float]] = {}
         self._armed_protections: dict[str, dict[str, Any]] = {}
         self._last_known_positions: dict[str, int] = {}
         self._last_known_position_sides: dict[str, str] = {}
@@ -2546,9 +2886,14 @@ class IbkrNativePaperSubmitter:
                     protective_mechanism VARCHAR NOT NULL,
                     omit_outside_rth BOOLEAN NOT NULL,
                     created_at_utc VARCHAR NOT NULL,
-                    updated_at_utc VARCHAR NOT NULL
+                    updated_at_utc VARCHAR NOT NULL,
+                    filled_qty DOUBLE NOT NULL DEFAULT 0.0
                 )
                 """
+            )
+            conn.execute(
+                "ALTER TABLE ibkr_paper_orders "
+                "ADD COLUMN IF NOT EXISTS filled_qty DOUBLE DEFAULT 0.0"
             )
             conn.execute(
                 """
@@ -2577,7 +2922,8 @@ class IbkrNativePaperSubmitter:
             for row in conn.execute(
                 "SELECT client_order_id, venue_order_id, account_id, symbol, side, qty, session, "
                 "venue, order_type, limit_price, stop_price, is_exit, status, "
-                "protective_mechanism, omit_outside_rth, created_at_utc, updated_at_utc "
+                "protective_mechanism, omit_outside_rth, created_at_utc, updated_at_utc, "
+                "COALESCE(filled_qty, 0.0) "
                 "FROM ibkr_paper_orders"
             ).fetchall():
                 self._orders_by_cid[str(row[0])] = {
@@ -2587,6 +2933,7 @@ class IbkrNativePaperSubmitter:
                     "symbol": str(row[3]),
                     "side": str(row[4]),
                     "qty": int(row[5]),
+                    "filled_qty": float(row[17] or 0.0),
                     "session": str(row[6]),
                     "venue": str(row[7]),
                     "order_type": str(row[8]),
@@ -2606,21 +2953,37 @@ class IbkrNativePaperSubmitter:
                     "FILLED",
                 ):
                     self._acked_cids.add(str(row[0]))
-            for eid, tca_done in conn.execute(
-                "SELECT exec_id, COALESCE(tca_recorded, FALSE) FROM ibkr_paper_executions"
+            for eid, cid_raw, f_qty, tca_done in conn.execute(
+                "SELECT exec_id, client_order_id, filled_qty, COALESCE(tca_recorded, FALSE) "
+                "FROM ibkr_paper_executions"
             ).fetchall():
                 eid_s = str(eid)
+                cid_s = str(cid_raw or "").strip()
+                qty_f = float(f_qty or 0.0)
                 self._seen_exec_ids.add(eid_s)
+                if cid_s and qty_f > 0.0:
+                    self._exec_filled_qty_by_cid[cid_s] = (
+                        self._exec_filled_qty_by_cid.get(cid_s, 0.0) + qty_f
+                    )
                 if bool(tca_done):
                     self._tca_recorded_exec_ids.add(eid_s)
+        for cid_s, exec_qty in self._exec_filled_qty_by_cid.items():
+            existing = self._orders_by_cid.get(cid_s)
+            if existing is not None and exec_qty > float(existing.get("filled_qty") or 0.0):
+                existing["filled_qty"] = exec_qty
         self.counters["fills"] = max(self.counters["fills"], len(self._seen_exec_ids))
 
     def _persist_order(self, rec: Mapping[str, Any]) -> None:
         with self._connect_db() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO ibkr_paper_orders VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                INSERT OR REPLACE INTO ibkr_paper_orders (
+                    client_order_id, venue_order_id, account_id, symbol, side, qty, session,
+                    venue, order_type, limit_price, stop_price, is_exit, status,
+                    protective_mechanism, omit_outside_rth, created_at_utc, updated_at_utc,
+                    filled_qty
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 [
@@ -2641,6 +3004,7 @@ class IbkrNativePaperSubmitter:
                     bool(rec.get("omit_outside_rth", False)),
                     rec["created_at_utc"],
                     rec["updated_at_utc"],
+                    float(rec.get("filled_qty") or 0.0),
                 ],
             )
 
@@ -2676,6 +3040,18 @@ class IbkrNativePaperSubmitter:
                 ],
             )
         self._seen_exec_ids.add(eid)
+        cid_s = str(rec["client_order_id"]).strip()
+        qty_f = float(rec["filled_qty"])
+        if cid_s and qty_f > 0.0:
+            self._exec_filled_qty_by_cid[cid_s] = (
+                self._exec_filled_qty_by_cid.get(cid_s, 0.0) + qty_f
+            )
+            tracked = self._orders_by_cid.get(cid_s)
+            if tracked is not None and self._exec_filled_qty_by_cid[cid_s] > float(
+                tracked.get("filled_qty") or 0.0
+            ):
+                tracked["filled_qty"] = self._exec_filled_qty_by_cid[cid_s]
+                self._persist_order(tracked)
         return True
 
     def _mark_execution_tca_recorded(self, exec_id: str) -> None:
@@ -2734,6 +3110,24 @@ class IbkrNativePaperSubmitter:
             order, contract, account_id=self.account_id, is_exit=is_exit
         )
 
+    def _has_recorded_fill_for_cid_locked(
+        self,
+        cid: str,
+        existing: Mapping[str, Any],
+        *,
+        prev_status: str = "",
+        extra_filled_qty: float = 0.0,
+    ) -> bool:
+        if prev_status == "PARTIALLY_FILLED" or bool(existing.get("filled")):
+            return True
+        if float(existing.get("filled_qty") or 0.0) > 0.0:
+            return True
+        if extra_filled_qty > 0.0:
+            return True
+        if self._exec_filled_qty_by_cid.get(cid, 0.0) > 0.0:
+            return True
+        return sum(self._event_fills_by_cid.get(cid, {}).values()) > 0.0
+
     def _apply_order_status_transition_locked(
         self,
         cid: str,
@@ -2742,6 +3136,7 @@ class IbkrNativePaperSubmitter:
         now_iso: str,
         venue_order_id: str | None = None,
         reason: str | None = None,
+        cum_filled_qty: float | None = None,
     ) -> bool:
         existing = self._orders_by_cid.get(cid)
         if existing is None:
@@ -2755,6 +3150,23 @@ class IbkrNativePaperSubmitter:
         # Never regress an already terminal order back to a non-terminal status.
         if prev_status in terminal_all and target_status not in terminal_all:
             return False
+        # Never regress PARTIALLY_FILLED back to SUBMITTED/ACCEPTED/PRE_SUBMITTED.
+        if prev_status == "PARTIALLY_FILLED" and target_status in (
+            "SUBMITTED",
+            "ACCEPTED",
+            "PRE_SUBMITTED",
+        ):
+            target_status = prev_status
+        prev_filled = float(existing.get("filled_qty") or 0.0)
+        cand_filled = max(
+            prev_filled,
+            float(cum_filled_qty or 0.0),
+            float(self._exec_filled_qty_by_cid.get(cid, 0.0)),
+            float(sum(self._event_fills_by_cid.get(cid, {}).values())),
+        )
+        if target_status == "FILLED" and cand_filled <= 0.0:
+            cand_filled = float(existing.get("qty") or 0.0)
+        existing["filled_qty"] = cand_filled
         existing["status"] = target_status
         if venue_order_id:
             existing["broker_order_id"] = str(venue_order_id)
@@ -2779,9 +3191,21 @@ class IbkrNativePaperSubmitter:
                         self.counters["protective_exits_rejected"] += 1
             if not existing.get("is_exit"):
                 sym = str(existing.get("symbol") or "").strip().upper()
-                if sym and self._last_known_positions.get(sym, 0) <= 0:
+                has_fill = self._has_recorded_fill_for_cid_locked(
+                    cid,
+                    existing,
+                    prev_status=prev_status,
+                    extra_filled_qty=cand_filled,
+                )
+                confirmed_flat = self._last_known_positions.get(sym, 0) <= 0
+                if sym and not has_fill and confirmed_flat:
                     self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
                     self._armed_protections.pop(sym, None)
+                elif sym and has_fill and target_status in ("CANCELED", "EXPIRED"):
+                    armed = self._armed_protections.get(sym)
+                    filled_shares = int(cand_filled)
+                    if armed is not None and filled_shares >= 1:
+                        armed["qty"] = min(int(armed.get("qty") or filled_shares), filled_shares)
         existing["updated_at_utc"] = now_iso
         self._persist_order(existing)
         return True
@@ -2797,21 +3221,46 @@ class IbkrNativePaperSubmitter:
         ts_iso = str(payload.get("ts_utc") or datetime.now(UTC).isoformat())
         vid = str(payload.get("venue_order_id") or "").strip() or None
         reason = str(payload.get("reason") or "").strip() or None
+        cum_raw = payload.get("cum_filled_qty")
+        last_raw = payload.get("filled_qty")
+        exec_id = str(payload.get("exec_id") or "").strip()
         with self._lock:
             existing = self._orders_by_cid.get(cid)
             if existing is None:
                 return
+            cum_qty: float | None = None
+            if exec_id and last_raw is not None:
+                try:
+                    last_f = float(last_raw)
+                except (TypeError, ValueError):
+                    last_f = 0.0
+                if last_f > 0.0:
+                    self._event_fills_by_cid.setdefault(cid, {})[exec_id] = last_f
+            candidates: list[float] = []
+            for raw_val in (cum_raw, last_raw):
+                if raw_val is not None:
+                    try:
+                        val_f = float(raw_val)
+                    except (TypeError, ValueError):
+                        val_f = 0.0
+                    if val_f > 0.0:
+                        candidates.append(val_f)
+            ev_sum = sum(self._event_fills_by_cid.get(cid, {}).values())
+            if ev_sum > 0.0:
+                candidates.append(ev_sum)
+            if candidates:
+                cum_qty = max(candidates)
             if status == "FILL_UNRESOLVED":
-                cum_raw = payload.get("cum_filled_qty")
                 ord_qty = float(existing.get("qty") or 0)
-                if cum_raw is not None and ord_qty > 0:
-                    status = "FILLED" if float(cum_raw) + 1e-12 >= ord_qty else "PARTIALLY_FILLED"
+                if cum_qty is not None and ord_qty > 0:
+                    status = "FILLED" if cum_qty + 1e-12 >= ord_qty else "PARTIALLY_FILLED"
             self._apply_order_status_transition_locked(
                 cid,
                 new_status=status,
                 now_iso=ts_iso,
                 venue_order_id=vid,
                 reason=reason,
+                cum_filled_qty=cum_qty,
             )
 
     def pending_orders(self) -> list[dict[str, Any]]:
@@ -3023,13 +3472,23 @@ class IbkrNativePaperSubmitter:
                 self.counters["orders_rejected"] += 1
                 if client_order_id and client_order_id in self._orders_by_cid:
                     rec = self._orders_by_cid[client_order_id]
+                    prev_st = str(rec.get("status") or "").upper()
                     rec["status"] = "REJECTED"
                     rec["reject_reason"] = f"IBKR_{error_code}:{message[:120]}"
                     rec["updated_at_utc"] = now_iso
                     self._persist_order(rec)
                     if not rec.get("is_exit"):
-                        self.symbol_lock.release(rec["symbol"], IBKR_PAPER_ACCOUNT)
-                        self._armed_protections.pop(rec["symbol"], None)
+                        sym_err = str(rec.get("symbol") or "").strip().upper()
+                        has_fill = self._has_recorded_fill_for_cid_locked(
+                            client_order_id, rec, prev_status=prev_st
+                        )
+                        if (
+                            sym_err
+                            and not has_fill
+                            and self._last_known_positions.get(sym_err, 0) <= 0
+                        ):
+                            self.symbol_lock.release(sym_err, IBKR_PAPER_ACCOUNT)
+                            self._armed_protections.pop(sym_err, None)
             self._recompute_coverage_locked(ref_now)
         return {
             "error_code": int(error_code),
@@ -3899,6 +4358,24 @@ class IbkrNativePaperSubmitter:
         self._last_known_positions = pos_map
         self._last_known_position_sides = pos_sides
 
+        # Pre-aggregate batch execution quantities per client_order_id so terminal CANCELED/EXPIRED
+        # order transitions observe partial fills even before execution rows are persisted.
+        batch_exec_qty_by_cid: dict[str, float] = {}
+        seen_batch_exec_for_cid: set[tuple[str, str]] = set()
+        for ex in executions:
+            ex_cid = str(ex.get("client_order_id") or "").strip()
+            ex_eid = str(ex.get("exec_id") or "").strip()
+            if not ex_cid or (ex_eid and (ex_cid, ex_eid) in seen_batch_exec_for_cid):
+                continue
+            try:
+                ex_qty = float(ex.get("filled_qty") or ex.get("qty") or 0.0)
+            except (TypeError, ValueError):
+                ex_qty = 0.0
+            if ex_qty > 0.0:
+                if ex_eid:
+                    seen_batch_exec_for_cid.add((ex_cid, ex_eid))
+                batch_exec_qty_by_cid[ex_cid] = batch_exec_qty_by_cid.get(ex_cid, 0.0) + ex_qty
+
         # Reconcile tracked orders against BOTH open orders AND full order history (incl. terminal
         # DENIED / REJECTED / CANCELED / EXPIRED / FILLED) so denied/terminal orders leave pending.
         sync_by_cid: dict[str, Mapping[str, Any]] = {}
@@ -3922,12 +4399,20 @@ class IbkrNativePaperSubmitter:
             new_status = str(ord_row.get("status") or existing["status"]).upper()
             vid = str(ord_row.get("venue_order_id") or "").strip() or None
             reason = str(ord_row.get("reason") or "").strip() or None
+            ord_filled_candidates = [batch_exec_qty_by_cid.get(cid, 0.0)]
+            for fkey in ("cum_filled_qty", "filled_qty"):
+                fraw = ord_row.get(fkey)
+                if fraw is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        ord_filled_candidates.append(float(fraw))
+            ord_cum_filled = max(ord_filled_candidates) if ord_filled_candidates else 0.0
             if self._apply_order_status_transition_locked(
                 cid,
                 new_status=new_status,
                 now_iso=now_iso,
                 venue_order_id=vid,
                 reason=reason,
+                cum_filled_qty=ord_cum_filled if ord_cum_filled > 0.0 else None,
             ):
                 orders_synced += 1
 
@@ -3979,6 +4464,7 @@ class IbkrNativePaperSubmitter:
                 arr_raw = ex.get("arrival_price") or tracked.get("limit_price") or px_val
                 arr_px = Decimal(str(arr_raw))
                 record_tca_fn(
+                    execution_id=exec_id,
                     broker_order_id=f"{ex.get('venue_order_id') or cid}:{exec_id}",
                     symbol=sym,
                     side=side,
@@ -4008,6 +4494,7 @@ class IbkrNativePaperSubmitter:
                 tracked = self._orders_by_cid.get(p_cid, {})
                 arr_px = Decimal(str(tracked.get("limit_price") or p_px))
                 record_tca_fn(
+                    execution_id=p_eid,
                     broker_order_id=f"{pending.get('venue_order_id') or p_cid}:{p_eid}",
                     symbol=pending["symbol"],
                     side=pending["side"],
