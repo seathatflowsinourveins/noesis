@@ -1239,8 +1239,9 @@ def load_armed_supervised_stops_duckdb(
 
 
 def default_manifest_dir() -> Path:
-    """Resolve manifest directory via TIER0_DATA_ROOT (default Z:/sota-data)."""
-    root = os.environ.get("TIER0_DATA_ROOT", "").strip() or r"Z:\sota-data"
+    """Resolve manifest directory via TIER0_DATA_ROOT (~/sota-data on POSIX, Z:/sota-data on NT)."""
+    default_root = r"Z:\sota-data" if os.name == "nt" else str(Path.home() / "sota-data")
+    root = os.environ.get("TIER0_DATA_ROOT", "").strip() or default_root
     return Path(root) / "manifests"
 
 
@@ -7759,7 +7760,7 @@ def build_live_venue_coordinator(
 
 
 def _default_stage4_receipt_path() -> Path:
-    default_root = r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data"
+    default_root = r"Z:\sota-data" if os.name == "nt" else str(Path.home() / "sota-data")
     root = os.environ.get("TIER0_DATA_ROOT", "").strip() or default_root
     return Path(root) / "manifests" / "stage4_drills_receipt.json"
 

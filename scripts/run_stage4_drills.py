@@ -57,7 +57,7 @@ DEFAULT_RISK_PY_PATH = REPO_ROOT / "src" / "tier0_sota" / "risk.py"
 DEFAULT_MANIFEST_DIR = (
     Path(
         os.environ.get("TIER0_DATA_ROOT", "").strip()
-        or (r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+        or (r"Z:\sota-data" if os.name == "nt" else str(Path.home() / "sota-data"))
     )
     / "manifests"
 )
