@@ -1508,9 +1508,17 @@ sys.exit(f"Unexpected gate in mock pwsh: {{gate!r}}")
         *,
         use_config: bool = True,
         use_sysroot: bool = True,
+        bash_compat: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         self.save_state()
-        cmd = ["/bin/bash", str(SCRIPT_PATH)]
+        cmd = ["/bin/bash"]
+        if bash_compat is not None:
+            major, minor = _bash_version_tuple()
+            if (bash_compat == "compat32" and (major, minor) >= (4, 0)) or (
+                bash_compat == "compat42" and (major, minor) >= (4, 3)
+            ):
+                cmd.extend(["-O", bash_compat])
+        cmd.append(str(SCRIPT_PATH))
         if use_config:
             cmd.extend(["--config", str(self.config_path)])
         if use_sysroot:
@@ -1673,6 +1681,86 @@ def test_script_executable_bit_and_direct_invocation() -> None:
     assert len(lines) == 37
 
 
+def _bash_version_tuple() -> tuple[int, int]:
+    proc = subprocess.run(
+        ["/bin/bash", "-c", 'printf "%s.%s" "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1]}"'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    major_str, minor_str = proc.stdout.strip().split(".", 1)
+    return int(major_str), int(minor_str)
+
+
+def _extract_shell_quote_posix_fn() -> str:
+    script_txt = SCRIPT_PATH.read_text(encoding="utf-8")
+    match = re.search(r"(?ms)^shell_quote_posix\(\)\s*\{.*?^\}", script_txt)
+    assert match is not None, "shell_quote_posix() definition missing from checklist script"
+    return match.group(0)
+
+
+@pytest.mark.parametrize("compat_mode", [None, "compat32", "compat42"])
+def test_shell_quote_posix_single_quote_roundtrip_compat32_and_compat42(
+    compat_mode: str | None,
+) -> None:
+    fn_def = _extract_shell_quote_posix_fn()
+    major, minor = _bash_version_tuple()
+    shopt_line = ""
+    if compat_mode == "compat32" and (major, minor) >= (4, 0):
+        shopt_line = "shopt -s compat32"
+    elif compat_mode == "compat42" and (major, minor) >= (4, 3):
+        shopt_line = "shopt -s compat42"
+
+    samples = [
+        "",
+        "hello world",
+        "/".join(("", "tmp", "o'brien", "cold_backup")),
+        "'''",
+        "'lead",
+        "trail'",
+        "a'b'c",
+        '"',
+        'say "hi"',
+        "a\"'b",
+        "\\",
+        "C:\\Program Files\\Orca\\Orca.exe",
+        "&",
+        "a&b",
+        "$HOME",
+        "$HOME/o'brien",
+    ]
+    bash_code = f'{shopt_line}\nset -euo pipefail\n{fn_def}\nshell_quote_posix "$1"\n'
+    for sample in samples:
+        q_proc = subprocess.run(
+            ["/bin/bash", "-c", bash_code, "--", sample],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert q_proc.returncode == 0, (
+            f"shell_quote_posix failed under {compat_mode!r} for {sample!r}: {q_proc.stderr}"
+        )
+        quoted = q_proc.stdout
+        sh_proc = subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                f"{PYTHON_BIN} -c 'import json, sys; print(json.dumps(sys.argv[1:]))' {quoted}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sh_proc.returncode == 0, (
+            f"/bin/sh roundtrip failed under {compat_mode!r} for {sample!r} "
+            f"(quoted={quoted!r}): {sh_proc.stderr}"
+        )
+        assert json.loads(sh_proc.stdout) == [sample], (
+            f"Roundtrip mismatch under {compat_mode!r}: expected {[sample]!r}, "
+            f"got {sh_proc.stdout!r} (quoted={quoted!r})"
+        )
+
+
 def test_openssh_space_joined_transport_preserves_spaces_backslashes_and_empty_args(
     e2e_env: E2EFixtureEnv,
 ) -> None:
@@ -1693,6 +1781,70 @@ def test_openssh_space_joined_transport_preserves_spaces_backslashes_and_empty_a
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     assert "=== E2E Gate Summary: PASS=37 FAIL=0 SKIP=0 TOTAL=37 ===" in proc.stdout
+
+
+@pytest.mark.parametrize("bash_compat", [None, "compat32"])
+def test_openssh_space_joined_transport_preserves_single_quotes_and_specials_compat32(
+    e2e_env: E2EFixtureEnv,
+    tmp_path: Path,
+    bash_compat: str | None,
+) -> None:
+    # H7 / C30: Ordinary-entry OpenSSH transport preserves single quotes, spaces, backslashes,
+    # and empty args under BOTH default Bash and Bash 3.2 compatibility mode (shopt -s compat32).
+    cold_backup_dir = tmp_path / "cold'backup_9p"
+    cold_canary = tmp_path / "cold_backup_transport_executed.flag"
+    cold_doctor = cold_backup_dir / "scripts" / "remote" / "noesis_remote_doctor.sh"
+    _write_exec(
+        cold_doctor,
+        f"#!/usr/bin/env bash\ntouch {str(cold_canary)!r}\nexit 99\n",
+    )
+    e2e_env.state["win_orca_signer"] = "CN=O'Brien's Orca Builder, O=Example"
+    e2e_env.state["wsl_mount_table"] = [
+        {"target": str(cold_backup_dir.resolve()), "fstype": "9p", "source": "Z:\\\\noesis"},
+    ]
+    proc = e2e_env.run(
+        ["--with-live-smoke"],
+        extra_env={
+            "WIN_ORCA_EXPECTED_SIGNER": "O'Brien's Orca",
+            "WSL_COLD_BACKUP_PATH": str(cold_backup_dir),
+            "WSL_NOESIS_DOCTOR_PATH": "",
+            "WIN_USERPROFILE_WSL": "",
+            "WIN_ORCA_BOTS_DIR": "",
+            "EXPECTED_TS_SERVE_SHA256": "",
+            "MAC_BANKED_KEY_FORBIDDEN_PATHS_CSV": "",
+            "WIN_PAPER_FARM_TASK": "\\Noesis Paper Farm Observation",
+            "WIN_KEEPUP_TASK": "\\Noesis Orca Mesh Keep-Up",
+            "WIN_ORCA_EXE": "C:\\Program Files\\Orca\\Orca.exe",
+            "WIN_EXPECTED_DISPLAY": "Example Display 4K",
+        },
+        bash_compat=bash_compat,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "=== E2E Gate Summary: PASS=37 FAIL=0 SKIP=0 TOTAL=37 ===" in proc.stdout
+    assert f"cold_backup_path={cold_backup_dir}" in proc.stdout
+    assert f"cold_backup_realpath={cold_backup_dir.resolve()}" in proc.stdout
+    assert "cold_backup_fstype=9p" in proc.stdout
+    assert "cold_backup_executed=false" in proc.stdout
+    assert not cold_canary.exists(), "Cold backup doctor MUST NEVER be executed"
+
+
+@pytest.mark.parametrize("bash_compat", [None, "compat32"])
+def test_gate20_empty_forbidden_paths_csv_bash32_guard_compat32(
+    e2e_env: E2EFixtureEnv,
+    bash_compat: str | None,
+) -> None:
+    script_txt = SCRIPT_PATH.read_text(encoding="utf-8")
+    guarded_loop = 'for raw_forbidden_path in ${forbidden_paths[@]+"${forbidden_paths[@]}"}; do'
+    assert guarded_loop in script_txt
+    assert 'for raw_forbidden_path in "${forbidden_paths[@]}"; do' not in script_txt
+    proc = e2e_env.run(
+        ["--mac-only"],
+        extra_env={"MAC_BANKED_KEY_FORBIDDEN_PATHS_CSV": ""},
+        use_sysroot=False,
+        bash_compat=bash_compat,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "[PASS] #20 mac_direct_sdk_wsl_evidence_and_omniroute_retired" in proc.stdout
 
 
 def test_live_mode_fail_closed_without_config_and_no_env_sysroot_bypass(tmp_path: Path) -> None:
@@ -2248,6 +2400,88 @@ def test_gate24_pass_ext4_doctor_authenticated_receipt_and_non_executed_cold_bac
     assert "cold_backup_fstype=9p" in proc.stdout
     assert "cold_backup_executed=false" in proc.stdout
     assert not cold_canary.exists(), "Cold backup doctor MUST NEVER be executed"
+
+
+@pytest.mark.parametrize("bash_compat", [None, "compat32"])
+def test_gate24_pass_ext4_doctor_single_quote_cold_backup_non_executed_compat32(
+    e2e_env: E2EFixtureEnv,
+    tmp_path: Path,
+    bash_compat: str | None,
+) -> None:
+    cold_backup_dir = tmp_path / "cold'backup_9p"
+    cold_canary = tmp_path / "cold_backup_sq_executed.flag"
+    cold_doctor = cold_backup_dir / "scripts" / "remote" / "noesis_remote_doctor.sh"
+    _write_exec(
+        cold_doctor,
+        f"#!/usr/bin/env bash\ntouch {str(cold_canary)!r}\nexit 99\n",
+    )
+    e2e_env.state["wsl_mount_table"] = [
+        {"target": str(cold_backup_dir.resolve()), "fstype": "9p", "source": "Z:\\\\noesis"},
+    ]
+
+    proc = e2e_env.run(
+        extra_env={"WSL_COLD_BACKUP_PATH": str(cold_backup_dir)},
+        bash_compat=bash_compat,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "[PASS] #24 wsl_l0_ext4_and_remote_doctor_11_of_11" in proc.stdout
+    assert f"workspace_realpath={e2e_env.wsl_workspaces.resolve()}" in proc.stdout
+    assert "workspace_fstype=ext4" in proc.stdout
+    assert f"doctor_realpath={e2e_env.wsl_doctor.resolve()}" in proc.stdout
+    assert "doctor_fstype=ext4" in proc.stdout
+    assert f"cold_backup_path={cold_backup_dir}" in proc.stdout
+    assert f"cold_backup_realpath={cold_backup_dir.resolve()}" in proc.stdout
+    assert "cold_backup_fstype=9p" in proc.stdout
+    assert "cold_backup_executed=false" in proc.stdout
+    assert not cold_canary.exists(), "Cold backup doctor MUST NEVER be executed"
+
+
+@pytest.mark.parametrize("bash_compat", [None, "compat32"])
+def test_gate24_fail_cold_backup_single_quote_symlink_probe_compat32(
+    e2e_env: E2EFixtureEnv,
+    tmp_path: Path,
+    bash_compat: str | None,
+) -> None:
+    # Ordinary-entry symlink probe: WSL_COLD_BACKUP_PATH contains a single quote while
+    # WSL_NOESIS_DOCTOR_PATH is a symlink without a single quote resolving inside it.
+    # Under Bash <= 4.2 (compat32), corrupted shell_quote_posix caused L2193-2199 to fail open.
+    cold_dir = tmp_path / "cold'backup_ext4"
+    canary = tmp_path / "cold_backup_symlink_canary.flag"
+    cold_doctor = cold_dir / "scripts" / "remote" / "noesis_remote_doctor.sh"
+    _write_exec(
+        cold_doctor,
+        f"#!/usr/bin/env bash\ntouch {str(canary)!r}\n"
+        + _current_doctor_stdout_script().split("\n", 1)[1],
+    )
+    doctor_symlink = tmp_path / "doctor_symlink_ext4" / "noesis_remote_doctor.sh"
+    doctor_symlink.parent.mkdir(parents=True, exist_ok=True)
+    doctor_symlink.symlink_to(cold_doctor)
+    e2e_env.wsl_doctor_receipt.write_text(
+        json.dumps(
+            _make_wsl_doctor_receipt(
+                workspace_root=str(e2e_env.wsl_workspaces.resolve()),
+                doctor_path=str(cold_doctor.resolve()),
+                selection_method="explicit-override",
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    proc = e2e_env.run(
+        extra_env={
+            "WSL_COLD_BACKUP_PATH": str(cold_dir),
+            "WSL_NOESIS_DOCTOR_PATH": str(doctor_symlink),
+        },
+        bash_compat=bash_compat,
+    )
+    assert proc.returncode != 0, (
+        f"Gate #24 unexpectedly passed under {bash_compat!r} for single-quoted cold-backup symlink"
+    )
+    assert "[FAIL] #24 wsl_l0_ext4_and_remote_doctor_11_of_11" in proc.stdout
+    assert not canary.exists(), (
+        f"Cold-backup symlink doctor executed under {bash_compat!r} (canary_executed=True)"
+    )
+    assert "refusing execution" in (proc.stdout + proc.stderr)
 
 
 def test_gate24_pass_inline_json_receipt_override_and_legacy_fallback_on_ext4(

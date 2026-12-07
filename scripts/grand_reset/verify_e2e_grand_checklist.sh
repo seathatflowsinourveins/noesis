@@ -448,8 +448,12 @@ skip_gate() {
 
 shell_quote_posix() {
   local s="$1"
-  local sq="'\\''"
-  printf "'%s'" "${s//"'"/"$sq"}"
+  local out=""
+  while [[ "$s" == *"'"* ]]; do
+    out+="${s%%"'"*}'\\''"
+    s="${s#*"'"}"
+  done
+  printf "'%s%s'" "$out" "$s"
 }
 
 run_wsl_ssh() {
@@ -1370,7 +1374,7 @@ gate_mac_direct_sdk_wsl_evidence_and_omniroute_retired() {
   # 1. Fail-closed verification that Mac does NOT hold raw WSL banked key files.
   local raw_forbidden_path
   IFS=',' read -r -a forbidden_paths <<< "$MAC_BANKED_KEY_FORBIDDEN_PATHS_CSV"
-  for raw_forbidden_path in "${forbidden_paths[@]}"; do
+  for raw_forbidden_path in ${forbidden_paths[@]+"${forbidden_paths[@]}"}; do
     local fpath="${raw_forbidden_path#"${raw_forbidden_path%%[![:space:]]*}"}"
     fpath="${fpath%"${fpath##*[![:space:]]}"}"
     [[ -z "$fpath" ]] && continue
