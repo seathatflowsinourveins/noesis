@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 from collections import OrderedDict, deque
@@ -34,6 +33,18 @@ from prometheus_client import CollectorRegistry, Counter, Gauge, generate_latest
 
 from tier0_sota import engine as eng
 from tier0_sota.live.compounding_feedback import atomic_write_text
+from tier0_sota.live.genai_model_labels import (
+    ALLOWED_GENAI_PROVIDERS as _GENAI_ALLOWED_PROVIDERS,
+)
+from tier0_sota.live.genai_model_labels import (
+    CANONICAL_GENAI_MODELS_BY_PROVIDER as _SHARED_CANONICAL_GENAI_MODELS_BY_PROVIDER,
+)
+from tier0_sota.live.genai_model_labels import (
+    GENAI_OTHER_MODEL_BUCKET,
+)
+from tier0_sota.live.genai_model_labels import (
+    canonicalize_genai_model_label as _SHARED_CANONICALIZE_GENAI_MODEL_LABEL,
+)
 from tier0_sota.live.paper_farm import (
     _NY_TZ,
     ALPACA_LANE_PROFILES,
@@ -3077,23 +3088,8 @@ GENAI_METER_RECEIPT_FILENAME: str = "genai_otel_meter_receipt.v1.json"
 GENAI_METER_RECEIPT_SCHEMA: str = "tier0.genai-otel-meter-receipt.v1"
 GENAI_OTEL_DEDUP_STATE_FILENAME: str = ".genai_otel_emitted_state.v1.json"
 _GENAI_DEDUP_STATE_SCHEMA: str = "tier0.genai-otel-emitted-state.v1"
-GENAI_OTHER_MODEL_BUCKET: str = "other"
 DEFAULT_GENAI_RECEIPT_MAX_AGE_SECONDS: float = 3600.0
 _MISSING_GENAI_MANIFEST_SECTION: Mapping[str, Any] = {"_missing_genai_section": True}
-
-
-def _load_shared_genai_model_rule() -> tuple[dict[str, frozenset[str]], Any]:
-    """Import the single canonical GenAI model helper from pure-stdlib evals.prompt_cache_bank."""
-    repo_root = Path(__file__).resolve().parents[3]
-    root_str = str(repo_root)
-    if (repo_root / "evals" / "prompt_cache_bank.py").is_file() and root_str not in sys.path:
-        sys.path.insert(0, root_str)
-    from evals.prompt_cache_bank import (
-        CANONICAL_GENAI_MODELS_BY_PROVIDER,
-        canonicalize_genai_model_label,
-    )
-
-    return dict(CANONICAL_GENAI_MODELS_BY_PROVIDER), canonicalize_genai_model_label
 
 
 def resolve_expected_genai_content_sha256(explicit: str | None = None) -> str | None:
@@ -3105,7 +3101,6 @@ def resolve_expected_genai_content_sha256(explicit: str | None = None) -> str | 
     return env_val or None
 
 
-_GENAI_ALLOWED_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai"})
 _GENAI_ALLOWED_OPERATIONS: frozenset[str] = frozenset(
     {"chat", "generate_content", "text_completion", "embeddings"}
 )
@@ -3173,8 +3168,8 @@ _GENAI_ALLOWED_ATTR_KEYS: frozenset[str] = frozenset(
         "tier0.genai.receipt_status",
     }
 )
-_GENAI_CANONICAL_MODELS_BY_PROVIDER, _SHARED_CANONICALIZE_GENAI_MODEL_LABEL = (
-    _load_shared_genai_model_rule()
+_GENAI_CANONICAL_MODELS_BY_PROVIDER: dict[str, frozenset[str]] = dict(
+    _SHARED_CANONICAL_GENAI_MODELS_BY_PROVIDER
 )
 _GENAI_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _GENAI_MAX_FUTURE_CLOCK_SKEW_S: float = 60.0

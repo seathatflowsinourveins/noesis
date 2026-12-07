@@ -9,10 +9,12 @@ from __future__ import annotations
 import contextlib
 import email.utils
 import hashlib
+import importlib.util
 import json
 import math
 import os
 import re
+import sys
 import tempfile
 import urllib.error
 import urllib.parse
@@ -23,7 +25,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, ModuleType
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -3322,9 +3324,38 @@ OTEL_METRIC_TIER0_GENAI_STREAM_OUTPUT_TOKEN_RATE: str = "tier0.genai.stream.outp
 OTEL_METRIC_TIER0_GENAI_OBSERVATION_ABSENT: str = "tier0.genai.observation.absent"
 OTEL_METRIC_TIER0_GENAI_RECEIPT_STATUS: str = "tier0.genai.receipt.status"
 
+
+def _load_genai_model_labels_module() -> ModuleType:
+    """Load `src/tier0_sota/live/genai_model_labels.py` without importing `tier0_sota`."""
+    mod_name = "_tier0_sota_genai_model_labels_ssot"
+    cached = sys.modules.get(mod_name)
+    if cached is not None:
+        return cached
+    labels_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "tier0_sota"
+        / "live"
+        / "genai_model_labels.py"
+    )
+    spec = importlib.util.spec_from_file_location(mod_name, labels_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load canonical GenAI model labels from {labels_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
+    return mod
+
+
+_GENAI_MODEL_LABELS_SSOT = _load_genai_model_labels_module()
+
 GENAI_METER_RECEIPT_FILENAME: str = "genai_otel_meter_receipt.v1.json"
 GENAI_METER_RECEIPT_SCHEMA: str = "tier0.genai-otel-meter-receipt.v1"
-GENAI_OTHER_MODEL_BUCKET: str = "other"
+GENAI_OTHER_MODEL_BUCKET: str = _GENAI_MODEL_LABELS_SSOT.GENAI_OTHER_MODEL_BUCKET
 
 OTEL_GENAI_METRIC_SPECS: Mapping[str, Mapping[str, str]] = _deep_freeze(
     {
@@ -3389,7 +3420,7 @@ OTEL_ATTR_TIER0_GENAI_METER: str = "tier0.genai.meter"
 OTEL_ATTR_TIER0_GENAI_ABSENT_REASON: str = "tier0.genai.absent_reason"
 OTEL_ATTR_TIER0_GENAI_RECEIPT_STATUS: str = "tier0.genai.receipt_status"
 
-ALLOWED_GENAI_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai"})
+ALLOWED_GENAI_PROVIDERS: frozenset[str] = _GENAI_MODEL_LABELS_SSOT.ALLOWED_GENAI_PROVIDERS
 ALLOWED_GENAI_OPERATION_NAMES: frozenset[str] = frozenset(
     {"chat", "generate_content", "text_completion", "embeddings"}
 )
@@ -3477,72 +3508,27 @@ ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS: frozenset[str] = frozenset(
     }
 )
 
-CANONICAL_GENAI_MODELS_BY_PROVIDER: Mapping[str, frozenset[str]] = MappingProxyType(
-    {
-        "anthropic": frozenset(
-            {
-                *DEFAULT_ANTHROPIC_PRICING_BY_MODEL.keys(),
-                *MIN_CACHEABLE_TOKENS_BY_MODEL.keys(),
-                "claude-opus-5-5",
-                "claude-sonnet-5-5",
-                "claude-haiku-5-5",
-                "claude-fable-5-2",
-            }
-        ),
-        "openai": frozenset(
-            {
-                *DEFAULT_OPENAI_PRICING_BY_MODEL.keys(),
-                "gpt-5.6",
-            }
-        ),
-    }
+CANONICAL_GENAI_MODELS_BY_PROVIDER: Mapping[str, frozenset[str]] = (
+    _GENAI_MODEL_LABELS_SSOT.CANONICAL_GENAI_MODELS_BY_PROVIDER
 )
-CANONICAL_GENAI_MODELS: frozenset[str] = frozenset().union(
-    *CANONICAL_GENAI_MODELS_BY_PROVIDER.values()
-)
+CANONICAL_GENAI_MODELS: frozenset[str] = _GENAI_MODEL_LABELS_SSOT.CANONICAL_GENAI_MODELS
 
 CANONICAL_GENAI_MODEL_FAMILY_PATTERNS_BY_PROVIDER: Mapping[str, tuple[re.Pattern[str], ...]] = (
-    MappingProxyType(
-        {
-            "anthropic": (
-                re.compile(
-                    r"^claude-(?:opus|sonnet|haiku|fable)-[45](?:-[0-9]{1,2})?"
-                    r"(?:-20[2-9][0-9](?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])|-latest)?$"
-                ),
-                re.compile(
-                    r"^claude-3(?:-[57])?-(?:opus|sonnet|haiku)"
-                    r"(?:-202[4-9](?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])|-latest)?$"
-                ),
-            ),
-            "openai": (
-                re.compile(
-                    r"^gpt-5(?:\.[1-9])?(?:-(?:mini|nano|pro|codex))?"
-                    r"(?:-20[2-9][0-9]-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01]))?$"
-                ),
-                re.compile(
-                    r"^gpt-(?:4\.1|4o)(?:-(?:mini|nano))?"
-                    r"(?:-202[4-9]-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01]))?$"
-                ),
-                re.compile(
-                    r"^o[134](?:-(?:mini|pro))?"
-                    r"(?:-202[4-9]-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01]))?$"
-                ),
-            ),
-        }
-    )
+    _GENAI_MODEL_LABELS_SSOT.CANONICAL_GENAI_MODEL_FAMILY_PATTERNS_BY_PROVIDER
 )
 
-_LOW_CARDINALITY_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
-_FORBIDDEN_MODEL_SECRET_PREFIXES: tuple[str, ...] = ("sk-", "pk-", "ak-", "bearer", "ghp_", "gho_")
+_LOW_CARDINALITY_MODEL_RE: re.Pattern[str] = _GENAI_MODEL_LABELS_SSOT.LOW_CARDINALITY_MODEL_RE
+_FORBIDDEN_MODEL_SECRET_PREFIXES: tuple[str, ...] = (
+    _GENAI_MODEL_LABELS_SSOT.FORBIDDEN_MODEL_SECRET_PREFIXES
+)
 MAX_GENAI_RECEIPT_OBSERVATIONS: int = 512
 MAX_GENAI_RECEIPT_BATCH_LIFECYCLES: int = 128
 
 
 def _is_canonical_genai_model_for_provider(norm_model: str, provider: str) -> bool:
-    if norm_model in CANONICAL_GENAI_MODELS_BY_PROVIDER.get(provider, frozenset()):
-        return True
-    patterns = CANONICAL_GENAI_MODEL_FAMILY_PATTERNS_BY_PROVIDER.get(provider, ())
-    return any(pat.fullmatch(norm_model) is not None for pat in patterns)
+    return bool(
+        _GENAI_MODEL_LABELS_SSOT.is_canonical_genai_model_for_provider(norm_model, provider)
+    )
 
 
 def canonicalize_genai_model_label(
@@ -3552,33 +3538,12 @@ def canonicalize_genai_model_label(
     allow_other_fallback: bool = True,
 ) -> tuple[str, str]:
     """Shared producer+consumer rule: validate model and return (normalized, canonical|'other')."""
-    if not isinstance(raw_model, str):
-        raise ValueError(f"model must be a non-empty string, got {type(raw_model).__name__}")
-    norm = raw_model.strip().lower()
-    if not norm or not _LOW_CARDINALITY_MODEL_RE.match(norm):
-        raise ValueError(
-            f"model {raw_model!r} rejected by low-cardinality GenAI attribute policy "
-            "(expected ^[a-z0-9][a-z0-9._:-]{0,63}$)"
-        )
-    if norm.startswith(_FORBIDDEN_MODEL_SECRET_PREFIXES):
-        raise ValueError("model rejected: resembles secret/token material")
-    if provider is not None:
-        if provider not in ALLOWED_GENAI_PROVIDERS:
-            raise ValueError(f"Unsupported provider: {provider!r}")
-        for other_prov in ALLOWED_GENAI_PROVIDERS:
-            if other_prov != provider and _is_canonical_genai_model_for_provider(norm, other_prov):
-                raise ValueError(
-                    f"model {norm!r} belongs to provider {other_prov!r}, not {provider!r}"
-                )
-        if _is_canonical_genai_model_for_provider(norm, provider):
-            return norm, norm
-    elif any(
-        _is_canonical_genai_model_for_provider(norm, prov) for prov in ALLOWED_GENAI_PROVIDERS
-    ):
-        return norm, norm
-    if allow_other_fallback:
-        return norm, GENAI_OTHER_MODEL_BUCKET
-    raise ValueError(f"model {norm!r} is not in CANONICAL_GENAI_MODELS allowlist")
+    raw_norm, canon = _GENAI_MODEL_LABELS_SSOT.canonicalize_genai_model_label(
+        raw_model,
+        provider=provider,
+        allow_other_fallback=allow_other_fallback,
+    )
+    return str(raw_norm), str(canon)
 
 
 def validate_genai_low_cardinality_model(
@@ -3588,12 +3553,13 @@ def validate_genai_low_cardinality_model(
     allow_other_fallback: bool = True,
 ) -> str:
     """Normalize and map a GenAI model ID onto the bounded canonical family rule or 'other'."""
-    _, canon = canonicalize_genai_model_label(
-        model,
-        provider=provider,
-        allow_other_fallback=allow_other_fallback,
+    return str(
+        _GENAI_MODEL_LABELS_SSOT.validate_genai_low_cardinality_model(
+            model,
+            provider=provider,
+            allow_other_fallback=allow_other_fallback,
+        )
     )
-    return canon
 
 
 def _validate_finite_non_negative_float(value: Any, *, name: str) -> float:

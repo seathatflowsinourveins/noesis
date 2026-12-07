@@ -9804,3 +9804,140 @@ def test_item571_sentinel586_r3_nit_corrupt_json_classified_as_corrupt_not_legac
         now_utc=fixed_now,
     )
     assert e_manifest["genai_telemetry_status"] == "verified_empty"
+
+
+def test_item571_isolated_src_only_performance_import_without_evals_and_cold_import_ssot(
+    tmp_path: Path,
+) -> None:
+    """PR #269 Shard 2/4 regression: `tier0_sota.live.performance` imports and canonicalizes
+    GenAI model labels in an isolated `src/`-only tree with NO `evals/` directory present,
+    while cold-importing `evals.prompt_cache_bank` preserves zero `tier0_sota`/`nautilus_trader`/
+    `prometheus_client` imports and stays bit-for-bit aligned with the pricing/cache tables."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    from evals.prompt_cache_bank import (
+        CANONICAL_GENAI_MODELS_BY_PROVIDER,
+        DEFAULT_ANTHROPIC_PRICING_BY_MODEL,
+        DEFAULT_OPENAI_PRICING_BY_MODEL,
+        MIN_CACHEABLE_TOKENS_BY_MODEL,
+    )
+
+    # SSOT alignment check with pricing & cache-threshold tables in evals.prompt_cache_bank
+    assert (
+        set(DEFAULT_ANTHROPIC_PRICING_BY_MODEL.keys()) | set(MIN_CACHEABLE_TOKENS_BY_MODEL.keys())
+        <= CANONICAL_GENAI_MODELS_BY_PROVIDER["anthropic"]
+    )
+    assert (
+        set(DEFAULT_OPENAI_PRICING_BY_MODEL.keys())
+        <= (CANONICAL_GENAI_MODELS_BY_PROVIDER["openai"])
+    )
+
+    isolated_root = tmp_path / "isolated_src_only"
+    shutil.copytree(
+        REPO_ROOT / "src",
+        isolated_root / "src",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    assert not (isolated_root / "evals").exists()
+
+    iso_script = (
+        "import importlib.util, json, sys\n"
+        "from pathlib import Path\n"
+        "repo_root = Path(sys.argv[1]).resolve()\n"
+        "iso_root = Path(sys.argv[2]).resolve()\n"
+        "iso_src = iso_root / 'src'\n"
+        "sys.path[:] = [\n"
+        "    str(iso_src),\n"
+        "    *[\n"
+        "        p for p in sys.path\n"
+        "        if p and Path(p).resolve() not in {repo_root, repo_root / 'src'}\n"
+        "    ],\n"
+        "]\n"
+        "assert importlib.util.find_spec('evals') is None\n"
+        "import tier0_sota.live.genai_model_labels as labels\n"
+        "import tier0_sota.live.performance as perf\n"
+        "assert Path(perf.__file__).resolve().is_relative_to(iso_src)\n"
+        "assert Path(labels.__file__).resolve().is_relative_to(iso_src)\n"
+        "assert 'evals' not in sys.modules\n"
+        "assert 'evals.prompt_cache_bank' not in sys.modules\n"
+        "canon = perf._canonicalize_genai_model_label\n"
+        "results = {\n"
+        "    'sonnet55': list(canon('claude-sonnet-5-5', provider='anthropic')),\n"
+        "    'gpt56': list(canon('gpt-5.6', provider='openai')),\n"
+        "    'fake_anth': list(canon('claude-fictional-9-9', provider='anthropic')),\n"
+        "    'fake_oai': list(canon('gpt-99-custom', provider='openai')),\n"
+        "}\n"
+        "secret_errors = {}\n"
+        "for key, val, prov in (\n"
+        "    ('sk_oai', 'sk-proj-fake-key-123', 'openai'),\n"
+        "    ('sk_anth', 'sk-ant-api03-fake-secret', 'anthropic'),\n"
+        "):\n"
+        "    try:\n"
+        "        perf._canonicalize_genai_model_label(val, provider=prov)\n"
+        "    except ValueError as exc:\n"
+        "        secret_errors[key] = str(exc)\n"
+        "    else:\n"
+        "        raise AssertionError(f'secret {val!r} was not rejected')\n"
+        "print(json.dumps({'results': results, 'secret_errors': secret_errors}))\n"
+    )
+    iso_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    iso_env["PYTHONPATH"] = str(isolated_root / "src")
+    proc = subprocess.run(
+        [sys.executable, "-c", iso_script, str(REPO_ROOT), str(isolated_root)],
+        cwd=str(isolated_root),
+        env=iso_env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    )
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload["results"] == {
+        "sonnet55": ["claude-sonnet-5-5", "claude-sonnet-5-5"],
+        "gpt56": ["gpt-5.6", "gpt-5.6"],
+        "fake_anth": ["claude-fictional-9-9", "other"],
+        "fake_oai": ["gpt-99-custom", "other"],
+    }
+    assert "secret/token" in payload["secret_errors"]["sk_oai"]
+    assert "secret/token" in payload["secret_errors"]["sk_anth"]
+
+    # Cold-import invariant: importing evals.prompt_cache_bank loads zero tier0_sota /
+    # nautilus_trader / prometheus_client modules while using the exact same SSOT rules.
+    cold_script = (
+        "import json, sys\n"
+        "import evals.prompt_cache_bank as pcb\n"
+        "forbidden = sorted(\n"
+        "    m for m in sys.modules\n"
+        "    if m == 'tier0_sota' or m.startswith('tier0_sota.')\n"
+        "    or m == 'nautilus_trader' or m.startswith('nautilus_trader.')\n"
+        "    or m == 'prometheus_client' or m.startswith('prometheus_client.')\n"
+        ")\n"
+        "canon = pcb.canonicalize_genai_model_label\n"
+        "print(json.dumps({\n"
+        "    'forbidden': forbidden,\n"
+        "    'sonnet55': list(canon('claude-sonnet-5-5', provider='anthropic')),\n"
+        "    'gpt56': list(canon('gpt-5.6', provider='openai')),\n"
+        "    'fake': list(canon('gpt-99-custom', provider='openai')),\n"
+        "}))\n"
+    )
+    cold_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    cold_env["PYTHONPATH"] = str(REPO_ROOT)
+    cold_proc = subprocess.run(
+        [sys.executable, "-c", cold_script],
+        cwd=str(REPO_ROOT),
+        env=cold_env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    )
+    cold_payload = json.loads(cold_proc.stdout.strip().splitlines()[-1])
+    assert cold_payload == {
+        "forbidden": [],
+        "sonnet55": ["claude-sonnet-5-5", "claude-sonnet-5-5"],
+        "gpt56": ["gpt-5.6", "gpt-5.6"],
+        "fake": ["gpt-99-custom", "other"],
+    }
