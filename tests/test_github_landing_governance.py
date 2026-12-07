@@ -2091,6 +2091,27 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
         'docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" build ibkr-paper'
         in prod_body
     )
+    assert (
+        'docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" '
+        "up -d --wait --wait-timeout 60" in prod_body
+    )
+    ibkr_up_body = _extract_just_os_recipe(just_text, "ibkr-up", "unix")
+    assert (
+        "docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml "
+        "up -d --wait --wait-timeout 60" in ibkr_up_body
+    )
+    for bad_up_flag in ("--pull", "--no-build", "--build"):
+        assert bad_up_flag not in ibkr_up_body, (bad_up_flag, ibkr_up_body)
+    ibkr_compose_doc = yaml.safe_load(
+        (REPO_ROOT / "docker" / "compose.ibkr-paper.yml").read_text(encoding="utf-8")
+    )
+    ibkr_compose_svc = ibkr_compose_doc["services"]["ibkr-paper"]
+    assert ibkr_compose_svc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
+    assert ibkr_compose_svc.get("pull_policy") == "never"
+    assert ibkr_compose_svc.get("build") == {
+        "context": ".",
+        "dockerfile": "Dockerfile.ibkr-paper",
+    }
     assert "tier0-live-tier1-telemetry.service" in prod_body
     assert "tier0-live-tier1-telemetry.timer" in prod_body
     assert (REPO_ROOT / ".dockerignore").is_file()
@@ -2832,11 +2853,15 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     assert "PROD_SYNC_OK=1" in res_g2.stdout
     calls_g2 = log_file.read_text(encoding="utf-8").splitlines()
     assert not any("build ibkr-paper" in c for c in calls_g2), calls_g2
-    assert any(
-        f"compose -p ibkr-paper -f {prod_repo}/docker/compose.ibkr-paper.yml "
-        "up -d --wait --wait-timeout 60" in c
+    g2_ibkr_ups = [
+        c
         for c in calls_g2
-    ), calls_g2
+        if f"compose -p ibkr-paper -f {prod_repo}/docker/compose.ibkr-paper.yml "
+        "up -d --wait --wait-timeout 60" in c
+    ]
+    assert len(g2_ibkr_ups) == 1, calls_g2
+    for bad_up_flag in ("--pull", "--no-build", "--build"):
+        assert bad_up_flag not in g2_ibkr_ups[0], (bad_up_flag, g2_ibkr_ups[0])
 
 
 def test_guard_exec_mode_systemd_verify_and_cockpit_automation(tmp_path: Path) -> None:

@@ -13,7 +13,10 @@ name: ibkr-paper
 services:
   ibkr-paper:
     # Local Openbox-enabled derivative built from pinned digest in docker/Dockerfile.ibkr-paper.
+    # pull_policy: never skips registry pulls on a cold host (building directly from local build:)
+    # while reusing the cached local tag on a warm host without unnecessary rebuilds.
     image: tier0-sota-ibkr-paper:10.53.1b
+    pull_policy: never
     build:
       context: .
       dockerfile: Dockerfile.ibkr-paper
@@ -32,6 +35,9 @@ services:
         max-file: "3"
     restart: unless-stopped
     env_file:
+      # Operator format (format: raw): write literal KEY=value lines only (e.g. TWS_USERID=... /
+      # TWS_PASSWORD=...) with no surrounding quotes, no inline '#' comments, no trailing spaces,
+      # and no 'export ' prefix; literal '$' characters are preserved verbatim.
       - path: /mnt/z/sota-data/ib-gateway-paper.env
         required: false
         format: raw
@@ -41,10 +47,29 @@ services:
       # absent-file interactive VNC/noVNC login and present-file loading from
       # /mnt/z/sota-data/ib-gateway-paper.env (format: raw preserves literal '$' characters);
       # explicit one-off overrides use `docker compose run -e` or a Compose override file.
-      # Fixed TRADING_MODE: paper and DUAL_MODE: "no" unconditionally override any env_file values
-      # so upstream run.sh can never launch a live gateway.
+      # Pin every upstream startup, mode, IBC config/template, script-hook, tunnel, and
+      # VNC/password-file control variable here (strict precedence over env_file:) so the
+      # optional env_file can never bypass paper-only templating (e.g. CUSTOM_CONFIG=yes),
+      # read arbitrary container files via *_FILE, or launch a live gateway or TWS.
       TRADING_MODE: paper
       DUAL_MODE: "no"
+      CUSTOM_CONFIG: "no"
+      GATEWAY_OR_TWS: gateway
+      IBC_COMMAND: gateway
+      HOME: /home/ibgateway
+      IB_GATEWAY_VERSION: "10.53.1b"
+      TWS_MAJOR_VRSN: "10.53.1b"
+      IBC_PATH: /home/ibgateway/ibc
+      IBC_INI: /home/ibgateway/ibc/config.ini
+      IBC_INI_TMPL: /home/ibgateway/ibc/config.ini.tmpl
+      TWS_PATH: /home/ibgateway/Jts
+      TWS_INI: jts.ini
+      TWS_INI_TMPL: jts.ini.tmpl
+      SCRIPT_PATH: /home/ibgateway/scripts
+      START_SCRIPTS: ""
+      IBC_SCRIPTS: ""
+      SSH_TUNNEL: ""
+      TWS_PASSWORD_FILE: ""
       TWS_SETTINGS_PATH: /var/lib/ibgateway-settings
       TIME_ZONE: America/New_York
       AUTO_RESTART_TIME: "11:59 PM"
@@ -59,8 +84,11 @@ services:
       ALLOW_BLIND_TRADING: "yes"
       JAVA_HEAP_SIZE: "1024"
       LP_NUM_THREADS: "2"
-      # Omit VNC_SERVER_PASSWORD (which disables built-in passworded x11vnc) and launch
-      # passwordless x11vnc (-nopw) via upstream X_SCRIPTS; host access stays loopback-only (127.0.0.1:5900).
+      # Pin VNC_SERVER_PASSWORD and VNC_SERVER_PASSWORD_FILE to "" (disabling built-in passworded
+      # x11vnc even if set in env_file) and launch passwordless x11vnc (-nopw) via upstream
+      # X_SCRIPTS; host access stays loopback-only (127.0.0.1:5900).
+      VNC_SERVER_PASSWORD: ""
+      VNC_SERVER_PASSWORD_FILE: ""
       X_SCRIPTS: x-scripts
     ports:
       # Host loopback 4002 (IBKR_PAPER_4002) -> container socat 4004 -> container IB Gateway Paper 127.0.0.1:4002

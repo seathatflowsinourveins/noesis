@@ -3971,8 +3971,11 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
     env = svc["environment"]
     assert isinstance(env, dict)
 
-    # Passwordless loopback-only x11vnc via upstream X_SCRIPTS; omit VNC_SERVER_PASSWORD.
-    assert "VNC_SERVER_PASSWORD" not in env
+    # Passwordless loopback-only x11vnc via upstream X_SCRIPTS; pin VNC_SERVER_PASSWORD and
+    # VNC_SERVER_PASSWORD_FILE to "" so env_file can never re-enable passworded x11vnc or read
+    # arbitrary container files.
+    assert env.get("VNC_SERVER_PASSWORD") == ""
+    assert env.get("VNC_SERVER_PASSWORD_FILE") == ""
     assert env.get("X_SCRIPTS") == "x-scripts"
     assert "paper4002" not in compose_raw
     assert "IBKR_VNC_PASSWORD" not in compose_raw
@@ -3980,11 +3983,12 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
         assert bad_secret not in compose_raw
 
     # Local Openbox-enabled build derived from pinned upstream digest + optional WSL env_file.
-    # Omit pull_policy: build so ordinary startup reuses the cached local image instead of
-    # rebuilding or forcing attended-login resets; prod-sync builds explicitly on Dockerfile change.
+    # Pin pull_policy: never so cold hosts skip registry pull and build locally from Dockerfile,
+    # while warm hosts reuse the cached local tag without unnecessary rebuilds; prod-sync builds
+    # explicitly on Dockerfile change.
     assert svc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
-    assert "pull_policy" not in svc
-    assert svc.get("pull_policy") != "build"
+    assert svc.get("pull_policy") == "never"
+    assert svc.get("pull_policy") not in {None, "build", "always", "missing"}
     assert svc.get("build") == {"context": ".", "dockerfile": "Dockerfile.ibkr-paper"}
     assert svc.get("env_file") == [
         {
@@ -3993,6 +3997,14 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
             "format": "raw",
         }
     ]
+    for operator_hint in (
+        "KEY=value",
+        "no surrounding quotes",
+        "no inline '#' comments",
+        "no trailing spaces",
+        "no 'export ' prefix",
+    ):
+        assert operator_hint in compose_raw, f"compose.ibkr-paper.yml missing {operator_hint!r}"
 
     # Credential env_file host path must live strictly outside every volume mount source directory.
     volumes = svc.get("volumes", [])
@@ -4015,10 +4027,38 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
             )
 
     # Paper-only trading mode and interactive broker/2FA login controls preserved with zero creds.
-    # Pin DUAL_MODE: "no" alongside TRADING_MODE: paper so upstream run.sh cannot launch live.
+    # Pin EVERY upstream startup, mode, IBC config/template, script-hook, tunnel, and
+    # VNC/password-file control variable so optional env_file cannot bypass paper-only templating
+    # (e.g. CUSTOM_CONFIG=yes) or launch a live gateway/TWS.
     # Omit TWS_USERID/TWS_PASSWORD from environment: so optional env_file is not shadowed.
-    assert env.get("TRADING_MODE") == "paper"
-    assert env.get("DUAL_MODE") == "no"
+    pinned_control_env = {
+        "TRADING_MODE": "paper",
+        "DUAL_MODE": "no",
+        "CUSTOM_CONFIG": "no",
+        "GATEWAY_OR_TWS": "gateway",
+        "IBC_COMMAND": "gateway",
+        "HOME": "/home/ibgateway",
+        "IB_GATEWAY_VERSION": "10.53.1b",
+        "TWS_MAJOR_VRSN": "10.53.1b",
+        "IBC_PATH": "/home/ibgateway/ibc",
+        "IBC_INI": "/home/ibgateway/ibc/config.ini",
+        "IBC_INI_TMPL": "/home/ibgateway/ibc/config.ini.tmpl",
+        "TWS_PATH": "/home/ibgateway/Jts",
+        "TWS_INI": "jts.ini",
+        "TWS_INI_TMPL": "jts.ini.tmpl",
+        "SCRIPT_PATH": "/home/ibgateway/scripts",
+        "START_SCRIPTS": "",
+        "IBC_SCRIPTS": "",
+        "SSH_TUNNEL": "",
+        "VNC_SERVER_PASSWORD": "",
+        "VNC_SERVER_PASSWORD_FILE": "",
+        "TWS_PASSWORD_FILE": "",
+        "X_SCRIPTS": "x-scripts",
+    }
+    for key, expected_val in pinned_control_env.items():
+        assert env.get(key) == expected_val, (
+            f"compose.ibkr-paper.yml must pin {key}={expected_val!r}, got {env.get(key)!r}"
+        )
     assert "TWS_USERID" not in env
     assert "TWS_PASSWORD" not in env
     assert env.get("RELOGIN_AFTER_TWOFA_TIMEOUT") == "yes"
@@ -4212,11 +4252,32 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
         encoding="utf-8",
     )
 
-    sub_env = {
-        key: val
-        for key, val in os.environ.items()
-        if key not in {"TWS_USERID", "TWS_PASSWORD", "TRADING_MODE", "DUAL_MODE"}
+    expected_pinned_control_env = {
+        "TRADING_MODE": "paper",
+        "DUAL_MODE": "no",
+        "CUSTOM_CONFIG": "no",
+        "GATEWAY_OR_TWS": "gateway",
+        "IBC_COMMAND": "gateway",
+        "HOME": "/home/ibgateway",
+        "IB_GATEWAY_VERSION": "10.53.1b",
+        "TWS_MAJOR_VRSN": "10.53.1b",
+        "IBC_PATH": "/home/ibgateway/ibc",
+        "IBC_INI": "/home/ibgateway/ibc/config.ini",
+        "IBC_INI_TMPL": "/home/ibgateway/ibc/config.ini.tmpl",
+        "TWS_PATH": "/home/ibgateway/Jts",
+        "TWS_INI": "jts.ini",
+        "TWS_INI_TMPL": "jts.ini.tmpl",
+        "SCRIPT_PATH": "/home/ibgateway/scripts",
+        "START_SCRIPTS": "",
+        "IBC_SCRIPTS": "",
+        "SSH_TUNNEL": "",
+        "VNC_SERVER_PASSWORD": "",
+        "VNC_SERVER_PASSWORD_FILE": "",
+        "TWS_PASSWORD_FILE": "",
+        "X_SCRIPTS": "x-scripts",
     }
+    scrubbed_keys = set(expected_pinned_control_env) | {"TWS_USERID", "TWS_PASSWORD"}
+    sub_env = {key: val for key, val in os.environ.items() if key not in scrubbed_keys}
     sub_env["RAW_TEST"] = "LEAKED"
     sub_env["WORD"] = "LEAKED_WORD"
 
@@ -4248,7 +4309,19 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
                 f"Expected run.sh dual/live predicate false (rc=1), got rc={pred.returncode}"
             )
 
-    # (a) Absent optional env_file -> credentials absent, TRADING_MODE=paper and DUAL_MODE=no.
+    def _assert_pinned_controls_and_pull_policy(rendered_doc: dict[str, Any]) -> None:
+        svc_doc = rendered_doc["services"]["ibkr-paper"]
+        assert svc_doc.get("pull_policy") == "never"
+        assert svc_doc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
+        assert svc_doc.get("build", {}).get("dockerfile") == "Dockerfile.ibkr-paper"
+        rendered_env = svc_doc["environment"]
+        for key, expected_val in expected_pinned_control_env.items():
+            assert rendered_env.get(key) == expected_val, (
+                f"Rendered compose env {key}={rendered_env.get(key)!r} != {expected_val!r}"
+            )
+        _assert_upstream_run_sh_dual_predicate_false(rendered_env)
+
+    # (a) Absent optional env_file -> credentials absent, pull_policy=never, all controls pinned.
     assert not disposable_env.exists()
     absent_proc = subprocess.run(
         [docker_exe, "compose", "-f", str(disposable_compose), "config", "--format", "json"],
@@ -4262,18 +4335,47 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
     absent_env = absent_doc["services"]["ibkr-paper"]["environment"]
     assert "TWS_USERID" not in absent_env
     assert "TWS_PASSWORD" not in absent_env
-    _assert_upstream_run_sh_dual_predicate_false(absent_env)
+    _assert_pinned_controls_and_pull_policy(absent_doc)
 
-    # (b) Present synthetic env_file with literal '$' values + TRADING_MODE=both + DUAL_MODE=yes
-    #     -> format: raw preserves exact '$' strings without shell expansion, and paper-only wins.
+    # (b) Present adversarial env_file with literal '$' credentials + every startup/IBC/script/
+    #     tunnel/VNC/password-file override -> format: raw preserves exact '$' credentials without
+    #     shell expansion, and every pinned control variable unconditionally wins over env_file.
     synthetic_uid = "user$RAW_TEST"
     synthetic_tok = "p$$w$WORD"
+    adversarial_lines = [
+        "CUSTOM_CONFIG=yes",
+        "IBC_INI=/tmp/live.ini",  # noqa: S108
+        "IBC_INI_TMPL=/tmp/live.tmpl",  # noqa: S108
+        "IBC_PATH=/tmp/evil",  # noqa: S108
+        "GATEWAY_OR_TWS=tws",
+        "IBC_COMMAND=tws",
+        "HOME=/tmp/evil-home",  # noqa: S108
+        "IB_GATEWAY_VERSION=9.99.9z",
+        "TWS_MAJOR_VRSN=9.99.9z",
+        "TWS_PATH=/tmp/evil-jts",  # noqa: S108
+        "TWS_INI=evil.ini",
+        "TWS_INI_TMPL=evil.tmpl",
+        "SCRIPT_PATH=/tmp/evil-scripts",  # noqa: S108
+        "START_SCRIPTS=evil",
+        "IBC_SCRIPTS=evil",
+        "SSH_TUNNEL=yes",
+        "VNC_SERVER_PASSWORD=secret",
+        "VNC_SERVER_PASSWORD_FILE=/etc/passwd",
+        "TWS_PASSWORD_FILE=/etc/passwd",
+        "X_SCRIPTS=evil-x",
+    ]
     for attempted_mode in ("both", "live"):
         disposable_env.write_text(
-            f"TWS_USERID={synthetic_uid}\n"
-            f"TWS_PASSWORD={synthetic_tok}\n"
-            f"TRADING_MODE={attempted_mode}\n"
-            "DUAL_MODE=yes\n",
+            "\n".join(
+                [
+                    f"TWS_USERID={synthetic_uid}",
+                    f"TWS_PASSWORD={synthetic_tok}",
+                    f"TRADING_MODE={attempted_mode}",
+                    "DUAL_MODE=yes",
+                    *adversarial_lines,
+                ]
+            )
+            + "\n",
             encoding="utf-8",
         )
         present_proc = subprocess.run(
@@ -4295,7 +4397,7 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
         assert str(present_env.get("TWS_PASSWORD")).replace("$$", "$") == synthetic_tok
         assert "LEAKED" not in str(present_env.get("TWS_USERID"))
         assert "LEAKED" not in str(present_env.get("TWS_PASSWORD"))
-        _assert_upstream_run_sh_dual_predicate_false(present_env)
+        _assert_pinned_controls_and_pull_policy(present_doc)
 
 
 def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
