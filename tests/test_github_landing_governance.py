@@ -2111,12 +2111,8 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     assert "s5-panel-chain" not in prod_body
 
     preflight_sh = (REPO_ROOT / "scripts" / "preflight_resume.sh").read_text(encoding="utf-8")
-    assert "--profile alerting up -d --wait --wait-timeout" in preflight_sh
-    assert "for _attempt in 1 2 3;" in preflight_sh
-    assert "TIER0_TAILSCALE_HOST" in preflight_sh
-    assert "TIER0_TAILSCALE_SHORT" in preflight_sh
-    assert "TIER0_TAILSCALE_IP" in preflight_sh
-    assert ".ts.net" not in preflight_sh
+    assert "config --services" in preflight_sh
+    assert " up -d " not in preflight_sh
 
 
 def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) -> None:
@@ -2784,8 +2780,8 @@ def test_guard_exec_mode_systemd_verify_and_cockpit_automation(tmp_path: Path) -
     # 2. Workstation guard invokes bash explicitly for primary & --reconcile fallback (no 126).
     guard_path = REPO_ROOT / "docker" / "systemd" / "tier0-workstation-sota-guard.service"
     guard_text = guard_path.read_text(encoding="utf-8")
-    assert "/usr/bin/bash /mnt/z/noesis/scripts/preflight_resume.sh" in guard_text
-    assert "/usr/bin/bash /mnt/z/noesis/scripts/preflight_resume.sh --reconcile" in guard_text
+    assert "/usr/bin/bash scripts/preflight_resume.sh" in guard_text
+    assert "/usr/bin/bash scripts/preflight_resume.sh --reconcile" in guard_text
     assert "(/mnt/z/noesis/scripts/preflight_resume.sh" not in guard_text
     assert "|| /mnt/z/noesis/scripts/preflight_resume.sh" not in guard_text
 
