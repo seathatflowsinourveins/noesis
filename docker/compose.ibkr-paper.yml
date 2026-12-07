@@ -1,11 +1,12 @@
 # Dedicated Paper-Only IBKR Gateway + IBC stack (standalone from docker/compose.sota.yml).
 # Official OSI upstream: https://github.com/gnzsnz/ib-gateway-docker (MIT) + IBC (Apache-2.0)
 # Guardrails:
-#   - PAPER ONLY (TRADING_MODE=paper); NEVER exposes forbidden live ports (4001/7496/8798/8796).
+#   - PAPER ONLY (TRADING_MODE=paper, DUAL_MODE=no); NEVER exposes forbidden live ports (4001/7496/8798/8796).
 #   - Loopback-only port bindings (127.0.0.1:4002 API, 127.0.0.1:5900 VNC).
 #   - ZERO IBKR credentials committed in compose YAML; optional host-local env_file
-#     (/mnt/z/sota-data/ib-gateway-paper/ibkr-paper.env, required: false) or interactive VNC/noVNC login
-#     maintains the Paper session 24/5 with persisted settings under /mnt/z/sota-data/ib-gateway-paper.
+#     (/mnt/z/sota-data/ib-gateway-paper.env, required: false, format: raw, outside the mounted settings dir)
+#     or interactive VNC/noVNC login maintains the Paper session 24/5 with persisted settings under
+#     /mnt/z/sota-data/ib-gateway-paper.
 
 name: ibkr-paper
 
@@ -13,7 +14,6 @@ services:
   ibkr-paper:
     # Local Openbox-enabled derivative built from pinned digest in docker/Dockerfile.ibkr-paper.
     image: tier0-sota-ibkr-paper:10.53.1b
-    pull_policy: build
     build:
       context: .
       dockerfile: Dockerfile.ibkr-paper
@@ -32,16 +32,19 @@ services:
         max-file: "3"
     restart: unless-stopped
     env_file:
-      - path: /mnt/z/sota-data/ib-gateway-paper/ibkr-paper.env
+      - path: /mnt/z/sota-data/ib-gateway-paper.env
         required: false
+        format: raw
     environment:
       # In Docker Compose 2.40.3, any TWS_USERID/TWS_PASSWORD key under environment: shadows
       # env_file with empty/null when shell vars are unset. Omitting them here enables both
       # absent-file interactive VNC/noVNC login and present-file loading from
-      # /mnt/z/sota-data/ib-gateway-paper/ibkr-paper.env; explicit one-off overrides use
-      # `docker compose run -e` or a Compose override file.
-      # Fixed TRADING_MODE: paper here unconditionally overrides any TRADING_MODE in env_file.
+      # /mnt/z/sota-data/ib-gateway-paper.env (format: raw preserves literal '$' characters);
+      # explicit one-off overrides use `docker compose run -e` or a Compose override file.
+      # Fixed TRADING_MODE: paper and DUAL_MODE: "no" unconditionally override any env_file values
+      # so upstream run.sh can never launch a live gateway.
       TRADING_MODE: paper
+      DUAL_MODE: "no"
       TWS_SETTINGS_PATH: /var/lib/ibgateway-settings
       TIME_ZONE: America/New_York
       AUTO_RESTART_TIME: "11:59 PM"

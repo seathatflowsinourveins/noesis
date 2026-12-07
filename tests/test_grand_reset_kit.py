@@ -8,6 +8,7 @@ import http.server
 import importlib.util
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -16,7 +17,7 @@ import threading
 import tomllib
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 import pytest
@@ -2984,19 +2985,45 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
         assert bad_secret not in compose_raw
 
     # Local Openbox-enabled build derived from pinned upstream digest + optional WSL env_file.
+    # Omit pull_policy: build so ordinary startup reuses the cached local image instead of
+    # rebuilding or forcing attended-login resets; prod-sync builds explicitly on Dockerfile change.
     assert svc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
-    assert svc.get("pull_policy") == "build"
+    assert "pull_policy" not in svc
+    assert svc.get("pull_policy") != "build"
     assert svc.get("build") == {"context": ".", "dockerfile": "Dockerfile.ibkr-paper"}
     assert svc.get("env_file") == [
         {
-            "path": "/mnt/z/sota-data/ib-gateway-paper/ibkr-paper.env",
+            "path": "/mnt/z/sota-data/ib-gateway-paper.env",
             "required": False,
+            "format": "raw",
         }
     ]
 
+    # Credential env_file host path must live strictly outside every volume mount source directory.
+    volumes = svc.get("volumes", [])
+    assert volumes, "ibkr-paper must declare its persisted settings volume"
+    mount_sources: list[PurePosixPath] = []
+    for vol in volumes:
+        if isinstance(vol, str):
+            mount_src = vol.split(":", 1)[0]
+        elif isinstance(vol, dict) and "source" in vol:
+            mount_src = str(vol["source"])
+        else:
+            raise AssertionError(f"Unsupported volume entry in compose.ibkr-paper.yml: {vol!r}")
+        mount_sources.append(PurePosixPath(posixpath.normpath(mount_src)))
+    for env_entry in svc["env_file"]:
+        env_path = PurePosixPath(posixpath.normpath(str(env_entry["path"])))
+        for mount_src in mount_sources:
+            assert env_path != mount_src, f"env_file {env_path} equals mount source {mount_src}"
+            assert not env_path.is_relative_to(mount_src), (
+                f"env_file {env_path} must not sit inside mounted volume {mount_src}"
+            )
+
     # Paper-only trading mode and interactive broker/2FA login controls preserved with zero creds.
+    # Pin DUAL_MODE: "no" alongside TRADING_MODE: paper so upstream run.sh cannot launch live.
     # Omit TWS_USERID/TWS_PASSWORD from environment: so optional env_file is not shadowed.
     assert env.get("TRADING_MODE") == "paper"
+    assert env.get("DUAL_MODE") == "no"
     assert "TWS_USERID" not in env
     assert "TWS_PASSWORD" not in env
     assert env.get("RELOGIN_AFTER_TWOFA_TIMEOUT") == "yes"
@@ -3180,7 +3207,7 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
         pytest.skip("docker compose plugin unavailable")
 
     compose_raw = (REPO_ROOT / "docker" / "compose.ibkr-paper.yml").read_text(encoding="utf-8")
-    env_path_line = "path: /mnt/z/sota-data/ib-gateway-paper/ibkr-paper.env"
+    env_path_line = "path: /mnt/z/sota-data/ib-gateway-paper.env"
     assert compose_raw.count(env_path_line) == 1
 
     disposable_env = tmp_path / "synthetic-ibkr-paper.env"
@@ -3193,10 +3220,40 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
     sub_env = {
         key: val
         for key, val in os.environ.items()
-        if key not in {"TWS_USERID", "TWS_PASSWORD", "TRADING_MODE"}
+        if key not in {"TWS_USERID", "TWS_PASSWORD", "TRADING_MODE", "DUAL_MODE"}
     }
+    sub_env["RAW_TEST"] = "LEAKED"
+    sub_env["WORD"] = "LEAKED_WORD"
 
-    # (a) Absent optional env_file -> credentials absent, TRADING_MODE remains paper.
+    def _assert_upstream_run_sh_dual_predicate_false(rendered_env: dict[str, Any]) -> None:
+        """Prove upstream run.sh:135-161 dual/live selection predicate evaluates false."""
+        trading_mode = str(rendered_env.get("TRADING_MODE", ""))
+        dual_mode = str(rendered_env.get("DUAL_MODE", ""))
+        assert trading_mode == "paper"
+        assert dual_mode == "no"
+        assert not (trading_mode == "both" or dual_mode == "yes")
+        bash_exe = shutil.which("bash")
+        if bash_exe is not None and not bash_exe.lower().endswith("\\system32\\bash.exe"):
+            pred = subprocess.run(
+                [
+                    bash_exe,
+                    "-c",
+                    '[[ "${TRADING_MODE}" == "both" || "${DUAL_MODE}" == "yes" ]]',
+                ],
+                env={
+                    "PATH": os.environ.get("PATH", ""),
+                    "TRADING_MODE": trading_mode,
+                    "DUAL_MODE": dual_mode,
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert pred.returncode == 1, (
+                f"Expected run.sh dual/live predicate false (rc=1), got rc={pred.returncode}"
+            )
+
+    # (a) Absent optional env_file -> credentials absent, TRADING_MODE=paper and DUAL_MODE=no.
     assert not disposable_env.exists()
     absent_proc = subprocess.run(
         [docker_exe, "compose", "-f", str(disposable_compose), "config", "--format", "json"],
@@ -3210,28 +3267,40 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
     absent_env = absent_doc["services"]["ibkr-paper"]["environment"]
     assert "TWS_USERID" not in absent_env
     assert "TWS_PASSWORD" not in absent_env
-    assert absent_env.get("TRADING_MODE") == "paper"
+    _assert_upstream_run_sh_dual_predicate_false(absent_env)
 
-    # (b) Present synthetic env_file with negative TRADING_MODE=live -> creds load, paper wins.
-    synthetic_uid = "synthetic_paper_user_600"
-    synthetic_tok = "synthetic_paper_token_600"
-    disposable_env.write_text(
-        f"TWS_USERID={synthetic_uid}\nTWS_PASSWORD={synthetic_tok}\nTRADING_MODE=live\n",
-        encoding="utf-8",
-    )
-    present_proc = subprocess.run(
-        [docker_exe, "compose", "-f", str(disposable_compose), "config", "--format", "json"],
-        env=sub_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert present_proc.returncode == 0, present_proc.stderr or present_proc.stdout
-    present_doc = json.loads(present_proc.stdout)
-    present_env = present_doc["services"]["ibkr-paper"]["environment"]
-    assert present_env.get("TWS_USERID") == synthetic_uid
-    assert present_env.get("TWS_PASSWORD") == synthetic_tok
-    assert present_env.get("TRADING_MODE") == "paper"
+    # (b) Present synthetic env_file with literal '$' values + TRADING_MODE=both + DUAL_MODE=yes
+    #     -> format: raw preserves exact '$' strings without shell expansion, and paper-only wins.
+    synthetic_uid = "user$RAW_TEST"
+    synthetic_tok = "p$$w$WORD"
+    for attempted_mode in ("both", "live"):
+        disposable_env.write_text(
+            f"TWS_USERID={synthetic_uid}\n"
+            f"TWS_PASSWORD={synthetic_tok}\n"
+            f"TRADING_MODE={attempted_mode}\n"
+            "DUAL_MODE=yes\n",
+            encoding="utf-8",
+        )
+        present_proc = subprocess.run(
+            [docker_exe, "compose", "-f", str(disposable_compose), "config", "--format", "json"],
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert present_proc.returncode == 0, present_proc.stderr or present_proc.stdout
+        present_doc = json.loads(present_proc.stdout)
+        present_env = present_doc["services"]["ibkr-paper"]["environment"]
+        # Docker Compose `config --format json` renders every literal `$` as `$$` for round-trip
+        # safety. Comparing against `.replace("$", "$$")` proves `format: raw` preserved every
+        # literal `$` (including `$$` and `$VAR` tokens) without shell expansion or `$$` collapse.
+        assert present_env.get("TWS_USERID") == synthetic_uid.replace("$", "$$")
+        assert present_env.get("TWS_PASSWORD") == synthetic_tok.replace("$", "$$")
+        assert str(present_env.get("TWS_USERID")).replace("$$", "$") == synthetic_uid
+        assert str(present_env.get("TWS_PASSWORD")).replace("$$", "$") == synthetic_tok
+        assert "LEAKED" not in str(present_env.get("TWS_USERID"))
+        assert "LEAKED" not in str(present_env.get("TWS_PASSWORD"))
+        _assert_upstream_run_sh_dual_predicate_false(present_env)
 
 
 def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:

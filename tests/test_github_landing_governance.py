@@ -1838,6 +1838,7 @@ def test_scheduled_drift_audit_and_release_verification_parity() -> None:
         "docker/Dockerfile.research",
         "docker/Dockerfile.sandbox",
         "docker/Dockerfile.xerj",
+        "docker/Dockerfile.ibkr-paper",
     ):
         assert f"docker buildx build --check -f {df} ." in drift_runs
     assert "uv tree --frozen --outdated" in drift_runs
@@ -1951,6 +1952,7 @@ def test_lock_proof_catches_downgrades_and_matches_ci(tmp_path: Path) -> None:
         "docker/Dockerfile.research",
         "docker/Dockerfile.sandbox",
         "docker/Dockerfile.xerj",
+        "docker/Dockerfile.ibkr-paper",
     ):
         assert f"docker buildx build --check -f {df} ." in pr_runs
     (lock_step,) = [
@@ -2051,9 +2053,20 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
             "docker/Dockerfile.research",
             "docker/Dockerfile.sandbox",
             "docker/Dockerfile.xerj",
+            "docker/Dockerfile.ibkr-paper",
         ):
             assert dockerfile in body, (os_name, dockerfile)
+        assert "tier0-sota-ibkr-paper" in body, os_name
         assert "DOCKER_PROOF_OK=1" in body, os_name
+
+    audit_body = _extract_just_os_recipe(just_text, "docker-audit", "unix")
+    for dockerfile in (
+        "docker/Dockerfile.research",
+        "docker/Dockerfile.sandbox",
+        "docker/Dockerfile.xerj",
+        "docker/Dockerfile.ibkr-paper",
+    ):
+        assert f"docker buildx build --check -f {dockerfile} ." in audit_body, dockerfile
 
     prod_body = _extract_just_os_recipe(just_text, "prod-sync", "unix")
     assert "set -euo pipefail" in prod_body
@@ -2073,14 +2086,26 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     assert 'mise -C "$repo" install --locked' in prod_body
     assert 'docker compose -p docker -f "$repo/docker/compose.sota.yml" build mlflow' in prod_body
     assert "compose\\.ibkr-paper\\.yml" in prod_body
+    assert "Dockerfile\\.ibkr-paper" in prod_body
+    assert (
+        'docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" build ibkr-paper'
+        in prod_body
+    )
     assert "tier0-live-tier1-telemetry.service" in prod_body
     assert "tier0-live-tier1-telemetry.timer" in prod_body
     assert (REPO_ROOT / ".dockerignore").is_file()
     bake_hcl = (REPO_ROOT / "docker" / "docker-bake.hcl").read_text(encoding="utf-8")
     assert 'variable "TAG"' in bake_hcl
-    for target_name in ("research", "sandbox", "xerj"):
+    assert 'targets = ["research", "sandbox", "xerj", "ibkr-paper"]' in bake_hcl
+    for target_name in ("research", "sandbox", "xerj", "ibkr-paper"):
         assert f'target "{target_name}"' in bake_hcl
-    for df_name in ("Dockerfile.research", "Dockerfile.sandbox", "Dockerfile.xerj"):
+    assert 'dockerfile = "docker/Dockerfile.ibkr-paper"' in bake_hcl
+    for df_name in (
+        "Dockerfile.research",
+        "Dockerfile.sandbox",
+        "Dockerfile.xerj",
+        "Dockerfile.ibkr-paper",
+    ):
         df_text = (REPO_ROOT / "docker" / df_name).read_text(encoding="utf-8")
         assert "org.opencontainers.image." in df_text, df_name
     research_df = (REPO_ROOT / "docker" / "Dockerfile.research").read_text(encoding="utf-8")
@@ -2751,6 +2776,67 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     assert len(tearsheets_rm_indices) == 1, calls_f
     assert tearsheets_up_indices[0] < tearsheets_rm_indices[0] < tearsheets_up_indices[1], calls_f
     assert "HOST=demo.example.ts.net SHORT=demo IP=100.64.0.9" in calls_f[tearsheets_rm_indices[0]]
+
+    # Scenario G1: docker/Dockerfile.ibkr-paper-only change builds ibkr-paper BEFORE up -d
+    # and does NOT emit the manual Sandbox/XERJ notice.
+    (seed / "docker" / "Dockerfile.ibkr-paper").write_text("FROM scratch\n# v1\n", encoding="utf-8")
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "ibkr-paper dockerfile only")
+    git(seed, "push", "origin", "main")
+
+    log_file.write_text("", encoding="utf-8")
+    fail_count_file.write_text("0\n", encoding="utf-8")
+    res_g1 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_g1.returncode == 0, res_g1.stdout + res_g1.stderr
+    assert "PROD_SYNC_OK=1" in res_g1.stdout
+    assert (
+        "Sandbox/XERJ Dockerfiles or non-system/removed systemd units changed" not in res_g1.stdout
+    )
+    calls_g1 = log_file.read_text(encoding="utf-8").splitlines()
+    ibkr_build_indices = [
+        idx
+        for idx, c in enumerate(calls_g1)
+        if f"compose -p ibkr-paper -f {prod_repo}/docker/compose.ibkr-paper.yml build ibkr-paper"
+        in c
+    ]
+    ibkr_up_indices = [
+        idx
+        for idx, c in enumerate(calls_g1)
+        if f"compose -p ibkr-paper -f {prod_repo}/docker/compose.ibkr-paper.yml "
+        "up -d --wait --wait-timeout 60" in c
+    ]
+    assert len(ibkr_build_indices) == 1, calls_g1
+    assert len(ibkr_up_indices) == 1, calls_g1
+    assert ibkr_build_indices[0] < ibkr_up_indices[0], calls_g1
+
+    # Scenario G2: docker/compose.ibkr-paper.yml-only change runs up -d WITHOUT rebuilding image.
+    (seed / "docker" / "compose.ibkr-paper.yml").write_text("services: {}\n", encoding="utf-8")
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "ibkr-paper compose only")
+    git(seed, "push", "origin", "main")
+
+    log_file.write_text("", encoding="utf-8")
+    fail_count_file.write_text("0\n", encoding="utf-8")
+    res_g2 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_g2.returncode == 0, res_g2.stdout + res_g2.stderr
+    assert "PROD_SYNC_OK=1" in res_g2.stdout
+    calls_g2 = log_file.read_text(encoding="utf-8").splitlines()
+    assert not any("build ibkr-paper" in c for c in calls_g2), calls_g2
+    assert any(
+        f"compose -p ibkr-paper -f {prod_repo}/docker/compose.ibkr-paper.yml "
+        "up -d --wait --wait-timeout 60" in c
+        for c in calls_g2
+    ), calls_g2
 
 
 def test_guard_exec_mode_systemd_verify_and_cockpit_automation(tmp_path: Path) -> None:

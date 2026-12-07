@@ -724,6 +724,7 @@ docker-audit:
     docker buildx build --check -f docker/Dockerfile.research .
     docker buildx build --check -f docker/Dockerfile.sandbox .
     docker buildx build --check -f docker/Dockerfile.xerj .
+    docker buildx build --check -f docker/Dockerfile.ibkr-paper .
     if command -v trivy >/dev/null 2>&1; then
       trivy config --severity HIGH,CRITICAL --exit-code 1 docker/
     fi
@@ -844,12 +845,13 @@ docker-proof tag="pr-proof": compose-config
     docker build -f docker/Dockerfile.research -t "tier0-sota-research:${tag}" .
     docker build -f docker/Dockerfile.sandbox -t "tier0-sota-aideml-sandbox:${tag}" .
     docker build -f docker/Dockerfile.xerj -t "tier0-sota-xerj:${tag}" .
-    echo "DOCKER_PROOF_OK=1 tag=${tag} images=tier0-sota-research,tier0-sota-aideml-sandbox,tier0-sota-xerj"
+    docker build -f docker/Dockerfile.ibkr-paper -t "tier0-sota-ibkr-paper:${tag}" .
+    echo "DOCKER_PROOF_OK=1 tag=${tag} images=tier0-sota-research,tier0-sota-aideml-sandbox,tier0-sota-xerj,tier0-sota-ibkr-paper"
 
 # Build custom Dockerfiles under disposable test tag (never :latest) + validate Compose configs (ADR-0032 container proof)
 [windows]
 docker-proof tag="pr-proof": compose-config
-    $ErrorActionPreference = 'Stop'; $tag = '{{tag}}'; if ([string]::IsNullOrWhiteSpace($tag) -or $tag -eq 'latest' -or $tag -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "docker-proof FAIL: tag must be a non-latest valid Docker tag (got: '$tag')" }; docker build -f docker/Dockerfile.research -t "tier0-sota-research:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.sandbox -t "tier0-sota-aideml-sandbox:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.xerj -t "tier0-sota-xerj:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Host "DOCKER_PROOF_OK=1 tag=$tag images=tier0-sota-research,tier0-sota-aideml-sandbox,tier0-sota-xerj"
+    $ErrorActionPreference = 'Stop'; $tag = '{{tag}}'; if ([string]::IsNullOrWhiteSpace($tag) -or $tag -eq 'latest' -or $tag -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "docker-proof FAIL: tag must be a non-latest valid Docker tag (got: '$tag')" }; docker build -f docker/Dockerfile.research -t "tier0-sota-research:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.sandbox -t "tier0-sota-aideml-sandbox:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.xerj -t "tier0-sota-xerj:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.ibkr-paper -t "tier0-sota-ibkr-paper:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Host "DOCKER_PROOF_OK=1 tag=$tag images=tier0-sota-research,tier0-sota-aideml-sandbox,tier0-sota-xerj,tier0-sota-ibkr-paper"
 
 # Safely fast-forward production checkout on main, verify risk.py SHA-256, sync lockfiles/services & run preflight
 [unix]
@@ -1012,7 +1014,10 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
     if [[ "$research_rebuilt" -eq 1 ]] || printf '%s\n' "$changed" | grep -Eq '^docker/compose\.sota\.yml$'; then
       compose_up_wait
     fi
-    if printf '%s\n' "$changed" | grep -Eq '^docker/compose\.ibkr-paper\.yml$'; then
+    if printf '%s\n' "$changed" | grep -Eq '^docker/compose\.ibkr-paper\.yml$|^docker/Dockerfile\.ibkr-paper$'; then
+      if printf '%s\n' "$changed" | grep -Eq '^docker/Dockerfile\.ibkr-paper$'; then
+        docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" build ibkr-paper
+      fi
       ibkr_attempt=1
       while true; do
         if docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" up -d --wait --wait-timeout 60; then
