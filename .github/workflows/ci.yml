@@ -532,6 +532,7 @@ jobs:
           docker buildx build --check -f docker/Dockerfile.research .
           docker buildx build --check -f docker/Dockerfile.sandbox .
           docker buildx build --check -f docker/Dockerfile.xerj .
+          docker buildx build --check -f docker/Dockerfile.ibkr-paper .
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -654,6 +655,7 @@ jobs:
           docker buildx build --check -f docker/Dockerfile.research .
           docker buildx build --check -f docker/Dockerfile.sandbox .
           docker buildx build --check -f docker/Dockerfile.xerj .
+          docker buildx build --check -f docker/Dockerfile.ibkr-paper .
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
