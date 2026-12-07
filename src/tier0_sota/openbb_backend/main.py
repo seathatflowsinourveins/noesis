@@ -5443,6 +5443,60 @@ def _apply_movers_partial_overlays(
     return out
 
 
+def _auth_state_sig(authoritative_state: dict[str, Any] | None) -> tuple[str, ...] | None:
+    if authoritative_state is None:
+        return None
+    raw = authoritative_state.get("sig")
+    if isinstance(raw, tuple):
+        return _normalize_auth_sig(raw)
+    return None
+
+
+def _auth_state_epoch(authoritative_state: dict[str, Any] | None) -> int:
+    if authoritative_state is None:
+        return 0
+    raw = authoritative_state.get("epoch", 0)
+    return int(raw) if isinstance(raw, int) else 0
+
+
+def _advance_auth_state(
+    authoritative_state: dict[str, Any] | None,
+    new_sig: tuple[str, ...] | None,
+) -> bool:
+    """Atomically advance authoritative_state under eff_lock when sig changes."""
+    norm_new = _normalize_auth_sig(new_sig)
+    if authoritative_state is None or norm_new is None:
+        return False
+    if norm_new == _auth_state_sig(authoritative_state):
+        return False
+    authoritative_state["sig"] = norm_new
+    authoritative_state["epoch"] = _auth_state_epoch(authoritative_state) + 1
+    return True
+
+
+def _read_authoritative_snapshot(
+    snapshot_fn: Callable[[], list[dict[str, Any]]],
+    authoritative_watch_paths: tuple[Path, ...] | None,
+    *,
+    max_attempts: int = 3,
+) -> tuple[list[dict[str, Any]], tuple[str, ...] | None] | None:
+    """Bracket a complete snapshot read with authoritative file signatures before & after.
+
+    Returns ``(rows, snap_sig)`` iff ``sig_before == sig_after`` (untorn), or ``None`` if
+    authoritative files changed across all bounded retry attempts.
+    """
+    if authoritative_watch_paths is None:
+        return snapshot_fn(), None
+    attempts = max(1, int(max_attempts))
+    for _ in range(attempts):
+        sig_before = _normalize_auth_sig(_files_content_signature(authoritative_watch_paths))
+        rows = snapshot_fn()
+        sig_after = _normalize_auth_sig(_files_content_signature(authoritative_watch_paths))
+        if sig_before is not None and sig_before == sig_after:
+            return rows, sig_before
+    return None
+
+
 def _reconcile_movers_authoritative_overlays(
     rows: list[dict[str, Any]],
     partial_overlays: dict[str, tuple[str, dict[str, Any], tuple[str, ...] | None]],
@@ -5450,16 +5504,16 @@ def _reconcile_movers_authoritative_overlays(
     row_id_col: str,
     cur_auth_sig: tuple[str, ...] | None,
     authoritative_watch_paths: tuple[Path, ...] | None,
-    authoritative_state: dict[str, tuple[str, ...]] | None,
+    authoritative_state: dict[str, Any] | None,
     fallback_auth_change: bool,
 ) -> list[dict[str, Any]]:
     """Apply the unified authoritative supersession & overlay rule for poll and notify paths."""
     norm_cur_sig = _normalize_auth_sig(cur_auth_sig)
     if authoritative_watch_paths is not None and authoritative_state is not None:
-        prev_sig = _normalize_auth_sig(authoritative_state.get("sig"))
+        prev_sig = _auth_state_sig(authoritative_state)
         authoritative_changed = norm_cur_sig is None or norm_cur_sig != prev_sig
         if authoritative_changed and norm_cur_sig is not None:
-            authoritative_state["sig"] = norm_cur_sig
+            _advance_auth_state(authoritative_state, norm_cur_sig)
     else:
         authoritative_changed = fallback_auth_change
     if authoritative_changed:
@@ -5485,6 +5539,75 @@ def _reconcile_movers_authoritative_overlays(
         full_membership=True,
         current_auth_sig=norm_cur_sig,
     )
+
+
+async def _collect_authoritative_snapshot_deltas(
+    snapshot_fn: Callable[[], list[dict[str, Any]]],
+    *,
+    row_id_col: str,
+    last_fingerprints: dict[str, str],
+    eff_lock: asyncio.Lock,
+    partial_overlays: dict[str, tuple[str, dict[str, Any], tuple[str, ...] | None]] | None,
+    authoritative_watch_paths: tuple[Path, ...] | None,
+    authoritative_state: dict[str, Any] | None,
+    fallback_auth_change: bool,
+    max_attempts: int = 3,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Read an authoritative-bound snapshot and compute full-membership deltas under eff_lock.
+
+    Torn reads (``sig_before != sig_after``) and snapshots superseded before acquiring
+    ``eff_lock`` (either by a newer ``authoritative_state`` epoch/signature or by newer
+    on-disk authoritative files) are discarded without mutating overlays,
+    ``authoritative_state``, or ``last_fingerprints`` and cleanly re-read up to
+    ``max_attempts`` times.
+    """
+    attempts = max(1, int(max_attempts)) if authoritative_watch_paths is not None else 1
+    for _ in range(attempts):
+        async with eff_lock:
+            snap_epoch = _auth_state_epoch(authoritative_state)
+        snap = await asyncio.to_thread(
+            _read_authoritative_snapshot,
+            snapshot_fn,
+            authoritative_watch_paths,
+            max_attempts=1,
+        )
+        if snap is None:
+            continue
+        rows, snap_sig = snap
+        async with eff_lock:
+            if authoritative_watch_paths is not None:
+                if snap_sig is None:
+                    continue
+                state_sig = _auth_state_sig(authoritative_state)
+                state_epoch = _auth_state_epoch(authoritative_state)
+                if state_epoch > snap_epoch and snap_sig != state_sig:
+                    continue
+                live_disk_sig = _normalize_auth_sig(
+                    await asyncio.to_thread(_files_content_signature, authoritative_watch_paths)
+                )
+                if live_disk_sig is None or live_disk_sig != snap_sig:
+                    continue
+            eff_rows = rows
+            if partial_overlays is not None:
+                eff_rows = _reconcile_movers_authoritative_overlays(
+                    rows,
+                    partial_overlays,
+                    row_id_col=row_id_col,
+                    cur_auth_sig=snap_sig,
+                    authoritative_watch_paths=authoritative_watch_paths,
+                    authoritative_state=authoritative_state,
+                    fallback_auth_change=fallback_auth_change,
+                )
+            elif authoritative_watch_paths is not None and authoritative_state is not None:
+                _advance_auth_state(authoritative_state, snap_sig)
+            delta_frames = _compute_aggrid_delta_frames(
+                eff_rows,
+                row_id_col=row_id_col,
+                last_fingerprints=last_fingerprints,
+                full_membership=True,
+            )
+            return True, delta_frames
+    return False, []
 
 
 def _prepare_movers_partial_valkey_update(
@@ -6272,7 +6395,7 @@ async def _valkey_subscribe_loop(
     wake_event: asyncio.Event | None = None,
     partial_overlays: dict[str, tuple[str, dict[str, Any], tuple[str, ...] | None]] | None = None,
     authoritative_watch_paths: tuple[Path, ...] | None = None,
-    authoritative_state: dict[str, tuple[str, ...]] | None = None,
+    authoritative_state: dict[str, Any] | None = None,
 ) -> None:
     if not _valkey_pubsub_enabled():
         return
@@ -6282,6 +6405,13 @@ async def _valkey_subscribe_loop(
     eff_overlays: dict[str, tuple[str, dict[str, Any], tuple[str, ...] | None]] = (
         partial_overlays if partial_overlays is not None else {}
     )
+
+    def _resync_movers_snapshot() -> list[dict[str, Any]]:
+        return _build_live_movers_stream_rows(
+            source="valkey_disk_resync",
+            channel=channel,
+        )
+
     while not eff_stop.is_set():
         writer: asyncio.StreamWriter | None = None
         try:
@@ -6317,12 +6447,29 @@ async def _valkey_subscribe_loop(
                                 _is_stale_movers_valkey_payload, parsed_msg
                             ):
                                 continue
-                            disk_rows = await asyncio.to_thread(
-                                _build_live_movers_stream_rows,
-                                source="valkey_disk_resync",
-                                channel=channel,
+                            _committed, delta_frames = await _collect_authoritative_snapshot_deltas(
+                                _resync_movers_snapshot,
+                                row_id_col=row_id_col,
+                                last_fingerprints=eff_fps,
+                                eff_lock=eff_lock,
+                                partial_overlays=eff_overlays,
+                                authoritative_watch_paths=authoritative_watch_paths,
+                                authoritative_state=authoritative_state,
+                                fallback_auth_change=True,
                             )
-                            cur_auth_sig = (
+                            for delta_frame in delta_frames:
+                                await out_queue.put(delta_frame)
+                            continue
+                        partial_attempts = 3 if authoritative_watch_paths is not None else 1
+                        for _ in range(partial_attempts):
+                            async with eff_lock:
+                                prev_epoch = _auth_state_epoch(authoritative_state)
+                                prev_auth_sig = _auth_state_sig(authoritative_state)
+                                overlay_snapshot = {
+                                    k: (gen, dict(fields), ov_sig)
+                                    for k, (gen, fields, ov_sig) in eff_overlays.items()
+                                }
+                            sig_before = (
                                 _normalize_auth_sig(
                                     await asyncio.to_thread(
                                         _files_content_signature, authoritative_watch_paths
@@ -6331,148 +6478,126 @@ async def _valkey_subscribe_loop(
                                 if authoritative_watch_paths is not None
                                 else None
                             )
-                            async with eff_lock:
-                                eff_rows = _reconcile_movers_authoritative_overlays(
-                                    disk_rows,
-                                    eff_overlays,
-                                    row_id_col=row_id_col,
-                                    cur_auth_sig=cur_auth_sig,
-                                    authoritative_watch_paths=authoritative_watch_paths,
-                                    authoritative_state=authoritative_state,
-                                    fallback_auth_change=True,
-                                )
-                                delta_frames = _compute_aggrid_delta_frames(
-                                    eff_rows,
-                                    row_id_col=row_id_col,
-                                    last_fingerprints=eff_fps,
-                                    full_membership=True,
-                                )
-                            for delta_frame in delta_frames:
-                                await out_queue.put(delta_frame)
-                            continue
-                        cur_auth_sig = (
-                            _normalize_auth_sig(
-                                await asyncio.to_thread(
-                                    _files_content_signature, authoritative_watch_paths
-                                )
-                            )
-                            if authoritative_watch_paths is not None
-                            else None
-                        )
-                        async with eff_lock:
-                            prev_auth_sig = (
-                                _normalize_auth_sig(authoritative_state.get("sig"))
-                                if authoritative_state is not None
-                                else None
-                            )
                             scan_unchanged = (
-                                cur_auth_sig is not None
+                                sig_before is not None
                                 and authoritative_state is not None
-                                and cur_auth_sig == prev_auth_sig
+                                and sig_before == prev_auth_sig
                             )
-                            overlay_snapshot = {
-                                k: (gen, dict(fields), ov_sig)
-                                for k, (gen, fields, ov_sig) in eff_overlays.items()
-                            }
-                        partial_res = await asyncio.to_thread(
-                            _prepare_movers_partial_valkey_update,
-                            parsed_msg,
-                            channel=channel,
-                            existing_overlays=overlay_snapshot,
-                            preserve_across_liveness=scan_unchanged,
-                            current_auth_sig=cur_auth_sig,
-                        )
-                        if partial_res is None:
-                            continue
-                        merged_row, disk_rows_with_overlay = partial_res
-                        partial_fields = (
-                            _extract_movers_partial_fields(parsed_msg)
-                            if isinstance(parsed_msg, dict)
-                            else {}
-                        )
-                        merged_sym = str(merged_row.get("symbol") or "").strip().upper()
-                        merged_gen = str(merged_row.get("generation_hash") or "").strip()
-                        async with eff_lock:
-                            live_auth_sig = (
-                                _normalize_auth_sig(authoritative_state.get("sig"))
-                                if authoritative_state is not None
-                                else None
+                            partial_res = await asyncio.to_thread(
+                                _prepare_movers_partial_valkey_update,
+                                parsed_msg,
+                                channel=channel,
+                                existing_overlays=overlay_snapshot,
+                                preserve_across_liveness=scan_unchanged,
+                                current_auth_sig=sig_before,
                             )
-                            if (
-                                cur_auth_sig is not None
-                                and live_auth_sig is not None
-                                and live_auth_sig != prev_auth_sig
-                                and live_auth_sig != cur_auth_sig
-                            ):
-                                continue
-                            if not scan_unchanged:
-                                _supersede_movers_partial_overlays(
-                                    disk_rows_with_overlay,
-                                    eff_overlays,
-                                    row_id_col=row_id_col,
-                                    current_auth_sig=cur_auth_sig,
+                            if authoritative_watch_paths is not None:
+                                sig_after = _normalize_auth_sig(
+                                    await asyncio.to_thread(
+                                        _files_content_signature, authoritative_watch_paths
+                                    )
                                 )
-                                if (
-                                    authoritative_state is not None
-                                    and cur_auth_sig is not None
-                                    and live_auth_sig == prev_auth_sig
-                                ):
-                                    authoritative_state["sig"] = cur_auth_sig
-                            if merged_sym and merged_gen and partial_fields:
-                                prev_ov = eff_overlays.get(merged_sym)
-                                if prev_ov is not None and _overlay_matches_authoritative(
-                                    ov_gen=prev_ov[0],
-                                    ov_auth_sig=prev_ov[2],
-                                    row_gen=merged_gen,
-                                    current_auth_sig=cur_auth_sig,
-                                    preserve_across_liveness=scan_unchanged,
-                                ):
-                                    updated_fields = dict(prev_ov[1])
-                                    updated_fields.update(partial_fields)
+                                if sig_before is None or sig_before != sig_after:
+                                    continue
+                            if partial_res is None:
+                                break
+                            cur_auth_sig = sig_before
+                            merged_row, disk_rows_with_overlay = partial_res
+                            partial_fields = (
+                                _extract_movers_partial_fields(parsed_msg)
+                                if isinstance(parsed_msg, dict)
+                                else {}
+                            )
+                            merged_sym = str(merged_row.get("symbol") or "").strip().upper()
+                            merged_gen = str(merged_row.get("generation_hash") or "").strip()
+                            delta_frames = []
+                            committed = False
+                            async with eff_lock:
+                                live_auth_sig = _auth_state_sig(authoritative_state)
+                                live_epoch = _auth_state_epoch(authoritative_state)
+                                if authoritative_watch_paths is not None:
+                                    if cur_auth_sig is None:
+                                        continue
+                                    if live_epoch > prev_epoch and cur_auth_sig != live_auth_sig:
+                                        continue
+                                    live_disk_sig = _normalize_auth_sig(
+                                        await asyncio.to_thread(
+                                            _files_content_signature, authoritative_watch_paths
+                                        )
+                                    )
+                                    if live_disk_sig is None or live_disk_sig != cur_auth_sig:
+                                        continue
+                                effective_scan_unchanged = (
+                                    cur_auth_sig is not None
+                                    and authoritative_state is not None
+                                    and cur_auth_sig == live_auth_sig
+                                )
+                                if not effective_scan_unchanged:
+                                    _supersede_movers_partial_overlays(
+                                        disk_rows_with_overlay,
+                                        eff_overlays,
+                                        row_id_col=row_id_col,
+                                        current_auth_sig=cur_auth_sig,
+                                    )
+                                    _advance_auth_state(authoritative_state, cur_auth_sig)
+                                if merged_sym and merged_gen and partial_fields:
+                                    prev_ov = eff_overlays.get(merged_sym)
+                                    if prev_ov is not None and _overlay_matches_authoritative(
+                                        ov_gen=prev_ov[0],
+                                        ov_auth_sig=prev_ov[2],
+                                        row_gen=merged_gen,
+                                        current_auth_sig=cur_auth_sig,
+                                        preserve_across_liveness=effective_scan_unchanged,
+                                    ):
+                                        updated_fields = dict(prev_ov[1])
+                                        updated_fields.update(partial_fields)
+                                    else:
+                                        updated_fields = dict(partial_fields)
+                                    eff_overlays[merged_sym] = (
+                                        merged_gen,
+                                        updated_fields,
+                                        cur_auth_sig,
+                                    )
+                                disk_ids = {
+                                    str(r.get("symbol") or "").strip().upper()
+                                    for r in disk_rows_with_overlay
+                                    if r.get("symbol")
+                                }
+                                if disk_ids != set(eff_fps.keys()):
+                                    overlaid_rows = _apply_movers_partial_overlays(
+                                        disk_rows_with_overlay,
+                                        eff_overlays,
+                                        row_id_col=row_id_col,
+                                        preserve_across_liveness=effective_scan_unchanged,
+                                        full_membership=True,
+                                        current_auth_sig=cur_auth_sig,
+                                    )
+                                    delta_frames = _compute_aggrid_delta_frames(
+                                        overlaid_rows,
+                                        row_id_col=row_id_col,
+                                        last_fingerprints=eff_fps,
+                                        full_membership=True,
+                                    )
                                 else:
-                                    updated_fields = dict(partial_fields)
-                                eff_overlays[merged_sym] = (
-                                    merged_gen,
-                                    updated_fields,
-                                    cur_auth_sig,
-                                )
-                            disk_ids = {
-                                str(r.get("symbol") or "").strip().upper()
-                                for r in disk_rows_with_overlay
-                                if r.get("symbol")
-                            }
-                            if disk_ids != set(eff_fps.keys()):
-                                overlaid_rows = _apply_movers_partial_overlays(
-                                    disk_rows_with_overlay,
-                                    eff_overlays,
-                                    row_id_col=row_id_col,
-                                    preserve_across_liveness=scan_unchanged,
-                                    full_membership=True,
-                                    current_auth_sig=cur_auth_sig,
-                                )
-                                delta_frames = _compute_aggrid_delta_frames(
-                                    overlaid_rows,
-                                    row_id_col=row_id_col,
-                                    last_fingerprints=eff_fps,
-                                    full_membership=True,
-                                )
-                            else:
-                                overlaid_single = _apply_movers_partial_overlays(
-                                    [merged_row],
-                                    eff_overlays,
-                                    row_id_col=row_id_col,
-                                    preserve_across_liveness=scan_unchanged,
-                                    full_membership=False,
-                                    current_auth_sig=cur_auth_sig,
-                                )
-                                delta_frames = _compute_aggrid_delta_frames(
-                                    overlaid_single,
-                                    row_id_col=row_id_col,
-                                    last_fingerprints=eff_fps,
-                                    full_membership=False,
-                                )
-                        for delta_frame in delta_frames:
-                            await out_queue.put(delta_frame)
+                                    overlaid_single = _apply_movers_partial_overlays(
+                                        [merged_row],
+                                        eff_overlays,
+                                        row_id_col=row_id_col,
+                                        preserve_across_liveness=effective_scan_unchanged,
+                                        full_membership=False,
+                                        current_auth_sig=cur_auth_sig,
+                                    )
+                                    delta_frames = _compute_aggrid_delta_frames(
+                                        overlaid_single,
+                                        row_id_col=row_id_col,
+                                        last_fingerprints=eff_fps,
+                                        full_membership=False,
+                                    )
+                                committed = True
+                            if committed:
+                                for delta_frame in delta_frames:
+                                    await out_queue.put(delta_frame)
+                                break
                         continue
                     if isinstance(parsed_msg, dict) and parsed_msg.get("op") == "remove":
                         raw_ids = parsed_msg.get("ids")
@@ -6564,17 +6689,20 @@ async def _manifest_mtime_watcher(
     idle_reval_seconds: float = 1.0,
     partial_overlays: dict[str, tuple[str, dict[str, Any], tuple[str, ...] | None]] | None = None,
     authoritative_watch_paths: tuple[Path, ...] | None = None,
-    authoritative_state: dict[str, tuple[str, ...]] | None = None,
+    authoritative_state: dict[str, Any] | None = None,
 ) -> None:
     eff_stop = stop_event or asyncio.Event()
     eff_wake = wake_event or asyncio.Event()
     eff_lock = state_lock or asyncio.Lock()
     last_sig = initial_sig if initial_sig is not None else _stat_signature(watch_paths)
-    eff_auth_state: dict[str, tuple[str, ...]] | None = (
+    eff_auth_state: dict[str, Any] | None = (
         authoritative_state
         if authoritative_state is not None
         else (
-            {"sig": _files_content_signature(authoritative_watch_paths)}
+            {
+                "sig": _normalize_auth_sig(_files_content_signature(authoritative_watch_paths)),
+                "epoch": 1,
+            }
             if authoritative_watch_paths is not None
             else None
         )
@@ -6584,40 +6712,19 @@ async def _manifest_mtime_watcher(
 
     async def _evaluate_and_emit(*, watch_triggered: bool) -> None:
         nonlocal last_eval_t
-        rows = await asyncio.to_thread(snapshot_fn)
-        cur_auth_sig = (
-            _normalize_auth_sig(
-                await asyncio.to_thread(_files_content_signature, authoritative_watch_paths)
-            )
-            if authoritative_watch_paths is not None
-            else None
+        committed, delta_frames = await _collect_authoritative_snapshot_deltas(
+            snapshot_fn,
+            row_id_col=row_id_col,
+            last_fingerprints=last_fingerprints,
+            eff_lock=eff_lock,
+            partial_overlays=partial_overlays,
+            authoritative_watch_paths=authoritative_watch_paths,
+            authoritative_state=eff_auth_state,
+            fallback_auth_change=watch_triggered,
         )
+        if not committed:
+            return
         last_eval_t = loop.time()
-        async with eff_lock:
-            eff_rows = rows
-            if partial_overlays is not None:
-                eff_rows = _reconcile_movers_authoritative_overlays(
-                    rows,
-                    partial_overlays,
-                    row_id_col=row_id_col,
-                    cur_auth_sig=cur_auth_sig,
-                    authoritative_watch_paths=authoritative_watch_paths,
-                    authoritative_state=eff_auth_state,
-                    fallback_auth_change=watch_triggered,
-                )
-            elif (
-                authoritative_watch_paths is not None
-                and eff_auth_state is not None
-                and cur_auth_sig is not None
-                and cur_auth_sig != _normalize_auth_sig(eff_auth_state.get("sig"))
-            ):
-                eff_auth_state["sig"] = cur_auth_sig
-            delta_frames = _compute_aggrid_delta_frames(
-                eff_rows,
-                row_id_col=row_id_col,
-                last_fingerprints=last_fingerprints,
-                full_membership=True,
-            )
         for frame in delta_frames:
             await out_queue.put(frame)
 
@@ -6703,15 +6810,35 @@ async def _stream_finos_aggrid_ws(
     wake_event = asyncio.Event()
     loop = asyncio.get_running_loop()
 
-    # Capture initial stat & authoritative content signatures BEFORE reading initial_fn
-    # so post-boot replacements are caught.
+    # Capture initial stat & authoritative content signatures bracketed around initial_fn
+    # so initial_rows matches authoritative_state and post-boot replacements are caught.
     initial_sig = _stat_signature(watch_paths)
-    authoritative_state: dict[str, tuple[str, ...]] | None = (
-        {"sig": _files_content_signature(authoritative_watch_paths)}
-        if authoritative_watch_paths is not None
-        else None
-    )
-    initial_rows = _with_finos_id(await asyncio.to_thread(initial_fn), row_id_col)
+    if authoritative_watch_paths is not None:
+        initial_snap: tuple[list[dict[str, Any]], tuple[str, ...] | None] | None = None
+        for _ in range(3):
+            initial_sig = _stat_signature(watch_paths)
+            initial_snap = await asyncio.to_thread(
+                _read_authoritative_snapshot,
+                initial_fn,
+                authoritative_watch_paths,
+                max_attempts=1,
+            )
+            if initial_snap is not None:
+                break
+        if initial_snap is not None:
+            raw_initial_rows, initial_auth_sig = initial_snap
+        else:
+            initial_sig = _stat_signature(watch_paths)
+            raw_initial_rows = await asyncio.to_thread(initial_fn)
+            initial_auth_sig = None
+        authoritative_state: dict[str, Any] | None = {
+            "sig": initial_auth_sig,
+            "epoch": 1,
+        }
+    else:
+        raw_initial_rows = await asyncio.to_thread(initial_fn)
+        authoritative_state = None
+    initial_rows = _with_finos_id(raw_initial_rows, row_id_col)
     for row in initial_rows:
         last_fingerprints[str(row["id"])] = _row_diff_fingerprint(row)
     await websocket.send_json({"op": "snapshot", "rows": initial_rows})

@@ -2293,3 +2293,315 @@ def test_r4_f3_ws_finos_live_movers_movers_only_replacement_converges_both_order
             "AAPL": 205.0,
         }
     )
+
+
+def test_r5_f3_ws_finos_live_movers_delayed_watcher_stale_snapshot_race_and_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5 F3: Delayed watcher holding stale 1-symbol snapshot (NVDA 100) across a new scan
+    adding AAPL (205) + Valkey quote (AAPL 210) never removes AAPL or rolls back NVDA,
+    preserves AAPL=210 across the delayed watcher and subsequent idle poll, delivers NVDA=111,
+    and supersedes accepted quotes on a later authoritative scan; verified across torn-read
+    delay, pre-lock delay, and matched watcher-before-scan control."""
+    import threading
+
+    def _write_r5_scan(
+        manifest_dir: Path,
+        rows: list[dict[str, Any]],
+        *,
+        ts: str,
+        scan_id: str,
+    ) -> None:
+        _atomic_write_json_638(
+            manifest_dir / "live_whole_market_movers_manifest.json",
+            {
+                "generated_at_utc": ts,
+                "session": "RTH",
+                "feed_sources": ["alpaca_sip"],
+                "full_market_top_movers": rows,
+            },
+        )
+        _atomic_write_json_638(
+            manifest_dir / "grand_market_ranking_manifest.json",
+            {
+                "schema_version": "tier0.grand-market-ranking.v1",
+                "scan_id": scan_id,
+                "as_of_utc": ts,
+                "ranked_symbols": rows,
+            },
+        )
+        _atomic_write_json_638(
+            manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME,
+            {
+                "as_of_utc": ts,
+                "subscribed_symbols": [r["symbol"] for r in rows],
+                "feed_last_event_utc": {"sip": ts},
+                "symbols": {
+                    r["symbol"]: {
+                        "symbol": r["symbol"],
+                        "subscribed": True,
+                        "feed": "sip",
+                        "last_trade_utc": ts,
+                        "last_quote_utc": ts,
+                        "last_bar_utc": ts,
+                    }
+                    for r in rows
+                },
+            },
+        )
+
+    modes = ("delayed_torn_read", "delayed_pre_lock", "matched_control_watcher_first")
+    for mode in modes:
+        run_root = tmp_path / mode
+        manifest_dir = run_root / "manifests"
+        live_dir = run_root / "live_manifests"
+        manifest_dir.mkdir(parents=True)
+        live_dir.mkdir(parents=True)
+
+        t0 = (datetime.now(UTC) - timedelta(seconds=0.4)).isoformat()
+        t1 = (datetime.now(UTC) - timedelta(seconds=0.2)).isoformat()
+        t2 = datetime.now(UTC).isoformat()
+
+        nvda_100 = {
+            "symbol": "NVDA",
+            "session": "RTH",
+            "last_price": 100.0,
+            "prior_close": 95.0,
+            "session_move_pct": 5.26,
+            "score": 88.0,
+        }
+        nvda_105 = {**nvda_100, "last_price": 105.0, "session_move_pct": 10.53}
+        aapl_205 = {
+            "symbol": "AAPL",
+            "session": "RTH",
+            "last_price": 205.0,
+            "prior_close": 195.0,
+            "session_move_pct": 5.13,
+            "score": 84.0,
+        }
+        nvda_120 = {**nvda_100, "last_price": 120.0, "session_move_pct": 26.32}
+        aapl_225 = {**aapl_205, "last_price": 225.0, "session_move_pct": 15.38}
+
+        _write_r5_scan(manifest_dir, [nvda_100], ts=t0, scan_id=f"scan-r5-{mode}-1")
+        _atomic_write_json_638(
+            manifest_dir / "paper_farm_execution_status.json",
+            {"status": "HEALTHY", "heartbeat_seq": 1, "updated_at_utc": t0},
+        )
+
+        broker = _LoopbackResp2PubSubServer638()
+        watcher_held = threading.Event()
+        release_watcher = threading.Event()
+        first_watcher_done = threading.Event()
+        held_once = threading.Event()
+        delta_reads = [0]
+        read_cond = threading.Condition()
+
+        orig_build_rows = openbb_main._build_live_movers_stream_rows
+        orig_read_snap = openbb_main._read_authoritative_snapshot
+
+        def _wrapped_build_rows(
+            *,
+            source: str = "rest_snapshot",
+            channel: str = "tier0:live:movers",
+            limit: int = 60,
+            _mode: str = mode,
+            _orig: Any = orig_build_rows,
+            _held: threading.Event = watcher_held,
+            _release: threading.Event = release_watcher,
+            _done: threading.Event = first_watcher_done,
+            _once: threading.Event = held_once,
+            _reads: list[int] = delta_reads,
+            _cond: threading.Condition = read_cond,
+        ) -> list[dict[str, Any]]:
+            rows = _orig(source=source, channel=channel, limit=limit)
+            if source == "manifest_mtime_delta":
+                if _mode == "delayed_torn_read" and not _once.is_set():
+                    assert [r["symbol"] for r in rows] == ["NVDA"]
+                    assert rows[0]["last_price"] == 100.0
+                    _once.set()
+                    _held.set()
+                    assert _release.wait(timeout=5.0), "delayed_torn_read gate timed out"
+                with _cond:
+                    _reads[0] += 1
+                    _done.set()
+                    _cond.notify_all()
+            return rows
+
+        def _wrapped_read_snap(
+            snapshot_fn: Any,
+            authoritative_watch_paths: tuple[Path, ...] | None,
+            *,
+            max_attempts: int = 3,
+            _mode: str = mode,
+            _orig: Any = orig_read_snap,
+            _held: threading.Event = watcher_held,
+            _release: threading.Event = release_watcher,
+            _once: threading.Event = held_once,
+        ) -> tuple[list[dict[str, Any]], tuple[str, ...] | None] | None:
+            res = _orig(
+                snapshot_fn,
+                authoritative_watch_paths,
+                max_attempts=max_attempts,
+            )
+            if (
+                _mode == "delayed_pre_lock"
+                and res is not None
+                and res[0]
+                and res[0][0].get("stream_source") == "manifest_mtime_delta"
+                and not _once.is_set()
+            ):
+                assert [r["symbol"] for r in res[0]] == ["NVDA"]
+                assert res[0][0]["last_price"] == 100.0
+                _once.set()
+                _held.set()
+                assert _release.wait(timeout=5.0), "delayed_pre_lock gate timed out"
+            return res
+
+        def _wait_for_delta_reads(
+            target_count: int,
+            timeout: float = 3.0,
+            *,
+            _cond: threading.Condition = read_cond,
+            _reads: list[int] = delta_reads,
+            _mode: str = mode,
+        ) -> None:
+            deadline = time.monotonic() + timeout
+            with _cond:
+                while _reads[0] < target_count:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise AssertionError(
+                            f"[{_mode}] timed out waiting for delta_reads>={target_count} "
+                            f"(observed {_reads[0]})"
+                        )
+                    _cond.wait(timeout=remaining)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(openbb_main, "MANIFEST_DIR", manifest_dir)
+            mp.setattr(openbb_main, "LIVE_MANIFEST_DIR", live_dir)
+            mp.setattr(openbb_main, "VALKEY_HOST", "127.0.0.1")
+            mp.setattr(openbb_main, "VALKEY_PORT", broker.port)
+            mp.setattr(openbb_main, "_build_live_movers_stream_rows", _wrapped_build_rows)
+            mp.setattr(openbb_main, "_read_authoritative_snapshot", _wrapped_read_snap)
+            mp.setenv("TIER0_VALKEY_ENABLED", "1")
+
+            client = TestClient(openbb_main.app)
+            observed_frames: list[dict[str, Any]] = []
+            try:
+                with client.websocket_connect("/ws/finos_live_movers") as ws:
+                    snap = ws.receive_json()
+                    observed_frames.append(snap)
+                    assert snap["op"] == "snapshot"
+                    grid = _apply_livegrid_frame_638({}, snap)
+                    assert set(grid) == {"NVDA"}
+                    assert grid["NVDA"]["last_price"] == 100.0
+                    assert broker.wait_subscribed(timeout=3.0), "Valkey loop failed to subscribe"
+
+                    # 1. Heartbeat triggers watcher on the 1-symbol (NVDA 100) authoritative scan.
+                    _atomic_write_json_638(
+                        manifest_dir / "paper_farm_execution_status.json",
+                        {
+                            "status": "HEALTHY",
+                            "heartbeat_seq": 2,
+                            "updated_at_utc": datetime.now(UTC).isoformat(),
+                        },
+                    )
+                    if mode in {"delayed_torn_read", "delayed_pre_lock"}:
+                        assert watcher_held.wait(timeout=3.0), f"[{mode}] watcher did not pause"
+                    else:
+                        assert first_watcher_done.wait(timeout=3.0), (
+                            f"[{mode}] watcher did not complete before Scan 2"
+                        )
+                        time.sleep(0.05)
+
+                    # 2. Authoritative Scan 2 adds AAPL=205 and moves NVDA=105; Valkey delivers
+                    #    AAPL=210 while the delayed watcher still holds stale [NVDA 100].
+                    _write_r5_scan(
+                        manifest_dir,
+                        [nvda_105, aapl_205],
+                        ts=t1,
+                        scan_id=f"scan-r5-{mode}-2",
+                    )
+                    assert (
+                        broker.publish("tier0:live:movers", {"symbol": "AAPL", "last_price": 210.0})
+                        == 1
+                    )
+                    for _ in range(4):
+                        frame = ws.receive_json()
+                        observed_frames.append(frame)
+                        assert frame["op"] == "upsert", f"[{mode}] unexpected frame: {frame!r}"
+                        grid = _apply_livegrid_frame_638(grid, frame)
+                        if (
+                            grid.get("NVDA", {}).get("last_price") == 105.0
+                            and grid.get("AAPL", {}).get("last_price") == 210.0
+                        ):
+                            break
+                    assert set(grid) == {"NVDA", "AAPL"}
+                    assert grid["NVDA"]["last_price"] == 105.0
+                    assert grid["AAPL"]["last_price"] == 210.0
+
+                    # 3. Resume delayed watcher (if held) and wait for a fresh idle poll as well.
+                    if mode in {"delayed_torn_read", "delayed_pre_lock"}:
+                        release_watcher.set()
+                        _wait_for_delta_reads(2, timeout=3.0)
+                        time.sleep(0.05)
+                    reads_before_idle = delta_reads[0]
+                    _wait_for_delta_reads(reads_before_idle + 1, timeout=3.0)
+                    time.sleep(0.05)
+
+                    # 4. Subsequent NVDA quote (111) acts as FIFO barrier proving zero AAPL
+                    #    removal, zero NVDA rollback to 100, and AAPL=210 persistence across both
+                    #    the delayed watcher and the fresh idle poll.
+                    assert (
+                        broker.publish("tier0:live:movers", {"symbol": "NVDA", "last_price": 111.0})
+                        == 1
+                    )
+                    f_nvda_111 = ws.receive_json()
+                    observed_frames.append(f_nvda_111)
+                    assert f_nvda_111["op"] == "upsert", (
+                        f"[{mode}] expected upsert barrier, got {f_nvda_111!r}"
+                    )
+                    assert [r["id"] for r in f_nvda_111["rows"]] == ["NVDA"], (
+                        f"[{mode}] unexpected frames before NVDA=111 barrier: {f_nvda_111!r}"
+                    )
+                    grid = _apply_livegrid_frame_638(grid, f_nvda_111)
+                    assert set(grid) == {"NVDA", "AAPL"}
+                    assert grid["NVDA"]["last_price"] == 111.0
+                    assert grid["AAPL"]["last_price"] == 210.0
+
+                    # 5. Later authoritative Scan 3 cleanly supersedes both accepted quotes.
+                    _write_r5_scan(
+                        manifest_dir,
+                        [nvda_120, aapl_225],
+                        ts=t2,
+                        scan_id=f"scan-r5-{mode}-3",
+                    )
+                    assert broker.publish("tier0:live:movers", {"event": "manifest_updated"}) == 1
+                    for _ in range(4):
+                        frame = ws.receive_json()
+                        observed_frames.append(frame)
+                        assert frame["op"] == "upsert", f"[{mode}] unexpected Scan 3 frame: {frame}"
+                        grid = _apply_livegrid_frame_638(grid, frame)
+                        if (
+                            grid.get("NVDA", {}).get("last_price") == 120.0
+                            and grid.get("AAPL", {}).get("last_price") == 225.0
+                        ):
+                            break
+                    assert set(grid) == {"NVDA", "AAPL"}
+                    assert grid["NVDA"]["last_price"] == 120.0
+                    assert grid["AAPL"]["last_price"] == 225.0
+
+                    # Global session invariants: AAPL was never removed and NVDA never rolled back
+                    # to 100.0 after initial snapshot.
+                    assert all(f.get("op") != "remove" for f in observed_frames), (
+                        f"[{mode}] spurious remove frame emitted: {observed_frames!r}"
+                    )
+                    for post_snap in observed_frames[1:]:
+                        for row in post_snap.get("rows", []):
+                            if row.get("id") == "NVDA":
+                                assert row["last_price"] != 100.0, (
+                                    f"[{mode}] NVDA rolled back to 100.0: {post_snap!r}"
+                                )
+            finally:
+                release_watcher.set()
+                broker.close()
