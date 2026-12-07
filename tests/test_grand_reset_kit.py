@@ -8,6 +8,7 @@ import http.server
 import importlib.util
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -16,7 +17,7 @@ import threading
 import tomllib
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 import pytest
@@ -238,7 +239,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         assert "${TIER0_REPO_ROOT:-..}:/workspace:ro" in services[ro_svc].get("volumes", []), ro_svc
     assert services["dagster-code-server"]["mem_limit"] == "4g"
     assert (
-        "${TIER0_DATA_ROOT:-/mnt/z/sota-data}/nautilus-catalog:/mnt/z/sota-data/nautilus-catalog"
+        "${TIER0_DATA_ROOT:-${HOME}/sota-data}/nautilus-catalog:/mnt/z/sota-data/nautilus-catalog"
         in services["dagster-code-server"]["volumes"]
     )
     for hardened_name, hardened_svc in services.items():
@@ -249,7 +250,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         assert hardened_svc.get("stop_grace_period") == "30s", hardened_name
     assert "alertmanager_data:/alertmanager" in services["alertmanager"].get("volumes", [])
     assert (
-        "${TIER0_DATA_ROOT:-/mnt/z/sota-data}/live/manifests:/mnt/z/sota-data/live/manifests:ro"
+        "${TIER0_DATA_ROOT:-${HOME}/sota-data}/live/manifests:/mnt/z/sota-data/live/manifests:ro"
         in services["telemetry-exporter"].get("volumes", [])
     )
 
@@ -386,6 +387,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     )
 
     for rel in (
+        "docker/Dockerfile.ibkr-paper",
         "docker/Dockerfile.research",
         "docker/Dockerfile.sandbox",
         "docker/Dockerfile.xerj",
@@ -738,7 +740,9 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         assert tok in marimo_unit, f"tier0-marimo-workbench.service missing {tok!r}"
     assert "--token-password-file" not in marimo_unit
     assert "marimo_token" not in marimo_unit
-    assert "/mnt/z/noesis/docker/marimo/scratchpad.py" in marimo_unit
+    assert "WorkingDirectory=%h/noesis/docker/marimo" in marimo_unit
+    assert '"$${TIER0_REPO_ROOT:-$$HOME/noesis}/docker/marimo/scratchpad.py"' in marimo_unit
+    assert "/mnt/z/" not in marimo_unit
     assert "tier0_sota_workbench.py" not in marimo_unit
     assert "--with altair" not in marimo_unit
     assert "User=" not in marimo_unit
@@ -3969,25 +3973,105 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
     env = svc["environment"]
     assert isinstance(env, dict)
 
-    # Passwordless loopback-only x11vnc via upstream X_SCRIPTS; omit VNC_SERVER_PASSWORD.
-    assert "VNC_SERVER_PASSWORD" not in env
+    # Passwordless loopback-only x11vnc via upstream X_SCRIPTS; pin VNC_SERVER_PASSWORD and
+    # VNC_SERVER_PASSWORD_FILE to "" so env_file can never re-enable passworded x11vnc or read
+    # arbitrary container files.
+    assert env.get("VNC_SERVER_PASSWORD") == ""
+    assert env.get("VNC_SERVER_PASSWORD_FILE") == ""
     assert env.get("X_SCRIPTS") == "x-scripts"
     assert "paper4002" not in compose_raw
     assert "IBKR_VNC_PASSWORD" not in compose_raw
     for bad_secret in ("sk-", "PK", "AKIA", "AGE-SECRET-KEY-", "-----BEGIN"):
         assert bad_secret not in compose_raw
 
+    # Local Openbox-enabled build derived from pinned upstream digest; service-level env_file is
+    # omitted so zero unlisted or process-level keys can ever enter the container environment.
+    # Pin pull_policy: never so cold hosts skip registry pull and build locally from Dockerfile,
+    # while warm hosts reuse the cached local tag without unnecessary rebuilds; prod-sync builds
+    # explicitly on Dockerfile change.
+    assert svc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
+    assert svc.get("pull_policy") == "never"
+    assert svc.get("pull_policy") not in {None, "build", "always", "missing"}
+    assert svc.get("build") == {"context": ".", "dockerfile": "Dockerfile.ibkr-paper"}
+    assert "env_file" not in svc, "compose.ibkr-paper.yml must omit service-level env_file"
+    for operator_hint in (
+        "IBKR_PAPER_ENV_FILE",
+        "${TIER0_DATA_ROOT:-${HOME}/sota-data}/ib-gateway-paper.env",
+        "KEY=value",
+        "no surrounding quotes",
+        "no inline '#' comments",
+        "no trailing spaces",
+        "no 'export ' prefix",
+    ):
+        assert operator_hint in compose_raw, f"compose.ibkr-paper.yml missing {operator_hint!r}"
+
+    # Documented optional credential file host path must live strictly outside every volume mount.
+    volumes = svc.get("volumes", [])
+    assert volumes, "ibkr-paper must declare its persisted settings volume"
+    synthetic_data_root = "/srv/tier0-synthetic/sota-data"
+    mount_sources: list[PurePosixPath] = []
+    for vol in volumes:
+        if isinstance(vol, str):
+            mount_src = vol.rsplit(":", 1)[0]
+        elif isinstance(vol, dict) and "source" in vol:
+            mount_src = str(vol["source"])
+        else:
+            raise AssertionError(f"Unsupported volume entry in compose.ibkr-paper.yml: {vol!r}")
+        mount_src = mount_src.replace("${TIER0_DATA_ROOT:-${HOME}/sota-data}", synthetic_data_root)
+        mount_sources.append(PurePosixPath(posixpath.normpath(mount_src)))
+    default_env_path = PurePosixPath(f"{synthetic_data_root}/ib-gateway-paper.env")
+    for mount_src in mount_sources:
+        assert default_env_path != mount_src, (
+            f"default env file {default_env_path} equals mount source {mount_src}"
+        )
+        assert not default_env_path.is_relative_to(mount_src), (
+            f"default env file {default_env_path} must not sit inside mounted volume {mount_src}"
+        )
+
     # Paper-only trading mode and interactive broker/2FA login controls preserved with zero creds.
-    assert env.get("TRADING_MODE") == "paper"
+    # Pin EVERY upstream startup, mode, IBC config/template, script-hook, tunnel, and
+    # VNC/password-file control variable so nothing can bypass paper-only templating
+    # (e.g. CUSTOM_CONFIG=yes) or launch a live gateway/TWS.
+    # Interpolate ONLY TWS_USERID and TWS_PASSWORD via Compose `${VAR:-}` defaults.
+    pinned_control_env = {
+        "TRADING_MODE": "paper",
+        "DUAL_MODE": "no",
+        "CUSTOM_CONFIG": "no",
+        "GATEWAY_OR_TWS": "gateway",
+        "IBC_COMMAND": "gateway",
+        "HOME": "/home/ibgateway",
+        "IB_GATEWAY_VERSION": "10.53.1b",
+        "TWS_MAJOR_VRSN": "10.53.1b",
+        "IBC_PATH": "/home/ibgateway/ibc",
+        "IBC_INI": "/home/ibgateway/ibc/config.ini",
+        "IBC_INI_TMPL": "/home/ibgateway/ibc/config.ini.tmpl",
+        "TWS_PATH": "/home/ibgateway/Jts",
+        "TWS_INI": "jts.ini",
+        "TWS_INI_TMPL": "jts.ini.tmpl",
+        "SCRIPT_PATH": "/home/ibgateway/scripts",
+        "START_SCRIPTS": "",
+        "IBC_SCRIPTS": "",
+        "SSH_TUNNEL": "",
+        "VNC_SERVER_PASSWORD": "",
+        "VNC_SERVER_PASSWORD_FILE": "",
+        "TWS_PASSWORD_FILE": "",
+        "X_SCRIPTS": "x-scripts",
+    }
+    for key, expected_val in pinned_control_env.items():
+        assert env.get(key) == expected_val, (
+            f"compose.ibkr-paper.yml must pin {key}={expected_val!r}, got {env.get(key)!r}"
+        )
     assert env.get("TWS_USERID") == "${TWS_USERID:-}"
     assert env.get("TWS_PASSWORD") == "${TWS_PASSWORD:-}"
+    interpolated_keys = {k for k, v in env.items() if isinstance(v, str) and "${" in v}
+    assert interpolated_keys == {"TWS_USERID", "TWS_PASSWORD"}, interpolated_keys
     assert env.get("RELOGIN_AFTER_TWOFA_TIMEOUT") == "yes"
     assert env.get("TWOFA_TIMEOUT_ACTION") == "restart"
     assert str(env.get("TWOFA_EXIT_INTERVAL")) == "60"
     assert env.get("AUTO_RESTART_TIME") == "11:59 PM"
     assert env.get("EXISTING_SESSION_DETECTED_ACTION") == "primary"
 
-    # Inline Compose config mounts /home/ibgateway/x-scripts/10-x11vnc-nopw.sh (IPv4-only -nopw).
+    # Inline Compose config mounts /home/ibgateway/x-scripts/10-x11vnc-nopw.sh (Openbox + -nopw).
     svc_configs = svc.get("configs", [])
     assert isinstance(svc_configs, list)
     nopw_mounts = [
@@ -4005,6 +4089,9 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
     assert isinstance(script_content, str)
     assert script_content.startswith("#!/usr/bin/env bash\n")
     assert "set -euo pipefail" in script_content
+    assert "pgrep -x openbox" in script_content
+    assert 'DISPLAY="$${DISPLAY:-:1}" openbox >/tmp/openbox.log 2>&1 &' in script_content
+    assert script_content.index("openbox") < script_content.index("exec x11vnc ")
 
     exec_lines = [
         line.strip()
@@ -4014,12 +4101,29 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
     assert len(exec_lines) == 1, f"Expected one exec x11vnc line, got: {exec_lines!r}"
     x11vnc_tokens = shlex.split(exec_lines[0])
     assert x11vnc_tokens[:2] == ["exec", "x11vnc"]
-    for flag in ("-nopw", "-no6", "-noipv6", "-forever", "-shared", "-bg", "-ncache_cr"):
+    for flag in (
+        "-noxdamage",
+        "-xkb",
+        "-nopw",
+        "-no6",
+        "-noipv6",
+        "-forever",
+        "-shared",
+        "-bg",
+    ):
         assert flag in x11vnc_tokens, f"Missing x11vnc flag {flag!r} in {x11vnc_tokens!r}"
     assert x11vnc_tokens[x11vnc_tokens.index("-rfbport") + 1] == "5900"
     assert x11vnc_tokens[x11vnc_tokens.index("-rfbportv6") + 1] == "-1"
     assert x11vnc_tokens[x11vnc_tokens.index("-display") + 1] == "$${DISPLAY:-:1}"
-    for forbidden_flag in ("-passwd", "-passwdfile", "-rfbauth", "-unixpw", "-storepasswd"):
+    for forbidden_flag in (
+        "-capslock",
+        "-ncache_cr",
+        "-passwd",
+        "-passwdfile",
+        "-rfbauth",
+        "-unixpw",
+        "-storepasswd",
+    ):
         assert forbidden_flag not in x11vnc_tokens
 
     # Host port bindings stay strictly loopback 127.0.0.1:4002 & 127.0.0.1:5900 (zero live ports).
@@ -4032,7 +4136,9 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
         assert not spec_str.startswith(("0.0.0.0:", "[::]:", ":::")), spec_str
         for segment in spec_str.split(":"):
             assert segment not in forbidden_ports, f"Forbidden port {segment} in {spec_str}"
-    assert "pgrep -x x11vnc" in " ".join(str(x) for x in svc["healthcheck"]["test"])
+    hc_cmd = " ".join(str(x) for x in svc["healthcheck"]["test"])
+    assert "pgrep -x openbox" in hc_cmd
+    assert "pgrep -x x11vnc" in hc_cmd
 
     # Systemd user unit binds strictly 127.0.0.1:6080 -> 127.0.0.1:5900 with zero credentials.
     novnc_unit_path = REPO_ROOT / "docker" / "systemd" / "ibkr-paper-novnc.service"
@@ -4089,6 +4195,476 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
         assert parsed.path == "/vnc.html", parsed
         assert parsed.query in {"", "autoconnect=true"}, parsed
         assert "password=" not in parsed.query.lower(), parsed
+
+
+def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) -> None:
+    """Verify Dockerfile.ibkr-paper pinning and optional env_file precedence via docker compose."""
+    df_path = REPO_ROOT / "docker" / "Dockerfile.ibkr-paper"
+    df_bytes = df_path.read_bytes()
+    assert b"\r\n" not in df_bytes, "docker/Dockerfile.ibkr-paper must use LF line endings"
+    df_text = df_bytes.decode("utf-8")
+
+    expected_base = (
+        "ghcr.io/gnzsnz/ib-gateway:10.53.1b"
+        "@sha256:88c0ea5289518544f50b46af5f121f9d438c0af2d62572b9fc79c2a4f489512b"
+    )
+    non_comment_lines = [
+        line.strip()
+        for line in df_text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    from_lines = [line for line in non_comment_lines if line.upper().startswith("FROM ")]
+    assert from_lines == [f"FROM {expected_base}"]
+    assert non_comment_lines[-1] == "USER ibgateway"
+
+    for required_token in (
+        'org.opencontainers.image.title="tier0-sota-ibkr-paper"',
+        "org.opencontainers.image.description=",
+        'org.opencontainers.image.source="https://github.com/seathatflowsinourveins/noesis"',
+        'org.opencontainers.image.licenses="Apache-2.0"',
+        "USER root",
+        "DEBIAN_FRONTEND=noninteractive",
+        "apt-get update",
+        "apt-get install -y --no-install-recommends",
+        "openbox=3.6.1-12ubuntu3",
+        "rm -rf /var/lib/apt/lists/*",
+    ):
+        assert required_token in df_text, f"Dockerfile.ibkr-paper missing {required_token!r}"
+    assert df_text.index("USER root") < df_text.index("openbox=3.6.1-12ubuntu3")
+    assert df_text.index("openbox=3.6.1-12ubuntu3") < df_text.index("USER ibgateway")
+
+    docker_exe = shutil.which("docker")
+    if docker_exe is None:
+        pytest.skip("docker CLI unavailable on PATH")
+    compose_ver = subprocess.run(
+        [docker_exe, "compose", "version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if compose_ver.returncode != 0:
+        pytest.skip("docker compose plugin unavailable")
+
+    compose_path = REPO_ROOT / "docker" / "compose.ibkr-paper.yml"
+    compose_doc = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    allowed_env_keys = set(compose_doc["services"]["ibkr-paper"]["environment"].keys())
+    assert "env_file" not in compose_doc["services"]["ibkr-paper"]
+
+    expected_pinned_control_env = {
+        "TRADING_MODE": "paper",
+        "DUAL_MODE": "no",
+        "CUSTOM_CONFIG": "no",
+        "GATEWAY_OR_TWS": "gateway",
+        "IBC_COMMAND": "gateway",
+        "HOME": "/home/ibgateway",
+        "IB_GATEWAY_VERSION": "10.53.1b",
+        "TWS_MAJOR_VRSN": "10.53.1b",
+        "IBC_PATH": "/home/ibgateway/ibc",
+        "IBC_INI": "/home/ibgateway/ibc/config.ini",
+        "IBC_INI_TMPL": "/home/ibgateway/ibc/config.ini.tmpl",
+        "TWS_PATH": "/home/ibgateway/Jts",
+        "TWS_INI": "jts.ini",
+        "TWS_INI_TMPL": "jts.ini.tmpl",
+        "SCRIPT_PATH": "/home/ibgateway/scripts",
+        "START_SCRIPTS": "",
+        "IBC_SCRIPTS": "",
+        "SSH_TUNNEL": "",
+        "VNC_SERVER_PASSWORD": "",
+        "VNC_SERVER_PASSWORD_FILE": "",
+        "TWS_PASSWORD_FILE": "",
+        "X_SCRIPTS": "x-scripts",
+    }
+    extra_excluded_keys = {
+        "HARMLESS_EXTRA_KEY": "benign",
+        "LC_ALL": "C",
+        "BASH_ENV": "/tmp/evil",  # noqa: S108
+        "LD_PRELOAD": "/tmp/evil.so",  # noqa: S108
+    }
+    scrubbed_keys = (
+        set(expected_pinned_control_env) | {"TWS_USERID", "TWS_PASSWORD"} | set(extra_excluded_keys)
+    )
+    sub_env = {key: val for key, val in os.environ.items() if key not in scrubbed_keys}
+    sub_env["RAW_TEST"] = "LEAKED"
+    sub_env["WORD"] = "LEAKED_WORD"
+
+    def _assert_upstream_run_sh_dual_predicate_false(rendered_env: dict[str, Any]) -> None:
+        """Prove upstream run.sh:135-161 dual/live selection predicate evaluates false."""
+        trading_mode = str(rendered_env.get("TRADING_MODE", ""))
+        dual_mode = str(rendered_env.get("DUAL_MODE", ""))
+        assert trading_mode == "paper"
+        assert dual_mode == "no"
+        assert not (trading_mode == "both" or dual_mode == "yes")
+        bash_exe = shutil.which("bash")
+        if bash_exe is not None and not bash_exe.lower().endswith("\\system32\\bash.exe"):
+            pred = subprocess.run(
+                [
+                    bash_exe,
+                    "-c",
+                    '[[ "${TRADING_MODE}" == "both" || "${DUAL_MODE}" == "yes" ]]',
+                ],
+                env={
+                    "PATH": os.environ.get("PATH", ""),
+                    "TRADING_MODE": trading_mode,
+                    "DUAL_MODE": dual_mode,
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert pred.returncode == 1, (
+                f"Expected run.sh dual/live predicate false (rc=1), got rc={pred.returncode}"
+            )
+
+    def _assert_pinned_controls_and_pull_policy(rendered_doc: dict[str, Any]) -> None:
+        svc_doc = rendered_doc["services"]["ibkr-paper"]
+        assert "env_file" not in svc_doc
+        assert svc_doc.get("pull_policy") == "never"
+        assert svc_doc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
+        assert svc_doc.get("build", {}).get("dockerfile") == "Dockerfile.ibkr-paper"
+        rendered_env = svc_doc["environment"]
+        assert set(rendered_env.keys()) == allowed_env_keys, (
+            set(rendered_env.keys()) ^ allowed_env_keys
+        )
+        for excluded_key in extra_excluded_keys:
+            assert excluded_key not in rendered_env, (
+                f"Unlisted key {excluded_key!r} leaked into ibkr-paper environment"
+            )
+        for key, expected_val in expected_pinned_control_env.items():
+            assert rendered_env.get(key) == expected_val, (
+                f"Rendered compose env {key}={rendered_env.get(key)!r} != {expected_val!r}"
+            )
+        _assert_upstream_run_sh_dual_predicate_false(rendered_env)
+
+    # (a) Absent credentials (attended noVNC login) -> TWS_USERID/TWS_PASSWORD render empty "",
+    #     env_file absent, pull_policy=never, all controls pinned, rc=0.
+    absent_proc = subprocess.run(
+        [docker_exe, "compose", "-f", str(compose_path), "config", "--format", "json"],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert absent_proc.returncode == 0, absent_proc.stderr or absent_proc.stdout
+    absent_doc = json.loads(absent_proc.stdout)
+    absent_env = absent_doc["services"]["ibkr-paper"]["environment"]
+    assert absent_env.get("TWS_USERID") == ""
+    assert absent_env.get("TWS_PASSWORD") == ""
+    _assert_pinned_controls_and_pull_policy(absent_doc)
+
+    # (b) Ordinary Compose boundary: extra benign/process-level keys (HARMLESS_EXTRA_KEY, LC_ALL,
+    #     BASH_ENV, LD_PRELOAD) and adversarial control overrides via --env-file OR process env
+    #     are 100% excluded/pinned, while literal '$' credentials via process env are preserved.
+    adversarial_overrides = {
+        "CUSTOM_CONFIG": "yes",
+        "IBC_INI": "/tmp/live.ini",  # noqa: S108
+        "IBC_INI_TMPL": "/tmp/live.tmpl",  # noqa: S108
+        "IBC_PATH": "/tmp/evil",  # noqa: S108
+        "GATEWAY_OR_TWS": "tws",
+        "IBC_COMMAND": "tws",
+        "HOME": "/tmp/evil-home",  # noqa: S108
+        "IB_GATEWAY_VERSION": "9.99.9z",
+        "TWS_MAJOR_VRSN": "9.99.9z",
+        "TWS_PATH": "/tmp/evil-jts",  # noqa: S108
+        "TWS_INI": "evil.ini",
+        "TWS_INI_TMPL": "evil.tmpl",
+        "SCRIPT_PATH": "/tmp/evil-scripts",  # noqa: S108
+        "START_SCRIPTS": "evil",
+        "IBC_SCRIPTS": "evil",
+        "SSH_TUNNEL": "yes",
+        "VNC_SERVER_PASSWORD": "secret",
+        "VNC_SERVER_PASSWORD_FILE": "/etc/passwd",
+        "TWS_PASSWORD_FILE": "/etc/passwd",
+        "X_SCRIPTS": "evil-x",
+    }
+
+    # (b1) Via process env: literal '$' credentials preserved verbatim, extra & adversarial keys
+    #      completely excluded/pinned across both TRADING_MODE=both and TRADING_MODE=live.
+    for synthetic_uid, synthetic_tok in (
+        ("syn$User600", "p$ss$600!"),
+        ("user$RAW_TEST", "p$$w$WORD"),
+    ):
+        for attempted_mode in ("both", "live"):
+            proc_env = {
+                **sub_env,
+                **extra_excluded_keys,
+                **adversarial_overrides,
+                "TRADING_MODE": attempted_mode,
+                "DUAL_MODE": "yes",
+                "TWS_USERID": synthetic_uid,
+                "TWS_PASSWORD": synthetic_tok,
+            }
+            present_proc = subprocess.run(
+                [docker_exe, "compose", "-f", str(compose_path), "config", "--format", "json"],
+                env=proc_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert present_proc.returncode == 0, present_proc.stderr or present_proc.stdout
+            present_doc = json.loads(present_proc.stdout)
+            present_env = present_doc["services"]["ibkr-paper"]["environment"]
+            # Docker Compose `config --format json` escapes every literal `$` as `$$` for
+            # round-trip safety; comparing against `.replace("$", "$$")` proves literal `$`
+            # preservation without shell expansion or `$$` collapse.
+            assert present_env.get("TWS_USERID") == synthetic_uid.replace("$", "$$")
+            assert present_env.get("TWS_PASSWORD") == synthetic_tok.replace("$", "$$")
+            assert str(present_env.get("TWS_USERID")).replace("$$", "$") == synthetic_uid
+            assert str(present_env.get("TWS_PASSWORD")).replace("$$", "$") == synthetic_tok
+            assert "LEAKED" not in str(present_env.get("TWS_USERID"))
+            assert "LEAKED" not in str(present_env.get("TWS_PASSWORD"))
+            _assert_pinned_controls_and_pull_policy(present_doc)
+
+    # (b2) Via Compose CLI `--env-file`: extra keys (HARMLESS_EXTRA_KEY, LC_ALL, BASH_ENV,
+    #      LD_PRELOAD) and adversarial overrides stay 100% excluded/pinned at Compose boundary.
+    disposable_env = tmp_path / "synthetic-compose-cli.env"
+    for attempted_mode in ("both", "live"):
+        disposable_env.write_text(
+            "\n".join(
+                [
+                    "TWS_USERID=envfile_user",
+                    "TWS_PASSWORD=envfile_pass",
+                    f"TRADING_MODE={attempted_mode}",
+                    "DUAL_MODE=yes",
+                    *(f"{k}={v}" for k, v in extra_excluded_keys.items()),
+                    *(f"{k}={v}" for k, v in adversarial_overrides.items()),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        cli_env_proc = subprocess.run(
+            [
+                docker_exe,
+                "compose",
+                "--env-file",
+                str(disposable_env),
+                "-f",
+                str(compose_path),
+                "config",
+                "--format",
+                "json",
+            ],
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert cli_env_proc.returncode == 0, cli_env_proc.stderr or cli_env_proc.stdout
+        cli_env_doc = json.loads(cli_env_proc.stdout)
+        cli_env = cli_env_doc["services"]["ibkr-paper"]["environment"]
+        assert cli_env.get("TWS_USERID") == "envfile_user"
+        assert cli_env.get("TWS_PASSWORD") == "envfile_pass"
+        _assert_pinned_controls_and_pull_policy(cli_env_doc)
+
+
+def test_ibkr_up_two_key_optional_credential_loader_contract(tmp_path: Path) -> None:
+    """Verify justfile `ibkr-up` fail-closed 2-key credential loader across all 3 boundary cases."""
+    if os.name == "nt":
+        return
+    bash_exe = shutil.which("bash")
+    assert bash_exe is not None
+
+    import textwrap
+
+    just_txt = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    ibkr_up_body = textwrap.dedent(_just_recipe_bodies(just_txt, "ibkr-up")["unix"]).lstrip("\n")
+    script_path = tmp_path / "ibkr_up_recipe.sh"
+    # Replace just's escaped Go-template literal '{{ "{{.State.Status}}" }}' with the runtime value.
+    rendered_script = ibkr_up_body.replace('{{ "{{.State.Status}}" }}', "{{.State.Status}}")
+    script_path.write_text(rendered_script + "\n", encoding="utf-8")
+
+    syntax = subprocess.run([bash_exe, "-n", str(script_path)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+    shellcheck_exe = shutil.which("shellcheck")
+    if shellcheck_exe is not None:
+        sc = subprocess.run([shellcheck_exe, str(script_path)], capture_output=True, text=True)
+        assert sc.returncode == 0, sc.stdout + sc.stderr
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker_log = tmp_path / "docker_calls.jsonl"
+    (bin_dir / "ss").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    (bin_dir / "ss").chmod(0o755)
+    (bin_dir / "docker").write_text(
+        f"#!/usr/bin/env bash\n"
+        f"{sys.executable} -c 'import json, os, sys; "
+        f'open(sys.argv[1], "a", encoding="utf-8").write(json.dumps({{'
+        f'"argv": sys.argv[2:], '
+        f'"TIER0_DATA_ROOT": os.environ.get("TIER0_DATA_ROOT"), '
+        f'"TWS_USERID": os.environ.get("TWS_USERID"), '
+        f'"TWS_PASSWORD": os.environ.get("TWS_PASSWORD"), '
+        f'"env_keys": sorted(os.environ.keys())'
+        f'}}) + "\\n")\' "{docker_log}" "$@"\n'
+        f"exit 0\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "docker").chmod(0o755)
+
+    fake_home = tmp_path / "home"
+    fake_data = tmp_path / "sota-data"
+    fake_home.mkdir(parents=True, exist_ok=True)
+    fake_data.mkdir(parents=True, exist_ok=True)
+
+    def _run_ibkr_up(env_file_path: Path) -> subprocess.CompletedProcess[str]:
+        docker_log.write_text("", encoding="utf-8")
+        run_env = {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "HOME": str(fake_home),
+            "TIER0_DATA_ROOT": str(fake_data),
+            "IBKR_PAPER_ENV_FILE": str(env_file_path),
+            "User600": "LEAKED_USER",
+            "ss": "LEAKED_SS",
+        }
+        return subprocess.run(
+            [bash_exe, str(script_path)],
+            cwd=REPO_ROOT,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Benign extra key rejected fail-closed BEFORE calling docker compose (zero secret leak).
+    bad_env = tmp_path / "bad-extra-key.env"
+    bad_env.write_text(
+        "TWS_USERID=u\nTWS_PASSWORD=super_secret_p_600\nHARMLESS_EXTRA_KEY=1\n",
+        encoding="utf-8",
+    )
+    res_bad = _run_ibkr_up(bad_env)
+    assert res_bad.returncode != 0
+    assert "only TWS_USERID and TWS_PASSWORD are permitted" in res_bad.stderr
+    assert "HARMLESS_EXTRA_KEY" in res_bad.stderr
+    assert "super_secret_p_600" not in res_bad.stderr
+    assert "super_secret_p_600" not in res_bad.stdout
+    assert docker_log.read_text(encoding="utf-8") == ""
+
+    # Malformed non-KEY=value line also rejected fail-closed without leaking line contents.
+    malformed_env = tmp_path / "malformed.env"
+    malformed_env.write_text("unsplit_secret_token_600\n", encoding="utf-8")
+    res_malformed = _run_ibkr_up(malformed_env)
+    assert res_malformed.returncode != 0
+    assert "unsplit_secret_token_600" not in res_malformed.stderr
+    assert "unsplit_secret_token_600" not in res_malformed.stdout
+    assert docker_log.read_text(encoding="utf-8") == ""
+
+    # 2. Present valid 2-key literal '$' file -> passes exact literal values, exports no extra key.
+    good_env = tmp_path / "good-two-key.env"
+    good_env.write_text(
+        "# paper credentials\n\nTWS_USERID=syn$User600\r\nTWS_PASSWORD=p$ss$600!\n",
+        encoding="utf-8",
+    )
+    res_good = _run_ibkr_up(good_env)
+    assert res_good.returncode == 0, res_good.stdout + res_good.stderr
+    good_calls = [json.loads(line) for line in docker_log.read_text(encoding="utf-8").splitlines()]
+    assert len(good_calls) == 1, good_calls
+    assert good_calls[0]["argv"] == [
+        "compose",
+        "-p",
+        "ibkr-paper",
+        "-f",
+        "docker/compose.ibkr-paper.yml",
+        "up",
+        "-d",
+        "--wait",
+        "--wait-timeout",
+        "60",
+    ]
+    assert good_calls[0].get("TWS_USERID") == "syn$User600"
+    assert good_calls[0].get("TWS_PASSWORD") == "p$ss$600!"
+    for unexpected_key in (
+        "HARMLESS_EXTRA_KEY",
+        "ibkr_tws_userid",
+        "ibkr_tws_password",
+        "raw_line",
+        "k",
+        "v",
+    ):
+        assert unexpected_key not in good_calls[0]["env_keys"]
+
+    # 3. Absent file -> calls docker compose cleanly with empty TWS_USERID="" and TWS_PASSWORD="".
+    absent_env = tmp_path / "absent-ibkr.env"
+    assert not absent_env.exists()
+    res_absent = _run_ibkr_up(absent_env)
+    assert res_absent.returncode == 0, res_absent.stdout + res_absent.stderr
+    absent_calls = [
+        json.loads(line) for line in docker_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(absent_calls) == 1, absent_calls
+    assert absent_calls[0]["TWS_USERID"] == ""
+    assert absent_calls[0]["TWS_PASSWORD"] == ""
+
+    # 4. Relative TIER0_DATA_ROOT (without IBKR_PAPER_ENV_FILE) is normalized once via realpath -m
+    #    so default credential lookup, mount validation, and docker compose bind mount all resolve
+    #    to the exact canonical absolute host path (strictly NOT under <checkout>/docker/).
+    rel_work = tmp_path / "rel-work"
+    (rel_work / "docker").mkdir(parents=True, exist_ok=True)
+    rel_data = rel_work / "rel-ibkr-data"
+    rel_data.mkdir(parents=True, exist_ok=True)
+    expected_abs_root = rel_data.resolve()
+    (rel_data / "ib-gateway-paper.env").write_text(
+        "# rel paper credentials\n\nTWS_USERID=syn$User600\r\nTWS_PASSWORD=p$ss$600!\n",
+        encoding="utf-8",
+    )
+    docker_log.write_text("", encoding="utf-8")
+    rel_env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "HOME": str(fake_home),
+        "TIER0_DATA_ROOT": "./rel-ibkr-data",
+        "User600": "LEAKED_USER",
+        "ss": "LEAKED_SS",
+    }
+    res_rel = subprocess.run(
+        [bash_exe, str(script_path)],
+        cwd=rel_work,
+        env=rel_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_rel.returncode == 0, res_rel.stdout + res_rel.stderr
+    rel_calls = [json.loads(line) for line in docker_log.read_text(encoding="utf-8").splitlines()]
+    assert len(rel_calls) == 1, rel_calls
+    assert rel_calls[0].get("TWS_USERID") == "syn$User600"
+    assert rel_calls[0].get("TWS_PASSWORD") == "p$ss$600!"
+    captured_data_root = rel_calls[0].get("TIER0_DATA_ROOT")
+    assert isinstance(captured_data_root, str)
+    assert Path(captured_data_root).is_absolute(), captured_data_root
+    assert captured_data_root == str(expected_abs_root)
+
+    real_docker = shutil.which("docker")
+    if real_docker is not None:
+        compose_ver = subprocess.run(
+            [real_docker, "compose", "version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if compose_ver.returncode == 0:
+            compose_path = REPO_ROOT / "docker" / "compose.ibkr-paper.yml"
+            cfg_proc = subprocess.run(
+                [real_docker, "compose", "-f", str(compose_path), "config", "--format", "json"],
+                cwd=REPO_ROOT,
+                env={
+                    "PATH": os.environ["PATH"],
+                    "HOME": str(fake_home),
+                    "TIER0_DATA_ROOT": captured_data_root,
+                    "TWS_USERID": str(rel_calls[0]["TWS_USERID"]),
+                    "TWS_PASSWORD": str(rel_calls[0]["TWS_PASSWORD"]),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert cfg_proc.returncode == 0, cfg_proc.stderr or cfg_proc.stdout
+            cfg_doc = json.loads(cfg_proc.stdout)
+            ibkr_vols = cfg_doc["services"]["ibkr-paper"]["volumes"]
+            settings_vols = [
+                v for v in ibkr_vols if v.get("target") == "/var/lib/ibgateway-settings"
+            ]
+            assert len(settings_vols) == 1, ibkr_vols
+            vol_source = str(settings_vols[0]["source"])
+            assert vol_source == str(expected_abs_root / "ib-gateway-paper")
+            assert not Path(vol_source).is_relative_to(REPO_ROOT / "docker")
 
 
 def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
@@ -10028,3 +10604,263 @@ def test_r6_p1_sentinel_379_controls_dated_buckets_and_native_failures_unchanged
         failover, tmp_path, monkeypatch, capsys, payload=payload, strategy="pre-reset-drain"
     )
     _s379_assert_all_paths(observed, human, expect=expect)
+
+
+def test_active_storage_mountinfo_controls_docker_up_and_prod_sync(tmp_path: Path) -> None:
+    """Paired docker-up / docker-restart / ibkr-up / prod-sync mountinfo controls (Sentinel 590).
+
+    Proves:
+    (a) valid ext4 passes exit 0 (including sibling-prefix 9p mount & native nested tmpfs),
+    (b) redirected manifests root rejects exit 1 (symlink & mountinfo 9p),
+    (c) redirected source/docker Compose config dir rejects exit 1 (symlink & mountinfo 9p),
+    (d) nested manifests/paper_farm_ui 9p mount (and arbitrary nested cifs/symlink) rejects exit 1,
+    (e) redirected state/dagster_home rejects exit 1 (symlink & mountinfo 9p).
+    """
+    if os.name == "nt":
+        pytest.skip("POSIX mountinfo storage guards apply to Linux/WSL2 recipes")
+
+    just_exe = shutil.which("just")
+    mise_bin = shutil.which("mise")
+    if just_exe and "mise/shims" in just_exe and mise_bin:
+        which_proc = subprocess.run(  # noqa: S603
+            [mise_bin, "which", "just"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if which_proc.returncode == 0 and which_proc.stdout.strip():
+            just_exe = which_proc.stdout.strip()
+    git_exe = shutil.which("git")
+    assert just_exe is not None, "just executable is required"
+    assert git_exe is not None, "git executable is required"
+
+    shim_bin = tmp_path / "shim-bin"
+    shim_bin.mkdir()
+    docker_log = tmp_path / "docker.log"
+    docker_shim = shim_bin / "docker"
+    docker_shim.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "DOCKER_OK:%s\\n" "${{TIER0_DATA_ROOT:-}}" >> "{docker_log}"\n',
+        encoding="utf-8",
+    )
+    docker_shim.chmod(0o755)
+    ss_shim = shim_bin / "ss"
+    ss_shim.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    ss_shim.chmod(0o755)
+
+    def _git(cwd: Path, *args: str) -> str:
+        res = subprocess.run(  # noqa: S603
+            [git_exe, *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"git {args}: {res.stdout}\n{res.stderr}"
+        return res.stdout.strip()
+
+    origin_bare = tmp_path / "origin.git"
+    seed_repo = tmp_path / "seed"
+    source_ext4 = tmp_path / "source-ext4"
+    source_docker_sym = tmp_path / "source-docker-sym"
+    source_docker_mnt = tmp_path / "source-docker-mnt"
+
+    _git(tmp_path, "init", "--bare", "-b", "main", str(origin_bare))
+    _git(tmp_path, "clone", str(origin_bare), str(seed_repo))
+    _git(seed_repo, "config", "user.email", "test@example.com")
+    _git(seed_repo, "config", "user.name", "Test")
+    (seed_repo / "src" / "tier0_sota").mkdir(parents=True)
+    shutil.copyfile(
+        REPO_ROOT / "src" / "tier0_sota" / "risk.py",
+        seed_repo / "src" / "tier0_sota" / "risk.py",
+    )
+    (seed_repo / "docker").mkdir(parents=True)
+    (seed_repo / "docker" / "compose.sota.yml").write_text("services: {}\n", encoding="utf-8")
+    (seed_repo / "marker.txt").write_text("commit-A\n", encoding="utf-8")
+    _git(seed_repo, "add", ".")
+    _git(seed_repo, "commit", "-m", "commit A")
+    _git(seed_repo, "push", "-u", "origin", "main")
+    sha_a = _git(seed_repo, "rev-parse", "HEAD")
+
+    _git(tmp_path, "clone", "-b", "main", str(origin_bare), str(source_ext4))
+    _git(tmp_path, "clone", "-b", "main", str(origin_bare), str(source_docker_sym))
+    _git(tmp_path, "clone", "-b", "main", str(origin_bare), str(source_docker_mnt))
+    shutil.rmtree(source_docker_sym / "docker")
+    (source_docker_sym / "docker").symlink_to("/mnt/z/noesis/docker")
+
+    # Advance origin/main to commit B so any bypassed prod-sync guard would fetch/advance HEAD.
+    (seed_repo / "marker.txt").write_text("commit-B\n", encoding="utf-8")
+    _git(seed_repo, "add", "marker.txt")
+    _git(seed_repo, "commit", "-m", "commit B")
+    _git(seed_repo, "push", "origin", "main")
+    sha_b = _git(seed_repo, "rev-parse", "HEAD")
+    assert sha_b != sha_a
+
+    valid_data = tmp_path / "data-ext4"
+    (valid_data / "manifests" / "paper_farm_ui").mkdir(parents=True)
+    valid_state = tmp_path / "state-ext4"
+    (valid_state / "dagster_home").mkdir(parents=True)
+    valid_home = tmp_path / "home-ext4"
+    valid_home.mkdir()
+
+    # Symlink-redirected fixture trees
+    sym_manifests_data = tmp_path / "data-sym-manifests"
+    sym_manifests_data.mkdir()
+    (sym_manifests_data / "manifests").symlink_to("/mnt/z/sota-data/manifests")
+
+    sym_ui_data = tmp_path / "data-sym-ui"
+    (sym_ui_data / "manifests").mkdir(parents=True)
+    (sym_ui_data / "manifests" / "paper_farm_ui").symlink_to(
+        "/mnt/z/sota-data/manifests/paper_farm_ui"
+    )
+
+    sym_dagster_state = tmp_path / "state-sym-dagster"
+    sym_dagster_state.mkdir()
+    (sym_dagster_state / "dagster_home").symlink_to("/mnt/z/tier0-sota-state/dagster_home")
+
+    # Mountinfo-redirected fixture trees (pure directories whose mountinfo entries are non-native)
+    mnt_manifests_data = tmp_path / "data-mnt-manifests"
+    (mnt_manifests_data / "manifests").mkdir(parents=True)
+
+    mnt_ui_data = tmp_path / "data-mnt-ui"
+    (mnt_ui_data / "manifests" / "paper_farm_ui").mkdir(parents=True)
+
+    mnt_cifs_data = tmp_path / "data-mnt-cifs"
+    (mnt_cifs_data / "manifests" / "custom_nested_cifs").mkdir(parents=True)
+
+    mnt_dagster_state = tmp_path / "state-mnt-dagster"
+    (mnt_dagster_state / "dagster_home").mkdir(parents=True)
+
+    mountinfo_path = tmp_path / "mountinfo"
+    mountinfo_path.write_text(
+        "22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n"
+        "45 22 0:39 / /mnt/z rw,noatime - 9p drvfs rw\n"
+        # Sibling prefix & native nested tmpfs must NOT false-reject valid_data.
+        f"46 22 0:39 / {valid_data}-cold-mirror rw,noatime - 9p drvfs rw\n"
+        f"47 22 0:40 / {valid_data}/manifests/ephemeral_tmpfs rw,noatime - tmpfs tmpfs rw\n"
+        # Non-native nested / redirected mounts.
+        f"48 22 0:39 / {mnt_manifests_data}/manifests rw,noatime - 9p drvfs rw\n"
+        f"49 22 0:39 / {source_docker_mnt}/docker rw,noatime - 9p drvfs rw\n"
+        f"50 22 0:39 / {mnt_ui_data}/manifests/paper_farm_ui rw,noatime - 9p drvfs rw\n"
+        f"51 22 0:41 / {mnt_cifs_data}/manifests/custom_nested_cifs "
+        "rw,noatime - cifs //nas/share rw\n"
+        f"52 22 0:39 / {mnt_dagster_state}/dagster_home rw,noatime - 9p drvfs rw\n",
+        encoding="utf-8",
+    )
+
+    base_env = {
+        "PATH": f"{shim_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(valid_home),
+        "TIER0_REPO_ROOT": str(source_ext4),
+        "TIER0_STATE_ROOT": str(valid_state),
+        "TIER0_DATA_ROOT": str(valid_data),
+        "TIER0_MOUNTINFO_PATH": str(mountinfo_path),
+    }
+
+    def _run_just(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603
+            [just_exe, "--no-dotenv", *args],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # (a) Valid ext4 passes exit 0 across docker-up, docker-restart, ibkr-up, and prod-sync dry-run.
+    for compose_args in (["docker-up"], ["docker-restart", "dagster-webserver"], ["ibkr-up"]):
+        docker_log.unlink(missing_ok=True)
+        ok_proc = _run_just(compose_args, base_env)
+        assert ok_proc.returncode == 0, f"{compose_args}: {ok_proc.stdout}\n{ok_proc.stderr}"
+        assert docker_log.is_file() and f"DOCKER_OK:{valid_data}" in docker_log.read_text("utf-8")
+
+    ok_sync = _run_just(["prod-sync", str(source_ext4), "dry-run"], base_env)
+    assert ok_sync.returncode == 0, ok_sync.stdout + ok_sync.stderr
+    assert "PROD_SYNC_DRY_RUN_OK=1" in ok_sync.stdout
+    assert _git(source_ext4, "rev-parse", "HEAD") == sha_a
+    assert not (valid_state / "prod_sync_last_applied_sha").exists()
+
+    # (b)-(e) Redirected / nested non-native mounts reject exit 1 across compose & prod-sync.
+    rejected_controls: tuple[tuple[str, Path, dict[str, str], bool], ...] = (
+        (
+            "b_redirected_manifests_symlink",
+            source_ext4,
+            {**base_env, "TIER0_DATA_ROOT": str(sym_manifests_data)},
+            False,
+        ),
+        (
+            "b_redirected_manifests_mount",
+            source_ext4,
+            {**base_env, "TIER0_DATA_ROOT": str(mnt_manifests_data)},
+            True,
+        ),
+        (
+            "c_redirected_source_docker_symlink",
+            source_docker_sym,
+            {**base_env, "TIER0_REPO_ROOT": str(source_docker_sym)},
+            True,
+        ),
+        (
+            "c_redirected_source_docker_mount",
+            source_docker_mnt,
+            {**base_env, "TIER0_REPO_ROOT": str(source_docker_mnt)},
+            True,
+        ),
+        (
+            "d_nested_paper_farm_ui_9p_mount",
+            source_ext4,
+            {**base_env, "TIER0_DATA_ROOT": str(mnt_ui_data)},
+            True,
+        ),
+        (
+            "d_nested_paper_farm_ui_symlink",
+            source_ext4,
+            {**base_env, "TIER0_DATA_ROOT": str(sym_ui_data)},
+            True,
+        ),
+        (
+            "d_nested_arbitrary_cifs_mount",
+            source_ext4,
+            {**base_env, "TIER0_DATA_ROOT": str(mnt_cifs_data)},
+            True,
+        ),
+        (
+            "e_redirected_dagster_home_symlink",
+            source_ext4,
+            {**base_env, "TIER0_STATE_ROOT": str(sym_dagster_state)},
+            False,
+        ),
+        (
+            "e_redirected_dagster_home_mount",
+            source_ext4,
+            {**base_env, "TIER0_STATE_ROOT": str(mnt_dagster_state)},
+            False,
+        ),
+    )
+
+    for label, sync_repo, bad_env, check_ibkr in rejected_controls:
+        compose_targets: list[list[str]] = [
+            ["docker-up"],
+            ["docker-restart", "dagster-webserver"],
+        ]
+        if check_ibkr:
+            compose_targets.append(["ibkr-up"])
+        for recipe_args in compose_targets:
+            docker_log.unlink(missing_ok=True)
+            bad_proc = _run_just(recipe_args, bad_env)
+            assert bad_proc.returncode == 1, f"{recipe_args} accepted {label}: {bad_proc.stderr}"
+            assert "FAIL-CLOSED" in bad_proc.stderr, f"{recipe_args} {label}: {bad_proc.stderr}"
+            assert not docker_log.exists(), f"{recipe_args} invoked docker for {label}"
+
+        for mode in ("dry-run", "apply"):
+            bad_sync = _run_just(["prod-sync", str(sync_repo), mode], bad_env)
+            assert bad_sync.returncode == 1, f"prod-sync {mode} accepted {label}: {bad_sync.stderr}"
+            assert "PROD_SYNC_DRY_RUN_OK=1" not in bad_sync.stdout
+            assert "FAIL-CLOSED" in bad_sync.stderr, f"prod-sync {mode} {label}: {bad_sync.stderr}"
+            assert _git(sync_repo, "rev-parse", "HEAD") == sha_a
+            state_dir = Path(bad_env["TIER0_STATE_ROOT"])
+            assert not (state_dir / "prod_sync_last_applied_sha").exists()
+        if sync_repo in (source_docker_sym, source_docker_mnt):
+            # Confirm git fetch never ran on rejected source/docker repos.
+            assert _git(sync_repo, "rev-parse", "origin/main") == sha_a

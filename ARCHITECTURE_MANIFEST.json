@@ -456,7 +456,7 @@
     },
     "fitness_bound_accepted_ratio": "42/42",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "d3cf1a9253fc99dc6b521a7d9f07621d9522a05f9e795433090c71f182d9055d"
+    "corpus_sha256": "67826f3e6e2dd372508472a9a50e7dc60cd07553cdfec752983646f9fa83db95"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1109,6 +1109,7 @@
     "SOTA_STARRED_AND_BEYOND_MANIFEST.json",
     "UPSTREAM_SKILLS_LOCK.json",
     "docker/Caddyfile",
+    "docker/Dockerfile.ibkr-paper",
     "docker/Dockerfile.research",
     "docker/Dockerfile.sandbox",
     "docker/Dockerfile.xerj",
@@ -1502,6 +1503,7 @@
     "tests/test_live_merit.py",
     "tests/test_live_package_exports.py",
     "tests/test_live_perf_early_entry_and_leverage.py",
+    "tests/test_live_release.py",
     "tests/test_live_runner_modes.py",
     "tests/test_live_tier1_telemetry_reconciliation.py",
     "tests/test_live_tiers.py",
