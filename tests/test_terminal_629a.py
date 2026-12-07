@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import sys
 import time
 from datetime import UTC, datetime, timedelta
@@ -994,7 +995,9 @@ def test_p1_4_plane_resolver_agreement_across_rest_mcp_and_publisher(
     assert rest_custom["generation_hash"] == mcp_custom["generation_hash"]
 
 
-def test_p1_5_mcp_public_freshness_policy_and_manifest_dir_confinement(tmp_path: Path) -> None:
+def test_p1_5_mcp_public_freshness_policy_and_manifest_dir_confinement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Sentinel 638 P1-5: Public MCP tool locks 5.0s freshness and confines manifest_dir."""
     import asyncio
     import inspect
@@ -1023,6 +1026,7 @@ def test_p1_5_mcp_public_freshness_policy_and_manifest_dir_confinement(tmp_path:
         )
 
     # 2. Shared 5.0s freshness policy enforced strictly (5.0s CURRENT vs 5.1s STALE)
+    #    with positive controls for both fixture temp dir and explicit TIER0_DATA_ROOT.
     asof_dt = datetime(2026, 10, 15, 16, 0, 0, tzinfo=UTC)
     d_fresh = tmp_path / "fresh_5s"
     _seed_fully_evidenced_workspace(d_fresh, asof_dt=asof_dt, feed_age_sec=5.0)
@@ -1031,6 +1035,17 @@ def test_p1_5_mcp_public_freshness_policy_and_manifest_dir_confinement(tmp_path:
     )
     assert res_fresh["ok"] is True
     assert res_fresh["feed_status"] == "CURRENT"
+
+    data_root = tmp_path / "explicit_data_root"
+    data_root_manifests = data_root / "manifests"
+    _seed_fully_evidenced_workspace(data_root_manifests, asof_dt=asof_dt, feed_age_sec=1.0)
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(data_root))
+    assert data_root_manifests.resolve(strict=False) in mcp_mod._allowed_manifest_roots()
+    res_data_root = mcp_mod.get_terminal_generation_manifest(
+        symbol="NVDA", manifest_dir=str(data_root_manifests), asof_utc=asof_dt.isoformat()
+    )
+    assert res_data_root["ok"] is True
+    assert res_data_root["feed_status"] == "CURRENT"
 
     d_stale = tmp_path / "stale_5_1s"
     _seed_fully_evidenced_workspace(d_stale, asof_dt=asof_dt, feed_age_sec=5.1)
@@ -1051,17 +1066,59 @@ def test_p1_5_mcp_public_freshness_policy_and_manifest_dir_confinement(tmp_path:
     assert res_internal["ok"] is True
     assert res_internal["feed_status"] == "CURRENT"
 
-    # 3. Manifest-directory confinement via _resolve_confined_manifest_path rejects escapes
+    # 3. Runner-depth-independent manifest-directory confinement rejects traversals & escapes
+    sibling_escape_dir = f"{tmp_path}/../sibling_escape"
+    depth_independent_escape = os.path.join(
+        str(tmp_path), *([".."] * (len(tmp_path.parts) + 2)), "etc"
+    )
+    assert Path(depth_independent_escape).resolve(strict=False) == Path("/etc").resolve(
+        strict=False
+    )
+
     escape_link = tmp_path / "escape_to_etc"
     escape_link.symlink_to(Path("/etc"))
     regular_file = tmp_path / "not_a_dir.json"
     regular_file.write_text("{}", encoding="utf-8")
 
+    # (a) Relative parent traversal staying under temp root rejected fail-closed by traversal policy
+    res_sibling = mcp_mod.get_terminal_generation_manifest(
+        symbol="NVDA", manifest_dir=sibling_escape_dir, asof_utc=asof_dt.isoformat()
+    )
+    assert res_sibling["ok"] is False
+    assert "parent traversal" in res_sibling["error"]
+    assert res_sibling["read_only"] is True
+    assert res_sibling["broker_calls"] == 0
+    assert res_sibling["live_execution_enabled"] is False
+    with pytest.raises(PermissionError, match="parent traversal"):
+        mcp_mod._resolve_confined_manifest_path(
+            Path(sibling_escape_dir) / TERMINAL_FEED_MANIFEST_FILENAME,
+            allowed_filenames=frozenset({TERMINAL_FEED_MANIFEST_FILENAME}),
+        )
+
+    # (b) Depth-independent escape outside temp root rejected by traversal & allowed-root policy
+    res_depth_escape = mcp_mod.get_terminal_generation_manifest(
+        symbol="NVDA", manifest_dir=depth_independent_escape, asof_utc=asof_dt.isoformat()
+    )
+    assert res_depth_escape["ok"] is False
+    assert "parent traversal" in res_depth_escape["error"]
+    with pytest.raises(PermissionError, match="parent traversal"):
+        mcp_mod._resolve_confined_manifest_path(
+            Path(depth_independent_escape) / TERMINAL_FEED_MANIFEST_FILENAME,
+            allowed_filenames=frozenset({TERMINAL_FEED_MANIFEST_FILENAME}),
+        )
+    with pytest.raises(PermissionError, match="outside allowed roots"):
+        mcp_mod._resolve_confined_manifest_path(
+            Path(depth_independent_escape).resolve(strict=False) / TERMINAL_FEED_MANIFEST_FILENAME,
+            allowed_filenames=frozenset({TERMINAL_FEED_MANIFEST_FILENAME}),
+        )
+
+    # (c) Direct outside-root paths, escaping symlink, secret path, and non-directory file
     refused_paths = [
         "/etc",
         str(Path.home()),
         str(Path.home() / ".codex"),
-        f"{tmp_path}/../../../../etc",
+        sibling_escape_dir,
+        depth_independent_escape,
         str(escape_link),
         str(tmp_path / "auth.json"),
         str(regular_file),

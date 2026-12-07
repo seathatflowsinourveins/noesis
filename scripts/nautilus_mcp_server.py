@@ -441,7 +441,10 @@ def _resolve_confined_manifest_path(
     allowed_roots: tuple[Path, ...] | None = None,
 ) -> Path:
     """Resolve `raw_path` with realpath and confine to approved manifest roots & filenames."""
-    target = Path(raw_path).expanduser().resolve(strict=False)
+    raw = Path(raw_path)
+    if ".." in raw.parts:
+        raise PermissionError(f"Refused manifest path with parent traversal: {raw_path!r}")
+    target = raw.expanduser().resolve(strict=False)
     if target.name not in allowed_filenames:
         raise PermissionError(f"Refused unapproved manifest filename: {target.name!r}")
     roots = allowed_roots if allowed_roots is not None else _allowed_manifest_roots()
@@ -2446,6 +2449,14 @@ def _build_terminal_generation_manifest_payload(
                 "error": "Refused secret/credential path",
             }
         raw_dir = Path(raw_text)
+        if ".." in raw_dir.parts:
+            return {
+                "ok": False,
+                "read_only": True,
+                "broker_calls": 0,
+                "live_execution_enabled": False,
+                "error": f"Refused manifest directory with parent traversal: {raw_text!r}",
+            }
     else:
         raw_dir = resolve_terminal_manifest_dir()
 
