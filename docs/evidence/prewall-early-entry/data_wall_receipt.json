@@ -1,0 +1,663 @@
+{
+  "schema_version": "tier0.prewall-early-entry-data-wall-receipt.v1",
+  "how_this_file_was_made": "Assembled by the PR's author from the machine receipts embedded below: by hand on 2026-12-02 after the third run, and brought up to date by a script on 2026-12-03 after the scorecard was built again for the Gate 1 block. The enrichment was not run again: steps 1 and 2 and their receipts are the third run's, unchanged. Step 3, the code section and the path digests are the rescore's. The entries under 'incidental_reads_inside_2026-10-02_to_2026-10-15' are a hand-written disclosure about the first run's session, carried over from the first receipt; they are not machine output. The second run, the third run and the rescore displayed and listed nothing inside that window.",
+  "path_redaction": {
+    "what": "Local filesystem prefixes were replaced by <repo> and <data_root>, and the public display copies of the two summary JSON files additionally withhold restricted fields under public_display_projection.v1 while preserving original outputs privately.",
+    "sha256_of_the_build_outputs_before_replacement": {
+      "evidence.json": "1b29153ec86772bf2900fd46e2e3892ec8e383d0bf95737999743de4e37dbd39",
+      "favorable_first_sensitivity.json": "938e8734800920de9d3ee9854dad92447fff9f2561119f1fca1f1488010414fb"
+    }
+  },
+  "fit_cutoff": {
+    "ns_utc": 1790899200000000000,
+    "local": "2026-10-01T20:00:00-04:00",
+    "rule": "The runs that produced this evidence opened no day partition and returned no row dated after 2026-10-01."
+  },
+  "code_that_produced_this_evidence": {
+    "checkout": "Two working trees. The enrichment (step 2) ran on 2026-12-02 from the third run's working tree: the parent commit 29a3105f3e0b8d88f4a83a1c06b701107795c56c with that round's files uncommitted, so its receipt says git_dirty true and names the code by content. The scorecard builds (step 3) ran again on 2026-12-03 for the Gate 1 block, from the working tree before that change was committed: the parent commit 25b1747f22f002070e31a03380ca87763c3f15b9 with the change's files uncommitted. The enrichment ran before the Gate 1 block changed any file and was not run again.",
+    "enrichment_parent_commit": "29a3105f3e0b8d88f4a83a1c06b701107795c56c",
+    "rescore_parent_commit": "25b1747f22f002070e31a03380ca87763c3f15b9",
+    "enrichment_code_files_named_by_sha256_in_its_receipt": 20,
+    "of_them_identical_to_the_files_committed_with_this_receipt": 19,
+    "the_one_that_differs": {
+      "file": "src/tier0_sota/decision_quality_calibration.py",
+      "sha256_as_the_enrichment_loaded_it": "d2c7383d27fc9825a603b6bb85b3e7c335bc98d6a8ef8da84313cd66a697c778",
+      "that_is": "the file of commit 25b1747f22f002070e31a03380ca87763c3f15b9, and the value in the enrichment receipt",
+      "sha256_committed_with_this_receipt": "d5f4eee3cf64d2a784c55ba9fcd1deb4868199230e4d0559f186675e3cba542e",
+      "why": "The Gate 1 block changed this module after the enrichment had run. It added the shared-eligibility type and function, the Gate 1 record, the function holding the nine conditions and two validators, and it changed how the L1 gate is decided. The enrichment receipt is left as the enrichment wrote it."
+    },
+    "check_that_the_enrichment_does_not_depend_on_the_change": {
+      "method": [
+        "Parsed all 20 files the receipt names, as they are in the parent commit and in the working tree, for every 'from ... import' of the changed module, every import of the module itself and every attribute read on it, and listed every other line that mentions the module.",
+        "Loaded the module twice, from the parent commit's blob and from the working tree, and compared each name taken: type and value for a constant; bytecode, constants and names read for a function.",
+        "Compared, between the two versions, the syntax tree of every top-level statement that binds one of those names or anything in the module it depends on.",
+        "Compared every top-level statement of the two versions: all that are not a class or function definition must be identical and in the same order, and every added or changed one must be a class or function definition whose class body holds only fields, a config assignment, a docstring and methods."
+      ],
+      "result": "PASS",
+      "files_that_take_names_from_the_module": {
+        "scripts/enrich_table2_playback_events.py": [
+          "FIT_DAY",
+          "FIT_NS",
+          "MINUTE",
+          "NY",
+          "WALL"
+        ],
+        "src/tier0_sota/table2_event_enrichment.py": [
+          "CLIMAX_BVR_MIN",
+          "CLIMAX_EXTENSION_NATR_MIN",
+          "CLIMAX_WICK_MIN",
+          "DISARM_BELOW",
+          "Direction",
+          "FIT_DAY",
+          "FIT_NS",
+          "MINUTE",
+          "T3",
+          "TIERS",
+          "TIER_SPREAD_LIMIT_BPS",
+          "Tier",
+          "WALL",
+          "fit_ns"
+        ]
+      },
+      "every_line_in_the_other_19_files_that_mentions_the_module": {
+        "scripts/enrich_table2_playback_events.py": [
+          "from tier0_sota.decision_quality_calibration import FIT_DAY, FIT_NS, MINUTE, NY, WALL"
+        ],
+        "src/tier0_sota/table2_event_enrichment.py": [
+          "from tier0_sota.decision_quality_calibration import ("
+        ]
+      },
+      "names_taken": [
+        "CLIMAX_BVR_MIN",
+        "CLIMAX_EXTENSION_NATR_MIN",
+        "CLIMAX_WICK_MIN",
+        "DISARM_BELOW",
+        "Direction",
+        "FIT_DAY",
+        "FIT_NS",
+        "MINUTE",
+        "NY",
+        "T3",
+        "TIERS",
+        "TIER_SPREAD_LIMIT_BPS",
+        "Tier",
+        "WALL",
+        "fit_ns"
+      ],
+      "names_taken_count": 15,
+      "each_name_same_value_or_definition": true,
+      "module_names_in_the_dependency_closure": [
+        "CLIMAX_BVR_MIN",
+        "CLIMAX_EXTENSION_NATR_MIN",
+        "CLIMAX_WICK_MIN",
+        "DEFAULT_CLIMAX_EXTENSION_NATR_MIN",
+        "DEFAULT_CLIMAX_VOL_RATIO_MIN",
+        "DEFAULT_CLIMAX_WICK_REJECTION_MIN",
+        "DISARM_BELOW",
+        "Decimal",
+        "Direction",
+        "FIT_DAY",
+        "FIT_NS",
+        "Literal",
+        "MINUTE",
+        "Mapping",
+        "NY",
+        "T1",
+        "T2",
+        "T3",
+        "TIERS",
+        "TIER_SPREAD_LIMIT_BPS",
+        "Tier",
+        "WALL",
+        "ZoneInfo",
+        "date",
+        "fit_ns"
+      ],
+      "dependency_closure_statements_identical": true,
+      "top_level_statements": {
+        "base": 123,
+        "working_tree": 127
+      },
+      "top_level_added": [
+        "ClassDef SharedGate1Eligibility",
+        "FunctionDef shared_gate1_eligibility",
+        "FunctionDef own_gate1_conditions",
+        "ClassDef Gate1"
+      ],
+      "top_level_changed": [
+        "ClassDef Falsification",
+        "FunctionDef falsification",
+        "ClassDef Cohort"
+      ],
+      "top_level_removed": [],
+      "top_level_statements_that_are_not_a_class_or_function_definition": {
+        "base": 59,
+        "identical_and_in_the_same_order": true,
+        "working_tree": 59
+      },
+      "statement_kinds_in_the_bodies_of_added_or_changed_classes": {
+        "Cohort": [
+          "AnnAssign",
+          "Expr",
+          "FunctionDef"
+        ],
+        "Falsification": [
+          "AnnAssign",
+          "FunctionDef"
+        ],
+        "Gate1": [
+          "AnnAssign",
+          "Assign",
+          "Expr",
+          "FunctionDef"
+        ],
+        "SharedGate1Eligibility": [
+          "AnnAssign",
+          "Assign",
+          "Expr"
+        ]
+      },
+      "what_it_does_not_show": "It compares what the enrichment reads from this one module. It does not rerun the enrichment, so it rests on the other 19 files being byte-identical to the receipt, which is checked, and on the enrichment reading the module only through the imports found by parsing.",
+      "guard": "tests/test_decision_quality_and_24x5_presets.py::test_what_the_enrichment_takes_from_the_calibration_module_is_as_it_was_when_it_ran fails when the set of names, a value or the definition of fit_ns changes."
+    },
+    "scorecard_code_sha256": {
+      "scripts/build_decision_quality_and_24x5_preset_manifest.py": "c7d56b35b643262a9932d455ff16165a9b6ea52f2e285d5f72b8e2abe1c6979c",
+      "src/tier0_sota/decision_quality_calibration.py": "d5f4eee3cf64d2a784c55ba9fcd1deb4868199230e4d0559f186675e3cba542e"
+    },
+    "note": "The scorecard builder is not loaded by the enrichment and did not change in the Gate 1 block. The module it scores with is the one file above."
+  },
+  "guard_counts_on_the_real_data": {
+    "export_window": "FIT",
+    "export_rows_clock_checked_before_the_verifier": 211134,
+    "export_rows_with_a_clock_outside_fit": 0,
+    "bar_partitions_clock_checked": 690,
+    "bar_partitions_rejected": 0,
+    "bar_clocks_checked": 1138441262,
+    "bars_outside_their_partition_day": 0,
+    "bars_closing_after_the_fit_cutoff": 0,
+    "latest_bar_close_among_partitions_read": "2026-10-01T20:00:00-04:00",
+    "joined_rows_clock_checked_before_any_value_column": 211134,
+    "joined_rows_refused_on_a_clock": 0,
+    "managed_exits_after_the_fit_cutoff_or_outside_their_label_window": 0,
+    "export_rows_outside_fit_by_their_sealed_dates": 0,
+    "rows_whose_status_and_managed_outcomes_disagree": 0,
+    "control_pairs_refused_by_the_shared_predicate": 0,
+    "the_same_five_reader_counts_on_the_favourable_first_file": {
+      "rows_refused_on_a_clock": 0,
+      "exits_after_fit_or_outside_their_label_window": 0,
+      "rows_outside_fit": 0,
+      "rows_whose_status_and_outcome_disagree": 0,
+      "control_pairs_refused_by_the_predicate": 0
+    },
+    "how_the_reader_counts_were_taken": "By the scorecard's joined reader, over every row, on a projection of the clocks and the enrichment status only, before any value or outcome column was read. A refused row refuses the whole build, and both builds completed.",
+    "decisions_scored": 205033,
+    "decisions_with_an_outcome_clock_after_the_fit_cutoff": 0,
+    "latest_outcome_clock_ns": 1790899200000000000,
+    "triggered_decisions": 83428,
+    "triggered_decisions_by_control_state": {
+      "executable": 67817,
+      "control_at_the_exit_timestamp": 1434,
+      "control_after_the_exit": 1923,
+      "no_bar_at_the_control_minute": 12254,
+      "refused_for_a_clock_or_price_mismatch": 0
+    }
+  },
+  "runs": [
+    {
+      "step": 1,
+      "what": "PR #234's Table-2 event exporter, unchanged, FIT window only",
+      "command": "scripts/build_persymbol_mtf_playback_manifest.py --mode lake --data-root /mnt/z/sota-data --events-parquet <scratch>/study/table2_fit_events_n144.parquet --max-symbols 144 --cutoff-date 2026-10-01",
+      "exit_status": 0,
+      "elapsed": "15:01.16",
+      "sidecar": {
+        "schema_version": "tier0.table2-playback-events.v1",
+        "events_parquet_path": "<scratch>/study/table2_fit_events_n144.parquet",
+        "events_parquet_filename": "table2_fit_events_n144.parquet",
+        "row_count": 211134,
+        "ignition_row_count": 92803,
+        "reversal_row_count": 118331,
+        "symbol_count": 117,
+        "null_counts": {
+          "natr_pit": 344,
+          "dvol_20d_pit": 6069,
+          "dvol_definition": 6069,
+          "hit_1r": 118331,
+          "hit_2r": 118331,
+          "survived": 118331,
+          "mfe_r": 118331,
+          "reversal_hit": 92803
+        },
+        "null_natr_pit_count": 344,
+        "null_dvol_20d_pit_count": 6069,
+        "retained_null_rows_policy": "RETAIN_IN_SINGLE_PARQUET",
+        "label_truncated_at_wall_count": 0,
+        "window": "FIT",
+        "fit_end_date": "2026-10-01",
+        "cutoff_date": "2026-10-01",
+        "cutoff_close_utc_ns": 1790899200000000000,
+        "wall_date": "2026-10-15",
+        "code_commit": "f11905426239aeeaeebbc9f8de49f8fce7c86890",
+        "risk_kernel_sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
+        "duckdb_threads": 1,
+        "canonical_sort_order": [
+          "trade_date",
+          "symbol",
+          "signal_bar_close_ns",
+          "event_kind",
+          "direction",
+          "event_id"
+        ],
+        "parquet_writer_settings": {
+          "compression": "zstd",
+          "compression_level": 3,
+          "use_dictionary": true,
+          "write_statistics": true,
+          "version": "2.6",
+          "data_page_version": "2.0",
+          "row_group_size": 65536,
+          "store_schema": true
+        },
+        "columns": [
+          "event_id",
+          "symbol",
+          "event_kind",
+          "direction",
+          "session",
+          "trade_date",
+          "signal_bar_close_ns",
+          "label_end_ns",
+          "entry_price",
+          "stop_frac",
+          "hit_1r",
+          "hit_2r",
+          "survived",
+          "mfe_r",
+          "reversal_hit",
+          "label_truncated_at_wall",
+          "natr_pit",
+          "dvol_20d_pit",
+          "dvol_definition",
+          "liq_cohort",
+          "code_commit",
+          "wall_date",
+          "fit_end_date",
+          "window"
+        ],
+        "pit_liquidity_source": "/mnt/z/sota-data/prewall-lake/derived/df10_daily_20d_baselines.parquet",
+        "generation_id": "0967ec254c82fec9a63d139f4849dea786e7b398b0a27c6c37bdd5bf6360649e",
+        "events_parquet_sha256": "a5f7bf7a2f6e7cb63d32f457712d6f307d05128f4b07e20030e9f9ca27e6d907",
+        "events_parquet_bytes": 11632821
+      },
+      "datasets": {
+        "/mnt/z/sota-data/prewall-lake/alpaca-sip/raw/bars-1min": {
+          "bound": "The exporter selects day directories by name at or before --cutoff-date before opening any, and normalises bars with a largest close of 1790899200000000000.",
+          "largest_timestamp": "2026-10-01T20:00:00-04:00",
+          "largest_timestamp_measured_as": "largest label_end_ns over all 211,134 exported events (1790899200000000000); largest trade_date 2026-10-01. The exporter prints no per-dataset read counter of its own."
+        },
+        "/mnt/z/sota-data/prewall-lake/derived/df10_daily_20d_baselines.parquet": {
+          "single_file_holding_days_after_2026-10-01": true,
+          "bound": "The exporter's SQL carries the cutoff as a predicate inside the scan (read_parquet(...) WHERE <availability> <= cutoff AND symbol IN (...), with a trade_date bound), scripts/build_persymbol_mtf_playback_manifest.py lines 2176-2185 on main.",
+          "largest_trade_date_returned_under_the_bound": "2026-10-01",
+          "rows_under_the_bound": 6922256,
+          "rows_in_file_footer": 7039270,
+          "measured_as": "One aggregate scan by the author at 13:57 ET with trade_date <= '2026-10-01' as a predicate inside the scan, returning max(trade_date) and a row count only. No row was displayed."
+        }
+      },
+      "reuse": "Run once, before the first evidence run. The second and the third run reused its output after checking the SHA-256 a5f7bf7a2f6e7cb63d32f457712d6f307d05128f4b07e20030e9f9ca27e6d907; the exporter was not run again."
+    },
+    {
+      "step": 2,
+      "what": "This PR's enrichment of those events, both same-bar bookings in one pass",
+      "command": "scripts/enrich_table2_playback_events.py --data-root /mnt/z/sota-data --events-parquet <scratch>/study/table2_fit_events_n144.parquet --output-dir <scratch>/r3/run",
+      "exit_status": 0,
+      "elapsed": "25:02.90",
+      "receipt": {
+        "added_columns": [
+          "enrichment_status",
+          "feature_asof_ns",
+          "quality_tier",
+          "natr_daily_pit",
+          "trf_available_ns",
+          "trf_session",
+          "trf_ratio",
+          "volume_buildup_ratio",
+          "bar_vol_ratio",
+          "mtf_1m",
+          "mtf_5m",
+          "mtf_15m",
+          "mtf_1h",
+          "mtf_1d",
+          "decisive_score",
+          "disarmed",
+          "wick_fraction",
+          "extension_natr",
+          "climax_idx",
+          "brk_idx",
+          "entry_idx",
+          "delayed_entry_ns",
+          "delayed_entry_price",
+          "managed_stop_frac",
+          "exit_price",
+          "exit_ns",
+          "exit_cause",
+          "replay_mfe_r",
+          "replay_hit_1r",
+          "mae_r",
+          "realized_r",
+          "lead_bars",
+          "stop_first",
+          "gain_protect_triggered",
+          "gain_protect_saved_bps",
+          "adverse_cut_saved_bps",
+          "fast_sell",
+          "adverse_flip",
+          "trail_required_pct",
+          "ema_vwap_break_bars",
+          "adverse_cut_r",
+          "fast_sell_trigger_r",
+          "gain_arm_r",
+          "gain_lock_r",
+          "same_bar_booking",
+          "same_bar_rule_dependent",
+          "exit_depends_on_booking",
+          "label_hit_depends_on_booking",
+          "enrichment_code_commit"
+        ],
+        "broker_calls": 0,
+        "code_files_sha256": {
+          "scripts/build_persymbol_mtf_playback_manifest.py": "d4331e7dcfae3b531b7f1cbea6b302a0cd1b24d21a707dd3e4e430398685f07c",
+          "scripts/enrich_table2_playback_events.py": "26f7810ff28c6813303598e9ef449ab53d36202090e8a8d9f824b42796894428",
+          "src/tier0_sota/__init__.py": "61a1df13289ddd9a996599fcfb8049045b7fde916974b3a168fc66cf7250e7e3",
+          "src/tier0_sota/catalysts.py": "a1af002b4d15b82b30d8b5e4f78adc51c2f65153097a47509052f2318d37b6f6",
+          "src/tier0_sota/conviction.py": "dea141a3bbd2c7bf194ad7f5287f84ba9cd68e0bf89179521090339529fc4cc6",
+          "src/tier0_sota/decision_quality_calibration.py": "d2c7383d27fc9825a603b6bb85b3e7c335bc98d6a8ef8da84313cd66a697c778",
+          "src/tier0_sota/discovery.py": "3c5ef1157f50d6c6589ec0034fdd26509af0a90b7b5e1f0912cb2822a84b8716",
+          "src/tier0_sota/engine.py": "7105ccdc02325e7709ebb561feec003689c85fd965545630d3cd5a9aa16bb02c",
+          "src/tier0_sota/live/__init__.py": "24c4a8825d0a08998ad5e68037db4be16f36e833bb336389304421cdc87e25d0",
+          "src/tier0_sota/live/compounding_feedback.py": "0b280a7729e6e4fe6e6e56ccf6392baab08e44d12cada228ed31bea6862759a1",
+          "src/tier0_sota/live/paper_farm.py": "213adc797adc1da01cb5567086baeab7706e9abfcbcb7f0c9cbf28cb4c67180d",
+          "src/tier0_sota/live/performance.py": "d86c3f0ee1b626d88e488416313d7a021156f5d467395d8a5a18c62413f3e4da",
+          "src/tier0_sota/live/scanner.py": "1bf983c233ac7b6cfe51285cc59586ad91ef54b34e965ad8569d1cf4ffb5cf64",
+          "src/tier0_sota/live/stage_manifest.py": "ec56913e78d518e5ee9c97f50d08b6fe5d89b699f354e5ce0dd3cd90c2960f28",
+          "src/tier0_sota/provenance.py": "3347f4141a862b02f8b747ba9f5d73d35386a54a6be83fd4db7f1c3e57f5b157",
+          "src/tier0_sota/release_digest.py": "122143a4258d078b7032cc8b9f12893cc84f680b3a2232cafb7865aff0334983",
+          "src/tier0_sota/research.py": "d482fbfd19a46da8dc16ab7a4a0071cd5a4b94063c2eaed6c59da48882f3570c",
+          "src/tier0_sota/risk.py": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
+          "src/tier0_sota/sim_modules.py": "10ff941ba35344019f622759456b1d67aa7d6dca39face55b0bdc843b96a664c",
+          "src/tier0_sota/table2_event_enrichment.py": "3219d95236af2fd0866e4ce57e3fa422228533a4515f0ef5c5dba10b16277624"
+        },
+        "datasets": {
+          "/mnt/z/sota-data/prewall-lake/alpaca-sip/raw/bars-1min": {
+            "files_read": 35360,
+            "max_timestamp_read": "2026-10-01T20:00:00-04:00",
+            "partition_clock_check": {
+              "latest_bar_close_accepted": "2026-10-01T20:00:00-04:00",
+              "partitions_checked": 690,
+              "partitions_rejected": 0,
+              "rejected": [],
+              "rows_after_fit": 0,
+              "rows_checked": 1138441262,
+              "rows_outside_their_day": 0
+            },
+            "rows_read": 19893581
+          },
+          "/mnt/z/sota-data/prewall-lake/public-tables/short_volume.parquet": {
+            "files_read": 1,
+            "filter_inside_scan": true,
+            "largest_day_returned": "2026-10-01",
+            "max_timestamp_read": "2026-10-01",
+            "rows_read": 58933,
+            "scan_filter": "day BETWEEN '2024-01-02' AND '2026-10-01' AND symbol IN (<117 symbols>)"
+          }
+        },
+        "days_read": 690,
+        "enrichment_parquet": "<scratch>/r3/run/table2_event_enrichment.parquet",
+        "enrichment_parquet_sha256": "1e2c9393088481f44f1194334dba0c99c429e90a19390b806004404feacc5c26",
+        "enrichment_rows": 211134,
+        "enrichment_status_counts": {
+          "OK": 205033,
+          "THIN_HISTORY": 6101
+        },
+        "event_days": 690,
+        "events_clock_check": {
+          "rows_checked": 211134,
+          "rows_outside_fit": 0
+        },
+        "events_first_trade_date": "2024-01-02",
+        "events_last_trade_date": "2026-10-01",
+        "events_latest_label_end_ns": 1790899200000000000,
+        "events_parquet": "<scratch>/study/table2_fit_events_n144.parquet",
+        "events_parquet_sha256": "a5f7bf7a2f6e7cb63d32f457712d6f307d05128f4b07e20030e9f9ca27e6d907",
+        "events_rows": 211134,
+        "exporter_sidecar": {
+          "code_commit": "f11905426239aeeaeebbc9f8de49f8fce7c86890",
+          "cutoff_close_utc_ns": 1790899200000000000,
+          "cutoff_date": "2026-10-01",
+          "events_parquet_bytes": 11632821,
+          "generation_id": "0967ec254c82fec9a63d139f4849dea786e7b398b0a27c6c37bdd5bf6360649e",
+          "null_counts": {
+            "dvol_20d_pit": 6069,
+            "dvol_definition": 6069,
+            "hit_1r": 118331,
+            "hit_2r": 118331,
+            "mfe_r": 118331,
+            "natr_pit": 344,
+            "reversal_hit": 92803,
+            "survived": 118331
+          },
+          "pit_liquidity_source": "/mnt/z/sota-data/prewall-lake/derived/df10_daily_20d_baselines.parquet",
+          "row_count": 211134,
+          "symbol_count": 117,
+          "wall_date": "2026-10-15",
+          "window": "FIT"
+        },
+        "favorable_first_sensitivity_parquet": "<scratch>/r3/run/table2_event_enrichment.favorable_first_sensitivity.parquet",
+        "favorable_first_sensitivity_parquet_sha256": "a3b516e0f2e2abb1bdc1ec6c7ff369c7ec9f0e996351a0cc43240560b485eb8f",
+        "fit_cutoff_ns": 1790899200000000000,
+        "git_dirty": true,
+        "git_sha": "29a3105f3e0b8d88f4a83a1c06b701107795c56c",
+        "ignition_replay_mfe_r_max_abs_diff": "withheld",
+        "ok_by_kind_direction": [
+          [
+            "IGNITION",
+            "LONG",
+            42788
+          ],
+          [
+            "IGNITION",
+            "SHORT",
+            47225
+          ],
+          [
+            "REVERSAL",
+            "LONG",
+            58325
+          ],
+          [
+            "REVERSAL",
+            "SHORT",
+            56695
+          ]
+        ],
+        "ok_rows": 205033,
+        "ok_rows_without_control": "withheld",
+        "reversal_climax_bar_located": "withheld",
+        "reversal_hit_agreement": "withheld",
+        "reversal_ok_rows": 115020,
+        "same_bar_booking": "ADVERSE_FIRST",
+        "same_bar_booking_rule": "Inside one 1-minute bar the adverse extreme is booked before the favorable one: a bar that touches both the stop and a favorable level counts as stopped. This is the exporter's own label convention. The opposite booking is a sensitivity only; nothing is calibrated from it and no ranking of sessions follows from these labels.",
+        "same_bar_dependence_by_session_direction": [
+          {
+            "direction": "LONG",
+            "events": "withheld",
+            "exit_dependent": "withheld",
+            "exit_dependent_share": "withheld",
+            "label_hit_dependent": "withheld",
+            "label_hit_dependent_share": "withheld",
+            "rule_dependent": "withheld",
+            "rule_dependent_share": "withheld",
+            "session": "AFTER_HOURS"
+          },
+          {
+            "direction": "SHORT",
+            "events": "withheld",
+            "exit_dependent": "withheld",
+            "exit_dependent_share": "withheld",
+            "label_hit_dependent": "withheld",
+            "label_hit_dependent_share": "withheld",
+            "rule_dependent": "withheld",
+            "rule_dependent_share": "withheld",
+            "session": "AFTER_HOURS"
+          },
+          {
+            "direction": "LONG",
+            "events": "withheld",
+            "exit_dependent": "withheld",
+            "exit_dependent_share": "withheld",
+            "label_hit_dependent": "withheld",
+            "label_hit_dependent_share": "withheld",
+            "rule_dependent": "withheld",
+            "rule_dependent_share": "withheld",
+            "session": "PRE_MARKET"
+          },
+          {
+            "direction": "SHORT",
+            "events": "withheld",
+            "exit_dependent": "withheld",
+            "exit_dependent_share": "withheld",
+            "label_hit_dependent": "withheld",
+            "label_hit_dependent_share": "withheld",
+            "rule_dependent": "withheld",
+            "rule_dependent_share": "withheld",
+            "session": "PRE_MARKET"
+          },
+          {
+            "direction": "LONG",
+            "events": "withheld",
+            "exit_dependent": "withheld",
+            "exit_dependent_share": "withheld",
+            "label_hit_dependent": "withheld",
+            "label_hit_dependent_share": "withheld",
+            "rule_dependent": "withheld",
+            "rule_dependent_share": "withheld",
+            "session": "RTH"
+          },
+          {
+            "direction": "SHORT",
+            "events": "withheld",
+            "exit_dependent": "withheld",
+            "exit_dependent_share": "withheld",
+            "label_hit_dependent": "withheld",
+            "label_hit_dependent_share": "withheld",
+            "rule_dependent": "withheld",
+            "rule_dependent_share": "withheld",
+            "session": "RTH"
+          }
+        ],
+        "schema_version": "tier0.table2-event-enrichment-receipt.v1",
+        "source_under_test": "<repo>/src/tier0_sota/__init__.py",
+        "symbol_days": 37964,
+        "wall_date": "2026-10-15"
+      }
+    },
+    {
+      "step": 3,
+      "what": "Scorecard and preset build (adverse-first) and the favourable-first sensitivity build, run again on 2026-12-03 for the Gate 1 block. They read only the two parquet files written by steps 1 and 2, checked against the receipt by SHA-256; they open no lake file. The third run's outputs of this step are replaced by these.",
+      "commands": [
+        "scripts/build_decision_quality_and_24x5_preset_manifest.py --events-parquet <events> --enrichment-parquet <enrichment> --output-dir <rescore scratch>/score --n-trials-total 11 --receipt-json <enrichment receipt> --evidence-json <rescore scratch>/evidence.build.json",
+        "the same with --enrichment-parquet <favourable-first sensitivity parquet> and --evidence-json <rescore scratch>/sensitivity.build.json; this run publishes no manifest"
+      ],
+      "exit_status": [
+        0,
+        0
+      ],
+      "elapsed": [
+        "1:14.28",
+        "1:12.34"
+      ],
+      "outputs_sha256": {
+        "evidence.json public_display_projection_sha256": "69dadc9f3fe46c2557e71c048756a53675591f46db699602cdd24f5c0b6a02fd",
+        "favorable_first_sensitivity.json public_display_projection_sha256": "d5d201222cb275bdfa37fb94e57ade097ef3997a67c52a34c807ef53d6a392b5",
+        "decision_quality_scorecard.json (not committed, 5,715,851 bytes)": "88f1adab16c618f6b49b851462d30a2a78ffe91e43d8fb11bdd09f910cd4c972",
+        "lossless_24x5_preset_calibration.json (not committed, 864,578 bytes)": "8389a286e08a76bc35e19cfe8c5fb5ad2f94ac944f4a489967c333e8192ec233"
+      }
+    }
+  ],
+  "other_real_data_runs_in_this_session": [
+    "An earlier run of the same exporter with --max-symbols 48 --cutoff-date 2026-10-01 (126,074 events, 39 symbols). Used for timing only.",
+    "A scratch smoke that enriched the last three trade dates of the 144-symbol export (all at or before 2026-10-01). It printed status, tier and exit-cause counts, a median daily NATR and a mean decisive score. No rule was changed after it.",
+    "A first full enrichment run under one booking, stopped by the author after about 25 minutes because the two-booking code replaced it. Same bounds; its output was not used.",
+    "The first evidence run: the enrichment and both scorecard builds on the same export, at commit 5a1fa14 with --n-trials-total 4. Its evidence was committed at afed886 and is replaced by the second run's. It is counted as one trial.",
+    "Before the second run, the partition clock check alone over the same 690 FIT partitions: it read the t_ns column only and returned counts (0 partitions rejected, 0 bars after the cutoff). No price or volume column was read by it.",
+    "The second evidence run: the enrichment and both scorecard builds on the same export, at commit d1fa420 with --n-trials-total 5. Its evidence was committed at 106f3a6 and is replaced by the third run's. It is counted as one trial.",
+    "Before the third run, a check that the new read path works on this host: the FIT export's row clocks through the PR's reader (211,134 rows, 0 outside FIT), and the earliest FIT partition, 2024-01-02: its t_ns column (1,547,333 bar clocks, 0 rejected) and one symbol's bars (821 rows). Only those counts were displayed. No outcome was computed and no rule was changed after it.",
+    "After the third run, scratch scripts read the FIT export through the PR's reader and the enrichment files of the second and third runs to derive the counts this note states. They opened no lake file.",
+    "The third evidence run: the enrichment and both scorecard builds on the same export, from the working tree on the parent commit 29a3105 with --n-trials-total 8. Its evidence was committed at 25b1747. Its enrichment files and receipt are the ones this evidence rests on; its two scorecard builds are replaced by the rescore's. It is counted as three trials.",
+    "The rescore for the Gate 1 block (step 3 above), on 2026-12-03: both scorecard builds again, on the same export and the third run's two enrichment files, each checked against the enrichment receipt by SHA-256, with --n-trials-total 11. No lake file was opened and the enrichment was not run. It is counted as three trials. Nothing else read real data in that session: its probes and tests used generated rows."
+  ],
+  "single_file_tables_read_through_bounded_scans": [
+    {
+      "file": "/mnt/z/sota-data/prewall-lake/public-tables/short_volume.parquet",
+      "read_by": "this PR's enrichment (scripts/enrich_table2_playback_events.py)",
+      "filter_inside_scan": "day BETWEEN '2024-01-02' AND '2026-10-01' AND symbol IN (<117 symbols>)",
+      "largest_day_returned": "2026-10-01",
+      "rows_returned": 58933,
+      "note": "The scan engine may decode a row group that straddles the bound in order to filter it. No row after the bound is returned to the program."
+    },
+    {
+      "file": "/mnt/z/sota-data/prewall-lake/derived/df10_daily_20d_baselines.parquet",
+      "read_by": "PR #234's exporter (its own read, not changed by this PR), plus the author's one aggregate check described under step 1",
+      "largest_trade_date_returned": "2026-10-01"
+    }
+  ],
+  "incidental_reads_inside_2026-10-02_to_2026-10-15": [
+    {
+      "entry": "incidental read inside 2026-10-02 to 2026-10-15",
+      "time": "2026-12-02 12:24:51 America/New_York",
+      "file": "/mnt/z/sota-data/prewall-lake/public-tables/short_volume.parquet",
+      "row_group": "withheld: one row group of this file",
+      "how": "During a schema check, pyarrow read_row_group on one row group decoded that row group in memory and the author printed three of its rows.",
+      "symbol": "withheld: one symbol outside this PR's symbol set",
+      "days": [
+        "withheld",
+        "withheld",
+        "withheld"
+      ],
+      "columns_shown": [
+        "day",
+        "symbol",
+        "short_volume",
+        "short_exempt_volume",
+        "total_volume",
+        "market"
+      ],
+      "used_in": "used in no computation",
+      "detail": "The symbol is not in this PR's symbol set, and the values were used in no computation, fit, test or decision. Nothing else from that row group was displayed. This happened under the brief's earlier bound of 2026-10-15, before the rule was tightened to 2026-10-01.",
+      "redisplay": "At 14:05 ET the author searched this session's own log for a row count and the search output showed part of the same printed rows again (one of the three rows and the tail of another). No lake file was read by that search and the values were again used in nothing."
+    },
+    {
+      "entry": "names only, no partition opened",
+      "time": "2026-12-02 12:11:05 America/New_York",
+      "what": "A directory listing of alpaca-sip/raw/bars-1min printed the directory names 2026-10-13, 2026-10-14 and 2026-10-15 and a count of 700 directories. At 13:20 ET a search of an earlier session's log showed the same kind of listing (names 2026-10-09 to 2026-10-15).",
+      "used_in": "used in no computation"
+    },
+    {
+      "entry": "footer metadata only, no rows",
+      "time": "2026-12-02 12:24:51 America/New_York",
+      "file": "/mnt/z/sota-data/prewall-lake/derived/df10_daily_20d_baselines.parquet",
+      "what": "Column names and the row count (7,039,270) from the file footer.",
+      "used_in": "used in no computation"
+    }
+  ],
+  "holdout_outcome_reads": {
+    "value": 0,
+    "how_it_is_counted": "Counted when the manifests are built: decisions whose label end, control entry or managed exit is stamped after the FIT cutoff. A build whose count is not 0 is refused. In this run the count over 205,033 decisions is 0 and the latest outcome clock is 1790899200000000000, the cutoff itself.",
+    "what_it_does_not_say": "It does not say the window 2026-10-02 to 2026-10-15 was unopened; the entries above list what the first run's session displayed or listed inside it."
+  },
+  "broker_calls": 0,
+  "round4_provenance_annotation": {
+    "date": "2026-12-05",
+    "format": "public_display_projection.v1",
+    "summary": "This folder is a frozen historical research record produced by the code as it stood before round 4 of this pull request (see runs[1].receipt.code_files_sha256). Both scenarios are assumed-path (adverse-first and favorable-first sensitivity) and neither supplies promotion evidence. Hit-rate fields, the empirical-Bayes prior and risk monitoring are research inputs from the exporter's adverse-first labels. Public display copies replace withheld statistics, small or linked counts, invertible rates and misclassified receipt metrics with the literal marker \"withheld\", while genuine null values remain null. Original unmodified outputs and their digests are preserved in private custody. With this annotation, the symbol, the three days and the position of the printed rows were withheld from the first entry under `incidental_reads_inside_2026-10-02_to_2026-10-15` of this public file. Its fields `row_group`, `how`, `symbol`, `days`, `detail` and `redisplay` carry new wording, and its other five fields are unchanged."
+  }
+}
