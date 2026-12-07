@@ -2890,8 +2890,7 @@ def build_llm_harness_manifest(
             "zero_self_invented_hooks": zero_hooks,
             "hooks_policy": (
                 "Preserve official user-scope upstream native hooks/plugins in $HOME "
-                "(Orca ~/.orca/agent-hooks/*, OMC oh-my-claude-sisyphus@5.8.9, "
-                "OMX oh-my-codex@0.22.29, OpenCode V2 orca-opencode-status.js, "
+                "(Orca ~/.orca/agent-hooks/*, OpenCode V2 orca-opencode-status.js, "
                 "Pi orca-agent-status.ts, AGY ~/.gemini/config/hooks.json) while keeping "
                 "superpowers disabled and zero custom repo runtime hooks."
             ),
@@ -2921,20 +2920,6 @@ def build_llm_harness_manifest(
                 "antigravity_hooks_count": 5,
                 "opencode_plugin_path": "~/.config/opencode/plugins/orca-opencode-status.js",
                 "pi_extension_path": "~/.pi/agent/extensions/orca-agent-status.ts",
-            },
-            "omc": {
-                "package": "oh-my-claude-sisyphus",
-                "version": "5.8.9",
-                "plugin_id": "oh-my-claudecode@omc",
-                "scope": "user",
-                "repo_artifacts_banned": [".claude/CLAUDE.md", ".claude/rules", ".omc"],
-            },
-            "omx": {
-                "package": "oh-my-codex",
-                "version": "0.22.29",
-                "plugin_id": "oh-my-codex@oh-my-codex-local",
-                "scope": "user",
-                "repo_artifacts_banned": [".codex/hooks.json"],
             },
             "omp": {
                 "version": "19.3.0",
@@ -2995,12 +2980,10 @@ def build_llm_harness_manifest(
                     "subagent_model": claude_cfg["env"]["CLAUDE_CODE_SUBAGENT_MODEL"],
                     "messaging_socket_env": "CLAUDE_CODE_MESSAGING_SOCKET",
                     "teams_dir": "~/.claude/teams",
-                    "omc_team_cli": "omc team",
                 },
                 "codex": {
                     "version": "0.172.0",
                     "feature": "multi_agent_v2",
-                    "omx_team_cli": "omx team",
                 },
                 "antigravity": {
                     "mechanism": "/swarm",
@@ -3131,14 +3114,14 @@ def build_llm_harness_manifest(
                     "model": "claude-fable-5-2",
                     "ci_banked_fallback": "opus",
                     "effort": "xhigh",
-                    "framework": "oh-my-claudecode@5.8.9",
+                    "framework": "claude-code@2.1.333",
                 },
                 "codex": {
                     "model": "gpt-6.2-astra",
                     "effort": "xhigh",
                     "service_tier": codex_cfg["service_tier"],
                     "speed_opt_in": "per invocation",
-                    "framework": "oh-my-codex@0.22.29",
+                    "framework": "codex@0.172.0",
                 },
                 "opencode": {
                     "model": "omniroute/auto/best-coding",

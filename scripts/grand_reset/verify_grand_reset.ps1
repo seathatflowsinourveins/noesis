@@ -358,56 +358,138 @@ if (Test-Path -LiteralPath $GatekeeperPath) {
         ($gkToolsLine -notmatch 'mcp__[a-z0-9_-]+__\*')
     )
 }
-$UserHooksCleanOk = $true
-$UserLegacyHookHits = 0
 $OrcaHookAllowRx = '[/\\]\.orca[/\\]agent-hooks[/\\]|orca-agent-hook-form=2|ORCA_AGENT_HOOK_ROOT|orca-agent-hook'
 $UserLegacyHookRx = [string]::Join('|', @(
     'harness_directive_hook',
     ("tier0" + "-quant(?!-falsification)"),
     'codex@openai-codex',
+    'plugins[/\\]cache[/\\]openai-codex',
     'oh-my-claudecode',
-    'oh-my-codex'
+    'oh-my-claude-sisyphus',
+    'oh-my-codex',
+    'plugins[/\\]cache[/\\](?:omc|oh-my-codex-local)',
+    'rtk-rewrite',
+    '(?:^|[/\\\s"''])rtk(?:-[A-Za-z0-9_.-]+|\s+(?:hook|rewrite)|\.sh|\.py|\.exe)?(?:\s|$|["''])'
 ))
-if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
-    foreach ($userCfg in @(
-        (Join-Path $env:USERPROFILE ".claude\settings.json"),
-        (Join-Path $env:USERPROFILE ".gemini\settings.json")
-    )) {
+$UserLegacyPluginKeyRx = [string]::Join('|', @(
+    '^codex@openai-codex$',
+    '(?:^|@)openai-codex(?:$|@|-)',
+    '^(?:oh-my-claudecode|oh-my-claude-sisyphus)@omc$',
+    '^oh-my-codex@oh-my-codex-local$'
+))
+
+function Get-VerifyHookCommandText {
+    param([object]$Entry)
+    if ($null -eq $Entry) { return "" }
+    if ($Entry -is [string]) { return $Entry }
+    foreach ($key in @("command", "cmd", "script", "path")) {
+        if ($Entry.PSObject.Properties.Name -contains $key) {
+            $val = $Entry.$key
+            if ($val -is [string] -and -not [string]::IsNullOrWhiteSpace($val)) {
+                return $val
+            }
+        }
+    }
+    return ""
+}
+
+function Test-UserLegacyHooksClean {
+    param([string]$ProfileRoot)
+    $res = [ordered]@{
+        Clean              = $true
+        LegacyHookHits     = 0
+        LegacyPluginHits   = 0
+        LegacyCacheHits    = 0
+        TotalLegacyHits    = 0
+        OrcaHooksPreserved = 0
+    }
+    if ([string]::IsNullOrWhiteSpace($ProfileRoot)) {
+        return $res
+    }
+    $userCfgs = @(
+        (Join-Path $ProfileRoot ".claude" "settings.json"),
+        (Join-Path $ProfileRoot ".gemini" "settings.json"),
+        (Join-Path $ProfileRoot ".gemini" "config" "hooks.json"),
+        (Join-Path $ProfileRoot ".codex" "hooks.json")
+    )
+    foreach ($userCfg in $userCfgs) {
         if (-not (Test-Path -LiteralPath $userCfg)) { continue }
         try {
             $uObj = Get-Content -LiteralPath $userCfg -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($null -ne $uObj -and ($uObj.PSObject.Properties.Name -contains "hooks") -and $null -ne $uObj.hooks) {
-                foreach ($evtProp in $uObj.hooks.PSObject.Properties) {
+            if ($null -eq $uObj) { continue }
+            foreach ($hooksKey in @("hooks", "orca-status")) {
+                if (-not ($uObj.PSObject.Properties.Name -contains $hooksKey) -or $null -eq $uObj.$hooksKey) {
+                    continue
+                }
+                foreach ($evtProp in $uObj.$hooksKey.PSObject.Properties) {
                     foreach ($mItem in @($evtProp.Value)) {
                         if ($null -eq $mItem) { continue }
-                        $cmdList = @()
-                        if ($mItem.PSObject.Properties.Name -contains "hooks") {
+                        $cmdList = [System.Collections.Generic.List[string]]::new()
+                        if (($mItem -isnot [string]) -and ($mItem.PSObject.Properties.Name -contains "hooks")) {
                             foreach ($sub in @($mItem.hooks)) {
-                                if ($sub -and ($sub.PSObject.Properties.Name -contains "command")) {
-                                    $cmdList += [string]$sub.command
+                                $txt = Get-VerifyHookCommandText -Entry $sub
+                                if (-not [string]::IsNullOrWhiteSpace($txt)) {
+                                    $cmdList.Add($txt)
                                 }
                             }
-                        } elseif ($mItem.PSObject.Properties.Name -contains "command") {
-                            $cmdList += [string]$mItem.command
+                        } else {
+                            $txt = Get-VerifyHookCommandText -Entry $mItem
+                            if (-not [string]::IsNullOrWhiteSpace($txt)) {
+                                $cmdList.Add($txt)
+                            }
                         }
                         foreach ($cmdText in $cmdList) {
-                            if ($cmdText -match $OrcaHookAllowRx) { continue }
+                            if ($cmdText -match $OrcaHookAllowRx) {
+                                $res.OrcaHooksPreserved++
+                                continue
+                            }
                             if ($cmdText -match $UserLegacyHookRx) {
-                                $UserLegacyHookHits++
-                                $UserHooksCleanOk = $false
+                                $res.LegacyHookHits++
+                                $res.TotalLegacyHits++
+                                $res.Clean = $false
                             }
                         }
                     }
                 }
             }
+            if (($uObj.PSObject.Properties.Name -contains "enabledPlugins") -and $null -ne $uObj.enabledPlugins) {
+                foreach ($pkProp in $uObj.enabledPlugins.PSObject.Properties) {
+                    if ($pkProp.Name -match $UserLegacyPluginKeyRx) {
+                        $res.LegacyPluginHits++
+                        $res.TotalLegacyHits++
+                        $res.Clean = $false
+                    }
+                }
+            }
         } catch {
-            $UserHooksCleanOk = $false
+            $res.Clean = $false
         }
     }
+    $legacyCacheDirs = @(
+        (Join-Path $ProfileRoot ".claude" "plugins" "cache" "openai-codex"),
+        (Join-Path $ProfileRoot ".claude" "plugins" "cache" "omc"),
+        (Join-Path $ProfileRoot ".codex" "plugins" "cache" "oh-my-codex-local"),
+        (Join-Path $ProfileRoot ".config" "omc"),
+        (Join-Path $ProfileRoot ".config" "claude-omc"),
+        (Join-Path $ProfileRoot ".cache" "oh-my-codex")
+    )
+    foreach ($cacheDir in $legacyCacheDirs) {
+        if (Test-Path -LiteralPath $cacheDir) {
+            $res.LegacyCacheHits++
+            $res.TotalLegacyHits++
+            $res.Clean = $false
+        }
+    }
+    return $res
 }
+
+$UserProfileRoot = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $env:USERPROFILE } else { $env:HOME }
+$UserHookCheck = Test-UserLegacyHooksClean -ProfileRoot $UserProfileRoot
+$UserHooksCleanOk = [bool]$UserHookCheck.Clean
+$UserLegacyHookHits = [int]$UserHookCheck.TotalLegacyHits
 $RuntimeMetaOk = ($HooksZeroOk -and $UserHooksCleanOk -and $McpLanesOk -and $StarredOk -and (Test-Path -LiteralPath $LockPath) -and $GatekeeperOk -and (Test-Path -LiteralPath $OpenCodeCmdDir))
 Record-Gate -Name "zero_hook_runtimes_and_manifests" -Passed $RuntimeMetaOk `
-    -Detail "hooks_zero=$HooksZeroOk user_hooks_clean=$UserHooksCleanOk(legacy_hits=$UserLegacyHookHits) mcp_lanes=$McpLanesOk starred_manifest=$StarredOk skills_lock=$(Test-Path $LockPath) gatekeeper_ro_allowlist=$GatekeeperOk"
+    -Detail "hooks_zero=$HooksZeroOk user_hooks_clean=$UserHooksCleanOk(legacy_hits=$UserLegacyHookHits,plugins=$($UserHookCheck.LegacyPluginHits),caches=$($UserHookCheck.LegacyCacheHits),orca_preserved=$($UserHookCheck.OrcaHooksPreserved)) mcp_lanes=$McpLanesOk starred_manifest=$StarredOk skills_lock=$(Test-Path $LockPath) gatekeeper_ro_allowlist=$GatekeeperOk"
 
 # 10. Gitleaks = 0 leaks
 $GitleaksCfg = Join-Path $RepoRoot ".gitleaks.toml"

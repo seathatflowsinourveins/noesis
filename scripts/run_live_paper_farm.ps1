@@ -81,6 +81,9 @@ function Invoke-WslTier0 {
     "export IBKR_PAPER_TCP_REACHABLE=$(Quote-BashSingle $IbkrTcpReachable)",
     'if [[ -x .venv/bin/python ]]; then PY_BIN=.venv/bin/python; elif [[ -x $HOME/noesis/.venv/bin/python ]]; then PY_BIN=$HOME/noesis/.venv/bin/python; else echo missing_wsl_venv_python >&2; exit 2; fi'
   )
+  if (-not [string]::IsNullOrWhiteSpace($env:TIER0_GENAI_EXPECTED_CONTENT_SHA256)) {
+    $prefix += "export TIER0_GENAI_EXPECTED_CONTENT_SHA256=$(Quote-BashSingle $env:TIER0_GENAI_EXPECTED_CONTENT_SHA256)"
+  }
   if ($WithFnoxPaper) {
     $prefix += 'if command -v ss >/dev/null 2>&1 && ss -lntH 2>/dev/null | grep -Eq ":(4001|7496|8798|8796)[[:space:]]"; then echo live_broker_port_active >&2; exit 2; fi'
     $prefix += "fnox exec --profile paper -- `$PY_BIN $quotedArgs"
@@ -225,7 +228,7 @@ print('SCAN_OK', doc['ranked_count'], doc['macro_regime'])
   "performance" {
     if ($UseWslFallback) {
       $wslManifest = ConvertTo-WslPath -WinPath $ManifestDir
-      $pySnippet = "import json, os; from pathlib import Path; from tier0_sota.live.performance import aggregate_paper_farm_performance; mdir = Path('$wslManifest'); otlp_url = os.environ.get('TIER0_OTLP_METRICS_URL', 'http://127.0.0.1:4318/v1/metrics').strip() or None; perf = aggregate_paper_farm_performance(mdir, prom_output_path=mdir / 'paper_farm_metrics.prom', otlp_endpoint=otlp_url); lanes = {k: {f: v[f] for f in ('equity','entries','fills','tca_fills_count','mean_is_bps','auto_shorts','reverses','reentries','stop_replaces','fast_sells','status_present')} for k, v in perf['per_lane'].items()}; print('PERF_OK', json.dumps({'summary': perf['summary'], 'per_lane': lanes}))"
+      $pySnippet = "import json, os; from pathlib import Path; from tier0_sota.live.performance import aggregate_paper_farm_performance; mdir = Path('$wslManifest'); otlp_url = os.environ.get('TIER0_OTLP_METRICS_URL', 'http://127.0.0.1:4318/v1/metrics').strip() or None; expected_genai_sha = os.environ.get('TIER0_GENAI_EXPECTED_CONTENT_SHA256', '').strip().lower() or None; perf = aggregate_paper_farm_performance(mdir, prom_output_path=mdir / 'paper_farm_metrics.prom', otlp_endpoint=otlp_url, genai_expected_content_sha256=expected_genai_sha); lanes = {k: {f: v[f] for f in ('equity','entries','fills','tca_fills_count','mean_is_bps','auto_shorts','reverses','reentries','stop_replaces','fast_sells','status_present')} for k, v in perf['per_lane'].items()}; print('PERF_OK', json.dumps({'summary': perf['summary'], 'per_lane': lanes}))"
       Invoke-WslTier0 -PythonArgs @("-c", $pySnippet)
       exit $LASTEXITCODE
     }
@@ -235,10 +238,12 @@ from pathlib import Path
 from tier0_sota.live.performance import aggregate_paper_farm_performance
 mdir = Path(r'$ManifestDir')
 otlp_url = os.environ.get('TIER0_OTLP_METRICS_URL', 'http://127.0.0.1:4318/v1/metrics').strip() or None
+expected_genai_sha = os.environ.get('TIER0_GENAI_EXPECTED_CONTENT_SHA256', '').strip().lower() or None
 perf = aggregate_paper_farm_performance(
     mdir,
     prom_output_path=mdir / 'paper_farm_metrics.prom',
     otlp_endpoint=otlp_url,
+    genai_expected_content_sha256=expected_genai_sha,
 )
 lanes = {
     k: {
