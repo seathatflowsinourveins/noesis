@@ -420,13 +420,18 @@ def _resolve_data_root() -> Path:
 
 
 def _allowed_manifest_roots() -> tuple[Path, ...]:
+    from tier0_sota.live.terminal_feed_store import resolve_terminal_manifest_dir
+
     data_root = _resolve_data_root()
-    return (
+    candidates = (
+        resolve_terminal_manifest_dir(plane="paper").resolve(strict=False),
+        resolve_terminal_manifest_dir(plane="live").resolve(strict=False),
         (data_root / "manifests").resolve(strict=False),
         (data_root / "live" / "manifests").resolve(strict=False),
         DEFAULT_MANIFEST_DIR.resolve(strict=False),
         Path(gettempdir()).resolve(strict=False),
     )
+    return tuple(dict.fromkeys(candidates))
 
 
 def _resolve_confined_manifest_path(
@@ -2415,23 +2420,24 @@ def _stage_minimal_order_preset(
     return norm_preset
 
 
-@mcp.tool(annotations=_READ_ONLY_LOCAL)
-def get_terminal_generation_manifest(
+def _build_terminal_generation_manifest_payload(
+    *,
     symbol: str | None = None,
     manifest_dir: str | None = None,
     asof_utc: str | None = None,
     max_allowed_staleness_sec: int = 5,
 ) -> dict[str, Any]:
-    """Read-only Item 629A terminal generation manifest (identical hash across REST/WS/MCP)."""
+    """Internal helper for terminal generation manifest (confines test staleness overrides)."""
     from tier0_sota.terminal.manifest import (
+        TERMINAL_FEED_MANIFEST_FILENAME,
         build_terminal_generation_manifest,
         resolve_terminal_manifest_dir,
     )
 
-    mdir: Path | None = None
+    raw_dir: Path
     if manifest_dir is not None and str(manifest_dir).strip():
-        cand = Path(str(manifest_dir).strip()).expanduser()
-        if any(tok in str(cand).lower() for tok in ("auth.json", ".credentials", ".env")):
+        raw_text = str(manifest_dir).strip()
+        if any(tok in raw_text.lower() for tok in ("auth.json", ".credentials", ".env")):
             return {
                 "ok": False,
                 "read_only": True,
@@ -2439,9 +2445,32 @@ def get_terminal_generation_manifest(
                 "live_execution_enabled": False,
                 "error": "Refused secret/credential path",
             }
-        mdir = cand
+        raw_dir = Path(raw_text)
     else:
-        mdir = resolve_terminal_manifest_dir()
+        raw_dir = resolve_terminal_manifest_dir()
+
+    try:
+        confined_sentinel = _resolve_confined_manifest_path(
+            raw_dir / TERMINAL_FEED_MANIFEST_FILENAME,
+            allowed_filenames=frozenset({TERMINAL_FEED_MANIFEST_FILENAME}),
+        )
+    except PermissionError as exc:
+        return {
+            "ok": False,
+            "read_only": True,
+            "broker_calls": 0,
+            "live_execution_enabled": False,
+            "error": str(exc),
+        }
+    mdir = confined_sentinel.parent
+    if mdir.exists() and not mdir.is_dir():
+        return {
+            "ok": False,
+            "read_only": True,
+            "broker_calls": 0,
+            "live_execution_enabled": False,
+            "error": f"Refused non-directory manifest path: {mdir}",
+        }
 
     manifest = build_terminal_generation_manifest(
         manifest_dir=mdir,
@@ -2470,6 +2499,23 @@ def get_terminal_generation_manifest(
         "deterministic_disarmer_triage_only": manifest.deterministic_disarmer_triage_only,
         "safety": manifest.safety.model_dump(),
     }
+
+
+@mcp.tool(annotations=_READ_ONLY_LOCAL)
+def get_terminal_generation_manifest(
+    symbol: str | None = None,
+    manifest_dir: str | None = None,
+    asof_utc: str | None = None,
+) -> dict[str, Any]:
+    """Read-only Item 629A terminal generation manifest (identical hash across REST/WS/MCP)."""
+    from tier0_sota.terminal.manifest import MAX_ALLOWED_STALENESS_SEC
+
+    return _build_terminal_generation_manifest_payload(
+        symbol=symbol,
+        manifest_dir=manifest_dir,
+        asof_utc=asof_utc,
+        max_allowed_staleness_sec=MAX_ALLOWED_STALENESS_SEC,
+    )
 
 
 @mcp.tool(annotations=_STAGES_LOCAL_TICKET)

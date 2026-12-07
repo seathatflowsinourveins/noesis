@@ -2300,3 +2300,144 @@ def test_ws_finos_live_movers_rejects_delayed_reordered_valkey_scans_and_preserv
         assert partial_norm[0]["generation_hash"] == gen_t2
     finally:
         broker.close()
+
+
+def test_p1_3_ws_movers_retains_partial_quote_across_idle_watcher_ticks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sentinel 638 P1-3: Idle watcher ticks retain accepted partial quotes until replaced."""
+    import time
+
+    manifest_dir, _live_dir = _setup_dirs(tmp_path, monkeypatch)
+    monkeypatch.setenv("TIER0_VALKEY_ENABLED", "1")
+    broker = _LoopbackResp2PubSubServer()
+    monkeypatch.setattr(main, "VALKEY_HOST", "127.0.0.1")
+    monkeypatch.setattr(main, "VALKEY_PORT", broker.port)
+
+    # Speed up idle watcher cadence strictly for this test so multiple idle re-evaluations run fast
+    orig_stream = main._stream_finos_aggrid_ws
+
+    async def _fast_idle_stream(*args: Any, **kwargs: Any) -> None:
+        kwargs["poll_seconds"] = 0.02
+        kwargs["idle_reval_seconds"] = 0.06
+        await orig_stream(*args, **kwargs)
+
+    monkeypatch.setattr(main, "_stream_finos_aggrid_ws", _fast_idle_stream)
+
+    t1 = _fresh_ts(-0.2)
+    t2 = _fresh_ts(-0.05)
+
+    def _write_disk(nvda_price: float, aapl_price: float, *, scan_ts: str, scan_id: str) -> None:
+        rows = [
+            {
+                "symbol": "NVDA",
+                "session": "RTH",
+                "last_price": nvda_price,
+                "prior_close": 95.0,
+                "session_move_pct": round((nvda_price - 95.0) / 95.0 * 100.0, 2),
+                "score": 90.0,
+            },
+            {
+                "symbol": "AAPL",
+                "session": "RTH",
+                "last_price": aapl_price,
+                "prior_close": 200.0,
+                "session_move_pct": round((aapl_price - 200.0) / 200.0 * 100.0, 2),
+                "score": 85.0,
+            },
+        ]
+        (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
+            json.dumps(
+                {
+                    "generated_at_utc": scan_ts,
+                    "session": "RTH",
+                    "feed_sources": ["alpaca_sip"],
+                    "full_market_top_movers": rows,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (manifest_dir / "grand_market_ranking_manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "tier0.grand-market-ranking.v1",
+                    "scan_id": scan_id,
+                    "as_of_utc": scan_ts,
+                    "ranked_symbols": rows,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (manifest_dir / main.TERMINAL_FEED_MANIFEST_FILENAME).write_text(
+            json.dumps(
+                {
+                    "as_of_utc": scan_ts,
+                    "subscribed_symbols": ["NVDA", "AAPL"],
+                    "feed_last_event_utc": {"sip": scan_ts},
+                    "symbols": {
+                        sym: {
+                            "symbol": sym,
+                            "subscribed": True,
+                            "feed": "sip",
+                            "last_trade_utc": scan_ts,
+                            "last_quote_utc": scan_ts,
+                            "last_bar_utc": scan_ts,
+                        }
+                        for sym in ("NVDA", "AAPL")
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    _write_disk(100.0, 200.0, scan_ts=t1, scan_id="scan-p1-3-t1")
+    client = TestClient(main.app)
+
+    try:
+        with client.websocket_connect("/ws/finos_live_movers") as ws:
+            snap = ws.receive_json()
+            assert snap["op"] == "snapshot"
+            state = _apply_finos_livegrid_frame({}, snap)
+            assert state["NVDA"]["last_price"] == 100.0
+            gen_t1 = state["NVDA"]["generation_hash"]
+
+            assert broker.wait_subscribed(timeout=3.0)
+
+            # 1. Accept current-generation partial quote update: NVDA 100.0 -> 110.0
+            assert (
+                broker.publish(
+                    "tier0:live:movers",
+                    {"symbol": "NVDA", "last_price": 110.0, "session_move_pct": 15.79},
+                )
+                == 1
+            )
+            f_up = ws.receive_json()
+            assert f_up["op"] == "upsert"
+            state = _apply_finos_livegrid_frame(state, f_up)
+            assert state["NVDA"]["last_price"] == 110.0
+            assert state["NVDA"]["generation_hash"] == gen_t1
+
+            # 2. Wait across >= 4 idle watcher re-evaluation intervals (~0.30s >> 0.06s)
+            #    while neither manifest nor generation changed.
+            time.sleep(0.30)
+
+            # 3. Publish FIFO barrier partial for AAPL; if any idle tick had emitted a revert
+            #    of NVDA 110 -> 100, it would arrive BEFORE this AAPL frame!
+            assert broker.publish("tier0:live:movers", {"symbol": "AAPL", "last_price": 205.5}) == 1
+            f_barrier = ws.receive_json()
+            assert f_barrier["op"] == "upsert"
+            assert [r["id"] for r in f_barrier["rows"]] == ["AAPL"]
+            state = _apply_finos_livegrid_frame(state, f_barrier)
+            assert state["NVDA"]["last_price"] == 110.0
+            assert state["AAPL"]["last_price"] == 205.5
+
+            # 4. Authoritative disk manifest replacement supersedes retained partial overlay
+            _write_disk(125.0, 210.0, scan_ts=t2, scan_id="scan-p1-3-t2")
+            f_auth = ws.receive_json()
+            assert f_auth["op"] == "upsert"
+            state = _apply_finos_livegrid_frame(state, f_auth)
+            assert state["NVDA"]["last_price"] == 125.0
+            assert state["AAPL"]["last_price"] == 210.0
+            assert state["NVDA"]["generation_hash"] != gen_t1
+    finally:
+        broker.close()

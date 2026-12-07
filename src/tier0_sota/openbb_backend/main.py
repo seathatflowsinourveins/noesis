@@ -126,11 +126,26 @@ def _as_list(val: Any) -> list[Any]:
     return val if isinstance(val, list) else []
 
 
-def _load_json(path: Path, default: Any) -> Any:
-    if not path.is_file():
+def _load_json(
+    path: Path,
+    default: Any,
+    *,
+    allowed_root: Path | None = None,
+) -> Any:
+    target = path
+    if allowed_root is not None:
+        root = allowed_root.resolve(strict=False)
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError:
+            return default
+        if not resolved.is_relative_to(root) or not resolved.is_file():
+            return default
+        target = resolved
+    elif not target.is_file():
         return default
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(target.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return default
 
@@ -889,13 +904,83 @@ def _tearsheet_sort_key(path: Path) -> tuple[int, str]:
     return (7, name)
 
 
+_DEFAULT_TEARSHEET_NAME = "nautilus_prewall_h114_holdout_long_tearsheet.html"
+_SAFE_TEARSHEET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,180}$")
+_SAFE_SYMBOL_RE = re.compile(r"^[A-Z0-9._-]{1,12}$")
+
+
+def _is_valid_tearsheet_filename(name: str, *, suffixes: tuple[str, ...]) -> bool:
+    if not name or ".." in name or "/" in name or "\\" in name or "\x00" in name:
+        return False
+    if not _SAFE_TEARSHEET_NAME_RE.fullmatch(name):
+        return False
+    return any(name.endswith(sfx) for sfx in suffixes)
+
+
+def _is_valid_symbol_token(symbol: str) -> bool:
+    return bool(symbol) and ".." not in symbol and bool(_SAFE_SYMBOL_RE.fullmatch(symbol))
+
+
+def _enumerated_tearsheet_files(
+    *,
+    suffixes: tuple[str, ...],
+    must_contain: str = "",
+) -> dict[str, Path]:
+    """Enumerate real files strictly confined to TEARSHEETS_DIR (server-side allowlist)."""
+    if not TEARSHEETS_DIR.is_dir():
+        return {}
+    root = TEARSHEETS_DIR.resolve()
+    catalog: dict[str, Path] = {}
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {}
+    for entry in entries:
+        name = entry.name
+        if not any(name.endswith(sfx) for sfx in suffixes):
+            continue
+        if must_contain and must_contain not in name:
+            continue
+        try:
+            resolved = entry.resolve(strict=True)
+        except OSError:
+            continue
+        if not resolved.is_relative_to(root) or not resolved.is_file():
+            continue
+        catalog[name] = resolved
+    return catalog
+
+
+def _resolve_contained_tearsheet_file(path: Path) -> Path | None:
+    """Verify an already-enumerated tearsheet Path remains strictly contained in TEARSHEETS_DIR."""
+    if not TEARSHEETS_DIR.is_dir():
+        return None
+    root = TEARSHEETS_DIR.resolve()
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        return None
+    return resolved
+
+
 def _extract_verbatim_plotly_bytes_from_html(path: Path) -> bytes | None:
-    stat = path.stat()
-    key = (path.name, int(stat.st_mtime_ns))
+    contained = _resolve_contained_tearsheet_file(path)
+    if contained is None:
+        return None
+    try:
+        stat = contained.stat()
+    except OSError:
+        return None
+    key = (contained.name, int(stat.st_mtime_ns))
     cached = _PLOTLY_HTML_BYTES_CACHE.get(key)
     if cached is not None:
         return cached
-    html = path.read_text(encoding="utf-8", errors="ignore")
+    try:
+        html = contained.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
     idx = html.find("Plotly.newPlot(")
     if idx < 0:
         return None
@@ -924,9 +1009,8 @@ def _extract_verbatim_plotly_bytes_from_html(path: Path) -> bytes | None:
 @app.get("/tier0/upstream-tearsheets/options")
 def upstream_tearsheet_options() -> list[dict[str, str]]:
     """Auto-discover ALL unmodified upstream HTML tearsheets containing Plotly.newPlot."""
-    if not TEARSHEETS_DIR.is_dir():
-        return []
-    files = sorted(TEARSHEETS_DIR.glob("*.html"), key=_tearsheet_sort_key)
+    catalog = _enumerated_tearsheet_files(suffixes=(".html",))
+    files = sorted(catalog.values(), key=_tearsheet_sort_key)
     opts: list[dict[str, str]] = []
     for p in files:
         if "Plotly.newPlot(" in p.read_text(encoding="utf-8", errors="ignore"):
@@ -937,21 +1021,37 @@ def upstream_tearsheet_options() -> list[dict[str, str]]:
 
 @app.get("/tier0/upstream-tearsheets/chart")
 def upstream_tearsheet_chart(
-    tearsheet: str = "nautilus_prewall_h114_holdout_long_tearsheet.html",
+    tearsheet: str = _DEFAULT_TEARSHEET_NAME,
     theme: str = "dark",
 ) -> Response:
     """Return verbatim unmodified upstream Plotly figure extracted directly from HTML tearsheet."""
     _ = theme
-    safe_name = Path(str(tearsheet or "")).name
-    target = TEARSHEETS_DIR / safe_name if safe_name.endswith(".html") else None
-    if target is None or not target.is_file():
+    requested = str(tearsheet or "").strip()
+    if requested and not _is_valid_tearsheet_filename(requested, suffixes=(".html",)):
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "Invalid tearsheet filename."},
+        )
+    catalog = _enumerated_tearsheet_files(suffixes=(".html",))
+    target: Path | None = catalog.get(requested) if requested else None
+    if target is None:
+        if requested and requested != _DEFAULT_TEARSHEET_NAME:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "Requested upstream HTML tearsheet not found in tearsheets/."},
+            )
         opts = upstream_tearsheet_options()
         if not opts:
             return JSONResponse(
                 status_code=404,
                 content={"detail": "No unmodified upstream HTML tearsheets found in tearsheets/."},
             )
-        target = TEARSHEETS_DIR / opts[0]["value"]
+        target = catalog.get(opts[0]["value"])
+        if target is None:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "No unmodified upstream HTML tearsheets found in tearsheets/."},
+            )
     payload = _extract_verbatim_plotly_bytes_from_html(target)
     if payload is None:
         return JSONResponse(
@@ -964,13 +1064,17 @@ def upstream_tearsheet_chart(
 @app.get("/tier0/persymbol-nautilus-fills/options")
 def persymbol_nautilus_fills_options() -> list[dict[str, str]]:
     """Auto-discover ALL verbatim unmodified Nautilus bars_with_fills artifacts (.plotly.json & .html)."""  # noqa: E501
-    if not TEARSHEETS_DIR.is_dir():
-        return []
+    catalog = _enumerated_tearsheet_files(
+        suffixes=(".plotly.json", ".html"),
+        must_contain="bars_with_fills",
+    )
     opts: list[dict[str, str]] = []
-    for p in sorted(TEARSHEETS_DIR.glob("*bars_with_fills*.plotly.json")):
-        opts.append({"label": f"Verbatim JSON · {p.name}", "value": p.name})
-    for p in sorted(TEARSHEETS_DIR.glob("*bars_with_fills*.html")):
-        opts.append({"label": f"Verbatim HTML · {p.name}", "value": p.name})
+    for name in sorted(catalog):
+        if name.endswith(".plotly.json"):
+            opts.append({"label": f"Verbatim JSON · {name}", "value": name})
+    for name in sorted(catalog):
+        if name.endswith(".html"):
+            opts.append({"label": f"Verbatim HTML · {name}", "value": name})
     return opts
 
 
@@ -979,21 +1083,44 @@ def _resolve_persymbol_fills_artifact(
     study: str,
     artifact: str,
 ) -> Path | None:
-    safe_artifact = Path(str(artifact or "")).name
-    if safe_artifact and "bars_with_fills" in safe_artifact:
-        cand = TEARSHEETS_DIR / safe_artifact
-        if cand.is_file():
-            return cand
-    sym = _norm_filter(symbol) or "NVDA"
-    study_norm = _norm_filter(study) or "PREWALL_60D"
+    catalog = _enumerated_tearsheet_files(
+        suffixes=(".plotly.json", ".html"),
+        must_contain="bars_with_fills",
+    )
+    if not catalog:
+        return None
+    req_artifact = str(artifact or "").strip()
+    if req_artifact:
+        if (
+            not _is_valid_tearsheet_filename(req_artifact, suffixes=(".plotly.json", ".html"))
+            or "bars_with_fills" not in req_artifact
+        ):
+            return None
+        return catalog.get(req_artifact)
+
+    raw_sym = str(symbol or "").strip().upper()
+    if not raw_sym:
+        sym = "NVDA"
+    elif raw_sym == "ALL":
+        sym = "ALL"
+    elif _is_valid_symbol_token(raw_sym):
+        sym = raw_sym
+    else:
+        return None
+
+    raw_study = str(study or "").strip().upper()
+    study_norm = raw_study if raw_study in {"PREWALL_60D", "H110", "BEAR_2022"} else "PREWALL_60D"
+
     if sym == "ALL":
         for name in (
             "nautilus_prewall_bars_with_fills.plotly.json",
             "nautilus_prewall_bars_with_fills.html",
         ):
-            cand = TEARSHEETS_DIR / name
-            if cand.is_file():
-                return cand
+            matched = catalog.get(name)
+            if matched is not None:
+                return matched
+        return None
+
     candidates_by_study: dict[str, tuple[str, ...]] = {
         "PREWALL_60D": (
             f"nautilus_prewall_bars_with_fills_{sym}.plotly.json",
@@ -1013,13 +1140,13 @@ def _resolve_persymbol_fills_artifact(
         if key != study_norm:
             ordered_names.extend(names)
     for name in ordered_names:
-        cand = TEARSHEETS_DIR / name
-        if cand.is_file():
-            return cand
+        matched = catalog.get(name)
+        if matched is not None:
+            return matched
     for ext in (".plotly.json", ".html"):
-        matches = sorted(TEARSHEETS_DIR.glob(f"*bars_with_fills*{sym}*{ext}"))
-        if matches:
-            return matches[0]
+        for name in sorted(catalog):
+            if name.endswith(ext) and sym in name:
+                return catalog[name]
     return None
 
 
@@ -1032,32 +1159,61 @@ def persymbol_nautilus_fills_chart(
 ) -> Response:
     """Return ONLY verbatim unmodified NautilusTrader v2 bars_with_fills Plotly payload (zero fallback bar chart)."""  # noqa: E501
     _ = theme
+    req_artifact = str(artifact or "").strip()
+    if req_artifact and (
+        not _is_valid_tearsheet_filename(req_artifact, suffixes=(".plotly.json", ".html"))
+        or "bars_with_fills" not in req_artifact
+    ):
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "Invalid bars_with_fills artifact filename."},
+        )
+    raw_sym = str(symbol or "").strip().upper()
+    if not req_artifact and raw_sym and raw_sym != "ALL" and not _is_valid_symbol_token(raw_sym):
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "Invalid symbol parameter."},
+        )
+
     target = _resolve_persymbol_fills_artifact(symbol=symbol, study=study, artifact=artifact)
-    if target is None or not target.is_file():
+    contained = _resolve_contained_tearsheet_file(target) if target is not None else None
+    if contained is None:
+        safe_sym_label = (
+            raw_sym if (raw_sym == "ALL" or _is_valid_symbol_token(raw_sym)) else "NVDA"
+        )
+        raw_study = str(study or "").strip().upper()
+        safe_study_label = (
+            raw_study if raw_study in {"PREWALL_60D", "H110", "BEAR_2022"} else "PREWALL_60D"
+        )
         return JSONResponse(
             status_code=404,
             content={
                 "detail": (
                     f"No verbatim Nautilus bars_with_fills artifact found for "
-                    f"symbol={_norm_filter(symbol) or 'NVDA'} study={_norm_filter(study) or 'PREWALL_60D'}."  # noqa: E501
+                    f"symbol={safe_sym_label} study={safe_study_label}."
                 )
             },
         )
-    if target.name.endswith(".plotly.json"):
-        raw = _load_json(target, None)
-        if isinstance(raw, dict) and isinstance(raw.get("data"), list):
-            return Response(content=target.read_bytes(), media_type="application/json")
+    if contained.name.endswith(".plotly.json"):
+        try:
+            raw_bytes = contained.read_bytes()
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            parsed = None
+            raw_bytes = b""
+        if isinstance(parsed, dict) and isinstance(parsed.get("data"), list):
+            return Response(content=raw_bytes, media_type="application/json")
         return JSONResponse(
             status_code=404,
-            content={"detail": f"Invalid Plotly JSON in {target.name}."},
+            content={"detail": f"Invalid Plotly JSON in {contained.name}."},
         )
-    if target.name.endswith(".html"):
-        payload = _extract_verbatim_plotly_bytes_from_html(target)
+    if contained.name.endswith(".html"):
+        payload = _extract_verbatim_plotly_bytes_from_html(contained)
         if payload is not None:
             return Response(content=payload, media_type="application/json")
     return JSONResponse(
         status_code=404,
-        content={"detail": f"No verbatim Plotly payload in {target.name}."},
+        content={"detail": f"No verbatim Plotly payload in {contained.name}."},
     )
 
 
@@ -5169,10 +5325,54 @@ def _is_stale_movers_valkey_payload(
     return False
 
 
+def _extract_movers_partial_fields(parsed: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in parsed.items()
+        if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None
+    }
+
+
+def _apply_movers_partial_overlays(
+    rows: list[dict[str, Any]],
+    partial_overlays: dict[str, tuple[str, dict[str, Any]]],
+    *,
+    row_id_col: str,
+) -> list[dict[str, Any]]:
+    """Overlay retained current-generation Valkey partial quote fields onto disk rows."""
+    if not partial_overlays:
+        return rows
+    active_ids: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        rid = str(row.get(row_id_col) or row.get("id") or "").strip().upper()
+        if rid:
+            active_ids.add(rid)
+        entry = partial_overlays.get(rid)
+        if entry is None:
+            out.append(row)
+            continue
+        ov_gen, ov_fields = entry
+        row_gen = str(row.get("generation_hash") or "").strip()
+        if ov_gen and row_gen and ov_gen == row_gen:
+            merged = dict(row)
+            for key, value in ov_fields.items():
+                if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None:
+                    merged[key] = value
+            out.append(merged)
+        else:
+            partial_overlays.pop(rid, None)
+            out.append(row)
+    for stale_rid in [rid for rid in partial_overlays if rid not in active_ids]:
+        partial_overlays.pop(stale_rid, None)
+    return out
+
+
 def _prepare_movers_partial_valkey_update(
     parsed: Any,
     *,
     channel: str = "tier0:live:movers",
+    existing_overlays: dict[str, tuple[str, dict[str, Any]]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
     """Validate and merge a partial movers quote/price update onto the current disk row."""
     if not isinstance(parsed, dict):
@@ -5185,22 +5385,42 @@ def _prepare_movers_partial_valkey_update(
     if not sym or sym not in disk_by_sym:
         return None
 
+    cur_gen = str(ctx["generation_hash"] or "").strip()
     merged = dict(disk_by_sym[sym])
-    for key, value in parsed.items():
-        if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None:
-            merged[key] = value
+    if existing_overlays is not None:
+        prev = existing_overlays.get(sym)
+        if prev is not None and prev[0] == cur_gen:
+            for key, value in prev[1].items():
+                if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None:
+                    merged[key] = value
+    for key, value in _extract_movers_partial_fields(parsed).items():
+        merged[key] = value
     merged["symbol"] = sym
     merged["id"] = sym
-    merged["generation_hash"] = ctx["generation_hash"]
+    merged["generation_hash"] = cur_gen
     merged["ranking_status"] = ctx["ranking_status"]
     merged["feed_status"] = ctx["feed_by_sym"].get(sym, "UNAVAILABLE")
     merged["stream_channel"] = channel
     merged["stream_source"] = "valkey_pubsub"
     merged["stream_ts_utc"] = _now_iso_utc()
 
-    disk_rows_with_overlay = [
-        merged if row.get("symbol") == sym else row for row in ctx["disk_rows"]
-    ]
+    disk_rows_with_overlay: list[dict[str, Any]] = []
+    for row in ctx["disk_rows"]:
+        rsym = str(row.get("symbol") or "").strip().upper()
+        if rsym == sym:
+            disk_rows_with_overlay.append(merged)
+        elif existing_overlays is not None and rsym in existing_overlays:
+            ov_gen, ov_fields = existing_overlays[rsym]
+            if ov_gen == cur_gen:
+                other = dict(row)
+                for key, value in ov_fields.items():
+                    if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None:
+                        other[key] = value
+                disk_rows_with_overlay.append(other)
+            else:
+                disk_rows_with_overlay.append(row)
+        else:
+            disk_rows_with_overlay.append(row)
     return merged, disk_rows_with_overlay
 
 
@@ -5916,12 +6136,14 @@ async def _valkey_subscribe_loop(
     state_lock: asyncio.Lock | None = None,
     stop_event: asyncio.Event | None = None,
     wake_event: asyncio.Event | None = None,
+    partial_overlays: dict[str, tuple[str, dict[str, Any]]] | None = None,
 ) -> None:
     if not _valkey_pubsub_enabled():
         return
     eff_stop = stop_event or asyncio.Event()
     eff_lock = state_lock or asyncio.Lock()
     eff_fps = last_fingerprints if last_fingerprints is not None else {}
+    eff_overlays = partial_overlays if partial_overlays is not None else {}
     while not eff_stop.is_set():
         writer: asyncio.StreamWriter | None = None
         try:
@@ -5963,6 +6185,7 @@ async def _valkey_subscribe_loop(
                                 channel=channel,
                             )
                             async with eff_lock:
+                                eff_overlays.clear()
                                 delta_frames = _compute_aggrid_delta_frames(
                                     disk_rows,
                                     row_id_col=row_id_col,
@@ -5972,30 +6195,60 @@ async def _valkey_subscribe_loop(
                             for delta_frame in delta_frames:
                                 await out_queue.put(delta_frame)
                             continue
+                        async with eff_lock:
+                            overlay_snapshot = {
+                                k: (gen, dict(fields)) for k, (gen, fields) in eff_overlays.items()
+                            }
                         partial_res = await asyncio.to_thread(
                             _prepare_movers_partial_valkey_update,
                             parsed_msg,
                             channel=channel,
+                            existing_overlays=overlay_snapshot,
                         )
                         if partial_res is None:
                             continue
                         merged_row, disk_rows_with_overlay = partial_res
+                        partial_fields = (
+                            _extract_movers_partial_fields(parsed_msg)
+                            if isinstance(parsed_msg, dict)
+                            else {}
+                        )
+                        merged_sym = str(merged_row.get("symbol") or "").strip().upper()
+                        merged_gen = str(merged_row.get("generation_hash") or "").strip()
                         async with eff_lock:
+                            if merged_sym and merged_gen and partial_fields:
+                                prev_ov = eff_overlays.get(merged_sym)
+                                if prev_ov is not None and prev_ov[0] == merged_gen:
+                                    updated_fields = dict(prev_ov[1])
+                                    updated_fields.update(partial_fields)
+                                else:
+                                    updated_fields = dict(partial_fields)
+                                eff_overlays[merged_sym] = (merged_gen, updated_fields)
                             disk_ids = {
                                 str(r.get("symbol") or "").strip().upper()
                                 for r in disk_rows_with_overlay
                                 if r.get("symbol")
                             }
                             if disk_ids != set(eff_fps.keys()):
-                                delta_frames = _compute_aggrid_delta_frames(
+                                overlaid_rows = _apply_movers_partial_overlays(
                                     disk_rows_with_overlay,
+                                    eff_overlays,
+                                    row_id_col=row_id_col,
+                                )
+                                delta_frames = _compute_aggrid_delta_frames(
+                                    overlaid_rows,
                                     row_id_col=row_id_col,
                                     last_fingerprints=eff_fps,
                                     full_membership=True,
                                 )
                             else:
-                                delta_frames = _compute_aggrid_delta_frames(
+                                overlaid_single = _apply_movers_partial_overlays(
                                     [merged_row],
+                                    eff_overlays,
+                                    row_id_col=row_id_col,
+                                )
+                                delta_frames = _compute_aggrid_delta_frames(
+                                    overlaid_single,
                                     row_id_col=row_id_col,
                                     last_fingerprints=eff_fps,
                                     full_membership=False,
@@ -6081,6 +6334,7 @@ async def _manifest_mtime_watcher(
     stop_event: asyncio.Event | None = None,
     wake_event: asyncio.Event | None = None,
     idle_reval_seconds: float = 1.0,
+    partial_overlays: dict[str, tuple[str, dict[str, Any]]] | None = None,
 ) -> None:
     eff_stop = stop_event or asyncio.Event()
     eff_wake = wake_event or asyncio.Event()
@@ -6089,13 +6343,23 @@ async def _manifest_mtime_watcher(
     loop = asyncio.get_running_loop()
     last_eval_t = loop.time()
 
-    async def _evaluate_and_emit() -> None:
+    async def _evaluate_and_emit(*, preserve_partials: bool) -> None:
         nonlocal last_eval_t
         rows = await asyncio.to_thread(snapshot_fn)
         last_eval_t = loop.time()
         async with eff_lock:
+            eff_rows = rows
+            if partial_overlays is not None:
+                if preserve_partials:
+                    eff_rows = _apply_movers_partial_overlays(
+                        rows,
+                        partial_overlays,
+                        row_id_col=row_id_col,
+                    )
+                else:
+                    partial_overlays.clear()
             delta_frames = _compute_aggrid_delta_frames(
-                rows,
+                eff_rows,
                 row_id_col=row_id_col,
                 last_fingerprints=last_fingerprints,
                 full_membership=True,
@@ -6115,9 +6379,11 @@ async def _manifest_mtime_watcher(
             break
         cur_sig = _stat_signature(watch_paths)
         now_t = loop.time()
-        if woke or cur_sig != last_sig or (now_t - last_eval_t) >= idle_reval_seconds:
+        authoritative_change = woke or cur_sig != last_sig
+        idle_due = (now_t - last_eval_t) >= idle_reval_seconds
+        if authoritative_change or idle_due:
             last_sig = cur_sig
-            await _evaluate_and_emit()
+            await _evaluate_and_emit(preserve_partials=not authoritative_change)
 
 
 def _with_finos_id(rows: list[dict[str, Any]], row_id_col: str) -> list[dict[str, Any]]:
@@ -6176,6 +6442,7 @@ async def _stream_finos_aggrid_ws(
     await websocket.accept()
     out_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=512)
     last_fingerprints: dict[str, str] = {}
+    partial_overlays: dict[str, tuple[str, dict[str, Any]]] = {}
     state_lock = asyncio.Lock()
     stop_event = asyncio.Event()
     wake_event = asyncio.Event()
@@ -6207,6 +6474,7 @@ async def _stream_finos_aggrid_ws(
             state_lock=state_lock,
             stop_event=stop_event,
             wake_event=wake_event,
+            partial_overlays=partial_overlays,
         )
     )
     watch_task = asyncio.create_task(
@@ -6222,6 +6490,7 @@ async def _stream_finos_aggrid_ws(
             stop_event=stop_event,
             wake_event=wake_event,
             idle_reval_seconds=idle_reval_seconds,
+            partial_overlays=partial_overlays,
         )
     )
 
@@ -6485,20 +6754,15 @@ def get_catalyst_schedule_full() -> dict[str, Any]:
 
 
 # --- Item 631: Read-Only 5-TF Terminal Data Plane (/api/terminal/* & /ws/terminal) ---
-from tier0_sota.live.terminal_feed_store import TERMINAL_FEED_MANIFEST_FILENAME  # noqa: E402
+from tier0_sota.live.terminal_feed_store import (  # noqa: E402
+    TERMINAL_FEED_MANIFEST_FILENAME,
+    resolve_terminal_manifest_dir,
+)
 from tier0_sota.terminal.router import create_terminal_router  # noqa: E402
 
 
 def _terminal_manifest_dir_provider() -> Path:
-    if (
-        (MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME).is_file()
-        or (MANIFEST_DIR / "grand_market_ranking_manifest.json").is_file()
-        or (MANIFEST_DIR / "live_whole_market_movers_manifest.json").is_file()
-    ):
-        return MANIFEST_DIR
-    if (LIVE_MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME).is_file():
-        return LIVE_MANIFEST_DIR
-    return MANIFEST_DIR
+    return resolve_terminal_manifest_dir()
 
 
 app.include_router(create_terminal_router(manifest_dir_provider=_terminal_manifest_dir_provider))

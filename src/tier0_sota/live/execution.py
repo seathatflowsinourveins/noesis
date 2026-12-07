@@ -9326,6 +9326,7 @@ class LiveMTFSyncBuffer:
         self._lock = threading.Lock()
         self._max_bars = max(16, int(max_bars_per_interval))
         self._bars: dict[tuple[str, str], dict[int, dict[str, Any]]] = {}
+        self._provider_bars: dict[tuple[str, str], dict[int, dict[str, Any]]] = {}
         self._quotes: dict[str, dict[str, Any]] = {}
         self._last_feed_event: dict[DataFeed, datetime] = {}
         self._last_trade_utc: dict[str, str] = {}
@@ -9417,9 +9418,8 @@ class LiveMTFSyncBuffer:
                     rec["volume"] += sz
                     rec["_pv"] += px * sz
                     rec["trade_count"] += 1
-                    if "finality_source" not in rec:
-                        rec["finality_source"] = "trade_synthesized_unattested"
-                        rec["is_trade_synthesized"] = True
+                    rec["finality_source"] = "trade_synthesized_unattested"
+                    rec["is_trade_synthesized"] = True
                     if feed_val is not None and rec.get("feed") is None:
                         rec["feed"] = feed_val
             self._last_trade_utc[sym] = ev_dt.isoformat()
@@ -9492,7 +9492,7 @@ class LiveMTFSyncBuffer:
 
         feed_val = feed.value.lower() if feed is not None else None
         with self._lock:
-            buckets = self._bars.setdefault((sym, interval), {})
+            buckets = self._provider_bars.setdefault((sym, interval), {})
             prev_rec = buckets.get(bucket_ns)
             rev_count = (
                 int(prev_rec.get("revision_count", 0)) + (1 if is_updated else 0)
@@ -9640,14 +9640,17 @@ class LiveMTFSyncBuffer:
             return pl.DataFrame(schema=MTF_SYNC_SCHEMA)
         rows: list[dict[str, Any]] = []
         with self._lock:
-            for (sym, iv), buckets in self._bars.items():
+            all_keys = set(self._bars) | set(self._provider_bars)
+            for sym, iv in all_keys:
                 if sym_filter is not None and sym not in sym_filter:
                     continue
                 if iv not in iv_filter:
                     continue
                 iv_ns = MTF_SYNC_INTERVAL_NS[iv]
-                for bucket_ns in sorted(buckets):
-                    rec = buckets[bucket_ns]
+                merged_buckets: dict[int, dict[str, Any]] = dict(self._bars.get((sym, iv), {}))
+                merged_buckets.update(self._provider_bars.get((sym, iv), {}))
+                for bucket_ns in sorted(merged_buckets):
+                    rec = merged_buckets[bucket_ns]
                     vol_f = float(rec["volume"])
                     vwap = float(rec["_pv"] / vol_f) if vol_f > 0.0 else float(rec["close"])
                     raw_close_ns = int(bucket_ns) + iv_ns
@@ -9682,8 +9685,15 @@ class LiveMTFSyncBuffer:
 
     def snapshot_summary(self) -> dict[str, Any]:
         with self._lock:
-            symbols = sorted({sym for sym, _ in self._bars} | set(self._quotes))
-            intervals_present = sorted({iv for (_, iv), b in self._bars.items() if b})
+            symbols = sorted(
+                {sym for sym, _ in self._bars}
+                | {sym for sym, _ in self._provider_bars}
+                | set(self._quotes)
+            )
+            intervals_present = sorted(
+                {iv for (_, iv), b in self._bars.items() if b}
+                | {iv for (_, iv), b in self._provider_bars.items() if b}
+            )
             return {
                 "symbols_count": len(symbols),
                 "quotes_count": len(self._quotes),
@@ -9703,6 +9713,7 @@ class LiveMTFSyncBuffer:
         with self._lock:
             return terminal_feed_store.build_symbol_clocks_and_closed_bars_snapshot(
                 bars=self._bars,
+                provider_bars=self._provider_bars,
                 quotes=self._quotes,
                 last_feed_event=self._last_feed_event,
                 last_trade_utc=self._last_trade_utc,

@@ -765,3 +765,449 @@ def test_subsecond_event_driven_ws_push_reconnect_and_idle_staleness(tmp_path: P
         m_stale = ws_idle.receive_json()
         assert m_stale["feed_status"] == "STALE"
         assert m_stale["push_reason"] == "idle_freshness"
+
+
+def test_p1_1_late_trade_never_corrupts_provider_closed_bar() -> None:
+    """Sentinel 638 P1-1: Late trades never overwrite or downgrade a provider-closed bar."""
+    from tier0_sota.live.execution import LiveMTFSyncBuffer
+
+    buf = LiveMTFSyncBuffer(max_bars_per_interval=32)
+    bar_open = datetime(2026, 10, 15, 14, 0, 0, tzinfo=UTC)
+    late_trade_ts = datetime(2026, 10, 15, 14, 0, 45, tzinfo=UTC)
+    trade_only_ts = datetime(2026, 10, 15, 14, 1, 20, tzinfo=UTC)
+    asof_iso = datetime(2026, 10, 15, 14, 3, 0, tzinfo=UTC).isoformat()
+
+    # 1. Authoritative provider-closed 1m bar arrives for 14:00..14:01
+    buf.on_bar(
+        {
+            "symbol": "NVDA",
+            "timestamp": bar_open.isoformat(),
+            "open": 130.0,
+            "high": 132.0,
+            "low": 129.5,
+            "close": 131.5,
+            "volume": 5000.0,
+            "vwap": 131.0,
+            "trade_count": 42,
+        },
+        interval="1m",
+        is_updated=False,
+    )
+    # 2. A late trade for the SAME 14:00 bucket arrives AFTER the closed provider bar,
+    #    plus an unattested trade-only bucket at 14:01 with NO provider closed bar.
+    buf.on_trade({"symbol": "NVDA", "price": 999.0, "size": 7.0, "timestamp": late_trade_ts})
+    buf.on_trade({"symbol": "NVDA", "price": 135.0, "size": 10.0, "timestamp": trade_only_ts})
+
+    snap = buf.snapshot_symbol_clocks_and_closed_bars(
+        as_of_utc=asof_iso, subscribed_symbols=["NVDA"]
+    )
+    closed_1m = snap["symbols"]["NVDA"]["closed_bars"]["1m"]
+    assert len(closed_1m) == 1
+    bar = closed_1m[0]
+    assert bar["bar_open_utc"] == bar_open.isoformat()
+    assert bar["bar_close_utc"] == (bar_open + timedelta(minutes=1)).isoformat()
+    assert bar["open"] == pytest.approx(130.0)
+    assert bar["high"] == pytest.approx(132.0)
+    assert bar["low"] == pytest.approx(129.5)
+    assert bar["close"] == pytest.approx(131.5)
+    assert bar["volume"] == pytest.approx(5000.0)
+    assert bar["finality_source"] == "alpaca_stream_closed_bar"
+    assert bar.get("is_trade_synthesized", False) is False
+
+    # DataFrame export must also prefer the provider bar for 14:00 (never 999.0 late trade)
+    df_1m = buf.get_mtf_frame(symbols=["NVDA"], intervals=["1m"])
+    row_1400 = df_1m.filter(df_1m["timestamp_ns"] == int(bar_open.timestamp() * 1_000_000_000))
+    assert row_1400.height == 1
+    assert float(row_1400["close"][0]) == pytest.approx(131.5)
+
+
+def test_p1_2_four_overlapping_concurrent_snapshot_writers(tmp_path: Path) -> None:
+    """Sentinel 638 P1-2: 4 overlapping writers remain atomic, valid JSON, and monotonic."""
+    import threading
+
+    mdir = tmp_path / "concurrent_manifests"
+    mdir.mkdir()
+    target = mdir / TERMINAL_FEED_MANIFEST_FILENAME
+    start_barrier = threading.Barrier(4)
+    errors: list[BaseException] = []
+    base_dt = datetime(2026, 10, 15, 15, 0, 0, tzinfo=UTC)
+
+    def _writer(idx: int) -> None:
+        try:
+            start_barrier.wait(timeout=5.0)
+            for round_num in range(6):
+                seq = round_num * 10 + idx + 1
+                asof = (base_dt + timedelta(seconds=seq)).isoformat()
+                snap = {
+                    "subscribed_symbols": ["NVDA"],
+                    "feed_last_event_utc": {"sip": asof},
+                    "symbols": {
+                        "NVDA": {
+                            "symbol": "NVDA",
+                            "subscribed": True,
+                            "feed": "sip",
+                            "last_trade_utc": asof,
+                            "quote": {"bid": 100.0 + seq, "ask": 100.1 + seq},
+                        }
+                    },
+                }
+                publish_terminal_feed_snapshot(
+                    snap,
+                    manifest_dir=mdir,
+                    as_of_utc=asof,
+                    session="RTH",
+                    status="LIVE_READONLY",
+                    emit_valkey=False,
+                    publish_seq=seq,
+                )
+                # Verify any concurrent reader observes valid parseable JSON
+                loaded = json.loads(target.read_text(encoding="utf-8"))
+                assert loaded["schema_version"] == "tier0.terminal-feed-state.v1"
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_writer, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+        assert not t.is_alive()
+
+    assert errors == []
+    final_doc = json.loads(target.read_text(encoding="utf-8"))
+    # Highest monotonic version across all 4 writers (round=5, idx=3 -> seq=54) must win
+    expected_final_iso = (base_dt + timedelta(seconds=54)).isoformat()
+    assert final_doc["published_at_utc"] == expected_final_iso
+    assert final_doc["publish_seq"] == 54
+    assert final_doc["symbols"]["NVDA"]["quote"]["bid"] == pytest.approx(154.0)
+
+    # An older delayed writer attempting to commit AFTER seq=54 must NOT regress disk state
+    stale_iso = (base_dt + timedelta(seconds=12)).isoformat()
+    publish_terminal_feed_snapshot(
+        {
+            "subscribed_symbols": ["NVDA"],
+            "symbols": {
+                "NVDA": {
+                    "symbol": "NVDA",
+                    "subscribed": True,
+                    "feed": "sip",
+                    "last_trade_utc": stale_iso,
+                    "quote": {"bid": 112.0, "ask": 112.1},
+                }
+            },
+        },
+        manifest_dir=mdir,
+        as_of_utc=stale_iso,
+        session="RTH",
+        status="LIVE_READONLY",
+        emit_valkey=False,
+        publish_seq=12,
+    )
+    after_stale = json.loads(target.read_text(encoding="utf-8"))
+    assert after_stale["published_at_utc"] == expected_final_iso
+    assert after_stale["publish_seq"] == 54
+    assert after_stale["symbols"]["NVDA"]["quote"]["bid"] == pytest.approx(154.0)
+    # Zero leftover temp files
+    assert list(mdir.glob("*.tmp")) == []
+
+
+def test_p1_4_plane_resolver_agreement_across_rest_mcp_and_publisher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sentinel 638 P1-4: Paper & live planes agree identically across REST, MCP, and publisher."""
+    from tier0_sota.live.terminal_feed_store import resolve_terminal_manifest_dir
+
+    data_root = tmp_path / "synthetic_data_root"
+    paper_dir = data_root / "manifests"
+    live_dir = data_root / "live" / "manifests"
+    paper_dir.mkdir(parents=True)
+    live_dir.mkdir(parents=True)
+
+    asof_dt = datetime.now(UTC)
+    asof_iso = asof_dt.isoformat()
+    # Seed DISTINCT symbols/prices in paper vs live planes so any cross-bleed is immediately caught
+    _seed_fully_evidenced_workspace(paper_dir, asof_dt=asof_dt, feed_age_sec=1.0)
+    _seed_fully_evidenced_workspace(live_dir, asof_dt=asof_dt, feed_age_sec=1.0)
+    # Mutate live plane ranking scan_id + add PLTR so paper_hash != live_hash
+    live_rank_path = live_dir / "grand_market_ranking_manifest.json"
+    live_rank_doc = json.loads(live_rank_path.read_text(encoding="utf-8"))
+    live_rank_doc["scan_id"] = "scan-638-live-plane-only"
+    live_rank_path.write_text(json.dumps(live_rank_doc, indent=2), encoding="utf-8")
+
+    monkeypatch.delenv("TIER0_MANIFEST_DIR", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_MANIFEST_DIR", raising=False)
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(data_root))
+
+    mcp_mod = _load_mcp_module()
+    rest_client = TestClient(openbb_main.app)
+
+    # 1. Paper plane (default / explicit "paper"): publisher, REST, and MCP all resolve paper_dir
+    monkeypatch.setenv("TIER0_TERMINAL_PLANE", "paper")
+    assert resolve_terminal_manifest_dir() == paper_dir
+    assert openbb_main._terminal_manifest_dir_provider() == paper_dir
+    rest_paper = rest_client.get("/api/terminal/manifest?symbol=NVDA").json()
+    mcp_paper = mcp_mod.get_terminal_generation_manifest(symbol="NVDA", asof_utc=asof_iso)
+    assert mcp_paper["ok"] is True
+    assert rest_paper["scan_id"] == "scan-629a-evidenced"
+    assert mcp_paper["scan_id"] == "scan-629a-evidenced"
+    assert rest_paper["generation_hash"] == mcp_paper["generation_hash"]
+
+    # 2. Live plane ("live"): publisher, REST, and MCP all resolve live_dir (distinct hash!)
+    monkeypatch.setenv("TIER0_TERMINAL_PLANE", "live")
+    assert resolve_terminal_manifest_dir() == live_dir
+    assert openbb_main._terminal_manifest_dir_provider() == live_dir
+    rest_live = rest_client.get("/api/terminal/manifest?symbol=NVDA").json()
+    mcp_live = mcp_mod.get_terminal_generation_manifest(symbol="NVDA", asof_utc=asof_iso)
+    assert mcp_live["ok"] is True
+    assert rest_live["scan_id"] == "scan-638-live-plane-only"
+    assert mcp_live["scan_id"] == "scan-638-live-plane-only"
+    assert rest_live["generation_hash"] == mcp_live["generation_hash"]
+    assert rest_live["generation_hash"] != rest_paper["generation_hash"]
+
+    # 3. Publisher without explicit manifest_dir writes strictly into active plane directory
+    pub_path = publish_terminal_feed_snapshot(
+        json.loads((live_dir / TERMINAL_FEED_MANIFEST_FILENAME).read_text(encoding="utf-8")),
+        as_of_utc=asof_iso,
+        session="RTH",
+        status="LIVE_READONLY",
+        emit_valkey=False,
+    )
+    assert pub_path.parent == live_dir
+
+    # 4. Explicit TIER0_LIVE_MANIFEST_DIR overrides TIER0_DATA_ROOT for all 3 surfaces
+    custom_live = tmp_path / "custom_live_override"
+    _seed_fully_evidenced_workspace(custom_live, asof_dt=asof_dt, feed_age_sec=1.0)
+    custom_rank = json.loads(
+        (custom_live / "grand_market_ranking_manifest.json").read_text(encoding="utf-8")
+    )
+    custom_rank["scan_id"] = "scan-638-custom-live"
+    (custom_live / "grand_market_ranking_manifest.json").write_text(
+        json.dumps(custom_rank, indent=2), encoding="utf-8"
+    )
+    monkeypatch.setenv("TIER0_LIVE_MANIFEST_DIR", str(custom_live))
+    assert resolve_terminal_manifest_dir() == custom_live
+    assert openbb_main._terminal_manifest_dir_provider() == custom_live
+    rest_custom = rest_client.get("/api/terminal/manifest?symbol=NVDA").json()
+    mcp_custom = mcp_mod.get_terminal_generation_manifest(symbol="NVDA", asof_utc=asof_iso)
+    assert rest_custom["scan_id"] == "scan-638-custom-live"
+    assert mcp_custom["scan_id"] == "scan-638-custom-live"
+    assert rest_custom["generation_hash"] == mcp_custom["generation_hash"]
+
+
+def test_p1_5_mcp_public_freshness_policy_and_manifest_dir_confinement(tmp_path: Path) -> None:
+    """Sentinel 638 P1-5: Public MCP tool locks 5.0s freshness and confines manifest_dir."""
+    import asyncio
+    import inspect
+
+    mcp_mod = _load_mcp_module()
+
+    # 1. Public MCP signature & FastMCP schema MUST NOT expose max_allowed_staleness_sec
+    sig = inspect.signature(mcp_mod.get_terminal_generation_manifest)
+    assert "max_allowed_staleness_sec" not in sig.parameters
+    tools = asyncio.run(mcp_mod.mcp.list_tools())
+    term_tool = next(t for t in tools if t.name == "get_terminal_generation_manifest")
+    props = (term_tool.inputSchema or {}).get("properties", {})
+    assert "max_allowed_staleness_sec" not in props
+
+    # Attempting to pass max_allowed_staleness_sec to the public MCP tool must fail with TypeError
+    with pytest.raises(TypeError):
+        mcp_mod.get_terminal_generation_manifest(
+            symbol="NVDA",
+            manifest_dir=str(tmp_path),
+            max_allowed_staleness_sec=9999,
+        )
+
+    # 2. Shared 5.0s freshness policy enforced strictly (5.0s CURRENT vs 5.1s STALE)
+    asof_dt = datetime(2026, 10, 15, 16, 0, 0, tzinfo=UTC)
+    d_fresh = tmp_path / "fresh_5s"
+    _seed_fully_evidenced_workspace(d_fresh, asof_dt=asof_dt, feed_age_sec=5.0)
+    res_fresh = mcp_mod.get_terminal_generation_manifest(
+        symbol="NVDA", manifest_dir=str(d_fresh), asof_utc=asof_dt.isoformat()
+    )
+    assert res_fresh["ok"] is True
+    assert res_fresh["feed_status"] == "CURRENT"
+
+    d_stale = tmp_path / "stale_5_1s"
+    _seed_fully_evidenced_workspace(d_stale, asof_dt=asof_dt, feed_age_sec=5.1)
+    res_stale = mcp_mod.get_terminal_generation_manifest(
+        symbol="NVDA", manifest_dir=str(d_stale), asof_utc=asof_dt.isoformat()
+    )
+    assert res_stale["ok"] is True
+    assert res_stale["feed_status"] == "STALE"
+    assert res_stale["fully_evidenced_5tf"] is False
+
+    # Internal helper remains available strictly off the public MCP surface for controlled tests
+    res_internal = mcp_mod._build_terminal_generation_manifest_payload(
+        symbol="NVDA",
+        manifest_dir=str(d_stale),
+        asof_utc=asof_dt.isoformat(),
+        max_allowed_staleness_sec=10,
+    )
+    assert res_internal["ok"] is True
+    assert res_internal["feed_status"] == "CURRENT"
+
+    # 3. Manifest-directory confinement via _resolve_confined_manifest_path rejects escapes
+    escape_link = tmp_path / "escape_to_etc"
+    escape_link.symlink_to(Path("/etc"))
+    regular_file = tmp_path / "not_a_dir.json"
+    regular_file.write_text("{}", encoding="utf-8")
+
+    refused_paths = [
+        "/etc",
+        str(Path.home()),
+        str(Path.home() / ".codex"),
+        f"{tmp_path}/../../../../etc",
+        str(escape_link),
+        str(tmp_path / "auth.json"),
+        str(regular_file),
+    ]
+    for bad_dir in refused_paths:
+        res_bad = mcp_mod.get_terminal_generation_manifest(
+            symbol="NVDA", manifest_dir=bad_dir, asof_utc=asof_dt.isoformat()
+        )
+        assert res_bad["ok"] is False, f"Expected confinement refusal for {bad_dir!r}"
+        assert res_bad["read_only"] is True
+        assert res_bad["broker_calls"] == 0
+        assert res_bad["live_execution_enabled"] is False
+
+
+def test_hygiene_639_tearsheet_and_fills_path_containment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hygiene 639 (#7-#15): Valid tearsheets/artifacts serve 200; traversals/symlinks reject."""
+    tearsheets_dir = tmp_path / "tearsheets"
+    outside_dir = tmp_path / "outside_secret"
+    tearsheets_dir.mkdir()
+    outside_dir.mkdir()
+
+    valid_html_body = (
+        '<html><body><script>Plotly.newPlot("gd", [{"x":[1],"y":[2]}], {"title":"ok"});'
+        "</script></body></html>"
+    )
+    outside_html = outside_dir / "secret_tearsheet.html"
+    outside_html.write_text(
+        '<html><body><script>Plotly.newPlot("gd", [{"x":[9],"y":[9]}], {"title":"SECRET"});'
+        "</script></body></html>",
+        encoding="utf-8",
+    )
+    outside_json = outside_dir / "secret_bars_with_fills.plotly.json"
+    outside_json.write_text(json.dumps({"data": [{"x": [9]}], "layout": {}}), encoding="utf-8")
+
+    # Legitimate files strictly inside TEARSHEETS_DIR
+    (tearsheets_dir / "nautilus_prewall_h114_holdout_long_tearsheet.html").write_text(
+        valid_html_body, encoding="utf-8"
+    )
+    (tearsheets_dir / "nautilus_prewall_bars_with_fills_NVDA.plotly.json").write_text(
+        json.dumps({"data": [{"name": "NVDA", "x": [1], "y": [140]}], "layout": {}}),
+        encoding="utf-8",
+    )
+    (tearsheets_dir / "nautilus_prewall_bars_with_fills_BRK.B.html").write_text(
+        valid_html_body, encoding="utf-8"
+    )
+    (tearsheets_dir / "nautilus_prewall_bars_with_fills.plotly.json").write_text(
+        json.dumps({"data": [{"name": "ALL", "x": [1], "y": [1]}], "layout": {}}),
+        encoding="utf-8",
+    )
+
+    # Malicious symlinks inside TEARSHEETS_DIR pointing outside TEARSHEETS_DIR
+    (tearsheets_dir / "symlink_escape.html").symlink_to(outside_html)
+    (tearsheets_dir / "symlink_bars_with_fills_EVIL.plotly.json").symlink_to(outside_json)
+
+    monkeypatch.setattr(openbb_main, "TEARSHEETS_DIR", tearsheets_dir)
+    openbb_main._PLOTLY_HTML_BYTES_CACHE.clear()
+    client = TestClient(openbb_main.app)
+
+    # 1. Options endpoints exclude escaping symlinks
+    ts_opts = client.get("/tier0/upstream-tearsheets/options").json()
+    ts_vals = {o["value"] for o in ts_opts}
+    assert "nautilus_prewall_h114_holdout_long_tearsheet.html" in ts_vals
+    assert "symlink_escape.html" not in ts_vals
+
+    fill_opts = client.get("/tier0/persymbol-nautilus-fills/options").json()
+    fill_vals = {o["value"] for o in fill_opts}
+    assert "nautilus_prewall_bars_with_fills_NVDA.plotly.json" in fill_vals
+    assert "symlink_bars_with_fills_EVIL.plotly.json" not in fill_vals
+
+    # 2. Valid tearsheet & fills requests succeed (200)
+    r_ok_ts = client.get(
+        "/tier0/upstream-tearsheets/chart",
+        params={"tearsheet": "nautilus_prewall_h114_holdout_long_tearsheet.html"},
+    )
+    assert r_ok_ts.status_code == 200
+    assert r_ok_ts.json()["layout"]["title"] == "ok"
+
+    r_ok_nvda = client.get("/tier0/persymbol-nautilus-fills/chart", params={"symbol": "NVDA"})
+    assert r_ok_nvda.status_code == 200
+    assert r_ok_nvda.json()["data"][0]["name"] == "NVDA"
+
+    r_ok_brkb = client.get("/tier0/persymbol-nautilus-fills/chart", params={"symbol": "BRK.B"})
+    assert r_ok_brkb.status_code == 200
+    assert r_ok_brkb.json()["layout"]["title"] == "ok"
+
+    r_ok_all = client.get("/tier0/persymbol-nautilus-fills/chart", params={"symbol": "ALL"})
+    assert r_ok_all.status_code == 200
+    assert r_ok_all.json()["data"][0]["name"] == "ALL"
+
+    r_ok_art = client.get(
+        "/tier0/persymbol-nautilus-fills/chart",
+        params={"artifact": "nautilus_prewall_bars_with_fills_NVDA.plotly.json"},
+    )
+    assert r_ok_art.status_code == 200
+
+    # 3. Traversal / injection attempts rejected with 400; escaping symlinks rejected with 404
+    for bad_ts in (
+        "../outside_secret/secret_tearsheet.html",
+        "../../etc/passwd",
+        "/etc/passwd",
+        "sub/file.html",
+        "secret.json",
+    ):
+        resp = client.get("/tier0/upstream-tearsheets/chart", params={"tearsheet": bad_ts})
+        assert resp.status_code == 400, (
+            f"Expected 400 for tearsheet={bad_ts!r}, got {resp.status_code}"
+        )
+        assert "SECRET" not in resp.text
+
+    r_sym_ts = client.get(
+        "/tier0/upstream-tearsheets/chart", params={"tearsheet": "symlink_escape.html"}
+    )
+    assert r_sym_ts.status_code == 404
+    assert "SECRET" not in r_sym_ts.text
+
+    for bad_art in (
+        "../outside_secret/secret_bars_with_fills.plotly.json",
+        "/etc/passwd",
+        "nautilus_prewall_h114_holdout_long_tearsheet.html",
+        "sub/bars_with_fills_NVDA.plotly.json",
+    ):
+        resp = client.get("/tier0/persymbol-nautilus-fills/chart", params={"artifact": bad_art})
+        assert resp.status_code == 400, f"Expected 400 for artifact={bad_art!r}"
+        assert openbb_main._resolve_persymbol_fills_artifact("NVDA", "PREWALL_60D", bad_art) is None
+
+    for bad_sym in ("../etc/passwd", "NVDA*", "..", "A/B", "TOOLONGSYMBOL123", "NVDA;rm"):
+        resp = client.get("/tier0/persymbol-nautilus-fills/chart", params={"symbol": bad_sym})
+        assert resp.status_code == 400, f"Expected 400 for symbol={bad_sym!r}"
+        assert openbb_main._resolve_persymbol_fills_artifact(bad_sym, "PREWALL_60D", "") is None
+
+    r_sym_fill = client.get(
+        "/tier0/persymbol-nautilus-fills/chart",
+        params={"artifact": "symlink_bars_with_fills_EVIL.plotly.json"},
+    )
+    assert r_sym_fill.status_code == 404
+
+    r_sym_fill_by_sym = client.get(
+        "/tier0/persymbol-nautilus-fills/chart", params={"symbol": "EVIL"}
+    )
+    assert r_sym_fill_by_sym.status_code == 404
+
+    # 4. Direct helper containment checks
+    assert openbb_main._extract_verbatim_plotly_bytes_from_html(outside_html) is None
+    assert openbb_main._load_json(outside_json, None, allowed_root=tearsheets_dir) is None
+    assert isinstance(
+        openbb_main._load_json(
+            tearsheets_dir / "nautilus_prewall_bars_with_fills_NVDA.plotly.json",
+            None,
+            allowed_root=tearsheets_dir,
+        ),
+        dict,
+    )

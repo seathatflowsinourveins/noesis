@@ -15,6 +15,7 @@ import json
 import math
 import os
 import socket
+import tempfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
@@ -48,6 +49,35 @@ _VALKEY_DEFAULT_PORT: Final[int] = 6379
 _VALKEY_FORBIDDEN_PORTS: Final[frozenset[int]] = frozenset({4001, 7496})
 _FEED_EVENT_LOCK = threading.Lock()
 _FEED_EVENT_SUBSCRIBERS: set[Callable[[Path], None]] = set()
+_DEST_REGISTRY_LOCK = threading.Lock()
+_DEST_LOCKS: dict[Path, threading.Lock] = {}
+_DEST_COMMITTED_STATE: dict[Path, tuple[tuple[int, int], tuple[int, int, int]]] = {}
+_PUBLISH_SEQ_COUNTER: int = 0
+
+
+def _next_publish_seq() -> int:
+    global _PUBLISH_SEQ_COUNTER
+    with _DEST_REGISTRY_LOCK:
+        _PUBLISH_SEQ_COUNTER += 1
+        return _PUBLISH_SEQ_COUNTER
+
+
+def _get_destination_lock(path: Path) -> threading.Lock:
+    resolved = path.resolve(strict=False)
+    with _DEST_REGISTRY_LOCK:
+        lock = _DEST_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _DEST_LOCKS[resolved] = lock
+        return lock
+
+
+def _stat_triple(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
 
 
 def subscribe_terminal_feed_events(callback: Callable[[Path], None]) -> Callable[[], None]:
@@ -214,25 +244,126 @@ def _resolve_xnys_session_close_utc(session_date: date) -> datetime | None:
         return None
 
 
-def resolve_terminal_feed_manifest_path(manifest_dir: Path | None = None) -> Path:
-    """Resolve the dedicated ext4 terminal feed state manifest path without hardcoded home paths."""
-    if manifest_dir is not None:
-        return Path(manifest_dir) / TERMINAL_FEED_MANIFEST_FILENAME
+def resolve_terminal_manifest_dir(
+    manifest_dir: Path | None = None,
+    *,
+    plane: str | None = None,
+) -> Path:
+    """Single canonical plane & storage resolver shared across REST, MCP, and the publisher.
+
+    Resolution contract:
+    - Explicit ``manifest_dir`` always wins.
+    - When ``plane`` (or ``TIER0_TERMINAL_PLANE``) is explicitly ``"live"``:
+      ``TIER0_LIVE_MANIFEST_DIR`` -> ``TIER0_DATA_ROOT/live/manifests``
+      -> ``~/sota-data/live/manifests``.
+    - Default (paper / standard) plane:
+      ``TIER0_MANIFEST_DIR`` -> ``TIER0_DATA_ROOT/manifests``
+      -> native ext4 ``~/sota-data/manifests``.
+    """
+    if manifest_dir is not None and str(manifest_dir).strip():
+        return Path(manifest_dir)
+    raw_plane = plane if plane is not None else os.environ.get("TIER0_TERMINAL_PLANE", "")
+    eff_plane = raw_plane.strip().lower()
+    if eff_plane == "live":
+        env_live_dir = os.environ.get("TIER0_LIVE_MANIFEST_DIR", "").strip()
+        if env_live_dir:
+            return Path(env_live_dir)
+        env_data_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
+        if env_data_root:
+            return Path(env_data_root) / "live" / "manifests"
+        return Path.home() / "sota-data" / "live" / "manifests"
     env_manifest_dir = os.environ.get("TIER0_MANIFEST_DIR", "").strip()
     if env_manifest_dir:
-        return Path(env_manifest_dir) / TERMINAL_FEED_MANIFEST_FILENAME
+        return Path(env_manifest_dir)
     env_data_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
     if env_data_root:
-        return Path(env_data_root) / "manifests" / TERMINAL_FEED_MANIFEST_FILENAME
-    return Path.cwd() / "manifests" / TERMINAL_FEED_MANIFEST_FILENAME
+        return Path(env_data_root) / "manifests"
+    return Path.home() / "sota-data" / "manifests"
 
 
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
+def resolve_terminal_feed_manifest_path(
+    manifest_dir: Path | None = None,
+    *,
+    plane: str | None = None,
+) -> Path:
+    """Resolve the dedicated ext4 terminal feed state manifest path via the unified contract."""
+    return (
+        resolve_terminal_manifest_dir(manifest_dir, plane=plane) / TERMINAL_FEED_MANIFEST_FILENAME
+    )
+
+
+def _atomic_write_json_ordered(
+    path: Path,
+    payload: Mapping[str, Any],
+    *,
+    write_seq: int | None = None,
+    order_ts_ns: int | None = None,
+) -> tuple[Path, bool]:
+    """Atomically write JSON via an isolated temporary file with per-destination ordering.
+
+    Returns ``(path, committed)`` where ``committed`` is ``False`` when a newer snapshot
+    has already committed to ``path`` (preventing an older slow writer from overwriting it).
+    """
+    seq = int(write_seq) if write_seq is not None else _next_publish_seq()
+    ts_key = int(order_ts_ns) if order_ts_ns is not None else 0
+    version_key = (ts_key, seq)
+    resolved = path.resolve(strict=False)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp_path, path)
-    return path
+
+    # Serialize and stage into a unique isolated temporary file BEFORE acquiring the commit lock.
+    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.{os.getpid()}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(serialized)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        dest_lock = _get_destination_lock(resolved)
+        with dest_lock:
+            committed = _DEST_COMMITTED_STATE.get(resolved)
+            cur_stat = _stat_triple(path)
+            if committed is not None:
+                last_ver, last_stat = committed
+                if cur_stat is None or cur_stat != last_stat:
+                    # Target was removed or replaced externally; reset tracked baseline.
+                    _DEST_COMMITTED_STATE.pop(resolved, None)
+                elif version_key < last_ver:
+                    return path, False
+            os.replace(tmp_path, path)
+            tmp_path = None
+            new_stat = _stat_triple(path)
+            if new_stat is not None:
+                _DEST_COMMITTED_STATE[resolved] = (version_key, new_stat)
+            return path, True
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+
+
+def _atomic_write_json(
+    path: Path,
+    payload: Mapping[str, Any],
+    *,
+    write_seq: int | None = None,
+    order_ts_ns: int | None = None,
+) -> Path:
+    written, _ = _atomic_write_json_ordered(
+        path,
+        payload,
+        write_seq=write_seq,
+        order_ts_ns=order_ts_ns,
+    )
+    return written
 
 
 def _parse_utc_instant(raw: Any) -> datetime | None:
@@ -328,14 +459,17 @@ def build_symbol_clocks_and_closed_bars_snapshot(
     as_of_utc: str | None = None,
     subscribed_symbols: Sequence[str] | None = None,
     revising_buckets: Mapping[tuple[str, str, int], Mapping[str, Any]] | None = None,
+    provider_bars: Mapping[tuple[str, str], Mapping[int, Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Assemble per-symbol clocks, closed grid-aligned bars, and revision state from a buffer."""
     cutoff_dt = _parse_utc_instant(as_of_utc) if as_of_utc is not None else None
     cutoff_ns = int(cutoff_dt.timestamp() * 1_000_000_000) if cutoff_dt is not None else None
     sub_set = {str(s).strip().upper() for s in (subscribed_symbols or ()) if str(s or "").strip()}
     rev_buckets_map = revising_buckets or {}
+    closed_source_bars = provider_bars if provider_bars is not None else bars
     all_syms = sorted(
         {sym for sym, _ in bars}
+        | {sym for sym, _ in closed_source_bars}
         | {sym for sym, _, _ in rev_buckets_map}
         | set(quotes)
         | set(last_trade_utc)
@@ -352,7 +486,12 @@ def build_symbol_clocks_and_closed_bars_snapshot(
         sym_feed_norm = _normalize_feed_name(symbol_feed.get(sym))
         for iv in INTRADAY_TIMEFRAME_SLOTS:
             iv_ns = int(interval_ns_map[iv])
-            buckets = bars.get((sym, iv), {})
+            if provider_bars is not None:
+                for prov_rec in bars.get((sym, iv), {}).values():
+                    prov_feed = _normalize_feed_name(prov_rec.get("feed"))
+                    if prov_feed is not None:
+                        feeds_seen.add(prov_feed)
+            buckets = closed_source_bars.get((sym, iv), {})
             iv_rev_list = sorted(
                 (
                     dict(info)
@@ -469,10 +608,15 @@ def publish_terminal_feed_snapshot(
     emit_valkey: bool | None = None,
     valkey_host: str | None = None,
     valkey_port: int | None = None,
+    plane: str | None = None,
+    publish_seq: int | None = None,
 ) -> Path:
     """Atomically publish the dedicated terminal feed state manifest from a buffer snapshot."""
-    target = output_path or resolve_terminal_feed_manifest_path(manifest_dir)
+    seq = int(publish_seq) if publish_seq is not None else _next_publish_seq()
+    target = output_path or resolve_terminal_feed_manifest_path(manifest_dir, plane=plane)
     pub_iso = as_of_utc or datetime.now(UTC).isoformat()
+    pub_dt = _parse_utc_instant(pub_iso)
+    pub_ts_ns = int(pub_dt.timestamp() * 1_000_000_000) if pub_dt is not None else 0
     sub_set = sorted(
         {
             str(s).strip().upper()
@@ -532,6 +676,7 @@ def publish_terminal_feed_snapshot(
     payload: dict[str, Any] = {
         "schema_version": TERMINAL_FEED_MANIFEST_SCHEMA,
         "published_at_utc": pub_iso,
+        "publish_seq": seq,
         "session": session,
         "status": status,
         "read_only": True,
@@ -545,7 +690,14 @@ def publish_terminal_feed_snapshot(
         "symbols_count": len(symbols_out),
         "symbols": symbols_out,
     }
-    written = _atomic_write_json(target, payload)
+    written, committed = _atomic_write_json_ordered(
+        target,
+        payload,
+        write_seq=seq,
+        order_ts_ns=pub_ts_ns,
+    )
+    if not committed:
+        return written
     notify_terminal_feed_updated(written)
     should_emit_valkey = (
         emit_valkey

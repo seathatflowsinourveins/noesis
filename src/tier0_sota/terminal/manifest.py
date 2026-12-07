@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -37,6 +36,9 @@ from tier0_sota.live.terminal_feed_store import (
     ALLOWED_DATA_FEEDS,
     TERMINAL_FEED_MANIFEST_FILENAME,
     load_terminal_feed_snapshot,
+)
+from tier0_sota.live.terminal_feed_store import (
+    resolve_terminal_manifest_dir as _resolve_shared_terminal_manifest_dir,
 )
 
 TERMINAL_MANIFEST_SCHEMA: Final[str] = "noesis.terminal-manifest.v1"
@@ -242,23 +244,13 @@ class TerminalManifestV1(BaseModel):
     safety: TerminalSafetyInvariants = Field(default_factory=TerminalSafetyInvariants)
 
 
-def resolve_terminal_manifest_dir(manifest_dir: Path | None = None) -> Path:
-    """Resolve the manifest directory preferring native ext4 TIER0_DATA_ROOT over Disk Z."""
-    if manifest_dir is not None:
-        return Path(manifest_dir)
-    env_dir = os.environ.get("TIER0_MANIFEST_DIR", "").strip()
-    if env_dir:
-        return Path(env_dir)
-    env_live = os.environ.get("TIER0_LIVE_MANIFEST_DIR", "").strip()
-    if env_live:
-        return Path(env_live)
-    env_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
-    if env_root:
-        return Path(env_root) / "manifests"
-    native_ext4_manifests = Path.home() / "sota-data" / "manifests"
-    if native_ext4_manifests.is_dir():
-        return native_ext4_manifests
-    return Path.cwd() / "manifests"
+def resolve_terminal_manifest_dir(
+    manifest_dir: Path | None = None,
+    *,
+    plane: str | None = None,
+) -> Path:
+    """Resolve the terminal manifest directory via the single canonical shared contract."""
+    return _resolve_shared_terminal_manifest_dir(manifest_dir, plane=plane)
 
 
 def parse_utc_instant_strict(raw: Any) -> datetime | None:
