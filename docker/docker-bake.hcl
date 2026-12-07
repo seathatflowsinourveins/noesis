@@ -3,7 +3,7 @@ variable "TAG" {
 }
 
 group "default" {
-  targets = ["research", "sandbox", "xerj"]
+  targets = ["research", "sandbox", "xerj", "ibkr-paper"]
 }
 
 target "research" {
@@ -22,4 +22,10 @@ target "xerj" {
   context    = "."
   dockerfile = "docker/Dockerfile.xerj"
   tags       = ["tier0-sota-xerj:${TAG}"]
+}
+
+target "ibkr-paper" {
+  context    = "."
+  dockerfile = "docker/Dockerfile.ibkr-paper"
+  tags       = ["tier0-sota-ibkr-paper:${TAG}"]
 }
