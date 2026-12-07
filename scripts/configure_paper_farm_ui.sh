@@ -2,7 +2,50 @@
 # Run in Noesis-SOTA after a successful paper-farm cycle has published the Parquet files.
 set -euo pipefail
 repo_root="$(cd -- "$(dirname -- "$0")/.." && pwd)"
-manifests_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests"
+expected_risk_sha="ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+actual_risk_sha="$(sha256sum "$repo_root/src/tier0_sota/risk.py" | awk '{print $1}')"
+if [[ "$actual_risk_sha" != "$expected_risk_sha" ]]; then
+    echo "FAIL-CLOSED: immutable risk.py SHA-256 mismatch ($actual_risk_sha)" >&2
+    exit 1
+fi
+data_root="${TIER0_DATA_ROOT:-${HOME}/sota-data}"
+mountinfo_file="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
+if [[ ! -r "$mountinfo_file" ]]; then
+    echo "FAIL-CLOSED: mountinfo unreadable ($mountinfo_file)" >&2
+    exit 1
+fi
+real_probe="$(realpath -m -- "$data_root")"
+fs_type="$(awk -v target="$real_probe" '
+    {
+        sep = index($0, " - ")
+        if (sep == 0) next
+        left = substr($0, 1, sep - 1)
+        right = substr($0, sep + 3)
+        split(left, lf, " ")
+        split(right, rf, " ")
+        mp = lf[5]
+        gsub(/\\040/, " ", mp)
+        if (mp != "/" && substr(mp, length(mp), 1) == "/") mp = substr(mp, 1, length(mp) - 1)
+        t = target
+        if (t != "/" && substr(t, length(t), 1) == "/") t = substr(t, 1, length(t) - 1)
+        if (mp == "/" || t == mp || index(t, mp "/") == 1) {
+            if (length(mp) >= best_len) {
+                best_len = length(mp)
+                best_fs = tolower(rf[1])
+            }
+        }
+    }
+    END { print best_fs }
+' "$mountinfo_file")"
+case "$fs_type" in
+    ext4|xfs|btrfs|tmpfs|overlay)
+        ;;
+    *)
+        echo "FAIL-CLOSED: refusing operational UI catalog root on non-native filesystem '${fs_type:-unknown}' ($real_probe)" >&2
+        exit 1
+        ;;
+esac
+manifests_root="$data_root/manifests"
 ui_dir="$manifests_root/paper_farm_ui"
 mkdir -p "$ui_dir"
 
