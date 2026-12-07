@@ -3407,26 +3407,25 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
 
     fw_audit = _extract_just_os_recipe(just, "sota-frameworks-audit", "unix")
     for token in (
-        "omx doctor",
-        "omc doctor --team-routing --json",
         "ultrafast_mode",
         "repo_claude_skills",
-        "omx_doctor_failed",
+        "orca_runtime_not_ready",
+        "agy_cli_settings_missing",
     ):
         assert token in fw_audit, f"sota-frameworks-audit missing {token!r}"
+    for retired in ("omx doctor", "omc doctor", "omx_plugin_cache_present"):
+        assert retired not in fw_audit, f"sota-frameworks-audit still references {retired!r}"
 
 
-def test_framework_audit_checks_omx_doctor_summary(tmp_path: Path) -> None:
-    """OMX 0.22.29 prints the number of failures even when doctor exits zero."""
+def test_framework_audit_runs_without_omc_or_omx(tmp_path: Path) -> None:
+    """sota-frameworks-audit checks Orca, Codex features, AGY, and skills with no OMC/OMX CLIs."""
     just = shutil.which("just")
     if just is None or os.name == "nt":
         return
     for name, body in {
         "orca-ide": """echo '{"result":{"runtime":{"state":"ready"}}}'""",
-        "codex": "printf '%s\\n' 'fast_mode stable false' 'ultrafast_mode stable false' "
-        "'multi_agent_v2 stable true' 'memories stable true' 'goals stable true'",
-        "omc": """echo '{"missing":[]}'""",
-        "omx": """case "$1" in doctor) echo "$SUMMARY";; list) echo '{}';; *) echo OMX;; esac""",
+        "codex": 'printf \'%s\\n\' "fast_mode stable false" "ultrafast_mode stable $ULTRAFAST" '
+        '"multi_agent_v2 stable true" "memories stable true" "goals stable true"',
         "agy": """case "$1" in --version) echo 1.5.20;; *) echo '[{"name":"astral"}]';; esac""",
     }.items():
         stub = tmp_path / name
@@ -3449,17 +3448,13 @@ def test_framework_audit_checks_omx_doctor_summary(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    for summary, expected_rc in (
-        ("Results: 20 passed, 3 warnings, 0 failed", 0),
-        ("Results: 20 passed, 2 warnings, 1 failed", 1),
-        ("no summary", 1),
-    ):
+    for ultrafast, expected_rc in (("false", 0), ("true", 1)):
         env = {
             **os.environ,
             "HOME": str(fake_home),
             "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
             "ORCA_CLI_COMMAND": str(tmp_path / "orca-ide"),
-            "SUMMARY": summary,
+            "ULTRAFAST": ultrafast,
         }
         proc = subprocess.run(  # noqa: S603
             [just, "sota-frameworks-audit"],
@@ -3469,7 +3464,11 @@ def test_framework_audit_checks_omx_doctor_summary(tmp_path: Path) -> None:
             text=True,
         )
         assert proc.returncode == expected_rc, proc.stderr or proc.stdout
-        assert json.loads(proc.stdout)["ok"] is (expected_rc == 0)
+        payload = json.loads(proc.stdout)
+        assert payload["ok"] is (expected_rc == 0)
+        assert "omx" not in payload
+        assert "omc" not in payload
+        assert "omx_plugin_cache_present" not in payload
 
 
 def test_pr_ship_refuses_production_checkout(tmp_path: Path) -> None:

@@ -172,14 +172,9 @@ def _probe_user_scope_harnesses(
     """Check user-scope enhanced harnesses, skill counts & official Orca hooks (no secrets)."""
     home = home_dir or Path.home()
     return {
-        "omc": _probe_cli_version("omc"),
-        "omx": _probe_cli_version("omx"),
         "repo_skills_count": _count_skill_dirs(repo_root / ".claude" / "skills"),
         "user_claude_skills_count": _count_skill_dirs(home / ".claude" / "skills"),
         "user_codex_skills_count": _count_skill_dirs(home / ".codex" / "skills"),
-        "omx_plugin_cache_present": (
-            home / ".codex" / "plugins" / "cache" / "oh-my-codex-local"
-        ).is_dir(),
         "official_hook_artifacts_present": {
             "orca_agent_hooks_dir": (home / ".orca" / "agent-hooks").is_dir(),
             "opencode_orca_plugin": (
