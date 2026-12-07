@@ -1690,13 +1690,15 @@ def test_p1c_nautilus_matching_engine_partial_fill_then_canceled_and_expired_pre
             super().on_start()
             self.subscribe_quotes(self._inst_id)
 
-        def on_quote(self, tick: QuoteTick) -> None:
+        def on_quote(self, quote: QuoteTick) -> None:
             self._tick_n += 1
             if self._tick_n == 1:
                 tif = TimeInForce.GTD if self._mode == "EXPIRED" else TimeInForce.GTC
-                expire_ns = tick.ts_event + 2_000_000_000 if self._mode == "EXPIRED" else None
+                expire_ns = quote.ts_event + 2_000_000_000 if self._mode == "EXPIRED" else None
+                trader_id = self.trader_id
+                assert trader_id is not None
                 order = LimitOrder(
-                    trader_id=self.trader_id,
+                    trader_id=trader_id,
                     strategy_id=StrategyId("TIER0-P1C-ENGINE-001"),
                     instrument_id=self._inst_id,
                     client_order_id=ClientOrderId(self._cid),
@@ -1708,7 +1710,7 @@ def test_p1c_nautilus_matching_engine_partial_fill_then_canceled_and_expired_pre
                     reduce_only=False,
                     quote_quantity=False,
                     init_id=UUID4(),
-                    ts_init=tick.ts_event,
+                    ts_init=quote.ts_event,
                     expire_time=expire_ns,
                 )
                 self.dispatch_paper_order(order, client_id=None)

@@ -1128,7 +1128,7 @@ class IbkrPaperBridgeStrategy(Strategy):
             with self._event_lock:
                 self._order_quantities[cid] = float(qty)
 
-    def dispatch_paper_order(self, order: Any, *, client_id: ClientId) -> None:
+    def dispatch_paper_order(self, order: Any, *, client_id: ClientId | None = None) -> None:
         """Route a paper order through Strategy.submit_order and record its ordered quantity."""
         cid = str(getattr(order, "client_order_id", "") or "").strip()
         qty_raw = getattr(order, "quantity", None)
