@@ -1071,10 +1071,13 @@ for cand in "${ORCA_CLI_COMMAND:-}" "${HOME}/.local/opt/orca-server/bin/orca-ide
   fi
 done
 ORCA_UNIT_FILE="${HOME}/.config/systemd/user/orca-serve.service"
+ORCA_INSTALLED=false
 ORCA_NOESIS_WT_BASE=""
+ORCA_WT_BASE_REASON="unconfigured"
 if [[ -z "$ORCA_CLI_BIN" && ! -f "$ORCA_UNIT_FILE" ]]; then
   record_gate "orca_wsl_runtime_readiness" "true" "orca_not_installed_ci_skip"
 else
+  ORCA_INSTALLED=true
   ORCA_UNIT_STATE="$(systemctl --user is-active orca-serve.service 2>/dev/null || echo inactive)"
   ORCA_SS_OUT="$(ss -lntH 2>/dev/null || true)"
   ORCA_PORT_LOOPBACK=false
@@ -1119,19 +1122,31 @@ else
          | unique
          | if length == 1 then .[0] else empty end) // empty
       ' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || true)"
+    elif [[ "$ORCA_EXACT_MATCH_COUNT" =~ ^[0-9]+$ && "$ORCA_EXACT_MATCH_COUNT" -gt 1 ]]; then
+      ORCA_WT_BASE_REASON="conflicting"
     elif [[ "$ORCA_EXACT_MATCH_COUNT" == "0" ]]; then
       ORCA_PROJECT_ID=""
       if ORCA_ORIGIN_URL="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null)" && [[ -n "$ORCA_ORIGIN_URL" ]]; then
         ORCA_PROJECT_ID="$(github_project_id_from_origin "$ORCA_ORIGIN_URL" || true)"
       fi
       if [[ -n "$ORCA_PROJECT_ID" ]]; then
-        ORCA_NOESIS_WT_BASE="$(jq -r --arg project_id "$ORCA_PROJECT_ID" '
-          ([.result.setups[]?
+        ORCA_PROJECT_MATCH_COUNT="$(jq -r --arg project_id "$ORCA_PROJECT_ID" '
+          [.result.setups[]?
             | select(((.hostId // "local") == "local") and (.projectId == $project_id) and (.worktreeBasePath | type == "string" and length > 0))
             | .worktreeBasePath]
-           | unique
-           | if length == 1 then .[0] else empty end) // empty
-        ' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || true)"
+          | unique | length
+        ' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || echo "0")"
+        if [[ "$ORCA_PROJECT_MATCH_COUNT" == "1" ]]; then
+          ORCA_NOESIS_WT_BASE="$(jq -r --arg project_id "$ORCA_PROJECT_ID" '
+            ([.result.setups[]?
+              | select(((.hostId // "local") == "local") and (.projectId == $project_id) and (.worktreeBasePath | type == "string" and length > 0))
+              | .worktreeBasePath]
+             | unique
+             | if length == 1 then .[0] else empty end) // empty
+          ' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || true)"
+        elif [[ "$ORCA_PROJECT_MATCH_COUNT" =~ ^[0-9]+$ && "$ORCA_PROJECT_MATCH_COUNT" -gt 1 ]]; then
+          ORCA_WT_BASE_REASON="conflicting"
+        fi
       fi
     fi
   fi
@@ -1148,19 +1163,25 @@ else
 fi
 legacy_workspaces=""
 if [[ $layout == disk_z ]]; then legacy_workspaces="${REPO_ROOT%/*}/workspaces"; fi
-workspace_posture "$ORCA_NOESIS_WT_BASE" "$legacy_workspaces"
-case $WORKSPACE_STATUS in
-  native_ext4) workspace_ok=true ;;
-  legacy_9p_migration_pending)
-    if [[ $layout == disk_z ]]; then
-      workspace_ok=true
-      log_line WARN "Orca workspace migration pending: $WORKSPACE_BASE"
-    else
-      workspace_ok=false
-    fi
-    ;;
-  *) workspace_ok=false ;;
-esac
+if [[ "$ORCA_INSTALLED" == "true" && -z "$ORCA_NOESIS_WT_BASE" ]]; then
+  WORKSPACE_BASE=""
+  WORKSPACE_STATUS="$ORCA_WT_BASE_REASON"
+  workspace_ok=false
+else
+  workspace_posture "$ORCA_NOESIS_WT_BASE" "$legacy_workspaces"
+  case $WORKSPACE_STATUS in
+    native_ext4) workspace_ok=true ;;
+    legacy_9p_migration_pending)
+      if [[ $layout == disk_z ]]; then
+        workspace_ok=true
+        log_line WARN "Orca workspace migration pending: $WORKSPACE_BASE"
+      else
+        workspace_ok=false
+      fi
+      ;;
+    *) workspace_ok=false ;;
+  esac
+fi
 record_gate workspace_storage "$workspace_ok" "base=$WORKSPACE_BASE status=$WORKSPACE_STATUS"
 
 # Atomically write workstation_preflight_resume_manifest.json

@@ -1396,17 +1396,39 @@ def test_orca_canonical_local_project_id_resolves_native_worktree_base(
 
 
 @pytest.mark.parametrize(
-    "case_name",
-    ["conflicting_local", "remote_only", "unrelated_project_only"],
+    ("case_name", "expected_status"),
+    [
+        ("conflicting_exact_local", "conflicting"),
+        ("conflicting_local", "conflicting"),
+        ("remote_only", "unconfigured"),
+        ("unrelated_project_only", "unconfigured"),
+        ("empty_setups", "unconfigured"),
+    ],
 )
 def test_orca_canonical_project_id_fails_closed_on_conflict_remote_or_unrelated(
-    preflight_entry, case_name: str
+    preflight_entry, case_name: str, expected_status: str
 ) -> None:
     wt_a = preflight_entry.home / "orca" / "workspaces-a"
     wt_b = preflight_entry.home / "orca" / "workspaces-b"
     wt_a.mkdir(parents=True, exist_ok=True)
     wt_b.mkdir(parents=True, exist_ok=True)
+    fallback_dir = preflight_entry.home / "workspaces"
+    assert fallback_dir.is_dir()
     cases: dict[str, list[dict[str, object]]] = {
+        "conflicting_exact_local": [
+            {
+                "hostId": "local",
+                "projectId": "github:seathatflowsinourveins/noesis",
+                "path": str(preflight_entry.home / "noesis"),
+                "worktreeBasePath": str(wt_a),
+            },
+            {
+                "hostId": "local",
+                "projectId": "github:seathatflowsinourveins/noesis",
+                "path": str(preflight_entry.home / "noesis"),
+                "worktreeBasePath": str(wt_b),
+            },
+        ],
         "conflicting_local": [
             {
                 "hostId": "local",
@@ -1443,19 +1465,48 @@ def test_orca_canonical_project_id_fails_closed_on_conflict_remote_or_unrelated(
                 "worktreeBasePath": str(wt_a),
             },
         ],
+        "empty_setups": [],
     }
     setups_doc = {"ok": True, "result": {"setups": cases[case_name]}}
     proc, receipt, _ = preflight_entry(
         reconcile=False,
-        TIER0_WORKSPACES_DIR="",
+        TIER0_WORKSPACES_DIR=str(fallback_dir),
+        NOESIS_WORKSPACES_ROOT=str(fallback_dir),
         ORCA_SETUPS_JSON_OVERRIDE=json.dumps(setups_doc),
     )
-    assert proc.returncode == 1
+    assert proc.returncode != 0
     assert receipt["verdict"] == "FAIL"
     assert receipt["gates"]["orca_wsl_runtime_readiness"]["ok"] is False
     ws_gate = receipt["gates"]["workspace_storage"]
     assert ws_gate["ok"] is False
-    assert "status=unconfigured" in ws_gate["detail"]
+    assert ws_gate["detail"] == f"base= status={expected_status}"
+    assert "native_ext4" not in ws_gate["detail"]
+    assert str(fallback_dir) not in ws_gate["detail"]
+
+
+@pytest.mark.parametrize("fallback_var", ["TIER0_WORKSPACES_DIR", "NOESIS_WORKSPACES_ROOT"])
+def test_orca_absent_preserves_configured_ext4_workspace_fallback(
+    preflight_entry, fallback_var: str
+) -> None:
+    (preflight_entry.home / ".config/systemd/user/orca-serve.service").unlink()
+    fallback_dir = preflight_entry.home / "workspaces"
+    assert fallback_dir.is_dir()
+    env_overrides = {
+        "ORCA_CLI_COMMAND": "",
+        "TIER0_WORKSPACES_DIR": "",
+        "NOESIS_WORKSPACES_ROOT": "",
+        fallback_var: str(fallback_dir),
+    }
+    proc, receipt, _ = preflight_entry(reconcile=False, **env_overrides)
+    assert proc.returncode == 0, (receipt.get("failures"), proc.stderr)
+    assert receipt["verdict"] == "PASS"
+    assert receipt["gates_passed"] == receipt["gates_total"] == 16
+    orca_gate = receipt["gates"]["orca_wsl_runtime_readiness"]
+    assert orca_gate["ok"] is True
+    assert orca_gate["detail"] == "orca_not_installed_ci_skip"
+    ws_gate = receipt["gates"]["workspace_storage"]
+    assert ws_gate["ok"] is True
+    assert ws_gate["detail"] == f"base={fallback_dir} status=native_ext4"
 
 
 def test_orca_disk_z_worktree_base_on_native_layout_fails_workspace_storage(
