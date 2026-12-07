@@ -2501,13 +2501,17 @@ def _build_terminal_generation_manifest_payload(
     }
 
 
-@mcp.tool(annotations=_READ_ONLY_LOCAL)
 def get_terminal_generation_manifest(
     symbol: str | None = None,
     manifest_dir: str | None = None,
     asof_utc: str | None = None,
 ) -> dict[str, Any]:
-    """Read-only Item 629A terminal generation manifest (identical hash across REST/WS/MCP)."""
+    """Read-only Item 629A terminal generation manifest (identical hash across REST/WS/MCP).
+
+    Exposed via the dedicated opt-in terminal MCP server (`build_terminal_mcp_server()` /
+    `--terminal-mcp`), keeping the default stdio MCP registry pinned at 12 tools and the
+    SDK 2.x loopback read-only HTTP entry pinned at 2 tools.
+    """
     from tier0_sota.terminal.manifest import MAX_ALLOWED_STALENESS_SEC
 
     return _build_terminal_generation_manifest_payload(
@@ -2516,6 +2520,19 @@ def get_terminal_generation_manifest(
         asof_utc=asof_utc,
         max_allowed_staleness_sec=MAX_ALLOWED_STALENESS_SEC,
     )
+
+
+TERMINAL_MCP_SERVER_NAME = "tier0-nautilus-terminal"
+TERMINAL_MANIFEST_TOOL_NAME = "get_terminal_generation_manifest"
+
+
+def build_terminal_mcp_server() -> Any:
+    """Build the dedicated opt-in FastMCP server exposing only the terminal manifest read tool."""
+    server = FastMCP(TERMINAL_MCP_SERVER_NAME)
+    server.tool(name=TERMINAL_MANIFEST_TOOL_NAME, annotations=_READ_ONLY_LOCAL)(
+        get_terminal_generation_manifest
+    )
+    return server
 
 
 @mcp.tool(annotations=_STAGES_LOCAL_TICKET)
@@ -3107,7 +3124,6 @@ def run_smoke_check() -> dict[str, Any]:
         "get_live_performance_manifest",
         "get_live_tier_status_manifest",
         "get_live_watchlist_manifest",
-        "get_terminal_generation_manifest",
         "get_tv_ecosystem_and_first_hint_snapshot",
         "inspect_venue_profile",
         "rank_symbols_advisory",
@@ -3257,11 +3273,23 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Stdio with the eleven read tools; stage_semi_auto_order_preset is not registered",
     )
+    ap.add_argument(
+        "--terminal-mcp",
+        action="store_true",
+        help="Dedicated opt-in stdio server exposing only get_terminal_generation_manifest",
+    )
     args = ap.parse_args(argv)
-    if args.read_only and (args.readonly_http or args.smoke or args.self_check):
+    if args.read_only and (
+        args.readonly_http or args.smoke or args.self_check or args.terminal_mcp
+    ):
         ap.error("--read-only selects the stdio transport and takes no other mode")
+    if args.terminal_mcp and (args.readonly_http or args.smoke or args.self_check):
+        ap.error("--terminal-mcp selects the dedicated opt-in stdio server and takes no other mode")
     if args.readonly_http:
         return run_readonly_http(args)
+    if args.terminal_mcp:
+        build_terminal_mcp_server().run(transport="stdio")
+        return 0
     if args.smoke or args.self_check:
         res = run_smoke_check()
         print(json.dumps(res, indent=2))

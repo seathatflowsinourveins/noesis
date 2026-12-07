@@ -9,6 +9,7 @@ dependencies = [
     "dagster==1.13.31",
     "duckdb>=1.4.0",
     "exchange-calendars>=4.13.2",
+    "fastapi>=0.165.0",
     # 2026-11-28: floor at the locked release; Dependabot's #2 moved the lock 2.4.4 -> 2.4.2 under >=2.4.0
     "hftbacktest>=2.4.4",
     # The default groups resolve SDK 1.x; the readonly-mcp group selects SDK 2.3.0 in its own conflicting environment.
@@ -32,6 +33,7 @@ dependencies = [
     "skfolio>=1.12.7",
     "statsmodels>=0.15.0",
     "stumpy>=1.13.0",
+    "uvicorn>=0.54.0",
 ]
 
 [dependency-groups]

@@ -469,8 +469,8 @@
     "src_files_mapped_ratio": "45/45",
     "zero_paper_winners_audit": {
       "ok": true,
-      "checked_default_packages": 55,
-      "imported_packages_count": 43,
+      "checked_default_packages": 57,
+      "imported_packages_count": 45,
       "cli_mcp_portal_mapped": [
         "ast-grep-cli",
         "dagster-webserver",

@@ -1001,11 +1001,16 @@ def test_p1_5_mcp_public_freshness_policy_and_manifest_dir_confinement(tmp_path:
 
     mcp_mod = _load_mcp_module()
 
-    # 1. Public MCP signature & FastMCP schema MUST NOT expose max_allowed_staleness_sec
+    # 1. Public MCP signature & dedicated opt-in FastMCP schema MUST NOT expose
+    # max_allowed_staleness_sec, and default stdio registry stays pinned at 12 tools.
     sig = inspect.signature(mcp_mod.get_terminal_generation_manifest)
     assert "max_allowed_staleness_sec" not in sig.parameters
-    tools = asyncio.run(mcp_mod.mcp.list_tools())
-    term_tool = next(t for t in tools if t.name == "get_terminal_generation_manifest")
+    default_tools = asyncio.run(mcp_mod.mcp.list_tools())
+    assert len(default_tools) == 12
+    assert all(t.name != "get_terminal_generation_manifest" for t in default_tools)
+    opt_in_tools = asyncio.run(mcp_mod.build_terminal_mcp_server().list_tools())
+    assert [t.name for t in opt_in_tools] == ["get_terminal_generation_manifest"]
+    term_tool = opt_in_tools[0]
     props = (term_tool.inputSchema or {}).get("properties", {})
     assert "max_allowed_staleness_sec" not in props
 

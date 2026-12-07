@@ -14,7 +14,6 @@ import contextlib
 import json
 import math
 import os
-import socket
 import tempfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -111,6 +110,32 @@ def _encode_resp2_publish(channel: str, payload: str) -> bytes:
     return b"".join(chunks)
 
 
+async def _publish_resp2_once(
+    wire: bytes,
+    *,
+    host: str,
+    port: int,
+    timeout_s: float,
+) -> bool:
+    """Best-effort single RESP2 PUBLISH over stdlib asyncio TCP streams."""
+    writer: asyncio.StreamWriter | None = None
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout=timeout_s
+        )
+        writer.write(wire)
+        await asyncio.wait_for(writer.drain(), timeout=timeout_s)
+        reply = await asyncio.wait_for(reader.readline(), timeout=timeout_s)
+        return reply.startswith(b":")
+    except (OSError, TimeoutError):
+        return False
+    finally:
+        if writer is not None:
+            writer.close()
+            with contextlib.suppress(OSError, TimeoutError):
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.05)
+
+
 def publish_terminal_feed_valkey_event(
     payload: Mapping[str, Any],
     *,
@@ -134,12 +159,10 @@ def publish_terminal_feed_valkey_event(
     body = json.dumps(payload, separators=(",", ":"), sort_keys=True)
     wire = _encode_resp2_publish(channel, body)
     try:
-        with socket.create_connection((eff_host, eff_port), timeout=timeout_s) as sock:
-            sock.settimeout(timeout_s)
-            sock.sendall(wire)
-            reply = sock.recv(64)
-            return reply.startswith(b":")
-    except OSError:
+        return asyncio.run(
+            _publish_resp2_once(wire, host=eff_host, port=eff_port, timeout_s=timeout_s)
+        )
+    except (OSError, RuntimeError, TimeoutError):
         return False
 
 
@@ -1075,6 +1098,8 @@ def build_attributable_mtf_bar_slots_for_symbol(
     )
 
     # Merge normalized closed 1m bars from REST bars_seq and WS feed_symbol_state.
+    # Quant 400 contract: bare unattested bars never establish producer finality; every bar
+    # must carry an explicit allowlisted finality_source from an attested producer.
     bars_1m_by_close: dict[int, dict[str, Any]] = {}
     if bars_seq and valid_intraday_default is not None:
         for b in bars_seq:
@@ -1082,9 +1107,9 @@ def build_attributable_mtf_bar_slots_for_symbol(
                 b,
                 interval_secs=60,
                 as_of_dt=as_of_dt,
-                default_source=valid_intraday_default,
+                default_source=None,
                 expected_symbol=sym,
-                require_explicit_finality=False,
+                require_explicit_finality=True,
             )
             if norm is not None:
                 bars_1m_by_close[int(norm["close_s"])] = norm
@@ -1482,6 +1507,17 @@ def attach_attributable_mtf_bar_slots(
                 fs_sym = str(valid_feed_state.get("symbol") or "").strip().upper()
                 if fs_sym and fs_sym != sym:
                     valid_feed_state = None
+            sym_bars = bars_lookup.get(sym)
+            has_attested_bars = bool(
+                sym_bars
+                and any(
+                    str(_attr_or_key(b, "finality_source") or "").strip()
+                    in ALLOWED_INTRADAY_FINALITY_SOURCES
+                    for b in sym_bars
+                )
+            )
+            if valid_feed_state is None and not has_attested_bars:
+                continue
             raw_snap_rec = snap_lookup.get(sym)
             valid_snap_rec = raw_snap_rec if isinstance(raw_snap_rec, Mapping) else None
             if valid_snap_rec is not None:
@@ -1492,7 +1528,7 @@ def attach_attributable_mtf_bar_slots(
                 symbol=sym,
                 scan_id=scan_id,
                 as_of_utc=as_of_utc,
-                bars_seq=bars_lookup.get(sym),
+                bars_seq=sym_bars,
                 snap_meta_rec=valid_snap_rec,
                 feed_symbol_state=valid_feed_state,
             )

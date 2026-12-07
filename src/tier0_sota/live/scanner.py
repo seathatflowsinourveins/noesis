@@ -8217,13 +8217,19 @@ class ExtremeMoverScanner:
             *first_hint_movers,
             *unusual_vol_anomalies,
         ]
+        slot_manifest_dir = (
+            output_path.parent
+            if output_path is not None
+            else (grand_ranking_out_path.parent if grand_ranking_out_path is not None else None)
+        )
         terminal_feed_store.attach_attributable_mtf_bar_slots(
             combined_ranking_candidates,
             snap_meta=sweep_snap_meta,
             bars_map=bars_map,
             scan_id=build_scan_id(now.isoformat(), scan_code_digest),
             as_of_utc=now.isoformat(),
-            manifest_dir=output_path.parent if output_path is not None else None,
+            manifest_dir=slot_manifest_dir,
+            feed_snapshot={} if slot_manifest_dir is None else None,
         )
         grand_market_ranking = build_grand_market_ranking(
             combined_ranking_candidates,
