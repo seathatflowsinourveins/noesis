@@ -49,6 +49,7 @@ case "$*" in
     esac ;;
   *"show -p ActiveState"*) echo inactive ;;
   *"show -p Result"*) echo success ;;
+  *"show -p ConditionResult"*) echo no ;;
   *"show -p LoadState"*) echo loaded ;;
   *"show -p ExecMainStartTimestampMonotonic"*) echo 0 ;;
   *"start "*) [[ "$unit" == "$REPAIR_TIMER" ]] && touch /fixture/started ;;
@@ -348,6 +349,9 @@ case "$*" in
     fi
     case "$unit" in
       tier0-compounding-loop.timer|tier0-early-mover-compound.timer)
+        if [[ "${D5_TIMERS_ACTIVE:-no}" == "yes" ]]; then
+          echo enabled; exit 0
+        fi
         if [[ ! -f /etc/noesis/item111-d5-research-authorized ]]; then
           echo disabled; exit 1
         fi ;;
@@ -374,6 +378,9 @@ case "$*" in
           echo "${BRIDGE_STATE:-inactive}"; exit 3
         fi ;;
       tier0-compounding-loop.timer|tier0-early-mover-compound.timer)
+        if [[ "${D5_TIMERS_ACTIVE:-no}" == "yes" ]]; then
+          echo active; exit 0
+        fi
         if [[ ! -f /etc/noesis/item111-d5-research-authorized ]]; then
           echo inactive; exit 3
         fi
@@ -400,6 +407,15 @@ case "$*" in
       fi
     fi
     echo success ;;
+  *"show -p ConditionResult"*)
+    if [[ -n "${SVC_COND_RESULT_OVERRIDE:-}" ]]; then
+      IFS=':' read -r ov_unit ov_state ov_rc <<<"$SVC_COND_RESULT_OVERRIDE"
+      if [[ "$unit" == "$ov_unit" ]]; then
+        [[ -n "$ov_state" ]] && echo "$ov_state"
+        exit "${ov_rc:-0}"
+      fi
+    fi
+    echo "${SVC_COND_RESULT_DEFAULT:-no}" ;;
   *"show -p LoadState"*)
     if [[ -n "${SVC_LOAD_OVERRIDE:-}" ]]; then
       IFS=':' read -r ov_unit ov_state ov_rc <<<"$SVC_LOAD_OVERRIDE"
@@ -442,6 +458,105 @@ fi
 exit "${SS_BROKER_EXIT:-0}"
 """
 
+DIRECT_BUSCTL = r"""
+echo "busctl $*" >> "$CALLS_LOG"
+if [[ "${BUSCTL_EXIT:-0}" -ne 0 ]]; then
+  exit "$BUSCTL_EXIT"
+fi
+get_unit_pat=" call org.freedesktop.systemd1 /org/freedesktop/systemd1"
+get_unit_pat+=" org.freedesktop.systemd1.Manager GetUnit s "
+if [[ "$*" == *"$get_unit_pat"* ]]; then
+  if [[ "${BUSCTL_GET_UNIT_EXIT:-0}" -ne 0 ]]; then
+    exit "$BUSCTL_GET_UNIT_EXIT"
+  fi
+  svc="${!#}"
+  if [[ -z "${BUSCTL_CONDITIONS_FILE:-}" || ! -f "$BUSCTL_CONDITIONS_FILE" ]]; then
+    exit 1
+  fi
+  if ! /usr/bin/jq -e --arg svc "$svc" 'has($svc)' "$BUSCTL_CONDITIONS_FILE" >/dev/null 2>&1; then
+    exit 1
+  fi
+  escaped="${svc//-/_2d}"
+  escaped="${escaped//./_2e}"
+  /usr/bin/jq -nc --arg obj "/org/freedesktop/systemd1/unit/${escaped}" '{type:"o",data:[$obj]}'
+  exit 0
+fi
+get_prop_prefix=" get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/"
+get_prop_suffix=" org.freedesktop.systemd1.Unit Conditions"
+if [[ "$*" == *"$get_prop_prefix"*"$get_prop_suffix" ]]; then
+  if [[ "${BUSCTL_GET_PROP_EXIT:-0}" -ne 0 ]]; then
+    exit "$BUSCTL_GET_PROP_EXIT"
+  fi
+  if [[ -n "${BUSCTL_RAW_CONDITIONS_JSON:-}" ]]; then
+    printf '%s\n' "$BUSCTL_RAW_CONDITIONS_JSON"
+    exit 0
+  fi
+  if [[ -z "${BUSCTL_CONDITIONS_FILE:-}" || ! -f "$BUSCTL_CONDITIONS_FILE" ]]; then
+    exit 1
+  fi
+  obj=""
+  prev=""
+  for arg in "$@"; do
+    if [[ "$prev" == "org.freedesktop.systemd1" ]]; then
+      obj="$arg"
+      break
+    fi
+    prev="$arg"
+  done
+  svc="${obj#/org/freedesktop/systemd1/unit/}"
+  svc="${svc//_2e/.}"
+  svc="${svc//_2d/-}"
+  /usr/bin/jq -c --arg svc "$svc" '{type:"a(sbbsi)",data:(.[$svc] // [])}' "$BUSCTL_CONDITIONS_FILE"
+  exit 0
+fi
+exit 1
+"""
+
+
+def _compile_systemd_unit_conditions(
+    unit_files: list[str],
+    *,
+    state: int = -1,
+) -> list[list[object]]:
+    """Compile systemd [Unit] Condition*= directives across base unit + drop-ins.
+
+    Models systemd.unit(5) semantics:
+    - An empty assignment to ANY Condition*= option resets the entire condition list.
+    - Leading '|' sets triggering=True; leading '!' sets negated=True.
+    - Returns D-Bus org.freedesktop.systemd1.Unit.Conditions a(sbbsi) 5-tuples:
+      [name, triggering, negated, parameter, state].
+    """
+    conditions: list[list[object]] = []
+    for content in unit_files:
+        in_unit = False
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_unit = line == "[Unit]"
+                continue
+            if not in_unit or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if not key.startswith("Condition"):
+                continue
+            if val == "":
+                conditions.clear()
+                continue
+            triggering = False
+            negated = False
+            while val and val[0] in ("|", "!"):
+                if val[0] == "|":
+                    triggering = True
+                elif val[0] == "!":
+                    negated = True
+                val = val[1:]
+            conditions.append([key, triggering, negated, val, state])
+    return conditions
+
 
 @pytest.fixture
 def preflight_entry(tmp_path: Path):
@@ -461,6 +576,7 @@ def preflight_entry(tmp_path: Path):
 
     for cmd, body in {
         "systemctl": DIRECT_SYSTEMCTL,
+        "busctl": DIRECT_BUSCTL,
         "curl": CURL,
         "ss": DIRECT_SS,
         "sleep": "exit 0",
@@ -472,13 +588,17 @@ def preflight_entry(tmp_path: Path):
         '*" config --services "*) printf "portal%s\\n" {1..12}; echo tearsheets ;; '
         '*" ps "*) for n in {1..12}; do echo "portal$n|running|healthy"; done; '
         'echo "tearsheets|running|healthy" ;; esac',
-        "findmnt": 'case "${!#}" in /tmp) echo tmpfs ;; *) echo ext4 ;; esac',
+        "findmnt": 'case "${!#}" in /mnt/z|/mnt/z/*) echo 9p ;; /tmp) echo tmpfs ;; '
+        '*) if [[ -n "${FINDMNT_9P_PATH:-}" && "${!#}" == "$FINDMNT_9P_PATH" ]]; '
+        "then echo 9p; else echo ext4; fi ;; esac",
         "sha256sum": 'case "$1" in "$HOME"/.*/*.md) echo '
         '"06106453f5f67890c4fa342869add2897f20b7bade06283ee411823261b0a2c2  $1" ;; '
         '*) exec /usr/bin/sha256sum "$@" ;; esac',
         "orca-fixture": 'if [[ "$1" == status ]]; then echo '
         '\'{"ok":true,"result":{"runtime":{"state":"ready",'
         '"capabilities":["browser.headless.v1"]}}}\'; '
+        'elif [[ -n "${ORCA_SETUPS_JSON_OVERRIDE:-}" ]]; then '
+        'printf "%s\\n" "$ORCA_SETUPS_JSON_OVERRIDE"; '
         'else /usr/bin/jq -n --arg root "$TIER0_REPO_ROOT" --arg base "$TIER0_WORKSPACES_DIR" '
         "'{ok:true,result:{setups:[{path:$root,worktreeBasePath:$base}]}}'; fi",
     }.items():
@@ -559,60 +679,98 @@ def preflight_entry(tmp_path: Path):
         check=True,
     )
 
-    def run(*, reconcile: bool = False, perf_manifest: str | None = None, **overrides: str):
-        calls_log = root / "calls.log"
-        calls_log.write_text("", encoding="utf-8")
-        started_file = root / "started.flag"
-        started_file.unlink(missing_ok=True)
-        receipt = root / "receipt.json"
-        receipt.unlink(missing_ok=True)
-        perf_manifest_path.write_text(
-            _fresh_paper_farm_manifest() if perf_manifest is None else perf_manifest,
-            encoding="utf-8",
-        )
-        env = {
-            "PATH": f"{bin_dir}:/usr/bin:/bin",
-            "HOME": str(home),
-            "WSL_DISTRO_NAME": "Noesis-SOTA",
-            "TIER0_REPO_ROOT": str(repo),
-            "TIER0_DATA_ROOT": str(data),
-            "TIER0_WORKSPACES_DIR": str(home / "workspaces"),
-            "ORCA_CLI_COMMAND": str(bin_dir / "orca-fixture"),
-            "CALLS_LOG": str(calls_log),
-            "STARTED_FILE": str(started_file),
-            "HOLD_UI": "no",
-            "BRIDGE_STATE": "inactive",
-            "STOPPED_UNIT": "",
-            "MISSING_LOAD_SVC": "",
-            "REPAIR_TIMER": "",
-            "TIMER_ENABLED_OVERRIDE": "",
-            "IS_ACTIVE_ERR_UNIT": "",
-            "IS_ACTIVE_ERR_OUT": "",
-            "IS_ACTIVE_ERR_RC": "1",
-            "SVC_ACTIVE_OVERRIDE": "",
-            "SVC_LOAD_OVERRIDE": "",
-            "SVC_RESULT_OVERRIDE": "",
-            "SS_BROKER_EXIT": "0",
-            "SS_BROKER_OUTPUT": "",
-        }
-        env.update(overrides)
-        cmd = [bash, str(repo / "scripts/preflight_resume.sh")]
-        if reconcile:
-            cmd.append("--reconcile")
-        cmd.extend(["--json", "--manifest", str(receipt)])
-        proc = subprocess.run(
-            cmd,
-            cwd=str(repo),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=40,
-            check=False,
-        )
-        manifest = json.loads(receipt.read_text(encoding="utf-8")) if receipt.exists() else {}
-        return proc, manifest, calls_log.read_text(encoding="utf-8").splitlines()
+    class _PreflightEntry:
+        def __init__(self, home_dir: Path) -> None:
+            self.home = home_dir
 
-    return run
+        def __call__(
+            self,
+            *,
+            reconcile: bool = False,
+            perf_manifest: str | None = None,
+            dbus_conditions: dict[str, list[list[object]]] | None = None,
+            origin_url: str | None = None,
+            **overrides: str,
+        ):
+            calls_log = root / "calls.log"
+            calls_log.write_text("", encoding="utf-8")
+            started_file = root / "started.flag"
+            started_file.unlink(missing_ok=True)
+            receipt = root / "receipt.json"
+            receipt.unlink(missing_ok=True)
+            conditions_file = root / "busctl_conditions.json"
+            if dbus_conditions is None:
+                conditions_file.unlink(missing_ok=True)
+            else:
+                conditions_file.write_text(json.dumps(dbus_conditions), encoding="utf-8")
+            target_origin = (
+                "https://github.com/seathatflowsinourveins/noesis.git"
+                if origin_url is None
+                else origin_url
+            )
+            subprocess.run(
+                [git, "-C", str(repo), "remote", "set-url", "origin", target_origin],
+                check=True,
+            )
+            perf_manifest_path.write_text(
+                _fresh_paper_farm_manifest() if perf_manifest is None else perf_manifest,
+                encoding="utf-8",
+            )
+            env = {
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "HOME": str(home),
+                "WSL_DISTRO_NAME": "Noesis-SOTA",
+                "TIER0_REPO_ROOT": str(repo),
+                "TIER0_DATA_ROOT": str(data),
+                "TIER0_WORKSPACES_DIR": str(home / "workspaces"),
+                "ORCA_CLI_COMMAND": str(bin_dir / "orca-fixture"),
+                "ORCA_SETUPS_JSON_OVERRIDE": "",
+                "FINDMNT_9P_PATH": "",
+                "CALLS_LOG": str(calls_log),
+                "STARTED_FILE": str(started_file),
+                "HOLD_UI": "no",
+                "BRIDGE_STATE": "inactive",
+                "STOPPED_UNIT": "",
+                "MISSING_LOAD_SVC": "",
+                "REPAIR_TIMER": "",
+                "D5_TIMERS_ACTIVE": "no",
+                "TIMER_ENABLED_OVERRIDE": "",
+                "IS_ACTIVE_ERR_UNIT": "",
+                "IS_ACTIVE_ERR_OUT": "",
+                "IS_ACTIVE_ERR_RC": "1",
+                "SVC_ACTIVE_OVERRIDE": "",
+                "SVC_LOAD_OVERRIDE": "",
+                "SVC_RESULT_OVERRIDE": "",
+                "SVC_COND_RESULT_OVERRIDE": "",
+                "SVC_COND_RESULT_DEFAULT": "no",
+                "BUSCTL_CONDITIONS_FILE": str(conditions_file)
+                if dbus_conditions is not None
+                else "",
+                "BUSCTL_EXIT": "0",
+                "BUSCTL_GET_UNIT_EXIT": "0",
+                "BUSCTL_GET_PROP_EXIT": "0",
+                "BUSCTL_RAW_CONDITIONS_JSON": "",
+                "SS_BROKER_EXIT": "0",
+                "SS_BROKER_OUTPUT": "",
+            }
+            env.update(overrides)
+            cmd = [bash, str(repo / "scripts/preflight_resume.sh")]
+            if reconcile:
+                cmd.append("--reconcile")
+            cmd.extend(["--json", "--manifest", str(receipt)])
+            proc = subprocess.run(
+                cmd,
+                cwd=str(repo),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=40,
+                check=False,
+            )
+            manifest = json.loads(receipt.read_text(encoding="utf-8")) if receipt.exists() else {}
+            return proc, manifest, calls_log.read_text(encoding="utf-8").splitlines()
+
+    return _PreflightEntry(home)
 
 
 @pytest.mark.parametrize("reconcile", [False, True])
@@ -987,3 +1145,370 @@ def test_paper_farm_manifest_passes_with_matching_producer_identity_and_fresh_ut
     pf_gate = receipt["gates"]["paper_farm_preflight"]
     assert pf_gate["ok"] is True
     assert "schema=tier0.paper-farm-live-performance.v1" in pf_gate["detail"]
+
+
+# --- Item 495 / 57 / 604: D5 typed D-Bus Unit.Conditions & Orca canonical projectId ---
+
+_D5_AUTH_PATH = "/etc/noesis/item111-d5-research-authorized"
+_D5_SERVICES = (
+    "tier0-compounding-loop.service",
+    "tier0-early-mover-compound.service",
+)
+_D5_BASE_UNIT = "[Unit]\nDescription=D5 research worker\n[Service]\nType=oneshot\n"
+_D5_MANDATORY_DROPIN = f"[Unit]\nConditionPathExists={_D5_AUTH_PATH}\n"
+
+
+def _d5_conditions_map(
+    *,
+    dropins: list[str],
+    state: int = -1,
+) -> dict[str, list[list[object]]]:
+    compiled = _compile_systemd_unit_conditions([_D5_BASE_UNIT, *dropins], state=state)
+    return {svc: list(compiled) for svc in _D5_SERVICES}
+
+
+def test_compile_systemd_unit_conditions_models_empty_reset_and_modifiers() -> None:
+    # Empty assignment to a different Condition*= option resets the entire condition list.
+    assert (
+        _compile_systemd_unit_conditions(
+            [_D5_BASE_UNIT, _D5_MANDATORY_DROPIN, "[Unit]\nConditionVirtualization=\n"],
+            state=-1,
+        )
+        == []
+    )
+    # Triggering ('|') and negated ('!') markers after '=' populate exact D-Bus boolean flags.
+    assert _compile_systemd_unit_conditions(
+        [f"[Unit]\nConditionPathExists=|{_D5_AUTH_PATH}\n"], state=0
+    ) == [["ConditionPathExists", True, False, _D5_AUTH_PATH, 0]]
+    assert _compile_systemd_unit_conditions(
+        [f"[Unit]\nConditionPathExists=!{_D5_AUTH_PATH}\n"], state=-1
+    ) == [["ConditionPathExists", False, True, _D5_AUTH_PATH, -1]]
+
+
+@pytest.mark.parametrize("cond_state", [0, -1])
+@pytest.mark.parametrize("reconcile", [False, True])
+def test_d5_typed_dbus_conditions_positive_passes_with_frozen_condition_and_no_start(
+    preflight_entry, cond_state: int, reconcile: bool
+) -> None:
+    if Path(_D5_AUTH_PATH).is_file():
+        pytest.skip("host authorizes research timers; frozen branch inactive")
+    proc, receipt, calls = preflight_entry(
+        reconcile=reconcile,
+        D5_TIMERS_ACTIVE="yes",
+        SVC_COND_RESULT_DEFAULT="no",
+        dbus_conditions=_d5_conditions_map(dropins=[_D5_MANDATORY_DROPIN], state=cond_state),
+    )
+    assert proc.returncode == 0, (receipt.get("failures"), proc.stderr)
+    assert receipt["verdict"] == "PASS"
+    assert receipt["gates_passed"] == receipt["gates_total"] == 16
+    timer_gate = receipt["gates"]["wsl_systemd_timers"]
+    assert timer_gate["ok"] is True
+    assert "healthy=7/7" in timer_gate["detail"]
+    assert "tier0-compounding-loop.timer(frozen-condition)" in timer_gate["detail"]
+    assert "tier0-early-mover-compound.timer(frozen-condition)" in timer_gate["detail"]
+    assert any("busctl --json=short get-property" in cmd for cmd in calls)
+    assert not any(
+        (" start " in cmd or " enable " in cmd)
+        and ("tier0-compounding-loop" in cmd or "tier0-early-mover-compound" in cmd)
+        for cmd in calls
+    )
+
+
+def test_d5_typed_dbus_rejects_empty_different_condition_reset_dropin(preflight_entry) -> None:
+    if Path(_D5_AUTH_PATH).is_file():
+        pytest.skip("host authorizes research timers; frozen branch inactive")
+    conds = _d5_conditions_map(
+        dropins=[_D5_MANDATORY_DROPIN, "[Unit]\nConditionVirtualization=\n"],
+        state=-1,
+    )
+    assert conds[_D5_SERVICES[0]] == []
+    proc, receipt, _ = preflight_entry(
+        reconcile=False,
+        D5_TIMERS_ACTIVE="yes",
+        dbus_conditions=conds,
+    )
+    assert proc.returncode == 1
+    assert receipt["verdict"] == "FAIL"
+    timer_gate = receipt["gates"]["wsl_systemd_timers"]
+    assert timer_gate["ok"] is False
+    assert "cond_dbus=dbus_condition_missing_or_met" in timer_gate["detail"]
+
+
+@pytest.mark.parametrize(
+    ("dropin_line", "expected_tuple"),
+    [
+        (
+            f"ConditionPathExists=|{_D5_AUTH_PATH}",
+            ["ConditionPathExists", True, False, _D5_AUTH_PATH, -1],
+        ),
+        (
+            f"ConditionPathExists=!{_D5_AUTH_PATH}",
+            ["ConditionPathExists", False, True, _D5_AUTH_PATH, -1],
+        ),
+    ],
+)
+def test_d5_typed_dbus_rejects_triggering_or_negated_condition_markers(
+    preflight_entry, dropin_line: str, expected_tuple: list[object]
+) -> None:
+    if Path(_D5_AUTH_PATH).is_file():
+        pytest.skip("host authorizes research timers; frozen branch inactive")
+    conds = _d5_conditions_map(dropins=[f"[Unit]\n{dropin_line}\n"], state=-1)
+    assert conds[_D5_SERVICES[0]] == [expected_tuple]
+    proc, receipt, _ = preflight_entry(
+        reconcile=False,
+        D5_TIMERS_ACTIVE="yes",
+        dbus_conditions=conds,
+    )
+    assert proc.returncode == 1
+    assert receipt["verdict"] == "FAIL"
+    timer_gate = receipt["gates"]["wsl_systemd_timers"]
+    assert timer_gate["ok"] is False
+    assert "cond_dbus=dbus_condition_missing_or_met" in timer_gate["detail"]
+
+
+@pytest.mark.parametrize(
+    ("cond_state", "overrides", "expected_diag"),
+    [
+        (1, {}, "cond_dbus=dbus_condition_missing_or_met"),
+        (
+            -1,
+            {"SVC_COND_RESULT_OVERRIDE": "tier0-compounding-loop.service:yes:0"},
+            "cond_dbus=condition_result_invalid",
+        ),
+        (
+            -1,
+            {"SVC_COND_RESULT_OVERRIDE": "tier0-compounding-loop.service::1"},
+            "cond_dbus=condition_result_invalid",
+        ),
+        (
+            -1,
+            {"SVC_ACTIVE_OVERRIDE": "tier0-compounding-loop.service:active:0"},
+            "cond_dbus=svc_state_or_load_invalid",
+        ),
+        (
+            -1,
+            {"SVC_RESULT_OVERRIDE": "tier0-compounding-loop.service:exit-code:0"},
+            "cond_dbus=svc_result_invalid",
+        ),
+        (-1, {"BUSCTL_EXIT": "1"}, "cond_dbus=busctl_get_unit_failed"),
+        (-1, {"BUSCTL_GET_PROP_EXIT": "1"}, "cond_dbus=busctl_get_conditions_failed"),
+        (
+            -1,
+            {"BUSCTL_RAW_CONDITIONS_JSON": '{"type":"as","data":[]}'},
+            "cond_dbus=dbus_condition_missing_or_met",
+        ),
+        (
+            -1,
+            {"BUSCTL_RAW_CONDITIONS_JSON": "not-json"},
+            "cond_dbus=dbus_condition_missing_or_met",
+        ),
+    ],
+)
+def test_d5_typed_dbus_rejects_met_condition_bad_service_state_or_busctl_error(
+    preflight_entry, cond_state: int, overrides: dict[str, str], expected_diag: str
+) -> None:
+    if Path(_D5_AUTH_PATH).is_file():
+        pytest.skip("host authorizes research timers; frozen branch inactive")
+    proc, receipt, _ = preflight_entry(
+        reconcile=False,
+        D5_TIMERS_ACTIVE="yes",
+        dbus_conditions=_d5_conditions_map(dropins=[_D5_MANDATORY_DROPIN], state=cond_state),
+        **overrides,
+    )
+    assert proc.returncode == 1
+    assert receipt["verdict"] == "FAIL"
+    timer_gate = receipt["gates"]["wsl_systemd_timers"]
+    assert timer_gate["ok"] is False
+    assert expected_diag in timer_gate["detail"]
+
+
+@pytest.mark.parametrize(
+    "origin_url",
+    [
+        "https://github.com/seathatflowsinourveins/noesis.git",
+        "https://github.com/seathatflowsinourveins/noesis",
+        "git@github.com:seathatflowsinourveins/noesis.git",
+        "git@github.com:seathatflowsinourveins/noesis",
+    ],
+)
+def test_orca_canonical_local_project_id_resolves_native_worktree_base(
+    preflight_entry, origin_url: str
+) -> None:
+    orca_wt_base = preflight_entry.home / "orca" / "workspaces"
+    orca_wt_base.mkdir(parents=True, exist_ok=True)
+    native_repo = preflight_entry.home / "noesis"
+    setups_doc = {
+        "ok": True,
+        "result": {
+            "setups": [
+                {
+                    "id": "8b26296f-canonical",
+                    "hostId": "local",
+                    "projectId": "github:seathatflowsinourveins/noesis",
+                    "path": "/mnt/z/noesis",
+                    "worktreeBasePath": str(orca_wt_base),
+                },
+                {
+                    "id": "native-child-null",
+                    "hostId": "local",
+                    "projectId": "github:seathatflowsinourveins/noesis",
+                    "path": str(native_repo),
+                    "worktreeBasePath": None,
+                },
+                {
+                    "id": "worktree-child-null",
+                    "hostId": "local",
+                    "projectId": "github:seathatflowsinourveins/noesis",
+                    "path": str(orca_wt_base / "noesis" / "child-wt"),
+                    "worktreeBasePath": None,
+                },
+                {
+                    "id": "remote-ignored",
+                    "hostId": "remote-host-1",
+                    "projectId": "github:seathatflowsinourveins/noesis",
+                    "path": "/remote/noesis",
+                    "worktreeBasePath": "/remote/workspaces",
+                },
+                {
+                    "id": "unrelated-project-ignored",
+                    "hostId": "local",
+                    "projectId": "github:other-org/other-repo",
+                    "path": "/srv/other-repo",
+                    "worktreeBasePath": "/srv/other-workspaces",
+                },
+            ]
+        },
+    }
+    proc, receipt, _ = preflight_entry(
+        reconcile=False,
+        origin_url=origin_url,
+        TIER0_WORKSPACES_DIR="",
+        ORCA_SETUPS_JSON_OVERRIDE=json.dumps(setups_doc),
+    )
+    assert proc.returncode == 0, (receipt.get("failures"), proc.stderr)
+    assert receipt["verdict"] == "PASS"
+    assert receipt["gates_passed"] == receipt["gates_total"] == 16
+    assert receipt["gates"]["orca_wsl_runtime_readiness"]["ok"] is True
+    ws_gate = receipt["gates"]["workspace_storage"]
+    assert ws_gate["ok"] is True
+    assert f"base={orca_wt_base}" in ws_gate["detail"]
+    assert "status=native_ext4" in ws_gate["detail"]
+
+
+@pytest.mark.parametrize(
+    "case_name",
+    ["conflicting_local", "remote_only", "unrelated_project_only"],
+)
+def test_orca_canonical_project_id_fails_closed_on_conflict_remote_or_unrelated(
+    preflight_entry, case_name: str
+) -> None:
+    wt_a = preflight_entry.home / "orca" / "workspaces-a"
+    wt_b = preflight_entry.home / "orca" / "workspaces-b"
+    wt_a.mkdir(parents=True, exist_ok=True)
+    wt_b.mkdir(parents=True, exist_ok=True)
+    cases: dict[str, list[dict[str, object]]] = {
+        "conflicting_local": [
+            {
+                "hostId": "local",
+                "projectId": "github:seathatflowsinourveins/noesis",
+                "path": "/mnt/z/noesis",
+                "worktreeBasePath": str(wt_a),
+            },
+            {
+                "hostId": "local",
+                "projectId": "github:seathatflowsinourveins/noesis",
+                "path": "/mnt/z/noesis-alt",
+                "worktreeBasePath": str(wt_b),
+            },
+        ],
+        "remote_only": [
+            {
+                "hostId": "remote-box",
+                "projectId": "github:seathatflowsinourveins/noesis",
+                "path": str(preflight_entry.home / "noesis"),
+                "worktreeBasePath": str(wt_a),
+            },
+            {
+                "hostId": "remote-box",
+                "projectId": "github:seathatflowsinourveins/noesis",
+                "path": "/mnt/z/noesis",
+                "worktreeBasePath": str(wt_a),
+            },
+        ],
+        "unrelated_project_only": [
+            {
+                "hostId": "local",
+                "projectId": "github:unrelated/other",
+                "path": "/mnt/z/other",
+                "worktreeBasePath": str(wt_a),
+            },
+        ],
+    }
+    setups_doc = {"ok": True, "result": {"setups": cases[case_name]}}
+    proc, receipt, _ = preflight_entry(
+        reconcile=False,
+        TIER0_WORKSPACES_DIR="",
+        ORCA_SETUPS_JSON_OVERRIDE=json.dumps(setups_doc),
+    )
+    assert proc.returncode == 1
+    assert receipt["verdict"] == "FAIL"
+    assert receipt["gates"]["orca_wsl_runtime_readiness"]["ok"] is False
+    ws_gate = receipt["gates"]["workspace_storage"]
+    assert ws_gate["ok"] is False
+    assert "status=unconfigured" in ws_gate["detail"]
+
+
+def test_orca_disk_z_worktree_base_on_native_layout_fails_workspace_storage(
+    preflight_entry,
+) -> None:
+    setups_doc = {
+        "ok": True,
+        "result": {
+            "setups": [
+                {
+                    "hostId": "local",
+                    "projectId": "github:seathatflowsinourveins/noesis",
+                    "path": "/mnt/z/noesis",
+                    "worktreeBasePath": "/mnt/z/workspaces",
+                }
+            ]
+        },
+    }
+    proc, receipt, _ = preflight_entry(
+        reconcile=False,
+        TIER0_WORKSPACES_DIR="",
+        ORCA_SETUPS_JSON_OVERRIDE=json.dumps(setups_doc),
+    )
+    assert proc.returncode == 1
+    assert receipt["verdict"] == "FAIL"
+    ws_gate = receipt["gates"]["workspace_storage"]
+    assert ws_gate["ok"] is False
+    assert "base=/mnt/z/workspaces" in ws_gate["detail"]
+
+    # Also prove deterministically that an existing 9p workspace directory fails on native layout.
+    fake_9p_dir = preflight_entry.home / "simulated-9p-workspaces"
+    fake_9p_dir.mkdir(parents=True, exist_ok=True)
+    setups_9p = {
+        "ok": True,
+        "result": {
+            "setups": [
+                {
+                    "hostId": "local",
+                    "projectId": "github:seathatflowsinourveins/noesis",
+                    "path": "/mnt/z/noesis",
+                    "worktreeBasePath": str(fake_9p_dir),
+                }
+            ]
+        },
+    }
+    proc_9p, receipt_9p, _ = preflight_entry(
+        reconcile=False,
+        TIER0_WORKSPACES_DIR="",
+        FINDMNT_9P_PATH=str(fake_9p_dir),
+        ORCA_SETUPS_JSON_OVERRIDE=json.dumps(setups_9p),
+    )
+    assert proc_9p.returncode == 1
+    assert receipt_9p["verdict"] == "FAIL"
+    ws_gate_9p = receipt_9p["gates"]["workspace_storage"]
+    assert ws_gate_9p["ok"] is False
+    assert "status=legacy_9p_migration_pending" in ws_gate_9p["detail"]
