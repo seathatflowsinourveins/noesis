@@ -24,7 +24,7 @@ On Windows startup / logon:
 
 ### Step 2: Run `just resume` (Reconcile & Full 15/15 Portal + OmniRoute + Orca Preflight)
 
-From `Z:\noesis` (works identically in Windows `pwsh` and WSL2 `Noesis-SOTA` `bash`):
+Run the recipe from the deployed checkout on Windows or WSL2.
 
 ```powershell
 just resume
@@ -33,10 +33,10 @@ just resume
 What `just resume` executes (`scripts/preflight_resume.ps1 -Reconcile` on Windows, `scripts/preflight_resume.sh --reconcile` in WSL2):
 
 1. Verifies `0` forbidden live broker ports (`:4001`, `:7496`, `:8798`, `:8796`) and default WSL2 distro == `Noesis-SOTA`.
-2. Ensures all 7 WSL2 systemd units + 7 timers are active (`tier0-duckdb-ui`, `tier0-openbb-backend`, `tier0-openbb-odp`, `tier0-openbb-odp-docker-bridge`, `tier0-ollama-docker-bridge`, `tier0-openbb-docker-bridge`, `tier0-paper-farm-execution`), brings up `docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml up -d`, and reconciles OmniRoute (`http://127.0.0.1:20128/api/health`).
+2. On WSL2, checks the six required active system services plus retired `tier0-openbb-docker-bridge.service` (expected inactive under `90-item57-loopback.conf`, never started or re-enabled on `--reconcile`), the alerting Compose profile and the seven timers. An absent `/etc/noesis/item111-d5-research-authorized` requires both research timers and their services to be inactive, with the timers disabled or masked. The guard and convergence timers can also be parked. Reconciliation can start an enabled telemetry, paper-observe or cache-reclaim timer. The operating owners handle Compose bindings, Serve listeners and producer starts. Windows uses the separate PowerShell reconciliation procedure.
 3. Probes all `15/15` local portals on `127.0.0.1`, including real `otelcol_*` metrics on `:9464/metrics` and `Server: Caddy` on `:8793`.
-4. Verifies Disk-Z environment variables, AGY native MCP config, `8/8` Windows + WSL2 byte-identical Global Charter SHA-256 (`06106453f5f67890c4fa342869add2897f20b7bade06283ee411823261b0a2c2`), `risk.py` SHA-256, git status & origin (`seathatflowsinourveins/noesis`), Paper Farm preflight readiness, OmniRoute OAuth readiness, unrestricted native Claude Code / Orca multi-account readiness (`0` global API-key overrides), and WSL2 Gate #14 `orca_wsl_runtime_readiness` (`orca-serve.service` `:6768`, `browser.headless.v1`, `degradations` clean, `/mnt/z/workspaces`).
-5. Atomically writes `Z:\sota-data\manifests\workstation_preflight_resume_manifest.json` (`schema_version: "tier0.workstation-preflight-resume.v1"`, `verdict: "PASS"`).
+4. Verifies layout-matched `TIER0_REPO_ROOT`/`TIER0_DATA_ROOT` environment variables (Disk Z or native ext4), AGY native MCP config, `8/8` Windows + WSL2 byte-identical Global Charter SHA-256 (`06106453f5f67890c4fa342869add2897f20b7bade06283ee411823261b0a2c2`), `risk.py` SHA-256, git status & origin (`seathatflowsinourveins/noesis`), Paper Farm preflight readiness, OmniRoute OAuth readiness, unrestricted native Claude Code / Orca multi-account readiness (`0` global API-key overrides), and WSL2 Gate #14 `orca_wsl_runtime_readiness` (`orca-serve.service` `:6768`, `browser.headless.v1`, `degradations` clean, active checkout's Orca `worktreeBasePath` & workspace storage posture).
+5. Publishes `manifests/workstation_preflight_resume_manifest.json` under the selected data root. The WSL guard validates the checkout and its sibling `sota-data` on Disk Z or native ext4 before publishing. The unit defaults to `$HOME/noesis`. Legacy Disk-Z deployments must install the unit site drop-in selecting `TIER0_REPO_ROOT=/mnt/z/noesis` before installing or starting the unit. Any explicit `TIER0_DATA_ROOT` must agree with that layout.
 
 For read-only checks or cross-OS hook hygiene anytime without restarting services:
 
