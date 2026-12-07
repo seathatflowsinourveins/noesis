@@ -1463,7 +1463,15 @@ class Guard:
     deferred_residual_exit: bool = False
     deferred_residual_breach_id: str | None = None
     deferred_residual_breach_price: Decimal | None = None
+    deferred_residual_allow_nonstop_release: bool = True
     deferred_full_cover_observed: bool = False
+    # After-timer split-cover tracking: retain a late deferred-lineage fill notice without making
+    # intact split cover pending, and record crossed-price coverage shortfalls from reconcile.
+    deferred_late_own_fill_confirmed: bool = False
+    deferred_late_fill_source_id: str | None = None
+    deferred_late_fill_notice_ts: datetime | None = None
+    crossed_stop_cover_shortfall: bool = False
+    partial_cover_check_mono: float = 0.0
     # R14: a child kept from its last snapshot because no read could confirm it (by-ID 404 or a
     # terminal answer, with an incomplete page). It is neither working cover nor gone until read.
     unverified_child_id: str | None = None
@@ -2680,7 +2688,12 @@ class Guard:
             self.deferred_residual_exit = False
             self.deferred_residual_breach_id = None
             self.deferred_residual_breach_price = None
+            self.deferred_residual_allow_nonstop_release = True
             self.deferred_full_cover_observed = False
+            self.deferred_late_own_fill_confirmed = False
+            self.deferred_late_fill_source_id = None
+            self.deferred_late_fill_notice_ts = None
+            self.crossed_stop_cover_shortfall = False
             self.deferred_breach_owner_pending = False
             self.deferred_owner_fill_confirmed = False
             self.deferred_lineage_filled.clear()
@@ -2727,7 +2740,12 @@ class Guard:
         self.deferred_residual_exit = False
         self.deferred_residual_breach_id = None
         self.deferred_residual_breach_price = None
-        self.deferred_full_cover_observed = False
+        self.deferred_residual_allow_nonstop_release = True
+        if not same_stop:
+            self.deferred_full_cover_observed = False
+            self.deferred_late_own_fill_confirmed = False
+            self.deferred_late_fill_source_id = None
+            self.deferred_late_fill_notice_ts = None
         self.deferred_breach_owner_pending = False
         self.deferred_owner_fill_confirmed = False
         self.deferred_owner_notice_ts = None
@@ -2743,7 +2761,12 @@ class Guard:
         self.deferred_residual_exit = False
         self.deferred_residual_breach_id = None
         self.deferred_residual_breach_price = None
+        self.deferred_residual_allow_nonstop_release = True
         self.deferred_full_cover_observed = False
+        self.deferred_late_own_fill_confirmed = False
+        self.deferred_late_fill_source_id = None
+        self.deferred_late_fill_notice_ts = None
+        self.crossed_stop_cover_shortfall = False
         self.deferred_breach_owner_pending = False
         self.deferred_owner_fill_confirmed = False
         self.deferred_lineage_filled.clear()
@@ -2809,7 +2832,11 @@ class Guard:
         return when >= anchor - _DEFERRED_BREACH_FILL_LEAD
 
     def _note_deferred_stop_exit_fill(
-        self, order_id: str, replaces: str, event_ts: datetime | None = None
+        self,
+        order_id: str,
+        replaces: str,
+        event_ts: datetime | None = None,
+        post_qty: Decimal | None = None,
     ) -> bool:
         """Whether an exit fill notice is the deferred stop's own fill (R16 P1-3, R17, R20).
 
@@ -2821,17 +2848,206 @@ class Guard:
         ownership, and the breach then latches through the same working-cover check as every
         other confirmation (P1-3). R21 P1-2: of several own notices before that print, the
         latest decides, so a delayed pre-breach notice never hides a later genuine one; an
-        untimed notice confirms as in R19.
+        untimed notice confirms as in R19. When the coverage timer already relinked ``self.child``
+        to intact split cover (not pending), a late own notice is retained lazily without marking
+        the guard pending so intact split cover stays quiet while any later withdrawal still knows
+        the post-breach fill ownership; duplicates during an active residual exit are ignored.
         """
-        deferred = self.deferred_breach_child_id
-        if deferred is None or not order_id:
+        if not order_id:
             return False
-        lineage = {deferred, *self.deferred_lineage_filled}
+        deferred = self.deferred_breach_child_id
+        lineage = {
+            oid
+            for oid in (
+                deferred,
+                self.deferred_residual_breach_id,
+                self.deferred_late_fill_source_id,
+                *self.deferred_lineage_filled,
+            )
+            if oid
+        }
+        if not lineage:
+            return False
         if order_id in lineage or (replaces and replaces in lineage):
+            if self.triggered and self.deferred_residual_exit:
+                return True
             if self.deferred_breach_owner_pending:
                 self._confirm_deferred_own_fill(event_ts)
+            elif deferred is not None:
+                self._note_deferred_held_hint(post_qty)
+                when = _as_utc(event_ts) if event_ts else None
+                if not self.deferred_late_own_fill_confirmed:
+                    self.deferred_late_own_fill_confirmed = True
+                    self.deferred_late_fill_source_id = order_id
+                    self.deferred_late_fill_notice_ts = when
+                elif self.deferred_late_fill_notice_ts is not None and (
+                    when is None or when > self.deferred_late_fill_notice_ts
+                ):
+                    self.deferred_late_fill_source_id = order_id
+                    self.deferred_late_fill_notice_ts = when
             return True
         return False
+
+    def _has_confirmed_late_post_breach_fill(self) -> bool:
+        """Whether a late deferred-lineage fill notice is confirmed at or after the breach."""
+        if not self.deferred_late_own_fill_confirmed:
+            return False
+        if self.deferred_late_fill_notice_ts is None:
+            return True
+        belongs = self._after_deferred_breach(self.deferred_late_fill_notice_ts)
+        if belongs is False:
+            self.deferred_late_own_fill_confirmed = False
+            self.deferred_late_fill_source_id = None
+            self.deferred_late_fill_notice_ts = None
+            return False
+        if belongs is None and self.deferred_breach_broker_ts is None:
+            return False
+        self.deferred_late_fill_notice_ts = None
+        return True
+
+    def _reconcile_crossed_partial_stop_shortfall(
+        self,
+        *,
+        price: Decimal,
+        session: str,
+    ) -> bool:
+        """Reconcile partial working-stop cover on a crossed print without cancelling survivors.
+
+        When a breached RTH print would otherwise defer to a working stop that covers fewer shares
+        than the current position, read broker truth (position + complete open-order book) paced at
+        1 Hz. Full cover across split stops keeps deferring. An uncovered shortfall on actually
+        available shares (or behind a non-stop reservation after a confirmed post-breach deferred
+        stop fill) latches the ordinary residual exit ladder, preserving surviving working stops
+        and sizing strictly to ``held - working_stop_cover - working_harness_exit`` within
+        ``qty_available``.
+        """
+        if (
+            self.triggered
+            or self.deferred_breach_owner_pending
+            or self.lifecycle_closed
+            or self.regt_trim_target_qty is not None
+            or session != "RTH"
+        ):
+            return False
+        now_mono = time.monotonic()
+        if not self.crossed_stop_cover_shortfall and now_mono - self.partial_cover_check_mono < 1:
+            return False
+        confirmed_late_fill = self._has_confirmed_late_post_breach_fill()
+        allow_exit_reserve = bool(self.crossed_stop_cover_shortfall or confirmed_late_fill)
+        now_s = time.time()
+        if not (
+            _consume_read_slot(self.lane, now_s)
+            or (allow_exit_reserve and self.lane.rate_budget.try_consume(now_s, is_exit=True))
+        ):
+            return False
+        self.partial_cover_check_mono = now_mono
+        broker = self.lane.trading_client
+        long = self.side == "LONG"
+        exit_side = "sell" if long else "buy"
+        try:
+            pos = broker.get_open_position(self.symbol)
+        except APIError as exc:
+            if exc.status_code == 404:
+                self._end_lifecycle_when_flat()
+                return False
+            self._note_protection_fault(f"PARTIAL_COVER_POS_{exc.status_code}", exc)
+            return False
+        except OSError as exc:
+            self._note_protection_fault("PARTIAL_COVER_POS_IO", exc)
+            return False
+        exposure = Decimal(str(pos.qty))
+        if exposure == 0:
+            self._end_lifecycle_when_flat()
+            return False
+        if (exposure > 0) != long:
+            self.side_flip_detected = True
+            return False
+        held = abs(exposure)
+        pos_whole = held.to_integral_value(rounding=ROUND_FLOOR)
+        self.parent.filled_qty = str(held)
+        self.observed_position_qty = None
+        self.position_grew_since_fetch = False
+        self.fractional_remainder = held - pos_whole
+        if pos_whole < 1:
+            self._end_lifecycle_when_flat()
+            return False
+        if not (
+            _consume_read_slot(self.lane, time.time())
+            or (allow_exit_reserve and self.lane.rate_budget.try_consume(time.time(), is_exit=True))
+        ):
+            return False
+        open_orders, book_complete = _read_open_order_book(broker)
+        if open_orders is None or not book_complete:
+            if allow_exit_reserve:
+                self._note_protection_fault(
+                    "DEFERRED_STOP_FILLED_COVER_UNKNOWN",
+                    "crossed-price partial cover cannot be verified on an incomplete "
+                    "open-order page",
+                )
+            return False
+        working_cover = _working_stop_cover_qty(open_orders, self.symbol, exit_side)
+        if working_cover >= pos_whole:
+            self.deferred_full_cover_observed = True
+            self.crossed_stop_cover_shortfall = False
+            return False
+        pending_exit = _working_harness_exit_qty(open_orders, self.symbol, exit_side)
+        target_exit_total = max(
+            Decimal("0"),
+            (pos_whole - working_cover).to_integral_value(rounding=ROUND_FLOOR),
+        )
+        uncovered_need = max(
+            Decimal("0"),
+            (target_exit_total - pending_exit).to_integral_value(rounding=ROUND_FLOOR),
+        )
+        if uncovered_need < 1:
+            return False
+        qty_available = _available_qty(pos, long=long)
+        available = (
+            qty_available.to_integral_value(rounding=ROUND_FLOOR)
+            if qty_available is not None
+            else pos_whole
+        )
+        has_non_stop_reservation = any(
+            not _is_working_stop_order(order)
+            and not str(getattr(order, "client_order_id", "") or "").startswith(
+                _HARNESS_EXIT_PREFIX
+            )
+            for order in _exit_side_orders(open_orders, self.symbol, exit_side)
+        )
+        if available < 1 and not (confirmed_late_fill and has_non_stop_reservation):
+            return False
+        broker_px = runner._positive_decimal(getattr(pos, "current_price", None))
+        crossed_now = runner._at_or_through(price, self.stop, long=long) or (
+            broker_px is not None and runner._at_or_through(broker_px, self.stop, long=long)
+        )
+        if not crossed_now and not self.native_stop_waiting_for_price:
+            return False
+        self.triggered = True
+        self.trigger_cause = (
+            "FAST_SELL_GAIN_PROTECT"
+            if self.fast_sell_armed and self.is_exit_in_profit(price)
+            else "STOP_BREACH"
+        )
+        self.deferred_residual_exit = True
+        self.deferred_residual_allow_nonstop_release = confirmed_late_fill
+        self.deferred_residual_breach_id = (
+            self.deferred_late_fill_source_id if confirmed_late_fill else None
+        )
+        self.deferred_residual_breach_price = price
+        self.crossed_stop_cover_shortfall = False
+        self.deferred_breach_child_id = None
+        self.deferred_breach_ts = None
+        self.deferred_breach_price = None
+        self.deferred_breach_stop_gone = False
+        self.deferred_breach_owner_pending = False
+        self.breach_reconcile_unlinked_child_id = None
+        self._note_protection_fault(
+            "DEFERRED_STOP_FILLED_UNCOVERED",
+            f"working stop cover short at crossed price ({working_cover}/{pos_whole}); "
+            f"shortfall={uncovered_need} available={available}",
+        )
+        self.save()
+        return True
 
     def _confirm_deferred_own_fill(self, event_ts: datetime | None) -> None:
         """Record an own fill of the deferred stop for the paced resolver to settle (R21/R22).
@@ -3280,6 +3496,7 @@ class Guard:
         self.deferred_owner_fill_confirmed = False
         self.deferred_breach_stop_gone = True
         self.deferred_residual_exit = True
+        self.deferred_residual_allow_nonstop_release = True
         self._note_protection_fault(
             "DEFERRED_STOP_FILLED_UNCOVERED",
             f"stop {self.deferred_breach_child_id} filled past the breach; {whole} held, "
@@ -4330,6 +4547,7 @@ class Guard:
                                     or self.deferred_breach_owner_pending
                                     or self.deferred_breach_stop_gone
                                     or self.deferred_residual_exit
+                                    or self.deferred_late_own_fill_confirmed
                                 )
                             )
                         self.child = found
@@ -5222,24 +5440,39 @@ class Guard:
                 breached
                 and self._synthetic_parent
                 and self.child is not None
-                and not _is_harness_stop(self.child)
+                and not self.deferred_breach_owner_pending
+                and effective_whole >= 1
+                and (
+                    not _stop_covers_position(self.child, effective_whole)
+                    or self.crossed_stop_cover_shortfall
+                )
+                and self._reconcile_crossed_partial_stop_shortfall(price=price, session=session)
             ):
-                # R9 P1-7: Retain the breached print while deferring to a cached native owner stop
-                # so a subsequent confirmed partial/terminal fill update arriving after this print
-                # resolves the breach even if prints rebound before the fill event is processed.
-                deferred_id = str(getattr(self.child, "id", "") or "")
-                if deferred_id:
-                    self._defer_breach_to_child(
-                        deferred_id, price, effective_whole, ts=self.last_trade_ts or now_utc
-                    )
-                elif not (self.deferred_breach_owner_pending or self.deferred_breach_stop_gone):
-                    self.deferred_breach_child_id = None
-                    self.deferred_breach_ts = self.last_trade_ts or now_utc
-                    self.deferred_breach_price = price
-            if fast_sell_gain_protect and self.trigger_cause != "FAST_SELL_GAIN_PROTECT":
-                self.trigger_cause = "FAST_SELL_GAIN_PROTECT"
-                self.save()
-            return  # The broker owns this trigger.
+                pass  # Residual exit latched; fall through to _run_exit_ladder below.
+            else:
+                if (
+                    breached
+                    and self._synthetic_parent
+                    and self.child is not None
+                    and not _is_harness_stop(self.child)
+                ):
+                    # R9 P1-7: Retain the breached print while deferring to a cached native owner
+                    # stop so a subsequent confirmed partial/terminal fill update arriving after
+                    # this print resolves the breach even if prints rebound before the fill event
+                    # is processed.
+                    deferred_id = str(getattr(self.child, "id", "") or "")
+                    if deferred_id:
+                        self._defer_breach_to_child(
+                            deferred_id, price, effective_whole, ts=self.last_trade_ts or now_utc
+                        )
+                    elif not (self.deferred_breach_owner_pending or self.deferred_breach_stop_gone):
+                        self.deferred_breach_child_id = None
+                        self.deferred_breach_ts = self.last_trade_ts or now_utc
+                        self.deferred_breach_price = price
+                if fast_sell_gain_protect and self.trigger_cause != "FAST_SELL_GAIN_PROTECT":
+                    self.trigger_cause = "FAST_SELL_GAIN_PROTECT"
+                    self.save()
+                return  # The broker owns this trigger.
         if not self.triggered:
             self.triggered = True
             self.deferred_breach_child_id = None
@@ -5299,7 +5532,12 @@ class Guard:
                     return
         self.lifecycle_closed = True
         self.deferred_residual_exit = False
+        self.deferred_residual_allow_nonstop_release = True
         self.deferred_full_cover_observed = False
+        self.deferred_late_own_fill_confirmed = False
+        self.deferred_late_fill_source_id = None
+        self.deferred_late_fill_notice_ts = None
+        self.crossed_stop_cover_shortfall = False
         fallback_cause = self.trigger_cause or "NATIVE_STOP_OR_EXTERNAL_CLOSE"
         with open_bounded_duckdb(self.lane.duckdb_path) as db:
             _ensure_entry_decisions_table(db)
@@ -5597,8 +5835,11 @@ class Guard:
                     # down from active exit while retaining cover monitoring for later withdrawals.
                     self.triggered = False
                     self.deferred_residual_exit = False
+                    self.deferred_residual_allow_nonstop_release = True
+                    self.crossed_stop_cover_shortfall = False
                     self.protection_fault_code = None
                     self.protection_fault_count = 0
+                    self._clear_child_fill_event(keep_breach_check=True)
                     if self.deferred_residual_breach_id:
                         self.deferred_breach_child_id = self.deferred_residual_breach_id
                         self.deferred_breach_price = self.deferred_residual_breach_price
@@ -5616,8 +5857,12 @@ class Guard:
             )
             if uncovered_need < 1:
                 return  # Uncovered shares already have a working exit in flight.
-            if available < uncovered_need and self._release_reserved_shares(
-                broker, preserve_stops=True, open_orders=open_orders
+            if (
+                available < uncovered_need
+                and self.deferred_residual_allow_nonstop_release
+                and self._release_reserved_shares(
+                    broker, preserve_stops=True, open_orders=open_orders
+                )
             ):
                 if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
                     return
@@ -5667,8 +5912,11 @@ class Guard:
                     if pending_exit_qty == Decimal("0"):
                         self.triggered = False
                         self.deferred_residual_exit = False
+                        self.deferred_residual_allow_nonstop_release = True
+                        self.crossed_stop_cover_shortfall = False
                         self.protection_fault_code = None
                         self.protection_fault_count = 0
+                        self._clear_child_fill_event(keep_breach_check=True)
                         if self.deferred_residual_breach_id:
                             self.deferred_breach_child_id = self.deferred_residual_breach_id
                             self.deferred_breach_price = self.deferred_residual_breach_price
@@ -6731,6 +6979,7 @@ def _ensure_guard_stop_coverage(
     if not own:
         if target_own == 0:
             guard._reset_stop_attach_backoff()
+            guard.crossed_stop_cover_shortfall = False
             link_child()
             return []
         attach_qty = min(target_own, available)
@@ -6744,6 +6993,7 @@ def _ensure_guard_stop_coverage(
         ):
             # A resting stop at this level is invalid. Preserve the ratchet and let a
             # session-eligible trade print drive the supervised exit.
+            guard.crossed_stop_cover_shortfall = True
             return [tag + "STOP_AT_OR_THROUGH_BROKER_PRICE"]
         if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
             return [tag + gate]
@@ -6777,6 +7027,8 @@ def _ensure_guard_stop_coverage(
             guard.next_stop_attach_mono = time.monotonic() + STOP_ATTACH_BACKOFF_BASE_SECS
             return [tag + "STOP_REJECTED"]
         guard._reset_stop_attach_backoff()
+        if attach_qty == target_own:
+            guard.crossed_stop_cover_shortfall = False
         lane.counters["stop_attaches"] = lane.counters.get("stop_attaches", 0) + 1
         if guard._synthetic_parent:
             guard.child = _verify_normalized_stop_child(
@@ -6822,6 +7074,7 @@ def _ensure_guard_stop_coverage(
         guard._reset_stop_attach_backoff()
         link_child()
         if new_qty == target_own:
+            guard.crossed_stop_cover_shortfall = False
             return []
         if pending_cancel_cover and other_qty + own_qty + pending_cancel_qty >= target_whole:
             return []
@@ -6838,6 +7091,8 @@ def _ensure_guard_stop_coverage(
         current_price is not None
         and runner._at_or_through(current_price, replace_price, long=guard.side == "LONG")
     ):
+        if new_qty > current_qty:
+            guard.crossed_stop_cover_shortfall = True
         return [tag + "STOP_AT_OR_THROUGH_BROKER_PRICE"]
     if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
         return [tag + gate]
@@ -10529,21 +10784,33 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard.deferred_residual_exit = prev.deferred_residual_exit
         guard.deferred_residual_breach_id = prev.deferred_residual_breach_id
         guard.deferred_residual_breach_price = prev.deferred_residual_breach_price
+        guard.deferred_residual_allow_nonstop_release = prev.deferred_residual_allow_nonstop_release
         guard.deferred_full_cover_observed = prev.deferred_full_cover_observed
     elif prev.deferred_residual_exit and guard.triggered:
         guard.deferred_residual_exit = True
         guard.deferred_residual_breach_id = prev.deferred_residual_breach_id
         guard.deferred_residual_breach_price = prev.deferred_residual_breach_price
+        guard.deferred_residual_allow_nonstop_release = prev.deferred_residual_allow_nonstop_release
         guard.deferred_full_cover_observed = prev.deferred_full_cover_observed
         guard.deferred_breach_ts = prev.deferred_breach_ts
         guard.deferred_breach_position_qty = prev.deferred_breach_position_qty
-    if guard.deferred_breach_child_id is not None or guard.deferred_residual_exit:
+    if (
+        guard.deferred_breach_child_id is not None
+        or guard.deferred_residual_exit
+        or prev.deferred_late_own_fill_confirmed
+        or prev.crossed_stop_cover_shortfall
+    ):
         guard.deferred_lineage_filled = dict(prev.deferred_lineage_filled)
         guard.deferred_breach_mono = prev.deferred_breach_mono
         guard.deferred_breach_broker_ts = prev.deferred_breach_broker_ts
         guard.deferred_owner_notice_ts = prev.deferred_owner_notice_ts
         guard.deferred_owner_held_hint = prev.deferred_owner_held_hint
         guard.deferred_activity_cursor = prev.deferred_activity_cursor
+        guard.deferred_late_own_fill_confirmed = prev.deferred_late_own_fill_confirmed
+        guard.deferred_late_fill_source_id = prev.deferred_late_fill_source_id
+        guard.deferred_late_fill_notice_ts = prev.deferred_late_fill_notice_ts
+        guard.crossed_stop_cover_shortfall = prev.crossed_stop_cover_shortfall
+        guard.partial_cover_check_mono = prev.partial_cover_check_mono
     if (
         guard.child is not None
         and prev.child_fill_event_id is not None
@@ -15346,7 +15613,7 @@ def run_execution(
                         and ev.order_id
                         and ev.side == exit_side
                         and guard._note_deferred_stop_exit_fill(
-                            ev.order_id, ev.replaces, ev.event_ts
+                            ev.order_id, ev.replaces, ev.event_ts, post_qty=ev_pos_abs
                         )
                     ):
                         # R16 P1-3 / R17: the ended deferred stop's (or its successor's) own late
