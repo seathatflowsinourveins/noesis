@@ -45,7 +45,7 @@ from pydantic import TypeAdapter, ValidationError
 from tier0_sota import conviction, discovery, engine, risk
 from tier0_sota.catalysts import PrePlannedCatalystFactorV1, assert_catalyst_pit_safe
 from tier0_sota.live import merit as live_merit
-from tier0_sota.live import runner
+from tier0_sota.live import runner, terminal_feed_store
 from tier0_sota.live.compounding_feedback import (
     evaluate_symbol_feedback_gate,
     load_compounding_feedback_policy,
@@ -9326,8 +9326,15 @@ class LiveMTFSyncBuffer:
         self._lock = threading.Lock()
         self._max_bars = max(16, int(max_bars_per_interval))
         self._bars: dict[tuple[str, str], dict[int, dict[str, Any]]] = {}
+        self._provider_bars: dict[tuple[str, str], dict[int, dict[str, Any]]] = {}
         self._quotes: dict[str, dict[str, Any]] = {}
         self._last_feed_event: dict[DataFeed, datetime] = {}
+        self._last_trade_utc: dict[str, str] = {}
+        self._last_quote_utc: dict[str, str] = {}
+        self._last_bar_utc: dict[str, str] = {}
+        self._symbol_feed: dict[str, str] = {}
+        self._revising_slots: dict[tuple[str, str], dict[str, Any]] = {}
+        self._revising_buckets: dict[tuple[str, str, int], dict[str, Any]] = {}
 
     def _trim_buckets(self, buckets: dict[int, dict[str, Any]]) -> None:
         while len(buckets) > self._max_bars:
@@ -9374,10 +9381,11 @@ class LiveMTFSyncBuffer:
         )
         ts_ns = _coerce_ws_ts_ns(raw_ts)
         if ts_ns is None:
-            ts_ns = time.time_ns()
+            return
         sess = engine.classify_us_equity_session_et(ts_ns)
         ev_dt = datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC)
 
+        feed_val = feed.value.lower() if feed is not None else None
         with self._lock:
             for iv in MTF_SYNC_INTERVALS:
                 iv_ns = MTF_SYNC_INTERVAL_NS[iv]
@@ -9397,6 +9405,9 @@ class LiveMTFSyncBuffer:
                         "_pv": px * sz,
                         "trade_count": 1,
                         "session": sess,
+                        "feed": feed_val,
+                        "is_trade_synthesized": True,
+                        "finality_source": "trade_synthesized_unattested",
                     }
                     self._trim_buckets(buckets)
                 else:
@@ -9407,11 +9418,24 @@ class LiveMTFSyncBuffer:
                     rec["volume"] += sz
                     rec["_pv"] += px * sz
                     rec["trade_count"] += 1
+                    rec["finality_source"] = "trade_synthesized_unattested"
+                    rec["is_trade_synthesized"] = True
+                    if feed_val is not None and rec.get("feed") is None:
+                        rec["feed"] = feed_val
+            self._last_trade_utc[sym] = ev_dt.isoformat()
             if feed is not None:
+                self._symbol_feed[sym] = feed.value
                 prev = self._last_feed_event.get(feed)
                 self._last_feed_event[feed] = ev_dt if prev is None else max(prev, ev_dt)
 
-    def on_bar(self, bar: Any, *, interval: str = "1m", feed: DataFeed | None = None) -> None:
+    def on_bar(
+        self,
+        bar: Any,
+        *,
+        interval: str = "1m",
+        feed: DataFeed | None = None,
+        is_updated: bool = False,
+    ) -> None:
         if interval not in MTF_SYNC_INTERVAL_NS:
             return
         raw_sym = (
@@ -9443,7 +9467,7 @@ class LiveMTFSyncBuffer:
         )
         ts_ns = _coerce_ws_ts_ns(raw_ts)
         if ts_ns is None:
-            ts_ns = time.time_ns()
+            return
 
         def _fval(attr: str, short: str, default: float) -> float:
             v = bar.get(attr) if isinstance(bar, Mapping) else getattr(bar, attr, None)
@@ -9466,8 +9490,15 @@ class LiveMTFSyncBuffer:
         sess = engine.classify_us_equity_session_et(bucket_ns)
         ev_dt = datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC)
 
+        feed_val = feed.value.lower() if feed is not None else None
         with self._lock:
-            buckets = self._bars.setdefault((sym, interval), {})
+            buckets = self._provider_bars.setdefault((sym, interval), {})
+            prev_rec = buckets.get(bucket_ns)
+            rev_count = (
+                int(prev_rec.get("revision_count", 0)) + (1 if is_updated else 0)
+                if prev_rec is not None
+                else (1 if is_updated else 0)
+            )
             buckets[bucket_ns] = {
                 "symbol": sym,
                 "timestamp_ns": bucket_ns,
@@ -9480,9 +9511,52 @@ class LiveMTFSyncBuffer:
                 "_pv": (vw if vw > 0.0 else cl) * vol,
                 "trade_count": tc,
                 "session": sess,
+                "feed": feed_val,
+                "is_trade_synthesized": False,
+                "revision_count": rev_count,
+                "is_updated": bool(is_updated),
+                "finality_source": (
+                    "alpaca_stream_updated_bar" if is_updated else "alpaca_stream_closed_bar"
+                ),
             }
             self._trim_buckets(buckets)
+            self._last_bar_utc[sym] = ev_dt.isoformat()
+            bkey = (sym, interval, bucket_ns)
+            if is_updated:
+                rev_entry = {
+                    "symbol": sym,
+                    "interval": interval,
+                    "bucket_start_ns": bucket_ns,
+                    "bar_open_utc": datetime.fromtimestamp(
+                        bucket_ns / 1_000_000_000, tz=UTC
+                    ).isoformat(),
+                    "bar_close_utc": datetime.fromtimestamp(
+                        (bucket_ns + iv_ns) / 1_000_000_000, tz=UTC
+                    ).isoformat(),
+                    "revision_count": rev_count,
+                    "is_revising": True,
+                    "updated_at_utc": ev_dt.isoformat(),
+                }
+                self._revising_buckets[bkey] = rev_entry
+            else:
+                self._revising_buckets.pop(bkey, None)
+            active_for_slot = [
+                v
+                for (s, iv_k, _), v in self._revising_buckets.items()
+                if s == sym and iv_k == interval
+            ]
+            if active_for_slot:
+                latest_rev = max(active_for_slot, key=lambda x: int(x["bucket_start_ns"]))
+                self._revising_slots[(sym, interval)] = {
+                    **latest_rev,
+                    "revising_buckets": sorted(
+                        active_for_slot, key=lambda x: int(x["bucket_start_ns"])
+                    ),
+                }
+            else:
+                self._revising_slots.pop((sym, interval), None)
             if feed is not None:
+                self._symbol_feed[sym] = feed.value
                 prev = self._last_feed_event.get(feed)
                 self._last_feed_event[feed] = ev_dt if prev is None else max(prev, ev_dt)
 
@@ -9521,7 +9595,9 @@ class LiveMTFSyncBuffer:
             if isinstance(quote, Mapping)
             else (getattr(quote, "timestamp", None) or getattr(quote, "t", None))
         )
-        ts_ns = _coerce_ws_ts_ns(raw_ts) or time.time_ns()
+        ts_ns = _coerce_ws_ts_ns(raw_ts)
+        if ts_ns is None:
+            return
         mid = 0.5 * (bid + ask)
         spread_bps = round(((ask - bid) / mid) * 10_000.0, 2) if mid > 0.0 else None
         ev_dt = datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC)
@@ -9534,7 +9610,9 @@ class LiveMTFSyncBuffer:
                 "timestamp_ns": ts_ns,
                 "feed": feed.value if feed is not None else None,
             }
+            self._last_quote_utc[sym] = ev_dt.isoformat()
             if feed is not None:
+                self._symbol_feed[sym] = feed.value
                 prev = self._last_feed_event.get(feed)
                 self._last_feed_event[feed] = ev_dt if prev is None else max(prev, ev_dt)
 
@@ -9562,14 +9640,17 @@ class LiveMTFSyncBuffer:
             return pl.DataFrame(schema=MTF_SYNC_SCHEMA)
         rows: list[dict[str, Any]] = []
         with self._lock:
-            for (sym, iv), buckets in self._bars.items():
+            all_keys = set(self._bars) | set(self._provider_bars)
+            for sym, iv in all_keys:
                 if sym_filter is not None and sym not in sym_filter:
                     continue
                 if iv not in iv_filter:
                     continue
                 iv_ns = MTF_SYNC_INTERVAL_NS[iv]
-                for bucket_ns in sorted(buckets):
-                    rec = buckets[bucket_ns]
+                merged_buckets: dict[int, dict[str, Any]] = dict(self._bars.get((sym, iv), {}))
+                merged_buckets.update(self._provider_bars.get((sym, iv), {}))
+                for bucket_ns in sorted(merged_buckets):
+                    rec = merged_buckets[bucket_ns]
                     vol_f = float(rec["volume"])
                     vwap = float(rec["_pv"] / vol_f) if vol_f > 0.0 else float(rec["close"])
                     raw_close_ns = int(bucket_ns) + iv_ns
@@ -9604,8 +9685,15 @@ class LiveMTFSyncBuffer:
 
     def snapshot_summary(self) -> dict[str, Any]:
         with self._lock:
-            symbols = sorted({sym for sym, _ in self._bars} | set(self._quotes))
-            intervals_present = sorted({iv for (_, iv), b in self._bars.items() if b})
+            symbols = sorted(
+                {sym for sym, _ in self._bars}
+                | {sym for sym, _ in self._provider_bars}
+                | set(self._quotes)
+            )
+            intervals_present = sorted(
+                {iv for (_, iv), b in self._bars.items() if b}
+                | {iv for (_, iv), b in self._provider_bars.items() if b}
+            )
             return {
                 "symbols_count": len(symbols),
                 "quotes_count": len(self._quotes),
@@ -9614,6 +9702,30 @@ class LiveMTFSyncBuffer:
                     feed.value: dt.isoformat() for feed, dt in self._last_feed_event.items()
                 },
             }
+
+    def snapshot_symbol_clocks_and_closed_bars(
+        self,
+        *,
+        as_of_utc: str | None = None,
+        subscribed_symbols: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Return per-symbol clocks, closed grid-aligned bars, and revision state."""
+        with self._lock:
+            return terminal_feed_store.build_symbol_clocks_and_closed_bars_snapshot(
+                bars=self._bars,
+                provider_bars=self._provider_bars,
+                quotes=self._quotes,
+                last_feed_event=self._last_feed_event,
+                last_trade_utc=self._last_trade_utc,
+                last_quote_utc=self._last_quote_utc,
+                last_bar_utc=self._last_bar_utc,
+                symbol_feed=self._symbol_feed,
+                revising_slots=self._revising_slots,
+                revising_buckets=self._revising_buckets,
+                interval_ns_map=MTF_SYNC_INTERVAL_NS,
+                as_of_utc=as_of_utc,
+                subscribed_symbols=subscribed_symbols,
+            )
 
 
 def sync_market_data_streams(
@@ -10715,6 +10827,17 @@ def run_execution(
             },
         } | ({"entry_holds": dict(sorted(entry_holds.items()))} if is_live else {})
         _atomic_write_json(state_path, payload)
+        terminal_feed_store.publish_terminal_feed_snapshot(
+            mtf_sync_buffer.snapshot_symbol_clocks_and_closed_bars(
+                as_of_utc=str(payload["generated_at_utc"]),
+                subscribed_symbols=sorted(watching),
+            ),
+            manifest_dir=state_path.parent,
+            as_of_utc=str(payload["generated_at_utc"]),
+            session=curr_sess,
+            status=status,
+            subscribed_symbols=sorted(watching),
+        )
         previous_status = status
         reported_reconcile_status = reconcile_health["status"]
         previous_transition_sig, last_report = transition_sig, now_mono
@@ -12225,6 +12348,32 @@ def run_execution(
                     raise RuntimeError("Broker did not confirm the requested OTO stop")
             report("ORDER_ACKNOWLEDGED")
 
+    last_terminal_feed_emit_mono = 0.0
+    terminal_feed_emit_lock = threading.Lock()
+
+    def _emit_terminal_feed_update(sess_now: str, *, immediate: bool = False) -> None:
+        nonlocal last_terminal_feed_emit_mono
+        now_m = time.monotonic()
+        with terminal_feed_emit_lock:
+            if not immediate and (now_m - last_terminal_feed_emit_mono) < 0.1:
+                return
+            last_terminal_feed_emit_mono = now_m
+        try:
+            pub_iso = datetime.now(UTC).isoformat()
+            terminal_feed_store.publish_terminal_feed_snapshot(
+                mtf_sync_buffer.snapshot_symbol_clocks_and_closed_bars(
+                    as_of_utc=pub_iso,
+                    subscribed_symbols=sorted(watching),
+                ),
+                manifest_dir=state_path.parent,
+                as_of_utc=pub_iso,
+                session=sess_now,
+                status=previous_status or "SUPERVISING",
+                subscribed_symbols=sorted(watching),
+            )
+        except Exception:
+            LOG.debug("Best-effort terminal feed snapshot emit skipped", exc_info=True)
+
     def process(trade: Any, feed: DataFeed) -> None:
         nonlocal last_fault_log
         with lock:
@@ -12237,6 +12386,7 @@ def run_execution(
                     and getattr(trade, "price", 0) > 0
                 ):
                     mtf_sync_buffer.on_trade(trade, feed=feed)
+                    _emit_terminal_feed_update(sess_now, immediate=False)
                 handle(trade, feed)
             except Exception:
                 # R13: one failed entry attempt or print is that attempt's outcome. It is
@@ -12251,7 +12401,16 @@ def run_execution(
         if sess_now != "CLOSED" and feed == resolve_session_market_feed(
             sess_now, time.time_ns() + clock_offset_ns
         ):
-            mtf_sync_buffer.on_bar(bar, interval="1m", feed=feed)
+            mtf_sync_buffer.on_bar(bar, interval="1m", feed=feed, is_updated=False)
+            _emit_terminal_feed_update(sess_now, immediate=True)
+
+    def process_updated_bar(bar: Any, feed: DataFeed) -> None:
+        sess_now = current_session()
+        if sess_now != "CLOSED" and feed == resolve_session_market_feed(
+            sess_now, time.time_ns() + clock_offset_ns
+        ):
+            mtf_sync_buffer.on_bar(bar, interval="1m", feed=feed, is_updated=True)
+            _emit_terminal_feed_update(sess_now, immediate=True)
 
     def process_quote(quote: Any, feed: DataFeed) -> None:
         sess_now = current_session()
@@ -12259,6 +12418,7 @@ def run_execution(
             sess_now, time.time_ns() + clock_offset_ns
         ):
             mtf_sync_buffer.on_quote(quote, feed=feed)
+            _emit_terminal_feed_update(sess_now, immediate=False)
 
     def callback(feed: DataFeed):
         async def on_trade(trade):
@@ -12272,6 +12432,12 @@ def run_execution(
 
         return on_bar
 
+    def updated_bar_callback(feed: DataFeed):
+        async def on_updated_bar(bar):
+            await asyncio.to_thread(process_updated_bar, bar, feed)
+
+        return on_updated_bar
+
     def quote_callback(feed: DataFeed):
         async def on_quote(quote):
             await asyncio.to_thread(process_quote, quote, feed)
@@ -12280,6 +12446,7 @@ def run_execution(
 
     callbacks = {feed: callback(feed) for feed in streams}
     bar_callbacks = {feed: bar_callback(feed) for feed in streams}
+    updated_bar_callbacks = {feed: updated_bar_callback(feed) for feed in streams}
     quote_callbacks = {feed: quote_callback(feed) for feed in streams}
 
     def subscribe(symbols: set[str]) -> None:
@@ -12289,7 +12456,7 @@ def run_execution(
             watching=watching,
             trade_callbacks=callbacks,
             bar_callbacks=bar_callbacks,
-            updated_bar_callbacks=bar_callbacks,
+            updated_bar_callbacks=updated_bar_callbacks,
             quote_callbacks=quote_callbacks,
             wildcard=mtf_watch_wildcard["enabled"],
         )
@@ -12657,7 +12824,7 @@ def run_execution(
                         watching=watching,
                         trade_callbacks=callbacks,
                         bar_callbacks=bar_callbacks,
-                        updated_bar_callbacks=bar_callbacks,
+                        updated_bar_callbacks=updated_bar_callbacks,
                         quote_callbacks=quote_callbacks,
                         wildcard=use_wildcard,
                     )
