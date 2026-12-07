@@ -3,16 +3,20 @@
 # Guardrails:
 #   - PAPER ONLY (TRADING_MODE=paper); NEVER exposes forbidden live ports (4001/7496/8798/8796).
 #   - Loopback-only port bindings (127.0.0.1:4002 API, 127.0.0.1:5900 VNC).
-#   - ZERO IBKR credentials stored on disk or in compose YAML; user signs in once interactively via VNC/noVNC,
-#     and AUTO_RESTART_TIME maintains the Paper session 24/5 with persisted settings under /mnt/z/sota-data/ib-gateway-paper.
+#   - ZERO IBKR credentials committed in compose YAML; optional host-local env_file
+#     (/mnt/z/sota-data/ib-gateway-paper/ibkr-paper.env, required: false) or interactive VNC/noVNC login
+#     maintains the Paper session 24/5 with persisted settings under /mnt/z/sota-data/ib-gateway-paper.
 
 name: ibkr-paper
 
 services:
   ibkr-paper:
-    # The upstream stable release: 10.50.1h has the digest of :stable and :10.50 (2026-11-28). A full
-    # patch tag plus digest per ADR-0032 §4; Dependabot docker-compose updates the two together.
-    image: ghcr.io/gnzsnz/ib-gateway:10.53.1b@sha256:88c0ea5289518544f50b46af5f121f9d438c0af2d62572b9fc79c2a4f489512b
+    # Local Openbox-enabled derivative built from pinned digest in docker/Dockerfile.ibkr-paper.
+    image: tier0-sota-ibkr-paper:10.53.1b
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: Dockerfile.ibkr-paper
     container_name: ibkr-paper
     init: true
     security_opt:
@@ -27,10 +31,16 @@ services:
         max-size: "10m"
         max-file: "3"
     restart: unless-stopped
+    env_file:
+      - path: /mnt/z/sota-data/ib-gateway-paper/ibkr-paper.env
+        required: false
     environment:
-      # Interactive login: leave credentials blank (optional runtime env passthrough only; never persisted here)
-      TWS_USERID: ${TWS_USERID:-}
-      TWS_PASSWORD: ${TWS_PASSWORD:-}
+      # In Docker Compose 2.40.3, any TWS_USERID/TWS_PASSWORD key under environment: shadows
+      # env_file with empty/null when shell vars are unset. Omitting them here enables both
+      # absent-file interactive VNC/noVNC login and present-file loading from
+      # /mnt/z/sota-data/ib-gateway-paper/ibkr-paper.env; explicit one-off overrides use
+      # `docker compose run -e` or a Compose override file.
+      # Fixed TRADING_MODE: paper here unconditionally overrides any TRADING_MODE in env_file.
       TRADING_MODE: paper
       TWS_SETTINGS_PATH: /var/lib/ibgateway-settings
       TIME_ZONE: America/New_York
@@ -60,7 +70,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "pgrep -f 'ibcalpha\\.ibc\\.IbcGateway' >/dev/null && pgrep -x x11vnc >/dev/null && pgrep -f 'socat TCP-LISTEN:4004' >/dev/null && grep -Eiq '[[:space:]][0-9A-F]+:0FA2[[:space:]]+[0-9A-F]+:0000[[:space:]]+0A[[:space:]]' /proc/net/tcp /proc/net/tcp6",
+          "pgrep -f 'ibcalpha\\.ibc\\.IbcGateway' >/dev/null && pgrep -x openbox >/dev/null && pgrep -x x11vnc >/dev/null && pgrep -f 'socat TCP-LISTEN:4004' >/dev/null && grep -Eiq '[[:space:]][0-9A-F]+:0FA2[[:space:]]+[0-9A-F]+:0000[[:space:]]+0A[[:space:]]' /proc/net/tcp /proc/net/tcp6",
         ]
       interval: 30s
       start_interval: 5s
@@ -77,4 +87,7 @@ configs:
     content: |
       #!/usr/bin/env bash
       set -euo pipefail
-      exec x11vnc -ncache_cr -display "$${DISPLAY:-:1}" -forever -shared -bg -no6 -noipv6 -rfbport 5900 -rfbportv6 -1 -nopw
+      if ! pgrep -x openbox >/dev/null 2>&1; then
+        DISPLAY="$${DISPLAY:-:1}" openbox >/tmp/openbox.log 2>&1 &
+      fi
+      exec x11vnc -noxdamage -xkb -display "$${DISPLAY:-:1}" -forever -shared -bg -no6 -noipv6 -rfbport 5900 -rfbportv6 -1 -nopw

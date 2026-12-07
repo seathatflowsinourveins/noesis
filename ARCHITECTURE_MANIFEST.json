@@ -1102,6 +1102,7 @@
     "SOTA_STARRED_AND_BEYOND_MANIFEST.json",
     "UPSTREAM_SKILLS_LOCK.json",
     "docker/Caddyfile",
+    "docker/Dockerfile.ibkr-paper",
     "docker/Dockerfile.research",
     "docker/Dockerfile.sandbox",
     "docker/Dockerfile.xerj",

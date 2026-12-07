@@ -352,6 +352,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     )
 
     for rel in (
+        "docker/Dockerfile.ibkr-paper",
         "docker/Dockerfile.research",
         "docker/Dockerfile.sandbox",
         "docker/Dockerfile.xerj",
@@ -2982,17 +2983,29 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
     for bad_secret in ("sk-", "PK", "AKIA", "AGE-SECRET-KEY-", "-----BEGIN"):
         assert bad_secret not in compose_raw
 
+    # Local Openbox-enabled build derived from pinned upstream digest + optional WSL env_file.
+    assert svc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
+    assert svc.get("pull_policy") == "build"
+    assert svc.get("build") == {"context": ".", "dockerfile": "Dockerfile.ibkr-paper"}
+    assert svc.get("env_file") == [
+        {
+            "path": "/mnt/z/sota-data/ib-gateway-paper/ibkr-paper.env",
+            "required": False,
+        }
+    ]
+
     # Paper-only trading mode and interactive broker/2FA login controls preserved with zero creds.
+    # Omit TWS_USERID/TWS_PASSWORD from environment: so optional env_file is not shadowed.
     assert env.get("TRADING_MODE") == "paper"
-    assert env.get("TWS_USERID") == "${TWS_USERID:-}"
-    assert env.get("TWS_PASSWORD") == "${TWS_PASSWORD:-}"
+    assert "TWS_USERID" not in env
+    assert "TWS_PASSWORD" not in env
     assert env.get("RELOGIN_AFTER_TWOFA_TIMEOUT") == "yes"
     assert env.get("TWOFA_TIMEOUT_ACTION") == "restart"
     assert str(env.get("TWOFA_EXIT_INTERVAL")) == "60"
     assert env.get("AUTO_RESTART_TIME") == "11:59 PM"
     assert env.get("EXISTING_SESSION_DETECTED_ACTION") == "primary"
 
-    # Inline Compose config mounts /home/ibgateway/x-scripts/10-x11vnc-nopw.sh (IPv4-only -nopw).
+    # Inline Compose config mounts /home/ibgateway/x-scripts/10-x11vnc-nopw.sh (Openbox + -nopw).
     svc_configs = svc.get("configs", [])
     assert isinstance(svc_configs, list)
     nopw_mounts = [
@@ -3010,6 +3023,9 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
     assert isinstance(script_content, str)
     assert script_content.startswith("#!/usr/bin/env bash\n")
     assert "set -euo pipefail" in script_content
+    assert "pgrep -x openbox" in script_content
+    assert 'DISPLAY="$${DISPLAY:-:1}" openbox >/tmp/openbox.log 2>&1 &' in script_content
+    assert script_content.index("openbox") < script_content.index("exec x11vnc ")
 
     exec_lines = [
         line.strip()
@@ -3019,12 +3035,29 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
     assert len(exec_lines) == 1, f"Expected one exec x11vnc line, got: {exec_lines!r}"
     x11vnc_tokens = shlex.split(exec_lines[0])
     assert x11vnc_tokens[:2] == ["exec", "x11vnc"]
-    for flag in ("-nopw", "-no6", "-noipv6", "-forever", "-shared", "-bg", "-ncache_cr"):
+    for flag in (
+        "-noxdamage",
+        "-xkb",
+        "-nopw",
+        "-no6",
+        "-noipv6",
+        "-forever",
+        "-shared",
+        "-bg",
+    ):
         assert flag in x11vnc_tokens, f"Missing x11vnc flag {flag!r} in {x11vnc_tokens!r}"
     assert x11vnc_tokens[x11vnc_tokens.index("-rfbport") + 1] == "5900"
     assert x11vnc_tokens[x11vnc_tokens.index("-rfbportv6") + 1] == "-1"
     assert x11vnc_tokens[x11vnc_tokens.index("-display") + 1] == "$${DISPLAY:-:1}"
-    for forbidden_flag in ("-passwd", "-passwdfile", "-rfbauth", "-unixpw", "-storepasswd"):
+    for forbidden_flag in (
+        "-capslock",
+        "-ncache_cr",
+        "-passwd",
+        "-passwdfile",
+        "-rfbauth",
+        "-unixpw",
+        "-storepasswd",
+    ):
         assert forbidden_flag not in x11vnc_tokens
 
     # Host port bindings stay strictly loopback 127.0.0.1:4002 & 127.0.0.1:5900 (zero live ports).
@@ -3037,7 +3070,9 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
         assert not spec_str.startswith(("0.0.0.0:", "[::]:", ":::")), spec_str
         for segment in spec_str.split(":"):
             assert segment not in forbidden_ports, f"Forbidden port {segment} in {spec_str}"
-    assert "pgrep -x x11vnc" in " ".join(str(x) for x in svc["healthcheck"]["test"])
+    hc_cmd = " ".join(str(x) for x in svc["healthcheck"]["test"])
+    assert "pgrep -x openbox" in hc_cmd
+    assert "pgrep -x x11vnc" in hc_cmd
 
     # Systemd user unit binds strictly 127.0.0.1:6080 -> 127.0.0.1:5900 with zero credentials.
     novnc_unit_path = REPO_ROOT / "docker" / "systemd" / "ibkr-paper-novnc.service"
@@ -3094,6 +3129,109 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
         assert parsed.path == "/vnc.html", parsed
         assert parsed.query in {"", "autoconnect=true"}, parsed
         assert "password=" not in parsed.query.lower(), parsed
+
+
+def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) -> None:
+    """Verify Dockerfile.ibkr-paper pinning and optional env_file precedence via docker compose."""
+    df_path = REPO_ROOT / "docker" / "Dockerfile.ibkr-paper"
+    df_bytes = df_path.read_bytes()
+    assert b"\r\n" not in df_bytes, "docker/Dockerfile.ibkr-paper must use LF line endings"
+    df_text = df_bytes.decode("utf-8")
+
+    expected_base = (
+        "ghcr.io/gnzsnz/ib-gateway:10.53.1b"
+        "@sha256:88c0ea5289518544f50b46af5f121f9d438c0af2d62572b9fc79c2a4f489512b"
+    )
+    non_comment_lines = [
+        line.strip()
+        for line in df_text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    from_lines = [line for line in non_comment_lines if line.upper().startswith("FROM ")]
+    assert from_lines == [f"FROM {expected_base}"]
+    assert non_comment_lines[-1] == "USER ibgateway"
+
+    for required_token in (
+        'org.opencontainers.image.title="tier0-sota-ibkr-paper"',
+        "org.opencontainers.image.description=",
+        'org.opencontainers.image.source="https://github.com/seathatflowsinourveins/noesis"',
+        'org.opencontainers.image.licenses="Apache-2.0"',
+        "USER root",
+        "DEBIAN_FRONTEND=noninteractive",
+        "apt-get update",
+        "apt-get install -y --no-install-recommends",
+        "openbox=3.6.1-12ubuntu3",
+        "rm -rf /var/lib/apt/lists/*",
+    ):
+        assert required_token in df_text, f"Dockerfile.ibkr-paper missing {required_token!r}"
+    assert df_text.index("USER root") < df_text.index("openbox=3.6.1-12ubuntu3")
+    assert df_text.index("openbox=3.6.1-12ubuntu3") < df_text.index("USER ibgateway")
+
+    docker_exe = shutil.which("docker")
+    if docker_exe is None:
+        pytest.skip("docker CLI unavailable on PATH")
+    compose_ver = subprocess.run(
+        [docker_exe, "compose", "version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if compose_ver.returncode != 0:
+        pytest.skip("docker compose plugin unavailable")
+
+    compose_raw = (REPO_ROOT / "docker" / "compose.ibkr-paper.yml").read_text(encoding="utf-8")
+    env_path_line = "path: /mnt/z/sota-data/ib-gateway-paper/ibkr-paper.env"
+    assert compose_raw.count(env_path_line) == 1
+
+    disposable_env = tmp_path / "synthetic-ibkr-paper.env"
+    disposable_compose = tmp_path / "compose.ibkr-paper.yml"
+    disposable_compose.write_text(
+        compose_raw.replace(env_path_line, f"path: {disposable_env}", 1),
+        encoding="utf-8",
+    )
+
+    sub_env = {
+        key: val
+        for key, val in os.environ.items()
+        if key not in {"TWS_USERID", "TWS_PASSWORD", "TRADING_MODE"}
+    }
+
+    # (a) Absent optional env_file -> credentials absent, TRADING_MODE remains paper.
+    assert not disposable_env.exists()
+    absent_proc = subprocess.run(
+        [docker_exe, "compose", "-f", str(disposable_compose), "config", "--format", "json"],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert absent_proc.returncode == 0, absent_proc.stderr or absent_proc.stdout
+    absent_doc = json.loads(absent_proc.stdout)
+    absent_env = absent_doc["services"]["ibkr-paper"]["environment"]
+    assert "TWS_USERID" not in absent_env
+    assert "TWS_PASSWORD" not in absent_env
+    assert absent_env.get("TRADING_MODE") == "paper"
+
+    # (b) Present synthetic env_file with negative TRADING_MODE=live -> creds load, paper wins.
+    synthetic_uid = "synthetic_paper_user_600"
+    synthetic_tok = "synthetic_paper_token_600"
+    disposable_env.write_text(
+        f"TWS_USERID={synthetic_uid}\nTWS_PASSWORD={synthetic_tok}\nTRADING_MODE=live\n",
+        encoding="utf-8",
+    )
+    present_proc = subprocess.run(
+        [docker_exe, "compose", "-f", str(disposable_compose), "config", "--format", "json"],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert present_proc.returncode == 0, present_proc.stderr or present_proc.stdout
+    present_doc = json.loads(present_proc.stdout)
+    present_env = present_doc["services"]["ibkr-paper"]["environment"]
+    assert present_env.get("TWS_USERID") == synthetic_uid
+    assert present_env.get("TWS_PASSWORD") == synthetic_tok
+    assert present_env.get("TRADING_MODE") == "paper"
 
 
 def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
