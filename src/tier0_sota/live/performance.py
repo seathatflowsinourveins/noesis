@@ -1590,6 +1590,7 @@ class PaperPerformanceAggregator:
         genai_expected_content_sha256: str | None = None,
         genai_dedup_state_path: Path | None = None,
     ) -> dict[str, Any]:
+        ref_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
         lanes: dict[str, dict[str, Any]] = {}
         all_is: list[Decimal] = []
         all_net: list[Decimal] = []
@@ -1733,6 +1734,49 @@ class PaperPerformanceAggregator:
             sym_val = str(pos.get("symbol") or "").strip().upper()
             if acct_key and sym_val:
                 active_by_acct.setdefault(acct_key, []).append(sym_val)
+        ibkr = _read_json_safe(self.manifest_dir / "ibkr_du_4002_live_automation_status.json")
+        ibkr_tcp_ok = ibkr.get("tcp_reachable") is True
+        ibkr_ready = ibkr.get("ready") is True
+        ibkr_hb_raw = ibkr.get("worker_heartbeat_utc")
+        try:
+            ibkr_hb_age = (
+                (ref_now - datetime.fromisoformat(str(ibkr_hb_raw))).total_seconds()
+                if isinstance(ibkr_hb_raw, str) and ibkr_hb_raw.strip()
+                else float("inf")
+            )
+        except (ValueError, TypeError):
+            ibkr_hb_age = float("inf")
+        ibkr_cid = ibkr.get("worker_client_id")
+        ibkr_cid_ok = (
+            isinstance(ibkr_cid, int)
+            and not isinstance(ibkr_cid, bool)
+            and ibkr_cid > 0
+            and ibkr_cid != 97
+        )
+        ibkr_acct_raw = str(ibkr.get("account_id") or "").strip().upper()
+        ibkr_du_ok = ibkr_acct_raw.startswith("DU") and len(ibkr_acct_raw) >= 6
+        ibkr_native_cov = int(ibkr.get("native_covered_shares") or 0)
+        ibkr_managed_cov = int(ibkr.get("enforceable_managed_covered_shares") or 0)
+        ibkr_unprotected = int(ibkr.get("unprotected_shares_count") or 0)
+        ibkr_managed_ok = ibkr_managed_cov == 0 or (
+            ibkr.get("synthetic_supervisor_armed") is True
+            and ibkr.get("synthetic_exit_route_verified") is True
+        )
+        ibkr_worker_live_healthy = (
+            ibkr_tcp_ok
+            and ibkr_ready
+            and ibkr.get("paper_only") is True
+            and ibkr.get("live_execution_enabled") is False
+            and ibkr_du_ok
+            and ibkr.get("native_submitter_wired") is True
+            and ibkr.get("worker_active") is True
+            and ibkr_cid_ok
+            and 0 <= ibkr_hb_age < 90
+            and ibkr.get("reconnecting") is not True
+            and ibkr.get("entitlement_fault") is not True
+            and ibkr_unprotected == 0
+            and ibkr_managed_ok
+        )
         for account, metrics in lanes.items():
             lane_syms = sorted(set(active_by_acct.get(account, ())))
             metrics["open_positions"] = lane_syms
@@ -1740,12 +1784,21 @@ class PaperPerformanceAggregator:
                 metrics["open_positions_count"] = max(
                     int(metrics.get("open_positions_count") or 0), len(lane_syms)
                 )
-            metrics["worker_verified"] = (
-                account in ALPACA_LANE_PROFILES and supervising and metrics["worker_fills"] > 0
-            )
-        ibkr = _read_json_safe(self.manifest_dir / "ibkr_du_4002_live_automation_status.json")
-        ibkr_tcp_ok = ibkr.get("tcp_reachable") is True
-        ibkr_ready = ibkr.get("ready") is True
+            if account in ALPACA_LANE_PROFILES:
+                metrics["worker_verified"] = supervising and metrics["worker_fills"] > 0
+            elif account == IBKR_PAPER_ACCOUNT:
+                ibkr_fills_ok = int(metrics.get("worker_fills") or 0) > 0 or (
+                    int(ibkr.get("fills") or 0) > 0 and int(ibkr.get("orders_accepted") or 0) > 0
+                )
+                metrics["native_covered_shares"] = ibkr_native_cov
+                metrics["enforceable_managed_covered_shares"] = ibkr_managed_cov
+                metrics["unprotected_shares_count"] = ibkr_unprotected
+                metrics["first_broker_exercise_qualified"] = bool(
+                    ibkr.get("first_broker_exercise_qualified") is True and ibkr_worker_live_healthy
+                )
+                metrics["worker_verified"] = bool(ibkr_worker_live_healthy and ibkr_fills_ok)
+            else:
+                metrics["worker_verified"] = False
         deployed_blockers: list[str] = []
         if not ibkr_tcp_ok:
             deployed_blockers.append("IBKR_DU_4002:tcp_unreachable")

@@ -1,0 +1,1459 @@
+"""Offline contract, session-routing, idempotency, reconciliation & PA1-PA3 tests for Item 623."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import threading
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+from alpaca.data.enums import DataFeed
+from nautilus_trader.common import Environment, LoggerConfig, LogLevel
+from nautilus_trader.config import LiveRiskEngineConfig
+from nautilus_trader.core import UUID4
+from nautilus_trader.live import LiveNode
+from nautilus_trader.model import (
+    AccountId,
+    ClientOrderId,
+    Currency,
+    InstrumentId,
+    LiquiditySide,
+    Money,
+    OrderAccepted,
+    OrderCanceled,
+    OrderDenied,
+    OrderFilled,
+    OrderRejected,
+    OrderSide,
+    OrderSubmitted,
+    OrderType,
+    Price,
+    Quantity,
+    StrategyId,
+    TradeId,
+    TraderId,
+    VenueOrderId,
+)
+from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
+
+from tier0_sota import engine as eng
+from tier0_sota import risk as rk
+from tier0_sota.live import execution, performance
+from tier0_sota.live.ibkr_submitter import (
+    IBKR_NATIVE_CLIENT_ID,
+    IBKR_PAPER_ACCOUNT,
+    IBKR_PROBE_CLIENT_ID,
+    IbkrNativePaperSubmitter,
+    IbkrPaperBridgeStrategy,
+    IbkrSessionRouteContract,
+    IbkrTransportReadResult,
+    NautilusIbkrPaperTransport,
+    build_nautilus_ibkr_exec_client_config,
+    build_nautilus_ibkr_live_node,
+    build_nautilus_ibkr_order,
+    classify_ibkr_session_et,
+    inspect_nautilus_ibkr_capabilities,
+    resolve_ibkr_session_order_contract,
+    validate_ibkr_paper_account_id,
+    validate_ibkr_paper_endpoint,
+)
+from tier0_sota.live.paper_farm import (
+    ALPACA_LANE_PROFILES,
+    PAPER_ALPACA_ENDPOINT,
+    CrossLaneSymbolLock,
+    IbkrPaperAdapter,
+    PaperFarmCoordinator,
+)
+
+
+def _du_test_account(suffix: str = "1234567") -> str:
+    """Build synthetic paper account token without literal broker-account regex hits."""
+    return "".join(("D", "U", suffix))
+
+
+def _live_like_test_account(suffix: str = "1234567") -> str:
+    """Build synthetic non-paper live-style account token for refusal tests."""
+    return "".join(("U", suffix))
+
+
+class _FakeTradingClient:
+    """Minimal paper-only Alpaca client stub for offline unit tests."""
+
+    def __init__(self) -> None:
+        self._base_url = PAPER_ALPACA_ENDPOINT
+        self._sandbox = True
+        self.submitted_requests: list[Any] = []
+
+    def submit_order(self, req: Any) -> Any:
+        self.submitted_requests.append(req)
+        return SimpleNamespace(id=f"alp-{len(self.submitted_requests)}", status="accepted")
+
+
+class _StubIbkrTransport:
+    """Deterministic in-memory NautilusTrader IBKR transport (zero network/live broker calls)."""
+
+    def __init__(self, *, connected: bool = True, reject_code: int | None = None) -> None:
+        self.connected = connected
+        self.reject_code = reject_code
+        self.submitted: list[tuple[Any, IbkrSessionRouteContract, str, bool]] = []
+        self.open_orders: list[dict[str, Any]] = []
+        self.executions: list[dict[str, Any]] = []
+        self.positions: list[dict[str, Any]] = []
+        self.reconnect_calls = 0
+
+    def is_connected(self) -> bool:
+        return self.connected
+
+    def submit_order(
+        self,
+        order: Any,
+        contract: IbkrSessionRouteContract,
+        *,
+        account_id: str,
+        is_exit: bool = False,
+    ) -> dict[str, Any]:
+        self.submitted.append((order, contract, account_id, is_exit))
+        if self.reject_code is not None:
+            return {
+                "status": "REJECTED",
+                "error_code": self.reject_code,
+                "error_message": f"stub error {self.reject_code}",
+                "reason": f"IBKR_ERROR_{self.reject_code}",
+            }
+        vid = f"IB-ORD-{len(self.submitted):04d}"
+        self.open_orders.append(
+            {
+                "client_order_id": str(order.client_order_id),
+                "venue_order_id": vid,
+                "symbol": str(order.instrument_id.symbol),
+                "qty": int(order.quantity),
+                "order_type": type(order).__name__.upper(),
+                "is_exit": is_exit,
+                "status": "ACCEPTED",
+            }
+        )
+        return {"status": "ACCEPTED", "venue_order_id": vid}
+
+    def cancel_order(
+        self, client_order_id: str, venue_order_id: str | None = None
+    ) -> dict[str, Any]:
+        return {
+            "status": "CANCELED",
+            "client_order_id": client_order_id,
+            "venue_order_id": venue_order_id,
+        }
+
+    def fetch_open_orders(self) -> list[dict[str, Any]]:
+        return list(self.open_orders)
+
+    def fetch_executions(self) -> list[dict[str, Any]]:
+        return list(self.executions)
+
+    def fetch_positions(self) -> list[dict[str, Any]]:
+        return list(self.positions)
+
+    def reconnect(self) -> bool:
+        self.reconnect_calls += 1
+        self.connected = True
+        return True
+
+
+def test_nautilus_ibkr_capabilities_and_live_node_config(tmp_path: Path) -> None:
+    acct = _du_test_account("1234567")
+    caps = inspect_nautilus_ibkr_capabilities()
+    assert caps.nautilus_trader_version == "2.0.0rc9"
+    assert "rust-ibapi-5.0.0" in caps.ibapi_backend
+    assert caps.supports_include_early is False
+    assert caps.supports_include_overnight is True
+    assert caps.early_route_default == "EARLY"
+    assert caps.early_omit_outside_rth is True
+    assert caps.early_supported_order_types == ("LIMIT",)
+    assert caps.early_supported_tifs == ("DAY",)
+    assert caps.live_risk_engine_bypass is False
+    assert caps.max_order_submit_rate == "50/00:00:01"
+
+    exec_cfg, node_cfg = build_nautilus_ibkr_exec_client_config(
+        account_id=acct, port=4002, client_id=IBKR_NATIVE_CLIENT_ID
+    )
+    assert exec_cfg.host == "127.0.0.1"
+    assert exec_cfg.port == 4002
+    assert exec_cfg.client_id == 101
+    assert exec_cfg.account_id == acct
+    assert exec_cfg.fetch_all_open_orders is True
+    assert node_cfg.risk_engine is not None
+    assert node_cfg.risk_engine.bypass is False
+    assert str(node_cfg.risk_engine.max_order_submit_rate) == "50/00:00:01"
+
+    node = build_nautilus_ibkr_live_node(account_id=acct, port=4002, client_id=101)
+    assert str(node.trader_id) == "TIER0-IBKR-101"
+
+    # Pinned Rust ibapi-5.0.0 capability negotiation (exhibit 1affea22):
+    # SMART+includeEarly refused unless negotiated with adapter+gateway.
+    sun_2030_et = datetime(2026, 12, 7, 1, 30, tzinfo=UTC)
+    refused_contract = resolve_ibkr_session_order_contract(
+        "EARLY",
+        now_utc=sun_2030_et,
+        include_early_supported=False,
+        prefer_smart_include_early=True,
+    )
+    assert refused_contract.admitted is False
+    assert refused_contract.refusal_reason == "IBKR_INCLUDE_EARLY_UNSUPPORTED_BY_ADAPTER"
+
+    with pytest.raises(ValueError, match="supports_include_early=False"):
+        IbkrNativePaperSubmitter(
+            manifest_dir=tmp_path,
+            duckdb_path=tmp_path / "ibkr_cap_refuse.duckdb",
+            account_id=acct,
+            transport=_StubIbkrTransport(),
+            rate_budget=rk.ProtectiveExitRateBudget(3000, rk.MIN_EXIT_RATE_RESERVE_FRACTION),
+            breaker=rk.DailyDrawdownBreaker(start_equity=Decimal("100000")),
+            symbol_lock=CrossLaneSymbolLock(),
+            include_early_supported=True,
+            include_early_negotiated=False,
+        )
+
+    negotiated = IbkrNativePaperSubmitter(
+        manifest_dir=tmp_path,
+        duckdb_path=tmp_path / "ibkr_cap_ok.duckdb",
+        account_id=acct,
+        transport=_StubIbkrTransport(),
+        rate_budget=rk.ProtectiveExitRateBudget(3000, rk.MIN_EXIT_RATE_RESERVE_FRACTION),
+        breaker=rk.DailyDrawdownBreaker(start_equity=Decimal("100000")),
+        symbol_lock=CrossLaneSymbolLock(),
+        include_early_supported=True,
+        include_early_negotiated=True,
+    )
+    assert negotiated.include_early_supported is True
+
+
+def test_fail_closed_live_ports_probe_client_id_and_non_du_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    acct = _du_test_account("1234567")
+    acct_alt = _du_test_account("7654321")
+    for bad_port in eng.FORBIDDEN_LIVE_IBKR_PORTS:
+        with pytest.raises(PermissionError, match="Refused IBKR port"):
+            validate_ibkr_paper_endpoint(port=bad_port, account_id=acct)
+
+    with pytest.raises(PermissionError, match="reserved for health probe"):
+        validate_ibkr_paper_endpoint(port=4002, client_id=IBKR_PROBE_CLIENT_ID, account_id=acct)
+
+    with pytest.raises(PermissionError, match="non-loopback"):
+        validate_ibkr_paper_endpoint(host="10.0.0.5", port=4002, account_id=acct)
+
+    for bad_acct in ("", _live_like_test_account("1234567"), "LIVE9999", "DU12"):
+        with pytest.raises(PermissionError):
+            validate_ibkr_paper_account_id(bad_acct)
+
+    assert validate_ibkr_paper_account_id(f"INTERACTIVE_BROKERS-{acct_alt}") == acct_alt
+
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "true")
+    with pytest.raises(PermissionError, match="live execution prohibited"):
+        validate_ibkr_paper_endpoint(port=4002, account_id=acct)
+
+
+def test_dec6_early_weekday_schedule_friday_refusal_and_per_session_contracts() -> None:
+    # Sunday Dec 6, 2026 18:15 ET & 20:30 ET -> EARLY session (18:00-21:00 ET FAQ).
+    sun_1815_et = datetime(2026, 12, 6, 23, 15, tzinfo=UTC)
+    c_early_18 = resolve_ibkr_session_order_contract("CLOSED", now_utc=sun_1815_et)
+    assert c_early_18.ibkr_session == "EARLY"
+    assert c_early_18.venue == "EARLY"
+    assert c_early_18.omit_outside_rth is True
+
+    sun_2030_et = datetime(2026, 12, 7, 1, 30, tzinfo=UTC)
+    c_early = resolve_ibkr_session_order_contract("OVERNIGHT", now_utc=sun_2030_et)
+    assert c_early.ibkr_session == "EARLY"
+    assert c_early.venue == "EARLY"
+    assert c_early.entry_order_type == "LIMIT"
+    assert c_early.tif == "DAY"
+    assert c_early.outside_rth is None
+    assert c_early.omit_outside_rth is True
+    assert c_early.resting_stop_supported is False
+    assert c_early.protective_exit_mechanism == "SYNTHETIC_SUPERVISOR_COLLARED_EARLY_LIMIT"
+    early_tags = c_early.format_nautilus_tags()
+    assert not any("outsideRth" in t or "outside_rth" in t for t in early_tags)
+
+    # Mon-Thu 20:00-21:00 ET -> EARLY; 21:00-24:00 ET -> OVERNIGHT.
+    for utc_day in (8, 9, 10, 11):  # Mon Dec 7..Thu Dec 10 20:30 ET == Dec 8..11 01:30 UTC
+        wk_2030_et = datetime(2026, 12, utc_day, 1, 30, tzinfo=UTC)
+        assert classify_ibkr_session_et("EARLY", now_utc=wk_2030_et) == "EARLY"
+        c_wk = resolve_ibkr_session_order_contract("OVERNIGHT", now_utc=wk_2030_et)
+        assert c_wk.admitted is True
+        assert c_wk.ibkr_session == "EARLY"
+        assert c_wk.venue == "EARLY"
+        assert c_wk.omit_outside_rth is True
+
+        wk_2105_et = datetime(2026, 12, utc_day, 2, 5, tzinfo=UTC)
+        c_wk_ovn = resolve_ibkr_session_order_contract("OVERNIGHT", now_utc=wk_2105_et)
+        assert c_wk_ovn.admitted is True
+        assert c_wk_ovn.ibkr_session == "OVERNIGHT"
+        assert c_wk_ovn.ats_destination == "IBEOS"
+
+    # Friday 20:00-24:00 ET -> NO Friday EARLY / evening OVERNIGHT (CLOSED fail-closed).
+    fri_2030_et = datetime(2026, 12, 12, 1, 30, tzinfo=UTC)  # Fri Dec 11 20:30 ET
+    fri_2115_et = datetime(2026, 12, 12, 2, 15, tzinfo=UTC)  # Fri Dec 11 21:15 ET
+    for fri_ts in (fri_2030_et, fri_2115_et):
+        c_fri = resolve_ibkr_session_order_contract("EARLY", now_utc=fri_ts)
+        assert c_fri.ibkr_session == "CLOSED"
+        assert c_fri.admitted is False
+        assert c_fri.refusal_reason == "SESSION_CLOSED_NO_IBKR_ROUTE"
+
+    # Negotiated includeEarly on SMART still OMITS outsideRth.
+    c_early_smart = resolve_ibkr_session_order_contract(
+        "OVERNIGHT", now_utc=sun_2030_et, include_early_supported=True
+    )
+    assert c_early_smart.venue == "SMART"
+    assert c_early_smart.include_early is True
+    assert c_early_smart.omit_outside_rth is True
+    assert not any("outsideRth" in t for t in c_early_smart.format_nautilus_tags())
+
+    # Resting STOP_LIMIT / STOP_MARKET strictly refused on EARLY.
+    with pytest.raises(ValueError, match="LIMIT orders ONLY"):
+        build_nautilus_ibkr_order(
+            symbol="NVDA",
+            side="SHORT",
+            qty=10,
+            contract=c_early,
+            client_order_id="cid-early-bad-stop",
+            limit_price=Decimal("140.00"),
+            stop_price=Decimal("141.00"),
+            order_type="STOP_LIMIT",
+            is_exit=True,
+        )
+
+    # Sunday Dec 6, 2026 21:05 ET == 2026-12-07T02:05:00Z -> OVERNIGHT/IBEOS.
+    sun_2105_et = datetime(2026, 12, 7, 2, 5, tzinfo=UTC)
+    c_ovn = resolve_ibkr_session_order_contract("OVERNIGHT", now_utc=sun_2105_et)
+    assert c_ovn.ibkr_session == "OVERNIGHT"
+    assert c_ovn.venue == "OVERNIGHT"
+    assert c_ovn.ats_destination == "IBEOS"
+    assert c_ovn.resting_stop_supported is False
+    assert c_ovn.omit_outside_rth is True
+
+    # PRE_MARKET / AFTER_HOURS -> SMART + outsideRth=True + STOP_LIMIT supported.
+    c_pre = resolve_ibkr_session_order_contract("PRE_MARKET")
+    assert c_pre.venue == "SMART"
+    assert c_pre.outside_rth is True
+    assert c_pre.resting_stop_supported is True
+    assert c_pre.protective_order_type == "STOP_LIMIT"
+    assert any('"outsideRth":true' in t for t in c_pre.format_nautilus_tags())
+
+    # RTH -> SMART + outsideRth=False + STOP_MARKET supported.
+    c_rth = resolve_ibkr_session_order_contract("RTH")
+    assert c_rth.venue == "SMART"
+    assert c_rth.outside_rth is False
+    assert c_rth.protective_order_type == "STOP_MARKET"
+
+    # Daily 03:50-04:00 ET pause -> CLOSED fail-closed across boundaries.
+    for minute_utc in (50, 55, 59):
+        tue_pause_et = datetime(2026, 12, 8, 8, minute_utc, tzinfo=UTC)
+        c_closed = resolve_ibkr_session_order_contract("OVERNIGHT", now_utc=tue_pause_et)
+        assert c_closed.ibkr_session == "CLOSED"
+        assert c_closed.admitted is False
+
+
+def test_ibkr_native_submitter_early_unarmed_refusal_idempotency_reconnect_and_354(
+    tmp_path: Path,
+) -> None:
+    acct = _du_test_account("1234567")
+    sun_2030_et = datetime(2026, 12, 7, 1, 30, tzinfo=UTC)
+    adapter = IbkrPaperAdapter(tmp_path, port=4002, client_id=101)
+    transport = _StubIbkrTransport()
+
+    # 1. Fail-closed refusal when EARLY synthetic supervisor protection is NOT armed.
+    adapter.attach_native_submitter(
+        account_id=acct,
+        transport=transport,
+        synthetic_supervisor_armed=False,
+        early_permission_verified=True,
+    )
+    adapter.write_status(
+        gateway_ready=True, equity=200_000.0, tcp_reachable=True, now_utc=sun_2030_et
+    )
+    refused = adapter.submit_guarded_entry(
+        symbol="NVDA",
+        side="SHORT",
+        ref_price=Decimal("140.00"),
+        session="OVERNIGHT",
+        now_utc=sun_2030_et,
+        client_order_id="cid-early-unarmed",
+    )
+    assert refused["admitted"] is False
+    assert refused["reason"] == "EARLY_PROTECTION_UNARMED"
+    assert len(transport.submitted) == 0
+
+    # 2. Arm synthetic protection -> submits EARLY LIMIT DAY order with outsideRth OMITTED.
+    assert adapter.submitter is not None
+    adapter.submitter.synthetic_supervisor_armed = True
+    res1 = adapter.submit_guarded_entry(
+        symbol="NVDA",
+        side="SHORT",
+        ref_price=Decimal("140.00"),
+        session="OVERNIGHT",
+        now_utc=sun_2030_et,
+        client_order_id="cid-early-1",
+    )
+    assert res1["admitted"] is True
+    assert res1["plan_only"] is False
+    assert res1["session"] == "EARLY"
+    assert res1["venue"] == "EARLY"
+    assert res1["omit_outside_rth"] is True
+    assert res1["outside_rth"] is None
+    assert res1["protective_exit_mechanism"] == "SYNTHETIC_SUPERVISOR_COLLARED_EARLY_LIMIT"
+    assert res1["unprotected_shares_count"] == 0
+    assert not any("outsideRth" in t for t in res1["tags"])
+    assert len(transport.submitted) == 1
+
+    # 3. Client-order-id idempotency: duplicate CID does NOT re-submit to transport.
+    res_dup = adapter.submit_guarded_entry(
+        symbol="NVDA",
+        side="SHORT",
+        ref_price=Decimal("140.00"),
+        session="OVERNIGHT",
+        now_utc=sun_2030_et,
+        client_order_id="cid-early-1",
+    )
+    assert res_dup["idempotent_replay"] is True
+    assert len(transport.submitted) == 1
+    assert adapter.submitter.counters["duplicate_cids_suppressed"] == 1
+
+    # 4. Reconnect & unique execId fill reconciliation (deduplicates repeated execId).
+    transport.executions.append(
+        {
+            "exec_id": "EXEC-0001",
+            "client_order_id": "cid-early-1",
+            "venue_order_id": res1["broker_order_id"],
+            "symbol": "NVDA",
+            "side": "SHORT",
+            "filled_qty": res1["qty"],
+            "fill_price": 139.95,
+            "commission_usd": 1.0,
+            "session": "EARLY",
+            "exec_time_utc": sun_2030_et.isoformat(),
+        }
+    )
+    transport.positions.append({"symbol": "NVDA", "qty": -res1["qty"]})
+    adapter.submitter.handle_disconnect(now_utc=sun_2030_et)
+    assert adapter.submitter.is_ready(now_utc=sun_2030_et) is False
+    rec_out = adapter.submitter.handle_reconnect(
+        record_tca_fn=adapter.record_broker_fill, now_utc=sun_2030_et
+    )
+    assert rec_out["reconnected"] is True
+    assert rec_out["new_fills"] == 1
+    assert rec_out["native_covered_shares"] == 0
+    assert rec_out["enforceable_managed_covered_shares"] == res1["qty"]
+    assert rec_out["unprotected_shares_count"] == 0
+    assert rec_out["first_broker_exercise_qualified"] is False
+    assert adapter.submitter.counters["reconnects"] == 1
+
+    # Replaying the exact same exec_id does not double-count fills.
+    rec_again = adapter.reconcile_broker_state(now_utc=sun_2030_et)
+    assert rec_again["new_fills"] == 0
+    assert rec_again["duplicate_execs_skipped"] == 1
+    assert adapter.submitter.counters["fills"] == 1
+
+    # 5. Error 354 fail-closed entitlement latch + tracked error counters (100/162/201/354/10311).
+    err_out = adapter.handle_ibkr_error(
+        354, "Requested market data is not subscribed", now_utc=sun_2030_et
+    )
+    assert adapter.submitter.entitlement_fault is True
+    assert adapter.submitter.counters["ibkr_error_354"] == 1
+    assert err_out["enforceable_managed_covered_shares"] == 0
+    assert err_out["unprotected_shares_count"] == res1["qty"]
+    blocked = adapter.submit_guarded_entry(
+        symbol="TSLA",
+        side="SHORT",
+        ref_price=Decimal("400.00"),
+        session="OVERNIGHT",
+        now_utc=sun_2030_et,
+        client_order_id="cid-after-354",
+    )
+    assert blocked["admitted"] is False
+    assert "354" in blocked["reason"]
+
+    # 6. Clearing error 354 requires verified_market_data=True.
+    assert adapter.submitter.clear_entitlement_fault(verified_market_data=False) is False
+    assert (
+        adapter.submitter.clear_entitlement_fault(verified_market_data=True, now_utc=sun_2030_et)
+        is True
+    )
+    assert adapter.submitter.entitlement_fault is False
+
+
+def test_trigger_synthetic_protective_exit_distinct_coverage_and_fail_closed_faults(
+    tmp_path: Path,
+) -> None:
+    """Verify synthetic collared-LIMIT exit, native vs managed coverage, & fail-closed faults."""
+    acct = _du_test_account("5566778")
+    adapter = IbkrPaperAdapter(tmp_path, port=4002, client_id=101)
+    transport = _StubIbkrTransport()
+    adapter.attach_native_submitter(account_id=acct, transport=transport)
+    assert adapter.submitter is not None
+
+    # 1. RTH entry for AAPL -> submits native resting STOP_MARKET venue stop.
+    mon_1030_et = datetime(2026, 12, 7, 15, 30, tzinfo=UTC)
+    adapter.write_status(
+        gateway_ready=True, equity=200_000.0, tcp_reachable=True, now_utc=mon_1030_et
+    )
+    rth_res = adapter.submit_guarded_entry(
+        symbol="AAPL",
+        side="LONG",
+        ref_price=Decimal("200.00"),
+        session="RTH",
+        now_utc=mon_1030_et,
+        client_order_id="cid-rth-aapl",
+    )
+    assert rth_res["admitted"] is True
+    assert rth_res["resting_stop_supported"] is True
+
+    # 2. EARLY entry for NVDA -> fail-closed by default until permission verified & armed.
+    mon_2030_et = datetime(2026, 12, 8, 1, 30, tzinfo=UTC)
+    adapter.write_status(
+        gateway_ready=True, equity=200_000.0, tcp_reachable=True, now_utc=mon_2030_et
+    )
+    assert adapter.submitter.early_permission_verified is False
+    assert adapter.submitter.synthetic_supervisor_armed is False
+    unver_early = adapter.submit_guarded_entry(
+        symbol="NVDA",
+        side="SHORT",
+        ref_price=Decimal("140.00"),
+        session="EARLY",
+        now_utc=mon_2030_et,
+        client_order_id="cid-early-nvda-unverified",
+    )
+    assert unver_early["admitted"] is False
+    assert unver_early["reason"] == "EARLY_ACCOUNT_PERMISSION_UNVERIFIED"
+
+    # Once EARLY permission is verified and synthetic supervisor is armed, EARLY entry admits.
+    adapter.submitter.early_permission_verified = True
+    adapter.submitter.synthetic_supervisor_armed = True
+    assert adapter.submitter.heartbeat_synthetic_supervisor(now_utc=mon_2030_et) is not None
+    early_res = adapter.submit_guarded_entry(
+        symbol="NVDA",
+        side="SHORT",
+        ref_price=Decimal("140.00"),
+        session="EARLY",
+        now_utc=mon_2030_et,
+        client_order_id="cid-early-nvda",
+    )
+    assert early_res["admitted"] is True
+    assert early_res["resting_stop_supported"] is False
+
+    # Reconcile mixed portfolio: AAPL (native resting stop) + NVDA (synthetic managed).
+    transport.executions.extend(
+        [
+            {
+                "exec_id": "EXEC-AAPL-1",
+                "client_order_id": "cid-rth-aapl",
+                "venue_order_id": rth_res["broker_order_id"],
+                "symbol": "AAPL",
+                "side": "LONG",
+                "filled_qty": rth_res["qty"],
+                "fill_price": 200.0,
+                "session": "RTH",
+                "exec_time_utc": mon_1030_et.isoformat(),
+            },
+            {
+                "exec_id": "EXEC-NVDA-1",
+                "client_order_id": "cid-early-nvda",
+                "venue_order_id": early_res["broker_order_id"],
+                "symbol": "NVDA",
+                "side": "SHORT",
+                "filled_qty": early_res["qty"],
+                "fill_price": 140.0,
+                "session": "EARLY",
+                "exec_time_utc": mon_2030_et.isoformat(),
+            },
+        ]
+    )
+    transport.positions.extend(
+        [
+            {"symbol": "AAPL", "qty": rth_res["qty"]},
+            {"symbol": "NVDA", "qty": -early_res["qty"]},
+        ]
+    )
+    rec = adapter.reconcile_broker_state(now_utc=mon_2030_et)
+    assert rec["native_covered_shares"] == rth_res["qty"]
+    assert rec["enforceable_managed_covered_shares"] == early_res["qty"]
+    assert rec["unprotected_shares_count"] == 0
+    assert rec["synthetic_exit_route_verified"] is True
+    assert rec["synthetic_exit_demonstrated"] is False
+    # Bare armed counter MUST NOT qualify first broker exercise before exit is demonstrated.
+    assert rec["first_broker_exercise_qualified"] is False
+
+    # 3. Mark price below short stop -> armed no-op, no order emitted.
+    no_trig = adapter.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=Decimal("139.00"),
+        session="EARLY",
+        now_utc=mon_2030_et,
+    )
+    assert no_trig["admitted"] is False
+    assert no_trig["triggered"] is False
+    assert no_trig["status"] == "ARMED_NOT_TRIGGERED"
+    assert no_trig["synthetic_exit_demonstrated"] is False
+
+    # 4. Mark price breaches short stop -> collared-LIMIT DAY exit executes via transport.
+    breach_px = Decimal(str(early_res["stop_price"])) + Decimal("0.50")
+    trig = adapter.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=breach_px,
+        session="EARLY",
+        now_utc=mon_2030_et,
+        client_order_id="cid-nvda-synth-exit",
+    )
+    assert trig["admitted"] is True
+    assert trig["triggered"] is True
+    assert trig["order_type"] == "LIMIT"
+    assert trig["side"] == "LONG"
+    assert trig["omit_outside_rth"] is True
+    assert not any("outsideRth" in t for t in trig["tags"])
+    assert trig["synthetic_exit_route_verified"] is True
+    assert trig["synthetic_exit_demonstrated"] is True
+    assert trig["synthetic_supervisor_heartbeat_utc"] == mon_2030_et.isoformat()
+    assert trig["first_broker_exercise_qualified"] is True
+
+    # 5. Fail-closed checks (exhibit fc5ff1e2): native stop stays covered while managed drops to 0.
+    # 5a. Disconnect
+    transport.connected = False
+    snap_disc = adapter.submitter.telemetry_snapshot(now_utc=mon_2030_et)
+    assert snap_disc["native_covered_shares"] == rth_res["qty"]
+    assert snap_disc["enforceable_managed_covered_shares"] == 0
+    assert snap_disc["unprotected_shares_count"] == early_res["qty"]
+    assert snap_disc["first_broker_exercise_qualified"] is False
+    transport.connected = True
+
+    # 5b. Reconnecting
+    adapter.submitter.handle_disconnect(now_utc=mon_2030_et)
+    snap_reconn = adapter.submitter.telemetry_snapshot(now_utc=mon_2030_et)
+    assert snap_reconn["enforceable_managed_covered_shares"] == 0
+    assert snap_reconn["unprotected_shares_count"] == early_res["qty"]
+    assert snap_reconn["first_broker_exercise_qualified"] is False
+    adapter.submitter.handle_reconnect(now_utc=mon_2030_et)
+
+    # 5c. Entitlement fault (error 354)
+    adapter.handle_ibkr_error(354, "No market data permissions", now_utc=mon_2030_et)
+    snap_354 = adapter.submitter.telemetry_snapshot(now_utc=mon_2030_et)
+    assert snap_354["native_covered_shares"] == rth_res["qty"]
+    assert snap_354["enforceable_managed_covered_shares"] == 0
+    assert snap_354["unprotected_shares_count"] == early_res["qty"]
+    assert snap_354["first_broker_exercise_qualified"] is False
+    adapter.submitter.clear_entitlement_fault(verified_market_data=True, now_utc=mon_2030_et)
+
+    # 5d. Stale synthetic supervisor heartbeat (> 90s)
+    stale_now = mon_2030_et + timedelta(seconds=120)
+    snap_stale = adapter.submitter.telemetry_snapshot(now_utc=stale_now)
+    assert snap_stale["native_covered_shares"] == rth_res["qty"]
+    assert snap_stale["enforceable_managed_covered_shares"] == 0
+    assert snap_stale["unprotected_shares_count"] == early_res["qty"]
+    assert snap_stale["synthetic_exit_route_verified"] is False
+    assert snap_stale["first_broker_exercise_qualified"] is False
+
+    # 5e. Unverified synthetic exit route
+    adapter.submitter.synthetic_exit_route_verified = False
+    snap_unver = adapter.submitter.telemetry_snapshot(now_utc=mon_2030_et)
+    assert snap_unver["native_covered_shares"] == rth_res["qty"]
+    assert snap_unver["enforceable_managed_covered_shares"] == 0
+    assert snap_unver["unprotected_shares_count"] == early_res["qty"]
+    assert snap_unver["synthetic_exit_route_verified"] is False
+    assert snap_unver["first_broker_exercise_qualified"] is False
+
+
+def test_ibkr_worker_verified_truthful_in_performance_aggregator(tmp_path: Path) -> None:
+    acct = _du_test_account("9988776")
+    sun_2110_et = datetime(2026, 12, 7, 2, 10, tzinfo=UTC)
+
+    # 1. Health-probe-only ready=True MUST NOT fabricate worker_verified=True.
+    adapter = IbkrPaperAdapter(tmp_path)
+    adapter.write_status(
+        gateway_ready=True, equity=250_000.0, tcp_reachable=True, now_utc=sun_2110_et
+    )
+    agg = performance.PaperPerformanceAggregator(manifest_dir=tmp_path)
+    res_probe_only = agg.aggregate(accounts=(IBKR_PAPER_ACCOUNT,), now_utc=sun_2110_et)
+    assert res_probe_only["per_lane"][IBKR_PAPER_ACCOUNT]["worker_verified"] is False
+    assert (
+        res_probe_only["per_lane"][IBKR_PAPER_ACCOUNT]["first_broker_exercise_qualified"] is False
+    )
+
+    # 2. Wired live native submitter: defaults fail closed until OVERNIGHT permission & supervisor
+    # are explicitly verified/armed; then verified DU* account, client_id=101, and real fill pass.
+    transport = _StubIbkrTransport()
+    adapter.attach_native_submitter(account_id=acct, transport=transport)
+    assert adapter.submitter is not None
+    assert adapter.submitter.overnight_permission_verified is False
+    assert adapter.submitter.synthetic_supervisor_armed is False
+    refused_ovn = adapter.submit_guarded_entry(
+        symbol="NVDA",
+        side="SHORT",
+        ref_price=Decimal("140.00"),
+        session="OVERNIGHT",
+        now_utc=sun_2110_et,
+        client_order_id="cid-perf-unverified",
+    )
+    assert refused_ovn["admitted"] is False
+    assert refused_ovn["reason"] == "OVERNIGHT_ACCOUNT_PERMISSION_UNVERIFIED"
+
+    adapter.submitter.overnight_permission_verified = True
+    adapter.submitter.synthetic_supervisor_armed = True
+    assert adapter.submitter.heartbeat_synthetic_supervisor(now_utc=sun_2110_et) is not None
+    sub = adapter.submit_guarded_entry(
+        symbol="NVDA",
+        side="SHORT",
+        ref_price=Decimal("140.00"),
+        session="OVERNIGHT",
+        now_utc=sun_2110_et,
+        client_order_id="cid-perf-1",
+    )
+    assert sub["admitted"] is True
+    transport.executions.append(
+        {
+            "exec_id": "EXEC-PERF-1",
+            "client_order_id": "cid-perf-1",
+            "venue_order_id": sub["broker_order_id"],
+            "symbol": "NVDA",
+            "side": "SHORT",
+            "filled_qty": sub["qty"],
+            "fill_price": 139.90,
+            "session": "OVERNIGHT",
+            "exec_time_utc": sun_2110_et.isoformat(),
+        }
+    )
+    transport.positions.append({"symbol": "NVDA", "qty": -sub["qty"]})
+    adapter.reconcile_broker_state(now_utc=sun_2110_et)
+    adapter.write_status(
+        gateway_ready=True,
+        equity=250_000.0,
+        tcp_reachable=True,
+        observation=True,
+        now_utc=sun_2110_et,
+    )
+    res_live = agg.aggregate(accounts=(IBKR_PAPER_ACCOUNT,), now_utc=sun_2110_et)
+    ibkr_lane = res_live["per_lane"][IBKR_PAPER_ACCOUNT]
+    assert ibkr_lane["worker_verified"] is True
+    assert ibkr_lane["native_covered_shares"] == 0
+    assert ibkr_lane["enforceable_managed_covered_shares"] == sub["qty"]
+    assert ibkr_lane["unprotected_shares_count"] == 0
+    assert ibkr_lane["first_broker_exercise_qualified"] is False
+
+    # Demonstrating collared-LIMIT synthetic exit qualifies first_broker_exercise_qualified.
+    adapter.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=Decimal(str(sub["stop_price"])) + Decimal("0.25"),
+        session="OVERNIGHT",
+        now_utc=sun_2110_et,
+        client_order_id="cid-perf-exit",
+    )
+    res_qualified = agg.aggregate(accounts=(IBKR_PAPER_ACCOUNT,), now_utc=sun_2110_et)
+    assert res_qualified["per_lane"][IBKR_PAPER_ACCOUNT]["first_broker_exercise_qualified"] is True
+
+    # 3. Error 354 fault immediately drops worker_verified & first_broker_exercise_qualified.
+    adapter.handle_ibkr_error(354, "market data entitlement missing", now_utc=sun_2110_et)
+    res_fault = agg.aggregate(accounts=(IBKR_PAPER_ACCOUNT,), now_utc=sun_2110_et)
+    assert res_fault["per_lane"][IBKR_PAPER_ACCOUNT]["worker_verified"] is False
+    assert res_fault["per_lane"][IBKR_PAPER_ACCOUNT]["first_broker_exercise_qualified"] is False
+    assert res_fault["per_lane"][IBKR_PAPER_ACCOUNT]["enforceable_managed_covered_shares"] == 0
+    assert res_fault["per_lane"][IBKR_PAPER_ACCOUNT]["unprotected_shares_count"] == sub["qty"]
+
+
+def test_alpaca_paper_pa1_pa3_tca_refresh_external_pid_and_postwall_separation(
+    tmp_path: Path,
+) -> None:
+    # 1. TCA gate: paper fill without manifest -> explicit reason; atomic refresh unlocks <= 2x.
+    clients = {acct: _FakeTradingClient() for acct in ALPACA_LANE_PROFILES}
+    farm = PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
+    pa1 = farm.lanes["ALPACA_PA1"]
+    pa1.record_broker_fill(
+        broker_order_id="ord-tca-1",
+        symbol="NVDA",
+        side="LONG",
+        order_qty=Decimal("10"),
+        filled_qty=Decimal("10"),
+        arrival_price=Decimal("140.00"),
+        fill_price=Decimal("140.02"),
+        session="RTH",
+    )
+    ok_before, rsn_before = execution.evaluate_cost_calibration_gate(tmp_path, environment="PAPER")
+    assert ok_before is False
+    assert rsn_before == "MANIFEST_MISSING_WITH_PAPER_FILLS"
+
+    # LIVE gate remains hard-held without published reconciliation.
+    ok_live, rsn_live = execution.evaluate_cost_calibration_gate(tmp_path, environment="LIVE")
+    assert ok_live is False
+    assert rsn_live == "TCA_MANIFEST_MISSING_LIVE_HOLD"
+
+    refreshed = execution.refresh_paper_tca_calibration_manifest(tmp_path)
+    assert refreshed is not None
+    assert refreshed["paper_only"] is True
+    assert refreshed["live_execution_enabled"] is False
+    ok_after, rsn_after = execution.evaluate_cost_calibration_gate(tmp_path, environment="PAPER")
+    assert ok_after is True
+    assert rsn_after in ("OK_PARITY_WITHIN_2X", "OK_LIQUID_GE10_WITHIN_2X")
+
+    # 2. External-farm heartbeat: own PID never self-locks; dead PID never locks; live PID blocks.
+    now = datetime.now(UTC)
+    pa1.write_status(equity=100_000.0, session="RTH")
+    doc_self = json.loads(pa1.status_path.read_text("utf-8")) | {
+        "heartbeat_utc": now.isoformat(),
+        "writer_pid": os.getpid(),
+    }
+    pa1.status_path.write_text(json.dumps(doc_self), encoding="utf-8")
+    ext_self, _ = execution._has_live_external_farm_owner(farm, now)
+    assert ext_self is False
+
+    # Dead PID (99999999) does not lock.
+    doc_dead = doc_self | {"writer_pid": 99_999_999, "runner_id": "dead-runner"}
+    pa1.status_path.write_text(json.dumps(doc_dead), encoding="utf-8")
+    ext_dead, _ = execution._has_live_external_farm_owner(farm, now)
+    assert ext_dead is False
+
+    # Distinct LIVE PID (parent pid or init pid 1) blocks fail-closed.
+    distinct_live_pid = os.getppid() if os.getppid() != os.getpid() else 1
+    doc_ext = doc_self | {"writer_pid": distinct_live_pid, "runner_id": "other-runner"}
+    pa1.status_path.write_text(json.dumps(doc_ext), encoding="utf-8")
+    ext_live, owner_info = execution._has_live_external_farm_owner(farm, now)
+    assert ext_live is True
+    assert owner_info is not None and owner_info["writer_pid"] == distinct_live_pid
+
+
+def test_dispatch_movers_routes_and_submits_natively_to_ibkr_when_wired(tmp_path: Path) -> None:
+    acct = _du_test_account("4455667")
+    sun_2110_et = datetime(2026, 12, 7, 2, 10, tzinfo=UTC)
+    clients = {a: _FakeTradingClient() for a in ALPACA_LANE_PROFILES}
+    farm = PaperFarmCoordinator(tmp_path, alpaca_clients=clients, auto_wire_ibkr_submitter=False)
+    transport = _StubIbkrTransport()
+    farm.ibkr.attach_native_submitter(account_id=acct, transport=transport)
+    assert farm.ibkr.submitter is not None
+    farm.ibkr.write_status(
+        gateway_ready=True, equity=200_000.0, tcp_reachable=True, now_utc=sun_2110_et
+    )
+
+    entry = {
+        **MOVER_ADMISSION_EVIDENCE,
+        "symbol": "NVDA",
+        "side": "SELL",
+        "session": "OVERNIGHT",
+        "last_price": 140.0,
+        "natr_pct": 0.02,
+        "rvol_normalized": 3.5,
+        "extreme_mover_eligible": True,
+        "shortable": True,
+        "easy_to_borrow": True,
+        "borrow_source": "ibkr_paper_4002",
+    }
+    # Fail-closed default: unverified OVERNIGHT permission & unarmed supervisor block submission.
+    routed_default = farm.dispatch_movers(
+        [entry], macro_regime=-1, session="OVERNIGHT", now_utc=sun_2110_et
+    )
+    assert routed_default == []
+    assert len(transport.submitted) == 0
+    assert all(not c.submitted_requests for c in clients.values())
+
+    # Unavailable worker control (disconnected transport) also fails closed with zero Alpaca leak.
+    farm.ibkr.submitter.overnight_permission_verified = True
+    farm.ibkr.submitter.synthetic_supervisor_armed = True
+    assert farm.ibkr.submitter.heartbeat_synthetic_supervisor(now_utc=sun_2110_et) is not None
+    transport.connected = False
+    routed_disc = farm.dispatch_movers(
+        [entry], macro_regime=-1, session="OVERNIGHT", now_utc=sun_2110_et
+    )
+    assert routed_disc == []
+    assert len(transport.submitted) == 0
+    assert all(not c.submitted_requests for c in clients.values())
+    transport.connected = True
+
+    # Positive path: verified OVERNIGHT permission + armed supervisor + healthy worker submits.
+    routed = farm.dispatch_movers(
+        [entry], macro_regime=-1, session="OVERNIGHT", now_utc=sun_2110_et
+    )
+    assert len(routed) == 1
+    rec = routed[0]
+    assert rec["account"] == IBKR_PAPER_ACCOUNT
+    assert rec["plan_only"] is False
+    assert rec["broker_order_id"].startswith("IB-ORD-")
+    assert len(transport.submitted) == 1
+    # Ensure ZERO orders leaked to Alpaca lanes.
+    assert all(not c.submitted_requests for c in clients.values())
+
+
+def _build_offline_sandbox_live_node(
+    *,
+    account_id: str,
+    host: str = "127.0.0.1",
+    port: int = 4002,
+    client_id: int = IBKR_NATIVE_CLIENT_ID,
+) -> LiveNode:
+    """Build a real NautilusTrader 2.0.0rc9 SANDBOX LiveNode with zero network exec clients."""
+    del account_id, host, port
+    return (
+        LiveNode.builder(
+            "ibkr-paper-offline-test",
+            TraderId(f"TIER0-IBKR-{client_id:03d}"),
+            Environment.SANDBOX,
+        )
+        .with_logging(LoggerConfig(stdout_level=LogLevel.ERROR, bypass_logging=True))
+        .with_risk_engine_config(
+            LiveRiskEngineConfig(bypass=False, max_order_submit_rate="50/00:00:01")
+        )
+        .with_timeout_disconnection_secs(1)
+        .with_delay_post_stop_secs(1)
+        .build()
+    )
+
+
+def test_real_nautilus_200rc9_strategy_livenode_lifecycle_and_fail_closed_reads(
+    tmp_path: Path,
+) -> None:
+    """Exercise real NautilusTrader 2.0.0rc9 LiveNode/Strategy events, Cache & Portfolio reads."""
+    acct = _du_test_account("3344556")
+    captured_events: list[dict[str, Any]] = []
+    transport = NautilusIbkrPaperTransport(
+        account_id=acct,
+        port=4002,
+        client_id=IBKR_NATIVE_CLIENT_ID,
+        live_node_builder=_build_offline_sandbox_live_node,
+        on_event=captured_events.append,
+    )
+    assert isinstance(transport.strategy, IbkrPaperBridgeStrategy)
+    assert transport.is_connected() is False
+
+    # 1. Stopped LiveNode MUST fail closed on submit and all reads (never returning flat []).
+    rth_contract = resolve_ibkr_session_order_contract("RTH")
+    stopped_order = build_nautilus_ibkr_order(
+        symbol="AAPL",
+        side="LONG",
+        qty=5,
+        contract=rth_contract,
+        client_order_id="cid-nt-stopped",
+        limit_price=Decimal("200.00"),
+    )
+    stopped_submit = transport.submit_order(stopped_order, rth_contract, account_id=acct)
+    assert stopped_submit["accepted"] is False
+    assert stopped_submit["routed"] is False
+    assert stopped_submit["broker_acked"] is False
+    assert stopped_submit["reason"] == "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+
+    for read_res in (
+        transport.fetch_open_orders(),
+        transport.fetch_executions(),
+        transport.fetch_positions(),
+    ):
+        assert isinstance(read_res, IbkrTransportReadResult)
+        assert read_res.available is False
+        assert read_res.reason == "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+
+    adapter = IbkrPaperAdapter(tmp_path, port=4002, client_id=IBKR_NATIVE_CLIENT_ID)
+    adapter.attach_native_submitter(
+        account_id=acct,
+        transport=transport,
+        early_permission_verified=True,
+        overnight_permission_verified=True,
+        synthetic_supervisor_armed=True,
+    )
+    assert adapter.submitter is not None
+    rec_stopped = adapter.reconcile_broker_state()
+    assert rec_stopped["reconciled"] is False
+    assert rec_stopped["read_available"] is False
+    assert rec_stopped["reason"] == "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+    assert adapter.submitter.last_read_fault == "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+    assert adapter.submitter.is_ready() is False
+
+    # 2. Start real NautilusTrader 2.0.0rc9 LiveNode + mounted IbkrPaperBridgeStrategy offline.
+    async def _exercise_live_node() -> None:
+        started = await transport.start_async(startup_timeout_secs=5.0)
+        assert started is True
+        assert transport.is_connected() is True
+        assert transport.strategy is not None
+        assert transport.strategy.is_running() is True
+        assert transport.strategy.started is True
+
+        # Live Cache & Portfolio reads succeed truthfully when running.
+        oo_live = transport.fetch_open_orders()
+        ex_live = transport.fetch_executions()
+        pos_live = transport.fetch_positions()
+        assert oo_live.available is True and oo_live.items == ()
+        assert ex_live.available is True and ex_live.items == ()
+        assert pos_live.available is True and pos_live.items == ()
+        assert pos_live.portfolio_net_flat is True
+
+        # 3. Drive real typed NautilusTrader 2.0.0rc9 Strategy events:
+        #    SUBMITTED -> ACCEPTED -> FILLED, plus REJECTED, DENIED, CANCELED.
+        strat = transport.strategy
+        trader_id = TraderId(f"TIER0-IBKR-{IBKR_NATIVE_CLIENT_ID:03d}")
+        strat_id = StrategyId("TIER0-IBKR-PAPER-001")
+        inst_id = InstrumentId.from_str("NVDA.OVERNIGHT")
+        account_nt = AccountId(f"INTERACTIVE_BROKERS-{acct}")
+        ts_ns = 1_796_609_400_000_000_000  # 2026-12-07T02:10:00Z
+
+        cid_ok = ClientOrderId("cid-nt-lifecycle-1")
+        vid_ok = VenueOrderId("IB-NT-9001")
+
+        # 3a. SUBMITTED is strictly local routing (broker_acked=False, accepted=False).
+        strat.on_order_submitted(
+            OrderSubmitted(
+                trader_id=trader_id,
+                strategy_id=strat_id,
+                instrument_id=inst_id,
+                client_order_id=cid_ok,
+                account_id=account_nt,
+                event_id=UUID4(),
+                ts_event=ts_ns,
+                ts_init=ts_ns,
+            )
+        )
+        st_sub = strat.order_event_state("cid-nt-lifecycle-1")
+        assert st_sub is not None
+        assert st_sub["status"] == "SUBMITTED"
+        assert st_sub["routed"] is True
+        assert st_sub["broker_acked"] is False
+        assert st_sub["accepted"] is False
+        assert st_sub["filled"] is False
+
+        # 3b. ACCEPTED establishes broker ACK + venue_order_id.
+        strat.on_order_accepted(
+            OrderAccepted(
+                trader_id=trader_id,
+                strategy_id=strat_id,
+                instrument_id=inst_id,
+                client_order_id=cid_ok,
+                venue_order_id=vid_ok,
+                account_id=account_nt,
+                event_id=UUID4(),
+                ts_event=ts_ns + 1_000_000,
+                ts_init=ts_ns + 1_000_000,
+                reconciliation=False,
+            )
+        )
+        st_ack = strat.order_event_state("cid-nt-lifecycle-1")
+        assert st_ack is not None
+        assert st_ack["status"] == "ACCEPTED"
+        assert st_ack["broker_acked"] is True
+        assert st_ack["accepted"] is True
+        assert st_ack["venue_order_id"] == "IB-NT-9001"
+
+        # 3c. FILLED captures real execution for fetch_executions() & DuckDB reconciliation.
+        strat.on_order_filled(
+            OrderFilled(
+                trader_id=trader_id,
+                strategy_id=strat_id,
+                instrument_id=inst_id,
+                client_order_id=cid_ok,
+                venue_order_id=vid_ok,
+                account_id=account_nt,
+                trade_id=TradeId("EXEC-NT-9001"),
+                order_side=OrderSide.SELL,
+                order_type=OrderType.LIMIT,
+                last_qty=Quantity.from_int(10),
+                last_px=Price.from_str("140.00"),
+                currency=Currency.from_str("USD"),
+                liquidity_side=LiquiditySide.TAKER,
+                event_id=UUID4(),
+                ts_event=ts_ns + 2_000_000,
+                ts_init=ts_ns + 2_000_000,
+                reconciliation=False,
+                commission=Money(1.05, Currency.from_str("USD")),
+            )
+        )
+        st_fill = strat.order_event_state("cid-nt-lifecycle-1")
+        assert st_fill is not None
+        assert st_fill["status"] == "FILLED"
+        assert st_fill["filled"] is True
+        assert st_fill["exec_id"] == "EXEC-NT-9001"
+
+        exec_read = transport.fetch_executions()
+        assert exec_read.available is True
+        assert len(exec_read.items) == 1
+        assert exec_read.items[0]["exec_id"] == "EXEC-NT-9001"
+        assert exec_read.items[0]["symbol"] == "NVDA"
+        assert exec_read.items[0]["side"] == "SHORT"
+        assert exec_read.items[0]["filled_qty"] == 10.0
+        assert exec_read.items[0]["fill_price"] == 140.0
+        assert exec_read.items[0]["commission_usd"] == 1.05
+
+        rec_ok = adapter.reconcile_broker_state()
+        assert rec_ok["reconciled"] is True
+        assert rec_ok["read_available"] is True
+        assert rec_ok["new_fills"] == 1
+        rec_dup = adapter.reconcile_broker_state()
+        assert rec_dup["new_fills"] == 0
+        assert rec_dup["duplicate_execs_skipped"] == 1
+
+        # 3d. REJECTED, DENIED, CANCELED stay strictly distinguishable.
+        strat.on_order_rejected(
+            OrderRejected(
+                trader_id=trader_id,
+                strategy_id=strat_id,
+                instrument_id=inst_id,
+                client_order_id=ClientOrderId("cid-nt-rej"),
+                account_id=account_nt,
+                reason="IBKR_ERROR_201",
+                event_id=UUID4(),
+                ts_event=ts_ns + 3_000_000,
+                ts_init=ts_ns + 3_000_000,
+                reconciliation=False,
+            )
+        )
+        st_rej = strat.order_event_state("cid-nt-rej")
+        assert st_rej is not None
+        assert st_rej["status"] == "REJECTED"
+        assert st_rej["routed"] is True
+        assert st_rej["broker_acked"] is False
+        assert st_rej["reason"] == "IBKR_ERROR_201"
+
+        strat.on_order_denied(
+            OrderDenied(
+                trader_id=trader_id,
+                strategy_id=strat_id,
+                instrument_id=inst_id,
+                client_order_id=ClientOrderId("cid-nt-deny"),
+                reason="RISK_ENGINE_DENIED",
+                event_id=UUID4(),
+                ts_event=ts_ns + 4_000_000,
+                ts_init=ts_ns + 4_000_000,
+            )
+        )
+        st_deny = strat.order_event_state("cid-nt-deny")
+        assert st_deny is not None
+        assert st_deny["status"] == "DENIED"
+        assert st_deny["routed"] is False
+        assert st_deny["broker_acked"] is False
+
+        strat.on_order_canceled(
+            OrderCanceled(
+                trader_id=trader_id,
+                strategy_id=strat_id,
+                instrument_id=inst_id,
+                client_order_id=ClientOrderId("cid-nt-cxl"),
+                event_id=UUID4(),
+                ts_event=ts_ns + 5_000_000,
+                ts_init=ts_ns + 5_000_000,
+                reconciliation=False,
+                venue_order_id=VenueOrderId("IB-NT-9002"),
+                account_id=account_nt,
+                reason="USER_CANCEL",
+            )
+        )
+        st_cxl = strat.order_event_state("cid-nt-cxl")
+        assert st_cxl is not None
+        assert st_cxl["status"] == "CANCELED"
+        assert st_cxl["canceled"] is True
+
+        # 4. Fail-closed Cache / Portfolio unavailability & mismatch while running.
+        orig_cache, orig_portfolio = transport._cache, transport._portfolio
+        try:
+            transport._portfolio = SimpleNamespace(is_completely_net_flat=lambda: False)
+            mismatch = transport.fetch_positions()
+            assert mismatch.available is False
+            assert mismatch.reason == "NAUTILUS_PORTFOLIO_CACHE_MISMATCH"
+            rec_mismatch = adapter.reconcile_broker_state()
+            assert rec_mismatch["reconciled"] is False
+            assert rec_mismatch["read_available"] is False
+            assert rec_mismatch["reason"] == "NAUTILUS_PORTFOLIO_CACHE_MISMATCH"
+            assert adapter.submitter is not None
+            assert adapter.submitter.is_ready() is False
+            assert (
+                adapter.submitter.block_reason()
+                == "IBKR_BROKER_STATE_UNAVAILABLE:NAUTILUS_PORTFOLIO_CACHE_MISMATCH"
+            )
+
+            def _boom() -> list[Any]:
+                raise RuntimeError("cache io fault")
+
+            transport._cache = SimpleNamespace(
+                orders_open=_boom, orders=_boom, positions_open=_boom
+            )
+            cache_fail = transport.fetch_open_orders()
+            assert cache_fail.available is False
+            assert cache_fail.reason == "NAUTILUS_CACHE_QUERY_FAILED"
+        finally:
+            transport._cache = orig_cache
+            transport._portfolio = orig_portfolio
+
+        await transport.stop_async()
+
+    asyncio.run(_exercise_live_node())
+    assert transport.is_connected() is False
+    assert len(captured_events) >= 6
+
+    transport.dispose()
+    assert transport.is_connected() is False
+    disposed_pos = transport.fetch_positions()
+    assert disposed_pos.available is False
+    assert disposed_pos.reason == "NAUTILUS_TRANSPORT_DISPOSED"
+
+
+def test_execution_normal_entry_ibkr_positive_and_unavailable_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise execution.run_execution normal entry on IBKR positive + unavailable controls."""
+
+    class _FakeQuoteClient:
+        def get_stock_latest_quote(self, _req: Any) -> dict[str, Any]:
+            return {
+                "NVDA": SimpleNamespace(
+                    bid_price=139.98, ask_price=140.02, timestamp=datetime.now(UTC)
+                )
+            }
+
+    class _FakePaperClient(_FakeTradingClient):
+        def __init__(self, acct_id: str) -> None:
+            super().__init__()
+            self._acct_id = acct_id
+
+        def get_account(self) -> Any:
+            return SimpleNamespace(
+                id=self._acct_id,
+                equity="100000",
+                last_equity="100000",
+                buying_power="200000",
+                cash="100000",
+                status="ACTIVE",
+                trading_blocked=False,
+                account_blocked=False,
+                transfers_blocked=False,
+            )
+
+        def get_all_positions(self) -> list[Any]:
+            return []
+
+        def get_orders(self, *_args: Any, **_kwargs: Any) -> list[Any]:
+            return []
+
+        def get_clock(self) -> Any:
+            return SimpleNamespace(is_open=False)
+
+    def _run_once(case_dir: Path, *, wire_ibkr: bool) -> tuple[dict[str, Any], _StubIbkrTransport]:
+        now = datetime.now(UTC)
+        now_iso = now.isoformat()
+        clients = {
+            a: _FakePaperClient(f"00000000-0000-4000-8000-{idx:012d}")
+            for idx, a in enumerate(ALPACA_LANE_PROFILES, start=1)
+        }
+        farm = PaperFarmCoordinator(
+            case_dir, alpaca_clients=clients, auto_wire_ibkr_submitter=False
+        )
+        transport = _StubIbkrTransport()
+        if wire_ibkr:
+            acct = _du_test_account("8877665")
+            farm.ibkr.attach_native_submitter(
+                account_id=acct,
+                transport=transport,
+                early_permission_verified=True,
+                overnight_permission_verified=True,
+                synthetic_supervisor_armed=True,
+            )
+            assert farm.ibkr.submitter is not None
+            farm.ibkr.submitter.heartbeat_synthetic_supervisor(now_utc=now)
+        farm.ibkr.write_status(
+            gateway_ready=True, equity=200_000.0, tcp_reachable=True, now_utc=now
+        )
+
+        mover = {
+            **MOVER_ADMISSION_EVIDENCE,
+            "symbol": "NVDA",
+            "side": "SELL",
+            "session": "OVERNIGHT",
+            "bar_close_utc": now_iso,
+            "last_price": 140.0,
+            "natr_pct": 0.02,
+            "rvol_normalized": 3.5,
+            "extreme_mover_eligible": True,
+            "shortable": True,
+            "easy_to_borrow": True,
+            "borrow_source": "ibkr_paper_4002",
+        }
+        (case_dir / "live_whole_market_movers_manifest.json").write_text(
+            json.dumps(
+                {
+                    "generated_at_utc": now_iso,
+                    "macro_regime": {
+                        "regime": -1,
+                        "vix_available": True,
+                        "vix_proxy_daily_pct": 0.5,
+                        "stress_vix_level": 18,
+                    },
+                    "entries": [mover],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        stop = threading.Event()
+        subscribed = threading.Event()
+        published_once = threading.Event()
+
+        class _Stream:
+            def __init__(self, *_args: Any, feed: Any) -> None:
+                self.feed = feed
+                self.callback: Any = None
+
+            def subscribe_trades(self, callback: Any, *symbols: str) -> None:
+                self.callback = callback
+                if self.feed == DataFeed.SIP and "NVDA" in symbols:
+                    subscribed.set()
+
+            def run(self) -> None:
+                if self.feed == DataFeed.SIP:
+                    if wire_ibkr:
+                        assert subscribed.wait(10)
+                        asyncio.run(
+                            self.callback(
+                                SimpleNamespace(
+                                    symbol="NVDA", price=140.0, timestamp=datetime.now(UTC)
+                                )
+                            )
+                        )
+                    else:
+                        assert published_once.wait(10)
+                    stop.set()
+                assert stop.wait(10)
+
+            def stop(self) -> None:
+                stop.set()
+
+        monkeypatch.setattr(execution, "STEADY_STATE_REPORT_INTERVAL_SECS", 0.0)
+        monkeypatch.setattr(execution, "StockDataStream", _Stream)
+        monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+        monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
+        monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _: farm)
+        monkeypatch.setattr(farm, "trade_update_streams", lambda: {})
+        monkeypatch.setattr(eng, "classify_us_equity_session_et", lambda _: "OVERNIGHT")
+        monkeypatch.setattr(
+            execution.ExtremeMoverScanner,
+            "from_env",
+            lambda: SimpleNamespace(data_client=_FakeQuoteClient()),
+        )
+        # Ensure submitter session contract resolves OVERNIGHT regardless of wall-clock ET hour.
+        ovn_contract = resolve_ibkr_session_order_contract(
+            "OVERNIGHT", now_utc=datetime(2026, 12, 7, 2, 10, tzinfo=UTC)
+        )
+        monkeypatch.setattr(
+            "tier0_sota.live.paper_farm.resolve_ibkr_session_order_contract",
+            lambda *_a, **_kw: ovn_contract,
+        )
+        monkeypatch.setattr(
+            "tier0_sota.live.ibkr_submitter.resolve_ibkr_session_order_contract",
+            lambda *_a, **_kw: ovn_contract,
+        )
+        publisher = Mock(spec=execution.ValkeyExecutionPublisher)
+        publisher.publish.side_effect = lambda doc: (
+            published_once.set()
+            if doc.get("paper_lane_assignments", {}).get("candidates")
+            else None
+        )
+        execution.run_execution(case_dir, stop=stop, valkey_publisher=publisher)
+        status = json.loads((case_dir / "paper_farm_execution_status.json").read_text("utf-8"))
+        assert all(not c.submitted_requests for c in clients.values())
+        return status, transport
+
+    # 1. Positive control: wired IBKR submitter submits natively on tick with zero Alpaca leak.
+    pos_status, pos_transport = _run_once(tmp_path / "pos", wire_ibkr=True)
+    assert len(pos_transport.submitted) == 1
+    assert (
+        pos_status["paper_lane_assignments"]["candidates"]["NVDA"]["account"] == IBKR_PAPER_ACCOUNT
+    )
+    assert pos_status["paper_lane_assignments"]["candidates"]["NVDA"]["plan_only"] is False
+
+    # 2. Unavailable control: unarmed IBKR submitter holds fail-closed with zero orders.
+    unarmed_status, unarmed_transport = _run_once(tmp_path / "unarmed", wire_ibkr=False)
+    assert len(unarmed_transport.submitted) == 0
+    assert (
+        unarmed_status["paper_lane_assignments"]["candidates"]["NVDA"]["account"]
+        == IBKR_PAPER_ACCOUNT
+    )
+    assert unarmed_status["paper_lane_assignments"]["candidates"]["NVDA"]["plan_only"] is True
+    queue = {row["symbol"]: row for row in unarmed_status["next_mover_rotation_queue"]}
+    assert queue["NVDA"]["hold_reason"] == "IBKR_SUBMITTER_UNARMED"
+    assert queue["NVDA"]["actionable_now"] is False
+
+
+def test_single_writer_flock_exclusivity_and_fail_closed_owner_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify OS fcntl.flock non-blocking single-writer exclusivity & fail-closed owner checks."""
+    clients = {a: _FakeTradingClient() for a in ALPACA_LANE_PROFILES}
+    farm = PaperFarmCoordinator(tmp_path, alpaca_clients=clients, auto_wire_ibkr_submitter=False)
+    now = datetime.now(UTC)
+
+    # 1. First lock acquires cleanly; concurrent second acquire immediately fails closed.
+    lock1 = execution.PaperFarmWriterLock(tmp_path, runner_id="runner-alpha")
+    lock1.acquire()
+    assert lock1.is_held is True
+    inode_before = lock1.lock_path.stat().st_ino
+    meta = json.loads(lock1.lock_path.read_text("utf-8"))
+    assert meta["writer_pid"] == os.getpid()
+    assert meta["runner_id"] == "runner-alpha"
+
+    lock2 = execution.PaperFarmWriterLock(tmp_path, runner_id="runner-beta")
+    with pytest.raises(PermissionError, match=execution.EXTERNAL_FARM_WRITER_LOCK_HELD):
+        lock2.acquire()
+    assert lock2.is_held is False
+
+    # 2. Probe and _has_live_external_farm_owner respect the held lock; own lock never self-locks.
+    held, info = execution._probe_external_writer_lock(tmp_path)
+    assert held is True
+    assert info is not None
+    assert info["reason"] == execution.EXTERNAL_FARM_WRITER_LOCK_HELD
+    assert info["writer_pid"] == os.getpid()
+    assert info["runner_id"] == "runner-alpha"
+
+    ext_without_own, ext_info = execution._has_live_external_farm_owner(farm, now)
+    assert ext_without_own is True
+    assert ext_info is not None
+    assert ext_info["reason"] == execution.EXTERNAL_FARM_WRITER_LOCK_HELD
+
+    farm._writer_lock = lock1
+    ext_with_own, ext_own_info = execution._has_live_external_farm_owner(farm, now)
+    assert ext_with_own is False
+    assert ext_own_info is None
+
+    # 3. execution.run_execution fails closed immediately when another holder holds the flock.
+    monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+    with pytest.raises(PermissionError, match=execution.EXTERNAL_FARM_WRITER_LOCK_HELD):
+        execution.run_execution(tmp_path, stop=threading.Event())
+
+    # 4. Release preserves the lock file inode and permits clean handoff.
+    farm._writer_lock = None
+    lock1.release()
+    assert lock1.is_held is False
+    assert lock1.lock_path.exists()
+    assert lock1.lock_path.stat().st_ino == inode_before
+    assert execution._probe_external_writer_lock(tmp_path) == (False, None)
+    with execution.PaperFarmWriterLock(tmp_path, runner_id="runner-gamma") as lock3:
+        assert lock3.is_held is True
+        assert lock3.lock_path.stat().st_ino == inode_before
+
+    # 5. Malformed, missing, future-dated, and stale-live-PID status files all fail closed.
+    pa1 = farm.lanes["ALPACA_PA1"]
+    pa1.status_path.write_text("{not-json", encoding="utf-8")
+    blocked_json, info_json = execution._has_live_external_farm_owner(farm, now)
+    assert blocked_json is True
+    assert info_json is not None and info_json["reason"] == "STATUS_INVALID_JSON"
+
+    pa1.status_path.write_text(json.dumps({"writer_pid": os.getpid()}), encoding="utf-8")
+    blocked_hb, info_hb = execution._has_live_external_farm_owner(farm, now)
+    assert blocked_hb is True
+    assert info_hb is not None and info_hb["reason"] == "HEARTBEAT_MISSING"
+
+    future_ts = (now + timedelta(seconds=60)).isoformat()
+    pa1.status_path.write_text(
+        json.dumps({"writer_pid": os.getpid(), "heartbeat_utc": future_ts}), encoding="utf-8"
+    )
+    blocked_fut, info_fut = execution._has_live_external_farm_owner(farm, now)
+    assert blocked_fut is True
+    assert info_fut is not None and info_fut["reason"] == "HEARTBEAT_FUTURE_DATED"
+
+    distinct_live_pid = os.getppid() if os.getppid() != os.getpid() else 1
+    stale_ts = (now - timedelta(seconds=600)).isoformat()
+    pa1.status_path.write_text(
+        json.dumps({"writer_pid": distinct_live_pid, "heartbeat_utc": stale_ts}), encoding="utf-8"
+    )
+    blocked_stale, info_stale = execution._has_live_external_farm_owner(farm, now)
+    assert blocked_stale is True
+    assert info_stale is not None and info_stale["reason"] == "STALE_HEARTBEAT_LIVE_EXTERNAL_PID"

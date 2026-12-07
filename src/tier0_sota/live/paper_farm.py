@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Collection, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -50,11 +50,27 @@ from tier0_sota import conviction
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
 from tier0_sota.catalysts import PrePlannedCatalystFactorV1, assert_catalyst_pit_safe
+from tier0_sota.live import ibkr_submitter as _ibkr_submitter
 from tier0_sota.live.compounding_feedback import (
     atomic_write_json,
     evaluate_symbol_feedback_gate,
     read_json_retry,
 )
+from tier0_sota.live.ibkr_submitter import (
+    IBKR_NATIVE_CLIENT_ID,
+    IbkrNativePaperSubmitter,
+    IbkrPaperTransport,
+    _normalize_transport_read,
+    inspect_nautilus_ibkr_capabilities,
+    is_ibkr_native_submitter_auto_wire_enabled,
+    resolve_ibkr_paper_account_id,
+    resolve_ibkr_session_order_contract,
+    resolve_ibkr_session_permissions_and_supervisor,
+    validate_ibkr_paper_account_id,
+    validate_ibkr_paper_endpoint,
+)
+
+_PAPER_FARM_RUNNER_ID = f"paper-farm-{os.getpid()}-{uuid4().hex[:8]}"
 
 __all__ = [
     "ALPACA_LANE_PROFILES",
@@ -1288,11 +1304,14 @@ class CrossLaneSymbolLock:
             self._owners = dict(verified_owners)
 
 
-def _verified_etb(meta: Mapping[str, Any]) -> bool:
+def _verified_etb(meta: Mapping[str, Any], *, allow_ibkr: bool = False) -> bool:
+    allowed_sources = (
+        ("alpaca_paper_asset", "ibkr_paper_4002") if allow_ibkr else ("alpaca_paper_asset",)
+    )
     return (
         meta.get("shortable") is True
         and meta.get("easy_to_borrow") is True
-        and meta.get("borrow_source") == "alpaca_paper_asset"
+        and meta.get("borrow_source") in allowed_sources
     )
 
 
@@ -2602,7 +2621,8 @@ def select_short_or_inverse_fallback(
         return None
     meta = borrow_meta or {}
     sym_u = symbol.strip().upper()
-    is_etb = _verified_etb(meta)
+    is_etb_alpaca = _verified_etb(meta)
+    is_etb_ibkr = ibkr_ready and _verified_etb(meta, allow_ibkr=True)
     if market_regime not in (-1, 0, 1):
         return None
     raw_side = str(meta.get("side") or "").strip().upper()
@@ -2638,7 +2658,9 @@ def select_short_or_inverse_fallback(
     ):
         if neutral_short and sym_u in INVERSE_HEDGE_SYMBOLS:
             return None
-        if is_etb and (session != "OVERNIGHT" or ibkr_ready):
+        if (is_etb_ibkr and session in ("OVERNIGHT", "EARLY")) or (
+            is_etb_alpaca and session not in ("OVERNIGHT", "EARLY")
+        ):
             return sym_u, "SHORT", "DIRECT_SHORT_ETB"
         explicit_inv = str(meta.get("inverse_hedge_symbol") or "").strip().upper()
         if explicit_inv in INVERSE_HEDGE_SYMBOLS:
@@ -3044,7 +3066,11 @@ def preferred_situation_lane_order(
         or tag in ("CRASH_INVERSE_HEDGE", "CRASH_HEDGE_INVERSE")
         for tag in (origin.strip().upper(), arch, stage)
     )
-    if session.upper() == "OVERNIGHT" and side.upper() in ("SHORT", "SELL") and not inverse:
+    sess_u = session.strip().upper()
+    if sess_u == "EARLY" and not inverse:
+        fallback = _LANE_FALLBACK_ORDER["ALPACA_PA3"]
+        return (IBKR_PAPER_ACCOUNT, *fallback) if ibkr_ready else fallback
+    if sess_u == "OVERNIGHT" and side.upper() in ("SHORT", "SELL") and not inverse:
         fallback = _LANE_FALLBACK_ORDER["ALPACA_PA3"]
         return (IBKR_PAPER_ACCOUNT, *fallback) if ibkr_ready else fallback
     natr = _parse_optional_decimal(natr_pct)
@@ -4227,7 +4253,7 @@ def resolve_lane_entry_plan(
     if not math.isfinite(now) or now < 0:
         raise ValueError("Paper assignment requires a finite non-negative clock")
     available = {k: v for k, v in lanes.items() if _paper_lane_available(v, now)}
-    if session not in SESSIONS_24X5:
+    if session not in (*SESSIONS_24X5, "EARLY"):
         return None
     source = symbol.strip().upper()
     target, effective_side = source, side
@@ -4264,24 +4290,24 @@ def resolve_lane_entry_plan(
             raise PermissionError("Paper catalyst factor requires prewall_enforced=True")
     if not archetype and signal is None and eff_cf is not None and eff_cf.archetype_hint:
         archetype = eff_cf.archetype_hint
-    overnight_short = session == "OVERNIGHT" and side == "SHORT"
+    overnight_short = session in ("OVERNIGHT", "EARLY") and side == "SHORT"
     direct_etb = (
         origin == "DIRECT_SHORT_ETB"
         or (signal is not None and signal.etb_available)
-        or _verified_etb(market_rows.get(source, {}))
+        or _verified_etb(market_rows.get(source, {}), allow_ibkr=ibkr_ready)
     )
     max_margin = (
         conviction.DEFAULT_MAX_MARGIN_LEVERAGE if leverage_ceiling is None else leverage_ceiling
     )
+    ibkr_early_long = session == "EARLY" and side == "LONG"
     use_ibkr = bool(
-        overnight_short
-        and direct_etb
+        ((overnight_short and direct_etb) or ibkr_early_long)
         and preferred_situation_lane_order(
             origin=origin, archetype=archetype, session=session, side=side, ibkr_ready=ibkr_ready
         )[0]
         == IBKR_PAPER_ACCOUNT
         and ibkr is not None
-        and ibkr.port == 4002
+        and ibkr.port in (4002, 7497)
         and _paper_lane_available(ibkr, now)
     )
     prefer_proxy = not use_ibkr and (
@@ -4404,7 +4430,8 @@ def resolve_lane_entry_plan(
     natr = _to_finite_decimal(raw_natr if raw_natr is not None else "0.015", "natr_pct")
     selected_lane: AlpacaPaperLane | None = None
     if use_ibkr and ibkr is not None:
-        ibkr_equity = ibkr.verified_equity()
+        ibkr_now = datetime.fromtimestamp(now_s, tz=UTC) if now_s is not None else None
+        ibkr_equity = ibkr.verified_equity(now_utc=ibkr_now)
         if ibkr_equity is None or ibkr_equity <= 0:
             return None
         account, lane_id, venue = IBKR_PAPER_ACCOUNT, "IBKR_SMART_24X5", "IBKR_PAPER_4002"
@@ -4438,7 +4465,8 @@ def resolve_lane_entry_plan(
             selected_lane.profile["max_notional_pct"],
         )
     _, schedule = eng.select_pooled_trailing_schedule(natr)
-    prof = eng.get_session_protection_profile(session, schedule)
+    prof_session = "OVERNIGHT" if session == "EARLY" else session
+    prof = eng.get_session_protection_profile(prof_session, schedule)
     collar = RTH_ENTRY_COLLAR_PCT if session == "RTH" else prof.limit_collar_pct
     if entry_collar_override is not None:
         ovr_collar = _to_finite_decimal(entry_collar_override, "entry_collar_override")
@@ -6521,12 +6549,14 @@ class AlpacaPaperLane:
             else int(open_positions_count)
         )
         is_paper = self.environment == "PAPER"
+        now_iso = datetime.now(UTC).isoformat()
         payload = {
             **prior,
             "schema_version": (
                 "tier0.alpaca-paper-lane.v1" if is_paper else "tier0.alpaca-live-lane.v1"
             ),
-            "generated_at_utc": datetime.now(UTC).isoformat(),
+            "generated_at_utc": now_iso,
+            "heartbeat_utc": now_iso,
             "account_alias": self.account,
             "lane_id": self.profile["lane_id"],
             "venue_profile": self.venue_profile,
@@ -6542,6 +6572,8 @@ class AlpacaPaperLane:
             "open_positions_count": pos_count,
             "daily_drawdown_pct": float(self.breaker.drawdown_pct),
             "breaker_tripped": not self.breaker.allow_entry(),
+            "writer_pid": os.getpid(),
+            "runner_id": _PAPER_FARM_RUNNER_ID,
             **{k: max(v, int(prior.get(k, 0))) for k, v in self.counters.items()},
         }
         _atomic_write_json(self.status_path, payload)
@@ -6550,18 +6582,21 @@ class AlpacaPaperLane:
 
 @dataclass
 class IbkrPaperAdapter:
-    """IBKR :4002 Paper adapter delegating to NautilusTrader v2 LiveNode specs."""
+    """IBKR :4002 Paper adapter wired to pinned NautilusTrader 2.0.0rc9 native submitter."""
 
     manifest_dir: Path
     port: int = 4002
-    client_id: int = 101
+    client_id: int = IBKR_NATIVE_CLIENT_ID
     paper_only: bool = True
     live_execution_enabled: bool = False
     rate_budget_max_rpm: int = IBKR_PAPER_MAX_RPM
     start_equity: Decimal = Decimal("100000")
     symbol_lock: CrossLaneSymbolLock = field(default_factory=CrossLaneSymbolLock)
+    submitter: IbkrNativePaperSubmitter | None = None
     rate_budget: rk.ProtectiveExitRateBudget = field(init=False)
     breaker: rk.DailyDrawdownBreaker = field(init=False)
+    counters: dict[str, int] = field(init=False)
+    runner_id: str = field(default_factory=lambda: _PAPER_FARM_RUNNER_ID, init=False)
     _budget_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -6570,6 +6605,13 @@ class IbkrPaperAdapter:
         self.connection_spec = eng.build_ibkr_paper_connection_spec(
             host="127.0.0.1", port=self.port, client_id=self.client_id
         )
+        validate_ibkr_paper_endpoint(
+            host="127.0.0.1",
+            port=self.port,
+            client_id=self.client_id,
+            paper_only=self.paper_only,
+            live_execution_enabled=self.live_execution_enabled,
+        )
         self.rate_budget = rk.ProtectiveExitRateBudget(
             self.rate_budget_max_rpm, rk.MIN_EXIT_RATE_RESERVE_FRACTION
         )
@@ -6577,6 +6619,192 @@ class IbkrPaperAdapter:
         self.node_config = eng.build_venue_live_node_config(
             "IBKR_PAPER_4002", rate_budget_max_rpm=self.rate_budget_max_rpm
         )
+        self.counters = {
+            "orders_submitted": 0,
+            "orders_accepted": 0,
+            "orders_rejected": 0,
+            "fills": 0,
+            "auto_shorts": 0,
+            "reverses": 0,
+            "reentries": 0,
+            "fast_sells": 0,
+            "extended_hours_orders": 0,
+            "extended_hours_protected": 0,
+            "ibkr_error_100": 0,
+            "ibkr_error_162": 0,
+            "ibkr_error_201": 0,
+            "ibkr_error_354": 0,
+            "ibkr_error_10311": 0,
+        }
+
+    def attach_native_submitter(
+        self,
+        *,
+        account_id: str,
+        transport: IbkrPaperTransport,
+        synthetic_supervisor_armed: bool = False,
+        early_permission_verified: bool = False,
+        overnight_permission_verified: bool = False,
+        include_early_supported: bool = False,
+        synthetic_exit_route_verified: bool = True,
+    ) -> IbkrNativePaperSubmitter:
+        """Attach a verified DU* paper-only NautilusTrader 2.0.0rc9 native submitter."""
+        self.submitter = IbkrNativePaperSubmitter(
+            manifest_dir=self.manifest_dir,
+            duckdb_path=self.duckdb_path,
+            account_id=account_id,
+            transport=transport,
+            rate_budget=self.rate_budget,
+            breaker=self.breaker,
+            symbol_lock=self.symbol_lock,
+            host="127.0.0.1",
+            port=self.port,
+            client_id=self.client_id,
+            paper_only=self.paper_only,
+            live_execution_enabled=self.live_execution_enabled,
+            synthetic_supervisor_armed=synthetic_supervisor_armed,
+            early_permission_verified=early_permission_verified,
+            overnight_permission_verified=overnight_permission_verified,
+            include_early_supported=include_early_supported,
+            synthetic_exit_route_verified=synthetic_exit_route_verified,
+        )
+        return self.submitter
+
+    def auto_attach_native_submitter(
+        self,
+        *,
+        account_id: str | None = None,
+        env: Mapping[str, str] | None = None,
+        transport_factory: Callable[..., IbkrPaperTransport] | None = None,
+        synthetic_supervisor_armed: bool | None = None,
+        early_permission_verified: bool | None = None,
+        overnight_permission_verified: bool | None = None,
+        include_early_supported: bool = False,
+    ) -> IbkrNativePaperSubmitter | None:
+        """Auto-wire the upstream Nautilus IBKR paper transport when DU* paper config is present.
+
+        Strictly paper-only and fail-closed:
+        - Refuses ``LIVE_EXECUTION_ENABLED=true``, ``paper_only=False``, non-DU accounts,
+          non-loopback hosts, forbidden live ports, or probe ``client_id=97``.
+        - Leaves ``self.submitter is None`` (``IBKR_SUBMITTER_UNARMED``) when unconfigured or
+          explicitly disabled via ``TIER0_IBKR_NATIVE_SUBMITTER_ENABLED=false``.
+        - ``early_permission_verified``, ``overnight_permission_verified``, and
+          ``synthetic_supervisor_armed`` default fail-closed to ``False`` unless backed by
+          truthful observed status evidence or explicit verified config.
+        """
+        if self.submitter is not None:
+            return self.submitter
+        source = os.environ if env is None else env
+        if str(source.get("LIVE_EXECUTION_ENABLED", "false")).strip().lower() == "true":
+            raise PermissionError("IBKR live execution prohibited; paper_only=True required.")
+        validate_ibkr_paper_endpoint(
+            host="127.0.0.1",
+            port=self.port,
+            client_id=self.client_id,
+            paper_only=self.paper_only,
+            live_execution_enabled=self.live_execution_enabled,
+        )
+        if not is_ibkr_native_submitter_auto_wire_enabled(env=env):
+            return None
+        du_acct = (
+            validate_ibkr_paper_account_id(account_id)
+            if account_id is not None
+            else resolve_ibkr_paper_account_id(
+                self.manifest_dir,
+                env=env,
+                host="127.0.0.1",
+                port=self.port,
+                client_id=self.client_id,
+                paper_only=self.paper_only,
+                live_execution_enabled=self.live_execution_enabled,
+            )
+        )
+        if du_acct is None:
+            return None
+        verified = resolve_ibkr_session_permissions_and_supervisor(
+            self.manifest_dir,
+            env=env,
+            host="127.0.0.1",
+            port=self.port,
+        )
+        eff_synth_armed = (
+            bool(synthetic_supervisor_armed)
+            if synthetic_supervisor_armed is not None
+            else verified["synthetic_supervisor_armed"]
+        )
+        eff_early_ok = (
+            bool(early_permission_verified)
+            if early_permission_verified is not None
+            else verified["early_permission_verified"]
+        )
+        eff_overnight_ok = (
+            bool(overnight_permission_verified)
+            if overnight_permission_verified is not None
+            else verified["overnight_permission_verified"]
+        )
+        eff_synth_route = (
+            verified["synthetic_exit_route_verified"]
+            if synthetic_supervisor_armed is None
+            else eff_synth_armed
+        )
+        factory = (
+            transport_factory
+            if transport_factory is not None
+            else _ibkr_submitter.build_nautilus_ibkr_paper_transport
+        )
+        transport = factory(
+            account_id=du_acct,
+            host="127.0.0.1",
+            port=self.port,
+            client_id=self.client_id,
+            paper_only=self.paper_only,
+            live_execution_enabled=self.live_execution_enabled,
+        )
+        return self.attach_native_submitter(
+            account_id=du_acct,
+            transport=transport,
+            synthetic_supervisor_armed=eff_synth_armed,
+            early_permission_verified=eff_early_ok,
+            overnight_permission_verified=eff_overnight_ok,
+            include_early_supported=include_early_supported,
+            synthetic_exit_route_verified=eff_synth_route,
+        )
+
+    def close(self) -> None:
+        """Stop and dispose any attached Nautilus IBKR paper transport cleanly."""
+        sub = self.submitter
+        if sub is None:
+            return
+        stop_fn = getattr(sub.transport, "stop", None)
+        if callable(stop_fn):
+            stop_fn()
+        dispose_fn = getattr(sub.transport, "dispose", None)
+        if callable(dispose_fn):
+            dispose_fn()
+
+    def is_submitter_ready(
+        self,
+        *,
+        max_age_secs: float = 300.0,
+        now_utc: datetime | None = None,
+    ) -> bool:
+        """True iff gateway DU handshake is fresh AND native submitter is armed/connected."""
+        return (
+            self.submitter is not None
+            and self.submitter.is_ready(now_utc=now_utc)
+            and self.is_gateway_ready(max_age_secs=max_age_secs, now_utc=now_utc)
+        )
+
+    def submitter_block_reason(self, *, now_utc: datetime | None = None) -> str | None:
+        """Return explicit fail-closed reason why native IBKR submission is unavailable."""
+        if self.submitter is None:
+            return "IBKR_SUBMITTER_UNARMED"
+        sub_reason = self.submitter.block_reason(now_utc=now_utc)
+        if sub_reason is not None:
+            return sub_reason
+        if not self.is_gateway_ready(now_utc=now_utc):
+            return "IBKR_GATEWAY_NOT_READY"
+        return None
 
     def plan_guarded_order(
         self,
@@ -6593,7 +6821,7 @@ class IbkrPaperAdapter:
         risk_per_trade_pct: Decimal = Decimal("0.0050"),
         max_notional_pct: Decimal = Decimal("0.20"),
     ) -> dict[str, Any] | None:
-        """Build the native protected IBKR paper order spec.
+        """Build the native protected IBKR paper order spec with session-verified routing.
 
         A situation assignment is a preview: there is no submitter or acknowledgement
         to own its lock. The legacy burst API reserves its own symbol and RPM slot.
@@ -6602,7 +6830,7 @@ class IbkrPaperAdapter:
             raise PermissionError("IBKR live execution prohibited; paper_only=True required.")
         if self.port in eng.FORBIDDEN_LIVE_IBKR_PORTS or self.port not in (4002, 7497):
             raise PermissionError(f"Refused IBKR port {self.port}; Paper permits :4002 / :7497.")
-        if session not in ("RTH", "PRE_MARKET", "AFTER_HOURS", "OVERNIGHT"):
+        if session not in ("RTH", "PRE_MARKET", "AFTER_HOURS", "OVERNIGHT", "EARLY"):
             return None
         if not is_exit and not self.breaker.allow_entry():
             return None
@@ -6622,9 +6850,10 @@ class IbkrPaperAdapter:
         max_not_d = _to_finite_decimal(max_notional_pct, "max_notional_pct")
         if risk_d <= _DEC_ZERO or max_not_d <= _DEC_ZERO:
             raise ValueError("risk_per_trade_pct and max_notional_pct must be positive")
+        now_dt_opt = datetime.fromtimestamp(now_s, tz=UTC) if now_s is not None else None
         if entry_plan is not None and (
             is_exit
-            or not self.is_gateway_ready()
+            or not self.is_gateway_ready(now_utc=now_dt_opt)
             or (
                 entry_plan.account,
                 entry_plan.symbol,
@@ -6637,6 +6866,16 @@ class IbkrPaperAdapter:
         ):
             return None
         ts_s = now_s if now_s is not None else datetime.now(UTC).timestamp()
+        now_dt = datetime.fromtimestamp(ts_s, tz=UTC)
+        contract = resolve_ibkr_session_order_contract(
+            session,
+            now_utc=now_dt if now_s is not None or session == "EARLY" else None,
+            include_early_supported=(
+                self.submitter.include_early_supported if self.submitter is not None else False
+            ),
+        )
+        if not contract.admitted:
+            return None
         if entry_plan is not None:
             if sym in self.symbol_lock.snapshot() or not _paper_lane_available(self, ts_s):
                 return None
@@ -6650,8 +6889,9 @@ class IbkrPaperAdapter:
                     self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
                 return None
         sched, sp_map = eng.select_pooled_trailing_schedule(natr_d)
-        prof = eng.get_session_protection_profile(session, sp_map)
-        is_ext = session != "RTH"
+        prof_session = "OVERNIGHT" if contract.ibkr_session == "EARLY" else contract.ibkr_session
+        prof = eng.get_session_protection_profile(prof_session, sp_map)
+        is_ext = contract.ibkr_session != "RTH"
         entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
         lim_d = eng.compute_collared_entry_limit_price(ref_d, side, entry_collar)
         stop_d = rk.compute_capped_stop_price(
@@ -6680,11 +6920,7 @@ class IbkrPaperAdapter:
             if not is_exit and entry_plan is None:
                 self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
             return None
-        tags = [f"SESSION={session}"]
-        if is_ext:
-            tags.append(eng.IBKR_OUTSIDE_RTH_TAG)
-        if is_exit:
-            tags.append(eng.EXIT_TAG)
+        tags = contract.format_nautilus_tags(is_exit=is_exit)
         return {
             "account": IBKR_PAPER_ACCOUNT,
             "lane_id": "IBKR_SMART_24X5",
@@ -6694,20 +6930,290 @@ class IbkrPaperAdapter:
             "symbol": sym,
             "side": side,
             "qty": qty,
-            "session": session,
+            "session": contract.ibkr_session,
+            "ibkr_venue": contract.venue,
+            "ats_destination": contract.ats_destination,
+            "tif": contract.tif,
             "origin": origin,
             "is_exit": is_exit,
             **({"plan_only": True} if entry_plan is not None else {}),
             "trailing_schedule": sched,
-            "entry_order_type": "LIMIT" if (is_ext or not is_exit) else "MARKET",
+            "entry_order_type": contract.entry_order_type or "LIMIT",
             "limit_price": float(lim_d),
-            "stop_order_type": prof.order_mode,
+            "stop_order_type": contract.protective_order_type or prof.order_mode,
             "stop_price": float(stop_d),
             "stop_limit_price": float(stop_lim_d) if stop_lim_d is not None else None,
             "limit_collar_bps": float(prof.limit_collar_bps),
-            "outside_rth": prof.outside_rth,
+            "outside_rth": contract.outside_rth,
+            "omit_outside_rth": contract.omit_outside_rth,
+            "protective_exit_mechanism": contract.protective_exit_mechanism,
+            "resting_stop_supported": contract.resting_stop_supported,
             "tags": tags,
         }
+
+    def submit_guarded_entry(
+        self,
+        *,
+        symbol: str,
+        side: rk.Side,
+        ref_price: Decimal,
+        natr_pct: Decimal = Decimal("0.015"),
+        session: str = "OVERNIGHT",
+        origin: str = "AUTO_ENTRY",
+        entry_plan: PaperLaneEntryPlan | None = None,
+        client_order_id: str | None = None,
+        now_utc: datetime | None = None,
+        risk_per_trade_pct: Decimal = Decimal("0.0050"),
+        max_notional_pct: Decimal = Decimal("0.20"),
+    ) -> dict[str, Any]:
+        """Submit a guarded paper order natively through the NautilusTrader IBKR submitter."""
+        if not self.paper_only or self.live_execution_enabled:
+            raise PermissionError("IBKR live execution prohibited; paper_only=True required.")
+        if self.port in eng.FORBIDDEN_LIVE_IBKR_PORTS or self.port not in (4002, 7497):
+            raise PermissionError(f"Refused IBKR port {self.port}; Paper permits :4002 / :7497.")
+        if self.submitter is None:
+            return {
+                "admitted": False,
+                "status": "REFUSED",
+                "reason": "IBKR_SUBMITTER_UNARMED",
+                "account": IBKR_PAPER_ACCOUNT,
+                "symbol": symbol.strip().upper(),
+                "side": side,
+            }
+        ref_now = now_utc or datetime.now(UTC)
+        sym = symbol.strip().upper()
+        ref_d = _to_finite_decimal(ref_price, "ref_price")
+        natr_d = _to_finite_decimal(natr_pct, "natr_pct")
+        risk_d = _to_finite_decimal(risk_per_trade_pct, "risk_per_trade_pct")
+        max_not_d = _to_finite_decimal(max_notional_pct, "max_notional_pct")
+        contract = resolve_ibkr_session_order_contract(
+            session,
+            now_utc=ref_now,
+            include_early_supported=self.submitter.include_early_supported,
+        )
+        if not contract.admitted:
+            return {
+                "admitted": False,
+                "status": "REFUSED",
+                "reason": contract.refusal_reason or "SESSION_CLOSED_NO_IBKR_ROUTE",
+                "account": IBKR_PAPER_ACCOUNT,
+                "symbol": sym,
+                "side": side,
+            }
+        sched, sp_map = eng.select_pooled_trailing_schedule(natr_d)
+        prof_session = "OVERNIGHT" if contract.ibkr_session == "EARLY" else contract.ibkr_session
+        prof = eng.get_session_protection_profile(prof_session, sp_map)
+        is_ext = contract.ibkr_session != "RTH"
+        entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
+        lim_d = eng.compute_collared_entry_limit_price(ref_d, side, entry_collar)
+        stop_d = rk.compute_capped_stop_price(
+            lim_d,
+            side,
+            desired_stop=entry_plan.stop_price if entry_plan else None,
+            max_loss_pct=prof.initial_max_loss_pct,
+        )
+        stop_lim_d = (
+            eng.compute_collared_limit_price(stop_d, side, prof.limit_collar_pct)
+            if is_ext
+            else None
+        )
+        eq_basis = self.verified_equity(now_utc=ref_now) or self.start_equity
+        qty = rk.size_position_by_risk(
+            equity=eq_basis,
+            entry_price=lim_d,
+            stop_price=stop_d,
+            risk_per_trade_pct=risk_d,
+            max_notional_pct=entry_plan.capped_notional_pct(max_not_d * prof.max_notional_scale)
+            if entry_plan
+            else max_not_d * prof.max_notional_scale,
+        )
+        if entry_plan is not None:
+            qty = min(qty, entry_plan.qty)
+        if qty < 1:
+            return {
+                "admitted": False,
+                "status": "REFUSED",
+                "reason": "RISK_QTY_ZERO",
+                "account": IBKR_PAPER_ACCOUNT,
+                "symbol": sym,
+                "side": side,
+            }
+        res = self.submitter.submit_entry(
+            symbol=sym,
+            side=side,
+            qty=qty,
+            limit_price=lim_d,
+            stop_price=stop_d,
+            stop_limit_price=stop_lim_d,
+            session=session,
+            origin=origin,
+            client_order_id=client_order_id,
+            now_utc=ref_now,
+            trailing_schedule=sched,
+            limit_collar_bps=float(prof.limit_collar_bps),
+        )
+        self._sync_submitter_counters()
+        if res.get("admitted") is True:
+            if side == "SHORT":
+                self.counters["auto_shorts"] += 1
+            if "REVERSE" in origin.upper():
+                self.counters["reverses"] += 1
+            self.write_status(
+                gateway_ready=self.is_gateway_ready(now_utc=ref_now),
+                equity=float(eq_basis),
+                tcp_reachable=True,
+                observation=True,
+                now_utc=ref_now,
+            )
+        return res
+
+    def submit_guarded_exit(
+        self,
+        *,
+        symbol: str,
+        side: rk.Side,
+        qty: int,
+        limit_price: Decimal,
+        session: str = "OVERNIGHT",
+        client_order_id: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Submit a guarded protective exit via the native IBKR submitter."""
+        if self.submitter is None:
+            return {"admitted": False, "status": "REFUSED", "reason": "IBKR_SUBMITTER_UNARMED"}
+        res = self.submitter.submit_protective_exit(
+            symbol=symbol,
+            side=side,
+            qty=qty,
+            limit_price=limit_price,
+            session=session,
+            client_order_id=client_order_id,
+            now_utc=now_utc,
+        )
+        self._sync_submitter_counters()
+        return res
+
+    def handle_ibkr_error(
+        self,
+        error_code: int,
+        message: str = "",
+        *,
+        client_order_id: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Surface IBKR error codes fail-closed and persist updated telemetry."""
+        if self.submitter is not None:
+            out = self.submitter.handle_ibkr_error(
+                error_code, message, client_order_id=client_order_id, now_utc=now_utc
+            )
+            self._sync_submitter_counters()
+            self.write_status(
+                gateway_ready=self.is_gateway_ready(now_utc=now_utc),
+                equity=None,
+                observation=True,
+                now_utc=now_utc,
+            )
+            return out
+        key = f"ibkr_error_{int(error_code)}"
+        if key in self.counters:
+            self.counters[key] += 1
+        return {"error_code": int(error_code), "message": message, "counters": dict(self.counters)}
+
+    def trigger_synthetic_protective_exit(
+        self,
+        *,
+        symbol: str,
+        mark_price: Decimal,
+        session: str | None = None,
+        now_utc: datetime | None = None,
+        force: bool = False,
+        client_order_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate and execute an armed synthetic collared-LIMIT exit via the native submitter."""
+        if self.submitter is None:
+            return {"admitted": False, "status": "REFUSED", "reason": "IBKR_SUBMITTER_UNARMED"}
+        res = self.submitter.trigger_synthetic_protective_exit(
+            symbol=symbol,
+            mark_price=mark_price,
+            session=session,
+            now_utc=now_utc,
+            force=force,
+            client_order_id=client_order_id,
+        )
+        self._sync_submitter_counters()
+        self.write_status(
+            gateway_ready=self.is_gateway_ready(now_utc=now_utc),
+            equity=None,
+            observation=True,
+            now_utc=now_utc,
+        )
+        return res
+
+    def reconcile_broker_state(
+        self,
+        *,
+        open_orders: list[dict[str, Any]] | None = None,
+        executions: list[dict[str, Any]] | None = None,
+        positions: list[dict[str, Any]] | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Reconcile IBKR orders, unique execId fills (into DuckDB TCA), and coverage."""
+        if self.submitter is None:
+            return {
+                "reconciled": False,
+                "read_available": False,
+                "reason": "IBKR_SUBMITTER_UNARMED",
+            }
+        raw_orders = (
+            open_orders if open_orders is not None else self.submitter.transport.fetch_open_orders()
+        )
+        raw_execs = (
+            executions if executions is not None else self.submitter.transport.fetch_executions()
+        )
+        raw_pos = positions if positions is not None else self.submitter.transport.fetch_positions()
+        oo_ok, orders_in, oo_err = _normalize_transport_read(raw_orders)
+        ex_ok, execs_in, ex_err = _normalize_transport_read(raw_execs)
+        pos_ok, pos_in, pos_err = _normalize_transport_read(raw_pos)
+        if not (oo_ok and ex_ok and pos_ok):
+            fail_reason = oo_err or ex_err or pos_err or "IBKR_TRANSPORT_READ_UNAVAILABLE"
+            self.submitter.last_read_fault = fail_reason
+            self.write_status(
+                gateway_ready=self.is_gateway_ready(now_utc=now_utc),
+                equity=None,
+                observation=True,
+                now_utc=now_utc,
+            )
+            return {
+                "reconciled": False,
+                "read_available": False,
+                "reason": fail_reason,
+                "open_orders_available": oo_ok,
+                "executions_available": ex_ok,
+                "positions_available": pos_ok,
+                "unprotected_shares_count": self.submitter.unprotected_shares_count,
+            }
+        summary = self.submitter.reconcile_broker_state(
+            open_orders=orders_in,
+            executions=execs_in,
+            positions=pos_in,
+            record_tca_fn=self.record_broker_fill,
+            now_utc=now_utc,
+        )
+        self._sync_submitter_counters()
+        self.write_status(
+            gateway_ready=self.is_gateway_ready(now_utc=now_utc),
+            equity=None,
+            observation=True,
+            now_utc=now_utc,
+        )
+        return {"reconciled": True, "read_available": True, **summary}
+
+    def _sync_submitter_counters(self) -> None:
+        if self.submitter is None:
+            return
+        for key, val in self.submitter.counters.items():
+            if key in self.counters:
+                self.counters[key] = max(self.counters[key], int(val))
 
     @property
     def status_path(self) -> Path:
@@ -6863,10 +7369,36 @@ class IbkrPaperAdapter:
         gateway_ready: bool = False,
         equity: float | None = 100000.0,
         tcp_reachable: bool | None = None,
+        observation: bool = False,
+        now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        payload = {
+        prior: dict[str, Any] = {}
+        if self.status_path.is_file():
+            try:
+                raw_prior = json.loads(self.status_path.read_text("utf-8"))
+                if isinstance(raw_prior, dict):
+                    prior = raw_prior
+            except (OSError, json.JSONDecodeError):
+                prior = {}
+        self._sync_submitter_counters()
+        sub_snap = (
+            self.submitter.telemetry_snapshot(now_utc=now_utc)
+            if self.submitter is not None
+            else None
+        )
+        eff_equity = prior.get("equity") if (observation and equity is None) else equity
+        eff_tcp = (
+            prior.get("tcp_reachable") if (observation and tcp_reachable is None) else tcp_reachable
+        )
+        merged_counters = {
+            k: max(int(v), int(prior.get(k, 0)) if observation else 0)
+            for k, v in self.counters.items()
+        }
+        status_ts = (now_utc or datetime.now(UTC)).isoformat()
+        payload: dict[str, Any] = {
+            **(prior if observation else {}),
             "schema_version": "tier0.ibkr-paper-lane.v1",
-            "generated_at_utc": datetime.now(UTC).isoformat(),
+            "generated_at_utc": status_ts,
             "account_alias": IBKR_PAPER_ACCOUNT,
             "lane_id": "IBKR_SMART_24X5",
             "venue_profile": "IBKR_PAPER_4002",
@@ -6874,21 +7406,68 @@ class IbkrPaperAdapter:
             "paper_only": True,
             "live_execution_enabled": False,
             "ready": bool(gateway_ready),
-            "tcp_reachable": tcp_reachable,
-            "equity": equity,
-            "daily_drawdown_pct": 0.0,
+            "tcp_reachable": eff_tcp,
+            "equity": eff_equity,
+            "daily_drawdown_pct": float(self.breaker.drawdown_pct),
+            "breaker_tripped": not self.breaker.allow_entry(),
             "rate_budget_max_rpm": self.rate_budget_max_rpm,
             "exit_reserve_rpm": self.rate_budget.exit_reserve_rpm,
             "entry_modify_rpm_budget": self.rate_budget.max_rpm - self.rate_budget.exit_reserve_rpm,
-            "orders_submitted": 0,
-            "fills": 0,
-            "auto_shorts": 0,
-            "reverses": 0,
-            "reentries": 0,
-            "fast_sells": 0,
-            "extended_hours_orders": 0,
-            "extended_hours_protected": 0,
+            "writer_pid": os.getpid(),
+            "runner_id": self.runner_id,
+            "native_submitter_wired": bool(sub_snap is not None),
+            "worker_active": bool(sub_snap["worker_active"]) if sub_snap is not None else False,
+            "worker_client_id": int(sub_snap["worker_client_id"]) if sub_snap is not None else None,
+            "worker_heartbeat_utc": (
+                str(sub_snap["worker_heartbeat_utc"]) if sub_snap is not None else None
+            ),
+            "reconnecting": bool(sub_snap["reconnecting"]) if sub_snap is not None else False,
+            "entitlement_fault": (
+                bool(sub_snap["entitlement_fault"]) if sub_snap is not None else False
+            ),
+            "entitlement_fault_reason": (
+                sub_snap["entitlement_fault_reason"] if sub_snap is not None else None
+            ),
+            "last_read_fault": sub_snap["last_read_fault"] if sub_snap is not None else None,
+            "early_permission_verified": (
+                bool(sub_snap["early_permission_verified"]) if sub_snap is not None else False
+            ),
+            "overnight_permission_verified": (
+                bool(sub_snap["overnight_permission_verified"]) if sub_snap is not None else False
+            ),
+            "native_covered_shares": (
+                int(sub_snap["native_covered_shares"]) if sub_snap is not None else 0
+            ),
+            "enforceable_managed_covered_shares": (
+                int(sub_snap["enforceable_managed_covered_shares"]) if sub_snap is not None else 0
+            ),
+            "unprotected_shares_count": (
+                int(sub_snap["unprotected_shares_count"]) if sub_snap is not None else 0
+            ),
+            "synthetic_supervisor_armed": (
+                bool(sub_snap["synthetic_supervisor_armed"]) if sub_snap is not None else False
+            ),
+            "synthetic_exit_route_verified": (
+                bool(sub_snap["synthetic_exit_route_verified"]) if sub_snap is not None else False
+            ),
+            "synthetic_exit_demonstrated": (
+                bool(sub_snap["synthetic_exit_demonstrated"]) if sub_snap is not None else False
+            ),
+            "synthetic_supervisor_heartbeat_utc": (
+                sub_snap["synthetic_supervisor_heartbeat_utc"] if sub_snap is not None else None
+            ),
+            "first_broker_exercise_qualified": (
+                bool(sub_snap["first_broker_exercise_qualified"]) if sub_snap is not None else False
+            ),
+            "adapter_capabilities": (
+                sub_snap["adapter_capabilities"]
+                if sub_snap is not None
+                else inspect_nautilus_ibkr_capabilities().to_dict()
+            ),
+            **merged_counters,
         }
+        if sub_snap is not None and sub_snap.get("account_id"):
+            payload["account_id"] = sub_snap["account_id"]
         _atomic_write_json(self.status_path, payload)
         return payload
 
@@ -6909,6 +7488,9 @@ class PaperFarmCoordinator:
         data_client: Any | None = None,
         ibkr_port: int = 4002,
         alpaca_rate_budget_max_rpm: int | None = None,
+        ibkr_account_id: str | None = None,
+        ibkr_transport_factory: Callable[..., IbkrPaperTransport] | None = None,
+        auto_wire_ibkr_submitter: bool = True,
     ) -> None:
         self.manifest_dir = manifest_dir
         self.symbol_lock = CrossLaneSymbolLock()
@@ -6916,6 +7498,7 @@ class PaperFarmCoordinator:
         # Accounts that must all be present and healthy before entries are allowed.
         self.required_accounts: tuple[str, ...] = tuple(ALPACA_LANE_PROFILES)
         self._trade_update_streams: dict[str, Any] | None = None
+        self._writer_lock: Any = None
         if (
             alpaca_rate_budget_max_rpm is None
             and not str(os.environ.get("TIER0_ALPACA_RPM", "")).strip()
@@ -6957,6 +7540,11 @@ class PaperFarmCoordinator:
             manifest_dir=manifest_dir, port=ibkr_port, symbol_lock=self.symbol_lock
         )
         self.assert_single_environment()
+        if self.environment == "PAPER" and not self.autonomous_opt_in and auto_wire_ibkr_submitter:
+            self.ibkr.auto_attach_native_submitter(
+                account_id=ibkr_account_id,
+                transport_factory=ibkr_transport_factory,
+            )
 
     def assert_single_environment(self) -> None:
         """Fail closed unless every lane trades in this coordinator's one environment."""
@@ -6967,6 +7555,16 @@ class PaperFarmCoordinator:
             raise PermissionError(
                 f"Refused mixed-environment coordinator ({self.environment}): {', '.join(foreign)}"
             )
+
+    def close(self) -> None:
+        """Cleanly stop and dispose attached native transports owned by this coordinator."""
+        self.ibkr.close()
+
+    def __enter__(self) -> PaperFarmCoordinator:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def trade_update_streams(self) -> dict[str, Any]:
         """Per-account Alpaca trade-update streams: built once, never started here.
@@ -7383,13 +7981,21 @@ class PaperFarmCoordinator:
         )
 
     def dispatch_movers(
-        self, entries: list[dict[str, Any]], *, macro_regime: int, session: str
+        self,
+        entries: list[dict[str, Any]],
+        *,
+        macro_regime: int,
+        session: str,
+        now_utc: datetime | None = None,
     ) -> list[dict[str, Any]]:
-        """Dispatch protected Alpaca entries; the IBKR adapter only prepares order plans."""
+        """Dispatch protected Alpaca entries and native IBKR :4002 paper orders."""
         if self.environment != "PAPER":
             raise PermissionError(_NON_PAPER_REFUSAL)
         rows = {str(item.get("symbol", "")).strip().upper(): item for item in entries}
-        ibkr_ready = session == "OVERNIGHT" and self.ibkr.is_gateway_ready()
+        now_s = now_utc.timestamp() if now_utc is not None else None
+        ibkr_ready = session in ("OVERNIGHT", "EARLY") and self.ibkr.is_gateway_ready(
+            now_utc=now_utc
+        )
         routed: list[dict[str, Any]] = []
         for idx, item in enumerate(entries):
             plan = self.route_situations(
@@ -7399,20 +8005,35 @@ class PaperFarmCoordinator:
                 session=session,
                 fallback_index=idx,
                 ibkr_ready=ibkr_ready,
+                now_s=now_s,
             )
             if not isinstance(plan, PaperLaneEntryPlan):
                 continue
             target = rows[plan.symbol]
             if plan.account == IBKR_PAPER_ACCOUNT:
-                res = self.ibkr.plan_guarded_order(
-                    symbol=plan.symbol,
-                    side=plan.side,
-                    ref_price=plan.ref_price,
-                    session=session,
-                    origin=plan.origin,
-                    natr_pct=plan.natr_pct,
-                    entry_plan=plan,
-                )
+                if self.ibkr.submitter is not None:
+                    sub_res = self.ibkr.submit_guarded_entry(
+                        symbol=plan.symbol,
+                        side=plan.side,
+                        ref_price=plan.ref_price,
+                        session=session,
+                        origin=plan.origin,
+                        natr_pct=plan.natr_pct,
+                        entry_plan=plan,
+                        now_utc=now_utc,
+                    )
+                    res = sub_res if sub_res.get("admitted") is True else None
+                else:
+                    res = self.ibkr.plan_guarded_order(
+                        symbol=plan.symbol,
+                        side=plan.side,
+                        ref_price=plan.ref_price,
+                        session=session,
+                        origin=plan.origin,
+                        natr_pct=plan.natr_pct,
+                        entry_plan=plan,
+                        now_s=now_s,
+                    )
             else:
                 res = self.lanes[plan.account].submit_guarded_entry(
                     symbol=plan.symbol,
@@ -7665,9 +8286,15 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
         }
 
     def dispatch_movers(
-        self, entries: list[dict[str, Any]], *, macro_regime: int, session: str
+        self,
+        entries: list[dict[str, Any]],
+        *,
+        macro_regime: int,
+        session: str,
+        now_utc: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """Keep scanner entries on the existing live tier gate, never on a paper entry plan."""
+        del now_utc
         routed: list[dict[str, Any]] = []
         if not self.lanes:
             return routed

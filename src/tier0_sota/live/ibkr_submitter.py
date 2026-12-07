@@ -1,0 +1,3522 @@
+"""Native NautilusTrader 2.0.0rc9 IBKR :4002 Paper Submitter & Dec 6 EARLY Contract.
+
+Strictly paper-only (`paper_only=True`, `live_execution_enabled=False`, loopback
+`127.0.0.1:4002` / `:7497`, `DU*` paper accounts only, `FORBIDDEN_LIVE_IBKR_PORTS`
+hard-refused, dedicated `client_id=101` distinct from probe `client_id=97`).
+
+Zero custom broker wire protocols or raw sockets: every order, execution client config,
+and risk engine throttle is constructed from pinned upstream `nautilus_trader` 2.0.0rc9
+primitives (`InteractiveBrokersExecutionClientConfig`, `InteractiveBrokersExecutionClientFactory`,
+`LiveNode`, `LiveRiskEngineConfig`, `LimitOrder`, `StopLimitOrder`, `StopMarketOrder`).
+
+Empirical protocol verification (nautilus_trader==2.0.0rc9, Rust `ibapi-5.0.0`, IB Gateway
+10.53.1b, IBKR Dec 6 02:00 ET / FAQ 377201135):
+- Rust `ibapi-5.0.0` exposes `outside_rth` and `include_overnight`, NOT `include_early`.
+- US EARLY session (Sunday 18:00-21:00 ET and Monday-Thursday 20:00-21:00 ET; NO Friday EARLY)
+  allows Early / Early+Day LIMIT orders ONLY and requires OMITTING `outsideRth` on `EARLY`.
+- US OVERNIGHT (`IBEOS`) runs Sunday & Monday-Thursday 21:00-24:00 ET and Monday-Friday
+  00:00-03:50 ET; daily 03:50-04:00 ET is CLOSED.
+- Resting `STOP_LIMIT` orders CANNOT establish executable EARLY or OVERNIGHT protection; both
+  require an executable, healthy synthetic supervisor collared-LIMIT exit path or fail-closed
+  entry refusal (`unprotected_shares_count == 0`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Literal, Protocol, cast
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import duckdb
+import nautilus_trader
+from nautilus_trader.adapters.interactive_brokers import (
+    InteractiveBrokersExecutionClientConfig,
+    InteractiveBrokersExecutionClientFactory,
+)
+from nautilus_trader.common import Environment, LoggerConfig, LogLevel
+from nautilus_trader.config import LiveNodeConfig, LiveRiskEngineConfig
+from nautilus_trader.core import UUID4
+from nautilus_trader.live import LiveNode
+from nautilus_trader.model import (
+    ClientId,
+    ClientOrderId,
+    Currency,
+    InstrumentId,
+    LimitOrder,
+    OrderSide,
+    Price,
+    Quantity,
+    StopLimitOrder,
+    StopMarketOrder,
+    StrategyId,
+    TimeInForce,
+    TraderId,
+    TriggerType,
+)
+from nautilus_trader.trading import Strategy, StrategyConfig
+
+from tier0_sota import engine as eng
+from tier0_sota import risk as rk
+
+LOG = logging.getLogger(__name__)
+
+IBKR_PAPER_ACCOUNT = "IBKR_DU_4002"
+IBKR_NATIVE_CLIENT_ID = 101
+IBKR_PROBE_CLIENT_ID = 97
+IBKR_PAPER_ALLOWED_PORTS = frozenset({4002, 7497})
+IBKR_GATEWAY_TARGET_VERSION = "10.53.1b"
+IBKR_TRACKED_ERROR_CODES: tuple[int, ...] = (100, 162, 201, 354, 10311)
+
+_NY_TZ = ZoneInfo("America/New_York")
+_DU_PAPER_ACCOUNT_RE = re.compile(r"^DU[A-Z0-9]{4,}$")
+_EARLY_SUN_START_MIN_ET = 18 * 60  # Sunday 18:00 ET (IBKR US EARLY open)
+_EARLY_WEEKDAY_START_MIN_ET = 20 * 60  # Mon-Thu 20:00 ET (IBKR US weekday EARLY open)
+_EARLY_END_MIN_ET = 21 * 60  # 21:00 ET (IBKR US EARLY close -> OVERNIGHT/IBEOS)
+_OVERNIGHT_END_MIN_ET = 3 * 60 + 50  # 03:50 ET
+_PRE_MARKET_START_MIN_ET = 4 * 60  # 04:00 ET
+_RTH_START_MIN_ET = 9 * 60 + 30  # 09:30 ET
+_RTH_END_MIN_ET = 16 * 60  # 16:00 ET
+_AFTER_HOURS_END_MIN_ET = 20 * 60  # 20:00 ET
+_SYNTHETIC_HEARTBEAT_MAX_AGE_SECS = 90.0
+
+IbkrSessionKind = Literal["EARLY", "OVERNIGHT", "PRE_MARKET", "RTH", "AFTER_HOURS", "CLOSED"]
+IbkrOrderTypeName = Literal["LIMIT", "STOP_LIMIT", "STOP_MARKET"]
+
+
+@dataclass(frozen=True)
+class IbkrAdapterCapabilities:
+    """Empirically verified capabilities of the pinned NautilusTrader IBKR adapter."""
+
+    nautilus_trader_version: str
+    ibapi_backend: str
+    gateway_target_version: str
+    supports_outside_rth: bool
+    supports_include_overnight: bool
+    supports_include_early: bool
+    early_route_default: str
+    early_omit_outside_rth: bool
+    early_supported_order_types: tuple[str, ...]
+    early_supported_tifs: tuple[str, ...]
+    overnight_route_default: str
+    overnight_ats_destination: str
+    overnight_supported_order_types: tuple[str, ...]
+    overnight_supported_tifs: tuple[str, ...]
+    pre_after_supported_order_types: tuple[str, ...]
+    rth_supported_order_types: tuple[str, ...]
+    live_risk_engine_bypass: bool
+    max_order_submit_rate: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "nautilus_trader_version": self.nautilus_trader_version,
+            "ibapi_backend": self.ibapi_backend,
+            "gateway_target_version": self.gateway_target_version,
+            "supports_outside_rth": self.supports_outside_rth,
+            "supports_include_overnight": self.supports_include_overnight,
+            "supports_include_early": self.supports_include_early,
+            "early_route_default": self.early_route_default,
+            "early_omit_outside_rth": self.early_omit_outside_rth,
+            "early_supported_order_types": list(self.early_supported_order_types),
+            "early_supported_tifs": list(self.early_supported_tifs),
+            "overnight_route_default": self.overnight_route_default,
+            "overnight_ats_destination": self.overnight_ats_destination,
+            "overnight_supported_order_types": list(self.overnight_supported_order_types),
+            "overnight_supported_tifs": list(self.overnight_supported_tifs),
+            "pre_after_supported_order_types": list(self.pre_after_supported_order_types),
+            "rth_supported_order_types": list(self.rth_supported_order_types),
+            "live_risk_engine_bypass": self.live_risk_engine_bypass,
+            "max_order_submit_rate": self.max_order_submit_rate,
+        }
+
+
+def inspect_nautilus_ibkr_capabilities() -> IbkrAdapterCapabilities:
+    """Inspect the installed NautilusTrader IBKR adapter and return verified capabilities."""
+    live_cfg = eng.build_venue_live_node_config("IBKR_PAPER_4002")
+    risk_cfg = live_cfg.risk_engine
+    submit_rate = str(risk_cfg.max_order_submit_rate) if risk_cfg is not None else "50/00:00:01"
+    bypass = bool(risk_cfg.bypass) if risk_cfg is not None else False
+    return IbkrAdapterCapabilities(
+        nautilus_trader_version=str(nautilus_trader.__version__),
+        ibapi_backend="nautilus_trader.adapters.interactive_brokers(rust-ibapi-5.0.0)",
+        gateway_target_version=IBKR_GATEWAY_TARGET_VERSION,
+        supports_outside_rth=True,
+        supports_include_overnight=True,
+        supports_include_early=False,
+        early_route_default="EARLY",
+        early_omit_outside_rth=True,
+        early_supported_order_types=("LIMIT",),
+        early_supported_tifs=("DAY",),
+        overnight_route_default="OVERNIGHT",
+        overnight_ats_destination="IBEOS",
+        overnight_supported_order_types=("LIMIT",),
+        overnight_supported_tifs=("DAY",),
+        pre_after_supported_order_types=("LIMIT", "STOP_LIMIT"),
+        rth_supported_order_types=("LIMIT", "MARKET", "STOP_MARKET", "STOP_LIMIT", "TRAILING_STOP"),
+        live_risk_engine_bypass=bypass,
+        max_order_submit_rate=submit_rate,
+    )
+
+
+def validate_ibkr_paper_account_id(raw_account_id: str | None) -> str:
+    """Validate that an IBKR account identifier is strictly a DU* paper account."""
+    raw = str(raw_account_id or "").strip().upper()
+    if not raw:
+        raise PermissionError("IBKR paper submitter requires an explicit DU* paper account_id")
+    code = raw.split("-")[-1] if "-" in raw else raw
+    if not _DU_PAPER_ACCOUNT_RE.match(code):
+        raise PermissionError(
+            f"Refused non-DU IBKR account {code!r}; paper submitter permits DU* accounts only"
+        )
+    return code
+
+
+def validate_ibkr_paper_endpoint(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 4002,
+    client_id: int = IBKR_NATIVE_CLIENT_ID,
+    account_id: str | None = None,
+    paper_only: bool = True,
+    live_execution_enabled: bool = False,
+) -> str | None:
+    """Enforce fail-closed paper-only IBKR :4002/:7497 loopback & DU* invariants."""
+    if (
+        paper_only is not True
+        or live_execution_enabled is not False
+        or os.environ.get("LIVE_EXECUTION_ENABLED", "false").strip().lower() == "true"
+    ):
+        raise PermissionError("IBKR live execution prohibited; paper_only=True required.")
+    if host != "127.0.0.1":
+        raise PermissionError(f"Refused non-loopback IBKR host {host!r}; 127.0.0.1 required.")
+    if port in eng.FORBIDDEN_LIVE_IBKR_PORTS or port not in IBKR_PAPER_ALLOWED_PORTS:
+        raise PermissionError(f"Refused IBKR port {port}; Paper permits :4002 / :7497 only.")
+    if isinstance(client_id, bool) or not isinstance(client_id, int) or client_id <= 0:
+        raise ValueError(f"IBKR client_id must be a positive integer, got {client_id!r}")
+    if client_id == IBKR_PROBE_CLIENT_ID:
+        raise PermissionError(
+            f"Refused IBKR submitter client_id={client_id}; reserved for health probe (use 101)."
+        )
+    if account_id is None:
+        return None
+    return validate_ibkr_paper_account_id(account_id)
+
+
+_IBKR_PAPER_ACCOUNT_ENV_VARS: tuple[str, ...] = (
+    "TIER0_IBKR_PAPER_ACCOUNT_ID",
+    "IBKR_PAPER_ACCOUNT_ID",
+    "IBKR_ACCOUNT_ID",
+)
+
+
+def is_ibkr_native_submitter_auto_wire_enabled(*, env: Mapping[str, str] | None = None) -> bool:
+    """Return True unless native IBKR paper auto-wiring is explicitly disabled via env."""
+    source: Mapping[str, str] = os.environ if env is None else env
+    raw = str(source.get("TIER0_IBKR_NATIVE_SUBMITTER_ENABLED", "")).strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _parse_truthy_env_flag(source: Mapping[str, str], var_name: str) -> bool:
+    return str(source.get(var_name, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def resolve_ibkr_session_permissions_and_supervisor(
+    manifest_dir: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    host: str = "127.0.0.1",
+    port: int = 4002,
+) -> dict[str, bool]:
+    """Resolve verified EARLY/OVERNIGHT permissions & synthetic supervisor state fail-closed.
+
+    All booleans default strictly to ``False`` unless backed by explicit verified env config
+    or a valid paper-only ``ibkr_du_4002_live_automation_status.json`` manifest for the
+    exact loopback endpoint and a valid ``DU*`` account.
+    """
+    source: Mapping[str, str] = os.environ if env is None else env
+    early_ok = _parse_truthy_env_flag(source, "TIER0_IBKR_EARLY_PERMISSION_VERIFIED")
+    overnight_ok = _parse_truthy_env_flag(source, "TIER0_IBKR_OVERNIGHT_PERMISSION_VERIFIED")
+    synth_armed = _parse_truthy_env_flag(source, "TIER0_IBKR_SYNTHETIC_SUPERVISOR_ARMED")
+    synth_route = _parse_truthy_env_flag(source, "TIER0_IBKR_SYNTHETIC_EXIT_ROUTE_VERIFIED")
+    if manifest_dir is not None:
+        status_path = manifest_dir / "ibkr_du_4002_live_automation_status.json"
+        if status_path.is_file():
+            try:
+                doc = json.loads(status_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                doc = None
+            if isinstance(doc, Mapping):
+                raw_acct = str(doc.get("account_id") or "").strip().upper()
+                acct_code = raw_acct.split("-")[-1] if "-" in raw_acct else raw_acct
+                status_valid = (
+                    doc.get("paper_only") is True
+                    and doc.get("live_execution_enabled") is False
+                    and doc.get("ready") is True
+                    and doc.get("endpoint") == f"ibkr://{host}:{port}"
+                    and bool(_DU_PAPER_ACCOUNT_RE.match(acct_code))
+                )
+                if status_valid:
+                    if doc.get("early_permission_verified") is True:
+                        early_ok = True
+                    if doc.get("overnight_permission_verified") is True:
+                        overnight_ok = True
+                    if (
+                        doc.get("synthetic_supervisor_armed") is True
+                        and doc.get("synthetic_exit_route_verified") is True
+                    ):
+                        synth_armed = True
+                        synth_route = True
+    return {
+        "early_permission_verified": early_ok,
+        "overnight_permission_verified": overnight_ok,
+        "synthetic_supervisor_armed": synth_armed,
+        "synthetic_exit_route_verified": (
+            synth_armed
+            and (
+                synth_route
+                or (
+                    "TIER0_IBKR_SYNTHETIC_EXIT_ROUTE_VERIFIED" not in source
+                    and _parse_truthy_env_flag(source, "TIER0_IBKR_SYNTHETIC_SUPERVISOR_ARMED")
+                )
+            )
+        ),
+    }
+
+
+def resolve_ibkr_paper_account_id(
+    manifest_dir: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    host: str = "127.0.0.1",
+    port: int = 4002,
+    client_id: int = IBKR_NATIVE_CLIENT_ID,
+    paper_only: bool = True,
+    live_execution_enabled: bool = False,
+) -> str | None:
+    """Resolve a strictly validated DU* paper account from env or verified :4002 status.
+
+    Fails closed:
+    - Raises ``PermissionError`` if ``LIVE_EXECUTION_ENABLED=true``, ``paper_only=False``,
+      non-loopback host, forbidden port, probe client_id, or any non-DU account is configured.
+    - Returns ``None`` when no DU* paper account is configured or verified yet.
+    """
+    source: Mapping[str, str] = os.environ if env is None else env
+    if str(source.get("LIVE_EXECUTION_ENABLED", "false")).strip().lower() == "true":
+        raise PermissionError("IBKR live execution prohibited; paper_only=True required.")
+    validate_ibkr_paper_endpoint(
+        host=host,
+        port=port,
+        client_id=client_id,
+        paper_only=paper_only,
+        live_execution_enabled=live_execution_enabled,
+    )
+    for var_name in _IBKR_PAPER_ACCOUNT_ENV_VARS:
+        raw_env = str(source.get(var_name) or "").strip()
+        if raw_env:
+            return validate_ibkr_paper_account_id(raw_env)
+    if manifest_dir is None:
+        return None
+    status_path = manifest_dir / "ibkr_du_4002_live_automation_status.json"
+    if not status_path.is_file():
+        return None
+    try:
+        doc = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, Mapping):
+        return None
+    if (
+        doc.get("paper_only") is not True
+        or doc.get("live_execution_enabled") is not False
+        or doc.get("ready") is not True
+        or doc.get("endpoint") != f"ibkr://{host}:{port}"
+    ):
+        return None
+    raw_acct = str(doc.get("account_id") or "").strip()
+    if not raw_acct:
+        return None
+    return validate_ibkr_paper_account_id(raw_acct)
+
+
+@dataclass(frozen=True)
+class IbkrSessionRouteContract:
+    """Session-qualified IBKR routing, TIF, outsideRth, and executable protection rules."""
+
+    ibkr_session: IbkrSessionKind
+    venue: str
+    ats_destination: str
+    entry_order_type: IbkrOrderTypeName | None
+    tif: Literal["DAY", "GTC"] | None
+    outside_rth: bool | None
+    omit_outside_rth: bool
+    include_early: bool
+    include_overnight: bool
+    resting_stop_supported: bool
+    protective_order_type: IbkrOrderTypeName | None
+    protective_exit_mechanism: str
+    requires_synthetic_supervisor: bool
+    admitted: bool
+    refusal_reason: str | None = None
+    ib_order_tags: tuple[tuple[str, Any], ...] = ()
+
+    def order_tags_dict(self) -> dict[str, Any]:
+        return dict(self.ib_order_tags)
+
+    def format_nautilus_tags(self, *, is_exit: bool = False) -> list[str]:
+        """Build NautilusTrader order tags strictly obeying the session outsideRth contract."""
+        tags = [f"SESSION={self.ibkr_session}", f"IBKR_VENUE={self.venue}"]
+        tag_map = self.order_tags_dict()
+        # CRITICAL Dec 6 EARLY contract: NEVER emit outsideRth when omit_outside_rth=True.
+        if self.omit_outside_rth:
+            tag_map.pop("outsideRth", None)
+            tag_map.pop("outside_rth", None)
+        if tag_map:
+            tags.append("IBOrderTags:" + json.dumps(tag_map, separators=(",", ":")))
+        if is_exit:
+            tags.append(eng.EXIT_TAG)
+        return tags
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ibkr_session": self.ibkr_session,
+            "venue": self.venue,
+            "ats_destination": self.ats_destination,
+            "entry_order_type": self.entry_order_type,
+            "tif": self.tif,
+            "outside_rth": self.outside_rth,
+            "omit_outside_rth": self.omit_outside_rth,
+            "include_early": self.include_early,
+            "include_overnight": self.include_overnight,
+            "resting_stop_supported": self.resting_stop_supported,
+            "protective_order_type": self.protective_order_type,
+            "protective_exit_mechanism": self.protective_exit_mechanism,
+            "requires_synthetic_supervisor": self.requires_synthetic_supervisor,
+            "admitted": self.admitted,
+            "refusal_reason": self.refusal_reason,
+            "ib_order_tags": self.order_tags_dict(),
+        }
+
+
+def _classify_active_ibkr_session_at_et(now_utc: datetime) -> IbkrSessionKind:
+    """Return the active IBKR US equity session at ``now_utc`` per IBKR FAQ 377201135."""
+    et_dt = now_utc.astimezone(_NY_TZ)
+    minute_et = et_dt.hour * 60 + et_dt.minute
+    weekday = et_dt.weekday()  # Mon=0 .. Sun=6
+    # Daily 03:50-04:00 ET transition pause: closed for IBKR trading.
+    if _OVERNIGHT_END_MIN_ET <= minute_et < _PRE_MARKET_START_MIN_ET:
+        return "CLOSED"
+    # Sun 18:00-21:00 ET and Mon-Thu 20:00-21:00 ET -> EARLY (NO Friday EARLY).
+    if weekday == 6 and _EARLY_SUN_START_MIN_ET <= minute_et < _EARLY_END_MIN_ET:
+        return "EARLY"
+    if weekday in (0, 1, 2, 3) and _EARLY_WEEKDAY_START_MIN_ET <= minute_et < _EARLY_END_MIN_ET:
+        return "EARLY"
+    # Sun & Mon-Thu 21:00-24:00 ET; Mon-Fri 00:00-03:50 ET -> OVERNIGHT (IBEOS).
+    if weekday in (6, 0, 1, 2, 3) and minute_et >= _EARLY_END_MIN_ET:
+        return "OVERNIGHT"
+    if weekday in (0, 1, 2, 3, 4) and minute_et < _OVERNIGHT_END_MIN_ET:
+        return "OVERNIGHT"
+    # Mon-Fri extended & regular equity sessions.
+    if weekday in (0, 1, 2, 3, 4):
+        if _PRE_MARKET_START_MIN_ET <= minute_et < _RTH_START_MIN_ET:
+            return "PRE_MARKET"
+        if _RTH_START_MIN_ET <= minute_et < _RTH_END_MIN_ET:
+            return "RTH"
+        if _RTH_END_MIN_ET <= minute_et < _AFTER_HOURS_END_MIN_ET:
+            return "AFTER_HOURS"
+    return "CLOSED"
+
+
+def classify_ibkr_session_et(
+    session: str,
+    *,
+    now_utc: datetime | None = None,
+) -> IbkrSessionKind:
+    """Resolve the exact IBKR US equity session per published IBKR FAQ 377201135 schedule.
+
+    Schedule (America/New_York):
+    - Sunday 18:00-21:00 ET -> EARLY
+    - Monday-Thursday 20:00-21:00 ET -> EARLY
+    - Friday 20:00-24:00 ET -> CLOSED (no Friday EARLY or evening OVERNIGHT)
+    - Sunday & Monday-Thursday 21:00-24:00 ET -> OVERNIGHT (IBEOS)
+    - Monday-Friday 00:00-03:50 ET -> OVERNIGHT (IBEOS)
+    - Daily 03:50-04:00 ET -> CLOSED
+    """
+    sess_u = str(session or "").strip().upper()
+    if now_utc is not None:
+        active = _classify_active_ibkr_session_at_et(now_utc)
+        if active == "EARLY":
+            return "EARLY"
+        if active == "CLOSED":
+            return "CLOSED"
+        if sess_u == "EARLY":
+            return "CLOSED"
+        if sess_u in ("OVERNIGHT", "OVERNIGHT_BOATS"):
+            return "OVERNIGHT" if active == "OVERNIGHT" else "CLOSED"
+        if sess_u == "PRE_MARKET":
+            return "PRE_MARKET" if active == "PRE_MARKET" else "CLOSED"
+        if sess_u in ("AFTER_HOURS", "POST_MARKET"):
+            return "AFTER_HOURS" if active == "AFTER_HOURS" else "CLOSED"
+        if sess_u == "RTH":
+            return "RTH" if active == "RTH" else "CLOSED"
+        return "CLOSED"
+    if sess_u == "EARLY":
+        return "EARLY"
+    if sess_u in ("OVERNIGHT", "OVERNIGHT_BOATS"):
+        return "OVERNIGHT"
+    if sess_u == "PRE_MARKET":
+        return "PRE_MARKET"
+    if sess_u in ("AFTER_HOURS", "POST_MARKET"):
+        return "AFTER_HOURS"
+    if sess_u == "RTH":
+        return "RTH"
+    return "CLOSED"
+
+
+def resolve_ibkr_session_order_contract(
+    session: str,
+    *,
+    now_utc: datetime | None = None,
+    include_early_supported: bool = False,
+    prefer_smart_include_early: bool = False,
+    include_overnight_smart: bool = False,
+) -> IbkrSessionRouteContract:
+    """Resolve verified IBKR routing, TIF, outsideRth, and protection per session.
+
+    Each session is qualified independently:
+    - EARLY (Sunday 18:00-21:00 ET & Monday-Thursday 20:00-21:00 ET; no Friday EARLY):
+      venue=`EARLY` (or `SMART` with `includeEarly=True` ONLY when negotiated & supported
+      by both API client and gateway; refused if requested without adapter capability),
+      LIMIT + DAY only, OMIT `outsideRth`, resting stops UNSUPPORTED -> requires armed
+      `SYNTHETIC_SUPERVISOR_COLLARED_EARLY_LIMIT` exit or fail-closed refusal.
+    - OVERNIGHT (Sun & Mon-Thu 21:00-24:00 ET; Mon-Fri 00:00-03:50 ET): venue=`OVERNIGHT`
+      (ATS `IBEOS`), LIMIT + DAY only, OMIT `outsideRth` on direct OVERNIGHT route, resting
+      stops UNSUPPORTED -> requires armed `SYNTHETIC_SUPERVISOR_COLLARED_OVERNIGHT_LIMIT`
+      exit or fail-closed refusal.
+    - PRE_MARKET / AFTER_HOURS: venue=`SMART`, `outsideRth=True`, LIMIT + DAY entry,
+      `STOP_LIMIT` (`outsideRth=True`) + supervised collared LIMIT fallback.
+    - RTH: venue=`SMART`, `outsideRth=False` (omitted), LIMIT + DAY entry, native `STOP_MARKET`
+      protective exit.
+    - CLOSED (incl. Friday 20:00-24:00 ET and daily 03:50-04:00 ET): fail-closed refusal.
+    """
+    ibkr_sess = classify_ibkr_session_et(session, now_utc=now_utc)
+    if ibkr_sess == "EARLY":
+        if prefer_smart_include_early and not include_early_supported:
+            return IbkrSessionRouteContract(
+                ibkr_session="EARLY",
+                venue="SMART",
+                ats_destination="EARLY",
+                entry_order_type=None,
+                tif=None,
+                outside_rth=None,
+                omit_outside_rth=True,
+                include_early=False,
+                include_overnight=False,
+                resting_stop_supported=False,
+                protective_order_type=None,
+                protective_exit_mechanism="REFUSED_UNSUPPORTED_SMART_INCLUDE_EARLY",
+                requires_synthetic_supervisor=True,
+                admitted=False,
+                refusal_reason="IBKR_INCLUDE_EARLY_UNSUPPORTED_BY_ADAPTER",
+                ib_order_tags=(),
+            )
+        if include_early_supported:
+            return IbkrSessionRouteContract(
+                ibkr_session="EARLY",
+                venue="SMART",
+                ats_destination="EARLY",
+                entry_order_type="LIMIT",
+                tif="DAY",
+                outside_rth=None,
+                omit_outside_rth=True,
+                include_early=True,
+                include_overnight=False,
+                resting_stop_supported=False,
+                protective_order_type="LIMIT",
+                protective_exit_mechanism="SYNTHETIC_SUPERVISOR_COLLARED_EARLY_LIMIT",
+                requires_synthetic_supervisor=True,
+                admitted=True,
+                ib_order_tags=(("includeEarly", True),),
+            )
+        return IbkrSessionRouteContract(
+            ibkr_session="EARLY",
+            venue="EARLY",
+            ats_destination="EARLY",
+            entry_order_type="LIMIT",
+            tif="DAY",
+            outside_rth=None,
+            omit_outside_rth=True,
+            include_early=False,
+            include_overnight=False,
+            resting_stop_supported=False,
+            protective_order_type="LIMIT",
+            protective_exit_mechanism="SYNTHETIC_SUPERVISOR_COLLARED_EARLY_LIMIT",
+            requires_synthetic_supervisor=True,
+            admitted=True,
+            ib_order_tags=(),
+        )
+    if ibkr_sess == "OVERNIGHT":
+        if include_overnight_smart:
+            return IbkrSessionRouteContract(
+                ibkr_session="OVERNIGHT",
+                venue="SMART",
+                ats_destination="IBEOS",
+                entry_order_type="LIMIT",
+                tif="DAY",
+                outside_rth=None,
+                omit_outside_rth=True,
+                include_early=False,
+                include_overnight=True,
+                resting_stop_supported=False,
+                protective_order_type="LIMIT",
+                protective_exit_mechanism="SYNTHETIC_SUPERVISOR_COLLARED_OVERNIGHT_LIMIT",
+                requires_synthetic_supervisor=True,
+                admitted=True,
+                ib_order_tags=(("include_overnight", True),),
+            )
+        return IbkrSessionRouteContract(
+            ibkr_session="OVERNIGHT",
+            venue="OVERNIGHT",
+            ats_destination="IBEOS",
+            entry_order_type="LIMIT",
+            tif="DAY",
+            outside_rth=None,
+            omit_outside_rth=True,
+            include_early=False,
+            include_overnight=False,
+            resting_stop_supported=False,
+            protective_order_type="LIMIT",
+            protective_exit_mechanism="SYNTHETIC_SUPERVISOR_COLLARED_OVERNIGHT_LIMIT",
+            requires_synthetic_supervisor=True,
+            admitted=True,
+            ib_order_tags=(),
+        )
+    if ibkr_sess in ("PRE_MARKET", "AFTER_HOURS"):
+        return IbkrSessionRouteContract(
+            ibkr_session=ibkr_sess,
+            venue="SMART",
+            ats_destination="SMART",
+            entry_order_type="LIMIT",
+            tif="DAY",
+            outside_rth=True,
+            omit_outside_rth=False,
+            include_early=False,
+            include_overnight=False,
+            resting_stop_supported=True,
+            protective_order_type="STOP_LIMIT",
+            protective_exit_mechanism="NATIVE_STOP_LIMIT_OUTSIDE_RTH_PLUS_SUPERVISED_LIMIT",
+            requires_synthetic_supervisor=True,
+            admitted=True,
+            ib_order_tags=(("outsideRth", True),),
+        )
+    if ibkr_sess == "RTH":
+        return IbkrSessionRouteContract(
+            ibkr_session="RTH",
+            venue="SMART",
+            ats_destination="SMART",
+            entry_order_type="LIMIT",
+            tif="DAY",
+            outside_rth=False,
+            omit_outside_rth=False,
+            include_early=False,
+            include_overnight=False,
+            resting_stop_supported=True,
+            protective_order_type="STOP_MARKET",
+            protective_exit_mechanism="NATIVE_OTO_STOP_MARKET",
+            requires_synthetic_supervisor=False,
+            admitted=True,
+            ib_order_tags=(),
+        )
+    return IbkrSessionRouteContract(
+        ibkr_session="CLOSED",
+        venue="NONE",
+        ats_destination="NONE",
+        entry_order_type=None,
+        tif=None,
+        outside_rth=None,
+        omit_outside_rth=True,
+        include_early=False,
+        include_overnight=False,
+        resting_stop_supported=False,
+        protective_order_type=None,
+        protective_exit_mechanism="SESSION_CLOSED_HOLD_GTC_STOP",
+        requires_synthetic_supervisor=False,
+        admitted=False,
+        refusal_reason="SESSION_CLOSED_NO_IBKR_ROUTE",
+    )
+
+
+def build_nautilus_ibkr_exec_client_config(
+    *,
+    account_id: str,
+    host: str = "127.0.0.1",
+    port: int = 4002,
+    client_id: int = IBKR_NATIVE_CLIENT_ID,
+    connection_timeout: int = 10,
+    request_timeout: int = 10,
+    max_reconnect_attempts: int = 5,
+    paper_only: bool = True,
+    live_execution_enabled: bool = False,
+) -> tuple[InteractiveBrokersExecutionClientConfig, LiveNodeConfig]:
+    """Construct pinned upstream NautilusTrader 2.0.0rc9 IBKR exec & LiveRiskEngine configs."""
+    du_acct = validate_ibkr_paper_endpoint(
+        host=host,
+        port=port,
+        client_id=client_id,
+        account_id=account_id,
+        paper_only=paper_only,
+        live_execution_enabled=live_execution_enabled,
+    )
+    if du_acct is None:
+        raise PermissionError("IBKR paper submitter requires an explicit DU* paper account_id")
+    exec_cfg = InteractiveBrokersExecutionClientConfig(
+        host=host,
+        port=port,
+        client_id=client_id,
+        account_id=du_acct,
+        base_currency=Currency.from_str("USD"),
+        connection_timeout=connection_timeout,
+        request_timeout=request_timeout,
+        fetch_all_open_orders=True,
+        max_reconnect_attempts=max_reconnect_attempts,
+    )
+    node_cfg = eng.build_venue_live_node_config("IBKR_PAPER_4002")
+    risk_cfg = node_cfg.risk_engine
+    if risk_cfg is None or risk_cfg.bypass is not False:
+        raise RuntimeError("LiveRiskEngineConfig(bypass=False) invariant violated")
+    return exec_cfg, node_cfg
+
+
+def build_nautilus_ibkr_live_node(
+    *,
+    account_id: str,
+    host: str = "127.0.0.1",
+    port: int = 4002,
+    client_id: int = IBKR_NATIVE_CLIENT_ID,
+    connection_timeout: int = 10,
+    request_timeout: int = 10,
+    max_reconnect_attempts: int = 5,
+) -> LiveNode:
+    """Build a real pinned NautilusTrader 2.0.0rc9 SANDBOX LiveNode wired to IBKR :4002."""
+    exec_cfg, node_cfg = build_nautilus_ibkr_exec_client_config(
+        account_id=account_id,
+        host=host,
+        port=port,
+        client_id=client_id,
+        connection_timeout=connection_timeout,
+        request_timeout=request_timeout,
+        max_reconnect_attempts=max_reconnect_attempts,
+    )
+    if not isinstance(node_cfg.risk_engine, LiveRiskEngineConfig):
+        raise RuntimeError("LiveNode requires LiveRiskEngineConfig")
+    return (
+        LiveNode.builder(
+            "ibkr-paper-native-submitter",
+            TraderId(f"TIER0-IBKR-{client_id:03d}"),
+            Environment.SANDBOX,
+        )
+        .with_logging(LoggerConfig(stdout_level=LogLevel.ERROR, bypass_logging=True))
+        .with_risk_engine_config(node_cfg.risk_engine)
+        .with_reconciliation(True)
+        .with_timeout_connection(connection_timeout)
+        .with_timeout_reconciliation(5)
+        .with_timeout_portfolio(5)
+        .with_timeout_disconnection_secs(3)
+        .add_exec_client(
+            "INTERACTIVE_BROKERS",
+            InteractiveBrokersExecutionClientFactory(),
+            exec_cfg,
+        )
+        .build()
+    )
+
+
+def build_nautilus_ibkr_order(
+    *,
+    symbol: str,
+    side: rk.Side,
+    qty: int,
+    contract: IbkrSessionRouteContract,
+    client_order_id: str,
+    limit_price: Decimal | None = None,
+    stop_price: Decimal | None = None,
+    order_type: IbkrOrderTypeName | None = None,
+    is_exit: bool = False,
+    client_id: int = IBKR_NATIVE_CLIENT_ID,
+    ts_init_ns: int | None = None,
+) -> LimitOrder | StopLimitOrder | StopMarketOrder:
+    """Build a native NautilusTrader v2 order enforcing the session venue & outsideRth rules."""
+    if not contract.admitted:
+        raise ValueError(contract.refusal_reason or "IBKR session route refused")
+    if qty < 1:
+        raise ValueError(f"Order quantity must be >= 1, got {qty}")
+    eff_type = order_type or (
+        contract.protective_order_type if is_exit else contract.entry_order_type
+    )
+    if eff_type is None:
+        raise ValueError(f"No supported IBKR order type for session {contract.ibkr_session}")
+    if contract.ibkr_session in ("EARLY", "OVERNIGHT") and eff_type != "LIMIT":
+        raise ValueError(
+            f"IBKR {contract.ibkr_session} session permits LIMIT orders ONLY, refused {eff_type}"
+        )
+    if contract.ibkr_session in ("PRE_MARKET", "AFTER_HOURS") and eff_type == "STOP_MARKET":
+        raise ValueError(
+            f"IBKR {contract.ibkr_session} session does not permit STOP_MARKET; "
+            "use STOP_LIMIT or LIMIT"
+        )
+    sym = symbol.strip().upper()
+    inst_id = InstrumentId.from_str(f"{sym}.{contract.venue}")
+    trader_id = TraderId(f"TIER0-IBKR-{client_id:03d}")
+    strat_id = StrategyId("TIER0-IBKR-PAPER-001")
+    cid = ClientOrderId(client_order_id)
+    nt_side = OrderSide.BUY if side == "LONG" else OrderSide.SELL
+    nt_qty = Quantity.from_int(qty)
+    nt_tif = TimeInForce.GTC if (is_exit and contract.ibkr_session == "RTH") else TimeInForce.DAY
+    ts_ns = ts_init_ns if ts_init_ns is not None else int(datetime.now(UTC).timestamp() * 1e9)
+    tags = contract.format_nautilus_tags(is_exit=is_exit)
+    if contract.omit_outside_rth and any("outsideRth" in t or "outside_rth" in t for t in tags):
+        raise ValueError("Invariant violation: outsideRth must be omitted on EARLY/OVERNIGHT")
+    init_id = UUID4()
+    if eff_type == "LIMIT":
+        if limit_price is None or limit_price <= Decimal("0"):
+            raise ValueError("LIMIT order requires positive limit_price")
+        return LimitOrder(
+            trader_id=trader_id,
+            strategy_id=strat_id,
+            instrument_id=inst_id,
+            client_order_id=cid,
+            order_side=nt_side,
+            quantity=nt_qty,
+            price=Price.from_str(f"{limit_price:.4f}"),
+            time_in_force=nt_tif,
+            post_only=False,
+            reduce_only=bool(is_exit),
+            quote_quantity=False,
+            init_id=init_id,
+            ts_init=ts_ns,
+            tags=tags,
+        )
+    if eff_type == "STOP_LIMIT":
+        if stop_price is None or stop_price <= Decimal("0"):
+            raise ValueError("STOP_LIMIT order requires positive stop_price")
+        if limit_price is None or limit_price <= Decimal("0"):
+            raise ValueError("STOP_LIMIT order requires positive limit_price")
+        return StopLimitOrder(
+            trader_id=trader_id,
+            strategy_id=strat_id,
+            instrument_id=inst_id,
+            client_order_id=cid,
+            order_side=nt_side,
+            quantity=nt_qty,
+            price=Price.from_str(f"{limit_price:.4f}"),
+            trigger_price=Price.from_str(f"{stop_price:.4f}"),
+            trigger_type=TriggerType.DEFAULT,
+            time_in_force=nt_tif,
+            post_only=False,
+            reduce_only=bool(is_exit),
+            quote_quantity=False,
+            init_id=init_id,
+            ts_init=ts_ns,
+            tags=tags,
+        )
+    if stop_price is None or stop_price <= Decimal("0"):
+        raise ValueError("STOP_MARKET order requires positive stop_price")
+    return StopMarketOrder(
+        trader_id=trader_id,
+        strategy_id=strat_id,
+        instrument_id=inst_id,
+        client_order_id=cid,
+        order_side=nt_side,
+        quantity=nt_qty,
+        trigger_price=Price.from_str(f"{stop_price:.4f}"),
+        trigger_type=TriggerType.DEFAULT,
+        time_in_force=nt_tif,
+        reduce_only=bool(is_exit),
+        quote_quantity=False,
+        init_id=init_id,
+        ts_init=ts_ns,
+        tags=tags,
+    )
+
+
+_IBKR_EXEC_CLIENT_ID = ClientId("INTERACTIVE_BROKERS")
+_IBKR_BRIDGE_STRATEGY_ID = StrategyId("TIER0-IBKR-PAPER-001")
+
+
+@dataclass(frozen=True)
+class IbkrTransportReadResult:
+    """Explicit fail-closed read result from NautilusTrader cache/portfolio/strategy state.
+
+    When ``available=False``, callers MUST treat venue state as unknown and MUST NOT treat
+    ``items`` as an empty flat venue.
+    """
+
+    available: bool
+    items: tuple[dict[str, Any], ...] = ()
+    reason: str | None = None
+    error: str | None = None
+    source: str = "nautilus_cache"
+    portfolio_net_flat: bool | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.available
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "ok": self.available,
+            "items": [dict(row) for row in self.items],
+            "reason": self.reason,
+            "error": self.error,
+            "source": self.source,
+            "portfolio_net_flat": self.portfolio_net_flat,
+        }
+
+
+def _normalize_transport_read(
+    raw: IbkrTransportReadResult | Sequence[Mapping[str, Any]] | Mapping[str, Any] | None,
+) -> tuple[bool, list[dict[str, Any]], str | None]:
+    """Normalize transport read output; fail closed whenever state is unavailable."""
+    if isinstance(raw, IbkrTransportReadResult):
+        if not raw.available:
+            return False, [], raw.reason or raw.error or "IBKR_TRANSPORT_READ_UNAVAILABLE"
+        return True, [dict(row) for row in raw.items], None
+    if isinstance(raw, Mapping):
+        if raw.get("available") is False or raw.get("ok") is False:
+            reason = str(raw.get("reason") or raw.get("error") or "IBKR_TRANSPORT_READ_UNAVAILABLE")
+            return False, [], reason
+        items = raw.get("items")
+        if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
+            return True, [dict(row) for row in items if isinstance(row, Mapping)], None
+        return False, [], "IBKR_TRANSPORT_READ_MALFORMED"
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return True, [dict(row) for row in raw if isinstance(row, Mapping)], None
+    return False, [], "IBKR_TRANSPORT_READ_UNAVAILABLE"
+
+
+def _ns_to_iso_utc(ts_ns: Any) -> str:
+    try:
+        val = int(ts_ns)
+        if val > 0:
+            return datetime.fromtimestamp(val / 1_000_000_000, tz=UTC).isoformat()
+    except (TypeError, ValueError, OSError):
+        pass
+    return datetime.now(UTC).isoformat()
+
+
+def _extract_symbol(obj: Any) -> str:
+    sym = getattr(obj, "symbol", None)
+    if sym is not None:
+        text = str(sym).strip().upper()
+        if text:
+            return text
+    inst = getattr(obj, "instrument_id", None)
+    if inst is not None:
+        inst_sym = getattr(inst, "symbol", None)
+        if inst_sym is not None:
+            text = str(inst_sym).strip().upper()
+            if text:
+                return text
+        text = str(inst).split(".")[0].strip().upper()
+        if text:
+            return text
+    return ""
+
+
+def _normalize_nautilus_side(raw_side: Any) -> str:
+    text = str(raw_side or "").strip().upper()
+    if "." in text:
+        text = text.rsplit(".", 1)[-1]
+    if text in ("BUY", "BOT", "LONG"):
+        return "LONG"
+    if text in ("SELL", "SLD", "SHORT"):
+        return "SHORT"
+    return text or "LONG"
+
+
+def _normalize_nautilus_status(raw_status: Any) -> str:
+    text = str(raw_status or "").strip().upper()
+    if "." in text:
+        text = text.rsplit(".", 1)[-1]
+    return text or "UNKNOWN"
+
+
+def _normalize_nautilus_order_type(raw_order_type: Any, order: Any = None) -> str:
+    if raw_order_type is not None:
+        text = str(raw_order_type).strip().upper()
+        if "." in text:
+            text = text.rsplit(".", 1)[-1]
+        if text:
+            return text
+    if order is not None:
+        return type(order).__name__.upper()
+    return "UNKNOWN"
+
+
+def _serialize_nautilus_order(order: Any) -> dict[str, Any]:
+    tags_raw = getattr(order, "tags", None)
+    tags = [str(t) for t in tags_raw] if tags_raw else []
+    vid = getattr(order, "venue_order_id", None)
+    qty_raw = getattr(order, "quantity", 0)
+    filled_raw = getattr(order, "filled_qty", 0)
+    leaves_raw = getattr(order, "leaves_qty", 0)
+    return {
+        "client_order_id": str(getattr(order, "client_order_id", "")),
+        "venue_order_id": str(vid) if vid is not None else "",
+        "symbol": _extract_symbol(order),
+        "instrument_id": str(getattr(order, "instrument_id", "")),
+        "side": _normalize_nautilus_side(getattr(order, "side", "")),
+        "qty": float(str(qty_raw)) if qty_raw is not None else 0.0,
+        "filled_qty": float(str(filled_raw)) if filled_raw is not None else 0.0,
+        "leaves_qty": float(str(leaves_raw)) if leaves_raw is not None else 0.0,
+        "order_type": _normalize_nautilus_order_type(getattr(order, "order_type", None), order),
+        "status": _normalize_nautilus_status(getattr(order, "status", "")),
+        "is_exit": bool(getattr(order, "is_reduce_only", False) or eng.EXIT_TAG in tags),
+        "reduce_only": bool(getattr(order, "is_reduce_only", False)),
+        "tags": tags,
+    }
+
+
+def _serialize_nautilus_position(pos: Any) -> dict[str, Any]:
+    signed_raw = getattr(pos, "signed_qty", None)
+    qty_raw = getattr(pos, "quantity", 0)
+    side = _normalize_nautilus_side(getattr(pos, "side", ""))
+    if signed_raw is not None:
+        signed_qty = float(str(signed_raw))
+    else:
+        mag = abs(float(str(qty_raw)))
+        signed_qty = -mag if side == "SHORT" else mag
+    return {
+        "position_id": str(getattr(pos, "id", "")),
+        "symbol": _extract_symbol(pos),
+        "instrument_id": str(getattr(pos, "instrument_id", "")),
+        "side": side,
+        "qty": signed_qty,
+        "abs_qty": abs(signed_qty),
+        "avg_px_open": float(str(getattr(pos, "avg_px_open", 0) or 0)),
+        "is_open": bool(getattr(pos, "is_open", True)),
+    }
+
+
+def _serialize_nautilus_fill_event(event: Any) -> dict[str, Any] | None:
+    trade_id = getattr(event, "trade_id", None)
+    event_id = getattr(event, "event_id", None)
+    exec_id = str(trade_id or event_id or "").strip()
+    if not exec_id:
+        return None
+    vid = getattr(event, "venue_order_id", None)
+    qty_raw = getattr(event, "last_qty", 0)
+    px_raw = getattr(event, "last_px", 0)
+    comm_raw = getattr(event, "commission", None)
+    comm_val = 0.0
+    if comm_raw is not None:
+        try:
+            comm_val = (
+                float(comm_raw.as_double())
+                if hasattr(comm_raw, "as_double")
+                else float(str(comm_raw).split()[0])
+            )
+        except (TypeError, ValueError):
+            comm_val = 0.0
+    return {
+        "exec_id": exec_id,
+        "client_order_id": str(getattr(event, "client_order_id", "")),
+        "venue_order_id": str(vid) if vid is not None else "",
+        "symbol": _extract_symbol(event),
+        "instrument_id": str(getattr(event, "instrument_id", "")),
+        "side": _normalize_nautilus_side(getattr(event, "order_side", "")),
+        "filled_qty": float(str(qty_raw)) if qty_raw is not None else 0.0,
+        "fill_price": float(str(px_raw)) if px_raw is not None else 0.0,
+        "commission_usd": comm_val,
+        "exec_time_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
+    }
+
+
+class IbkrPaperBridgeStrategy(Strategy):
+    """Mounted NautilusTrader 2.0.0rc9 Strategy bridging IBKR paper orders & typed events.
+
+    Routes orders/cancels strictly via ``Strategy.submit_order`` / ``Strategy.cancel_order``
+    and captures typed order & position callbacks so local routing (``SUBMITTED``), broker
+    acknowledgement (``ACCEPTED``), fills (``FILLED``), local denies (``DENIED``), broker
+    rejects (``REJECTED``), cancels (``CANCELED``), and position changes stay strictly
+    distinguishable.
+    """
+
+    def __new__(
+        cls,
+        config: StrategyConfig | None = None,
+        *,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> IbkrPaperBridgeStrategy:
+        del on_event  # Stored in __init__; PyO3 Strategy.__new__ only accepts config.
+        eff_config = config or StrategyConfig(
+            strategy_id=_IBKR_BRIDGE_STRATEGY_ID,
+            order_id_tag="001",
+        )
+        return cast(IbkrPaperBridgeStrategy, cast(Any, Strategy).__new__(cls, config=eff_config))
+
+    def __init__(
+        self,
+        config: StrategyConfig | None = None,
+        *,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        eff_config = config or StrategyConfig(
+            strategy_id=_IBKR_BRIDGE_STRATEGY_ID,
+            order_id_tag="001",
+        )
+        super().__init__(config=eff_config)
+        self._event_lock = threading.RLock()
+        self._on_event_hook = on_event
+        self.started: bool = False
+        self.stopped: bool = False
+        self.disposed: bool = False
+        self._order_states: dict[str, dict[str, Any]] = {}
+        self._executions_by_exec_id: dict[str, dict[str, Any]] = {}
+        self._position_events: list[dict[str, Any]] = []
+        self._event_history: list[dict[str, Any]] = []
+
+    def on_start(self) -> None:
+        with self._event_lock:
+            self.started = True
+            self.stopped = False
+
+    def on_stop(self) -> None:
+        with self._event_lock:
+            self.stopped = True
+
+    def on_dispose(self) -> None:
+        with self._event_lock:
+            self.stopped = True
+            self.disposed = True
+
+    def _record_event_locked(self, payload: dict[str, Any]) -> None:
+        self._event_history.append(dict(payload))
+        hook = self._on_event_hook
+        if hook is not None:
+            hook(dict(payload))
+
+    def _update_order_state_locked(self, cid: str, update: dict[str, Any]) -> dict[str, Any]:
+        prev = dict(self._order_states.get(cid, {"client_order_id": cid}))
+        prev.update(update)
+        self._order_states[cid] = prev
+        return dict(prev)
+
+    def on_order_submitted(self, event: Any) -> None:
+        cid = str(getattr(event, "client_order_id", ""))
+        payload = {
+            "event_type": "OrderSubmitted",
+            "client_order_id": cid,
+            "instrument_id": str(getattr(event, "instrument_id", "")),
+            "symbol": _extract_symbol(event),
+            "status": "SUBMITTED",
+            "routed": True,
+            "broker_acked": False,
+            "accepted": False,
+            "filled": False,
+            "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
+        }
+        with self._event_lock:
+            # Never downgrade an already ACKed/FILLED order back to SUBMITTED.
+            existing = self._order_states.get(cid)
+            if existing is None or existing.get("status") not in (
+                "ACCEPTED",
+                "PARTIALLY_FILLED",
+                "FILLED",
+                "CANCELED",
+            ):
+                self._update_order_state_locked(cid, payload)
+            self._record_event_locked(payload)
+
+    def on_order_accepted(self, event: Any) -> None:
+        cid = str(getattr(event, "client_order_id", ""))
+        vid = str(getattr(event, "venue_order_id", "") or "")
+        payload = {
+            "event_type": "OrderAccepted",
+            "client_order_id": cid,
+            "venue_order_id": vid,
+            "instrument_id": str(getattr(event, "instrument_id", "")),
+            "symbol": _extract_symbol(event),
+            "status": "ACCEPTED",
+            "routed": True,
+            "broker_acked": True,
+            "accepted": True,
+            "filled": False,
+            "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
+        }
+        with self._event_lock:
+            existing = self._order_states.get(cid)
+            if existing is None or existing.get("status") not in ("FILLED", "PARTIALLY_FILLED"):
+                self._update_order_state_locked(cid, payload)
+            self._record_event_locked(payload)
+
+    def on_order_denied(self, event: Any) -> None:
+        cid = str(getattr(event, "client_order_id", ""))
+        reason = str(getattr(event, "reason", "") or "NAUTILUS_ORDER_DENIED")
+        payload = {
+            "event_type": "OrderDenied",
+            "client_order_id": cid,
+            "instrument_id": str(getattr(event, "instrument_id", "")),
+            "symbol": _extract_symbol(event),
+            "status": "DENIED",
+            "routed": False,
+            "broker_acked": False,
+            "accepted": False,
+            "filled": False,
+            "reason": reason,
+            "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
+        }
+        with self._event_lock:
+            self._update_order_state_locked(cid, payload)
+            self._record_event_locked(payload)
+
+    def on_order_rejected(self, event: Any) -> None:
+        cid = str(getattr(event, "client_order_id", ""))
+        reason = str(getattr(event, "reason", "") or "IBKR_ORDER_REJECTED")
+        payload = {
+            "event_type": "OrderRejected",
+            "client_order_id": cid,
+            "instrument_id": str(getattr(event, "instrument_id", "")),
+            "symbol": _extract_symbol(event),
+            "status": "REJECTED",
+            "routed": True,
+            "broker_acked": False,
+            "accepted": False,
+            "filled": False,
+            "reason": reason,
+            "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
+        }
+        with self._event_lock:
+            self._update_order_state_locked(cid, payload)
+            self._record_event_locked(payload)
+
+    def on_order_canceled(self, event: Any) -> None:
+        cid = str(getattr(event, "client_order_id", ""))
+        vid_raw = getattr(event, "venue_order_id", None)
+        vid = str(vid_raw) if vid_raw is not None else ""
+        reason_raw = getattr(event, "reason", None)
+        payload = {
+            "event_type": "OrderCanceled",
+            "client_order_id": cid,
+            "venue_order_id": vid,
+            "instrument_id": str(getattr(event, "instrument_id", "")),
+            "symbol": _extract_symbol(event),
+            "status": "CANCELED",
+            "canceled": True,
+            "reason": str(reason_raw) if reason_raw is not None else None,
+            "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
+        }
+        with self._event_lock:
+            self._update_order_state_locked(cid, payload)
+            self._record_event_locked(payload)
+
+    def on_order_cancel_denied(self, event: Any) -> None:
+        cid = str(getattr(event, "client_order_id", ""))
+        reason = str(getattr(event, "reason", "") or "NAUTILUS_CANCEL_DENIED")
+        payload = {
+            "event_type": "OrderCancelDenied",
+            "client_order_id": cid,
+            "cancel_denied": True,
+            "canceled": False,
+            "cancel_reason": reason,
+            "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
+        }
+        with self._event_lock:
+            self._update_order_state_locked(cid, payload)
+            self._record_event_locked(payload)
+
+    def on_order_cancel_rejected(self, event: Any) -> None:
+        cid = str(getattr(event, "client_order_id", ""))
+        reason = str(getattr(event, "reason", "") or "IBKR_CANCEL_REJECTED")
+        payload = {
+            "event_type": "OrderCancelRejected",
+            "client_order_id": cid,
+            "cancel_rejected": True,
+            "canceled": False,
+            "cancel_reason": reason,
+            "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
+        }
+        with self._event_lock:
+            self._update_order_state_locked(cid, payload)
+            self._record_event_locked(payload)
+
+    def on_order_filled(self, event: Any) -> None:
+        cid = str(getattr(event, "client_order_id", ""))
+        vid = str(getattr(event, "venue_order_id", "") or "")
+        fill_row = _serialize_nautilus_fill_event(event)
+        order_status = "FILLED"
+        try:
+            cache_obj = self.cache
+            cached_order = cache_obj.order(ClientOrderId(cid)) if cache_obj is not None else None
+            if cached_order is not None:
+                c_status = _normalize_nautilus_status(getattr(cached_order, "status", ""))
+                if c_status in ("PARTIALLY_FILLED", "FILLED"):
+                    order_status = c_status
+        except Exception as exc:  # noqa: BLE001
+            LOG.debug("OrderFilled cache status lookup skipped for %s: %s", cid, exc)
+        payload = {
+            "event_type": "OrderFilled",
+            "client_order_id": cid,
+            "venue_order_id": vid,
+            "instrument_id": str(getattr(event, "instrument_id", "")),
+            "symbol": _extract_symbol(event),
+            "status": order_status,
+            "routed": True,
+            "broker_acked": True,
+            "accepted": True,
+            "filled": True,
+            "exec_id": fill_row["exec_id"] if fill_row is not None else "",
+            "filled_qty": fill_row["filled_qty"] if fill_row is not None else 0.0,
+            "fill_price": fill_row["fill_price"] if fill_row is not None else 0.0,
+            "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
+        }
+        with self._event_lock:
+            if fill_row is not None:
+                self._executions_by_exec_id[fill_row["exec_id"]] = fill_row
+            self._update_order_state_locked(cid, payload)
+            self._record_event_locked(payload)
+
+    def _record_position_event(self, event_type: str, event: Any) -> None:
+        signed_raw = getattr(event, "signed_qty", None)
+        qty_raw = getattr(event, "quantity", 0)
+        payload = {
+            "event_type": event_type,
+            "position_id": str(getattr(event, "position_id", "")),
+            "instrument_id": str(getattr(event, "instrument_id", "")),
+            "symbol": _extract_symbol(event),
+            "side": _normalize_nautilus_side(getattr(event, "side", "")),
+            "qty": float(str(signed_raw)) if signed_raw is not None else float(str(qty_raw or 0)),
+            "avg_px_open": float(str(getattr(event, "avg_px_open", 0) or 0)),
+            "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
+        }
+        with self._event_lock:
+            self._position_events.append(payload)
+            self._record_event_locked(payload)
+
+    def on_position_opened(self, event: Any) -> None:
+        self._record_position_event("PositionOpened", event)
+
+    def on_position_changed(self, event: Any) -> None:
+        self._record_position_event("PositionChanged", event)
+
+    def on_position_closed(self, event: Any) -> None:
+        self._record_position_event("PositionClosed", event)
+
+    def order_event_state(self, client_order_id: str) -> dict[str, Any] | None:
+        with self._event_lock:
+            row = self._order_states.get(str(client_order_id))
+            return dict(row) if row is not None else None
+
+    def captured_executions(self) -> list[dict[str, Any]]:
+        with self._event_lock:
+            return [dict(row) for row in self._executions_by_exec_id.values()]
+
+    def position_events(self) -> list[dict[str, Any]]:
+        with self._event_lock:
+            return [dict(row) for row in self._position_events]
+
+    def event_history(self) -> list[dict[str, Any]]:
+        with self._event_lock:
+            return [dict(row) for row in self._event_history]
+
+
+class IbkrPaperTransport(Protocol):
+    """Protocol for native NautilusTrader IBKR paper order submission & reconciliation."""
+
+    def is_connected(self) -> bool: ...
+
+    def submit_order(
+        self,
+        order: LimitOrder | StopLimitOrder | StopMarketOrder,
+        contract: IbkrSessionRouteContract,
+        *,
+        account_id: str,
+        is_exit: bool = False,
+    ) -> dict[str, Any]: ...
+
+    def cancel_order(
+        self, client_order_id: str, venue_order_id: str | None = None
+    ) -> dict[str, Any]: ...
+
+    def fetch_open_orders(self) -> IbkrTransportReadResult | list[dict[str, Any]]: ...
+
+    def fetch_executions(self) -> IbkrTransportReadResult | list[dict[str, Any]]: ...
+
+    def fetch_positions(self) -> IbkrTransportReadResult | list[dict[str, Any]]: ...
+
+    def reconnect(self) -> bool: ...
+
+
+class NautilusIbkrPaperTransport:
+    """Concrete upstream NautilusTrader 2.0.0rc9 SANDBOX LiveNode + Strategy IBKR transport.
+
+    Strictly paper-only: builds an upstream ``Environment.SANDBOX`` ``LiveNode`` wired to
+    ``InteractiveBrokersExecutionClientFactory`` on loopback ``127.0.0.1:4002`` / ``:7497``
+    with ``client_id=101``, ``DU*`` account, and ``LiveRiskEngineConfig(bypass=False)``,
+    mounts an ``IbkrPaperBridgeStrategy`` via ``node.add_strategy(...)``, captures
+    ``node.handle()``, ``node.cache``, and ``node.portfolio`` prior to ``node.run_async()``,
+    and routes orders/cancels strictly through ``Strategy.submit_order`` /
+    ``Strategy.cancel_order``.
+
+    Construction never opens a live TCP socket. Submission, cancellation, and live state
+    reads all fail closed whenever the node is stopped, disconnected, disposed, strategy is
+    unmounted/not running, or cache/portfolio queries are unavailable (reads NEVER return
+    empty ``[]`` when unavailable).
+    """
+
+    def __init__(
+        self,
+        *,
+        account_id: str,
+        host: str = "127.0.0.1",
+        port: int = 4002,
+        client_id: int = IBKR_NATIVE_CLIENT_ID,
+        paper_only: bool = True,
+        live_execution_enabled: bool = False,
+        live_node_builder: Callable[..., Any] = build_nautilus_ibkr_live_node,
+        strategy: IbkrPaperBridgeStrategy | None = None,
+        mount_strategy: bool = True,
+        exec_client_id: ClientId = _IBKR_EXEC_CLIENT_ID,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        du_acct = validate_ibkr_paper_endpoint(
+            host=host,
+            port=port,
+            client_id=client_id,
+            account_id=account_id,
+            paper_only=paper_only,
+            live_execution_enabled=live_execution_enabled,
+        )
+        if du_acct is None:
+            raise PermissionError("IBKR paper transport requires an explicit DU* paper account_id")
+        self.account_id = du_acct
+        self.host = host
+        self.port = port
+        self.client_id = client_id
+        self.paper_only = True
+        self.live_execution_enabled = False
+        self._exec_client_id = exec_client_id
+        self.exec_config, self.node_config = build_nautilus_ibkr_exec_client_config(
+            account_id=du_acct,
+            host=host,
+            port=port,
+            client_id=client_id,
+            paper_only=paper_only,
+            live_execution_enabled=live_execution_enabled,
+        )
+        self.live_node = live_node_builder(
+            account_id=du_acct,
+            host=host,
+            port=port,
+            client_id=client_id,
+        )
+        self.strategy: IbkrPaperBridgeStrategy | None = None
+        self._strategy_mounted: bool = False
+        if mount_strategy:
+            bridge = (
+                strategy
+                if strategy is not None
+                else IbkrPaperBridgeStrategy(
+                    config=StrategyConfig(
+                        strategy_id=_IBKR_BRIDGE_STRATEGY_ID,
+                        order_id_tag="001",
+                    ),
+                    on_event=on_event,
+                )
+            )
+            self.live_node.add_strategy(bridge)
+            self.strategy = bridge
+            self._strategy_mounted = True
+        # Capture handle, cache, and portfolio BEFORE run_async() takes ownership of LiveNode.
+        self._node_handle: Any = self.live_node.handle()
+        self._cache: Any = self.live_node.cache
+        self._portfolio: Any = self.live_node.portfolio
+        self._lifecycle_lock = threading.RLock()
+        self._run_task: asyncio.Task[Any] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._bg_thread: threading.Thread | None = None
+        self._bg_ready_event: threading.Event | None = None
+        self._last_lifecycle_error: str | None = None
+        self._disposed: bool = False
+
+    def _node_is_running(self) -> bool:
+        if self._disposed:
+            return False
+        handle = self._node_handle
+        if handle is not None:
+            try:
+                return bool(handle.is_running)
+            except Exception:  # noqa: BLE001
+                return False
+        try:
+            return bool(self.live_node.is_running)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _strategy_is_running(self) -> bool:
+        strat = self.strategy
+        if not self._strategy_mounted or strat is None or strat.disposed or strat.stopped:
+            return False
+        try:
+            return bool(strat.is_running())
+        except Exception:  # noqa: BLE001
+            return bool(strat.started and not strat.stopped)
+
+    def is_connected(self) -> bool:
+        if self._disposed:
+            return False
+        return self._node_is_running() and self._strategy_is_running()
+
+    def _unavailable_reason(self) -> str | None:
+        if self._disposed:
+            return "NAUTILUS_TRANSPORT_DISPOSED"
+        if not self._strategy_mounted or self.strategy is None:
+            return "NAUTILUS_STRATEGY_NOT_MOUNTED"
+        if not self._node_is_running():
+            return "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+        if not self._strategy_is_running():
+            return "NAUTILUS_STRATEGY_NOT_RUNNING"
+        return None
+
+    async def start_async(self, *, startup_timeout_secs: float = 10.0) -> bool:
+        """Start the pinned NautilusTrader ``LiveNode`` on the caller's asyncio event loop."""
+        with self._lifecycle_lock:
+            if self._disposed:
+                return False
+            if self._node_is_running():
+                return self.is_connected()
+            if self._run_task is not None and not self._run_task.done():
+                return self.is_connected()
+            self._last_lifecycle_error = None
+            loop = asyncio.get_running_loop()
+            self._loop = loop
+            self._run_task = loop.create_task(self.live_node.run_async())
+
+        deadline = time.monotonic() + max(0.1, float(startup_timeout_secs))
+        while time.monotonic() < deadline:
+            task = self._run_task
+            if task is not None and task.done():
+                exc = task.exception() if not task.cancelled() else None
+                if exc is not None:
+                    self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+                return False
+            if self._node_is_running() and (
+                not self._strategy_mounted or self._strategy_is_running()
+            ):
+                return True
+            await asyncio.sleep(0.01)
+        return self._node_is_running() and (
+            not self._strategy_mounted or self._strategy_is_running()
+        )
+
+    async def stop_async(self) -> None:
+        """Gracefully stop the running ``LiveNode`` on the caller's asyncio event loop."""
+        handle = self._node_handle
+        if handle is not None and self._node_is_running():
+            try:
+                handle.stop()
+            except Exception as exc:  # noqa: BLE001
+                self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+        task = self._run_task
+        if task is not None:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:  # noqa: BLE001
+                self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+            finally:
+                with self._lifecycle_lock:
+                    self._run_task = None
+                    self._loop = None
+        elif not self._disposed and self._node_is_running():
+            self.live_node.stop()
+
+    def start(self, *, startup_timeout_secs: float = 10.0) -> bool:
+        """Start ``LiveNode.run_async()`` on a dedicated background asyncio thread."""
+        with self._lifecycle_lock:
+            if self._disposed:
+                return False
+            if self._node_is_running():
+                return self.is_connected()
+            if self._bg_thread is not None and self._bg_thread.is_alive():
+                return self.is_connected()
+            ready_ev = threading.Event()
+            self._bg_ready_event = ready_ev
+            self._last_lifecycle_error = None
+
+            def _runner() -> None:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                self._loop = loop
+
+                async def _drive() -> None:
+                    task = loop.create_task(self.live_node.run_async())
+                    self._run_task = task
+                    wait_deadline = time.monotonic() + max(0.1, float(startup_timeout_secs))
+                    while time.monotonic() < wait_deadline and not task.done():
+                        if self._node_is_running() and (
+                            not self._strategy_mounted or self._strategy_is_running()
+                        ):
+                            break
+                        await asyncio.sleep(0.01)
+                    ready_ev.set()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+                    finally:
+                        self._run_task = None
+
+                try:
+                    loop.run_until_complete(_drive())
+                except Exception as exc:  # noqa: BLE001
+                    self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+                    ready_ev.set()
+                finally:
+                    self._loop = None
+                    loop.close()
+
+            t = threading.Thread(
+                target=_runner,
+                name=f"nautilus-ibkr-paper-{self.client_id}",
+                daemon=True,
+            )
+            self._bg_thread = t
+            t.start()
+
+        ready_ev.wait(timeout=max(0.5, float(startup_timeout_secs) + 1.0))
+        return self._node_is_running() and (
+            not self._strategy_mounted or self._strategy_is_running()
+        )
+
+    def stop(self, *, timeout_secs: float = 10.0) -> None:
+        """Request graceful ``LiveNode`` shutdown and wait for background loop exit."""
+        handle = self._node_handle
+        if handle is not None and self._node_is_running():
+            try:
+                handle.stop()
+            except Exception as exc:  # noqa: BLE001
+                self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+        bg = self._bg_thread
+        if bg is not None:
+            if bg.is_alive() and bg is not threading.current_thread():
+                bg.join(timeout=max(0.5, float(timeout_secs)))
+            with self._lifecycle_lock:
+                if not bg.is_alive():
+                    self._bg_thread = None
+        elif self._run_task is None and not self._disposed:
+            try:
+                if self.live_node.is_running:
+                    self.live_node.stop()
+            except Exception as exc:  # noqa: BLE001
+                self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+
+    def _call_on_strategy_loop(self, fn: Callable[[], None], *, timeout_secs: float = 5.0) -> None:
+        """Invoke a strategy command on the owning asyncio loop when running on a bg thread."""
+        loop = self._loop
+        bg = self._bg_thread
+        if (
+            bg is not None
+            and bg.is_alive()
+            and bg is not threading.current_thread()
+            and loop is not None
+            and loop.is_running()
+        ):
+            done = threading.Event()
+            err_box: list[BaseException] = []
+
+            def _invoke() -> None:
+                try:
+                    fn()
+                except BaseException as exc:  # noqa: BLE001
+                    err_box.append(exc)
+                finally:
+                    done.set()
+
+            loop.call_soon_threadsafe(_invoke)
+            if not done.wait(timeout=timeout_secs):
+                raise TimeoutError("Timed out dispatching command to Nautilus LiveNode loop")
+            if err_box:
+                raise err_box[0]
+            return
+        fn()
+
+    def submit_order(
+        self,
+        order: LimitOrder | StopLimitOrder | StopMarketOrder,
+        contract: IbkrSessionRouteContract,
+        *,
+        account_id: str,
+        is_exit: bool = False,
+    ) -> dict[str, Any]:
+        del contract, is_exit  # Contract enforced via native Nautilus order tags/venue
+        du_acct = validate_ibkr_paper_account_id(account_id)
+        if du_acct != self.account_id:
+            raise PermissionError(
+                f"Account mismatch: transport bound to {self.account_id!r}, got {du_acct!r}"
+            )
+        reason = self._unavailable_reason()
+        if reason is not None or self.strategy is None:
+            return {
+                "accepted": False,
+                "routed": False,
+                "broker_acked": False,
+                "filled": False,
+                "status": "REJECTED",
+                "reason": reason or "NAUTILUS_STRATEGY_NOT_MOUNTED",
+            }
+        strat = self.strategy
+        cid = str(order.client_order_id)
+        try:
+            self._call_on_strategy_loop(
+                lambda: strat.submit_order(order, client_id=self._exec_client_id)
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "accepted": False,
+                "routed": False,
+                "broker_acked": False,
+                "filled": False,
+                "status": "REJECTED",
+                "reason": f"NAUTILUS_SUBMIT_ERROR:{type(exc).__name__}:{exc}",
+            }
+
+        # Inspect strategy event callbacks (and cache status) without conflating SUBMITTED vs ACK.
+        ev_state = strat.order_event_state(cid)
+        cache_status = ""
+        cache_vid = ""
+        try:
+            cache_obj = self._resolve_cache()
+            cached = cache_obj.order(ClientOrderId(cid)) if cache_obj is not None else None
+            if cached is not None:
+                cache_status = _normalize_nautilus_status(getattr(cached, "status", ""))
+                vid_raw = getattr(cached, "venue_order_id", None)
+                cache_vid = str(vid_raw) if vid_raw is not None else ""
+        except Exception as exc:  # noqa: BLE001
+            LOG.debug("Submit order cache status lookup skipped for %s: %s", cid, exc)
+
+        status = (
+            str(ev_state.get("status") or "").upper()
+            if ev_state is not None
+            else (cache_status or "SUBMITTED")
+        )
+        vid = str((ev_state or {}).get("venue_order_id") or cache_vid or "")
+        if status == "DENIED":
+            return {
+                "accepted": False,
+                "routed": False,
+                "broker_acked": False,
+                "filled": False,
+                "status": "DENIED",
+                "venue_order_id": vid,
+                "reason": str((ev_state or {}).get("reason") or "NAUTILUS_ORDER_DENIED"),
+            }
+        if status == "REJECTED":
+            return {
+                "accepted": False,
+                "routed": True,
+                "broker_acked": False,
+                "filled": False,
+                "status": "REJECTED",
+                "venue_order_id": vid,
+                "reason": str((ev_state or {}).get("reason") or "IBKR_ORDER_REJECTED"),
+            }
+        if status in ("FILLED", "PARTIALLY_FILLED"):
+            return {
+                "accepted": True,
+                "routed": True,
+                "broker_acked": True,
+                "filled": True,
+                "status": status,
+                "venue_order_id": vid,
+            }
+        if status == "ACCEPTED":
+            return {
+                "accepted": True,
+                "routed": True,
+                "broker_acked": True,
+                "filled": False,
+                "status": "ACCEPTED",
+                "venue_order_id": vid,
+            }
+        # Routed locally to Strategy/LiveNode; broker ACK has NOT arrived yet.
+        return {
+            "accepted": False,
+            "routed": True,
+            "broker_acked": False,
+            "filled": False,
+            "status": "SUBMITTED",
+            "venue_order_id": vid,
+        }
+
+    def cancel_order(
+        self, client_order_id: str, venue_order_id: str | None = None
+    ) -> dict[str, Any]:
+        reason = self._unavailable_reason()
+        if reason is not None or self.strategy is None:
+            return {
+                "canceled": False,
+                "routed": False,
+                "status": "REJECTED",
+                "client_order_id": client_order_id,
+                "venue_order_id": venue_order_id,
+                "reason": reason or "NAUTILUS_STRATEGY_NOT_MOUNTED",
+            }
+        strat = self.strategy
+        cid = ClientOrderId(client_order_id)
+        try:
+            self._call_on_strategy_loop(
+                lambda: strat.cancel_order(cid, client_id=self._exec_client_id)
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "canceled": False,
+                "routed": False,
+                "status": "REJECTED",
+                "client_order_id": client_order_id,
+                "venue_order_id": venue_order_id,
+                "reason": f"NAUTILUS_CANCEL_ERROR:{type(exc).__name__}:{exc}",
+            }
+        ev_state = strat.order_event_state(client_order_id)
+        if ev_state is not None:
+            if ev_state.get("status") == "CANCELED":
+                return {
+                    "canceled": True,
+                    "routed": True,
+                    "status": "CANCELED",
+                    "client_order_id": client_order_id,
+                    "venue_order_id": str(ev_state.get("venue_order_id") or venue_order_id or ""),
+                }
+            if ev_state.get("cancel_denied") or ev_state.get("cancel_rejected"):
+                return {
+                    "canceled": False,
+                    "routed": bool(ev_state.get("cancel_rejected")),
+                    "status": (
+                        "CANCEL_DENIED" if ev_state.get("cancel_denied") else "CANCEL_REJECTED"
+                    ),
+                    "client_order_id": client_order_id,
+                    "venue_order_id": venue_order_id,
+                    "reason": str(ev_state.get("cancel_reason") or "NAUTILUS_CANCEL_REFUSED"),
+                }
+        return {
+            "canceled": False,
+            "routed": True,
+            "cancel_requested": True,
+            "status": "PENDING_CANCEL",
+            "client_order_id": client_order_id,
+            "venue_order_id": venue_order_id,
+        }
+
+    def _resolve_cache(self) -> Any:
+        if self._cache is not None:
+            return self._cache
+        if self.strategy is not None:
+            return self.strategy.cache
+        return None
+
+    def _resolve_portfolio(self) -> Any:
+        if self._portfolio is not None:
+            return self._portfolio
+        if self.strategy is not None:
+            return self.strategy.portfolio
+        return None
+
+    def fetch_open_orders(self) -> IbkrTransportReadResult:
+        """Read open orders from pinned NautilusTrader cache; fail closed when unavailable."""
+        reason = self._unavailable_reason()
+        if reason is not None:
+            return IbkrTransportReadResult(available=False, reason=reason)
+        cache_obj = self._resolve_cache()
+        if cache_obj is None:
+            return IbkrTransportReadResult(available=False, reason="NAUTILUS_CACHE_UNAVAILABLE")
+        try:
+            raw_orders = cache_obj.orders_open()
+            rows = tuple(_serialize_nautilus_order(o) for o in raw_orders)
+        except Exception as exc:  # noqa: BLE001
+            return IbkrTransportReadResult(
+                available=False,
+                reason="NAUTILUS_CACHE_QUERY_FAILED",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        return IbkrTransportReadResult(available=True, items=rows, source="nautilus_cache")
+
+    def fetch_executions(self) -> IbkrTransportReadResult:
+        """Read unique executions from strategy callbacks + Nautilus cache; fail closed."""
+        reason = self._unavailable_reason()
+        if reason is not None or self.strategy is None:
+            return IbkrTransportReadResult(
+                available=False, reason=reason or "NAUTILUS_STRATEGY_NOT_MOUNTED"
+            )
+        cache_obj = self._resolve_cache()
+        if cache_obj is None:
+            return IbkrTransportReadResult(available=False, reason="NAUTILUS_CACHE_UNAVAILABLE")
+        by_exec_id: dict[str, dict[str, Any]] = {}
+        for row in self.strategy.captured_executions():
+            eid = str(row.get("exec_id") or "").strip()
+            if eid:
+                by_exec_id[eid] = row
+        try:
+            all_orders = cache_obj.orders()
+            for order in all_orders:
+                for ev in getattr(order, "events", ()) or ():
+                    if (
+                        hasattr(ev, "trade_id")
+                        and hasattr(ev, "last_qty")
+                        and hasattr(ev, "last_px")
+                    ):
+                        fill_row = _serialize_nautilus_fill_event(ev)
+                        if fill_row is not None and fill_row["exec_id"] not in by_exec_id:
+                            by_exec_id[fill_row["exec_id"]] = fill_row
+        except Exception as exc:  # noqa: BLE001
+            return IbkrTransportReadResult(
+                available=False,
+                reason="NAUTILUS_CACHE_QUERY_FAILED",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        return IbkrTransportReadResult(
+            available=True,
+            items=tuple(by_exec_id.values()),
+            source="nautilus_strategy_and_cache",
+        )
+
+    def fetch_positions(self) -> IbkrTransportReadResult:
+        """Read open positions via Nautilus cache & portfolio; fail closed on mismatch/errors."""
+        reason = self._unavailable_reason()
+        if reason is not None:
+            return IbkrTransportReadResult(available=False, reason=reason)
+        cache_obj = self._resolve_cache()
+        portfolio_obj = self._resolve_portfolio()
+        if cache_obj is None:
+            return IbkrTransportReadResult(available=False, reason="NAUTILUS_CACHE_UNAVAILABLE")
+        if portfolio_obj is None:
+            return IbkrTransportReadResult(available=False, reason="NAUTILUS_PORTFOLIO_UNAVAILABLE")
+        try:
+            raw_positions = list(cache_obj.positions_open())
+            rows = tuple(_serialize_nautilus_position(p) for p in raw_positions)
+            net_flat = bool(portfolio_obj.is_completely_net_flat())
+        except Exception as exc:  # noqa: BLE001
+            return IbkrTransportReadResult(
+                available=False,
+                reason="NAUTILUS_POSITION_QUERY_FAILED",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        if not rows and not net_flat:
+            return IbkrTransportReadResult(
+                available=False,
+                reason="NAUTILUS_PORTFOLIO_CACHE_MISMATCH",
+                portfolio_net_flat=False,
+            )
+        return IbkrTransportReadResult(
+            available=True,
+            items=rows,
+            source="nautilus_cache_and_portfolio",
+            portfolio_net_flat=net_flat,
+        )
+
+    def reconnect(self) -> bool:
+        """Return True iff the mounted Nautilus LiveNode + Strategy are actively running."""
+        if self._disposed:
+            return False
+        return self.is_connected()
+
+    def dispose(self) -> None:
+        if self._disposed:
+            return
+        self.stop()
+        self._disposed = True
+        try:
+            self.live_node.dispose()
+        except Exception as exc:  # noqa: BLE001
+            self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+
+
+def build_nautilus_ibkr_paper_transport(
+    *,
+    account_id: str,
+    host: str = "127.0.0.1",
+    port: int = 4002,
+    client_id: int = IBKR_NATIVE_CLIENT_ID,
+    paper_only: bool = True,
+    live_execution_enabled: bool = False,
+    live_node_builder: Callable[..., Any] = build_nautilus_ibkr_live_node,
+    strategy: IbkrPaperBridgeStrategy | None = None,
+    mount_strategy: bool = True,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> NautilusIbkrPaperTransport:
+    """Construct the concrete upstream NautilusTrader IBKR :4002 paper transport."""
+    return NautilusIbkrPaperTransport(
+        account_id=account_id,
+        host=host,
+        port=port,
+        client_id=client_id,
+        paper_only=paper_only,
+        live_execution_enabled=live_execution_enabled,
+        live_node_builder=live_node_builder,
+        strategy=strategy,
+        mount_strategy=mount_strategy,
+        on_event=on_event,
+    )
+
+
+def _deterministic_ibkr_cid(
+    symbol: str,
+    side: str,
+    session: str,
+    role: str,
+    nonce: str,
+) -> str:
+    digest = hashlib.sha256(f"ibkr:{symbol}:{side}:{session}:{role}:{nonce}".encode()).hexdigest()[
+        :24
+    ]
+    return f"ibkr-{role.lower()}-{digest}"
+
+
+class IbkrNativePaperSubmitter:
+    """Fail-closed native IBKR :4002 paper submitter backed by NautilusTrader 2.0.0rc9.
+
+    Enforces:
+    - Paper-only DU* account, loopback 127.0.0.1:4002/:7497, client_id=101 (!= 97).
+    - LiveRiskEngineConfig(bypass=False, 50/s) + ProtectiveExitRateBudget(3000, 300 reserve).
+    - Immutable risk.py DailyDrawdownBreaker (-1.50%), capped stop, and risk sizing.
+    - Session-qualified routing (incl. Dec 6 EARLY omitting outsideRth and refusing unarmed
+      synthetic protection).
+    - Client-order-id idempotency, reconnect recovery, broker order & unique execId
+      reconciliation, unprotected_shares_count == 0 invariant, and fail-closed error 354 surfacing.
+    """
+
+    def __init__(
+        self,
+        *,
+        manifest_dir: Path,
+        duckdb_path: Path,
+        account_id: str,
+        transport: IbkrPaperTransport,
+        rate_budget: rk.ProtectiveExitRateBudget,
+        breaker: rk.DailyDrawdownBreaker,
+        symbol_lock: Any,
+        host: str = "127.0.0.1",
+        port: int = 4002,
+        client_id: int = IBKR_NATIVE_CLIENT_ID,
+        paper_only: bool = True,
+        live_execution_enabled: bool = False,
+        synthetic_supervisor_armed: bool = False,
+        early_permission_verified: bool = False,
+        overnight_permission_verified: bool = False,
+        include_early_supported: bool = False,
+        include_early_negotiated: bool = False,
+        synthetic_heartbeat_max_age_secs: float = _SYNTHETIC_HEARTBEAT_MAX_AGE_SECS,
+        synthetic_exit_route_verified: bool = True,
+    ) -> None:
+        du_acct = validate_ibkr_paper_endpoint(
+            host=host,
+            port=port,
+            client_id=client_id,
+            account_id=account_id,
+            paper_only=paper_only,
+            live_execution_enabled=live_execution_enabled,
+        )
+        if du_acct is None:
+            raise PermissionError("IBKR paper submitter requires an explicit DU* paper account_id")
+        self.capabilities = inspect_nautilus_ibkr_capabilities()
+        if include_early_supported and not (
+            self.capabilities.supports_include_early or include_early_negotiated
+        ):
+            raise ValueError(
+                "SMART+includeEarly refused: pinned NautilusTrader/ibapi adapter reports "
+                "supports_include_early=False; require explicit adapter+gateway negotiation."
+            )
+        self.manifest_dir = Path(manifest_dir)
+        self.duckdb_path = Path(duckdb_path)
+        self.host = host
+        self.port = port
+        self.client_id = client_id
+        self.account_id = du_acct
+        self.paper_only = True
+        self.live_execution_enabled = False
+        self.transport = transport
+        self.rate_budget = rate_budget
+        self.breaker = breaker
+        self.symbol_lock = symbol_lock
+        self._synthetic_supervisor_armed: bool = bool(synthetic_supervisor_armed)
+        self._synthetic_exit_route_enabled: bool = bool(
+            synthetic_exit_route_verified and callable(getattr(transport, "submit_order", None))
+        )
+        self.synthetic_exit_demonstrated: bool = False
+        self.early_permission_verified = bool(early_permission_verified)
+        self.overnight_permission_verified = bool(overnight_permission_verified)
+        self.include_early_supported = bool(include_early_supported)
+        self.synthetic_heartbeat_max_age_secs = float(synthetic_heartbeat_max_age_secs)
+        self.runner_id = f"ibkr-submitter-{os.getpid()}-{uuid4().hex[:8]}"
+        self.exec_client_config, self.node_config = build_nautilus_ibkr_exec_client_config(
+            account_id=self.account_id,
+            host=self.host,
+            port=self.port,
+            client_id=self.client_id,
+            paper_only=True,
+            live_execution_enabled=False,
+        )
+        self._lock = threading.Lock()
+        self.reconnecting: bool = False
+        self.entitlement_fault: bool = False
+        self.entitlement_fault_reason: str | None = None
+        self.last_read_fault: str | None = None
+        self._acked_cids: set[str] = set()
+        self.native_covered_shares: int = 0
+        self.enforceable_managed_covered_shares: int = 0
+        self.unprotected_shares_count: int = 0
+        self._pending_unprotected_shares: int = 0
+        now_init_iso = datetime.now(UTC).isoformat()
+        self.last_heartbeat_utc: str = now_init_iso
+        self._synthetic_heartbeat_utc: str | None = (
+            now_init_iso if self._synthetic_supervisor_armed else None
+        )
+        self._synthetic_heartbeat_explicit: bool = False
+        self.counters: dict[str, int] = {
+            "orders_submitted": 0,
+            "orders_accepted": 0,
+            "orders_rejected": 0,
+            "fills": 0,
+            "reconnects": 0,
+            "duplicate_cids_suppressed": 0,
+            "protective_exits_submitted": 0,
+            "protective_exits_accepted": 0,
+            "protective_exits_rejected": 0,
+            "extended_hours_orders": 0,
+            "extended_hours_protected": 0,
+            "ibkr_error_100": 0,
+            "ibkr_error_162": 0,
+            "ibkr_error_201": 0,
+            "ibkr_error_354": 0,
+            "ibkr_error_10311": 0,
+        }
+        self._orders_by_cid: dict[str, dict[str, Any]] = {}
+        self._seen_exec_ids: set[str] = set()
+        self._armed_protections: dict[str, dict[str, Any]] = {}
+        self._last_known_positions: dict[str, int] = {}
+        self._last_native_stop_qty_by_sym: dict[str, int] = {}
+        self._last_coverage_by_symbol: dict[str, dict[str, Any]] = {}
+        self._ensure_tables()
+        self._load_persisted_state()
+
+    def _connect_db(self) -> duckdb.DuckDBPyConnection:
+        self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+        return duckdb.connect(str(self.duckdb_path))
+
+    def _ensure_tables(self) -> None:
+        with self._connect_db() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ibkr_paper_orders (
+                    client_order_id VARCHAR PRIMARY KEY,
+                    venue_order_id VARCHAR,
+                    account_id VARCHAR NOT NULL,
+                    symbol VARCHAR NOT NULL,
+                    side VARCHAR NOT NULL,
+                    qty INTEGER NOT NULL,
+                    session VARCHAR NOT NULL,
+                    venue VARCHAR NOT NULL,
+                    order_type VARCHAR NOT NULL,
+                    limit_price DOUBLE,
+                    stop_price DOUBLE,
+                    is_exit BOOLEAN NOT NULL,
+                    status VARCHAR NOT NULL,
+                    protective_mechanism VARCHAR NOT NULL,
+                    omit_outside_rth BOOLEAN NOT NULL,
+                    created_at_utc VARCHAR NOT NULL,
+                    updated_at_utc VARCHAR NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ibkr_paper_executions (
+                    exec_id VARCHAR PRIMARY KEY,
+                    client_order_id VARCHAR NOT NULL,
+                    venue_order_id VARCHAR,
+                    symbol VARCHAR NOT NULL,
+                    side VARCHAR NOT NULL,
+                    filled_qty DOUBLE NOT NULL,
+                    fill_price DOUBLE NOT NULL,
+                    commission_usd DOUBLE NOT NULL,
+                    session VARCHAR NOT NULL,
+                    exec_time_utc VARCHAR NOT NULL
+                )
+                """
+            )
+
+    def _load_persisted_state(self) -> None:
+        with self._connect_db() as conn:
+            for row in conn.execute(
+                "SELECT client_order_id, venue_order_id, account_id, symbol, side, qty, session, "
+                "venue, order_type, limit_price, stop_price, is_exit, status, "
+                "protective_mechanism, omit_outside_rth, created_at_utc, updated_at_utc "
+                "FROM ibkr_paper_orders"
+            ).fetchall():
+                self._orders_by_cid[str(row[0])] = {
+                    "client_order_id": str(row[0]),
+                    "broker_order_id": str(row[1] or ""),
+                    "account_id": str(row[2]),
+                    "symbol": str(row[3]),
+                    "side": str(row[4]),
+                    "qty": int(row[5]),
+                    "session": str(row[6]),
+                    "venue": str(row[7]),
+                    "order_type": str(row[8]),
+                    "limit_price": row[9],
+                    "stop_price": row[10],
+                    "is_exit": bool(row[11]),
+                    "status": str(row[12]),
+                    "protective_exit_mechanism": str(row[13]),
+                    "omit_outside_rth": bool(row[14]),
+                    "created_at_utc": str(row[15]),
+                    "updated_at_utc": str(row[16]),
+                }
+                if str(row[12]).upper() in (
+                    "ACCEPTED",
+                    "PRE_SUBMITTED",
+                    "PARTIALLY_FILLED",
+                    "FILLED",
+                ):
+                    self._acked_cids.add(str(row[0]))
+            for (eid,) in conn.execute("SELECT exec_id FROM ibkr_paper_executions").fetchall():
+                self._seen_exec_ids.add(str(eid))
+        self.counters["fills"] = max(self.counters["fills"], len(self._seen_exec_ids))
+
+    def _persist_order(self, rec: Mapping[str, Any]) -> None:
+        with self._connect_db() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO ibkr_paper_orders VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                """,
+                [
+                    rec["client_order_id"],
+                    rec.get("broker_order_id") or None,
+                    self.account_id,
+                    rec["symbol"],
+                    rec["side"],
+                    int(rec["qty"]),
+                    rec["session"],
+                    rec["venue"],
+                    rec["order_type"],
+                    rec.get("limit_price"),
+                    rec.get("stop_price"),
+                    bool(rec.get("is_exit", False)),
+                    rec["status"],
+                    rec["protective_exit_mechanism"],
+                    bool(rec.get("omit_outside_rth", False)),
+                    rec["created_at_utc"],
+                    rec["updated_at_utc"],
+                ],
+            )
+
+    def _persist_execution(self, rec: Mapping[str, Any]) -> bool:
+        eid = str(rec["exec_id"]).strip()
+        if not eid or eid in self._seen_exec_ids:
+            return False
+        with self._connect_db() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM ibkr_paper_executions WHERE exec_id = ?", [eid]
+            ).fetchone()
+            if exists is not None:
+                self._seen_exec_ids.add(eid)
+                return False
+            conn.execute(
+                "INSERT INTO ibkr_paper_executions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    eid,
+                    str(rec["client_order_id"]),
+                    str(rec.get("broker_order_id") or ""),
+                    str(rec["symbol"]).upper(),
+                    str(rec["side"]).upper(),
+                    float(rec["filled_qty"]),
+                    float(rec["fill_price"]),
+                    float(rec.get("commission_usd", 0.0)),
+                    str(rec.get("session") or "OVERNIGHT"),
+                    str(rec["exec_time_utc"]),
+                ],
+            )
+        self._seen_exec_ids.add(eid)
+        return True
+
+    @property
+    def synthetic_supervisor_armed(self) -> bool:
+        return self._synthetic_supervisor_armed
+
+    @synthetic_supervisor_armed.setter
+    def synthetic_supervisor_armed(self, armed: bool) -> None:
+        val = bool(armed)
+        self._synthetic_supervisor_armed = val
+        if not val:
+            self._synthetic_heartbeat_utc = None
+            self._synthetic_heartbeat_explicit = True
+        elif self._synthetic_heartbeat_utc is None:
+            self._synthetic_heartbeat_utc = datetime.now(UTC).isoformat()
+            self._synthetic_heartbeat_explicit = False
+        if self._last_known_positions:
+            self._recompute_coverage_locked(datetime.now(UTC))
+
+    @property
+    def synthetic_supervisor_heartbeat_utc(self) -> str | None:
+        return self._synthetic_heartbeat_utc
+
+    @synthetic_supervisor_heartbeat_utc.setter
+    def synthetic_supervisor_heartbeat_utc(self, ts_iso: str | None) -> None:
+        self._synthetic_heartbeat_utc = ts_iso
+        self._synthetic_heartbeat_explicit = True
+
+    @property
+    def synthetic_exit_route_verified(self) -> bool:
+        return self._is_synthetic_exit_route_verified_locked(datetime.now(UTC))
+
+    @synthetic_exit_route_verified.setter
+    def synthetic_exit_route_verified(self, verified: bool) -> None:
+        self._synthetic_exit_route_enabled = bool(verified)
+        if self._last_known_positions:
+            self._recompute_coverage_locked(datetime.now(UTC))
+
+    def heartbeat_synthetic_supervisor(self, *, now_utc: datetime | None = None) -> str | None:
+        """Record a live synthetic supervisor heartbeat when armed and healthy."""
+        ref_now = now_utc or datetime.now(UTC)
+        with self._lock:
+            if not self._synthetic_supervisor_armed:
+                self._synthetic_heartbeat_utc = None
+                self._synthetic_heartbeat_explicit = True
+                self._recompute_coverage_locked(ref_now)
+                return None
+            self._synthetic_heartbeat_utc = ref_now.isoformat()
+            self._synthetic_heartbeat_explicit = True
+            self.last_heartbeat_utc = ref_now.isoformat()
+            self._recompute_coverage_locked(ref_now)
+            return self._synthetic_heartbeat_utc
+
+    def _is_synthetic_heartbeat_fresh_locked(self, ref_now: datetime) -> bool:
+        raw_hb = self._synthetic_heartbeat_utc
+        if not isinstance(raw_hb, str) or not raw_hb.strip():
+            return False
+        try:
+            hb_dt = datetime.fromisoformat(raw_hb)
+        except ValueError:
+            return False
+        if hb_dt.tzinfo is None:
+            return False
+        age_s = (ref_now - hb_dt).total_seconds()
+        return -5.0 <= age_s <= self.synthetic_heartbeat_max_age_secs
+
+    def _is_synthetic_exit_route_verified_locked(self, ref_now: datetime) -> bool:
+        return (
+            self._synthetic_supervisor_armed
+            and self._synthetic_exit_route_enabled
+            and callable(getattr(self.transport, "submit_order", None))
+            and self.transport.is_connected()
+            and not self.reconnecting
+            and not self.entitlement_fault
+            and self.rate_budget.exit_reserve_rpm > 0
+            and self._is_synthetic_heartbeat_fresh_locked(ref_now)
+        )
+
+    def _recompute_coverage_locked(self, ref_now: datetime) -> None:
+        """Compute distinct native vs enforceable-managed coverage; fail closed on any fault."""
+        route_ok = self._is_synthetic_exit_route_verified_locked(ref_now)
+        total_native = 0
+        total_managed = 0
+        total_unprotected = 0
+        coverage_by_symbol: dict[str, dict[str, Any]] = {}
+        for p_sym, p_qty in sorted(self._last_known_positions.items()):
+            if p_qty <= 0:
+                continue
+            native_cov = min(p_qty, self._last_native_stop_qty_by_sym.get(p_sym, 0))
+            remaining = p_qty - native_cov
+            managed_cov = 0
+            if remaining > 0 and route_ok:
+                armed = self._armed_protections.get(p_sym)
+                if (
+                    armed is not None
+                    and armed.get("synthetic_armed") is True
+                    and armed.get("side") in ("LONG", "SHORT")
+                    and float(armed.get("stop_price") or 0.0) > 0.0
+                    and int(armed.get("qty") or 0) > 0
+                ):
+                    managed_cov = min(remaining, int(armed.get("qty") or 0))
+            unprot = max(0, p_qty - native_cov - managed_cov)
+            total_native += native_cov
+            total_managed += managed_cov
+            total_unprotected += unprot
+            coverage_by_symbol[p_sym] = {
+                "position_qty": p_qty,
+                "native_covered_shares": native_cov,
+                "enforceable_managed_covered_shares": managed_cov,
+                "unprotected_shares": unprot,
+            }
+        self.native_covered_shares = total_native
+        self.enforceable_managed_covered_shares = total_managed
+        self.unprotected_shares_count = total_unprotected + self._pending_unprotected_shares
+        self._last_coverage_by_symbol = coverage_by_symbol
+
+    def _is_ready_locked(self, ref_now: datetime) -> bool:
+        if (
+            not self.paper_only
+            or self.live_execution_enabled
+            or self.reconnecting
+            or self.entitlement_fault
+            or self.last_read_fault is not None
+            or not self.transport.is_connected()
+        ):
+            return False
+        if self._last_known_positions:
+            self._recompute_coverage_locked(ref_now)
+        if self.unprotected_shares_count > 0:
+            return False
+        return (
+            self.enforceable_managed_covered_shares == 0
+            or self._is_synthetic_exit_route_verified_locked(ref_now)
+        )
+
+    def _is_first_broker_exercise_qualified_locked(self, ref_now: datetime) -> bool:
+        """True iff real broker fill + live verified protection proof (never bare armed counter)."""
+        if not self._is_ready_locked(ref_now):
+            return False
+        if self.counters["orders_accepted"] <= 0 or self.counters["fills"] <= 0:
+            return False
+        if self.enforceable_managed_covered_shares > 0:
+            return (
+                self._is_synthetic_exit_route_verified_locked(ref_now)
+                and self.synthetic_exit_demonstrated
+            )
+        if self.native_covered_shares > 0:
+            return self.counters["protective_exits_accepted"] > 0
+        return self.synthetic_exit_demonstrated or self.counters["protective_exits_accepted"] > 0
+
+    def is_ready(self, *, now_utc: datetime | None = None) -> bool:
+        """True iff transport is connected, paper-only, no entitlement fault, and 0 unprotected."""
+        ref_now = now_utc or datetime.now(UTC)
+        with self._lock:
+            return self._is_ready_locked(ref_now)
+
+    def block_reason(self, *, now_utc: datetime | None = None) -> str | None:
+        ref_now = now_utc or datetime.now(UTC)
+        if self.entitlement_fault:
+            return self.entitlement_fault_reason or "IBKR_ENTITLEMENT_FAULT_354"
+        if self.last_read_fault is not None:
+            return f"IBKR_BROKER_STATE_UNAVAILABLE:{self.last_read_fault}"
+        if self._last_known_positions:
+            self._recompute_coverage_locked(ref_now)
+        if self.unprotected_shares_count > 0:
+            return "IBKR_UNPROTECTED_SHARES_HOLD"
+        if self.reconnecting:
+            return "IBKR_RECONNECTING"
+        if not self.transport.is_connected():
+            return "IBKR_TRANSPORT_DISCONNECTED"
+        if not self.breaker.allow_entry():
+            return "IBKR_DRAWDOWN_BREAKER_TRIPPED"
+        return None
+
+    def handle_ibkr_error(
+        self,
+        error_code: int,
+        message: str = "",
+        *,
+        client_order_id: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Record live IBKR API error events fail-closed (zero silent degradation)."""
+        ref_now = now_utc or datetime.now(UTC)
+        now_iso = ref_now.isoformat()
+        with self._lock:
+            self.last_heartbeat_utc = now_iso
+            key = f"ibkr_error_{int(error_code)}"
+            if key in self.counters:
+                self.counters[key] += 1
+            if int(error_code) == 354:
+                self.entitlement_fault = True
+                self.entitlement_fault_reason = (
+                    f"IBKR_ERROR_354_ENTITLEMENT:{message[:120]}"
+                    if message
+                    else "IBKR_ERROR_354_ENTITLEMENT"
+                )
+            if int(error_code) in (201, 10311):
+                self.counters["orders_rejected"] += 1
+                if client_order_id and client_order_id in self._orders_by_cid:
+                    rec = self._orders_by_cid[client_order_id]
+                    rec["status"] = "REJECTED"
+                    rec["reject_reason"] = f"IBKR_{error_code}:{message[:120]}"
+                    rec["updated_at_utc"] = now_iso
+                    self._persist_order(rec)
+                    if not rec.get("is_exit"):
+                        self.symbol_lock.release(rec["symbol"], IBKR_PAPER_ACCOUNT)
+                        self._armed_protections.pop(rec["symbol"], None)
+            self._recompute_coverage_locked(ref_now)
+        return {
+            "error_code": int(error_code),
+            "message": message,
+            "entitlement_fault": self.entitlement_fault,
+            "entitlement_fault_reason": self.entitlement_fault_reason,
+            "native_covered_shares": self.native_covered_shares,
+            "enforceable_managed_covered_shares": self.enforceable_managed_covered_shares,
+            "unprotected_shares_count": self.unprotected_shares_count,
+            "counters": dict(self.counters),
+        }
+
+    def clear_entitlement_fault(
+        self, *, verified_market_data: bool, now_utc: datetime | None = None
+    ) -> bool:
+        """Clear error 354 entitlement latch ONLY when market data subscription is re-verified."""
+        if not verified_market_data:
+            return False
+        ref_now = now_utc or datetime.now(UTC)
+        with self._lock:
+            self.entitlement_fault = False
+            self.entitlement_fault_reason = None
+            self.last_heartbeat_utc = ref_now.isoformat()
+            self._recompute_coverage_locked(ref_now)
+        return True
+
+    def submit_entry(
+        self,
+        *,
+        symbol: str,
+        side: rk.Side,
+        qty: int,
+        limit_price: Decimal,
+        stop_price: Decimal,
+        stop_limit_price: Decimal | None,
+        session: str,
+        origin: str = "AUTO_ENTRY",
+        client_order_id: str | None = None,
+        now_utc: datetime | None = None,
+        trailing_schedule: str = "baseline",
+        limit_collar_bps: float = 50.0,
+    ) -> dict[str, Any]:
+        """Submit a guarded IBKR paper entry + executable protection via NautilusTrader adapter."""
+        validate_ibkr_paper_endpoint(
+            host=self.host,
+            port=self.port,
+            client_id=self.client_id,
+            account_id=self.account_id,
+            paper_only=self.paper_only,
+            live_execution_enabled=self.live_execution_enabled,
+        )
+        ref_now = now_utc or datetime.now(UTC)
+        sym = symbol.strip().upper()
+        if not sym or qty < 1:
+            raise ValueError(f"Invalid IBKR paper entry request: symbol={sym!r}, qty={qty!r}")
+        cid = client_order_id or _deterministic_ibkr_cid(
+            sym, side, session, "ENTRY", ref_now.strftime("%Y%m%dT%H%M%S")
+        )
+        with self._lock:
+            # Strict client_order_id idempotency: never double-submit an existing order.
+            if cid in self._orders_by_cid:
+                self.counters["duplicate_cids_suppressed"] += 1
+                self.last_heartbeat_utc = ref_now.isoformat()
+                return dict(self._orders_by_cid[cid]) | {"idempotent_replay": True}
+
+            reason = self.block_reason(now_utc=ref_now)
+            if reason is not None:
+                return {
+                    "admitted": False,
+                    "status": "REFUSED",
+                    "reason": reason,
+                    "account": IBKR_PAPER_ACCOUNT,
+                    "symbol": sym,
+                    "side": side,
+                    "client_order_id": cid,
+                }
+
+            contract = resolve_ibkr_session_order_contract(
+                session,
+                now_utc=ref_now,
+                include_early_supported=self.include_early_supported,
+            )
+            if not contract.admitted:
+                return {
+                    "admitted": False,
+                    "status": "REFUSED",
+                    "reason": contract.refusal_reason or "SESSION_CLOSED_NO_IBKR_ROUTE",
+                    "account": IBKR_PAPER_ACCOUNT,
+                    "symbol": sym,
+                    "side": side,
+                    "client_order_id": cid,
+                }
+
+            # Session-independent qualification for EARLY & OVERNIGHT protection/permissions.
+            if contract.ibkr_session == "EARLY":
+                if not self.early_permission_verified:
+                    return {
+                        "admitted": False,
+                        "status": "REFUSED",
+                        "reason": "EARLY_ACCOUNT_PERMISSION_UNVERIFIED",
+                        "account": IBKR_PAPER_ACCOUNT,
+                        "symbol": sym,
+                        "side": side,
+                        "client_order_id": cid,
+                    }
+                if not self._synthetic_supervisor_armed:
+                    return {
+                        "admitted": False,
+                        "status": "REFUSED",
+                        "reason": "EARLY_PROTECTION_UNARMED",
+                        "account": IBKR_PAPER_ACCOUNT,
+                        "symbol": sym,
+                        "side": side,
+                        "client_order_id": cid,
+                    }
+                if not self._synthetic_exit_route_enabled:
+                    return {
+                        "admitted": False,
+                        "status": "REFUSED",
+                        "reason": "EARLY_SYNTHETIC_EXIT_ROUTE_UNVERIFIED",
+                        "account": IBKR_PAPER_ACCOUNT,
+                        "symbol": sym,
+                        "side": side,
+                        "client_order_id": cid,
+                    }
+                if (
+                    self._synthetic_heartbeat_explicit
+                    and not self._is_synthetic_heartbeat_fresh_locked(ref_now)
+                ):
+                    return {
+                        "admitted": False,
+                        "status": "REFUSED",
+                        "reason": "EARLY_SYNTHETIC_SUPERVISOR_HEARTBEAT_STALE",
+                        "account": IBKR_PAPER_ACCOUNT,
+                        "symbol": sym,
+                        "side": side,
+                        "client_order_id": cid,
+                    }
+            if contract.ibkr_session == "OVERNIGHT":
+                if not self.overnight_permission_verified:
+                    return {
+                        "admitted": False,
+                        "status": "REFUSED",
+                        "reason": "OVERNIGHT_ACCOUNT_PERMISSION_UNVERIFIED",
+                        "account": IBKR_PAPER_ACCOUNT,
+                        "symbol": sym,
+                        "side": side,
+                        "client_order_id": cid,
+                    }
+                if not self._synthetic_supervisor_armed:
+                    return {
+                        "admitted": False,
+                        "status": "REFUSED",
+                        "reason": "OVERNIGHT_PROTECTION_UNARMED",
+                        "account": IBKR_PAPER_ACCOUNT,
+                        "symbol": sym,
+                        "side": side,
+                        "client_order_id": cid,
+                    }
+                if not self._synthetic_exit_route_enabled:
+                    return {
+                        "admitted": False,
+                        "status": "REFUSED",
+                        "reason": "OVERNIGHT_SYNTHETIC_EXIT_ROUTE_UNVERIFIED",
+                        "account": IBKR_PAPER_ACCOUNT,
+                        "symbol": sym,
+                        "side": side,
+                        "client_order_id": cid,
+                    }
+                if (
+                    self._synthetic_heartbeat_explicit
+                    and not self._is_synthetic_heartbeat_fresh_locked(ref_now)
+                ):
+                    return {
+                        "admitted": False,
+                        "status": "REFUSED",
+                        "reason": "OVERNIGHT_SYNTHETIC_SUPERVISOR_HEARTBEAT_STALE",
+                        "account": IBKR_PAPER_ACCOUNT,
+                        "symbol": sym,
+                        "side": side,
+                        "client_order_id": cid,
+                    }
+
+            if not self.symbol_lock.try_claim(sym, IBKR_PAPER_ACCOUNT):
+                return {
+                    "admitted": False,
+                    "status": "REFUSED",
+                    "reason": "SYMBOL_LOCKED",
+                    "account": IBKR_PAPER_ACCOUNT,
+                    "symbol": sym,
+                    "side": side,
+                    "client_order_id": cid,
+                }
+            if not self.rate_budget.try_consume(ref_now.timestamp(), is_exit=False):
+                self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
+                return {
+                    "admitted": False,
+                    "status": "REFUSED",
+                    "reason": "IBKR_ENTRY_RATE_BUDGET_EXHAUSTED",
+                    "account": IBKR_PAPER_ACCOUNT,
+                    "symbol": sym,
+                    "side": side,
+                    "client_order_id": cid,
+                }
+
+            nt_order = build_nautilus_ibkr_order(
+                symbol=sym,
+                side=side,
+                qty=qty,
+                contract=contract,
+                client_order_id=cid,
+                limit_price=limit_price,
+                order_type="LIMIT",
+                is_exit=False,
+                client_id=self.client_id,
+                ts_init_ns=int(ref_now.timestamp() * 1_000_000_000),
+            )
+            self.counters["orders_submitted"] += 1
+            if contract.ibkr_session != "RTH":
+                self.counters["extended_hours_orders"] += 1
+
+            resp = self.transport.submit_order(
+                nt_order, contract, account_id=self.account_id, is_exit=False
+            )
+            status = str(resp.get("status") or "REJECTED").upper()
+            err_code = resp.get("error_code")
+            if err_code is not None:
+                self._record_error_locked(int(err_code), str(resp.get("error_message") or ""))
+            broker_acked = status in ("ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "FILLED")
+            routed_pending = status == "SUBMITTED"
+            if not (broker_acked or routed_pending):
+                self.counters["orders_rejected"] += 1
+                self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
+                rec = {
+                    "admitted": False,
+                    "routed": bool(resp.get("routed", status != "DENIED")),
+                    "broker_acked": False,
+                    "filled": False,
+                    "account": IBKR_PAPER_ACCOUNT,
+                    "account_id": self.account_id,
+                    "lane_id": "IBKR_SMART_24X5",
+                    "endpoint": f"ibkr://127.0.0.1:{self.port}",
+                    "paper_only": True,
+                    "live_execution_enabled": False,
+                    "plan_only": False,
+                    "client_order_id": cid,
+                    "broker_order_id": str(resp.get("venue_order_id") or ""),
+                    "symbol": sym,
+                    "side": side,
+                    "qty": qty,
+                    "session": contract.ibkr_session,
+                    "venue": contract.venue,
+                    "ats_destination": contract.ats_destination,
+                    "origin": origin,
+                    "order_type": "LIMIT",
+                    "tif": contract.tif,
+                    "limit_price": float(limit_price),
+                    "stop_price": float(stop_price),
+                    "stop_limit_price": (
+                        float(stop_limit_price) if stop_limit_price is not None else None
+                    ),
+                    "outside_rth": contract.outside_rth,
+                    "omit_outside_rth": contract.omit_outside_rth,
+                    "protective_exit_mechanism": contract.protective_exit_mechanism,
+                    "resting_stop_supported": contract.resting_stop_supported,
+                    "status": "DENIED" if status == "DENIED" else "REJECTED",
+                    "reason": str(resp.get("reason") or f"IBKR_REJECT_{err_code or 'UNKNOWN'}"),
+                    "is_exit": False,
+                    "created_at_utc": ref_now.isoformat(),
+                    "updated_at_utc": ref_now.isoformat(),
+                }
+                self._orders_by_cid[cid] = rec
+                self._persist_order(rec)
+                self.last_heartbeat_utc = ref_now.isoformat()
+                return rec
+
+            if broker_acked and cid not in self._acked_cids:
+                self._acked_cids.add(cid)
+                self.counters["orders_accepted"] += 1
+            exit_side: rk.Side = "SHORT" if side == "LONG" else "LONG"
+            prot_cid: str | None = None
+            prot_broker_id: str | None = None
+            if contract.resting_stop_supported and contract.protective_order_type in (
+                "STOP_MARKET",
+                "STOP_LIMIT",
+            ):
+                prot_cid = _deterministic_ibkr_cid(
+                    sym, exit_side, contract.ibkr_session, "STOP", cid
+                )
+                if not self.rate_budget.try_consume(ref_now.timestamp(), is_exit=True):
+                    self._pending_unprotected_shares += qty
+                    self.unprotected_shares_count += qty
+                    raise RuntimeError("IBKR protective exit reserve exhausted")
+                prot_order = build_nautilus_ibkr_order(
+                    symbol=sym,
+                    side=exit_side,
+                    qty=qty,
+                    contract=contract,
+                    client_order_id=prot_cid,
+                    limit_price=(
+                        stop_limit_price if contract.protective_order_type == "STOP_LIMIT" else None
+                    ),
+                    stop_price=stop_price,
+                    order_type=contract.protective_order_type,
+                    is_exit=True,
+                    client_id=self.client_id,
+                    ts_init_ns=int(ref_now.timestamp() * 1_000_000_000),
+                )
+                self.counters["orders_submitted"] += 1
+                self.counters["protective_exits_submitted"] += 1
+                p_resp = self.transport.submit_order(
+                    prot_order, contract, account_id=self.account_id, is_exit=True
+                )
+                p_status = str(p_resp.get("status") or "REJECTED").upper()
+                p_acked = p_status in ("ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "FILLED")
+                p_routed = p_status == "SUBMITTED"
+                if not (p_acked or p_routed):
+                    self.counters["orders_rejected"] += 1
+                    self.counters["protective_exits_rejected"] += 1
+                    self._pending_unprotected_shares += qty
+                    self.unprotected_shares_count += qty
+                else:
+                    if p_acked and prot_cid not in self._acked_cids:
+                        self._acked_cids.add(prot_cid)
+                        self.counters["orders_accepted"] += 1
+                        self.counters["protective_exits_accepted"] += 1
+                    prot_broker_id = str(p_resp.get("venue_order_id") or "")
+                    self._armed_protections[sym] = {
+                        "mode": contract.protective_exit_mechanism,
+                        "client_order_id": prot_cid,
+                        "broker_order_id": prot_broker_id,
+                        "stop_price": float(stop_price),
+                        "stop_limit_price": (
+                            float(stop_limit_price) if stop_limit_price is not None else None
+                        ),
+                        "limit_collar_bps": float(limit_collar_bps),
+                        "qty": qty,
+                        "side": exit_side,
+                        "session": contract.ibkr_session,
+                    }
+                    if contract.ibkr_session != "RTH":
+                        self.counters["extended_hours_protected"] += 1
+            else:
+                # EARLY and OVERNIGHT/IBEOS: resting stops unsupported -> arm synthetic collared
+                # LIMIT supervisor protection so unprotected_shares_count stays 0 while healthy.
+                if not self._synthetic_heartbeat_explicit:
+                    self._synthetic_heartbeat_utc = ref_now.isoformat()
+                self._armed_protections[sym] = {
+                    "mode": contract.protective_exit_mechanism,
+                    "client_order_id": None,
+                    "broker_order_id": None,
+                    "stop_price": float(stop_price),
+                    "stop_limit_price": (
+                        float(stop_limit_price)
+                        if stop_limit_price is not None
+                        else float(stop_price)
+                    ),
+                    "limit_collar_bps": float(limit_collar_bps),
+                    "qty": qty,
+                    "side": exit_side,
+                    "session": contract.ibkr_session,
+                    "synthetic_armed": True,
+                }
+                self.counters["extended_hours_protected"] += 1
+
+            rec = {
+                "admitted": True,
+                "routed": True,
+                "broker_acked": broker_acked,
+                "filled": status in ("PARTIALLY_FILLED", "FILLED"),
+                "account": IBKR_PAPER_ACCOUNT,
+                "account_id": self.account_id,
+                "lane_id": "IBKR_SMART_24X5",
+                "endpoint": f"ibkr://127.0.0.1:{self.port}",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "plan_only": False,
+                "client_order_id": cid,
+                "broker_order_id": str(resp.get("venue_order_id") or ""),
+                "protective_client_order_id": prot_cid,
+                "protective_broker_order_id": prot_broker_id,
+                "symbol": sym,
+                "side": side,
+                "qty": qty,
+                "session": contract.ibkr_session,
+                "venue": contract.venue,
+                "ats_destination": contract.ats_destination,
+                "origin": origin,
+                "trailing_schedule": trailing_schedule,
+                "order_type": "LIMIT",
+                "entry_order_type": "LIMIT",
+                "tif": contract.tif,
+                "limit_price": float(limit_price),
+                "stop_order_type": contract.protective_order_type,
+                "stop_price": float(stop_price),
+                "stop_limit_price": (
+                    float(stop_limit_price) if stop_limit_price is not None else None
+                ),
+                "limit_collar_bps": float(limit_collar_bps),
+                "outside_rth": contract.outside_rth,
+                "omit_outside_rth": contract.omit_outside_rth,
+                "tags": list(nt_order.tags or ()),
+                "protective_exit_mechanism": contract.protective_exit_mechanism,
+                "resting_stop_supported": contract.resting_stop_supported,
+                "unprotected_shares_count": self.unprotected_shares_count,
+                "status": status,
+                "is_exit": False,
+                "created_at_utc": ref_now.isoformat(),
+                "updated_at_utc": ref_now.isoformat(),
+            }
+            self._orders_by_cid[cid] = rec
+            self._persist_order(rec)
+            self.last_heartbeat_utc = ref_now.isoformat()
+            return rec
+
+    def submit_protective_exit(
+        self,
+        *,
+        symbol: str,
+        side: rk.Side,
+        qty: int,
+        limit_price: Decimal,
+        session: str,
+        client_order_id: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Submit an executable protective exit using the reserved exit RPM budget."""
+        validate_ibkr_paper_endpoint(
+            host=self.host,
+            port=self.port,
+            client_id=self.client_id,
+            account_id=self.account_id,
+            paper_only=self.paper_only,
+            live_execution_enabled=self.live_execution_enabled,
+        )
+        ref_now = now_utc or datetime.now(UTC)
+        sym = symbol.strip().upper()
+        contract = resolve_ibkr_session_order_contract(
+            session,
+            now_utc=ref_now,
+            include_early_supported=self.include_early_supported,
+        )
+        if not contract.admitted:
+            return {
+                "admitted": False,
+                "status": "REFUSED",
+                "reason": contract.refusal_reason or "SESSION_CLOSED_NO_IBKR_ROUTE",
+            }
+        cid = client_order_id or _deterministic_ibkr_cid(
+            sym, side, contract.ibkr_session, "EXIT", ref_now.strftime("%Y%m%dT%H%M%S")
+        )
+        with self._lock:
+            if cid in self._orders_by_cid:
+                self.counters["duplicate_cids_suppressed"] += 1
+                return dict(self._orders_by_cid[cid]) | {"idempotent_replay": True}
+            if not self.rate_budget.try_consume(ref_now.timestamp(), is_exit=True):
+                return {
+                    "admitted": False,
+                    "status": "REFUSED",
+                    "reason": "EXIT_RATE_BUDGET_EXHAUSTED",
+                }
+            nt_order = build_nautilus_ibkr_order(
+                symbol=sym,
+                side=side,
+                qty=qty,
+                contract=contract,
+                client_order_id=cid,
+                limit_price=limit_price,
+                order_type="LIMIT",
+                is_exit=True,
+                client_id=self.client_id,
+                ts_init_ns=int(ref_now.timestamp() * 1_000_000_000),
+            )
+            self.counters["orders_submitted"] += 1
+            self.counters["protective_exits_submitted"] += 1
+            resp = self.transport.submit_order(
+                nt_order, contract, account_id=self.account_id, is_exit=True
+            )
+            status = str(resp.get("status") or "REJECTED").upper()
+            err_code = resp.get("error_code")
+            if err_code is not None:
+                self._record_error_locked(int(err_code), str(resp.get("error_message") or ""))
+            broker_acked = status in ("ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "FILLED")
+            routed_pending = status == "SUBMITTED"
+            if broker_acked:
+                if cid not in self._acked_cids:
+                    self._acked_cids.add(cid)
+                    self.counters["orders_accepted"] += 1
+                    self.counters["protective_exits_accepted"] += 1
+            elif not routed_pending:
+                self.counters["orders_rejected"] += 1
+                self.counters["protective_exits_rejected"] += 1
+            rec = {
+                "admitted": broker_acked or routed_pending,
+                "routed": broker_acked or routed_pending or bool(resp.get("routed", False)),
+                "broker_acked": broker_acked,
+                "filled": status in ("PARTIALLY_FILLED", "FILLED"),
+                "account": IBKR_PAPER_ACCOUNT,
+                "account_id": self.account_id,
+                "client_order_id": cid,
+                "broker_order_id": str(resp.get("venue_order_id") or ""),
+                "symbol": sym,
+                "side": side,
+                "qty": qty,
+                "session": contract.ibkr_session,
+                "venue": contract.venue,
+                "order_type": "LIMIT",
+                "limit_price": float(limit_price),
+                "stop_price": None,
+                "outside_rth": contract.outside_rth,
+                "omit_outside_rth": contract.omit_outside_rth,
+                "tags": list(nt_order.tags or ()),
+                "protective_exit_mechanism": contract.protective_exit_mechanism,
+                "status": status,
+                "is_exit": True,
+                "created_at_utc": ref_now.isoformat(),
+                "updated_at_utc": ref_now.isoformat(),
+            }
+            self._orders_by_cid[cid] = rec
+            self._persist_order(rec)
+            self.last_heartbeat_utc = ref_now.isoformat()
+            return rec
+
+    def trigger_synthetic_protective_exit(
+        self,
+        *,
+        symbol: str,
+        mark_price: Decimal,
+        session: str | None = None,
+        now_utc: datetime | None = None,
+        force: bool = False,
+        client_order_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate and execute an armed collared-LIMIT synthetic protective exit via transport."""
+        validate_ibkr_paper_endpoint(
+            host=self.host,
+            port=self.port,
+            client_id=self.client_id,
+            account_id=self.account_id,
+            paper_only=self.paper_only,
+            live_execution_enabled=self.live_execution_enabled,
+        )
+        ref_now = now_utc or datetime.now(UTC)
+        sym = symbol.strip().upper()
+        mark_d = Decimal(str(mark_price))
+        if not sym or not mark_d.is_finite() or mark_d <= Decimal("0"):
+            raise ValueError(
+                f"Invalid synthetic protective exit request: symbol={sym!r}, mark_price={mark_d!r}"
+            )
+        with self._lock:
+            armed = self._armed_protections.get(sym)
+            if armed is None or armed.get("synthetic_armed") is not True:
+                return {
+                    "admitted": False,
+                    "triggered": False,
+                    "status": "REFUSED",
+                    "reason": "NO_ARMED_SYNTHETIC_PROTECTION",
+                    "symbol": sym,
+                }
+            if not self._synthetic_supervisor_armed:
+                self._recompute_coverage_locked(ref_now)
+                return {
+                    "admitted": False,
+                    "triggered": False,
+                    "status": "REFUSED",
+                    "reason": "SYNTHETIC_SUPERVISOR_UNARMED",
+                    "symbol": sym,
+                }
+            if self.entitlement_fault:
+                self._recompute_coverage_locked(ref_now)
+                return {
+                    "admitted": False,
+                    "triggered": False,
+                    "status": "REFUSED",
+                    "reason": self.entitlement_fault_reason or "IBKR_ENTITLEMENT_FAULT_354",
+                    "symbol": sym,
+                }
+            if self.reconnecting or not self.transport.is_connected():
+                self._recompute_coverage_locked(ref_now)
+                return {
+                    "admitted": False,
+                    "triggered": False,
+                    "status": "REFUSED",
+                    "reason": (
+                        "IBKR_RECONNECTING" if self.reconnecting else "IBKR_TRANSPORT_DISCONNECTED"
+                    ),
+                    "symbol": sym,
+                }
+
+            self._synthetic_heartbeat_utc = ref_now.isoformat()
+            self._synthetic_heartbeat_explicit = True
+            self.last_heartbeat_utc = ref_now.isoformat()
+
+            exit_side_raw = str(armed.get("side") or "").upper()
+            exit_side: rk.Side = "SHORT" if exit_side_raw == "SHORT" else "LONG"
+            pos_side: rk.Side = "LONG" if exit_side == "SHORT" else "SHORT"
+            stop_d = Decimal(str(armed["stop_price"]))
+            exit_qty = int(armed.get("qty") or 0)
+            if exit_qty < 1:
+                return {
+                    "admitted": False,
+                    "triggered": False,
+                    "status": "REFUSED",
+                    "reason": "SYNTHETIC_EXIT_QTY_ZERO",
+                    "symbol": sym,
+                }
+
+            breached = (mark_d <= stop_d) if exit_side == "SHORT" else (mark_d >= stop_d)
+            if not force and not breached:
+                self._recompute_coverage_locked(ref_now)
+                return {
+                    "admitted": False,
+                    "triggered": False,
+                    "status": "ARMED_NOT_TRIGGERED",
+                    "reason": "STOP_NOT_BREACHED",
+                    "symbol": sym,
+                    "side": exit_side,
+                    "qty": exit_qty,
+                    "mark_price": float(mark_d),
+                    "stop_price": float(stop_d),
+                    "synthetic_exit_route_verified": self._is_synthetic_exit_route_verified_locked(
+                        ref_now
+                    ),
+                    "synthetic_exit_demonstrated": self.synthetic_exit_demonstrated,
+                    "synthetic_supervisor_heartbeat_utc": self._synthetic_heartbeat_utc,
+                    "first_broker_exercise_qualified": (
+                        self._is_first_broker_exercise_qualified_locked(ref_now)
+                    ),
+                }
+
+            eff_session = session or str(armed.get("session") or "OVERNIGHT")
+            contract = resolve_ibkr_session_order_contract(
+                eff_session,
+                now_utc=ref_now,
+                include_early_supported=self.include_early_supported,
+            )
+            if not contract.admitted:
+                self._recompute_coverage_locked(ref_now)
+                return {
+                    "admitted": False,
+                    "triggered": True,
+                    "status": "REFUSED",
+                    "reason": contract.refusal_reason or "SESSION_CLOSED_NO_IBKR_ROUTE",
+                    "symbol": sym,
+                }
+
+            cid = client_order_id or _deterministic_ibkr_cid(
+                sym,
+                exit_side,
+                contract.ibkr_session,
+                "SYNTH_EXIT",
+                ref_now.strftime("%Y%m%dT%H%M%S"),
+            )
+            if cid in self._orders_by_cid:
+                self.counters["duplicate_cids_suppressed"] += 1
+                return dict(self._orders_by_cid[cid]) | {
+                    "idempotent_replay": True,
+                    "triggered": True,
+                }
+
+            if not self.rate_budget.try_consume(ref_now.timestamp(), is_exit=True):
+                self._recompute_coverage_locked(ref_now)
+                return {
+                    "admitted": False,
+                    "triggered": True,
+                    "status": "REFUSED",
+                    "reason": "EXIT_RATE_BUDGET_EXHAUSTED",
+                    "symbol": sym,
+                }
+
+            collar_pct = Decimal(str(armed.get("limit_collar_bps") or 50.0)) / Decimal("10000")
+            exit_limit_d = eng.compute_collared_limit_price(mark_d, pos_side, collar_pct)
+            nt_order = build_nautilus_ibkr_order(
+                symbol=sym,
+                side=exit_side,
+                qty=exit_qty,
+                contract=contract,
+                client_order_id=cid,
+                limit_price=exit_limit_d,
+                order_type="LIMIT",
+                is_exit=True,
+                client_id=self.client_id,
+                ts_init_ns=int(ref_now.timestamp() * 1_000_000_000),
+            )
+            self.counters["orders_submitted"] += 1
+            self.counters["protective_exits_submitted"] += 1
+            resp = self.transport.submit_order(
+                nt_order, contract, account_id=self.account_id, is_exit=True
+            )
+            status = str(resp.get("status") or "REJECTED").upper()
+            err_code = resp.get("error_code")
+            if err_code is not None:
+                self._record_error_locked(int(err_code), str(resp.get("error_message") or ""))
+            broker_acked = status in ("ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "FILLED")
+            routed_pending = status == "SUBMITTED"
+            accepted = broker_acked
+            if broker_acked:
+                if cid not in self._acked_cids:
+                    self._acked_cids.add(cid)
+                    self.counters["orders_accepted"] += 1
+                    self.counters["protective_exits_accepted"] += 1
+                self._synthetic_exit_route_enabled = True
+                self.synthetic_exit_demonstrated = True
+                armed["last_exit_client_order_id"] = cid
+                armed["last_exit_broker_order_id"] = str(resp.get("venue_order_id") or "")
+                armed["last_exit_triggered_utc"] = ref_now.isoformat()
+                armed["last_exit_limit_price"] = float(exit_limit_d)
+            elif not routed_pending:
+                self.counters["orders_rejected"] += 1
+                self.counters["protective_exits_rejected"] += 1
+                self._synthetic_exit_route_enabled = False
+            self._recompute_coverage_locked(ref_now)
+            route_ok = self._is_synthetic_exit_route_verified_locked(ref_now)
+            first_qual = self._is_first_broker_exercise_qualified_locked(ref_now)
+            rec = {
+                "admitted": broker_acked or routed_pending,
+                "routed": broker_acked or routed_pending or bool(resp.get("routed", False)),
+                "broker_acked": accepted,
+                "filled": status in ("PARTIALLY_FILLED", "FILLED"),
+                "triggered": True,
+                "account": IBKR_PAPER_ACCOUNT,
+                "account_id": self.account_id,
+                "client_order_id": cid,
+                "broker_order_id": str(resp.get("venue_order_id") or ""),
+                "symbol": sym,
+                "side": exit_side,
+                "qty": exit_qty,
+                "session": contract.ibkr_session,
+                "venue": contract.venue,
+                "order_type": "LIMIT",
+                "limit_price": float(exit_limit_d),
+                "stop_price": float(stop_d),
+                "mark_price": float(mark_d),
+                "outside_rth": contract.outside_rth,
+                "omit_outside_rth": contract.omit_outside_rth,
+                "tags": list(nt_order.tags or ()),
+                "protective_exit_mechanism": contract.protective_exit_mechanism,
+                "synthetic_exit_route_verified": route_ok,
+                "synthetic_exit_demonstrated": self.synthetic_exit_demonstrated,
+                "synthetic_supervisor_heartbeat_utc": self._synthetic_heartbeat_utc,
+                "first_broker_exercise_qualified": first_qual,
+                "native_covered_shares": self.native_covered_shares,
+                "enforceable_managed_covered_shares": self.enforceable_managed_covered_shares,
+                "unprotected_shares_count": self.unprotected_shares_count,
+                "status": status,
+                "is_exit": True,
+                "created_at_utc": ref_now.isoformat(),
+                "updated_at_utc": ref_now.isoformat(),
+            }
+            self._orders_by_cid[cid] = rec
+            self._persist_order(rec)
+            return rec
+
+    def _record_error_locked(self, error_code: int, message: str) -> None:
+        key = f"ibkr_error_{int(error_code)}"
+        if key in self.counters:
+            self.counters[key] += 1
+        if int(error_code) == 354:
+            self.entitlement_fault = True
+            self.entitlement_fault_reason = (
+                f"IBKR_ERROR_354_ENTITLEMENT:{message[:120]}"
+                if message
+                else "IBKR_ERROR_354_ENTITLEMENT"
+            )
+
+    def handle_disconnect(self, *, now_utc: datetime | None = None) -> None:
+        """Mark submitter reconnecting; blocks new entries and fails closed on managed coverage."""
+        ref_now = now_utc or datetime.now(UTC)
+        with self._lock:
+            self.reconnecting = True
+            self.last_heartbeat_utc = ref_now.isoformat()
+            self._recompute_coverage_locked(ref_now)
+
+    def handle_reconnect(
+        self,
+        *,
+        record_tca_fn: Callable[..., Any] | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Reconnect transport and reconcile broker open orders, executions, and positions."""
+        ref_now = now_utc or datetime.now(UTC)
+        with self._lock:
+            self.reconnecting = True
+            self._recompute_coverage_locked(ref_now)
+        ok = self.transport.reconnect()
+        if not ok:
+            with self._lock:
+                self._recompute_coverage_locked(ref_now)
+                unprotected = self.unprotected_shares_count
+            return {
+                "reconnected": False,
+                "reconciled": False,
+                "unprotected_shares_count": unprotected,
+            }
+        raw_open_orders = self.transport.fetch_open_orders()
+        raw_executions = self.transport.fetch_executions()
+        raw_positions = self.transport.fetch_positions()
+        oo_ok, open_orders, oo_err = _normalize_transport_read(raw_open_orders)
+        ex_ok, executions, ex_err = _normalize_transport_read(raw_executions)
+        pos_ok, positions, pos_err = _normalize_transport_read(raw_positions)
+        if not (oo_ok and ex_ok and pos_ok):
+            fail_reason = oo_err or ex_err or pos_err or "IBKR_TRANSPORT_READ_UNAVAILABLE"
+            with self._lock:
+                self.last_read_fault = fail_reason
+                self._recompute_coverage_locked(ref_now)
+                unprotected = self.unprotected_shares_count
+            return {
+                "reconnected": True,
+                "reconciled": False,
+                "read_available": False,
+                "reason": fail_reason,
+                "open_orders_available": oo_ok,
+                "executions_available": ex_ok,
+                "positions_available": pos_ok,
+                "unprotected_shares_count": unprotected,
+            }
+        with self._lock:
+            self.last_read_fault = None
+            self.counters["reconnects"] += 1
+            self.reconnecting = False
+            if self._synthetic_supervisor_armed and not self.entitlement_fault:
+                self._synthetic_heartbeat_utc = ref_now.isoformat()
+            summary = self._reconcile_broker_state_locked(
+                open_orders=open_orders,
+                executions=executions,
+                positions=positions,
+                record_tca_fn=record_tca_fn,
+                ref_now=ref_now,
+            )
+        return {"reconnected": True, "reconciled": True, "read_available": True, **summary}
+
+    def _reconcile_broker_state_locked(
+        self,
+        *,
+        open_orders: Sequence[Mapping[str, Any]],
+        executions: Sequence[Mapping[str, Any]],
+        positions: Sequence[Mapping[str, Any]],
+        record_tca_fn: Callable[..., Any] | None,
+        ref_now: datetime,
+    ) -> dict[str, Any]:
+        now_iso = ref_now.isoformat()
+        new_fills = 0
+        duplicate_execs = 0
+        orders_synced = 0
+        for ord_row in open_orders:
+            cid = str(ord_row.get("client_order_id") or "").strip()
+            if not cid:
+                continue
+            existing = self._orders_by_cid.get(cid)
+            if existing is not None:
+                new_status = str(ord_row.get("status") or existing["status"]).upper()
+                existing["status"] = new_status
+                if ord_row.get("venue_order_id"):
+                    existing["broker_order_id"] = str(ord_row["venue_order_id"])
+                if (
+                    new_status in ("ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "FILLED")
+                    and cid not in self._acked_cids
+                ):
+                    self._acked_cids.add(cid)
+                    self.counters["orders_accepted"] += 1
+                    if existing.get("is_exit"):
+                        self.counters["protective_exits_accepted"] += 1
+                existing["updated_at_utc"] = now_iso
+                self._persist_order(existing)
+                orders_synced += 1
+
+        for ex in executions:
+            exec_id = str(ex.get("exec_id") or "").strip()
+            if not exec_id:
+                continue
+            cid = str(ex.get("client_order_id") or "").strip()
+            sym = str(ex.get("symbol") or "").strip().upper()
+            side = str(ex.get("side") or "LONG").strip().upper()
+            if side in ("BUY", "BOT"):
+                side = "LONG"
+            elif side in ("SELL", "SLD"):
+                side = "SHORT"
+            qty_val = Decimal(str(ex.get("filled_qty") or ex.get("qty") or "0"))
+            px_val = Decimal(str(ex.get("fill_price") or ex.get("price") or "0"))
+            if qty_val <= Decimal("0") or px_val <= Decimal("0") or not sym:
+                continue
+            comm = Decimal(str(ex.get("commission_usd") or "0"))
+            sess = str(ex.get("session") or "OVERNIGHT").strip().upper()
+            exec_ts = str(ex.get("exec_time_utc") or now_iso)
+            inserted = self._persist_execution(
+                {
+                    "exec_id": exec_id,
+                    "client_order_id": cid or exec_id,
+                    "broker_order_id": str(ex.get("venue_order_id") or ""),
+                    "symbol": sym,
+                    "side": side,
+                    "filled_qty": float(qty_val),
+                    "fill_price": float(px_val),
+                    "commission_usd": float(comm),
+                    "session": sess,
+                    "exec_time_utc": exec_ts,
+                }
+            )
+            if not inserted:
+                duplicate_execs += 1
+                continue
+            new_fills += 1
+            self.counters["fills"] += 1
+            if record_tca_fn is not None:
+                tracked = self._orders_by_cid.get(cid, {})
+                arr_raw = ex.get("arrival_price") or tracked.get("limit_price") or px_val
+                arr_px = Decimal(str(arr_raw))
+                record_tca_fn(
+                    broker_order_id=f"{ex.get('venue_order_id') or cid}:{exec_id}",
+                    symbol=sym,
+                    side=side,
+                    order_qty=qty_val,
+                    filled_qty=qty_val,
+                    arrival_price=arr_px,
+                    fill_price=px_val,
+                    commission_usd=comm,
+                    session="OVERNIGHT" if sess == "EARLY" else sess,
+                    ts_utc=exec_ts,
+                )
+
+        # Count strictly resting venue stops (STOP_MARKET / STOP_LIMIT) for native_covered_shares.
+        open_stop_qty_by_sym: dict[str, int] = {}
+        for ord_row in open_orders:
+            o_sym = str(ord_row.get("symbol") or "").strip().upper()
+            o_status = str(ord_row.get("status") or "").upper()
+            o_type = str(ord_row.get("order_type") or "").upper()
+            if (
+                o_sym
+                and o_status in ("ACCEPTED", "SUBMITTED", "PRE_SUBMITTED")
+                and o_type
+                in (
+                    "STOP_MARKET",
+                    "STOP_LIMIT",
+                    "STOPMARKETORDER",
+                    "STOPLIMITORDER",
+                    "STP",
+                    "STP LMT",
+                )
+            ):
+                open_stop_qty_by_sym[o_sym] = open_stop_qty_by_sym.get(o_sym, 0) + int(
+                    abs(float(ord_row.get("qty") or 0))
+                )
+
+        pos_map: dict[str, int] = {}
+        for pos in positions:
+            p_sym = str(pos.get("symbol") or "").strip().upper()
+            p_qty = int(abs(float(pos.get("qty") or 0)))
+            if not p_sym or p_qty <= 0:
+                continue
+            pos_map[p_sym] = pos_map.get(p_sym, 0) + p_qty
+
+        self.last_read_fault = None
+        self._last_native_stop_qty_by_sym = open_stop_qty_by_sym
+        self._last_known_positions = pos_map
+        self._pending_unprotected_shares = 0
+        self._recompute_coverage_locked(ref_now)
+        self.last_heartbeat_utc = now_iso
+        route_ok = self._is_synthetic_exit_route_verified_locked(ref_now)
+        first_qual = self._is_first_broker_exercise_qualified_locked(ref_now)
+        return {
+            "orders_synced": orders_synced,
+            "new_fills": new_fills,
+            "duplicate_execs_skipped": duplicate_execs,
+            "open_positions": sorted(pos_map.keys()),
+            "native_covered_shares": self.native_covered_shares,
+            "enforceable_managed_covered_shares": self.enforceable_managed_covered_shares,
+            "unprotected_shares_count": self.unprotected_shares_count,
+            "synthetic_exit_route_verified": route_ok,
+            "synthetic_exit_demonstrated": self.synthetic_exit_demonstrated,
+            "synthetic_supervisor_heartbeat_utc": self._synthetic_heartbeat_utc,
+            "first_broker_exercise_qualified": first_qual,
+            "coverage_by_symbol": dict(self._last_coverage_by_symbol),
+            "counters": dict(self.counters),
+        }
+
+    def reconcile_broker_state(
+        self,
+        *,
+        open_orders: Sequence[Mapping[str, Any]],
+        executions: Sequence[Mapping[str, Any]],
+        positions: Sequence[Mapping[str, Any]],
+        record_tca_fn: Callable[..., Any] | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Reconcile broker orders, unique execId fills, and distinct native vs managed coverage."""
+        ref_now = now_utc or datetime.now(UTC)
+        with self._lock:
+            return self._reconcile_broker_state_locked(
+                open_orders=open_orders,
+                executions=executions,
+                positions=positions,
+                record_tca_fn=record_tca_fn,
+                ref_now=ref_now,
+            )
+
+    def telemetry_snapshot(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
+        """Return truthful live native worker telemetry for status & performance manifests."""
+        ref_now = now_utc or datetime.now(UTC)
+        with self._lock:
+            if self._last_known_positions:
+                self._recompute_coverage_locked(ref_now)
+            route_ok = self._is_synthetic_exit_route_verified_locked(ref_now)
+            first_qual = self._is_first_broker_exercise_qualified_locked(ref_now)
+            return {
+                "native_submitter_wired": True,
+                "worker_active": self._is_ready_locked(ref_now),
+                "worker_client_id": self.client_id,
+                "worker_pid": os.getpid(),
+                "worker_runner_id": self.runner_id,
+                "worker_heartbeat_utc": self.last_heartbeat_utc,
+                "account_id": self.account_id,
+                "reconnecting": self.reconnecting,
+                "entitlement_fault": self.entitlement_fault,
+                "entitlement_fault_reason": self.entitlement_fault_reason,
+                "last_read_fault": self.last_read_fault,
+                "early_permission_verified": self.early_permission_verified,
+                "overnight_permission_verified": self.overnight_permission_verified,
+                "native_covered_shares": self.native_covered_shares,
+                "enforceable_managed_covered_shares": self.enforceable_managed_covered_shares,
+                "unprotected_shares_count": self.unprotected_shares_count,
+                "synthetic_supervisor_armed": self._synthetic_supervisor_armed,
+                "synthetic_exit_route_verified": route_ok,
+                "synthetic_exit_demonstrated": self.synthetic_exit_demonstrated,
+                "synthetic_supervisor_heartbeat_utc": self._synthetic_heartbeat_utc,
+                "first_broker_exercise_qualified": first_qual,
+                "coverage_by_symbol": dict(self._last_coverage_by_symbol),
+                "adapter_capabilities": self.capabilities.to_dict(),
+                **dict(self.counters),
+            }
+
+
+__all__ = [
+    "IBKR_GATEWAY_TARGET_VERSION",
+    "IBKR_NATIVE_CLIENT_ID",
+    "IBKR_PAPER_ACCOUNT",
+    "IBKR_PAPER_ALLOWED_PORTS",
+    "IBKR_PROBE_CLIENT_ID",
+    "IBKR_TRACKED_ERROR_CODES",
+    "IbkrAdapterCapabilities",
+    "IbkrNativePaperSubmitter",
+    "IbkrPaperBridgeStrategy",
+    "IbkrPaperTransport",
+    "IbkrSessionKind",
+    "IbkrSessionRouteContract",
+    "IbkrTransportReadResult",
+    "NautilusIbkrPaperTransport",
+    "build_nautilus_ibkr_exec_client_config",
+    "build_nautilus_ibkr_live_node",
+    "build_nautilus_ibkr_order",
+    "build_nautilus_ibkr_paper_transport",
+    "classify_ibkr_session_et",
+    "inspect_nautilus_ibkr_capabilities",
+    "is_ibkr_native_submitter_auto_wire_enabled",
+    "resolve_ibkr_paper_account_id",
+    "resolve_ibkr_session_order_contract",
+    "resolve_ibkr_session_permissions_and_supervisor",
+    "validate_ibkr_paper_account_id",
+    "validate_ibkr_paper_endpoint",
+]

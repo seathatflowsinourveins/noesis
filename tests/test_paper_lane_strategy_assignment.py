@@ -392,7 +392,7 @@ def test_ibkr_reverse_is_only_a_plan_and_loses_preference_when_gateway_drops(
         trade=SimpleNamespace(symbol="NVDA", price=140, timestamp=now),
         now_utc=now,
     )
-    assert execution.admit_pending_reverse_on_tick(**args) == (False, "IBKR_PAPER_PLAN_ONLY")
+    assert execution.admit_pending_reverse_on_tick(**args) == (False, "IBKR_SUBMITTER_UNARMED")
     plan = pending["NVDA"].strategy_assignment
     assert (plan.account, plan.symbol, plan.side) == (IBKR_PAPER_ACCOUNT, "NVDA", "SHORT")
     assert args["guards"] == {} and farm.symbol_lock.snapshot() == {}
@@ -406,7 +406,7 @@ def test_ibkr_reverse_is_only_a_plan_and_loses_preference_when_gateway_drops(
         return orig_get_acct()
 
     broker.get_account = _counting_get_account
-    assert execution.admit_pending_reverse_on_tick(**args) == (False, "IBKR_PAPER_PLAN_ONLY")
+    assert execution.admit_pending_reverse_on_tick(**args) == (False, "IBKR_SUBMITTER_UNARMED")
     assert get_acct_calls[0] == 0 and calls_after_first == 0
     # Identity-free or expired IBKR status falls back immediately to Alpaca inverse hedge.
     farm.ibkr.status_path.write_text(json.dumps({"ready": True}))
@@ -829,11 +829,11 @@ def test_paper_rotation_queue_and_hold_reason_detail_in_neutral_regime(farm, tmp
     queue = {row["symbol"]: row for row in status["next_mover_rotation_queue"]}
     assert queue["MUU"]["hold_reason"] == "MACRO_REGIME_NEUTRAL"
     assert queue["MUU"]["actionable_now"] is False
-    assert queue["TSLA"]["hold_reason"] == "IBKR_PAPER_PLAN_ONLY"
+    assert queue["TSLA"]["hold_reason"] == "IBKR_SUBMITTER_UNARMED"
     assert queue["TSLA"]["target_account"] == IBKR_PAPER_ACCOUNT
     assert queue["SOXS"]["hold_reason"] == "NOT_ELIGIBLE"
     assert status["hold_reason_detail"]["MUU"]["reason"] == "MACRO_REGIME_NEUTRAL"
-    assert status["hold_reason_detail"]["TSLA"]["reason"] == "IBKR_PAPER_PLAN_ONLY"
+    assert status["hold_reason_detail"]["TSLA"]["reason"] == "IBKR_SUBMITTER_UNARMED"
 
 
 def test_live_scanner_never_bypasses_tier3_via_historical_owner_adopted_lineage(

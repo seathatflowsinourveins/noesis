@@ -1142,7 +1142,11 @@ def refresh_accounts(
             if shared_data is None:
                 shared_data = ExtremeMoverScanner.from_env(lane.account).data_client
             try:
-                reconcile_fills(lane, shared_data)
+                new_fills = reconcile_fills(lane, shared_data)
+                if new_fills > 0 and lane.environment == "PAPER":
+                    from tier0_sota.live.execution import refresh_paper_tca_calibration_manifest
+
+                    refresh_paper_tca_calibration_manifest(lane.manifest_dir)
                 refresh_markouts(lane, shared_data)
             except (APIError, ValueError) as exc:
                 if isinstance(exc, ValueError) and "causal quote" not in str(exc):
