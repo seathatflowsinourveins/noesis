@@ -6854,6 +6854,7 @@ class IbkrPaperAdapter:
         session: str = "RTH",
         origin: str = "AUTO_ENTRY",
         now_s: float | None = None,
+        now_utc: datetime | None = None,
         is_exit: bool = False,
         entry_plan: PaperLaneEntryPlan | None = None,
         risk_per_trade_pct: Decimal = Decimal("0.0050"),
@@ -6888,10 +6889,9 @@ class IbkrPaperAdapter:
         max_not_d = _to_finite_decimal(max_notional_pct, "max_notional_pct")
         if risk_d <= _DEC_ZERO or max_not_d <= _DEC_ZERO:
             raise ValueError("risk_per_trade_pct and max_notional_pct must be positive")
-        now_dt_opt = datetime.fromtimestamp(now_s, tz=UTC) if now_s is not None else None
         if entry_plan is not None and (
             is_exit
-            or not self.is_gateway_ready(now_utc=now_dt_opt)
+            or not self.is_gateway_ready(now_utc=now_utc)
             or (
                 entry_plan.account,
                 entry_plan.symbol,
@@ -6904,10 +6904,9 @@ class IbkrPaperAdapter:
         ):
             return None
         ts_s = now_s if now_s is not None else datetime.now(UTC).timestamp()
-        now_dt = datetime.fromtimestamp(ts_s, tz=UTC)
         contract = resolve_ibkr_session_order_contract(
             session,
-            now_utc=now_dt if now_s is not None or session == "EARLY" else None,
+            now_utc=now_utc,
             include_early_supported=(
                 self.submitter.include_early_supported if self.submitter is not None else False
             ),
@@ -6976,13 +6975,14 @@ class IbkrPaperAdapter:
             "is_exit": is_exit,
             **({"plan_only": True} if entry_plan is not None else {}),
             "trailing_schedule": sched,
-            "entry_order_type": contract.entry_order_type or "LIMIT",
+            "entry_order_type": "LIMIT" if (is_ext or not is_exit) else "MARKET",
             "limit_price": float(lim_d),
-            "stop_order_type": contract.protective_order_type or prof.order_mode,
+            "stop_order_type": prof.order_mode,
+            "protective_order_type": contract.protective_order_type,
             "stop_price": float(stop_d),
             "stop_limit_price": float(stop_lim_d) if stop_lim_d is not None else None,
             "limit_collar_bps": float(prof.limit_collar_bps),
-            "outside_rth": contract.outside_rth,
+            "outside_rth": prof.outside_rth,
             "omit_outside_rth": contract.omit_outside_rth,
             "protective_exit_mechanism": contract.protective_exit_mechanism,
             "resting_stop_supported": contract.resting_stop_supported,

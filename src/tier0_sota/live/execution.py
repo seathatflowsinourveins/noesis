@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import errno
+import functools
 import hashlib
 import json
 import logging
@@ -13,7 +15,7 @@ import os
 import queue
 import threading
 import time
-from collections.abc import Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from concurrent import futures as concurrent_futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
@@ -10249,6 +10251,51 @@ def evaluate_live_mtf_early_second_signals(
     return out
 
 
+_ACTIVE_PAPER_WRITER_LOCK: contextvars.ContextVar[PaperFarmWriterLock | None] = (
+    contextvars.ContextVar("_ACTIVE_PAPER_WRITER_LOCK", default=None)
+)
+
+
+def _with_paper_farm_writer_lock(fn: Callable[..., None]) -> Callable[..., None]:
+    @functools.wraps(fn)
+    def _wrapped(
+        manifest_dir: Path,
+        *,
+        stop: threading.Event | None = None,
+        venue_profile: str | None = None,
+        shared_dir: Path | None = None,
+        valkey_publisher: ValkeyExecutionPublisher | None = None,
+    ) -> None:
+        if _supervises_live_venue(venue_profile):
+            fn(
+                manifest_dir,
+                stop=stop,
+                venue_profile=venue_profile,
+                shared_dir=shared_dir,
+                valkey_publisher=valkey_publisher,
+            )
+            return
+        if shared_dir is not None:
+            raise ValueError("shared_dir applies to the live venue only")
+        verify_paper_environment()
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        with PaperFarmWriterLock(manifest_dir) as writer_lock:
+            token = _ACTIVE_PAPER_WRITER_LOCK.set(writer_lock)
+            try:
+                fn(
+                    manifest_dir,
+                    stop=stop,
+                    venue_profile=venue_profile,
+                    shared_dir=shared_dir,
+                    valkey_publisher=valkey_publisher,
+                )
+            finally:
+                _ACTIVE_PAPER_WRITER_LOCK.reset(token)
+
+    return _wrapped
+
+
+@_with_paper_farm_writer_lock
 def run_execution(
     manifest_dir: Path,
     *,
@@ -10264,40 +10311,7 @@ def run_execution(
     its status, ledger, log and locks live under ``manifest_dir``, while the scanner manifest and
     the TCA evidence are read from ``shared_dir`` (the paper farm's directory), never written.
     """
-    if _supervises_live_venue(venue_profile):
-        _run_execution_impl(
-            manifest_dir,
-            stop=stop,
-            venue_profile=venue_profile,
-            shared_dir=shared_dir,
-            valkey_publisher=valkey_publisher,
-            writer_lock=None,
-        )
-        return
-    if shared_dir is not None:
-        raise ValueError("shared_dir applies to the live venue only")
-    verify_paper_environment()
-    manifest_dir.mkdir(parents=True, exist_ok=True)
-    with PaperFarmWriterLock(manifest_dir) as writer_lock:
-        _run_execution_impl(
-            manifest_dir,
-            stop=stop,
-            venue_profile=venue_profile,
-            shared_dir=shared_dir,
-            valkey_publisher=valkey_publisher,
-            writer_lock=writer_lock,
-        )
-
-
-def _run_execution_impl(
-    manifest_dir: Path,
-    *,
-    stop: threading.Event | None = None,
-    venue_profile: str | None = None,
-    shared_dir: Path | None = None,
-    valkey_publisher: ValkeyExecutionPublisher | None = None,
-    writer_lock: PaperFarmWriterLock | None = None,
-) -> None:
+    writer_lock = _ACTIVE_PAPER_WRITER_LOCK.get()
     farm: PaperFarmCoordinator
     streams: dict[DataFeed, Any]
     is_live = _supervises_live_venue(venue_profile)

@@ -24,6 +24,7 @@ Empirical protocol verification (nautilus_trader==2.0.0rc9, Rust `ibapi-5.0.0`, 
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import json
 import logging
@@ -1153,12 +1154,24 @@ class IbkrPaperBridgeStrategy(Strategy):
             self.stopped = True
             self.disposed = True
 
-    def _record_event_locked(self, payload: dict[str, Any]) -> None:
+    def _record_event_locked(
+        self, payload: dict[str, Any]
+    ) -> tuple[
+        Callable[[dict[str, Any]], None] | None,
+        tuple[Callable[[dict[str, Any]], None], ...],
+    ]:
         self._event_history.append(dict(payload))
-        hook = self._on_event_hook
+        return self._on_event_hook, tuple(self._event_listeners)
+
+    @staticmethod
+    def _dispatch_event_callbacks(
+        payload: dict[str, Any],
+        hook: Callable[[dict[str, Any]], None] | None,
+        listeners: tuple[Callable[[dict[str, Any]], None], ...],
+    ) -> None:
         if hook is not None:
             hook(dict(payload))
-        for listener in tuple(self._event_listeners):
+        for listener in listeners:
             listener(dict(payload))
 
     def _update_order_state_locked(self, cid: str, update: dict[str, Any]) -> dict[str, Any]:
@@ -1191,7 +1204,8 @@ class IbkrPaperBridgeStrategy(Strategy):
                 "CANCELED",
             ):
                 self._update_order_state_locked(cid, payload)
-            self._record_event_locked(payload)
+            hook, listeners = self._record_event_locked(payload)
+        self._dispatch_event_callbacks(payload, hook, listeners)
 
     def on_order_accepted(self, event: Any) -> None:
         cid = str(getattr(event, "client_order_id", ""))
@@ -1213,7 +1227,8 @@ class IbkrPaperBridgeStrategy(Strategy):
             existing = self._order_states.get(cid)
             if existing is None or existing.get("status") not in ("FILLED", "PARTIALLY_FILLED"):
                 self._update_order_state_locked(cid, payload)
-            self._record_event_locked(payload)
+            hook, listeners = self._record_event_locked(payload)
+        self._dispatch_event_callbacks(payload, hook, listeners)
 
     def on_order_denied(self, event: Any) -> None:
         cid = str(getattr(event, "client_order_id", ""))
@@ -1233,7 +1248,8 @@ class IbkrPaperBridgeStrategy(Strategy):
         }
         with self._event_lock:
             self._update_order_state_locked(cid, payload)
-            self._record_event_locked(payload)
+            hook, listeners = self._record_event_locked(payload)
+        self._dispatch_event_callbacks(payload, hook, listeners)
 
     def on_order_rejected(self, event: Any) -> None:
         cid = str(getattr(event, "client_order_id", ""))
@@ -1253,7 +1269,8 @@ class IbkrPaperBridgeStrategy(Strategy):
         }
         with self._event_lock:
             self._update_order_state_locked(cid, payload)
-            self._record_event_locked(payload)
+            hook, listeners = self._record_event_locked(payload)
+        self._dispatch_event_callbacks(payload, hook, listeners)
 
     def on_order_canceled(self, event: Any) -> None:
         cid = str(getattr(event, "client_order_id", ""))
@@ -1273,7 +1290,8 @@ class IbkrPaperBridgeStrategy(Strategy):
         }
         with self._event_lock:
             self._update_order_state_locked(cid, payload)
-            self._record_event_locked(payload)
+            hook, listeners = self._record_event_locked(payload)
+        self._dispatch_event_callbacks(payload, hook, listeners)
 
     def on_order_cancel_denied(self, event: Any) -> None:
         cid = str(getattr(event, "client_order_id", ""))
@@ -1288,7 +1306,8 @@ class IbkrPaperBridgeStrategy(Strategy):
         }
         with self._event_lock:
             self._update_order_state_locked(cid, payload)
-            self._record_event_locked(payload)
+            hook, listeners = self._record_event_locked(payload)
+        self._dispatch_event_callbacks(payload, hook, listeners)
 
     def on_order_cancel_rejected(self, event: Any) -> None:
         cid = str(getattr(event, "client_order_id", ""))
@@ -1303,7 +1322,8 @@ class IbkrPaperBridgeStrategy(Strategy):
         }
         with self._event_lock:
             self._update_order_state_locked(cid, payload)
-            self._record_event_locked(payload)
+            hook, listeners = self._record_event_locked(payload)
+        self._dispatch_event_callbacks(payload, hook, listeners)
 
     def on_order_expired(self, event: Any) -> None:
         cid = str(getattr(event, "client_order_id", ""))
@@ -1321,7 +1341,8 @@ class IbkrPaperBridgeStrategy(Strategy):
         }
         with self._event_lock:
             self._update_order_state_locked(cid, payload)
-            self._record_event_locked(payload)
+            hook, listeners = self._record_event_locked(payload)
+        self._dispatch_event_callbacks(payload, hook, listeners)
 
     def on_order_filled(self, event: Any) -> None:
         cid = str(getattr(event, "client_order_id", ""))
@@ -1420,7 +1441,8 @@ class IbkrPaperBridgeStrategy(Strategy):
                 "ts_utc": _ns_to_iso_utc(getattr(event, "ts_event", None)),
             }
             self._update_order_state_locked(cid, payload)
-            self._record_event_locked(payload)
+            hook, listeners = self._record_event_locked(payload)
+        self._dispatch_event_callbacks(payload, hook, listeners)
 
     def _record_position_event(self, event_type: str, event: Any) -> None:
         signed_raw = getattr(event, "signed_qty", None)
@@ -1437,7 +1459,8 @@ class IbkrPaperBridgeStrategy(Strategy):
         }
         with self._event_lock:
             self._position_events.append(payload)
-            self._record_event_locked(payload)
+            hook, listeners = self._record_event_locked(payload)
+        self._dispatch_event_callbacks(payload, hook, listeners)
 
     def on_position_opened(self, event: Any) -> None:
         self._record_position_event("PositionOpened", event)
@@ -1555,45 +1578,56 @@ class NautilusIbkrPaperTransport:
             paper_only=paper_only,
             live_execution_enabled=live_execution_enabled,
         )
-        self.live_node = live_node_builder(
-            account_id=du_acct,
-            host=host,
-            port=port,
-            client_id=client_id,
-        )
-        self._registered_exec_clients: tuple[str, ...] = self._resolve_registered_exec_clients(
-            live_node=self.live_node,
-            live_node_builder=live_node_builder,
-            explicit=registered_exec_clients,
-        )
-        self.strategy: IbkrPaperBridgeStrategy | None = None
-        self._strategy_mounted: bool = False
-        if mount_strategy:
-            bridge = (
-                strategy
-                if strategy is not None
-                else IbkrPaperBridgeStrategy(
-                    config=StrategyConfig(
-                        strategy_id=_IBKR_BRIDGE_STRATEGY_ID,
-                        order_id_tag="001",
-                    ),
-                    on_event=on_event,
-                )
-            )
-            self.live_node.add_strategy(bridge)
-            self.strategy = bridge
-            self._strategy_mounted = True
-        # Capture handle, cache, and portfolio BEFORE run_async() takes ownership of LiveNode.
-        self._node_handle: Any = self.live_node.handle()
-        self._cache: Any = self.live_node.cache
-        self._portfolio: Any = self.live_node.portfolio
         self._lifecycle_lock = threading.RLock()
         self._run_task: asyncio.Task[Any] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._bg_thread: threading.Thread | None = None
         self._bg_ready_event: threading.Event | None = None
         self._last_lifecycle_error: str | None = None
+        self._startup_failure_reason: str | None = None
         self._disposed: bool = False
+        self._live_node_released: bool = False
+        self.live_node: Any = None
+        self._registered_exec_clients: tuple[str, ...] = ()
+        self.strategy: IbkrPaperBridgeStrategy | None = None
+        self._strategy_mounted: bool = False
+        self._node_handle: Any = None
+        self._cache: Any = None
+        self._portfolio: Any = None
+        try:
+            self.live_node = live_node_builder(
+                account_id=du_acct,
+                host=host,
+                port=port,
+                client_id=client_id,
+            )
+            self._registered_exec_clients = self._resolve_registered_exec_clients(
+                live_node=self.live_node,
+                live_node_builder=live_node_builder,
+                explicit=registered_exec_clients,
+            )
+            if mount_strategy:
+                bridge = (
+                    strategy
+                    if strategy is not None
+                    else IbkrPaperBridgeStrategy(
+                        config=StrategyConfig(
+                            strategy_id=_IBKR_BRIDGE_STRATEGY_ID,
+                            order_id_tag="001",
+                        ),
+                        on_event=on_event,
+                    )
+                )
+                self.live_node.add_strategy(bridge)
+                self.strategy = bridge
+                self._strategy_mounted = True
+            # Capture handle, cache, and portfolio BEFORE run_async() takes ownership of LiveNode.
+            self._node_handle = self.live_node.handle()
+            self._cache = self.live_node.cache
+            self._portfolio = self.live_node.portfolio
+        except BaseException:
+            self._release_live_node()
+            raise
 
     @staticmethod
     def _resolve_registered_exec_clients(
@@ -1691,8 +1725,11 @@ class NautilusIbkrPaperTransport:
                 return bool(handle.is_running)
             except Exception:  # noqa: BLE001
                 return False
+        node = self.live_node
+        if node is None:
+            return False
         try:
-            return bool(self.live_node.is_running)
+            return bool(node.is_running)
         except Exception:  # noqa: BLE001
             return False
 
@@ -1711,6 +1748,8 @@ class NautilusIbkrPaperTransport:
     def _unavailable_reason(self) -> str | None:
         if self._disposed:
             return "NAUTILUS_TRANSPORT_DISPOSED"
+        if self._startup_failure_reason is not None and self.live_node is None:
+            return self._startup_failure_reason
         if not self._strategy_mounted or self.strategy is None:
             return "NAUTILUS_STRATEGY_NOT_MOUNTED"
         if not self._node_is_running():
@@ -1723,37 +1762,73 @@ class NautilusIbkrPaperTransport:
             return "NAUTILUS_ACCOUNT_NOT_SYNCHRONIZED"
         return None
 
+    def _release_live_node(self) -> None:
+        """Dispose and drop all references to the thread-local NautilusTrader LiveNode."""
+        with self._lifecycle_lock:
+            node = self.live_node
+            self.live_node = None
+            self._node_handle = None
+            self._cache = None
+            self._portfolio = None
+            self._run_task = None
+            self._loop = None
+            self._live_node_released = True
+        if node is not None:
+            try:
+                node.dispose()
+            except Exception as exc:  # noqa: BLE001
+                self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+            del node
+        gc.collect()
+
     async def start_async(self, *, startup_timeout_secs: float = 10.0) -> bool:
         """Start the pinned NautilusTrader ``LiveNode`` on the caller's asyncio event loop."""
         with self._lifecycle_lock:
-            if self._disposed:
+            if self._disposed or self.live_node is None:
                 return False
             if self._node_is_running():
                 return self.is_connected()
             if self._run_task is not None and not self._run_task.done():
                 return self.is_connected()
             self._last_lifecycle_error = None
+            self._startup_failure_reason = None
             loop = asyncio.get_running_loop()
             self._loop = loop
             self._run_task = loop.create_task(self.live_node.run_async())
 
+        async def _cleanup_failed_start(reason: str | None) -> bool:
+            fail_reason = reason or self._unavailable_reason() or "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+            await self.stop_async()
+            self._startup_failure_reason = fail_reason
+            self._release_live_node()
+            return False
+
         deadline = time.monotonic() + max(0.1, float(startup_timeout_secs))
-        while time.monotonic() < deadline:
-            task = self._run_task
-            if task is not None and task.done():
-                exc = task.exception() if not task.cancelled() else None
-                if exc is not None:
-                    self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
-                return False
-            if self._node_is_running() and (
-                not self._strategy_mounted or self._strategy_is_running()
-            ):
-                if not self._has_registered_exec_client():
-                    return False
-                if self._has_synchronized_account():
-                    return True
-            await asyncio.sleep(0.01)
-        return self.is_connected()
+        try:
+            while time.monotonic() < deadline:
+                task = self._run_task
+                if task is not None and task.done():
+                    exc = task.exception() if not task.cancelled() else None
+                    if exc is not None:
+                        self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+                    return await _cleanup_failed_start("NAUTILUS_LIVE_NODE_NOT_RUNNING")
+                if self._node_is_running() and (
+                    not self._strategy_mounted or self._strategy_is_running()
+                ):
+                    if not self._has_registered_exec_client():
+                        return await _cleanup_failed_start(
+                            "NAUTILUS_NO_EXECUTION_CLIENT_REGISTERED"
+                        )
+                    if self._has_synchronized_account():
+                        return True
+                await asyncio.sleep(0.01)
+            if self.is_connected():
+                return True
+            return await _cleanup_failed_start(self._unavailable_reason())
+        except BaseException:
+            await self.stop_async()
+            self._release_live_node()
+            raise
 
     async def stop_async(self) -> None:
         """Gracefully stop the running ``LiveNode`` on the caller's asyncio event loop."""
@@ -1775,13 +1850,14 @@ class NautilusIbkrPaperTransport:
                 with self._lifecycle_lock:
                     self._run_task = None
                     self._loop = None
-        elif not self._disposed and self._node_is_running():
+        elif not self._disposed and self.live_node is not None and self._node_is_running():
             self.live_node.stop()
 
     def start(self, *, startup_timeout_secs: float = 10.0) -> bool:
         """Start ``LiveNode.run_async()`` on a dedicated background asyncio thread."""
+        failure_reason_box: list[str | None] = [None]
         with self._lifecycle_lock:
-            if self._disposed:
+            if self._disposed or self.live_node is None:
                 return False
             if self._node_is_running():
                 return self.is_connected()
@@ -1790,6 +1866,7 @@ class NautilusIbkrPaperTransport:
             ready_ev = threading.Event()
             self._bg_ready_event = ready_ev
             self._last_lifecycle_error = None
+            self._startup_failure_reason = None
 
             def _runner() -> None:
                 loop = asyncio.new_event_loop()
@@ -1797,7 +1874,13 @@ class NautilusIbkrPaperTransport:
                 self._loop = loop
 
                 async def _drive() -> None:
-                    task = loop.create_task(self.live_node.run_async())
+                    node = self.live_node
+                    if node is None:
+                        failure_reason_box[0] = "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+                        ready_ev.set()
+                        return
+                    task = loop.create_task(node.run_async())
+                    del node
                     self._run_task = task
                     wait_deadline = time.monotonic() + max(0.1, float(startup_timeout_secs))
                     while time.monotonic() < wait_deadline and not task.done():
@@ -1811,6 +1894,27 @@ class NautilusIbkrPaperTransport:
                         ):
                             break
                         await asyncio.sleep(0.01)
+                    connected = self.is_connected()
+                    if not connected:
+                        failure_reason_box[0] = (
+                            self._unavailable_reason() or "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+                        )
+                        handle = self._node_handle
+                        if handle is not None and self._node_is_running():
+                            try:
+                                handle.stop()
+                            except Exception as exc:  # noqa: BLE001
+                                self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception as exc:  # noqa: BLE001
+                            self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+                        finally:
+                            self._run_task = None
+                        ready_ev.set()
+                        return
                     ready_ev.set()
                     try:
                         await task
@@ -1825,6 +1929,9 @@ class NautilusIbkrPaperTransport:
                     loop.run_until_complete(_drive())
                 except Exception as exc:  # noqa: BLE001
                     self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+                    failure_reason_box[0] = (
+                        failure_reason_box[0] or "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+                    )
                     ready_ev.set()
                 finally:
                     self._loop = None
@@ -1839,7 +1946,15 @@ class NautilusIbkrPaperTransport:
             t.start()
 
         ready_ev.wait(timeout=max(0.5, float(startup_timeout_secs) + 1.0))
-        return self.is_connected()
+        if self.is_connected():
+            return True
+        fail_reason = (
+            failure_reason_box[0] or self._unavailable_reason() or "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+        )
+        self.stop(timeout_secs=max(1.0, float(startup_timeout_secs)))
+        self._startup_failure_reason = fail_reason
+        self._release_live_node()
+        return False
 
     def stop(self, *, timeout_secs: float = 10.0) -> None:
         """Request graceful ``LiveNode`` shutdown and wait for background loop exit."""
@@ -1856,7 +1971,7 @@ class NautilusIbkrPaperTransport:
             with self._lifecycle_lock:
                 if not bg.is_alive():
                     self._bg_thread = None
-        elif self._run_task is None and not self._disposed:
+        elif self._run_task is None and not self._disposed and self.live_node is not None:
             try:
                 if self.live_node.is_running:
                     self.live_node.stop()
@@ -2223,14 +2338,12 @@ class NautilusIbkrPaperTransport:
         return self.is_connected()
 
     def dispose(self) -> None:
-        if self._disposed:
+        if self._disposed and self.live_node is None:
             return
         self.stop()
         self._disposed = True
-        try:
-            self.live_node.dispose()
-        except Exception as exc:  # noqa: BLE001
-            self._last_lifecycle_error = f"{type(exc).__name__}: {exc}"
+        self._startup_failure_reason = None
+        self._release_live_node()
 
 
 def build_nautilus_ibkr_paper_transport(
@@ -2360,7 +2473,7 @@ class IbkrNativePaperSubmitter:
             paper_only=True,
             live_execution_enabled=False,
         )
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.reconnecting: bool = False
         self.entitlement_fault: bool = False
         self.entitlement_fault_reason: str | None = None

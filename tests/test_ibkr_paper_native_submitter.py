@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import os
 import threading
@@ -10,22 +11,26 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
 from alpaca.data.enums import DataFeed
+from nautilus_trader.adapters import sandbox as _sbx
 from nautilus_trader.common import Environment, LoggerConfig, LogLevel
 from nautilus_trader.config import LiveRiskEngineConfig
 from nautilus_trader.core import UUID4
+from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import (
     AccountId,
+    AccountType,
     ClientOrderId,
     Currency,
     InstrumentId,
     LiquiditySide,
     Money,
+    OmsType,
     OrderAccepted,
     OrderCanceled,
     OrderDenied,
@@ -39,6 +44,7 @@ from nautilus_trader.model import (
     StrategyId,
     TradeId,
     TraderId,
+    Venue,
     VenueOrderId,
 )
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
@@ -133,6 +139,7 @@ class _StubIbkrTransport:
                 "client_order_id": str(order.client_order_id),
                 "venue_order_id": vid,
                 "symbol": str(order.instrument_id.symbol),
+                "side": str(order.side).rsplit(".", 1)[-1],
                 "qty": int(order.quantity),
                 "order_type": type(order).__name__.upper(),
                 "is_exit": is_exit,
@@ -192,7 +199,12 @@ def test_nautilus_ibkr_capabilities_and_live_node_config(tmp_path: Path) -> None
     assert str(node_cfg.risk_engine.max_order_submit_rate) == "50/00:00:01"
 
     node = build_nautilus_ibkr_live_node(account_id=acct, port=4002, client_id=101)
-    assert str(node.trader_id) == "TIER0-IBKR-101"
+    try:
+        assert str(node.trader_id) == "TIER0-IBKR-101"
+    finally:
+        node.dispose()
+        del node
+        gc.collect()
 
     # Pinned Rust ibapi-5.0.0 capability negotiation (exhibit 1affea22):
     # SMART+includeEarly refused unless negotiated with adapter+gateway.
@@ -882,6 +894,31 @@ def test_dispatch_movers_routes_and_submits_natively_to_ibkr_when_wired(tmp_path
     assert all(not c.submitted_requests for c in clients.values())
 
 
+def _build_empty_offline_sandbox_live_node(
+    *,
+    account_id: str,
+    host: str = "127.0.0.1",
+    port: int = 4002,
+    client_id: int = IBKR_NATIVE_CLIENT_ID,
+) -> LiveNode:
+    """Build a real NautilusTrader 2.0.0rc9 SANDBOX LiveNode with zero exec clients."""
+    del account_id, host, port
+    return (
+        LiveNode.builder(
+            "ibkr-paper-offline-empty",
+            TraderId(f"TIER0-IBKR-{client_id:03d}"),
+            Environment.SANDBOX,
+        )
+        .with_logging(LoggerConfig(stdout_level=LogLevel.ERROR, bypass_logging=True))
+        .with_risk_engine_config(
+            LiveRiskEngineConfig(bypass=False, max_order_submit_rate="50/00:00:01")
+        )
+        .with_timeout_disconnection_secs(1)
+        .with_delay_post_stop_secs(1)
+        .build()
+    )
+
+
 def _build_offline_sandbox_live_node(
     *,
     account_id: str,
@@ -889,8 +926,17 @@ def _build_offline_sandbox_live_node(
     port: int = 4002,
     client_id: int = IBKR_NATIVE_CLIENT_ID,
 ) -> LiveNode:
-    """Build a real NautilusTrader 2.0.0rc9 SANDBOX LiveNode with zero network exec clients."""
-    del account_id, host, port
+    """Build a real offline NautilusTrader 2.0.0rc9 SANDBOX LiveNode with simulated exec client."""
+    del host, port
+    usd = Currency.from_str("USD")
+    sbx = _sbx.SandboxExecutionClientConfig(
+        Venue("INTERACTIVE_BROKERS"),
+        [Money(100_000.0, usd)],
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        account_id=AccountId(f"INTERACTIVE_BROKERS-{account_id}"),
+        fee_model=MakerTakerFeeModel(Decimal("0.0004"), Decimal("0.0004")),
+    )
     return (
         LiveNode.builder(
             "ibkr-paper-offline-test",
@@ -903,8 +949,12 @@ def _build_offline_sandbox_live_node(
         )
         .with_timeout_disconnection_secs(1)
         .with_delay_post_stop_secs(1)
+        .add_simulated_exec_client("INTERACTIVE_BROKERS", _sbx.SandboxExecutionClientFactory(), sbx)
         .build()
     )
+
+
+cast(Any, _build_offline_sandbox_live_node).registered_exec_clients = ("INTERACTIVE_BROKERS",)
 
 
 def test_real_nautilus_200rc9_strategy_livenode_lifecycle_and_fail_closed_reads(
@@ -920,268 +970,278 @@ def test_real_nautilus_200rc9_strategy_livenode_lifecycle_and_fail_closed_reads(
         live_node_builder=_build_offline_sandbox_live_node,
         on_event=captured_events.append,
     )
-    assert isinstance(transport.strategy, IbkrPaperBridgeStrategy)
-    assert transport.is_connected() is False
+    try:
+        assert isinstance(transport.strategy, IbkrPaperBridgeStrategy)
+        assert transport.is_connected() is False
 
-    # 1. Stopped LiveNode MUST fail closed on submit and all reads (never returning flat []).
-    rth_contract = resolve_ibkr_session_order_contract("RTH")
-    stopped_order = build_nautilus_ibkr_order(
-        symbol="AAPL",
-        side="LONG",
-        qty=5,
-        contract=rth_contract,
-        client_order_id="cid-nt-stopped",
-        limit_price=Decimal("200.00"),
-    )
-    stopped_submit = transport.submit_order(stopped_order, rth_contract, account_id=acct)
-    assert stopped_submit["accepted"] is False
-    assert stopped_submit["routed"] is False
-    assert stopped_submit["broker_acked"] is False
-    assert stopped_submit["reason"] == "NAUTILUS_LIVE_NODE_NOT_RUNNING"
-
-    for read_res in (
-        transport.fetch_open_orders(),
-        transport.fetch_executions(),
-        transport.fetch_positions(),
-    ):
-        assert isinstance(read_res, IbkrTransportReadResult)
-        assert read_res.available is False
-        assert read_res.reason == "NAUTILUS_LIVE_NODE_NOT_RUNNING"
-
-    adapter = IbkrPaperAdapter(tmp_path, port=4002, client_id=IBKR_NATIVE_CLIENT_ID)
-    adapter.attach_native_submitter(
-        account_id=acct,
-        transport=transport,
-        early_permission_verified=True,
-        overnight_permission_verified=True,
-        synthetic_supervisor_armed=True,
-    )
-    assert adapter.submitter is not None
-    rec_stopped = adapter.reconcile_broker_state()
-    assert rec_stopped["reconciled"] is False
-    assert rec_stopped["read_available"] is False
-    assert rec_stopped["reason"] == "NAUTILUS_LIVE_NODE_NOT_RUNNING"
-    assert adapter.submitter.last_read_fault == "NAUTILUS_LIVE_NODE_NOT_RUNNING"
-    assert adapter.submitter.is_ready() is False
-
-    # 2. Start real NautilusTrader 2.0.0rc9 LiveNode + mounted IbkrPaperBridgeStrategy offline.
-    async def _exercise_live_node() -> None:
-        started = await transport.start_async(startup_timeout_secs=5.0)
-        assert started is True
-        assert transport.is_connected() is True
-        assert transport.strategy is not None
-        assert transport.strategy.is_running() is True
-        assert transport.strategy.started is True
-
-        # Live Cache & Portfolio reads succeed truthfully when running.
-        oo_live = transport.fetch_open_orders()
-        ex_live = transport.fetch_executions()
-        pos_live = transport.fetch_positions()
-        assert oo_live.available is True and oo_live.items == ()
-        assert ex_live.available is True and ex_live.items == ()
-        assert pos_live.available is True and pos_live.items == ()
-        assert pos_live.portfolio_net_flat is True
-
-        # 3. Drive real typed NautilusTrader 2.0.0rc9 Strategy events:
-        #    SUBMITTED -> ACCEPTED -> FILLED, plus REJECTED, DENIED, CANCELED.
-        strat = transport.strategy
-        trader_id = TraderId(f"TIER0-IBKR-{IBKR_NATIVE_CLIENT_ID:03d}")
-        strat_id = StrategyId("TIER0-IBKR-PAPER-001")
-        inst_id = InstrumentId.from_str("NVDA.OVERNIGHT")
-        account_nt = AccountId(f"INTERACTIVE_BROKERS-{acct}")
-        ts_ns = 1_796_609_400_000_000_000  # 2026-12-07T02:10:00Z
-
-        cid_ok = ClientOrderId("cid-nt-lifecycle-1")
-        vid_ok = VenueOrderId("IB-NT-9001")
-
-        # 3a. SUBMITTED is strictly local routing (broker_acked=False, accepted=False).
-        strat.on_order_submitted(
-            OrderSubmitted(
-                trader_id=trader_id,
-                strategy_id=strat_id,
-                instrument_id=inst_id,
-                client_order_id=cid_ok,
-                account_id=account_nt,
-                event_id=UUID4(),
-                ts_event=ts_ns,
-                ts_init=ts_ns,
-            )
+        # 1. Stopped LiveNode MUST fail closed on submit and all reads (never returning flat []).
+        rth_contract = resolve_ibkr_session_order_contract("RTH")
+        stopped_order = build_nautilus_ibkr_order(
+            symbol="AAPL",
+            side="LONG",
+            qty=5,
+            contract=rth_contract,
+            client_order_id="cid-nt-stopped",
+            limit_price=Decimal("200.00"),
         )
-        st_sub = strat.order_event_state("cid-nt-lifecycle-1")
-        assert st_sub is not None
-        assert st_sub["status"] == "SUBMITTED"
-        assert st_sub["routed"] is True
-        assert st_sub["broker_acked"] is False
-        assert st_sub["accepted"] is False
-        assert st_sub["filled"] is False
+        stopped_submit = transport.submit_order(stopped_order, rth_contract, account_id=acct)
+        assert stopped_submit["accepted"] is False
+        assert stopped_submit["routed"] is False
+        assert stopped_submit["broker_acked"] is False
+        assert stopped_submit["reason"] == "NAUTILUS_LIVE_NODE_NOT_RUNNING"
 
-        # 3b. ACCEPTED establishes broker ACK + venue_order_id.
-        strat.on_order_accepted(
-            OrderAccepted(
-                trader_id=trader_id,
-                strategy_id=strat_id,
-                instrument_id=inst_id,
-                client_order_id=cid_ok,
-                venue_order_id=vid_ok,
-                account_id=account_nt,
-                event_id=UUID4(),
-                ts_event=ts_ns + 1_000_000,
-                ts_init=ts_ns + 1_000_000,
-                reconciliation=False,
-            )
+        for read_res in (
+            transport.fetch_open_orders(),
+            transport.fetch_executions(),
+            transport.fetch_positions(),
+        ):
+            assert isinstance(read_res, IbkrTransportReadResult)
+            assert read_res.available is False
+            assert read_res.reason == "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+
+        adapter = IbkrPaperAdapter(tmp_path, port=4002, client_id=IBKR_NATIVE_CLIENT_ID)
+        adapter.attach_native_submitter(
+            account_id=acct,
+            transport=transport,
+            early_permission_verified=True,
+            overnight_permission_verified=True,
+            synthetic_supervisor_armed=True,
         )
-        st_ack = strat.order_event_state("cid-nt-lifecycle-1")
-        assert st_ack is not None
-        assert st_ack["status"] == "ACCEPTED"
-        assert st_ack["broker_acked"] is True
-        assert st_ack["accepted"] is True
-        assert st_ack["venue_order_id"] == "IB-NT-9001"
+        assert adapter.submitter is not None
+        rec_stopped = adapter.reconcile_broker_state()
+        assert rec_stopped["reconciled"] is False
+        assert rec_stopped["read_available"] is False
+        assert rec_stopped["reason"] == "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+        assert adapter.submitter.last_read_fault == "NAUTILUS_LIVE_NODE_NOT_RUNNING"
+        assert adapter.submitter.is_ready() is False
 
-        # 3c. FILLED captures real execution for fetch_executions() & DuckDB reconciliation.
-        strat.on_order_filled(
-            OrderFilled(
-                trader_id=trader_id,
-                strategy_id=strat_id,
-                instrument_id=inst_id,
-                client_order_id=cid_ok,
-                venue_order_id=vid_ok,
-                account_id=account_nt,
-                trade_id=TradeId("EXEC-NT-9001"),
-                order_side=OrderSide.SELL,
-                order_type=OrderType.LIMIT,
-                last_qty=Quantity.from_int(10),
-                last_px=Price.from_str("140.00"),
-                currency=Currency.from_str("USD"),
-                liquidity_side=LiquiditySide.TAKER,
-                event_id=UUID4(),
-                ts_event=ts_ns + 2_000_000,
-                ts_init=ts_ns + 2_000_000,
-                reconciliation=False,
-                commission=Money(1.05, Currency.from_str("USD")),
-            )
-        )
-        st_fill = strat.order_event_state("cid-nt-lifecycle-1")
-        assert st_fill is not None
-        assert st_fill["status"] == "FILLED"
-        assert st_fill["filled"] is True
-        assert st_fill["exec_id"] == "EXEC-NT-9001"
+        # 2. Start real NautilusTrader 2.0.0rc9 LiveNode + mounted IbkrPaperBridgeStrategy offline.
+        async def _exercise_live_node() -> None:
+            started = await transport.start_async(startup_timeout_secs=5.0)
+            try:
+                assert started is True
+                assert transport.is_connected() is True
+                assert transport.strategy is not None
+                assert transport.strategy.is_running() is True
+                assert transport.strategy.started is True
 
-        exec_read = transport.fetch_executions()
-        assert exec_read.available is True
-        assert len(exec_read.items) == 1
-        assert exec_read.items[0]["exec_id"] == "EXEC-NT-9001"
-        assert exec_read.items[0]["symbol"] == "NVDA"
-        assert exec_read.items[0]["side"] == "SHORT"
-        assert exec_read.items[0]["filled_qty"] == 10.0
-        assert exec_read.items[0]["fill_price"] == 140.0
-        assert exec_read.items[0]["commission_usd"] == 1.05
+                # Live Cache & Portfolio reads succeed truthfully when running.
+                oo_live = transport.fetch_open_orders()
+                ex_live = transport.fetch_executions()
+                pos_live = transport.fetch_positions()
+                assert oo_live.available is True and oo_live.items == ()
+                assert ex_live.available is True and ex_live.items == ()
+                assert pos_live.available is True and pos_live.items == ()
+                assert pos_live.portfolio_net_flat is True
 
-        rec_ok = adapter.reconcile_broker_state()
-        assert rec_ok["reconciled"] is True
-        assert rec_ok["read_available"] is True
-        assert rec_ok["new_fills"] == 1
-        rec_dup = adapter.reconcile_broker_state()
-        assert rec_dup["new_fills"] == 0
-        assert rec_dup["duplicate_execs_skipped"] == 1
+                # 3. Drive real typed NautilusTrader 2.0.0rc9 Strategy events:
+                #    SUBMITTED -> ACCEPTED -> FILLED, plus REJECTED, DENIED, CANCELED.
+                strat = transport.strategy
+                trader_id = TraderId(f"TIER0-IBKR-{IBKR_NATIVE_CLIENT_ID:03d}")
+                strat_id = StrategyId("TIER0-IBKR-PAPER-001")
+                inst_id = InstrumentId.from_str("NVDA.OVERNIGHT")
+                account_nt = AccountId(f"INTERACTIVE_BROKERS-{acct}")
+                ts_ns = 1_796_609_400_000_000_000  # 2026-12-07T02:10:00Z
 
-        # 3d. REJECTED, DENIED, CANCELED stay strictly distinguishable.
-        strat.on_order_rejected(
-            OrderRejected(
-                trader_id=trader_id,
-                strategy_id=strat_id,
-                instrument_id=inst_id,
-                client_order_id=ClientOrderId("cid-nt-rej"),
-                account_id=account_nt,
-                reason="IBKR_ERROR_201",
-                event_id=UUID4(),
-                ts_event=ts_ns + 3_000_000,
-                ts_init=ts_ns + 3_000_000,
-                reconciliation=False,
-            )
-        )
-        st_rej = strat.order_event_state("cid-nt-rej")
-        assert st_rej is not None
-        assert st_rej["status"] == "REJECTED"
-        assert st_rej["routed"] is True
-        assert st_rej["broker_acked"] is False
-        assert st_rej["reason"] == "IBKR_ERROR_201"
+                cid_ok = ClientOrderId("cid-nt-lifecycle-1")
+                vid_ok = VenueOrderId("IB-NT-9001")
+                strat.register_order_quantity("cid-nt-lifecycle-1", 10)
 
-        strat.on_order_denied(
-            OrderDenied(
-                trader_id=trader_id,
-                strategy_id=strat_id,
-                instrument_id=inst_id,
-                client_order_id=ClientOrderId("cid-nt-deny"),
-                reason="RISK_ENGINE_DENIED",
-                event_id=UUID4(),
-                ts_event=ts_ns + 4_000_000,
-                ts_init=ts_ns + 4_000_000,
-            )
-        )
-        st_deny = strat.order_event_state("cid-nt-deny")
-        assert st_deny is not None
-        assert st_deny["status"] == "DENIED"
-        assert st_deny["routed"] is False
-        assert st_deny["broker_acked"] is False
+                # 3a. SUBMITTED is strictly local routing (broker_acked=False, accepted=False).
+                strat.on_order_submitted(
+                    OrderSubmitted(
+                        trader_id=trader_id,
+                        strategy_id=strat_id,
+                        instrument_id=inst_id,
+                        client_order_id=cid_ok,
+                        account_id=account_nt,
+                        event_id=UUID4(),
+                        ts_event=ts_ns,
+                        ts_init=ts_ns,
+                    )
+                )
+                st_sub = strat.order_event_state("cid-nt-lifecycle-1")
+                assert st_sub is not None
+                assert st_sub["status"] == "SUBMITTED"
+                assert st_sub["routed"] is True
+                assert st_sub["broker_acked"] is False
+                assert st_sub["accepted"] is False
+                assert st_sub["filled"] is False
 
-        strat.on_order_canceled(
-            OrderCanceled(
-                trader_id=trader_id,
-                strategy_id=strat_id,
-                instrument_id=inst_id,
-                client_order_id=ClientOrderId("cid-nt-cxl"),
-                event_id=UUID4(),
-                ts_event=ts_ns + 5_000_000,
-                ts_init=ts_ns + 5_000_000,
-                reconciliation=False,
-                venue_order_id=VenueOrderId("IB-NT-9002"),
-                account_id=account_nt,
-                reason="USER_CANCEL",
-            )
-        )
-        st_cxl = strat.order_event_state("cid-nt-cxl")
-        assert st_cxl is not None
-        assert st_cxl["status"] == "CANCELED"
-        assert st_cxl["canceled"] is True
+                # 3b. ACCEPTED establishes broker ACK + venue_order_id.
+                strat.on_order_accepted(
+                    OrderAccepted(
+                        trader_id=trader_id,
+                        strategy_id=strat_id,
+                        instrument_id=inst_id,
+                        client_order_id=cid_ok,
+                        venue_order_id=vid_ok,
+                        account_id=account_nt,
+                        event_id=UUID4(),
+                        ts_event=ts_ns + 1_000_000,
+                        ts_init=ts_ns + 1_000_000,
+                        reconciliation=False,
+                    )
+                )
+                st_ack = strat.order_event_state("cid-nt-lifecycle-1")
+                assert st_ack is not None
+                assert st_ack["status"] == "ACCEPTED"
+                assert st_ack["broker_acked"] is True
+                assert st_ack["accepted"] is True
+                assert st_ack["venue_order_id"] == "IB-NT-9001"
 
-        # 4. Fail-closed Cache / Portfolio unavailability & mismatch while running.
-        orig_cache, orig_portfolio = transport._cache, transport._portfolio
-        try:
-            transport._portfolio = SimpleNamespace(is_completely_net_flat=lambda: False)
-            mismatch = transport.fetch_positions()
-            assert mismatch.available is False
-            assert mismatch.reason == "NAUTILUS_PORTFOLIO_CACHE_MISMATCH"
-            rec_mismatch = adapter.reconcile_broker_state()
-            assert rec_mismatch["reconciled"] is False
-            assert rec_mismatch["read_available"] is False
-            assert rec_mismatch["reason"] == "NAUTILUS_PORTFOLIO_CACHE_MISMATCH"
-            assert adapter.submitter is not None
-            assert adapter.submitter.is_ready() is False
-            assert (
-                adapter.submitter.block_reason()
-                == "IBKR_BROKER_STATE_UNAVAILABLE:NAUTILUS_PORTFOLIO_CACHE_MISMATCH"
-            )
+                # 3c. FILLED captures real execution for fetch_executions() & DuckDB reconciliation.
+                strat.on_order_filled(
+                    OrderFilled(
+                        trader_id=trader_id,
+                        strategy_id=strat_id,
+                        instrument_id=inst_id,
+                        client_order_id=cid_ok,
+                        venue_order_id=vid_ok,
+                        account_id=account_nt,
+                        trade_id=TradeId("EXEC-NT-9001"),
+                        order_side=OrderSide.SELL,
+                        order_type=OrderType.LIMIT,
+                        last_qty=Quantity.from_int(10),
+                        last_px=Price.from_str("140.00"),
+                        currency=Currency.from_str("USD"),
+                        liquidity_side=LiquiditySide.TAKER,
+                        event_id=UUID4(),
+                        ts_event=ts_ns + 2_000_000,
+                        ts_init=ts_ns + 2_000_000,
+                        reconciliation=False,
+                        commission=Money(1.05, Currency.from_str("USD")),
+                    )
+                )
+                st_fill = strat.order_event_state("cid-nt-lifecycle-1")
+                assert st_fill is not None
+                assert st_fill["status"] == "FILLED"
+                assert st_fill["filled"] is True
+                assert st_fill["exec_id"] == "EXEC-NT-9001"
 
-            def _boom() -> list[Any]:
-                raise RuntimeError("cache io fault")
+                exec_read = transport.fetch_executions()
+                assert exec_read.available is True
+                assert len(exec_read.items) == 1
+                assert exec_read.items[0]["exec_id"] == "EXEC-NT-9001"
+                assert exec_read.items[0]["symbol"] == "NVDA"
+                assert exec_read.items[0]["side"] == "SHORT"
+                assert exec_read.items[0]["filled_qty"] == 10.0
+                assert exec_read.items[0]["fill_price"] == 140.0
+                assert exec_read.items[0]["commission_usd"] == 1.05
 
-            transport._cache = SimpleNamespace(
-                orders_open=_boom, orders=_boom, positions_open=_boom
-            )
-            cache_fail = transport.fetch_open_orders()
-            assert cache_fail.available is False
-            assert cache_fail.reason == "NAUTILUS_CACHE_QUERY_FAILED"
-        finally:
-            transport._cache = orig_cache
-            transport._portfolio = orig_portfolio
+                rec_ok = adapter.reconcile_broker_state()
+                assert rec_ok["reconciled"] is True
+                assert rec_ok["read_available"] is True
+                assert rec_ok["new_fills"] == 1
+                rec_dup = adapter.reconcile_broker_state()
+                assert rec_dup["new_fills"] == 0
+                assert rec_dup["duplicate_execs_skipped"] == 1
 
-        await transport.stop_async()
+                # 3d. REJECTED, DENIED, CANCELED stay strictly distinguishable.
+                strat.on_order_rejected(
+                    OrderRejected(
+                        trader_id=trader_id,
+                        strategy_id=strat_id,
+                        instrument_id=inst_id,
+                        client_order_id=ClientOrderId("cid-nt-rej"),
+                        account_id=account_nt,
+                        reason="IBKR_ERROR_201",
+                        event_id=UUID4(),
+                        ts_event=ts_ns + 3_000_000,
+                        ts_init=ts_ns + 3_000_000,
+                        reconciliation=False,
+                    )
+                )
+                st_rej = strat.order_event_state("cid-nt-rej")
+                assert st_rej is not None
+                assert st_rej["status"] == "REJECTED"
+                assert st_rej["routed"] is True
+                assert st_rej["broker_acked"] is False
+                assert st_rej["reason"] == "IBKR_ERROR_201"
 
-    asyncio.run(_exercise_live_node())
-    assert transport.is_connected() is False
-    assert len(captured_events) >= 6
+                strat.on_order_denied(
+                    OrderDenied(
+                        trader_id=trader_id,
+                        strategy_id=strat_id,
+                        instrument_id=inst_id,
+                        client_order_id=ClientOrderId("cid-nt-deny"),
+                        reason="RISK_ENGINE_DENIED",
+                        event_id=UUID4(),
+                        ts_event=ts_ns + 4_000_000,
+                        ts_init=ts_ns + 4_000_000,
+                    )
+                )
+                st_deny = strat.order_event_state("cid-nt-deny")
+                assert st_deny is not None
+                assert st_deny["status"] == "DENIED"
+                assert st_deny["routed"] is False
+                assert st_deny["broker_acked"] is False
 
-    transport.dispose()
+                strat.on_order_canceled(
+                    OrderCanceled(
+                        trader_id=trader_id,
+                        strategy_id=strat_id,
+                        instrument_id=inst_id,
+                        client_order_id=ClientOrderId("cid-nt-cxl"),
+                        event_id=UUID4(),
+                        ts_event=ts_ns + 5_000_000,
+                        ts_init=ts_ns + 5_000_000,
+                        reconciliation=False,
+                        venue_order_id=VenueOrderId("IB-NT-9002"),
+                        account_id=account_nt,
+                        reason="USER_CANCEL",
+                    )
+                )
+                st_cxl = strat.order_event_state("cid-nt-cxl")
+                assert st_cxl is not None
+                assert st_cxl["status"] == "CANCELED"
+                assert st_cxl["canceled"] is True
+
+                # 4. Fail-closed Cache / Portfolio unavailability & mismatch while running.
+                orig_cache, orig_portfolio = transport._cache, transport._portfolio
+                try:
+                    transport._portfolio = SimpleNamespace(is_completely_net_flat=lambda: False)
+                    mismatch = transport.fetch_positions()
+                    assert mismatch.available is False
+                    assert mismatch.reason == "NAUTILUS_PORTFOLIO_CACHE_MISMATCH"
+                    rec_mismatch = adapter.reconcile_broker_state()
+                    assert rec_mismatch["reconciled"] is False
+                    assert rec_mismatch["read_available"] is False
+                    assert rec_mismatch["reason"] == "NAUTILUS_PORTFOLIO_CACHE_MISMATCH"
+                    assert adapter.submitter is not None
+                    assert adapter.submitter.is_ready() is False
+                    assert (
+                        adapter.submitter.block_reason()
+                        == "IBKR_BROKER_STATE_UNAVAILABLE:NAUTILUS_PORTFOLIO_CACHE_MISMATCH"
+                    )
+
+                    transport._portfolio = orig_portfolio
+
+                    def _boom() -> list[Any]:
+                        raise RuntimeError("cache io fault")
+
+                    transport._cache = SimpleNamespace(
+                        orders_open=_boom,
+                        orders=_boom,
+                        positions_open=_boom,
+                        account=orig_cache.account,
+                        account_for_venue=orig_cache.account_for_venue,
+                    )
+                    cache_fail = transport.fetch_open_orders()
+                    assert cache_fail.available is False
+                    assert cache_fail.reason == "NAUTILUS_CACHE_QUERY_FAILED"
+                finally:
+                    transport._cache = orig_cache
+                    transport._portfolio = orig_portfolio
+            finally:
+                await transport.stop_async()
+
+        asyncio.run(_exercise_live_node())
+        assert transport.is_connected() is False
+        assert len(captured_events) >= 6
+    finally:
+        transport.dispose()
+
     assert transport.is_connected() is False
     disposed_pos = transport.fetch_positions()
     assert disposed_pos.available is False
