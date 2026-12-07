@@ -3982,7 +3982,8 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
     for bad_secret in ("sk-", "PK", "AKIA", "AGE-SECRET-KEY-", "-----BEGIN"):
         assert bad_secret not in compose_raw
 
-    # Local Openbox-enabled build derived from pinned upstream digest + optional WSL env_file.
+    # Local Openbox-enabled build derived from pinned upstream digest; service-level env_file is
+    # omitted so zero unlisted or process-level keys can ever enter the container environment.
     # Pin pull_policy: never so cold hosts skip registry pull and build locally from Dockerfile,
     # while warm hosts reuse the cached local tag without unnecessary rebuilds; prod-sync builds
     # explicitly on Dockerfile change.
@@ -3990,14 +3991,10 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
     assert svc.get("pull_policy") == "never"
     assert svc.get("pull_policy") not in {None, "build", "always", "missing"}
     assert svc.get("build") == {"context": ".", "dockerfile": "Dockerfile.ibkr-paper"}
-    assert svc.get("env_file") == [
-        {
-            "path": "/mnt/z/sota-data/ib-gateway-paper.env",
-            "required": False,
-            "format": "raw",
-        }
-    ]
+    assert "env_file" not in svc, "compose.ibkr-paper.yml must omit service-level env_file"
     for operator_hint in (
+        "IBKR_PAPER_ENV_FILE",
+        "/mnt/z/sota-data/ib-gateway-paper.env",
         "KEY=value",
         "no surrounding quotes",
         "no inline '#' comments",
@@ -4006,7 +4003,7 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
     ):
         assert operator_hint in compose_raw, f"compose.ibkr-paper.yml missing {operator_hint!r}"
 
-    # Credential env_file host path must live strictly outside every volume mount source directory.
+    # Documented optional credential file host path must live strictly outside every volume mount.
     volumes = svc.get("volumes", [])
     assert volumes, "ibkr-paper must declare its persisted settings volume"
     mount_sources: list[PurePosixPath] = []
@@ -4018,19 +4015,20 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
         else:
             raise AssertionError(f"Unsupported volume entry in compose.ibkr-paper.yml: {vol!r}")
         mount_sources.append(PurePosixPath(posixpath.normpath(mount_src)))
-    for env_entry in svc["env_file"]:
-        env_path = PurePosixPath(posixpath.normpath(str(env_entry["path"])))
-        for mount_src in mount_sources:
-            assert env_path != mount_src, f"env_file {env_path} equals mount source {mount_src}"
-            assert not env_path.is_relative_to(mount_src), (
-                f"env_file {env_path} must not sit inside mounted volume {mount_src}"
-            )
+    default_env_path = PurePosixPath("/mnt/z/sota-data/ib-gateway-paper.env")
+    for mount_src in mount_sources:
+        assert default_env_path != mount_src, (
+            f"default env file {default_env_path} equals mount source {mount_src}"
+        )
+        assert not default_env_path.is_relative_to(mount_src), (
+            f"default env file {default_env_path} must not sit inside mounted volume {mount_src}"
+        )
 
     # Paper-only trading mode and interactive broker/2FA login controls preserved with zero creds.
     # Pin EVERY upstream startup, mode, IBC config/template, script-hook, tunnel, and
-    # VNC/password-file control variable so optional env_file cannot bypass paper-only templating
+    # VNC/password-file control variable so nothing can bypass paper-only templating
     # (e.g. CUSTOM_CONFIG=yes) or launch a live gateway/TWS.
-    # Omit TWS_USERID/TWS_PASSWORD from environment: so optional env_file is not shadowed.
+    # Interpolate ONLY TWS_USERID and TWS_PASSWORD via Compose `${VAR:-}` defaults.
     pinned_control_env = {
         "TRADING_MODE": "paper",
         "DUAL_MODE": "no",
@@ -4059,8 +4057,10 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
         assert env.get(key) == expected_val, (
             f"compose.ibkr-paper.yml must pin {key}={expected_val!r}, got {env.get(key)!r}"
         )
-    assert "TWS_USERID" not in env
-    assert "TWS_PASSWORD" not in env
+    assert env.get("TWS_USERID") == "${TWS_USERID:-}"
+    assert env.get("TWS_PASSWORD") == "${TWS_PASSWORD:-}"
+    interpolated_keys = {k for k, v in env.items() if isinstance(v, str) and "${" in v}
+    assert interpolated_keys == {"TWS_USERID", "TWS_PASSWORD"}, interpolated_keys
     assert env.get("RELOGIN_AFTER_TWOFA_TIMEOUT") == "yes"
     assert env.get("TWOFA_TIMEOUT_ACTION") == "restart"
     assert str(env.get("TWOFA_EXIT_INTERVAL")) == "60"
@@ -4241,16 +4241,10 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
     if compose_ver.returncode != 0:
         pytest.skip("docker compose plugin unavailable")
 
-    compose_raw = (REPO_ROOT / "docker" / "compose.ibkr-paper.yml").read_text(encoding="utf-8")
-    env_path_line = "path: /mnt/z/sota-data/ib-gateway-paper.env"
-    assert compose_raw.count(env_path_line) == 1
-
-    disposable_env = tmp_path / "synthetic-ibkr-paper.env"
-    disposable_compose = tmp_path / "compose.ibkr-paper.yml"
-    disposable_compose.write_text(
-        compose_raw.replace(env_path_line, f"path: {disposable_env}", 1),
-        encoding="utf-8",
-    )
+    compose_path = REPO_ROOT / "docker" / "compose.ibkr-paper.yml"
+    compose_doc = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    allowed_env_keys = set(compose_doc["services"]["ibkr-paper"]["environment"].keys())
+    assert "env_file" not in compose_doc["services"]["ibkr-paper"]
 
     expected_pinned_control_env = {
         "TRADING_MODE": "paper",
@@ -4276,7 +4270,15 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
         "TWS_PASSWORD_FILE": "",
         "X_SCRIPTS": "x-scripts",
     }
-    scrubbed_keys = set(expected_pinned_control_env) | {"TWS_USERID", "TWS_PASSWORD"}
+    extra_excluded_keys = {
+        "HARMLESS_EXTRA_KEY": "benign",
+        "LC_ALL": "C",
+        "BASH_ENV": "/tmp/evil",  # noqa: S108
+        "LD_PRELOAD": "/tmp/evil.so",  # noqa: S108
+    }
+    scrubbed_keys = (
+        set(expected_pinned_control_env) | {"TWS_USERID", "TWS_PASSWORD"} | set(extra_excluded_keys)
+    )
     sub_env = {key: val for key, val in os.environ.items() if key not in scrubbed_keys}
     sub_env["RAW_TEST"] = "LEAKED"
     sub_env["WORD"] = "LEAKED_WORD"
@@ -4311,20 +4313,28 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
 
     def _assert_pinned_controls_and_pull_policy(rendered_doc: dict[str, Any]) -> None:
         svc_doc = rendered_doc["services"]["ibkr-paper"]
+        assert "env_file" not in svc_doc
         assert svc_doc.get("pull_policy") == "never"
         assert svc_doc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
         assert svc_doc.get("build", {}).get("dockerfile") == "Dockerfile.ibkr-paper"
         rendered_env = svc_doc["environment"]
+        assert set(rendered_env.keys()) == allowed_env_keys, (
+            set(rendered_env.keys()) ^ allowed_env_keys
+        )
+        for excluded_key in extra_excluded_keys:
+            assert excluded_key not in rendered_env, (
+                f"Unlisted key {excluded_key!r} leaked into ibkr-paper environment"
+            )
         for key, expected_val in expected_pinned_control_env.items():
             assert rendered_env.get(key) == expected_val, (
                 f"Rendered compose env {key}={rendered_env.get(key)!r} != {expected_val!r}"
             )
         _assert_upstream_run_sh_dual_predicate_false(rendered_env)
 
-    # (a) Absent optional env_file -> credentials absent, pull_policy=never, all controls pinned.
-    assert not disposable_env.exists()
+    # (a) Absent credentials (attended noVNC login) -> TWS_USERID/TWS_PASSWORD render empty "",
+    #     env_file absent, pull_policy=never, all controls pinned, rc=0.
     absent_proc = subprocess.run(
-        [docker_exe, "compose", "-f", str(disposable_compose), "config", "--format", "json"],
+        [docker_exe, "compose", "-f", str(compose_path), "config", "--format", "json"],
         env=sub_env,
         capture_output=True,
         text=True,
@@ -4333,71 +4343,243 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
     assert absent_proc.returncode == 0, absent_proc.stderr or absent_proc.stdout
     absent_doc = json.loads(absent_proc.stdout)
     absent_env = absent_doc["services"]["ibkr-paper"]["environment"]
-    assert "TWS_USERID" not in absent_env
-    assert "TWS_PASSWORD" not in absent_env
+    assert absent_env.get("TWS_USERID") == ""
+    assert absent_env.get("TWS_PASSWORD") == ""
     _assert_pinned_controls_and_pull_policy(absent_doc)
 
-    # (b) Present adversarial env_file with literal '$' credentials + every startup/IBC/script/
-    #     tunnel/VNC/password-file override -> format: raw preserves exact '$' credentials without
-    #     shell expansion, and every pinned control variable unconditionally wins over env_file.
-    synthetic_uid = "user$RAW_TEST"
-    synthetic_tok = "p$$w$WORD"
-    adversarial_lines = [
-        "CUSTOM_CONFIG=yes",
-        "IBC_INI=/tmp/live.ini",  # noqa: S108
-        "IBC_INI_TMPL=/tmp/live.tmpl",  # noqa: S108
-        "IBC_PATH=/tmp/evil",  # noqa: S108
-        "GATEWAY_OR_TWS=tws",
-        "IBC_COMMAND=tws",
-        "HOME=/tmp/evil-home",  # noqa: S108
-        "IB_GATEWAY_VERSION=9.99.9z",
-        "TWS_MAJOR_VRSN=9.99.9z",
-        "TWS_PATH=/tmp/evil-jts",  # noqa: S108
-        "TWS_INI=evil.ini",
-        "TWS_INI_TMPL=evil.tmpl",
-        "SCRIPT_PATH=/tmp/evil-scripts",  # noqa: S108
-        "START_SCRIPTS=evil",
-        "IBC_SCRIPTS=evil",
-        "SSH_TUNNEL=yes",
-        "VNC_SERVER_PASSWORD=secret",
-        "VNC_SERVER_PASSWORD_FILE=/etc/passwd",
-        "TWS_PASSWORD_FILE=/etc/passwd",
-        "X_SCRIPTS=evil-x",
-    ]
+    # (b) Ordinary Compose boundary: extra benign/process-level keys (HARMLESS_EXTRA_KEY, LC_ALL,
+    #     BASH_ENV, LD_PRELOAD) and adversarial control overrides via --env-file OR process env
+    #     are 100% excluded/pinned, while literal '$' credentials via process env are preserved.
+    adversarial_overrides = {
+        "CUSTOM_CONFIG": "yes",
+        "IBC_INI": "/tmp/live.ini",  # noqa: S108
+        "IBC_INI_TMPL": "/tmp/live.tmpl",  # noqa: S108
+        "IBC_PATH": "/tmp/evil",  # noqa: S108
+        "GATEWAY_OR_TWS": "tws",
+        "IBC_COMMAND": "tws",
+        "HOME": "/tmp/evil-home",  # noqa: S108
+        "IB_GATEWAY_VERSION": "9.99.9z",
+        "TWS_MAJOR_VRSN": "9.99.9z",
+        "TWS_PATH": "/tmp/evil-jts",  # noqa: S108
+        "TWS_INI": "evil.ini",
+        "TWS_INI_TMPL": "evil.tmpl",
+        "SCRIPT_PATH": "/tmp/evil-scripts",  # noqa: S108
+        "START_SCRIPTS": "evil",
+        "IBC_SCRIPTS": "evil",
+        "SSH_TUNNEL": "yes",
+        "VNC_SERVER_PASSWORD": "secret",
+        "VNC_SERVER_PASSWORD_FILE": "/etc/passwd",
+        "TWS_PASSWORD_FILE": "/etc/passwd",
+        "X_SCRIPTS": "evil-x",
+    }
+
+    # (b1) Via process env: literal '$' credentials preserved verbatim, extra & adversarial keys
+    #      completely excluded/pinned across both TRADING_MODE=both and TRADING_MODE=live.
+    for synthetic_uid, synthetic_tok in (
+        ("syn$User600", "p$ss$600!"),
+        ("user$RAW_TEST", "p$$w$WORD"),
+    ):
+        for attempted_mode in ("both", "live"):
+            proc_env = {
+                **sub_env,
+                **extra_excluded_keys,
+                **adversarial_overrides,
+                "TRADING_MODE": attempted_mode,
+                "DUAL_MODE": "yes",
+                "TWS_USERID": synthetic_uid,
+                "TWS_PASSWORD": synthetic_tok,
+            }
+            present_proc = subprocess.run(
+                [docker_exe, "compose", "-f", str(compose_path), "config", "--format", "json"],
+                env=proc_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert present_proc.returncode == 0, present_proc.stderr or present_proc.stdout
+            present_doc = json.loads(present_proc.stdout)
+            present_env = present_doc["services"]["ibkr-paper"]["environment"]
+            # Docker Compose `config --format json` escapes every literal `$` as `$$` for
+            # round-trip safety; comparing against `.replace("$", "$$")` proves literal `$`
+            # preservation without shell expansion or `$$` collapse.
+            assert present_env.get("TWS_USERID") == synthetic_uid.replace("$", "$$")
+            assert present_env.get("TWS_PASSWORD") == synthetic_tok.replace("$", "$$")
+            assert str(present_env.get("TWS_USERID")).replace("$$", "$") == synthetic_uid
+            assert str(present_env.get("TWS_PASSWORD")).replace("$$", "$") == synthetic_tok
+            assert "LEAKED" not in str(present_env.get("TWS_USERID"))
+            assert "LEAKED" not in str(present_env.get("TWS_PASSWORD"))
+            _assert_pinned_controls_and_pull_policy(present_doc)
+
+    # (b2) Via Compose CLI `--env-file`: extra keys (HARMLESS_EXTRA_KEY, LC_ALL, BASH_ENV,
+    #      LD_PRELOAD) and adversarial overrides stay 100% excluded/pinned at Compose boundary.
+    disposable_env = tmp_path / "synthetic-compose-cli.env"
     for attempted_mode in ("both", "live"):
         disposable_env.write_text(
             "\n".join(
                 [
-                    f"TWS_USERID={synthetic_uid}",
-                    f"TWS_PASSWORD={synthetic_tok}",
+                    "TWS_USERID=envfile_user",
+                    "TWS_PASSWORD=envfile_pass",
                     f"TRADING_MODE={attempted_mode}",
                     "DUAL_MODE=yes",
-                    *adversarial_lines,
+                    *(f"{k}={v}" for k, v in extra_excluded_keys.items()),
+                    *(f"{k}={v}" for k, v in adversarial_overrides.items()),
                 ]
             )
             + "\n",
             encoding="utf-8",
         )
-        present_proc = subprocess.run(
-            [docker_exe, "compose", "-f", str(disposable_compose), "config", "--format", "json"],
+        cli_env_proc = subprocess.run(
+            [
+                docker_exe,
+                "compose",
+                "--env-file",
+                str(disposable_env),
+                "-f",
+                str(compose_path),
+                "config",
+                "--format",
+                "json",
+            ],
             env=sub_env,
             capture_output=True,
             text=True,
             check=False,
         )
-        assert present_proc.returncode == 0, present_proc.stderr or present_proc.stdout
-        present_doc = json.loads(present_proc.stdout)
-        present_env = present_doc["services"]["ibkr-paper"]["environment"]
-        # Docker Compose `config --format json` renders every literal `$` as `$$` for round-trip
-        # safety. Comparing against `.replace("$", "$$")` proves `format: raw` preserved every
-        # literal `$` (including `$$` and `$VAR` tokens) without shell expansion or `$$` collapse.
-        assert present_env.get("TWS_USERID") == synthetic_uid.replace("$", "$$")
-        assert present_env.get("TWS_PASSWORD") == synthetic_tok.replace("$", "$$")
-        assert str(present_env.get("TWS_USERID")).replace("$$", "$") == synthetic_uid
-        assert str(present_env.get("TWS_PASSWORD")).replace("$$", "$") == synthetic_tok
-        assert "LEAKED" not in str(present_env.get("TWS_USERID"))
-        assert "LEAKED" not in str(present_env.get("TWS_PASSWORD"))
-        _assert_pinned_controls_and_pull_policy(present_doc)
+        assert cli_env_proc.returncode == 0, cli_env_proc.stderr or cli_env_proc.stdout
+        cli_env_doc = json.loads(cli_env_proc.stdout)
+        cli_env = cli_env_doc["services"]["ibkr-paper"]["environment"]
+        assert cli_env.get("TWS_USERID") == "envfile_user"
+        assert cli_env.get("TWS_PASSWORD") == "envfile_pass"
+        _assert_pinned_controls_and_pull_policy(cli_env_doc)
+
+
+def test_ibkr_up_two_key_optional_credential_loader_contract(tmp_path: Path) -> None:
+    """Verify justfile `ibkr-up` fail-closed 2-key credential loader across all 3 boundary cases."""
+    if os.name == "nt":
+        return
+    bash_exe = shutil.which("bash")
+    assert bash_exe is not None
+
+    import textwrap
+
+    just_txt = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    ibkr_up_body = textwrap.dedent(_just_recipe_bodies(just_txt, "ibkr-up")["unix"]).lstrip("\n")
+    script_path = tmp_path / "ibkr_up_recipe.sh"
+    # Replace just's escaped Go-template literal '{{ "{{.State.Status}}" }}' with the runtime value.
+    rendered_script = ibkr_up_body.replace('{{ "{{.State.Status}}" }}', "{{.State.Status}}")
+    script_path.write_text(rendered_script + "\n", encoding="utf-8")
+
+    syntax = subprocess.run([bash_exe, "-n", str(script_path)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+    shellcheck_exe = shutil.which("shellcheck")
+    if shellcheck_exe is not None:
+        sc = subprocess.run([shellcheck_exe, str(script_path)], capture_output=True, text=True)
+        assert sc.returncode == 0, sc.stdout + sc.stderr
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker_log = tmp_path / "docker_calls.jsonl"
+    (bin_dir / "ss").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    (bin_dir / "ss").chmod(0o755)
+    (bin_dir / "docker").write_text(
+        f"#!/usr/bin/env bash\n"
+        f"{sys.executable} -c 'import json, os, sys; "
+        f'open(sys.argv[1], "a", encoding="utf-8").write(json.dumps({{'
+        f'"argv": sys.argv[2:], '
+        f'"TWS_USERID": os.environ.get("TWS_USERID"), '
+        f'"TWS_PASSWORD": os.environ.get("TWS_PASSWORD"), '
+        f'"env_keys": sorted(os.environ.keys())'
+        f'}}) + "\\n")\' "{docker_log}" "$@"\n'
+        f"exit 0\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "docker").chmod(0o755)
+
+    def _run_ibkr_up(env_file_path: Path) -> subprocess.CompletedProcess[str]:
+        docker_log.write_text("", encoding="utf-8")
+        run_env = {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "IBKR_PAPER_ENV_FILE": str(env_file_path),
+            "User600": "LEAKED_USER",
+            "ss": "LEAKED_SS",
+        }
+        return subprocess.run(
+            [bash_exe, str(script_path)],
+            cwd=REPO_ROOT,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Benign extra key rejected fail-closed BEFORE calling docker compose (zero secret leak).
+    bad_env = tmp_path / "bad-extra-key.env"
+    bad_env.write_text(
+        "TWS_USERID=u\nTWS_PASSWORD=super_secret_p_600\nHARMLESS_EXTRA_KEY=1\n",
+        encoding="utf-8",
+    )
+    res_bad = _run_ibkr_up(bad_env)
+    assert res_bad.returncode != 0
+    assert "only TWS_USERID and TWS_PASSWORD are permitted" in res_bad.stderr
+    assert "HARMLESS_EXTRA_KEY" in res_bad.stderr
+    assert "super_secret_p_600" not in res_bad.stderr
+    assert "super_secret_p_600" not in res_bad.stdout
+    assert docker_log.read_text(encoding="utf-8") == ""
+
+    # Malformed non-KEY=value line also rejected fail-closed without leaking line contents.
+    malformed_env = tmp_path / "malformed.env"
+    malformed_env.write_text("unsplit_secret_token_600\n", encoding="utf-8")
+    res_malformed = _run_ibkr_up(malformed_env)
+    assert res_malformed.returncode != 0
+    assert "unsplit_secret_token_600" not in res_malformed.stderr
+    assert "unsplit_secret_token_600" not in res_malformed.stdout
+    assert docker_log.read_text(encoding="utf-8") == ""
+
+    # 2. Present valid 2-key literal '$' file -> passes exact literal values, exports no extra key.
+    good_env = tmp_path / "good-two-key.env"
+    good_env.write_text(
+        "# paper credentials\n\nTWS_USERID=syn$User600\r\nTWS_PASSWORD=p$ss$600!\n",
+        encoding="utf-8",
+    )
+    res_good = _run_ibkr_up(good_env)
+    assert res_good.returncode == 0, res_good.stdout + res_good.stderr
+    good_calls = [json.loads(line) for line in docker_log.read_text(encoding="utf-8").splitlines()]
+    assert len(good_calls) == 1, good_calls
+    assert good_calls[0]["argv"] == [
+        "compose",
+        "-p",
+        "ibkr-paper",
+        "-f",
+        "docker/compose.ibkr-paper.yml",
+        "up",
+        "-d",
+        "--wait",
+        "--wait-timeout",
+        "60",
+    ]
+    assert good_calls[0].get("TWS_USERID") == "syn$User600"
+    assert good_calls[0].get("TWS_PASSWORD") == "p$ss$600!"
+    for unexpected_key in (
+        "HARMLESS_EXTRA_KEY",
+        "ibkr_tws_userid",
+        "ibkr_tws_password",
+        "raw_line",
+        "k",
+        "v",
+    ):
+        assert unexpected_key not in good_calls[0]["env_keys"]
+
+    # 3. Absent file -> calls docker compose cleanly with empty TWS_USERID="" and TWS_PASSWORD="".
+    absent_env = tmp_path / "absent-ibkr.env"
+    assert not absent_env.exists()
+    res_absent = _run_ibkr_up(absent_env)
+    assert res_absent.returncode == 0, res_absent.stdout + res_absent.stderr
+    absent_calls = [
+        json.loads(line) for line in docker_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(absent_calls) == 1, absent_calls
+    assert absent_calls[0]["TWS_USERID"] == ""
+    assert absent_calls[0]["TWS_PASSWORD"] == ""
 
 
 def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:

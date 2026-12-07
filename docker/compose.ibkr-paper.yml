@@ -3,10 +3,11 @@
 # Guardrails:
 #   - PAPER ONLY (TRADING_MODE=paper, DUAL_MODE=no); NEVER exposes forbidden live ports (4001/7496/8798/8796).
 #   - Loopback-only port bindings (127.0.0.1:4002 API, 127.0.0.1:5900 VNC).
-#   - ZERO IBKR credentials committed in compose YAML; optional host-local env_file
-#     (/mnt/z/sota-data/ib-gateway-paper.env, required: false, format: raw, outside the mounted settings dir)
-#     or interactive VNC/noVNC login maintains the Paper session 24/5 with persisted settings under
-#     /mnt/z/sota-data/ib-gateway-paper.
+#   - ZERO IBKR credentials committed in compose YAML and ZERO service-level env_file;
+#     supported startup paths (`just ibkr-up` / `just prod-sync`) load optional host-local
+#     /mnt/z/sota-data/ib-gateway-paper.env (strictly TWS_USERID + TWS_PASSWORD only, outside the
+#     mounted settings dir) into Compose interpolation, or interactive VNC/noVNC login maintains
+#     the Paper session 24/5 with persisted settings under /mnt/z/sota-data/ib-gateway-paper.
 
 name: ibkr-paper
 
@@ -34,23 +35,21 @@ services:
         max-size: "10m"
         max-file: "3"
     restart: unless-stopped
-    env_file:
-      # Operator format (format: raw): write literal KEY=value lines only (e.g. TWS_USERID=... /
-      # TWS_PASSWORD=...) with no surrounding quotes, no inline '#' comments, no trailing spaces,
-      # and no 'export ' prefix; literal '$' characters are preserved verbatim.
-      - path: /mnt/z/sota-data/ib-gateway-paper.env
-        required: false
-        format: raw
     environment:
-      # In Docker Compose 2.40.3, any TWS_USERID/TWS_PASSWORD key under environment: shadows
-      # env_file with empty/null when shell vars are unset. Omitting them here enables both
-      # absent-file interactive VNC/noVNC login and present-file loading from
-      # /mnt/z/sota-data/ib-gateway-paper.env (format: raw preserves literal '$' characters);
-      # explicit one-off overrides use `docker compose run -e` or a Compose override file.
+      # Service-level env_file: is omitted so zero unlisted or process-level keys can ever enter
+      # the container environment. Supported startup paths (`just ibkr-up` and `just prod-sync`)
+      # load optional /mnt/z/sota-data/ib-gateway-paper.env (overrideable via
+      # IBKR_PAPER_ENV_FILE), parsing ONLY literal TWS_USERID=... and TWS_PASSWORD=... lines
+      # (KEY=value only: no surrounding quotes, no inline '#' comments, no trailing spaces,
+      # no 'export ' prefix; any other non-comment key is rejected fail-closed), and pass ONLY those
+      # two literal values via process env into Compose interpolation below, preserving literal
+      # '$' verbatim while defaulting to empty for absent-file attended noVNC login.
       # Pin every upstream startup, mode, IBC config/template, script-hook, tunnel, and
-      # VNC/password-file control variable here (strict precedence over env_file:) so the
-      # optional env_file can never bypass paper-only templating (e.g. CUSTOM_CONFIG=yes),
-      # read arbitrary container files via *_FILE, or launch a live gateway or TWS.
+      # VNC/password-file control variable here so nothing can bypass paper-only templating
+      # (e.g. CUSTOM_CONFIG=yes), read arbitrary container files via *_FILE, or launch a live
+      # gateway or TWS.
+      TWS_USERID: ${TWS_USERID:-}
+      TWS_PASSWORD: ${TWS_PASSWORD:-}
       TRADING_MODE: paper
       DUAL_MODE: "no"
       CUSTOM_CONFIG: "no"
@@ -85,8 +84,8 @@ services:
       JAVA_HEAP_SIZE: "1024"
       LP_NUM_THREADS: "2"
       # Pin VNC_SERVER_PASSWORD and VNC_SERVER_PASSWORD_FILE to "" (disabling built-in passworded
-      # x11vnc even if set in env_file) and launch passwordless x11vnc (-nopw) via upstream
-      # X_SCRIPTS; host access stays loopback-only (127.0.0.1:5900).
+      # x11vnc) and launch passwordless x11vnc (-nopw) via upstream X_SCRIPTS; host access stays
+      # loopback-only (127.0.0.1:5900).
       VNC_SERVER_PASSWORD: ""
       VNC_SERVER_PASSWORD_FILE: ""
       X_SCRIPTS: x-scripts

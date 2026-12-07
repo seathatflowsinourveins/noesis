@@ -614,7 +614,34 @@ ibkr-up:
       echo "ibkr-up FAIL: forbidden live IBKR or CDP port listening (4001/7496/8798/8796/9223)" >&2
       exit 1
     fi
-    if ! docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml up -d --wait --wait-timeout 60; then
+    ibkr_env_file="${IBKR_PAPER_ENV_FILE:-/mnt/z/sota-data/ib-gateway-paper.env}"
+    ibkr_tws_userid="${TWS_USERID:-}"
+    ibkr_tws_password="${TWS_PASSWORD:-}"
+    if [[ ( -e "$ibkr_env_file" || -L "$ibkr_env_file" ) && ! -f "$ibkr_env_file" ]]; then
+      echo "ibkr credential file FAIL: ${ibkr_env_file} exists but is not a regular file" >&2
+      exit 1
+    fi
+    if [[ -f "$ibkr_env_file" ]]; then
+      while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        raw_line="${raw_line%$'\r'}"
+        [[ -z "${raw_line//[[:space:]]/}" || "$raw_line" == \#* ]] && continue
+        if [[ "$raw_line" != *=* ]]; then
+          echo "ibkr credential file FAIL: malformed line (expected KEY=value) in ${ibkr_env_file}" >&2
+          exit 1
+        fi
+        k="${raw_line%%=*}"
+        v="${raw_line#*=}"
+        case "$k" in
+          TWS_USERID) ibkr_tws_userid="$v" ;;
+          TWS_PASSWORD) ibkr_tws_password="$v" ;;
+          *)
+            echo "ibkr credential file FAIL: only TWS_USERID and TWS_PASSWORD are permitted (rejected key: ${k})" >&2
+            exit 1
+            ;;
+        esac
+      done < "$ibkr_env_file"
+    fi
+    if ! TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml up -d --wait --wait-timeout 60; then
       novnc_url="http://127.0.0.1:6080/vnc.html?autoconnect=true"
       ibkr_state="$(docker inspect -f '{{ "{{.State.Status}}" }}' ibkr-paper 2>/dev/null || echo "missing")"
       if [[ "$ibkr_state" == "running" ]]; then
@@ -1015,12 +1042,39 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       compose_up_wait
     fi
     if printf '%s\n' "$changed" | grep -Eq '^docker/compose\.ibkr-paper\.yml$|^docker/Dockerfile\.ibkr-paper$'; then
+      ibkr_env_file="${IBKR_PAPER_ENV_FILE:-/mnt/z/sota-data/ib-gateway-paper.env}"
+      ibkr_tws_userid="${TWS_USERID:-}"
+      ibkr_tws_password="${TWS_PASSWORD:-}"
+      if [[ ( -e "$ibkr_env_file" || -L "$ibkr_env_file" ) && ! -f "$ibkr_env_file" ]]; then
+        echo "ibkr credential file FAIL: ${ibkr_env_file} exists but is not a regular file" >&2
+        exit 1
+      fi
+      if [[ -f "$ibkr_env_file" ]]; then
+        while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+          raw_line="${raw_line%$'\r'}"
+          [[ -z "${raw_line//[[:space:]]/}" || "$raw_line" == \#* ]] && continue
+          if [[ "$raw_line" != *=* ]]; then
+            echo "ibkr credential file FAIL: malformed line (expected KEY=value) in ${ibkr_env_file}" >&2
+            exit 1
+          fi
+          k="${raw_line%%=*}"
+          v="${raw_line#*=}"
+          case "$k" in
+            TWS_USERID) ibkr_tws_userid="$v" ;;
+            TWS_PASSWORD) ibkr_tws_password="$v" ;;
+            *)
+              echo "ibkr credential file FAIL: only TWS_USERID and TWS_PASSWORD are permitted (rejected key: ${k})" >&2
+              exit 1
+              ;;
+          esac
+        done < "$ibkr_env_file"
+      fi
       if printf '%s\n' "$changed" | grep -Eq '^docker/Dockerfile\.ibkr-paper$'; then
         docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" build ibkr-paper
       fi
       ibkr_attempt=1
       while true; do
-        if docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" up -d --wait --wait-timeout 60; then
+        if TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" up -d --wait --wait-timeout 60; then
           break
         fi
         if [[ "$ibkr_attempt" -ge 3 ]]; then

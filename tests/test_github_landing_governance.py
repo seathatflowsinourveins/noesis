@@ -2092,20 +2092,27 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
         in prod_body
     )
     assert (
+        'TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" '
         'docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" '
         "up -d --wait --wait-timeout 60" in prod_body
     )
+    assert "IBKR_PAPER_ENV_FILE" in prod_body
     ibkr_up_body = _extract_just_os_recipe(just_text, "ibkr-up", "unix")
     assert (
+        'TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" '
         "docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml "
         "up -d --wait --wait-timeout 60" in ibkr_up_body
     )
+    assert "IBKR_PAPER_ENV_FILE" in ibkr_up_body
     for bad_up_flag in ("--pull", "--no-build", "--build"):
         assert bad_up_flag not in ibkr_up_body, (bad_up_flag, ibkr_up_body)
     ibkr_compose_doc = yaml.safe_load(
         (REPO_ROOT / "docker" / "compose.ibkr-paper.yml").read_text(encoding="utf-8")
     )
     ibkr_compose_svc = ibkr_compose_doc["services"]["ibkr-paper"]
+    assert "env_file" not in ibkr_compose_svc
+    assert ibkr_compose_svc["environment"].get("TWS_USERID") == "${TWS_USERID:-}"
+    assert ibkr_compose_svc["environment"].get("TWS_PASSWORD") == "${TWS_PASSWORD:-}"
     assert ibkr_compose_svc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
     assert ibkr_compose_svc.get("pull_policy") == "never"
     assert ibkr_compose_svc.get("build") == {
@@ -2229,6 +2236,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log_file = tmp_path / "calls.log"
+    ibkr_env_log = tmp_path / "ibkr_docker_env.jsonl"
     fail_count_file = tmp_path / "docker_up_fail_remaining"
     pgrep_rc_file = tmp_path / "pgrep_rc"
     reload_fail_file = tmp_path / "daemon_reload_fail_remaining"
@@ -2304,6 +2312,15 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         f'printf "docker HOST=%s SHORT=%s IP=%s %s\\n" '
         f'"${{TIER0_TAILSCALE_HOST:-}}" "${{TIER0_TAILSCALE_SHORT:-}}" "${{TIER0_TAILSCALE_IP:-}}" '
         f'"$*" >> "{log_file}"\n'
+        f'if [[ "$*" == *"ibkr-paper"* ]]; then\n'
+        f"  {sys.executable} -c 'import json, os, sys; "
+        f'open(sys.argv[1], "a", encoding="utf-8").write(json.dumps({{'
+        f'"argv": sys.argv[2:], '
+        f'"TWS_USERID": os.environ.get("TWS_USERID"), '
+        f'"TWS_PASSWORD": os.environ.get("TWS_PASSWORD"), '
+        f'"env_keys": sorted(os.environ.keys())'
+        f'}}) + "\\n")\' "{ibkr_env_log}" "$@"\n'
+        f"fi\n"
         f'if [[ "$*" == *" up "* ]]; then\n'
         f'  rem="$(cat "{fail_count_file}")"\n'
         f'  if [[ "$rem" -gt 0 ]]; then\n'
@@ -2486,6 +2503,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         "HOME": str(fake_home),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
+        "IBKR_PAPER_ENV_FILE": str(tmp_path / "absent-ib-gateway-paper.env"),
     }
     fixture_script = render_systemd_fixture_script()
     res_e1 = subprocess.run(
@@ -2835,13 +2853,15 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     assert len(ibkr_up_indices) == 1, calls_g1
     assert ibkr_build_indices[0] < ibkr_up_indices[0], calls_g1
 
-    # Scenario G2: docker/compose.ibkr-paper.yml-only change runs up -d WITHOUT rebuilding image.
+    # Scenario G2: docker/compose.ibkr-paper.yml-only change with absent IBKR_PAPER_ENV_FILE
+    # runs up -d WITHOUT rebuilding image and passes empty TWS_USERID="" / TWS_PASSWORD="".
     (seed / "docker" / "compose.ibkr-paper.yml").write_text("services: {}\n", encoding="utf-8")
     git(seed, "add", ".")
     git(seed, "commit", "-m", "ibkr-paper compose only")
     git(seed, "push", "origin", "main")
 
     log_file.write_text("", encoding="utf-8")
+    ibkr_env_log.write_text("", encoding="utf-8")
     fail_count_file.write_text("0\n", encoding="utf-8")
     res_g2 = subprocess.run(
         [bash_exe, str(fixture_script)],
@@ -2862,6 +2882,81 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     assert len(g2_ibkr_ups) == 1, calls_g2
     for bad_up_flag in ("--pull", "--no-build", "--build"):
         assert bad_up_flag not in g2_ibkr_ups[0], (bad_up_flag, g2_ibkr_ups[0])
+    g2_env_records = [
+        json.loads(line) for line in ibkr_env_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(g2_env_records) == 1, g2_env_records
+    assert g2_env_records[0]["TWS_USERID"] == ""
+    assert g2_env_records[0]["TWS_PASSWORD"] == ""
+
+    # Scenario G3: Benign extra key in IBKR_PAPER_ENV_FILE fails closed BEFORE calling docker
+    # compose and never leaks secret values to stderr or stdout.
+    (seed / "docker" / "compose.ibkr-paper.yml").write_text(
+        "services: {} # cred-gate\n", encoding="utf-8"
+    )
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "ibkr-paper compose cred gate")
+    git(seed, "push", "origin", "main")
+
+    bad_ibkr_env = tmp_path / "prod-sync-bad-ibkr.env"
+    bad_ibkr_env.write_text(
+        "TWS_USERID=u\nTWS_PASSWORD=prod_secret_p_600\nHARMLESS_EXTRA_KEY=1\n",
+        encoding="utf-8",
+    )
+    log_file.write_text("", encoding="utf-8")
+    ibkr_env_log.write_text("", encoding="utf-8")
+    res_g3 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env={**env_e, "IBKR_PAPER_ENV_FILE": str(bad_ibkr_env)},
+        capture_output=True,
+        text=True,
+    )
+    assert res_g3.returncode != 0
+    assert "PROD_SYNC_OK=1" not in res_g3.stdout
+    assert "only TWS_USERID and TWS_PASSWORD are permitted" in res_g3.stderr
+    assert "HARMLESS_EXTRA_KEY" in res_g3.stderr
+    assert "prod_secret_p_600" not in res_g3.stderr
+    assert "prod_secret_p_600" not in res_g3.stdout
+    assert not any("ibkr-paper" in c for c in log_file.read_text(encoding="utf-8").splitlines())
+    assert ibkr_env_log.read_text(encoding="utf-8") == ""
+
+    # Scenario G4: Fixing IBKR_PAPER_ENV_FILE to a valid 2-key literal '$' file replays the
+    # deferred compose.ibkr-paper.yml diff and passes exact literal values with zero extra keys.
+    good_ibkr_env = tmp_path / "prod-sync-good-ibkr.env"
+    good_ibkr_env.write_text(
+        "# valid 2-key creds\nTWS_USERID=syn$User600\r\nTWS_PASSWORD=p$ss$600!\n",
+        encoding="utf-8",
+    )
+    log_file.write_text("", encoding="utf-8")
+    ibkr_env_log.write_text("", encoding="utf-8")
+    res_g4 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env={
+            **env_e,
+            "IBKR_PAPER_ENV_FILE": str(good_ibkr_env),
+            "User600": "LEAKED_USER",
+            "ss": "LEAKED_SS",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert res_g4.returncode == 0, res_g4.stdout + res_g4.stderr
+    assert "PROD_SYNC_OK=1" in res_g4.stdout
+    g4_env_records = [
+        json.loads(line) for line in ibkr_env_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(g4_env_records) == 1, g4_env_records
+    assert g4_env_records[0].get("TWS_USERID") == "syn$User600"
+    assert g4_env_records[0].get("TWS_PASSWORD") == "p$ss$600!"
+    for unexpected_key in (
+        "HARMLESS_EXTRA_KEY",
+        "ibkr_tws_userid",
+        "ibkr_tws_password",
+        "raw_line",
+        "k",
+        "v",
+    ):
+        assert unexpected_key not in g4_env_records[0]["env_keys"]
 
 
 def test_guard_exec_mode_systemd_verify_and_cockpit_automation(tmp_path: Path) -> None:
