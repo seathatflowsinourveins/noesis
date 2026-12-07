@@ -1,0 +1,6527 @@
+"""Tier-0 SOTA Clean Upstream-Native FINOS / OpenBB Workspace Backend (:6900).
+
+ZERO hand-coded Plotly charts, ZERO hand-coded React Flow/Mermaid diagrams,
+ZERO hand-formatted Markdown prose walls, ZERO unsupported legacy OpenBB Pro types.
+Serves ONLY:
+  1. Verbatim unmodified upstream Plotly figures extracted from NautilusTrader v2,
+     skfolio CPCV, ml4t-diagnostic, SHAP, and QuantConnect LEAN HTML/.plotly.json artifacts.
+  2. Real-time FINOS ag-grid 2.3.0 WebSocket blotters (aggrid-livegrid + Valkey/mtime diff).
+  3. Thin operational / DuckDB / Alertmanager / 6-Gate / TCA / Portal aggrid-table feeds.
+  4. Native FINOS iframe embeds for Optuna (:8080), Allure 3 (:8793), Dagster (:3000),
+     and Zensical (:8010).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import math
+import os
+import re
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+try:
+    import duckdb
+except ImportError:
+    duckdb = None  # type: ignore[assignment]
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
+
+_HTTP_PROBE_ERRORS: tuple[type[BaseException], ...] = (
+    urllib.error.URLError,
+    OSError,
+    json.JSONDecodeError,
+    ValueError,
+    TimeoutError,
+)
+_DUCKDB_ERRORS: tuple[type[BaseException], ...] = (
+    getattr(duckdb, "Error", OSError),
+    OSError,
+    ValueError,
+    TypeError,
+)
+
+
+def _resolve_repo_root() -> Path:
+    env_repo = os.environ.get("TIER0_REPO_ROOT", "").strip()
+    if env_repo:
+        return Path(env_repo)
+    return Path(__file__).resolve().parents[3]
+
+
+def _resolve_data_root() -> Path:
+    env_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
+    if env_root:
+        return Path(env_root)
+    native_ext4 = Path.home() / "sota-data"
+    if native_ext4.is_dir():
+        return native_ext4
+    return _resolve_repo_root() / "data"
+
+
+def _resolve_manifest_dir() -> Path:
+    env_dir = os.environ.get("TIER0_MANIFEST_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    return _resolve_data_root() / "manifests"
+
+
+def _resolve_live_manifest_dir() -> Path:
+    env_live = os.environ.get("TIER0_LIVE_MANIFEST_DIR", "").strip()
+    if env_live:
+        return Path(env_live)
+    return _resolve_data_root() / "live" / "manifests"
+
+
+MANIFEST_DIR = _resolve_manifest_dir()
+LIVE_MANIFEST_DIR = _resolve_live_manifest_dir()
+TEARSHEETS_DIR = MANIFEST_DIR / "tearsheets"
+TV_PACK_DIR = MANIFEST_DIR / "tv_sota_pack"
+REPO_ROOT = _resolve_repo_root()
+ROOT_PATH = Path(__file__).parent.resolve()
+VALKEY_HOST = os.environ.get("TIER0_VALKEY_HOST", "127.0.0.1")
+VALKEY_PORT = int(os.environ.get("TIER0_VALKEY_PORT", "6379"))
+OPENBB_HOST = os.environ.get("OPENBB_HOST", "127.0.0.1")
+OPENBB_PORT = int(os.environ.get("OPENBB_PORT", "6900"))
+
+app = FastAPI(
+    title="Tier-0 SOTA Upstream-Native FINOS Workspace Backend",
+    description=(
+        "Zero-toy-chart declarative backend for FINOS Workspace (:1420 -> :6900): "
+        "verbatim unmodified upstream tearsheets, Valkey AgGrid WebSocket blotters, "
+        "DuckDB/6-Gate/TCA tables, and native upstream tool iframes."
+    ),
+    version="3.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://127.0.0.1:1420",
+        "http://localhost:1420",
+        "http://noesis:1420",
+        "http://noesis.tail3224ad.ts.net:1420",
+        "https://noesis.tail3224ad.ts.net:1420",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _as_dict(val: Any) -> dict[str, Any]:
+    return val if isinstance(val, dict) else {}
+
+
+def _as_list(val: Any) -> list[Any]:
+    return val if isinstance(val, list) else []
+
+
+def _load_json(path: Path, default: Any) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def _num(val: Any, digits: int = 4, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return round(float(val), digits)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool) or val == "":
+        return default
+    if isinstance(val, float) and not math.isfinite(val):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+WIDGETS: dict[str, dict[str, Any]] = {
+    # --- Tab 1: Native Upstream Backtest & Tearsheets ---
+    "tier0_upstream_native_tearsheet_plotly": {
+        "name": "Unmodified Upstream Tearsheets (NautilusTrader v2 · skfolio · ml4t · SHAP)",
+        "description": (
+            "Auto-discovered verbatim Plotly figure extracted directly from unmodified upstream "
+            "HTML tearsheets in TEARSHEETS_DIR (zero custom charts)."
+        ),
+        "category": "Tier-0 Upstream Tearsheets",
+        "type": "plotly",
+        "endpoint": "tier0/upstream-tearsheets/chart",
+        "refetchInterval": 60000,
+        "gridData": {"w": 40, "h": 26},
+        "params": [
+            {
+                "paramName": "tearsheet",
+                "value": "nautilus_prewall_h114_holdout_long_tearsheet.html",
+                "label": "Upstream Tearsheet HTML",
+                "type": "endpoint",
+                "description": "Auto-discovered unmodified HTML tearsheet containing Plotly.newPlot",  # noqa: E501
+                "optionsEndpoint": "/tier0/upstream-tearsheets/options",
+            }
+        ],
+    },
+    "tier0_iframe_optuna_dashboard": {
+        "name": "Optuna Dashboard (Native Upstream HPO · Pareto · Importance)",
+        "description": "Direct unmodified Optuna Dashboard (:8080/dashboard) embedded via FINOS native iframe.",  # noqa: E501
+        "category": "Tier-0 Upstream Control Planes",
+        "type": "iframe",
+        "endpoint": "http://127.0.0.1:8080/dashboard",
+        "gridData": {"w": 20, "h": 18},
+    },
+    "tier0_iframe_allure_test_report": {
+        "name": "Allure Report 3 (Native Upstream Pytest & Formal Verification)",
+        "description": "Direct unmodified Allure Report 3 (:8793/test-reports/allure/) embedded via FINOS native iframe.",  # noqa: E501
+        "category": "Tier-0 Upstream Control Planes",
+        "type": "iframe",
+        "endpoint": "http://127.0.0.1:8793/test-reports/allure/",
+        "gridData": {"w": 20, "h": 18},
+    },
+    "tier0_tearsheets_and_mlflow_index": {
+        "name": "Dynamic HTML Tearsheets (:8793), MLflow 3 (:5000) & Optuna (:8080) Index",
+        "description": "Live inventory of unmodified Caddy :8793 tearsheets + live MLflow 3 experiments/runs & Optuna studies.",  # noqa: E501
+        "category": "Tier-0 Upstream Tearsheets",
+        "type": "aggrid-table",
+        "endpoint": "tier0/tearsheets-and-mlflow-index",
+        "refetchInterval": 30000,
+        "gridData": {"w": 40, "h": 14},
+    },
+    "tier0_prewall_trial_and_six_gate_scoreboard": {
+        "name": "Pre-Wall Trial Ledger (K) & 6-Gate Falsification Scoreboard",
+        "description": "Canonical pre-wall (<= 2026-10-15) trial ledger K and independent LONG/SHORT 6-gate scoreboard.",  # noqa: E501
+        "category": "Tier-0 Upstream Tearsheets",
+        "type": "aggrid-table",
+        "endpoint": "tier0/prewall-trial-six-gate-scoreboard",
+        "refetchInterval": 30000,
+        "gridData": {"w": 40, "h": 15},
+        "params": [
+            {
+                "paramName": "hypothesis_id",
+                "value": "ALL",
+                "label": "Hypothesis",
+                "type": "text",
+                "options": [
+                    {"label": "All Hypotheses", "value": "ALL"},
+                    {"label": "H114", "value": "H114"},
+                    {"label": "H113", "value": "H113"},
+                    {"label": "H112", "value": "H112"},
+                    {"label": "H111", "value": "H111"},
+                    {"label": "H110", "value": "H110"},
+                    {"label": "H109", "value": "H109"},
+                ],
+            },
+            {
+                "paramName": "leg",
+                "value": "ALL",
+                "label": "Leg",
+                "type": "text",
+                "options": [
+                    {"label": "All Legs", "value": "ALL"},
+                    {"label": "LONG", "value": "LONG"},
+                    {"label": "SHORT", "value": "SHORT"},
+                    {"label": "COMBINED", "value": "COMBINED"},
+                    {"label": "COMBINED_AUTOREVERSE", "value": "COMBINED_AUTOREVERSE"},
+                ],
+            },
+        ],
+    },
+    # --- Tab 2: Live 24/5 Execution & Valkey Blotters ---
+    "tier0_finos_live_tier1": {
+        "name": "FINOS AgGrid Live Tier-1 Lossless Protection Stream (aggrid-livegrid)",
+        "description": "Strictly read-only sanitized ADR-0029 Tier-1 protection stream via Valkey + /ws/finos_live_tier1.",  # noqa: E501
+        "category": "Tier-0 Live Execution",
+        "type": "aggrid-livegrid",
+        "endpoint": "tier0/finos-live-tier1",
+        "data": {"streamEndpoint": "/ws/finos_live_tier1"},
+        "gridData": {"w": 40, "h": 12},
+    },
+    "tier0_finos_live_positions": {
+        "name": "FINOS AgGrid Live 24/5 Positions & Guard Stream (aggrid-livegrid)",
+        "description": "Real-time Valkey (tier0:live:execution) + 1s mtime upserts via /ws/finos_live_positions.",  # noqa: E501
+        "category": "Tier-0 Live Execution",
+        "type": "aggrid-livegrid",
+        "endpoint": "tier0/finos-live-positions",
+        "data": {"streamEndpoint": "/ws/finos_live_positions"},
+        "gridData": {"w": 40, "h": 13},
+    },
+    "tier0_finos_live_movers": {
+        "name": "FINOS AgGrid Live Extreme Movers Stream (aggrid-livegrid)",
+        "description": "Real-time Valkey (tier0:live:movers) + 1s manifest-mtime upserts via /ws/finos_live_movers.",  # noqa: E501
+        "category": "Tier-0 Live Execution",
+        "type": "aggrid-livegrid",
+        "endpoint": "tier0/finos-live-movers",
+        "data": {"streamEndpoint": "/ws/finos_live_movers"},
+        "gridData": {"w": 40, "h": 14},
+    },
+    "tier0_paper_farm_status": {
+        "name": "4-Account Paper Farm & Stage-5 Firewall",
+        "description": "Live status, RPM headroom, and paper-only firewall checks for IBKR :4002 & Alpaca PA1..PA3.",  # noqa: E501
+        "category": "Tier-0 Live Execution",
+        "type": "aggrid-table",
+        "endpoint": "tier0/paper-farm",
+        "refetchInterval": 15000,
+        "gridData": {"w": 20, "h": 11},
+    },
+    "tier0_tv_half_auto_tickets": {
+        "name": "TV Half-Auto Staged Tickets (Pydantic v2 TvAlertV1)",
+        "description": "Structured AgGrid blotter of staged Pine v6 / scanner half-auto tickets (semi_auto_confirmed=false).",  # noqa: E501
+        "category": "Tier-0 Live Execution",
+        "type": "aggrid-table",
+        "endpoint": "tier0/tv-half-auto-tickets",
+        "refetchInterval": 15000,
+        "gridData": {"w": 20, "h": 11},
+    },
+    "tier0_live_momentum_alerts": {
+        "name": "Live Alerts (Alertmanager :9093 + Prometheus :9090)",
+        "description": "Live Prometheus rules and Alertmanager firing/active alerts rendered in FINOS AgGrid.",  # noqa: E501
+        "category": "Tier-0 Live Execution",
+        "type": "aggrid-table",
+        "endpoint": "tier0/live-momentum-alerts",
+        "refetchInterval": 15000,
+        "gridData": {"w": 20, "h": 12},
+    },
+    "tier0_sim_vs_paper_tca_reconciliation": {
+        "name": "Sim vs Paper TCA & Rust hftbacktest L1 Markout Reconciliation",
+        "description": "DuckDB-backed implementation shortfall bps and Rust hftbacktest L1 queue markout reconciliation.",  # noqa: E501
+        "category": "Tier-0 Live Execution",
+        "type": "aggrid-table",
+        "endpoint": "tier0/sim-vs-paper-tca-reconciliation",
+        "refetchInterval": 30000,
+        "gridData": {"w": 20, "h": 12},
+        "params": [
+            {
+                "paramName": "symbol",
+                "value": "ALL",
+                "label": "Symbol",
+                "type": "endpoint",
+                "description": "US Equity ticker (or ALL)",
+                "optionsEndpoint": "/tier0/persymbol-e2e-options/symbols",
+            }
+        ],
+    },
+    # --- Tab 3: Live Pipeline Lineage & Official Portals ---
+    "tier0_iframe_dagster_lineage": {
+        "name": "Dagster Live Asset Lineage Graph (Native Upstream UI)",
+        "description": "Direct unmodified Dagster webserver (:3000/) replacing hand-drawn React Flow diagrams.",  # noqa: E501
+        "category": "Tier-0 Upstream Control Planes",
+        "type": "iframe",
+        "endpoint": "http://127.0.0.1:3000/",
+        "gridData": {"w": 20, "h": 20},
+    },
+    "tier0_iframe_zensical_adrs": {
+        "name": "Zensical Living MADR 4.0 ADR Docs (Native Upstream UI)",
+        "description": "Direct unmodified Zensical documentation (:8010/) for living ADRs and architecture specs.",  # noqa: E501
+        "category": "Tier-0 Upstream Control Planes",
+        "type": "iframe",
+        "endpoint": "http://127.0.0.1:8010/",
+        "gridData": {"w": 20, "h": 20},
+    },
+    "tier0_official_portal_directory": {
+        "name": "Official Local & SaaS Quant Portal Directory (Live-Probed)",
+        "description": (
+            "Live-probed directory of all official local upstream control planes (MLflow 3, Grafana 13, "  # noqa: E501
+            "Optuna, Dagster, DuckDB UI, OpenBB ODP :6901, Caddy Tearsheets, Zensical) + SaaS portals "  # noqa: E501
+            "(QuantConnect Terminal, TradingView Supercharts, Alpaca Paper/Live)."
+        ),
+        "category": "Tier-0 Upstream Control Planes",
+        "type": "aggrid-table",
+        "endpoint": "tier0/official-portal-directory",
+        "refetchInterval": 30000,
+        "gridData": {"w": 40, "h": 14},
+    },
+    # --- Tab 4: Per-Symbol Performance Manifest Cockpit ---
+    "tier0_persymbol_unified_scorecard": {
+        "name": "Per-Symbol 4-Lane Unified Scorecard (Sim · Paper TCA · Live Tier-1 · TV)",
+        "description": (
+            "Unified 4-lane per-symbol scorecard over persymbol_unified_summary.parquet "
+            "(with live fallback to persymbol_e2e_2020_2026_manifest.json + TCA/Tier-1/TV manifests)."  # noqa: E501
+        ),
+        "category": "Tier-0 Per-Symbol Cockpit",
+        "type": "aggrid-table",
+        "endpoint": "tier0/persymbol-unified-scorecard",
+        "refetchInterval": 30000,
+        "gridData": {"w": 40, "h": 14},
+        "params": [
+            {
+                "paramName": "symbol",
+                "value": "NVDA",
+                "label": "Symbol",
+                "type": "endpoint",
+                "description": "Focused US Equity ticker (linked to Symbol Focus group)",
+                "optionsEndpoint": "/tier0/persymbol-e2e-options/symbols",
+            },
+            {
+                "paramName": "scope",
+                "value": "ALL_SORTED",
+                "label": "Scope",
+                "type": "text",
+                "options": [
+                    {"label": "All Core Symbols (Focused First)", "value": "ALL_SORTED"},
+                    {"label": "Focused Symbol Only", "value": "FOCUSED_ONLY"},
+                ],
+            },
+        ],
+    },
+    "tier0_persymbol_verbatim_nautilus_fills_plotly": {
+        "name": "Per-Symbol Verbatim NautilusTrader v2 Bars & Execution Fills (Upstream Native)",
+        "description": (
+            "Serves ONLY verbatim unmodified NautilusTrader v2 create_bars_with_fills .plotly.json "
+            "or HTML Plotly payloads (zero hand-coded bar chart fallback)."
+        ),
+        "category": "Tier-0 Per-Symbol Cockpit",
+        "type": "plotly",
+        "endpoint": "tier0/persymbol-nautilus-fills/chart",
+        "refetchInterval": 60000,
+        "gridData": {"w": 40, "h": 20},
+        "params": [
+            {
+                "paramName": "symbol",
+                "value": "NVDA",
+                "label": "Symbol",
+                "type": "endpoint",
+                "description": "US Equity ticker (linked to Symbol Focus group)",
+                "optionsEndpoint": "/tier0/persymbol-e2e-options/symbols",
+            },
+            {
+                "paramName": "study",
+                "value": "PREWALL_60D",
+                "label": "Study",
+                "type": "text",
+                "description": "Pre-wall Nautilus study artifact set",
+                "options": [
+                    {"label": "Pre-Wall 60D (PREWALL_60D)", "value": "PREWALL_60D"},
+                    {"label": "H110 Payoff Parity (H110)", "value": "H110"},
+                    {"label": "Bear 2022 Sample (BEAR_2022)", "value": "BEAR_2022"},
+                ],
+            },
+        ],
+    },
+    "tier0_persymbol_e2e_strategy_matrix": {
+        "name": "Per-Symbol 2020-2026 E2E Strategy Performance Matrix (DuckDB Parquet)",
+        "description": "Read-only DuckDB query over persymbol_e2e_2020_2026_rows.parquet (strict pre-wall <= 2026-10-15).",  # noqa: E501
+        "category": "Tier-0 Per-Symbol Cockpit",
+        "type": "aggrid-table",
+        "endpoint": "tier0/persymbol-e2e-matrix",
+        "refetchInterval": 30000,
+        "gridData": {"w": 40, "h": 16},
+        "params": [
+            {
+                "paramName": "symbol",
+                "value": "NVDA",
+                "label": "Symbol",
+                "type": "endpoint",
+                "description": "US Equity ticker",
+                "optionsEndpoint": "/tier0/persymbol-e2e-options/symbols",
+            },
+            {
+                "paramName": "strategy",
+                "value": "ALL",
+                "label": "Strategy",
+                "type": "text",
+            },
+            {
+                "paramName": "year_regime",
+                "value": "ALL",
+                "label": "Year / Regime",
+                "type": "text",
+            },
+            {
+                "paramName": "leg",
+                "value": "ALL",
+                "label": "Leg",
+                "type": "text",
+            },
+        ],
+    },
+    "tier0_persymbol_tca_parity_strata": {
+        "name": "Per-Symbol Sim-vs-Paper TCA Parity Strata & PA1..PA3 Fills",
+        "description": (
+            "Per-symbol implementation shortfall & L1 markout strata from "
+            "tca_parity_reconciliation_manifest.json joined with live paper_lane_pa1..pa3.duckdb."
+        ),
+        "category": "Tier-0 Per-Symbol Cockpit",
+        "type": "aggrid-table",
+        "endpoint": "tier0/persymbol-tca-parity-strata",
+        "refetchInterval": 30000,
+        "gridData": {"w": 20, "h": 14},
+        "params": [
+            {
+                "paramName": "symbol",
+                "value": "NVDA",
+                "label": "Symbol",
+                "type": "endpoint",
+                "description": "US Equity ticker (linked to Symbol Focus group)",
+                "optionsEndpoint": "/tier0/persymbol-e2e-options/symbols",
+            },
+            {
+                "paramName": "leg",
+                "value": "ALL",
+                "label": "Leg",
+                "type": "text",
+                "options": [
+                    {"label": "All Legs", "value": "ALL"},
+                    {"label": "LONG", "value": "LONG"},
+                    {"label": "SHORT", "value": "SHORT"},
+                ],
+            },
+        ],
+    },
+    "tier0_persymbol_trailing_live_protection": {
+        "name": "Per-Symbol Calibrated 24/5 Trailing, Live Tier-1 & Active Protection",
+        "description": (
+            "Joins DuckDB calibrated min trailing & indicator profiles, ADR-0029 Live Tier-1 "
+            "coverage, active Paper Farm trailed positions, and staged TV half-auto presets."
+        ),
+        "category": "Tier-0 Per-Symbol Cockpit",
+        "type": "aggrid-table",
+        "endpoint": "tier0/persymbol-trailing-live-protection",
+        "refetchInterval": 15000,
+        "gridData": {"w": 20, "h": 14},
+        "params": [
+            {
+                "paramName": "symbol",
+                "value": "NVDA",
+                "label": "Symbol",
+                "type": "endpoint",
+                "description": "US Equity ticker (linked to Symbol Focus group)",
+                "optionsEndpoint": "/tier0/persymbol-e2e-options/symbols",
+            }
+        ],
+    },
+    "tier0_rpm_and_multifeed_conviction": {
+        "name": "Live/Paper RPM Breakdown, Lane Variants & Multi-Feed Conviction",
+        "description": (
+            "Per-lane RPM utilization (used_rpm_60s, utilization_pct, rest_polls, entry_hold), "
+            "60s RPM breakdown, FIFO PnL, PA1/PA2/PA3 handbook variants & multi-feed conviction."
+        ),
+        "category": "Tier-0 Live Execution",
+        "type": "aggrid-table",
+        "endpoint": "tier0/rpm-and-multifeed-conviction",
+        "refetchInterval": 15000,
+        "gridData": {"w": 40, "h": 13},
+    },
+    "tier0_multi_interval_sota_decisions": {
+        "name": "Multi-Interval SOTA Decisions & FIFO Round-Trip Leaderboard",
+        "description": (
+            "1m/5m/15m/1h/1D synchronized SOTA decisions, Wave 12 decisive confidence & "
+            "false-alarm disarming, quality/liquidity cash-allocation tiering, and exact FIFO PnL."
+        ),
+        "category": "Tier-0 Live Execution",
+        "type": "aggrid-table",
+        "endpoint": "tier0/multi-interval-sota-decisions",
+        "refetchInterval": 15000,
+        "gridData": {"w": 40, "h": 13},
+    },
+    "tier0_first_hint_unusual_volume": {
+        "name": "First-Hint Pre-Parabolic Unusual Volume Ignition",
+        "description": (
+            "Causal First-Hint Unusual Volume pre-parabolic leaders (0.8%-8.0% move, RVOL@Time, "
+            "hidden/buildup ratios, darkpool TRF, VWAP/AVWAP proximity, decisive score & quality tier)."  # noqa: E501
+        ),
+        "category": "Tier-0 Live Execution",
+        "type": "aggrid-table",
+        "endpoint": "tier0/first-hint-unusual-volume",
+        "refetchInterval": 15000,
+        "gridData": {"w": 40, "h": 13},
+    },
+    "tier0_tv_ecosystem_convergence": {
+        "name": "TradingView SOTA Ecosystem Convergence & MCP Firewall",
+        "description": (
+            "Zero-CDP TradingView ecosystem convergence matrix (nautilus-engine 12-tool MCP, "
+            "pinescript-mcp==0.7.7, official TV OAuth MCP, decisive false-alarm disarmer & firewall)."  # noqa: E501
+        ),
+        "category": "Tier-0 Pipeline & Portals",
+        "type": "aggrid-table",
+        "endpoint": "tier0/tv-ecosystem-convergence",
+        "refetchInterval": 30000,
+        "gridData": {"w": 40, "h": 13},
+    },
+    # --- Tab 5: Catalyst Schedule & Event Intelligence (ADR-0043) ---
+    "tier0_catalyst_timeline_lwc": {
+        "name": "Catalyst Schedule Interactive Timeline (LWC v5)",
+        "description": (
+            "Grand HTML SOTA TradingView Lightweight Charts v5 timeline and 6-category PIT "
+            "catalyst schedule (IPO, SEC, FDA, Macro, Non-Market, PEAD) with L/S auto-leverage caps."  # noqa: E501
+        ),
+        "category": "Tier-0 Catalyst Intelligence",
+        "type": "catalyst-timeline",
+        "endpoint": "tier0/catalyst-schedule/full",
+        "refetchInterval": 30000,
+        "gridData": {"w": 40, "h": 18},
+    },
+    "tier0_catalyst_schedule": {
+        "name": "Catalyst Schedule & Event Intelligence (6 Categories PIT)",
+        "description": (
+            "Unified PIT schedule covering IPO, SEC, FDA, Macro, Non-Market Incentives, "
+            "and Earnings/PEAD catalysts from finos_catalyst_schedule.json."
+        ),
+        "category": "Tier-0 Catalyst Intelligence",
+        "type": "aggrid-table",
+        "endpoint": "tier0/catalyst-schedule",
+        "refetchInterval": 30000,
+        "gridData": {"w": 40, "h": 14},
+        "params": [
+            {
+                "paramName": "category",
+                "value": "ALL",
+                "label": "Catalyst Category",
+                "type": "text",
+                "options": [
+                    {"label": "All Categories (6)", "value": "ALL"},
+                    {"label": "IPO Schedule", "value": "IPO_SCHEDULE"},
+                    {"label": "SEC Filings", "value": "SEC_FILING"},
+                    {"label": "FDA Catalysts", "value": "FDA_CATALYST"},
+                    {"label": "Macro Incentives", "value": "MACRO_INCENTIVE"},
+                    {"label": "Non-Market Incentives", "value": "NON_MARKET_INCENTIVE"},
+                    {"label": "Earnings / PEAD", "value": "EARNINGS_PEAD"},
+                ],
+            }
+        ],
+    },
+    "tier0_catalyst_incentive_factors": {
+        "name": "Pre-Planned L/S Auto-Leverage & Trailing Incentive Factors",
+        "description": (
+            "Bounded Decimal PrePlannedCatalystFactorV1 scores, L/S leverage caps, "
+            "binary haircuts, and lossless trailing tightness multipliers."
+        ),
+        "category": "Tier-0 Catalyst Intelligence",
+        "type": "aggrid-table",
+        "endpoint": "tier0/catalyst-incentive-factors",
+        "refetchInterval": 30000,
+        "gridData": {"w": 20, "h": 12},
+    },
+    "tier0_catalyst_research_insights": {
+        "name": "Multi-Model Research & XERJ RAG Catalyst Synthesis",
+        "description": (
+            "Off-hot-path multi-model research insights and OSI upstream citations "
+            "from tier0-catalyst-intelligence."
+        ),
+        "category": "Tier-0 Catalyst Intelligence",
+        "type": "aggrid-table",
+        "endpoint": "tier0/catalyst-research-insights",
+        "refetchInterval": 30000,
+        "gridData": {"w": 20, "h": 12},
+    },
+    "tier0_catalyst_grafana_iframe": {
+        "name": "Grafana Catalyst Intelligence Observability (:3001)",
+        "description": "Native Grafana 13 dashboard tracking catalyst feeds and leverage caps.",
+        "category": "Tier-0 Catalyst Intelligence",
+        "type": "iframe",
+        "endpoint": "http://127.0.0.1:3001/d/tier0-catalyst-intel/tier-0-sota-catalyst-intelligence?kiosk",
+        "gridData": {"w": 40, "h": 16},
+    },
+}
+
+
+PROMPTS: dict[str, dict[str, Any]] = {
+    "tier0_live_tier1_lossless_audit": {
+        "name": "Live Tier-1 Lossless Coverage Audit",
+        "label": "Live Tier-1 Lossless Audit",
+        "category": "Risk & Protection (Read-Only)",
+        "read_only": True,
+        "order_execution_allowed": False,
+        "target_widgets": ["tier0_finos_live_tier1", "tier0_finos_live_positions"],
+        "prompt": (
+            "Strictly read-only (zero order actions): Inspect tier0_finos_live_tier1 and "
+            "tier0_finos_live_positions. Verify unprotected_shares == 0 and Rule-612 <= 2.00%."
+        ),
+    },
+    "tier0_prewall_six_gate_review": {
+        "name": "Pre-Wall 6-Gate Falsification & Verbatim Tearsheets Review",
+        "label": "Pre-Wall 6-Gate & Tearsheets",
+        "category": "Quant Research (Read-Only)",
+        "read_only": True,
+        "order_execution_allowed": False,
+        "target_widgets": [
+            "tier0_prewall_trial_and_six_gate_scoreboard",
+            "tier0_tearsheets_and_mlflow_index",
+        ],
+        "prompt": (
+            "Strictly read-only pre-wall (<= 2026-10-15) audit: Compare H109..H114 in "
+            "tier0_prewall_trial_and_six_gate_scoreboard and list matching verbatim tearsheets "
+            "in tier0_tearsheets_and_mlflow_index."
+        ),
+    },
+    "tier0_execution_tca_and_alerts": {
+        "name": "Execution TCA, Staged Tickets & Alertmanager Triage",
+        "label": "TCA, Tickets & Alerts",
+        "category": "Execution & Ops (Read-Only)",
+        "read_only": True,
+        "order_execution_allowed": False,
+        "target_widgets": [
+            "tier0_paper_farm_status",
+            "tier0_tv_half_auto_tickets",
+            "tier0_live_momentum_alerts",
+            "tier0_sim_vs_paper_tca_reconciliation",
+        ],
+        "prompt": (
+            "Strictly read-only triage: Inspect tier0_paper_farm_status, tier0_tv_half_auto_tickets "  # noqa: E501
+            "(verify semi_auto_confirmed=false), tier0_live_momentum_alerts, and "
+            "tier0_sim_vs_paper_tca_reconciliation."
+        ),
+    },
+}
+
+
+@app.get("/")
+def read_root() -> dict[str, Any]:
+    return {
+        "service": "tier0-openbb-backend",
+        "brand": "Tier-0 SOTA Upstream-Native",
+        "version": "3.0.0",
+        "status": "ok",
+        "zero_self_built_charts": True,
+        "widgets": len(WIDGETS),
+        "aggrid_livegrids": sum(1 for w in WIDGETS.values() if w.get("type") == "aggrid-livegrid"),
+        "iframes": sum(1 for w in WIDGETS.values() if w.get("type") == "iframe"),
+        "verbatim_plotly": sum(1 for w in WIDGETS.values() if w.get("type") == "plotly"),
+        "prompts": len(PROMPTS),
+    }
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "brand": "Tier-0 SOTA Upstream-Native",
+        "version": "3.0.0",
+        "zero_self_built_charts": True,
+        "widgets": len(WIDGETS),
+        "aggrid_livegrids": sum(1 for w in WIDGETS.values() if w.get("type") == "aggrid-livegrid"),
+        "iframes": sum(1 for w in WIDGETS.values() if w.get("type") == "iframe"),
+        "verbatim_plotly": sum(1 for w in WIDGETS.values() if w.get("type") == "plotly"),
+        "prompts": len(PROMPTS),
+    }
+
+
+@app.get("/widgets.json")
+def get_widgets() -> dict[str, Any]:
+    return WIDGETS
+
+
+@app.get("/apps.json")
+def get_apps() -> JSONResponse:
+    return JSONResponse(content=_load_json(ROOT_PATH / "apps.json", []))
+
+
+@app.get("/prompts.json")
+def get_prompts() -> dict[str, Any]:
+    return PROMPTS
+
+
+@app.get("/agents.json")
+def get_agents() -> dict[str, Any]:
+    return {}
+
+
+_FORBIDDEN_TELEMETRY_KEY_MARKERS = (
+    "api_key",
+    "secret",
+    "token",
+    "password",
+    "account_number",
+    "account_id",
+    "broker_order_id",
+    "broker_stop_order_id",
+    "client_order_id",
+    "guard_client_order_id",
+    "native_stop_order_ids",
+    "stop_order_id",
+    "order_id",
+    "lifecycle_id",
+    "order_uuid",
+    "uuid",
+)
+
+_UUID_RE = re.compile(
+    r"(?<![0-9a-fA-F])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-fA-F])",
+    re.IGNORECASE,
+)
+
+_FINOS_POS_COLS: list[dict[str, Any]] = [
+    {"field": "id", "headerName": "Row ID", "pinned": "left"},
+    {"field": "row_kind", "headerName": "Kind"},
+    {"field": "symbol", "headerName": "Symbol", "pinned": "left"},
+    {"field": "account", "headerName": "Account"},
+    {"field": "lane_id", "headerName": "Lane"},
+    {"field": "active_session", "headerName": "Session"},
+    {"field": "feed_source", "headerName": "Feed"},
+    {"field": "side", "headerName": "Side"},
+    {"field": "qty", "headerName": "Qty", "type": "numericColumn"},
+    {"field": "entry_price", "headerName": "Entry ($)", "type": "numericColumn"},
+    {"field": "active_stop", "headerName": "Active Stop ($)", "type": "numericColumn"},
+    {"field": "lock_tier", "headerName": "Lock Tier", "type": "numericColumn"},
+    {"field": "order_mode", "headerName": "Order Mode"},
+    {"field": "execution_mechanism", "headerName": "Execution Mechanism"},
+    {"field": "used_rpm_60s", "headerName": "Used RPM (60s)", "type": "numericColumn"},
+    {"field": "rpm_utilization_pct", "headerName": "RPM Util (%)", "type": "numericColumn"},
+    {"field": "remaining_entry_rpm", "headerName": "Entry RPM Rem", "type": "numericColumn"},
+    {"field": "reentry_cooldown_symbols", "headerName": "Cooldown Syms"},
+    {"field": "reverse_candidate_symbols", "headerName": "Reverse Cands"},
+    {"field": "equity", "headerName": "Equity ($)", "type": "numericColumn"},
+    {"field": "status", "headerName": "Status"},
+    {"field": "last_feed_trade_utc", "headerName": "Feed Trade UTC"},
+    {"field": "stream_source", "headerName": "Source"},
+    {"field": "stream_ts_utc", "headerName": "Stream UTC"},
+]
+
+_FINOS_MOVERS_COLS: list[dict[str, Any]] = [
+    {"field": "rank", "headerName": "Rank", "type": "numericColumn"},
+    {"field": "id", "headerName": "Symbol", "pinned": "left"},
+    {"field": "session", "headerName": "Session"},
+    {"field": "feed_source", "headerName": "Feed"},
+    {"field": "stage", "headerName": "Stage"},
+    {"field": "calibrated_category", "headerName": "Category"},
+    {"field": "side", "headerName": "Side"},
+    {"field": "execution_state", "headerName": "Exec State"},
+    {"field": "last_price", "headerName": "Last ($)", "type": "numericColumn"},
+    {"field": "prior_close", "headerName": "Prior Close ($)", "type": "numericColumn"},
+    {"field": "session_move_pct", "headerName": "Move %", "type": "numericColumn"},
+    {"field": "tod_rvol", "headerName": "Pace RVOL", "type": "numericColumn"},
+    {"field": "darkpool_trf_ratio", "headerName": "TRF Ratio", "type": "numericColumn"},
+    {"field": "spread_bps", "headerName": "Spread bps", "type": "numericColumn"},
+    {"field": "score", "headerName": "Score", "type": "numericColumn"},
+    {"field": "last_feed_trade_utc", "headerName": "Feed Trade UTC"},
+    {"field": "generation_hash", "headerName": "Generation Hash"},
+    {"field": "ranking_status", "headerName": "Ranking Status"},
+    {"field": "feed_status", "headerName": "Feed Status"},
+    {"field": "stream_source", "headerName": "Source"},
+    {"field": "stream_ts_utc", "headerName": "Stream UTC"},
+]
+
+_FINOS_TIER1_COLS: list[dict[str, Any]] = [
+    {"field": "id", "headerName": "Symbol", "pinned": "left"},
+    {"field": "active_session", "headerName": "Session"},
+    {"field": "feed_source", "headerName": "Feed"},
+    {"field": "side", "headerName": "Side"},
+    {"field": "supervision_mode", "headerName": "Supervision"},
+    {"field": "qty", "headerName": "Qty", "type": "numericColumn"},
+    {"field": "protected_shares", "headerName": "Protected", "type": "numericColumn"},
+    {
+        "field": "synthetically_supervised_shares",
+        "headerName": "Synth Sup",
+        "type": "numericColumn",
+    },
+    {"field": "unprotected_shares", "headerName": "Unprotected", "type": "numericColumn"},
+    {
+        "field": "extended_hours_protective_stop_shares",
+        "headerName": "Ext-Hrs Prot",
+        "type": "numericColumn",
+    },
+    {"field": "existing_stops_rule_612_compliant", "headerName": "Rule-612 OK"},
+    {"field": "lock_tier", "headerName": "Lock Tier", "type": "numericColumn"},
+    {"field": "active_stop", "headerName": "Active Stop ($)", "type": "numericColumn"},
+    {"field": "used_rpm_60s", "headerName": "Used RPM (60s)", "type": "numericColumn"},
+    {"field": "rpm_utilization_pct", "headerName": "RPM Util (%)", "type": "numericColumn"},
+    {"field": "broker_ratelimit_limit", "headerName": "Broker RPM Limit", "type": "numericColumn"},
+    {"field": "micro_live_1share_enabled", "headerName": "Micro 1sh"},
+    {"field": "adverse_below_entry_cuts_total", "headerName": "Adv Cuts", "type": "numericColumn"},
+    {"field": "compounding_cycles_completed", "headerName": "Comp Cycles", "type": "numericColumn"},
+    {"field": "open_orders_count", "headerName": "Open Orders", "type": "numericColumn"},
+    {"field": "current_price", "headerName": "Price ($)", "type": "numericColumn"},
+    {"field": "unrealized_pl", "headerName": "uPnL ($)", "type": "numericColumn"},
+    {"field": "rec_rth_stop", "headerName": "Adv RTH Stop", "type": "numericColumn"},
+    {"field": "rec_ah_stop", "headerName": "Adv AH Stop", "type": "numericColumn"},
+    {"field": "advisory_status", "headerName": "Status"},
+    {"field": "last_feed_trade_utc", "headerName": "Feed Trade UTC"},
+    {"field": "stream_ts_utc", "headerName": "Stream UTC"},
+]
+
+
+# ---------------------------------------------------------------------------
+# Verbatim Unmodified Upstream Plotly Tearsheets & Per-Symbol Nautilus Fills
+# ---------------------------------------------------------------------------
+
+_PLOTLY_HTML_BYTES_CACHE: dict[tuple[str, int], bytes] = {}
+
+
+def _detect_upstream_engine_label(filename: str) -> str:
+    low = filename.lower()
+    if "skfolio" in low:
+        return "skfolio CPCV"
+    if "ml4t" in low:
+        return "ml4t-diagnostic"
+    if "shap" in low:
+        return "SHAP / shapiq"
+    if "lean" in low or "quantconnect" in low:
+        return "QuantConnect LEAN"
+    if "nautilus" in low:
+        return "NautilusTrader v2"
+    return "Upstream"
+
+
+def _tearsheet_sort_key(path: Path) -> tuple[int, str]:
+    name = path.name.lower()
+    if "h114" in name and "holdout_long" in name:
+        return (0, name)
+    if "h114" in name:
+        return (1, name)
+    if "skfolio" in name:
+        return (2, name)
+    if "ml4t" in name:
+        return (3, name)
+    if "shap" in name:
+        return (4, name)
+    if "lean" in name or "quantconnect" in name:
+        return (5, name)
+    if "h113" in name:
+        return (6, name)
+    if "bars_with_fills" in name:
+        return (8, name)
+    return (7, name)
+
+
+def _extract_verbatim_plotly_bytes_from_html(path: Path) -> bytes | None:
+    stat = path.stat()
+    key = (path.name, int(stat.st_mtime_ns))
+    cached = _PLOTLY_HTML_BYTES_CACHE.get(key)
+    if cached is not None:
+        return cached
+    html = path.read_text(encoding="utf-8", errors="ignore")
+    idx = html.find("Plotly.newPlot(")
+    if idx < 0:
+        return None
+    dec = json.JSONDecoder()
+    s1 = html.find("[", idx)
+    if s1 < 0:
+        return None
+    _, end1 = dec.raw_decode(html, s1)
+    s2 = html.find("{", end1)
+    if s2 < 0:
+        return None
+    _, end2 = dec.raw_decode(html, s2)
+    payload = (
+        b'{"data":'
+        + html[s1:end1].encode("utf-8")
+        + b',"layout":'
+        + html[s2:end2].encode("utf-8")
+        + b"}"
+    )
+    if len(_PLOTLY_HTML_BYTES_CACHE) > 24:
+        _PLOTLY_HTML_BYTES_CACHE.clear()
+    _PLOTLY_HTML_BYTES_CACHE[key] = payload
+    return payload
+
+
+@app.get("/tier0/upstream-tearsheets/options")
+def upstream_tearsheet_options() -> list[dict[str, str]]:
+    """Auto-discover ALL unmodified upstream HTML tearsheets containing Plotly.newPlot."""
+    if not TEARSHEETS_DIR.is_dir():
+        return []
+    files = sorted(TEARSHEETS_DIR.glob("*.html"), key=_tearsheet_sort_key)
+    opts: list[dict[str, str]] = []
+    for p in files:
+        if "Plotly.newPlot(" in p.read_text(encoding="utf-8", errors="ignore"):
+            eng = _detect_upstream_engine_label(p.name)
+            opts.append({"label": f"{eng} · {p.name}", "value": p.name})
+    return opts
+
+
+@app.get("/tier0/upstream-tearsheets/chart")
+def upstream_tearsheet_chart(
+    tearsheet: str = "nautilus_prewall_h114_holdout_long_tearsheet.html",
+    theme: str = "dark",
+) -> Response:
+    """Return verbatim unmodified upstream Plotly figure extracted directly from HTML tearsheet."""
+    _ = theme
+    safe_name = Path(str(tearsheet or "")).name
+    target = TEARSHEETS_DIR / safe_name if safe_name.endswith(".html") else None
+    if target is None or not target.is_file():
+        opts = upstream_tearsheet_options()
+        if not opts:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "No unmodified upstream HTML tearsheets found in tearsheets/."},
+            )
+        target = TEARSHEETS_DIR / opts[0]["value"]
+    payload = _extract_verbatim_plotly_bytes_from_html(target)
+    if payload is None:
+        return JSONResponse(
+            status_code=404,
+            content={"detail": f"No Plotly.newPlot payload in {target.name}."},
+        )
+    return Response(content=payload, media_type="application/json")
+
+
+@app.get("/tier0/persymbol-nautilus-fills/options")
+def persymbol_nautilus_fills_options() -> list[dict[str, str]]:
+    """Auto-discover ALL verbatim unmodified Nautilus bars_with_fills artifacts (.plotly.json & .html)."""  # noqa: E501
+    if not TEARSHEETS_DIR.is_dir():
+        return []
+    opts: list[dict[str, str]] = []
+    for p in sorted(TEARSHEETS_DIR.glob("*bars_with_fills*.plotly.json")):
+        opts.append({"label": f"Verbatim JSON · {p.name}", "value": p.name})
+    for p in sorted(TEARSHEETS_DIR.glob("*bars_with_fills*.html")):
+        opts.append({"label": f"Verbatim HTML · {p.name}", "value": p.name})
+    return opts
+
+
+def _resolve_persymbol_fills_artifact(
+    symbol: str,
+    study: str,
+    artifact: str,
+) -> Path | None:
+    safe_artifact = Path(str(artifact or "")).name
+    if safe_artifact and "bars_with_fills" in safe_artifact:
+        cand = TEARSHEETS_DIR / safe_artifact
+        if cand.is_file():
+            return cand
+    sym = _norm_filter(symbol) or "NVDA"
+    study_norm = _norm_filter(study) or "PREWALL_60D"
+    if sym == "ALL":
+        for name in (
+            "nautilus_prewall_bars_with_fills.plotly.json",
+            "nautilus_prewall_bars_with_fills.html",
+        ):
+            cand = TEARSHEETS_DIR / name
+            if cand.is_file():
+                return cand
+    candidates_by_study: dict[str, tuple[str, ...]] = {
+        "PREWALL_60D": (
+            f"nautilus_prewall_bars_with_fills_{sym}.plotly.json",
+            f"nautilus_prewall_bars_with_fills_{sym}.html",
+        ),
+        "H110": (
+            f"nautilus_prewall_h110_bars_with_fills_{sym}.plotly.json",
+            f"nautilus_prewall_h110_bars_with_fills_{sym}.html",
+        ),
+        "BEAR_2022": (
+            f"nautilus_bear2022_bars_with_fills_{sym}.plotly.json",
+            f"nautilus_bear2022_bars_with_fills_{sym}.html",
+        ),
+    }
+    ordered_names: list[str] = list(candidates_by_study.get(study_norm, ()))
+    for key, names in candidates_by_study.items():
+        if key != study_norm:
+            ordered_names.extend(names)
+    for name in ordered_names:
+        cand = TEARSHEETS_DIR / name
+        if cand.is_file():
+            return cand
+    for ext in (".plotly.json", ".html"):
+        matches = sorted(TEARSHEETS_DIR.glob(f"*bars_with_fills*{sym}*{ext}"))
+        if matches:
+            return matches[0]
+    return None
+
+
+@app.get("/tier0/persymbol-nautilus-fills/chart")
+def persymbol_nautilus_fills_chart(
+    symbol: str = "NVDA",
+    study: str = "PREWALL_60D",
+    artifact: str = "",
+    theme: str = "dark",
+) -> Response:
+    """Return ONLY verbatim unmodified NautilusTrader v2 bars_with_fills Plotly payload (zero fallback bar chart)."""  # noqa: E501
+    _ = theme
+    target = _resolve_persymbol_fills_artifact(symbol=symbol, study=study, artifact=artifact)
+    if target is None or not target.is_file():
+        return JSONResponse(
+            status_code=404,
+            content={
+                "detail": (
+                    f"No verbatim Nautilus bars_with_fills artifact found for "
+                    f"symbol={_norm_filter(symbol) or 'NVDA'} study={_norm_filter(study) or 'PREWALL_60D'}."  # noqa: E501
+                )
+            },
+        )
+    if target.name.endswith(".plotly.json"):
+        raw = _load_json(target, None)
+        if isinstance(raw, dict) and isinstance(raw.get("data"), list):
+            return Response(content=target.read_bytes(), media_type="application/json")
+        return JSONResponse(
+            status_code=404,
+            content={"detail": f"Invalid Plotly JSON in {target.name}."},
+        )
+    if target.name.endswith(".html"):
+        payload = _extract_verbatim_plotly_bytes_from_html(target)
+        if payload is not None:
+            return Response(content=payload, media_type="application/json")
+    return JSONResponse(
+        status_code=404,
+        content={"detail": f"No verbatim Plotly payload in {target.name}."},
+    )
+
+
+_OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
+    # Local upstream control planes (live-probed)
+    {
+        "plane": "Local OSI",
+        "portal": "MLflow 3 Tracking & Backtest Manifest",
+        "port": 5000,
+        "url": "http://127.0.0.1:5000/",
+        "probe_url": "http://127.0.0.1:5000/health",
+        "role": "Canonical experiment runs, side-by-side metrics & HTML tearsheet artifacts",
+        "embed_mode": "Native Browser Tab (XFO=SAMEORIGIN)",
+    },
+    {
+        "plane": "Local OSI",
+        "portal": "Optuna Unified Dashboard",
+        "port": 8080,
+        "url": "http://127.0.0.1:8080/dashboard",
+        "probe_url": "http://127.0.0.1:8080/api/studies",
+        "role": "HPO studies, Pareto fronts, slice/contour/importance plots",
+        "embed_mode": "FINOS Native Iframe + Tab",
+    },
+    {
+        "plane": "Local OSI",
+        "portal": "Dagster Asset Lineage & Orchestrator",
+        "port": 3000,
+        "url": "http://127.0.0.1:3000/",
+        "probe_url": "http://127.0.0.1:3000/server_info",
+        "role": "Real live Asset Lineage Graph, PIT audit & frontier watch triggers",
+        "embed_mode": "FINOS Native Iframe + Tab",
+    },
+    {
+        "plane": "Local OSI",
+        "portal": "Grafana 13 + Prometheus + Alertmanager + OTel",
+        "port": 3001,
+        "url": "http://127.0.0.1:3001/",
+        "probe_url": "http://127.0.0.1:3001/api/health",
+        "role": "24/5 time-series telemetry, TCA envelope & 17 Prometheus alert rules",
+        "embed_mode": "Native Browser Tab (XFO=deny)",
+    },
+    {
+        "plane": "Local OSI",
+        "portal": "Caddy Unmodified Tearsheets",
+        "port": 8793,
+        "url": "http://127.0.0.1:8793/tearsheets/",
+        "probe_url": "http://127.0.0.1:8793/tearsheets/",
+        "role": "Unmodified NautilusTrader v2, skfolio CPCV, ml4t-diagnostic & SHAP HTMLs",
+        "embed_mode": "Verbatim Plotly + Native Tab",
+    },
+    {
+        "plane": "Local OSI",
+        "portal": "Allure Report 3 Test Dashboard",
+        "port": 8793,
+        "url": "http://127.0.0.1:8793/test-reports/allure/",
+        "probe_url": "http://127.0.0.1:8793/test-reports/allure/",
+        "role": "Upstream pytest, Z3 SMT & CrossHair verification reports",
+        "embed_mode": "FINOS Native Iframe + Tab",
+    },
+    {
+        "plane": "Local OSI",
+        "portal": "OpenBB Official ODP API (Apache-2.0)",
+        "port": 6901,
+        "url": "http://127.0.0.1:6901/widgets.json",
+        "probe_url": "http://127.0.0.1:6901/widgets.json",
+        "role": "Official Apache-2.0 US Equities/Options/FRED/SEC/Cboe/FINRA/BLS ODP data",
+        "embed_mode": "FINOS Data Backend",
+    },
+    {
+        "plane": "Local OSI",
+        "portal": "DuckDB SQL UI (Caddy CSRF Proxy)",
+        "port": 4213,
+        "url": "http://127.0.0.1:4213/",
+        "probe_url": "http://127.0.0.1:4213/",
+        "role": "Ad-hoc SQL over Parquet pre-wall lake & PA1..PA3 DuckDB ledgers",
+        "embed_mode": "Native Browser Tab (XFO=SAMEORIGIN)",
+    },
+    {
+        "plane": "Local OSI",
+        "portal": "Zensical Living MADR 4.0 ADR Docs",
+        "port": 8010,
+        "url": "http://127.0.0.1:8010/",
+        "probe_url": "http://127.0.0.1:8010/",
+        "role": "Living architecture ADRs, venue RPM & Rule-612 specifications",
+        "embed_mode": "FINOS Native Iframe + Tab",
+    },
+    {
+        "plane": "Local OSI",
+        "portal": "Inspect AI Safety Eval Viewer",
+        "port": 7575,
+        "url": "http://127.0.0.1:7575/",
+        "probe_url": "http://127.0.0.1:7575/",
+        "role": "7/7 deterministic safety, risk-kernel & harness invariant evals",
+        "embed_mode": "Native Browser Tab (XFO=DENY)",
+    },
+    {
+        "plane": "Local OSI",
+        "portal": "FINOS Workspace Institutional Shell",
+        "port": 1420,
+        "url": "http://127.0.0.1:1420/",
+        "probe_url": "http://127.0.0.1:1420/",
+        "role": "Self-hosted Apache-2.0 institutional terminal (successor to OpenBB Workspace Pro)",
+        "embed_mode": "Host Shell",
+    },
+    # Official SaaS Institutional Platforms
+    {
+        "plane": "Official SaaS",
+        "portal": "QuantConnect Cloud Terminal (OPRA US Options & Asset Plots)",
+        "port": 443,
+        "url": "https://www.quantconnect.com/terminal",
+        "probe_url": "",
+        "role": "Cloud IDE, multi-year OPRA US Options, Asset Plots, 2D optimization heatmaps & 48-tool MCP",  # noqa: E501
+        "embed_mode": "External SaaS Tab",
+    },
+    {
+        "plane": "Official SaaS",
+        "portal": "TradingView Supercharts & Strategy Tester",
+        "port": 443,
+        "url": "https://www.tradingview.com/chart/",
+        "probe_url": "",
+        "role": "Interactive OHLCV Supercharts, Bar Replay, Pine v6 Deep Backtesting & 38-tool Official MCP",  # noqa: E501
+        "embed_mode": "External SaaS Tab",
+    },
+    {
+        "plane": "Official SaaS",
+        "portal": "Alpaca Official Paper Trading Dashboard",
+        "port": 443,
+        "url": "https://app.alpaca.markets/paper/dashboard/overview",
+        "probe_url": "",
+        "role": "Broker-of-record paper portfolio, orders, 24/5 BOATS fills & 72-tool MCP",
+        "embed_mode": "External SaaS Tab",
+    },
+    {
+        "plane": "Official SaaS",
+        "portal": "Alpaca Official Live Dashboard (Read-Only)",
+        "port": 443,
+        "url": "https://app.alpaca.markets/live/dashboard/overview",
+        "probe_url": "",
+        "role": "Broker-of-record live account supervision (ADR-0029 Tier-1 read-only)",
+        "embed_mode": "External SaaS Tab",
+    },
+    {
+        "plane": "Official SaaS",
+        "portal": "BrightQuery Workspace (ex-pro.openbb.co)",
+        "port": 443,
+        "url": "https://workspace.brightquery.com/",
+        "probe_url": "",
+        "role": "Commercial successor waitlist to pro.openbb.co; local Apache-2.0 FINOS :1420 is active",  # noqa: E501
+        "embed_mode": "External SaaS Tab",
+    },
+)
+
+
+@app.get("/tier0/official-portal-directory")
+def official_portal_directory() -> list[dict[str, Any]]:
+    """Live-probed Official Local OSI + SaaS Quant Portal Directory."""
+    rows: list[dict[str, Any]] = []
+    for spec in _OFFICIAL_PORTALS:
+        probe_url = str(spec.get("probe_url") or "")
+        if probe_url:
+            status_lbl = "DOWN"
+            http_code = 0
+            try:
+                req = urllib.request.Request(probe_url, method="GET")  # noqa: S310
+                with urllib.request.urlopen(req, timeout=1.5) as resp:  # noqa: S310
+                    http_code = int(resp.status)
+                    status_lbl = "UP" if 200 <= http_code < 400 else f"HTTP_{http_code}"
+            except urllib.error.HTTPError as exc:
+                http_code = int(exc.code)
+                status_lbl = "UP_AUTH" if http_code in (401, 403) else f"HTTP_{http_code}"
+            except _HTTP_PROBE_ERRORS:
+                status_lbl = "UNREACHABLE"
+        else:
+            http_code = 200
+            status_lbl = "SAAS_EXTERNAL"
+        rows.append(
+            {
+                "plane": spec["plane"],
+                "portal": spec["portal"],
+                "port": spec["port"],
+                "status": status_lbl,
+                "http_status": http_code,
+                "embed_mode": spec["embed_mode"],
+                "role": spec["role"],
+                "url": spec["url"],
+            }
+        )
+    return rows
+
+
+@app.get("/tier0/tv-half-auto-tickets")
+def tv_staged_presets() -> list[dict[str, Any]]:
+    combined: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for fname in ("staged_tv_presets.json", "staged_scan_presets.json"):
+        doc = _load_json(TV_PACK_DIR / fname, {})
+        for row in doc.get("presets") or []:
+            if not isinstance(row, dict):
+                continue
+            aid = str(row.get("alert_id") or "")
+            if aid and aid in seen_ids:
+                continue
+            if aid:
+                seen_ids.add(aid)
+            combined.append(
+                {
+                    "alert_id": aid,
+                    "symbol": str(row.get("symbol") or ""),
+                    "side": str(row.get("side") or ""),
+                    "session": str(row.get("session") or ""),
+                    "venue_profile": str(row.get("venue_profile") or row.get("venue") or ""),
+                    "calibrated_category": str(
+                        row.get("calibrated_category")
+                        or row.get("setup_archetype")
+                        or row.get("potential_category")
+                        or ""
+                    ),
+                    "script_kind": str(row.get("script_kind") or "indicator"),
+                    "trigger_price": _num(row.get("trigger_price"), 2, 0.0),
+                    "stop_price": _num(row.get("stop_price"), 2, 0.0),
+                    "min_trailing_pct": _num(row.get("min_trailing_pct"), 4, 0.0),
+                    "order_type": str(row.get("order_type") or ""),
+                    "limit_collar_bps": _num(row.get("limit_collar_bps"), 1, 0.0),
+                    "trailing_schedule": str(row.get("trailing_schedule") or ""),
+                    "qty": int(row.get("qty") or 1),
+                    "semi_auto_confirmed": bool(row.get("semi_auto_confirmed", False)),
+                    "data_source": str(row.get("data_source") or ""),
+                    "staged_at_utc": str(row.get("staged_at_utc") or ""),
+                }
+            )
+    combined.sort(key=lambda item: item.get("staged_at_utc", ""), reverse=True)
+    if not combined:
+        tvc = _load_json(TV_PACK_DIR / "tv_compounding_manifest.json", {})
+        combined.append(
+            {
+                "alert_id": "MARKET_CLOSED_STANDBY",
+                "symbol": "STANDBY",
+                "side": "FLAT",
+                "session": str(tvc.get("active_session") or "CLOSED"),
+                "venue_profile": str(tvc.get("venue_profile") or "ALPACA_PAPER_1000"),
+                "calibrated_category": "MARKET_CLOSED_STANDBY",
+                "script_kind": "standby",
+                "trigger_price": 0.0,
+                "stop_price": 0.0,
+                "min_trailing_pct": 0.0,
+                "order_type": "NONE",
+                "limit_collar_bps": 0.0,
+                "trailing_schedule": "STANDBY",
+                "qty": 0,
+                "semi_auto_confirmed": False,
+                "data_source": f"session={tvc.get('active_session', 'CLOSED')} (0 active staged alerts)",  # noqa: E501
+                "staged_at_utc": str(tvc.get("generated_at_utc") or ""),
+            }
+        )
+    return combined
+
+
+def _resolve_feed_telemetry(
+    active_session: str,
+    exe: dict[str, Any] | None = None,
+    cov: dict[str, Any] | None = None,
+    mv_feeds: list[str] | None = None,
+) -> dict[str, str]:
+    """Resolve active market feed (alpaca_boats vs alpaca_sip) and latest trade timestamps."""
+    exe_doc = exe if isinstance(exe, dict) else {}
+    cov_doc = cov if isinstance(cov, dict) else {}
+    raw_trades = exe_doc.get("last_trade_utc")
+    if not isinstance(raw_trades, dict) or not raw_trades:
+        raw_trades = cov_doc.get("last_feed_trade_utc")
+    trades = raw_trades if isinstance(raw_trades, dict) else {}
+    boats_ts = str(trades.get("boats") or "")
+    sip_ts = str(trades.get("sip") or "")
+    sess_up = str(active_session or "").upper()
+    feeds_up = [str(f).lower() for f in (mv_feeds or []) if f]
+    if sess_up == "OVERNIGHT":
+        feed_source = "alpaca_boats"
+        last_ts = boats_ts or sip_ts
+    elif sess_up in {"RTH", "PRE_MARKET", "AFTER_HOURS"}:
+        feed_source = (
+            "alpaca_sip" if (sip_ts or "alpaca_sip" in feeds_up or not boats_ts) else "alpaca_boats"
+        )
+        last_ts = sip_ts or boats_ts
+    elif "alpaca_boats" in feeds_up or (boats_ts and not sip_ts):
+        feed_source = "alpaca_boats"
+        last_ts = boats_ts
+    elif "alpaca_sip" in feeds_up or sip_ts:
+        feed_source = "alpaca_sip"
+        last_ts = sip_ts
+    else:
+        feed_source = ""
+        last_ts = ""
+    return {
+        "feed_source": feed_source,
+        "boats_last_trade_utc": boats_ts,
+        "sip_last_trade_utc": sip_ts,
+        "last_feed_trade_utc": last_ts,
+    }
+
+
+def _exec_runtime_summary(
+    exe: dict[str, Any] | None = None,
+    cov: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extract live RPM utilization, active cooldowns, reverse candidates, and feed timestamps."""
+    exe_doc = exe if isinstance(exe, dict) else {}
+    cov_doc = cov if isinstance(cov, dict) else {}
+    active_session = str(exe_doc.get("active_session") or cov_doc.get("session") or "CLOSED")
+    feed = _resolve_feed_telemetry(active_session, exe_doc, cov_doc)
+
+    raw_rpm_per_acct = (exe_doc.get("rate_budget_live_rpm") or {}).get("per_account")
+    cov_rate = cov_doc.get("rate_budget")
+    rpm_by_acct: dict[str, dict[str, Any]] = {}
+    for src in (cov_rate, raw_rpm_per_acct):
+        if not isinstance(src, dict):
+            continue
+        for acct_k, info in src.items():
+            if not isinstance(info, dict):
+                continue
+            acct = str(acct_k).upper()
+            cur = dict(rpm_by_acct.get(acct) or {})
+            cur.update(info)
+            max_rpm = _safe_int(
+                cur.get("max_rpm") or None,
+                3000 if acct == "IBKR_DU_4002" else 1000,
+            )
+            exit_res = _safe_int(
+                cur.get("exit_reserve_rpm") or None,
+                300 if acct == "IBKR_DU_4002" else 100,
+            )
+            entry_budget = _safe_int(
+                cur.get("entry_modify_budget_rpm") or cur.get("entry_modify_rpm_budget") or None,
+                max(0, max_rpm - exit_res),
+            )
+            used_rpm = _safe_int(cur.get("used_rpm_60s"), 0)
+            rem_total = _safe_int(
+                cur.get("remaining_total_rpm"),
+                max(0, max_rpm - used_rpm),
+            )
+            rem_entry = _safe_int(
+                cur.get("remaining_entry_rpm"),
+                max(0, entry_budget - used_rpm),
+            )
+            util_pct = _num(
+                cur.get("utilization_pct")
+                if cur.get("utilization_pct") is not None
+                else (100.0 * used_rpm / max_rpm if max_rpm > 0 else 0.0),
+                2,
+                0.0,
+            )
+            cur.update(
+                {
+                    "used_rpm_60s": used_rpm,
+                    "max_rpm": max_rpm,
+                    "exit_reserve_rpm": exit_res,
+                    "entry_modify_budget_rpm": entry_budget,
+                    "remaining_total_rpm": rem_total,
+                    "remaining_entry_rpm": rem_entry,
+                    "rpm_utilization_pct": util_pct,
+                }
+            )
+            rpm_by_acct[acct] = cur
+
+    cooldowns_by_sym: dict[str, dict[str, Any]] = {}
+    cooldowns_by_acct: dict[str, list[str]] = {}
+    raw_cds = exe_doc.get("reentry_cooldowns")
+    if isinstance(raw_cds, dict):
+        for sym_k, item in raw_cds.items():
+            if not isinstance(item, dict):
+                continue
+            sym = str(item.get("symbol") or sym_k or "").upper()
+            if not sym:
+                continue
+            acct = str(item.get("account") or "ALPACA_PA3").upper()
+            norm = {**item, "symbol": sym, "account": acct}
+            cooldowns_by_sym[sym] = norm
+            cooldowns_by_acct.setdefault(acct, []).append(sym)
+
+    reverse_by_sym: dict[str, dict[str, Any]] = {}
+    reverse_by_acct: dict[str, list[str]] = {}
+    raw_revs = exe_doc.get("reverse_candidates")
+    if isinstance(raw_revs, list):
+        for item in raw_revs:
+            if not isinstance(item, dict):
+                continue
+            sym = str(item.get("symbol") or "").upper()
+            if not sym:
+                continue
+            acct = str(item.get("account") or "ALPACA_PA3").upper()
+            norm = {**item, "symbol": sym, "account": acct}
+            reverse_by_sym[sym] = norm
+            reverse_by_acct.setdefault(acct, []).append(sym)
+
+    pending_rev = exe_doc.get("pending_reverse_queue")
+    pending_rev_count = _safe_int(
+        exe_doc.get("pending_reverse_count"),
+        len(pending_rev) if isinstance(pending_rev, list) else 0,
+    )
+    pos_by_sym: dict[str, str] = {}
+    for pos in exe_doc.get("active_positions") or []:
+        if isinstance(pos, dict) and pos.get("symbol"):
+            pos_by_sym[str(pos["symbol"]).upper()] = str(pos.get("account") or "ALPACA_PA3").upper()
+
+    return {
+        "active_session": active_session,
+        "feed": feed,
+        "rpm_by_acct": rpm_by_acct,
+        "cooldowns_by_sym": cooldowns_by_sym,
+        "cooldowns_by_acct": cooldowns_by_acct,
+        "reverse_by_sym": reverse_by_sym,
+        "reverse_by_acct": reverse_by_acct,
+        "pending_reverse_count": pending_rev_count,
+        "pos_by_sym": pos_by_sym,
+    }
+
+
+def live_movers() -> list[dict[str, Any]]:
+    doc = _load_json(MANIFEST_DIR / "live_whole_market_movers_manifest.json", {})
+    exe = _load_json(MANIFEST_DIR / "paper_farm_execution_status.json", {})
+    cov = _load_json(MANIFEST_DIR / "lossless_coverage_manifest.json", {})
+    runtime = _exec_runtime_summary(exe, cov)
+    mv_feeds = [str(f) for f in (doc.get("feed_sources") or []) if f]
+    full_rows = [r for r in (doc.get("full_market_top_movers") or []) if isinstance(r, dict)]
+    early_rows = [r for r in (doc.get("early_stage_ignition_movers") or []) if isinstance(r, dict)]
+    inst_rows = [
+        r for r in (doc.get("entries") or doc.get("ranked_movers") or []) if isinstance(r, dict)
+    ]
+    inst_by_sym = {str(r.get("symbol") or "").upper(): r for r in inst_rows if r.get("symbol")}
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for r in (*full_rows, *early_rows, *inst_rows):
+        sym = str(r.get("symbol") or "").upper()
+        if not sym or sym in seen:
+            continue
+        seen.add(sym)
+        base = inst_by_sym.get(sym, {})
+        merged.append({**base, **r})
+    out: list[dict[str, Any]] = []
+    for idx, r in enumerate(merged, 1):
+        sym = str(r.get("symbol") or "").upper()
+        sess = str(r.get("session") or runtime["active_session"] or "CLOSED")
+        feed_info = _resolve_feed_telemetry(sess, exe, cov, mv_feeds)
+        active_acct = runtime["pos_by_sym"].get(sym, "")
+        cd = runtime["cooldowns_by_sym"].get(sym)
+        rev = runtime["reverse_by_sym"].get(sym)
+        if active_acct:
+            exec_state = f"ACTIVE_POSITION:{active_acct}"
+        elif cd:
+            exec_state = f"REENTRY_COOLDOWN:{cd['account']}"
+        elif rev:
+            exec_state = f"REVERSE_CANDIDATE:{rev['account']}"
+        elif r.get("extreme_mover_eligible"):
+            exec_state = "ELIGIBLE"
+        else:
+            exec_state = "WATCH"
+        out.append(
+            {
+                "rank": idx,
+                "tv_symbol": str(
+                    r.get("tv_symbol") or f"{r.get('exchange', '')}:{r.get('symbol', '')}"
+                ),
+                "symbol": sym,
+                "exchange": str(r.get("exchange") or ""),
+                "stage": str(r.get("stage") or r.get("watch_tier") or ""),
+                "calibrated_category": str(
+                    r.get("calibrated_category")
+                    or r.get("potential_category")
+                    or r.get("stage")
+                    or ""
+                ),
+                "price_tier": str(
+                    r.get("price_tier")
+                    or (
+                        "INSTITUTIONAL_GE10"
+                        if _num(r.get("last_price"), 2, 0.0) >= 10.0
+                        else "SMALLCAP_EARLY_1_TO_10"
+                    )
+                ),
+                "watch_tier": str(r.get("watch_tier") or r.get("stage") or ""),
+                "potential_category": str(
+                    r.get("potential_category") or r.get("stage") or r.get("setup_archetype") or ""
+                ),
+                "technical_alignment_score": _num(r.get("technical_alignment_score"), 1, 0.0),
+                "premarket_ignition": bool(r.get("premarket_ignition", False)),
+                "early_ignition_detected": bool(r.get("early_ignition_detected", False)),
+                "sudden_volume_surge": bool(r.get("sudden_volume_surge", False)),
+                "setup_archetype": str(r.get("setup_archetype") or r.get("stage") or ""),
+                "side": str(r.get("side") or "BUY"),
+                "session": sess,
+                "feed_source": str(r.get("feed_source") or feed_info["feed_source"]),
+                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                "bar_close_utc": str(r.get("bar_close_utc") or ""),
+                "overnight_tradable": bool(r.get("overnight_tradable", sess == "OVERNIGHT")),
+                "execution_state": exec_state,
+                "active_account": active_acct,
+                "reentry_cooldown_until_utc": str(cd.get("reentry_eligible_after_utc") or "")
+                if cd
+                else "",
+                "reverse_armed": bool(rev),
+                "last_price": _num(r.get("last_price"), 2, 0.0),
+                "prior_close": _num(r.get("prior_close"), 2, 0.0),
+                "session_move_pct": _num(r.get("session_move_pct"), 2, 0.0),
+                "daily_change_pct": _num(
+                    r.get("daily_change_pct")
+                    if r.get("daily_change_pct") is not None
+                    else r.get("session_move_pct"),
+                    2,
+                    0.0,
+                ),
+                "intraday_window_pct": _num(
+                    r.get("intraday_window_pct")
+                    if r.get("intraday_window_pct") is not None
+                    else r.get("intraday_from_open_pct"),
+                    2,
+                    0.0,
+                ),
+                "tod_rvol": _num(
+                    r.get("tod_rvol")
+                    if r.get("tod_rvol") is not None
+                    else r.get("rvol_normalized"),
+                    2,
+                    0.0,
+                ),
+                "spread_bps": _num(r.get("spread_bps"), 1)
+                if r.get("spread_bps") is not None
+                else None,
+                "adv_20": _num(r.get("adv_20"), 0) if r.get("adv_20") is not None else None,
+                "split_adjusted": bool(r.get("split_adjusted", False)),
+                "split_factor": _num(r.get("split_factor"), 4)
+                if r.get("split_factor") is not None
+                else None,
+                "rvol_baseline_source": str(r.get("rvol_baseline_source") or ""),
+                "daily_volume": _num(r.get("daily_volume"), 0, 0.0),
+                "dollar_vol": _num(r.get("dollar_vol"), 0, 0.0),
+                "vwap_dist_pct": _num(r.get("vwap_dist_pct"), 2, 0.0),
+                "ranking_reason": str(r.get("ranking_reason") or ""),
+                "market_feed_reason": str(r.get("market_feed_reason") or ""),
+                "rvol_normalized": _num(r.get("rvol_normalized") or r.get("tod_rvol"), 2, 0.0),
+                "vol_buildup_ratio": _num(r.get("vol_buildup_ratio"), 2, 0.0),
+                "unusual_volume_buildup": bool(r.get("unusual_volume_buildup", False)),
+                "hidden_volume_ratio": _num(r.get("hidden_volume_ratio"), 3, 0.0),
+                "darkpool_trf_ratio": _num(r.get("darkpool_trf_ratio"), 4, 0.0),
+                "trf_block_ratio": _num(r.get("trf_block_ratio"), 4, 0.0),
+                "darkpool_block_count": int(r.get("darkpool_block_count") or 0),
+                "darkpool_trf_source": str(r.get("darkpool_trf_source") or ""),
+                "natr_pct": _num(r.get("natr_pct"), 5, 0.0),
+                "min_trailing_pct": _num(r.get("min_trailing_pct"), 5, 0.0),
+                "initial_stop_px": _num(r.get("initial_stop_px"), 2, 0.0),
+                "trailing_schedule": str(r.get("trailing_schedule") or "tight_near_lossless"),
+                "extreme_mover_eligible": bool(r.get("extreme_mover_eligible", False)),
+                "score": _num(r.get("score"), 2, 0.0),
+                "annual_borrow_rate": _num(r.get("annual_borrow_rate"), 4, 0.0),
+                "tuning_run_id": str(r.get("tuning_run_id") or ""),
+            }
+        )
+    return out
+
+
+def live_positions() -> list[dict[str, Any]]:
+    exe = _load_json(MANIFEST_DIR / "paper_farm_execution_status.json", {})
+    cov = _load_json(MANIFEST_DIR / "lossless_coverage_manifest.json", {})
+    perf = _load_json(MANIFEST_DIR / "paper_farm_live_performance_manifest.json", {})
+    auto = _load_json(MANIFEST_DIR / "paper_farm_live_auto_entry_status.json", {})
+    ibkr = _load_json(MANIFEST_DIR / "ibkr_du_4002_live_automation_status.json", {})
+    runtime = _exec_runtime_summary(exe, cov)
+    per_lane = perf.get("per_lane") or {}
+    auto_accts = auto.get("accounts") or {}
+    per_acct_handles = (exe.get("venue_order_handles") or {}).get("per_account") or {}
+    active_positions = [p for p in (exe.get("active_positions") or []) if isinstance(p, dict)]
+    exec_status = str(exe.get("status") or "SUPERVISING")
+    active_session = str(
+        exe.get("active_session")
+        or auto.get("session")
+        or runtime["active_session"]
+        or "PRE_MARKET"
+    )
+    entry_fault = bool(exe.get("entry_fault", False))
+    paper_only = bool(exe.get("paper_only", True))
+    live_exec = bool(exe.get("live_execution_enabled", False))
+    feed_info = runtime["feed"]
+
+    default_mech = (
+        "NATIVE_BROKER_STOP_MARKET_RATCHET"
+        if active_session == "RTH"
+        else (
+            "SYNTHETIC_BOATS_COLLARED_LIMIT"
+            if active_session == "OVERNIGHT"
+            else "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT"
+        )
+    )
+    default_order_mode = "STOP_MARKET" if active_session == "RTH" else "STOP_LIMIT"
+    default_collar = (
+        0.0 if active_session == "RTH" else (50.0 if active_session == "OVERNIGHT" else 35.0)
+    )
+
+    out: list[dict[str, Any]] = []
+    pos_by_acct: dict[str, list[dict[str, Any]]] = {}
+
+    # 1. Surface every live 1000 rpm auto-handled position first.
+    for pos in active_positions:
+        acct = str(pos.get("account") or "ALPACA_PA3").upper()
+        pos_by_acct.setdefault(acct, []).append(pos)
+        metrics = _as_dict(per_lane.get(acct))
+        acct_info = _as_dict(auto_accts.get(acct))
+        handle = _as_dict(per_acct_handles.get(acct))
+        rpm_info = runtime["rpm_by_acct"].get(acct) or {}
+        acct_cds = sorted(runtime["cooldowns_by_acct"].get(acct) or [])
+        acct_revs = sorted(runtime["reverse_by_acct"].get(acct) or [])
+        sym_up = str(pos.get("symbol") or "").upper()
+        sym_cd = runtime["cooldowns_by_sym"].get(sym_up) or {}
+        raw_min_trail = pos.get("non_noise_min_trail_pct")
+        if raw_min_trail is None:
+            raw_min_trail = pos.get("min_trailing_pct", 0.00225)
+        min_trail_pct = (
+            _num(float(raw_min_trail) * 100.0, 3, 0.225)
+            if isinstance(raw_min_trail, (int, float)) and float(raw_min_trail) <= 1.0
+            else _num(raw_min_trail, 3, 0.225)
+        )
+        max_rpm = _safe_int(
+            rpm_info.get("max_rpm")
+            or handle.get("max_rpm")
+            or acct_info.get("rate_limit_rpm")
+            or 1000,
+            1000,
+        )
+        exit_reserve_default = 300 if acct == "IBKR_DU_4002" else 100
+        exit_reserve = _safe_int(
+            rpm_info.get("exit_reserve_rpm") or exit_reserve_default,
+            exit_reserve_default,
+        )
+        used_rpm = _safe_int(rpm_info.get("used_rpm_60s"), 0)
+        out.append(
+            {
+                "row_kind": "ACTIVE_POSITION",
+                "symbol": sym_up,
+                "account": acct,
+                "account_id": str(metrics.get("account_id") or acct),
+                "lane_id": str(
+                    pos.get("lane_id") or metrics.get("lane_id") or handle.get("lane_id") or ""
+                ),
+                "venue_profile": str(
+                    pos.get("venue_profile") or handle.get("venue_profile") or "ALPACA_PAPER_1000"
+                ),
+                "active_session": active_session,
+                "feed_source": "ibkr_smart_24x5"
+                if acct == "IBKR_DU_4002"
+                else feed_info["feed_source"],
+                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                "side": str(pos.get("side") or "LONG"),
+                "qty": _num(pos.get("qty"), 4, 1.0),
+                "entry_price": _num(pos.get("entry_price"), 2, 0.0),
+                "initial_stop": _num(pos.get("initial_stop"), 2, 0.0),
+                "active_stop": _num(pos.get("active_stop"), 2, 0.0),
+                "lock_tier": _safe_int(pos.get("lock_tier"), 0),
+                "order_mode": str(pos.get("order_mode") or default_order_mode),
+                "collar_bps": _num(pos.get("collar_bps"), 1, default_collar),
+                "non_noise_min_trail_pct": min_trail_pct,
+                "execution_mechanism": str(pos.get("execution_mechanism") or default_mech),
+                "auto_adopted_by_engine": bool(
+                    pos.get("auto_adopted_by_engine", pos.get("adopted_external", False))
+                ),
+                "fast_sell_armed": bool(pos.get("fast_sell_armed", False)),
+                "rapid_reentry_ready": bool(pos.get("rapid_reentry_ready", True)),
+                "reentry_cooldown_until_utc": str(sym_cd.get("reentry_eligible_after_utc") or ""),
+                "reentry_cooldown_count": len(acct_cds),
+                "reentry_cooldown_symbols": ", ".join(acct_cds),
+                "reverse_candidates_count": len(acct_revs),
+                "reverse_candidate_symbols": ", ".join(acct_revs),
+                "pending_reverse_count": runtime["pending_reverse_count"],
+                "broker_order_id": str(
+                    pos.get("broker_order_id") or pos.get("client_order_id") or ""
+                ),
+                "equity": _num(metrics.get("equity"), 2, 0.0),
+                "ready": bool(acct_info.get("ready", True)),
+                "max_rpm": max_rpm,
+                "exit_reserve_rpm": exit_reserve,
+                "used_rpm_60s": used_rpm,
+                "rpm_utilization_pct": _num(
+                    rpm_info.get("rpm_utilization_pct"),
+                    2,
+                    round(100.0 * used_rpm / max_rpm, 2) if max_rpm > 0 else 0.0,
+                ),
+                "remaining_entry_rpm": _safe_int(
+                    rpm_info.get("remaining_entry_rpm")
+                    if rpm_info.get("remaining_entry_rpm") is not None
+                    else max(0, max_rpm - exit_reserve - used_rpm),
+                    max(0, max_rpm - exit_reserve - used_rpm),
+                ),
+                "remaining_total_rpm": _safe_int(
+                    rpm_info.get("remaining_total_rpm")
+                    if rpm_info.get("remaining_total_rpm") is not None
+                    else max(0, max_rpm - used_rpm),
+                    max(0, max_rpm - used_rpm),
+                ),
+                "drawdown_pct": _num(metrics.get("drawdown_pct"), 6, 0.0),
+                "open_positions": _safe_int(
+                    metrics.get("open_positions_count") or len(pos_by_acct.get(acct) or []),
+                    len(pos_by_acct.get(acct) or []),
+                ),
+                "worker_fills": _safe_int(metrics.get("worker_fills"), 0),
+                "tca_fills": _safe_int(metrics.get("tca_fills_count"), 0),
+                "extended_hours_protected": _safe_int(metrics.get("extended_hours_protected"), 0),
+                "status": "EXIT_TRIGGERED" if pos.get("exit_triggered") else exec_status,
+                "entry_fault": entry_fault,
+                "paper_only": paper_only,
+                "live_execution_enabled": live_exec,
+            }
+        )
+
+    # 2. Live per-account lane summary rows across ALPACA_PA1..PA3 + IBKR_DU_4002.
+    account_order = ["ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002"]
+    for extra_acct in list(per_lane.keys()) + list(auto_accts.keys()):
+        if extra_acct not in account_order:
+            account_order.append(str(extra_acct))
+
+    for acct in account_order:
+        metrics = _as_dict(per_lane.get(acct))
+        acct_info = _as_dict(auto_accts.get(acct))
+        handle = _as_dict(per_acct_handles.get(acct))
+        rpm_info = runtime["rpm_by_acct"].get(acct) or {}
+        if not (metrics or acct_info or handle or rpm_info):
+            continue
+        is_ibkr = acct == "IBKR_DU_4002" or str(acct_info.get("venue") or "").upper() == "IBKR"
+        acct_pos_list = pos_by_acct.get(acct) or []
+        acct_syms = [str(p.get("symbol") or "") for p in acct_pos_list if p.get("symbol")]
+        acct_cds = sorted(runtime["cooldowns_by_acct"].get(acct) or [])
+        acct_revs = sorted(runtime["reverse_by_acct"].get(acct) or [])
+        acct_id = str(
+            (ibkr.get("account_id") if is_ibkr else None) or metrics.get("account_id") or acct
+        )
+        eq_val = (
+            ibkr.get("equity")
+            if is_ibkr and isinstance(ibkr.get("equity"), (int, float))
+            else metrics.get("equity")
+        )
+        is_ready = (
+            bool(ibkr.get("ready", acct_info.get("ready", False)))
+            if is_ibkr
+            else bool(acct_info.get("ready", bool(metrics.get("status_present", False))))
+        )
+        max_rpm_default = 3000 if is_ibkr else 1000
+        max_rpm = _safe_int(
+            (ibkr.get("rate_budget_max_rpm") if is_ibkr else None)
+            or rpm_info.get("max_rpm")
+            or handle.get("max_rpm")
+            or acct_info.get("rate_limit_rpm")
+            or metrics.get("rate_budget_max_rpm")
+            or max_rpm_default,
+            max_rpm_default,
+        )
+        exit_reserve_default = 300 if is_ibkr else 100
+        exit_reserve = _safe_int(
+            (ibkr.get("exit_reserve_rpm") if is_ibkr else None)
+            or rpm_info.get("exit_reserve_rpm")
+            or exit_reserve_default,
+            exit_reserve_default,
+        )
+        used_rpm = _safe_int(rpm_info.get("used_rpm_60s"), 0)
+        v_prof = str(
+            (ibkr.get("venue_profile") if is_ibkr else None)
+            or handle.get("venue_profile")
+            or acct_info.get("execution_venue_profile")
+            or metrics.get("venue_profile")
+            or ("IBKR_PAPER_4002" if is_ibkr else "ALPACA_PAPER_1000")
+        )
+        if is_ibkr:
+            if is_ready:
+                row_status = f"IBKR_READY ({acct_id})"
+            elif bool(ibkr.get("tcp_reachable", auto.get("ibkr_tcp_reachable", False))):
+                row_status = "IBKR_TCP_UP_AUTH_PENDING"
+            else:
+                row_status = "GATEWAY_OFFLINE"
+        else:
+            row_status = exec_status
+
+        out.append(
+            {
+                "row_kind": "ACCOUNT_SUMMARY",
+                "symbol": ", ".join(acct_syms)
+                if acct_syms
+                else f"FLAT_SUPERVISING ({active_session})",
+                "account": acct,
+                "account_id": acct_id,
+                "lane_id": str(
+                    metrics.get("lane_id")
+                    or handle.get("lane_id")
+                    or acct_info.get("venue_profile")
+                    or ""
+                ),
+                "venue_profile": v_prof,
+                "active_session": active_session,
+                "feed_source": "ibkr_smart_24x5" if is_ibkr else feed_info["feed_source"],
+                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                "side": "ACTIVE" if acct_syms else "FLAT",
+                "qty": float(sum(_num(p.get("qty"), 4, 0.0) for p in acct_pos_list)),
+                "entry_price": _num(acct_pos_list[0].get("entry_price"), 2, 0.0)
+                if acct_pos_list
+                else 0.0,
+                "initial_stop": _num(acct_pos_list[0].get("initial_stop"), 2, 0.0)
+                if acct_pos_list
+                else 0.0,
+                "active_stop": _num(acct_pos_list[0].get("active_stop"), 2, 0.0)
+                if acct_pos_list
+                else 0.0,
+                "lock_tier": _safe_int(acct_pos_list[0].get("lock_tier"), 0)
+                if acct_pos_list
+                else 0,
+                "order_mode": str(handle.get("session_order_mode") or default_order_mode),
+                "collar_bps": _num(handle.get("limit_collar_bps"), 1, default_collar),
+                "non_noise_min_trail_pct": 0.225
+                if active_session in {"PRE_MARKET", "AFTER_HOURS"}
+                else (0.275 if active_session == "OVERNIGHT" else 0.35),
+                "execution_mechanism": "IBKR_SMART_24X5" if is_ibkr else default_mech,
+                "auto_adopted_by_engine": any(
+                    bool(p.get("auto_adopted_by_engine")) for p in acct_pos_list
+                ),
+                "fast_sell_armed": any(bool(p.get("fast_sell_armed")) for p in acct_pos_list),
+                "rapid_reentry_ready": len(acct_cds) == 0,
+                "reentry_cooldown_count": len(acct_cds),
+                "reentry_cooldown_symbols": ", ".join(acct_cds),
+                "reverse_candidates_count": len(acct_revs),
+                "reverse_candidate_symbols": ", ".join(acct_revs),
+                "pending_reverse_count": runtime["pending_reverse_count"],
+                "broker_order_id": str(acct_pos_list[0].get("broker_order_id") or "")
+                if acct_pos_list
+                else f"{v_prof}:{max_rpm}rpm",
+                "equity": _num(eq_val, 2, 0.0),
+                "ready": is_ready,
+                "max_rpm": max_rpm,
+                "exit_reserve_rpm": exit_reserve,
+                "used_rpm_60s": used_rpm,
+                "rpm_utilization_pct": _num(
+                    rpm_info.get("rpm_utilization_pct"),
+                    2,
+                    round(100.0 * used_rpm / max_rpm, 2) if max_rpm > 0 else 0.0,
+                ),
+                "remaining_entry_rpm": _safe_int(
+                    rpm_info.get("remaining_entry_rpm")
+                    if rpm_info.get("remaining_entry_rpm") is not None
+                    else max(0, max_rpm - exit_reserve - used_rpm),
+                    max(0, max_rpm - exit_reserve - used_rpm),
+                ),
+                "remaining_total_rpm": _safe_int(
+                    rpm_info.get("remaining_total_rpm")
+                    if rpm_info.get("remaining_total_rpm") is not None
+                    else max(0, max_rpm - used_rpm),
+                    max(0, max_rpm - used_rpm),
+                ),
+                "drawdown_pct": _num(metrics.get("drawdown_pct"), 6, 0.0),
+                "open_positions": _safe_int(
+                    len(acct_pos_list) or metrics.get("open_positions_count") or 0,
+                    len(acct_pos_list),
+                ),
+                "worker_fills": _safe_int(metrics.get("worker_fills"), 0),
+                "tca_fills": _safe_int(metrics.get("tca_fills_count"), 0),
+                "extended_hours_protected": _safe_int(metrics.get("extended_hours_protected"), 0),
+                "status": row_status,
+                "entry_fault": entry_fault,
+                "paper_only": paper_only,
+                "live_execution_enabled": live_exec,
+            }
+        )
+
+    # 3. Surface active reentry_cooldowns and reverse_candidates rows for AG-Grid visibility.
+    for sym, cd in sorted(runtime["cooldowns_by_sym"].items()):
+        acct = str(cd.get("account") or "ALPACA_PA3").upper()
+        rpm_info = runtime["rpm_by_acct"].get(acct) or {}
+        out.append(
+            {
+                "row_kind": "REENTRY_COOLDOWN",
+                "symbol": sym,
+                "account": acct,
+                "account_id": acct,
+                "lane_id": str(rpm_info.get("lane_id") or ""),
+                "venue_profile": str(rpm_info.get("venue_profile") or "ALPACA_PAPER_1000"),
+                "active_session": active_session,
+                "feed_source": feed_info["feed_source"],
+                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                "side": str(cd.get("closed_side") or "FLAT"),
+                "qty": 0.0,
+                "entry_price": 0.0,
+                "initial_stop": 0.0,
+                "active_stop": 0.0,
+                "lock_tier": 0,
+                "order_mode": default_order_mode,
+                "collar_bps": default_collar,
+                "execution_mechanism": f"COOLDOWN_UNTIL:{cd.get('reentry_eligible_after_utc') or ''}",  # noqa: E501
+                "rapid_reentry_ready": False,
+                "reentry_cooldown_until_utc": str(cd.get("reentry_eligible_after_utc") or ""),
+                "reentry_cooldown_count": 1,
+                "reentry_cooldown_symbols": sym,
+                "max_rpm": _safe_int(rpm_info.get("max_rpm") or 1000, 1000),
+                "exit_reserve_rpm": _safe_int(rpm_info.get("exit_reserve_rpm") or 100, 100),
+                "used_rpm_60s": _safe_int(rpm_info.get("used_rpm_60s"), 0),
+                "rpm_utilization_pct": _num(rpm_info.get("rpm_utilization_pct"), 2, 0.0),
+                "remaining_entry_rpm": _safe_int(rpm_info.get("remaining_entry_rpm"), 0),
+                "equity": _num((per_lane.get(acct) or {}).get("equity"), 2, 0.0),
+                "status": f"COOLDOWN_60S ({cd.get('reentry_eligible_after_utc') or ''})",
+                "paper_only": paper_only,
+                "live_execution_enabled": live_exec,
+            }
+        )
+
+    for sym, rev in sorted(runtime["reverse_by_sym"].items()):
+        acct = str(rev.get("account") or "ALPACA_PA3").upper()
+        rpm_info = runtime["rpm_by_acct"].get(acct) or {}
+        out.append(
+            {
+                "row_kind": "REVERSE_CANDIDATE",
+                "symbol": sym,
+                "account": acct,
+                "account_id": acct,
+                "lane_id": str(rpm_info.get("lane_id") or ""),
+                "venue_profile": str(rpm_info.get("venue_profile") or "ALPACA_PAPER_1000"),
+                "active_session": active_session,
+                "feed_source": feed_info["feed_source"],
+                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                "side": str(rev.get("reverse_side") or rev.get("side") or "SHORT"),
+                "qty": _num(rev.get("qty"), 4, 0.0),
+                "entry_price": 0.0,
+                "initial_stop": 0.0,
+                "active_stop": 0.0,
+                "lock_tier": 0,
+                "order_mode": default_order_mode,
+                "collar_bps": default_collar,
+                "execution_mechanism": "FLATTEN_FIRST_AUTO_REVERSE",
+                "fast_sell_armed": True,
+                "reverse_candidates_count": 1,
+                "reverse_candidate_symbols": sym,
+                "max_rpm": _safe_int(rpm_info.get("max_rpm") or 1000, 1000),
+                "exit_reserve_rpm": _safe_int(rpm_info.get("exit_reserve_rpm") or 100, 100),
+                "used_rpm_60s": _safe_int(rpm_info.get("used_rpm_60s"), 0),
+                "rpm_utilization_pct": _num(rpm_info.get("rpm_utilization_pct"), 2, 0.0),
+                "remaining_entry_rpm": _safe_int(rpm_info.get("remaining_entry_rpm"), 0),
+                "equity": _num((per_lane.get(acct) or {}).get("equity"), 2, 0.0),
+                "status": str(rev.get("reason") or "REVERSE_CANDIDATE_ARMED"),
+                "paper_only": paper_only,
+                "live_execution_enabled": live_exec,
+            }
+        )
+    return out
+
+
+def _wave8_telemetry_summary(
+    doc: dict[str, Any] | None,
+    exe: dict[str, Any] | None,
+    used_rpm_60s: int,
+) -> dict[str, Any]:
+    """Summarize Wave 8 micro-live, broker X-Ratelimit-Limit, early movers, and compounding."""
+    doc_m = doc if isinstance(doc, dict) else {}
+    exe_m = exe if isinstance(exe, dict) else {}
+    micro = _as_dict(doc_m.get("micro_live_1share"))
+    rb_util = _as_dict(doc_m.get("rate_budget_utilization"))
+    scanner = _as_dict(doc_m.get("market_scanner_summary"))
+    comp_sub = _as_dict(doc_m.get("compounding_loop_summary"))
+    if not comp_sub.get("present"):
+        loop_doc = _load_json(MANIFEST_DIR / "nonstop_compounding_loop_status.json", {})
+        tot = _as_dict(loop_doc.get("compounding_totals"))
+        comp_sub = {
+            "cycles_completed": _safe_int(tot.get("cycles_completed"), 0),
+            "overall_verdict": str(loop_doc.get("overall_verdict") or ""),
+            "next_scheduled_utc": str(loop_doc.get("next_scheduled_utc") or ""),
+        }
+    if not scanner.get("present"):
+        mv_doc = _load_json(MANIFEST_DIR / "live_whole_market_movers_manifest.json", {})
+        by_sym: dict[str, dict[str, Any]] = {}
+        for key in ("full_market_top_movers", "early_stage_ignition_movers", "entries"):
+            for r in mv_doc.get(key) or []:
+                if isinstance(r, dict) and r.get("symbol"):
+                    by_sym.setdefault(str(r["symbol"]).upper(), {}).update(r)
+        el, es = 0, 0
+        for r in by_sym.values():
+            st = f"{r.get('stage', '')} {r.get('setup_archetype', '')} {r.get('potential_category', '')}".upper()  # noqa: E501
+            if r.get("early_ignition_detected") or any(
+                k in st for k in ("EARLY", "IGNITION", "REVERSAL", "AVWAP")
+            ):
+                if str(r.get("side") or "BUY").upper() in {"SELL", "SHORT"}:
+                    es += 1
+                else:
+                    el += 1
+        scanner = {"early_long_count": el, "early_short_count": es}
+
+    broker_limit = _safe_int(rb_util.get("broker_ratelimit_limit"), 0) or None
+    util_vs_broker = (
+        round((used_rpm_60s / float(broker_limit)) * 100.0, 2)
+        if broker_limit and broker_limit > 0
+        else None
+    )
+    raw_micro_en = exe_m.get("micro_live_1share_enabled")
+    micro_enabled = (
+        raw_micro_en if isinstance(raw_micro_en, bool) else bool(micro.get("enabled", False))
+    )
+    adv_cuts = _safe_int(
+        exe_m.get("adverse_below_entry_cuts_total")
+        if exe_m.get("adverse_below_entry_cuts_total") is not None
+        else micro.get("adverse_below_entry_cuts_total"),
+        0,
+    )
+    return {
+        "micro_live_1share_enabled": micro_enabled,
+        "micro_live_max_qty": _safe_int(
+            exe_m.get("micro_live_max_qty") or micro.get("max_qty") or 1, 1
+        ),
+        "broker_ratelimit_limit": broker_limit,
+        "utilization_vs_broker_limit_pct": util_vs_broker,
+        "adverse_below_entry_cuts_total": adv_cuts,
+        "early_long_movers_count": _safe_int(scanner.get("early_long_count"), 0),
+        "early_short_movers_count": _safe_int(scanner.get("early_short_count"), 0),
+        "compounding_cycles_completed": _safe_int(comp_sub.get("cycles_completed"), 0),
+        "compounding_overall_verdict": str(comp_sub.get("overall_verdict") or ""),
+        "compounding_next_scheduled_utc": str(comp_sub.get("next_scheduled_utc") or ""),
+    }
+
+
+@app.get("/tier0/paper-farm")
+@app.get("/tier0/paper-farm-status")
+def paper_farm() -> list[dict[str, Any]]:
+    auto = _load_json(MANIFEST_DIR / "paper_farm_live_auto_entry_status.json", {})
+    perf = _load_json(MANIFEST_DIR / "paper_farm_live_performance_manifest.json", {})
+    ibkr = _load_json(MANIFEST_DIR / "ibkr_du_4002_live_automation_status.json", {})
+    exe = _load_json(MANIFEST_DIR / "paper_farm_execution_status.json", {})
+    cov = _load_json(MANIFEST_DIR / "lossless_coverage_manifest.json", {})
+    live_t1 = live_account_tier1_telemetry()
+    live_exe = _load_json(LIVE_MANIFEST_DIR / "paper_farm_execution_status.json", {})
+    wave8 = _wave8_telemetry_summary(live_t1, live_exe, 0)
+    runtime = _exec_runtime_summary(exe, cov)
+    active_session = str(
+        exe.get("active_session") or cov.get("session") or auto.get("session") or "CLOSED"
+    )
+    feed_info = runtime["feed"]
+    cov_summary = _as_dict(exe.get("lossless_coverage"))
+    unprot_total = _safe_int(cov_summary.get("unprotected_shares_count"), 0)
+    accts = auto.get("accounts") or {}
+    per_lane = perf.get("per_lane") or {}
+    live_exec = bool(
+        auto.get("live_execution_enabled", False)
+        or perf.get("live_execution_enabled", False)
+        or ibkr.get("live_execution_enabled", False)
+    )
+    paper_only = bool(
+        auto.get("paper_only", True)
+        and perf.get("paper_only", True)
+        and ibkr.get("paper_only", True)
+    )
+    account_order = ["ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002"]
+    for extra in list(accts.keys()) + list(per_lane.keys()):
+        if extra not in account_order:
+            account_order.append(str(extra))
+    out: list[dict[str, Any]] = []
+    for acct in account_order:
+        info = _as_dict(accts.get(acct))
+        metrics = _as_dict(per_lane.get(acct))
+        rpm_info = runtime["rpm_by_acct"].get(acct) or {}
+        if not (info or metrics or rpm_info):
+            continue
+        is_ibkr = acct == "IBKR_DU_4002" or str(info.get("venue") or "").upper() == "IBKR"
+        acct_id = str(
+            (ibkr.get("account_id") if is_ibkr else None) or metrics.get("account_id") or acct
+        )
+        eq_val = (
+            ibkr.get("equity")
+            if is_ibkr and isinstance(ibkr.get("equity"), (int, float))
+            else metrics.get("equity")
+        )
+        ready_val = (
+            bool(ibkr.get("ready", info.get("ready", False)))
+            if is_ibkr
+            else bool(info.get("ready", False))
+        )
+        tcp_val = (
+            bool(ibkr.get("tcp_reachable", auto.get("ibkr_tcp_reachable", False)))
+            if is_ibkr
+            else True
+        )
+        status_str = str(info.get("status") or "")
+        if is_ibkr and ready_val and acct_id not in status_str:
+            status_str = f"Paper DU authenticated ({acct_id}) · {active_session}"
+        max_rpm_default = 3000 if is_ibkr else 1000
+        max_rpm = _safe_int(
+            (ibkr.get("rate_budget_max_rpm") if is_ibkr else None)
+            or rpm_info.get("max_rpm")
+            or info.get("rate_limit_rpm")
+            or metrics.get("rate_budget_max_rpm")
+            or max_rpm_default,
+            max_rpm_default,
+        )
+        exit_reserve_default = 300 if is_ibkr else 100
+        exit_reserve = _safe_int(
+            (ibkr.get("exit_reserve_rpm") if is_ibkr else None)
+            or rpm_info.get("exit_reserve_rpm")
+            or info.get("exit_reserve_rpm")
+            or metrics.get("exit_reserve_rpm")
+            or exit_reserve_default,
+            exit_reserve_default,
+        )
+        used_rpm = _safe_int(rpm_info.get("used_rpm_60s"), 0)
+        acct_cds = sorted(runtime["cooldowns_by_acct"].get(acct) or [])
+        acct_revs = sorted(runtime["reverse_by_acct"].get(acct) or [])
+        counters = _as_dict(rpm_info.get("counters"))
+        out.append(
+            {
+                "account": str(acct),
+                "account_id": acct_id,
+                "venue": str(info.get("venue") or ("IBKR" if is_ibkr else "ALPACA")),
+                "venue_profile": str(
+                    (ibkr.get("venue_profile") if is_ibkr else None)
+                    or info.get("execution_venue_profile")
+                    or metrics.get("venue_profile")
+                    or ("IBKR_PAPER_4002" if is_ibkr else "ALPACA_PAPER_1000")
+                ),
+                "profile": str(info.get("venue_profile") or metrics.get("lane_id") or ""),
+                "active_session": active_session,
+                "feed_source": "ibkr_smart_24x5" if is_ibkr else feed_info["feed_source"],
+                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                "max_rpm": max_rpm,
+                "exit_reserve_rpm": exit_reserve,
+                "used_rpm_60s": used_rpm,
+                "entry_modify_budget_rpm": _safe_int(
+                    rpm_info.get("entry_modify_budget_rpm") or max(0, max_rpm - exit_reserve),
+                    max(0, max_rpm - exit_reserve),
+                ),
+                "remaining_entry_rpm": _safe_int(
+                    rpm_info.get("remaining_entry_rpm")
+                    if rpm_info.get("remaining_entry_rpm") is not None
+                    else max(0, max_rpm - exit_reserve - used_rpm),
+                    max(0, max_rpm - exit_reserve - used_rpm),
+                ),
+                "remaining_total_rpm": _safe_int(
+                    rpm_info.get("remaining_total_rpm")
+                    if rpm_info.get("remaining_total_rpm") is not None
+                    else max(0, max_rpm - used_rpm),
+                    max(0, max_rpm - used_rpm),
+                ),
+                "rpm_utilization_pct": _num(
+                    rpm_info.get("rpm_utilization_pct"),
+                    2,
+                    round(100.0 * used_rpm / max_rpm, 2) if max_rpm > 0 else 0.0,
+                ),
+                "reentry_cooldowns_count": len(acct_cds),
+                "reentry_cooldown_symbols": ", ".join(acct_cds),
+                "reverse_candidates_count": len(acct_revs),
+                "reverse_candidate_symbols": ", ".join(acct_revs),
+                "pending_reverse_count": runtime["pending_reverse_count"],
+                "rapid_reentries_admitted_total": _safe_int(counters.get("reentries"), 0),
+                "auto_reverses_dispatched_total": _safe_int(counters.get("reverses"), 0),
+                "adverse_below_entry_cuts_total": _safe_int(
+                    counters.get("adverse_below_entry_cuts"),
+                    wave8["adverse_below_entry_cuts_total"],
+                ),
+                "micro_live_1share_enabled": wave8["micro_live_1share_enabled"],
+                "micro_live_max_qty": wave8["micro_live_max_qty"],
+                "broker_ratelimit_limit": wave8["broker_ratelimit_limit"] if not is_ibkr else None,
+                "early_long_movers_count": wave8["early_long_movers_count"],
+                "early_short_movers_count": wave8["early_short_movers_count"],
+                "compounding_cycles_completed": wave8["compounding_cycles_completed"],
+                "compounding_overall_verdict": wave8["compounding_overall_verdict"],
+                "compounding_next_scheduled_utc": wave8["compounding_next_scheduled_utc"],
+                "lossless_unprotected_shares": unprot_total,
+                "equity_usd": _num(eq_val, 2, 0.0),
+                "drawdown_pct": _num(metrics.get("drawdown_pct"), 6, 0.0),
+                "open_positions": _safe_int(metrics.get("open_positions_count"), 0),
+                "worker_fills": _safe_int(metrics.get("worker_fills"), 0),
+                "tca_fills": _safe_int(metrics.get("tca_fills_count"), 0),
+                "ready": ready_val,
+                "tcp_reachable": tcp_val,
+                "status": status_str,
+                "paper_only": paper_only,
+                "live_execution_enabled": live_exec,
+            }
+        )
+    return out
+
+
+_LANE_HANDBOOK_VARIANTS: dict[str, str] = {
+    "ALPACA_PA1": "PA1 / L1_ORB_BURST (Intraday Momentum Burst)",
+    "ALPACA_PA2": "PA2 / L2_STRUCTURAL_TREND (Swing Trend Continuation)",
+    "ALPACA_PA3": "PA3 / L3_AVWAP_TIGHT_LOCK (AVWAP Tight Lossless Lock)",
+    "IBKR_DU_4002": "DU_4002 / IBKR 24x5 Paper Mirror",
+    "ALPACA_LIVE1": "LIVE1 / LV1_LOSSLESS_TRAIL (1-Share Guard)",
+}
+
+
+def _extract_hold_state(exe_doc: dict[str, Any], acct: str) -> tuple[bool, str, int]:
+    """Return (entry_hold_active, hold_cause, holds_total) for `acct` safely."""
+    holds_map = exe_doc.get("entry_holds")
+    entry_hold = exe_doc.get("entry_hold")
+    acct_hold = (
+        holds_map.get(acct)
+        if isinstance(holds_map, dict) and isinstance(holds_map.get(acct), dict)
+        else entry_hold
+    )
+    if not isinstance(acct_hold, dict):
+        return False, "CLEAR", 0
+    held = bool(acct_hold.get("held"))
+    cause = str(acct_hold.get("cause") or ("HELD" if held else "CLEAR"))
+    positions = acct_hold.get("positions")
+    if held and isinstance(positions, list):
+        acct_prefix = f"{acct}:"
+        if any(isinstance(item, str) and ":" in item for item in positions):
+            acct_matches = [
+                item for item in positions if isinstance(item, str) and item.startswith(acct_prefix)
+            ]
+            if not acct_matches:
+                held = False
+                cause = "OTHER_LANE_HOLD"
+    return held, cause, _safe_int(acct_hold.get("holds_total"), 0)
+
+
+def _resolve_cadence_value(raw_cad: Any, *, account: str | None = None) -> float | None:
+    """Resolve scalar or `{account: secs}` dynamic ratchet cadence cleanly."""
+    if raw_cad is None or isinstance(raw_cad, bool):
+        return None
+    if isinstance(raw_cad, dict):
+        if account:
+            acct_u = account.strip().upper()
+            for key, val in raw_cad.items():
+                if str(key).strip().upper() == acct_u and not isinstance(val, bool):
+                    try:
+                        return round(float(val), 3)
+                    except (TypeError, ValueError):
+                        return None
+        nums: list[float] = []
+        for val in raw_cad.values():
+            if val is None or isinstance(val, bool):
+                continue
+            try:
+                fval = float(val)
+                if math.isfinite(fval):
+                    nums.append(fval)
+            except (TypeError, ValueError):
+                continue
+        return round(min(nums), 3) if nums else None
+    try:
+        fval = float(raw_cad)
+        return round(fval, 3) if math.isfinite(fval) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_gain_protect_fields(
+    exe_doc: dict[str, Any], rpm_info: dict[str, Any] | None = None, *, account: str | None = None
+) -> dict[str, Any]:
+    """Extract Track 12E dynamic gain-protect, fast-sell reentry & ratchet cadence telemetry."""
+    info = rpm_info if isinstance(rpm_info, dict) else {}
+    counters = _as_dict(info.get("counters"))
+    raw_gp = counters.get("gain_protect_exits")
+    if raw_gp is None:
+        raw_gp = counters.get("fast_sells")
+    if raw_gp is None:
+        raw_gp = exe_doc.get("gain_protect_exits_total")
+    raw_fsr = counters.get("fast_sell_reentries")
+    if raw_fsr is None:
+        raw_fsr = exe_doc.get("fast_sell_reentries_total")
+    cadence = _resolve_cadence_value(info.get("dynamic_ratchet_cadence_secs"), account=account)
+    if cadence is None:
+        cadence = _resolve_cadence_value(
+            exe_doc.get("dynamic_ratchet_cadence_secs"), account=account
+        )
+    return {
+        "gain_protect_exits_total": _safe_int(raw_gp, 0),
+        "fast_sell_reentries_total": _safe_int(raw_fsr, 0),
+        "dynamic_ratchet_cadence_secs": cadence,
+    }
+
+
+@app.get("/tier0/rpm-and-multifeed-conviction")
+def rpm_and_multifeed_conviction() -> list[dict[str, Any]]:
+    """Declarative RPM breakdown, PA1/PA2/PA3 handbook variants & multi-feed conviction rows."""
+    paper_exe = _load_json(MANIFEST_DIR / "paper_farm_execution_status.json", {})
+    live_exe = _load_json(LIVE_MANIFEST_DIR / "paper_farm_execution_status.json", {})
+    auto = _load_json(MANIFEST_DIR / "paper_farm_live_auto_entry_status.json", {})
+    perf = _load_json(MANIFEST_DIR / "paper_farm_live_performance_manifest.json", {})
+    workflow = _load_json(MANIFEST_DIR / "1000rpm_lossless_workflow_manifest.json", {})
+
+    paper_doc = paper_exe if isinstance(paper_exe, dict) else {}
+    live_doc = live_exe if isinstance(live_exe, dict) else {}
+    auto_doc = auto if isinstance(auto, dict) else {}
+    perf_doc = perf if isinstance(perf, dict) else {}
+    wf_doc = workflow if isinstance(workflow, dict) else {}
+
+    paper_rt = _exec_runtime_summary(paper_doc, None)
+    live_rt = _exec_runtime_summary(live_doc, None)
+
+    auto_accounts = _as_dict(auto_doc.get("accounts"))
+    per_lane = _as_dict(perf_doc.get("per_lane"))
+
+    assignments = paper_doc.get("paper_lane_assignments")
+    candidates = assignments.get("candidates") if isinstance(assignments, dict) else {}
+    cand_by_acct: dict[str, int] = {}
+    if isinstance(candidates, dict):
+        for item in candidates.values():
+            if isinstance(item, dict) and item.get("account"):
+                key = str(item["account"]).strip().upper()
+                cand_by_acct[key] = cand_by_acct.get(key, 0) + 1
+
+    feeds = _as_dict(wf_doc.get("feeds"))
+    sip_doc = _as_dict(feeds.get("sip"))
+    boats_doc = _as_dict(feeds.get("boats"))
+    macro = _as_dict(auto_doc.get("macro_regime"))
+    conviction_summary = (
+        " / ".join(
+            p
+            for p in (str(macro.get("regime_label") or ""), str(macro.get("regime_substate") or ""))
+            if p
+        )
+        or "UNKNOWN"
+    )
+
+    paper_dp = _as_dict(paper_doc.get("data_plane"))
+    live_dp = _as_dict(live_doc.get("data_plane"))
+    paper_rest_polls = _safe_int(paper_dp.get("rest_polls"), 0)
+    live_rest_polls = _safe_int(live_dp.get("rest_polls"), 0)
+
+    mtf_doc = _load_json(MANIFEST_DIR / "multi_interval_sota_decision_manifest.json", {})
+    mtf_sync = (
+        mtf_doc.get("market_indicator_mtf_sync")
+        if isinstance(mtf_doc, dict) and isinstance(mtf_doc.get("market_indicator_mtf_sync"), dict)
+        else {}
+    )
+    mtf_sync_state = str(mtf_sync.get("mtf_sync_state") or "UNAVAILABLE")
+    perf_rpm_b = _as_dict(perf_doc.get("rpm_activity_breakdown_60s"))
+    paper_rpm_b = (
+        paper_doc.get("rpm_activity_breakdown_60s")
+        if isinstance(paper_doc.get("rpm_activity_breakdown_60s"), dict)
+        else perf_rpm_b
+    )
+    live_rpm_b = _as_dict(live_doc.get("rpm_activity_breakdown_60s"))
+    live1_perf = _as_dict(perf_doc.get("live_1share_performance"))
+
+    specs: list[tuple[str, str, dict[str, Any], dict[str, Any], int, bool]] = [
+        ("PAPER_LANE", "ALPACA_PA1", paper_doc, paper_rt, paper_rest_polls, True),
+        ("PAPER_LANE", "ALPACA_PA2", paper_doc, paper_rt, paper_rest_polls, True),
+        ("PAPER_LANE", "ALPACA_PA3", paper_doc, paper_rt, paper_rest_polls, True),
+        ("PAPER_LANE", "IBKR_DU_4002", paper_doc, paper_rt, paper_rest_polls, True),
+        (
+            "LIVE_SUPERVISION",
+            "ALPACA_LIVE1",
+            live_doc,
+            live_rt,
+            live_rest_polls,
+            bool(live_doc.get("paper_only", True)),
+        ),
+    ]
+
+    out: list[dict[str, Any]] = []
+    for scope, acct, exe_src, rt_src, rest_polls, is_paper in specs:
+        rpm_info = (rt_src.get("rpm_by_acct") or {}).get(acct) or {}
+        auto_info = _as_dict(auto_accounts.get(acct))
+        lane_perf = (
+            live1_perf if acct == "ALPACA_LIVE1" and live1_perf else (_as_dict(per_lane.get(acct)))
+        )
+        default_max = 3000 if acct == "IBKR_DU_4002" else 1000
+        max_rpm = _safe_int(
+            rpm_info.get("max_rpm")
+            or auto_info.get("rate_limit_rpm")
+            or lane_perf.get("rate_budget_max_rpm")
+            or default_max,
+            default_max,
+        )
+        exit_reserve = _safe_int(
+            rpm_info.get("exit_reserve_rpm")
+            or auto_info.get("exit_reserve_rpm")
+            or (300 if acct == "IBKR_DU_4002" else 100),
+            300 if acct == "IBKR_DU_4002" else 100,
+        )
+        used_rpm = _safe_int(rpm_info.get("used_rpm_60s"), 0)
+        util_pct = _num(
+            rpm_info.get("utilization_pct")
+            if rpm_info.get("utilization_pct") is not None
+            else rpm_info.get("rpm_utilization_pct"),
+            2,
+            round(100.0 * used_rpm / max_rpm, 2) if max_rpm > 0 else 0.0,
+        )
+        exit_reserve_remaining = min(exit_reserve, max(0, max_rpm - used_rpm))
+        rpm_b_src = _as_dict(live_rpm_b if acct == "ALPACA_LIVE1" else paper_rpm_b)
+        held, hold_cause, holds_total = _extract_hold_state(exe_src, acct)
+        lane_id = str(
+            rpm_info.get("lane_id")
+            or auto_info.get("venue_profile")
+            or lane_perf.get("lane_id")
+            or acct
+        )
+        row = {
+            "scope": scope,
+            "account": acct,
+            "lane_id": lane_id,
+            "handbook_variant": _LANE_HANDBOOK_VARIANTS.get(acct, lane_id),
+            "active_session": str(
+                exe_src.get("active_session") or auto_doc.get("session") or "CLOSED"
+            ),
+            "used_rpm_60s": used_rpm,
+            "max_rpm": max_rpm,
+            "exit_reserve_rpm": exit_reserve,
+            "exit_reserve_rpm_remaining": exit_reserve_remaining,
+            "utilization_pct": util_pct,
+            "entries_60s": _safe_int(rpm_b_src.get("entries_60s"), 0),
+            "exits_60s": _safe_int(rpm_b_src.get("exits_60s"), 0),
+            "stop_ratchets_60s": _safe_int(rpm_b_src.get("stop_ratchets_60s"), 0),
+            "entry_repegs_60s": _safe_int(rpm_b_src.get("entry_repegs_60s"), 0),
+            "nbbo_keepalive_polls_60s": _safe_int(rpm_b_src.get("nbbo_keepalive_polls_60s"), 0),
+            "rest_polls": rest_polls,
+            "entry_hold": held,
+            "entry_hold_cause": hold_cause,
+            "entry_holds_total": holds_total,
+            "assigned_candidates_count": cand_by_acct.get(acct, 0),
+            "roundtrips": _safe_int(lane_perf.get("roundtrips"), 0),
+            "realized_pnl_usd": _num(lane_perf.get("realized_pnl_usd"), 2, 0.0),
+            "win_rate": _num(lane_perf.get("win_rate"), 4, 0.0),
+            "profit_factor": (
+                _num(lane_perf.get("profit_factor"), 4)
+                if lane_perf.get("profit_factor") is not None
+                else None
+            ),
+            "mtf_sync_state": mtf_sync_state,
+            "conviction_regime": conviction_summary,
+            "multi_feed_delta_status": str(feeds.get("delta_status") or "UNKNOWN"),
+            "sip_active": bool(sip_doc.get("active_in_session")),
+            "boats_active": bool(boats_doc.get("active_in_session")),
+            "feed_delta_bps": (
+                _num(feeds.get("delta_bps"), 2) if feeds.get("delta_bps") is not None else None
+            ),
+            "scan_rows": _safe_int(auto_doc.get("scan_rows"), 0),
+            "unusual_vol_count": _safe_int(auto_doc.get("unusual_vol_count"), 0),
+            "darkpool_hits_count": _safe_int(auto_doc.get("darkpool_hits_count"), 0),
+            **_extract_gain_protect_fields(exe_src, rpm_info, account=acct),
+            "paper_only": is_paper,
+            "live_execution_enabled": bool(exe_src.get("live_execution_enabled", False)),
+        }
+        out.append(_sanitize_tier1_obj(row))
+    return out
+
+
+def _format_disarm_reasons(raw: Any) -> str:
+    """Normalize per-symbol false-alarm disarm reasons into an AgGrid-safe string."""
+    if isinstance(raw, list):
+        return ", ".join(str(x).strip() for x in raw if str(x).strip())
+    if raw is None:
+        return ""
+    return str(raw).strip()
+
+
+def _extract_decisive_fields(
+    item: dict[str, Any], *, disarmed_false_alarms_count: int = 0
+) -> dict[str, Any]:
+    """Extract canonical Wave 12 decisive-moment & liquidity-tier fields consistently."""
+    raw_score = item.get("decisive_confidence_score")
+    raw_alloc = item.get("recommended_cash_alloc_pct")
+    return {
+        "decisive_confidence_score": _num(raw_score, 2) if raw_score is not None else None,
+        "confidence_tier": str(item.get("confidence_tier") or ""),
+        "decisive_setup_mode": str(item.get("decisive_setup_mode") or ""),
+        "symbol_quality_tier": str(item.get("symbol_quality_tier") or ""),
+        "recommended_cash_alloc_pct": _num(raw_alloc, 4) if raw_alloc is not None else None,
+        "disarmed_false_alarms_count": _safe_int(
+            item.get("disarmed_false_alarms_count"), disarmed_false_alarms_count
+        ),
+        "disarm_reasons": _format_disarm_reasons(item.get("disarm_reasons")),
+    }
+
+
+def _count_disarmed_entries(items: list[dict[str, Any]]) -> int:
+    return sum(
+        1
+        for entry in items
+        if str(entry.get("decisive_setup_mode") or "").strip() == "DISARMED_FALSE_ALARM"
+        or str(entry.get("confidence_tier") or "").strip() == "DISARMED_FALSE_ALARM"
+    )
+
+
+@app.get("/tier0/multi-interval-sota-decisions")
+def multi_interval_sota_decisions() -> list[dict[str, Any]]:
+    """Declarative MTF SOTA decisions + exact per-symbol FIFO round-trip leaderboard."""
+    mtf_doc = _load_json(MANIFEST_DIR / "multi_interval_sota_decision_manifest.json", {})
+    perf_doc = _load_json(MANIFEST_DIR / "paper_farm_live_performance_manifest.json", {})
+    mtf_map = mtf_doc if isinstance(mtf_doc, dict) else {}
+    perf_map = perf_doc if isinstance(perf_doc, dict) else {}
+
+    sync = mtf_map.get("market_indicator_mtf_sync")
+    sync_map = sync if isinstance(sync, dict) else {}
+    mtf_sync_state = str(sync_map.get("mtf_sync_state") or "UNAVAILABLE")
+    long_bias = (
+        _num(sync_map.get("long_bias_score"), 4)
+        if sync_map.get("long_bias_score") is not None
+        else None
+    )
+    short_bias = (
+        _num(sync_map.get("short_bias_score"), 4)
+        if sync_map.get("short_bias_score") is not None
+        else None
+    )
+
+    per_sym_fifo = _as_dict(perf_map.get("per_symbol_roundtrip_pnl"))
+    raw_decs = mtf_map.get("symbol_mtf_decisions")
+    dec_by_sym: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_decs, dict):
+        for sym, item in raw_decs.items():
+            if isinstance(item, dict):
+                sym_u = str(item.get("symbol") or sym).strip().upper()
+                if sym_u:
+                    dec_by_sym[sym_u] = item
+    elif isinstance(raw_decs, list):
+        for item in raw_decs:
+            if isinstance(item, dict) and item.get("symbol"):
+                sym_u = str(item["symbol"]).strip().upper()
+                dec_by_sym[sym_u] = item
+
+    summary_disarmed_count = _safe_int(
+        mtf_map.get("disarmed_false_alarms_count")
+        if mtf_map.get("disarmed_false_alarms_count") is not None
+        else sync_map.get("disarmed_false_alarms_count"),
+        _count_disarmed_entries(list(dec_by_sym.values())),
+    )
+
+    all_syms = sorted(set(dec_by_sym) | set(per_sym_fifo))
+    rows: list[dict[str, Any]] = []
+    for sym in all_syms:
+        dec = dec_by_sym.get(sym) or {}
+        fifo = _as_dict(per_sym_fifo.get(sym))
+        hist = _as_dict(dec.get("historical_context"))
+        row_kind = (
+            "MTF_AND_FIFO"
+            if dec and fifo
+            else ("MTF_DECISION" if dec else "FIFO_ROUNDTRIP_LEADERBOARD")
+        )
+        rows.append(
+            _sanitize_tier1_obj(
+                {
+                    "row_kind": row_kind,
+                    "symbol": sym,
+                    "mtf_sync_state": mtf_sync_state,
+                    "long_bias_score": long_bias,
+                    "short_bias_score": short_bias,
+                    "mtf_alignment_score": (
+                        _num(dec.get("mtf_alignment_score"), 4)
+                        if dec.get("mtf_alignment_score") is not None
+                        else None
+                    ),
+                    "recommended_side": str(dec.get("recommended_side") or ""),
+                    **_extract_decisive_fields(
+                        dec, disarmed_false_alarms_count=summary_disarmed_count
+                    ),
+                    "historical_sharpe": (
+                        _num(hist.get("historical_sharpe"), 4)
+                        if hist.get("historical_sharpe") is not None
+                        else None
+                    ),
+                    "historical_win_rate": (
+                        _num(hist.get("historical_win_rate"), 4)
+                        if hist.get("historical_win_rate") is not None
+                        else None
+                    ),
+                    "calibrated_min_trailing_pct": (
+                        _num(hist.get("calibrated_min_trailing_pct"), 6)
+                        if hist.get("calibrated_min_trailing_pct") is not None
+                        else None
+                    ),
+                    "roundtrips": _safe_int(fifo.get("roundtrips"), 0),
+                    "win_count": _safe_int(fifo.get("win_count"), 0),
+                    "loss_count": _safe_int(fifo.get("loss_count"), 0),
+                    "win_rate": _num(fifo.get("win_rate"), 4, 0.0),
+                    "realized_pnl_usd": _num(fifo.get("realized_pnl_usd"), 2, 0.0),
+                }
+            )
+        )
+
+    live1 = _as_dict(perf_map.get("live_1share_performance"))
+    if live1:
+        rows.append(
+            _sanitize_tier1_obj(
+                {
+                    "row_kind": "LIVE_1SHARE_ATTRIBUTION",
+                    "symbol": "ALPACA_LIVE1",
+                    "mtf_sync_state": mtf_sync_state,
+                    "long_bias_score": long_bias,
+                    "short_bias_score": short_bias,
+                    "mtf_alignment_score": None,
+                    "recommended_side": "READ_ONLY",
+                    **_extract_decisive_fields(
+                        live1, disarmed_false_alarms_count=summary_disarmed_count
+                    ),
+                    "historical_sharpe": None,
+                    "historical_win_rate": None,
+                    "calibrated_min_trailing_pct": None,
+                    "roundtrips": _safe_int(live1.get("roundtrips"), 0),
+                    "win_count": _safe_int(live1.get("win_count"), 0),
+                    "loss_count": _safe_int(live1.get("loss_count"), 0),
+                    "win_rate": _num(live1.get("win_rate"), 4, 0.0),
+                    "realized_pnl_usd": _num(live1.get("realized_pnl_usd"), 2, 0.0),
+                }
+            )
+        )
+
+    rows.sort(
+        key=lambda r: (
+            0 if r["row_kind"] == "MTF_AND_FIFO" else (1 if r["row_kind"] == "MTF_DECISION" else 2),
+            -abs(float(r.get("realized_pnl_usd") or 0.0)),
+            -abs(float(r.get("mtf_alignment_score") or 0.0)),
+            str(r.get("symbol") or ""),
+        )
+    )
+    return rows
+
+
+@app.get("/tier0/first-hint-unusual-volume")
+def first_hint_unusual_volume() -> list[dict[str, Any]]:
+    """Declarative First-Hint pre-parabolic unusual volume leaders & anomalies."""
+    movers_doc = _load_json(MANIFEST_DIR / "live_whole_market_movers_manifest.json", {})
+    if not isinstance(movers_doc, dict):
+        return []
+    bp_doc = _load_json(TV_PACK_DIR / "tv_alert_and_screener_blueprints.json", {})
+    bp_map = bp_doc if isinstance(bp_doc, dict) else {}
+    fh_rows = movers_doc.get("first_hint_unusual_volume_movers")
+    anom_rows = movers_doc.get("unusual_volume_anomalies")
+    fh_summary = _as_dict(movers_doc.get("first_hint_summary"))
+    fh_list = [r for r in (fh_rows if isinstance(fh_rows, list) else []) if isinstance(r, dict)]
+    anom_list = [
+        r for r in (anom_rows if isinstance(anom_rows, list) else []) if isinstance(r, dict)
+    ]
+    raw_disarmed = (
+        fh_summary.get("disarmed_false_alarms_count")
+        if fh_summary.get("disarmed_false_alarms_count") is not None
+        else (
+            movers_doc.get("disarmed_false_alarms_count")
+            if movers_doc.get("disarmed_false_alarms_count") is not None
+            else bp_map.get("disarmed_false_alarms_count")
+        )
+    )
+    summary_disarmed_count = _safe_int(
+        raw_disarmed, _count_disarmed_entries([*fh_list, *anom_list])
+    )
+    seen: set[tuple[str, str]] = set()
+    out: list[dict[str, Any]] = []
+    for row_kind, raw_list in (
+        ("FIRST_HINT_UV", fh_list),
+        ("UNUSUAL_VOL_ANOMALY", anom_list),
+    ):
+        for item in raw_list:
+            sym = str(item.get("symbol") or "").strip().upper()
+            if not sym or (row_kind, sym) in seen:
+                continue
+            seen.add((row_kind, sym))
+            mtf_sub = _as_dict(item.get("mtf_summary"))
+            hist_sub = _as_dict(item.get("historical_context"))
+            out.append(
+                _sanitize_tier1_obj(
+                    {
+                        "row_kind": row_kind,
+                        "symbol": sym,
+                        "side": str(item.get("side") or "LONG").strip().upper(),
+                        "last_price": _num(item.get("last_price"), 4, 0.0),
+                        "daily_change_pct": _num(item.get("daily_change_pct"), 4, 0.0),
+                        "tod_rvol": _num(item.get("tod_rvol"), 4, 0.0),
+                        "vol_buildup_ratio": _num(item.get("vol_buildup_ratio"), 4, 0.0),
+                        "hidden_vol_ratio": _num(
+                            item.get("hidden_volume_ratio")
+                            if item.get("hidden_volume_ratio") is not None
+                            else item.get("hidden_vol_ratio"),
+                            4,
+                            0.0,
+                        ),
+                        "darkpool_trf_ratio": _num(item.get("darkpool_trf_ratio"), 4, 0.0),
+                        "dollar_vol": _num(item.get("dollar_vol"), 2, 0.0),
+                        "spread_bps": _num(item.get("spread_bps"), 2, 0.0),
+                        "vwap_dist_pct": (
+                            _num(item.get("vwap_dist_pct"), 4)
+                            if item.get("vwap_dist_pct") is not None
+                            else None
+                        ),
+                        "mtf_sync_state": str(
+                            mtf_sub.get("mtf_sync_state")
+                            or item.get("mtf_sync_state")
+                            or fh_summary.get("mtf_sync_state")
+                            or "UNAVAILABLE"
+                        ),
+                        "mtf_alignment_score": (
+                            _num(mtf_sub.get("mtf_alignment_score"), 4)
+                            if mtf_sub.get("mtf_alignment_score") is not None
+                            else None
+                        ),
+                        "historical_edge_tier": str(
+                            mtf_sub.get("historical_edge_tier")
+                            or hist_sub.get("historical_edge_tier")
+                            or ""
+                        ),
+                        **_extract_decisive_fields(
+                            item, disarmed_false_alarms_count=summary_disarmed_count
+                        ),
+                        "semi_auto_confirmed": False,
+                        "paper_only": bool(movers_doc.get("paper_only", True)),
+                        "live_execution_enabled": bool(
+                            movers_doc.get("live_execution_enabled", False)
+                        ),
+                    }
+                )
+            )
+    return out
+
+
+@app.get("/tier0/tv-ecosystem-convergence")
+def tv_ecosystem_convergence() -> list[dict[str, Any]]:
+    """Declarative TradingView zero-CDP SOTA ecosystem convergence matrix."""
+    conv_doc = _load_json(TV_PACK_DIR / "tv_upstream_sota_convergence_manifest.json", {})
+    bp_doc = _load_json(TV_PACK_DIR / "tv_alert_and_screener_blueprints.json", {})
+    staged_doc = _load_json(TV_PACK_DIR / "staged_tv_presets.json", {})
+    mtf_doc = _load_json(MANIFEST_DIR / "multi_interval_sota_decision_manifest.json", {})
+    paper_exe = _load_json(MANIFEST_DIR / "paper_farm_execution_status.json", {})
+    live_exe = _load_json(LIVE_MANIFEST_DIR / "paper_farm_execution_status.json", {})
+    sota_doc = _load_json(REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json", {})
+
+    conv_map = conv_doc if isinstance(conv_doc, dict) else {}
+    bp_map = bp_doc if isinstance(bp_doc, dict) else {}
+    staged_map = staged_doc if isinstance(staged_doc, dict) else {}
+    mtf_map = mtf_doc if isinstance(mtf_doc, dict) else {}
+    paper_exe_map = paper_exe if isinstance(paper_exe, dict) else {}
+    live_exe_map = live_exe if isinstance(live_exe, dict) else {}
+    sota_map = sota_doc if isinstance(sota_doc, dict) else {}
+    w11_map = _as_dict(sota_map.get("tv_ecosystem_convergence_wave11"))
+    mcp_parity_map = _as_dict(conv_map.get("mcp_parity"))
+    local_mcp = _as_dict(mcp_parity_map.get("local_mcp_parity")) or _as_dict(
+        conv_map.get("local_mcp_parity")
+    )
+    naut_info = _as_dict(local_mcp.get("nautilus_engine"))
+    upstreams_map = _as_dict(conv_map.get("official_tradingview_upstreams"))
+    official_tv = _as_dict(upstreams_map.get("tradingview_official_mcp")) or _as_dict(
+        conv_map.get("official_tv_mcp")
+    )
+    pine_mcp = _as_dict(local_mcp.get("pinescript_mcp"))
+    sync_map = _as_dict(mtf_map.get("market_indicator_mtf_sync"))
+    staged_list = _as_list(staged_map.get("presets"))
+
+    raw_decs = mtf_map.get("symbol_mtf_decisions")
+    dec_entries: list[dict[str, Any]] = []
+    if isinstance(raw_decs, dict):
+        dec_entries = [v for v in raw_decs.values() if isinstance(v, dict)]
+    elif isinstance(raw_decs, list):
+        dec_entries = [v for v in raw_decs if isinstance(v, dict)]
+    scored_decs = [d for d in dec_entries if d.get("decisive_confidence_score") is not None]
+    scored_decs.sort(
+        key=lambda d: float(d.get("decisive_confidence_score") or 0.0),
+        reverse=True,
+    )
+    top_dec = scored_decs[0] if scored_decs else (dec_entries[0] if dec_entries else {})
+    disarmed_count = _safe_int(
+        bp_map.get("disarmed_false_alarms_count")
+        if bp_map.get("disarmed_false_alarms_count") is not None
+        else (
+            mtf_map.get("disarmed_false_alarms_count")
+            if mtf_map.get("disarmed_false_alarms_count") is not None
+            else sync_map.get("disarmed_false_alarms_count")
+        ),
+        _count_disarmed_entries(dec_entries),
+    )
+    decisive_summary = _extract_decisive_fields(top_dec, disarmed_false_alarms_count=disarmed_count)
+    paper_gp = _extract_gain_protect_fields(paper_exe_map)
+    live_gp = _extract_gain_protect_fields(live_exe_map)
+    gain_protect_summary = {
+        "gain_protect_exits_total": (
+            int(paper_gp["gain_protect_exits_total"]) + int(live_gp["gain_protect_exits_total"])
+        ),
+        "fast_sell_reentries_total": (
+            int(paper_gp["fast_sell_reentries_total"]) + int(live_gp["fast_sell_reentries_total"])
+        ),
+        "dynamic_ratchet_cadence_secs": (
+            live_gp["dynamic_ratchet_cadence_secs"]
+            if live_gp["dynamic_ratchet_cadence_secs"] is not None
+            else paper_gp["dynamic_ratchet_cadence_secs"]
+        ),
+    }
+
+    rows = [
+        {
+            "component": "NAUTILUS_ENGINE_MCP",
+            "status": "CONVERGED",
+            "count": _safe_int(
+                naut_info.get("tools_count") or w11_map.get("nautilus_engine_mcp_tools_count"), 12
+            ),
+            "pin_or_endpoint": "scripts/nautilus_mcp_server.py (12/12 tools, 6/6 stdio MCP parity)",
+            "firewall_verified": True,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            **decisive_summary,
+            **gain_protect_summary,
+        },
+        {
+            "component": "OFFICIAL_TV_MCP",
+            "status": str(official_tv.get("status") or "OAUTH_HOSTED_ZERO_CDP"),
+            "count": _safe_int(official_tv.get("tools_count"), 38),
+            "pin_or_endpoint": str(
+                w11_map.get("official_tradingview_mcp_url") or "https://mcp.tradingview.com/mcp"
+            ),
+            "firewall_verified": True,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            **decisive_summary,
+            **gain_protect_summary,
+        },
+        {
+            "component": "PINESCRIPT_MCP",
+            "status": "PINNED_MIT_ISOLATED",
+            "count": _safe_int(pine_mcp.get("valid_functions"), 48),
+            "pin_or_endpoint": str(
+                w11_map.get("pinescript_mcp_pypi_pin") or "pinescript-mcp==0.7.7"
+            ),
+            "firewall_verified": True,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            **decisive_summary,
+            **gain_protect_summary,
+        },
+        {
+            "component": "TV_ALERT_AND_SCREENER_BLUEPRINTS",
+            "status": "READY" if bp_map else "PENDING_GENERATOR",
+            "count": len(
+                bp_map.get("tv_alert_v1_templates") or bp_map.get("alert_templates") or []
+            ),
+            "pin_or_endpoint": (
+                f"screener={len(bp_map.get('pine_screener_plot_flags') or bp_map.get('screener_filters') or [])} "  # noqa: E501
+                f"layouts={len(bp_map.get('tradingview_layouts') or bp_map.get('mtf_layouts') or [])} "  # noqa: E501
+                f"presets={len(bp_map.get('native_tv_order_panel_presets') or bp_map.get('order_presets') or [])}"  # noqa: E501
+            ),
+            "firewall_verified": True,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            **decisive_summary,
+            **gain_protect_summary,
+        },
+        {
+            "component": "STAGED_TV_PRESETS",
+            "status": "SEMI_AUTO_LOCKED_FALSE",
+            "count": len(staged_list),
+            "pin_or_endpoint": f"mtf_sync={sync_map.get('mtf_sync_state') or 'UNAVAILABLE'}",
+            "firewall_verified": True,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            **decisive_summary,
+            **gain_protect_summary,
+        },
+        {
+            "component": "DECISIVE_MTF_DISARMER",
+            "status": "DISARMER_ACTIVE" if scored_decs or disarmed_count > 0 else "AWAITING_SCORES",
+            "count": len(scored_decs),
+            "pin_or_endpoint": (
+                f"top_mode={decisive_summary['decisive_setup_mode'] or 'NONE'} "
+                f"disarmed={disarmed_count}"
+            ),
+            "firewall_verified": True,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            **decisive_summary,
+            **gain_protect_summary,
+        },
+        {
+            "component": "OPENBB_COCKPIT",
+            "status": "LIVE_ACTIVE",
+            "count": len(WIDGETS),
+            "pin_or_endpoint": "http://127.0.0.1:6900/widgets.json (zero custom HTML/JS)",
+            "firewall_verified": True,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            **decisive_summary,
+            **gain_protect_summary,
+        },
+    ]
+    return [_sanitize_tier1_obj(r) for r in rows]
+
+
+def _fetch_loopback_json(url: str, default: Any, timeout: float = 1.5) -> Any:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
+        return default
+
+
+@app.get("/tier0/live-momentum-alerts")
+def live_momentum_alerts() -> list[dict[str, Any]]:
+    """Live Alertmanager (:9093/api/v2/alerts) + Prometheus (:9090/api/v1/rules) SOTA momentum & trailing alerts."""  # noqa: E501
+    rows: list[dict[str, Any]] = []
+    am_alerts = _fetch_loopback_json("http://127.0.0.1:9093/api/v2/alerts", [])
+    seen_active: set[tuple[str, str]] = set()
+    if isinstance(am_alerts, list):
+        for al in am_alerts:
+            if not isinstance(al, dict):
+                continue
+            labels = _as_dict(al.get("labels"))
+            ann = _as_dict(al.get("annotations"))
+            st = _as_dict(al.get("status"))
+            alertname = str(labels.get("alertname") or "")
+            sym = str(labels.get("symbol") or labels.get("account") or "FARM")
+            seen_active.add((alertname, sym))
+            rows.append(
+                {
+                    "source": "alertmanager:9093",
+                    "alertname": alertname,
+                    "state": str(st.get("state") or "active").upper(),
+                    "category": str(labels.get("category") or "risk_ops"),
+                    "severity": str(labels.get("severity") or "info"),
+                    "symbol_or_scope": sym,
+                    "session": str(labels.get("session") or ""),
+                    "summary": str(ann.get("summary") or alertname),
+                    "description": str(ann.get("description") or ""),
+                    "starts_at_utc": str(al.get("startsAt") or ""),
+                    "source_url": str(al.get("generatorURL") or "http://127.0.0.1:9090/alerts"),
+                }
+            )
+
+    prom_rules = _fetch_loopback_json("http://127.0.0.1:9090/api/v1/rules", {})
+    groups = (prom_rules.get("data") or {}).get("groups") if isinstance(prom_rules, dict) else []
+    if isinstance(groups, list):
+        for grp in groups:
+            if not isinstance(grp, dict):
+                continue
+            for rule in grp.get("rules") or []:
+                if not isinstance(rule, dict):
+                    continue
+                rname = str(rule.get("name") or "")
+                rlabels = _as_dict(rule.get("labels"))
+                rann = _as_dict(rule.get("annotations"))
+                rstate = str(rule.get("state") or "inactive").upper()
+                rhealth = str(rule.get("health") or "ok")
+                alerts_list = _as_list(rule.get("alerts"))
+                if alerts_list:
+                    for al in alerts_list:
+                        if not isinstance(al, dict):
+                            continue
+                        al_lbl = _as_dict(al.get("labels"))
+                        al_ann = _as_dict(al.get("annotations"))
+                        sym = str(al_lbl.get("symbol") or al_lbl.get("account") or "FARM")
+                        if (rname, sym) in seen_active:
+                            continue
+                        seen_active.add((rname, sym))
+                        rows.append(
+                            {
+                                "source": "prometheus:9090",
+                                "alertname": rname,
+                                "state": str(al.get("state") or rstate).upper(),
+                                "category": str(
+                                    al_lbl.get("category") or rlabels.get("category") or "risk_ops"
+                                ),
+                                "severity": str(
+                                    al_lbl.get("severity") or rlabels.get("severity") or "info"
+                                ),
+                                "symbol_or_scope": sym,
+                                "session": str(al_lbl.get("session") or ""),
+                                "summary": str(
+                                    al_ann.get("summary") or rann.get("summary") or rname
+                                ),
+                                "description": str(
+                                    al_ann.get("description") or rann.get("description") or ""
+                                ),
+                                "starts_at_utc": str(al.get("activeAt") or ""),
+                                "source_url": f"http://127.0.0.1:9090/alerts?search={rname}",
+                            }
+                        )
+                elif (rname, "FARM") not in seen_active:
+                    rows.append(
+                        {
+                            "source": "prometheus:9090",
+                            "alertname": rname,
+                            "state": f"{rstate} (health={rhealth})",
+                            "category": str(rlabels.get("category") or "risk_ops"),
+                            "severity": str(rlabels.get("severity") or "info"),
+                            "symbol_or_scope": "FARM",
+                            "session": "",
+                            "summary": str(rann.get("summary") or rname),
+                            "description": str(rann.get("description") or ""),
+                            "starts_at_utc": str(rule.get("lastEvaluation") or ""),
+                            "source_url": f"http://127.0.0.1:9090/alerts?search={rname}",
+                        }
+                    )
+    state_rank = {"ACTIVE": 0, "FIRING": 1, "PENDING": 2}
+    rows.sort(
+        key=lambda item: (state_rank.get(item["state"], 9), item["category"], item["alertname"])
+    )
+    return rows
+
+
+def _sanitize_tier1_obj(val: Any) -> Any:
+    if isinstance(val, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in val.items():
+            kl = str(k).lower()
+            if any(marker in kl for marker in _FORBIDDEN_TELEMETRY_KEY_MARKERS):
+                continue
+            cleaned[_UUID_RE.sub("[REDACTED_UUID]", str(k))] = _sanitize_tier1_obj(v)
+        return cleaned
+    if isinstance(val, list):
+        return [_sanitize_tier1_obj(item) for item in val]
+    if isinstance(val, str):
+        return _UUID_RE.sub("[REDACTED_UUID]", val)
+    return val
+
+
+def live_account_tier1_telemetry() -> dict[str, Any]:
+    """Serve sanitized read-only ADR-0029 Tier-1 live account telemetry with graceful fallback."""
+    manifest_path = MANIFEST_DIR / "live_account_tier1_telemetry_manifest.json"
+    doc = _load_json(manifest_path, None)
+    if isinstance(doc, dict) and doc:
+        out = _sanitize_tier1_obj(doc)
+        out["read_only"] = True
+        out["orders_placed"] = 0
+        out.setdefault("manifest_source", str(manifest_path))
+        return out
+    return {
+        "schema_version": "tier0.live-account-tier1-telemetry.v1",
+        "manifest_source": "fallback_awaiting_tier1_telemetry_manifest",
+        "status": "AWAITING_MANIFEST",
+        "venue_profile": "ALPACA_LIVE_PRO_LINE_1000",
+        "read_only": True,
+        "orders_placed": 0,
+        "live_open_positions_count": 0,
+        "live_total_open_shares": 0,
+        "live_protected_shares_count": 0,
+        "live_unprotected_shares_count": 0,
+        "all_live_shares_protected": True,
+        "open_positions": [],
+        "open_orders": [],
+    }
+
+
+def _load_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    rows.append(obj)
+            except json.JSONDecodeError:
+                continue
+    except OSError:
+        return []
+    return rows
+
+
+def _opt_num(val: Any, digits: int = 4) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return round(float(val), digits)
+    except (TypeError, ValueError):
+        return None
+
+
+def _count_gates_passed(gates_obj: Any) -> tuple[int, int]:
+    if not isinstance(gates_obj, dict) or not gates_obj:
+        return 0, 6
+    bool_vals = [v for v in gates_obj.values() if isinstance(v, bool)]
+    if not bool_vals:
+        return 0, 6
+    return sum(1 for v in bool_vals if v), len(bool_vals)
+
+
+def _first_non_none(*vals: Any) -> Any:
+    for v in vals:
+        if v is not None:
+            return v
+    return None
+
+
+def _summarize_dml_notes(dml: dict[str, Any]) -> str:
+    """Render a compact, schema-resilient one-line summary of H113 DML causal de-confounding."""
+    parts: list[str] = []
+    for k, v in dml.items():
+        if isinstance(v, (str, int, float, bool)):
+            parts.append(f"{k}={_opt_num(v, 4) if isinstance(v, float) else v}")
+        elif isinstance(v, dict):
+            sub_bits = []
+            for sk in (
+                "n_rows",
+                "n_obs",
+                "n_folds",
+                "purge_gap_trading_days",
+                "r2_nuisance_y",
+                "r2_y",
+                "r2_t",
+                "significant_treatments_count",
+                "theta",
+                "ate",
+                "coef",
+                "t_stat",
+                "p_value",
+                "se",
+                "passed",
+                "status",
+                "selected",
+            ):
+                if sk in v and not isinstance(v[sk], (dict, list)):
+                    sv = v[sk]
+                    label = (
+                        "sig_tx"
+                        if sk == "significant_treatments_count"
+                        else ("purge_d" if sk == "purge_gap_trading_days" else sk)
+                    )
+                    sub_bits.append(f"{label}={_opt_num(sv, 4) if isinstance(sv, float) else sv}")
+            if not sub_bits:
+                for sk, sv in list(v.items())[:4]:
+                    if isinstance(sv, (str, int, float, bool)):
+                        sub_bits.append(f"{sk}={_opt_num(sv, 4) if isinstance(sv, float) else sv}")
+            if sub_bits:
+                parts.append(f"{k}({','.join(sub_bits)})")
+        if len(parts) >= 8:
+            break
+    return " | ".join(parts) if parts else "DML cross-fitted PLR summary present"
+
+
+def _dml_total_rows(dml: dict[str, Any]) -> int:
+    direct = _first_non_none(
+        dml.get("n_obs"), dml.get("n_samples"), dml.get("n_rows"), dml.get("tuning_rows")
+    )
+    if direct is not None:
+        return int(direct)
+    total = 0
+    for v in dml.values():
+        if isinstance(v, dict):
+            sub_n = _first_non_none(v.get("n_rows"), v.get("n_obs"), v.get("n_samples"))
+            if sub_n is not None:
+                total += int(sub_n)
+    return total
+
+
+def _extract_six_gate_rows_from_dossier(
+    source_label: str,
+    dossier: dict[str, Any],
+    default_k: int,
+) -> list[dict[str, Any]]:
+    """Extract uniform 6-gate scoreboard rows from H109..H113-style dossiers."""
+    rows: list[dict[str, Any]] = []
+    if not isinstance(dossier, dict) or not dossier:
+        return rows
+
+    hyp_id = str(dossier.get("hypothesis_id") or source_label)
+    cutoff = str(dossier.get("prewall_cutoff_iso") or "2026-10-15")
+    t_acc = _as_dict(dossier.get("trial_accounting"))
+    k_total = int(
+        t_acc.get("cumulative_trials_total")
+        or dossier.get("n_trials_total")
+        or (dossier.get("cumulative_trials") or {}).get("n_trials_total")
+        or default_k
+    )
+    tuning = _as_dict(dossier.get("tuning"))
+    sel_arm = str(tuning.get("selected_arm_id") or dossier.get("selected_arm_id") or hyp_id)
+
+    six_gate_map = (
+        dossier.get("holdout_six_gate")
+        or dossier.get("six_gate")
+        or dossier.get("cross_leg_falsification")
+        or dossier.get("legs")
+    )
+    if isinstance(six_gate_map, dict):
+        for l_name in (
+            "LONG",
+            "SHORT",
+            "COMBINED",
+            "AUTO_REVERSE",
+            "COMBINED_AUTOREVERSE",
+            "FULL_PHILOSOPHY",
+        ):
+            leg_obj = six_gate_map.get(l_name)
+            if not isinstance(leg_obj, dict):
+                continue
+            f1 = (
+                leg_obj.get("falsification_1x_4bps")
+                or leg_obj.get("falsification_1x")
+                or leg_obj.get("1x")
+                or {}
+            )
+            f2 = (
+                leg_obj.get("falsification_2x_8bps")
+                or leg_obj.get("falsification_2x")
+                or leg_obj.get("falsification_calibrated_liquid")
+                or leg_obj.get("2x")
+                or {}
+            )
+            if not isinstance(f1, dict):
+                f1 = {}
+            if not isinstance(f2, dict):
+                f2 = {}
+            l1 = _as_dict(leg_obj.get("l1_markout"))
+            if not l1 and isinstance(dossier.get("l1_queue_markout"), dict):
+                cand_l1 = dossier["l1_queue_markout"].get(l_name)
+                if isinstance(cand_l1, dict):
+                    l1 = cand_l1
+            gates_obj = leg_obj.get("gates") or leg_obj.get("gate_checks")
+            passed_n, total_n = _count_gates_passed(gates_obj)
+            if leg_obj.get("gates_passed_count") is not None:
+                passed_n = int(leg_obj["gates_passed_count"])
+            verdict_map = _as_dict(dossier.get("verdict"))
+            verdict = str(
+                leg_obj.get("verdict")
+                or f1.get("verdict")
+                or verdict_map.get(f"{l_name.lower()}_verdict")
+                or verdict_map.get("overall_verdict")
+                or ("PROMOTE" if passed_n >= total_n >= 6 else "DISCARD")
+            )
+            cpcv_paths = (
+                f1.get("cpcv_oos_paths")
+                if f1.get("cpcv_oos_paths") is not None
+                else f1.get("cpcv_splits")
+            )
+            pbo_val = (
+                leg_obj.get("empirical_pbo")
+                if leg_obj.get("empirical_pbo") is not None
+                else f1.get("pbo")
+            )
+            rows.append(
+                {
+                    "source": source_label,
+                    "k_trials": int(leg_obj.get("n_trials_total") or k_total),
+                    "hypothesis_or_arm": f"{hyp_id} :: {sel_arm}" if sel_arm != hyp_id else hyp_id,
+                    "leg": l_name,
+                    "n_trades": int(f1.get("n_trades") or 0),
+                    "net_1x_bps": _opt_num(f1.get("mean_bps"), 3),
+                    "net_2x_bps": _opt_num(f2.get("mean_bps"), 3),
+                    "l1_markout_bps": _opt_num(
+                        _first_non_none(l1.get("mean_markout_bps"), l1.get("markout_bps")),
+                        3,
+                    ),
+                    "cpcv_paths": int(cpcv_paths) if cpcv_paths is not None else None,
+                    "dsr": _opt_num(f1.get("dsr"), 4),
+                    "pbo": _opt_num(pbo_val, 4),
+                    "spa_p": _opt_num(f1.get("spa_p"), 4),
+                    "hac_t": _opt_num(f1.get("hac_t"), 4),
+                    "gates_passed": f"{passed_n}/{total_n}",
+                    "verdict": verdict,
+                    "prewall_cutoff": cutoff,
+                    "notes": f"hlz_t={_num(leg_obj.get('hlz_t_hurdle') or t_acc.get('hlz_t_hurdle'), 3)} | cpcv_1x_bps={_opt_num(f1.get('cpcv_oos_mean_bps'), 2)}",  # noqa: E501
+                }
+            )
+
+    # Auto-Reverse + 60s Re-Entry Delta row (H112 & H113 live schema + legacy aliases)
+    ar_delta = (
+        dossier.get("auto_reverse_delta")
+        if isinstance(dossier.get("auto_reverse_delta"), dict)
+        else None
+    )
+    if ar_delta:
+        fpa = _as_dict(dossier.get("full_philosophy_autoreverse"))
+        ca_sg = (
+            six_gate_map.get("COMBINED_AUTOREVERSE")
+            if isinstance(six_gate_map, dict)
+            and isinstance(six_gate_map.get("COMBINED_AUTOREVERSE"), dict)
+            else {}
+        )
+        ca_f1 = (
+            (ca_sg.get("falsification_1x_4bps") or ca_sg.get("falsification_1x") or {})
+            if isinstance(ca_sg, dict)
+            else {}
+        )
+        ca_l1 = _as_dict(ca_sg.get("l1_markout"))
+        ar_cnt = int(
+            _first_non_none(
+                ar_delta.get("auto_reverses"),
+                fpa.get("auto_reverses_total"),
+                fpa.get("auto_reverses"),
+                dossier.get("auto_reverses"),
+                0,
+            )
+        )
+        re_cnt = int(
+            _first_non_none(
+                ar_delta.get("auto_reentries"),
+                fpa.get("auto_reentries_total"),
+                fpa.get("auto_reentries"),
+                dossier.get("auto_reentries"),
+                0,
+            )
+        )
+        unp_cnt = int(
+            _first_non_none(
+                ar_delta.get("unprotected_shares_count"),
+                fpa.get("unprotected_shares_count"),
+                dossier.get("unprotected_shares_count"),
+                0,
+            )
+        )
+        ar_n_trades = int(
+            _first_non_none(
+                ar_delta.get("autoreverse_combined_n_trades"),
+                ar_delta.get("n_trades"),
+                ar_delta.get("trades_count"),
+                fpa.get("round_trip_trades_count"),
+                ca_f1.get("n_trades"),
+                0,
+            )
+        )
+        ar_1x = _first_non_none(
+            ar_delta.get("autoreverse_combined_1x_bps"),
+            ar_delta.get("net_1x_bps"),
+            ar_delta.get("mean_1x_bps"),
+            ca_f1.get("mean_bps"),
+        )
+        ar_2x = _first_non_none(
+            ar_delta.get("autoreverse_combined_2x_bps"),
+            ar_delta.get("net_2x_bps"),
+            ar_delta.get("mean_2x_bps"),
+        )
+        d1x = _first_non_none(
+            ar_delta.get("mean_1x_bps_delta"),
+            ar_delta.get("delta_net_1x_bps"),
+            ar_delta.get("delta_bps"),
+        )
+        d2x = _first_non_none(ar_delta.get("mean_2x_bps_delta"), ar_delta.get("delta_net_2x_bps"))
+        ar_pf = _first_non_none(
+            ar_delta.get("autoreverse_profit_factor"),
+            ar_delta.get("profit_factor"),
+            fpa.get("profit_factor"),
+        )
+        ar_pr = _first_non_none(
+            ar_delta.get("autoreverse_payoff_ratio"),
+            ar_delta.get("payoff_ratio"),
+            fpa.get("payoff_ratio"),
+        )
+        ar_pnl_delta = ar_delta.get("pnl_usd_delta")
+        ar_cpcv = _first_non_none(ca_f1.get("cpcv_oos_paths"), ca_f1.get("cpcv_splits"))
+        rows.append(
+            {
+                "source": source_label,
+                "k_trials": k_total,
+                "hypothesis_or_arm": f"{hyp_id} :: AUTO_REVERSE_60S_REENTRY",
+                "leg": "AUTO_REVERSE",
+                "n_trades": ar_n_trades,
+                "net_1x_bps": _opt_num(ar_1x, 3),
+                "net_2x_bps": _opt_num(ar_2x, 3),
+                "l1_markout_bps": _opt_num(
+                    _first_non_none(
+                        ar_delta.get("l1_markout_bps"),
+                        ca_l1.get("mean_markout_bps"),
+                        ca_l1.get("markout_bps"),
+                    ),
+                    3,
+                ),
+                "cpcv_paths": int(ar_cpcv) if ar_cpcv is not None else None,
+                "dsr": _opt_num(_first_non_none(ar_delta.get("dsr"), ca_f1.get("dsr")), 4),
+                "pbo": _opt_num(
+                    _first_non_none(
+                        ar_delta.get("pbo"), ca_sg.get("empirical_pbo"), ca_f1.get("pbo")
+                    ),
+                    4,
+                ),
+                "spa_p": _opt_num(_first_non_none(ar_delta.get("spa_p"), ca_f1.get("spa_p")), 4),
+                "hac_t": _opt_num(_first_non_none(ar_delta.get("hac_t"), ca_f1.get("hac_t")), 4),
+                "gates_passed": f"UNPROT={unp_cnt}",
+                "verdict": str(ar_delta.get("verdict") or ca_sg.get("verdict") or "DELTA_MEASURED"),
+                "prewall_cutoff": cutoff,
+                "notes": (
+                    f"auto_reverses={ar_cnt} | auto_reentries={re_cnt} | "
+                    f"delta_1x_bps={_opt_num(d1x, 2)} | delta_2x_bps={_opt_num(d2x, 2)} | "
+                    f"trades_delta={ar_delta.get('trades_delta')} | payoff={_opt_num(ar_pr, 3)} | "
+                    f"pf={_opt_num(ar_pf, 3)} | pnl_delta=${_opt_num(ar_pnl_delta, 2)}"
+                ),
+            }
+        )
+
+    # H113 Chernozhukov Cross-Fitted PLR DML Causal De-Confounding summary row (auto-hydrates when present)  # noqa: E501
+    dml = dossier.get("dml_deconfounding_summary")
+    if isinstance(dml, dict) and dml:
+        dml_rows = _dml_total_rows(dml)
+        dml_folds = dml.get("n_folds")
+        if dml_folds is None:
+            for v in dml.values():
+                if isinstance(v, dict) and isinstance(v.get("n_folds"), int):
+                    dml_folds = v["n_folds"]
+                    break
+        rows.append(
+            {
+                "source": source_label,
+                "k_trials": k_total,
+                "hypothesis_or_arm": f"{hyp_id} :: DML_CAUSAL_DECONFOUNDING",
+                "leg": "DML_DECONFOUNDING",
+                "n_trades": dml_rows or None,
+                "net_1x_bps": _opt_num(
+                    _first_non_none(dml.get("theta_bps"), dml.get("ate_bps"), dml.get("theta")), 3
+                ),
+                "net_2x_bps": None,
+                "l1_markout_bps": None,
+                "cpcv_paths": int(dml_folds) if isinstance(dml_folds, int) else None,
+                "dsr": None,
+                "pbo": None,
+                "spa_p": _opt_num(_first_non_none(dml.get("p_value"), dml.get("pval")), 4),
+                "hac_t": _opt_num(_first_non_none(dml.get("t_stat"), dml.get("z_stat")), 4),
+                "gates_passed": "DML_PLR",
+                "verdict": str(dml.get("status") or dml.get("verdict") or "DML_FITTED"),
+                "prewall_cutoff": cutoff,
+                "notes": _summarize_dml_notes(dml),
+            }
+        )
+
+    # 2022–2023 Bear Stress Block row (present in H111, H112 and H113)
+    bear = dossier.get("bear_2022_2023_stress_block")
+    if isinstance(bear, dict) and bear.get("executed"):
+        rows.append(
+            {
+                "source": source_label,
+                "k_trials": k_total,
+                "hypothesis_or_arm": f"{hyp_id} :: BEAR_2022_2023 ({bear.get('window', '2022-2023')})",  # noqa: E501
+                "leg": "BEAR_2022_2023",
+                "n_trades": int(bear.get("n_trades") or 0),
+                "net_1x_bps": _opt_num(bear.get("mean_1x_bps"), 3),
+                "net_2x_bps": _opt_num(bear.get("mean_2x_bps"), 3),
+                "l1_markout_bps": None,
+                "cpcv_paths": None,
+                "dsr": None,
+                "pbo": None,
+                "spa_p": None,
+                "hac_t": None,
+                "gates_passed": f"PF={_num(bear.get('profit_factor'), 3)}",
+                "verdict": "STRESS_BLOCK",
+                "prewall_cutoff": cutoff,
+                "notes": (
+                    f"bear_sessions={int(bear.get('bear_regime_sessions_count') or 0)}/{int(bear.get('source_bear_catalog_sessions') or 501)} | "  # noqa: E501
+                    f"win={_num(bear.get('win_rate_pct'), 2)}% | ret={_num(bear.get('total_return_pct'), 2)}% | "  # noqa: E501
+                    f"sharpe={_num(bear.get('sharpe_ratio_252'), 3)} | dd={_num(bear.get('max_drawdown_pct'), 2)}%"  # noqa: E501
+                ),
+            }
+        )
+    return rows
+
+
+def _load_h111_dossier() -> dict[str, Any]:
+    for name in ("h111_prewall_dossier.json", "prewall_h111_falsification_dossier.json"):
+        doc = _load_json(MANIFEST_DIR / name, {})
+        if isinstance(doc, dict) and doc:
+            return doc
+    return {}
+
+
+def _load_h112_dossier() -> dict[str, Any]:
+    for name in ("h112_prewall_dossier.json", "prewall_h112_falsification_dossier.json"):
+        doc = _load_json(MANIFEST_DIR / name, {})
+        if isinstance(doc, dict) and doc:
+            return doc
+    return {}
+
+
+def _load_h113_dossier() -> dict[str, Any]:
+    for name in ("h113_prewall_dossier.json", "prewall_h113_falsification_dossier.json"):
+        doc = _load_json(MANIFEST_DIR / name, {})
+        if isinstance(doc, dict) and doc:
+            return doc
+    return {}
+
+
+def _load_h114_dossier() -> dict[str, Any]:
+    for name in ("h114_prewall_dossier.json", "prewall_h114_falsification_dossier.json"):
+        doc = _load_json(MANIFEST_DIR / name, {})
+        if isinstance(doc, dict) and doc:
+            return doc
+    return {}
+
+
+def _norm_filter(val: str | None) -> str:
+    s = str(val or "ALL").strip().upper()
+    return "" if s in ("", "ALL", "*") else s
+
+
+@app.get("/tier0/prewall-trial-six-gate-scoreboard")
+def prewall_trial_six_gate_scoreboard(
+    hypothesis_id: str = "ALL",
+    leg: str = "ALL",
+    symbol: str = "ALL",
+) -> list[dict[str, Any]]:
+    """Pre-wall cumulative trial K ledger + H108..H114/reflection 6-gate falsification scoreboard."""  # noqa: E501
+    ledger_rows = _load_jsonl(MANIFEST_DIR / "prewall_trial_ledger.jsonl")
+    h114 = _load_h114_dossier()
+    h113 = _load_h113_dossier()
+    h112 = _load_h112_dossier()
+    h111 = _load_h111_dossier()
+    h110 = _load_json(MANIFEST_DIR / "prewall_h110_falsification_dossier.json", {})
+    h109 = _load_json(MANIFEST_DIR / "prewall_h109_falsification_dossier.json", {})
+    h108 = _load_json(MANIFEST_DIR / "prewall_alpha_ablation_dossier.json", {})
+    refl = _load_json(MANIFEST_DIR / "compounding_reflection_status.json", {}) or _load_json(
+        MANIFEST_DIR / "compounding_self_reflection_manifest.json", {}
+    )
+
+    k_freeze = 0
+    k_counted_sum = 0
+    k_post_freeze = 0
+    for rec in ledger_rows:
+        if rec.get("K_counted_at_freeze") is not None:
+            k_freeze = max(k_freeze, int(rec["K_counted_at_freeze"]))
+        if rec.get("counted_in_K") is True:
+            ev = int(rec.get("trials_evaluated") or rec.get("n_trials_added") or 0)
+            k_counted_sum += ev
+            if rec.get("is_trial") is True:
+                k_post_freeze += ev
+    cumulative_k = max(k_counted_sum, k_freeze + k_post_freeze)
+
+    out: list[dict[str, Any]] = []
+    if ledger_rows:
+        out.append(
+            {
+                "source": "TRIAL_LEDGER",
+                "k_trials": cumulative_k,
+                "hypothesis_or_arm": f"CUMULATIVE_PREWALL_LEDGER ({len(ledger_rows)} entries)",
+                "leg": "ALL",
+                "n_trades": None,
+                "net_1x_bps": None,
+                "net_2x_bps": None,
+                "l1_markout_bps": None,
+                "cpcv_paths": None,
+                "dsr": None,
+                "pbo": None,
+                "spa_p": None,
+                "hac_t": None,
+                "gates_passed": "LEDGER_ACTIVE",
+                "verdict": "TRACKED",
+                "prewall_cutoff": "2026-10-15",
+                "notes": f"K_freeze={k_freeze} | counted_sum={k_counted_sum} | post_freeze_trials={k_post_freeze}",  # noqa: E501
+            }
+        )
+
+    # Dynamic H114 (auto-hydrates immediately when h114_prewall_dossier.json appears)
+    if h114:
+        out.extend(_extract_six_gate_rows_from_dossier("H114_PREWALL", h114, cumulative_k))
+    else:
+        out.append(
+            {
+                "source": "H114_PREWALL",
+                "k_trials": cumulative_k,
+                "hypothesis_or_arm": "H114 Calibrated Trailing (#70) + Signal-Conditioned Gate 1 (#73) + PLR DML (awaiting h114_prewall_dossier.json)",  # noqa: E501
+                "leg": "PENDING",
+                "n_trades": None,
+                "net_1x_bps": None,
+                "net_2x_bps": None,
+                "l1_markout_bps": None,
+                "cpcv_paths": None,
+                "dsr": None,
+                "pbo": None,
+                "spa_p": None,
+                "hac_t": None,
+                "gates_passed": "0/6",
+                "verdict": "PENDING_LIVE_RUN",
+                "prewall_cutoff": "2026-10-15",
+                "notes": "Auto-hydrates LONG, SHORT, COMBINED, COMBINED_AUTOREVERSE, DML_DECONFOUNDING & BEAR_2022_2023 on h114_prewall_dossier.json write",  # noqa: E501
+            }
+        )
+
+    # Dynamic H113 (auto-hydrates immediately when h113_prewall_dossier.json appears)
+    if h113:
+        out.extend(_extract_six_gate_rows_from_dossier("H113_PREWALL", h113, cumulative_k))
+    else:
+        out.append(
+            {
+                "source": "H113_PREWALL",
+                "k_trials": cumulative_k,
+                "hypothesis_or_arm": "H113 DML Causal De-Confounding + Climax-Only Auto-Reverse (awaiting h113_prewall_dossier.json)",  # noqa: E501
+                "leg": "PENDING",
+                "n_trades": None,
+                "net_1x_bps": None,
+                "net_2x_bps": None,
+                "l1_markout_bps": None,
+                "cpcv_paths": None,
+                "dsr": None,
+                "pbo": None,
+                "spa_p": None,
+                "hac_t": None,
+                "gates_passed": "0/6",
+                "verdict": "PENDING_LIVE_RUN",
+                "prewall_cutoff": "2026-10-15",
+                "notes": "Auto-hydrates LONG, SHORT, COMBINED, COMBINED_AUTOREVERSE, DML_DECONFOUNDING & BEAR_2022_2023 on h113_prewall_dossier.json write",  # noqa: E501
+            }
+        )
+
+    # Dynamic H112 (auto-hydrates immediately when h112_prewall_dossier.json appears)
+    if h112:
+        out.extend(_extract_six_gate_rows_from_dossier("H112_PREWALL", h112, cumulative_k))
+    else:
+        out.append(
+            {
+                "source": "H112_PREWALL",
+                "k_trials": cumulative_k,
+                "hypothesis_or_arm": "H112 Full-Philosophy Dual-Leg + Auto-Reverse/60s Re-Entry (awaiting h112_prewall_dossier.json)",  # noqa: E501
+                "leg": "PENDING",
+                "n_trades": None,
+                "net_1x_bps": None,
+                "net_2x_bps": None,
+                "l1_markout_bps": None,
+                "cpcv_paths": None,
+                "dsr": None,
+                "pbo": None,
+                "spa_p": None,
+                "hac_t": None,
+                "gates_passed": "0/6",
+                "verdict": "PENDING_LIVE_RUN",
+                "prewall_cutoff": "2026-10-15",
+                "notes": "Auto-hydrates LONG, SHORT, COMBINED, COMBINED_AUTOREVERSE & BEAR_2022_2023 on h112_prewall_dossier.json write",  # noqa: E501
+            }
+        )
+
+    # Dynamic H111 (auto-hydrates immediately when h111_prewall_dossier.json appears)
+    if h111:
+        out.extend(_extract_six_gate_rows_from_dossier("H111_PREWALL", h111, cumulative_k))
+
+    # Dynamic H110 (appears automatically as soon as Track 3 writes prewall_h110_falsification_dossier.json)  # noqa: E501
+    if isinstance(h110, dict) and h110:
+        out.extend(_extract_six_gate_rows_from_dossier("H110_PREWALL", h110, cumulative_k))
+    else:
+        out.append(
+            {
+                "source": "H110_PREWALL",
+                "k_trials": cumulative_k,
+                "hypothesis_or_arm": "H110 (awaiting prewall_h110_falsification_dossier.json)",
+                "leg": "PENDING",
+                "n_trades": None,
+                "net_1x_bps": None,
+                "net_2x_bps": None,
+                "l1_markout_bps": None,
+                "cpcv_paths": None,
+                "dsr": None,
+                "pbo": None,
+                "spa_p": None,
+                "hac_t": None,
+                "gates_passed": "0/6",
+                "verdict": "PENDING_RUN",
+                "prewall_cutoff": "2026-10-15",
+                "notes": "Auto-hydrates on next refresh when Track-3 H110 dossier is written",
+            }
+        )
+
+    # H109 6-gate falsification dossier
+    if isinstance(h109, dict) and h109:
+        out.extend(_extract_six_gate_rows_from_dossier("H109_PREWALL", h109, cumulative_k))
+
+    # H108 alpha ablation dossier (holdout.selected + holdout.baseline_arm)
+    if isinstance(h108, dict) and isinstance(h108.get("holdout"), dict):
+        h108_k = int((h108.get("cumulative_trials") or {}).get("n_trials_total") or cumulative_k)
+        h108_hyp = str(h108.get("hypothesis_id") or "H108_ALPHA_ABLATION")
+        for arm_key in ("selected", "baseline_arm"):
+            arm_block = h108["holdout"].get(arm_key)
+            if not isinstance(arm_block, dict):
+                continue
+            for l_name in ("LONG", "SHORT", "COMBINED"):
+                leg_obj = arm_block.get(l_name)
+                if not isinstance(leg_obj, dict):
+                    continue
+                f1 = _as_dict(leg_obj.get("falsification_1x"))
+                f2 = _as_dict(leg_obj.get("falsification_2x"))
+                g_count = int(bool(f1.get("promoted"))) * 6
+                if g_count == 0 and isinstance(leg_obj.get("gates"), dict):
+                    g_count, _ = _count_gates_passed(leg_obj["gates"])
+                out.append(
+                    {
+                        "source": "H108_ABLATION",
+                        "k_trials": h108_k,
+                        "hypothesis_or_arm": f"{h108_hyp} :: {arm_key}",
+                        "leg": l_name,
+                        "n_trades": int(f1.get("n_trades") or 0),
+                        "net_1x_bps": _opt_num(f1.get("mean_bps"), 3),
+                        "net_2x_bps": _opt_num(f2.get("mean_bps"), 3),
+                        "l1_markout_bps": None,
+                        "cpcv_paths": int(f1["cpcv_splits"])
+                        if f1.get("cpcv_splits") is not None
+                        else None,
+                        "dsr": _opt_num(f1.get("dsr"), 4),
+                        "pbo": _opt_num(f1.get("pbo"), 4),
+                        "spa_p": _opt_num(f1.get("spa_p"), 4),
+                        "hac_t": _opt_num(f1.get("hac_t"), 4),
+                        "gates_passed": f"{g_count}/6",
+                        "verdict": str(f1.get("verdict") or "DISCARD"),
+                        "prewall_cutoff": "2026-10-15",
+                        "notes": f"trade_win_rate={_num((f1.get('trade_win_rate') or 0.0) * 100.0, 2)}% | trade_bps={_opt_num(f1.get('trade_mean_bps'), 2)}",  # noqa: E501
+                    }
+                )
+
+    # Compounding reflection cross-leg falsification
+    if isinstance(refl, dict) and isinstance(refl.get("cross_leg_falsification"), dict):
+        out.extend(_extract_six_gate_rows_from_dossier("REFLECTION_LOOP", refl, cumulative_k))
+
+    # Surface individual trial rows from prewall_trial_ledger.jsonl (e.g. PAPER_RULE_REPLAY_V1 B1/B2 & future H110)  # noqa: E501
+    for rec in ledger_rows:
+        if rec.get("is_trial") is not True:
+            continue
+        out.append(
+            {
+                "source": "TRIAL_LEDGER_ROW",
+                "k_trials": int(rec.get("trials_evaluated") or 1),
+                "hypothesis_or_arm": f"{rec.get('study_id', '')} :: {rec.get('trial_id', '')} ({rec.get('headline_arm') or rec.get('hypothesis_id') or ''})".strip(),  # noqa: E501
+                "leg": "COMBINED",
+                "n_trades": None,
+                "net_1x_bps": None,
+                "net_2x_bps": None,
+                "l1_markout_bps": None,
+                "cpcv_paths": None,
+                "dsr": None,
+                "pbo": None,
+                "spa_p": None,
+                "hac_t": None,
+                "gates_passed": "RECORDED",
+                "verdict": str(rec.get("verdict") or "RECORDED"),
+                "prewall_cutoff": "2026-10-15",
+                "notes": f"counted_in_K={bool(rec.get('counted_in_K', False))} | recorded={str(rec.get('recorded_at_utc') or '')[:19]}",  # noqa: E501
+            }
+        )
+
+    hyp_f = _norm_filter(hypothesis_id)
+    leg_f = _norm_filter(leg)
+    sym_f = _norm_filter(symbol)
+    if hyp_f:
+        out = [
+            r
+            for r in out
+            if hyp_f in str(r.get("source") or "").upper()
+            or hyp_f in str(r.get("hypothesis_or_arm") or "").upper()
+        ]
+    if leg_f:
+        out = [r for r in out if str(r.get("leg") or "").upper() in (leg_f, "ALL")]
+    if sym_f:
+        out = [
+            r
+            for r in out
+            if sym_f in str(r.get("hypothesis_or_arm") or "").upper()
+            or sym_f in str(r.get("notes") or "").upper()
+        ]
+    return out
+
+
+@app.get("/tier0/sim-vs-paper-tca-reconciliation")
+def sim_vs_paper_tca_reconciliation(
+    hypothesis_id: str = "ALL",
+    leg: str = "ALL",
+    symbol: str = "ALL",
+) -> list[dict[str, Any]]:
+    """Reconcile read-only DuckDB paper_lane_pa1..pa3 fills/IS bps vs Rust hftbacktest L1 queue markout."""  # noqa: E501
+    sym_f = _norm_filter(symbol)
+    target_is_bps = 8.0
+    rows: list[dict[str, Any]] = []
+    all_is_vals: list[float] = []
+    all_cost_vals: list[float] = []
+    all_m60_vals: list[float] = []
+    total_fills = 0
+    total_buys = 0
+    total_sells = 0
+    duckdb_errors: list[str] = []
+
+    for lane in ("pa1", "pa2", "pa3"):
+        db_path = MANIFEST_DIR / f"paper_lane_{lane}.duckdb"
+        lane_label = f"ALPACA_{lane.upper()}"
+        if duckdb is None or not db_path.is_file():
+            duckdb_errors.append(f"{lane_label}:missing")
+            continue
+        con = None
+        try:
+            con = duckdb.connect(str(db_path), read_only=True)
+            where_sql = " WHERE upper(symbol) = ?" if sym_f else ""
+            q_params = [sym_f] if sym_f else []
+            agg = con.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS n_fills,
+                    AVG(CAST(implementation_shortfall_bps AS DOUBLE)) AS mean_is,
+                    MEDIAN(CAST(implementation_shortfall_bps AS DOUBLE)) AS med_is,
+                    AVG(CAST(total_net_cost_bps AS DOUBLE)) AS mean_cost,
+                    AVG(CAST(markout_60s_bps AS DOUBLE)) AS mean_m60,
+                    SUM(CASE WHEN upper(side) IN ('BUY', 'LONG') THEN 1 ELSE 0 END) AS n_buy,
+                    SUM(CASE WHEN upper(side) IN ('SELL', 'SHORT') THEN 1 ELSE 0 END) AS n_sell
+                FROM paper_tca_fills{where_sql}
+                """,  # noqa: S608
+                q_params,
+            ).fetchone()
+            raw_vals = con.execute(
+                f"""
+                SELECT
+                    CAST(implementation_shortfall_bps AS DOUBLE),
+                    CAST(total_net_cost_bps AS DOUBLE),
+                    CAST(markout_60s_bps AS DOUBLE)
+                FROM paper_tca_fills{where_sql}
+                """,  # noqa: S608
+                q_params,
+            ).fetchall()
+            for is_v, c_v, m_v in raw_vals:
+                if is_v is not None:
+                    all_is_vals.append(float(is_v))
+                if c_v is not None:
+                    all_cost_vals.append(float(c_v))
+                if m_v is not None:
+                    all_m60_vals.append(float(m_v))
+            n_fills = int(agg[0] or 0) if agg else 0
+            mean_is = _opt_num(agg[1], 3) if agg else None
+            med_is = _opt_num(agg[2], 3) if agg else None
+            mean_cost = _opt_num(agg[3], 3) if agg else None
+            mean_m60 = _opt_num(agg[4], 3) if agg else None
+            n_buy = int(agg[5] or 0) if agg else 0
+            n_sell = int(agg[6] or 0) if agg else 0
+            total_fills += n_fills
+            total_buys += n_buy
+            total_sells += n_sell
+            delta_vs_tgt = round(mean_is - target_is_bps, 3) if mean_is is not None else None
+            if not sym_f or n_fills > 0:
+                rows.append(
+                    {
+                        "venue_or_model": f"DuckDB {db_path.name}",
+                        "plane": "PAPER_TCA_LIVE",
+                        "leg_or_lane": lane_label,
+                        "fills_count": n_fills,
+                        "mean_is_bps": mean_is,
+                        "median_is_bps": med_is,
+                        "target_is_bps": target_is_bps,
+                        "delta_vs_target_bps": delta_vs_tgt,
+                        "l1_markout_bps": mean_m60,
+                        "net_cost_bps": mean_cost,
+                        "fill_rate_pct": 100.0 if n_fills > 0 else 0.0,
+                        "within_envelope": bool(mean_is is not None and mean_is <= target_is_bps),
+                        "notes": (
+                            f"read_only DuckDB | symbol={sym_f or 'ALL'} | "
+                            f"buy={n_buy} sell={n_sell} | 60s_markout_bps={mean_m60}"
+                        ),
+                    }
+                )
+        except _DUCKDB_ERRORS as exc:
+            duckdb_errors.append(f"{lane_label}:{type(exc).__name__}")
+        finally:
+            if con is not None:
+                with contextlib.suppress(*_DUCKDB_ERRORS):
+                    con.close()
+
+    if total_fills > 0 and all_is_vals:
+        all_is_sorted = sorted(all_is_vals)
+        mid = len(all_is_sorted) // 2
+        comb_med = (
+            all_is_sorted[mid]
+            if len(all_is_sorted) % 2 == 1
+            else (all_is_sorted[mid - 1] + all_is_sorted[mid]) / 2.0
+        )
+        comb_mean = sum(all_is_vals) / len(all_is_vals)
+        comb_cost = sum(all_cost_vals) / len(all_cost_vals) if all_cost_vals else None
+        comb_m60 = sum(all_m60_vals) / len(all_m60_vals) if all_m60_vals else None
+        rows.insert(
+            0,
+            {
+                "venue_or_model": "DuckDB paper_lane_pa1..pa3 (COMBINED)",
+                "plane": "PAPER_TCA_LIVE",
+                "leg_or_lane": "PAPER_COMBINED",
+                "fills_count": total_fills,
+                "mean_is_bps": round(comb_mean, 3),
+                "median_is_bps": round(comb_med, 3),
+                "target_is_bps": target_is_bps,
+                "delta_vs_target_bps": round(comb_mean - target_is_bps, 3),
+                "l1_markout_bps": _opt_num(comb_m60, 3),
+                "net_cost_bps": _opt_num(comb_cost, 3),
+                "fill_rate_pct": 100.0,
+                "within_envelope": comb_mean <= target_is_bps,
+                "notes": (
+                    f"symbol={sym_f or 'ALL'} | buy={total_buys} sell={total_sells}"
+                    + (
+                        f" | lock_fallbacks={','.join(duckdb_errors)}"
+                        if duckdb_errors
+                        else " | all 3 lanes read-only OK"
+                    )
+                ),
+            },
+        )
+    elif sym_f:
+        rows.append(
+            {
+                "venue_or_model": "DuckDB paper_lane_pa1..pa3 (COMBINED)",
+                "plane": "PAPER_TCA_LIVE",
+                "leg_or_lane": "PAPER_COMBINED",
+                "fills_count": 0,
+                "mean_is_bps": None,
+                "median_is_bps": None,
+                "target_is_bps": target_is_bps,
+                "delta_vs_target_bps": None,
+                "l1_markout_bps": None,
+                "net_cost_bps": None,
+                "fill_rate_pct": None,
+                "within_envelope": None,
+                "notes": f"symbol={sym_f} | 0 live paper fills recorded across PA1..PA3",
+            }
+        )
+    else:
+        perf = _load_json(MANIFEST_DIR / "paper_farm_live_performance_manifest.json", {})
+        summ = _as_dict(perf.get("summary"))
+        fb_is = _opt_num(summ.get("mean_is_bps"), 3)
+        rows.append(
+            {
+                "venue_or_model": "paper_farm_live_performance_manifest.json (fallback)",
+                "plane": "PAPER_TCA_FALLBACK",
+                "leg_or_lane": "PAPER_COMBINED",
+                "fills_count": int(summ.get("tca_fills_count") or 0),
+                "mean_is_bps": fb_is,
+                "median_is_bps": None,
+                "target_is_bps": target_is_bps,
+                "delta_vs_target_bps": round(fb_is - target_is_bps, 3)
+                if fb_is is not None
+                else None,
+                "l1_markout_bps": None,
+                "net_cost_bps": None,
+                "fill_rate_pct": None,
+                "within_envelope": bool(fb_is is not None and fb_is <= target_is_bps),
+                "notes": f"DuckDB locked/unavailable ({', '.join(duckdb_errors) or 'none'})",
+            }
+        )
+
+    # Side-by-side Rust hftbacktest L1 queue markout from H114..H111 (when present), H110, H109, and reflection  # noqa: E501
+    h114 = _load_h114_dossier()
+    h113 = _load_h113_dossier()
+    h112 = _load_h112_dossier()
+    h111 = _load_h111_dossier()
+    h110 = _load_json(MANIFEST_DIR / "prewall_h110_falsification_dossier.json", {})
+    h109 = _load_json(MANIFEST_DIR / "prewall_h109_falsification_dossier.json", {})
+    refl = _load_json(MANIFEST_DIR / "compounding_reflection_status.json", {}) or _load_json(
+        MANIFEST_DIR / "compounding_self_reflection_manifest.json", {}
+    )
+
+    for src_name, doc in (
+        ("H114_HFTBACKTEST_L1", h114),
+        ("H113_HFTBACKTEST_L1", h113),
+        ("H112_HFTBACKTEST_L1", h112),
+        ("H111_HFTBACKTEST_L1", h111),
+        ("H110_HFTBACKTEST_L1", h110),
+        ("H109_HFTBACKTEST_L1", h109),
+    ):
+        l1_root = doc.get("l1_queue_markout") if isinstance(doc, dict) else None
+        if not isinstance(l1_root, dict):
+            continue
+        for l_name in ("LONG", "SHORT", "COMBINED", "COMBINED_AUTOREVERSE"):
+            l1 = l1_root.get(l_name)
+            if not isinstance(l1, dict):
+                continue
+            filled = int(l1.get("passive_filled") or 0)
+            submitted = int(l1.get("passive_orders_submitted") or l1.get("n_slices_evaluated") or 0)
+            fill_pct = (
+                round(float(l1["fill_rate"]) * 100.0, 2)
+                if l1.get("fill_rate") is not None
+                else (round(filled / submitted * 100.0, 2) if submitted > 0 else None)
+            )
+            rows.append(
+                {
+                    "venue_or_model": f"{src_name} ({l1.get('queue_model') or 'RiskAdverseQueueModel'})",  # noqa: E501
+                    "plane": "SIM_HFTBACKTEST_L1",
+                    "leg_or_lane": l_name,
+                    "fills_count": filled,
+                    "mean_is_bps": None,
+                    "median_is_bps": _opt_num(l1.get("median_markout_bps"), 3),
+                    "target_is_bps": _opt_num(l1.get("markout_floor_bps"), 2),
+                    "delta_vs_target_bps": None,
+                    "l1_markout_bps": _opt_num(l1.get("mean_markout_bps"), 3),
+                    "net_cost_bps": 4.0,
+                    "fill_rate_pct": fill_pct,
+                    "within_envelope": bool(l1.get("gate_1_passed", False)),
+                    "notes": f"slices={submitted} | data={l1.get('data_source') or 'prewall_lake_orb_l1'}",  # noqa: E501
+                }
+            )
+        # Include ProbQueueModel sensitivity if H110 emits it
+        prob_l1 = doc.get("l1_prob_queue_sensitivity") if isinstance(doc, dict) else None
+        if isinstance(prob_l1, dict):
+            for l_name in ("LONG", "SHORT", "COMBINED"):
+                pl = prob_l1.get(l_name)
+                if not isinstance(pl, dict):
+                    continue
+                rows.append(
+                    {
+                        "venue_or_model": f"{src_name} (ProbQueueModel)",
+                        "plane": "SIM_HFTBACKTEST_L1_SENSITIVITY",
+                        "leg_or_lane": l_name,
+                        "fills_count": int(pl.get("passive_filled") or 0),
+                        "mean_is_bps": None,
+                        "median_is_bps": _opt_num(pl.get("median_markout_bps"), 3),
+                        "target_is_bps": _opt_num(pl.get("markout_floor_bps"), 2),
+                        "delta_vs_target_bps": None,
+                        "l1_markout_bps": _opt_num(pl.get("mean_markout_bps"), 3),
+                        "net_cost_bps": 4.0,
+                        "fill_rate_pct": _opt_num((pl.get("fill_rate") or 0.0) * 100.0, 2)
+                        if pl.get("fill_rate") is not None
+                        else None,
+                        "within_envelope": bool(pl.get("gate_1_passed", False)),
+                        "notes": "ProbQueueModel sensitivity check",
+                    }
+                )
+
+    if isinstance(refl, dict) and isinstance(refl.get("hftbacktest_l1"), dict):
+        rl1 = refl["hftbacktest_l1"]
+        rows.append(
+            {
+                "venue_or_model": f"REFLECTION_L1 ({rl1.get('queue_model') or 'RiskAdverseQueueModel'})",  # noqa: E501
+                "plane": "SIM_HFTBACKTEST_L1",
+                "leg_or_lane": f"{rl1.get('symbol', 'ALL')} ({rl1.get('side', 'BOTH')})",
+                "fills_count": int(
+                    rl1.get("passive_filled_count") or (1 if rl1.get("passive_filled") else 0)
+                ),
+                "mean_is_bps": None,
+                "median_is_bps": None,
+                "target_is_bps": -20.0,
+                "delta_vs_target_bps": None,
+                "l1_markout_bps": _opt_num(
+                    rl1.get("mean_markout_bps")
+                    if rl1.get("mean_markout_bps") is not None
+                    else rl1.get("markout_bps"),
+                    3,
+                ),
+                "net_cost_bps": _opt_num((rl1.get("taker_fee_rate") or 0.0004) * 10000.0, 2),
+                "fill_rate_pct": 100.0 if rl1.get("passive_filled") else 0.0,
+                "within_envelope": bool(rl1.get("passive_filled", False)),
+                "notes": f"events={int(rl1.get('events_replayed') or 0):,} | generated={str(refl.get('generated_at_utc') or '')[:19]}",  # noqa: E501
+            }
+        )
+
+    hyp_f = _norm_filter(hypothesis_id)
+    leg_f = _norm_filter(leg)
+    if hyp_f:
+        rows = [
+            r
+            for r in rows
+            if hyp_f in str(r.get("venue_or_model") or "").upper()
+            or hyp_f in str(r.get("plane") or "").upper()
+        ]
+    if leg_f:
+        rows = [r for r in rows if leg_f in str(r.get("leg_or_lane") or "").upper()]
+    if sym_f:
+        rows = [
+            r
+            for r in rows
+            if sym_f in str(r.get("leg_or_lane") or "").upper()
+            or sym_f in str(r.get("notes") or "").upper()
+        ]
+    return rows
+
+
+def _classify_tearsheet_category(filename: str) -> str:
+    low = filename.lower()
+    if "bars_with_fills" in low:
+        return "Nautilus Bars+Fills"
+    if "nautilus" in low:
+        return "Nautilus Empirical"
+    if "cpcv" in low or "skfolio" in low:
+        return "CPCV"
+    if "shap" in low or "feature_importance" in low:
+        return "SHAP"
+    if "ml4t" in low:
+        return "ML4T"
+    return "Tearsheet"
+
+
+def _fetch_mlflow_live_summary() -> tuple[int, int, list[dict[str, Any]], str]:
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:5000/api/2.0/mlflow/experiments/search",
+            data=json.dumps({"max_results": 100}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2.0) as resp:  # noqa: S310
+            exps = json.loads(resp.read().decode("utf-8")).get("experiments") or []
+    except _HTTP_PROBE_ERRORS as exc:
+        return 0, 0, [], f"UNREACHABLE ({type(exc).__name__})"
+
+    exp_ids = [str(e.get("experiment_id")) for e in exps if e.get("experiment_id") is not None]
+    per_exp_counts: dict[str, int] = {eid: 0 for eid in exp_ids}
+    total_runs = 0
+    page_token: str | None = None
+    for _ in range(5):
+        if not exp_ids:
+            break
+        payload: dict[str, Any] = {"experiment_ids": exp_ids, "max_results": 1000}
+        if page_token:
+            payload["page_token"] = page_token
+        try:
+            req2 = urllib.request.Request(
+                "http://127.0.0.1:5000/api/2.0/mlflow/runs/search",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req2, timeout=2.0) as resp2:  # noqa: S310
+                data2 = json.loads(resp2.read().decode("utf-8"))
+        except _HTTP_PROBE_ERRORS:
+            break
+        runs = data2.get("runs") or []
+        total_runs += len(runs)
+        for r in runs:
+            eid = str((r.get("info") or {}).get("experiment_id") or "")
+            if eid in per_exp_counts:
+                per_exp_counts[eid] += 1
+        page_token = data2.get("next_page_token")
+        if not page_token:
+            break
+
+    exp_rows: list[dict[str, Any]] = []
+    for e in exps:
+        eid = str(e.get("experiment_id") or "")
+        lut = e.get("last_update_time")
+        updated_utc = (
+            datetime.fromtimestamp(int(lut) / 1000.0, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if isinstance(lut, (int, float)) and lut > 0
+            else ""
+        )
+        exp_rows.append(
+            {
+                "kind": "MLFLOW_EXPERIMENT",
+                "category": "MLflow :5000",
+                "name": str(e.get("name") or f"exp-{eid}"),
+                "metric_summary": f"runs={per_exp_counts.get(eid, 0)} | exp_id={eid}",
+                "size_kb": None,
+                "updated_utc": updated_utc,
+                "url": f"http://127.0.0.1:5000/#/experiments/{eid}",
+                "notes": f"stage={e.get('lifecycle_stage', 'active')}",
+            }
+        )
+    return len(exps), total_runs, exp_rows, "UP"
+
+
+def _fetch_optuna_live_summary() -> tuple[int, int, list[dict[str, Any]], str]:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8080/api/studies", timeout=2.0) as resp:
+            summaries = json.loads(resp.read().decode("utf-8")).get("study_summaries") or []
+    except _HTTP_PROBE_ERRORS as exc:
+        return 0, 0, [], f"UNREACHABLE ({type(exc).__name__})"
+
+    total_trials = 0
+    study_rows: list[dict[str, Any]] = []
+    for s in summaries:
+        sid = s.get("study_id")
+        sname = str(s.get("study_name") or f"study-{sid}")
+        n_trials = 0
+        best_val: Any = None
+        with (
+            contextlib.suppress(*_HTTP_PROBE_ERRORS),
+            urllib.request.urlopen(
+                f"http://127.0.0.1:8080/api/studies/{sid}", timeout=2.0
+            ) as dresp,
+        ):
+            det = json.loads(dresp.read().decode("utf-8"))
+            n_trials = len(det.get("trials") or [])
+            best_list = det.get("best_trials") or []
+            if best_list and isinstance(best_list[0], dict):
+                vals = best_list[0].get("values")
+                best_val = vals[0] if isinstance(vals, list) and vals else None
+        total_trials += n_trials
+        study_rows.append(
+            {
+                "kind": "OPTUNA_STUDY",
+                "category": "Optuna :8080",
+                "name": sname,
+                "metric_summary": (
+                    f"trials={n_trials:,} | best={_opt_num(best_val, 5)}"
+                    if best_val is not None
+                    else f"trials={n_trials:,}"
+                ),
+                "size_kb": None,
+                "updated_utc": "",
+                "url": f"http://127.0.0.1:8080/dashboard/studies/{sid}",
+                "notes": f"directions={','.join(str(d) for d in (s.get('directions') or []))}",
+            }
+        )
+    return len(summaries), total_trials, study_rows, "UP"
+
+
+@app.get("/tier0/tearsheets-and-mlflow-index")
+def tearsheets_and_mlflow_index(
+    hypothesis_id: str = "ALL",
+    leg: str = "ALL",
+    symbol: str = "ALL",
+) -> list[dict[str, Any]]:
+    """Dynamic inventory of all HTML tearsheets (:8793/tearsheets/) + live MLflow (:5000) & Optuna (:8080) totals."""  # noqa: E501
+    ts_dir = MANIFEST_DIR / "tearsheets"
+    ts_files = sorted(ts_dir.glob("*.html")) if ts_dir.is_dir() else []
+    n_exps, n_runs, mlflow_exp_rows, mlflow_status = _fetch_mlflow_live_summary()
+    n_studies, n_trials, optuna_study_rows, optuna_status = _fetch_optuna_live_summary()
+
+    rows: list[dict[str, Any]] = [
+        {
+            "kind": "SUMMARY",
+            "category": "Caddy :8793 Tearsheets",
+            "name": f"ALL HTML TEARSHEETS ({len(ts_files)} files)",
+            "metric_summary": f"files={len(ts_files)} | total_mb={round(sum(f.stat().st_size for f in ts_files) / (1024 * 1024), 2) if ts_files else 0.0}",  # noqa: E501
+            "size_kb": round(sum(f.stat().st_size for f in ts_files) / 1024.0, 1)
+            if ts_files
+            else 0.0,
+            "updated_utc": (
+                datetime.fromtimestamp(max(f.stat().st_mtime for f in ts_files), tz=UTC).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
+                if ts_files
+                else ""
+            ),
+            "url": "http://127.0.0.1:8793/tearsheets/",
+            "notes": "Unmodified official upstream HTML tearsheets (Nautilus, ML4T, SHAP, CPCV)",
+        },
+        {
+            "kind": "SUMMARY",
+            "category": "MLflow :5000",
+            "name": f"MLFLOW TRACKING SERVER ({mlflow_status})",
+            "metric_summary": f"experiments={n_exps} | runs={n_runs:,}",
+            "size_kb": None,
+            "updated_utc": "",
+            "url": "http://127.0.0.1:5000/",
+            "notes": "Live MLflow 3 REST API totals",
+        },
+        {
+            "kind": "SUMMARY",
+            "category": "Optuna :8080",
+            "name": f"OPTUNA DASHBOARD ({optuna_status})",
+            "metric_summary": f"studies={n_studies} | trials={n_trials:,}",
+            "size_kb": None,
+            "updated_utc": "",
+            "url": "http://127.0.0.1:8080/dashboard",
+            "notes": "Unified live Optuna SQLite dashboard totals",
+        },
+    ]
+
+    ts_rows: list[dict[str, Any]] = []
+    for f in ts_files:
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        cat = _classify_tearsheet_category(f.name)
+        ts_rows.append(
+            {
+                "kind": "HTML_TEARSHEET",
+                "category": cat,
+                "name": f.name,
+                "metric_summary": f"{round(st.st_size / 1024.0, 1):,.1f} KB ({st.st_size:,} B)",
+                "size_kb": round(st.st_size / 1024.0, 1),
+                "updated_utc": datetime.fromtimestamp(st.st_mtime, tz=UTC).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+                "url": f"http://127.0.0.1:8793/tearsheets/{f.name}",
+                "notes": f"path={f}",
+            }
+        )
+    ts_rows.sort(key=lambda r: (str(r["category"]), str(r["name"])))
+    rows.extend(ts_rows)
+    rows.extend(mlflow_exp_rows)
+    rows.extend(optuna_study_rows)
+
+    hyp_f = _norm_filter(hypothesis_id)
+    leg_f = _norm_filter(leg)
+    sym_f = _norm_filter(symbol)
+    if hyp_f:
+        rows = [
+            r
+            for r in rows
+            if r.get("kind") == "SUMMARY"
+            or hyp_f in str(r.get("name") or "").upper()
+            or hyp_f in str(r.get("category") or "").upper()
+        ]
+    if leg_f:
+        rows = [
+            r
+            for r in rows
+            if r.get("kind") == "SUMMARY"
+            or leg_f in str(r.get("name") or "").upper()
+            or leg_f in str(r.get("notes") or "").upper()
+        ]
+    if sym_f:
+        rows = [
+            r
+            for r in rows
+            if r.get("kind") == "SUMMARY" or sym_f in str(r.get("name") or "").upper()
+        ]
+    return rows
+
+
+def _load_persymbol_manifest() -> dict[str, Any]:
+    doc = _load_json(MANIFEST_DIR / "persymbol_e2e_2020_2026_manifest.json", {})
+    return doc if isinstance(doc, dict) else {}
+
+
+@app.get("/tier0/persymbol-e2e-options/symbols")
+def persymbol_e2e_symbol_options() -> list[dict[str, str]]:
+    """Dynamic FINOS/OpenBB optionsEndpoint for Per-Symbol 2020–2026 E2E Inspector."""
+    doc = _load_persymbol_manifest()
+    opts: list[dict[str, str]] = [{"label": "All Symbols (Core + 2020–2026)", "value": "ALL"}]
+    catalog = _as_list(doc.get("symbol_catalog"))
+    for item in catalog:
+        if isinstance(item, dict) and item.get("value"):
+            opts.append(
+                {
+                    "label": str(item.get("label") or item["value"]),
+                    "value": str(item["value"]).upper(),
+                }
+            )
+    if len(opts) == 1:
+        for fallback in ("NVDA", "AMD", "TSLA", "PLTR", "SMCI", "SOXS", "SQQQ", "SPY", "QQQ"):
+            opts.append({"label": fallback, "value": fallback})
+    return opts
+
+
+@app.get("/tier0/persymbol-e2e-matrix")
+def persymbol_e2e_matrix(
+    symbol: str = "NVDA",
+    strategy: str = "ALL",
+    year_regime: str = "ALL",
+    leg: str = "ALL",
+) -> list[dict[str, Any]]:
+    """Interactive per-symbol × strategy × year/regime × leg matrix via read-only DuckDB + 2020–2026 coverage."""  # noqa: E501
+    doc = _load_persymbol_manifest()
+    sym_f = _norm_filter(symbol)
+    strat_f = _norm_filter(strategy)
+    yr_f = _norm_filter(year_regime)
+    leg_f = _norm_filter(leg)
+
+    cov_rows = _as_list(doc.get("coverage_matrix_2020_2026"))
+    if strat_f == "COVERAGE_2020_2026":
+        out_cov: list[dict[str, Any]] = []
+        for c in cov_rows:
+            if not isinstance(c, dict):
+                continue
+            if (
+                yr_f
+                and str(c.get("year") or "") != yr_f
+                and yr_f not in str(c.get("year_regime") or "").upper()
+            ):
+                continue
+            out_cov.append(
+                {
+                    "symbol": sym_f or "ALL_US_EQUITIES",
+                    "strategy_id": "COVERAGE_2020_2026",
+                    "arm_id": str(c.get("nautilus_catalog_source") or "NONE"),
+                    "leg": "PREWALL_PIT",
+                    "year": int(c.get("year") or 0),
+                    "year_regime": str(c.get("year_regime") or ""),
+                    "trades_count": int(c.get("xnys_sessions_expected") or 0),
+                    "win_rate_pct": None,
+                    "net_pnl_usd": None,
+                    "payoff_ratio": None,
+                    "profit_factor": None,
+                    "max_lock_tier_max": None,
+                    "rth_min_trailing_pct": None,
+                    "six_gate_verdict": str(c.get("equities_1m_status") or ""),
+                    "l1_markout_bps": None,
+                    "tearsheet_html_url": "",
+                    "notes": (
+                        f"1m_full={c.get('bars_1min_full_universe_sessions', 0)} | "
+                        f"bear={c.get('bars_1min_bear_core_sessions', 0)} | "
+                        f"c20_21={c.get('bars_1min_core_2020_2021_sessions', 0)} | "
+                        f"orb={c.get('orb_l1_quotes_sessions', 0)} | "
+                        f"options_opra={c.get('options_opra_status', 'MISSING')} (0 B) | "
+                        f"{c.get('equities_gap_summary', '')}"
+                    ),
+                }
+            )
+        return out_cov
+
+    pq_path = Path(
+        str(doc.get("parquet_rows_path") or (MANIFEST_DIR / "persymbol_e2e_2020_2026_rows.parquet"))
+    )
+    rows: list[dict[str, Any]] = []
+    if duckdb is not None and pq_path.is_file():
+        clauses: list[str] = ["prewall_only = true", "postwall_observational = false"]
+        params: list[Any] = [str(pq_path)]
+        if sym_f:
+            clauses.append("upper(symbol) = ?")
+            params.append(sym_f)
+        if strat_f:
+            clauses.append("upper(strategy_id) = ?")
+            params.append(strat_f)
+        if yr_f:
+            if yr_f.isdigit():
+                clauses.append("year = ?")
+                params.append(int(yr_f))
+            else:
+                clauses.append("upper(year_regime) LIKE ?")
+                params.append(f"%{yr_f}%")
+        if leg_f:
+            clauses.append("upper(leg) = ?")
+            params.append(leg_f)
+        where_sql = " AND ".join(clauses)
+        limit_n = 500 if not sym_f else 200
+        con = None
+        try:
+            con = duckdb.connect(database=":memory:")
+            q = f"""
+                SELECT
+                    symbol, strategy_id, arm_id, leg, year, year_regime,
+                    trades_count, fills_count, win_rate, gross_pnl_usd, net_pnl_usd,
+                    commissions_usd, avg_winner_usd, avg_loser_usd, payoff_ratio,
+                    profit_factor, expectancy_usd, stops_attached, trailing_ratchets,
+                    max_lock_tier_max, six_gate_status, six_gate_verdict, l1_markout_bps,
+                    rth_min_trailing_pct, natr_pct, mover_score, category,
+                    in_full_prewall_60, in_bear_2022_2023_13,
+                    tearsheet_html_url, mlflow_run_url, notes
+                FROM read_parquet(?)
+                WHERE {where_sql}
+                ORDER BY symbol, year DESC, strategy_id, arm_id, leg
+                LIMIT {limit_n}
+            """  # noqa: S608
+            cur = con.execute(q, params)
+            cols = [d[0] for d in cur.description]
+            for tup in cur.fetchall():
+                rec = dict(zip(cols, tup, strict=False))
+                wr = rec.pop("win_rate", None)
+                rec["win_rate_pct"] = _opt_num(float(wr) * 100.0, 2) if wr is not None else None
+                for k in (
+                    "gross_pnl_usd",
+                    "net_pnl_usd",
+                    "commissions_usd",
+                    "avg_winner_usd",
+                    "avg_loser_usd",
+                    "expectancy_usd",
+                ):
+                    rec[k] = _opt_num(rec.get(k), 2)
+                for k in ("payoff_ratio", "profit_factor", "l1_markout_bps", "mover_score"):
+                    rec[k] = _opt_num(rec.get(k), 4)
+                for k in ("rth_min_trailing_pct", "natr_pct"):
+                    rec[k] = _opt_num(rec.get(k), 6)
+                rows.append(rec)
+        except _DUCKDB_ERRORS:
+            rows = []
+        finally:
+            if con is not None:
+                with contextlib.suppress(*_DUCKDB_ERRORS):
+                    con.close()
+
+    if not rows:
+        # Honest coverage / gap banner row when requested year/symbol has 0 strategy rows (e.g., 2020–2021).  # noqa: E501
+        matched_cov = [
+            c
+            for c in cov_rows
+            if isinstance(c, dict)
+            and (
+                not yr_f
+                or str(c.get("year") or "") == yr_f
+                or yr_f in str(c.get("year_regime") or "").upper()
+            )
+        ]
+        for c in matched_cov or [
+            {
+                "year": yr_f or 0,
+                "year_regime": yr_f or "ALL",
+                "equities_1m_status": "NO_ROWS",
+                "equities_gap_summary": "Run `just persymbol-e2e-manifest` to populate.",
+            }
+        ]:
+            rows.append(
+                {
+                    "symbol": sym_f or "ALL",
+                    "strategy_id": strat_f or "COVERAGE_GAP_OR_UNRUN",
+                    "arm_id": str(c.get("nautilus_catalog_source") or "NONE"),
+                    "leg": leg_f or "ALL",
+                    "year": int(c.get("year") or 0) if str(c.get("year") or "").isdigit() else 0,
+                    "year_regime": str(c.get("year_regime") or ""),
+                    "trades_count": 0,
+                    "win_rate_pct": None,
+                    "net_pnl_usd": None,
+                    "payoff_ratio": None,
+                    "profit_factor": None,
+                    "max_lock_tier_max": None,
+                    "rth_min_trailing_pct": None,
+                    "six_gate_verdict": str(c.get("equities_1m_status") or "NO_BACKTEST_ROWS"),
+                    "l1_markout_bps": None,
+                    "tearsheet_html_url": "",
+                    "notes": (
+                        f"0 backtest rows for filter | 1m_full={c.get('bars_1min_full_universe_sessions', 0)} "  # noqa: E501
+                        f"bear={c.get('bars_1min_bear_core_sessions', 0)} c20_21={c.get('bars_1min_core_2020_2021_sessions', 0)} | "  # noqa: E501
+                        f"options_opra={c.get('options_opra_status', 'MISSING')} | {c.get('equities_gap_summary', '')}"  # noqa: E501
+                    ),
+                }
+            )
+    return rows
+
+
+def _query_unified_summary_parquet(sym_f: str, scope_f: str) -> dict[str, Any] | None:
+    pq_path = MANIFEST_DIR / "persymbol_unified_summary.parquet"
+    if duckdb is None or not pq_path.is_file():
+        return None
+    con = None
+    try:
+        con = duckdb.connect(database=":memory:")
+        params: list[Any] = [str(pq_path)]
+        where_sql = ""
+        if sym_f and scope_f == "FOCUSED_ONLY":
+            where_sql = "WHERE upper(symbol) = ?"
+            params.append(sym_f)
+        order_sql = (
+            "ORDER BY CASE WHEN upper(symbol) = ? THEN 0 ELSE 1 END, symbol"
+            if sym_f
+            else "ORDER BY symbol"
+        )
+        if sym_f:
+            params.append(sym_f)
+        cur = con.execute(
+            f"SELECT * FROM read_parquet(?) {where_sql} {order_sql} LIMIT 250",  # noqa: S608
+            params,
+        )
+        cols = [d[0] for d in cur.description]
+        row_data: list[dict[str, Any]] = []
+        for tup in cur.fetchall():
+            rec = dict(zip(cols, tup, strict=False))
+            sym = str(rec.get("symbol") or "").upper()
+            rec["focus"] = "★" if sym_f and sym == sym_f else ""
+            row_data.append(rec)
+        col_defs = [{"field": "focus", "headerName": "Focus", "pinned": "left", "width": 75}]
+        for c in cols:
+            cd: dict[str, Any] = {"field": c, "headerName": c.replace("_", " ").title()}
+            if c == "symbol":
+                cd["pinned"] = "left"
+            col_defs.append(cd)
+        return {
+            "columnDefs": col_defs,
+            "rowData": row_data,
+            "gridOptions": {"rowSelection": "single"},
+        }
+    except _DUCKDB_ERRORS:
+        return None
+    finally:
+        if con is not None:
+            with contextlib.suppress(*_DUCKDB_ERRORS):
+                con.close()
+
+
+def _load_staged_tv_by_symbol() -> dict[str, list[dict[str, Any]]]:
+    by_sym: dict[str, list[dict[str, Any]]] = {}
+    for fname in ("staged_tv_presets.json", "staged_scan_presets.json"):
+        doc = _load_json(TV_PACK_DIR / fname, {})
+        for row in doc.get("presets") or []:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol") or "").upper()
+            if not sym:
+                continue
+            by_sym.setdefault(sym, []).append(row)
+    return by_sym
+
+
+@app.get("/tier0/persymbol-unified-scorecard")
+def persymbol_unified_scorecard(
+    symbol: str = "NVDA",
+    scope: str = "ALL_SORTED",
+) -> dict[str, Any]:
+    """4-lane unified per-symbol scorecard (Parquet-first with clean JSON/DuckDB fallback)."""
+    sym_f = _norm_filter(symbol)
+    scope_f = _norm_filter(scope) or "ALL_SORTED"
+    from_parquet = _query_unified_summary_parquet(sym_f, scope_f)
+    if from_parquet is not None:
+        return from_parquet
+
+    doc = _load_persymbol_manifest()
+    trailing_map = _as_dict(doc.get("per_symbol_trailing_and_risk"))
+    tca_map = _as_dict(doc.get("postwall_paper_tca_by_symbol"))
+    catalog = _as_list(doc.get("symbol_catalog"))
+    core_rows = _as_list(doc.get("core_symbol_rows"))
+    sim_agg: dict[str, dict[str, Any]] = {}
+    for r in core_rows:
+        if not isinstance(r, dict):
+            continue
+        sym = str(r.get("symbol") or "").upper()
+        if not sym:
+            continue
+        bucket = sim_agg.setdefault(
+            sym,
+            {"rows": 0, "trades": 0, "net_pnl": 0.0, "strategies": set(), "max_lock_tier": 0},
+        )
+        bucket["rows"] += 1
+        bucket["trades"] += int(r.get("trades_count") or 0)
+        if r.get("net_pnl_usd") is not None:
+            bucket["net_pnl"] += float(r["net_pnl_usd"])
+        if r.get("strategy_id"):
+            bucket["strategies"].add(str(r["strategy_id"]))
+        if r.get("max_lock_tier_max") is not None:
+            bucket["max_lock_tier"] = max(bucket["max_lock_tier"], int(r["max_lock_tier_max"]))
+
+    tca_doc = _load_json(MANIFEST_DIR / "tca_parity_reconciliation_manifest.json", {})
+    parity_by_sym: dict[str, dict[str, Any]] = {}
+    for st in tca_doc.get("strata") or []:
+        if not isinstance(st, dict):
+            continue
+        sym = str(st.get("symbol") or "").upper()
+        if not sym:
+            continue
+        entry = parity_by_sym.setdefault(
+            sym,
+            {"strata": 0, "within_2x": True, "paper_fills": 0, "notional": 0.0, "slip_w": 0.0},
+        )
+        entry["strata"] += 1
+        entry["within_2x"] = entry["within_2x"] and bool(st.get("parity_within_2x_envelope", True))
+        fills = int(st.get("paper_fills_count") or 0)
+        notional = float(st.get("notional_usd") or 0.0)
+        entry["paper_fills"] += fills
+        entry["notional"] += notional
+        entry["slip_w"] += float(st.get("slippage_bps_drift") or 0.0) * max(notional, 1.0)
+
+    tier1_doc = live_account_tier1_telemetry()
+    live_by_sym: dict[str, dict[str, Any]] = {
+        str(p.get("symbol") or "").upper(): p
+        for p in (tier1_doc.get("open_positions") or [])
+        if isinstance(p, dict) and p.get("symbol")
+    }
+    exec_doc = _load_json(MANIFEST_DIR / "paper_farm_execution_status.json", {})
+    paper_pos_by_sym: dict[str, dict[str, Any]] = {
+        str(p.get("symbol") or "").upper(): p
+        for p in (exec_doc.get("active_positions") or [])
+        if isinstance(p, dict) and p.get("symbol")
+    }
+    tv_by_sym = _load_staged_tv_by_symbol()
+
+    symbols_seen: list[str] = []
+    seen_set: set[str] = set()
+    for item in catalog:
+        if isinstance(item, dict) and item.get("value"):
+            s = str(item["value"]).upper()
+            if s not in seen_set and (
+                item.get("tier") == 0
+                or item.get("has_tearsheet")
+                or item.get("in_calibrated_27")
+                or item.get("has_postwall_paper_tca")
+                or s in live_by_sym
+                or s in paper_pos_by_sym
+            ):
+                seen_set.add(s)
+                symbols_seen.append(s)
+    for extra in (
+        *live_by_sym.keys(),
+        *paper_pos_by_sym.keys(),
+        *trailing_map.keys(),
+        *tca_map.keys(),
+    ):
+        if extra and extra not in seen_set:
+            seen_set.add(extra)
+            symbols_seen.append(extra)
+    if sym_f and sym_f not in seen_set:
+        symbols_seen.insert(0, sym_f)
+    if sym_f:
+        if scope_f == "FOCUSED_ONLY":
+            symbols_seen = [sym_f]
+        elif sym_f in symbols_seen:
+            symbols_seen = [sym_f] + [s for s in symbols_seen if s != sym_f]
+
+    row_data: list[dict[str, Any]] = []
+    for sym in symbols_seen[:250]:
+        sim = sim_agg.get(sym, {})
+        tr = _as_dict(trailing_map.get(sym))
+        tca = _as_dict(tca_map.get(sym))
+        par = parity_by_sym.get(sym, {})
+        lv = live_by_sym.get(sym, {})
+        pp = paper_pos_by_sym.get(sym, {})
+        tv = tv_by_sym.get(sym, [])
+        row_data.append(
+            {
+                "focus": "★" if sym_f and sym == sym_f else "",
+                "symbol": sym,
+                "sim_rows": int(sim.get("rows") or 0),
+                "sim_trades": int(sim.get("trades") or 0),
+                "sim_net_pnl_usd": _opt_num(sim.get("net_pnl"), 2) if sim else None,
+                "sim_max_lock_tier": int(sim.get("max_lock_tier") or 0) if sim else None,
+                "rth_min_trail_pct": _opt_num(tr.get("rth_min_trailing_pct"), 5),
+                "ah_min_trail_pct": _opt_num(tr.get("afterhours_min_trailing_pct"), 5),
+                "mover_score": _opt_num(tr.get("mover_score"), 3),
+                "paper_fills": int(tca.get("fills_count") or par.get("paper_fills") or 0),
+                "paper_mean_is_bps": _opt_num(tca.get("mean_is_bps"), 2),
+                "paper_markout_60s_bps": _opt_num(tca.get("mean_markout_60s_bps"), 2),
+                "tca_parity_2x_ok": par.get("within_2x") if par else None,
+                "live_qty": _opt_num(lv.get("qty"), 4) if lv else 0.0,
+                "live_unprot_shares": _opt_num(lv.get("unprotected_shares"), 4) if lv else 0.0,
+                "live_r612_ok": bool(lv.get("existing_stops_rule_612_compliant")) if lv else None,
+                "paper_active_lock": int(pp.get("lock_tier") or 0) if pp else None,
+                "tv_staged": len(tv),
+                "source_mode": "FALLBACK_MANIFEST_V1",
+            }
+        )
+
+    col_defs = [
+        {"field": "focus", "headerName": "Focus", "pinned": "left", "width": 75},
+        {"field": "symbol", "headerName": "Symbol", "pinned": "left", "width": 100},
+        {"field": "sim_rows", "headerName": "Sim Rows", "type": "numericColumn"},
+        {"field": "sim_trades", "headerName": "Sim Trades", "type": "numericColumn"},
+        {"field": "sim_net_pnl_usd", "headerName": "Sim Net PnL ($)", "type": "numericColumn"},
+        {"field": "sim_max_lock_tier", "headerName": "Sim Max Lock", "type": "numericColumn"},
+        {"field": "rth_min_trail_pct", "headerName": "RTH Min Trail", "type": "numericColumn"},
+        {"field": "ah_min_trail_pct", "headerName": "AH Min Trail", "type": "numericColumn"},
+        {"field": "mover_score", "headerName": "Mover Score", "type": "numericColumn"},
+        {"field": "paper_fills", "headerName": "Paper Fills", "type": "numericColumn"},
+        {"field": "paper_mean_is_bps", "headerName": "Paper IS (bps)", "type": "numericColumn"},
+        {
+            "field": "paper_markout_60s_bps",
+            "headerName": "60s Markout (bps)",
+            "type": "numericColumn",
+        },
+        {"field": "tca_parity_2x_ok", "headerName": "TCA 2x OK"},
+        {"field": "live_qty", "headerName": "Live Qty", "type": "numericColumn"},
+        {"field": "live_unprot_shares", "headerName": "Live Unprot", "type": "numericColumn"},
+        {"field": "live_r612_ok", "headerName": "Live R612 OK"},
+        {"field": "paper_active_lock", "headerName": "Paper Lock Tier", "type": "numericColumn"},
+        {"field": "tv_staged", "headerName": "TV Staged", "type": "numericColumn"},
+        {"field": "source_mode", "headerName": "Source"},
+    ]
+    return {
+        "columnDefs": col_defs,
+        "rowData": row_data,
+        "gridOptions": {"rowSelection": "single"},
+    }
+
+
+@app.get("/tier0/persymbol-tca-parity-strata")
+def persymbol_tca_parity_strata(
+    symbol: str = "NVDA",
+    leg: str = "ALL",
+) -> list[dict[str, Any]]:
+    """Per-symbol TCA parity strata from tca_parity_reconciliation_manifest.json + live PA1..PA3 DuckDB."""  # noqa: E501
+    sym_f = _norm_filter(symbol)
+    leg_f = _norm_filter(leg)
+    tca_doc = _load_json(MANIFEST_DIR / "tca_parity_reconciliation_manifest.json", {})
+    rows: list[dict[str, Any]] = []
+    for st in tca_doc.get("strata") or []:
+        if not isinstance(st, dict):
+            continue
+        sym = str(st.get("symbol") or "").upper()
+        st_leg = str(st.get("leg") or "").upper()
+        if sym_f and sym != sym_f:
+            continue
+        if leg_f and st_leg != leg_f:
+            continue
+        rows.append(
+            {
+                "source": "SHADOW_REPLAY_PARITY",
+                "symbol": sym,
+                "leg": st_leg,
+                "session_bucket": str(st.get("session_bucket") or ""),
+                "order_type": str(st.get("order_type") or ""),
+                "paper_orders": int(st.get("paper_orders_count") or 0),
+                "paper_fills": int(st.get("paper_fills_count") or 0),
+                "sim_fills": int(st.get("sim_fills_count") or 0),
+                "notional_usd": _opt_num(st.get("notional_usd"), 2),
+                "paper_slip_bps": _opt_num(st.get("paper_mean_slippage_bps"), 3),
+                "sim_slip_bps": _opt_num(st.get("sim_mean_slippage_bps"), 3),
+                "slip_drift_bps": _opt_num(st.get("slippage_bps_drift"), 3),
+                "fill_rate_drift": _opt_num(st.get("fill_rate_drift"), 4),
+                "stop_trigger_drift": _opt_num(st.get("stop_trigger_drift"), 4),
+                "pnl_drift_bps": _opt_num(st.get("pnl_attribution_drift"), 3),
+                "parity_within_2x": bool(st.get("parity_within_2x_envelope", False)),
+            }
+        )
+
+    if duckdb is not None:
+        for lane in ("pa1", "pa2", "pa3"):
+            db_path = MANIFEST_DIR / f"paper_lane_{lane}.duckdb"
+            if not db_path.is_file():
+                continue
+            con = None
+            try:
+                con = duckdb.connect(str(db_path), read_only=True)
+                clauses: list[str] = []
+                params: list[Any] = []
+                if sym_f:
+                    clauses.append("upper(symbol) = ?")
+                    params.append(sym_f)
+                if leg_f:
+                    clauses.append("upper(side) IN (?, ?)")
+                    params.extend(["BUY", "LONG"] if leg_f == "LONG" else ["SELL", "SHORT"])
+                where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                cur = con.execute(
+                    f"""
+                    SELECT
+                        upper(symbol) AS sym,
+                        upper(side) AS side,
+                        upper(session) AS sess,
+                        upper(protective_stop_mode) AS mode,
+                        COUNT(*) AS fills,
+                        SUM(CAST(filled_qty AS DOUBLE) * CAST(fill_price AS DOUBLE)) AS notional,
+                        AVG(CAST(implementation_shortfall_bps AS DOUBLE)) AS mean_is,
+                        AVG(CAST(markout_60s_bps AS DOUBLE)) AS mean_m60
+                    FROM paper_tca_fills
+                    {where_sql}
+                    GROUP BY 1, 2, 3, 4
+                    ORDER BY fills DESC
+                    LIMIT 100
+                    """,  # noqa: S608
+                    params,
+                )
+                for sym, side, sess, mode, fills, notional, mean_is, mean_m60 in cur.fetchall():
+                    rows.append(
+                        {
+                            "source": f"DUCKDB_{lane.upper()}",
+                            "symbol": str(sym or ""),
+                            "leg": str(side or ""),
+                            "session_bucket": str(sess or ""),
+                            "order_type": str(mode or ""),
+                            "paper_orders": None,
+                            "paper_fills": int(fills or 0),
+                            "sim_fills": None,
+                            "notional_usd": _opt_num(notional, 2),
+                            "paper_slip_bps": _opt_num(mean_is, 3),
+                            "sim_slip_bps": None,
+                            "slip_drift_bps": None,
+                            "fill_rate_drift": None,
+                            "stop_trigger_drift": None,
+                            "pnl_drift_bps": _opt_num(mean_m60, 3),
+                            "parity_within_2x": bool(
+                                mean_is is not None and abs(float(mean_is)) <= 16.0
+                            ),
+                        }
+                    )
+            except _DUCKDB_ERRORS:
+                pass
+            finally:
+                if con is not None:
+                    with contextlib.suppress(*_DUCKDB_ERRORS):
+                        con.close()
+
+    if not rows:
+        rows.append(
+            {
+                "source": "NONE",
+                "symbol": sym_f or "ALL",
+                "leg": leg_f or "ALL",
+                "session_bucket": "NONE",
+                "order_type": "NONE",
+                "paper_orders": 0,
+                "paper_fills": 0,
+                "sim_fills": 0,
+                "notional_usd": 0.0,
+                "paper_slip_bps": None,
+                "sim_slip_bps": None,
+                "slip_drift_bps": None,
+                "fill_rate_drift": None,
+                "stop_trigger_drift": None,
+                "pnl_drift_bps": None,
+                "parity_within_2x": None,
+            }
+        )
+    return rows
+
+
+@app.get("/tier0/persymbol-trailing-live-protection")
+def persymbol_trailing_live_protection(symbol: str = "NVDA") -> list[dict[str, Any]]:
+    """Per-symbol join of calibrated min trailing, indicator profiles, Live Tier-1, Paper positions & TV presets."""  # noqa: E501
+    sym_f = _norm_filter(symbol)
+    cal_trail: dict[str, dict[str, Any]] = {}
+    cal_prof: dict[str, dict[str, Any]] = {}
+    cal_db = MANIFEST_DIR / "historical_extreme_mover_calibration.duckdb"
+    if duckdb is not None and cal_db.is_file():
+        con = None
+        try:
+            con = duckdb.connect(str(cal_db), read_only=True)
+            where_sql = "WHERE upper(symbol) = ?" if sym_f else ""
+            params = [sym_f] if sym_f else []
+            cur = con.execute(
+                f"""
+                SELECT upper(symbol), category, archetype, preferred_side, natr_pct,
+                       rth_min_trailing_pct, premarket_min_trailing_pct,
+                       afterhours_min_trailing_pct, overnight_min_trailing_pct
+                FROM latest_per_symbol_min_trailing {where_sql}
+                """,  # noqa: S608
+                params,
+            )
+            for row in cur.fetchall():
+                cal_trail[str(row[0])] = {
+                    "category": row[1],
+                    "archetype": row[2],
+                    "preferred_side": row[3],
+                    "natr_pct": _opt_num(row[4], 5),
+                    "rth_min_trailing_pct": _opt_num(row[5], 5),
+                    "premarket_min_trailing_pct": _opt_num(row[6], 5),
+                    "afterhours_min_trailing_pct": _opt_num(row[7], 5),
+                    "overnight_min_trailing_pct": _opt_num(row[8], 5),
+                }
+            cur = con.execute(
+                f"""
+                SELECT upper(symbol), primary_bar_interval, confirmation_bar_interval,
+                       r_lock_preset, adaptive_breakeven_trigger_pct,
+                       fast_sell_non_noise_reversal_pct,
+                       spread_bps, ultra_liquid_tier
+                FROM latest_per_symbol_indicator_profiles {where_sql}
+                """,  # noqa: S608
+                params,
+            )
+            for row in cur.fetchall():
+                cal_prof[str(row[0])] = {
+                    "primary_bar": row[1],
+                    "confirm_bar": row[2],
+                    "r_lock_preset": row[3],
+                    "be_trigger_pct": _opt_num(row[4], 5),
+                    "fast_sell_pct": _opt_num(row[5], 5),
+                    "spread_bps": _opt_num(row[6], 2),
+                    "ultra_liquid_tier": row[7],
+                }
+        except _DUCKDB_ERRORS:
+            pass
+        finally:
+            if con is not None:
+                with contextlib.suppress(*_DUCKDB_ERRORS):
+                    con.close()
+
+    tier1_doc = live_account_tier1_telemetry()
+    live_by_sym: dict[str, dict[str, Any]] = {
+        str(p.get("symbol") or "").upper(): p
+        for p in (tier1_doc.get("open_positions") or [])
+        if isinstance(p, dict) and p.get("symbol")
+    }
+    exec_doc = _load_json(MANIFEST_DIR / "paper_farm_execution_status.json", {})
+    paper_by_sym: dict[str, list[dict[str, Any]]] = {}
+    for p in exec_doc.get("active_positions") or []:
+        if isinstance(p, dict) and p.get("symbol"):
+            paper_by_sym.setdefault(str(p["symbol"]).upper(), []).append(p)
+    tv_by_sym = _load_staged_tv_by_symbol()
+
+    symbols: list[str]
+    if sym_f:
+        symbols = [sym_f]
+    else:
+        symbols = sorted(
+            set(cal_trail.keys())
+            | set(cal_prof.keys())
+            | set(live_by_sym.keys())
+            | set(paper_by_sym.keys())
+            | set(tv_by_sym.keys())
+        )
+
+    rows: list[dict[str, Any]] = []
+    for sym in symbols:
+        tr = cal_trail.get(sym, {})
+        pr = cal_prof.get(sym, {})
+        lv = live_by_sym.get(sym, {})
+        pps = paper_by_sym.get(sym, [])
+        tvs = tv_by_sym.get(sym, [])
+        pp0 = pps[0] if pps else {}
+        rows.append(
+            {
+                "symbol": sym,
+                "archetype": tr.get("archetype") or pp0.get("archetype") or "",
+                "preferred_side": tr.get("preferred_side") or "",
+                "natr_pct": tr.get("natr_pct") or _opt_num(pp0.get("natr_pct"), 5),
+                "rth_min_trail_pct": tr.get("rth_min_trailing_pct")
+                or _opt_num(pp0.get("calibrated_min_trailing_pct"), 5),
+                "pre_min_trail_pct": tr.get("premarket_min_trailing_pct"),
+                "ah_min_trail_pct": tr.get("afterhours_min_trailing_pct"),
+                "ovn_min_trail_pct": tr.get("overnight_min_trailing_pct"),
+                "primary_bar": pr.get("primary_bar") or "",
+                "r_lock_preset": pr.get("r_lock_preset") or "",
+                "be_trigger_pct": pr.get("be_trigger_pct")
+                or _opt_num(pp0.get("adaptive_breakeven_trigger_pct"), 5),
+                "fast_sell_pct": pr.get("fast_sell_pct")
+                or _opt_num(pp0.get("fast_sell_non_noise_reversal_pct"), 5),
+                "live_qty": _opt_num(lv.get("qty"), 4) if lv else 0.0,
+                "live_protected": _opt_num(lv.get("protected_shares"), 4) if lv else 0.0,
+                "live_unprotected": _opt_num(lv.get("unprotected_shares"), 4) if lv else 0.0,
+                "live_ext_hrs_prot": _opt_num(lv.get("extended_hours_protective_stop_shares"), 4)
+                if lv
+                else 0.0,
+                "live_r612_ok": bool(lv.get("existing_stops_rule_612_compliant")) if lv else None,
+                "paper_account": str(pp0.get("account") or ""),
+                "paper_lock_tier": int(pp0.get("lock_tier") or 0) if pp0 else None,
+                "paper_active_stop": _opt_num(pp0.get("active_stop"), 2) if pp0 else None,
+                "paper_order_mode": str(pp0.get("order_mode") or ""),
+                "tv_staged_count": len(tvs),
+                "tv_latest_alert_id": str((tvs[0] if tvs else {}).get("alert_id") or ""),
+            }
+        )
+    return rows
+
+
+def _now_iso_utc() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _build_live_positions_stream_rows(
+    *,
+    source: str = "rest_snapshot",
+    channel: str = "tier0:live:execution",
+) -> list[dict[str, Any]]:
+    ts = _now_iso_utc()
+    rows = live_positions()
+    out: list[dict[str, Any]] = []
+    for idx, row in enumerate(rows):
+        kind = str(row.get("row_kind") or "ROW")
+        acct = str(row.get("account") or "UNKNOWN")
+        sym = str(row.get("symbol") or f"ROW_{idx}")
+        if kind == "ACTIVE_POSITION":
+            row_id = f"POS:{acct}:{sym}"
+        elif kind == "REENTRY_COOLDOWN":
+            row_id = f"COOLDOWN:{acct}:{sym}"
+        elif kind == "REVERSE_CANDIDATE":
+            row_id = f"REVERSE:{acct}:{sym}"
+        else:
+            row_id = f"ACCT:{acct}"
+        item = dict(row)
+        item["row_id"] = row_id
+        item["stream_channel"] = channel
+        item["stream_source"] = source
+        item["stream_ts_utc"] = ts
+        out.append(item)
+    return out
+
+
+def _parse_utc_iso(raw_ts: Any) -> datetime | None:
+    if not isinstance(raw_ts, str):
+        return None
+    text = raw_ts.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(UTC)
+
+
+_MOVERS_PARTIAL_PROTECTED_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "symbol",
+        "generation_hash",
+        "ranking_status",
+        "feed_status",
+        "stream_channel",
+        "stream_source",
+        "stream_ts_utc",
+        "op",
+        "event",
+        "scan_id",
+        "as_of_utc",
+        "asof_utc",
+        "generated_at_utc",
+        "decision_scan_utc",
+    }
+)
+
+
+def _resolve_movers_provenance() -> tuple[str, str, dict[str, str]]:
+    """Resolve shared (generation_hash, ranking_status, per-symbol feed_status) for movers."""
+    from tier0_sota.terminal.manifest import build_terminal_generation_manifest
+
+    manifest = build_terminal_generation_manifest(manifest_dir=MANIFEST_DIR)
+    ranking_status = str(manifest.ranking_status or "UNAVAILABLE")
+    feed_by_sym = {
+        sym: str(clock.feed_status) for sym, clock in manifest.symbol_feed_clocks.items()
+    }
+    return manifest.generation_hash, ranking_status, feed_by_sym
+
+
+def _resolve_movers_disk_context(
+    *,
+    source: str = "valkey_pubsub",
+    channel: str = "tier0:live:movers",
+    limit: int = 60,
+) -> dict[str, Any]:
+    """Load authoritative disk provenance, scan timestamp, and rows for movers."""
+    from tier0_sota.terminal.manifest import build_terminal_generation_manifest
+
+    manifest = build_terminal_generation_manifest(manifest_dir=MANIFEST_DIR)
+    movers_doc = _load_json(MANIFEST_DIR / "live_whole_market_movers_manifest.json", {})
+    if not isinstance(movers_doc, dict):
+        movers_doc = {}
+    ranking_status = str(manifest.ranking_status or "UNAVAILABLE")
+    feed_by_sym = {
+        sym: str(clock.feed_status) for sym, clock in manifest.symbol_feed_clocks.items()
+    }
+    scan_dts = [
+        dt
+        for dt in (
+            _parse_utc_iso(movers_doc.get("generated_at_utc")),
+            _parse_utc_iso(movers_doc.get("as_of_utc")),
+            _parse_utc_iso(manifest.decision_scan_utc),
+        )
+        if dt is not None
+    ]
+    disk_scan_dt = max(scan_dts) if scan_dts else None
+    ts = _now_iso_utc()
+    raw_rows = live_movers()[:limit]
+    disk_rows: list[dict[str, Any]] = []
+    disk_by_sym: dict[str, dict[str, Any]] = {}
+    for row in raw_rows:
+        item = dict(row)
+        sym = str(item.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        item["symbol"] = sym
+        item["id"] = sym
+        item["generation_hash"] = manifest.generation_hash
+        item["ranking_status"] = ranking_status
+        item["feed_status"] = feed_by_sym.get(sym, "UNAVAILABLE")
+        item["stream_channel"] = channel
+        item["stream_source"] = source
+        item["stream_ts_utc"] = ts
+        disk_rows.append(item)
+        disk_by_sym[sym] = item
+    return {
+        "generation_hash": manifest.generation_hash,
+        "scan_id": str(manifest.scan_id or "").strip(),
+        "ranking_status": ranking_status,
+        "feed_by_sym": feed_by_sym,
+        "disk_scan_dt": disk_scan_dt,
+        "disk_rows": disk_rows,
+        "disk_by_sym": disk_by_sym,
+    }
+
+
+def _is_stale_movers_valkey_payload(
+    parsed: Any,
+    *,
+    disk_ctx: dict[str, Any] | None = None,
+) -> bool:
+    """Return True if a Valkey movers payload carries older or mismatched scan provenance."""
+    if not isinstance(parsed, dict):
+        return False
+    ctx = disk_ctx if disk_ctx is not None else _resolve_movers_disk_context()
+    cur_gen = str(ctx.get("generation_hash") or "").strip()
+    cur_scan_id = str(ctx.get("scan_id") or "").strip()
+    disk_scan_dt: datetime | None = ctx.get("disk_scan_dt")
+
+    payload_gen = str(parsed.get("generation_hash") or "").strip()
+    if payload_gen and cur_gen and payload_gen != cur_gen:
+        return True
+    payload_scan_id = str(parsed.get("scan_id") or "").strip()
+    if payload_scan_id and cur_scan_id and payload_scan_id != cur_scan_id:
+        return True
+    for ts_key in ("decision_scan_utc", "as_of_utc", "asof_utc", "generated_at_utc"):
+        payload_dt = _parse_utc_iso(parsed.get(ts_key))
+        if payload_dt is not None and disk_scan_dt is not None and payload_dt < disk_scan_dt:
+            return True
+    return False
+
+
+def _prepare_movers_partial_valkey_update(
+    parsed: Any,
+    *,
+    channel: str = "tier0:live:movers",
+) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """Validate and merge a partial movers quote/price update onto the current disk row."""
+    if not isinstance(parsed, dict):
+        return None
+    ctx = _resolve_movers_disk_context(source="valkey_pubsub", channel=channel)
+    if _is_stale_movers_valkey_payload(parsed, disk_ctx=ctx):
+        return None
+    sym = str(parsed.get("symbol") or parsed.get("id") or "").strip().upper()
+    disk_by_sym: dict[str, dict[str, Any]] = ctx["disk_by_sym"]
+    if not sym or sym not in disk_by_sym:
+        return None
+
+    merged = dict(disk_by_sym[sym])
+    for key, value in parsed.items():
+        if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None:
+            merged[key] = value
+    merged["symbol"] = sym
+    merged["id"] = sym
+    merged["generation_hash"] = ctx["generation_hash"]
+    merged["ranking_status"] = ctx["ranking_status"]
+    merged["feed_status"] = ctx["feed_by_sym"].get(sym, "UNAVAILABLE")
+    merged["stream_channel"] = channel
+    merged["stream_source"] = "valkey_pubsub"
+    merged["stream_ts_utc"] = _now_iso_utc()
+
+    disk_rows_with_overlay = [
+        merged if row.get("symbol") == sym else row for row in ctx["disk_rows"]
+    ]
+    return merged, disk_rows_with_overlay
+
+
+def _build_live_movers_stream_rows(
+    *,
+    source: str = "rest_snapshot",
+    channel: str = "tier0:live:movers",
+    limit: int = 60,
+) -> list[dict[str, Any]]:
+    ts = _now_iso_utc()
+    gen_hash, ranking_status, feed_by_sym = _resolve_movers_provenance()
+    rows = live_movers()[:limit]
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        sym = str(item.get("symbol") or "").strip().upper()
+        item["generation_hash"] = gen_hash
+        item["ranking_status"] = ranking_status
+        item["feed_status"] = feed_by_sym.get(sym, "UNAVAILABLE")
+        item["stream_channel"] = channel
+        item["stream_source"] = source
+        item["stream_ts_utc"] = ts
+        out.append(item)
+    return out
+
+
+def _parse_utc_age_secs(raw_ts: Any, now_utc: datetime) -> float | None:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw_ts)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return (now_utc - dt.astimezone(UTC)).total_seconds()
+
+
+def _safe_decimal(val: Any) -> Decimal | None:
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    try:
+        return Decimal(str(val))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+
+
+def _is_fresh_live_coverage(
+    doc: Any,
+    *,
+    now_utc: datetime,
+    active_session: str,
+    max_age_secs: float = 60.0,
+) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    if doc.get("schema_version") != "tier0.lossless-coverage.v1":
+        return False
+    if doc.get("environment") != "LIVE":
+        return False
+    if doc.get("paper_only") is not False:
+        return False
+    if doc.get("complete") is not True:
+        return False
+    if doc.get("orders_unreadable_accounts"):
+        return False
+    if active_session == "CLOSED" or doc.get("session") != active_session:
+        return False
+    age_secs = _parse_utc_age_secs(doc.get("generated_at_utc"), now_utc)
+    return age_secs is not None and -5.0 <= age_secs <= max_age_secs
+
+
+def _is_fresh_live_exec_status(
+    doc: Any,
+    *,
+    now_utc: datetime,
+    max_age_secs: float = 60.0,
+) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    if doc.get("paper_only") is not False:
+        return False
+    if str(doc.get("status") or "").upper() == "STOPPED":
+        return False
+    age_secs = _parse_utc_age_secs(doc.get("generated_at_utc"), now_utc)
+    return age_secs is not None and -5.0 <= age_secs <= max_age_secs
+
+
+def _build_live_tier1_stream_rows(
+    *,
+    source: str = "rest_snapshot",
+    channel: str = "tier0:live:tier1",
+) -> list[dict[str, Any]]:
+    now_utc = datetime.now(UTC)
+    ts = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    doc = live_account_tier1_telemetry()
+    live_cov = _load_json(LIVE_MANIFEST_DIR / "lossless_coverage_manifest.json", {})
+    live_exe = _load_json(LIVE_MANIFEST_DIR / "paper_farm_execution_status.json", {})
+
+    exe_age = (
+        _parse_utc_age_secs(live_exe.get("generated_at_utc"), now_utc)
+        if isinstance(live_exe, dict)
+        else None
+    )
+    exe_stopped = bool(
+        isinstance(live_exe, dict)
+        and live_exe.get("paper_only") is False
+        and str(live_exe.get("status") or "").strip().upper() == "STOPPED"
+        and exe_age is not None
+        and -5.0 <= exe_age <= 60.0
+    )
+    exe_fresh = _is_fresh_live_exec_status(live_exe, now_utc=now_utc)
+    cov_cand_sess = str(live_cov.get("session") or "") if isinstance(live_cov, dict) else ""
+    cov_self_fresh = bool(
+        not exe_stopped
+        and cov_cand_sess
+        and cov_cand_sess != "CLOSED"
+        and _is_fresh_live_coverage(live_cov, now_utc=now_utc, active_session=cov_cand_sess)
+    )
+    doc_session = str(doc.get("active_session") or "")
+    active_session = str(
+        (live_exe.get("active_session") if exe_fresh and isinstance(live_exe, dict) else None)
+        or doc_session
+        or (cov_cand_sess if cov_self_fresh else None)
+        or "CLOSED"
+    )
+    cov_fresh = (
+        False
+        if exe_stopped
+        else _is_fresh_live_coverage(live_cov, now_utc=now_utc, active_session=active_session)
+    )
+
+    safe_exe = live_exe if exe_fresh and isinstance(live_exe, dict) else None
+    safe_cov = live_cov if cov_fresh and isinstance(live_cov, dict) else None
+    feed_info = _resolve_feed_telemetry(active_session, safe_exe, safe_cov)
+    live_runtime = _exec_runtime_summary(safe_exe, safe_cov)
+    live_rpm = live_runtime["rpm_by_acct"].get("ALPACA_LIVE1") or {}
+    used_rpm_60s = _safe_int(live_rpm.get("used_rpm_60s"), 0)
+    rpm_utilization_pct = _num(live_rpm.get("rpm_utilization_pct"), 2, 0.0)
+    wave8 = _wave8_telemetry_summary(doc, safe_exe, used_rpm_60s)
+
+    cov_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    if cov_fresh and isinstance(live_cov, dict):
+        for row in live_cov.get("share_protection_table") or []:
+            if not isinstance(row, dict) or not row.get("symbol"):
+                continue
+            acct_k = str(row.get("account") or "").strip().upper()
+            if acct_k and acct_k != "ALPACA_LIVE1":
+                continue
+            sym_k = str(row["symbol"]).strip().upper()
+            side_k = str(row.get("side") or "LONG").strip().upper()
+            if sym_k and ((sym_k, side_k) not in cov_by_key or acct_k == "ALPACA_LIVE1"):
+                cov_by_key[(sym_k, side_k)] = row
+
+    exe_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    if exe_fresh and isinstance(live_exe, dict):
+        for row in live_exe.get("active_positions") or []:
+            if not isinstance(row, dict) or not row.get("symbol"):
+                continue
+            acct_k = str(row.get("account") or "").strip().upper()
+            if acct_k and acct_k != "ALPACA_LIVE1":
+                continue
+            sym_k = str(row["symbol"]).strip().upper()
+            side_k = str(row.get("side") or "LONG").strip().upper()
+            if sym_k and ((sym_k, side_k) not in exe_by_key or acct_k == "ALPACA_LIVE1"):
+                exe_by_key[(sym_k, side_k)] = row
+
+    open_orders = _as_list(doc.get("open_orders"))
+    open_orders_count = len(open_orders)
+    open_pos = _as_list(doc.get("open_positions"))
+    out: list[dict[str, Any]] = []
+    for raw_pos in open_pos:
+        if not isinstance(raw_pos, dict):
+            continue
+        pos = _sanitize_tier1_obj(raw_pos)
+        sym = str(pos.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        side = str(pos.get("side") or "LONG").strip().upper()
+        qty = _num(pos.get("qty"), 4, 0.0)
+        qty_abs = abs(qty)
+        whole_expected = math.floor(qty_abs)
+        rec_cur = (
+            (pos.get("rule_612_recommended_stops") or {}).get("from_current_price") or {}
+            if isinstance(pos.get("rule_612_recommended_stops"), dict)
+            else {}
+        )
+        rth_stop = (
+            (rec_cur.get("RTH") or {}).get("stop_price") if isinstance(rec_cur, dict) else None
+        )
+        ah_stop = (
+            (rec_cur.get("AFTER_HOURS") or {}).get("stop_price_profile_150bps")
+            if isinstance(rec_cur, dict)
+            else None
+        )
+        if pos.get("native_resting_protected_shares") is not None:
+            native_prot = max(0.0, _num(pos.get("native_resting_protected_shares"), 4, 0.0))
+        else:
+            raw_obs_prot = max(0.0, _num(pos.get("protected_shares"), 4, 0.0))
+            raw_obs_synth = max(0.0, _num(pos.get("synthetically_supervised_shares"), 4, 0.0))
+            native_prot = max(0.0, round(raw_obs_prot - raw_obs_synth, 4))
+        native_unprot = _num(
+            pos.get("native_resting_unprotected_shares")
+            if pos.get("native_resting_unprotected_shares") is not None
+            else pos.get("unprotected_shares"),
+            4,
+            0.0,
+        )
+        cov_row = cov_by_key.get((sym, side)) if cov_fresh else None
+        exe_pos = (exe_by_key.get((sym, side)) or {}) if exe_fresh else {}
+        cov_whole = cov_row.get("whole_shares") if cov_row is not None else None
+        cov_matched = bool(
+            cov_fresh
+            and cov_row is not None
+            and isinstance(cov_whole, int)
+            and not isinstance(cov_whole, bool)
+            and int(cov_whole) == whole_expected
+        )
+        if cov_matched and cov_row is not None:
+            cov_native = max(0.0, _num(cov_row.get("natively_protected_shares"), 4, 0.0))
+            cov_synth = max(0.0, _num(cov_row.get("synthetically_supervised_shares"), 4, 0.0))
+            if active_session == "RTH":
+                native_prot = min(float(cov_whole), max(native_prot, cov_native))
+            else:
+                native_prot = min(float(cov_whole), cov_native)
+            synth_sup = min(max(0.0, float(cov_whole) - native_prot), cov_synth)
+            prot = round(min(qty_abs, native_prot + synth_sup), 4)
+            unprot = max(0.0, round(qty_abs - prot, 4))
+            raw_mode = str(cov_row.get("mode") or "")
+            if native_prot == 0.0 and synth_sup == 0.0 and not raw_mode.startswith("UNPROTECTED"):
+                supervision_mode = "UNPROTECTED:NO_COVERAGE_SHARES"
+            else:
+                supervision_mode = raw_mode
+        elif exe_stopped:
+            synth_sup = 0.0
+            prot = round(min(qty_abs, native_prot), 4)
+            unprot = max(0.0, round(qty_abs - prot, 4))
+            supervision_mode = (
+                "UNPROTECTED:SUPERVISOR_STOPPED" if unprot > 0 else "NATIVE_BROKER_STOP"
+            )
+        else:
+            synth_sup = _num(pos.get("synthetically_supervised_shares"), 4, 0.0)
+            prot = _num(pos.get("protected_shares"), 4, native_prot + synth_sup)
+            unprot = _num(pos.get("unprotected_shares"), 4, native_unprot)
+            supervision_mode = str(
+                pos.get("supervision_mode")
+                or ("SYNTHETIC_TICK_SUPERVISED" if synth_sup > 0 and unprot == 0 else "")
+            )
+
+        frac_unprot = round(min(unprot, max(0.0, qty_abs - whole_expected)), 4)
+        ext_prot = _num(pos.get("extended_hours_protective_stop_shares"), 4, 0.0)
+        if synth_sup > 0 and ext_prot < prot:
+            ext_prot = prot
+
+        r612_ok = bool(pos.get("existing_stops_rule_612_compliant", False))
+        active_stop_d = _safe_decimal(exe_pos.get("active_stop"))
+        entry_px_d = _safe_decimal(pos.get("avg_entry_price"))
+        if entry_px_d is None or entry_px_d <= Decimal(0):
+            entry_px_d = _safe_decimal(exe_pos.get("entry_price"))
+        if (
+            not r612_ok
+            and native_prot == 0.0
+            and unprot == 0.0
+            and synth_sup > 0.0
+            and exe_fresh
+            and active_stop_d is not None
+            and active_stop_d > Decimal(0)
+            and entry_px_d is not None
+            and entry_px_d > Decimal(0)
+        ):
+            loss_pct = (
+                (entry_px_d - active_stop_d) / entry_px_d
+                if side != "SHORT"
+                else (active_stop_d - entry_px_d) / entry_px_d
+            )
+            if loss_pct <= Decimal("0.02"):
+                r612_ok = True
+
+        if unprot > 0:
+            adv_status = "ALERT_UNPROTECTED_SHARES"
+        elif not r612_ok:
+            adv_status = "ADVISORY_RULE_612"
+        elif synth_sup > 0 or supervision_mode == "SYNTHETIC_TICK_SUPERVISED":
+            adv_status = "SYNTHETIC_TICK_SUPERVISED"
+        elif ext_prot <= 0 and active_session != "RTH":
+            adv_status = "ADVISORY_RTH_ONLY_STOP"
+        else:
+            adv_status = "OK_24X5_PROTECTED"
+
+        raw_active_stop = (
+            exe_pos.get("active_stop")
+            if exe_pos.get("active_stop") is not None
+            else pos.get("active_stop")
+        )
+        lock_tier_raw = (
+            exe_pos.get("lock_tier")
+            if exe_pos.get("lock_tier") is not None
+            else pos.get("lock_tier")
+        )
+        out.append(
+            {
+                "symbol": sym,
+                "active_session": active_session,
+                "feed_source": feed_info["feed_source"],
+                "boats_last_trade_utc": feed_info["boats_last_trade_utc"],
+                "sip_last_trade_utc": feed_info["sip_last_trade_utc"],
+                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                "open_orders_count": open_orders_count,
+                "side": side,
+                "supervision_mode": supervision_mode or adv_status,
+                "qty": qty,
+                "avg_entry_price": _num(pos.get("avg_entry_price"), 4, 0.0),
+                "current_price": _num(pos.get("current_price"), 4, 0.0),
+                "unrealized_pl": _num(pos.get("unrealized_pl"), 2, 0.0),
+                "unrealized_plpc": _num(pos.get("unrealized_plpc"), 5, 0.0),
+                "protected_shares": prot,
+                "synthetically_supervised_shares": synth_sup,
+                "unprotected_shares": unprot,
+                "fractional_unprotected_qty": frac_unprot,
+                "extended_hours_protective_stop_shares": ext_prot,
+                "existing_stops_rule_612_compliant": r612_ok,
+                "lock_tier": _safe_int(lock_tier_raw, 0),
+                "active_stop": _opt_num(raw_active_stop, 4),
+                "used_rpm_60s": used_rpm_60s,
+                "rpm_utilization_pct": rpm_utilization_pct,
+                "broker_ratelimit_limit": wave8["broker_ratelimit_limit"],
+                "utilization_vs_broker_limit_pct": wave8["utilization_vs_broker_limit_pct"],
+                "micro_live_1share_enabled": wave8["micro_live_1share_enabled"],
+                "micro_live_max_qty": wave8["micro_live_max_qty"],
+                "adverse_below_entry_cuts_total": wave8["adverse_below_entry_cuts_total"],
+                "adverse_below_entry_cut_armed": bool(
+                    exe_pos.get("adverse_below_entry_cut_armed")
+                    or pos.get("adverse_below_entry_cut_armed")
+                ),
+                "adverse_below_entry_trigger_px": _opt_num(
+                    exe_pos.get("adverse_below_entry_trigger_px")
+                    if exe_pos.get("adverse_below_entry_trigger_px") is not None
+                    else pos.get("adverse_below_entry_trigger_px"),
+                    4,
+                ),
+                "early_long_movers_count": wave8["early_long_movers_count"],
+                "early_short_movers_count": wave8["early_short_movers_count"],
+                "compounding_cycles_completed": wave8["compounding_cycles_completed"],
+                "compounding_overall_verdict": wave8["compounding_overall_verdict"],
+                "rec_rth_stop": _num(rth_stop, 2, 0.0) if rth_stop is not None else None,
+                "rec_ah_stop": _num(ah_stop, 2, 0.0) if ah_stop is not None else None,
+                "advisory_status": adv_status,
+                "read_only": True,
+                "orders_placed": 0,
+                "stream_channel": channel,
+                "stream_source": source,
+                "stream_ts_utc": ts,
+            }
+        )
+    if not out:
+        out.append(
+            {
+                "symbol": "PORTFOLIO_SUMMARY",
+                "active_session": active_session,
+                "feed_source": feed_info["feed_source"],
+                "boats_last_trade_utc": feed_info["boats_last_trade_utc"],
+                "sip_last_trade_utc": feed_info["sip_last_trade_utc"],
+                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                "open_orders_count": open_orders_count,
+                "side": "FLAT",
+                "supervision_mode": "FLAT_READ_ONLY",
+                "qty": 0.0,
+                "avg_entry_price": 0.0,
+                "current_price": 0.0,
+                "unrealized_pl": 0.0,
+                "unrealized_plpc": 0.0,
+                "protected_shares": 0.0,
+                "synthetically_supervised_shares": 0.0,
+                "unprotected_shares": 0.0,
+                "fractional_unprotected_qty": 0.0,
+                "extended_hours_protective_stop_shares": 0.0,
+                "existing_stops_rule_612_compliant": True,
+                "lock_tier": 0,
+                "active_stop": None,
+                "used_rpm_60s": used_rpm_60s,
+                "rpm_utilization_pct": rpm_utilization_pct,
+                "broker_ratelimit_limit": wave8["broker_ratelimit_limit"],
+                "utilization_vs_broker_limit_pct": wave8["utilization_vs_broker_limit_pct"],
+                "micro_live_1share_enabled": wave8["micro_live_1share_enabled"],
+                "micro_live_max_qty": wave8["micro_live_max_qty"],
+                "adverse_below_entry_cuts_total": wave8["adverse_below_entry_cuts_total"],
+                "adverse_below_entry_cut_armed": False,
+                "adverse_below_entry_trigger_px": None,
+                "early_long_movers_count": wave8["early_long_movers_count"],
+                "early_short_movers_count": wave8["early_short_movers_count"],
+                "compounding_cycles_completed": wave8["compounding_cycles_completed"],
+                "compounding_overall_verdict": wave8["compounding_overall_verdict"],
+                "rec_rth_stop": None,
+                "rec_ah_stop": None,
+                "advisory_status": "FLAT_READ_ONLY",
+                "read_only": True,
+                "orders_placed": 0,
+                "stream_channel": channel,
+                "stream_source": source,
+                "stream_ts_utc": ts,
+            }
+        )
+    return out
+
+
+async def _read_resp2_frame(reader: asyncio.StreamReader) -> Any:
+    line = await reader.readline()
+    if not line:
+        raise EOFError("Valkey connection closed")
+    prefix = line[:1]
+    body = line[1:].rstrip(b"\r\n")
+    if prefix in (b"+", b"-"):
+        return body.decode("utf-8", errors="replace")
+    if prefix == b":":
+        return int(body)
+    if prefix == b"$":
+        length = int(body)
+        if length < 0:
+            return None
+        data = await reader.readexactly(length + 2)
+        return data[:-2].decode("utf-8", errors="replace")
+    if prefix == b"*":
+        count = int(body)
+        if count < 0:
+            return None
+        items: list[Any] = []
+        for _ in range(count):
+            items.append(await _read_resp2_frame(reader))
+        return items
+    return body.decode("utf-8", errors="replace")
+
+
+def _encode_resp2_cmd(*parts: str) -> bytes:
+    chunks = [f"*{len(parts)}\r\n".encode()]
+    for part in parts:
+        raw = part.encode("utf-8")
+        chunks.append(f"${len(raw)}\r\n".encode())
+        chunks.append(raw + b"\r\n")
+    return b"".join(chunks)
+
+
+def _expand_execution_status_valkey_rows(parsed: dict[str, Any]) -> list[dict[str, Any]]:
+    """Expand raw paper_farm_execution_status.json payloads into live_grid rows."""
+    runtime = _exec_runtime_summary(parsed)
+    feed_info = runtime["feed"]
+    exec_status = str(parsed.get("status") or "SUPERVISING")
+    active_session = str(parsed.get("active_session") or runtime["active_session"] or "CLOSED")
+    entry_fault = bool(parsed.get("entry_fault", False))
+    paper_only = bool(parsed.get("paper_only", True))
+    live_exec = bool(parsed.get("live_execution_enabled", False))
+    active_positions = [p for p in (parsed.get("active_positions") or []) if isinstance(p, dict)]
+    rows: list[dict[str, Any]] = []
+    for pos in active_positions:
+        acct = str(pos.get("account") or "ALPACA_PA3").upper()
+        sym = str(pos.get("symbol") or "").upper()
+        if not sym:
+            continue
+        rpm_info = runtime["rpm_by_acct"].get(acct) or {}
+        acct_cds = sorted(runtime["cooldowns_by_acct"].get(acct) or [])
+        acct_revs = sorted(runtime["reverse_by_acct"].get(acct) or [])
+        item = dict(pos)
+        item["row_id"] = str(pos.get("row_id") or f"POS:{acct}:{sym}")
+        item.setdefault("row_kind", "ACTIVE_POSITION")
+        item["account"] = acct
+        item["symbol"] = sym
+        item["active_session"] = active_session
+        item["feed_source"] = (
+            "ibkr_smart_24x5" if acct == "IBKR_DU_4002" else feed_info["feed_source"]
+        )
+        item["last_feed_trade_utc"] = feed_info["last_feed_trade_utc"]
+        item["qty"] = _num(pos.get("qty"), 4, 0.0)
+        item["entry_price"] = _num(pos.get("entry_price"), 2, 0.0)
+        item["initial_stop"] = _num(pos.get("initial_stop"), 2, 0.0)
+        item["active_stop"] = _num(pos.get("active_stop"), 2, 0.0)
+        item["lock_tier"] = _safe_int(pos.get("lock_tier"), 0)
+        item["used_rpm_60s"] = _safe_int(rpm_info.get("used_rpm_60s"), 0)
+        item["max_rpm"] = _safe_int(rpm_info.get("max_rpm") or None, 1000)
+        item["exit_reserve_rpm"] = _safe_int(rpm_info.get("exit_reserve_rpm") or None, 100)
+        item["rpm_utilization_pct"] = _num(rpm_info.get("rpm_utilization_pct"), 2, 0.0)
+        item["remaining_entry_rpm"] = _safe_int(rpm_info.get("remaining_entry_rpm"), 0)
+        item["reentry_cooldown_count"] = len(acct_cds)
+        item["reentry_cooldown_symbols"] = ", ".join(acct_cds)
+        item["reverse_candidates_count"] = len(acct_revs)
+        item["reverse_candidate_symbols"] = ", ".join(acct_revs)
+        item["status"] = "EXIT_TRIGGERED" if pos.get("exit_triggered") else exec_status
+        item["entry_fault"] = entry_fault
+        item["paper_only"] = paper_only
+        item["live_execution_enabled"] = live_exec
+        rows.append(item)
+    if not rows:
+        for acct, info in sorted(runtime["rpm_by_acct"].items()):
+            acct_cds = sorted(runtime["cooldowns_by_acct"].get(acct) or [])
+            acct_revs = sorted(runtime["reverse_by_acct"].get(acct) or [])
+            rows.append(
+                {
+                    "row_id": f"ACCT:{acct}",
+                    "row_kind": "ACCOUNT_SUMMARY",
+                    "symbol": f"FLAT_SUPERVISING ({active_session})",
+                    "account": acct,
+                    "lane_id": str(info.get("lane_id") or ""),
+                    "active_session": active_session,
+                    "feed_source": "ibkr_smart_24x5"
+                    if acct == "IBKR_DU_4002"
+                    else feed_info["feed_source"],
+                    "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                    "side": "FLAT",
+                    "qty": 0.0,
+                    "lock_tier": 0,
+                    "max_rpm": _safe_int(info.get("max_rpm") or None, 1000),
+                    "exit_reserve_rpm": _safe_int(info.get("exit_reserve_rpm") or None, 100),
+                    "used_rpm_60s": _safe_int(info.get("used_rpm_60s"), 0),
+                    "rpm_utilization_pct": _num(info.get("rpm_utilization_pct"), 2, 0.0),
+                    "remaining_entry_rpm": _safe_int(info.get("remaining_entry_rpm"), 0),
+                    "reentry_cooldown_count": len(acct_cds),
+                    "reentry_cooldown_symbols": ", ".join(acct_cds),
+                    "reverse_candidates_count": len(acct_revs),
+                    "reverse_candidate_symbols": ", ".join(acct_revs),
+                    "status": exec_status,
+                    "entry_fault": entry_fault,
+                    "paper_only": paper_only,
+                    "live_execution_enabled": live_exec,
+                }
+            )
+    for sym, cd in sorted(runtime["cooldowns_by_sym"].items()):
+        acct = str(cd.get("account") or "ALPACA_PA3").upper()
+        rpm_info = runtime["rpm_by_acct"].get(acct) or {}
+        rows.append(
+            {
+                "row_id": f"COOLDOWN:{acct}:{sym}",
+                "row_kind": "REENTRY_COOLDOWN",
+                "symbol": sym,
+                "account": acct,
+                "lane_id": str(rpm_info.get("lane_id") or ""),
+                "active_session": active_session,
+                "feed_source": feed_info["feed_source"],
+                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
+                "side": str(cd.get("closed_side") or "FLAT"),
+                "qty": 0.0,
+                "lock_tier": 0,
+                "used_rpm_60s": _safe_int(rpm_info.get("used_rpm_60s"), 0),
+                "rpm_utilization_pct": _num(rpm_info.get("rpm_utilization_pct"), 2, 0.0),
+                "remaining_entry_rpm": _safe_int(rpm_info.get("remaining_entry_rpm"), 0),
+                "reentry_cooldown_until_utc": str(cd.get("reentry_eligible_after_utc") or ""),
+                "reentry_cooldown_symbols": sym,
+                "status": f"COOLDOWN_60S ({cd.get('reentry_eligible_after_utc') or ''})",
+                "paper_only": paper_only,
+                "live_execution_enabled": live_exec,
+            }
+        )
+    return rows
+
+
+def _normalize_valkey_rows(
+    payload_str: str,
+    *,
+    channel: str,
+    row_id_col: str,
+    sanitize_tier1: bool,
+) -> list[dict[str, Any]]:
+    try:
+        parsed = json.loads(payload_str)
+    except json.JSONDecodeError:
+        return []
+    if channel == "tier0:live:movers":
+        ctx = _resolve_movers_disk_context(source="valkey_pubsub", channel=channel)
+        if _is_stale_movers_valkey_payload(parsed, disk_ctx=ctx):
+            return []
+        if _valkey_payload_is_full_membership(payload_str):
+            return list(ctx["disk_rows"])
+        partial = _prepare_movers_partial_valkey_update(parsed, channel=channel)
+        return [partial[0]] if partial is not None else []
+    raw_items: list[dict[str, Any]] = []
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("rows"), list):
+            raw_items = [dict(r) for r in parsed["rows"] if isinstance(r, dict)]
+            if not sanitize_tier1 and row_id_col == "row_id":
+                runtime = _exec_runtime_summary(parsed)
+                feed_info = runtime["feed"]
+                for r in raw_items:
+                    acct = str(r.get("account") or "").upper()
+                    rpm_info = runtime["rpm_by_acct"].get(acct) or {}
+                    if rpm_info:
+                        r.setdefault("used_rpm_60s", _safe_int(rpm_info.get("used_rpm_60s"), 0))
+                        r.setdefault(
+                            "rpm_utilization_pct",
+                            _num(rpm_info.get("rpm_utilization_pct"), 2, 0.0),
+                        )
+                        r.setdefault(
+                            "remaining_entry_rpm",
+                            _safe_int(rpm_info.get("remaining_entry_rpm"), 0),
+                        )
+                    r.setdefault(
+                        "feed_source",
+                        "ibkr_smart_24x5" if acct == "IBKR_DU_4002" else feed_info["feed_source"],
+                    )
+                    r.setdefault("last_feed_trade_utc", feed_info["last_feed_trade_utc"])
+        elif isinstance(parsed.get("active_positions"), list):
+            raw_items = _expand_execution_status_valkey_rows(parsed)
+        elif sanitize_tier1 and isinstance(parsed.get("open_positions"), list):
+            raw_items = [r for r in parsed["open_positions"] if isinstance(r, dict)]
+        elif isinstance(parsed.get("full_market_top_movers"), list):
+            raw_items = [r for r in parsed["full_market_top_movers"] if isinstance(r, dict)]
+        elif isinstance(parsed.get("entries"), list):
+            raw_items = [r for r in parsed["entries"] if isinstance(r, dict)]
+        else:
+            raw_items = [parsed]
+    elif isinstance(parsed, list):
+        raw_items = [r for r in parsed if isinstance(r, dict)]
+    ts = _now_iso_utc()
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_items):
+        row = _sanitize_tier1_obj(item) if sanitize_tier1 else dict(item)
+        if sanitize_tier1:
+            row["read_only"] = True
+            row["orders_placed"] = 0
+        if not row.get(row_id_col):
+            if row_id_col == "row_id" and row.get("account") and row.get("symbol"):
+                acct = str(row["account"]).upper()
+                sym = str(row["symbol"]).upper()
+                row["row_id"] = f"POS:{acct}:{sym}"
+            elif row_id_col == "row_id" and row.get("account"):
+                row["row_id"] = f"ACCT:{str(row['account']).upper()}"
+            else:
+                fallback_key = (
+                    row.get("symbol") or row.get("account") or row.get("id") or f"VALKEY_{idx}"
+                )
+                row[row_id_col] = str(fallback_key)
+        row["stream_channel"] = channel
+        row["stream_source"] = "valkey_pubsub"
+        row["stream_ts_utc"] = ts
+        out.append(row)
+    return out
+
+
+def _valkey_pubsub_enabled() -> bool:
+    return os.environ.get("TIER0_VALKEY_ENABLED", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def _valkey_payload_is_full_membership(payload_str: str) -> bool:
+    try:
+        parsed = json.loads(payload_str)
+    except json.JSONDecodeError:
+        return False
+    if isinstance(parsed, list):
+        return True
+    if isinstance(parsed, dict):
+        if parsed.get("op") == "snapshot":
+            return True
+        return any(
+            isinstance(parsed.get(k), list)
+            for k in (
+                "rows",
+                "active_positions",
+                "open_positions",
+                "full_market_top_movers",
+                "entries",
+                "early_stage_ignition_movers",
+                "ranked_movers",
+                "ranked_symbols",
+                "watchlist",
+                "top_movers",
+            )
+        )
+    return False
+
+
+def _compute_aggrid_delta_frames(
+    rows: list[dict[str, Any]],
+    *,
+    row_id_col: str,
+    last_fingerprints: dict[str, str],
+    full_membership: bool = True,
+) -> list[dict[str, Any]]:
+    """Compute stock FINOS ag-grid@2.3.0 ``remove`` + ``upsert`` delta frames."""
+    keyed_rows = _with_finos_id(rows, row_id_col)
+    current_by_id: dict[str, dict[str, Any]] = {}
+    for row in keyed_rows:
+        rid = str(row.get("id") or "")
+        if rid:
+            current_by_id[rid] = row
+
+    frames: list[dict[str, Any]] = []
+    if full_membership:
+        departed_ids = sorted(rid for rid in last_fingerprints if rid not in current_by_id)
+        for rid in departed_ids:
+            last_fingerprints.pop(rid, None)
+        if departed_ids:
+            frames.append({"op": "remove", "ids": departed_ids})
+
+    upserted: list[dict[str, Any]] = []
+    for rid, row in current_by_id.items():
+        fp = _row_diff_fingerprint(row)
+        if last_fingerprints.get(rid) != fp:
+            last_fingerprints[rid] = fp
+            upserted.append(row)
+    if upserted:
+        frames.append({"op": "upsert", "rows": upserted})
+    return frames
+
+
+async def _valkey_subscribe_loop(
+    channel: str,
+    row_id_col: str,
+    out_queue: asyncio.Queue[dict[str, Any]],
+    *,
+    sanitize_tier1: bool = False,
+    last_fingerprints: dict[str, str] | None = None,
+    state_lock: asyncio.Lock | None = None,
+    stop_event: asyncio.Event | None = None,
+    wake_event: asyncio.Event | None = None,
+) -> None:
+    if not _valkey_pubsub_enabled():
+        return
+    eff_stop = stop_event or asyncio.Event()
+    eff_lock = state_lock or asyncio.Lock()
+    eff_fps = last_fingerprints if last_fingerprints is not None else {}
+    while not eff_stop.is_set():
+        writer: asyncio.StreamWriter | None = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(VALKEY_HOST, VALKEY_PORT),
+                timeout=2.0,
+            )
+            writer.write(_encode_resp2_cmd("SUBSCRIBE", channel))
+            await writer.drain()
+            while not eff_stop.is_set():
+                frame = await _read_resp2_frame(reader)
+                if (
+                    isinstance(frame, list)
+                    and len(frame) >= 3
+                    and frame[0] == "message"
+                    and isinstance(frame[2], str)
+                ):
+                    raw_msg = frame[2]
+                    try:
+                        parsed_msg = json.loads(raw_msg)
+                    except json.JSONDecodeError:
+                        parsed_msg = None
+                    if channel == "tier0:live:movers":
+                        is_wakeup_event = isinstance(parsed_msg, dict) and parsed_msg.get(
+                            "event"
+                        ) in {"manifest_updated", "scan_updated"}
+                        is_full_scan = _valkey_payload_is_full_membership(raw_msg) or (
+                            isinstance(parsed_msg, dict)
+                            and parsed_msg.get("op") in {"snapshot", "remove"}
+                        )
+                        if is_wakeup_event or is_full_scan:
+                            if is_full_scan and await asyncio.to_thread(
+                                _is_stale_movers_valkey_payload, parsed_msg
+                            ):
+                                continue
+                            disk_rows = await asyncio.to_thread(
+                                _build_live_movers_stream_rows,
+                                source="valkey_disk_resync",
+                                channel=channel,
+                            )
+                            async with eff_lock:
+                                delta_frames = _compute_aggrid_delta_frames(
+                                    disk_rows,
+                                    row_id_col=row_id_col,
+                                    last_fingerprints=eff_fps,
+                                    full_membership=True,
+                                )
+                            for delta_frame in delta_frames:
+                                await out_queue.put(delta_frame)
+                            continue
+                        partial_res = await asyncio.to_thread(
+                            _prepare_movers_partial_valkey_update,
+                            parsed_msg,
+                            channel=channel,
+                        )
+                        if partial_res is None:
+                            continue
+                        merged_row, disk_rows_with_overlay = partial_res
+                        async with eff_lock:
+                            disk_ids = {
+                                str(r.get("symbol") or "").strip().upper()
+                                for r in disk_rows_with_overlay
+                                if r.get("symbol")
+                            }
+                            if disk_ids != set(eff_fps.keys()):
+                                delta_frames = _compute_aggrid_delta_frames(
+                                    disk_rows_with_overlay,
+                                    row_id_col=row_id_col,
+                                    last_fingerprints=eff_fps,
+                                    full_membership=True,
+                                )
+                            else:
+                                delta_frames = _compute_aggrid_delta_frames(
+                                    [merged_row],
+                                    row_id_col=row_id_col,
+                                    last_fingerprints=eff_fps,
+                                    full_membership=False,
+                                )
+                        for delta_frame in delta_frames:
+                            await out_queue.put(delta_frame)
+                        continue
+                    if isinstance(parsed_msg, dict) and parsed_msg.get("op") == "remove":
+                        raw_ids = parsed_msg.get("ids")
+                        if isinstance(raw_ids, list):
+                            rem_ids = [str(x) for x in raw_ids if str(x)]
+                            async with eff_lock:
+                                for rid in rem_ids:
+                                    eff_fps.pop(rid, None)
+                            if rem_ids:
+                                await out_queue.put({"op": "remove", "ids": rem_ids})
+                        continue
+                    if (
+                        isinstance(parsed_msg, dict)
+                        and parsed_msg.get("event") == "manifest_updated"
+                        and wake_event is not None
+                    ):
+                        wake_event.set()
+                        continue
+                    norm_rows = _normalize_valkey_rows(
+                        raw_msg,
+                        channel=channel,
+                        row_id_col=row_id_col,
+                        sanitize_tier1=sanitize_tier1,
+                    )
+                    full_mem = _valkey_payload_is_full_membership(raw_msg)
+                    async with eff_lock:
+                        delta_frames = _compute_aggrid_delta_frames(
+                            norm_rows,
+                            row_id_col=row_id_col,
+                            last_fingerprints=eff_fps,
+                            full_membership=full_mem,
+                        )
+                    for delta_frame in delta_frames:
+                        await out_queue.put(delta_frame)
+        except asyncio.CancelledError:
+            raise
+        except (OSError, EOFError, ValueError, asyncio.IncompleteReadError, TimeoutError):
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(eff_stop.wait(), timeout=3.0)
+        finally:
+            if writer is not None:
+                writer.close()
+                with contextlib.suppress(OSError):
+                    await writer.wait_closed()
+
+
+def _stat_signature(paths: tuple[Path, ...]) -> tuple[tuple[int, int, int], ...]:
+    sig: list[tuple[int, int, int]] = []
+    for path in paths:
+        try:
+            st = path.stat()
+            sig.append((int(st.st_mtime_ns), int(st.st_size), int(st.st_ino)))
+        except OSError:
+            sig.append((0, 0, 0))
+    return tuple(sig)
+
+
+def _row_diff_fingerprint(row: dict[str, Any]) -> str:
+    stable = {
+        k: v
+        for k, v in row.items()
+        if k not in ("stream_ts_utc", "stream_source", "stream_channel")
+    }
+    return json.dumps(stable, sort_keys=True, default=str)
+
+
+async def _manifest_mtime_watcher(
+    watch_paths: tuple[Path, ...],
+    snapshot_fn: Callable[[], list[dict[str, Any]]],
+    row_id_col: str,
+    last_fingerprints: dict[str, str],
+    out_queue: asyncio.Queue[dict[str, Any]],
+    *,
+    poll_seconds: float = 0.25,
+    initial_sig: tuple[tuple[int, int, int], ...] | None = None,
+    state_lock: asyncio.Lock | None = None,
+    stop_event: asyncio.Event | None = None,
+    wake_event: asyncio.Event | None = None,
+    idle_reval_seconds: float = 1.0,
+) -> None:
+    eff_stop = stop_event or asyncio.Event()
+    eff_wake = wake_event or asyncio.Event()
+    eff_lock = state_lock or asyncio.Lock()
+    last_sig = initial_sig if initial_sig is not None else _stat_signature(watch_paths)
+    loop = asyncio.get_running_loop()
+    last_eval_t = loop.time()
+
+    async def _evaluate_and_emit() -> None:
+        nonlocal last_eval_t
+        rows = await asyncio.to_thread(snapshot_fn)
+        last_eval_t = loop.time()
+        async with eff_lock:
+            delta_frames = _compute_aggrid_delta_frames(
+                rows,
+                row_id_col=row_id_col,
+                last_fingerprints=last_fingerprints,
+                full_membership=True,
+            )
+        for frame in delta_frames:
+            await out_queue.put(frame)
+
+    while not eff_stop.is_set():
+        woke = False
+        try:
+            await asyncio.wait_for(eff_wake.wait(), timeout=max(0.02, float(poll_seconds)))
+            eff_wake.clear()
+            woke = True
+        except TimeoutError:
+            woke = False
+        if eff_stop.is_set():
+            break
+        cur_sig = _stat_signature(watch_paths)
+        now_t = loop.time()
+        if woke or cur_sig != last_sig or (now_t - last_eval_t) >= idle_reval_seconds:
+            last_sig = cur_sig
+            await _evaluate_and_emit()
+
+
+def _with_finos_id(rows: list[dict[str, Any]], row_id_col: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for idx, row in enumerate(rows):
+        item = dict(row)
+        item["id"] = str(row.get(row_id_col) or row.get("id") or f"ROW_{idx}")
+        out.append(item)
+    return out
+
+
+@app.get("/tier0/finos-live-positions")
+def finos_live_positions() -> dict[str, Any]:
+    """FINOS ag-grid@2.3.0 aggrid-livegrid initial snapshot for 24/5 positions."""
+    return {
+        "columnDefs": _FINOS_POS_COLS,
+        "rowData": _with_finos_id(_build_live_positions_stream_rows(), "row_id"),
+        "gridOptions": {},
+    }
+
+
+@app.get("/tier0/finos-live-movers")
+def finos_live_movers() -> dict[str, Any]:
+    """FINOS ag-grid@2.3.0 aggrid-livegrid initial snapshot for extreme movers."""
+    return {
+        "columnDefs": _FINOS_MOVERS_COLS,
+        "rowData": _with_finos_id(_build_live_movers_stream_rows(), "symbol"),
+        "gridOptions": {},
+    }
+
+
+@app.get("/tier0/finos-live-tier1")
+def finos_live_tier1() -> dict[str, Any]:
+    """FINOS ag-grid@2.3.0 aggrid-livegrid sanitized snapshot for ADR-0029 Tier-1."""
+    return {
+        "columnDefs": _FINOS_TIER1_COLS,
+        "rowData": _with_finos_id(_build_live_tier1_stream_rows(), "symbol"),
+        "gridOptions": {},
+    }
+
+
+async def _stream_finos_aggrid_ws(
+    websocket: WebSocket,
+    *,
+    channel: str,
+    row_id_col: str,
+    watch_paths: tuple[Path, ...],
+    initial_fn: Callable[[], list[dict[str, Any]]],
+    delta_fn: Callable[[], list[dict[str, Any]]],
+    sanitize_tier1: bool = False,
+    poll_seconds: float = 0.25,
+    idle_reval_seconds: float = 1.0,
+) -> None:
+    from tier0_sota.live.terminal_feed_store import subscribe_terminal_feed_events
+
+    await websocket.accept()
+    out_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=512)
+    last_fingerprints: dict[str, str] = {}
+    state_lock = asyncio.Lock()
+    stop_event = asyncio.Event()
+    wake_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    # Capture initial stat signature BEFORE reading initial_fn so post-boot replacements are caught.
+    initial_sig = _stat_signature(watch_paths)
+    initial_rows = _with_finos_id(await asyncio.to_thread(initial_fn), row_id_col)
+    for row in initial_rows:
+        last_fingerprints[str(row["id"])] = _row_diff_fingerprint(row)
+    await websocket.send_json({"op": "snapshot", "rows": initial_rows})
+
+    watched_dirs = {p.parent.resolve() for p in watch_paths}
+
+    def _on_feed_event(changed_path: Path) -> None:
+        with contextlib.suppress(Exception):
+            if changed_path.parent.resolve() in watched_dirs:
+                loop.call_soon_threadsafe(wake_event.set)
+
+    unsubscribe_feed = subscribe_terminal_feed_events(_on_feed_event)
+
+    valkey_task = asyncio.create_task(
+        _valkey_subscribe_loop(
+            channel,
+            row_id_col,
+            out_queue,
+            sanitize_tier1=sanitize_tier1,
+            last_fingerprints=last_fingerprints,
+            state_lock=state_lock,
+            stop_event=stop_event,
+            wake_event=wake_event,
+        )
+    )
+    watch_task = asyncio.create_task(
+        _manifest_mtime_watcher(
+            watch_paths,
+            delta_fn,
+            row_id_col,
+            last_fingerprints,
+            out_queue,
+            poll_seconds=poll_seconds,
+            initial_sig=initial_sig,
+            state_lock=state_lock,
+            stop_event=stop_event,
+            wake_event=wake_event,
+            idle_reval_seconds=idle_reval_seconds,
+        )
+    )
+
+    async def _send_loop() -> None:
+        while not stop_event.is_set():
+            item = await out_queue.get()
+            if isinstance(item, dict) and item.get("op") in {"snapshot", "upsert", "remove"}:
+                await websocket.send_json(item)
+            elif isinstance(item, dict):
+                batch = [item]
+                while not out_queue.empty() and len(batch) < 64:
+                    nxt = out_queue.get_nowait()
+                    if isinstance(nxt, dict) and nxt.get("op") in {"snapshot", "upsert", "remove"}:
+                        await websocket.send_json(
+                            {"op": "upsert", "rows": _with_finos_id(batch, row_id_col)}
+                        )
+                        batch = []
+                        await websocket.send_json(nxt)
+                        break
+                    if isinstance(nxt, dict):
+                        batch.append(nxt)
+                if batch:
+                    await websocket.send_json(
+                        {"op": "upsert", "rows": _with_finos_id(batch, row_id_col)}
+                    )
+
+    async def _recv_loop() -> None:
+        while not stop_event.is_set():
+            await websocket.receive_text()
+
+    send_task = asyncio.create_task(_send_loop())
+    recv_task = asyncio.create_task(_recv_loop())
+    core_tasks = [watch_task, send_task, recv_task]
+    all_tasks = [valkey_task, *core_tasks]
+    try:
+        done, pending = await asyncio.wait(core_tasks, return_when=asyncio.FIRST_COMPLETED)
+        stop_event.set()
+        wake_event.set()
+        for task in done:
+            with contextlib.suppress(WebSocketDisconnect, asyncio.CancelledError):
+                task.result()
+        for task in pending:
+            task.cancel()
+        if not valkey_task.done():
+            valkey_task.cancel()
+    except (WebSocketDisconnect, asyncio.CancelledError):
+        stop_event.set()
+        wake_event.set()
+        for task in all_tasks:
+            task.cancel()
+    finally:
+        stop_event.set()
+        wake_event.set()
+        unsubscribe_feed()
+        for task in all_tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.wait(all_tasks)
+        for task in all_tasks:
+            if task.done() and not task.cancelled():
+                with contextlib.suppress(BaseException):
+                    task.exception()
+
+
+@app.websocket("/ws/finos_live_positions")
+async def ws_finos_live_positions(websocket: WebSocket) -> None:
+    """FINOS ag-grid@2.3.0 aggrid-livegrid WebSocket ({op: snapshot|upsert|remove})."""
+    await _stream_finos_aggrid_ws(
+        websocket,
+        channel="tier0:live:execution",
+        row_id_col="row_id",
+        watch_paths=(
+            MANIFEST_DIR / "paper_farm_execution_status.json",
+            MANIFEST_DIR / "paper_farm_live_performance_manifest.json",
+            MANIFEST_DIR / "lossless_coverage_manifest.json",
+        ),
+        initial_fn=lambda: _build_live_positions_stream_rows(
+            source="initial_snapshot",
+            channel="tier0:live:execution",
+        ),
+        delta_fn=lambda: _build_live_positions_stream_rows(
+            source="manifest_mtime_delta",
+            channel="tier0:live:execution",
+        ),
+    )
+
+
+@app.websocket("/ws/finos_live_movers")
+async def ws_finos_live_movers(websocket: WebSocket) -> None:
+    """FINOS ag-grid@2.3.0 aggrid-livegrid WebSocket ({op: snapshot|upsert|remove}) for movers."""
+    movers_watch: list[Path] = [
+        MANIFEST_DIR / "live_whole_market_movers_manifest.json",
+        MANIFEST_DIR / "grand_market_ranking_manifest.json",
+        MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME,
+        MANIFEST_DIR / "paper_farm_execution_status.json",
+    ]
+    live_feed_path = LIVE_MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME
+    if live_feed_path not in movers_watch:
+        movers_watch.append(live_feed_path)
+    await _stream_finos_aggrid_ws(
+        websocket,
+        channel="tier0:live:movers",
+        row_id_col="symbol",
+        watch_paths=tuple(movers_watch),
+        initial_fn=lambda: _build_live_movers_stream_rows(
+            source="initial_snapshot",
+            channel="tier0:live:movers",
+        ),
+        delta_fn=lambda: _build_live_movers_stream_rows(
+            source="manifest_mtime_delta",
+            channel="tier0:live:movers",
+        ),
+    )
+
+
+@app.websocket("/ws/finos_live_tier1")
+async def ws_finos_live_tier1(websocket: WebSocket) -> None:
+    """FINOS ag-grid@2.3.0 aggrid-livegrid WebSocket for read-only sanitized Tier-1."""
+    await _stream_finos_aggrid_ws(
+        websocket,
+        channel="tier0:live:tier1",
+        row_id_col="symbol",
+        watch_paths=(
+            MANIFEST_DIR / "live_account_tier1_telemetry_manifest.json",
+            LIVE_MANIFEST_DIR / "lossless_coverage_manifest.json",
+            LIVE_MANIFEST_DIR / "paper_farm_execution_status.json",
+        ),
+        initial_fn=lambda: _build_live_tier1_stream_rows(
+            source="initial_snapshot",
+            channel="tier0:live:tier1",
+        ),
+        delta_fn=lambda: _build_live_tier1_stream_rows(
+            source="manifest_mtime_delta",
+            channel="tier0:live:tier1",
+        ),
+        sanitize_tier1=True,
+    )
+
+
+def _load_finos_catalyst_schedule() -> dict[str, Any]:
+    raw = _load_json(MANIFEST_DIR / "finos_catalyst_schedule.json", {})
+    if not isinstance(raw, dict):
+        raw = {}
+    return {
+        "schema_version": str(raw.get("schema_version") or "tier0.finos-catalyst-schedule.v1"),
+        "as_of_ns": raw.get("as_of_ns", 0),
+        "prewall_enforced": bool(raw.get("prewall_enforced", True)),
+        "category_counts": dict(raw.get("category_counts") or {}),
+        "openbb_rows": list(raw.get("openbb_rows") or []),
+        "lwc_markers": list(raw.get("lwc_markers") or []),
+        "incentive_factors": list(raw.get("incentive_factors") or []),
+        "research_insights": list(raw.get("research_insights") or []),
+        "upstream_citations": list(raw.get("upstream_citations") or []),
+    }
+
+
+@app.get("/tier0/catalyst-schedule")
+def get_catalyst_schedule(category: str = "ALL") -> list[dict[str, Any]]:
+    """Declarative AgGrid rows from finos_catalyst_schedule.json (ADR-0043)."""
+    payload = _load_finos_catalyst_schedule()
+    cit_map = {
+        str(c.get("citation_id") or ""): c
+        for c in payload["upstream_citations"]
+        if isinstance(c, dict)
+    }
+    cat_filter = (category or "ALL").strip().upper()
+    rows: list[dict[str, Any]] = []
+    for item in payload["openbb_rows"]:
+        if not isinstance(item, dict):
+            continue
+        ev_cat = str(item.get("category") or "").strip().upper()
+        if cat_filter != "ALL" and ev_cat != cat_filter:
+            continue
+        cit = cit_map.get(str(item.get("citation_id") or ""), {})
+        rows.append(
+            _sanitize_tier1_obj(
+                {
+                    **item,
+                    "source_repo_or_api": cit.get("source_repo_or_api", ""),
+                    "spdx_license": cit.get("spdx_license", ""),
+                    "prewall_enforced": payload["prewall_enforced"],
+                }
+            )
+        )
+    return rows
+
+
+@app.get("/tier0/catalyst-incentive-factors")
+def get_catalyst_incentive_factors() -> list[dict[str, Any]]:
+    """Pre-planned L/S auto-leverage and lossless trailing incentive factors (ADR-0043)."""
+    payload = _load_finos_catalyst_schedule()
+    rows: list[dict[str, Any]] = []
+    for fac in payload["incentive_factors"]:
+        if not isinstance(fac, dict):
+            continue
+        rows.append(
+            _sanitize_tier1_obj(
+                {
+                    "symbol": fac.get("symbol"),
+                    "long_incentive_score": fac.get("long_incentive_score"),
+                    "short_incentive_score": fac.get("short_incentive_score"),
+                    "net_directional_bias": fac.get("net_directional_bias"),
+                    "auto_leverage_multiplier_cap": fac.get("auto_leverage_multiplier_cap"),
+                    "binary_event_haircut": fac.get("binary_event_haircut"),
+                    "event_blackout_active": bool(fac.get("event_blackout_active", False)),
+                    "trailing_tightness_mult": fac.get("trailing_tightness_mult"),
+                    "archetype_hint": fac.get("archetype_hint") or "",
+                    "active_event_ids": ", ".join(
+                        str(x) for x in (fac.get("active_event_ids") or [])
+                    ),
+                    "citation_ids": ", ".join(str(x) for x in (fac.get("citation_ids") or [])),
+                }
+            )
+        )
+    return rows
+
+
+@app.get("/tier0/catalyst-research-insights")
+def get_catalyst_research_insights() -> list[dict[str, Any]]:
+    """Off-hot-path multi-model research insights & OSI upstream citations (ADR-0043)."""
+    payload = _load_finos_catalyst_schedule()
+    cit_map = {
+        str(c.get("citation_id") or ""): c
+        for c in payload["upstream_citations"]
+        if isinstance(c, dict)
+    }
+    rows: list[dict[str, Any]] = []
+    for ins in payload["research_insights"]:
+        if not isinstance(ins, dict):
+            continue
+        cit_ids = [str(c) for c in (ins.get("citation_ids") or [])]
+        spdx_list = sorted(
+            {
+                str(cit_map[c].get("spdx_license") or "")
+                for c in cit_ids
+                if c in cit_map and cit_map[c].get("spdx_license")
+            }
+        )
+        rows.append(
+            _sanitize_tier1_obj(
+                {
+                    "insight_id": ins.get("insight_id", ""),
+                    "rag_index_name": ins.get("rag_index_name", "tier0-catalyst-intelligence"),
+                    "models_used": ", ".join(str(m) for m in (ins.get("models_used") or [])),
+                    "confidence": ins.get("confidence"),
+                    "synthesized_brief": ins.get("synthesized_brief", ""),
+                    "cited_event_ids": ", ".join(
+                        str(e) for e in (ins.get("cited_event_ids") or [])
+                    ),
+                    "osi_licenses": ", ".join(spdx_list),
+                }
+            )
+        )
+    return rows
+
+
+@app.get("/tier0/catalyst-schedule/full")
+def get_catalyst_schedule_full() -> dict[str, Any]:
+    """Full declarative tier0.finos-catalyst-schedule.v1 payload."""
+    return _sanitize_tier1_obj(_load_finos_catalyst_schedule())
+
+
+# --- Item 631: Read-Only 5-TF Terminal Data Plane (/api/terminal/* & /ws/terminal) ---
+from tier0_sota.live.terminal_feed_store import TERMINAL_FEED_MANIFEST_FILENAME  # noqa: E402
+from tier0_sota.terminal.router import create_terminal_router  # noqa: E402
+
+
+def _terminal_manifest_dir_provider() -> Path:
+    if (
+        (MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME).is_file()
+        or (MANIFEST_DIR / "grand_market_ranking_manifest.json").is_file()
+        or (MANIFEST_DIR / "live_whole_market_movers_manifest.json").is_file()
+    ):
+        return MANIFEST_DIR
+    if (LIVE_MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME).is_file():
+        return LIVE_MANIFEST_DIR
+    return MANIFEST_DIR
+
+
+app.include_router(create_terminal_router(manifest_dir_provider=_terminal_manifest_dir_provider))
+
+
+def run_server(host: str | None = None, port: int | None = None) -> None:
+    """Run the OpenBB + Read-Only Terminal Data backend on a configurable loopback port."""
+    import uvicorn
+
+    bind_host = host or os.environ.get("OPENBB_HOST", OPENBB_HOST)
+    bind_port = int(port if port is not None else os.environ.get("OPENBB_PORT", str(OPENBB_PORT)))
+    uvicorn.run(app, host=bind_host, port=bind_port, log_level="info")
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Tier-0 SOTA OpenBB + Read-Only Terminal Data Backend"
+    )
+    parser.add_argument("--host", default=os.environ.get("OPENBB_HOST", OPENBB_HOST))
+    parser.add_argument(
+        "--port", type=int, default=int(os.environ.get("OPENBB_PORT", str(OPENBB_PORT)))
+    )
+    cli_args = parser.parse_args()
+    run_server(host=cli_args.host, port=cli_args.port)

@@ -1,0 +1,767 @@
+"""Item 631 backend-only terminal data plane verification suite (single-process pytest).
+
+Verifies:
+1. Fully evidenced 5-TF generation across REST, WS, and MCP with identical
+   content-addressed ``generation_hash`` and ``asof_utc`` (and 404 on retired custom UI routes).
+2. Per-slot finality controls: ``CURRENT``, ``STALE`` (>5s), ``REVISING``, ``MISSING``,
+   ``UNSUBSCRIBED``, and ``b3bf1ed7``-style ``UNAVAILABLE`` (unattested/fallback/zero-vol).
+3. Zero-lookahead higher-TF (15m/1h/1D) Meta-Trend bands & EMAs on lower-TF charts.
+4. Anchored VWAP (RTH-open, confirmed-swing, known-at-catalyst) provenance & strict
+   zero-volume refusal as observed VWAP.
+5. Anchored Volume-by-Price (VBP) volume conservation, deterministic tied-bin handling,
+   POC, and Value Area bounds (VAL <= POC <= VAH), plus honest UNAVAILABLE on zero volume.
+6. Linked RVOL + PIT catalyst radar + 10,000-row benchmark fixture timing.
+7. Hook A (``publish_terminal_feed_snapshot`` / ``build_symbol_clocks_and_closed_bars_snapshot``)
+   and Hook B (``attach_attributable_mtf_bar_slots``) single-owner producer behavior.
+8. OpenAPI strictly 0 HTTP write methods on both standalone terminal data app and full OpenBB
+   backend, exposing exactly 39 GET paths (34 original + 5 terminal data GETs), 29 widgets,
+   1 app / 5 tabs, and :1420 CORS compatibility, with 404 on retired ``/terminal`` routes.
+9. Independent ``risk.py`` SHA-256 immutability regression test & zero custom static assets.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import sys
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from tier0_sota.live.ranking_contract import MTF_TIMEFRAME_SLOTS, RISK_KERNEL_SHA256
+from tier0_sota.live.terminal_feed_store import (
+    TERMINAL_FEED_MANIFEST_FILENAME,
+    attach_attributable_mtf_bar_slots,
+    build_attributable_mtf_bar_slots_for_symbol,
+    build_symbol_clocks_and_closed_bars_snapshot,
+    publish_terminal_feed_snapshot,
+)
+from tier0_sota.openbb_backend import main as openbb_main
+from tier0_sota.terminal.manifest import (
+    TERMINAL_ID,
+    TERMINAL_MANIFEST_SCHEMA,
+    build_terminal_generation_manifest,
+)
+from tier0_sota.terminal.overlays import (
+    compute_anchored_vbp,
+    compute_anchored_vwaps,
+    compute_meta_trend_higher_tf_projection,
+    compute_observed_vwap_series,
+)
+from tier0_sota.terminal.radar import build_radar_benchmark_fixture
+from tier0_sota.terminal.router import create_terminal_app
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+EXPECTED_APPS_JSON_SHA256 = "d15d41a68b4f92ec7b96838d6638d0a2535ac7c9084258c92b99dff7fc3eddc9"
+
+
+def _load_mcp_module() -> Any:
+    mcp_path = REPO_ROOT / "scripts" / "nautilus_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("nautilus_mcp_server_629a", mcp_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_closed_1m_bars(
+    start_dt: datetime, count: int, base_price: float = 100.0, volume: float = 1000.0
+) -> list[dict[str, Any]]:
+    bars: list[dict[str, Any]] = []
+    for i in range(count):
+        open_dt = start_dt + timedelta(minutes=i)
+        close_dt = open_dt + timedelta(minutes=1)
+        px = base_price + i * 0.15
+        bars.append(
+            {
+                "bar_open_utc": open_dt.isoformat(),
+                "bar_close_utc": close_dt.isoformat(),
+                "open": round(px, 4),
+                "high": round(px + 0.4, 4),
+                "low": round(px - 0.3, 4),
+                "close": round(px + 0.1, 4),
+                "volume": float(volume),
+                "vwap": round(px + 0.05, 4),
+                "trade_count": 25,
+                "revision_count": 0,
+                "finality_source": "alpaca_stream_closed_bar",
+            }
+        )
+    return bars
+
+
+def _seed_fully_evidenced_workspace(
+    tmp_path: Path,
+    *,
+    asof_dt: datetime,
+    feed_age_sec: float = 1.0,
+    revising_1m: bool = False,
+    subscribed: bool = True,
+    prior_fallback: bool = False,
+) -> tuple[Path, str, str]:
+    """Write a deterministic feed snapshot + grand ranking manifest into ``tmp_path``."""
+    asof_iso = asof_dt.isoformat()
+    scan_id = "scan-629a-evidenced"
+    start_dt = asof_dt - timedelta(minutes=120)
+    bars_1m = _make_closed_1m_bars(start_dt, 120, base_price=125.0, volume=1500.0)
+
+    feed_ts = (asof_dt - timedelta(seconds=feed_age_sec)).isoformat()
+    revising_slots = {"1m": {"is_revising": True, "revision_count": 2}} if revising_1m else {}
+    feed_snapshot = {
+        "subscribed_symbols": ["NVDA", "TSLA"] if subscribed else ["TSLA"],
+        "feed_last_event_utc": {"sip": feed_ts},
+        "symbols": {
+            "NVDA": {
+                "symbol": "NVDA",
+                "subscribed": subscribed,
+                "feed": "sip",
+                "last_trade_utc": feed_ts,
+                "last_quote_utc": feed_ts,
+                "last_bar_utc": feed_ts,
+                "quote": {"bid": 142.8, "ask": 142.9},
+                "closed_bars": {
+                    "1m": bars_1m,
+                    "1D": [
+                        {
+                            "bar_open_utc": "2026-10-14T13:30:00+00:00",
+                            "bar_close_utc": "2026-10-14T20:00:00+00:00",
+                            "open": 120.0,
+                            "high": 126.0,
+                            "low": 119.5,
+                            "close": 124.5,
+                            "volume": 45_000_000.0,
+                        }
+                    ],
+                },
+                "revising_slots": revising_slots,
+            },
+            "TSLA": {
+                "symbol": "TSLA",
+                "subscribed": True,
+                "feed": "sip",
+                "last_trade_utc": feed_ts,
+                "last_quote_utc": feed_ts,
+                "last_bar_utc": feed_ts,
+                "quote": {"bid": 250.0, "ask": 250.1},
+                "closed_bars": {"1m": _make_closed_1m_bars(start_dt, 120, base_price=240.0)},
+                "revising_slots": {},
+            },
+        },
+    }
+    publish_terminal_feed_snapshot(
+        feed_snapshot,
+        manifest_dir=tmp_path,
+        as_of_utc=asof_iso,
+        session="RTH",
+        status="LIVE_READONLY",
+    )
+
+    candidates = [
+        {"symbol": "NVDA", "price": 142.9, "change_pct": 4.2, "volume": 12_500_000.0, "rvol": 3.4},
+        {"symbol": "TSLA", "price": 250.1, "change_pct": -1.8, "volume": 9_100_000.0, "rvol": 2.1},
+    ]
+    snap_meta = {
+        "NVDA": {
+            "prev_close": 124.5,
+            "pdb_timestamp_utc": "2026-10-14T20:00:00+00:00",
+            "prior_session_date": "2026-10-14",
+            "prior_close_fallback_used": prior_fallback,
+        },
+        "TSLA": {
+            "prev_close": 254.0,
+            "pdb_timestamp_utc": "2026-10-14T20:00:00+00:00",
+            "prior_session_date": "2026-10-14",
+            "prior_close_fallback_used": False,
+        },
+    }
+    attach_attributable_mtf_bar_slots(
+        candidates,
+        snap_meta=snap_meta,
+        bars_map={},
+        scan_id=scan_id,
+        as_of_utc=asof_iso,
+        manifest_dir=tmp_path,
+    )
+
+    ranking_doc = {
+        "schema_version": "tier0.grand-market-ranking.v1",
+        "scan_id": scan_id,
+        "as_of_utc": asof_iso,
+        "ranked_symbols": candidates,
+    }
+    (tmp_path / "grand_market_ranking_manifest.json").write_text(
+        json.dumps(ranking_doc, indent=2), encoding="utf-8"
+    )
+    (tmp_path / "finos_catalyst_schedule.json").write_text(
+        json.dumps(
+            {
+                "events": [
+                    {
+                        "symbol": "NVDA",
+                        "event_type": "GUIDANCE_RAISE",
+                        "title": "DC GPU demand beat",
+                        "knowable_at_utc": "2026-10-15T13:00:00+00:00",
+                        "source": "sec_8k_pit",
+                    },
+                    {
+                        "symbol": "NVDA",
+                        "event_type": "FUTURE_LEAK_MUST_EXCLUDE",
+                        "title": "Must not appear before knowable_at",
+                        "knowable_at_utc": "2026-10-15T19:00:00+00:00",
+                        "source": "future_leak_test",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "nautilus_paper_fills.json").write_text(
+        json.dumps(
+            {
+                "fills": [
+                    {
+                        "symbol": "NVDA",
+                        "side": "BUY",
+                        "qty": 1,
+                        "price": 135.0,
+                        "ts_event": (asof_dt - timedelta(minutes=30)).isoformat(),
+                        "source": "nautilus_paper_readonly",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    return tmp_path, asof_iso, scan_id
+
+
+def test_fully_evidenced_5tf_parity_across_rest_ws_mcp(tmp_path: Path) -> None:
+    """REST, WS, and MCP emit identical generation_hash & 5-TF finality; retired UI routes 404."""
+    asof_dt = datetime(2026, 10, 15, 16, 0, 0, tzinfo=UTC)
+    mdir, asof_iso, _ = _seed_fully_evidenced_workspace(tmp_path, asof_dt=asof_dt, feed_age_sec=1.5)
+
+    app = create_terminal_app(manifest_dir=mdir, asof_utc_provider=lambda: asof_iso)
+    client = TestClient(app)
+
+    # 1. Retired custom HTML & static routes must return 404 (never 200 or 500)
+    assert client.get("/terminal").status_code == 404
+    assert client.get("/terminal/static/app.js").status_code == 404
+
+    # 2. REST /api/terminal/manifest and /api/terminal/generation
+    m_rest = client.get("/api/terminal/manifest?symbol=NVDA").json()
+    g_rest = client.get("/api/terminal/generation?symbol=NVDA").json()
+    assert m_rest["schema_version"] == TERMINAL_MANIFEST_SCHEMA
+    assert m_rest["terminal_id"] == TERMINAL_ID
+    assert m_rest["fully_evidenced_5tf"] is True
+    assert m_rest["generation_hash"] == g_rest["generation_hash"]
+    assert m_rest["asof_utc"] == asof_iso
+    assert m_rest["deterministic_disarmer_triage_only"] is True
+    assert m_rest["safety"]["read_only"] is True
+    assert m_rest["safety"]["http_write_methods"] == 0
+    assert m_rest["safety"]["live_execution_enabled"] is False
+    assert m_rest["safety"]["mac_broker_ports"] == 0
+    assert m_rest["safety"]["risk_kernel_sha256"] == RISK_KERNEL_SHA256
+    for tf in MTF_TIMEFRAME_SLOTS:
+        assert m_rest["focused_slot_finality"][tf]["status"] == "CURRENT"
+
+    # 3. REST /api/terminal/bars, /api/terminal/overlays, /api/terminal/radar carry identical hash
+    bars_rest = client.get("/api/terminal/bars/NVDA").json()
+    assert bars_rest["generation_hash"] == m_rest["generation_hash"]
+    assert len(bars_rest["bars"]["1m"]) == 120
+    assert len(bars_rest["bars"]["5m"]) == 24
+    assert len(bars_rest["bars"]["15m"]) == 8
+    assert len(bars_rest["bars"]["1h"]) == 2
+
+    ov_rest = client.get("/api/terminal/overlays/NVDA?timeframe=1m").json()
+    assert ov_rest["generation_hash"] == m_rest["generation_hash"]
+    assert ov_rest["session_vwap"]["status"] == "AVAILABLE"
+    assert len(ov_rest["nautilus_fill_markers"]) == 1
+
+    radar_rest = client.get("/api/terminal/radar?symbol=NVDA").json()
+    assert radar_rest["generation_hash"] == m_rest["generation_hash"]
+    nvda_row = next(r for r in radar_rest["rows"] if r["symbol"] == "NVDA")
+    assert nvda_row["catalyst_type"] == "GUIDANCE_RAISE"
+    assert nvda_row["finality_5tf_current"] == 5
+
+    # 4. WebSocket /ws/terminal matches identical generation_hash & propagates focus changes
+    with client.websocket_connect("/ws/terminal?symbol=NVDA") as ws:
+        msg = ws.receive_json()
+        assert msg["type"] == "terminal_generation"
+        assert msg["generation_hash"] == m_rest["generation_hash"]
+        assert msg["asof_utc"] == asof_iso
+
+        ws.send_text(json.dumps({"action": "focus", "symbol": "TSLA"}))
+        msg_tsla = ws.receive_json()
+        assert msg_tsla["manifest"]["focused_symbol"] == "TSLA"
+        m_tsla_rest = client.get("/api/terminal/manifest?symbol=TSLA").json()
+        assert msg_tsla["generation_hash"] == m_tsla_rest["generation_hash"]
+
+    # 5. MCP get_terminal_generation_manifest matches identical generation_hash
+    mcp_mod = _load_mcp_module()
+    mcp_res = mcp_mod.get_terminal_generation_manifest(
+        symbol="NVDA", manifest_dir=str(mdir), asof_utc=asof_iso
+    )
+    assert mcp_res["ok"] is True
+    assert mcp_res["read_only"] is True
+    assert mcp_res["broker_calls"] == 0
+    assert mcp_res["generation_hash"] == m_rest["generation_hash"]
+    assert mcp_res["asof_utc"] == m_rest["asof_utc"]
+    assert mcp_res["fully_evidenced_5tf"] is True
+
+
+def test_finality_controls_stale_revising_missing_unsubscribed_unavailable(tmp_path: Path) -> None:
+    """Verify STALE (>5s), REVISING, MISSING, UNSUBSCRIBED, and b3bf1ed7-style UNAVAILABLE."""
+    asof_dt = datetime(2026, 10, 15, 16, 0, 0, tzinfo=UTC)
+
+    # STALE (> 5s staleness)
+    d_stale = tmp_path / "stale"
+    _seed_fully_evidenced_workspace(d_stale, asof_dt=asof_dt, feed_age_sec=12.0)
+    m_stale = build_terminal_generation_manifest(
+        manifest_dir=d_stale, focused_symbol="NVDA", asof_utc=asof_dt.isoformat()
+    )
+    assert m_stale.fully_evidenced_5tf is False
+    for tf in MTF_TIMEFRAME_SLOTS:
+        assert m_stale.focused_slot_finality[tf].status == "STALE"
+
+    # REVISING (1m slot revising)
+    d_rev = tmp_path / "revising"
+    _seed_fully_evidenced_workspace(d_rev, asof_dt=asof_dt, revising_1m=True)
+    m_rev = build_terminal_generation_manifest(
+        manifest_dir=d_rev, focused_symbol="NVDA", asof_utc=asof_dt.isoformat()
+    )
+    assert m_rev.focused_slot_finality["1m"].status == "REVISING"
+    assert m_rev.fully_evidenced_5tf is False
+
+    # UNSUBSCRIBED (symbol not in subscribed set)
+    d_unsub = tmp_path / "unsub"
+    _seed_fully_evidenced_workspace(d_unsub, asof_dt=asof_dt, subscribed=False)
+    m_unsub = build_terminal_generation_manifest(
+        manifest_dir=d_unsub, focused_symbol="NVDA", asof_utc=asof_dt.isoformat()
+    )
+    assert m_unsub.focused_slot_finality["1m"].status == "UNSUBSCRIBED"
+    m_unknown = build_terminal_generation_manifest(
+        manifest_dir=d_unsub, focused_symbol="AAPL", asof_utc=asof_dt.isoformat()
+    )
+    assert m_unknown.focused_slot_finality["1m"].status == "UNSUBSCRIBED"
+
+    # MISSING (empty manifest dir)
+    d_empty = tmp_path / "empty"
+    d_empty.mkdir()
+    m_miss = build_terminal_generation_manifest(
+        manifest_dir=d_empty, focused_symbol="NVDA", asof_utc=asof_dt.isoformat()
+    )
+    assert m_miss.focused_slot_finality["1m"].status == "MISSING"
+
+    # b3bf1ed7-style UNAVAILABLE (prior_close_fallback_used=True disqualifies 1D vote)
+    d_unavail = tmp_path / "unavail"
+    _seed_fully_evidenced_workspace(d_unavail, asof_dt=asof_dt, prior_fallback=True)
+    m_unavail = build_terminal_generation_manifest(
+        manifest_dir=d_unavail, focused_symbol="NVDA", asof_utc=asof_dt.isoformat()
+    )
+    assert m_unavail.focused_slot_finality["1D"].status == "UNAVAILABLE"
+    assert m_unavail.fully_evidenced_5tf is False
+
+
+def test_zero_lookahead_higher_tf_overlays_and_anchored_vwap_refusal() -> None:
+    """Higher-TF bars must never leak before bar_close_utc; zero-volume VWAP must refuse."""
+    start_dt = datetime(2026, 10, 15, 13, 30, 0, tzinfo=UTC)
+    bars_1m = _make_closed_1m_bars(start_dt, 45, base_price=100.0, volume=500.0)
+    # Construct 3 closed 15m bars: [13:30..13:45], [13:45..14:00], [14:00..14:15]
+    bars_15m = [
+        {
+            "bar_open_utc": "2026-10-15T13:30:00+00:00",
+            "bar_close_utc": "2026-10-15T13:45:00+00:00",
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.5,
+            "close": 100.5,
+            "volume": 7500.0,
+        },
+        {
+            "bar_open_utc": "2026-10-15T13:45:00+00:00",
+            "bar_close_utc": "2026-10-15T14:00:00+00:00",
+            "open": 100.5,
+            "high": 120.0,
+            "low": 100.0,
+            "close": 119.0,  # Dramatic jump in 2nd 15m bar
+            "volume": 9000.0,
+        },
+    ]
+    proj = compute_meta_trend_higher_tf_projection(bars_1m, bars_15m, higher_tf="15m")
+    assert proj["status"] == "AVAILABLE"
+    assert proj["zero_lookahead_enforced"] is True
+
+    # Before 13:45:00 (first 15m close), ZERO projected points may exist!
+    first_close_s = int(datetime(2026, 10, 15, 13, 45, 0, tzinfo=UTC).timestamp())
+    second_close_s = int(datetime(2026, 10, 15, 14, 0, 0, tzinfo=UTC).timestamp())
+    for pt in proj["fast_ema"]:
+        assert pt["time"] >= first_close_s
+        assert pt["source_htf_close_s"] <= pt["time"]
+        if pt["time"] < second_close_s:
+            # Must still reflect ONLY bar 1 (100.5), never bar 2 (119.0)
+            assert pt["value"] == pytest.approx(100.5, abs=1e-4)
+
+    # Zero-volume refusal on observed VWAP
+    zero_vol_bars = _make_closed_1m_bars(start_dt, 10, base_price=100.0, volume=0.0)
+    vwap_zero = compute_observed_vwap_series(zero_vol_bars)
+    assert vwap_zero["status"] == "UNAVAILABLE"
+    assert vwap_zero["reason"] == "ZERO_VOLUME_OBSERVED_VWAP_REFUSED"
+    assert vwap_zero["points"] == []
+
+    # Anchored VWAPs provenance & catalyst knowable_at zero-lookahead
+    avwaps = compute_anchored_vwaps(
+        bars_1m,
+        catalyst_anchor_utc="2026-10-15T13:35:00+00:00",
+        catalyst_knowable_at_utc="2026-10-15T13:50:00+00:00",
+    )
+    assert avwaps["rth_open"]["status"] == "AVAILABLE"
+    assert avwaps["known_at_catalyst"]["status"] == "AVAILABLE"
+    assert avwaps["known_at_catalyst"]["anchor_time"] == "2026-10-15T13:35:00+00:00"
+    assert avwaps["known_at_catalyst"]["knowable_at"] == "2026-10-15T13:50:00+00:00"
+    assert avwaps["known_at_catalyst"]["price_basis"] == "typical_hlc3"
+    assert avwaps["known_at_catalyst"]["volume_basis"] == "bar_volume"
+    knowable_s = int(datetime(2026, 10, 15, 13, 50, 0, tzinfo=UTC).timestamp())
+    for pt in avwaps["known_at_catalyst"]["points"]:
+        assert pt["time"] + 60 >= knowable_s
+
+
+def test_vbp_conservation_tied_bins_poc_va_and_zero_vol_unavailable() -> None:
+    """VBP must conserve total volume, break ties deterministically, bound VAL <= POC <= VAH."""
+    # Exact tied-volume synthetic bars across two symmetric price ranges
+    tied_bars = [
+        {
+            "open_s": 1760535000,
+            "close_s": 1760535060,
+            "open": 100.0,
+            "high": 101.0,
+            "low": 100.0,
+            "close": 100.5,
+            "volume": 500.0,
+        },
+        {
+            "open_s": 1760535060,
+            "close_s": 1760535120,
+            "open": 101.0,
+            "high": 102.0,
+            "low": 101.0,
+            "close": 101.5,
+            "volume": 500.0,
+        },
+    ]
+    vbp1 = compute_anchored_vbp(tied_bars, num_bins=2)
+    vbp2 = compute_anchored_vbp(tied_bars, num_bins=2)
+    assert vbp1 == vbp2  # Deterministic tie-breaking
+    assert vbp1["status"] == "AVAILABLE"
+    assert vbp1["poc_bin_index"] == 0
+    assert sum(b["volume"] for b in vbp1["bins"]) == pytest.approx(1000.0, abs=1e-4)
+    assert vbp1["value_area_low"] <= vbp1["poc_price"] <= vbp1["value_area_high"]
+    assert vbp1["value_area_coverage"] >= 0.70
+
+    # Honest UNAVAILABLE when volume == 0
+    zero_bars = [
+        {
+            "open_s": 1760535000,
+            "close_s": 1760535060,
+            "open": 100.0,
+            "high": 101.0,
+            "low": 100.0,
+            "close": 100.5,
+            "volume": 0.0,
+        }
+    ]
+    vbp_zero = compute_anchored_vbp(zero_bars)
+    assert vbp_zero["status"] == "UNAVAILABLE"
+    assert vbp_zero["poc_price"] is None
+
+
+def test_radar_10k_benchmark_fixture_timing() -> None:
+    """10,000-row Perspective benchmark fixture must build deterministically and quickly."""
+    t0 = time.perf_counter()
+    fixture = build_radar_benchmark_fixture(rows=10_000)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert fixture["row_count"] == 10_000
+    assert len(fixture["rows"]) == 10_000
+    assert fixture["read_only"] is True
+    assert elapsed_ms < 2000.0  # Generous CI guard; typically ~20-40ms
+
+
+def test_hook_a_and_hook_b_producer_invariants(tmp_path: Path) -> None:
+    """Hook A feed snapshot helper & Hook B attributable slot builder obey strict finality."""
+    asof_dt = datetime(2026, 10, 15, 15, 0, 0, tzinfo=UTC)
+    bucket_open_ns = int((asof_dt - timedelta(minutes=1)).timestamp()) * 1_000_000_000
+    snap = build_symbol_clocks_and_closed_bars_snapshot(
+        bars={
+            ("NVDA", "1m"): {
+                bucket_open_ns: {
+                    "open": 100.0,
+                    "high": 101.0,
+                    "low": 99.5,
+                    "close": 100.8,
+                    "volume": 1200.0,
+                    "_pv": 120_600.0,
+                    "trade_count": 40,
+                    "finality_source": "alpaca_stream_closed_bar",
+                }
+            }
+        },
+        quotes={"NVDA": {"bid": 100.7, "ask": 100.9}},
+        last_feed_event={"sip": asof_dt},
+        last_trade_utc={"NVDA": asof_dt.isoformat()},
+        last_quote_utc={"NVDA": asof_dt.isoformat()},
+        last_bar_utc={"NVDA": asof_dt.isoformat()},
+        symbol_feed={"NVDA": "sip"},
+        revising_slots={},
+        interval_ns_map={
+            "1m": 60_000_000_000,
+            "5m": 300_000_000_000,
+            "15m": 900_000_000_000,
+            "1h": 3_600_000_000_000,
+        },
+        as_of_utc=asof_dt.isoformat(),
+        subscribed_symbols=["NVDA"],
+    )
+    out_path = publish_terminal_feed_snapshot(
+        snap, manifest_dir=tmp_path, as_of_utc=asof_dt.isoformat()
+    )
+    assert out_path.name == TERMINAL_FEED_MANIFEST_FILENAME
+    assert out_path.is_file()
+
+    slots = build_attributable_mtf_bar_slots_for_symbol(
+        symbol="NVDA",
+        scan_id="scan-hook-b",
+        as_of_utc=asof_dt.isoformat(),
+        feed_symbol_state=snap["symbols"]["NVDA"],
+        snap_meta_rec=None,
+    )
+    assert slots["1m"]["bar_complete"] is True
+    assert slots["1D"]["prior_bar_state"] == "UNAVAILABLE"
+
+
+def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> None:
+    """OpenAPI exposes 0 write methods and exact 39 GET paths (34 original + 5 terminal data)."""
+    write_methods = {"post", "put", "patch", "delete"}
+
+    for label, app_obj in [
+        ("standalone_terminal_data", create_terminal_app()),
+        ("openbb_with_terminal_data", openbb_main.app),
+    ]:
+        schema = app_obj.openapi()
+        found_writes: list[tuple[str, str]] = []
+        methods_seen: set[str] = set()
+        for path, ops in schema.get("paths", {}).items():
+            for method in ops:
+                m_low = method.lower()
+                methods_seen.add(m_low)
+                if m_low in write_methods:
+                    found_writes.append((method.upper(), path))
+        assert found_writes == [], f"{label} exposed HTTP write methods: {found_writes}"
+        assert sorted(methods_seen) == ["get"]
+
+    # Verify exact HTTP OpenAPI surface: 34 original OpenBB GET routes + 5 terminal data GETs = 39
+    openbb_paths = openbb_main.app.openapi().get("paths", {})
+    get_paths = {path for path, ops in openbb_paths.items() if "get" in ops}
+    expected_original_34 = {
+        "/",
+        "/health",
+        "/widgets.json",
+        "/apps.json",
+        "/prompts.json",
+        "/agents.json",
+        "/tier0/upstream-tearsheets/options",
+        "/tier0/upstream-tearsheets/chart",
+        "/tier0/persymbol-nautilus-fills/options",
+        "/tier0/persymbol-nautilus-fills/chart",
+        "/tier0/official-portal-directory",
+        "/tier0/tv-half-auto-tickets",
+        "/tier0/paper-farm",
+        "/tier0/paper-farm-status",
+        "/tier0/rpm-and-multifeed-conviction",
+        "/tier0/multi-interval-sota-decisions",
+        "/tier0/first-hint-unusual-volume",
+        "/tier0/tv-ecosystem-convergence",
+        "/tier0/live-momentum-alerts",
+        "/tier0/prewall-trial-six-gate-scoreboard",
+        "/tier0/sim-vs-paper-tca-reconciliation",
+        "/tier0/tearsheets-and-mlflow-index",
+        "/tier0/persymbol-e2e-options/symbols",
+        "/tier0/persymbol-e2e-matrix",
+        "/tier0/persymbol-unified-scorecard",
+        "/tier0/persymbol-tca-parity-strata",
+        "/tier0/persymbol-trailing-live-protection",
+        "/tier0/finos-live-positions",
+        "/tier0/finos-live-movers",
+        "/tier0/finos-live-tier1",
+        "/tier0/catalyst-schedule",
+        "/tier0/catalyst-incentive-factors",
+        "/tier0/catalyst-research-insights",
+        "/tier0/catalyst-schedule/full",
+    }
+    expected_terminal_5 = {
+        "/api/terminal/manifest",
+        "/api/terminal/generation",
+        "/api/terminal/bars/{symbol}",
+        "/api/terminal/overlays/{symbol}",
+        "/api/terminal/radar",
+    }
+    assert len(expected_original_34) == 34
+    assert len(expected_terminal_5) == 5
+    assert get_paths == expected_original_34 | expected_terminal_5
+    assert len(openbb_paths) == 39
+    assert "/terminal" not in openbb_paths
+    assert "/terminal/static/{asset_path}" not in openbb_paths
+
+    client = TestClient(openbb_main.app)
+    assert client.get("/terminal").status_code == 404
+    assert client.get("/terminal/static/app.js").status_code == 404
+
+    widgets = client.get("/widgets.json").json()
+    apps = client.get("/apps.json").json()
+    assert len(widgets) == 29
+    assert len(apps) == 1
+    assert len(apps[0]["tabs"]) == 5
+    apps_sha = hashlib.sha256(
+        (REPO_ROOT / "src" / "tier0_sota" / "openbb_backend" / "apps.json").read_bytes()
+    ).hexdigest()
+    assert apps_sha == EXPECTED_APPS_JSON_SHA256
+
+    # Verify :1420 CORS compatibility
+    cors_resp = client.get("/health", headers={"Origin": "http://127.0.0.1:1420"})
+    assert cors_resp.status_code == 200
+    assert cors_resp.headers.get("access-control-allow-origin") == "http://127.0.0.1:1420"
+
+
+def test_risk_kernel_sha256_immutable_and_zero_static_assets() -> None:
+    """Independent risk.py SHA-256 immutability test + zero custom static frontend assets."""
+    risk_sha = hashlib.sha256(
+        (REPO_ROOT / "src" / "tier0_sota" / "risk.py").read_bytes()
+    ).hexdigest()
+    assert risk_sha == RISK_KERNEL_SHA256
+    assert risk_sha == "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+    assert not (REPO_ROOT / "src" / "tier0_sota" / "terminal" / "static").exists()
+
+
+def test_subsecond_event_driven_ws_push_reconnect_and_idle_staleness(tmp_path: Path) -> None:
+    """Producer bar update pushes over WS in <1000ms without focus click + reconnect + STALE."""
+    minute_floor = datetime.now(UTC).replace(second=0, microsecond=0)
+    seed_bar_end = minute_floor - timedelta(minutes=1)
+    mdir, _, _ = _seed_fully_evidenced_workspace(tmp_path, asof_dt=seed_bar_end, feed_age_sec=0.2)
+    # Refresh trade/quote clock to current UTC so feed_status is CURRENT at wall-clock boot
+    t_boot = datetime.now(UTC)
+    boot_snap = json.loads((mdir / TERMINAL_FEED_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    boot_snap["symbols"]["NVDA"]["last_trade_utc"] = t_boot.isoformat()
+    boot_snap["symbols"]["NVDA"]["last_quote_utc"] = t_boot.isoformat()
+    publish_terminal_feed_snapshot(
+        boot_snap,
+        manifest_dir=mdir,
+        as_of_utc=t_boot.isoformat(),
+        session="RTH",
+        status="LIVE_READONLY",
+        emit_valkey=False,
+    )
+    app = create_terminal_app(
+        manifest_dir=mdir,
+        max_allowed_staleness_sec=2,
+        ws_poll_interval_sec=0.015,
+        ws_idle_reval_sec=0.1,
+        ws_valkey_enabled=False,
+    )
+    client = TestClient(app)
+
+    # 1. Single live WS: producer updates AFTER boot with zero focus click -> < 1000ms push
+    with client.websocket_connect("/ws/terminal?symbol=NVDA") as ws:
+        msg1 = ws.receive_json()
+        assert msg1["type"] == "terminal_generation"
+        assert msg1["generation_seq"] == 1
+        assert msg1["feed_status"] == "CURRENT"
+        gen1 = msg1["generation_hash"]
+
+        # Append one brand-new closed grid-aligned 1m bar via producer publish helper
+        snap_doc = json.loads((mdir / TERMINAL_FEED_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+        t_new = datetime.now(UTC)
+        new_bar_open = seed_bar_end
+        new_bar_close = minute_floor
+        snap_doc["symbols"]["NVDA"]["last_trade_utc"] = t_new.isoformat()
+        snap_doc["symbols"]["NVDA"]["last_quote_utc"] = t_new.isoformat()
+        snap_doc["symbols"]["NVDA"]["closed_bars"]["1m"].append(
+            {
+                "bar_open_utc": new_bar_open.isoformat(),
+                "bar_close_utc": new_bar_close.isoformat(),
+                "open": 143.0,
+                "high": 143.8,
+                "low": 142.9,
+                "close": 143.6,
+                "volume": 2200.0,
+                "vwap": 143.3,
+                "trade_count": 30,
+                "revision_count": 0,
+                "finality_source": "alpaca_stream_closed_bar",
+            }
+        )
+
+        t_origin = time.perf_counter()
+        publish_terminal_feed_snapshot(
+            snap_doc,
+            manifest_dir=mdir,
+            as_of_utc=t_new.isoformat(),
+            session="RTH",
+            status="LIVE_READONLY",
+            emit_valkey=False,
+        )
+        msg2 = ws.receive_json()
+        latency_ms = (time.perf_counter() - t_origin) * 1000.0
+
+        assert latency_ms < 1000.0, f"WS event push latency {latency_ms:.1f}ms >= 1000ms"
+        assert msg2["type"] == "terminal_generation"
+        assert msg2["generation_seq"] == 2
+        assert msg2["generation_hash"] != gen1
+        assert msg2["feed_status"] == "CURRENT"
+
+        # Bars, radar, and per-symbol freshness align with pushed generation_hash
+        bars_resp = client.get("/api/terminal/bars/NVDA").json()
+        radar_resp = client.get("/api/terminal/radar?symbol=NVDA").json()
+        assert bars_resp["generation_hash"] == msg2["generation_hash"]
+        assert radar_resp["generation_hash"] == msg2["generation_hash"]
+        assert len(bars_resp["bars"]["1m"]) == 121
+
+    # 2. Reconnect catch-up: producer publishes while disconnected, reconnect gets full latest gen
+    snap_doc3 = json.loads((mdir / TERMINAL_FEED_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    t3 = datetime.now(UTC)
+    snap_doc3["symbols"]["NVDA"]["last_trade_utc"] = t3.isoformat()
+    publish_terminal_feed_snapshot(
+        snap_doc3,
+        manifest_dir=mdir,
+        as_of_utc=t3.isoformat(),
+        session="RTH",
+        status="LIVE_READONLY",
+        emit_valkey=False,
+    )
+    with client.websocket_connect("/ws/terminal?symbol=NVDA") as ws_re:
+        msg_re = ws_re.receive_json()
+        assert msg_re["generation_seq"] == 1
+        assert msg_re["generation_hash"] != msg2["generation_hash"]
+        assert msg_re["feed_status"] == "CURRENT"
+
+    # 3. Idle staleness re-evaluation: no further writes -> WS pushes STALE autonomously
+    stale_dir = tmp_path / "idle_stale"
+    now_idle = datetime.now(UTC)
+    _seed_fully_evidenced_workspace(stale_dir, asof_dt=now_idle, feed_age_sec=0.7)
+    app_idle = create_terminal_app(
+        manifest_dir=stale_dir,
+        max_allowed_staleness_sec=1,
+        ws_poll_interval_sec=0.02,
+        ws_idle_reval_sec=0.1,
+        ws_valkey_enabled=False,
+    )
+    client_idle = TestClient(app_idle)
+    with client_idle.websocket_connect("/ws/terminal?symbol=NVDA") as ws_idle:
+        m_init = ws_idle.receive_json()
+        assert m_init["feed_status"] == "CURRENT"
+        m_stale = ws_idle.receive_json()
+        assert m_stale["feed_status"] == "STALE"
+        assert m_stale["push_reason"] == "idle_freshness"

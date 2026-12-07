@@ -93,6 +93,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tier0_sota"]
+artifacts = ["src/tier0_sota/openbb_backend/apps.json"]
 
 [tool.uv]
 default-groups = ["dev", "research", "evals", "portals", "observability"]

@@ -1,0 +1,2302 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from tier0_sota.openbb_backend import main
+
+_FORBIDDEN_SUBSTRINGS = (
+    "account_id",
+    "account_number",
+    "broker_order_id",
+    "broker_stop_order_id",
+    "client_order_id",
+    "guard_client_order_id",
+    "native_stop_order_ids",
+    "stop_order_id",
+    "order_id",
+    "lifecycle_id",
+)
+
+
+def _fresh_ts(offset_secs: float = -3.0) -> str:
+    return (datetime.now(UTC) + timedelta(seconds=offset_secs)).isoformat()
+
+
+def _assert_no_forbidden_keys(obj: Any) -> None:
+    text = json.dumps(obj)
+    for bad in _FORBIDDEN_SUBSTRINGS:
+        assert bad not in text, f"Forbidden key/marker {bad!r} found in payload"
+
+
+def _setup_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    manifest_dir = tmp_path / "manifests"
+    live_dir = tmp_path / "live_manifests"
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    live_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(main, "MANIFEST_DIR", manifest_dir)
+    monkeypatch.setattr(main, "LIVE_MANIFEST_DIR", live_dir)
+    # Deliberately place an empty PAPER lossless_coverage_manifest.json in MANIFEST_DIR
+    # to prove _build_live_tier1_stream_rows reads LIVE_MANIFEST_DIR, not MANIFEST_DIR.
+    (manifest_dir / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "environment": "PAPER",
+                "paper_only": True,
+                "complete": True,
+                "session": "OVERNIGHT",
+                "share_protection_table": [],
+                "last_feed_trade_utc": {"boats": "2020-01-01T00:00:00+00:00"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return manifest_dir, live_dir
+
+
+def test_offhours_synthetic_tick_supervised_reconciliation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
+    (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.live-account-tier1-telemetry.v1",
+                "active_session": "OVERNIGHT",
+                "open_orders": [],
+                "open_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "qty": 1,
+                        "avg_entry_price": 38.4499,
+                        "current_price": 38.88,
+                        "unrealized_pl": 0.43,
+                        "unrealized_plpc": 0.0112,
+                        "protected_shares": 0,
+                        "unprotected_shares": 1,
+                        "extended_hours_protective_stop_shares": 0,
+                        "existing_stops_rule_612_compliant": False,
+                        "rule_612_recommended_stops": {
+                            "from_current_price": {
+                                "RTH": {"stop_price": 38.10},
+                                "AFTER_HOURS": {"stop_price_profile_150bps": 38.30},
+                            }
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": _fresh_ts(),
+                "environment": "LIVE",
+                "paper_only": False,
+                "session": "OVERNIGHT",
+                "complete": True,
+                "orders_unreadable_accounts": [],
+                "last_feed_trade_utc": {"boats": "2026-11-30T03:24:00+00:00"},
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_LIVE1",
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "whole_shares": 1,
+                        "natively_protected_shares": 0,
+                        "synthetically_supervised_shares": 1,
+                        "unprotected_shares_count": 0,
+                        "mode": "SYNTHETIC_TICK_SUPERVISED",
+                        "guard_client_order_id": "guard-secret-1",
+                        "native_stop_order_ids": ["11111111-2222-4333-8444-555555555555"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": _fresh_ts(),
+                "status": "SUPERVISING",
+                "active_session": "OVERNIGHT",
+                "paper_only": False,
+                "last_trade_utc": {"boats": "2026-11-30T03:24:05+00:00"},
+                "rate_budget_live_rpm": {
+                    "per_account": {
+                        "ALPACA_LIVE1": {
+                            "used_rpm_60s": 50,
+                            "max_rpm": 1000,
+                            "utilization_pct": 5.0,
+                        }
+                    }
+                },
+                "active_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "account": "ALPACA_LIVE1",
+                        "side": "LONG",
+                        "lock_tier": 1,
+                        "active_stop": 38.51,
+                        "client_order_id": "cid-secret-2",
+                        "broker_order_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+                        "broker_stop_order_id": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+                        "lifecycle_id": "lc-secret-3",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = TestClient(main.app)
+    resp = client.get("/tier0/finos-live-tier1")
+    assert resp.status_code == 200
+    body = resp.json()
+    _assert_no_forbidden_keys(body)
+
+    col_fields = {c["field"] for c in body["columnDefs"]}
+    assert {
+        "supervision_mode",
+        "synthetically_supervised_shares",
+        "lock_tier",
+        "active_stop",
+        "used_rpm_60s",
+        "rpm_utilization_pct",
+    }.issubset(col_fields)
+
+    row = body["rowData"][0]
+    assert row["symbol"] == "SOXL"
+    assert row["advisory_status"] == "SYNTHETIC_TICK_SUPERVISED"
+    assert row["supervision_mode"] == "SYNTHETIC_TICK_SUPERVISED"
+    assert row["unprotected_shares"] == 0.0
+    assert row["protected_shares"] == 1.0
+    assert row["synthetically_supervised_shares"] == 1.0
+    assert row["lock_tier"] == 1
+    assert row["active_stop"] == 38.51
+    assert row["used_rpm_60s"] == 50
+    assert row["rpm_utilization_pct"] == 5.0
+    assert row["feed_source"] == "alpaca_boats"
+    assert row["last_feed_trade_utc"] == "2026-11-30T03:24:05+00:00"
+
+
+def test_genuine_protection_fault_preserves_alert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
+    (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "active_session": "OVERNIGHT",
+                "open_orders": [],
+                "open_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "qty": 1,
+                        "protected_shares": 0,
+                        "unprotected_shares": 1,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": _fresh_ts(),
+                "environment": "LIVE",
+                "paper_only": False,
+                "session": "OVERNIGHT",
+                "complete": True,
+                "orders_unreadable_accounts": [],
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_LIVE1",
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "whole_shares": 1,
+                        "natively_protected_shares": 0,
+                        "synthetically_supervised_shares": 0,
+                        "unprotected_shares_count": 1,
+                        "mode": "UNPROTECTED:EXIT_REFUSED_HTTP_403",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = TestClient(main.app)
+    resp = client.get("/tier0/finos-live-tier1")
+    assert resp.status_code == 200
+    row = resp.json()["rowData"][0]
+    assert row["advisory_status"] == "ALERT_UNPROTECTED_SHARES"
+    assert row["unprotected_shares"] == 1.0
+    assert row["supervision_mode"] == "UNPROTECTED:EXIT_REFUSED_HTTP_403"
+
+
+def test_fallback_to_reconciled_observer_when_live_cov_missing_or_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
+    (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "active_session": "OVERNIGHT",
+                "open_orders": [],
+                "open_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "qty": 1,
+                        "protected_shares": 1,
+                        "synthetically_supervised_shares": 1,
+                        "unprotected_shares": 0,
+                        "supervision_mode": "SYNTHETIC_TICK_SUPERVISED",
+                        "existing_stops_rule_612_compliant": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "lossless_coverage_manifest.json").write_text(
+        json.dumps({"complete": False, "share_protection_table": []}),
+        encoding="utf-8",
+    )
+
+    client = TestClient(main.app)
+    resp = client.get("/tier0/finos-live-tier1")
+    assert resp.status_code == 200
+    row = resp.json()["rowData"][0]
+    assert row["advisory_status"] == "SYNTHETIC_TICK_SUPERVISED"
+    assert row["unprotected_shares"] == 0.0
+    assert row["synthetically_supervised_shares"] == 1.0
+
+
+def test_rth_native_stop_and_sip_feed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
+    (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "active_session": "RTH",
+                "open_orders": [{"symbol": "SOXL", "type": "stop"}],
+                "open_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "qty": 1,
+                        "protected_shares": 1,
+                        "unprotected_shares": 0,
+                        "extended_hours_protective_stop_shares": 0,
+                        "existing_stops_rule_612_compliant": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": _fresh_ts(),
+                "environment": "LIVE",
+                "paper_only": False,
+                "session": "RTH",
+                "complete": True,
+                "orders_unreadable_accounts": [],
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_LIVE1",
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "whole_shares": 1,
+                        "natively_protected_shares": 1,
+                        "synthetically_supervised_shares": 0,
+                        "unprotected_shares_count": 0,
+                        "mode": "NATIVE_BROKER_STOP",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": _fresh_ts(),
+                "status": "SUPERVISING",
+                "active_session": "RTH",
+                "paper_only": False,
+                "last_trade_utc": {"sip": "2026-11-30T15:30:00+00:00"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = TestClient(main.app)
+    resp = client.get("/tier0/finos-live-tier1")
+    assert resp.status_code == 200
+    row = resp.json()["rowData"][0]
+    assert row["feed_source"] == "alpaca_sip"
+    assert row["advisory_status"] == "OK_24X5_PROTECTED"
+    assert row["supervision_mode"] == "NATIVE_BROKER_STOP"
+
+
+def test_ws_finos_live_tier1_snapshot_and_watch_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
+    (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "active_session": "OVERNIGHT",
+                "open_orders": [],
+                "open_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "qty": 1,
+                        "avg_entry_price": 38.45,
+                        "protected_shares": 0,
+                        "unprotected_shares": 1,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": _fresh_ts(),
+                "environment": "LIVE",
+                "paper_only": False,
+                "session": "OVERNIGHT",
+                "complete": True,
+                "orders_unreadable_accounts": [],
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_LIVE1",
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "whole_shares": 1,
+                        "natively_protected_shares": 0,
+                        "synthetically_supervised_shares": 1,
+                        "unprotected_shares_count": 0,
+                        "mode": "SYNTHETIC_TICK_SUPERVISED",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": _fresh_ts(),
+                "status": "SUPERVISING",
+                "active_session": "OVERNIGHT",
+                "paper_only": False,
+                "active_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "account": "ALPACA_LIVE1",
+                        "side": "LONG",
+                        "lock_tier": 2,
+                        "active_stop": 38.76,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    captured_watch_paths: list[tuple[Path, ...]] = []
+    orig_stream = main._stream_finos_aggrid_ws
+
+    async def _spy_stream(websocket: Any, **kwargs: Any) -> None:
+        captured_watch_paths.append(tuple(kwargs["watch_paths"]))
+        await orig_stream(websocket, **kwargs)
+
+    async def _noop_valkey(*args: Any, **kwargs: Any) -> None:
+        await asyncio.sleep(30.0)
+
+    monkeypatch.setattr(main, "_stream_finos_aggrid_ws", _spy_stream)
+    monkeypatch.setattr(main, "_valkey_subscribe_loop", _noop_valkey)
+
+    client = TestClient(main.app)
+    with client.websocket_connect("/ws/finos_live_tier1") as ws:
+        msg = ws.receive_json()
+        ws.close()
+
+    assert msg["op"] == "snapshot"
+    row = msg["rows"][0]
+    assert row["symbol"] == "SOXL"
+    assert row["advisory_status"] == "SYNTHETIC_TICK_SUPERVISED"
+    assert row["unprotected_shares"] == 0.0
+    assert row["lock_tier"] == 2
+    assert row["active_stop"] == 38.76
+    assert captured_watch_paths == [
+        (
+            manifest_dir / "live_account_tier1_telemetry_manifest.json",
+            live_dir / "lossless_coverage_manifest.json",
+            live_dir / "paper_farm_execution_status.json",
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("cov_overrides", "exe_overrides"),
+    [
+        ({"generated_at_utc": _fresh_ts(-7200.0)}, {}),  # 2h stale
+        (
+            {},
+            {"status": "STOPPED"},
+        ),  # stopped exec status + missing fresh cov -> fail closed
+        ({"environment": "PAPER"}, {}),
+        ({"paper_only": True}, {}),
+        ({"orders_unreadable_accounts": ["ALPACA_LIVE1"]}, {}),
+        ({"session": "CLOSED"}, {}),
+        ({"session": "RTH"}, {}),  # session mismatch vs observer OVERNIGHT
+        ({"schema_version": "wrong.v0"}, {}),
+    ],
+)
+def test_fail_closed_when_live_coverage_stale_wrong_env_unreadable_or_session_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cov_overrides: dict[str, Any],
+    exe_overrides: dict[str, Any],
+) -> None:
+    manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
+    (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "active_session": "OVERNIGHT",
+                "open_orders": [],
+                "open_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "qty": 5,
+                        "avg_entry_price": 38.45,
+                        "protected_shares": 0,
+                        "unprotected_shares": 5,
+                        "supervision_mode": "UNPROTECTED:NO_SUPERVISOR_COVERAGE",
+                        "existing_stops_rule_612_compliant": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    if exe_overrides:
+        # Stopped exec status must not override active_session or supply active_stop;
+        # omit cov to verify exe gate
+        exe_doc: dict[str, Any] = {
+            "generated_at_utc": _fresh_ts(),
+            "status": "SUPERVISING",
+            "active_session": "CLOSED",
+            "paper_only": False,
+            "active_positions": [
+                {
+                    "symbol": "SOXL",
+                    "account": "ALPACA_LIVE1",
+                    "side": "LONG",
+                    "lock_tier": 2,
+                    "active_stop": 38.70,
+                }
+            ],
+        }
+        exe_doc.update(exe_overrides)
+        (live_dir / "paper_farm_execution_status.json").write_text(
+            json.dumps(exe_doc), encoding="utf-8"
+        )
+    else:
+        cov_doc: dict[str, Any] = {
+            "schema_version": "tier0.lossless-coverage.v1",
+            "generated_at_utc": _fresh_ts(),
+            "environment": "LIVE",
+            "paper_only": False,
+            "session": "OVERNIGHT",
+            "complete": True,
+            "orders_unreadable_accounts": [],
+            "share_protection_table": [
+                {
+                    "account": "ALPACA_LIVE1",
+                    "symbol": "SOXL",
+                    "side": "LONG",
+                    "whole_shares": 5,
+                    "natively_protected_shares": 0,
+                    "synthetically_supervised_shares": 5,
+                    "unprotected_shares_count": 0,
+                    "mode": "SYNTHETIC_TICK_SUPERVISED",
+                }
+            ],
+        }
+        cov_doc.update(cov_overrides)
+        (live_dir / "lossless_coverage_manifest.json").write_text(
+            json.dumps(cov_doc), encoding="utf-8"
+        )
+
+    client = TestClient(main.app)
+    resp = client.get("/tier0/finos-live-tier1")
+    assert resp.status_code == 200
+    row = resp.json()["rowData"][0]
+    assert row["active_session"] == "OVERNIGHT"
+    assert row["advisory_status"] == "ALERT_UNPROTECTED_SHARES"
+    assert row["unprotected_shares"] == 5.0
+    assert row["protected_shares"] == 0.0
+    assert row["synthetically_supervised_shares"] == 0.0
+    if exe_overrides:
+        assert row["lock_tier"] == 0
+        assert row["active_stop"] is None
+
+
+@pytest.mark.parametrize(
+    "cov_row_overrides",
+    [
+        {"account": "ALPACA_PA1"},
+        {"side": "LONG"},  # position is SHORT
+        {"whole_shares": 1},  # position qty is 5
+        {"whole_shares": True},  # bool must never match int whole_shares
+    ],
+)
+def test_fail_closed_on_wrong_account_side_or_whole_shares_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cov_row_overrides: dict[str, Any],
+) -> None:
+    manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
+    (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "active_session": "OVERNIGHT",
+                "open_orders": [],
+                "open_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "side": "SHORT",
+                        "qty": 5,
+                        "avg_entry_price": 38.45,
+                        "protected_shares": 0,
+                        "unprotected_shares": 5,
+                        "supervision_mode": "UNPROTECTED:NO_SUPERVISOR_COVERAGE",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    row_doc: dict[str, Any] = {
+        "account": "ALPACA_LIVE1",
+        "symbol": "SOXL",
+        "side": "SHORT",
+        "whole_shares": 5,
+        "natively_protected_shares": 0,
+        "synthetically_supervised_shares": 5,
+        "unprotected_shares_count": 0,
+        "mode": "SYNTHETIC_TICK_SUPERVISED",
+    }
+    row_doc.update(cov_row_overrides)
+    (live_dir / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": _fresh_ts(),
+                "environment": "LIVE",
+                "paper_only": False,
+                "session": "OVERNIGHT",
+                "complete": True,
+                "orders_unreadable_accounts": [],
+                "share_protection_table": [row_doc],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = TestClient(main.app)
+    resp = client.get("/tier0/finos-live-tier1")
+    assert resp.status_code == 200
+    row = resp.json()["rowData"][0]
+    assert row["advisory_status"] == "ALERT_UNPROTECTED_SHARES"
+    assert row["protected_shares"] == 0.0
+    assert row["unprotected_shares"] == 5.0
+
+
+def test_fractional_share_remainder_is_never_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
+    (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "active_session": "OVERNIGHT",
+                "open_orders": [],
+                "open_positions": [
+                    {
+                        "symbol": "AAPL",
+                        "side": "LONG",
+                        "qty": 1.35,
+                        "avg_entry_price": 220.0,
+                        "protected_shares": 0,
+                        "unprotected_shares": 1.35,
+                        "existing_stops_rule_612_compliant": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": _fresh_ts(),
+                "environment": "LIVE",
+                "paper_only": False,
+                "session": "OVERNIGHT",
+                "complete": True,
+                "orders_unreadable_accounts": [],
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_LIVE1",
+                        "symbol": "AAPL",
+                        "side": "LONG",
+                        "whole_shares": 1,
+                        "natively_protected_shares": 0,
+                        "synthetically_supervised_shares": 1,
+                        "unprotected_shares_count": 0,
+                        "mode": "SYNTHETIC_TICK_SUPERVISED",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = TestClient(main.app)
+    resp = client.get("/tier0/finos-live-tier1")
+    assert resp.status_code == 200
+    row = resp.json()["rowData"][0]
+    assert row["qty"] == 1.35
+    assert row["protected_shares"] == 1.0
+    assert row["synthetically_supervised_shares"] == 1.0
+    assert row["unprotected_shares"] == 0.35
+    assert row["fractional_unprotected_qty"] == 0.35
+    assert row["advisory_status"] == "ALERT_UNPROTECTED_SHARES"
+
+
+@pytest.mark.parametrize(
+    ("side", "entry_price", "active_stop", "expected_status", "expected_r612"),
+    [
+        ("LONG", 100.0, None, "ADVISORY_RULE_612", False),
+        ("LONG", 100.0, 95.0, "ADVISORY_RULE_612", False),
+        ("SHORT", 100.0, 105.0, "ADVISORY_RULE_612", False),
+        ("SHORT", 100.0, 101.5, "SYNTHETIC_TICK_SUPERVISED", True),
+    ],
+)
+def test_rule_612_not_masked_by_synthetic_supervision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    entry_price: float,
+    active_stop: float | None,
+    expected_status: str,
+    expected_r612: bool,
+) -> None:
+    manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
+    (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "active_session": "OVERNIGHT",
+                "open_orders": [],
+                "open_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "side": side,
+                        "qty": 2,
+                        "avg_entry_price": entry_price,
+                        "protected_shares": 0,
+                        "unprotected_shares": 2,
+                        "existing_stops_rule_612_compliant": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": _fresh_ts(),
+                "environment": "LIVE",
+                "paper_only": False,
+                "session": "OVERNIGHT",
+                "complete": True,
+                "orders_unreadable_accounts": [],
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_LIVE1",
+                        "symbol": "SOXL",
+                        "side": side,
+                        "whole_shares": 2,
+                        "natively_protected_shares": 0,
+                        "synthetically_supervised_shares": 2,
+                        "unprotected_shares_count": 0,
+                        "mode": "SYNTHETIC_TICK_SUPERVISED",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    if active_stop is not None:
+        (live_dir / "paper_farm_execution_status.json").write_text(
+            json.dumps(
+                {
+                    "generated_at_utc": _fresh_ts(),
+                    "status": "SUPERVISING",
+                    "active_session": "OVERNIGHT",
+                    "paper_only": False,
+                    "active_positions": [
+                        {
+                            "symbol": "SOXL",
+                            "account": "ALPACA_LIVE1",
+                            "side": side,
+                            "lock_tier": 0,
+                            "active_stop": active_stop,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    client = TestClient(main.app)
+    resp = client.get("/tier0/finos-live-tier1")
+    assert resp.status_code == 200
+    row = resp.json()["rowData"][0]
+    assert row["unprotected_shares"] == 0.0
+    assert row["existing_stops_rule_612_compliant"] is expected_r612
+    assert row["advisory_status"] == expected_status
+
+
+def test_valkey_tier1_normalization_strips_all_stop_and_order_ids() -> None:
+    payload = json.dumps(
+        {
+            "open_positions": [
+                {
+                    "symbol": "SOXL",
+                    "side": "LONG",
+                    "qty": 1,
+                    "broker_stop_order_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+                    "native_stop_order_ids": ["11111111-2222-4333-8444-555555555555"],
+                    "guard_client_order_id": "guard-secret-99",
+                    "client_order_id": "cid-secret-99",
+                    "broker_order_id": "22222222-3333-4444-8555-666666666666",
+                    "lifecycle_id": "lc-secret-99",
+                    "account_id": "999999999",
+                }
+            ]
+        }
+    )
+    rows = main._normalize_valkey_rows(
+        payload,
+        channel="tier0:live:tier1",
+        row_id_col="symbol",
+        sanitize_tier1=True,
+    )
+    assert len(rows) == 1
+    _assert_no_forbidden_keys(rows)
+    row_text = json.dumps(rows)
+    for leaked in (
+        "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        "11111111-2222-4333-8444-555555555555",
+        "22222222-3333-4444-8555-666666666666",
+        "guard-secret-99",
+        "cid-secret-99",
+        "lc-secret-99",
+        "999999999",
+    ):
+        assert leaked not in row_text
+
+
+@pytest.mark.parametrize("cov_is_fresh", [True, False])
+def test_fail_closed_when_live_exec_stopped_with_fresh_cov_or_cached_observer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cov_is_fresh: bool,
+) -> None:
+    manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
+    (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "active_session": "OVERNIGHT",
+                "open_orders": [],
+                "open_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "qty": 5,
+                        "avg_entry_price": 38.45,
+                        "protected_shares": 5,
+                        "synthetically_supervised_shares": 5,
+                        "unprotected_shares": 0,
+                        "supervision_mode": "SYNTHETIC_TICK_SUPERVISED",
+                        "existing_stops_rule_612_compliant": True,
+                    },
+                    {
+                        "symbol": "NVDA",
+                        "side": "LONG",
+                        "qty": 2,
+                        "avg_entry_price": 130.0,
+                        "native_resting_protected_shares": 2,
+                        "protected_shares": 2,
+                        "synthetically_supervised_shares": 0,
+                        "unprotected_shares": 0,
+                        "existing_stops_rule_612_compliant": True,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    if cov_is_fresh:
+        (live_dir / "lossless_coverage_manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "tier0.lossless-coverage.v1",
+                    "generated_at_utc": _fresh_ts(-2.0),
+                    "environment": "LIVE",
+                    "paper_only": False,
+                    "session": "OVERNIGHT",
+                    "complete": True,
+                    "orders_unreadable_accounts": [],
+                    "share_protection_table": [
+                        {
+                            "account": "ALPACA_LIVE1",
+                            "symbol": "SOXL",
+                            "side": "LONG",
+                            "whole_shares": 5,
+                            "natively_protected_shares": 0,
+                            "synthetically_supervised_shares": 5,
+                            "unprotected_shares_count": 0,
+                            "mode": "SYNTHETIC_TICK_SUPERVISED",
+                        },
+                        {
+                            "account": "ALPACA_LIVE1",
+                            "symbol": "NVDA",
+                            "side": "LONG",
+                            "whole_shares": 2,
+                            "natively_protected_shares": 2,
+                            "synthetically_supervised_shares": 0,
+                            "unprotected_shares_count": 0,
+                            "mode": "NATIVE_BROKER_STOP",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+    else:
+        (live_dir / "lossless_coverage_manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "tier0.lossless-coverage.v1",
+                    "generated_at_utc": _fresh_ts(-300.0),
+                    "environment": "LIVE",
+                    "paper_only": False,
+                    "session": "OVERNIGHT",
+                    "complete": True,
+                    "share_protection_table": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+    (live_dir / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": _fresh_ts(-1.0),
+                "status": "STOPPED",
+                "active_session": "OVERNIGHT",
+                "paper_only": False,
+                "active_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "account": "ALPACA_LIVE1",
+                        "side": "LONG",
+                        "lock_tier": 2,
+                        "active_stop": 38.75,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = TestClient(main.app)
+    resp = client.get("/tier0/finos-live-tier1")
+    assert resp.status_code == 200
+    by_sym = {row["symbol"]: row for row in resp.json()["rowData"]}
+
+    soxl = by_sym["SOXL"]
+    assert soxl["synthetically_supervised_shares"] == 0.0
+    assert soxl["protected_shares"] == 0.0
+    assert soxl["unprotected_shares"] == 5.0
+    assert soxl["supervision_mode"] == "UNPROTECTED:SUPERVISOR_STOPPED"
+    assert soxl["advisory_status"] == "ALERT_UNPROTECTED_SHARES"
+    assert soxl["lock_tier"] == 0
+    assert soxl["active_stop"] is None
+
+    nvda = by_sym["NVDA"]
+    assert nvda["synthetically_supervised_shares"] == 0.0
+    assert nvda["protected_shares"] == 2.0
+    assert nvda["unprotected_shares"] == 0.0
+    assert nvda["supervision_mode"] == "NATIVE_BROKER_STOP"
+
+
+def test_malformed_int_fields_do_not_raise_http_500_or_value_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
+    (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "active_session": "OVERNIGHT",
+                "open_orders": [],
+                "open_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "qty": 1,
+                        "avg_entry_price": 38.45,
+                        "protected_shares": 0,
+                        "unprotected_shares": 1,
+                        "lock_tier": "bad-tier",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": _fresh_ts(),
+                "environment": "LIVE",
+                "paper_only": False,
+                "session": "OVERNIGHT",
+                "complete": True,
+                "orders_unreadable_accounts": [],
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_LIVE1",
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "whole_shares": 1,
+                        "natively_protected_shares": 0,
+                        "synthetically_supervised_shares": 1,
+                        "unprotected_shares_count": 0,
+                        "mode": "SYNTHETIC_TICK_SUPERVISED",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_exe = {
+        "generated_at_utc": _fresh_ts(),
+        "status": "SUPERVISING",
+        "active_session": "OVERNIGHT",
+        "paper_only": False,
+        "pending_reverse_count": "not-an-int",
+        "rate_budget_live_rpm": {
+            "per_account": {
+                "ALPACA_LIVE1": {
+                    "used_rpm_60s": "bad",
+                    "max_rpm": "bad",
+                    "entry_modify_rpm_budget": "bad",
+                    "exit_reserve_rpm": "bad",
+                    "remaining_entry_rpm": "bad",
+                    "remaining_total_rpm": "bad",
+                }
+            }
+        },
+        "active_positions": [
+            {
+                "symbol": "SOXL",
+                "account": "ALPACA_LIVE1",
+                "side": "LONG",
+                "lock_tier": "invalid",
+                "active_stop": 38.50,
+            }
+        ],
+    }
+    (live_dir / "paper_farm_execution_status.json").write_text(
+        json.dumps(bad_exe), encoding="utf-8"
+    )
+
+    client = TestClient(main.app)
+    resp = client.get("/tier0/finos-live-tier1")
+    assert resp.status_code == 200
+    row = resp.json()["rowData"][0]
+    assert row["used_rpm_60s"] == 0
+    assert row["lock_tier"] == 0
+
+    valkey_rows = main._expand_execution_status_valkey_rows(bad_exe)
+    assert len(valkey_rows) == 1
+    assert valkey_rows[0]["lock_tier"] == 0
+    assert valkey_rows[0]["used_rpm_60s"] == 0
+    assert valkey_rows[0]["max_rpm"] == 1000
+    assert valkey_rows[0]["exit_reserve_rpm"] == 100
+    assert valkey_rows[0]["remaining_entry_rpm"] == 900
+
+
+def test_sanitize_tier1_obj_strips_stop_order_id_order_id_and_embedded_uuids() -> None:
+    payload = {
+        "symbol": "SOXL",
+        "stop_order_id": "secret-stop-id",
+        "order_id": "secret-order-id",
+        "note": (
+            "stop placed on 11111111-2222-4333-8444-555555555555 "
+            "and AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
+        ),
+        "nested": [
+            {
+                "status_detail": "order 99999999-aaaa-4bbb-8ccc-dddddddddddd active",
+                "my_order_id": "should-drop",
+            }
+        ],
+    }
+    cleaned = main._sanitize_tier1_obj(payload)
+    _assert_no_forbidden_keys(cleaned)
+    dumped = json.dumps(cleaned)
+    for uuid_str in (
+        "11111111-2222-4333-8444-555555555555",
+        "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+        "99999999-aaaa-4bbb-8ccc-dddddddddddd",
+    ):
+        assert uuid_str not in dumped
+    assert main._UUID_RE.search(dumped) is None
+    assert "secret-stop-id" not in dumped
+    assert "secret-order-id" not in dumped
+    assert "should-drop" not in dumped
+    assert "[REDACTED_UUID]" in cleaned["note"]
+
+
+def test_mixed_rth_partial_preserves_advisory_rule_612_when_native_stop_violates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
+    (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "active_session": "RTH",
+                "open_orders": [{"symbol": "SOXL", "type": "stop"}],
+                "open_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "qty": 2,
+                        "avg_entry_price": 100.0,
+                        "native_resting_protected_shares": 1,
+                        "protected_shares": 1,
+                        "unprotected_shares": 1,
+                        "existing_stops_rule_612_compliant": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": _fresh_ts(),
+                "environment": "LIVE",
+                "paper_only": False,
+                "session": "RTH",
+                "complete": True,
+                "orders_unreadable_accounts": [],
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_LIVE1",
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "whole_shares": 2,
+                        "natively_protected_shares": 1,
+                        "synthetically_supervised_shares": 1,
+                        "unprotected_shares_count": 0,
+                        "mode": "SYNTHETIC_TICK_SUPERVISED",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": _fresh_ts(),
+                "status": "SUPERVISING",
+                "active_session": "RTH",
+                "paper_only": False,
+                "active_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "account": "ALPACA_LIVE1",
+                        "side": "LONG",
+                        "lock_tier": 0,
+                        "active_stop": 99.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = TestClient(main.app)
+    resp = client.get("/tier0/finos-live-tier1")
+    assert resp.status_code == 200
+    row = resp.json()["rowData"][0]
+    assert row["unprotected_shares"] == 0.0
+    assert row["synthetically_supervised_shares"] == 1.0
+    assert row["existing_stops_rule_612_compliant"] is False
+    assert row["advisory_status"] == "ADVISORY_RULE_612"
+
+
+def test_finos_live_positions_and_paper_farm_tolerate_malformed_int_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_dir, _ = _setup_dirs(tmp_path, monkeypatch)
+    assert main._safe_int(True, 7) == 7
+    assert main._safe_int(False, 7) == 7
+    assert main._safe_int(float("nan"), 7) == 7
+    assert main._safe_int(float("inf"), 7) == 7
+    assert main._safe_int(float("-inf"), 7) == 7
+    assert main._safe_int("invalid", 7) == 7
+
+    (manifest_dir / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": _fresh_ts(),
+                "status": "SUPERVISING",
+                "active_session": "OVERNIGHT",
+                "paper_only": True,
+                "lossless_coverage": {"unprotected_shares_count": "bad"},
+                "rate_budget_live_rpm": {
+                    "per_account": {
+                        "ALPACA_PA3": {
+                            "max_rpm": "nope",
+                            "exit_reserve_rpm": "bad",
+                            "used_rpm_60s": "bad",
+                            "remaining_entry_rpm": "bad",
+                            "remaining_total_rpm": "bad",
+                            "entry_modify_budget_rpm": "bad",
+                            "counters": {"reentries": "bad", "reverses": "bad"},
+                        }
+                    }
+                },
+                "venue_order_handles": {
+                    "per_account": {
+                        "ALPACA_PA3": {
+                            "max_rpm": "nope",
+                            "lane_id": "PA3",
+                        }
+                    }
+                },
+                "active_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "account": "ALPACA_PA3",
+                        "side": "LONG",
+                        "qty": 2,
+                        "lock_tier": "invalid",
+                        "active_stop": 38.50,
+                    }
+                ],
+                "reentry_cooldowns": {
+                    "AAPL": {"symbol": "AAPL", "account": "ALPACA_PA3", "closed_side": "LONG"}
+                },
+                "reverse_candidates": [
+                    {"symbol": "NVDA", "account": "ALPACA_PA3", "reverse_side": "SHORT", "qty": 1}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifest_dir / "paper_farm_live_performance_manifest.json").write_text(
+        json.dumps(
+            {
+                "paper_only": True,
+                "per_lane": {
+                    "ALPACA_PA3": {
+                        "open_positions_count": "bad",
+                        "worker_fills": "bad",
+                        "tca_fills_count": "bad",
+                        "extended_hours_protected": "bad",
+                        "rate_budget_max_rpm": "nope",
+                        "exit_reserve_rpm": "bad",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifest_dir / "paper_farm_live_auto_entry_status.json").write_text(
+        json.dumps(
+            {
+                "paper_only": True,
+                "session": "OVERNIGHT",
+                "accounts": {
+                    "ALPACA_PA3": {
+                        "ready": True,
+                        "rate_limit_rpm": "nope",
+                        "exit_reserve_rpm": "bad",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = TestClient(main.app)
+    pos_resp = client.get("/tier0/finos-live-positions")
+    assert pos_resp.status_code == 200
+    pos_rows = pos_resp.json()["rowData"]
+    assert len(pos_rows) >= 4
+    active_row = next(r for r in pos_rows if r["row_kind"] == "ACTIVE_POSITION")
+    assert active_row["lock_tier"] == 0
+    assert active_row["max_rpm"] == 1000
+    assert active_row["used_rpm_60s"] == 0
+    assert active_row["worker_fills"] == 0
+
+    acct_row = next(r for r in pos_rows if r["row_kind"] == "ACCOUNT_SUMMARY")
+    assert acct_row["lock_tier"] == 0
+    assert acct_row["max_rpm"] == 1000
+    assert acct_row["used_rpm_60s"] == 0
+
+    pf_resp = client.get("/tier0/paper-farm")
+    assert pf_resp.status_code == 200
+    pf_rows = pf_resp.json()
+    assert len(pf_rows) >= 1
+    assert pf_rows[0]["lossless_unprotected_shares"] == 0
+    assert pf_rows[0]["max_rpm"] == 1000
+    assert pf_rows[0]["used_rpm_60s"] == 0
+
+
+def test_sanitize_tier1_obj_and_endpoint_redact_underscore_prefixed_uuid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sample_uuid = "12345678-1234-5678-1234-567812345678"
+    cleaned = main._sanitize_tier1_obj(
+        {
+            "status_note": f"order_{sample_uuid}",
+            "wrapped": f"prefix_{sample_uuid}_suffix",
+            "long_hex_value": f"a{sample_uuid}",
+        }
+    )
+    assert cleaned["status_note"] == "order_[REDACTED_UUID]"
+    assert cleaned["wrapped"] == "prefix_[REDACTED_UUID]_suffix"
+    assert sample_uuid not in json.dumps(
+        {"status_note": cleaned["status_note"], "wrapped": cleaned["wrapped"]}
+    )
+    assert cleaned["long_hex_value"] == f"a{sample_uuid}"
+
+    manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
+    (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "active_session": "OVERNIGHT",
+                "open_orders": [],
+                "open_positions": [
+                    {
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "qty": 1,
+                        "avg_entry_price": 38.45,
+                        "protected_shares": 0,
+                        "unprotected_shares": 1,
+                        "supervision_mode": f"order_{sample_uuid}",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": _fresh_ts(),
+                "environment": "LIVE",
+                "paper_only": False,
+                "session": "OVERNIGHT",
+                "complete": True,
+                "orders_unreadable_accounts": [],
+                "share_protection_table": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    client = TestClient(main.app)
+    resp = client.get("/tier0/finos-live-tier1")
+    assert resp.status_code == 200
+    body_text = json.dumps(resp.json())
+    assert sample_uuid not in body_text
+    assert "order_[REDACTED_UUID]" in body_text
+
+
+def test_rpm_and_multifeed_conviction_widget_and_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
+    (manifest_dir / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": _fresh_ts(),
+                "active_session": "PRE_MARKET",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "rate_budget_live_rpm": {
+                    "per_account": {
+                        "ALPACA_PA1": {
+                            "lane_id": "L1_ORB_BURST",
+                            "used_rpm_60s": 55,
+                            "max_rpm": 1000,
+                            "utilization_pct": 5.5,
+                            "dynamic_ratchet_cadence_secs": 0.35,
+                            "counters": {
+                                "gain_protect_exits": 4,
+                                "fast_sell_reentries": 2,
+                            },
+                        },
+                        "ALPACA_PA2": {
+                            "lane_id": "L2_STRUCTURAL_TREND",
+                            "used_rpm_60s": 44,
+                            "max_rpm": 1000,
+                            "utilization_pct": 4.4,
+                        },
+                        "ALPACA_PA3": {
+                            "lane_id": "L3_AVWAP_TIGHT_LOCK",
+                            "used_rpm_60s": 57,
+                            "max_rpm": 1000,
+                            "utilization_pct": 5.7,
+                        },
+                    }
+                },
+                "data_plane": {"rest_polls": 174},
+                "entry_hold": {
+                    "held": True,
+                    "cause": "PROTECTION_GAP",
+                    "positions": ["ALPACA_PA1:ANT"],
+                    "holds_total": 42,
+                },
+                "paper_lane_assignments": {"candidates": {"AEHL": {"account": "ALPACA_PA1"}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": _fresh_ts(),
+                "active_session": "PRE_MARKET",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "rate_budget_live_rpm": {
+                    "per_account": {
+                        "ALPACA_LIVE1": {
+                            "lane_id": "LV1_LOSSLESS_TRAIL",
+                            "used_rpm_60s": 51,
+                            "max_rpm": 1000,
+                            "utilization_pct": 5.1,
+                            "counters": {
+                                "gain_protect_exits": 1,
+                                "fast_sell_reentries": 1,
+                            },
+                        },
+                    }
+                },
+                "dynamic_ratchet_cadence_secs": {"ALPACA_LIVE1": 0.4},
+                "data_plane": {"rest_polls": 209},
+                "entry_hold": {"held": False, "cause": "CLEAR", "holds_total": 49},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifest_dir / "paper_farm_live_auto_entry_status.json").write_text(
+        json.dumps(
+            {
+                "session": "PRE_MARKET",
+                "scan_rows": 15,
+                "unusual_vol_count": 15,
+                "darkpool_hits_count": 4,
+                "macro_regime": {"regime_label": "BULL", "regime_substate": "RISK_ON_EXPANSION"},
+                "accounts": {
+                    "ALPACA_PA1": {"venue_profile": "L1_ORB_BURST", "rate_limit_rpm": 1000},
+                    "ALPACA_PA2": {"venue_profile": "L2_STRUCTURAL_TREND", "rate_limit_rpm": 1000},
+                    "ALPACA_PA3": {"venue_profile": "L3_AVWAP_TIGHT_LOCK", "rate_limit_rpm": 1000},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifest_dir / "1000rpm_lossless_workflow_manifest.json").write_text(
+        json.dumps(
+            {
+                "feeds": {
+                    "delta_status": "CONVERGED",
+                    "delta_bps": 1.25,
+                    "sip": {"active_in_session": True},
+                    "boats": {"active_in_session": False},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert "tier0_rpm_and_multifeed_conviction" in main.WIDGETS
+    client = TestClient(main.app)
+    resp = client.get("/tier0/rpm-and-multifeed-conviction")
+    assert resp.status_code == 200
+    rows = {row["account"]: row for row in resp.json()}
+    assert set(rows) == {"ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002", "ALPACA_LIVE1"}
+    assert rows["ALPACA_PA1"]["used_rpm_60s"] == 55
+    assert rows["ALPACA_PA1"]["utilization_pct"] == 5.5
+    assert rows["ALPACA_PA1"]["rest_polls"] == 174
+    assert rows["ALPACA_PA1"]["entry_hold"] is True
+    assert "PA1" in rows["ALPACA_PA1"]["handbook_variant"]
+    assert rows["ALPACA_PA2"]["entry_hold"] is False
+    assert "PA2" in rows["ALPACA_PA2"]["handbook_variant"]
+    assert "PA3" in rows["ALPACA_PA3"]["handbook_variant"]
+    assert rows["ALPACA_PA1"]["conviction_regime"] == "BULL / RISK_ON_EXPANSION"
+    assert rows["ALPACA_PA1"]["multi_feed_delta_status"] == "CONVERGED"
+    assert rows["ALPACA_LIVE1"]["rest_polls"] == 209
+    assert rows["ALPACA_LIVE1"]["used_rpm_60s"] == 51
+    assert rows["ALPACA_LIVE1"]["live_execution_enabled"] is False
+    assert rows["ALPACA_LIVE1"]["gain_protect_exits_total"] == 1
+    assert rows["ALPACA_LIVE1"]["fast_sell_reentries_total"] == 1
+    assert rows["ALPACA_LIVE1"]["dynamic_ratchet_cadence_secs"] == 0.4
+    assert rows["ALPACA_PA1"]["gain_protect_exits_total"] == 4
+    assert rows["ALPACA_PA1"]["fast_sell_reentries_total"] == 2
+    assert rows["ALPACA_PA1"]["dynamic_ratchet_cadence_secs"] == 0.35
+    assert rows["ALPACA_PA1"]["exit_reserve_rpm_remaining"] == 100
+    assert rows["ALPACA_PA1"]["mtf_sync_state"] == "UNAVAILABLE"
+
+    # Graceful empty-state fallback when MTF & performance manifests are absent
+    mtf_empty = client.get("/tier0/multi-interval-sota-decisions")
+    assert mtf_empty.status_code == 200
+    assert mtf_empty.json() == []
+
+    # Populate MTF decision manifest + FIFO performance + 60s RPM breakdown
+    (manifest_dir / "multi_interval_sota_decision_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.multi-interval-sota-decision.v1",
+                "market_indicator_mtf_sync": {
+                    "mtf_sync_state": "PULLBACK_LONG_DIP",
+                    "long_bias_score": 0.78,
+                    "short_bias_score": 0.14,
+                },
+                "symbol_mtf_decisions": {
+                    "NVDA": {
+                        "symbol": "NVDA",
+                        "mtf_alignment_score": 0.85,
+                        "recommended_side": "LONG",
+                        "decisive_confidence_score": 91.5,
+                        "confidence_tier": "DECISIVE_TIER_S",
+                        "decisive_setup_mode": "MTF_CONFIDENT_MOVER_LONG",
+                        "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+                        "recommended_cash_alloc_pct": 0.2,
+                        "disarm_reasons": [],
+                        "historical_context": {
+                            "historical_sharpe": 2.4,
+                            "historical_win_rate": 0.62,
+                            "calibrated_min_trailing_pct": 0.0085,
+                        },
+                    },
+                    "THIN": {
+                        "symbol": "THIN",
+                        "mtf_alignment_score": 0.42,
+                        "recommended_side": "NONE",
+                        "decisive_confidence_score": 48.0,
+                        "confidence_tier": "DISARMED_FALSE_ALARM",
+                        "decisive_setup_mode": "DISARMED_FALSE_ALARM",
+                        "symbol_quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+                        "recommended_cash_alloc_pct": 0.0,
+                        "disarm_reasons": ["WIDE_SPREAD_THIN", "MTF_LOW_CONFIDENCE_DISARMED"],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifest_dir / "paper_farm_live_performance_manifest.json").write_text(
+        json.dumps(
+            {
+                "rpm_activity_breakdown_60s": {
+                    "entries_60s": 4,
+                    "exits_60s": 2,
+                    "stop_ratchets_60s": 18,
+                    "entry_repegs_60s": 3,
+                    "nbbo_keepalive_polls_60s": 11,
+                },
+                "per_lane": {
+                    "ALPACA_PA1": {
+                        "roundtrips": 3,
+                        "realized_pnl_usd": 240.5,
+                        "win_rate": 0.6667,
+                        "profit_factor": 2.5,
+                    }
+                },
+                "per_symbol_roundtrip_pnl": {
+                    "NVDA": {
+                        "symbol": "NVDA",
+                        "roundtrips": 3,
+                        "win_count": 2,
+                        "loss_count": 1,
+                        "win_rate": 0.6667,
+                        "realized_pnl_usd": 240.5,
+                    }
+                },
+                "live_1share_performance": {
+                    "roundtrips": 1,
+                    "win_count": 1,
+                    "loss_count": 0,
+                    "win_rate": 1.0,
+                    "realized_pnl_usd": 1.25,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert "tier0_multi_interval_sota_decisions" in main.WIDGETS
+    r2 = client.get("/tier0/rpm-and-multifeed-conviction")
+    assert r2.status_code == 200
+    rows2 = {row["account"]: row for row in r2.json()}
+    assert rows2["ALPACA_PA1"]["stop_ratchets_60s"] == 18
+    assert rows2["ALPACA_PA1"]["roundtrips"] == 3
+    assert rows2["ALPACA_PA1"]["realized_pnl_usd"] == 240.5
+    assert rows2["ALPACA_PA1"]["mtf_sync_state"] == "PULLBACK_LONG_DIP"
+    assert rows2["ALPACA_LIVE1"]["realized_pnl_usd"] == 1.25
+
+    mtf_resp = client.get("/tier0/multi-interval-sota-decisions")
+    assert mtf_resp.status_code == 200
+    mtf_rows = {row["symbol"]: row for row in mtf_resp.json()}
+    assert mtf_rows["NVDA"]["row_kind"] == "MTF_AND_FIFO"
+    assert mtf_rows["NVDA"]["realized_pnl_usd"] == 240.5
+    assert mtf_rows["NVDA"]["mtf_alignment_score"] == 0.85
+    assert mtf_rows["NVDA"]["decisive_confidence_score"] == 91.5
+    assert mtf_rows["NVDA"]["decisive_setup_mode"] == "MTF_CONFIDENT_MOVER_LONG"
+    assert mtf_rows["NVDA"]["symbol_quality_tier"] == "TIER_1_MEGA_FLAGSHIP_LIQUID"
+    assert mtf_rows["NVDA"]["recommended_cash_alloc_pct"] == 0.2
+    assert mtf_rows["NVDA"]["disarmed_false_alarms_count"] == 1
+    assert mtf_rows["THIN"]["decisive_setup_mode"] == "DISARMED_FALSE_ALARM"
+    assert "WIDE_SPREAD_THIN" in mtf_rows["THIN"]["disarm_reasons"]
+    assert mtf_rows["ALPACA_LIVE1"]["row_kind"] == "LIVE_1SHARE_ATTRIBUTION"
+    assert mtf_rows["ALPACA_LIVE1"]["realized_pnl_usd"] == 1.25
+
+
+def test_first_hint_unusual_volume_and_tv_ecosystem_convergence_widgets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_dir, _ = _setup_dirs(tmp_path, monkeypatch)
+    tv_pack = manifest_dir / "tv_sota_pack"
+    tv_pack.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(main, "TV_PACK_DIR", tv_pack)
+
+    assert "tier0_first_hint_unusual_volume" in main.WIDGETS
+    assert "tier0_tv_ecosystem_convergence" in main.WIDGETS
+    client = TestClient(main.app)
+
+    # Graceful empty fallback when movers/blueprints are absent
+    fh_empty = client.get("/tier0/first-hint-unusual-volume")
+    assert fh_empty.status_code == 200
+    assert fh_empty.json() == []
+
+    (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "first_hint_summary": {
+                    "mtf_sync_state": "PULLBACK_LONG_DIP",
+                    "disarmed_false_alarms_count": 3,
+                },
+                "first_hint_unusual_volume_movers": [
+                    {
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "last_price": 42.5,
+                        "daily_change_pct": 3.4,
+                        "tod_rvol": 3.2,
+                        "vol_buildup_ratio": 2.1,
+                        "hidden_volume_ratio": 1.9,
+                        "darkpool_trf_ratio": 0.48,
+                        "dollar_vol": 25_000_000.0,
+                        "spread_bps": 10.5,
+                        "vwap_dist_pct": 0.45,
+                        "decisive_confidence_score": 82.0,
+                        "confidence_tier": "CONFIDENT_TIER_A",
+                        "decisive_setup_mode": "MTF_CONFIDENT_MOVER_LONG",
+                        "symbol_quality_tier": "TIER_2_MID_INSTITUTIONAL_LIQUID",
+                        "recommended_cash_alloc_pct": 0.06,
+                        "disarm_reasons": [],
+                        "mtf_summary": {
+                            "mtf_sync_state": "PULLBACK_LONG_DIP",
+                            "mtf_alignment_score": 0.82,
+                            "historical_edge_tier": "A",
+                        },
+                    }
+                ],
+                "unusual_volume_anomalies": [
+                    {
+                        "symbol": "AMD",
+                        "side": "LONG",
+                        "last_price": 155.0,
+                        "daily_change_pct": 2.1,
+                        "tod_rvol": 2.7,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tv_pack / "tv_upstream_sota_convergence_manifest.json").write_text(
+        json.dumps(
+            {
+                "official_tradingview_upstreams": {
+                    "tradingview_official_mcp": {
+                        "status": "OAUTH_HOSTED_ZERO_CDP",
+                        "tools_count": 38,
+                    }
+                },
+                "mcp_parity": {
+                    "local_mcp_parity": {
+                        "nautilus_engine": {"tools_count": 12},
+                        "pinescript_mcp": {"valid_functions": 48},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tv_pack / "tv_alert_and_screener_blueprints.json").write_text(
+        json.dumps(
+            {
+                "disarmed_false_alarms_count": 3,
+                "tv_alert_v1_templates": [{"id": "t1"}, {"id": "t2"}],
+                "pine_screener_plot_flags": [{"id": "s1"}],
+                "tradingview_layouts": [{"id": "l1"}],
+                "native_tv_order_panel_presets": [{"id": "p1"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifest_dir / "multi_interval_sota_decision_manifest.json").write_text(
+        json.dumps(
+            {
+                "market_indicator_mtf_sync": {"mtf_sync_state": "PULLBACK_LONG_DIP"},
+                "disarmed_false_alarms_count": 3,
+                "symbol_mtf_decisions": {
+                    "NVDA": {
+                        "symbol": "NVDA",
+                        "decisive_confidence_score": 89.5,
+                        "confidence_tier": "DECISIVE_TIER_S",
+                        "decisive_setup_mode": "MTF_CONFIDENT_MOVER_LONG",
+                        "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+                        "recommended_cash_alloc_pct": 0.2,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tv_pack / "staged_tv_presets.json").write_text(
+        json.dumps({"presets": [{"symbol": "SOXL", "semi_auto_confirmed": False}]}),
+        encoding="utf-8",
+    )
+
+    fh_resp = client.get("/tier0/first-hint-unusual-volume")
+    assert fh_resp.status_code == 200
+    fh_rows = {(r["row_kind"], r["symbol"]): r for r in fh_resp.json()}
+    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["tod_rvol"] == 3.2
+    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["hidden_vol_ratio"] == 1.9
+    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["decisive_confidence_score"] == 82.0
+    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["decisive_setup_mode"] == "MTF_CONFIDENT_MOVER_LONG"
+    assert (
+        fh_rows[("FIRST_HINT_UV", "SOXL")]["symbol_quality_tier"]
+        == "TIER_2_MID_INSTITUTIONAL_LIQUID"
+    )
+    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["recommended_cash_alloc_pct"] == 0.06
+    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["disarmed_false_alarms_count"] == 3
+    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["semi_auto_confirmed"] is False
+    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["paper_only"] is True
+    assert ("UNUSUAL_VOL_ANOMALY", "AMD") in fh_rows
+
+    conv_resp = client.get("/tier0/tv-ecosystem-convergence")
+    assert conv_resp.status_code == 200
+    conv_rows = {r["component"]: r for r in conv_resp.json()}
+    assert conv_rows["NAUTILUS_ENGINE_MCP"]["count"] == 12
+    assert conv_rows["OPENBB_COCKPIT"]["count"] == 29
+    assert conv_rows["TV_ALERT_AND_SCREENER_BLUEPRINTS"]["count"] == 2
+    assert conv_rows["STAGED_TV_PRESETS"]["count"] == 1
+    assert conv_rows["DECISIVE_MTF_DISARMER"]["count"] == 1
+    assert conv_rows["DECISIVE_MTF_DISARMER"]["decisive_confidence_score"] == 89.5
+    assert conv_rows["DECISIVE_MTF_DISARMER"]["decisive_setup_mode"] == "MTF_CONFIDENT_MOVER_LONG"
+    assert (
+        conv_rows["DECISIVE_MTF_DISARMER"]["symbol_quality_tier"] == "TIER_1_MEGA_FLAGSHIP_LIQUID"
+    )
+    assert conv_rows["DECISIVE_MTF_DISARMER"]["recommended_cash_alloc_pct"] == 0.2
+    assert conv_rows["DECISIVE_MTF_DISARMER"]["disarmed_false_alarms_count"] == 3
+    assert all(r["firewall_verified"] is True for r in conv_rows.values())
+    assert all(r["live_execution_enabled"] is False for r in conv_rows.values())
+
+
+def test_adr0043_catalyst_schedule_widgets_and_endpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_dir, _live_dir = _setup_dirs(tmp_path, monkeypatch)
+    (manifest_dir / "finos_catalyst_schedule.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.finos-catalyst-schedule.v1",
+                "as_of_ns": 1792008000000000000,
+                "prewall_enforced": True,
+                "category_counts": {"FDA_CATALYST": 1},
+                "openbb_rows": [
+                    {
+                        "event_id": "EVT_FDA_BIOT",
+                        "symbol": "BIOT",
+                        "sector": "2834",
+                        "category": "FDA_CATALYST",
+                        "sub_type": "PDUFA_ADCOM",
+                        "title": "BIOT AdCom 11-2",
+                        "scheduled_date_utc": "2026-10-15T14:00:00+00:00",
+                        "known_at_ns": 1791921600000000000,
+                        "direction": "LONG",
+                        "impact_score": 94.0,
+                        "binary_risk_flag": True,
+                        "citation_id": "cit_openfda",
+                    }
+                ],
+                "lwc_markers": [{"time": 1792072800, "text": "BIOT: PDUFA_ADCOM"}],
+                "incentive_factors": [
+                    {
+                        "symbol": "BIOT",
+                        "long_incentive_score": "94.00",
+                        "short_incentive_score": "0.00",
+                        "net_directional_bias": "0.9400",
+                        "auto_leverage_multiplier_cap": "1.25",
+                        "binary_event_haircut": "0.2000",
+                        "event_blackout_active": True,
+                        "trailing_tightness_mult": "1.25",
+                        "archetype_hint": "EARLY_EP_MOMENTUM_BURST",
+                        "active_event_ids": ["EVT_FDA_BIOT"],
+                        "citation_ids": ["cit_openfda"],
+                    }
+                ],
+                "research_insights": [
+                    {
+                        "insight_id": "ins_1",
+                        "rag_index_name": "tier0-catalyst-intelligence",
+                        "models_used": ["deterministic-pit-baseline"],
+                        "confidence": 0.9,
+                        "synthesized_brief": "BIOT AdCom 11-2 EP catalyst.",
+                        "cited_event_ids": ["EVT_FDA_BIOT"],
+                        "citation_ids": ["cit_openfda"],
+                    }
+                ],
+                "upstream_citations": [
+                    {
+                        "citation_id": "cit_openfda",
+                        "source_repo_or_api": "FDA/openFDA",
+                        "spdx_license": "CC0-1.0",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    client = TestClient(main.app)
+    widgets_resp = client.get("/widgets.json")
+    assert widgets_resp.status_code == 200
+    widgets = widgets_resp.json()
+    assert len(widgets) == 29
+    for wid in (
+        "tier0_catalyst_timeline_lwc",
+        "tier0_catalyst_schedule",
+        "tier0_catalyst_incentive_factors",
+        "tier0_catalyst_research_insights",
+        "tier0_catalyst_grafana_iframe",
+    ):
+        assert wid in widgets
+        assert widgets[wid]["type"] in {"aggrid-table", "iframe", "catalyst-timeline"}
+    assert widgets["tier0_catalyst_timeline_lwc"]["type"] == "catalyst-timeline"
+    assert widgets["tier0_catalyst_timeline_lwc"]["endpoint"] == "tier0/catalyst-schedule/full"
+
+    full_resp = client.get("/tier0/catalyst-schedule/full")
+    assert full_resp.status_code == 200
+    assert full_resp.json()["schema_version"] == "tier0.finos-catalyst-schedule.v1"
+    assert full_resp.json()["lwc_markers"][0]["time"] == 1792072800
+
+    sched_resp = client.get("/tier0/catalyst-schedule", params={"category": "FDA_CATALYST"})
+    assert sched_resp.status_code == 200
+    assert len(sched_resp.json()) == 1
+    assert sched_resp.json()[0]["source_repo_or_api"] == "FDA/openFDA"
+
+    fac_resp = client.get("/tier0/catalyst-incentive-factors")
+    assert fac_resp.status_code == 200
+    assert fac_resp.json()[0]["symbol"] == "BIOT"
+
+    ins_resp = client.get("/tier0/catalyst-research-insights")
+    assert ins_resp.status_code == 200
+    assert ins_resp.json()[0]["osi_licenses"] == "CC0-1.0"
+    _assert_no_forbidden_keys(
+        [sched_resp.json(), fac_resp.json(), ins_resp.json(), client.get("/apps.json").json()]
+    )
+
+
+def _apply_finos_livegrid_frame(
+    state: dict[str, dict[str, Any]], frame: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """Stock FINOS ag-grid@2.3.0 aggrid-livegrid reducer (snapshot/upsert/remove)."""
+    op = frame.get("op")
+    if op == "snapshot":
+        return {str(r["id"]): dict(r) for r in frame.get("rows", []) if r.get("id")}
+    if op == "upsert":
+        nxt = dict(state)
+        for r in frame.get("rows", []):
+            if r.get("id"):
+                nxt[str(r["id"])] = dict(r)
+        return nxt
+    if op == "remove":
+        nxt = dict(state)
+        for rid in frame.get("ids", []):
+            nxt.pop(str(rid), None)
+        return nxt
+    raise AssertionError(f"Unexpected FINOS livegrid frame op: {frame!r}")
+
+
+class _LoopbackResp2PubSubServer:
+    """Minimal in-process RESP2 pub/sub server on 127.0.0.1:0 for deterministic Valkey tests."""
+
+    def __init__(self) -> None:
+        import queue
+        import socket
+        import threading
+
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(8)
+        self._sock.settimeout(0.05)
+        self.port: int = int(self._sock.getsockname()[1])
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._subs: dict[str, list[socket.socket]] = {}
+        self._subscribed_event = threading.Event()
+        self._clients: list[socket.socket] = []
+        self._errors: queue.Queue[Exception] = queue.Queue()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _encode_array(parts: list[str | int]) -> bytes:
+        chunks = [f"*{len(parts)}\r\n".encode()]
+        for part in parts:
+            if isinstance(part, int):
+                chunks.append(f":{part}\r\n".encode())
+            else:
+                raw = part.encode("utf-8")
+                chunks.append(f"${len(raw)}\r\n".encode() + raw + b"\r\n")
+        return b"".join(chunks)
+
+    def _serve(self) -> None:
+        import threading
+
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            conn.settimeout(0.2)
+            with self._lock:
+                self._clients.append(conn)
+            threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+
+    def _handle_client(self, conn: Any) -> None:
+        buf = b""
+        try:
+            while not self._stop.is_set():
+                try:
+                    chunk = conn.recv(4096)
+                except TimeoutError:
+                    continue
+                if not chunk:
+                    break
+                buf += chunk
+                while buf.startswith(b"*"):
+                    lines = buf.split(b"\r\n")
+                    try:
+                        count = int(lines[0][1:])
+                    except ValueError:
+                        buf = b""
+                        break
+                    needed_lines = 1 + count * 2
+                    if len(lines) < needed_lines + 1:
+                        break
+                    args = [lines[2 + i * 2].decode("utf-8") for i in range(count)]
+                    buf = b"\r\n".join(lines[needed_lines:])
+                    if args and args[0].upper() == "SUBSCRIBE" and len(args) >= 2:
+                        channel = args[1]
+                        with self._lock:
+                            self._subs.setdefault(channel, []).append(conn)
+                        conn.sendall(self._encode_array(["subscribe", channel, 1]))
+                        self._subscribed_event.set()
+        except OSError:
+            pass
+        finally:
+            with self._lock:
+                for conns in self._subs.values():
+                    if conn in conns:
+                        conns.remove(conn)
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    def wait_subscribed(self, timeout: float = 3.0) -> bool:
+        return self._subscribed_event.wait(timeout=timeout)
+
+    def publish(self, channel: str, payload: Any) -> int:
+        raw = payload if isinstance(payload, str) else json.dumps(payload)
+        wire = self._encode_array(["message", channel, raw])
+        delivered = 0
+        with self._lock:
+            targets = list(self._subs.get(channel, []))
+        for conn in targets:
+            try:
+                conn.sendall(wire)
+                delivered += 1
+            except OSError:
+                pass
+        return delivered
+
+    def close(self) -> None:
+        self._stop.set()
+        with self._lock:
+            clients = list(self._clients)
+        for conn in clients:
+            with contextlib.suppress(OSError):
+                conn.close()
+        with contextlib.suppress(OSError):
+            self._sock.close()
+        self._thread.join(timeout=1.0)
+
+
+def test_ws_finos_live_movers_rejects_delayed_reordered_valkey_scans_and_preserves_partials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 631 (0f09bc30): Delayed Valkey scans never corrupt membership or stamp old rows."""
+    manifest_dir, _live_dir = _setup_dirs(tmp_path, monkeypatch)
+    monkeypatch.setenv("TIER0_VALKEY_ENABLED", "1")
+    broker = _LoopbackResp2PubSubServer()
+    monkeypatch.setattr(main, "VALKEY_HOST", "127.0.0.1")
+    monkeypatch.setattr(main, "VALKEY_PORT", broker.port)
+
+    t1 = _fresh_ts(-3.0)
+    t2 = _fresh_ts(-1.5)
+    t3 = _fresh_ts(-0.5)
+
+    def _write_movers_and_ranking(
+        rows: list[dict[str, Any]], *, scan_ts: str, scan_id: str
+    ) -> None:
+        (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
+            json.dumps(
+                {
+                    "generated_at_utc": scan_ts,
+                    "session": "RTH",
+                    "feed_sources": ["alpaca_sip"],
+                    "full_market_top_movers": rows,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (manifest_dir / "grand_market_ranking_manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "tier0.grand-market-ranking.v1",
+                    "scan_id": scan_id,
+                    "as_of_utc": scan_ts,
+                    "ranked_symbols": rows,
+                }
+            ),
+            encoding="utf-8",
+        )
+        feed_syms = {
+            r["symbol"]: {
+                "symbol": r["symbol"],
+                "subscribed": True,
+                "feed": "sip",
+                "last_trade_utc": scan_ts,
+                "last_quote_utc": scan_ts,
+                "last_bar_utc": scan_ts,
+            }
+            for r in rows
+        }
+        (manifest_dir / main.TERMINAL_FEED_MANIFEST_FILENAME).write_text(
+            json.dumps(
+                {
+                    "as_of_utc": scan_ts,
+                    "subscribed_symbols": [r["symbol"] for r in rows],
+                    "feed_last_event_utc": {"sip": scan_ts},
+                    "symbols": feed_syms,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    row_nvda_t1 = {
+        "symbol": "NVDA",
+        "session": "RTH",
+        "last_price": 140.0,
+        "prior_close": 135.0,
+        "session_move_pct": 3.7,
+        "score": 88.0,
+    }
+    row_tsla_t1 = {
+        "symbol": "TSLA",
+        "session": "RTH",
+        "last_price": 250.0,
+        "prior_close": 240.0,
+        "session_move_pct": 4.17,
+        "score": 85.0,
+    }
+    row_nvda_t2 = {
+        "symbol": "NVDA",
+        "session": "RTH",
+        "last_price": 142.5,
+        "prior_close": 135.0,
+        "session_move_pct": 5.56,
+        "score": 91.0,
+    }
+    row_aapl_t2 = {
+        "symbol": "AAPL",
+        "session": "RTH",
+        "last_price": 228.0,
+        "prior_close": 220.0,
+        "session_move_pct": 3.64,
+        "score": 87.0,
+    }
+
+    _write_movers_and_ranking([row_nvda_t1, row_tsla_t1], scan_ts=t1, scan_id="scan-631-t1")
+
+    client = TestClient(main.app)
+
+    def _http_state() -> tuple[dict[str, dict[str, Any]], set[str]]:
+        resp = client.get("/tier0/finos-live-movers")
+        assert resp.status_code == 200
+        body = resp.json()
+        col_fields = {c["field"] for c in body["columnDefs"]}
+        assert {"generation_hash", "ranking_status", "feed_status"}.issubset(col_fields)
+        return {str(r["id"]): r for r in body["rowData"]}, col_fields
+
+    try:
+        http_t1, _ = _http_state()
+        assert set(http_t1) == {"NVDA", "TSLA"}
+        gen_t1 = http_t1["NVDA"]["generation_hash"]
+        assert gen_t1
+
+        with client.websocket_connect("/ws/finos_live_movers") as ws:
+            # 1. Initial snapshot matches HTTP identically
+            snap = ws.receive_json()
+            assert snap["op"] == "snapshot"
+            stock_state = _apply_finos_livegrid_frame({}, snap)
+            assert set(stock_state) == set(http_t1) == {"NVDA", "TSLA"}
+            assert all(r["generation_hash"] == gen_t1 for r in stock_state.values())
+            assert all(
+                r["ranking_status"] == http_t1[k]["ranking_status"] for k, r in stock_state.items()
+            )
+            assert all(
+                r["feed_status"] == http_t1[k]["feed_status"] for k, r in stock_state.items()
+            )
+
+            assert broker.wait_subscribed(timeout=3.0), "Valkey loop failed to subscribe"
+
+            # 2. File membership swap: {NVDA, TSLA} -> {NVDA, AAPL}
+            _write_movers_and_ranking([row_nvda_t2, row_aapl_t2], scan_ts=t2, scan_id="scan-631-t2")
+            http_t2, _ = _http_state()
+            gen_t2 = http_t2["NVDA"]["generation_hash"]
+            assert gen_t2 != gen_t1
+            assert set(http_t2) == {"NVDA", "AAPL"}
+
+            assert broker.publish("tier0:live:movers", {"event": "manifest_updated"}) == 1
+            f_rem = ws.receive_json()
+            f_ups = ws.receive_json()
+            assert f_rem == {"op": "remove", "ids": ["TSLA"]}
+            assert f_ups["op"] == "upsert"
+            stock_state = _apply_finos_livegrid_frame(stock_state, f_rem)
+            stock_state = _apply_finos_livegrid_frame(stock_state, f_ups)
+            assert set(stock_state) == set(http_t2) == {"NVDA", "AAPL"}
+            assert all(r["generation_hash"] == gen_t2 for r in stock_state.values())
+
+            # 3. Event wakeup for unchanged current file + delayed/reordered original full scans
+            #    (tagged old timestamp, tagged old generation_hash, tagged old scan_id,
+            #     untagged dict, untagged raw list, and delayed remove of current member)
+            broker.publish("tier0:live:movers", {"event": "manifest_updated"})
+            broker.publish(
+                "tier0:live:movers",
+                {
+                    "generated_at_utc": t1,
+                    "full_market_top_movers": [row_nvda_t1, row_tsla_t1],
+                },
+            )
+            broker.publish(
+                "tier0:live:movers",
+                {
+                    "generation_hash": gen_t1,
+                    "rows": [row_nvda_t1, row_tsla_t1],
+                },
+            )
+            broker.publish(
+                "tier0:live:movers",
+                {
+                    "scan_id": "scan-631-t1",
+                    "entries": [row_nvda_t1, row_tsla_t1],
+                },
+            )
+            broker.publish(
+                "tier0:live:movers",
+                {"full_market_top_movers": [row_nvda_t1, row_tsla_t1]},
+            )
+            broker.publish("tier0:live:movers", [row_nvda_t1, row_tsla_t1])
+            broker.publish("tier0:live:movers", {"op": "remove", "ids": ["AAPL"]})
+
+            # 4. Legitimate partial quote/price update for current-generation member NVDA
+            #    Acts as FIFO TCP barrier proving ZERO delayed frames corrupted the stream!
+            broker.publish(
+                "tier0:live:movers",
+                {"symbol": "NVDA", "last_price": 151.25, "session_move_pct": 12.04},
+            )
+            f_partial = ws.receive_json()
+            assert f_partial["op"] == "upsert"
+            assert [r["id"] for r in f_partial["rows"]] == ["NVDA"]
+            stock_state = _apply_finos_livegrid_frame(stock_state, f_partial)
+            assert set(stock_state) == set(http_t2) == {"NVDA", "AAPL"}
+            assert "TSLA" not in stock_state
+            assert stock_state["NVDA"]["last_price"] == 151.25
+            assert stock_state["NVDA"]["session_move_pct"] == 12.04
+            assert stock_state["NVDA"]["prior_close"] == 135.0
+            assert stock_state["NVDA"]["generation_hash"] == gen_t2
+            assert stock_state["NVDA"]["ranking_status"] == http_t2["NVDA"]["ranking_status"]
+            assert stock_state["NVDA"]["feed_status"] == http_t2["NVDA"]["feed_status"]
+
+            # 5. Stale/departed partial updates + delayed tagged full scan after partial must NOT
+            #    reintroduce TSLA or overwrite NVDA's live partial price
+            broker.publish("tier0:live:movers", {"symbol": "TSLA", "last_price": 265.0})
+            broker.publish(
+                "tier0:live:movers",
+                {"symbol": "NVDA", "last_price": 99.0, "generation_hash": gen_t1},
+            )
+            broker.publish(
+                "tier0:live:movers",
+                {"symbol": "NVDA", "last_price": 98.0, "generated_at_utc": t1},
+            )
+            broker.publish(
+                "tier0:live:movers",
+                {"generated_at_utc": t1, "full_market_top_movers": [row_nvda_t1, row_tsla_t1]},
+            )
+            # FIFO barrier: legitimate partial update for AAPL
+            broker.publish("tier0:live:movers", {"symbol": "AAPL", "last_price": 231.5})
+            f_partial2 = ws.receive_json()
+            assert f_partial2["op"] == "upsert"
+            assert [r["id"] for r in f_partial2["rows"]] == ["AAPL"]
+            stock_state = _apply_finos_livegrid_frame(stock_state, f_partial2)
+            assert set(stock_state) == set(http_t2) == {"NVDA", "AAPL"}
+            assert stock_state["NVDA"]["last_price"] == 151.25
+            assert stock_state["AAPL"]["last_price"] == 231.5
+            assert stock_state["AAPL"]["generation_hash"] == gen_t2
+
+            # 6. Empty file on disk removes all rows and matches HTTP empty set
+            _write_movers_and_ranking([], scan_ts=t3, scan_id="scan-631-empty")
+            http_empty, _ = _http_state()
+            assert http_empty == {}
+            broker.publish("tier0:live:movers", {"event": "manifest_updated"})
+            f_empty = ws.receive_json()
+            assert f_empty == {"op": "remove", "ids": ["AAPL", "NVDA"]}
+            stock_state = _apply_finos_livegrid_frame(stock_state, f_empty)
+            assert stock_state == {}
+
+            # Delayed scan & partial while empty must stay empty
+            broker.publish(
+                "tier0:live:movers",
+                {"full_market_top_movers": [row_nvda_t1, row_tsla_t1]},
+            )
+            broker.publish("tier0:live:movers", {"symbol": "NVDA", "last_price": 160.0})
+
+        # 7. Reconnect while empty receives empty snapshot matching HTTP identically
+        with client.websocket_connect("/ws/finos_live_movers") as ws_re:
+            snap_empty = ws_re.receive_json()
+            assert snap_empty == {"op": "snapshot", "rows": []}
+            stock_re = _apply_finos_livegrid_frame({}, snap_empty)
+            assert stock_re == {}
+            http_empty2, _ = _http_state()
+            assert stock_re == http_empty2
+
+        # 8. Direct _normalize_valkey_rows defense-in-depth check on movers channel
+        _write_movers_and_ranking([row_nvda_t2, row_aapl_t2], scan_ts=t2, scan_id="scan-631-t2")
+        assert (
+            main._normalize_valkey_rows(
+                json.dumps(
+                    {"generated_at_utc": t1, "full_market_top_movers": [row_nvda_t1, row_tsla_t1]}
+                ),
+                channel="tier0:live:movers",
+                row_id_col="symbol",
+                sanitize_tier1=False,
+            )
+            == []
+        )
+        assert (
+            main._normalize_valkey_rows(
+                json.dumps({"symbol": "TSLA", "last_price": 265.0}),
+                channel="tier0:live:movers",
+                row_id_col="symbol",
+                sanitize_tier1=False,
+            )
+            == []
+        )
+        partial_norm = main._normalize_valkey_rows(
+            json.dumps({"symbol": "NVDA", "last_price": 152.0}),
+            channel="tier0:live:movers",
+            row_id_col="symbol",
+            sanitize_tier1=False,
+        )
+        assert len(partial_norm) == 1
+        assert partial_norm[0]["symbol"] == "NVDA"
+        assert partial_norm[0]["last_price"] == 152.0
+        assert partial_norm[0]["generation_hash"] == gen_t2
+    finally:
+        broker.close()

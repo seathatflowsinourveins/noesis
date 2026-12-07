@@ -2415,6 +2415,63 @@ def _stage_minimal_order_preset(
     return norm_preset
 
 
+@mcp.tool(annotations=_READ_ONLY_LOCAL)
+def get_terminal_generation_manifest(
+    symbol: str | None = None,
+    manifest_dir: str | None = None,
+    asof_utc: str | None = None,
+    max_allowed_staleness_sec: int = 5,
+) -> dict[str, Any]:
+    """Read-only Item 629A terminal generation manifest (identical hash across REST/WS/MCP)."""
+    from tier0_sota.terminal.manifest import (
+        build_terminal_generation_manifest,
+        resolve_terminal_manifest_dir,
+    )
+
+    mdir: Path | None = None
+    if manifest_dir is not None and str(manifest_dir).strip():
+        cand = Path(str(manifest_dir).strip()).expanduser()
+        if any(tok in str(cand).lower() for tok in ("auth.json", ".credentials", ".env")):
+            return {
+                "ok": False,
+                "read_only": True,
+                "broker_calls": 0,
+                "live_execution_enabled": False,
+                "error": "Refused secret/credential path",
+            }
+        mdir = cand
+    else:
+        mdir = resolve_terminal_manifest_dir()
+
+    manifest = build_terminal_generation_manifest(
+        manifest_dir=mdir,
+        focused_symbol=symbol,
+        asof_utc=asof_utc,
+        max_allowed_staleness_sec=int(max_allowed_staleness_sec),
+    )
+    return {
+        "ok": True,
+        "read_only": True,
+        "broker_calls": 0,
+        "live_execution_enabled": False,
+        "schema_version": manifest.schema_version,
+        "terminal_id": manifest.terminal_id,
+        "generation_hash": manifest.generation_hash,
+        "asof_utc": manifest.asof_utc,
+        "decision_scan_utc": manifest.decision_scan_utc,
+        "scan_id": manifest.scan_id,
+        "focused_symbol": manifest.focused_symbol,
+        "feed_status": manifest.feed_status,
+        "fully_evidenced_5tf": manifest.fully_evidenced_5tf,
+        "symbol_focus_bus": manifest.symbol_focus_bus.model_dump(),
+        "focused_slot_finality": {
+            k: v.model_dump() for k, v in manifest.focused_slot_finality.items()
+        },
+        "deterministic_disarmer_triage_only": manifest.deterministic_disarmer_triage_only,
+        "safety": manifest.safety.model_dump(),
+    }
+
+
 @mcp.tool(annotations=_STAGES_LOCAL_TICKET)
 def stage_semi_auto_order_preset(
     payload: dict[str, Any] | None = None,
@@ -3004,6 +3061,7 @@ def run_smoke_check() -> dict[str, Any]:
         "get_live_performance_manifest",
         "get_live_tier_status_manifest",
         "get_live_watchlist_manifest",
+        "get_terminal_generation_manifest",
         "get_tv_ecosystem_and_first_hint_snapshot",
         "inspect_venue_profile",
         "rank_symbols_advisory",
@@ -3055,6 +3113,9 @@ def run_smoke_check() -> dict[str, Any]:
                     os.environ["TIER0_DATA_ROOT"] = prev_data_root
             l1_miss = evaluate_l1_queue_markout("NVDA", day="2026-10-15", root=tmp)
             rk_miss = rank_symbols_advisory(day="2026-10-15", root=tmp)
+            term_gen = get_terminal_generation_manifest(
+                symbol="NVDA", manifest_dir=tmp, asof_utc="2026-10-15T14:35:00+00:00"
+            )
 
         ok = (
             tools == sorted(expected)
@@ -3092,6 +3153,11 @@ def run_smoke_check() -> dict[str, Any]:
             and tv_miss["live_execution_enabled"] is False
             and l1_miss["ok"] is False
             and rk_miss["ok"] is False
+            and term_gen["ok"] is True
+            and term_gen["read_only"] is True
+            and term_gen["broker_calls"] == 0
+            and term_gen["live_execution_enabled"] is False
+            and len(term_gen["generation_hash"]) == 64
         )
         return {
             "ok": ok,
