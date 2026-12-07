@@ -66,14 +66,14 @@ PREWALL_CUTOFF_ISO = disc.MAX_PREWALL_DATE.isoformat()
 MAX_H111_ARMS = 6
 
 DEFAULT_PREREG_PATH = REPO_ROOT / "evals" / "prewall_h111_prereg.json"
-DEFAULT_LAKE_ROOT = Path("/mnt/z/sota-data/prewall-lake")
-DEFAULT_BEAR_CATALOG_DIR = Path("/mnt/z/sota-data/nautilus-catalog-bear-2022-2023")
-DEFAULT_BEAR_MANIFEST_PATH = Path(
-    "/mnt/z/sota-data/manifests/nautilus_bear_2022_2023_catalog_manifest.json"
+DEFAULT_LAKE_ROOT = disc.DEFAULT_MARKET_DATA_ROOT
+DEFAULT_BEAR_CATALOG_DIR = disc.DEFAULT_DATA_ROOT / "nautilus-catalog-bear-2022-2023"
+DEFAULT_BEAR_MANIFEST_PATH = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / "nautilus_bear_2022_2023_catalog_manifest.json"
 )
-DEFAULT_DOSSIER_PATH = Path("/mnt/z/sota-data/manifests/h111_prewall_dossier.json")
-DEFAULT_LEDGER_PATH = Path("/mnt/z/sota-data/manifests/prewall_trial_ledger.jsonl")
-DEFAULT_TEARSHEET_DIR = Path("/mnt/z/sota-data/manifests/tearsheets")
+DEFAULT_DOSSIER_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "h111_prewall_dossier.json"
+DEFAULT_LEDGER_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_trial_ledger.jsonl"
+DEFAULT_TEARSHEET_DIR = disc.DEFAULT_DATA_ROOT / "manifests" / "tearsheets"
 DEFAULT_MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
 DEFAULT_MLFLOW_EXPERIMENT = "tier0-sota-h111-falsification"
 

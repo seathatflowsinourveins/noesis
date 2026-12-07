@@ -51,7 +51,7 @@ from tier0_sota import risk, sim_modules  # noqa: E402
 
 D = Decimal
 HID = "H117_EXTREME_MOVER_ASYMMETRIC_VOL_TRAIL_CLIMAX_AUTOREVERSE_V1"
-DATA = Path("/mnt/z/sota-data")
+DATA = disc.DEFAULT_DATA_ROOT
 MAN = DATA / "manifests"
 STAGE = MAN / "h117_host_upload"
 SHEETS = MAN / "tearsheets/h117"
