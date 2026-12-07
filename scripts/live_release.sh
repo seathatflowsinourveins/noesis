@@ -26,9 +26,16 @@ fail() {
 }
 
 cleanup() {
-  if [[ -n "$STAGE" && "$STAGE" == "$RELEASES_ROOT"/.staging-* && -d "$STAGE" ]]; then
-    chmod -R u+w "$STAGE" 2>/dev/null || true
-    rm -rf "$STAGE"
+  if [[ -n "$CURRENT_NEXT" && "$CURRENT_NEXT" == "$RELEASES_ROOT"/.current-next && ( -L "$CURRENT_NEXT" || -e "$CURRENT_NEXT" ) ]]; then
+    rm -f "$CURRENT_NEXT" || true
+  fi
+  if [[ -n "$PENDING_RELEASE" && "$PENDING_RELEASE" == "$RELEASES_ROOT"/*-* && "$PENDING_RELEASE" != "$RELEASES_ROOT/current" && ! -L "$PENDING_RELEASE" && -d "$PENDING_RELEASE" ]]; then
+    chmod -R u+rwX "$PENDING_RELEASE" 2>/dev/null || true
+    rm -rf "$PENDING_RELEASE" || true
+  fi
+  if [[ -n "$STAGE" && "$STAGE" == "$RELEASES_ROOT"/.staging-* && ! -L "$STAGE" && -d "$STAGE" ]]; then
+    chmod -R u+rwX "$STAGE" 2>/dev/null || true
+    rm -rf "$STAGE" || true
   fi
 }
 
@@ -57,6 +64,8 @@ fi
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 RELEASES_ROOT="$HOME/tier0-live-releases"
 STAGE=""
+PENDING_RELEASE=""
+CURRENT_NEXT=""
 
 # Fails unless the directory holds exactly src/ and a manifest that matches every file under src/,
 # with no file added, removed or changed, and the pinned risk kernel.
@@ -130,6 +139,7 @@ cut_release() {
 
   mkdir -p "$RELEASES_ROOT"
   STAGE="$(mktemp -d "$RELEASES_ROOT/.staging-XXXXXXXX")"
+  chmod u=rwx,go=,ug-s,o-t "$STAGE"
   list_source_files | xargs -r -d '\n' cp --parents -t "$STAGE"
   staged="$(cd "$STAGE" && hash_source_files)"
   [[ "$staged" == "$before" ]] || fail "the copied files are not the gate-verified files"
@@ -152,18 +162,30 @@ cut_release() {
   verify_release "$STAGE" >/dev/null
 
   name="$stamp-${digest:0:12}"
-  [[ ! -e "$RELEASES_ROOT/$name" ]] || fail "release $name already exists"
+  [[ ! -e "$RELEASES_ROOT/$name" && ! -L "$RELEASES_ROOT/$name" ]] || fail "release $name already exists"
   mv -T "$STAGE" "$RELEASES_ROOT/$name"
   STAGE=""
-  chmod -R a-w "$RELEASES_ROOT/$name"
-  verify_release "$RELEASES_ROOT/$name"
+  PENDING_RELEASE="$RELEASES_ROOT/$name"
+
+  # Publish the sealed release traversably (0555 root/subdirs, 0444/0555 non-writable files)
+  # only after private 0700 staging has been manifest-verified and atomically moved into place.
+  chmod -R a+rX,a-w,ug-s,o-t "$PENDING_RELEASE"
+  chmod 0555 "$PENDING_RELEASE"
+  verify_release "$PENDING_RELEASE"
 
   # Atomic switch: a supervisor that is starting sees the old release or the new one, never a mix.
-  ln -sfn "$name" "$RELEASES_ROOT/.current-next"
-  mv -T "$RELEASES_ROOT/.current-next" "$RELEASES_ROOT/current"
+  [[ ! -e "$RELEASES_ROOT/current" || -L "$RELEASES_ROOT/current" ]] \
+    || fail "$RELEASES_ROOT/current exists and is not a symlink"
+  CURRENT_NEXT="$RELEASES_ROOT/.current-next"
+  ln -sfn "$name" "$CURRENT_NEXT"
+  mv -T "$CURRENT_NEXT" "$RELEASES_ROOT/current"
+  CURRENT_NEXT=""
+  PENDING_RELEASE=""
   echo "LIVE_RELEASE_OK release=$RELEASES_ROOT/$name current=$name files_sha256=$digest pytest_selection=$selection"
 }
 
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 if [[ "${1:-}" == "--verify" ]]; then
   [[ "$#" -le 2 ]] || fail "usage: live_release.sh --verify [RELEASE_DIR]"
