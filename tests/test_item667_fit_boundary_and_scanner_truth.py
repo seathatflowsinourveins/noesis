@@ -1,0 +1,654 @@
+"""Item 667 tests: strict FIT <= 2026-10-01 boundary guards & scanner truthfulness."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import polars as pl
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts import nautilus_mcp_server as mcp_srv  # noqa: E402
+from scripts import run_early_mover_compounding as emc  # noqa: E402
+
+from tier0_sota import discovery as disc  # noqa: E402
+from tier0_sota import research as res  # noqa: E402
+from tier0_sota.live import scanner  # noqa: E402
+from tier0_sota.tv import audit_status  # noqa: E402
+
+
+def _make_bar(
+    ts_utc: datetime, o: float, h: float, lo: float, c: float, v: float
+) -> SimpleNamespace:
+    return SimpleNamespace(timestamp=ts_utc, open=o, high=h, low=lo, close=c, volume=v)
+
+
+def _valid_tuning_payload(
+    now_utc: datetime,
+    *,
+    cutoff: str = "2026-10-01",
+    train_days: list[str] | None = None,
+    val_days: list[str] | None = None,
+    weights: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "schema_version": "tier0.early-mover-tuning.v1",
+        "generated_at_utc": now_utc.isoformat(),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "prewall_cutoff_iso": cutoff,
+        "tuning_run_id": "item667-fit-run-1",
+        "weights": (
+            weights
+            if weights is not None
+            else {
+                "w_move": 3.5,
+                "w_rvol": 12.0,
+                "w_vol_buildup": 5.0,
+                "w_trf_darkpool": 9.0,
+                "w_hvr": 3.2,
+                "w_tech_breakout": 0.2,
+                "w_premarket_ignition": 20.0,
+            }
+        ),
+        "prewall_split": {
+            "train_days": (
+                train_days if train_days is not None else ["2026-09-24", "2026-09-25", "2026-09-28"]
+            ),
+            "purge_gap_days": ["2026-09-29"],
+            "val_days": val_days if val_days is not None else ["2026-09-30", "2026-10-01"],
+        },
+        "validation_metrics": {
+            "recall_at_top15": 0.88,
+            "median_time_to_first_detect_mins": 9.5,
+        },
+    }
+    if extra:
+        doc.update(extra)
+    return doc
+
+
+def test_tuning_manifest_pass_and_truthful_applied_weight_count(tmp_path: Path) -> None:
+    now_utc = datetime(2026, 12, 7, 14, 0, tzinfo=UTC)
+
+    full_path = tmp_path / "tuning_full.json"
+    full_path.write_text(json.dumps(_valid_tuning_payload(now_utc)), encoding="utf-8")
+    loaded_full = scanner.load_early_mover_tuning_manifest(full_path, now_utc=now_utc)
+    assert loaded_full["loaded"] is True
+    assert loaded_full["tuning_run_id"] == "item667-fit-run-1"
+    assert loaded_full["prewall_cutoff_iso"] == "2026-10-01"
+    assert loaded_full["applied_weight_count"] == 7
+    assert len(loaded_full["applied_weight_keys"]) == 7
+    assert loaded_full["rejected_reason"] is None
+
+    subset_path = tmp_path / "tuning_subset.json"
+    subset_path.write_text(
+        json.dumps(
+            _valid_tuning_payload(
+                now_utc,
+                weights={"w_move": 4.0, "w_rvol": 14.0, "w_hvr": 4.5, "unknown_key": 99.0},
+            )
+        ),
+        encoding="utf-8",
+    )
+    loaded_sub = scanner.load_early_mover_tuning_manifest(subset_path, now_utc=now_utc)
+    assert loaded_sub["loaded"] is True
+    assert loaded_sub["applied_weight_count"] == 3
+    assert loaded_sub["applied_weight_keys"] == ["w_hvr", "w_move", "w_rvol"]
+
+
+@pytest.mark.parametrize(
+    ("case_name", "mutator", "expected_reason_substr"),
+    [
+        (
+            "cutoff_2026_10_15",
+            lambda d: d.update({"prewall_cutoff_iso": "2026-10-15"}),
+            "post_fit_cutoff",
+        ),
+        (
+            "cutoff_missing",
+            lambda d: d.pop("prewall_cutoff_iso"),
+            "invalid_or_missing_cutoff",
+        ),
+        (
+            "cutoff_malformed",
+            lambda d: d.update({"prewall_cutoff_iso": "2026-02-31"}),
+            "invalid_or_missing_cutoff",
+        ),
+        (
+            "val_days_leak_2026_10_09",
+            lambda d: d["prewall_split"].update({"val_days": ["2026-09-30", "2026-10-09"]}),
+            "split_bound_exceeds_fit_cutoff",
+        ),
+        (
+            "train_days_leak_2026_10_02",
+            lambda d: d["prewall_split"].update({"train_days": ["2026-09-28", "2026-10-02"]}),
+            "split_bound_exceeds_fit_cutoff",
+        ),
+        (
+            "val_days_malformed",
+            lambda d: d["prewall_split"].update({"val_days": ["not-a-date"]}),
+            "malformed_split_bound",
+        ),
+        (
+            "missing_split_bounds",
+            lambda d: d.pop("prewall_split"),
+            "missing_split_bounds",
+        ),
+        (
+            "empty_val_days",
+            lambda d: d["prewall_split"].update({"val_days": []}),
+            "missing_split_bounds",
+        ),
+        (
+            "quarantined_status",
+            lambda d: d.update({"status": "QUARANTINED_HOLDOUT_LEAK"}),
+            "quarantined_manifest",
+        ),
+        (
+            "quarantined_bool",
+            lambda d: d.update({"quarantined": True}),
+            "quarantined_manifest",
+        ),
+    ],
+)
+def test_tuning_manifest_fail_closed_rejects_and_falls_back(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    case_name: str,
+    mutator: Any,
+    expected_reason_substr: str,
+) -> None:
+    now_utc = datetime(2026, 12, 7, 14, 0, tzinfo=UTC)
+    payload = _valid_tuning_payload(now_utc)
+    mutator(payload)
+    p = tmp_path / f"{case_name}.json"
+    p.write_text(json.dumps(payload), encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        out = scanner.load_early_mover_tuning_manifest(p, now_utc=now_utc)
+
+    assert out["loaded"] is False
+    assert out["tuning_run_id"] == "default_causal_v1"
+    assert out["source"] == "default_causal_fallback"
+    assert out["weights"] == disc.DEFAULT_EARLY_MOVER_WEIGHTS
+    assert out["applied_weight_count"] == 0
+    assert out["applied_weight_keys"] == []
+    assert expected_reason_substr in str(out["rejected_reason"])
+    assert any(expected_reason_substr in rec.message for rec in caplog.records)
+
+
+def test_calibration_manifest_fail_closed_on_post_fit_and_holdout_split_bounds(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Clean FIT calibration manifest <= 2026-10-01 loads cleanly.
+    ok_cal = tmp_path / "ok_cal.json"
+    ok_cal.write_text(
+        json.dumps(
+            {
+                "prewall_wall_date": "2026-10-01",
+                "prewall_cutoff_iso": "2026-10-01",
+                "sessions": {
+                    "train_start": "2026-09-08",
+                    "train_end": "2026-09-25",
+                    "holdout_start": "2026-09-28",
+                    "holdout_end": "2026-10-01",
+                },
+                "calibrated_weights": {
+                    "move_weight": 3.2,
+                    "rvol_weight": 8.5,
+                    "lit_iso_weight": 4.5,
+                    "breakout_leader_bonus": 10.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    w_ok, _, meta_ok = scanner.load_extreme_mover_calibration(ok_cal)
+    assert meta_ok["manifest_loaded"] is True
+    assert meta_ok["wall_date"] == "2026-10-01"
+    assert meta_ok["applied_weight_count"] == 4
+    assert w_ok["move_weight"] == 3.2
+
+    # Synthetic b0ba8d1c-like shape: wall_date=2026-10-15 and holdout_end=2026-10-15 -> fail closed.
+    post_fit_cal = tmp_path / "b0ba_like.json"
+    post_fit_cal.write_text(
+        json.dumps(
+            {
+                "prewall_wall_date": "2026-10-15",
+                "prewall_cutoff_iso": "2026-10-15",
+                "sessions": {
+                    "train_start": "2026-09-08",
+                    "train_end": "2026-10-01",
+                    "holdout_start": "2026-10-02",
+                    "holdout_end": "2026-10-15",
+                },
+                "calibrated_weights": {"move_weight": 3.6},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.WARNING):
+        w_rej, _, meta_rej = scanner.load_extreme_mover_calibration(post_fit_cal)
+    assert meta_rej["manifest_loaded"] is False
+    assert meta_rej["applied_weight_count"] == 0
+    assert w_rej == scanner.DEFAULT_EARLY_MOVER_WEIGHTS
+    assert "post_fit_cutoff" in str(meta_rej.get("rejected_reason"))
+
+    # Even if wall_date says 2026-10-01, holdout_end=2026-10-15 MUST fail closed.
+    split_leak_cal = tmp_path / "split_leak_cal.json"
+    split_leak_cal.write_text(
+        json.dumps(
+            {
+                "prewall_wall_date": "2026-10-01",
+                "sessions": {"train_end": "2026-10-01", "holdout_end": "2026-10-15"},
+                "calibrated_weights": {"move_weight": 3.6},
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, _, meta_leak = scanner.load_extreme_mover_calibration(split_leak_cal)
+    assert meta_leak["manifest_loaded"] is False
+    assert "split_bound_exceeds_fit_cutoff" in str(meta_leak.get("rejected_reason"))
+
+    # Quarantined calibration manifest fails closed.
+    quar_cal = tmp_path / "quar_cal.json"
+    quar_cal.write_text(
+        json.dumps(
+            {
+                "status": "QUARANTINED_FIT_AUDIT",
+                "prewall_wall_date": "2026-10-01",
+                "calibrated_weights": {"move_weight": 3.6},
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, _, meta_quar = scanner.load_extreme_mover_calibration(quar_cal)
+    assert meta_quar["manifest_loaded"] is False
+    assert "quarantined_manifest" in str(meta_quar.get("rejected_reason"))
+
+
+def test_scanner_live_scoring_reports_truthful_applied_weight_count_and_vwap_labels(
+    tmp_path: Path,
+) -> None:
+    now_utc = datetime(2026, 11, 23, 14, 30, tzinfo=UTC)  # 09:30 ET RTH
+    start_ts = now_utc - timedelta(minutes=20)
+
+    cal_path = tmp_path / "cal.json"
+    cal_path.write_text(
+        json.dumps(
+            {
+                "prewall_wall_date": "2026-10-01",
+                "calibrated_weights": {
+                    "move_weight": 3.1,
+                    "rvol_weight": 9.0,
+                    "trf_weight": 7.5,
+                    "trf_block_weight": 5.5,
+                    "vol_buildup_weight": 4.2,
+                    "lit_iso_weight": 4.8,
+                    "breakout_leader_bonus": 11.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    tuning_ok = tmp_path / "tuning_ok.json"
+    tuning_ok.write_text(
+        json.dumps(
+            _valid_tuning_payload(
+                now_utc,
+                weights={
+                    "w_move": 3.9,
+                    "w_rvol": 13.0,
+                    "w_vol_buildup": 5.2,
+                    "w_premarket_ignition": 22.0,
+                },
+            )
+        ),
+        encoding="utf-8",
+    )
+    tuning_bad = tmp_path / "tuning_bad.json"
+    tuning_bad.write_text(
+        json.dumps(_valid_tuning_payload(now_utc, cutoff="2026-10-15")),
+        encoding="utf-8",
+    )
+
+    bars_nvda = [
+        _make_bar(
+            start_ts + timedelta(minutes=i),
+            120.0 + i * 0.25,
+            120.4 + i * 0.25,
+            119.8 + i * 0.25,
+            120.2 + i * 0.25,
+            300_000.0 + i * 25_000.0,
+        )
+        for i in range(20)
+    ]
+    snaps = {
+        "NVDA": SimpleNamespace(
+            latest_trade=SimpleNamespace(price=125.0, size=200, timestamp=now_utc),
+            latest_quote=SimpleNamespace(bid_price=124.95, ask_price=125.05),
+            minute_bar=bars_nvda[-1],
+            daily_bar=SimpleNamespace(open=120.0, close=125.0, volume=18_000_000, vwap=122.75),
+            previous_daily_bar=SimpleNamespace(close=118.0, volume=8_000_000),
+        )
+    }
+
+    class _Screener:
+        def get_most_actives(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(
+                most_actives=[
+                    SimpleNamespace(
+                        symbol="NVDA", price=125.0, volume=18_000_000, percent_change=5.93
+                    )
+                ]
+            )
+
+        def get_market_movers(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(gainers=[], losers=[])
+
+    class _Data:
+        def get_stock_snapshot(self, _req: Any) -> dict[str, Any]:
+            return snaps
+
+        def get_stock_bars(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(data={"NVDA": bars_nvda})
+
+        def get_stock_trades(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(data={})
+
+    class _Trading:
+        def get_asset(self, sym: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                symbol=sym,
+                tradable=True,
+                status="active",
+                asset_class="us_equity",
+                shortable=True,
+                easy_to_borrow=True,
+                exchange=SimpleNamespace(value="NASDAQ"),
+            )
+
+        def get_all_assets(self, _req: Any) -> list[SimpleNamespace]:
+            return [self.get_asset("NVDA")]
+
+    # Case A: tuning_ok loaded (4 weights) -> calibration only applies 2 add-on weights.
+    doc_tuned = scanner.ExtremeMoverScanner(
+        screener_client=_Screener(),
+        data_client=_Data(),
+        trading_client=_Trading(),
+        calibration_manifest_path=cal_path,
+        tuning_manifest_path=tuning_ok,
+        pin_symbols=("NVDA",),
+        universe_cache_path=tmp_path / "u1.json",
+    ).scan(top_k=5, now_utc=now_utc)
+    assert doc_tuned["early_mover_tuning"]["loaded"] is True
+    assert doc_tuned["early_mover_tuning"]["applied_weight_count"] == 4
+    assert doc_tuned["early_weights_calibration"]["loaded_weight_count"] == 7
+    assert doc_tuned["early_weights_calibration"]["applied_weight_count"] == 2
+    assert doc_tuned["early_weights_calibration"]["applied_weight_keys"] == [
+        "breakout_leader_bonus",
+        "lit_iso_weight",
+    ]
+
+    # Truthful VWAP provenance: sweep is SESSION_VWAP_DAILY_BAR; entry is ANCHORED_VWAP_1M_BARS.
+    sweep_nvda = next(r for r in doc_tuned["full_market_top_movers"] if r["symbol"] == "NVDA")
+    assert sweep_nvda["session_vwap"] == pytest.approx(122.75)
+    assert sweep_nvda["session_vwap_trigger_price"] == pytest.approx(122.75)
+    assert sweep_nvda["vwap_anchor_kind"] == "SESSION_VWAP_DAILY_BAR"
+    assert sweep_nvda["is_true_anchored_vwap"] is False
+
+    entry_nvda = next(r for r in doc_tuned["entries"] if r["symbol"] == "NVDA")
+    assert entry_nvda["vwap_anchor_kind"] == "ANCHORED_VWAP_1M_BARS"
+    assert entry_nvda["is_true_anchored_vwap"] is True
+    assert entry_nvda["avwap_price"] is not None
+
+    # Case B: tuning_bad rejected (2026-10-15) -> fallback applies all 7 calibration weights.
+    doc_fb = scanner.ExtremeMoverScanner(
+        screener_client=_Screener(),
+        data_client=_Data(),
+        trading_client=_Trading(),
+        calibration_manifest_path=cal_path,
+        tuning_manifest_path=tuning_bad,
+        pin_symbols=("NVDA",),
+        universe_cache_path=tmp_path / "u2.json",
+    ).scan(top_k=5, now_utc=now_utc)
+    assert doc_fb["early_mover_tuning"]["loaded"] is False
+    assert doc_fb["early_mover_tuning"]["tuning_run_id"] == "default_causal_v1"
+    assert doc_fb["early_mover_tuning"]["applied_weight_count"] == 0
+    assert doc_fb["early_weights_calibration"]["applied_weight_count"] == 7
+
+
+def test_compounding_and_research_exclude_holdout_dirs_before_reading(tmp_path: Path) -> None:
+    lake = tmp_path / "lake"
+    bars_root = lake / "alpaca-sip" / "raw" / "bars-1min"
+    derived_dir = lake / "derived"
+    derived_dir.mkdir(parents=True, exist_ok=True)
+
+    fit_days = [
+        "2026-09-24",
+        "2026-09-25",
+        "2026-09-28",
+        "2026-09-29",
+        "2026-09-30",
+        "2026-10-01",
+    ]
+    holdout_days = ["2026-10-02", "2026-10-09", "2026-10-15"]
+
+    b20_rows: list[dict[str, Any]] = []
+    for d_iso in fit_days:
+        d_dir = bars_root / d_iso
+        d_dir.mkdir(parents=True, exist_ok=True)
+        day_dt = datetime.fromisoformat(f"{d_iso}T13:30:00+00:00")
+        t_ns_vals = [
+            int((day_dt + timedelta(minutes=m)).timestamp()) * 1_000_000_000 for m in range(60)
+        ]
+        rows = []
+        for sym, base_px in (("NVDA", 120.0), ("SPY", 580.0), ("QQQ", 495.0), ("SOXX", 220.0)):
+            for idx, tns in enumerate(t_ns_vals):
+                px = base_px + idx * 0.12
+                rows.append(
+                    {
+                        "symbol": sym,
+                        "t_ns": tns,
+                        "o": px,
+                        "h": px + 0.15,
+                        "l": px - 0.10,
+                        "c": px + 0.05,
+                        "v": 120_000.0 + idx * 500.0,
+                    }
+                )
+            b20_rows.append(
+                {
+                    "trade_date": d_iso,
+                    "symbol": sym,
+                    "prev_raw_close": base_px - 2.0,
+                    "mean_20d_vol": 20_000_000.0,
+                    "mean_20d_dvol": 2_000_000_000.0,
+                }
+            )
+        pl.DataFrame(rows).write_parquet(d_dir / "part-0.parquet")
+
+    # Place deliberately corrupt parquet files inside sealed holdout directories:
+    # if any loader attempts to read them, Polars raises immediately!
+    for h_iso in holdout_days:
+        h_dir = bars_root / h_iso
+        h_dir.mkdir(parents=True, exist_ok=True)
+        (h_dir / "part-0.parquet").write_bytes(b"NOT_A_VALID_PARQUET_FILE_SEALED_HOLDOUT")
+        b20_rows.append(
+            {
+                "trade_date": h_iso,
+                "symbol": "NVDA",
+                "prev_raw_close": 120.0,
+                "mean_20d_vol": 20_000_000.0,
+                "mean_20d_dvol": 2_000_000_000.0,
+            }
+        )
+    pl.DataFrame(b20_rows).write_parquet(derived_dir / "df10_daily_20d_baselines.parquet")
+
+    # 1. run_early_mover_compounding: list_strict_fit_bar_days & fail-closed cutoff guards.
+    listed = emc.list_strict_fit_bar_days(lake, max_days=15)
+    assert [d.isoformat() for d in listed] == fit_days
+    assert max(d.isoformat() for d in listed) <= "2026-10-01"
+
+    with pytest.raises(disc.PreWallViolationError):
+        emc.list_strict_fit_bar_days(lake, fit_cutoff_iso="2026-10-15")
+    with pytest.raises(disc.PreWallViolationError):
+        emc.split_prewall_days_purged(["2026-09-30", "2026-10-01", "2026-10-02"])
+    with pytest.raises(disc.PreWallViolationError):
+        emc.run_early_mover_compounding(
+            trials=1, manifest_dir=tmp_path / "m_rej", offline=True, fit_cutoff_iso="2026-10-15"
+        )
+
+    # 2. research.load_prewall_mover_feature_panel excludes 2026-10-02..2026-10-15 BEFORE reading.
+    tr_df, ho_df, tr_days, ho_days, _ = res.load_prewall_mover_feature_panel(
+        lake_root=lake, max_sessions=20
+    )
+    assert tr_df.height > 0 and ho_df.height > 0
+    assert max(tr_days) <= "2026-10-01"
+    assert max(ho_days) <= "2026-10-01"
+    assert all(d not in holdout_days for d in (*tr_days, *ho_days))
+    with pytest.raises(disc.PreWallViolationError):
+        res.load_prewall_mover_feature_panel(lake_root=lake, fit_cutoff_iso="2026-10-15")
+
+    # 3. research.run_starred_frontier_landscape_benchmark excludes holdout dirs & timeline rows.
+    m_dir = tmp_path / "manifests"
+    m_dir.mkdir(parents=True, exist_ok=True)
+    # Include FIT rows (<= 2026-10-01) and a leaked holdout row (2026-10-09) in synthetic audit.
+    synth_tl = [
+        {
+            "date": fit_days[i % len(fit_days)],
+            "symbol": "NVDA",
+            "daily_move_pct": 4.0 + (i % 5),
+            "rvol": 2.5 + (i % 3) * 0.4,
+            "vol_buildup_ratio": 1.8 + (i % 4) * 0.2,
+            "technical_alignment_score": 65.0 + (i % 10),
+            "detect_rank": 1 + (i % 5),
+            "time_to_first_detect_mins": 5.0 + i,
+            "post_detect_mfe_pct": 3.5 + (i % 4),
+        }
+        for i in range(28)
+    ] + [
+        {
+            "date": "2026-10-09",
+            "symbol": "NVDA",
+            "daily_move_pct": 99.0,
+            "rvol": 99.0,
+            "vol_buildup_ratio": 99.0,
+            "technical_alignment_score": 100.0,
+            "detect_rank": 1,
+            "time_to_first_detect_mins": 1.0,
+            "post_detect_mfe_pct": 50.0,
+        }
+    ]
+    (m_dir / "historical_early_mover_audit_manifest.json").write_text(
+        json.dumps({"prewall_benchmark": {"timeline": synth_tl}}),
+        encoding="utf-8",
+    )
+    starred = res.run_starred_frontier_landscape_benchmark(
+        lake_root=lake, manifest_dir=m_dir, write_manifest=True
+    )
+    assert starred["prewall_cutoff"] == "2026-10-01"
+    assert starred["fit_cutoff_iso"] == "2026-10-01"
+    sk_used = starred["engines"]["skchange_regime_anomalies"]["prewall_sessions_used"]
+    assert sk_used and max(sk_used) <= "2026-10-01"
+    assert all(d not in holdout_days for d in sk_used)
+    shapiq_sec = starred["engines"]["shapiq_gbdt_interactions"]
+    assert shapiq_sec["prewall_cutoff"] == "2026-10-01"
+    # 28 FIT rows (the 2026-10-09 row was filtered out) -> train_rows = int(28 * 0.70) = 19.
+    assert shapiq_sec["train_rows"] == 19
+    with pytest.raises(disc.PreWallViolationError):
+        res.run_starred_frontier_landscape_benchmark(
+            lake_root=lake, manifest_dir=m_dir, write_manifest=False, fit_cutoff_iso="2026-10-15"
+        )
+
+
+def test_historical_trade_count_and_grand_ranking_entry_obj_preservation(tmp_path: Path) -> None:
+    pq_path = tmp_path / "persymbol_unified_summary.parquet"
+    pl.DataFrame(
+        {
+            "symbol": ["NVDA", "AMD", "WEAK"],
+            "category": ["EP_MOMENTUM_BURST", "LARGE_CAP_LIQUID", "EP_MOMENTUM_BURST"],
+            "sim_prewall_only": [True, True, True],
+            "sim_nautilus_60d_win_rate": [0.64, 0.48, 0.30],
+            "sim_nautilus_60d_profit_factor": [2.15, 1.05, 0.60],
+            "sim_trades_count": [42, 17, 9],
+            "rth_min_trailing_pct": [0.008, 0.011, 0.012],
+        }
+    ).write_parquet(pq_path)
+
+    by_hist, _ = scanner.load_historical_edge_bridge(
+        parquet_path=pq_path, calibration_manifest_path=tmp_path / "missing_cal.json"
+    )
+    assert by_hist["NVDA"]["historical_edge_tier"] == "PROVEN_POSITIVE_EDGE"
+    assert by_hist["NVDA"]["historical_trade_count"] == 42
+    assert by_hist["AMD"]["historical_edge_tier"] == "MIXED_POSITIVE_WINRATE"
+    assert by_hist["AMD"]["historical_trade_count"] == 17
+    assert by_hist["WEAK"]["historical_edge_tier"] == "NEGATIVE_PREWALL_EDGE"
+    assert by_hist["WEAK"]["historical_trade_count"] == 9
+
+    ranking = scanner.build_grand_market_ranking(
+        [
+            {
+                "symbol": "NVDA",
+                "exchange": "NASDAQ",
+                "side": "BUY",
+                "last_price": 140.0,
+                "daily_change_pct": 6.5,
+                "dollar_vol": 250_000_000.0,
+                "spread_bps": 4.0,
+                "tod_rvol": 3.5,
+                "vol_buildup_ratio": 2.4,
+                "score": 88.0,
+                "mtf_summary": {
+                    "mtf_alignment_score": 92.0,
+                    "mtf_sync_state": "TREND_BULL_ALIGNED",
+                    "intervals_aligned_long": 5,
+                    "intervals_aligned_short": 0,
+                    "recommended_side": "BUY",
+                },
+            }
+        ],
+        historical_edge_by_symbol=by_hist,
+        active_session="RTH",
+        macro_regime=1,
+        generated_at_utc="2026-10-16T15:00:00+00:00",
+        top_n=5,
+    )
+    all_entries = ranking["top_candidates"] + ranking["disarmed_candidates"]
+    nvda_entry = next(e for e in all_entries if e["symbol"] == "NVDA")
+    assert nvda_entry["historical_edge_tier"] == "PROVEN_POSITIVE_EDGE"
+    assert nvda_entry["historical_win_rate"] == pytest.approx(0.64)
+    assert nvda_entry["historical_profit_factor"] == pytest.approx(2.15)
+    assert nvda_entry["historical_sharpe"] == pytest.approx(by_hist["NVDA"]["historical_sharpe"])
+    assert nvda_entry["historical_trade_count"] == 42
+
+
+def test_native_ext4_default_data_roots_and_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("TIER0_DATA_ROOT", raising=False)
+    expected_default = Path("Z:/sota-data") if os.name == "nt" else (Path.home() / "sota-data")
+    assert scanner._resolve_scanner_data_root() == expected_default
+    assert mcp_srv._resolve_data_root() == expected_default
+    assert expected_default == audit_status.BUILTIN_DATA_ROOT
+    if os.name != "nt":
+        assert "/mnt/z/" not in str(mcp_srv._resolve_data_root())
+        assert "/mnt/z/" not in str(mcp_srv._DEFAULT_LAKE_ROOT)
+        assert "/mnt/z/" not in str(audit_status.BUILTIN_DATA_ROOT)
+
+    override = tmp_path / "custom-data-root"
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(override))
+    assert scanner._resolve_scanner_data_root() == override
+    assert mcp_srv._resolve_data_root() == override

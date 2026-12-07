@@ -388,7 +388,7 @@ def test_optuna_prewall_calibration_nautilus_v2_replay_and_duckdb(tmp_path: Path
     cal_json.write_text(
         json.dumps(
             {
-                "prewall_wall_date": disc.DISCOVERY_WALL_ISO,
+                "prewall_wall_date": disc.FIT_END_ISO,
                 "calibrated_weights": cal["calibrated_weights"],
                 "per_symbol_min_trailing_pct": {
                     row["symbol"]: row["rth_min_trailing_pct"] for row in mt_table

@@ -36,6 +36,40 @@ CPCV_N_TEST_FOLDS: int = 3
 CPCV_PURGED_SIZE: int = 2
 CPCV_EMBARGO_SIZE: int = 2
 FEED_LATENCY_NS: int = 50_000
+STRICT_FIT_CUTOFF_ISO: str = disc.FIT_END_ISO
+STRICT_FIT_CUTOFF_DATE: date = disc.FIT_END_DATE
+_ISO_DATE_STRICT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _validate_strict_fit_cutoff(fit_cutoff_iso: str = STRICT_FIT_CUTOFF_ISO) -> str:
+    """Validate an explicit FIT cutoff is a valid ISO date strictly <= 2026-10-01."""
+    raw = str(fit_cutoff_iso or "").strip()
+    if not _ISO_DATE_STRICT_RE.match(raw):
+        raise disc.PreWallViolationError(f"Malformed strict FIT cutoff date: {fit_cutoff_iso!r}")
+    try:
+        parsed = date.fromisoformat(raw)
+    except ValueError as exc:
+        raise disc.PreWallViolationError(
+            f"Malformed strict FIT cutoff date: {fit_cutoff_iso!r}"
+        ) from exc
+    if parsed > STRICT_FIT_CUTOFF_DATE:
+        raise disc.PreWallViolationError(
+            f"Refused FIT cutoff {parsed.isoformat()} > strict FIT boundary "
+            f"{STRICT_FIT_CUTOFF_ISO} (sealed holdout 2026-10-02..2026-10-15 excluded)"
+        )
+    return parsed.isoformat()
+
+
+def _is_valid_iso_date_le(raw: str, cutoff_iso: str) -> bool:
+    """Return True iff `raw` is a valid YYYY-MM-DD calendar date <= `cutoff_iso`."""
+    if not _ISO_DATE_STRICT_RE.match(raw):
+        return False
+    try:
+        parsed = date.fromisoformat(raw)
+        cutoff_d = date.fromisoformat(cutoff_iso)
+    except ValueError:
+        return False
+    return parsed <= cutoff_d
 
 
 class CorruptDuckDBEvidence(ValueError):
@@ -2174,12 +2208,13 @@ def run_starred_frontier_landscape_benchmark(
     alpha: float = 0.10,
     max_hard_cap_pct: float = 0.02,
     write_manifest: bool = True,
+    fit_cutoff_iso: str = STRICT_FIT_CUTOFF_ISO,
 ) -> dict[str, Any]:
-    """Run all 5 L1/L2/L5/L12/L13 frontier engines on strictly pre-wall (<= 2026-10-15) data."""
+    """Run all 5 L1/L2/L5/L12/L13 frontier engines on strictly FIT (<= 2026-10-01) data."""
     import lightgbm as lgb
 
     risk_sha = _verify_risk_kernel_immutable()
-    cutoff_iso = disc.DISCOVERY_WALL_ISO
+    cutoff_iso = _validate_strict_fit_cutoff(fit_cutoff_iso)
     cutoff_utc = f"{cutoff_iso}T23:59:59+00:00"
     sym_list = [str(s).strip().upper() for s in symbols if str(s).strip()]
 
@@ -2285,7 +2320,11 @@ def run_starred_frontier_landscape_benchmark(
     sk_ver = "unknown"
     bars_root = lake_root / "alpaca-sip" / "raw" / "bars-1min"
     avail_days = (
-        sorted(p.name for p in bars_root.iterdir() if p.is_dir() and p.name <= cutoff_iso)
+        sorted(
+            p.name
+            for p in bars_root.iterdir()
+            if p.is_dir() and _is_valid_iso_date_le(p.name, cutoff_iso)
+        )
         if bars_root.is_dir()
         else []
     )
@@ -2359,23 +2398,32 @@ def run_starred_frontier_landscape_benchmark(
     shapiq_rows: list[tuple[str, list[float], float]] = []
     if audit_path.is_file():
         audit_doc = json.loads(audit_path.read_text(encoding="utf-8"))
-        tl = list((audit_doc.get("prewall_benchmark") or {}).get("timeline") or [])
-        for row in tl:
-            d_str = str(row.get("date") or "")
-            if not d_str or d_str > cutoff_iso:
-                continue
-            assert_pre_wall_date(d_str)
-            feats = [
-                abs(float(row.get("daily_move_pct") or 0.0)),
-                float(row.get("rvol") or 0.0),
-                float(row.get("vol_buildup_ratio") or 0.0),
-                float(row.get("technical_alignment_score") or 0.0),
-                float(row.get("detect_rank") or 15.0),
-                float(row.get("time_to_first_detect_mins") or 0.0),
-            ]
-            target = max(0.0, float(row.get("post_detect_mfe_pct") or 0.0)) / 100.0
-            if all(math.isfinite(v) for v in feats) and math.isfinite(target):
-                shapiq_rows.append((d_str, feats, target))
+        audit_status = str(
+            audit_doc.get("status")
+            or audit_doc.get("quarantine_status")
+            or audit_doc.get("manifest_status")
+            or ""
+        ).upper()
+        if not (
+            audit_doc.get("quarantined") is True or "QUARANTINED" in audit_status
+        ):
+            tl = list((audit_doc.get("prewall_benchmark") or {}).get("timeline") or [])
+            for row in tl:
+                d_str = str(row.get("date") or "")
+                if not d_str or not _is_valid_iso_date_le(d_str, cutoff_iso):
+                    continue
+                assert_pre_wall_date(d_str)
+                feats = [
+                    abs(float(row.get("daily_move_pct") or 0.0)),
+                    float(row.get("rvol") or 0.0),
+                    float(row.get("vol_buildup_ratio") or 0.0),
+                    float(row.get("technical_alignment_score") or 0.0),
+                    float(row.get("detect_rank") or 15.0),
+                    float(row.get("time_to_first_detect_mins") or 0.0),
+                ]
+                target = max(0.0, float(row.get("post_detect_mfe_pct") or 0.0)) / 100.0
+                if all(math.isfinite(v) for v in feats) and math.isfinite(target):
+                    shapiq_rows.append((d_str, feats, target))
 
     shapiq_rows.sort(key=lambda item: item[0])
     shapiq_section: dict[str, Any]
@@ -2412,6 +2460,7 @@ def run_starred_frontier_landscape_benchmark(
             "layer": "L2/L13",
             "dataset": "historical_early_mover_audit_manifest.prewall_benchmark",
             "prewall_cutoff": cutoff_iso,
+            "fit_cutoff_iso": cutoff_iso,
             "train_rows": int(x_tr_s.shape[0]),
             "eval_rows": int(sq_res["n_eval_rows"]),
             "index": sq_res["index"],
@@ -2542,6 +2591,7 @@ def run_starred_frontier_landscape_benchmark(
         "live_execution_enabled": False,
         "prewall_cutoff": cutoff_iso,
         "prewall_cutoff_iso": cutoff_iso,
+        "fit_cutoff_iso": cutoff_iso,
         "risk_kernel_sha256": risk_sha,
         "summary": {
             "engines_total": len(engines),
@@ -4545,8 +4595,10 @@ def load_prewall_mover_feature_panel(
     universe_per_day: int = 60,
     min_price: float = 10.0,
     min_dvol: float = 25_000_000.0,
+    fit_cutoff_iso: str = STRICT_FIT_CUTOFF_ISO,
 ) -> tuple[pl.DataFrame, pl.DataFrame, list[str], list[str], dict[str, pl.DataFrame]]:
-    """Load strictly causal pre-wall (<= 2026-10-15) 1-min bars + T-1 baselines & short vol."""
+    """Load strictly causal FIT (<= 2026-10-01) 1-min bars + T-1 baselines & short vol."""
+    cutoff_iso = _validate_strict_fit_cutoff(fit_cutoff_iso)
     b20_path = lake_root / "derived" / "df10_daily_20d_baselines.parquet"
     sv_path = lake_root / "public-tables" / "short_volume.parquet"
     bars_root = lake_root / "alpaca-sip" / "raw" / "bars-1min"
@@ -4554,26 +4606,35 @@ def load_prewall_mover_feature_panel(
         raise FileNotFoundError(f"Pre-wall lake missing required datasets under {lake_root}")
 
     b20 = pl.read_parquet(b20_path).filter(
-        (pl.col("trade_date") <= disc.DISCOVERY_WALL_ISO)
+        (pl.col("trade_date") <= cutoff_iso)
         & (pl.col("prev_raw_close") >= float(min_price))
         & (pl.col("mean_20d_dvol") >= float(min_dvol))
     )
     avail_days = sorted(
-        d.name for d in bars_root.iterdir() if d.is_dir() and d.name <= disc.DISCOVERY_WALL_ISO
+        d.name
+        for d in bars_root.iterdir()
+        if d.is_dir() and _is_valid_iso_date_le(d.name, cutoff_iso)
     )
     b20_days = set(b20["trade_date"].unique().to_list())
     selected_days = [d for d in avail_days if d in b20_days][-max(6, int(max_sessions)) :]
     if len(selected_days) < 4:
-        raise ValueError(f"Insufficient pre-wall trading sessions found: {len(selected_days)}")
+        raise ValueError(
+            f"Insufficient strict-FIT (<= {cutoff_iso}) trading sessions found: "
+            f"{len(selected_days)}"
+        )
     for d in selected_days:
         assert_pre_wall_date(d)
+        if not _is_valid_iso_date_le(d, cutoff_iso):
+            raise disc.PreWallViolationError(
+                f"FIT boundary violation: {d} exceeds strict FIT cutoff {cutoff_iso}"
+            )
 
     sv_df: pl.DataFrame | None = None
     if sv_path.is_file():
         min_prev = disc.previous_xnys_session(selected_days[0]).isoformat()
         sv_df = (
             pl.scan_parquet(sv_path)
-            .filter((pl.col("day") >= min_prev) & (pl.col("day") <= disc.DISCOVERY_WALL_ISO))
+            .filter((pl.col("day") >= min_prev) & (pl.col("day") <= cutoff_iso))
             .group_by(["day", "symbol"])
             .agg(
                 pl.col("short_volume").sum().alias("sv"),
@@ -5298,12 +5359,17 @@ def run_historical_extreme_mover_calibration(
     include_live_postwall_audit: bool = True,
     nvda_monday_date: str = "2026-11-23",
     current_week_end_date: str = "2026-11-26",
+    fit_cutoff_iso: str = STRICT_FIT_CUTOFF_ISO,
 ) -> dict[str, Any]:
-    """Run full pre-wall PIT calibration, Nautilus v2 replay, NVDA Mon E2E & DuckDB/MLflow sync."""
+    """Run full strict-FIT (<= 2026-10-01) calibration, Nautilus v2 replay & DuckDB/MLflow sync."""
+    cutoff_iso = _validate_strict_fit_cutoff(fit_cutoff_iso)
     risk_sha = _verify_risk_kernel_immutable()
     train_feat, holdout_feat, train_days, holdout_days, holdout_raw = (
         load_prewall_mover_feature_panel(
-            lake_root=lake_root, max_sessions=max_sessions, universe_per_day=universe_per_day
+            lake_root=lake_root,
+            max_sessions=max_sessions,
+            universe_per_day=universe_per_day,
+            fit_cutoff_iso=cutoff_iso,
         )
     )
     cal = calibrate_extreme_mover_weights_optuna(
@@ -5528,8 +5594,9 @@ def run_historical_extreme_mover_calibration(
     manifest: dict[str, Any] = {
         "schema_version": "tier0.historical-extreme-mover-calibration.v1",
         "generated_at_utc": datetime.now(UTC).isoformat(),
-        "prewall_wall_date": disc.DISCOVERY_WALL_ISO,
-        "prewall_cutoff_iso": disc.DISCOVERY_WALL_ISO,
+        "prewall_wall_date": cutoff_iso,
+        "prewall_cutoff_iso": cutoff_iso,
+        "fit_cutoff_iso": cutoff_iso,
         "paper_only": True,
         "live_execution_enabled": False,
         "risk_kernel_sha256": risk_sha,
@@ -5595,7 +5662,9 @@ def run_historical_extreme_mover_calibration(
     scanner_compat = {
         "schema_version": "tier0.prewall-early-mover-calibration.v1",
         "generated_at_utc": manifest["generated_at_utc"],
-        "prewall_wall_date": disc.DISCOVERY_WALL_ISO,
+        "prewall_wall_date": cutoff_iso,
+        "prewall_cutoff_iso": cutoff_iso,
+        "fit_cutoff_iso": cutoff_iso,
         "paper_only": True,
         "live_execution_enabled": False,
         "risk_kernel_sha256": risk_sha,

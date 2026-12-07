@@ -40,7 +40,9 @@ def _bar(ts_utc: datetime, o: float, h: float, lo: float, c: float, v: float) ->
 
 
 def test_causal_pit_isolation_and_purged_split_enforced() -> None:
-    # Reject post-wall date (> 2026-10-15) fail-closed
+    # Reject post-FIT date (> 2026-10-01) and post-wall date (> 2026-10-15) fail-closed
+    with pytest.raises(disc.PreWallViolationError):
+        split_prewall_days_purged(["2026-09-30", "2026-10-01", "2026-10-02"])
     with pytest.raises(disc.PreWallViolationError):
         split_prewall_days_purged(["2026-10-14", "2026-10-15", "2026-10-16"])
     with pytest.raises(disc.PreWallViolationError):
@@ -48,18 +50,18 @@ def test_causal_pit_isolation_and_purged_split_enforced() -> None:
 
     train, purge, val = split_prewall_days_purged(
         [
-            "2026-10-06",
-            "2026-10-07",
-            "2026-10-08",
-            "2026-10-09",
-            "2026-10-12",
-            "2026-10-13",
-            "2026-10-14",
-            "2026-10-15",
+            "2026-09-22",
+            "2026-09-23",
+            "2026-09-24",
+            "2026-09-25",
+            "2026-09-28",
+            "2026-09-29",
+            "2026-09-30",
+            "2026-10-01",
         ]
     )
     assert train and purge and val
-    assert max(train) < min(purge) < min(val) <= disc.DISCOVERY_WALL_ISO
+    assert max(train) < min(purge) < min(val) <= disc.FIT_END_ISO
     assert set(train).isdisjoint(purge)
     assert set(train).isdisjoint(val)
     assert set(purge).isdisjoint(val)
@@ -84,7 +86,8 @@ def test_offline_optuna_compounding_manifests_and_incremental_trials(tmp_path: P
     assert tuning1["paper_only"] is True
     assert tuning1["live_execution_enabled"] is False
     assert tuning1["causal_pit_enforced"] is True
-    assert tuning1["prewall_cutoff_iso"] == "2026-10-15"
+    assert tuning1["prewall_cutoff_iso"] == "2026-10-01"
+    assert tuning1["fit_cutoff_iso"] == "2026-10-01"
     assert tuning1["out_of_sample_recent_replay_excluded_from_training"] is True
     assert tuning1["study_name"] == STUDY_NAME
     assert tuning1["trials_total"] == 4
@@ -276,7 +279,7 @@ def test_scanner_loads_tuned_weights_fallback_and_emits_categories_and_alignment
     )
     assert load_early_mover_tuning_manifest(stale_file, now_utc=now_utc)["loaded"] is False
 
-    # 2. Valid pre-wall tuned manifest loaded & applied by ExtremeMoverScanner
+    # 2. Valid strict-FIT (<= 2026-10-01) tuned manifest loaded & applied by ExtremeMoverScanner
     valid_tuning = tmp_path / "early_mover_tuning_manifest.json"
     valid_tuning.write_text(
         json.dumps(
@@ -285,8 +288,13 @@ def test_scanner_loads_tuned_weights_fallback_and_emits_categories_and_alignment
                 "generated_at_utc": now_utc.isoformat(),
                 "paper_only": True,
                 "live_execution_enabled": False,
-                "prewall_cutoff_iso": "2026-10-15",
+                "prewall_cutoff_iso": "2026-10-01",
                 "tuning_run_id": "mlflow-run-test-42",
+                "prewall_split": {
+                    "train_days": ["2026-09-24", "2026-09-25", "2026-09-28"],
+                    "purge_gap_days": ["2026-09-29"],
+                    "val_days": ["2026-09-30", "2026-10-01"],
+                },
                 "weights": {
                     "w_move": 4.2,
                     "w_rvol": 14.5,

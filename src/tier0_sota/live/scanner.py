@@ -149,6 +149,10 @@ INVERSE_ETF_ANNUAL_EXPENSE_RATES: dict[str, float] = {
 CORE_REGIME_BENCHMARKS = ("SPY", "QQQ", "SOXX")
 EQUITY_BENCHMARKS = ("SPY", "QQQ", "SOXX", "RSP")
 PREWALL_PIT_WALL_DATE = "2026-10-15"
+STRICT_FIT_CUTOFF_ISO: str = disc.FIT_END_ISO
+_TUNED_BRANCH_CALIBRATION_KEYS: frozenset[str] = frozenset(
+    {"lit_iso_weight", "breakout_leader_bonus"}
+)
 
 
 def _default_native_data_root() -> Path:
@@ -2839,6 +2843,20 @@ def load_historical_edge_bridge(
                 min_trail = cal_trails.get(sym) or _safe_finite(row.get("rth_min_trailing_pct"))
                 if min_trail is not None and min_trail > float(rk.MAX_STOP_LOSS_PCT):
                     min_trail = float(rk.MAX_STOP_LOSS_PCT)
+                raw_tc = row.get("sim_trades_count")
+                if raw_tc is None:
+                    raw_tc = row.get("historical_trade_count")
+                if raw_tc is None:
+                    raw_tc = row.get("trades_count")
+                if raw_tc is None:
+                    raw_tc = row.get("n_trades")
+                if raw_tc is None:
+                    raw_tc = row.get("trade_count")
+                trade_count: int | None = None
+                if raw_tc is not None and not isinstance(raw_tc, bool):
+                    tc_f = _safe_finite(raw_tc)
+                    if tc_f is not None and tc_f >= 0.0:
+                        trade_count = int(tc_f)
                 prof_cal = cal_profiles.get(sym) or {}
                 cal_cat = str(prof_cal.get("category") or row.get("category") or "").strip() or None
                 if pf is not None and pf >= 1.2 and (win_rate is None or win_rate >= 0.5):
@@ -2854,6 +2872,7 @@ def load_historical_edge_bridge(
                     "historical_sharpe": round(sharpe, 3) if sharpe is not None else None,
                     "historical_win_rate": round(win_rate, 4) if win_rate is not None else None,
                     "historical_profit_factor": round(pf, 4) if pf is not None else None,
+                    "historical_trade_count": trade_count,
                     "calibrated_category": cal_cat,
                     "calibrated_min_trailing_pct": round(min_trail, 6)
                     if min_trail is not None
@@ -2871,6 +2890,7 @@ def load_historical_edge_bridge(
                 "historical_sharpe": None,
                 "historical_win_rate": None,
                 "historical_profit_factor": None,
+                "historical_trade_count": None,
                 "calibrated_category": str(prof_cal.get("category") or "").strip() or None,
                 "calibrated_min_trailing_pct": round(min_tr, 6),
                 "historical_edge_tier": "CALIBRATED_ONLY",
@@ -4751,16 +4771,181 @@ def _extract_symbol_min_trails(doc: Mapping[str, Any]) -> dict[str, float]:
     return out
 
 
+def _parse_strict_iso_date(raw: Any) -> str | None:
+    """Return canonical YYYY-MM-DD string iff `raw` is a valid calendar ISO date."""
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not _ISO_DATE_RE.match(val):
+        return None
+    try:
+        return date.fromisoformat(val).isoformat()
+    except ValueError:
+        return None
+
+
+def _detect_quarantine_marker(doc: Mapping[str, Any]) -> str | None:
+    """Return a quarantine reason marker if the manifest carries any QUARANTINED* indicator."""
+    if doc.get("quarantined") is True:
+        return "quarantined=true"
+    containers: list[Mapping[str, Any]] = [doc]
+    for sub_key in ("metadata", "provenance"):
+        sub = doc.get(sub_key)
+        if isinstance(sub, Mapping):
+            containers.append(sub)
+    for container in containers:
+        for key in (
+            "status",
+            "quarantine_status",
+            "manifest_status",
+            "validation_status",
+            "audit_status",
+            "fit_status",
+        ):
+            raw_val = container.get(key)
+            if isinstance(raw_val, str) and "QUARANTINED" in raw_val.strip().upper():
+                return f"{key}={raw_val.strip()}"
+    return None
+
+
+def _extract_range_dates(raw: Any) -> list[Any]:
+    """Expand a single ISO date or `YYYY-MM-DD..YYYY-MM-DD` range string into raw items."""
+    if isinstance(raw, str) and ".." in raw:
+        return [part.strip() for part in raw.split("..")]
+    return [raw]
+
+
+def _validate_strict_fit_manifest(
+    doc: Mapping[str, Any],
+    *,
+    cutoff_fields: Sequence[tuple[str, Any]],
+    require_split_bounds: bool,
+) -> tuple[bool, str | None, str | None]:
+    """Fail-closed validator for strict FIT <= 2026-10-01 manifests (tuning & calibration)."""
+    q_marker = _detect_quarantine_marker(doc)
+    if q_marker is not None:
+        return False, None, f"quarantined_manifest:{q_marker}"
+
+    present_cutoffs: list[tuple[str, Any]] = [
+        (name, val)
+        for name, val in cutoff_fields
+        if val is not None and (not isinstance(val, str) or val.strip() != "")
+    ]
+    if not present_cutoffs:
+        return False, None, "invalid_or_missing_cutoff:missing"
+
+    resolved_cutoff: str | None = None
+    for name, raw_val in present_cutoffs:
+        parsed_c = _parse_strict_iso_date(raw_val)
+        if parsed_c is None:
+            return False, None, f"invalid_or_missing_cutoff:{name}={raw_val!r}"
+        if parsed_c > STRICT_FIT_CUTOFF_ISO:
+            return False, parsed_c, f"post_fit_cutoff_or_postwall_date:{name}={parsed_c}"
+        if resolved_cutoff is None:
+            resolved_cutoff = parsed_c
+
+    # Inspect all split-bound containers (`prewall_split`, top-level `train_days`/`val_days`,
+    # `sessions`, `split_bounds`/`split`, and `provenance.split_config`).
+    date_items: list[tuple[str, Any]] = []
+    has_train_bound = False
+    has_val_bound = False
+
+    def _collect_list(field_label: str, raw_seq: Any) -> tuple[bool, str | None]:
+        if raw_seq is None:
+            return False, None
+        if isinstance(raw_seq, (str, bytes)) or not isinstance(raw_seq, Sequence):
+            return False, f"malformed_split_bound:{field_label}"
+        if len(raw_seq) == 0:
+            return False, None
+        for item in raw_seq:
+            date_items.append((field_label, item))
+        return True, None
+
+    split_containers: list[tuple[str, Mapping[str, Any]]] = [("root", doc)]
+    for ck in ("prewall_split", "sessions", "split_bounds", "split"):
+        sub = doc.get(ck)
+        if sub is not None:
+            if not isinstance(sub, Mapping):
+                return False, resolved_cutoff, f"malformed_split_bound:{ck}"
+            split_containers.append((ck, sub))
+
+    for prefix, container in split_containers:
+        for lk, is_train, is_val in (
+            ("train_days", True, False),
+            ("val_days", False, True),
+            ("holdout_days", False, True),
+            ("purge_gap_days", False, False),
+        ):
+            if lk in container and container[lk] is not None:
+                ok_l, err_l = _collect_list(f"{prefix}.{lk}", container[lk])
+                if err_l is not None:
+                    return False, resolved_cutoff, err_l
+                if ok_l:
+                    has_train_bound = has_train_bound or is_train
+                    has_val_bound = has_val_bound or is_val
+        for sk, is_train, is_val in (
+            ("train_start", True, False),
+            ("train_end", True, False),
+            ("val_start", False, True),
+            ("val_end", False, True),
+            ("holdout_start", False, True),
+            ("holdout_end", False, True),
+        ):
+            if sk in container and container[sk] is not None:
+                date_items.append((f"{prefix}.{sk}", container[sk]))
+                has_train_bound = has_train_bound or is_train
+                has_val_bound = has_val_bound or is_val
+
+    prov_obj = doc.get("provenance")
+    if isinstance(prov_obj, Mapping):
+        split_cfg = prov_obj.get("split_config")
+        if isinstance(split_cfg, Mapping):
+            if split_cfg.get("prewall_cutoff") is not None:
+                date_items.append(
+                    ("provenance.split_config.prewall_cutoff", split_cfg["prewall_cutoff"])
+                )
+            for wk, is_train, is_val in (
+                ("tuning_window", True, False),
+                ("holdout_window", False, True),
+            ):
+                wval = split_cfg.get(wk)
+                if wval is not None:
+                    parts = _extract_range_dates(wval)
+                    for part in parts:
+                        date_items.append((f"provenance.split_config.{wk}", part))
+                    if parts:
+                        has_train_bound = has_train_bound or is_train
+                        has_val_bound = has_val_bound or is_val
+
+    for field_label, raw_d in date_items:
+        parsed_d = _parse_strict_iso_date(raw_d)
+        if parsed_d is None:
+            return False, resolved_cutoff, f"malformed_split_bound:{field_label}={raw_d!r}"
+        if parsed_d > STRICT_FIT_CUTOFF_ISO:
+            return (
+                False,
+                resolved_cutoff,
+                f"split_bound_exceeds_fit_cutoff:{field_label}={parsed_d}",
+            )
+
+    if require_split_bounds and not (has_train_bound and has_val_bound):
+        return False, resolved_cutoff, "missing_split_bounds"
+
+    return True, resolved_cutoff, None
+
+
 def load_extreme_mover_calibration(
     manifest_path: Path | None = None,
 ) -> tuple[dict[str, float], dict[str, float], dict[str, Any]]:
-    """Load PIT-validated (<= 2026-10-15) weights & per-symbol min_trailing_pct fail-closed."""
+    """Load strict-FIT (<= 2026-10-01) weights & per-symbol min_trailing_pct fail-closed."""
     weights = dict(DEFAULT_EARLY_MOVER_WEIGHTS)
     symbol_min_trails: dict[str, float] = {}
     meta: dict[str, Any] = {
         "source": "deterministic_default",
-        "wall_date": PREWALL_PIT_WALL_DATE,
+        "wall_date": STRICT_FIT_CUTOFF_ISO,
         "manifest_loaded": False,
+        "applied_weight_count": 0,
+        "applied_weight_keys": [],
         "calibrated_symbols_count": 0,
     }
     target_path = manifest_path
@@ -4784,16 +4969,36 @@ def load_extreme_mover_calibration(
         return weights, symbol_min_trails, meta
     if not isinstance(doc, Mapping):
         return weights, symbol_min_trails, meta
-    wall_raw = (
-        doc.get("prewall_wall_date")
-        or doc.get("wall_date")
-        or doc.get("pit_wall_date")
-        or (doc.get("pit_policy") or {}).get("wall_date")
-        or (doc.get("metadata") or {}).get("wall_date")
+
+    pit_policy = doc.get("pit_policy")
+    metadata = doc.get("metadata")
+    ok_bounds, wall_str, reject_reason = _validate_strict_fit_manifest(
+        doc,
+        cutoff_fields=(
+            ("prewall_wall_date", doc.get("prewall_wall_date")),
+            ("prewall_cutoff_iso", doc.get("prewall_cutoff_iso")),
+            ("prewall_cutoff", doc.get("prewall_cutoff")),
+            ("wall_date", doc.get("wall_date")),
+            ("pit_wall_date", doc.get("pit_wall_date")),
+            (
+                "pit_policy.wall_date",
+                pit_policy.get("wall_date") if isinstance(pit_policy, Mapping) else None,
+            ),
+            (
+                "metadata.wall_date",
+                metadata.get("wall_date") if isinstance(metadata, Mapping) else None,
+            ),
+        ),
+        require_split_bounds=False,
     )
-    wall_str = str(wall_raw or "").strip()
-    if not _ISO_DATE_RE.match(wall_str) or wall_str > PREWALL_PIT_WALL_DATE:
-        meta["rejected_reason"] = f"invalid_or_postwall_date:{wall_str or 'missing'}"
+    if not ok_bounds or wall_str is None:
+        reason = reject_reason or "invalid_or_postwall_date:missing"
+        logging.getLogger(__name__).warning(
+            "extreme_mover_calibration rejected (%s): path=%s; using deterministic_default",
+            reason,
+            target_path,
+        )
+        meta["rejected_reason"] = reason
         return weights, symbol_min_trails, meta
     raw_weights: Any = None
     for candidate in (
@@ -4822,7 +5027,7 @@ def load_extreme_mover_calibration(
             "orb_vwap_weight",
         ),
     }
-    applied = 0
+    applied_keys: list[str] = []
     if isinstance(raw_weights, Mapping):
         for target_key, cand_keys in aliases.items():
             for ck in cand_keys:
@@ -4830,14 +5035,15 @@ def load_extreme_mover_calibration(
                     val = _f(raw_weights[ck], -1.0)
                     if 0.1 <= val <= 30.0:
                         weights[target_key] = round(val, 4)
-                        applied += 1
+                        applied_keys.append(target_key)
                         break
     symbol_min_trails = _extract_symbol_min_trails(doc)
-    if applied > 0 or symbol_min_trails:
+    if applied_keys or symbol_min_trails:
         meta["source"] = str(target_path)
         meta["wall_date"] = wall_str
         meta["manifest_loaded"] = True
-        meta["applied_weight_count"] = applied
+        meta["applied_weight_count"] = len(applied_keys)
+        meta["applied_weight_keys"] = sorted(applied_keys)
         meta["calibrated_symbols_count"] = len(symbol_min_trails)
     return weights, symbol_min_trails, meta
 
@@ -4856,35 +5062,71 @@ def load_early_mover_tuning_manifest(
     max_age_hours: float = EARLY_MOVER_TUNING_MAX_AGE_HOURS,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Safely load fine-tuned causal early-mover weights with deterministic fallback."""
+    """Fail-closed strict-FIT (<= 2026-10-01) loader for fine-tuned early-mover weights."""
     resolved = path if path is not None else _default_tuning_manifest_path()
     fallback: dict[str, Any] = {
         "loaded": False,
         "source": "default_causal_fallback",
         "tuning_run_id": "default_causal_v1",
         "weights": dict(disc.DEFAULT_EARLY_MOVER_WEIGHTS),
+        "applied_weight_count": 0,
+        "applied_weight_keys": [],
+        "prewall_cutoff_iso": None,
+        "rejected_reason": None,
         "generated_at_utc": None,
         "prewall_recall_at_top15": None,
         "prewall_median_ttd_mins": None,
     }
+
+    def _reject(reason: str) -> dict[str, Any]:
+        logging.getLogger(__name__).warning(
+            "early_mover_tuning_manifest rejected (%s): path=%s; falling back to default_causal_v1",
+            reason,
+            resolved,
+        )
+        return fallback | {"rejected_reason": reason}
+
     if not resolved.is_file():
         return fallback
     try:
         raw = json.loads(resolved.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return fallback
+        return _reject("unreadable_or_invalid_json")
     if not isinstance(raw, dict):
-        return fallback
+        return _reject("non_object_manifest")
     if raw.get("schema_version") != "tier0.early-mover-tuning.v1":
-        return fallback
+        return _reject(f"unexpected_schema_version:{raw.get('schema_version')!r}")
     if raw.get("paper_only") is not True or raw.get("live_execution_enabled") is not False:
-        return fallback
-    cutoff_str = str(raw.get("prewall_cutoff_iso") or raw.get("prewall_cutoff") or "").strip()
-    if not _ISO_DATE_RE.match(cutoff_str) or cutoff_str > PREWALL_PIT_WALL_DATE:
-        return fallback
+        return _reject("safety_flags_violation")
+
+    ok_bounds, cutoff_str, reject_reason = _validate_strict_fit_manifest(
+        raw,
+        cutoff_fields=(
+            ("prewall_cutoff_iso", raw.get("prewall_cutoff_iso")),
+            ("prewall_cutoff", raw.get("prewall_cutoff")),
+        ),
+        require_split_bounds=True,
+    )
+    if not ok_bounds or cutoff_str is None:
+        return _reject(reject_reason or "invalid_or_missing_cutoff:missing")
+
     weights_raw = raw.get("weights") or raw.get("best_weights")
     if not isinstance(weights_raw, Mapping):
-        return fallback
+        return _reject("missing_weights")
+
+    applied_weight_keys: list[str] = []
+    for key in disc.EARLY_MOVER_WEIGHT_KEYS:
+        val = weights_raw.get(key)
+        if isinstance(val, bool) or val is None:
+            continue
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fval):
+            applied_weight_keys.append(key)
+    if not applied_weight_keys:
+        return _reject("no_valid_tuning_weights")
 
     gen_raw = raw.get("generated_at_utc")
     if isinstance(gen_raw, str) and gen_raw.strip() and max_age_hours > 0.0:
@@ -4895,9 +5137,9 @@ def load_early_mover_tuning_manifest(
             ref_now = now_utc or datetime.now(UTC)
             age_hours = (ref_now.astimezone(UTC) - gen_dt.astimezone(UTC)).total_seconds() / 3600.0
             if age_hours > max_age_hours:
-                return fallback
+                return _reject(f"stale_manifest:{age_hours:.1f}h>{max_age_hours:.1f}h")
         except ValueError:
-            return fallback
+            return _reject("invalid_generated_at_utc")
 
     val_metrics = raw.get("validation_metrics") or (
         raw.get("prewall_split", {}).get("val_metrics", {})
@@ -4911,6 +5153,10 @@ def load_early_mover_tuning_manifest(
         "source": str(resolved),
         "tuning_run_id": run_id,
         "weights": disc.normalize_early_mover_scoring_weights(weights_raw),
+        "applied_weight_count": len(applied_weight_keys),
+        "applied_weight_keys": sorted(applied_weight_keys),
+        "prewall_cutoff_iso": cutoff_str,
+        "rejected_reason": None,
         "generated_at_utc": gen_raw if isinstance(gen_raw, str) else None,
         "prewall_recall_at_top15": val_map.get("recall_at_top15"),
         "prewall_median_ttd_mins": val_map.get("median_time_to_first_detect_mins"),
@@ -6427,9 +6673,19 @@ class ExtremeMoverScanner:
                 "side": "BUY" if daily_pct >= 0.0 else "SELL",
                 "session": sess,
                 "vwap": round(float(rec["dvwap"]), 4) if rec.get("dvwap") is not None else None,
+                "session_vwap": (
+                    round(float(rec["dvwap"]), 4) if rec.get("dvwap") is not None else None
+                ),
+                "session_vwap_trigger_price": (
+                    round(float(rec["dvwap"]), 4) if rec.get("dvwap") is not None else None
+                ),
                 "avwap_trigger_price": (
                     round(float(rec["dvwap"]), 4) if rec.get("dvwap") is not None else None
                 ),
+                "vwap_anchor_kind": (
+                    "SESSION_VWAP_DAILY_BAR" if rec.get("dvwap") is not None else None
+                ),
+                "is_true_anchored_vwap": False,
                 "vwap_dist_pct": (
                     round(float(vwap_dist_pct), 2) if vwap_dist_pct is not None else None
                 ),
@@ -6485,7 +6741,13 @@ class ExtremeMoverScanner:
                 if intra_open_pct is not None
                 else None,
                 "vwap": round(float(dvwap_px), 4) if dvwap_px is not None else None,
+                "session_vwap": round(float(dvwap_px), 4) if dvwap_px is not None else None,
+                "session_vwap_trigger_price": (
+                    round(float(dvwap_px), 4) if dvwap_px is not None else None
+                ),
                 "avwap_trigger_price": round(float(dvwap_px), 4) if dvwap_px is not None else None,
+                "vwap_anchor_kind": "SESSION_VWAP_DAILY_BAR" if dvwap_px is not None else None,
+                "is_true_anchored_vwap": False,
                 "vwap_dist_pct": round(vwap_dist_pct, 2) if vwap_dist_pct is not None else None,
                 "daily_volume": round(dvol, 0),
                 "prev_daily_volume": round(pvol, 0),
@@ -6869,6 +7131,22 @@ class ExtremeMoverScanner:
         tuning_cfg = load_early_mover_tuning_manifest(self.tuning_manifest_path, now_utc=now)
         tuned_weights: dict[str, float] = dict(tuning_cfg["weights"])
         tuning_run_id = str(tuning_cfg["tuning_run_id"])
+        loaded_cal_keys = set(weight_meta.get("applied_weight_keys") or ())
+        if tuning_cfg["loaded"]:
+            live_cal_applied_keys = sorted(loaded_cal_keys & _TUNED_BRANCH_CALIBRATION_KEYS)
+            live_tuned_applied_keys = sorted(
+                str(k) for k in (tuning_cfg.get("applied_weight_keys") or ())
+            )
+            live_scoring_branch = "early_mover_tuning_plus_cal_addons"
+        else:
+            live_cal_applied_keys = sorted(loaded_cal_keys & set(DEFAULT_EARLY_MOVER_WEIGHTS))
+            live_tuned_applied_keys = []
+            live_scoring_branch = "calibration_weights_default_causal_v1"
+        weight_meta = dict(weight_meta)
+        weight_meta["loaded_weight_count"] = len(loaded_cal_keys)
+        weight_meta["applied_weight_keys"] = live_cal_applied_keys
+        weight_meta["applied_weight_count"] = len(live_cal_applied_keys)
+        weight_meta["live_scoring_branch"] = live_scoring_branch
         overnight_seeds = (
             (*OVERNIGHT_SEED_SYMBOLS, *DEFAULT_PIN_SYMBOLS)
             if sess == "OVERNIGHT"
@@ -7709,6 +7987,24 @@ class ExtremeMoverScanner:
                     "min_trailing_pct": min_trail_pct,
                     "avwap_price": trigger_points["avwap_price"],
                     "avwap_dist_pct": technicals.get("avwap_dist_pct"),
+                    "session_vwap": (
+                        sm.get("session_vwap")
+                        if sm.get("session_vwap") is not None
+                        else sm.get("vwap")
+                    ),
+                    "vwap_anchor_kind": (
+                        "ANCHORED_VWAP_1M_BARS"
+                        if technicals.get("avwap") is not None
+                        else (
+                            "SESSION_VWAP_DAILY_BAR"
+                            if (
+                                technicals.get("vwap") is not None
+                                or sm.get("vwap") is not None
+                            )
+                            else None
+                        )
+                    ),
+                    "is_true_anchored_vwap": bool(technicals.get("avwap") is not None),
                     "entry_trigger_price": trigger_points["entry_trigger_price"],
                     "avwap_trigger_price": trigger_points["avwap_trigger_price"],
                     "reversal_trigger_price": trigger_points["reversal_trigger_price"],
@@ -8256,6 +8552,10 @@ class ExtremeMoverScanner:
                 "source": tuning_cfg["source"],
                 "tuning_run_id": tuning_run_id,
                 "weights": tuned_weights,
+                "applied_weight_count": len(live_tuned_applied_keys),
+                "applied_weight_keys": live_tuned_applied_keys,
+                "prewall_cutoff_iso": tuning_cfg.get("prewall_cutoff_iso"),
+                "rejected_reason": tuning_cfg.get("rejected_reason"),
                 "generated_at_utc": tuning_cfg["generated_at_utc"],
                 "prewall_recall_at_top15": tuning_cfg["prewall_recall_at_top15"],
                 "prewall_median_ttd_mins": tuning_cfg["prewall_median_ttd_mins"],
@@ -9564,6 +9864,32 @@ def build_grand_market_ranking(
             if track_key not in memberships:
                 memberships.append(track_key)
 
+        hist_win_rate = _safe_finite(
+            hist_ctx.get("historical_win_rate")
+            if hist_ctx.get("historical_win_rate") is not None
+            else row_for_playback.get("historical_win_rate")
+        )
+        hist_profit_factor = _safe_finite(
+            hist_ctx.get("historical_profit_factor")
+            if hist_ctx.get("historical_profit_factor") is not None
+            else row_for_playback.get("historical_profit_factor")
+        )
+        hist_sharpe = _safe_finite(
+            hist_ctx.get("historical_sharpe")
+            if hist_ctx.get("historical_sharpe") is not None
+            else row_for_playback.get("historical_sharpe")
+        )
+        raw_hist_tc = (
+            hist_ctx.get("historical_trade_count")
+            if hist_ctx.get("historical_trade_count") is not None
+            else row_for_playback.get("historical_trade_count")
+        )
+        hist_trade_count: int | None = None
+        if raw_hist_tc is not None and not isinstance(raw_hist_tc, bool):
+            htc_f = _safe_finite(raw_hist_tc)
+            if htc_f is not None and htc_f >= 0.0:
+                hist_trade_count = int(htc_f)
+
         entry_obj: dict[str, Any] = {
             "grand_rank": None,
             "symbol": sym,
@@ -9576,6 +9902,15 @@ def build_grand_market_ranking(
             "confidence_tier": conf_tier,
             "opportunity_quality_score": opp_qual_score,
             "symbol_quality_tier": qual_tier,
+            "historical_edge_tier": hist_tier,
+            "historical_win_rate": (
+                round(hist_win_rate, 4) if hist_win_rate is not None else None
+            ),
+            "historical_profit_factor": (
+                round(hist_profit_factor, 4) if hist_profit_factor is not None else None
+            ),
+            "historical_sharpe": round(hist_sharpe, 3) if hist_sharpe is not None else None,
+            "historical_trade_count": hist_trade_count,
             "mtf_mega_trend": mtf_mega,
             "mtf_bar_inventory": _build_entry_bar_inventory(
                 sym,
@@ -10070,6 +10405,9 @@ def build_live_lane_preset_bundle(
                 "liquidity_tier": row.get("liquidity_tier"),
                 "avwap_price": row.get("avwap_price"),
                 "avwap_dist_pct": row.get("avwap_dist_pct"),
+                "session_vwap": row.get("session_vwap"),
+                "vwap_anchor_kind": row.get("vwap_anchor_kind"),
+                "is_true_anchored_vwap": row.get("is_true_anchored_vwap"),
                 "entry_trigger_price": row.get("entry_trigger_price"),
                 "avwap_trigger_price": row.get("avwap_trigger_price"),
                 "reversal_trigger_price": row.get("reversal_trigger_price"),
