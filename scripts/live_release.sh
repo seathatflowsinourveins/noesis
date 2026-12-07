@@ -25,17 +25,38 @@ fail() {
   exit 1
 }
 
+is_published_release() {
+  local candidate="$1"
+  local current_link="$RELEASES_ROOT/current"
+  local current_raw current_real candidate_real
+  [[ -L "$current_link" ]] || return 1
+  current_raw="$(readlink -- "$current_link" 2>/dev/null)" || return 0
+  if [[ "$current_raw" == "${candidate##*/}" || "$current_raw" == "$candidate" ]]; then
+    return 0
+  fi
+  current_real="$(readlink -f -- "$current_link" 2>/dev/null)" || return 0
+  candidate_real="$(readlink -f -- "$candidate" 2>/dev/null)" || return 0
+  [[ "$current_real" == "$candidate_real" ]]
+}
+
 cleanup() {
-  if [[ -n "$CURRENT_NEXT" && "$CURRENT_NEXT" == "$RELEASES_ROOT"/.current-next && ( -L "$CURRENT_NEXT" || -e "$CURRENT_NEXT" ) ]]; then
+  trap '' INT TERM
+  if [[ -n "$CURRENT_NEXT" && "$CURRENT_NEXT" == "$RELEASES_ROOT"/.current-next.* && ( -L "$CURRENT_NEXT" || -e "$CURRENT_NEXT" ) ]]; then
     rm -f "$CURRENT_NEXT" || true
   fi
   if [[ -n "$PENDING_RELEASE" && "$PENDING_RELEASE" == "$RELEASES_ROOT"/*-* && "$PENDING_RELEASE" != "$RELEASES_ROOT/current" && ! -L "$PENDING_RELEASE" && -d "$PENDING_RELEASE" ]]; then
-    chmod -R u+rwX "$PENDING_RELEASE" 2>/dev/null || true
-    rm -rf "$PENDING_RELEASE" || true
+    if ! is_published_release "$PENDING_RELEASE"; then
+      chmod -R u+rwX "$PENDING_RELEASE" 2>/dev/null || true
+      rm -rf "$PENDING_RELEASE" || true
+    fi
   fi
   if [[ -n "$STAGE" && "$STAGE" == "$RELEASES_ROOT"/.staging-* && ! -L "$STAGE" && -d "$STAGE" ]]; then
     chmod -R u+rwX "$STAGE" 2>/dev/null || true
     rm -rf "$STAGE" || true
+  fi
+  if [[ -n "$LOCK_FD" ]]; then
+    exec {LOCK_FD}>&- 2>/dev/null || true
+    LOCK_FD=""
   fi
 }
 
@@ -66,6 +87,7 @@ RELEASES_ROOT="$HOME/tier0-live-releases"
 STAGE=""
 PENDING_RELEASE=""
 CURRENT_NEXT=""
+LOCK_FD=""
 
 # Fails unless the directory holds exactly src/ and a manifest that matches every file under src/,
 # with no file added, removed or changed, and the pinned risk kernel.
@@ -98,7 +120,7 @@ gate() {
 
 cut_release() {
   local selection_re='^tests/[][A-Za-z0-9_./:-]+$'
-  local arg before staged digest stamp name selection="FULL_SUITE"
+  local arg before staged digest stamp name lock_file selection="FULL_SUITE"
   for arg in "$@"; do
     [[ "$arg" =~ $selection_re ]] \
       || fail "the pytest selection takes test paths or node ids under tests/ only (got: $arg)"
@@ -138,6 +160,14 @@ cut_release() {
     || fail "src/ changed while the gates ran; no release was cut"
 
   mkdir -p "$RELEASES_ROOT"
+  command -v flock >/dev/null 2>&1 || fail "flock is required to serialize release publication"
+  lock_file="$RELEASES_ROOT/.publish.lock"
+  [[ ! -L "$lock_file" ]] || fail "$lock_file exists and is a symlink"
+  exec {LOCK_FD}>>"$lock_file"
+  flock -x "$LOCK_FD"
+  [[ ! -e "$RELEASES_ROOT/current" || -L "$RELEASES_ROOT/current" ]] \
+    || fail "$RELEASES_ROOT/current exists and is not a symlink"
+
   STAGE="$(mktemp -d "$RELEASES_ROOT/.staging-XXXXXXXX")"
   chmod u=rwx,go=,ug-s,o-t "$STAGE"
   list_source_files | xargs -r -d '\n' cp --parents -t "$STAGE"
@@ -163,9 +193,9 @@ cut_release() {
 
   name="$stamp-${digest:0:12}"
   [[ ! -e "$RELEASES_ROOT/$name" && ! -L "$RELEASES_ROOT/$name" ]] || fail "release $name already exists"
+  PENDING_RELEASE="$RELEASES_ROOT/$name"
   mv -T "$STAGE" "$RELEASES_ROOT/$name"
   STAGE=""
-  PENDING_RELEASE="$RELEASES_ROOT/$name"
 
   # Publish the sealed release traversably (0555 root/subdirs, 0444/0555 non-writable files)
   # only after private 0700 staging has been manifest-verified and atomically moved into place.
@@ -176,7 +206,7 @@ cut_release() {
   # Atomic switch: a supervisor that is starting sees the old release or the new one, never a mix.
   [[ ! -e "$RELEASES_ROOT/current" || -L "$RELEASES_ROOT/current" ]] \
     || fail "$RELEASES_ROOT/current exists and is not a symlink"
-  CURRENT_NEXT="$RELEASES_ROOT/.current-next"
+  CURRENT_NEXT="$(mktemp "$RELEASES_ROOT/.current-next.$$.XXXXXXXX")"
   ln -sfn "$name" "$CURRENT_NEXT"
   mv -T "$CURRENT_NEXT" "$RELEASES_ROOT/current"
   CURRENT_NEXT=""

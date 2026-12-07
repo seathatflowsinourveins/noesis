@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -71,12 +72,7 @@ def _seed_previous_release(releases_root: Path) -> Path:
     return prev
 
 
-def _build_disposable_env(
-    tmp_path: Path,
-    *,
-    fail_at: str = "",
-) -> tuple[Path, Path, Path, Path, dict[str, str]]:
-    repo = tmp_path / "repo"
+def _populate_disposable_repo(repo: Path, *, variant: str = "default") -> None:
     scripts_dir = repo / "scripts"
     scripts_dir.mkdir(parents=True)
     release_script = scripts_dir / "live_release.sh"
@@ -93,11 +89,11 @@ def _build_disposable_env(
     risk_copy.chmod(0o644)
 
     file_0600 = src_root / "private_0600.py"
-    file_0600.write_text("VALUE_0600 = 1\n", encoding="utf-8")
+    file_0600.write_text(f"VALUE_0600 = {variant!r}\n", encoding="utf-8")
     file_0600.chmod(0o600)
 
     file_0644 = src_root / "standard_0644.py"
-    file_0644.write_text("VALUE_0644 = 2\n", encoding="utf-8")
+    file_0644.write_text(f"VALUE_0644 = {variant!r}\n", encoding="utf-8")
     file_0644.chmod(0o644)
 
     file_0755 = nested / "helper_0755.sh"
@@ -113,6 +109,15 @@ def _build_disposable_env(
     (tests_dir / "test_placeholder.py").write_text(
         "def test_ok() -> None:\n    assert True\n", encoding="utf-8"
     )
+
+
+def _build_disposable_env(
+    tmp_path: Path,
+    *,
+    fail_at: str = "",
+) -> tuple[Path, Path, Path, Path, dict[str, str]]:
+    repo = tmp_path / "repo"
+    _populate_disposable_repo(repo)
 
     home = tmp_path / "home"
     releases_root = home / "tier0-live-releases"
@@ -138,6 +143,17 @@ printf '%s\\n' "$*" >> "{gate_log}"
 if [[ "${{TEST_MUTATE_CURRENT_DURING_GATES:-}}" == "1" ]]; then
   rm -f "{releases_root}/current"
   printf 'not-a-symlink\\n' > "{releases_root}/current"
+fi
+if [[ -n "${{TEST_SYNC_DIR:-}}" && "$*" == *"pytest"* ]]; then
+  pub_id="${{TEST_PUBLISHER_ID:-$$}}"
+  printf '%s\\n' "$pub_id" > "${{TEST_SYNC_DIR}}/ready.${{pub_id}}"
+  for _ in $(seq 1 300); do
+    ready_count="$(find "${{TEST_SYNC_DIR}}" -maxdepth 1 -name 'ready.*' | wc -l)"
+    if [[ "$ready_count" -ge "${{TEST_SYNC_EXPECTED:-2}}" ]]; then
+      break
+    fi
+    sleep 0.01
+  done
 fi
 exit 0
 """,
@@ -184,6 +200,11 @@ if [[ "${{1:-}}" == "-T" && "$#" -eq 3 ]]; then
     echo "injected switch_mv failure" >&2
     exit 1
   fi
+  if [[ "${{TEST_SIGNAL_AT:-}}" == "post_switch" && "$dst" == */current ]]; then
+    "{real_mv}" "$@"
+    kill -s "${{TEST_SIGNAL_NAME:-TERM}}" "$PPID"
+    exit 0
+  fi
 fi
 exec "{real_mv}" "$@"
 """,
@@ -217,6 +238,16 @@ if [[ "${{TEST_FAIL_AT:-}}" == "switch_ln" && "$*" == *".current-next"* ]]; then
   echo "injected switch_ln failure" >&2
   exit 1
 fi
+if [[ "${{TEST_SIGNAL_AT:-}}" == "pre_switch" && "$*" == *".current-next"* ]]; then
+  "{real_ln}" "$@"
+  kill -s "${{TEST_SIGNAL_NAME:-TERM}}" "$PPID"
+  exit 0
+fi
+if [[ -n "${{TEST_SLEEP_AFTER_LN:-}}" && "$*" == *".current-next"* ]]; then
+  "{real_ln}" "$@"
+  sleep "${{TEST_SLEEP_AFTER_LN}}"
+  exit 0
+fi
 exec "{real_ln}" "$@"
 """,
     )
@@ -228,7 +259,16 @@ exec "{real_ln}" "$@"
         env["TEST_FAIL_AT"] = fail_at
     else:
         env.pop("TEST_FAIL_AT", None)
-    env.pop("TEST_MUTATE_CURRENT_DURING_GATES", None)
+    for var in (
+        "TEST_MUTATE_CURRENT_DURING_GATES",
+        "TEST_SIGNAL_AT",
+        "TEST_SIGNAL_NAME",
+        "TEST_SYNC_DIR",
+        "TEST_SYNC_EXPECTED",
+        "TEST_PUBLISHER_ID",
+        "TEST_SLEEP_AFTER_LN",
+    ):
+        env.pop(var, None)
     return repo, releases_root, gate_log, trace_log, env
 
 
@@ -328,7 +368,7 @@ def test_live_release_private_0700_staging_then_traversable_0555_mixed_modes(
 
     # No leftover staging or temporary symlink files.
     entries = {p.name for p in releases_root.iterdir()}
-    assert entries == {PREVIOUS_RELEASE_NAME, new_name, "current"}
+    assert entries == {PREVIOUS_RELEASE_NAME, new_name, "current", ".publish.lock"}
 
     # Standalone --verify passes on the published current symlink.
     verify_proc = subprocess.run(
@@ -424,7 +464,7 @@ def test_live_release_failure_preserves_previous_current_and_cleans_partial(
 
     # No partial staging dir, unverified release dir, or .current-next remains.
     entries = {p.name for p in releases_root.iterdir()}
-    assert entries == {PREVIOUS_RELEASE_NAME, "current"}
+    assert entries == {PREVIOUS_RELEASE_NAME, "current", ".publish.lock"}
 
     clean_env = env.copy()
     clean_env.pop("TEST_FAIL_AT", None)
@@ -462,4 +502,307 @@ def test_live_release_refuses_non_symlink_current_created_during_gates(
     assert current.read_text(encoding="utf-8") == "not-a-symlink\n"
 
     entries = {p.name for p in releases_root.iterdir()}
-    assert entries == {PREVIOUS_RELEASE_NAME, "current"}
+    assert entries == {PREVIOUS_RELEASE_NAME, "current", ".publish.lock"}
+
+
+def _parse_live_release_ok(stdout: str) -> dict[str, str]:
+    matches = [line for line in stdout.splitlines() if line.startswith("LIVE_RELEASE_OK ")]
+    assert len(matches) == 1, stdout
+    fields: dict[str, str] = {}
+    for token in matches[0].split()[1:]:
+        key, _, value = token.partition("=")
+        fields[key] = value
+    return fields
+
+
+def _assert_no_temp_artifacts(releases_root: Path) -> None:
+    names = {p.name for p in releases_root.iterdir()}
+    assert not any(
+        name.startswith(".staging-") or name.startswith(".current-next") for name in names
+    ), sorted(names)
+
+
+@pytest.mark.parametrize(
+    ("signal_name", "expected_rc"),
+    [("TERM", 143), ("INT", 130)],
+)
+@pytest.mark.parametrize("side", ["pre_switch", "post_switch"])
+def test_live_release_graceful_signal_around_current_switch(
+    writable_tmp_path: Path,
+    side: str,
+    signal_name: str,
+    expected_rc: int,
+) -> None:
+    repo, releases_root, _, trace_log, env = _build_disposable_env(writable_tmp_path)
+    env["TEST_SIGNAL_AT"] = side
+    env["TEST_SIGNAL_NAME"] = signal_name
+    bash = shutil.which("bash")
+    assert bash is not None
+    release_script = repo / "scripts" / "live_release.sh"
+
+    proc = subprocess.run(
+        [bash, str(release_script), "tests/test_placeholder.py"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == expected_rc, (
+        f"side={side} sig={signal_name} rc={proc.returncode} "
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+    trace_lines = trace_log.read_text(encoding="utf-8").splitlines()
+    assert any(line.startswith("ln|") and ".current-next" in line for line in trace_lines)
+    current = releases_root / "current"
+    assert current.is_symlink()
+    target_name = os.readlink(current)
+
+    clean_env = env.copy()
+    clean_env.pop("TEST_SIGNAL_AT", None)
+    clean_env.pop("TEST_SIGNAL_NAME", None)
+    verify_proc = subprocess.run(
+        [bash, str(release_script), "--verify"],
+        cwd=repo,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    if side == "pre_switch":
+        assert not any(
+            line.startswith("mv|") and line.split("|")[2].endswith("/current")
+            for line in trace_lines
+        )
+        assert target_name == PREVIOUS_RELEASE_NAME
+        assert verify_proc.returncode == 0, verify_proc.stderr
+        assert PREVIOUS_RELEASE_NAME in verify_proc.stdout
+        _assert_no_temp_artifacts(releases_root)
+        release_dirs = {
+            p.name for p in releases_root.iterdir() if p.is_dir() and not p.is_symlink()
+        }
+        assert release_dirs == {PREVIOUS_RELEASE_NAME}
+    else:
+        assert any(
+            line.startswith("mv|") and line.split("|")[2].endswith("/current")
+            for line in trace_lines
+        )
+        assert target_name != PREVIOUS_RELEASE_NAME
+        published = releases_root / target_name
+        assert published.is_dir(), f"current -> {target_name} became dangling after {signal_name}"
+        assert stat.S_IMODE(published.stat().st_mode) == 0o555
+        assert stat.S_IMODE((published / "RELEASE_MANIFEST.sha256").stat().st_mode) == 0o444
+        assert verify_proc.returncode == 0, verify_proc.stderr
+        assert target_name in verify_proc.stdout
+        _assert_no_temp_artifacts(releases_root)
+        release_dirs = {
+            p.name for p in releases_root.iterdir() if p.is_dir() and not p.is_symlink()
+        }
+        assert release_dirs == {PREVIOUS_RELEASE_NAME, target_name}
+
+
+def test_live_release_concurrent_publishers_isolated_and_serialized(
+    writable_tmp_path: Path,
+) -> None:
+    repo_a, releases_root, _, trace_log, base_env = _build_disposable_env(writable_tmp_path)
+    repo_b = writable_tmp_path / "repo_b"
+    _populate_disposable_repo(repo_b, variant="peer-b")
+
+    sync_dir = writable_tmp_path / "sync"
+    sync_dir.mkdir()
+    bash = shutil.which("bash")
+    assert bash is not None
+
+    env_a = base_env.copy()
+    env_a["TEST_SYNC_DIR"] = str(sync_dir)
+    env_a["TEST_SYNC_EXPECTED"] = "2"
+    env_a["TEST_PUBLISHER_ID"] = "pub_a"
+    env_a["TEST_SLEEP_AFTER_LN"] = "0.15"
+
+    env_b = base_env.copy()
+    env_b["TEST_SYNC_DIR"] = str(sync_dir)
+    env_b["TEST_SYNC_EXPECTED"] = "2"
+    env_b["TEST_PUBLISHER_ID"] = "pub_b"
+
+    proc_a = subprocess.Popen(
+        [bash, str(repo_a / "scripts" / "live_release.sh"), "tests/test_placeholder.py"],
+        cwd=repo_a,
+        env=env_a,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    proc_b = subprocess.Popen(
+        [bash, str(repo_b / "scripts" / "live_release.sh"), "tests/test_placeholder.py"],
+        cwd=repo_b,
+        env=env_b,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    out_a, err_a = proc_a.communicate(timeout=30)
+    out_b, err_b = proc_b.communicate(timeout=30)
+    assert proc_a.returncode == 0, f"pub_a failed: stdout={out_a}\nstderr={err_a}"
+    assert proc_b.returncode == 0, f"pub_b failed: stdout={out_b}\nstderr={err_b}"
+
+    ok_a = _parse_live_release_ok(out_a)
+    ok_b = _parse_live_release_ok(out_b)
+    assert ok_a["current"] != ok_b["current"]
+    assert ok_a["files_sha256"] != ok_b["files_sha256"]
+    assert Path(ok_a["release"]) == releases_root / ok_a["current"]
+    assert Path(ok_b["release"]) == releases_root / ok_b["current"]
+
+    # Unique per-invocation temporary symlinks and non-interleaved publication sections.
+    trace_lines = trace_log.read_text(encoding="utf-8").splitlines()
+    ln_targets = [
+        line.split()[-1]
+        for line in trace_lines
+        if line.startswith("ln|") and ".current-next" in line
+    ]
+    assert len(ln_targets) == 2, trace_lines
+    assert ln_targets[0] != ln_targets[1], f"publishers shared temp symlink: {ln_targets}"
+    assert all(
+        re.search(r"/\.current-next\.\d+\.[A-Za-z0-9]+$", target) for target in ln_targets
+    ), ln_targets
+
+    stage_mvs = [
+        idx
+        for idx, line in enumerate(trace_lines)
+        if line.startswith("mv|") and "/.staging-" in line
+    ]
+    switch_mvs = [
+        idx
+        for idx, line in enumerate(trace_lines)
+        if line.startswith("mv|") and line.split("|")[2].endswith("/current")
+    ]
+    assert len(stage_mvs) == 2 and len(switch_mvs) == 2, trace_lines
+    assert stage_mvs[0] < switch_mvs[0] < stage_mvs[1] < switch_mvs[1], trace_lines
+
+    # Both releases exist intact and verified; current matches the final committed publisher.
+    current = releases_root / "current"
+    assert current.is_symlink()
+    current_name = os.readlink(current)
+    assert current_name in {ok_a["current"], ok_b["current"]}
+    final_switch_src = trace_lines[switch_mvs[1]].split("|")[1]
+    assert final_switch_src in ln_targets
+    ln_by_path = {
+        line.split()[-1]: line.split()[-2]
+        for line in trace_lines
+        if line.startswith("ln|") and ".current-next" in line
+    }
+    assert ln_by_path[final_switch_src] == current_name
+    reported_by_name = {ok_a["current"]: ok_a, ok_b["current"]: ok_b}
+    winner_ok = reported_by_name[current_name]
+    digest_proc = subprocess.run(
+        [
+            bash,
+            str(repo_a / "scripts" / "live_release.sh"),
+            "--print-files-sha256",
+            str(releases_root / current_name),
+        ],
+        cwd=repo_a,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert digest_proc.returncode == 0, digest_proc.stderr
+    assert digest_proc.stdout.strip() == winner_ok["files_sha256"]
+
+    for release_name in (ok_a["current"], ok_b["current"]):
+        verify_proc = subprocess.run(
+            [
+                bash,
+                str(repo_a / "scripts" / "live_release.sh"),
+                "--verify",
+                str(releases_root / release_name),
+            ],
+            cwd=repo_a,
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert verify_proc.returncode == 0, verify_proc.stderr
+        assert release_name in verify_proc.stdout
+
+    verify_current = subprocess.run(
+        [bash, str(repo_a / "scripts" / "live_release.sh"), "--verify"],
+        cwd=repo_a,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert verify_current.returncode == 0, verify_current.stderr
+    assert current_name in verify_current.stdout
+    _assert_no_temp_artifacts(releases_root)
+
+
+def test_live_release_concurrent_peer_failure_preserves_winner(
+    writable_tmp_path: Path,
+) -> None:
+    repo_a, releases_root, _, _, base_env = _build_disposable_env(writable_tmp_path)
+    repo_b = writable_tmp_path / "repo_b"
+    _populate_disposable_repo(repo_b, variant="peer-winner")
+
+    sync_dir = writable_tmp_path / "sync"
+    sync_dir.mkdir()
+    bash = shutil.which("bash")
+    assert bash is not None
+
+    env_a = base_env.copy()
+    env_a["TEST_SYNC_DIR"] = str(sync_dir)
+    env_a["TEST_SYNC_EXPECTED"] = "2"
+    env_a["TEST_PUBLISHER_ID"] = "pub_fail"
+    env_a["TEST_FAIL_AT"] = "switch_mv"
+    env_a["TEST_SLEEP_AFTER_LN"] = "0.10"
+
+    env_b = base_env.copy()
+    env_b["TEST_SYNC_DIR"] = str(sync_dir)
+    env_b["TEST_SYNC_EXPECTED"] = "2"
+    env_b["TEST_PUBLISHER_ID"] = "pub_win"
+
+    proc_a = subprocess.Popen(
+        [bash, str(repo_a / "scripts" / "live_release.sh"), "tests/test_placeholder.py"],
+        cwd=repo_a,
+        env=env_a,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    proc_b = subprocess.Popen(
+        [bash, str(repo_b / "scripts" / "live_release.sh"), "tests/test_placeholder.py"],
+        cwd=repo_b,
+        env=env_b,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    out_a, err_a = proc_a.communicate(timeout=30)
+    out_b, err_b = proc_b.communicate(timeout=30)
+    assert proc_a.returncode != 0, f"expected pub_fail to fail: stdout={out_a}\nstderr={err_a}"
+    assert proc_b.returncode == 0, f"pub_win failed: stdout={out_b}\nstderr={err_b}"
+
+    ok_b = _parse_live_release_ok(out_b)
+    current = releases_root / "current"
+    assert current.is_symlink()
+    assert os.readlink(current) == ok_b["current"]
+
+    verify_current = subprocess.run(
+        [bash, str(repo_b / "scripts" / "live_release.sh"), "--verify"],
+        cwd=repo_b,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert verify_current.returncode == 0, verify_current.stderr
+    assert ok_b["current"] in verify_current.stdout
+    _assert_no_temp_artifacts(releases_root)
+    release_dirs = {p.name for p in releases_root.iterdir() if p.is_dir() and not p.is_symlink()}
+    assert release_dirs == {PREVIOUS_RELEASE_NAME, ok_b["current"]}
