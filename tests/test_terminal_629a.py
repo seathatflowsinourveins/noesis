@@ -2006,3 +2006,290 @@ def test_r3_f4_terminal_feed_file_level_symlink_aliases_fail_closed_and_preserve
     assert ext4_target.read_text(encoding="utf-8") == orig_ext4_bytes
     assert not list(non_native_dir.glob("*.tmp"))
     assert not list(ext4_dir.glob("*.tmp"))
+
+
+def _seed_r4_f3_movers_fixture(
+    manifest_dir: Path,
+    *,
+    nvda_price: float = 100.0,
+    aapl_price: float = 200.0,
+    ts: str,
+    scan_id: str = "scan-r4-f3-initial",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    nvda_row = {
+        "symbol": "NVDA",
+        "session": "RTH",
+        "last_price": nvda_price,
+        "prior_close": 95.0,
+        "session_move_pct": 5.26,
+        "score": 88.0,
+    }
+    aapl_row = {
+        "symbol": "AAPL",
+        "session": "RTH",
+        "last_price": aapl_price,
+        "prior_close": 195.0,
+        "session_move_pct": 2.56,
+        "score": 84.0,
+    }
+    rows = [nvda_row, aapl_row]
+    _atomic_write_json_638(
+        manifest_dir / "live_whole_market_movers_manifest.json",
+        {
+            "generated_at_utc": ts,
+            "session": "RTH",
+            "feed_sources": ["alpaca_sip"],
+            "full_market_top_movers": rows,
+        },
+    )
+    _atomic_write_json_638(
+        manifest_dir / "grand_market_ranking_manifest.json",
+        {
+            "schema_version": "tier0.grand-market-ranking.v1",
+            "scan_id": scan_id,
+            "as_of_utc": ts,
+            "ranked_symbols": rows,
+        },
+    )
+    _atomic_write_json_638(
+        manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME,
+        {
+            "as_of_utc": ts,
+            "subscribed_symbols": ["NVDA", "AAPL"],
+            "feed_last_event_utc": {"sip": ts},
+            "symbols": {
+                sym: {
+                    "symbol": sym,
+                    "subscribed": True,
+                    "feed": "sip",
+                    "last_trade_utc": ts,
+                    "last_quote_utc": ts,
+                    "last_bar_utc": ts,
+                }
+                for sym in ("NVDA", "AAPL")
+            },
+        },
+    )
+    _atomic_write_json_638(
+        manifest_dir / "paper_farm_execution_status.json",
+        {"status": "HEALTHY", "heartbeat_seq": 1, "updated_at_utc": ts},
+    )
+    return nvda_row, aapl_row
+
+
+def test_r4_f3_ws_finos_live_movers_consecutive_distinct_symbols_persist_across_idle_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4 F3: Two consecutive distinct symbol partial quotes persist with zero rollback across
+    the following idle watcher poll while authoritative files stay unchanged, and subsequent
+    quotes continue delivering."""
+    manifest_dir = tmp_path / "manifests"
+    live_dir = tmp_path / "live_manifests"
+    manifest_dir.mkdir(parents=True)
+    live_dir.mkdir(parents=True)
+    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", manifest_dir)
+    monkeypatch.setattr(openbb_main, "LIVE_MANIFEST_DIR", live_dir)
+    monkeypatch.setenv("TIER0_VALKEY_ENABLED", "1")
+
+    broker = _LoopbackResp2PubSubServer638()
+    monkeypatch.setattr(openbb_main, "VALKEY_HOST", "127.0.0.1")
+    monkeypatch.setattr(openbb_main, "VALKEY_PORT", broker.port)
+
+    t0 = (datetime.now(UTC) - timedelta(seconds=0.3)).isoformat()
+    _seed_r4_f3_movers_fixture(manifest_dir, ts=t0)
+
+    client = TestClient(openbb_main.app)
+    try:
+        with client.websocket_connect("/ws/finos_live_movers") as ws:
+            snap = ws.receive_json()
+            assert snap["op"] == "snapshot"
+            grid = _apply_livegrid_frame_638({}, snap)
+            assert grid["NVDA"]["last_price"] == 100.0
+            assert grid["AAPL"]["last_price"] == 200.0
+            assert broker.wait_subscribed(timeout=3.0), "Valkey loop failed to subscribe"
+
+            # Consecutive partial quotes on two distinct symbols
+            assert broker.publish("tier0:live:movers", {"symbol": "NVDA", "last_price": 110.0}) == 1
+            f_nvda = ws.receive_json()
+            assert f_nvda["op"] == "upsert"
+            assert [r["id"] for r in f_nvda["rows"]] == ["NVDA"]
+            grid = _apply_livegrid_frame_638(grid, f_nvda)
+            assert grid["NVDA"]["last_price"] == 110.0
+
+            assert broker.publish("tier0:live:movers", {"symbol": "AAPL", "last_price": 210.0}) == 1
+            f_aapl = ws.receive_json()
+            assert f_aapl["op"] == "upsert"
+            assert [r["id"] for r in f_aapl["rows"]] == ["AAPL"]
+            grid = _apply_livegrid_frame_638(grid, f_aapl)
+            assert grid["NVDA"]["last_price"] == 110.0
+            assert grid["AAPL"]["last_price"] == 210.0
+
+            # Wait past idle_reval_seconds (1.0s) + poll interval (0.25s) while both authoritative
+            # files remain unchanged; neither NVDA nor AAPL may roll back.
+            time.sleep(1.35)
+
+            # Subsequent quote acts as FIFO barrier proving zero rollback and continued delivery.
+            assert broker.publish("tier0:live:movers", {"symbol": "AAPL", "last_price": 215.0}) == 1
+            f_next = ws.receive_json()
+            assert f_next["op"] == "upsert"
+            assert [r["id"] for r in f_next["rows"]] == ["AAPL"]
+            grid = _apply_livegrid_frame_638(grid, f_next)
+            assert grid["NVDA"]["last_price"] == 110.0
+            assert grid["AAPL"]["last_price"] == 215.0
+
+            assert broker.publish("tier0:live:movers", {"symbol": "NVDA", "last_price": 112.0}) == 1
+            f_nvda2 = ws.receive_json()
+            assert f_nvda2["op"] == "upsert"
+            assert [r["id"] for r in f_nvda2["rows"]] == ["NVDA"]
+            grid = _apply_livegrid_frame_638(grid, f_nvda2)
+            assert grid["NVDA"]["last_price"] == 112.0
+            assert grid["AAPL"]["last_price"] == 215.0
+    finally:
+        broker.close()
+
+
+def test_r4_f3_ws_finos_live_movers_movers_only_replacement_converges_both_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4 F3: Movers-only file replacement while ranking stays unchanged (same generation_hash)
+    converges to the exact same replacement prices whether watcher poll or Valkey notification
+    observes the replacement first."""
+    import threading
+
+    converged: dict[str, dict[str, float]] = {}
+
+    for order in ("poll_first", "notification_first"):
+        run_root = tmp_path / order
+        manifest_dir = run_root / "manifests"
+        live_dir = run_root / "live_manifests"
+        manifest_dir.mkdir(parents=True)
+        live_dir.mkdir(parents=True)
+
+        broker = _LoopbackResp2PubSubServer638()
+        watcher_gate = threading.Event()
+        watcher_gate.set()
+        orig_build_rows = openbb_main._build_live_movers_stream_rows
+
+        def _gated_build_rows(
+            *,
+            source: str = "rest_snapshot",
+            channel: str = "tier0:live:movers",
+            limit: int = 60,
+            _gate: threading.Event = watcher_gate,
+            _orig: Any = orig_build_rows,
+        ) -> list[dict[str, Any]]:
+            if source == "manifest_mtime_delta":
+                _gate.wait(timeout=5.0)
+            return _orig(source=source, channel=channel, limit=limit)
+
+        t0 = (datetime.now(UTC) - timedelta(seconds=0.3)).isoformat()
+        t1 = (datetime.now(UTC) - timedelta(seconds=0.1)).isoformat()
+        nvda_100, aapl_200 = _seed_r4_f3_movers_fixture(manifest_dir, ts=t0)
+        gen_before = build_terminal_generation_manifest(manifest_dir=manifest_dir).generation_hash
+
+        with monkeypatch.context() as mp:
+            mp.setattr(openbb_main, "MANIFEST_DIR", manifest_dir)
+            mp.setattr(openbb_main, "LIVE_MANIFEST_DIR", live_dir)
+            mp.setattr(openbb_main, "VALKEY_HOST", "127.0.0.1")
+            mp.setattr(openbb_main, "VALKEY_PORT", broker.port)
+            mp.setattr(openbb_main, "_build_live_movers_stream_rows", _gated_build_rows)
+            mp.setenv("TIER0_VALKEY_ENABLED", "1")
+
+            client = TestClient(openbb_main.app)
+            try:
+                with client.websocket_connect("/ws/finos_live_movers") as ws:
+                    snap = ws.receive_json()
+                    assert snap["op"] == "snapshot"
+                    grid = _apply_livegrid_frame_638({}, snap)
+                    assert grid["NVDA"]["last_price"] == 100.0
+                    assert grid["AAPL"]["last_price"] == 200.0
+                    assert grid["NVDA"]["generation_hash"] == gen_before
+                    assert broker.wait_subscribed(timeout=3.0), "Valkey loop failed to subscribe"
+
+                    assert (
+                        broker.publish("tier0:live:movers", {"symbol": "NVDA", "last_price": 110.0})
+                        == 1
+                    )
+                    grid = _apply_livegrid_frame_638(grid, ws.receive_json())
+                    assert (
+                        broker.publish("tier0:live:movers", {"symbol": "AAPL", "last_price": 210.0})
+                        == 1
+                    )
+                    grid = _apply_livegrid_frame_638(grid, ws.receive_json())
+                    assert grid["NVDA"]["last_price"] == 110.0
+                    assert grid["AAPL"]["last_price"] == 210.0
+
+                    if order == "notification_first":
+                        watcher_gate.clear()
+
+                    # Replace ONLY live_whole_market_movers_manifest.json while leaving
+                    # grand_market_ranking_manifest.json unchanged so generation_hash is identical.
+                    nvda_105 = {**nvda_100, "last_price": 105.0, "session_move_pct": 10.53}
+                    aapl_205 = {**aapl_200, "last_price": 205.0, "session_move_pct": 5.13}
+                    _atomic_write_json_638(
+                        manifest_dir / "live_whole_market_movers_manifest.json",
+                        {
+                            "generated_at_utc": t1,
+                            "session": "RTH",
+                            "feed_sources": ["alpaca_sip"],
+                            "full_market_top_movers": [nvda_105, aapl_205],
+                        },
+                    )
+                    gen_after = build_terminal_generation_manifest(
+                        manifest_dir=manifest_dir
+                    ).generation_hash
+                    assert gen_after == gen_before
+
+                    if order == "notification_first":
+                        assert (
+                            broker.publish("tier0:live:movers", {"event": "manifest_updated"}) == 1
+                        )
+
+                    first_frame = ws.receive_json()
+                    assert first_frame["op"] == "upsert"
+                    expected_source = (
+                        "manifest_mtime_delta" if order == "poll_first" else "valkey_disk_resync"
+                    )
+                    assert all(
+                        r.get("stream_source") == expected_source for r in first_frame["rows"]
+                    )
+                    grid = _apply_livegrid_frame_638(grid, first_frame)
+                    assert grid["NVDA"]["last_price"] == 105.0
+                    assert grid["AAPL"]["last_price"] == 205.0
+                    assert grid["NVDA"]["generation_hash"] == gen_before
+                    converged[order] = {
+                        "NVDA": float(grid["NVDA"]["last_price"]),
+                        "AAPL": float(grid["AAPL"]["last_price"]),
+                    }
+
+                    # Now allow the second notification mechanism to run and verify zero reversion.
+                    if order == "poll_first":
+                        assert (
+                            broker.publish("tier0:live:movers", {"event": "manifest_updated"}) == 1
+                        )
+                    else:
+                        watcher_gate.set()
+                        time.sleep(0.35)
+
+                    assert (
+                        broker.publish("tier0:live:movers", {"symbol": "AAPL", "last_price": 207.0})
+                        == 1
+                    )
+                    barrier_frame = ws.receive_json()
+                    assert barrier_frame["op"] == "upsert"
+                    assert [r["id"] for r in barrier_frame["rows"]] == ["AAPL"]
+                    grid = _apply_livegrid_frame_638(grid, barrier_frame)
+                    assert grid["NVDA"]["last_price"] == 105.0
+                    assert grid["AAPL"]["last_price"] == 207.0
+            finally:
+                watcher_gate.set()
+                broker.close()
+
+    assert (
+        converged["poll_first"]
+        == converged["notification_first"]
+        == {
+            "NVDA": 105.0,
+            "AAPL": 205.0,
+        }
+    )
