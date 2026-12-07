@@ -45,12 +45,12 @@ from tier0_sota import research as res  # noqa: E402
 from tier0_sota import risk as rk  # noqa: E402
 
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
-PREWALL_LAKE = pathlib.Path("/mnt/z/sota-data/prewall-lake")
-POSTWALL_BARS = pathlib.Path("/mnt/z/sota-data/postwall-holdout/alpaca-sip/bars-1min")
-TRIAL_LEDGER = pathlib.Path("/mnt/z/sota-data/manifests/prewall_trial_ledger.jsonl")
-DEFAULT_STUDY_OUT = pathlib.Path("/mnt/z/sota-data/manifests/grand_reversal_playback_study.json")
-DEFAULT_NVDA_OUT = pathlib.Path(
-    "/mnt/z/sota-data/manifests/nvda_premarket_observational_diagnostic.json"
+PREWALL_LAKE = disc.DEFAULT_MARKET_DATA_ROOT
+POSTWALL_BARS = disc.DEFAULT_DATA_ROOT / "postwall-holdout" / "alpaca-sip" / "bars-1min"
+TRIAL_LEDGER = disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_trial_ledger.jsonl"
+DEFAULT_STUDY_OUT = disc.DEFAULT_DATA_ROOT / "manifests" / "grand_reversal_playback_study.json"
+DEFAULT_NVDA_OUT = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / "nvda_premarket_observational_diagnostic.json"
 )
 
 ROUNDTRIP_1X_COST = float(eng.TCA_CALIBRATED_COST_BPS_1X) * 2.0 / 10_000.0

@@ -425,9 +425,88 @@ docker-up:
       ts_short="${ts_short:-${ts_host%%.*}}"
       ts_ip="${ts_ip:-127.0.0.1}"
     fi
-    TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" \
-      TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
-      TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
+    validate_native_data_root() {
+      local label="$1"
+      local target="$2"
+      local mountinfo="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
+      if [[ ! -r "$mountinfo" ]]; then
+        echo "FAIL-CLOSED: mountinfo unreadable ($mountinfo)" >&2
+        return 1
+      fi
+      local resolved
+      resolved="$(realpath -m -- "$target")"
+      local check_out check_status check_fs check_path
+      check_out="$(awk -v t="$resolved" '
+        function is_native(fs) {
+          return (fs == "ext4" || fs == "xfs" || fs == "btrfs" || fs == "tmpfs" || fs == "overlay")
+        }
+        BEGIN {
+          if (t != "/" && substr(t, length(t), 1) == "/") t = substr(t, 1, length(t) - 1)
+          best_len = 0
+          best_fs = ""
+        }
+        {
+          sep = index($0, " - ")
+          if (sep == 0) next
+          split(substr($0, 1, sep - 1), lf, " ")
+          split(substr($0, sep + 3), rf, " ")
+          mp = lf[5]
+          gsub(/\\040/, " ", mp)
+          if (mp != "/" && substr(mp, length(mp), 1) == "/") mp = substr(mp, 1, length(mp) - 1)
+          fs = tolower(rf[1])
+          if (mp == "/" || t == mp || index(t, mp "/") == 1) {
+            if (length(mp) >= best_len) { best_len = length(mp); best_fs = fs }
+          }
+          if (t != "/" && index(mp, t "/") == 1) {
+            child_fs[mp] = fs
+          }
+        }
+        END {
+          if (!is_native(best_fs)) {
+            printf "ROOT\t%s\t%s\n", (best_fs == "" ? "unknown" : best_fs), t
+            exit 0
+          }
+          for (c in child_fs) {
+            if (!is_native(child_fs[c])) {
+              printf "CHILD\t%s\t%s\n", (child_fs[c] == "" ? "unknown" : child_fs[c]), c
+              exit 0
+            }
+          }
+          printf "OK\t%s\t%s\n", best_fs, t
+        }
+      ' "$mountinfo")"
+      IFS=$'\t' read -r check_status check_fs check_path <<< "$check_out"
+      case "$check_status" in
+        OK) return 0 ;;
+        CHILD)
+          echo "FAIL-CLOSED: active ${label} contains non-native child mount '${check_fs:-unknown}' at ${check_path:-$resolved} (under ${resolved})" >&2
+          return 1
+          ;;
+        *)
+          echo "FAIL-CLOSED: active ${label} must reside on native ext4, got '${check_fs:-unknown}' (${check_path:-$resolved})" >&2
+          return 1
+          ;;
+      esac
+    }
+    repo_root="${TIER0_REPO_ROOT:-$PWD}"
+    data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
+    validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
+    validate_native_data_root "TIER0_REPO_ROOT/docker" "${repo_root}/docker"
+    if [[ "$(realpath -m -- "$PWD")" != "$(realpath -m -- "$repo_root")" ]]; then
+      validate_native_data_root "COMPOSE_DOCKER_DIR" "${PWD}/docker"
+    fi
+    validate_native_data_root "TIER0_STATE_ROOT" "$state_root"
+    for state_sub in dagster_home mlflow mlflow-assistant inspect-logs zensical-site zensical-cache xerj-data; do
+      validate_native_data_root "TIER0_STATE_ROOT/${state_sub}" "${state_root}/${state_sub}"
+    done
+    validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
+    for data_sub in manifests manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks; do
+      validate_native_data_root "TIER0_DATA_ROOT/${data_sub}" "${data_root}/${data_sub}"
+    done
+    TIER0_REPO_ROOT="$repo_root" \
+      TIER0_DATA_ROOT="$data_root" \
+      TIER0_STATE_ROOT="$state_root" \
       TIER0_TAILSCALE_HOST="$ts_host" \
       TIER0_TAILSCALE_SHORT="$ts_short" \
       TIER0_TAILSCALE_IP="$ts_ip" \
@@ -440,12 +519,12 @@ docker-up:
 
 # Start L14 profile-gated Prometheus Alertmanager (:9093) for 24/5 alert routing (-p docker --profile alerting)
 alerting-up:
-    {{ if os_family() == "windows" { "wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT=\"$HOME/tier0-sota-state\" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d alertmanager'" } else { "TIER0_REPO_ROOT=\"${TIER0_REPO_ROOT:-$PWD}\" TIER0_DATA_ROOT=\"${TIER0_DATA_ROOT:-/mnt/z/sota-data}\" TIER0_STATE_ROOT=\"${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}\" docker compose -p docker -f docker/compose.sota.yml --profile alerting up -d alertmanager" } }}
+    {{ if os_family() == "windows" { "wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT=\"$HOME/tier0-sota-state\" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d alertmanager'" } else { "TIER0_REPO_ROOT=\"${TIER0_REPO_ROOT:-$PWD}\" TIER0_DATA_ROOT=\"${TIER0_DATA_ROOT:-$HOME/sota-data}\" TIER0_STATE_ROOT=\"${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}\" docker compose -p docker -f docker/compose.sota.yml --profile alerting up -d alertmanager" } }}
 
 # Stop hosted SOTA research stack (-p docker across all profiles)
 [unix]
 docker-down:
-    TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" docker compose -p docker -f docker/compose.sota.yml --profile '*' down
+    TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" docker compose -p docker -f docker/compose.sota.yml --profile '*' down
 
 # Stop hosted SOTA research stack (-p docker across all profiles)
 [windows]
@@ -455,7 +534,7 @@ docker-down:
 # Build custom Docker images for SOTA research stack via Buildx Bake
 [unix]
 docker-build *args:
-    COMPOSE_BAKE=true TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" docker compose -p docker -f docker/compose.sota.yml build {{args}}
+    COMPOSE_BAKE=true TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" docker compose -p docker -f docker/compose.sota.yml build {{args}}
 
 # Build custom Docker images for SOTA research stack via Buildx Bake
 [windows]
@@ -591,9 +670,88 @@ docker-restart svc:
       ts_short="${ts_short:-${ts_host%%.*}}"
       ts_ip="${ts_ip:-127.0.0.1}"
     fi
-    TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" \
-      TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
-      TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
+    validate_native_data_root() {
+      local label="$1"
+      local target="$2"
+      local mountinfo="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
+      if [[ ! -r "$mountinfo" ]]; then
+        echo "FAIL-CLOSED: mountinfo unreadable ($mountinfo)" >&2
+        return 1
+      fi
+      local resolved
+      resolved="$(realpath -m -- "$target")"
+      local check_out check_status check_fs check_path
+      check_out="$(awk -v t="$resolved" '
+        function is_native(fs) {
+          return (fs == "ext4" || fs == "xfs" || fs == "btrfs" || fs == "tmpfs" || fs == "overlay")
+        }
+        BEGIN {
+          if (t != "/" && substr(t, length(t), 1) == "/") t = substr(t, 1, length(t) - 1)
+          best_len = 0
+          best_fs = ""
+        }
+        {
+          sep = index($0, " - ")
+          if (sep == 0) next
+          split(substr($0, 1, sep - 1), lf, " ")
+          split(substr($0, sep + 3), rf, " ")
+          mp = lf[5]
+          gsub(/\\040/, " ", mp)
+          if (mp != "/" && substr(mp, length(mp), 1) == "/") mp = substr(mp, 1, length(mp) - 1)
+          fs = tolower(rf[1])
+          if (mp == "/" || t == mp || index(t, mp "/") == 1) {
+            if (length(mp) >= best_len) { best_len = length(mp); best_fs = fs }
+          }
+          if (t != "/" && index(mp, t "/") == 1) {
+            child_fs[mp] = fs
+          }
+        }
+        END {
+          if (!is_native(best_fs)) {
+            printf "ROOT\t%s\t%s\n", (best_fs == "" ? "unknown" : best_fs), t
+            exit 0
+          }
+          for (c in child_fs) {
+            if (!is_native(child_fs[c])) {
+              printf "CHILD\t%s\t%s\n", (child_fs[c] == "" ? "unknown" : child_fs[c]), c
+              exit 0
+            }
+          }
+          printf "OK\t%s\t%s\n", best_fs, t
+        }
+      ' "$mountinfo")"
+      IFS=$'\t' read -r check_status check_fs check_path <<< "$check_out"
+      case "$check_status" in
+        OK) return 0 ;;
+        CHILD)
+          echo "FAIL-CLOSED: active ${label} contains non-native child mount '${check_fs:-unknown}' at ${check_path:-$resolved} (under ${resolved})" >&2
+          return 1
+          ;;
+        *)
+          echo "FAIL-CLOSED: active ${label} must reside on native ext4, got '${check_fs:-unknown}' (${check_path:-$resolved})" >&2
+          return 1
+          ;;
+      esac
+    }
+    repo_root="${TIER0_REPO_ROOT:-$PWD}"
+    data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
+    validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
+    validate_native_data_root "TIER0_REPO_ROOT/docker" "${repo_root}/docker"
+    if [[ "$(realpath -m -- "$PWD")" != "$(realpath -m -- "$repo_root")" ]]; then
+      validate_native_data_root "COMPOSE_DOCKER_DIR" "${PWD}/docker"
+    fi
+    validate_native_data_root "TIER0_STATE_ROOT" "$state_root"
+    for state_sub in dagster_home mlflow mlflow-assistant inspect-logs zensical-site zensical-cache xerj-data; do
+      validate_native_data_root "TIER0_STATE_ROOT/${state_sub}" "${state_root}/${state_sub}"
+    done
+    validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
+    for data_sub in manifests manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks; do
+      validate_native_data_root "TIER0_DATA_ROOT/${data_sub}" "${data_root}/${data_sub}"
+    done
+    TIER0_REPO_ROOT="$repo_root" \
+      TIER0_DATA_ROOT="$data_root" \
+      TIER0_STATE_ROOT="$state_root" \
       TIER0_TAILSCALE_HOST="$ts_host" \
       TIER0_TAILSCALE_SHORT="$ts_short" \
       TIER0_TAILSCALE_IP="$ts_ip" \
@@ -614,7 +772,80 @@ ibkr-up:
       echo "ibkr-up FAIL: forbidden live IBKR or CDP port listening (4001/7496/8798/8796/9223)" >&2
       exit 1
     fi
-    ibkr_env_file="${IBKR_PAPER_ENV_FILE:-/mnt/z/sota-data/ib-gateway-paper.env}"
+    validate_native_data_root() {
+      local label="$1"
+      local target="$2"
+      local mountinfo="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
+      if [[ ! -r "$mountinfo" ]]; then
+        echo "ibkr-up FAIL-CLOSED: mountinfo unreadable ($mountinfo)" >&2
+        return 1
+      fi
+      local resolved
+      resolved="$(realpath -m -- "$target")"
+      local check_out check_status check_fs check_path
+      check_out="$(awk -v t="$resolved" '
+        function is_native(fs) {
+          return (fs == "ext4" || fs == "xfs" || fs == "btrfs" || fs == "tmpfs" || fs == "overlay")
+        }
+        BEGIN {
+          if (t != "/" && substr(t, length(t), 1) == "/") t = substr(t, 1, length(t) - 1)
+          best_len = 0
+          best_fs = ""
+        }
+        {
+          sep = index($0, " - ")
+          if (sep == 0) next
+          split(substr($0, 1, sep - 1), lf, " ")
+          split(substr($0, sep + 3), rf, " ")
+          mp = lf[5]
+          gsub(/\\040/, " ", mp)
+          if (mp != "/" && substr(mp, length(mp), 1) == "/") mp = substr(mp, 1, length(mp) - 1)
+          fs = tolower(rf[1])
+          if (mp == "/" || t == mp || index(t, mp "/") == 1) {
+            if (length(mp) >= best_len) { best_len = length(mp); best_fs = fs }
+          }
+          if (t != "/" && index(mp, t "/") == 1) {
+            child_fs[mp] = fs
+          }
+        }
+        END {
+          if (!is_native(best_fs)) {
+            printf "ROOT\t%s\t%s\n", (best_fs == "" ? "unknown" : best_fs), t
+            exit 0
+          }
+          for (c in child_fs) {
+            if (!is_native(child_fs[c])) {
+              printf "CHILD\t%s\t%s\n", (child_fs[c] == "" ? "unknown" : child_fs[c]), c
+              exit 0
+            }
+          }
+          printf "OK\t%s\t%s\n", best_fs, t
+        }
+      ' "$mountinfo")"
+      IFS=$'\t' read -r check_status check_fs check_path <<< "$check_out"
+      case "$check_status" in
+        OK) return 0 ;;
+        CHILD)
+          echo "ibkr-up FAIL-CLOSED: active ${label} contains non-native child mount '${check_fs:-unknown}' at ${check_path:-$resolved} (under ${resolved})" >&2
+          return 1
+          ;;
+        *)
+          echo "ibkr-up FAIL-CLOSED: active ${label} must reside on native ext4, got '${check_fs:-unknown}' (${check_path:-$resolved})" >&2
+          return 1
+          ;;
+      esac
+    }
+    repo_root="${TIER0_REPO_ROOT:-$PWD}"
+    data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
+    validate_native_data_root "TIER0_REPO_ROOT/docker" "${repo_root}/docker"
+    if [[ "$(realpath -m -- "$PWD")" != "$(realpath -m -- "$repo_root")" ]]; then
+      validate_native_data_root "COMPOSE_DOCKER_DIR" "${PWD}/docker"
+    fi
+    validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
+    validate_native_data_root "TIER0_DATA_ROOT/ib-gateway-paper" "${data_root}/ib-gateway-paper"
+    validate_native_data_root "TIER0_DATA_ROOT/manifests/paper_farm_ui" "${data_root}/manifests/paper_farm_ui"
+    ibkr_env_file="${IBKR_PAPER_ENV_FILE:-${data_root}/ib-gateway-paper.env}"
     ibkr_tws_userid="${TWS_USERID:-}"
     ibkr_tws_password="${TWS_PASSWORD:-}"
     if [[ ( -e "$ibkr_env_file" || -L "$ibkr_env_file" ) && ! -f "$ibkr_env_file" ]]; then
@@ -641,7 +872,7 @@ ibkr-up:
         esac
       done < "$ibkr_env_file"
     fi
-    if ! TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml up -d --wait --wait-timeout 60; then
+    if ! TIER0_DATA_ROOT="$data_root" TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml up -d --wait --wait-timeout 60; then
       novnc_url="http://127.0.0.1:6080/vnc.html?autoconnect=true"
       ibkr_state="$(docker inspect -f '{{ "{{.State.Status}}" }}' ibkr-paper 2>/dev/null || echo "missing")"
       if [[ "$ibkr_state" == "running" ]]; then
@@ -882,16 +1113,92 @@ docker-proof tag="pr-proof": compose-config
 
 # Safely fast-forward production checkout on main, verify risk.py SHA-256, sync lockfiles/services & run preflight
 [unix]
-prod-sync repo="/mnt/z/noesis" mode="apply":
+prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesis')) mode="apply":
     #!/usr/bin/env bash
     set -euo pipefail
     repo="{{repo}}"
+    repo="${repo:-${TIER0_REPO_ROOT:-$HOME/noesis}}"
     mode="{{mode}}"
     expected_risk_sha="ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
     if [[ "$mode" != "apply" && "$mode" != "dry-run" ]]; then
       echo "prod-sync FAIL: mode must be 'apply' or 'dry-run' (got: '${mode}')" >&2
       exit 2
     fi
+    validate_prod_sync_data_root() {
+      local label="$1"
+      local target="$2"
+      local mountinfo="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
+      if [[ ! -r "$mountinfo" ]]; then
+        echo "prod-sync FAIL-CLOSED: mountinfo unreadable ($mountinfo)" >&2
+        return 1
+      fi
+      local resolved
+      resolved="$(realpath -m -- "$target")"
+      local check_out check_status check_fs check_path
+      check_out="$(awk -v t="$resolved" '
+        function is_native(fs) {
+          return (fs == "ext4" || fs == "xfs" || fs == "btrfs" || fs == "tmpfs" || fs == "overlay")
+        }
+        BEGIN {
+          if (t != "/" && substr(t, length(t), 1) == "/") t = substr(t, 1, length(t) - 1)
+          best_len = 0
+          best_fs = ""
+        }
+        {
+          sep = index($0, " - ")
+          if (sep == 0) next
+          split(substr($0, 1, sep - 1), lf, " ")
+          split(substr($0, sep + 3), rf, " ")
+          mp = lf[5]
+          gsub(/\\040/, " ", mp)
+          if (mp != "/" && substr(mp, length(mp), 1) == "/") mp = substr(mp, 1, length(mp) - 1)
+          fs = tolower(rf[1])
+          if (mp == "/" || t == mp || index(t, mp "/") == 1) {
+            if (length(mp) >= best_len) { best_len = length(mp); best_fs = fs }
+          }
+          if (t != "/" && index(mp, t "/") == 1) {
+            child_fs[mp] = fs
+          }
+        }
+        END {
+          if (!is_native(best_fs)) {
+            printf "ROOT\t%s\t%s\n", (best_fs == "" ? "unknown" : best_fs), t
+            exit 0
+          }
+          for (c in child_fs) {
+            if (!is_native(child_fs[c])) {
+              printf "CHILD\t%s\t%s\n", (child_fs[c] == "" ? "unknown" : child_fs[c]), c
+              exit 0
+            }
+          }
+          printf "OK\t%s\t%s\n", best_fs, t
+        }
+      ' "$mountinfo")"
+      IFS=$'\t' read -r check_status check_fs check_path <<< "$check_out"
+      case "$check_status" in
+        OK) return 0 ;;
+        CHILD)
+          echo "prod-sync FAIL-CLOSED: active ${label} contains non-native child mount '${check_fs:-unknown}' at ${check_path:-$resolved} (under ${resolved})" >&2
+          return 1
+          ;;
+        *)
+          echo "prod-sync FAIL-CLOSED: active ${label} must reside on native ext4, got '${check_fs:-unknown}' (${check_path:-$resolved})" >&2
+          return 1
+          ;;
+      esac
+    }
+    prod_data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
+    validate_prod_sync_data_root "TIER0_REPO_ROOT" "$repo"
+    validate_prod_sync_data_root "TIER0_REPO_ROOT/docker" "${repo}/docker"
+    validate_prod_sync_data_root "TIER0_STATE_ROOT" "$state_root"
+    for prod_state_sub in dagster_home mlflow mlflow-assistant inspect-logs zensical-site zensical-cache xerj-data; do
+      validate_prod_sync_data_root "TIER0_STATE_ROOT/${prod_state_sub}" "${state_root}/${prod_state_sub}"
+    done
+    validate_prod_sync_data_root "TIER0_DATA_ROOT" "$prod_data_root"
+    for prod_data_sub in manifests manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks ib-gateway-paper; do
+      validate_prod_sync_data_root "TIER0_DATA_ROOT/${prod_data_sub}" "${prod_data_root}/${prod_data_sub}"
+    done
     ss_out="$(ss -lntH)"
     if printf '%s\n' "$ss_out" | grep -Eq ':(4001|7496|8798|8796|9223)\b'; then
       echo "prod-sync FAIL: forbidden live broker or CDP port is listening (4001/7496/8798/8796/9223)" >&2
@@ -922,7 +1229,6 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       echo "prod-sync FAIL: incoming origin/main risk.py SHA-256 mismatch (${incoming_risk_sha})" >&2
       exit 1
     fi
-    state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
     last_applied_file="${state_root}/prod_sync_last_applied_sha"
     diff_base="$before"
     if [[ -r "$last_applied_file" ]]; then
@@ -989,7 +1295,7 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       local attempt=1
       while true; do
         if TIER0_REPO_ROOT="$repo" \
-           TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
+           TIER0_DATA_ROOT="$prod_data_root" \
            TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
            TIER0_TAILSCALE_HOST="$ts_host" \
            TIER0_TAILSCALE_SHORT="$ts_short" \
@@ -1002,7 +1308,7 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
         fi
         if [[ "${1:-}" == "--force-recreate" && "$#" -ge 2 ]]; then
           TIER0_REPO_ROOT="$repo" \
-            TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
+            TIER0_DATA_ROOT="$prod_data_root" \
             TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
             TIER0_TAILSCALE_HOST="$ts_host" \
             TIER0_TAILSCALE_SHORT="$ts_short" \
@@ -1023,7 +1329,7 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
     research_rebuilt=0
     if printf '%s\n' "$changed" | grep -Eq '^(pyproject\.toml|uv\.lock|docker/Dockerfile\.research)$'; then
       TIER0_REPO_ROOT="$repo" \
-        TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
+        TIER0_DATA_ROOT="$prod_data_root" \
         TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
         docker compose -p docker -f "$repo/docker/compose.sota.yml" build mlflow
       research_rebuilt=1
@@ -1042,7 +1348,7 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       compose_up_wait
     fi
     if printf '%s\n' "$changed" | grep -Eq '^docker/compose\.ibkr-paper\.yml$|^docker/Dockerfile\.ibkr-paper$'; then
-      ibkr_env_file="${IBKR_PAPER_ENV_FILE:-/mnt/z/sota-data/ib-gateway-paper.env}"
+      ibkr_env_file="${IBKR_PAPER_ENV_FILE:-${prod_data_root}/ib-gateway-paper.env}"
       ibkr_tws_userid="${TWS_USERID:-}"
       ibkr_tws_password="${TWS_PASSWORD:-}"
       if [[ ( -e "$ibkr_env_file" || -L "$ibkr_env_file" ) && ! -f "$ibkr_env_file" ]]; then
@@ -1070,11 +1376,11 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
         done < "$ibkr_env_file"
       fi
       if printf '%s\n' "$changed" | grep -Eq '^docker/Dockerfile\.ibkr-paper$'; then
-        docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" build ibkr-paper
+        TIER0_DATA_ROOT="$prod_data_root" docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" build ibkr-paper
       fi
       ibkr_attempt=1
       while true; do
-        if TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" up -d --wait --wait-timeout 60; then
+        if TIER0_DATA_ROOT="$prod_data_root" TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" up -d --wait --wait-timeout 60; then
           break
         fi
         if [[ "$ibkr_attempt" -ge 3 ]]; then
@@ -1184,10 +1490,14 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       fi
     done
     if [[ "${#tracked_units[@]}" -gt 0 ]] && command -v systemctl >/dev/null 2>&1; then
-      repo_real="$(realpath -m "$repo")"
+      repo_real="$(realpath -m -- "$repo")"
+      canonical_native_repo=""
+      if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+        canonical_native_repo="$(realpath -m -- "${HOME}/noesis")"
+      fi
       origin_url="$(git -C "$repo" remote get-url origin 2>/dev/null || true)"
-      if [[ "$repo_real" != "/mnt/z/noesis" || ! "$origin_url" =~ ^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$ ]]; then
-        echo "prod-sync FAIL: refusing to sync /etc/systemd/system from non-canonical checkout (${repo_real}) or origin (${origin_url})" >&2
+      if [[ -z "$canonical_native_repo" || "$repo_real" != "$canonical_native_repo" || ! "$origin_url" =~ ^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$ ]]; then
+        echo "prod-sync FAIL: refusing to sync /etc/systemd/system from non-canonical checkout (${repo_real}; expected ${canonical_native_repo:-unset}) or origin (${origin_url})" >&2
         exit 1
       fi
       for unit in "${tracked_units[@]}"; do
@@ -3455,7 +3765,7 @@ compound-early-movers *args:
 [unix]
 compounding-loop-once *args:
     test -z "$(ss -lntH | grep -E ':(4001|7496|8798|8796)\b' || true)"
-    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python scripts/run_nonstop_compounding_loop.py --once {{args}}
+    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python scripts/run_nonstop_compounding_loop.py --once {{args}}
 
 # Run one fail-closed paper-only non-stop compounding cycle (systemd/Dagster single-tick entrypoint)
 [windows]
@@ -3468,7 +3778,7 @@ compounding-loop-status:
     @echo "=== systemd timers ==="
     @systemctl is-active tier0-compounding-loop.timer tier0-paper-farm-observe.timer || true
     @echo "=== nonstop_compounding_loop_status.json ==="
-    @cat "${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests/nonstop_compounding_loop_status.json"
+    @cat "${TIER0_DATA_ROOT:-$HOME/sota-data}/manifests/nonstop_compounding_loop_status.json"
 
 # Inspect latest non-stop compounding loop manifest
 [windows]
@@ -3490,7 +3800,7 @@ scan *args:
 # Run whole-market Alpaca SIP extreme-mover scanner via fnox paper profile (graceful CI skip if unauthenticated)
 [unix]
 scan:
-    if [[ ! -x .venv/bin/python && ( -x "$HOME/noesis/.venv/bin/python" || -f .venv/Scripts/python.exe ) ]]; then export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv}"; fi; key_file="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}"; data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"; py_code="from pathlib import Path; from tier0_sota.live.scanner import scan_extreme_movers; out = Path('${data_root}') / 'manifests' / 'live_whole_market_movers_manifest.json'; doc = scan_extreme_movers(top_k=15, output_path=out); print('SCAN_OK', doc['ranked_count'], doc['macro_regime'])"; if command -v fnox >/dev/null 2>&1 && [[ -f "$key_file" ]]; then FNOX_AGE_KEY_FILE="$key_file" fnox exec --profile paper -- uv run --no-sync python -c "$py_code"; elif [[ -n "${ALPACA_PA1_API_KEY:-}" || -n "${APCA_API_KEY_ID:-}" ]]; then uv run --no-sync python -c "$py_code"; else echo "[SKIP] live SIP scan: configure fnox age key (~/.config/fnox/age.txt) or ALPACA_PA1_API_KEY/APCA_API_KEY_ID"; fi
+    if [[ ! -x .venv/bin/python && ( -x "$HOME/noesis/.venv/bin/python" || -f .venv/Scripts/python.exe ) ]]; then export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv}"; fi; key_file="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}"; data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"; py_code="from pathlib import Path; from tier0_sota.live.scanner import scan_extreme_movers; out = Path('${data_root}') / 'manifests' / 'live_whole_market_movers_manifest.json'; doc = scan_extreme_movers(top_k=15, output_path=out); print('SCAN_OK', doc['ranked_count'], doc['macro_regime'])"; if command -v fnox >/dev/null 2>&1 && [[ -f "$key_file" ]]; then FNOX_AGE_KEY_FILE="$key_file" fnox exec --profile paper -- uv run --no-sync python -c "$py_code"; elif [[ -n "${ALPACA_PA1_API_KEY:-}" || -n "${APCA_API_KEY_ID:-}" ]]; then uv run --no-sync python -c "$py_code"; else echo "[SKIP] live SIP scan: configure fnox age key (~/.config/fnox/age.txt) or ALPACA_PA1_API_KEY/APCA_API_KEY_ID"; fi
 
 # Authenticate every Paper Farm observation with the encrypted paper profile.
 [windows]
@@ -3500,7 +3810,7 @@ paper-farm *args:
 [unix]
 paper-farm *args:
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
-    ibkr_tcp=0; if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4002' 2>/dev/null; then ibkr_tcp=1; fi; IBKR_PAPER_TCP_REACHABLE="$ibkr_tcp" FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner {{if args == "" { "--observe" } else { args }}}
+    ibkr_tcp=0; if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4002' 2>/dev/null; then ibkr_tcp=1; fi; IBKR_PAPER_TCP_REACHABLE="$ibkr_tcp" FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner {{if args == "" { "--observe" } else { args }}}
 
 # Run deterministic offline ADR-0040 pre-wall playback, auto-leverage & FaultInjectingAlpacaSim E2E proof
 e2e-sim *args:
@@ -3510,7 +3820,7 @@ e2e-sim *args:
 [unix]
 e2e-paper symbol="NVDA" max_qty="1" account="auto":
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
-    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -B scripts/run_adr0040_real_order_e2e.py --mode paper-live --account "{{account}}" --symbol "{{symbol}}" --max-qty "{{max_qty}}" --refresh-workflow-manifest
+    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -B scripts/run_adr0040_real_order_e2e.py --mode paper-live --account "{{account}}" --symbol "{{symbol}}" --max-qty "{{max_qty}}" --refresh-workflow-manifest
 
 # Run 24x5 session-aware ADR-0040 real Alpaca Paper E2E via encrypted fnox paper profile (zero live/CDP ports)
 [windows]

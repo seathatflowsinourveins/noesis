@@ -2159,6 +2159,8 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     assert "tier0-workstation-sota-guard.service" in prod_body
     assert "systemctl daemon-reload" in prod_body
     assert 'systemd_dir="/etc/systemd/system"' in prod_body
+    assert 'canonical_native_repo="$(realpath -m -- "${HOME}/noesis")"' in prod_body
+    assert '[[ "$repo_real" != "/mnt/z/noesis"' not in prod_body
     assert "TIER0_SYSTEMD_UNIT_DIR" not in prod_body
     assert "sudo -n true" not in prod_body
     assert "s5-panel-chain" not in prod_body
@@ -2473,7 +2475,9 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     def render_systemd_fixture_script() -> Path:
         raw = render_script(prod_repo, "apply").read_text(encoding="utf-8")
         assert 'systemd_dir="/etc/systemd/system"' in raw
-        assert '[[ "$repo_real" != "/mnt/z/noesis"' in raw
+        canon_line = 'canonical_native_repo="$(realpath -m -- "${HOME}/noesis")"'
+        assert canon_line in raw
+        assert '[[ "$repo_real" != "/mnt/z/noesis"' not in raw
         origin_rx = (
             r"^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$"
         )
@@ -2481,8 +2485,8 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         patched = (
             raw.replace('systemd_dir="/etc/systemd/system"', f'systemd_dir="{systemd_out_dir}"', 1)
             .replace(
-                '[[ "$repo_real" != "/mnt/z/noesis"',
-                f'[[ "$repo_real" != "{prod_repo.resolve()}"',
+                canon_line,
+                f'canonical_native_repo="{prod_repo.resolve()}"',
                 1,
             )
             .replace(origin_rx, f"^{re.escape(str(origin))}$", 1)
@@ -2957,6 +2961,299 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         "v",
     ):
         assert unexpected_key not in g4_env_records[0]["env_keys"]
+
+
+def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> None:
+    """Offline whole-recipe prod-sync apply controls with unmodified canonical-path,
+    trusted-origin regex, and ext4 mountinfo guards (Item 569 / PR #271)."""
+    if os.name == "nt":
+        return
+    bash_exe = shutil.which("bash")
+    real_git = shutil.which("git")
+    assert bash_exe is not None and real_git is not None
+
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    prod_template = _extract_just_os_recipe(just_text, "prod-sync", "unix")
+    assert 'systemd_dir="/etc/systemd/system"' in prod_template
+    assert 'canonical_native_repo="$(realpath -m -- "${HOME}/noesis")"' in prod_template
+    assert (
+        r"^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$"
+        in prod_template
+    )
+
+    def git(cwd: Path, *args: str) -> str:
+        proc = subprocess.run([real_git, *args], cwd=cwd, capture_output=True, text=True)
+        assert proc.returncode == 0, (args, proc.stdout, proc.stderr)
+        return proc.stdout.strip()
+
+    # Build local bare origin + seed repository with real risk.py and tracked systemd units.
+    origin_bare = tmp_path / "origin.git"
+    seed = tmp_path / "seed"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin_bare))
+    git(tmp_path, "clone", str(origin_bare), str(seed))
+    git(seed, "config", "user.email", "test@example.com")
+    git(seed, "config", "user.name", "Test")
+    (seed / "src" / "tier0_sota").mkdir(parents=True)
+    (seed / "docker" / "systemd").mkdir(parents=True)
+    (seed / "scripts").mkdir(parents=True)
+    shutil.copyfile(REPO_ROOT / "src" / "tier0_sota" / "risk.py", seed / "src/tier0_sota/risk.py")
+    (seed / "docker" / "compose.sota.yml").write_text("services: {}\n", encoding="utf-8")
+    preflight_stub = seed / "scripts" / "preflight_resume.sh"
+    preflight_stub.write_text("#!/usr/bin/env bash\necho PREFLIGHT_STUB_OK\n", encoding="utf-8")
+    preflight_stub.chmod(0o755)
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "commit A: base")
+    git(seed, "push", "-u", "origin", "main")
+    sha_a = git(seed, "rev-parse", "HEAD")
+
+    guard_v1 = "[Unit]\nDescription=Guard V1\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\n"
+    timer_v1 = "[Unit]\nDescription=Timer V1\n[Timer]\nOnCalendar=hourly\n"
+    user_unit_v1 = "[Unit]\nDescription=User Unit\n[Service]\nExecStart=/usr/bin/true\n"
+    (seed / "docker" / "systemd" / "tier0-workstation-sota-guard.service").write_text(
+        guard_v1, encoding="utf-8"
+    )
+    (seed / "docker" / "systemd" / "tier0-early-mover-compound.timer").write_text(
+        timer_v1, encoding="utf-8"
+    )
+    (seed / "docker" / "systemd" / "tier0-marimo-workbench.service").write_text(
+        user_unit_v1, encoding="utf-8"
+    )
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "commit B: tracked system and user units")
+    git(seed, "push", "origin", "main")
+    sha_b = git(seed, "rev-parse", "HEAD")
+    assert sha_b != sha_a
+
+    # Shims: redirect ONLY `git -C <repo> fetch --quiet origin main` to the local bare repo
+    # so `git remote get-url origin` returns the exact configured URL against the unmodified
+    # prod-sync trusted-origin regex; block any /etc/* write in sudo as defense-in-depth.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "calls.log"
+
+    def write_shim(name: str, body: str) -> None:
+        p = bin_dir / name
+        p.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    write_shim("ss", "exit 0")
+    write_shim("sleep", "exit 0")
+    write_shim("pgrep", "exit 1")
+    write_shim("curl", f'printf "curl %s\\n" "$*" >> "{log_file}"')
+    write_shim("mise", f'printf "mise %s\\n" "$*" >> "{log_file}"')
+    write_shim("uv", f'printf "uv %s\\n" "$*" >> "{log_file}"')
+    write_shim("docker", f'printf "docker %s\\n" "$*" >> "{log_file}"')
+    write_shim(
+        "git",
+        f'if [[ "${{1:-}}" == "-C" && "${{3:-}}" == "fetch" && "${{4:-}}" == "--quiet" '
+        f'&& "${{5:-}}" == "origin" && "${{6:-}}" == "main" ]]; then\n'
+        f'  exec "{real_git}" -C "$2" fetch --quiet "{origin_bare}" '
+        f'"refs/heads/main:refs/remotes/origin/main"\n'
+        f"fi\n"
+        f'exec "{real_git}" "$@"',
+    )
+    write_shim(
+        "sudo",
+        'if [[ "${1:-}" == "-n" ]]; then shift; fi\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == /etc/* ]]; then\n'
+        '    echo "REFUSED_REAL_ETC=$arg" >&2\n'
+        "    exit 99\n"
+        "  fi\n"
+        "done\n"
+        'exec "$@"',
+    )
+    write_shim(
+        "systemctl",
+        f'if [[ "${{1:-}}" == "is-active" ]]; then exit 0; fi\n'
+        f'if [[ "${{1:-}}" == "show" ]]; then echo "no"; exit 0; fi\n'
+        f'printf "systemctl %s\\n" "$*" >> "{log_file}"',
+    )
+
+    def clone_at_a(target: Path, origin_url: str) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        git(tmp_path, "clone", "-b", "main", str(origin_bare), str(target))
+        git(target, "reset", "--hard", sha_a)
+        git(target, "update-ref", "refs/remotes/origin/main", sha_a)
+        git(target, "remote", "set-url", "origin", origin_url)
+
+    def run_isolated_prod_sync(
+        *,
+        label: str,
+        home_dir: Path,
+        repo_dir: Path,
+        systemd_out_dir: Path,
+        mountinfo_path: Path,
+    ) -> subprocess.CompletedProcess[str]:
+        # Only redirect systemd_dir to an isolated disposable directory; canonical path check,
+        # trusted origin regex, and ext4 mountinfo checks remain 100% unmodified from justfile.
+        rendered = (
+            prod_template.replace("{{repo}}", str(repo_dir))
+            .replace("{{mode}}", "apply")
+            .replace('systemd_dir="/etc/systemd/system"', f'systemd_dir="{systemd_out_dir}"', 1)
+        )
+        script_path = tmp_path / f"prod_sync_{label}.sh"
+        script_path.write_text(rendered + "\n", encoding="utf-8")
+        log_file.write_text("", encoding="utf-8")
+        env = {
+            "HOME": str(home_dir),
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "TIER0_MOUNTINFO_PATH": str(mountinfo_path),
+            "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
+        }
+        return subprocess.run([bash_exe, str(script_path)], env=env, capture_output=True, text=True)
+
+    trusted_https = "https://github.com/seathatflowsinourveins/noesis.git"
+    trusted_ssh = "git@github.com:seathatflowsinourveins/noesis.git"
+
+    # Build fixtures for all 4 positive/adverse cases.
+    pos_home = tmp_path / "home-pos"
+    pos_repo = pos_home / "noesis"
+    pos_units = tmp_path / "units-pos"
+    pos_units.mkdir()
+    clone_at_a(pos_repo, trusted_https)
+
+    wrong_home = tmp_path / "home-wrong-root"
+    wrong_home.mkdir()
+    wrong_repo = tmp_path / "wrong-root" / "noesis"
+    wrong_units = tmp_path / "units-wrong-root"
+    wrong_units.mkdir()
+    clone_at_a(wrong_repo, trusted_https)
+
+    fork_home = tmp_path / "home-untrusted-origin"
+    fork_repo = fork_home / "noesis"
+    fork_units = tmp_path / "units-untrusted-origin"
+    fork_units.mkdir()
+    clone_at_a(fork_repo, "https://github.com/untrusted-fork/noesis.git")
+
+    spoof_home = tmp_path / "home-spoofed-origin"
+    spoof_repo = spoof_home / "noesis"
+    spoof_units = tmp_path / "units-spoofed-origin"
+    spoof_units.mkdir()
+    clone_at_a(spoof_repo, "https://github.com/seathatflowsinourveins/noesis-fork.git")
+
+    ninep_home = tmp_path / "home-9p"
+    ninep_repo = ninep_home / "noesis"
+    ninep_units = tmp_path / "units-9p"
+    ninep_units.mkdir()
+    clone_at_a(ninep_repo, trusted_https)
+
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        "22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n"
+        "45 22 0:39 / /mnt/z rw,noatime - 9p drvfs rw\n"
+        f"46 22 0:39 / {ninep_repo.resolve()} rw,noatime - 9p drvfs rw\n",
+        encoding="utf-8",
+    )
+
+    # 1. Positive (HTTPS): canonical ext4 checkout + trusted origin -> rc=0 & isolated install.
+    res_pos = run_isolated_prod_sync(
+        label="pos_https",
+        home_dir=pos_home,
+        repo_dir=pos_repo,
+        systemd_out_dir=pos_units,
+        mountinfo_path=mountinfo,
+    )
+    assert res_pos.returncode == 0, res_pos.stdout + res_pos.stderr
+    assert "PROD_SYNC_OK=1" in res_pos.stdout
+    assert "PREFLIGHT_STUB_OK" in res_pos.stdout
+    assert "REFUSED_REAL_ETC" not in res_pos.stderr
+    installed_guard = pos_units / "tier0-workstation-sota-guard.service"
+    installed_timer = pos_units / "tier0-early-mover-compound.timer"
+    assert installed_guard.is_file() and installed_guard.read_text(encoding="utf-8") == guard_v1
+    assert stat.S_IMODE(installed_guard.stat().st_mode) == 0o644
+    assert installed_timer.is_file() and installed_timer.read_text(encoding="utf-8") == timer_v1
+    assert not (pos_units / "tier0-marimo-workbench.service").exists()
+    pos_calls = log_file.read_text(encoding="utf-8").splitlines()
+    assert "systemctl daemon-reload" in pos_calls, pos_calls
+    assert "systemctl enable --now tier0-early-mover-compound.timer" in pos_calls, pos_calls
+    assert not any("ibkr-paper" in c for c in pos_calls), pos_calls
+    assert (pos_home / "tier0-sota-state" / "prod_sync_last_applied_sha").read_text(
+        encoding="utf-8"
+    ).strip() == sha_b
+
+    # 1b. Positive (SSH): canonical native ext4 checkout + trusted SSH origin -> rc=0.
+    guard_v2 = "[Unit]\nDescription=Guard V2\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\n"
+    (seed / "docker" / "systemd" / "tier0-workstation-sota-guard.service").write_text(
+        guard_v2, encoding="utf-8"
+    )
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "commit C: update guard unit")
+    git(seed, "push", "origin", "main")
+    sha_c = git(seed, "rev-parse", "HEAD")
+    git(pos_repo, "remote", "set-url", "origin", trusted_ssh)
+    res_pos_ssh = run_isolated_prod_sync(
+        label="pos_ssh",
+        home_dir=pos_home,
+        repo_dir=pos_repo,
+        systemd_out_dir=pos_units,
+        mountinfo_path=mountinfo,
+    )
+    assert res_pos_ssh.returncode == 0, res_pos_ssh.stdout + res_pos_ssh.stderr
+    assert "PROD_SYNC_OK=1" in res_pos_ssh.stdout
+    assert installed_guard.read_text(encoding="utf-8") == guard_v2
+    assert (pos_home / "tier0-sota-state" / "prod_sync_last_applied_sha").read_text(
+        encoding="utf-8"
+    ).strip() == sha_c
+
+    # 2. Adverse: non-canonical wrong-root checkout on ext4 + trusted origin -> rc=1 fail-closed.
+    res_wrong = run_isolated_prod_sync(
+        label="adv_wrong_root",
+        home_dir=wrong_home,
+        repo_dir=wrong_repo,
+        systemd_out_dir=wrong_units,
+        mountinfo_path=mountinfo,
+    )
+    assert res_wrong.returncode == 1, res_wrong.stdout + res_wrong.stderr
+    assert "refusing to sync /etc/systemd/system from non-canonical checkout" in res_wrong.stderr
+    assert "PROD_SYNC_OK=1" not in res_wrong.stdout
+    assert "REFUSED_REAL_ETC" not in res_wrong.stderr
+    assert list(wrong_units.iterdir()) == []
+    assert log_file.read_text(encoding="utf-8").strip() == ""
+    assert (wrong_home / "tier0-sota-state" / "prod_sync_last_applied_sha").read_text(
+        encoding="utf-8"
+    ).strip() == sha_a
+
+    # 3. Adverse: canonical checkout + untrusted/fork & spoofed origins -> rc=1 fail-closed.
+    for label, h_dir, r_dir, u_dir in (
+        ("adv_untrusted_fork", fork_home, fork_repo, fork_units),
+        ("adv_spoofed_origin", spoof_home, spoof_repo, spoof_units),
+    ):
+        res_bad_origin = run_isolated_prod_sync(
+            label=label,
+            home_dir=h_dir,
+            repo_dir=r_dir,
+            systemd_out_dir=u_dir,
+            mountinfo_path=mountinfo,
+        )
+        assert res_bad_origin.returncode == 1, res_bad_origin.stdout + res_bad_origin.stderr
+        assert "refusing to sync /etc/systemd/system from non-canonical checkout" in (
+            res_bad_origin.stderr
+        )
+        assert "PROD_SYNC_OK=1" not in res_bad_origin.stdout
+        assert "REFUSED_REAL_ETC" not in res_bad_origin.stderr
+        assert list(u_dir.iterdir()) == []
+        assert log_file.read_text(encoding="utf-8").strip() == ""
+        assert (h_dir / "tier0-sota-state" / "prod_sync_last_applied_sha").read_text(
+            encoding="utf-8"
+        ).strip() == sha_a
+
+    # 4. Adverse: canonical checkout + trusted origin on 9p filesystem -> rc=1 fail-closed early.
+    res_9p = run_isolated_prod_sync(
+        label="adv_9p_mount",
+        home_dir=ninep_home,
+        repo_dir=ninep_repo,
+        systemd_out_dir=ninep_units,
+        mountinfo_path=mountinfo,
+    )
+    assert res_9p.returncode == 1, res_9p.stdout + res_9p.stderr
+    assert "FAIL-CLOSED" in res_9p.stderr and "9p" in res_9p.stderr
+    assert "PROD_SYNC_OK=1" not in res_9p.stdout
+    assert "REFUSED_REAL_ETC" not in res_9p.stderr
+    assert git(ninep_repo, "rev-parse", "HEAD") == sha_a
+    assert list(ninep_units.iterdir()) == []
+    assert log_file.read_text(encoding="utf-8").strip() == ""
+    assert not (ninep_home / "tier0-sota-state" / "prod_sync_last_applied_sha").exists()
 
 
 def test_guard_exec_mode_systemd_verify_and_cockpit_automation(tmp_path: Path) -> None:

@@ -9,7 +9,7 @@ client through `tier0_sota.live.paper_farm.build_live_venue_coordinator()`,
 reads ONLY `get_account`, `get_all_positions`, and `get_orders(OPEN)`,
 computes Rule-612 reference stops via `tier0_sota.risk`, asserts zero
 secret/UUID/ID leaks, and atomically updates:
-  ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests/live_account_tier1_telemetry_manifest.json
+  ${TIER0_DATA_ROOT:-$HOME/sota-data}/manifests/live_account_tier1_telemetry_manifest.json
 
 NEVER submits, replaces, or cancels any order. NEVER writes keys or account IDs.
 """

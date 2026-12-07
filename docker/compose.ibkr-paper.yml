@@ -5,9 +5,10 @@
 #   - Loopback-only port bindings (127.0.0.1:4002 API, 127.0.0.1:5900 VNC).
 #   - ZERO IBKR credentials committed in compose YAML and ZERO service-level env_file;
 #     supported startup paths (`just ibkr-up` / `just prod-sync`) load optional host-local
-#     /mnt/z/sota-data/ib-gateway-paper.env (strictly TWS_USERID + TWS_PASSWORD only, outside the
-#     mounted settings dir) into Compose interpolation, or interactive VNC/noVNC login maintains
-#     the Paper session 24/5 with persisted settings under /mnt/z/sota-data/ib-gateway-paper.
+#     ${TIER0_DATA_ROOT:-${HOME}/sota-data}/ib-gateway-paper.env (strictly TWS_USERID + TWS_PASSWORD
+#     only, outside the mounted settings dir) into Compose interpolation, or interactive VNC/noVNC
+#     login maintains the Paper session 24/5 with persisted settings under
+#     ${TIER0_DATA_ROOT:-${HOME}/sota-data}/ib-gateway-paper.
 
 name: ibkr-paper
 
@@ -38,7 +39,7 @@ services:
     environment:
       # Service-level env_file: is omitted so zero unlisted or process-level keys can ever enter
       # the container environment. Supported startup paths (`just ibkr-up` and `just prod-sync`)
-      # load optional /mnt/z/sota-data/ib-gateway-paper.env (overrideable via
+      # load optional ${TIER0_DATA_ROOT:-${HOME}/sota-data}/ib-gateway-paper.env (overrideable via
       # IBKR_PAPER_ENV_FILE), parsing ONLY literal TWS_USERID=... and TWS_PASSWORD=... lines
       # (KEY=value only: no surrounding quotes, no inline '#' comments, no trailing spaces,
       # no 'export ' prefix; any other non-comment key is rejected fail-closed), and pass ONLY those
@@ -95,7 +96,7 @@ services:
       # Loopback-only VNC for one-time interactive Paper Trading login + 2FA
       - "127.0.0.1:5900:5900"
     volumes:
-      - /mnt/z/sota-data/ib-gateway-paper:/var/lib/ibgateway-settings
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/ib-gateway-paper:/var/lib/ibgateway-settings
     healthcheck:
       test:
         [
