@@ -42,6 +42,40 @@ ISOLATED_CLI_SPEC_RE = re.compile(r"--(?:from|with)[ =](\S+)")
 EXACT_PYPI_PIN_RE = re.compile(r"[A-Za-z0-9._-]+==\d+(?:\.\d+)+")
 
 
+def _resolve_pwsh_exe() -> str | None:
+    """Return a working pwsh binary, handling unconfigured mise shims without mutating $HOME."""
+    candidates: list[str] = []
+    which_pwsh = shutil.which("pwsh")
+    if which_pwsh is not None:
+        candidates.append(which_pwsh)
+    mise_install_roots = [
+        Path.home() / ".local" / "share" / "mise" / "installs" / "aqua-power-shell-power-shell",
+    ]
+    if which_pwsh is not None:
+        mise_install_roots.append(
+            Path(which_pwsh).resolve().parent.parent / "installs" / "aqua-power-shell-power-shell"
+        )
+    for root in mise_install_roots:
+        if root.is_dir():
+            for bin_path in sorted(root.glob("*/pwsh"), reverse=True):
+                if bin_path.is_file() and os.access(bin_path, os.X_OK):
+                    candidates.append(str(bin_path))
+    seen: set[str] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        probe = subprocess.run(  # noqa: S603
+            [cand, "-NoProfile", "-Command", "1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode == 0:
+            return cand
+    return None
+
+
 def test_zero_self_invented_hooks_and_native_uv_mcps() -> None:
     assert not (REPO_ROOT / ".codex" / "hooks.json").exists()
 
@@ -437,7 +471,7 @@ def test_grand_reset_scripts_ps1_ast_dryrun_and_wsl_safety() -> None:
     }
     assert {p.name for p in ps1_files} == expected_ps1
 
-    pwsh_exe = shutil.which("pwsh")
+    pwsh_exe = _resolve_pwsh_exe()
     if os.name == "nt":
         assert pwsh_exe is not None
     if pwsh_exe is not None:
@@ -556,7 +590,7 @@ def test_verify_grand_reset_legacy_regex_behavior(tmp_path: Path) -> None:
         "merit.py lowercase prose must not trigger $LegacyRegex"
     )
 
-    pwsh_exe = shutil.which("pwsh")
+    pwsh_exe = _resolve_pwsh_exe()
     if os.name == "nt":
         assert pwsh_exe is not None
     if pwsh_exe is not None:
@@ -633,7 +667,7 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     for forbidden in ("wsl --shutdown", "Restart-Computer", "Stop-Computer"):
         assert forbidden not in ps1_txt
 
-    pwsh_exe = shutil.which("pwsh")
+    pwsh_exe = _resolve_pwsh_exe()
     if os.name == "nt":
         assert pwsh_exe is not None
     if pwsh_exe is not None:
@@ -1796,10 +1830,14 @@ def test_agy_mcp_payload_matches_repo_servers() -> None:
     assert "bash" not in payload and not re.search(r"\b[A-Za-z]:[\\/]", payload)
     assert "$AgyMcpPayload = [ordered]@{ mcpServers = $CleanMcpServers }" in ps1
     assert '$AgyMcpTarget = Join-Path $AgyConfigDir "mcp_config.json"' in ps1
-    # the payload is written to that target
+    # the payload is written to that target via fail-closed ConvertTo-JsonStrict + write-if-changed
+    assert (
+        "$AgyMcpContent = ConvertTo-JsonStrict -InputObject $AgyMcpPayload "
+        "-TargetPath $AgyMcpTarget" in ps1
+    )
     assert re.search(
-        r"(?m)^Write-Utf8NoBom -Path \$AgyMcpTarget "
-        r"-Content \(\(\$AgyMcpPayload \| ConvertTo-Json\b",
+        r"(?m)^(?:\[void\]\()?Write-Utf8NoBomIfChanged -Path \$AgyMcpTarget "
+        r"-Content \$AgyMcpContent\)?$",
         ps1,
     )
 
@@ -1871,11 +1909,23 @@ def test_grand_reset_writes_agy_skills_json_with_repo_path() -> None:
         assert payload is not None, script
         fields = dict(re.findall(r"(?m)^\s*(\w+)\s*=\s*(\S+)\s*$", payload.group(1)))
         assert fields == {"path": "$SkillsSourceSlash", "include_only": f"${spine_var}"}, script
-        assert re.search(
-            r"\$AgySkillsConfigTarget,?\s+(?:-Content\s+)?\(\(\$agySkillsPayload \| ConvertTo-Json",
-            text,
-            re.IGNORECASE,
-        ), script
+        if script.startswith("02_"):
+            assert (
+                "$AgySkillsContent = ConvertTo-JsonStrict -InputObject $AgySkillsPayload "
+                "-TargetPath $AgySkillsConfigTarget" in text
+            )
+            assert re.search(
+                r"(?m)^(?:\[void\]\()?Write-Utf8NoBomIfChanged -Path \$AgySkillsConfigTarget "
+                r"-Content \$AgySkillsContent\)?$",
+                text,
+            ), script
+        else:
+            assert re.search(
+                r"\$AgySkillsConfigTarget,?\s+(?:-Content\s+)?"
+                r"\(\(\$agySkillsPayload \| ConvertTo-Json",
+                text,
+                re.IGNORECASE,
+            ), script
 
     bootstrap = (reset_dir / "01_wsl_bootstrap.sh").read_text(encoding="utf-8")
     assert 'REPO_ROOT="${1:-${TIER0_REPO_ROOT:-/mnt/z/noesis}}"' in bootstrap
@@ -2352,7 +2402,7 @@ def test_test_report_recipe_pins_allure_versions() -> None:
 
 
 def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path) -> None:
-    """Verify clean_legacy_hooks.sh strips stale legacy hooks & preserves Orca/OMC/OMX."""
+    """Verify clean_legacy_hooks.sh strips legacy & OMC/OMX residue, preserving Orca/native."""
     script_path = REPO_ROOT / "scripts" / "grand_reset" / "clean_legacy_hooks.sh"
     assert script_path.is_file(), f"Missing {script_path}"
     raw_bytes = script_path.read_bytes()
@@ -2383,7 +2433,7 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     legacy_dir.mkdir(parents=True)
     (legacy_dir / "stale.txt").write_text("legacy", encoding="utf-8")
 
-    # Clean user-scope upstream OMC & OMX cache dirs MUST be preserved.
+    # Retired legacy OMC & OMX cache dirs MUST be cleaned alongside openai-codex.
     omc_cache_dir = (
         fake_home / ".claude" / "plugins" / "cache" / "omc" / "oh-my-claudecode" / "5.8.9"
     )
@@ -2394,6 +2444,23 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     )
     omx_cache_dir.mkdir(parents=True)
     (omx_cache_dir / "hooks.json").write_text("{}", encoding="utf-8")
+    omc_cfg_dir = fake_home / ".config" / "omc"
+    omc_cfg_dir.mkdir(parents=True)
+    (omc_cfg_dir / "state.json").write_text("{}", encoding="utf-8")
+    claude_omc_cfg_dir = fake_home / ".config" / "claude-omc"
+    claude_omc_cfg_dir.mkdir(parents=True)
+    (claude_omc_cfg_dir / "state.json").write_text("{}", encoding="utf-8")
+    omx_user_cache_dir = fake_home / ".cache" / "oh-my-codex"
+    omx_user_cache_dir.mkdir(parents=True)
+    (omx_user_cache_dir / "state.json").write_text("{}", encoding="utf-8")
+
+    # Native omp & Orca directories MUST be strictly preserved.
+    omp_cfg_file = fake_home / ".omp" / "agent" / "config.json"
+    omp_cfg_file.parent.mkdir(parents=True)
+    omp_cfg_file.write_text('{"omp": true}\n', encoding="utf-8")
+    orca_hook_file = fake_home / ".orca" / "agent-hooks" / "claude-stop.sh"
+    orca_hook_file.parent.mkdir(parents=True)
+    orca_hook_file.write_text("#!/usr/bin/env sh\n", encoding="utf-8")
 
     legacy_slug = "tier0" + "-quant"
     claude_cfg = {
@@ -2402,7 +2469,10 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
         "enabledPlugins": {
             "codex@openai-codex": True,
             "oh-my-claudecode@omc": True,
+            "oh-my-claude-sisyphus@omc": True,
+            "oh-my-codex@oh-my-codex-local": True,
             "my-safe-plugin": True,
+            "oh-my-pi@omp": True,
         },
         "hooks": {
             "Stop": [
@@ -2466,7 +2536,8 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     agy_hooks_cfg = {
         "orca-status": {
             "PreInvocation": [
-                {"type": "command", "command": f"/bin/sh {orca_root}/antigravity-hook.sh"}
+                {"type": "command", "command": f"/bin/sh {orca_root}/antigravity-hook.sh"},
+                {"type": "command", "command": f"/bin/sh {fake_home}/bin/agy-native-check.sh"},
             ]
         }
     }
@@ -2474,6 +2545,7 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
         "hooks": {
             "Stop": [
                 {"type": "command", "command": f"{orca_root}/codex-stop.sh"},
+                {"type": "command", "command": f"{fake_home}/bin/codex-native-audit.sh"},
                 {
                     "type": "command",
                     "command": (
@@ -2505,7 +2577,7 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     codex_path.write_text(json.dumps(codex_hooks, indent=2) + "\n", encoding="utf-8")
     opencode_path.write_text(json.dumps(opencode_v1, indent=2) + "\n", encoding="utf-8")
 
-    # 1. --dry-run must detect all legacy items without mutating any file or directory.
+    # 1. --dry-run must detect all legacy items (including retired OMC/OMX) without mutating files.
     dry = subprocess.run(
         [bash_exe, str(script_path), "--dry-run", "--home", str(fake_home)],
         capture_output=True,
@@ -2515,14 +2587,22 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     assert dry.returncode == 0, f"--dry-run failed: {dry.stderr}\n{dry.stdout}"
     assert "CLEAN_LEGACY_HOOKS_OK=1 mode=dry-run" in dry.stdout
     assert "files_changed=4" in dry.stdout
+    assert "legacy_entries_found=14" in dry.stdout
     assert "orca_hooks_preserved=4" in dry.stdout
-    assert "upstream_omc_omx_preserved=3" in dry.stdout
-    assert "dirs_found=1" in dry.stdout
+    assert "dirs_found=6" in dry.stdout
+    assert "upstream_omc_omx_preserved" not in dry.stdout
     assert legacy_dir.is_dir()
+    assert omc_cache_dir.is_dir()
+    assert omx_cache_dir.is_dir()
+    assert omc_cfg_dir.is_dir()
+    assert claude_omc_cfg_dir.is_dir()
+    assert omx_user_cache_dir.is_dir()
+    assert omp_cfg_file.is_file()
+    assert orca_hook_file.is_file()
     assert json.loads(claude_path.read_text(encoding="utf-8")) == claude_cfg
 
-    # 2. --apply must surgically strip legacy items, migrate OpenCode V2, create backups,
-    #    and strictly preserve all official Orca + clean user-scope OMC/OMX hooks.
+    # 2. --apply must surgically strip legacy & retired OMC/OMX residue, migrate OpenCode V2,
+    #    create backups, and strictly preserve official Orca + native/non-legacy user hooks + omp.
     applied = subprocess.run(
         [bash_exe, str(script_path), "--apply", "--home", str(fake_home)],
         capture_output=True,
@@ -2532,25 +2612,30 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     assert applied.returncode == 0, f"--apply failed: {applied.stderr}\n{applied.stdout}"
     assert "CLEAN_LEGACY_HOOKS_OK=1 mode=apply" in applied.stdout
     assert "files_changed=4" in applied.stdout
+    assert "legacy_entries_found=14" in applied.stdout
     assert "orca_hooks_preserved=4" in applied.stdout
-    assert "upstream_omc_omx_preserved=3" in applied.stdout
-    assert "dirs_found=1" in applied.stdout
+    assert "dirs_found=6" in applied.stdout
+    assert "upstream_omc_omx_preserved" not in applied.stdout
     assert not legacy_dir.exists()
-    assert (omc_cache_dir / "hooks.json").is_file()
-    assert (omx_cache_dir / "hooks.json").is_file()
+    assert not (fake_home / ".claude" / "plugins" / "cache" / "omc").exists()
+    assert not (fake_home / ".codex" / "plugins" / "cache" / "oh-my-codex-local").exists()
+    assert not omc_cfg_dir.exists()
+    assert not claude_omc_cfg_dir.exists()
+    assert not omx_user_cache_dir.exists()
+    assert omp_cfg_file.is_file()
+    assert orca_hook_file.is_file()
 
     cleaned_claude = json.loads(claude_path.read_text(encoding="utf-8"))
     assert cleaned_claude["model"] == "opus"
     assert cleaned_claude["statusLine"] == {"type": "command", "command": "echo ok"}
     assert cleaned_claude["enabledPlugins"] == {
-        "oh-my-claudecode@omc": True,
         "my-safe-plugin": True,
+        "oh-my-pi@omp": True,
     }
     stop_hooks = cleaned_claude["hooks"]["Stop"][0]["hooks"]
-    assert len(stop_hooks) == 3
+    assert len(stop_hooks) == 2
     assert ".orca/agent-hooks/claude-stop.sh" in stop_hooks[0]["command"]
-    assert "oh-my-claudecode/5.8.9/hooks/run.mjs" in stop_hooks[1]["command"]
-    assert "tier0-quant-falsification-check" in stop_hooks[2]["command"]
+    assert "tier0-quant-falsification-check" in stop_hooks[1]["command"]
 
     cleaned_gemini = json.loads(gemini_path.read_text(encoding="utf-8"))
     gem_hooks = cleaned_gemini["hooks"]["SessionEnd"][0]["hooks"]
@@ -2561,7 +2646,7 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     cleaned_codex = json.loads(codex_path.read_text(encoding="utf-8"))
     assert len(cleaned_codex["hooks"]["Stop"]) == 2
     assert ".orca/agent-hooks/codex-stop.sh" in cleaned_codex["hooks"]["Stop"][0]["command"]
-    assert "oh-my-codex/0.22.29/hooks/stop.mjs" in cleaned_codex["hooks"]["Stop"][1]["command"]
+    assert "codex-native-audit.sh" in cleaned_codex["hooks"]["Stop"][1]["command"]
 
     cleaned_oc = json.loads(opencode_path.read_text(encoding="utf-8"))
     assert cleaned_oc["plugins"] == []
@@ -2583,7 +2668,917 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     assert "files_changed=0 legacy_entries_found=0 orca_hooks_preserved=4 dirs_found=0" in (
         second.stdout
     )
-    assert "upstream_omc_omx_preserved=3" in second.stdout
+    assert "upstream_omc_omx_preserved" not in second.stdout
+
+
+def test_grand_reset_powershell_omc_omx_removal_and_verification(tmp_path: Path) -> None:
+    """Verify PowerShell setup/verify scripts purge OMC/OMX while preserving Orca/native/omp."""
+    setup_ps1 = REPO_ROOT / "scripts" / "grand_reset" / "02_runtimes_agy_orca_setup.ps1"
+    verify_ps1 = REPO_ROOT / "scripts" / "grand_reset" / "verify_grand_reset.ps1"
+    setup_txt = setup_ps1.read_text(encoding="utf-8")
+    verify_txt = verify_ps1.read_text(encoding="utf-8")
+
+    # 1. Static / contract checks across both PowerShell scripts.
+    for label, txt in (
+        ("02_runtimes_agy_orca_setup.ps1", setup_txt),
+        ("verify_grand_reset.ps1", verify_txt),
+    ):
+        for required in (
+            "oh-my-claudecode",
+            "oh-my-claude-sisyphus",
+            "oh-my-codex",
+            "oh-my-codex-local",
+            "codex@openai-codex",
+            "claude-omc",
+            "enabledPlugins",
+            ".orca",
+            "agent-hooks",
+        ):
+            assert required in txt, f"{label} missing retired OMC/OMX or Orca token {required!r}"
+        assert "oh-my-pi" not in txt or "oh-my-pi (.omp" in txt, (
+            f"{label} must never target oh-my-pi/omp for removal"
+        )
+        assert '(Join-Path $HomeDir ".omp")' not in txt
+        assert '(Join-Path $ProfileRoot ".omp")' not in txt
+
+    for fn in (
+        "function Test-IsLegacyUserHookCommand",
+        "function Test-IsLegacyPluginKey",
+        "function Invoke-ScrubClaudeSettingsLegacyHooks",
+    ):
+        assert fn in setup_txt, f"02_runtimes_agy_orca_setup.ps1 missing {fn}"
+    assert "function Test-UserLegacyHooksClean" in verify_txt
+    assert "$LegacyHookCaches" in setup_txt
+    assert "$LegacyPluginKeyPattern" in setup_txt
+    assert "$UserLegacyPluginKeyRx" in verify_txt
+
+    pwsh_exe = _resolve_pwsh_exe()
+    if os.name == "nt":
+        assert pwsh_exe is not None
+    if pwsh_exe is None:
+        return
+
+    # 2. Live pwsh AST extraction + end-to-end execution in tmp_path fake home.
+    fake_home = tmp_path / "ps_fake_home"
+    (fake_home / ".claude").mkdir(parents=True)
+    (fake_home / ".gemini" / "config").mkdir(parents=True)
+    (fake_home / ".codex").mkdir(parents=True)
+
+    retired_dirs = [
+        fake_home / ".claude" / "plugins" / "cache" / "openai-codex",
+        fake_home / ".claude" / "plugins" / "cache" / "omc",
+        fake_home / ".codex" / "plugins" / "cache" / "oh-my-codex-local",
+        fake_home / ".config" / "omc",
+        fake_home / ".config" / "claude-omc",
+        fake_home / ".cache" / "oh-my-codex",
+    ]
+    for rdir in retired_dirs:
+        rdir.mkdir(parents=True)
+        (rdir / "residue.txt").write_text("retired", encoding="utf-8")
+
+    omp_cfg_file = fake_home / ".omp" / "agent" / "config.json"
+    omp_cfg_file.parent.mkdir(parents=True)
+    omp_cfg_file.write_text('{"omp": true}\n', encoding="utf-8")
+    orca_hook_file = fake_home / ".orca" / "agent-hooks" / "claude-stop.sh"
+    orca_hook_file.parent.mkdir(parents=True)
+    orca_hook_file.write_text("#!/usr/bin/env sh\n", encoding="utf-8")
+
+    orca_root = f"{fake_home}/.orca/agent-hooks"
+    claude_cfg = {
+        "model": "opus",
+        "enabledPlugins": {
+            "codex@openai-codex": True,
+            "oh-my-claudecode@omc": True,
+            "oh-my-claude-sisyphus@omc": True,
+            "oh-my-codex@oh-my-codex-local": True,
+            "my-safe-plugin": True,
+            "oh-my-pi@omp": True,
+        },
+        "hooks": {
+            "Stop": [
+                {
+                    "matcher": "",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"sh {orca_root}/claude-stop.sh orca-agent-hook-form=2",
+                        },
+                        {
+                            "type": "command",
+                            "command": (
+                                f"node {fake_home}/.claude/plugins/cache/omc/"
+                                "oh-my-claudecode/5.8.9/hooks/run.mjs"
+                            ),
+                        },
+                        {
+                            "type": "command",
+                            "command": "node /opt/oh-my-claude-sisyphus/hook.mjs",
+                        },
+                        {
+                            "type": "command",
+                            "command": f"python3 {fake_home}/scripts/harness_directive_hook.py",
+                        },
+                        {
+                            "type": "command",
+                            "command": "echo tier0-quant-falsification-check",
+                        },
+                        {
+                            "type": "command",
+                            "command": "/usr/local/bin/rtk-rewrite.sh",
+                        },
+                    ],
+                }
+            ]
+        },
+    }
+    codex_cfg = {
+        "hooks": {
+            "Stop": [
+                {"type": "command", "command": f"{orca_root}/codex-stop.sh"},
+                {"type": "command", "command": f"{fake_home}/bin/codex-native-audit.sh"},
+                {
+                    "type": "command",
+                    "command": (
+                        f"node {fake_home}/.codex/plugins/cache/oh-my-codex-local/"
+                        "oh-my-codex/0.22.29/hooks/stop.mjs"
+                    ),
+                },
+                {"type": "command", "command": "/usr/local/bin/rtk hook"},
+            ]
+        }
+    }
+    agy_hooks_cfg = {
+        "orca-status": {
+            "PreInvocation": [
+                {"type": "command", "command": f"/bin/sh {orca_root}/antigravity-hook.sh"},
+                {"type": "command", "command": f"/bin/sh {fake_home}/bin/agy-native-check.sh"},
+                {
+                    "type": "command",
+                    "command": "node /tmp/oh-my-claudecode/hooks/pre.mjs",
+                },
+            ]
+        }
+    }
+    gemini_cfg = {
+        "hooks": {
+            "SessionEnd": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f'ORCA_AGENT_HOOK_ROOT="{orca_root}" sh hook.sh',
+                        },
+                        {
+                            "type": "command",
+                            "command": "echo gemini-native-session-end",
+                        },
+                        {
+                            "type": "command",
+                            "command": "node /tmp/oh-my-codex/hooks/end.mjs",
+                        },
+                    ]
+                }
+            ]
+        }
+    }
+
+    claude_path = fake_home / ".claude" / "settings.json"
+    codex_path = fake_home / ".codex" / "hooks.json"
+    agy_hooks_path = fake_home / ".gemini" / "config" / "hooks.json"
+    gemini_path = fake_home / ".gemini" / "settings.json"
+
+    claude_orig_text = json.dumps(claude_cfg, indent=2) + "\n"
+    claude_path.write_text(claude_orig_text, encoding="utf-8")
+    codex_path.write_text(json.dumps(codex_cfg, indent=2) + "\n", encoding="utf-8")
+    agy_hooks_path.write_text(json.dumps(agy_hooks_cfg, indent=2) + "\n", encoding="utf-8")
+    gemini_path.write_text(json.dumps(gemini_cfg, indent=2) + "\n", encoding="utf-8")
+
+    harness_ps1 = tmp_path / "run_ps_omc_omx_test.ps1"
+    harness_ps1.write_text(
+        "\n".join(
+            [
+                "Set-StrictMode -Version Latest",
+                "$ErrorActionPreference = 'Stop'",
+                "$ns = 'System.Management.Automation.Language'",
+                "$parser = [System.Management.Automation.Language.Parser]",
+                "$tok = $null; $err = $null",
+                f"$setupAst = $parser::ParseFile('{setup_ps1}', [ref]$tok, [ref]$err)",
+                "if ($err.Count -gt 0) { throw ('02 parse errors: ' + ($err | Out-String)) }",
+                "$tok2 = $null; $err2 = $null",
+                f"$verifyAst = $parser::ParseFile('{verify_ps1}', [ref]$tok2, [ref]$err2)",
+                "if ($err2.Count -gt 0) { throw ('verify parse errors: ' + ($err2 | Out-String)) }",
+                "function Load-AstAssign($ast, [string]$varName) {",
+                '    $t = [type]"$ns.AssignmentStatementAst"',
+                "    $node = $ast.FindAll({ param($n) ($n -is $t) -and",
+                "        ($n.Left.Extent.Text -eq $varName) }, $true) | Select-Object -First 1",
+                '    if ($null -eq $node) { throw "Missing assignment $varName" }',
+                "    return $node.Extent.Text",
+                "}",
+                "function Load-AstFunc($ast, [string]$fnName) {",
+                '    $t = [type]"$ns.FunctionDefinitionAst"',
+                "    $node = $ast.FindAll({ param($n) ($n -is $t) -and",
+                "        ($n.Name -eq $fnName) }, $true) | Select-Object -First 1",
+                '    if ($null -eq $node) { throw "Missing function $fnName" }',
+                "    return $node.Extent.Text",
+                "}",
+                f"$HomeDir = '{fake_home}'",
+                "$ClaudeDir = Join-Path $HomeDir '.claude'",
+                "$CodexDir = Join-Path $HomeDir '.codex'",
+                "$AgyDir = Join-Path $HomeDir '.gemini'",
+                "$AgyConfigDir = Join-Path $AgyDir 'config'",
+                "$Timestamp = '20261206T000000Z'",
+                "$setupVars = @(",
+                "    '$LegacyHookCaches', '$OrcaHookPattern',",
+                "    '$LegacyHookPattern', '$LegacyPluginKeyPattern'",
+                ")",
+                "foreach ($v in $setupVars) { Invoke-Expression (Load-AstAssign $setupAst $v) }",
+                "$setupFns = @(",
+                "    'Get-HookEntryCommandText', 'Test-IsLegacyUserHookCommand',",
+                "    'Test-IsLegacyPluginKey', 'Invoke-ScrubClaudeSettingsLegacyHooks',",
+                "    'Save-BackupIfExists', 'Write-Utf8NoBom'",
+                ")",
+                "foreach ($f in $setupFns) { Invoke-Expression (Load-AstFunc $setupAst $f) }",
+                "$verifyVars = @(",
+                "    '$OrcaHookAllowRx', '$UserLegacyHookRx', '$UserLegacyPluginKeyRx'",
+                ")",
+                "foreach ($v in $verifyVars) { Invoke-Expression (Load-AstAssign $verifyAst $v) }",
+                "$verifyFns = @('Get-VerifyHookCommandText', 'Test-UserLegacyHooksClean')",
+                "foreach ($f in $verifyFns) { Invoke-Expression (Load-AstFunc $verifyAst $f) }",
+                "$claudeFile = Join-Path $ClaudeDir 'settings.json'",
+                "$codexFile = Join-Path $CodexDir 'hooks.json'",
+                "$agyFile = Join-Path $AgyConfigDir 'hooks.json'",
+                "$geminiFile = Join-Path $AgyDir 'settings.json'",
+                "$scrub = Get-Command Invoke-ScrubClaudeSettingsLegacyHooks",
+                "$verifyBefore = Test-UserLegacyHooksClean -ProfileRoot $HomeDir",
+                "$dryClaude = & $scrub -SettingsPath $claudeFile -CheckOnly",
+                "$claudeAfterDry = Get-Content -LiteralPath $claudeFile -Raw -Encoding UTF8",
+                "$applyClaude = & $scrub -SettingsPath $claudeFile",
+                "$applyCodex = & $scrub -SettingsPath $codexFile -IsDedicatedHooksFile",
+                "$applyAgy = & $scrub -SettingsPath $agyFile -IsDedicatedHooksFile",
+                "$applyGemini = & $scrub -SettingsPath $geminiFile",
+                "$removedDirs = 0",
+                "foreach ($legacyPath in $LegacyHookCaches) {",
+                "    if (Test-Path -LiteralPath $legacyPath) {",
+                "        Remove-Item -LiteralPath $legacyPath -Recurse -Force",
+                "        $removedDirs++",
+                "    }",
+                "}",
+                "$verifyAfter = Test-UserLegacyHooksClean -ProfileRoot $HomeDir",
+                "$secondClaude = & $scrub -SettingsPath $claudeFile",
+                "$secondCodex = & $scrub -SettingsPath $codexFile -IsDedicatedHooksFile",
+                "$bakFile = Join-Path $ClaudeDir 'settings.json.bak-grand-reset-20261206T000000Z'",
+                "$bakContent = Get-Content -LiteralPath $bakFile -Raw -Encoding UTF8",
+                "[ordered]@{",
+                "    verifyBefore = $verifyBefore",
+                "    dryClaude = $dryClaude",
+                "    dryUnchanged = ($claudeAfterDry -eq $bakContent)",
+                "    applyClaude = $applyClaude",
+                "    applyCodex = $applyCodex",
+                "    applyAgy = $applyAgy",
+                "    applyGemini = $applyGemini",
+                "    removedDirs = $removedDirs",
+                "    verifyAfter = $verifyAfter",
+                "    secondClaude = $secondClaude",
+                "    secondCodex = $secondCodex",
+                "} | ConvertTo-Json -Depth 10 -Compress",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(  # noqa: S603
+        [pwsh_exe, "-NoProfile", "-File", str(harness_ps1)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"pwsh failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    res = json.loads(proc.stdout)
+
+    # Before cleanup: verify_grand_reset.ps1 must flag hooks, plugin keys, and cache dirs.
+    assert res["verifyBefore"]["Clean"] is False
+    assert res["verifyBefore"]["LegacyHookHits"] == 8
+    assert res["verifyBefore"]["LegacyPluginHits"] == 4
+    assert res["verifyBefore"]["LegacyCacheHits"] == 6
+    assert res["verifyBefore"]["TotalLegacyHits"] == 18
+    assert res["verifyBefore"]["OrcaHooksPreserved"] == 4
+
+    # CheckOnly dry-run must detect Claude hooks + plugin keys without mutating the file.
+    assert res["dryClaude"]["Changed"] is True
+    assert res["dryClaude"]["LegacyFound"] == 8
+    assert res["dryClaude"]["LegacyPluginsFound"] == 4
+    assert res["dryClaude"]["OrcaPreserved"] == 1
+    assert res["dryUnchanged"] is True
+
+    # Apply scrub must clean all 4 user configs and remove all 6 retired OMC/OMX cache dirs.
+    assert res["applyClaude"]["LegacyFound"] == 8
+    assert res["applyClaude"]["LegacyPluginsFound"] == 4
+    assert res["applyCodex"]["LegacyFound"] == 2
+    assert res["applyAgy"]["LegacyFound"] == 1
+    assert res["applyGemini"]["LegacyFound"] == 1
+    assert res["removedDirs"] == 6
+
+    # After cleanup: verify_grand_reset.ps1 must pass with 0 legacy hits and 4 Orca hooks preserved.
+    assert res["verifyAfter"]["Clean"] is True
+    assert res["verifyAfter"]["LegacyHookHits"] == 0
+    assert res["verifyAfter"]["LegacyPluginHits"] == 0
+    assert res["verifyAfter"]["LegacyCacheHits"] == 0
+    assert res["verifyAfter"]["TotalLegacyHits"] == 0
+    assert res["verifyAfter"]["OrcaHooksPreserved"] == 4
+
+    # Second scrub must be idempotent.
+    assert res["secondClaude"]["Changed"] is False
+    assert res["secondClaude"]["LegacyFound"] == 0
+    assert res["secondCodex"]["Changed"] is False
+    assert res["secondCodex"]["LegacyFound"] == 0
+
+    # Disk checks: retired cache dirs gone, omp/Orca intact, native hooks & safe plugins preserved.
+    for rdir in retired_dirs:
+        assert not rdir.exists(), f"Retired cache dir not removed: {rdir}"
+    assert omp_cfg_file.is_file()
+    assert orca_hook_file.is_file()
+    assert (fake_home / ".claude" / "settings.json.bak-grand-reset-20261206T000000Z").is_file()
+
+    cleaned_claude = json.loads(claude_path.read_text(encoding="utf-8"))
+    assert cleaned_claude["model"] == "opus"
+    assert cleaned_claude["enabledPlugins"] == {
+        "my-safe-plugin": True,
+        "oh-my-pi@omp": True,
+    }
+    stop_hooks = cleaned_claude["hooks"]["Stop"][0]["hooks"]
+    assert len(stop_hooks) == 2
+    assert ".orca/agent-hooks/claude-stop.sh" in stop_hooks[0]["command"]
+    assert "tier0-quant-falsification-check" in stop_hooks[1]["command"]
+
+    cleaned_codex = json.loads(codex_path.read_text(encoding="utf-8"))
+    assert len(cleaned_codex["hooks"]["Stop"]) == 2
+    assert ".orca/agent-hooks/codex-stop.sh" in cleaned_codex["hooks"]["Stop"][0]["command"]
+    assert "codex-native-audit.sh" in cleaned_codex["hooks"]["Stop"][1]["command"]
+
+    cleaned_agy = json.loads(agy_hooks_path.read_text(encoding="utf-8"))
+    assert len(cleaned_agy["orca-status"]["PreInvocation"]) == 2
+    assert "antigravity-hook.sh" in cleaned_agy["orca-status"]["PreInvocation"][0]["command"]
+    assert "agy-native-check.sh" in cleaned_agy["orca-status"]["PreInvocation"][1]["command"]
+
+    cleaned_gemini = json.loads(gemini_path.read_text(encoding="utf-8"))
+    gem_hooks = cleaned_gemini["hooks"]["SessionEnd"][0]["hooks"]
+    assert len(gem_hooks) == 2
+    assert "ORCA_AGENT_HOOK_ROOT" in gem_hooks[0]["command"]
+    assert "gemini-native-session-end" in gem_hooks[1]["command"]
+
+    for cfg_file in (claude_path, codex_path, agy_hooks_path, gemini_path):
+        body = cfg_file.read_text(encoding="utf-8")
+        for retired_tok in (
+            "oh-my-claudecode",
+            "oh-my-claude-sisyphus",
+            "oh-my-codex",
+            "codex@openai-codex",
+            "harness_directive_hook",
+            "rtk-rewrite",
+        ):
+            assert retired_tok not in body, f"{cfg_file} still contains {retired_tok!r}"
+
+
+def test_full_powershell_setup_and_bash_ordinary_entry_parity(tmp_path: Path) -> None:
+    """Verify full 02_runtimes_agy_orca_setup.ps1 vs clean_legacy_hooks.sh parity."""
+    setup_ps1 = REPO_ROOT / "scripts" / "grand_reset" / "02_runtimes_agy_orca_setup.ps1"
+    verify_ps1 = REPO_ROOT / "scripts" / "grand_reset" / "verify_grand_reset.ps1"
+    clean_sh = REPO_ROOT / "scripts" / "grand_reset" / "clean_legacy_hooks.sh"
+
+    pwsh_exe = _resolve_pwsh_exe()
+    if os.name == "nt":
+        assert pwsh_exe is not None
+    bash_exe = shutil.which("bash")
+    run_bash = os.name != "nt" and bash_exe is not None
+    if pwsh_exe is None and not run_bash:
+        pytest.skip("Neither pwsh nor bash available")
+
+    retired_rel_dirs = (
+        ".claude/plugins/cache/openai-codex",
+        ".claude/plugins/cache/omc",
+        ".codex/plugins/cache/oh-my-codex-local",
+        ".config/omc",
+        ".config/claude-omc",
+        ".cache/oh-my-codex",
+    )
+    profile_rel_paths = (
+        ".claude/settings.json",
+        ".codex/hooks.json",
+        ".gemini/config/hooks.json",
+        ".gemini/settings.json",
+    )
+    native_rel_files = (
+        ".omp/agent/config.json",
+        ".orca/agent-hooks/claude-stop.sh",
+        ".pi/agent/settings.json",
+        ".config/opencode/opencode.json",
+    )
+
+    def _build_nested_obj(depth: int, leaf: str) -> dict[str, Any]:
+        node: Any = leaf
+        for level in range(depth, 0, -1):
+            node = {f"level_{level}": node}
+        return cast(dict[str, Any], node)
+
+    deep_user_obj = _build_nested_obj(14, "preserved-depth-14-leaf")
+
+    def _seed_home(home: Path) -> dict[str, bytes]:
+        (home / ".claude").mkdir(parents=True)
+        (home / ".codex").mkdir(parents=True)
+        (home / ".gemini" / "config").mkdir(parents=True)
+        (home / ".omp" / "agent").mkdir(parents=True)
+        (home / ".orca" / "agent-hooks").mkdir(parents=True)
+        (home / ".pi" / "agent").mkdir(parents=True)
+        (home / ".config" / "opencode").mkdir(parents=True)
+
+        for rel in retired_rel_dirs:
+            rdir = home / rel
+            rdir.mkdir(parents=True, exist_ok=True)
+            (rdir / "residue.txt").write_text("retired\n", encoding="utf-8")
+
+        (home / ".omp" / "agent" / "config.json").write_text('{"omp": true}\n', encoding="utf-8")
+        (home / ".orca" / "agent-hooks" / "claude-stop.sh").write_text(
+            "#!/usr/bin/env sh\n", encoding="utf-8"
+        )
+        (home / ".pi" / "agent" / "settings.json").write_text(
+            '{"piNative": true}\n', encoding="utf-8"
+        )
+        (home / ".config" / "opencode" / "opencode.json").write_text(
+            json.dumps(
+                {
+                    "$schema": "https://opencode.ai/config.json",
+                    "plugins": [],
+                    "model": "omniroute/auto/best-coding",
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        orca_root = f"{home}/.orca/agent-hooks"
+        claude_cfg = {
+            "model": "opus",
+            "statusLine": {"type": "command", "command": "echo ok"},
+            "enabledPlugins": {
+                "codex@openai-codex": True,
+                "oh-my-claudecode@omc": True,
+                "oh-my-claude-sisyphus@omc": True,
+                "oh-my-codex@oh-my-codex-local": True,
+                "safe@test": True,
+                "oh-my-pi@omp": True,
+            },
+            "hooks": {
+                "Stop": [
+                    {
+                        "matcher": "",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": f"sh {orca_root}/claude-stop.sh orca-agent-hook-form=2",
+                            },
+                            {
+                                "type": "command",
+                                "command": (
+                                    f"node {home}/.claude/plugins/cache/omc/"
+                                    "oh-my-claudecode/5.8.9/hooks/run.mjs"
+                                ),
+                            },
+                            {
+                                "type": "command",
+                                "command": "node /opt/oh-my-claude-sisyphus/hook.mjs",
+                            },
+                            {
+                                "type": "command",
+                                "command": f"python3 {home}/scripts/harness_directive_hook.py",
+                            },
+                            {
+                                "type": "command",
+                                "command": "echo tier0-quant-falsification-check",
+                            },
+                            {
+                                "type": "command",
+                                "command": "/usr/local/bin/rtk-rewrite.sh",
+                            },
+                        ],
+                    }
+                ]
+            },
+        }
+        codex_cfg = {
+            "hooks": {
+                "Stop": [
+                    {"type": "command", "command": f"{orca_root}/codex-stop.sh"},
+                    {"type": "command", "command": f"{home}/bin/codex-native-audit.sh"},
+                    {
+                        "type": "command",
+                        "command": (
+                            f"node {home}/.codex/plugins/cache/oh-my-codex-local/"
+                            "oh-my-codex/0.22.29/hooks/stop.mjs"
+                        ),
+                    },
+                    {"type": "command", "command": "/usr/local/bin/rtk hook"},
+                ]
+            }
+        }
+        agy_hooks_cfg = {
+            "orca-status": {
+                "PreInvocation": [
+                    {"type": "command", "command": f"/bin/sh {orca_root}/antigravity-hook.sh"},
+                    {"type": "command", "command": f"/bin/sh {home}/bin/agy-native-check.sh"},
+                    {"type": "command", "command": "node /tmp/oh-my-claudecode/hooks/pre.mjs"},
+                ]
+            }
+        }
+        gemini_cfg = {
+            "theme": "dark",
+            "userMeta": {"owner": "parity-check", "deepNest": deep_user_obj},
+            "enabledPlugins": {
+                "codex@openai-codex": True,
+                "oh-my-claudecode@omc": True,
+                "oh-my-claude-sisyphus@omc": True,
+                "oh-my-codex@oh-my-codex-local": True,
+                "safe@test": True,
+                "oh-my-pi@omp": True,
+            },
+            "hooks": {
+                "SessionEnd": [
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": f'ORCA_AGENT_HOOK_ROOT="{orca_root}" sh hook.sh',
+                            },
+                            {
+                                "type": "command",
+                                "command": "echo gemini-native-session-end",
+                            },
+                            {
+                                "type": "command",
+                                "command": "node /tmp/oh-my-codex/hooks/end.mjs",
+                            },
+                            {
+                                "type": "command",
+                                "command": f"python3 {home}/scripts/harness_directive_hook.py",
+                            },
+                        ]
+                    }
+                ]
+            },
+        }
+
+        originals: dict[str, bytes] = {}
+        for rel, payload in (
+            (".claude/settings.json", claude_cfg),
+            (".codex/hooks.json", codex_cfg),
+            (".gemini/config/hooks.json", agy_hooks_cfg),
+            (".gemini/settings.json", gemini_cfg),
+        ):
+            target = home / rel
+            raw = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+            target.write_bytes(raw)
+            originals[rel] = raw
+        return originals
+
+    def _snapshot_files(root: Path, *, exclude_backups: bool = False) -> dict[str, bytes]:
+        snap: dict[str, bytes] = {}
+        for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            if exclude_backups and ".bak-" in path.name:
+                continue
+            snap[rel] = path.read_bytes()
+        return snap
+
+    def _assert_cleaned_profiles(
+        home: Path,
+        originals: dict[str, bytes],
+        *,
+        bak_glob_prefix: str,
+        expect_gemini_repo_merge: bool,
+    ) -> None:
+        for rel in retired_rel_dirs:
+            assert not (home / rel).exists(), f"Retired dir still exists: {rel}"
+
+        cleaned_claude = json.loads((home / ".claude/settings.json").read_text(encoding="utf-8"))
+        assert cleaned_claude["model"] == "opus"
+        assert cleaned_claude["statusLine"] == {"type": "command", "command": "echo ok"}
+        assert cleaned_claude["enabledPlugins"] == {"safe@test": True, "oh-my-pi@omp": True}
+        claude_hooks = cleaned_claude["hooks"]["Stop"][0]["hooks"]
+        assert len(claude_hooks) == 2
+        assert ".orca/agent-hooks/claude-stop.sh" in claude_hooks[0]["command"]
+        assert "tier0-quant-falsification-check" in claude_hooks[1]["command"]
+
+        cleaned_codex = json.loads((home / ".codex/hooks.json").read_text(encoding="utf-8"))
+        assert len(cleaned_codex["hooks"]["Stop"]) == 2
+        assert ".orca/agent-hooks/codex-stop.sh" in cleaned_codex["hooks"]["Stop"][0]["command"]
+        assert "codex-native-audit.sh" in cleaned_codex["hooks"]["Stop"][1]["command"]
+
+        cleaned_agy = json.loads((home / ".gemini/config/hooks.json").read_text(encoding="utf-8"))
+        agy_list = cleaned_agy["orca-status"]["PreInvocation"]
+        assert len(agy_list) == 2
+        assert "antigravity-hook.sh" in agy_list[0]["command"]
+        assert "agy-native-check.sh" in agy_list[1]["command"]
+
+        cleaned_gemini = json.loads((home / ".gemini/settings.json").read_text(encoding="utf-8"))
+        assert cleaned_gemini["theme"] == "dark"
+        assert cleaned_gemini["userMeta"] == {
+            "owner": "parity-check",
+            "deepNest": deep_user_obj,
+        }
+        assert cleaned_gemini["enabledPlugins"] == {"safe@test": True, "oh-my-pi@omp": True}
+        gem_hooks = cleaned_gemini["hooks"]["SessionEnd"][0]["hooks"]
+        assert len(gem_hooks) == 2
+        assert "ORCA_AGENT_HOOK_ROOT" in gem_hooks[0]["command"]
+        assert "gemini-native-session-end" in gem_hooks[1]["command"]
+        if expect_gemini_repo_merge:
+            assert cleaned_gemini["context"] == {"fileName": ["AGENTS.md", "GEMINI.md"]}
+            assert set(cleaned_gemini["mcpServers"]) == {
+                "codebase-memory",
+                "xerj",
+                "nautilus-engine",
+                "edgartools",
+            }
+
+        for rel in profile_rel_paths:
+            body = (home / rel).read_text(encoding="utf-8")
+            for retired_tok in (
+                "oh-my-claudecode",
+                "oh-my-claude-sisyphus",
+                "oh-my-codex",
+                "codex@openai-codex",
+                "harness_directive_hook",
+                "rtk-rewrite",
+                "/rtk hook",
+            ):
+                assert retired_tok not in body, f"{rel} still contains {retired_tok!r}"
+            target = home / rel
+            baks = sorted(target.parent.glob(f"{target.name}.{bak_glob_prefix}*"))
+            assert len(baks) == 1, f"Expected exactly 1 backup for {rel}, got {baks}"
+            assert baks[0].read_bytes() == originals[rel], f"Backup bytes mismatch for {rel}"
+
+    checked_homes: list[Path] = []
+
+    if run_bash:
+        assert bash_exe is not None
+        bash_home = tmp_path / "bash_home"
+        bash_originals = _seed_home(bash_home)
+        bash_before_dry = _snapshot_files(bash_home)
+        bash_native_before = {rel: (bash_home / rel).read_bytes() for rel in native_rel_files}
+
+        dry_bash = subprocess.run(  # noqa: S603
+            [bash_exe, str(clean_sh), "--dry-run", "--home", str(bash_home)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dry_bash.returncode == 0, dry_bash.stdout + dry_bash.stderr
+        assert "CLEAN_LEGACY_HOOKS_OK=1 mode=dry-run" in dry_bash.stdout
+        assert "files_changed=4" in dry_bash.stdout
+        assert "orca_hooks_preserved=4" in dry_bash.stdout
+        assert "dirs_found=6" in dry_bash.stdout
+        assert _snapshot_files(bash_home) == bash_before_dry
+
+        apply_bash_1 = subprocess.run(  # noqa: S603
+            [bash_exe, str(clean_sh), "--apply", "--home", str(bash_home)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert apply_bash_1.returncode == 0, apply_bash_1.stdout + apply_bash_1.stderr
+        assert "CLEAN_LEGACY_HOOKS_OK=1 mode=apply" in apply_bash_1.stdout
+        _assert_cleaned_profiles(
+            bash_home,
+            bash_originals,
+            bak_glob_prefix="bak-clean-legacy-hooks-",
+            expect_gemini_repo_merge=False,
+        )
+        for rel, orig_bytes in bash_native_before.items():
+            assert (bash_home / rel).read_bytes() == orig_bytes
+
+        bash_after_1_all = _snapshot_files(bash_home, exclude_backups=False)
+        apply_bash_2 = subprocess.run(  # noqa: S603
+            [bash_exe, str(clean_sh), "--apply", "--home", str(bash_home)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert apply_bash_2.returncode == 0, apply_bash_2.stdout + apply_bash_2.stderr
+        assert "files_changed=0 legacy_entries_found=0 orca_hooks_preserved=4 dirs_found=0" in (
+            apply_bash_2.stdout
+        )
+        assert _snapshot_files(bash_home, exclude_backups=False) == bash_after_1_all
+        checked_homes.append(bash_home)
+
+    if pwsh_exe is not None:
+        ps_home = tmp_path / "ps_home"
+        ps_originals = _seed_home(ps_home)
+        ps_before_dry = _snapshot_files(ps_home)
+        ps_native_before = {rel: (ps_home / rel).read_bytes() for rel in native_rel_files}
+
+        ps_env = {k: v for k, v in os.environ.items() if k != "EDGAR_IDENTITY"}
+        ps_runner = tmp_path / "run_full_setup_02.ps1"
+        ps_runner.write_text(
+            "\n".join(
+                [
+                    "param([switch]$DryRun)",
+                    "Set-StrictMode -Version Latest",
+                    "$ErrorActionPreference = 'Stop'",
+                    "function Get-NetTCPConnection { @() }",
+                    "function orca {",
+                    "    param([Parameter(ValueFromRemainingArguments=$true)]$Args)",
+                    '    \'{"ok":true,"result":{"totalCount":0}}\'',
+                    "}",
+                    (
+                        f"& '{setup_ps1}' -RepoRoot '{REPO_ROOT}' "
+                        f"-HomeDir '{ps_home}' -SkipSkillsSync -DryRun:$DryRun"
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        dry_ps = subprocess.run(  # noqa: S603
+            [pwsh_exe, "-NoProfile", "-File", str(ps_runner), "-DryRun"],
+            env=ps_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dry_ps.returncode == 0, dry_ps.stdout + dry_ps.stderr
+        assert "[DRY-RUN]" in dry_ps.stdout
+        assert "legacy=17" in dry_ps.stdout, dry_ps.stdout
+        assert "orca_preserved=4" in dry_ps.stdout, dry_ps.stdout
+        assert str(ps_home / ".gemini" / "settings.json") in dry_ps.stdout, dry_ps.stdout
+        assert _snapshot_files(ps_home) == ps_before_dry
+
+        apply_ps_1 = subprocess.run(  # noqa: S603
+            [pwsh_exe, "-NoProfile", "-File", str(ps_runner)],
+            env=ps_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert apply_ps_1.returncode == 0, apply_ps_1.stdout + apply_ps_1.stderr
+        assert "[GRAND-RESET 02 OK]" in apply_ps_1.stdout
+        assert "PurgedLegacy=23" in apply_ps_1.stdout, apply_ps_1.stdout
+        assert "WARNING:" not in (apply_ps_1.stdout + apply_ps_1.stderr), (
+            apply_ps_1.stdout + apply_ps_1.stderr
+        )
+        assert "truncated" not in (apply_ps_1.stdout + apply_ps_1.stderr).lower(), (
+            apply_ps_1.stdout + apply_ps_1.stderr
+        )
+        _assert_cleaned_profiles(
+            ps_home,
+            ps_originals,
+            bak_glob_prefix="bak-grand-reset-",
+            expect_gemini_repo_merge=True,
+        )
+        for rel, orig_bytes in ps_native_before.items():
+            assert (ps_home / rel).read_bytes() == orig_bytes
+
+        # P3-1: Full-home snapshot (active files AND backup file set + mtimes) must be a
+        # 100% byte-and-file-set no-op on repeat apply (zero extra .bak-* files).
+        ps_after_1_all = _snapshot_files(ps_home, exclude_backups=False)
+        ps_after_1_mtimes = {rel: (ps_home / rel).stat().st_mtime_ns for rel in ps_after_1_all}
+        ps_baks_after_1 = sorted(
+            p.relative_to(ps_home).as_posix() for p in ps_home.rglob("*.bak-grand-reset-*")
+        )
+        assert len(ps_baks_after_1) == 4, ps_baks_after_1
+
+        apply_ps_2 = subprocess.run(  # noqa: S603
+            [pwsh_exe, "-NoProfile", "-File", str(ps_runner)],
+            env=ps_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert apply_ps_2.returncode == 0, apply_ps_2.stdout + apply_ps_2.stderr
+        assert "[GRAND-RESET 02 OK]" in apply_ps_2.stdout
+        assert "PurgedLegacy=0" in apply_ps_2.stdout, apply_ps_2.stdout
+        assert "WARNING:" not in (apply_ps_2.stdout + apply_ps_2.stderr), (
+            apply_ps_2.stdout + apply_ps_2.stderr
+        )
+        ps_after_2_all = _snapshot_files(ps_home, exclude_backups=False)
+        second_all_identical = ps_after_2_all == ps_after_1_all
+        assert second_all_identical is True, (
+            set(ps_after_2_all) ^ set(ps_after_1_all),
+            [k for k in ps_after_1_all if ps_after_2_all.get(k) != ps_after_1_all[k]],
+        )
+        ps_after_2_mtimes = {rel: (ps_home / rel).stat().st_mtime_ns for rel in ps_after_2_all}
+        assert ps_after_2_mtimes == ps_after_1_mtimes
+        ps_baks_after_2 = sorted(
+            p.relative_to(ps_home).as_posix() for p in ps_home.rglob("*.bak-grand-reset-*")
+        )
+        assert ps_baks_after_2 == ps_baks_after_1
+        gemini_baks = list((ps_home / ".gemini").glob("settings.json.bak-grand-reset-*"))
+        assert len(gemini_baks) == 1, gemini_baks
+        checked_homes.append(ps_home)
+
+        # P2-2 fail-closed negative control: nesting deeper than 100 throws before overwriting.
+        over_depth_home = tmp_path / "ps_over_depth_home"
+        (over_depth_home / ".gemini").mkdir(parents=True)
+        over_depth_target = over_depth_home / ".gemini" / "settings.json"
+        over_depth_payload = {
+            "theme": "dark",
+            "tooDeep": _build_nested_obj(105, "over-100-leaf"),
+        }
+        over_depth_raw = (json.dumps(over_depth_payload) + "\n").encode("utf-8")
+        over_depth_target.write_bytes(over_depth_raw)
+        over_depth_runner = tmp_path / "run_over_depth_setup_02.ps1"
+        over_depth_runner.write_text(
+            "\n".join(
+                [
+                    "Set-StrictMode -Version Latest",
+                    "$ErrorActionPreference = 'Stop'",
+                    "function Get-NetTCPConnection { @() }",
+                    "function orca {",
+                    "    param([Parameter(ValueFromRemainingArguments=$true)]$Args)",
+                    '    \'{"ok":true,"result":{"totalCount":0}}\'',
+                    "}",
+                    (
+                        f"& '{setup_ps1}' -RepoRoot '{REPO_ROOT}' "
+                        f"-HomeDir '{over_depth_home}' -SkipSkillsSync"
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        over_depth_proc = subprocess.run(  # noqa: S603
+            [pwsh_exe, "-NoProfile", "-File", str(over_depth_runner)],
+            env=ps_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert over_depth_proc.returncode != 0, over_depth_proc.stdout + over_depth_proc.stderr
+        assert "truncated at depth 100" in (over_depth_proc.stdout + over_depth_proc.stderr)
+        assert over_depth_target.read_bytes() == over_depth_raw
+
+        # Verify verify_grand_reset.ps1 reports clean on both cleaned homes.
+        verify_harness = tmp_path / "run_verify_clean.ps1"
+        homes_ps_array = ", ".join(f"'{h}'" for h in checked_homes)
+        verify_harness.write_text(
+            "\n".join(
+                [
+                    "Set-StrictMode -Version Latest",
+                    "$ErrorActionPreference = 'Stop'",
+                    "$ns = 'System.Management.Automation.Language'",
+                    "$parser = [System.Management.Automation.Language.Parser]",
+                    "$tok = $null; $err = $null",
+                    f"$verifyAst = $parser::ParseFile('{verify_ps1}', [ref]$tok, [ref]$err)",
+                    "if ($err.Count -gt 0) { throw ($err | Out-String) }",
+                    "function Load-AstAssign($ast, [string]$varName) {",
+                    '    $t = [type]"$ns.AssignmentStatementAst"',
+                    "    $node = $ast.FindAll({ param($n) ($n -is $t) -and",
+                    "        ($n.Left.Extent.Text -eq $varName) }, $true) | Select-Object -First 1",
+                    '    if ($null -eq $node) { throw "Missing assignment $varName" }',
+                    "    return $node.Extent.Text",
+                    "}",
+                    "function Load-AstFunc($ast, [string]$fnName) {",
+                    '    $t = [type]"$ns.FunctionDefinitionAst"',
+                    "    $node = $ast.FindAll({ param($n) ($n -is $t) -and",
+                    "        ($n.Name -eq $fnName) }, $true) | Select-Object -First 1",
+                    '    if ($null -eq $node) { throw "Missing function $fnName" }',
+                    "    return $node.Extent.Text",
+                    "}",
+                    "$vVars = @('$OrcaHookAllowRx', '$UserLegacyHookRx', '$UserLegacyPluginKeyRx')",
+                    "foreach ($v in $vVars) {",
+                    "    Invoke-Expression (Load-AstAssign $verifyAst $v)",
+                    "}",
+                    "foreach ($f in @('Get-VerifyHookCommandText', 'Test-UserLegacyHooksClean')) {",
+                    "    Invoke-Expression (Load-AstFunc $verifyAst $f)",
+                    "}",
+                    "$out = [ordered]@{}",
+                    f"foreach ($h in @({homes_ps_array})) {{",
+                    "    $out[$h] = Test-UserLegacyHooksClean -ProfileRoot $h",
+                    "}",
+                    "$out | ConvertTo-Json -Depth 10 -Compress",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ver_proc = subprocess.run(  # noqa: S603
+            [pwsh_exe, "-NoProfile", "-File", str(verify_harness)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ver_proc.returncode == 0, ver_proc.stdout + ver_proc.stderr
+        ver_res = json.loads(ver_proc.stdout)
+        for home in checked_homes:
+            home_res = ver_res[str(home)]
+            assert home_res["Clean"] is True, (home, home_res)
+            assert home_res["LegacyHookHits"] == 0, (home, home_res)
+            assert home_res["LegacyPluginHits"] == 0, (home, home_res)
+            assert home_res["LegacyCacheHits"] == 0, (home, home_res)
+            assert home_res["TotalLegacyHits"] == 0, (home, home_res)
+            assert home_res["OrcaHooksPreserved"] == 4, (home, home_res)
 
 
 def test_adr0029_live_tier_recipes_and_release_script() -> None:

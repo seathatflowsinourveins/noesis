@@ -2,7 +2,7 @@
   "uid": "tier0-workstation-telemetry",
   "title": "Tier-0 SOTA — Workstation CPU, Memory & Load",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "30s",
   "timezone": "browser",
   "panels": [
@@ -16,6 +16,7 @@
         "defaults": {
           "unit": "percent",
           "decimals": 1,
+          "noValue": "No data",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -29,7 +30,8 @@
       },
       "targets": [
         {
-          "expr": "100 * sum(rate(system_cpu_time_seconds_total{state!=\"idle\"}[2m])) / sum(rate(system_cpu_time_seconds_total[2m]))",
+          "expr": "100 * sum by (job, instance) (rate(system_cpu_time_seconds_total{state!=\"idle\"}[2m])) / sum by (job, instance) (rate(system_cpu_time_seconds_total[2m]))",
+          "legendFormat": "{{instance}}",
           "refId": "A"
         }
       ]
@@ -37,28 +39,41 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "WSL2 Busy Cores (of 48)",
+      "title": "WSL2 Busy vs Logical Cores",
       "gridPos": {"h": 6, "w": 6, "x": 6, "y": 0},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "fieldConfig": {
         "defaults": {
           "unit": "short",
           "decimals": 2,
+          "noValue": "No data",
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              {"color": "green", "value": null},
-              {"color": "yellow", "value": 16},
-              {"color": "red", "value": 36}
+              {"color": "green", "value": null}
             ]
           }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {"id": "byFrameRefID", "options": "B"},
+            "properties": [
+              {"id": "decimals", "value": 0},
+              {"id": "color", "value": {"mode": "fixed", "fixedColor": "blue"}}
+            ]
+          }
+        ]
       },
       "targets": [
         {
-          "expr": "sum(rate(system_cpu_time_seconds_total{state!=\"idle\"}[2m]))",
+          "expr": "sum by (job, instance) (rate(system_cpu_time_seconds_total{state!=\"idle\"}[2m]))",
+          "legendFormat": "Busy Cores ({{instance}})",
           "refId": "A"
+        },
+        {
+          "expr": "max by (job, instance) (system_cpu_logical_count) or count by (job, instance) (count by (job, instance, cpu) (system_cpu_time_seconds_total))",
+          "legendFormat": "Logical Cores ({{instance}})",
+          "refId": "B"
         }
       ]
     },
@@ -168,7 +183,11 @@
         {"expr": "system_cpu_load_average_1m", "legendFormat": "Load 1m", "refId": "A"},
         {"expr": "system_cpu_load_average_5m", "legendFormat": "Load 5m", "refId": "B"},
         {"expr": "system_cpu_load_average_15m", "legendFormat": "Load 15m", "refId": "C"},
-        {"expr": "system_cpu_logical_count", "legendFormat": "Logical vCPUs", "refId": "D"}
+        {
+          "expr": "max by (job, instance) (system_cpu_logical_count) or count by (job, instance) (count by (job, instance, cpu) (system_cpu_time_seconds_total))",
+          "legendFormat": "Logical vCPUs ({{instance}})",
+          "refId": "D"
+        }
       ]
     }
   ]
