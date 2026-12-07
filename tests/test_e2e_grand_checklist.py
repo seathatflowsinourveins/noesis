@@ -1604,39 +1604,221 @@ def test_canonical_37_gate_conservation_and_unique_ids() -> None:
     assert parsed_ids[26] == "wsl_direct_sdk_key_attribution_meter_and_omniroute_retired"
 
 
-def test_public_repo_sanitization_zero_private_data() -> None:
-    # Build forbidden operator tokens dynamically so this test itself triggers 0 gitleaks hits.
-    private_tokens = [
-        "100." + "110.115.22",
-        "noe" + "ron",
-        "apo" + "th",
-        "so" + "ta@",
-        "LG " + "TV",
-        "SS" + "CR2",
-        "4808" + "f8df",
-        "WSL-" + "A02",
-        "WSL-" + "A03",
-        "399." + "65",
-        "508" + "20",
-        "660" + "60",
-        "887a" + "f84c",
-        "75e3" + "aadd",
-        "7593" + "1faf",
-        "2bcb" + "803d",
-        "6765" + "aca6",
-        "msgbatch_" + "01TVk7",
-    ]
-    home_path_rx = re.compile(
-        r"(?:/[Uu]sers/|/home/|/mnt/[A-Za-z]/[Uu]sers/|[A-Za-z]:[/\\][Uu]sers[/\\])([A-Za-z0-9._-]+)[/\\]"
-    )
+TEST_FILE_PATH = Path(__file__).resolve()
 
-    for target in (SCRIPT_PATH, EXAMPLE_ENV_PATH):
+_ALLOWED_SYNTHETIC_CGNAT_IPS: frozenset[str] = frozenset({WIN_HOST_SYNTH, MAC_IP_SYNTH})
+_CGNAT_CIDR_NETWORK = "100.64.0.0/10"
+_CGNAT_CIDR_BASE = _CGNAT_CIDR_NETWORK.split("/", 1)[0]
+_ALLOWED_HOME_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"example", "example_user", "operator", "user", "runner", "placeholder"}
+)
+_ALLOWED_EMAIL_DOMAINS: frozenset[str] = frozenset(
+    {"example.com", "example.invalid", "users.noreply.github.com"}
+)
+_ALLOWED_TAILNET_HOSTS: frozenset[str] = frozenset({"example-host.ts.net", "example.ts.net"})
+
+_CGNAT_IP_RX = re.compile(
+    r"(?<![0-9.])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\."
+    r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![0-9.])"
+)
+_HOME_PATH_RX = re.compile(
+    r"(?:/[Uu]sers/|/home/|/mnt/[A-Za-z]/[Uu]sers/|[A-Za-z]:[/\\][Uu]sers[/\\])([A-Za-z0-9._-]+)"
+)
+_HEX_DIGEST_RX = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{64}|[0-9A-Fa-f]{40})(?![0-9A-Fa-f])")
+_UUID_LITERAL_RX = re.compile(
+    r"(?<![0-9A-Fa-f])"
+    r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+    r"(?![0-9A-Fa-f])"
+)
+_SECRET_LITERAL_RX = re.compile(
+    r"(?:"
+    r"sk-(?:ant|proj|live|test)-[A-Za-z0-9_-]{12,}"
+    r"|AIzaSy[A-Za-z0-9_-]{16,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|xox[baprs]-[A-Za-z0-9-]{12,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]{16,}-----END"
+    r")"
+)
+_MSGBATCH_TOKEN_RX = re.compile(r"\bmsgbatch_([A-Za-z0-9_-]{4,})\b")
+_EMAIL_RX = re.compile(r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+_SSH_USER_IP_RX = re.compile(r"(?<![A-Za-z0-9._-])([A-Za-z0-9._-]+)@(\d{1,3}(?:\.\d{1,3}){3})\b")
+_TAILNET_HOST_RX = re.compile(r"\b([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.ts\.net)\b", re.IGNORECASE)
+
+
+def _is_synthetic_hex_digest(digest: str) -> bool:
+    low = digest.lower()
+    if len(set(low)) == 1:
+        return True
+    leading_zeros = len(low) - len(low.lstrip("0"))
+    if leading_zeros >= len(low) - 4:
+        return True
+    for motif in ("deadbeef", "0123456789abcdef", "01234567", "abcdef", "cafe", "babe"):
+        repeated = (motif * (len(low) // len(motif) + 1))[: len(low)]
+        if low == repeated:
+            return True
+    return False
+
+
+def _is_synthetic_uuid(val: str) -> bool:
+    low = val.lower()
+    if re.fullmatch(r"00000000-0000-[0-9a-f]000-[0-9a-f]000-00000000[0-9a-f]{4}", low):
+        return True
+    parts = low.split("-")
+    return all(len(set(part)) == 1 for part in parts)
+
+
+def _is_synthetic_msgbatch(payload: str) -> bool:
+    low = payload.lower()
+    return low.startswith(("synth_", "example_", "placeholder_", "dummy_", "test_"))
+
+
+def _find_private_data_violations(text: str, *, source_name: str) -> list[str]:
+    violations: list[str] = []
+
+    for m in _SECRET_LITERAL_RX.finditer(text):
+        lineno = text.count("\n", 0, m.start()) + 1
+        violations.append(f"{source_name}:{lineno}: [secret_literal] secret-like literal detected")
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        for m in _CGNAT_IP_RX.finditer(line):
+            ip = m.group(0)
+            is_cidr_range = ip == _CGNAT_CIDR_BASE and line[m.end() : m.end() + 3] == "/10"
+            if not is_cidr_range and ip not in _ALLOWED_SYNTHETIC_CGNAT_IPS:
+                violations.append(
+                    f"{source_name}:{lineno}: [cgnat_ip] non-allowlisted Tailscale CGNAT IPv4"
+                )
+
+        for m in _HOME_PATH_RX.finditer(line):
+            user_seg = m.group(1)
+            if user_seg.lower() not in _ALLOWED_HOME_PLACEHOLDERS:
+                violations.append(
+                    f"{source_name}:{lineno}: [home_path] non-placeholder user home directory"
+                )
+
+        for m in _HEX_DIGEST_RX.finditer(line):
+            if not _is_synthetic_hex_digest(m.group(0)):
+                violations.append(
+                    f"{source_name}:{lineno}: [hex_digest] non-synthetic "
+                    f"{len(m.group(0))}-hex digest literal"
+                )
+
+        for m in _UUID_LITERAL_RX.finditer(line):
+            if not _is_synthetic_uuid(m.group(0)):
+                violations.append(
+                    f"{source_name}:{lineno}: [uuid_literal] non-synthetic UUID literal"
+                )
+
+        for m in _MSGBATCH_TOKEN_RX.finditer(line):
+            if not _is_synthetic_msgbatch(m.group(1)):
+                violations.append(
+                    f"{source_name}:{lineno}: [batch_token] non-synthetic msgbatch_ identifier"
+                )
+
+        for m in _EMAIL_RX.finditer(line):
+            domain = m.group(2).lower()
+            if domain not in _ALLOWED_EMAIL_DOMAINS:
+                violations.append(
+                    f"{source_name}:{lineno}: [private_email] non-placeholder email domain"
+                )
+
+        for m in _SSH_USER_IP_RX.finditer(line):
+            user_seg = m.group(1).lower()
+            if user_seg not in _ALLOWED_HOME_PLACEHOLDERS:
+                violations.append(
+                    f"{source_name}:{lineno}: [ssh_user_target] non-placeholder SSH user@IP target"
+                )
+
+        for m in _TAILNET_HOST_RX.finditer(line):
+            host = m.group(1).lower()
+            if host not in _ALLOWED_TAILNET_HOSTS:
+                violations.append(
+                    f"{source_name}:{lineno}: [tailnet_host] non-placeholder .ts.net hostname"
+                )
+
+    return violations
+
+
+def test_public_repo_sanitization_zero_private_data() -> None:
+    for target in (SCRIPT_PATH, EXAMPLE_ENV_PATH, TEST_FILE_PATH):
         assert target.is_file(), f"Missing tracked file: {target}"
         txt = target.read_text(encoding="utf-8")
-        for tok in private_tokens:
-            assert tok not in txt, f"Private operator token {tok!r} leaked into {target.name}"
-        m = home_path_rx.search(txt)
-        assert m is None, f"Hardcoded home path {m.group(0)!r} leaked into {target.name}"
+        violations = _find_private_data_violations(txt, source_name=target.name)
+        assert violations == [], (
+            f"Private-data structural violations in {target.name}:\n" + "\n".join(violations)
+        )
+
+    example_txt = EXAMPLE_ENV_PATH.read_text(encoding="utf-8")
+    assert re.search(r"/mnt/[A-Za-z]/", example_txt) is None, (
+        "e2e_grand_checklist.example.env must use neutral /path/to/... placeholders, "
+        "not host /mnt/<drive>/ paths"
+    )
+
+
+def test_public_repo_sanitization_rejects_private_patterns_negative_control() -> None:
+    ok_mac_home = "/".join(("", "Users", "example", "repo"))
+    ok_linux_home = "/".join(("", "home", "operator", "workspaces"))
+    clean_sample = "\n".join(
+        [
+            f"WIN_HOST={WIN_HOST_SYNTH}",
+            f"MAC_IP={MAC_IP_SYNTH}",
+            "CIDR=100.64.0.0/10",
+            f"MAC_REPO={ok_mac_home}",
+            f"WSL_REPO={ok_linux_home}",
+            "SHELL_REF=$HOME/workspaces",
+            "PLACEHOLDER_REF=/Users/<user>/repo",
+            "SYNTH_SHA64=" + ("0" * 62) + "01",
+            "SYNTH_SHA40=" + ("1" * 40),
+            "SYNTH_DEAD=" + ("deadbeef" * 8),
+            "SYNTH_SEQ=" + ("01234567" * 8),
+            f"SYNTH_UUID_A={STALE_RUNTIME_SYNTH}",
+            "SYNTH_UUID_B=11111111-2222-3333-4444-555555555555",
+            "SYNTH_BATCH=msgbatch_synth_0000000000000001",
+            "OK_EMAIL_1=tester@example.invalid",
+            "OK_EMAIL_2=dev@example.com",
+            "OK_EMAIL_3=12345+bot@users.noreply.github.com",
+            "OK_USAGE=<user>@<host>",
+            f"OK_SSH=operator@{WIN_HOST_SYNTH}",
+            "OK_TS=example-host.ts.net",
+        ]
+    )
+    assert _find_private_data_violations(clean_sample, source_name="clean") == []
+
+    bad_cgnat_ip = ".".join(("100", "100", "55", "44"))
+    bad_mac_home = "/".join(("", "Users", "realacct", "repo"))
+    bad_linux_home = "/".join(("", "home", "realacct", "work"))
+    bad_sha256 = hashlib.sha256(b"negative-control-sha256").hexdigest()
+    bad_sha1 = hashlib.sha256(b"negative-control-sha1").hexdigest()[:40]
+    uuid_seed = hashlib.sha256(b"negative-control-uuid").hexdigest()
+    bad_uuid = (
+        f"{uuid_seed[0:8]}-{uuid_seed[8:12]}-4{uuid_seed[13:16]}"
+        f"-a{uuid_seed[17:20]}-{uuid_seed[20:32]}"
+    )
+    bad_msgbatch = "msgbatch_" + "01AbCdEfGhIjKlMnOpQr"
+    bad_api_key = "sk-" + "ant-" + "api03_ABCDEFGHIJKLMNOP123456"
+    bad_email = "alice" + "@" + "corp-private.org"
+    bad_ssh_target = "realacct" + "@" + WIN_HOST_SYNTH
+    bad_tailnet_host = "private-node" + ".ts.net"
+
+    reject_cases: tuple[tuple[str, str], ...] = (
+        ("[cgnat_ip]", f"HOST={bad_cgnat_ip}"),
+        ("[home_path]", f"REPO={bad_mac_home}"),
+        ("[home_path]", f"REPO={bad_linux_home}"),
+        ("[hex_digest]", f"SHA256={bad_sha256}"),
+        ("[hex_digest]", f"SHA1={bad_sha1}"),
+        ("[uuid_literal]", f"RUNTIME_ID={bad_uuid}"),
+        ("[batch_token]", f"BATCH_ID={bad_msgbatch}"),
+        ("[secret_literal]", f"API_KEY={bad_api_key}"),
+        ("[private_email]", f"EMAIL={bad_email}"),
+        ("[ssh_user_target]", f"SSH={bad_ssh_target}"),
+        ("[tailnet_host]", f"TAILNET={bad_tailnet_host}"),
+    )
+    for expected_tag, sample in reject_cases:
+        hits = _find_private_data_violations(sample, source_name="negative-control")
+        assert any(expected_tag in h for h in hits), (
+            f"Structural sanitizer failed to reject {expected_tag}; got {hits!r}"
+        )
 
 
 def test_gate36_tailscale_stdin_isolated_and_example_env_wsl_noesis_repo() -> None:
@@ -1647,9 +1829,11 @@ def test_gate36_tailscale_stdin_isolated_and_example_env_wsl_noesis_repo() -> No
 
     example_txt = EXAMPLE_ENV_PATH.read_text(encoding="utf-8")
     assert 'WSL_NOESIS_REPO="/path/to/wsl/noesis"' in example_txt
+    assert 'WIN_PHASE3B_RECEIPT_WSL="/path/to/wsl/phase3b-finalize-receipt.json"' in example_txt
     assert 'WSL_COLD_BACKUP_PATH=""' in example_txt
     assert 'WSL_REMOTE_DOCTOR_RECEIPT_PATH=""' in example_txt
     assert "/mnt/z/noesis" not in example_txt
+    assert "/mnt/z/WSL" not in example_txt
 
     ls_proc = subprocess.run(
         [
