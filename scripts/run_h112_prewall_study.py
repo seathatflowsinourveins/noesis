@@ -95,8 +95,8 @@ SCHEMA_VERSION = "tier0.prewall-h112-falsification-dossier.v1"
 MAX_H112_ARMS = 6
 
 DEFAULT_PREREG_PATH = REPO_ROOT / "evals" / "prewall_h112_prereg.json"
-DEFAULT_DOSSIER_PATH = Path("/mnt/z/sota-data/manifests/h112_prewall_dossier.json")
-DEFAULT_H111_DOSSIER_PATH = Path("/mnt/z/sota-data/manifests/h111_prewall_dossier.json")
+DEFAULT_DOSSIER_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "h112_prewall_dossier.json"
+DEFAULT_H111_DOSSIER_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "h111_prewall_dossier.json"
 DEFAULT_MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
 DEFAULT_MLFLOW_EXPERIMENT = "tier0-sota-h112-falsification"
 DEFAULT_L1_MAX_SPREAD_BPS = 35.0

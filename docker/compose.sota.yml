@@ -4,6 +4,7 @@ x-research-env: &research-env
   HOME: /tmp
   USER: sota
   LOGNAME: sota
+  TIER0_DATA_ROOT: /mnt/z/sota-data
   OMP_NUM_THREADS: "2"
   OPENBLAS_NUM_THREADS: "2"
   MKL_NUM_THREADS: "2"
@@ -142,13 +143,14 @@ services:
       - ${TIER0_REPO_ROOT:-..}:/workspace:ro
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/dagster_home:/var/dagster_home
       - ./dagster.yaml:/var/dagster_home/dagster.yaml:ro
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/prewall-lake:/mnt/z/sota-data/prewall-lake:ro
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/nautilus-catalog:/mnt/z/sota-data/nautilus-catalog
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests:/mnt/z/sota-data/manifests
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/duckdb:/mnt/z/sota-data/duckdb:ro
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/prewall-lake:/mnt/z/sota-data/prewall-lake:ro
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/nautilus-catalog:/mnt/z/sota-data/nautilus-catalog
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/manifests:/mnt/z/sota-data/manifests
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/duckdb:/mnt/z/sota-data/duckdb:ro
     environment:
       <<: *research-env
       DAGSTER_HOME: /var/dagster_home
+      TIER0_DATA_ROOT: /mnt/z/sota-data
       TIER0_MARKET_DATA_ROOT: /mnt/z/sota-data/prewall-lake
       MLFLOW_TRACKING_URI: http://mlflow:5000
       XERJ_URL: http://xerj:9200
@@ -201,12 +203,13 @@ services:
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/dagster_home:/var/dagster_home
       - ./dagster.yaml:/var/dagster_home/dagster.yaml:ro
       - ./workspace.yaml:/var/dagster_home/workspace.yaml:ro
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/prewall-lake:/mnt/z/sota-data/prewall-lake:ro
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests:/mnt/z/sota-data/manifests:ro
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/duckdb:/mnt/z/sota-data/duckdb:ro
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/prewall-lake:/mnt/z/sota-data/prewall-lake:ro
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/manifests:/mnt/z/sota-data/manifests:ro
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/duckdb:/mnt/z/sota-data/duckdb:ro
     environment:
       <<: *research-env
       DAGSTER_HOME: /var/dagster_home
+      TIER0_DATA_ROOT: /mnt/z/sota-data
       TIER0_MARKET_DATA_ROOT: /mnt/z/sota-data/prewall-lake
       MLFLOW_TRACKING_URI: http://mlflow:5000
       XERJ_URL: http://xerj:9200
@@ -246,12 +249,13 @@ services:
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/dagster_home:/var/dagster_home
       - ./dagster.yaml:/var/dagster_home/dagster.yaml:ro
       - ./workspace.yaml:/var/dagster_home/workspace.yaml:ro
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/prewall-lake:/mnt/z/sota-data/prewall-lake:ro
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests:/mnt/z/sota-data/manifests:ro
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/duckdb:/mnt/z/sota-data/duckdb:ro
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/prewall-lake:/mnt/z/sota-data/prewall-lake:ro
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/manifests:/mnt/z/sota-data/manifests:ro
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/duckdb:/mnt/z/sota-data/duckdb:ro
     environment:
       <<: *research-env
       DAGSTER_HOME: /var/dagster_home
+      TIER0_DATA_ROOT: /mnt/z/sota-data
       TIER0_MARKET_DATA_ROOT: /mnt/z/sota-data/prewall-lake
       MLFLOW_TRACKING_URI: http://mlflow:5000
       XERJ_URL: http://xerj:9200
@@ -387,8 +391,8 @@ services:
       - "127.0.0.1:13133:13133"
     volumes:
       - ./otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests:/mnt/z/sota-data/manifests:ro
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/live/manifests:/mnt/z/sota-data/live/manifests:ro
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/manifests:/mnt/z/sota-data/manifests:ro
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/live/manifests:/mnt/z/sota-data/live/manifests:ro
     environment:
       - GOMAXPROCS=1
     depends_on:
@@ -609,7 +613,7 @@ services:
       - caddyfile
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests:/mnt/z/sota-data/manifests:ro
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/manifests:/mnt/z/sota-data/manifests:ro
     environment:
       - HOME=/tmp
       - XDG_CONFIG_HOME=/tmp/caddy/config
@@ -646,8 +650,8 @@ services:
       - "127.0.0.1:1420:1420"
       - "127.0.0.1:8000:8000"
     volumes:
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/hosted-research-frameworks:/mnt/z/sota-data/hosted-research-frameworks:ro
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests:/mnt/z/sota-data/manifests:ro
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/hosted-research-frameworks:/mnt/z/sota-data/hosted-research-frameworks:ro
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/manifests:/mnt/z/sota-data/manifests:ro
     environment:
       - HOME=/tmp
       - PAPER_ONLY=true
@@ -672,7 +676,7 @@ services:
       - /tmp
     user: "1000:1000"
     volumes:
-      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/prewall-lake:/data/prewall-lake:ro
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/prewall-lake:/data/prewall-lake:ro
     command:
       - python
       - -c

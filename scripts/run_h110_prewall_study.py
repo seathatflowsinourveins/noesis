@@ -65,13 +65,15 @@ SCHEMA_VERSION = "tier0.prewall-h110-falsification-dossier.v1"
 PREWALL_CUTOFF_ISO = disc.MAX_PREWALL_DATE.isoformat()
 
 DEFAULT_PREREG_PATH = REPO_ROOT / "evals" / "prewall_h110_payoff_parity_prereg.json"
-DEFAULT_LAKE_ROOT = Path("/mnt/z/sota-data/prewall-lake")
-DEFAULT_CATALOG_DIR = Path("/mnt/z/sota-data/nautilus-catalog")
-DEFAULT_FULL_CATALOG_DIR = Path("/mnt/z/sota-data/nautilus-catalog-full-prewall")
-DEFAULT_DOSSIER_PATH = Path("/mnt/z/sota-data/manifests/prewall_h110_falsification_dossier.json")
-DEFAULT_LEDGER_PATH = Path("/mnt/z/sota-data/manifests/prewall_trial_ledger.jsonl")
-DEFAULT_TEARSHEET_PATH = Path(
-    "/mnt/z/sota-data/manifests/tearsheets/nautilus_prewall_h110_tearsheet.html"
+DEFAULT_LAKE_ROOT = disc.DEFAULT_MARKET_DATA_ROOT
+DEFAULT_CATALOG_DIR = disc.DEFAULT_DATA_ROOT / "nautilus-catalog"
+DEFAULT_FULL_CATALOG_DIR = disc.DEFAULT_DATA_ROOT / "nautilus-catalog-full-prewall"
+DEFAULT_DOSSIER_PATH = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_h110_falsification_dossier.json"
+)
+DEFAULT_LEDGER_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_trial_ledger.jsonl"
+DEFAULT_TEARSHEET_PATH = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / "tearsheets" / "nautilus_prewall_h110_tearsheet.html"
 )
 DEFAULT_MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
 DEFAULT_MLFLOW_EXPERIMENT = "tier0-sota-h110-falsification"
