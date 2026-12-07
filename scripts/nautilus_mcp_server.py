@@ -2428,9 +2428,10 @@ def _build_terminal_generation_manifest_payload(
     symbol: str | None = None,
     manifest_dir: str | None = None,
     asof_utc: str | None = None,
+    evaluated_at_utc: str | None = None,
     max_allowed_staleness_sec: int = 5,
 ) -> dict[str, Any]:
-    """Internal helper for terminal generation manifest (confines test staleness overrides)."""
+    """Internal terminal generation manifest helper (confines test clock/staleness overrides)."""
     from tier0_sota.terminal.manifest import (
         TERMINAL_FEED_MANIFEST_FILENAME,
         build_terminal_generation_manifest,
@@ -2483,12 +2484,22 @@ def _build_terminal_generation_manifest_payload(
             "error": f"Refused non-directory manifest path: {mdir}",
         }
 
-    manifest = build_terminal_generation_manifest(
-        manifest_dir=mdir,
-        focused_symbol=symbol,
-        asof_utc=asof_utc,
-        max_allowed_staleness_sec=int(max_allowed_staleness_sec),
-    )
+    try:
+        manifest = build_terminal_generation_manifest(
+            manifest_dir=mdir,
+            focused_symbol=symbol,
+            asof_utc=asof_utc,
+            evaluated_at_utc=evaluated_at_utc,
+            max_allowed_staleness_sec=int(max_allowed_staleness_sec),
+        )
+    except PermissionError as exc:
+        return {
+            "ok": False,
+            "read_only": True,
+            "broker_calls": 0,
+            "live_execution_enabled": False,
+            "error": str(exc),
+        }
     return {
         "ok": True,
         "read_only": True,
@@ -2515,9 +2526,12 @@ def _build_terminal_generation_manifest_payload(
 def get_terminal_generation_manifest(
     symbol: str | None = None,
     manifest_dir: str | None = None,
-    asof_utc: str | None = None,
 ) -> dict[str, Any]:
     """Read-only Item 629A terminal generation manifest (identical hash across REST/WS/MCP).
+
+    Always evaluates feed and ranking freshness against server UTC under the locked
+    production staleness policy (clock and staleness overrides are confined to internal
+    fixture helpers).
 
     Exposed via the dedicated opt-in terminal MCP server (`build_terminal_mcp_server()` /
     `--terminal-mcp`), keeping the default stdio MCP registry pinned at 12 tools and the
@@ -2528,7 +2542,8 @@ def get_terminal_generation_manifest(
     return _build_terminal_generation_manifest_payload(
         symbol=symbol,
         manifest_dir=manifest_dir,
-        asof_utc=asof_utc,
+        asof_utc=None,
+        evaluated_at_utc=None,
         max_allowed_staleness_sec=MAX_ALLOWED_STALENESS_SEC,
     )
 
@@ -3186,9 +3201,7 @@ def run_smoke_check() -> dict[str, Any]:
                     os.environ["TIER0_DATA_ROOT"] = prev_data_root
             l1_miss = evaluate_l1_queue_markout("NVDA", day="2026-10-15", root=tmp)
             rk_miss = rank_symbols_advisory(day="2026-10-15", root=tmp)
-            term_gen = get_terminal_generation_manifest(
-                symbol="NVDA", manifest_dir=tmp, asof_utc="2026-10-15T14:35:00+00:00"
-            )
+            term_gen = get_terminal_generation_manifest(symbol="NVDA", manifest_dir=tmp)
 
         ok = (
             tools == sorted(expected)

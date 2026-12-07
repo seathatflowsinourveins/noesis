@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -5338,6 +5339,7 @@ def _apply_movers_partial_overlays(
     partial_overlays: dict[str, tuple[str, dict[str, Any]]],
     *,
     row_id_col: str,
+    preserve_across_liveness: bool = False,
 ) -> list[dict[str, Any]]:
     """Overlay retained current-generation Valkey partial quote fields onto disk rows."""
     if not partial_overlays:
@@ -5354,7 +5356,9 @@ def _apply_movers_partial_overlays(
             continue
         ov_gen, ov_fields = entry
         row_gen = str(row.get("generation_hash") or "").strip()
-        if ov_gen and row_gen and ov_gen == row_gen:
+        if ov_gen and row_gen and (ov_gen == row_gen or preserve_across_liveness):
+            if ov_gen != row_gen:
+                partial_overlays[rid] = (row_gen, ov_fields)
             merged = dict(row)
             for key, value in ov_fields.items():
                 if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None:
@@ -5373,6 +5377,7 @@ def _prepare_movers_partial_valkey_update(
     *,
     channel: str = "tier0:live:movers",
     existing_overlays: dict[str, tuple[str, dict[str, Any]]] | None = None,
+    preserve_across_liveness: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
     """Validate and merge a partial movers quote/price update onto the current disk row."""
     if not isinstance(parsed, dict):
@@ -5389,7 +5394,7 @@ def _prepare_movers_partial_valkey_update(
     merged = dict(disk_by_sym[sym])
     if existing_overlays is not None:
         prev = existing_overlays.get(sym)
-        if prev is not None and prev[0] == cur_gen:
+        if prev is not None and (prev[0] == cur_gen or preserve_across_liveness):
             for key, value in prev[1].items():
                 if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None:
                     merged[key] = value
@@ -5411,7 +5416,7 @@ def _prepare_movers_partial_valkey_update(
             disk_rows_with_overlay.append(merged)
         elif existing_overlays is not None and rsym in existing_overlays:
             ov_gen, ov_fields = existing_overlays[rsym]
-            if ov_gen == cur_gen:
+            if ov_gen == cur_gen or preserve_across_liveness:
                 other = dict(row)
                 for key, value in ov_fields.items():
                     if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None:
@@ -6137,6 +6142,8 @@ async def _valkey_subscribe_loop(
     stop_event: asyncio.Event | None = None,
     wake_event: asyncio.Event | None = None,
     partial_overlays: dict[str, tuple[str, dict[str, Any]]] | None = None,
+    authoritative_watch_paths: tuple[Path, ...] | None = None,
+    authoritative_state: dict[str, tuple[str, ...]] | None = None,
 ) -> None:
     if not _valkey_pubsub_enabled():
         return
@@ -6184,10 +6191,33 @@ async def _valkey_subscribe_loop(
                                 source="valkey_disk_resync",
                                 channel=channel,
                             )
+                            cur_auth_sig = (
+                                await asyncio.to_thread(
+                                    _files_content_signature, authoritative_watch_paths
+                                )
+                                if authoritative_watch_paths is not None
+                                else None
+                            )
                             async with eff_lock:
-                                eff_overlays.clear()
+                                auth_changed = (
+                                    cur_auth_sig is None
+                                    or authoritative_state is None
+                                    or cur_auth_sig != authoritative_state.get("sig")
+                                )
+                                if auth_changed:
+                                    if authoritative_state is not None and cur_auth_sig is not None:
+                                        authoritative_state["sig"] = cur_auth_sig
+                                    eff_overlays.clear()
+                                    eff_rows = disk_rows
+                                else:
+                                    eff_rows = _apply_movers_partial_overlays(
+                                        disk_rows,
+                                        eff_overlays,
+                                        row_id_col=row_id_col,
+                                        preserve_across_liveness=True,
+                                    )
                                 delta_frames = _compute_aggrid_delta_frames(
-                                    disk_rows,
+                                    eff_rows,
                                     row_id_col=row_id_col,
                                     last_fingerprints=eff_fps,
                                     full_membership=True,
@@ -6195,7 +6225,19 @@ async def _valkey_subscribe_loop(
                             for delta_frame in delta_frames:
                                 await out_queue.put(delta_frame)
                             continue
+                        cur_auth_sig = (
+                            await asyncio.to_thread(
+                                _files_content_signature, authoritative_watch_paths
+                            )
+                            if authoritative_watch_paths is not None
+                            else None
+                        )
                         async with eff_lock:
+                            scan_unchanged = (
+                                cur_auth_sig is not None
+                                and authoritative_state is not None
+                                and cur_auth_sig == authoritative_state.get("sig")
+                            )
                             overlay_snapshot = {
                                 k: (gen, dict(fields)) for k, (gen, fields) in eff_overlays.items()
                             }
@@ -6204,6 +6246,7 @@ async def _valkey_subscribe_loop(
                             parsed_msg,
                             channel=channel,
                             existing_overlays=overlay_snapshot,
+                            preserve_across_liveness=scan_unchanged,
                         )
                         if partial_res is None:
                             continue
@@ -6218,7 +6261,9 @@ async def _valkey_subscribe_loop(
                         async with eff_lock:
                             if merged_sym and merged_gen and partial_fields:
                                 prev_ov = eff_overlays.get(merged_sym)
-                                if prev_ov is not None and prev_ov[0] == merged_gen:
+                                if prev_ov is not None and (
+                                    prev_ov[0] == merged_gen or scan_unchanged
+                                ):
                                     updated_fields = dict(prev_ov[1])
                                     updated_fields.update(partial_fields)
                                 else:
@@ -6234,6 +6279,7 @@ async def _valkey_subscribe_loop(
                                     disk_rows_with_overlay,
                                     eff_overlays,
                                     row_id_col=row_id_col,
+                                    preserve_across_liveness=scan_unchanged,
                                 )
                                 delta_frames = _compute_aggrid_delta_frames(
                                     overlaid_rows,
@@ -6246,6 +6292,7 @@ async def _valkey_subscribe_loop(
                                     [merged_row],
                                     eff_overlays,
                                     row_id_col=row_id_col,
+                                    preserve_across_liveness=scan_unchanged,
                                 )
                                 delta_frames = _compute_aggrid_delta_frames(
                                     overlaid_single,
@@ -6312,6 +6359,16 @@ def _stat_signature(paths: tuple[Path, ...]) -> tuple[tuple[int, int, int], ...]
     return tuple(sig)
 
 
+def _files_content_signature(paths: tuple[Path, ...]) -> tuple[str, ...]:
+    digests: list[str] = []
+    for path in paths:
+        try:
+            digests.append(hashlib.sha256(path.read_bytes()).hexdigest())
+        except OSError:
+            digests.append("")
+    return tuple(digests)
+
+
 def _row_diff_fingerprint(row: dict[str, Any]) -> str:
     stable = {
         k: v
@@ -6335,29 +6392,52 @@ async def _manifest_mtime_watcher(
     wake_event: asyncio.Event | None = None,
     idle_reval_seconds: float = 1.0,
     partial_overlays: dict[str, tuple[str, dict[str, Any]]] | None = None,
+    authoritative_watch_paths: tuple[Path, ...] | None = None,
+    authoritative_state: dict[str, tuple[str, ...]] | None = None,
 ) -> None:
     eff_stop = stop_event or asyncio.Event()
     eff_wake = wake_event or asyncio.Event()
     eff_lock = state_lock or asyncio.Lock()
     last_sig = initial_sig if initial_sig is not None else _stat_signature(watch_paths)
+    eff_auth_state: dict[str, tuple[str, ...]] | None = (
+        authoritative_state
+        if authoritative_state is not None
+        else (
+            {"sig": _files_content_signature(authoritative_watch_paths)}
+            if authoritative_watch_paths is not None
+            else None
+        )
+    )
     loop = asyncio.get_running_loop()
     last_eval_t = loop.time()
 
-    async def _evaluate_and_emit(*, preserve_partials: bool) -> None:
+    async def _evaluate_and_emit(*, watch_triggered: bool) -> None:
         nonlocal last_eval_t
         rows = await asyncio.to_thread(snapshot_fn)
+        cur_auth_sig = (
+            await asyncio.to_thread(_files_content_signature, authoritative_watch_paths)
+            if authoritative_watch_paths is not None
+            else None
+        )
         last_eval_t = loop.time()
         async with eff_lock:
             eff_rows = rows
+            if authoritative_watch_paths is not None and eff_auth_state is not None:
+                authoritative_quote_change = cur_auth_sig != eff_auth_state.get("sig")
+                if authoritative_quote_change and cur_auth_sig is not None:
+                    eff_auth_state["sig"] = cur_auth_sig
+            else:
+                authoritative_quote_change = watch_triggered
             if partial_overlays is not None:
-                if preserve_partials:
+                if authoritative_quote_change:
+                    partial_overlays.clear()
+                else:
                     eff_rows = _apply_movers_partial_overlays(
                         rows,
                         partial_overlays,
                         row_id_col=row_id_col,
+                        preserve_across_liveness=authoritative_watch_paths is not None,
                     )
-                else:
-                    partial_overlays.clear()
             delta_frames = _compute_aggrid_delta_frames(
                 eff_rows,
                 row_id_col=row_id_col,
@@ -6379,11 +6459,11 @@ async def _manifest_mtime_watcher(
             break
         cur_sig = _stat_signature(watch_paths)
         now_t = loop.time()
-        authoritative_change = woke or cur_sig != last_sig
+        watch_triggered = woke or cur_sig != last_sig
         idle_due = (now_t - last_eval_t) >= idle_reval_seconds
-        if authoritative_change or idle_due:
+        if watch_triggered or idle_due:
             last_sig = cur_sig
-            await _evaluate_and_emit(preserve_partials=not authoritative_change)
+            await _evaluate_and_emit(watch_triggered=watch_triggered)
 
 
 def _with_finos_id(rows: list[dict[str, Any]], row_id_col: str) -> list[dict[str, Any]]:
@@ -6436,6 +6516,7 @@ async def _stream_finos_aggrid_ws(
     sanitize_tier1: bool = False,
     poll_seconds: float = 0.25,
     idle_reval_seconds: float = 1.0,
+    authoritative_watch_paths: tuple[Path, ...] | None = None,
 ) -> None:
     from tier0_sota.live.terminal_feed_store import subscribe_terminal_feed_events
 
@@ -6448,8 +6529,14 @@ async def _stream_finos_aggrid_ws(
     wake_event = asyncio.Event()
     loop = asyncio.get_running_loop()
 
-    # Capture initial stat signature BEFORE reading initial_fn so post-boot replacements are caught.
+    # Capture initial stat & authoritative content signatures BEFORE reading initial_fn
+    # so post-boot replacements are caught.
     initial_sig = _stat_signature(watch_paths)
+    authoritative_state: dict[str, tuple[str, ...]] | None = (
+        {"sig": _files_content_signature(authoritative_watch_paths)}
+        if authoritative_watch_paths is not None
+        else None
+    )
     initial_rows = _with_finos_id(await asyncio.to_thread(initial_fn), row_id_col)
     for row in initial_rows:
         last_fingerprints[str(row["id"])] = _row_diff_fingerprint(row)
@@ -6475,6 +6562,8 @@ async def _stream_finos_aggrid_ws(
             stop_event=stop_event,
             wake_event=wake_event,
             partial_overlays=partial_overlays,
+            authoritative_watch_paths=authoritative_watch_paths,
+            authoritative_state=authoritative_state,
         )
     )
     watch_task = asyncio.create_task(
@@ -6491,6 +6580,8 @@ async def _stream_finos_aggrid_ws(
             wake_event=wake_event,
             idle_reval_seconds=idle_reval_seconds,
             partial_overlays=partial_overlays,
+            authoritative_watch_paths=authoritative_watch_paths,
+            authoritative_state=authoritative_state,
         )
     )
 
@@ -6581,9 +6672,12 @@ async def ws_finos_live_positions(websocket: WebSocket) -> None:
 @app.websocket("/ws/finos_live_movers")
 async def ws_finos_live_movers(websocket: WebSocket) -> None:
     """FINOS ag-grid@2.3.0 aggrid-livegrid WebSocket ({op: snapshot|upsert|remove}) for movers."""
-    movers_watch: list[Path] = [
+    authoritative_movers_watch: tuple[Path, ...] = (
         MANIFEST_DIR / "live_whole_market_movers_manifest.json",
         MANIFEST_DIR / "grand_market_ranking_manifest.json",
+    )
+    movers_watch: list[Path] = [
+        *authoritative_movers_watch,
         MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME,
         MANIFEST_DIR / "paper_farm_execution_status.json",
     ]
@@ -6595,6 +6689,7 @@ async def ws_finos_live_movers(websocket: WebSocket) -> None:
         channel="tier0:live:movers",
         row_id_col="symbol",
         watch_paths=tuple(movers_watch),
+        authoritative_watch_paths=authoritative_movers_watch,
         initial_fn=lambda: _build_live_movers_stream_rows(
             source="initial_snapshot",
             channel="tier0:live:movers",

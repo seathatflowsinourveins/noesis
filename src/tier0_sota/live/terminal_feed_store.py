@@ -315,6 +315,31 @@ def resolve_terminal_feed_manifest_path(
     )
 
 
+def _assert_native_operational_terminal_path(
+    target: Path,
+    *,
+    operation: str,
+    mountinfo_path: Path | None = None,
+) -> Path:
+    """Fail closed unless ``target`` resolves to an allowed native operational filesystem."""
+    if os.name == "nt":
+        return target
+    from tier0_sota.live.workflow_manifest import validate_operational_data_root_filesystem
+
+    report = validate_operational_data_root_filesystem(
+        target.expanduser(),
+        mountinfo_path=mountinfo_path,
+    )
+    if not report.get("ok"):
+        reason = str(report.get("reason") or "non_native_operational_filesystem")
+        resolved = str(report.get("resolved_path") or target)
+        raise PermissionError(
+            f"Refused active terminal snapshot {operation} on non-native operational "
+            f"filesystem ({reason}): {resolved}"
+        )
+    return Path(str(report.get("resolved_path") or target))
+
+
 def _atomic_write_json_ordered(
     path: Path,
     payload: Mapping[str, Any],
@@ -637,6 +662,7 @@ def publish_terminal_feed_snapshot(
     """Atomically publish the dedicated terminal feed state manifest from a buffer snapshot."""
     seq = int(publish_seq) if publish_seq is not None else _next_publish_seq()
     target = output_path or resolve_terminal_feed_manifest_path(manifest_dir, plane=plane)
+    _assert_native_operational_terminal_path(target, operation="publish")
     pub_iso = as_of_utc or datetime.now(UTC).isoformat()
     pub_dt = _parse_utc_instant(pub_iso)
     pub_ts_ns = int(pub_dt.timestamp() * 1_000_000_000) if pub_dt is not None else 0
@@ -757,6 +783,7 @@ def load_terminal_feed_snapshot(
 ) -> dict[str, Any] | None:
     """Read the dedicated terminal feed state manifest if present and valid JSON."""
     target = path or resolve_terminal_feed_manifest_path(manifest_dir)
+    _assert_native_operational_terminal_path(target, operation="read")
     if not target.is_file():
         return None
     try:

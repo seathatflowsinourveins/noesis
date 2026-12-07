@@ -21,6 +21,7 @@ Verifies:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -40,6 +41,7 @@ from tier0_sota.live.terminal_feed_store import (
     attach_attributable_mtf_bar_slots,
     build_attributable_mtf_bar_slots_for_symbol,
     build_symbol_clocks_and_closed_bars_snapshot,
+    load_terminal_feed_snapshot,
     publish_terminal_feed_snapshot,
 )
 from tier0_sota.openbb_backend import main as openbb_main
@@ -303,9 +305,10 @@ def test_fully_evidenced_5tf_parity_across_rest_ws_mcp(tmp_path: Path) -> None:
         m_tsla_rest = client.get("/api/terminal/manifest?symbol=TSLA").json()
         assert msg_tsla["generation_hash"] == m_tsla_rest["generation_hash"]
 
-    # 5. MCP get_terminal_generation_manifest matches identical generation_hash
+    # 5. Internal replay-clock MCP helper matches identical generation_hash,
+    #    while public get_terminal_generation_manifest enforces live server UTC.
     mcp_mod = _load_mcp_module()
-    mcp_res = mcp_mod.get_terminal_generation_manifest(
+    mcp_res = mcp_mod._build_terminal_generation_manifest_payload(
         symbol="NVDA", manifest_dir=str(mdir), asof_utc=asof_iso
     )
     assert mcp_res["ok"] is True
@@ -314,6 +317,14 @@ def test_fully_evidenced_5tf_parity_across_rest_ws_mcp(tmp_path: Path) -> None:
     assert mcp_res["generation_hash"] == m_rest["generation_hash"]
     assert mcp_res["asof_utc"] == m_rest["asof_utc"]
     assert mcp_res["fully_evidenced_5tf"] is True
+    mcp_pub_live_clock = mcp_mod.get_terminal_generation_manifest(
+        symbol="NVDA", manifest_dir=str(mdir)
+    )
+    assert mcp_pub_live_clock["ok"] is True
+    assert mcp_pub_live_clock["read_only"] is True
+    assert mcp_pub_live_clock["broker_calls"] == 0
+    assert mcp_pub_live_clock["feed_status"] == "STALE"
+    assert mcp_pub_live_clock["fully_evidenced_5tf"] is False
 
 
 def test_finality_controls_stale_revising_missing_unsubscribed_unavailable(tmp_path: Path) -> None:
@@ -947,7 +958,7 @@ def test_p1_4_plane_resolver_agreement_across_rest_mcp_and_publisher(
     assert resolve_terminal_manifest_dir() == paper_dir
     assert openbb_main._terminal_manifest_dir_provider() == paper_dir
     rest_paper = rest_client.get("/api/terminal/manifest?symbol=NVDA").json()
-    mcp_paper = mcp_mod.get_terminal_generation_manifest(symbol="NVDA", asof_utc=asof_iso)
+    mcp_paper = mcp_mod.get_terminal_generation_manifest(symbol="NVDA")
     assert mcp_paper["ok"] is True
     assert rest_paper["scan_id"] == "scan-629a-evidenced"
     assert mcp_paper["scan_id"] == "scan-629a-evidenced"
@@ -958,7 +969,7 @@ def test_p1_4_plane_resolver_agreement_across_rest_mcp_and_publisher(
     assert resolve_terminal_manifest_dir() == live_dir
     assert openbb_main._terminal_manifest_dir_provider() == live_dir
     rest_live = rest_client.get("/api/terminal/manifest?symbol=NVDA").json()
-    mcp_live = mcp_mod.get_terminal_generation_manifest(symbol="NVDA", asof_utc=asof_iso)
+    mcp_live = mcp_mod.get_terminal_generation_manifest(symbol="NVDA")
     assert mcp_live["ok"] is True
     assert rest_live["scan_id"] == "scan-638-live-plane-only"
     assert mcp_live["scan_id"] == "scan-638-live-plane-only"
@@ -989,7 +1000,7 @@ def test_p1_4_plane_resolver_agreement_across_rest_mcp_and_publisher(
     assert resolve_terminal_manifest_dir() == custom_live
     assert openbb_main._terminal_manifest_dir_provider() == custom_live
     rest_custom = rest_client.get("/api/terminal/manifest?symbol=NVDA").json()
-    mcp_custom = mcp_mod.get_terminal_generation_manifest(symbol="NVDA", asof_utc=asof_iso)
+    mcp_custom = mcp_mod.get_terminal_generation_manifest(symbol="NVDA")
     assert rest_custom["scan_id"] == "scan-638-custom-live"
     assert mcp_custom["scan_id"] == "scan-638-custom-live"
     assert rest_custom["generation_hash"] == mcp_custom["generation_hash"]
@@ -1005,9 +1016,10 @@ def test_p1_5_mcp_public_freshness_policy_and_manifest_dir_confinement(
     mcp_mod = _load_mcp_module()
 
     # 1. Public MCP signature & dedicated opt-in FastMCP schema MUST NOT expose
-    # max_allowed_staleness_sec, and default stdio registry stays pinned at 12 tools.
+    # asof_utc or max_allowed_staleness_sec, and default stdio registry stays pinned at 12 tools.
     sig = inspect.signature(mcp_mod.get_terminal_generation_manifest)
     assert "max_allowed_staleness_sec" not in sig.parameters
+    assert "asof_utc" not in sig.parameters
     default_tools = asyncio.run(mcp_mod.mcp.list_tools())
     assert len(default_tools) == 12
     assert all(t.name != "get_terminal_generation_manifest" for t in default_tools)
@@ -1016,40 +1028,48 @@ def test_p1_5_mcp_public_freshness_policy_and_manifest_dir_confinement(
     term_tool = opt_in_tools[0]
     props = (term_tool.inputSchema or {}).get("properties", {})
     assert "max_allowed_staleness_sec" not in props
+    assert "asof_utc" not in props
 
-    # Attempting to pass max_allowed_staleness_sec to the public MCP tool must fail with TypeError
+    # Attempting to pass max_allowed_staleness_sec or asof_utc to public MCP must fail
     with pytest.raises(TypeError):
         mcp_mod.get_terminal_generation_manifest(
             symbol="NVDA",
             manifest_dir=str(tmp_path),
             max_allowed_staleness_sec=9999,
         )
+    with pytest.raises(TypeError):
+        mcp_mod.get_terminal_generation_manifest(
+            symbol="NVDA",
+            manifest_dir=str(tmp_path),
+            asof_utc="2026-10-15T16:00:00+00:00",
+        )
 
-    # 2. Shared 5.0s freshness policy enforced strictly (5.0s CURRENT vs 5.1s STALE)
-    #    with positive controls for both fixture temp dir and explicit TIER0_DATA_ROOT.
+    # 2. Shared 5.0s freshness policy enforced strictly (5.0s CURRENT vs 5.1s STALE) via internal
+    #    replay-clock helper, while public reads enforce live server UTC on TIER0_DATA_ROOT.
     asof_dt = datetime(2026, 10, 15, 16, 0, 0, tzinfo=UTC)
     d_fresh = tmp_path / "fresh_5s"
     _seed_fully_evidenced_workspace(d_fresh, asof_dt=asof_dt, feed_age_sec=5.0)
-    res_fresh = mcp_mod.get_terminal_generation_manifest(
+    res_fresh = mcp_mod._build_terminal_generation_manifest_payload(
         symbol="NVDA", manifest_dir=str(d_fresh), asof_utc=asof_dt.isoformat()
     )
     assert res_fresh["ok"] is True
     assert res_fresh["feed_status"] == "CURRENT"
 
+    live_now_dt = datetime.now(UTC)
     data_root = tmp_path / "explicit_data_root"
     data_root_manifests = data_root / "manifests"
-    _seed_fully_evidenced_workspace(data_root_manifests, asof_dt=asof_dt, feed_age_sec=1.0)
+    _seed_fully_evidenced_workspace(data_root_manifests, asof_dt=live_now_dt, feed_age_sec=1.0)
     monkeypatch.setenv("TIER0_DATA_ROOT", str(data_root))
     assert data_root_manifests.resolve(strict=False) in mcp_mod._allowed_manifest_roots()
     res_data_root = mcp_mod.get_terminal_generation_manifest(
-        symbol="NVDA", manifest_dir=str(data_root_manifests), asof_utc=asof_dt.isoformat()
+        symbol="NVDA", manifest_dir=str(data_root_manifests)
     )
     assert res_data_root["ok"] is True
     assert res_data_root["feed_status"] == "CURRENT"
 
     d_stale = tmp_path / "stale_5_1s"
     _seed_fully_evidenced_workspace(d_stale, asof_dt=asof_dt, feed_age_sec=5.1)
-    res_stale = mcp_mod.get_terminal_generation_manifest(
+    res_stale = mcp_mod._build_terminal_generation_manifest_payload(
         symbol="NVDA", manifest_dir=str(d_stale), asof_utc=asof_dt.isoformat()
     )
     assert res_stale["ok"] is True
@@ -1082,7 +1102,7 @@ def test_p1_5_mcp_public_freshness_policy_and_manifest_dir_confinement(
 
     # (a) Relative parent traversal staying under temp root rejected fail-closed by traversal policy
     res_sibling = mcp_mod.get_terminal_generation_manifest(
-        symbol="NVDA", manifest_dir=sibling_escape_dir, asof_utc=asof_dt.isoformat()
+        symbol="NVDA", manifest_dir=sibling_escape_dir
     )
     assert res_sibling["ok"] is False
     assert "parent traversal" in res_sibling["error"]
@@ -1097,7 +1117,7 @@ def test_p1_5_mcp_public_freshness_policy_and_manifest_dir_confinement(
 
     # (b) Depth-independent escape outside temp root rejected by traversal & allowed-root policy
     res_depth_escape = mcp_mod.get_terminal_generation_manifest(
-        symbol="NVDA", manifest_dir=depth_independent_escape, asof_utc=asof_dt.isoformat()
+        symbol="NVDA", manifest_dir=depth_independent_escape
     )
     assert res_depth_escape["ok"] is False
     assert "parent traversal" in res_depth_escape["error"]
@@ -1124,9 +1144,7 @@ def test_p1_5_mcp_public_freshness_policy_and_manifest_dir_confinement(
         str(regular_file),
     ]
     for bad_dir in refused_paths:
-        res_bad = mcp_mod.get_terminal_generation_manifest(
-            symbol="NVDA", manifest_dir=bad_dir, asof_utc=asof_dt.isoformat()
-        )
+        res_bad = mcp_mod.get_terminal_generation_manifest(symbol="NVDA", manifest_dir=bad_dir)
         assert res_bad["ok"] is False, f"Expected confinement refusal for {bad_dir!r}"
         assert res_bad["read_only"] is True
         assert res_bad["broker_calls"] == 0
@@ -1273,3 +1291,447 @@ def test_hygiene_639_tearsheet_and_fills_path_containment(
         ),
         dict,
     )
+
+
+class _LoopbackResp2PubSubServer638:
+    """Minimal in-process RESP2 pub/sub server on 127.0.0.1:0 for Sentinel 638 WS tests."""
+
+    def __init__(self) -> None:
+        import socket
+        import threading
+
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(8)
+        self._sock.settimeout(0.05)
+        self.port: int = int(self._sock.getsockname()[1])
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._subs: dict[str, list[socket.socket]] = {}
+        self._subscribed_event = threading.Event()
+        self._clients: list[socket.socket] = []
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _encode_array(parts: list[str | int]) -> bytes:
+        chunks = [f"*{len(parts)}\r\n".encode()]
+        for part in parts:
+            if isinstance(part, int):
+                chunks.append(f":{part}\r\n".encode())
+            else:
+                raw = part.encode("utf-8")
+                chunks.append(f"${len(raw)}\r\n".encode() + raw + b"\r\n")
+        return b"".join(chunks)
+
+    def _serve(self) -> None:
+        import threading
+
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            conn.settimeout(0.2)
+            with self._lock:
+                self._clients.append(conn)
+            threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+
+    def _handle_client(self, conn: Any) -> None:
+        buf = b""
+        try:
+            while not self._stop.is_set():
+                try:
+                    chunk = conn.recv(4096)
+                except TimeoutError:
+                    continue
+                if not chunk:
+                    break
+                buf += chunk
+                while buf.startswith(b"*"):
+                    lines = buf.split(b"\r\n")
+                    try:
+                        count = int(lines[0][1:])
+                    except ValueError:
+                        buf = b""
+                        break
+                    needed_lines = 1 + count * 2
+                    if len(lines) < needed_lines + 1:
+                        break
+                    args = [lines[2 + i * 2].decode("utf-8") for i in range(count)]
+                    buf = b"\r\n".join(lines[needed_lines:])
+                    if args and args[0].upper() == "SUBSCRIBE" and len(args) >= 2:
+                        channel = args[1]
+                        with self._lock:
+                            self._subs.setdefault(channel, []).append(conn)
+                        conn.sendall(self._encode_array(["subscribe", channel, 1]))
+                        self._subscribed_event.set()
+        except OSError:
+            pass
+        finally:
+            with self._lock:
+                for conns in self._subs.values():
+                    if conn in conns:
+                        conns.remove(conn)
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    def wait_subscribed(self, timeout: float = 3.0) -> bool:
+        return self._subscribed_event.wait(timeout=timeout)
+
+    def publish(self, channel: str, payload: Any) -> int:
+        raw = payload if isinstance(payload, str) else json.dumps(payload)
+        wire = self._encode_array(["message", channel, raw])
+        delivered = 0
+        with self._lock:
+            targets = list(self._subs.get(channel, []))
+        for conn in targets:
+            try:
+                conn.sendall(wire)
+                delivered += 1
+            except OSError:
+                pass
+        return delivered
+
+    def close(self) -> None:
+        self._stop.set()
+        with self._lock:
+            clients = list(self._clients)
+        for conn in clients:
+            with contextlib.suppress(OSError):
+                conn.close()
+        with contextlib.suppress(OSError):
+            self._sock.close()
+        self._thread.join(timeout=1.0)
+
+
+def _apply_livegrid_frame_638(
+    state: dict[str, dict[str, Any]], frame: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    op = frame.get("op")
+    if op == "snapshot":
+        return {str(row["id"]): dict(row) for row in frame.get("rows", [])}
+    out = {k: dict(v) for k, v in state.items()}
+    if op == "upsert":
+        for row in frame.get("rows", []):
+            out[str(row["id"])] = dict(row)
+        return out
+    if op == "remove":
+        for rid in frame.get("ids", []):
+            out.pop(str(rid), None)
+        return out
+    raise AssertionError(f"Unexpected livegrid op: {frame!r}")
+
+
+def _atomic_write_json_638(path: Path, payload: dict[str, Any]) -> None:
+    tmp_file = path.with_suffix(path.suffix + ".tmp")
+    tmp_file.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp_file, path)
+
+
+def test_sentinel_638_f3_ws_finos_live_movers_heartbeat_and_authoritative_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sentinel 638 F3: Unrelated execution-status heartbeat keeps 100->110; authoritative scan
+    retires/replaces retained quote."""
+    manifest_dir = tmp_path / "manifests"
+    live_dir = tmp_path / "live_manifests"
+    manifest_dir.mkdir(parents=True)
+    live_dir.mkdir(parents=True)
+    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", manifest_dir)
+    monkeypatch.setattr(openbb_main, "LIVE_MANIFEST_DIR", live_dir)
+    monkeypatch.setenv("TIER0_VALKEY_ENABLED", "1")
+
+    broker = _LoopbackResp2PubSubServer638()
+    monkeypatch.setattr(openbb_main, "VALKEY_HOST", "127.0.0.1")
+    monkeypatch.setattr(openbb_main, "VALKEY_PORT", broker.port)
+
+    t0 = (datetime.now(UTC) - timedelta(seconds=0.3)).isoformat()
+    t1 = (datetime.now(UTC) - timedelta(seconds=0.1)).isoformat()
+    t2 = datetime.now(UTC).isoformat()
+
+    def _write_movers(rows: list[dict[str, Any]], *, ts: str) -> None:
+        _atomic_write_json_638(
+            manifest_dir / "live_whole_market_movers_manifest.json",
+            {
+                "generated_at_utc": ts,
+                "session": "RTH",
+                "feed_sources": ["alpaca_sip"],
+                "full_market_top_movers": rows,
+            },
+        )
+
+    def _write_ranking(rows: list[dict[str, Any]], *, ts: str, scan_id: str) -> None:
+        _atomic_write_json_638(
+            manifest_dir / "grand_market_ranking_manifest.json",
+            {
+                "schema_version": "tier0.grand-market-ranking.v1",
+                "scan_id": scan_id,
+                "as_of_utc": ts,
+                "ranked_symbols": rows,
+            },
+        )
+
+    def _write_feed(rows: list[dict[str, Any]], *, ts: str) -> None:
+        _atomic_write_json_638(
+            manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME,
+            {
+                "as_of_utc": ts,
+                "subscribed_symbols": [r["symbol"] for r in rows],
+                "feed_last_event_utc": {"sip": ts},
+                "symbols": {
+                    r["symbol"]: {
+                        "symbol": r["symbol"],
+                        "subscribed": True,
+                        "feed": "sip",
+                        "last_trade_utc": ts,
+                        "last_quote_utc": ts,
+                        "last_bar_utc": ts,
+                    }
+                    for r in rows
+                },
+            },
+        )
+
+    nvda_100 = {
+        "symbol": "NVDA",
+        "session": "RTH",
+        "last_price": 100.0,
+        "prior_close": 95.0,
+        "session_move_pct": 5.26,
+        "score": 88.0,
+    }
+    aapl_200 = {
+        "symbol": "AAPL",
+        "session": "RTH",
+        "last_price": 200.0,
+        "prior_close": 195.0,
+        "session_move_pct": 2.56,
+        "score": 84.0,
+    }
+    _write_movers([nvda_100, aapl_200], ts=t0)
+    _write_ranking([nvda_100, aapl_200], ts=t0, scan_id="scan-638-f3-initial")
+    _write_feed([nvda_100, aapl_200], ts=t0)
+    _atomic_write_json_638(
+        manifest_dir / "paper_farm_execution_status.json",
+        {"status": "HEALTHY", "heartbeat_seq": 1, "updated_at_utc": t0},
+    )
+
+    client = TestClient(openbb_main.app)
+    try:
+        with client.websocket_connect("/ws/finos_live_movers") as ws:
+            snap = ws.receive_json()
+            assert snap["op"] == "snapshot"
+            grid = _apply_livegrid_frame_638({}, snap)
+            assert grid["NVDA"]["last_price"] == 100.0
+            assert grid["AAPL"]["last_price"] == 200.0
+            assert broker.wait_subscribed(timeout=3.0), "Valkey loop failed to subscribe"
+
+            # 1. Accepted Valkey quote update: NVDA 100 -> 110
+            assert broker.publish("tier0:live:movers", {"symbol": "NVDA", "last_price": 110.0}) == 1
+            f_nvda = ws.receive_json()
+            assert f_nvda["op"] == "upsert"
+            assert [r["id"] for r in f_nvda["rows"]] == ["NVDA"]
+            grid = _apply_livegrid_frame_638(grid, f_nvda)
+            assert grid["NVDA"]["last_price"] == 110.0
+
+            # 2. Unrelated execution-status heartbeat must preserve NVDA=110 (NO rollback to 100)
+            _atomic_write_json_638(
+                manifest_dir / "paper_farm_execution_status.json",
+                {
+                    "status": "HEALTHY",
+                    "heartbeat_seq": 2,
+                    "updated_at_utc": datetime.now(UTC).isoformat(),
+                    "detail": "unrelated_heartbeat_tick_638",
+                },
+            )
+            # Let the 0.25s mtime watcher evaluate the unrelated heartbeat file change
+            time.sleep(0.35)
+            # Also exercise Valkey wakeup on unchanged authoritative movers/ranking files
+            assert broker.publish("tier0:live:movers", {"event": "manifest_updated"}) == 1
+
+            # Second symbol update acts as FIFO barrier proving NVDA never rolled back to 100
+            assert broker.publish("tier0:live:movers", {"symbol": "AAPL", "last_price": 210.0}) == 1
+            f_aapl = ws.receive_json()
+            assert f_aapl["op"] == "upsert"
+            assert [r["id"] for r in f_aapl["rows"]] == ["AAPL"]
+            grid = _apply_livegrid_frame_638(grid, f_aapl)
+            assert grid["NVDA"]["last_price"] == 110.0
+            assert grid["AAPL"]["last_price"] == 210.0
+
+            # 3. Authoritative movers quote replacement cleanly retires/replaces NVDA=110 -> 105
+            nvda_105 = {**nvda_100, "last_price": 105.0, "session_move_pct": 10.53}
+            aapl_205 = {**aapl_200, "last_price": 205.0, "session_move_pct": 5.13}
+            _write_movers([nvda_105, aapl_205], ts=t1)
+            assert broker.publish("tier0:live:movers", {"event": "manifest_updated"}) == 1
+            f_replace = ws.receive_json()
+            assert f_replace["op"] == "upsert"
+            grid = _apply_livegrid_frame_638(grid, f_replace)
+            assert grid["NVDA"]["last_price"] == 105.0
+            assert grid["AAPL"]["last_price"] == 205.0
+
+            # 4. Superseded scan dropping NVDA cleanly removes NVDA and updates AAPL
+            aapl_220 = {**aapl_200, "last_price": 220.0, "session_move_pct": 12.82}
+            _write_movers([aapl_220], ts=t2)
+            _write_ranking([aapl_220], ts=t2, scan_id="scan-638-f3-superseded")
+            _write_feed([aapl_220], ts=t2)
+            assert broker.publish("tier0:live:movers", {"event": "manifest_updated"}) == 1
+            for _ in range(4):
+                frame = ws.receive_json()
+                grid = _apply_livegrid_frame_638(grid, frame)
+                if "NVDA" not in grid and grid.get("AAPL", {}).get("last_price") == 220.0:
+                    break
+            assert set(grid) == {"AAPL"}
+            assert grid["AAPL"]["last_price"] == 220.0
+    finally:
+        broker.close()
+
+
+def test_sentinel_638_f4_terminal_feed_store_ext4_accepts_and_non_ext4_9p_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sentinel 638 F4: Native ext4 accepts zero-symbol snapshot; non-ext4/9p & symlink reject."""
+    ext4_dir = tmp_path / "native_ext4_active"
+    non_ext4_mount = tmp_path / "cold_backup_9p_mount"
+    ext4_dir.mkdir()
+    non_ext4_mount.mkdir()
+    symlink_to_9p = tmp_path / "active_dir_symlink_to_9p"
+    symlink_to_9p.symlink_to(non_ext4_mount)
+
+    fake_mountinfo = tmp_path / "mountinfo"
+    fake_mountinfo.write_text(
+        "22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n"
+        f"45 22 0:39 / {non_ext4_mount.resolve()} rw,noatime - 9p drvfs rw\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TIER0_MOUNTINFO_PATH", str(fake_mountinfo))
+
+    asof_iso = datetime.now(UTC).isoformat()
+    zero_symbol_snapshot = build_symbol_clocks_and_closed_bars_snapshot(
+        bars={},
+        quotes={},
+        last_feed_event={},
+        last_trade_utc={},
+        last_quote_utc={},
+        last_bar_utc={},
+        symbol_feed={},
+        revising_slots={},
+        interval_ns_map={"1m": 60_000_000_000},
+        as_of_utc=asof_iso,
+        subscribed_symbols=[],
+    )
+    assert zero_symbol_snapshot["symbols"] == {}
+    assert zero_symbol_snapshot["subscribed_symbols"] == []
+
+    # 1. Positive control: native ext4 accepts valid zero-symbol snapshot on publish & load
+    published = publish_terminal_feed_snapshot(
+        zero_symbol_snapshot,
+        manifest_dir=ext4_dir,
+        as_of_utc=asof_iso,
+        session="RTH",
+        status="LIVE_READONLY",
+        emit_valkey=False,
+    )
+    assert published == ext4_dir / TERMINAL_FEED_MANIFEST_FILENAME
+    assert published.is_file()
+    loaded = load_terminal_feed_snapshot(manifest_dir=ext4_dir)
+    assert loaded is not None
+    assert loaded["symbols"] == {}
+    assert loaded["subscribed_symbols"] == []
+
+    # 2. Direct non-ext4/9p mount path fails closed on publish (writes nothing) and read
+    with pytest.raises(PermissionError, match="non_native_operational_filesystem:9p"):
+        publish_terminal_feed_snapshot(
+            zero_symbol_snapshot,
+            manifest_dir=non_ext4_mount,
+            as_of_utc=asof_iso,
+            session="RTH",
+            status="LIVE_READONLY",
+            emit_valkey=False,
+        )
+    cold_backup_file = non_ext4_mount / TERMINAL_FEED_MANIFEST_FILENAME
+    assert not cold_backup_file.exists()
+
+    # Preserve cold backup role: static backup file on 9p stays intact while active read refuses
+    backup_bytes = published.read_text(encoding="utf-8")
+    cold_backup_file.write_text(backup_bytes, encoding="utf-8")
+    with pytest.raises(PermissionError, match="non_native_operational_filesystem:9p"):
+        load_terminal_feed_snapshot(manifest_dir=non_ext4_mount)
+    assert cold_backup_file.read_text(encoding="utf-8") == backup_bytes
+
+    # 3. Directory symlink resolving to non-ext4/9p mount fails closed on both publish and read
+    with pytest.raises(PermissionError, match="non_native_operational_filesystem:9p"):
+        publish_terminal_feed_snapshot(
+            zero_symbol_snapshot,
+            manifest_dir=symlink_to_9p,
+            as_of_utc=asof_iso,
+            session="RTH",
+            status="LIVE_READONLY",
+            emit_valkey=False,
+        )
+    with pytest.raises(PermissionError, match="non_native_operational_filesystem:9p"):
+        publish_terminal_feed_snapshot(
+            zero_symbol_snapshot,
+            output_path=symlink_to_9p / TERMINAL_FEED_MANIFEST_FILENAME,
+            as_of_utc=asof_iso,
+            session="RTH",
+            status="LIVE_READONLY",
+            emit_valkey=False,
+        )
+    with pytest.raises(PermissionError, match="non_native_operational_filesystem:9p"):
+        load_terminal_feed_snapshot(manifest_dir=symlink_to_9p)
+    with pytest.raises(PermissionError, match="non_native_operational_filesystem:9p"):
+        load_terminal_feed_snapshot(path=symlink_to_9p / TERMINAL_FEED_MANIFEST_FILENAME)
+    assert cold_backup_file.read_text(encoding="utf-8") == backup_bytes
+
+
+def test_sentinel_638_f5_public_mcp_schema_and_40s_stale_read_under_server_utc(
+    tmp_path: Path,
+) -> None:
+    """Sentinel 638 F5: Opt-in MCP inputSchema omits asof_utc/max_allowed_staleness_sec,
+    rejects asof_utc with TypeError, and returns STALE on a 40s-old fixture under server UTC."""
+    import asyncio
+    import inspect
+
+    mcp_mod = _load_mcp_module()
+
+    # 1. Opt-in FastMCP schema & Python signature MUST NOT advertise clock/staleness overrides
+    sig = inspect.signature(mcp_mod.get_terminal_generation_manifest)
+    assert "asof_utc" not in sig.parameters
+    assert "max_allowed_staleness_sec" not in sig.parameters
+
+    opt_in_tools = asyncio.run(mcp_mod.build_terminal_mcp_server().list_tools())
+    assert [t.name for t in opt_in_tools] == ["get_terminal_generation_manifest"]
+    props = (opt_in_tools[0].inputSchema or {}).get("properties", {})
+    assert "asof_utc" not in props
+    assert "max_allowed_staleness_sec" not in props
+
+    # 2. Passing asof_utc to public MCP tool raises TypeError
+    with pytest.raises(TypeError):
+        mcp_mod.get_terminal_generation_manifest(
+            symbol="NVDA",
+            manifest_dir=str(tmp_path),
+            asof_utc=datetime.now(UTC).isoformat(),
+        )
+
+    # 3. Reading a 40-second-old stale fixture through public MCP returns STALE under server UTC
+    stale_dir = tmp_path / "stale_40s_fixture"
+    # Minute-align bar boundaries so all 5-TF slots close cleanly while feed_ts stays
+    # >= 40s behind live server UTC (well past the 5s staleness ceiling).
+    _seed_fully_evidenced_workspace(
+        stale_dir,
+        asof_dt=datetime.now(UTC).replace(second=0, microsecond=0),
+        feed_age_sec=40.0,
+    )
+    res = mcp_mod.get_terminal_generation_manifest(symbol="NVDA", manifest_dir=str(stale_dir))
+    assert res["ok"] is True
+    assert res["read_only"] is True
+    assert res["broker_calls"] == 0
+    assert res["live_execution_enabled"] is False
+    assert res["feed_status"] == "STALE"
+    assert res["fully_evidenced_5tf"] is False
+    for tf in MTF_TIMEFRAME_SLOTS:
+        assert res["focused_slot_finality"][tf]["status"] == "STALE"
