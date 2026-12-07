@@ -235,6 +235,20 @@ secondary_upstreams = ["hashlib", "exchange_calendars", "pandas_market_calendars
 feature = "Pre-wall empirical adverse-excursion sizing evidence and in-process admission"
 why = "Recompute canonical sample proofs against the engine's exchange clock and pinned holdout"
 
+[files."src/tier0_sota/decision_quality_calibration.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["skfolio", "hftbacktest", "statsmodels", "scipy", "mapie", "polars", "numpy"]
+feature = "Offline FIT-only decision-quality scorecard, ADR-0039 tier leverage ceilings with Empirical-Bayes research inputs, and shadow 24/5 preset contracts; historical TABLE2 rows report MANAGED_EXIT_UNAVAILABLE"
+why = "Scores synthetic fixtures through the pinned 6-gate harness and strict models while fencing historical TABLE2 rows against assumed-path fills until native engine fills exist"
+
+[files."src/tier0_sota/table2_event_enrichment.py"]
+how = "integrate"
+upstream = "polars"
+secondary_upstreams = ["numpy"]
+feature = "Causal decision-time enrichment columns for Table-2 playback events, keyed on event_id: multi-timeframe votes, first-hint volume, quality tier, daily NATR, climax location, and the two-minute observed control price"
+why = "Adds decision-time columns to the single Table-2 exporter's events and creates none; reuses discovery's closed-bar frame and the scanner's tier and decisive scorers with no simulated exit or fill engine"
+
 [files."src/tier0_sota/engine.py"]
 how = "integrate"
 upstream = "nautilus_trader"
