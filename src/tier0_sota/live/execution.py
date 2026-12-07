@@ -13,6 +13,7 @@ import queue
 import threading
 import time
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Set as AbstractSet
 from concurrent import futures as concurrent_futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
@@ -1059,6 +1060,29 @@ _DEFERRED_BREACH_FILL_LEAD = timedelta(seconds=1)
 _WORKING_ORDER_STATUSES = frozenset(
     {"new", "accepted", "partially_filled", "pending_new", "pending_replace"}
 )
+_CONFIRMED_WORKING_STOP_STATUSES = frozenset({"new", "partially_filled"})
+_PENDING_PRIOR_STOP_STATUSES = frozenset({"pending_replace", "pending_cancel"})
+_RESERVING_STOP_STATUSES = frozenset(
+    {"new", "accepted", "partially_filled", "pending_replace", "pending_cancel"}
+)
+_STOP_LIFECYCLE_EVENTS = frozenset(
+    {
+        "new",
+        "accepted",
+        "partial_fill",
+        "fill",
+        "canceled",
+        "expired",
+        "replaced",
+        "rejected",
+        "done_for_day",
+        "suspended",
+        "pending_new",
+        "pending_replace",
+        "pending_cancel",
+    }
+)
+_MAX_SEEN_STOP_EXECUTION_IDS = 512
 _STOP_ORDER_TYPES = frozenset({"stop", "stop_limit"})
 _TRAILING_STOP_ORDER_TYPE = "trailing_stop"
 _REBUILD_ACTIONS = frozenset({"UNMANAGED", "SIDE_FLIP", "FLAT", "LIFECYCLE_ENDED"})
@@ -1368,6 +1392,28 @@ def _parse_trade_update_ts(value: Any) -> datetime | None:
 
 
 @dataclass(frozen=True)
+class _CorroboratedWorkingStop:
+    """Confirmed working stop terms observed from a normal broker read or linked venue event."""
+
+    order_id: str
+    symbol: str
+    side: str
+    order_type: str
+    time_in_force: str
+    qty: Decimal
+    filled_qty: Decimal
+    remaining_qty: Decimal
+    stop_price: Decimal | None
+    limit_price: Decimal | None
+    trail_percent: Decimal | None = None
+    trail_price: Decimal | None = None
+    status: str = "new"
+    replaces: str = ""
+    replaced_by: str = ""
+    terminal: bool = False
+
+
+@dataclass(frozen=True)
 class _QueuedTradeUpdate:
     account: str
     event: str
@@ -1383,6 +1429,12 @@ class _QueuedTradeUpdate:
     position_qty: Decimal | None
     execution_id: str = ""
     event_ts: datetime | None = None
+    time_in_force: str = ""
+    stop_price: Decimal | None = None
+    limit_price: Decimal | None = None
+    trail_percent: Decimal | None = None
+    trail_price: Decimal | None = None
+    order_status: str = ""
 
 
 def _fallback_fill_event_key(ev: _QueuedTradeUpdate) -> tuple[str, ...]:
@@ -1472,6 +1524,13 @@ class Guard:
     deferred_late_fill_notice_ts: datetime | None = None
     crossed_stop_cover_shortfall: bool = False
     partial_cover_check_mono: float = 0.0
+    last_price: Decimal | None = None
+    elected_stop_order_ids: set[str] = field(default_factory=set)
+    last_stop_classifications: list[dict[str, Any]] = field(default_factory=list)
+    corroborated_working_stops: dict[str, _CorroboratedWorkingStop] = field(default_factory=dict)
+    terminal_stop_order_ids: set[str] = field(default_factory=set)
+    superseded_stop_order_ids: set[str] = field(default_factory=set)
+    seen_stop_fill_execution_ids: dict[str, None] = field(default_factory=dict)
     # R14: a child kept from its last snapshot because no read could confirm it (by-ID 404 or a
     # terminal answer, with an incomplete page). It is neither working cover nor gone until read.
     unverified_child_id: str | None = None
@@ -1917,18 +1976,28 @@ class Guard:
             and self.reconcile_context is None
             and not self.reverse_flatten
             and not self.peak_reverse_armed
+            and not self.deferred_residual_exit
         ):
             return None
-        return json.dumps(
-            {
-                "reconcile_reverse_decision": self.reconcile_reverse_decision,
-                "reverse_candidate": self.reverse_candidate,
-                "reverse_flatten": bool(self.reverse_flatten),
-                "peak_reverse_armed": bool(self.peak_reverse_armed),
-                "reconcile_context": self.reconcile_context,
-            },
-            default=str,
-        )
+        payload: dict[str, Any] = {
+            "reconcile_reverse_decision": self.reconcile_reverse_decision,
+            "reverse_candidate": self.reverse_candidate,
+            "reverse_flatten": bool(self.reverse_flatten),
+            "peak_reverse_armed": bool(self.peak_reverse_armed),
+            "reconcile_context": self.reconcile_context,
+        }
+        if self.deferred_residual_exit:
+            payload["deferred_residual_exit"] = True
+            payload["deferred_residual_allow_nonstop_release"] = bool(
+                self.deferred_residual_allow_nonstop_release
+            )
+            if self.deferred_residual_breach_id is not None:
+                payload["deferred_residual_breach_id"] = self.deferred_residual_breach_id
+            if self.deferred_residual_breach_price is not None:
+                payload["deferred_residual_breach_price"] = str(self.deferred_residual_breach_price)
+            if self.protection_fault_code:
+                payload["protection_fault_code"] = self.protection_fault_code
+        return json.dumps(payload, default=str)
 
     def _apply_reconcile_state_payload(self, raw: Any) -> None:
         if not raw or not isinstance(raw, str):
@@ -1950,6 +2019,24 @@ class Guard:
             self.reconcile_context = dict(rev_ctx)
         self.reverse_flatten = bool(self.reverse_flatten or parsed.get("reverse_flatten"))
         self.peak_reverse_armed = bool(self.peak_reverse_armed or parsed.get("peak_reverse_armed"))
+        if parsed.get("deferred_residual_exit"):
+            self.deferred_residual_exit = True
+            if "deferred_residual_allow_nonstop_release" in parsed:
+                self.deferred_residual_allow_nonstop_release = bool(
+                    parsed.get("deferred_residual_allow_nonstop_release")
+                )
+            if self.deferred_residual_breach_id is None and parsed.get(
+                "deferred_residual_breach_id"
+            ):
+                self.deferred_residual_breach_id = str(parsed["deferred_residual_breach_id"])
+            if self.deferred_residual_breach_price is None:
+                raw_bp = runner._positive_decimal(parsed.get("deferred_residual_breach_price"))
+                if raw_bp is not None:
+                    self.deferred_residual_breach_price = raw_bp
+            raw_fault = parsed.get("protection_fault_code")
+            if self.protection_fault_code is None and isinstance(raw_fault, str) and raw_fault:
+                self.protection_fault_code = raw_fault
+                self.protection_fault_count = max(1, int(self.protection_fault_count))
 
     def _build_extreme_volume_reconcile_input(
         self,
@@ -2888,6 +2975,284 @@ class Guard:
             return True
         return False
 
+    def _stop_market_prices(
+        self,
+        *,
+        price: Decimal | None = None,
+        broker_price: Decimal | None = None,
+    ) -> list[tuple[str, Any]]:
+        """Assemble market price evidence for stop-limit executability classification."""
+        obs: list[tuple[str, Any]] = []
+        if price is not None:
+            obs.append(("trade_print", price))
+        elif self.last_price is not None:
+            obs.append(("guard_last_price", self.last_price))
+        if broker_price is not None:
+            obs.append(("broker_position_current_price", broker_price))
+        return obs
+
+    def _observe_order_provenance(self, order: Any, *, exit_side: str | None = None) -> None:
+        """Update corroborated working-stop state from one normal broker order snapshot."""
+        if order is None:
+            return
+        expected_side = exit_side or ("sell" if self.side == "LONG" else "buy")
+        order_sym = str(getattr(order, "symbol", "") or "").strip().upper()
+        if order_sym and order_sym != self.symbol:
+            return
+        order_side = _enum_text(getattr(order, "side", ""))
+        oid = str(getattr(order, "id", "") or "").strip()
+        if not oid:
+            return
+        status = _enum_text(getattr(order, "status", ""))
+        kind = _order_type_text(order)
+        tif = _enum_text(getattr(order, "time_in_force", None))
+        replaces = str(getattr(order, "replaces", "") or "").strip()
+        replaced_by = str(getattr(order, "replaced_by", "") or "").strip()
+        total_qty = _parse_finite_decimal(getattr(order, "qty", None))
+        filled_raw = _parse_finite_decimal(getattr(order, "filled_qty", None))
+        stop_px = runner._positive_decimal(getattr(order, "stop_price", None))
+        limit_px = runner._positive_decimal(getattr(order, "limit_price", None))
+        trail_pct = runner._positive_decimal(getattr(order, "trail_percent", None))
+        trail_px = runner._positive_decimal(getattr(order, "trail_price", None))
+        is_stop = kind in _STOP_ORDER_TYPES or kind == _TRAILING_STOP_ORDER_TYPE
+        if not is_stop and oid not in self.corroborated_working_stops:
+            return
+        if order_side and order_side != expected_side:
+            return
+        self.record_stop_venue_event(
+            event=status,
+            order_id=oid,
+            symbol=order_sym or self.symbol,
+            side=order_side,
+            order_type=kind,
+            time_in_force=tif,
+            order_qty=total_qty,
+            order_filled_qty=filled_raw,
+            stop_price=stop_px,
+            limit_price=limit_px,
+            trail_percent=trail_pct,
+            trail_price=trail_px,
+            replaces=replaces,
+            replaced_by=replaced_by,
+        )
+
+    def _observe_open_orders_provenance(
+        self, orders: Iterable[Any], *, exit_side: str | None = None
+    ) -> None:
+        """Update corroborated working-stop state from an open-order book snapshot."""
+        expected_side = exit_side or ("sell" if self.side == "LONG" else "buy")
+        for order in orders:
+            self._observe_order_provenance(order, exit_side=expected_side)
+
+    def record_stop_venue_event(
+        self,
+        *,
+        event: str,
+        order_id: str,
+        symbol: str = "",
+        side: str = "",
+        order_type: str = "",
+        time_in_force: str = "",
+        order_qty: Decimal | None = None,
+        order_filled_qty: Decimal | None = None,
+        stop_price: Decimal | None = None,
+        limit_price: Decimal | None = None,
+        trail_percent: Decimal | None = None,
+        trail_price: Decimal | None = None,
+        replaces: str = "",
+        replaced_by: str = "",
+        execution_id: str = "",
+    ) -> None:
+        """Apply a normal broker read or linked venue stop event without double counting."""
+        oid = str(order_id or "").strip()
+        if not oid:
+            return
+        expected_side = "sell" if self.side == "LONG" else "buy"
+        sym = str(symbol or "").strip().upper()
+        if sym and sym != self.symbol:
+            return
+        norm_side = _enum_text(side)
+        if norm_side and norm_side != expected_side:
+            return
+        ev = _enum_text(event)
+        if not ev:
+            return
+        rep = str(replaces or "").strip()
+        rep_by = str(replaced_by or "").strip()
+        exec_id = str(execution_id or "").strip()
+        if exec_id and ev in {"partial_fill", "fill"}:
+            if exec_id in self.seen_stop_fill_execution_ids:
+                if ev != "fill":
+                    return
+            else:
+                self.seen_stop_fill_execution_ids[exec_id] = None
+                while len(self.seen_stop_fill_execution_ids) > _MAX_SEEN_STOP_EXECUTION_IDS:
+                    self.seen_stop_fill_execution_ids.pop(
+                        next(iter(self.seen_stop_fill_execution_ids))
+                    )
+
+        prev = self.corroborated_working_stops.get(oid)
+
+        def _mark_terminal(target_id: str, *, replaced_by_id: str = "") -> None:
+            if not target_id:
+                return
+            self.terminal_stop_order_ids.add(target_id)
+            existing = self.corroborated_working_stops.get(target_id)
+            if existing is not None:
+                self.corroborated_working_stops[target_id] = replace(
+                    existing,
+                    filled_qty=existing.qty,
+                    remaining_qty=Decimal("0"),
+                    replaced_by=replaced_by_id or existing.replaced_by,
+                    terminal=True,
+                )
+
+        def _mark_superseded(pred_id: str, succ_id: str) -> None:
+            if not pred_id or pred_id == succ_id:
+                return
+            self.superseded_stop_order_ids.add(pred_id)
+            existing = self.corroborated_working_stops.get(pred_id)
+            if existing is not None:
+                self.corroborated_working_stops[pred_id] = replace(
+                    existing,
+                    remaining_qty=Decimal("0"),
+                    replaced_by=succ_id or existing.replaced_by,
+                    terminal=True,
+                )
+
+        if ev in (TERMINAL | {"fill"}):
+            # A rejected replacement successor does NOT cancel/supersede its predecessor.
+            _mark_terminal(oid, replaced_by_id=rep_by)
+            if ev == "replaced" and rep_by:
+                self.superseded_stop_order_ids.add(oid)
+            return
+
+        if ev in {"new", "partially_filled", "partial_fill"}:
+            if oid in self.terminal_stop_order_ids or oid in self.superseded_stop_order_ids:
+                # Out-of-order late working callback after a terminal/superseded event.
+                return
+            if ev in {"partially_filled", "partial_fill"}:
+                self.elected_stop_order_ids.add(oid)
+            if rep:
+                _mark_superseded(rep, oid)
+            kind = _enum_text(order_type) or (prev.order_type if prev is not None else "")
+            if kind not in _STOP_ORDER_TYPES and kind != _TRAILING_STOP_ORDER_TYPE:
+                return
+            eff_side = norm_side or (prev.side if prev is not None else "")
+            if eff_side != expected_side:
+                return
+            eff_tif = _enum_text(time_in_force) or (prev.time_in_force if prev is not None else "")
+            eff_stop = (
+                stop_price
+                if stop_price is not None
+                else (prev.stop_price if prev is not None else None)
+            )
+            eff_limit = (
+                limit_price
+                if limit_price is not None
+                else (prev.limit_price if prev is not None else None)
+            )
+            eff_trail_pct = (
+                trail_percent
+                if trail_percent is not None
+                else (prev.trail_percent if prev is not None else None)
+            )
+            eff_trail_px = (
+                trail_price
+                if trail_price is not None
+                else (prev.trail_price if prev is not None else None)
+            )
+            if kind == "stop" and eff_stop is None:
+                return
+            if kind == "stop_limit" and (eff_stop is None or eff_limit is None):
+                return
+            if kind == _TRAILING_STOP_ORDER_TYPE and (
+                eff_stop is None and eff_trail_pct is None and eff_trail_px is None
+            ):
+                return
+            eff_qty = (
+                order_qty if order_qty is not None else (prev.qty if prev is not None else None)
+            )
+            if eff_qty is None or eff_qty <= Decimal("0"):
+                return
+            if order_filled_qty is not None and order_filled_qty < Decimal("0"):
+                return
+            incoming_filled = order_filled_qty if order_filled_qty is not None else Decimal("0")
+            eff_filled = max(incoming_filled, prev.filled_qty if prev is not None else Decimal("0"))
+            eff_remaining = max(Decimal("0"), eff_qty - eff_filled)
+            if eff_remaining <= Decimal("0"):
+                _mark_terminal(oid, replaced_by_id=rep_by)
+                return
+            self.corroborated_working_stops[oid] = _CorroboratedWorkingStop(
+                order_id=oid,
+                symbol=self.symbol,
+                side=eff_side,
+                order_type=kind,
+                time_in_force=eff_tif,
+                qty=eff_qty,
+                filled_qty=eff_filled,
+                remaining_qty=eff_remaining,
+                stop_price=eff_stop,
+                limit_price=eff_limit,
+                trail_percent=eff_trail_pct,
+                trail_price=eff_trail_px,
+                status="partially_filled" if eff_filled > Decimal("0") else "new",
+                replaces=rep or (prev.replaces if prev is not None else ""),
+                replaced_by=rep_by or (prev.replaced_by if prev is not None else ""),
+                terminal=False,
+            )
+            return
+
+        if ev in _PENDING_PRIOR_STOP_STATUSES:
+            # Never create fresh corroboration from pending_replace/pending_cancel alone;
+            # only advance monotonic filled_qty on an already corroborated working order.
+            if prev is None or prev.terminal or oid in self.terminal_stop_order_ids:
+                return
+            if order_filled_qty is not None and order_filled_qty > prev.filled_qty:
+                eff_filled = order_filled_qty
+                eff_remaining = max(Decimal("0"), prev.qty - eff_filled)
+                if eff_remaining <= Decimal("0"):
+                    _mark_terminal(oid, replaced_by_id=rep_by)
+                    return
+                self.elected_stop_order_ids.add(oid)
+                self.corroborated_working_stops[oid] = replace(
+                    prev,
+                    filled_qty=eff_filled,
+                    remaining_qty=eff_remaining,
+                    replaced_by=rep_by or prev.replaced_by,
+                )
+            elif rep_by and rep_by != prev.replaced_by:
+                self.corroborated_working_stops[oid] = replace(prev, replaced_by=rep_by)
+            return
+
+    def _note_observed_stop_elections(
+        self, orders: Iterable[Any], price: Decimal | None, session: str
+    ) -> None:
+        """Record exit-side stop-limit IDs whose stop trigger has been reached in RTH."""
+        if session != "RTH" or price is None:
+            return
+        px = runner._positive_decimal(price)
+        if px is None:
+            return
+        long = self.side == "LONG"
+        exit_side = "sell" if long else "buy"
+        for order in _symbol_exit_stop_orders(orders, self.symbol, exit_side):
+            if _order_type_text(order) != "stop_limit":
+                continue
+            status = _enum_text(getattr(order, "status", ""))
+            oid = str(getattr(order, "id", "") or "").strip()
+            if not oid:
+                continue
+            if status not in _CONFIRMED_WORKING_STOP_STATUSES and not (
+                status in _PENDING_PRIOR_STOP_STATUSES
+                and oid in self.corroborated_working_stops
+                and not self.corroborated_working_stops[oid].terminal
+            ):
+                continue
+            stop_px = runner._positive_decimal(getattr(order, "stop_price", None))
+            if stop_px is not None and runner._at_or_through(px, stop_px, long=long):
+                self.elected_stop_order_ids.add(oid)
+
     def _has_confirmed_late_post_breach_fill(self) -> bool:
         """Whether a late deferred-lineage fill notice is confirmed at or after the breach."""
         if not self.deferred_late_own_fill_confirmed:
@@ -2985,7 +3350,33 @@ class Guard:
                     "open-order page",
                 )
             return False
-        working_cover = _working_stop_cover_qty(open_orders, self.symbol, exit_side)
+        broker_px = runner._positive_decimal(getattr(pos, "current_price", None))
+        self._observe_open_orders_provenance(open_orders, exit_side=exit_side)
+        self._note_observed_stop_elections(open_orders, price, session)
+        market_obs = self._stop_market_prices(price=price, broker_price=broker_px)
+        stop_classes = _classify_open_stop_orders(
+            open_orders,
+            self.symbol,
+            exit_side,
+            session=session,
+            market_prices=market_obs,
+            elected_order_ids=self.elected_stop_order_ids,
+            corroborated_stops=self.corroborated_working_stops,
+            terminal_order_ids=self.terminal_stop_order_ids,
+            superseded_order_ids=self.superseded_stop_order_ids,
+        )
+        self.last_stop_classifications = [cls.to_record() for cls in stop_classes]
+        working_cover = _working_stop_cover_qty(
+            open_orders,
+            self.symbol,
+            exit_side,
+            session=session,
+            market_prices=market_obs,
+            elected_order_ids=self.elected_stop_order_ids,
+            corroborated_stops=self.corroborated_working_stops,
+            terminal_order_ids=self.terminal_stop_order_ids,
+            superseded_order_ids=self.superseded_stop_order_ids,
+        )
         if working_cover >= pos_whole:
             self.deferred_full_cover_observed = True
             self.crossed_stop_cover_shortfall = False
@@ -3007,16 +3398,34 @@ class Guard:
             if qty_available is not None
             else pos_whole
         )
-        has_non_stop_reservation = any(
-            not _is_working_stop_order(order)
-            and not str(getattr(order, "client_order_id", "") or "").startswith(
-                _HARNESS_EXIT_PREFIX
+        has_unknown_stop_reservation = any(cls.state == "UNKNOWN" for cls in stop_classes)
+        has_releasable_reservation = any(
+            _is_releasable_exit_reservation(
+                order,
+                side=self.side,
+                session=session,
+                market_prices=market_obs,
+                elected_order_ids=self.elected_stop_order_ids,
+                corroborated_stops=self.corroborated_working_stops,
+                terminal_order_ids=self.terminal_stop_order_ids,
+                superseded_order_ids=self.superseded_stop_order_ids,
             )
             for order in _exit_side_orders(open_orders, self.symbol, exit_side)
         )
-        if available < 1 and not (confirmed_late_fill and has_non_stop_reservation):
+        if available < 1 and not (confirmed_late_fill and has_releasable_reservation):
+            if has_unknown_stop_reservation:
+                self._note_protection_fault(
+                    "STOP_LIMIT_COVER_UNKNOWN",
+                    f"stop-limit cover classification unknown ({working_cover}/{pos_whole}); "
+                    f"preserving reservations with available={available}",
+                )
+            elif any(cls.state == "ELECTED_LIMIT_BLOCKED" for cls in stop_classes):
+                self._note_protection_fault(
+                    "STOP_LIMIT_ELECTED_LIMIT_BLOCKED",
+                    f"elected stop-limit blocked by limit ({working_cover}/{pos_whole}); "
+                    f"shortfall={uncovered_need} available={available}",
+                )
             return False
-        broker_px = runner._positive_decimal(getattr(pos, "current_price", None))
         crossed_now = runner._at_or_through(price, self.stop, long=long) or (
             broker_px is not None and runner._at_or_through(broker_px, self.stop, long=long)
         )
@@ -3354,11 +3763,26 @@ class Guard:
         if pos_whole < 1:
             self._end_lifecycle_when_flat()
             return "FLAT"
-        working_cover = _working_stop_cover_qty(open_orders, self.symbol, exit_side)
+        broker_px = runner._positive_decimal(getattr(pos, "current_price", None))
+        self._observe_open_orders_provenance(open_orders, exit_side=exit_side)
+        self._note_observed_stop_elections(
+            open_orders, current_price if current_price is not None else broker_px, session
+        )
+        market_obs = self._stop_market_prices(price=current_price, broker_price=broker_px)
+        working_cover = _working_stop_cover_qty(
+            open_orders,
+            self.symbol,
+            exit_side,
+            session=session,
+            market_prices=market_obs,
+            elected_order_ids=self.elected_stop_order_ids,
+            corroborated_stops=self.corroborated_working_stops,
+            terminal_order_ids=self.terminal_stop_order_ids,
+            superseded_order_ids=self.superseded_stop_order_ids,
+        )
         if working_cover >= pos_whole:
             self._clear_protection_fault()
             return "RESTORED"
-        broker_px = runner._positive_decimal(getattr(pos, "current_price", None))
         breached_now = (
             current_price is not None and runner._at_or_through(current_price, self.stop, long=long)
         ) or (broker_px is not None and runner._at_or_through(broker_px, self.stop, long=long))
@@ -3380,9 +3804,15 @@ class Guard:
             return "BLOCKED_RESERVATION"
         if available < 1:
             has_non_stop_reservation = any(
-                not _is_working_stop_order(order)
-                and not str(getattr(order, "client_order_id", "") or "").startswith(
-                    _HARNESS_EXIT_PREFIX
+                _is_releasable_exit_reservation(
+                    order,
+                    side=self.side,
+                    session=session,
+                    market_prices=market_obs,
+                    elected_order_ids=self.elected_stop_order_ids,
+                    corroborated_stops=self.corroborated_working_stops,
+                    terminal_order_ids=self.terminal_stop_order_ids,
+                    superseded_order_ids=self.superseded_stop_order_ids,
                 )
                 for order in _exit_side_orders(open_orders, self.symbol, exit_side)
             )
@@ -3421,14 +3851,31 @@ class Guard:
                 "restored stop cannot be verified on an incomplete open-order page",
             )
             return "DEFERRED"
-        verified_cover = _working_stop_cover_qty(re_orders, self.symbol, exit_side)
+        self._observe_open_orders_provenance(re_orders, exit_side=exit_side)
+        verified_cover = _working_stop_cover_qty(
+            re_orders,
+            self.symbol,
+            exit_side,
+            session=session,
+            market_prices=market_obs,
+            elected_order_ids=self.elected_stop_order_ids,
+            corroborated_stops=self.corroborated_working_stops,
+            terminal_order_ids=self.terminal_stop_order_ids,
+            superseded_order_ids=self.superseded_stop_order_ids,
+        )
         if verified_cover >= pos_whole:
             self._clear_protection_fault()
             return "RESTORED"
         if any(
-            not _is_working_stop_order(order)
-            and not str(getattr(order, "client_order_id", "") or "").startswith(
-                _HARNESS_EXIT_PREFIX
+            _is_releasable_exit_reservation(
+                order,
+                side=self.side,
+                session=session,
+                market_prices=market_obs,
+                elected_order_ids=self.elected_stop_order_ids,
+                corroborated_stops=self.corroborated_working_stops,
+                terminal_order_ids=self.terminal_stop_order_ids,
+                superseded_order_ids=self.superseded_stop_order_ids,
             )
             for order in _exit_side_orders(re_orders, self.symbol, exit_side)
         ):
@@ -3482,7 +3929,32 @@ class Guard:
             )
             return
         exit_side = "sell" if self.side == "LONG" else "buy"
-        cover = _working_stop_cover_qty(orders, self.symbol, exit_side)
+        self._observe_open_orders_provenance(orders, exit_side=exit_side)
+        self._note_observed_stop_elections(orders, current_price, session)
+        market_obs = self._stop_market_prices(price=current_price)
+        stop_classes = _classify_open_stop_orders(
+            orders,
+            self.symbol,
+            exit_side,
+            session=session,
+            market_prices=market_obs,
+            elected_order_ids=self.elected_stop_order_ids,
+            corroborated_stops=self.corroborated_working_stops,
+            terminal_order_ids=self.terminal_stop_order_ids,
+            superseded_order_ids=self.superseded_stop_order_ids,
+        )
+        self.last_stop_classifications = [cls.to_record() for cls in stop_classes]
+        cover = _working_stop_cover_qty(
+            orders,
+            self.symbol,
+            exit_side,
+            session=session,
+            market_prices=market_obs,
+            elected_order_ids=self.elected_stop_order_ids,
+            corroborated_stops=self.corroborated_working_stops,
+            terminal_order_ids=self.terminal_stop_order_ids,
+            superseded_order_ids=self.superseded_stop_order_ids,
+        )
         if cover >= whole:
             self.deferred_full_cover_observed = True
             return
@@ -4551,6 +5023,8 @@ class Guard:
                                 )
                             )
                         self.child = found
+                        if found is not None:
+                            self._observe_order_provenance(found)
                     else:
                         self._last_fetch_book_incomplete = True
                         if (
@@ -4591,6 +5065,7 @@ class Guard:
                 "sell" if self.side == "LONG" else "buy"
             ):
                 raise PermissionError("Protective child disagrees with its owned parent")
+            self._observe_order_provenance(self.child)
             if _enum_text(getattr(self.child, "status", "")) in {
                 "new",
                 "accepted",
@@ -4652,7 +5127,10 @@ class Guard:
         """Tighten a native stop or supervise a collared extended-session exit."""
         if self.lifecycle_closed:
             return  # Broker truth said flat: this lifecycle must not act on a later position.
+        self.last_price = price
         self.last_price_mono = time.monotonic()
+        if session == "RTH" and self.child is not None:
+            self._note_observed_stop_elections((self.child,), price, session)
         # R17 P1-1: a deferred stop that went missing with fewer shares held is settled by its
         # own by-ID answer before any print may act on it, so no owner order is cancelled on an
         # inferred fill.
@@ -5122,11 +5600,21 @@ class Guard:
                         and self.child.status.value in {"new", "accepted"}
                         and not self._child_unverified()
                     )
-                    partial_stop_limit = (
+                    partial_stop_limit = bool(
                         self.child is not None
                         and _order_type_text(self.child) == "stop_limit"
                         and effective_whole >= 1
                         and not _stop_covers_position(self.child, effective_whole)
+                        and not _is_working_stop_order(
+                            self.child,
+                            side=self.side,
+                            session=session,
+                            market_price=latch_px,
+                            previously_elected=bool(
+                                str(getattr(self.child, "id", "") or "")
+                                in self.elected_stop_order_ids
+                            ),
+                        )
                     )
                     confirmed_uncovered_fill_pending = self._confirmed_uncovered_fill_pending(
                         effective_whole
@@ -5354,11 +5842,20 @@ class Guard:
                 )
             ).isoformat()
 
-        partial_stop_limit = (
+        partial_stop_limit = bool(
             self.child is not None
             and _order_type_text(self.child) == "stop_limit"
             and effective_whole >= 1
             and not _stop_covers_position(self.child, effective_whole)
+            and not _is_working_stop_order(
+                self.child,
+                side=self.side,
+                session=session,
+                market_price=price,
+                previously_elected=bool(
+                    str(getattr(self.child, "id", "") or "") in self.elected_stop_order_ids
+                ),
+            )
         )
         confirmed_uncovered_fill_pending = self._confirmed_uncovered_fill_pending(effective_whole)
         broker_stop_covers_price = bool(
@@ -5407,11 +5904,23 @@ class Guard:
                     and self.child.status.value in {"new", "accepted"}
                     and not self._child_unverified()
                 )
-                partial_stop_limit = (
+                partial_stop_limit = bool(
                     self.child is not None
                     and _order_type_text(self.child) == "stop_limit"
                     and effective_whole >= 1
                     and not _stop_covers_position(self.child, effective_whole)
+                    and not _is_working_stop_order(
+                        self.child,
+                        side=self.side,
+                        session=session,
+                        market_price=price,
+                        previously_elected=bool(
+                            str(getattr(self.child, "id", "") or "") in self.elected_stop_order_ids
+                        ),
+                        corroborated_stops=self.corroborated_working_stops,
+                        terminal_order_ids=self.terminal_stop_order_ids,
+                        superseded_order_ids=self.superseded_stop_order_ids,
+                    )
                 )
                 confirmed_uncovered_fill_pending = self._confirmed_uncovered_fill_pending(
                     effective_whole
@@ -5429,6 +5938,24 @@ class Guard:
                 )
                 if broker_stop_covers_price:
                     self.last_exit_check = time.monotonic()
+        if (
+            not self.triggered
+            and not force_exit
+            and not self.adverse_below_entry_cut
+            and not adverse_cut_fired
+            and partial_stop_limit
+            and breached
+            and session == "RTH"
+            and self._synthetic_parent
+            and self.child is not None
+            and not self.deferred_breach_owner_pending
+            and effective_whole >= 1
+        ):
+            if self._reconcile_crossed_partial_stop_shortfall(price=price, session=session):
+                # Residual exit latched; fall through to _run_exit_ladder preserving genuine stops.
+                pass
+            elif self.protection_fault_code == "STOP_LIMIT_COVER_UNKNOWN":
+                return  # Ambiguous market evidence: hold entries and respect order reservations.
         if (
             not self.triggered
             and not force_exit
@@ -5556,6 +6083,8 @@ class Guard:
         reason_counter: str | None = None,
         preserve_stops: bool = False,
         open_orders: list[Any] | None = None,
+        session: str = "RTH",
+        market_prices: Sequence[tuple[str, Any]] | None = None,
     ) -> bool:
         """Cancel open orders for this symbol on ``target_side`` using the exit rate reserve."""
         orders = _read_open_orders(broker) if open_orders is None else open_orders
@@ -5563,9 +6092,15 @@ class Guard:
             return False
         released = False
         for order in _exit_side_orders(orders, self.symbol, target_side):
-            if preserve_stops and (
-                _is_working_stop_order(order)
-                or str(getattr(order, "client_order_id", "") or "").startswith(_HARNESS_EXIT_PREFIX)
+            if preserve_stops and not _is_releasable_exit_reservation(
+                order,
+                side=self.side,
+                session=session,
+                market_prices=market_prices,
+                elected_order_ids=self.elected_stop_order_ids,
+                corroborated_stops=self.corroborated_working_stops,
+                terminal_order_ids=self.terminal_stop_order_ids,
+                superseded_order_ids=self.superseded_stop_order_ids,
             ):
                 continue
             if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
@@ -5595,13 +6130,16 @@ class Guard:
         *,
         preserve_stops: bool = False,
         open_orders: list[Any] | None = None,
+        session: str = "RTH",
+        market_prices: Sequence[tuple[str, Any]] | None = None,
     ) -> bool:
         """Cancel resting exit-side orders that hold this position's shares; True if any did.
 
         A resting stop (also one this guard does not track, a trailing stop, or a resting limit)
         reserves the shares it would sell, so the protective exit cannot be sent while it rests.
-        With ``preserve_stops=True``, working executable stops and working harness exits are kept
-        intact and only non-stop orders (such as owner limits) are released.
+        With ``preserve_stops=True``, working executable stops, stops with unknown classification
+        (ambiguous market evidence), and working harness exits are kept intact; only non-stop
+        orders (such as owner limits) and elected limit-blocked stop-limits are released.
         """
         exit_side = "sell" if self.side == "LONG" else "buy"
         return self._cancel_open_orders_on_side(
@@ -5609,6 +6147,8 @@ class Guard:
             exit_side,
             preserve_stops=preserve_stops,
             open_orders=open_orders,
+            session=session,
+            market_prices=market_prices,
         )
 
     def _release_opposite_side_orders(self, broker: Any) -> bool:
@@ -5648,10 +6188,32 @@ class Guard:
         # Wait for the broker to release reserved shares and settle late partial fills.
         for order in (self.parent, self.child):
             if order and order.status.value not in TERMINAL:
-                if order is self.child and preserve_working_stops and _is_working_stop_order(order):
-                    # Keep individually executable working stop cover intact during residual
-                    # handoff; only uncovered shares (bounded by broker qty_available) exit.
-                    continue
+                if order is self.child and preserve_working_stops:
+                    child_oid = str(getattr(order, "id", "") or "")
+                    child_cls = classify_stop_order_protection(
+                        order,
+                        side=self.side,
+                        session=session,
+                        market_price=price,
+                        previously_elected=bool(
+                            child_oid and child_oid in self.elected_stop_order_ids
+                        ),
+                        corroborated_stops=self.corroborated_working_stops,
+                        terminal_order_ids=self.terminal_stop_order_ids,
+                        superseded_order_ids=self.superseded_stop_order_ids,
+                    )
+                    if (
+                        child_cls.counts_as_executable_cover
+                        or child_cls.state == "UNKNOWN"
+                        or (
+                            child_cls.state == "ELECTED_LIMIT_BLOCKED"
+                            and not self.deferred_residual_allow_nonstop_release
+                        )
+                    ):
+                        # Keep individually executable working stop cover, ambiguous-evidence
+                        # stop-limits, and non-releasable reservations intact; only uncovered
+                        # shares bounded by broker qty_available exit.
+                        continue
                 if (
                     order is self.child
                     and not force_exit
@@ -5821,7 +6383,33 @@ class Guard:
                     "residual exit cannot verify stop cover on an incomplete open-order page",
                 )
                 return
-            working_stop_cover = _working_stop_cover_qty(open_orders, self.symbol, exit_side)
+            pos_px = runner._positive_decimal(getattr(position, "current_price", None))
+            self._observe_open_orders_provenance(open_orders, exit_side=exit_side)
+            self._note_observed_stop_elections(open_orders, price, session)
+            market_obs = self._stop_market_prices(price=price, broker_price=pos_px)
+            stop_classes = _classify_open_stop_orders(
+                open_orders,
+                self.symbol,
+                exit_side,
+                session=session,
+                market_prices=market_obs,
+                elected_order_ids=self.elected_stop_order_ids,
+                corroborated_stops=self.corroborated_working_stops,
+                terminal_order_ids=self.terminal_stop_order_ids,
+                superseded_order_ids=self.superseded_stop_order_ids,
+            )
+            self.last_stop_classifications = [cls.to_record() for cls in stop_classes]
+            working_stop_cover = _working_stop_cover_qty(
+                open_orders,
+                self.symbol,
+                exit_side,
+                session=session,
+                market_prices=market_obs,
+                elected_order_ids=self.elected_stop_order_ids,
+                corroborated_stops=self.corroborated_working_stops,
+                terminal_order_ids=self.terminal_stop_order_ids,
+                superseded_order_ids=self.superseded_stop_order_ids,
+            )
             pending_exit_qty = max(
                 active_exit_qty, _working_harness_exit_qty(open_orders, self.symbol, exit_side)
             )
@@ -5861,7 +6449,11 @@ class Guard:
                 available < uncovered_need
                 and self.deferred_residual_allow_nonstop_release
                 and self._release_reserved_shares(
-                    broker, preserve_stops=True, open_orders=open_orders
+                    broker,
+                    preserve_stops=True,
+                    open_orders=open_orders,
+                    session=session,
+                    market_prices=market_obs,
                 )
             ):
                 if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
@@ -5900,7 +6492,32 @@ class Guard:
                         "residual exit cannot verify stop cover after releasing non-stop orders",
                     )
                     return
-                working_stop_cover = _working_stop_cover_qty(open_orders, self.symbol, exit_side)
+                re_pos_px = runner._positive_decimal(getattr(position, "current_price", None))
+                self._observe_open_orders_provenance(open_orders, exit_side=exit_side)
+                re_market_obs = self._stop_market_prices(price=price, broker_price=re_pos_px)
+                re_stop_classes = _classify_open_stop_orders(
+                    open_orders,
+                    self.symbol,
+                    exit_side,
+                    session=session,
+                    market_prices=re_market_obs,
+                    elected_order_ids=self.elected_stop_order_ids,
+                    corroborated_stops=self.corroborated_working_stops,
+                    terminal_order_ids=self.terminal_stop_order_ids,
+                    superseded_order_ids=self.superseded_stop_order_ids,
+                )
+                self.last_stop_classifications = [cls.to_record() for cls in re_stop_classes]
+                working_stop_cover = _working_stop_cover_qty(
+                    open_orders,
+                    self.symbol,
+                    exit_side,
+                    session=session,
+                    market_prices=re_market_obs,
+                    elected_order_ids=self.elected_stop_order_ids,
+                    corroborated_stops=self.corroborated_working_stops,
+                    terminal_order_ids=self.terminal_stop_order_ids,
+                    superseded_order_ids=self.superseded_stop_order_ids,
+                )
                 pending_exit_qty = max(
                     active_exit_qty, _working_harness_exit_qty(open_orders, self.symbol, exit_side)
                 )
@@ -6449,12 +7066,14 @@ def _normalize_broker_stop_child(
         if is_blank_stop and stop_price is not None
         else runner._positive_decimal(raw_stop_price)
     )
+    parsed_limit = runner._positive_decimal(getattr(order, "limit_price", None))
     return SimpleNamespace(
         id=str(getattr(order, "id", "") or ""),
         symbol=str(getattr(order, "symbol", None) or symbol),
         side=SimpleNamespace(value=side_val),
         status=SimpleNamespace(value=status_val),
         stop_price=None if parsed_stop is None else str(parsed_stop),
+        limit_price=None if parsed_limit is None else str(parsed_limit),
         replaces=getattr(order, "replaces", None),
         replaced_by=getattr(order, "replaced_by", None),
         filled_qty=str(getattr(order, "filled_qty", None) or "0"),
@@ -6531,8 +7150,9 @@ def _read_open_orders(broker: Any) -> list[Any] | None:
 def _exit_side_orders(open_orders: Iterable[Any], symbol: str, exit_side: str) -> list[Any]:
     """Working exit-side orders of ``symbol``.
 
-    A ``held`` leg waits for its parent and reserves no shares, and an order on its way out
-    (``pending_cancel``) is no longer working: neither is listed.
+    A ``held`` leg waits for its parent and reserves no shares, an order with absent status is
+    unverified, and an order on its way out (``pending_cancel``) is no longer working: none of
+    these is listed.
     """
     matched: list[Any] = []
     for order in open_orders:
@@ -6540,9 +7160,54 @@ def _exit_side_orders(open_orders: Iterable[Any], symbol: str, exit_side: str) -
             continue
         if _enum_text(getattr(order, "side", "")) != exit_side:
             continue
-        if (_enum_text(getattr(order, "status", "new")) or "new") in _WORKING_ORDER_STATUSES:
+        if _enum_text(getattr(order, "status", "")) in _WORKING_ORDER_STATUSES:
             matched.append(order)
     return matched
+
+
+def _symbol_exit_stop_orders(
+    open_orders: Iterable[Any],
+    symbol: str,
+    exit_side: str,
+    *,
+    include_gtc_only: bool = False,
+) -> tuple[list[Any], set[str]]:
+    """Collect exit-side stop orders for ``symbol`` (deduplicated) and page-superseded IDs."""
+    matched: list[Any] = []
+    seen_ids: set[str] = set()
+    page_superseded: set[str] = set()
+    by_id: dict[str, str] = {}
+    raw_matches: list[Any] = []
+    for order in open_orders:
+        if str(getattr(order, "symbol", "") or "").strip().upper() != symbol:
+            continue
+        if _enum_text(getattr(order, "side", "")) != exit_side:
+            continue
+        oid = str(getattr(order, "id", "") or "").strip()
+        status = _enum_text(getattr(order, "status", ""))
+        if oid:
+            if oid in seen_ids:
+                continue
+            seen_ids.add(oid)
+            by_id[oid] = status
+        raw_matches.append(order)
+        replaces = str(getattr(order, "replaces", "") or "").strip()
+        if replaces and status in _CONFIRMED_WORKING_STOP_STATUSES:
+            page_superseded.add(replaces)
+    for order in raw_matches:
+        oid = str(getattr(order, "id", "") or "").strip()
+        rep_by = str(getattr(order, "replaced_by", "") or "").strip()
+        if oid and rep_by:
+            succ_status = by_id.get(rep_by, "")
+            if succ_status in (_CONFIRMED_WORKING_STOP_STATUSES | (TERMINAL - {"rejected"})):
+                page_superseded.add(oid)
+        kind = _order_type_text(order)
+        if kind not in _STOP_ORDER_TYPES and kind != _TRAILING_STOP_ORDER_TYPE:
+            continue
+        if include_gtc_only and _enum_text(getattr(order, "time_in_force", None)) != "gtc":
+            continue
+        matched.append(order)
+    return matched, page_superseded
 
 
 def _pending_cancel_cover_stops(
@@ -6578,25 +7243,619 @@ def _rate_budget_has_capacity(
     return used + slots <= limit
 
 
-def _is_working_stop_order(order: Any) -> bool:
-    """True when ``order`` is an individually executable working broker stop."""
-    status = _enum_text(getattr(order, "status", "new")) or "new"
-    if status not in _WORKING_ORDER_STATUSES or status == "pending_new":
-        return False
+type StopProtectionState = Literal[
+    "ACCEPTED_PRE_ELECTION",
+    "ELECTED_EXECUTABLE",
+    "ELECTED_LIMIT_BLOCKED",
+    "UNKNOWN",
+    "NOT_WORKING_STOP",
+]
+
+_KNOWN_STOP_SESSIONS = frozenset({"RTH", "PRE_MARKET", "AFTER_HOURS", "OVERNIGHT", "CLOSED"})
+
+
+@dataclass(frozen=True)
+class StopProtectionClassification:
+    """Explicit classification and market/order evidence for one protective stop order."""
+
+    state: StopProtectionState
+    counts_as_executable_cover: bool
+    reserves_shares: bool
+    remaining_qty: Decimal
+    order_id: str
+    order_type: str
+    status: str
+    side: str
+    time_in_force: str
+    session: str
+    stop_price: Decimal | None
+    limit_price: Decimal | None
+    market_price: Decimal | None
+    market_price_sources: tuple[str, ...]
+    reason: str
+    evidence: dict[str, Any]
+
+    def to_record(self) -> dict[str, Any]:
+        """Serialize as a strictly JSON-safe, float-free evidence record."""
+        return {
+            "order_id": self.order_id,
+            "order_type": self.order_type,
+            "status": self.status,
+            "side": self.side,
+            "time_in_force": self.time_in_force,
+            "session": self.session,
+            "state": self.state,
+            "counts_as_executable_cover": self.counts_as_executable_cover,
+            "reserves_shares": self.reserves_shares,
+            "remaining_qty": str(self.remaining_qty),
+            "stop_price": str(self.stop_price) if self.stop_price is not None else None,
+            "limit_price": str(self.limit_price) if self.limit_price is not None else None,
+            "market_price": str(self.market_price) if self.market_price is not None else None,
+            "market_price_sources": list(self.market_price_sources),
+            "reason": self.reason,
+            "evidence": dict(self.evidence),
+        }
+
+
+def classify_stop_order_protection(
+    order: Any,
+    *,
+    side: risk.Side | None = None,
+    session: str = "RTH",
+    market_price: Decimal | None = None,
+    market_prices: Sequence[tuple[str, Any]] | None = None,
+    require_gtc: bool = False,
+    previously_elected: bool = False,
+    corroborated_stops: Mapping[str, _CorroboratedWorkingStop] | None = None,
+    terminal_order_ids: AbstractSet[str] = frozenset(),
+    superseded_order_ids: AbstractSet[str] = frozenset(),
+) -> StopProtectionClassification:
+    """Classify a broker order's working-stop protection state from order and market evidence.
+
+    Distinguishes:
+    - ``ACCEPTED_PRE_ELECTION``: proven working protective stop not yet elected (counts as cover
+      in RTH; dormant and non-executable off-hours while still reserving shares).
+    - ``ELECTED_EXECUTABLE``: proven elected protective stop that is currently marketable /
+      executable (plain/trailing stop in RTH, or elected ``stop_limit`` within its limit).
+    - ``ELECTED_LIMIT_BLOCKED``: elected ``stop_limit`` whose limit is through the current RTH
+      market price (does NOT count as executable cover, but still reserves shares).
+    - ``UNKNOWN``: missing status/identity/side/pricing, unrouted RTH ``accepted``, uncorroborated
+      ``pending_replace``/``pending_cancel``, unknown session/side, or missing/conflicting market
+      evidence (fail-closed: does NOT count as cover, preserves reservation).
+    - ``NOT_WORKING_STOP``: non-stop type, terminal/held/``pending_new``/superseded status, wrong
+      direction, non-GTC when required, or zero remaining shares.
+    """
+    order_id = str(getattr(order, "id", "") or "").strip()
+    status = _enum_text(getattr(order, "status", ""))
     kind = _order_type_text(order)
-    return kind in _STOP_ORDER_TYPES or kind == _TRAILING_STOP_ORDER_TYPE
+    order_side = _enum_text(getattr(order, "side", ""))
+    tif = _enum_text(getattr(order, "time_in_force", None))
+    total_qty = _parse_finite_decimal(getattr(order, "qty", None))
+    filled_raw = _parse_finite_decimal(getattr(order, "filled_qty", None))
+    filled = filled_raw if filled_raw is not None and filled_raw >= Decimal("0") else Decimal("0")
+    remaining_raw = _order_remaining_qty(order)
+    remaining = remaining_raw if remaining_raw is not None else Decimal("0")
+    raw_stop_price = getattr(order, "stop_price", None)
+    raw_limit_price = getattr(order, "limit_price", None)
+    stop_px = runner._positive_decimal(raw_stop_price)
+    limit_px = runner._positive_decimal(raw_limit_price)
+    trail_pct = runner._positive_decimal(getattr(order, "trail_percent", None))
+    trail_px = runner._positive_decimal(getattr(order, "trail_price", None))
+    reserves_shares = bool(
+        (status in _RESERVING_STOP_STATUSES or status == "")
+        and (not order_id or order_id not in terminal_order_ids)
+        and (not order_id or order_id not in superseded_order_ids)
+        and (remaining_raw is None or remaining_raw > Decimal("0"))
+    )
+
+    observations: list[tuple[str, Decimal]] = []
+    invalid_observations: list[dict[str, str]] = []
+    seen_obs: set[tuple[str, Decimal]] = set()
+    if market_prices is not None:
+        for src, raw_val in market_prices:
+            if raw_val is None:
+                continue
+            parsed = runner._positive_decimal(raw_val)
+            if parsed is None:
+                invalid_observations.append({"source": str(src), "raw": str(raw_val)})
+            elif (str(src), parsed) not in seen_obs:
+                seen_obs.add((str(src), parsed))
+                observations.append((str(src), parsed))
+    if market_price is not None:
+        parsed_single = runner._positive_decimal(market_price)
+        if parsed_single is None:
+            invalid_observations.append({"source": "market_price", "raw": str(market_price)})
+        elif ("market_price", parsed_single) not in seen_obs and not any(
+            px == parsed_single for _, px in observations
+        ):
+            seen_obs.add(("market_price", parsed_single))
+            observations.append(("market_price", parsed_single))
+
+    primary_px = observations[0][1] if observations else None
+    obs_sources = tuple(src for src, _ in observations)
+    base_evidence: dict[str, Any] = {
+        "order_status": status,
+        "order_type": kind,
+        "order_side": order_side,
+        "time_in_force": tif,
+        "filled_qty": str(filled),
+        "previously_elected": bool(previously_elected),
+        "market_observations": [{"source": src, "price": str(px)} for src, px in observations],
+        "invalid_market_observations": invalid_observations,
+    }
+
+    def _result(
+        state: StopProtectionState,
+        *,
+        executable: bool,
+        reason: str,
+        extra: dict[str, Any] | None = None,
+        reserves: bool | None = None,
+    ) -> StopProtectionClassification:
+        ev = dict(base_evidence)
+        ev["filled_qty"] = str(filled)
+        if extra:
+            ev.update(extra)
+        return StopProtectionClassification(
+            state=state,
+            counts_as_executable_cover=executable,
+            reserves_shares=reserves_shares if reserves is None else reserves,
+            remaining_qty=remaining,
+            order_id=order_id,
+            order_type=kind,
+            status=status,
+            side=order_side,
+            time_in_force=tif,
+            session=session,
+            stop_price=stop_px,
+            limit_price=limit_px,
+            market_price=primary_px,
+            market_price_sources=obs_sources,
+            reason=reason,
+            evidence=ev,
+        )
+
+    long: bool | None
+    if side is not None:
+        expected_exit_side = "sell" if side == "LONG" else "buy"
+        if order_side and order_side != expected_exit_side:
+            return _result("NOT_WORKING_STOP", executable=False, reason="WRONG_SIDE")
+        long = side == "LONG"
+    elif order_side in {"sell", "buy"}:
+        long = order_side == "sell"
+    else:
+        long = None
+
+    if kind not in _STOP_ORDER_TYPES and kind != _TRAILING_STOP_ORDER_TYPE:
+        return _result("NOT_WORKING_STOP", executable=False, reason="NON_STOP_ORDER_TYPE")
+    if side is not None and not order_side:
+        return _result("UNKNOWN", executable=False, reason="MISSING_ORDER_SIDE")
+    if status in TERMINAL or status == "held":
+        return _result(
+            "NOT_WORKING_STOP",
+            executable=False,
+            reason=f"STATUS_{status.upper()}",
+            reserves=False,
+        )
+    if status == "pending_new":
+        return _result(
+            "NOT_WORKING_STOP",
+            executable=False,
+            reason="STATUS_PENDING_NEW",
+            reserves=False,
+        )
+    if not status:
+        return _result("UNKNOWN", executable=False, reason="MISSING_ORDER_STATUS")
+    if not order_id:
+        return _result("UNKNOWN", executable=False, reason="MISSING_ORDER_ID")
+    if order_id in terminal_order_ids:
+        return _result(
+            "NOT_WORKING_STOP",
+            executable=False,
+            reason="ORDER_TERMINAL_VIA_EVENT",
+            reserves=False,
+        )
+    if order_id in superseded_order_ids:
+        return _result(
+            "NOT_WORKING_STOP",
+            executable=False,
+            reason="PREDECESSOR_SUPERSEDED",
+            reserves=False,
+        )
+    if require_gtc and tif != "gtc":
+        return _result(
+            "NOT_WORKING_STOP",
+            executable=False,
+            reason=f"TIF_{(tif or 'MISSING').upper()}_NOT_GTC",
+        )
+    if remaining_raw is None:
+        return _result("UNKNOWN", executable=False, reason="MISSING_OR_INVALID_QTY")
+    if remaining_raw <= Decimal("0"):
+        return _result(
+            "NOT_WORKING_STOP", executable=False, reason="ZERO_REMAINING_QTY", reserves=False
+        )
+    if session not in _KNOWN_STOP_SESSIONS:
+        return _result("UNKNOWN", executable=False, reason="UNKNOWN_SESSION")
+
+    prior = corroborated_stops.get(order_id) if corroborated_stops else None
+    corroborated_predecessor = False
+
+    if status in _CONFIRMED_WORKING_STOP_STATUSES:
+        if prior is not None:
+            if prior.terminal:
+                return _result(
+                    "NOT_WORKING_STOP",
+                    executable=False,
+                    reason="ORDER_TERMINAL_VIA_EVENT",
+                    reserves=False,
+                )
+            eff_filled = max(filled, prior.filled_qty)
+            if total_qty is not None:
+                eff_remaining = max(Decimal("0"), total_qty - eff_filled)
+            else:
+                eff_remaining = min(remaining, prior.remaining_qty)
+            filled = eff_filled
+            remaining = eff_remaining
+            if remaining <= Decimal("0"):
+                return _result(
+                    "NOT_WORKING_STOP",
+                    executable=False,
+                    reason="ZERO_REMAINING_QTY",
+                    reserves=False,
+                )
+    elif status == "accepted":
+        if session == "RTH":
+            return _result(
+                "UNKNOWN",
+                executable=False,
+                reason="STATUS_ACCEPTED_UNROUTED",
+                extra={"unrouted_accepted": True},
+            )
+    elif status in _PENDING_PRIOR_STOP_STATUSES:
+        if prior is None:
+            return _result(
+                "UNKNOWN",
+                executable=False,
+                reason=f"STATUS_{status.upper()}_UNCORROBORATED",
+                extra={"corroborated_predecessor": False},
+            )
+        if prior.terminal:
+            return _result(
+                "NOT_WORKING_STOP",
+                executable=False,
+                reason="PREDECESSOR_TERMINAL",
+                extra={"corroborated_predecessor": False},
+                reserves=False,
+            )
+        order_sym = str(getattr(order, "symbol", "") or "").strip().upper()
+        if (
+            (order_sym and order_sym != prior.symbol)
+            or order_side != prior.side
+            or kind != prior.order_type
+            or tif != prior.time_in_force
+            or (total_qty is not None and total_qty > prior.qty)
+        ):
+            return _result(
+                "UNKNOWN",
+                executable=False,
+                reason=f"STATUS_{status.upper()}_TERMS_MISMATCH",
+                extra={"corroborated_predecessor": False},
+            )
+        price_ok = (
+            (kind == "stop" and prior.stop_price is not None and stop_px == prior.stop_price)
+            or (
+                kind == "stop_limit"
+                and prior.stop_price is not None
+                and prior.limit_price is not None
+                and stop_px == prior.stop_price
+                and limit_px == prior.limit_price
+            )
+            or (
+                kind == _TRAILING_STOP_ORDER_TYPE
+                and (prior.stop_price is None or stop_px is None or stop_px == prior.stop_price)
+                and prior.trail_percent == trail_pct
+                and prior.trail_price == trail_px
+            )
+        )
+        if not price_ok:
+            return _result(
+                "UNKNOWN",
+                executable=False,
+                reason=f"STATUS_{status.upper()}_PRICE_MISMATCH",
+                extra={"corroborated_predecessor": False},
+            )
+        eff_filled = max(filled, prior.filled_qty)
+        bounded_total = min(total_qty, prior.qty) if total_qty is not None else prior.qty
+        eff_remaining = max(
+            Decimal("0"),
+            min(remaining, bounded_total - eff_filled, prior.remaining_qty),
+        )
+        filled = eff_filled
+        remaining = eff_remaining
+        if remaining <= Decimal("0"):
+            return _result(
+                "NOT_WORKING_STOP",
+                executable=False,
+                reason="ZERO_REMAINING_QTY",
+                extra={"corroborated_predecessor": True},
+                reserves=False,
+            )
+        corroborated_predecessor = True
+    else:
+        return _result("UNKNOWN", executable=False, reason=f"STATUS_{status.upper()}")
+
+    if session != "RTH":
+        if kind == "stop" and raw_stop_price not in (None, "") and stop_px is None:
+            return _result("UNKNOWN", executable=False, reason="INVALID_STOP_PRICE")
+        if kind == "stop_limit" and (stop_px is None or limit_px is None):
+            return _result(
+                "UNKNOWN", executable=False, reason="MISSING_OR_INVALID_STOP_LIMIT_PRICES"
+            )
+        return _result(
+            "ACCEPTED_PRE_ELECTION",
+            executable=False,
+            reason=f"SESSION_{session}_STOPS_DORMANT",
+            extra={
+                "dormant_offhours": True,
+                "corroborated_predecessor": corroborated_predecessor,
+            },
+        )
+
+    pred_extra = {"corroborated_predecessor": corroborated_predecessor}
+    already_elected = bool(
+        previously_elected or status == "partially_filled" or filled > Decimal("0")
+    )
+    if kind in {"stop", _TRAILING_STOP_ORDER_TYPE}:
+        if kind == "stop" and stop_px is None:
+            return _result("UNKNOWN", executable=False, reason="MISSING_OR_INVALID_STOP_PRICE")
+        if stop_px is not None and observations and long is not None:
+            elected_any = already_elected or any(
+                runner._at_or_through(px, stop_px, long=long) for _, px in observations
+            )
+            if elected_any:
+                return _result(
+                    "ELECTED_EXECUTABLE",
+                    executable=True,
+                    reason="MARKET_STOP_ELECTED",
+                    extra=pred_extra,
+                )
+            return _result(
+                "ACCEPTED_PRE_ELECTION",
+                executable=True,
+                reason="BEFORE_STOP_ELECTION",
+                extra=pred_extra,
+            )
+        if already_elected:
+            return _result(
+                "ELECTED_EXECUTABLE",
+                executable=True,
+                reason="MARKET_STOP_PARTIAL_FILL",
+                extra=pred_extra,
+            )
+        return _result(
+            "ACCEPTED_PRE_ELECTION",
+            executable=True,
+            reason="WORKING_MARKET_STOP",
+            extra=pred_extra,
+        )
+
+    # kind == "stop_limit" in RTH
+    if long is None:
+        return _result("UNKNOWN", executable=False, reason="UNKNOWN_POSITION_SIDE")
+    if stop_px is None or limit_px is None:
+        return _result("UNKNOWN", executable=False, reason="MISSING_OR_INVALID_STOP_LIMIT_PRICES")
+    if invalid_observations:
+        return _result("UNKNOWN", executable=False, reason="INVALID_MARKET_PRICE_EVIDENCE")
+    if not observations:
+        return _result("UNKNOWN", executable=False, reason="MISSING_MARKET_PRICE_EVIDENCE")
+
+    per_obs: list[dict[str, Any]] = []
+    states: set[StopProtectionState] = set()
+    exec_flags: set[bool] = set()
+    for src, px in observations:
+        elected = already_elected or runner._at_or_through(px, stop_px, long=long)
+        marketable = (px >= limit_px) if long else (px <= limit_px)
+        obs_state: StopProtectionState
+        if not elected:
+            obs_state = "ACCEPTED_PRE_ELECTION"
+        elif marketable:
+            obs_state = "ELECTED_EXECUTABLE"
+        else:
+            obs_state = "ELECTED_LIMIT_BLOCKED"
+        obs_exec = obs_state in {"ACCEPTED_PRE_ELECTION", "ELECTED_EXECUTABLE"}
+        states.add(obs_state)
+        exec_flags.add(obs_exec)
+        per_obs.append(
+            {
+                "source": src,
+                "price": str(px),
+                "elected": elected,
+                "marketable": marketable,
+                "state": obs_state,
+                "executable": obs_exec,
+            }
+        )
+
+    extra_obs = {
+        "market_observations": per_obs,
+        "corroborated_predecessor": corroborated_predecessor,
+    }
+    if len(exec_flags) > 1:
+        return _result(
+            "UNKNOWN",
+            executable=False,
+            reason="AMBIGUOUS_MARKET_PRICE_EVIDENCE",
+            extra=extra_obs,
+        )
+    if states == {"ELECTED_LIMIT_BLOCKED"}:
+        return _result(
+            "ELECTED_LIMIT_BLOCKED",
+            executable=False,
+            reason="ELECTED_PRICE_THROUGH_LIMIT",
+            extra=extra_obs,
+        )
+    if "ELECTED_EXECUTABLE" in states:
+        return _result(
+            "ELECTED_EXECUTABLE",
+            executable=True,
+            reason="ELECTED_WITHIN_LIMIT",
+            extra=extra_obs,
+        )
+    return _result(
+        "ACCEPTED_PRE_ELECTION",
+        executable=True,
+        reason="BEFORE_STOP_ELECTION",
+        extra=extra_obs,
+    )
 
 
-def _working_stop_cover_qty(open_orders: Iterable[Any], symbol: str, exit_side: str) -> Decimal:
-    """Remaining quantity of individually executable working exit-side stop orders."""
-    cover = Decimal("0")
-    for order in _exit_side_orders(open_orders, symbol, exit_side):
-        if not _is_working_stop_order(order):
-            continue
-        remaining = _order_remaining_qty(order)
-        if remaining is not None and remaining > Decimal("0"):
-            cover += remaining
-    return cover
+def _classify_open_stop_orders(
+    open_orders: Iterable[Any],
+    symbol: str,
+    exit_side: str,
+    *,
+    session: str = "RTH",
+    market_price: Decimal | None = None,
+    market_prices: Sequence[tuple[str, Any]] | None = None,
+    require_gtc: bool = False,
+    elected_order_ids: Iterable[str] = (),
+    corroborated_stops: Mapping[str, _CorroboratedWorkingStop] | None = None,
+    terminal_order_ids: AbstractSet[str] = frozenset(),
+    superseded_order_ids: AbstractSet[str] = frozenset(),
+    include_gtc_only: bool = False,
+) -> list[StopProtectionClassification]:
+    """Classify all exit-side stop orders on ``symbol`` with full evidence records."""
+    side: risk.Side = "LONG" if exit_side == "sell" else "SHORT"
+    elected_set = set(elected_order_ids)
+    orders, page_superseded = _symbol_exit_stop_orders(
+        open_orders, symbol, exit_side, include_gtc_only=include_gtc_only
+    )
+    all_superseded = set(superseded_order_ids) | page_superseded
+    results: list[StopProtectionClassification] = []
+    for order in orders:
+        oid = str(getattr(order, "id", "") or "").strip()
+        results.append(
+            classify_stop_order_protection(
+                order,
+                side=side,
+                session=session,
+                market_price=market_price,
+                market_prices=market_prices,
+                require_gtc=require_gtc,
+                previously_elected=bool(oid and oid in elected_set),
+                corroborated_stops=corroborated_stops,
+                terminal_order_ids=terminal_order_ids,
+                superseded_order_ids=all_superseded,
+            )
+        )
+    return results
+
+
+def _is_releasable_exit_reservation(
+    order: Any,
+    *,
+    side: risk.Side,
+    session: str = "RTH",
+    market_price: Decimal | None = None,
+    market_prices: Sequence[tuple[str, Any]] | None = None,
+    elected_order_ids: Iterable[str] = (),
+    corroborated_stops: Mapping[str, _CorroboratedWorkingStop] | None = None,
+    terminal_order_ids: AbstractSet[str] = frozenset(),
+    superseded_order_ids: AbstractSet[str] = frozenset(),
+) -> bool:
+    """True when an open exit-side order can be cancelled to free shares for a residual exit.
+
+    Preserves harness exits, individually executable working stops, and stop-limits whose
+    executability is ``UNKNOWN`` (ambiguous market evidence or unverified status). Releases
+    non-stop reservations (e.g. owner limits) and ``stop_limit`` orders proven
+    ``ELECTED_LIMIT_BLOCKED``.
+    """
+    if str(getattr(order, "client_order_id", "") or "").startswith(_HARNESS_EXIT_PREFIX):
+        return False
+    oid = str(getattr(order, "id", "") or "").strip()
+    elected_set = set(elected_order_ids)
+    cls = classify_stop_order_protection(
+        order,
+        side=side,
+        session=session,
+        market_price=market_price,
+        market_prices=market_prices,
+        previously_elected=bool(oid and oid in elected_set),
+        corroborated_stops=corroborated_stops,
+        terminal_order_ids=terminal_order_ids,
+        superseded_order_ids=superseded_order_ids,
+    )
+    if cls.counts_as_executable_cover or cls.state == "UNKNOWN":
+        return False
+    if cls.state == "ELECTED_LIMIT_BLOCKED":
+        return True
+    return cls.state == "NOT_WORKING_STOP" and cls.reason == "NON_STOP_ORDER_TYPE"
+
+
+def _is_working_stop_order(
+    order: Any,
+    *,
+    side: risk.Side | None = None,
+    session: str = "RTH",
+    market_price: Decimal | None = None,
+    market_prices: Sequence[tuple[str, Any]] | None = None,
+    require_gtc: bool = False,
+    previously_elected: bool = False,
+    corroborated_stops: Mapping[str, _CorroboratedWorkingStop] | None = None,
+    terminal_order_ids: AbstractSet[str] = frozenset(),
+    superseded_order_ids: AbstractSet[str] = frozenset(),
+) -> bool:
+    """True when ``order`` is an individually executable working broker stop."""
+    return classify_stop_order_protection(
+        order,
+        side=side,
+        session=session,
+        market_price=market_price,
+        market_prices=market_prices,
+        require_gtc=require_gtc,
+        previously_elected=previously_elected,
+        corroborated_stops=corroborated_stops,
+        terminal_order_ids=terminal_order_ids,
+        superseded_order_ids=superseded_order_ids,
+    ).counts_as_executable_cover
+
+
+def _working_stop_cover_qty(
+    open_orders: Iterable[Any],
+    symbol: str,
+    exit_side: str,
+    *,
+    session: str = "RTH",
+    market_price: Decimal | None = None,
+    market_prices: Sequence[tuple[str, Any]] | None = None,
+    require_gtc: bool = False,
+    elected_order_ids: Iterable[str] = (),
+    corroborated_stops: Mapping[str, _CorroboratedWorkingStop] | None = None,
+    terminal_order_ids: AbstractSet[str] = frozenset(),
+    superseded_order_ids: AbstractSet[str] = frozenset(),
+) -> Decimal:
+    """Remaining quantity of individually executable proven working exit-side stop orders."""
+    classes = _classify_open_stop_orders(
+        open_orders,
+        symbol,
+        exit_side,
+        session=session,
+        market_price=market_price,
+        market_prices=market_prices,
+        require_gtc=require_gtc,
+        elected_order_ids=elected_order_ids,
+        corroborated_stops=corroborated_stops,
+        terminal_order_ids=terminal_order_ids,
+        superseded_order_ids=superseded_order_ids,
+    )
+    return sum(
+        (
+            cls.remaining_qty
+            for cls in classes
+            if cls.counts_as_executable_cover and cls.remaining_qty > Decimal("0")
+        ),
+        Decimal("0"),
+    )
 
 
 def _working_harness_exit_qty(open_orders: Iterable[Any], symbol: str, exit_side: str) -> Decimal:
@@ -6833,6 +8092,7 @@ def _ensure_guard_stop_coverage(
         return []  # The exit state machine owns these shares.
     exit_side = "sell" if guard.side == "LONG" else "buy"
     entry_side = "buy" if guard.side == "LONG" else "sell"
+    guard._observe_open_orders_provenance(open_orders, exit_side=exit_side)
     opposite_side_resting = bool(_exit_side_orders(open_orders, guard.symbol, entry_side))
     working = _exit_side_orders(open_orders, guard.symbol, exit_side)
     if any(
@@ -6850,25 +8110,62 @@ def _ensure_guard_stop_coverage(
         elif guard.regt_trim_target_qty >= 1:
             target_whole = Decimal(guard.regt_trim_target_qty)
     cover = [order for order in working if _is_resting_cover_stop(order)]
+    ensure_market_obs = guard._stop_market_prices(broker_price=current_price)
+    if session == "RTH" and current_price is not None:
+        guard._note_observed_stop_elections(open_orders, current_price, session)
+    _, page_superseded = _symbol_exit_stop_orders(open_orders, guard.symbol, exit_side)
+    all_superseded = set(guard.superseded_stop_order_ids) | page_superseded
+
+    def _stop_cover_class(order: Any) -> StopProtectionClassification:
+        oid = str(getattr(order, "id", "") or "").strip()
+        return classify_stop_order_protection(
+            order,
+            side=guard.side,
+            session=session,
+            market_prices=ensure_market_obs,
+            require_gtc=True,
+            previously_elected=bool(oid and oid in guard.elected_stop_order_ids),
+            corroborated_stops=guard.corroborated_working_stops,
+            terminal_order_ids=guard.terminal_stop_order_ids,
+            superseded_order_ids=all_superseded,
+        )
+
+    def _counts_for_session(cls: StopProtectionClassification) -> bool:
+        return bool(
+            cls.counts_as_executable_cover
+            or (
+                session != "RTH"
+                and cls.state == "ACCEPTED_PRE_ELECTION"
+                and cls.evidence.get("dormant_offhours") is True
+            )
+        )
+
     pending_cancel_cover = _pending_cancel_cover_stops(open_orders, guard.symbol, exit_side)
-    pending_cancel_qty = sum(
-        (
-            rem if (rem := _order_remaining_qty(order)) is not None else whole
-            for order in pending_cancel_cover
-        ),
-        Decimal("0"),
-    )
+    pending_cancel_qty = Decimal("0")
+    for pc_order in pending_cancel_cover:
+        pc_cls = _stop_cover_class(pc_order)
+        if _counts_for_session(pc_cls):
+            pending_cancel_qty += pc_cls.remaining_qty
     own: list[Any] = []
     other_qty = Decimal("0")
+    confirmed_other_qty = Decimal("0")
     for order in cover:
         if _is_harness_stop(order):
             own.append(order)
             continue
-        if _enum_text(getattr(order, "status", "")) == "pending_new":
+        order_status = _enum_text(getattr(order, "status", ""))
+        if order_status == "pending_new":
             continue  # A replacement successor holds no shares until active.
-        remaining = _order_remaining_qty(order)
-        # A stop that states no quantity is taken to cover the whole position.
-        other_qty += remaining if remaining is not None else whole
+        cls = _stop_cover_class(order)
+        if not _counts_for_session(cls):
+            # Unverified, pre-routing RTH accepted, uncorroborated pending, or limit-blocked
+            # stops do not count as proven cover; their reservations stay in qty_available.
+            continue
+        other_qty += cls.remaining_qty
+        if order_status in _CONFIRMED_WORKING_STOP_STATUSES or (
+            session != "RTH" and order_status == "accepted"
+        ):
+            confirmed_other_qty += cls.remaining_qty
     if any(
         _enum_text(getattr(order, "status", "")) in ("pending_replace", "pending_new")
         for order in own
@@ -6956,10 +8253,87 @@ def _ensure_guard_stop_coverage(
                     _retain_linked_stop(guard)
 
     if len(own) > 1:
-        # One harness stop per guard: keep the largest, release the rest, size it next tick.
+        # One harness stop per guard: reconcile before any controllable withdrawal so releasing a
+        # duplicate never drops working stop cover below ``target_whole``. Where free shares allow
+        # an atomic PATCH resize of the primary stop first, grow it before releasing extras; if
+        # cancelling an extra would create an uncovered gap, keep it resting instead.
         own.sort(key=lambda order: _order_remaining_qty(order) or Decimal("0"), reverse=True)
+        keep = own[0]
+        keep_qty = _order_remaining_qty(keep) or Decimal("0")
+        keep_status = _enum_text(getattr(keep, "status", ""))
+        if other_qty + keep_qty < target_whole and available >= 1 and keep_status == "new":
+            raw_keep_px = getattr(keep, "stop_price", None)
+            keep_px = (
+                Decimal(str(raw_keep_px)) if raw_keep_px not in (None, "", "0", 0) else guard.stop
+            )
+            keep_behind = keep_px < guard.stop if guard.side == "LONG" else keep_px > guard.stop
+            replace_px = guard.stop if keep_behind else keep_px
+            replace_due_dup = (
+                time.monotonic() - guard.last_stop_replace_mono
+                >= _lane_trailing_modify_cadence_secs(lane, qty=guard._closed_qty())
+            )
+            crossed_dup = guard.native_stop_waiting_for_price or (
+                current_price is not None
+                and runner._at_or_through(current_price, replace_px, long=guard.side == "LONG")
+            )
+            if not crossed_dup and replace_due_dup:
+                if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
+                    return [tag + gate]
+                desired_keep_qty = min(target_own, keep_qty + available)
+                keep_filled = Decimal(str(getattr(keep, "filled_qty", None) or "0"))
+                try:
+                    replaced_dup = lane.broker_replace(
+                        keep.id,
+                        ReplaceOrderRequest(
+                            qty=int(desired_keep_qty + keep_filled),
+                            stop_price=float(replace_px),
+                            client_order_id=guard._next_stop_client_id(),
+                        ),
+                    )
+                except APIError as exc:
+                    return [
+                        tag
+                        + _note_stop_fault(
+                            lane, guard, exc, fault_counter=fault_counter, action="resize"
+                        )
+                    ]
+                guard.last_stop_replace_mono = time.monotonic()
+                if _enum_text(getattr(replaced_dup, "status", "")) == "rejected":
+                    lane.counters[fault_counter] = lane.counters.get(fault_counter, 0) + 1
+                    guard.stop_attach_fault_count += 1
+                    guard.next_stop_attach_mono = time.monotonic() + STOP_ATTACH_BACKOFF_BASE_SECS
+                    return [tag + "STOP_REJECTED"]
+                guard._reset_stop_attach_backoff()
+                lane.counters["stop_resizes"] = lane.counters.get("stop_resizes", 0) + 1
+                lane.record_rpm_activity("stop_ratchets")
+                if guard._synthetic_parent:
+                    guard.child = _verify_normalized_stop_child(
+                        lane, replaced_dup, symbol=guard.symbol, exit_side=exit_side
+                    )
+                    guard._observe_order_provenance(guard.child, exit_side=exit_side)
+                else:
+                    guard._observe_order_provenance(replaced_dup, exit_side=exit_side)
+                return [tag + "STOP_RESIZED"]
         actions: list[str] = []
-        for extra in own[1:]:
+        confirmed_own_qtys: dict[int, Decimal] = {}
+        for idx, own_ord in enumerate(own):
+            own_st = _enum_text(getattr(own_ord, "status", ""))
+            own_cls = _stop_cover_class(own_ord)
+            if _counts_for_session(own_cls) and (
+                own_st in _CONFIRMED_WORKING_STOP_STATUSES
+                or (session != "RTH" and own_st == "accepted")
+            ):
+                confirmed_own_qtys[idx] = own_cls.remaining_qty
+            else:
+                confirmed_own_qtys[idx] = Decimal("0")
+        remaining_confirmed_own = sum(confirmed_own_qtys.values(), Decimal("0"))
+        for idx, extra in enumerate(own[1:], start=1):
+            extra_confirmed = confirmed_own_qtys[idx]
+            if confirmed_other_qty + (remaining_confirmed_own - extra_confirmed) < target_whole:
+                # Releasing this duplicate would leave held shares uncovered because the broker has
+                # no multi-order atomic merge; hold both stops active to preserve full cover.
+                actions.append(tag + "STOP_DUPLICATE_HELD_FOR_COVER")
+                continue
             if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
                 return [*actions, tag + gate]
             try:
@@ -6973,6 +8347,7 @@ def _ensure_guard_stop_coverage(
                             lane, guard, exc, fault_counter=fault_counter, action="release"
                         ),
                     ]
+            remaining_confirmed_own -= extra_confirmed
             actions.append(tag + "STOP_DUPLICATE_RELEASED")
         return actions
 
@@ -7034,6 +8409,9 @@ def _ensure_guard_stop_coverage(
             guard.child = _verify_normalized_stop_child(
                 lane, submitted_stop, symbol=guard.symbol, exit_side=exit_side
             )
+            guard._observe_order_provenance(guard.child, exit_side=exit_side)
+        else:
+            guard._observe_order_provenance(submitted_stop, exit_side=exit_side)
         return [tag + ("STOP_ATTACHED" if attach_qty == target_own else "STOP_ATTACHED_PARTIAL")]
 
     stop_order = own[0]
@@ -7043,6 +8421,8 @@ def _ensure_guard_stop_coverage(
     current = _order_remaining_qty(stop_order)
     current_qty = current if current is not None else target_own
     if target_own == 0:
+        if confirmed_other_qty < target_whole:
+            return []  # Do not release our working stop until other cover is confirmed working.
         if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
             return [tag + gate]
         try:
@@ -7130,6 +8510,7 @@ def _ensure_guard_stop_coverage(
         guard.child = _verify_normalized_stop_child(
             lane, replaced, symbol=guard.symbol, exit_side=exit_side
         )
+        guard._observe_order_provenance(guard.child, exit_side=exit_side)
         verified_px = (
             runner._positive_decimal(getattr(guard.child, "stop_price", None))
             if guard.child is not None
@@ -7420,35 +8801,71 @@ def _coverage_rows(
             sym, side, abs_qty = ident
             whole = int(abs_qty.to_integral_value(rounding=ROUND_FLOOR))
             exit_side = "sell" if side == "LONG" else "buy"
+            guard = guards.get(sym)
+            if guard is not None and (
+                guard.lane is not lane or guard.lifecycle_closed or guard.side != side
+            ):
+                guard = None
+            broker_px = runner._positive_decimal(getattr(pos, "current_price", None))
+            cov_market_obs: list[tuple[str, Any]] = []
+            if guard is not None and guard.last_price is not None:
+                cov_market_obs.append(("guard_last_price", guard.last_price))
+            if broker_px is not None:
+                cov_market_obs.append(("broker_position_current_price", broker_px))
+            elected_ids = guard.elected_stop_order_ids if guard is not None else frozenset()
+            if guard is not None and lane_orders is not None:
+                guard._observe_open_orders_provenance(lane_orders, exit_side=exit_side)
+            corroborated_stops = guard.corroborated_working_stops if guard is not None else None
+            terminal_ids = guard.terminal_stop_order_ids if guard is not None else frozenset()
+            superseded_ids = guard.superseded_stop_order_ids if guard is not None else frozenset()
             working = _exit_side_orders(lane_orders or (), sym, exit_side)
-            pending_cancel_stops = _pending_cancel_cover_stops(lane_orders or (), sym, exit_side)
             resting = Decimal("0")
+            limit_blocked_stop_qty = Decimal("0")
+            unknown_stop_qty = Decimal("0")
             exit_qty = Decimal("0")
             market_exit_qty = Decimal("0")
+            regt_trim_exit_qty = Decimal("0")
+            regt_trim_market_exit_qty = Decimal("0")
+            corrective_rth_exit_qty = Decimal("0")
             stop_ids: list[str] = []
-            for order in (*working, *pending_cancel_stops):
-                if _enum_text(getattr(order, "status", "")) not in {
-                    "new",
-                    "accepted",
-                    "partially_filled",
-                    "pending_replace",
-                    "pending_cancel",
-                }:
-                    # A replacement successor holds no shares until accepted.
+            stop_classifications: list[dict[str, Any]] = []
+            gtc_stop_classes = _classify_open_stop_orders(
+                lane_orders or (),
+                sym,
+                exit_side,
+                session=session,
+                market_prices=cov_market_obs,
+                require_gtc=True,
+                elected_order_ids=elected_ids,
+                corroborated_stops=corroborated_stops,
+                terminal_order_ids=terminal_ids,
+                superseded_order_ids=superseded_ids,
+                include_gtc_only=True,
+            )
+            for cls in gtc_stop_classes:
+                stop_classifications.append(cls.to_record())
+                if cls.counts_as_executable_cover or (
+                    session != "RTH"
+                    and cls.state == "ACCEPTED_PRE_ELECTION"
+                    and cls.evidence.get("dormant_offhours") is True
+                ):
+                    resting += cls.remaining_qty
+                    stop_ids.append(cls.order_id)
+                elif cls.state == "ELECTED_LIMIT_BLOCKED":
+                    limit_blocked_stop_qty += cls.remaining_qty
+                elif cls.state == "UNKNOWN":
+                    unknown_stop_qty += cls.remaining_qty
+            for order in working:
+                order_status = _enum_text(getattr(order, "status", ""))
+                if order_status not in {"new", "accepted", "partially_filled"}:
+                    # Exit reservations stay separate from unconfirmed pending_new/pending_replace.
+                    continue
+                order_cid = str(getattr(order, "client_order_id", "") or "")
+                if not order_cid.startswith(_HARNESS_EXIT_PREFIX):
                     continue
                 remaining = _order_remaining_qty(order) or Decimal("0")
                 kind = _order_type_text(order)
                 tif = _enum_text(getattr(order, "time_in_force", None))
-                if tif == "gtc" and (
-                    kind in _STOP_ORDER_TYPES or kind == _TRAILING_STOP_ORDER_TYPE
-                ):
-                    resting += remaining
-                    stop_ids.append(str(getattr(order, "id", "") or ""))
-                    continue
-                if _enum_text(getattr(order, "status", "")) == "pending_cancel":
-                    continue
-                if not str(getattr(order, "client_order_id", "")).startswith(_HARNESS_EXIT_PREFIX):
-                    continue
                 if (session == "RTH" and kind in {"market", "limit"}) or (
                     session in {"PRE_MARKET", "AFTER_HOURS", "OVERNIGHT"}
                     and kind == "limit"
@@ -7456,30 +8873,47 @@ def _coverage_rows(
                     and tif in {"day", "gtc"}
                 ):
                     exit_qty += remaining
+                    is_regt_trim = order_cid.startswith(_REGT_TRIM_EXIT_PREFIX)
+                    if is_regt_trim:
+                        regt_trim_exit_qty += remaining
+                    elif session == "RTH":
+                        corrective_rth_exit_qty += remaining
                     if session == "RTH" and kind == "market":
                         market_exit_qty += remaining
+                        if is_regt_trim:
+                            regt_trim_market_exit_qty += remaining
             resting_shares = min(whole, int(resting))
             native_shares = resting_shares if session == "RTH" else 0
-            guard = guards.get(sym)
-            if guard is not None and (
-                guard.lane is not lane or guard.lifecycle_closed or guard.side != side
-            ):
-                guard = None
             price_age = guard.price_age_secs(now_mono) if guard is not None else None
             heartbeat_age = guard.heartbeat_age_secs(now_mono) if guard is not None else None
             remainder = whole - native_shares
             reason = ""
+            stop_limit_non_exec = session == "RTH" and (
+                limit_blocked_stop_qty > Decimal("0") or unknown_stop_qty > Decimal("0")
+            )
+            unverified_corrective_rth_exit = bool(
+                session == "RTH"
+                and corrective_rth_exit_qty > Decimal("0")
+                and resting_shares < whole
+            )
             residual_market_unverified = bool(
-                guard is not None
-                and (
-                    guard.deferred_residual_exit
-                    or guard.protection_fault_code == "DEFERRED_STOP_FILLED_UNCOVERED"
+                stop_limit_non_exec
+                or unverified_corrective_rth_exit
+                or (
+                    guard is not None
+                    and (
+                        guard.deferred_residual_exit
+                        or guard.protection_fault_code == "DEFERRED_STOP_FILLED_UNCOVERED"
+                        or guard.crossed_stop_cover_shortfall
+                    )
                 )
             )
             market_covered = (
                 0
-                if residual_market_unverified
-                else (min(remainder, int(market_exit_qty)) if session == "RTH" else 0)
+                if (
+                    guard is None or residual_market_unverified or bool(guard.protection_fault_code)
+                )
+                else (min(remainder, int(regt_trim_market_exit_qty)) if session == "RTH" else 0)
             )
             unbacked_remainder = remainder - market_covered
             if unbacked_remainder:
@@ -7488,8 +8922,41 @@ def _coverage_rows(
                     if lane_orders is not None
                     else "ORDERS_UNREADABLE"
                 )
+                if not reason and session == "RTH":
+                    if limit_blocked_stop_qty > Decimal("0"):
+                        reason = "STOP_LIMIT_ELECTED_LIMIT_BLOCKED"
+                    elif unknown_stop_qty > Decimal("0"):
+                        reason = "STOP_LIMIT_COVER_UNKNOWN"
+                    elif unverified_corrective_rth_exit or (
+                        guard is not None and guard.deferred_residual_exit
+                    ):
+                        reason = "DEFERRED_STOP_FILLED_UNCOVERED"
+                    elif guard is not None and guard.crossed_stop_cover_shortfall:
+                        reason = "CROSSED_STOP_COVER_SHORTFALL"
             synthetic_shares = remainder if not reason else market_covered
             unprotected_shares = remainder - synthetic_shares
+            if whole < 1:
+                owner_held_transition: str | None = "FRACTIONAL_SHARES_NO_GTC_STOP"
+            elif native_shares >= whole:
+                owner_held_transition = None
+            elif session == "CLOSED":
+                owner_held_transition = "CLOSED_SESSION_EXECUTION_IMPOSSIBLE"
+            elif session != "RTH":
+                owner_held_transition = "OFFHOURS_SESSION_NATIVE_STOPS_DORMANT"
+            elif lane_orders is None:
+                owner_held_transition = "ORDERS_UNREADABLE"
+            elif limit_blocked_stop_qty > Decimal("0"):
+                owner_held_transition = "STOP_LIMIT_ELECTED_LIMIT_BLOCKED_RESERVING_SHARES"
+            elif unknown_stop_qty > Decimal("0"):
+                owner_held_transition = "STOP_LIMIT_PROTECTION_UNKNOWN_MARKET_EVIDENCE"
+            elif residual_market_unverified or (
+                guard is not None and guard.crossed_stop_cover_shortfall
+            ):
+                owner_held_transition = (
+                    "EXTERNAL_STOP_WITHDRAWAL_AT_CROSSED_PRICE_UNTIL_FILL_OR_REBOUND"
+                )
+            else:
+                owner_held_transition = "WORKING_STOP_COVER_SHORTFALL_UNTIL_RESTORATION"
             if whole < 1:
                 mode = "UNPROTECTED:FRACTIONAL_ONLY"
             elif native_shares >= whole:
@@ -7509,11 +8976,16 @@ def _coverage_rows(
                     "whole_shares": whole,
                     "resting_stop_shares": resting_shares,
                     "natively_protected_shares": native_shares,
+                    "executable_stop_cover_shares": native_shares,
+                    "limit_blocked_stop_shares": min(whole, int(limit_blocked_stop_qty)),
+                    "unknown_stop_shares": min(whole, int(unknown_stop_qty)),
                     "synthetically_supervised_shares": synthetic_shares,
                     "unprotected_shares_count": unprotected_shares,
                     "fractional_unprotected_qty": str(abs_qty - whole),
                     "mode": mode,
                     "unprotected_reason": reason if unprotected_shares else None,
+                    "owner_criterion_held_transition": owner_held_transition,
+                    "stop_protection_classifications": stop_classifications,
                     "exit_in_flight": exit_qty > 0,
                     "exit_in_flight_shares": min(whole, int(exit_qty)),
                     "orders_readable": lane_orders is not None,
@@ -7545,13 +9017,18 @@ def _coverage_rows(
                     )
                 )
             )
+            creditable_exit_qty = (
+                Decimal("0")
+                if residual_market_unverified
+                else (regt_trim_exit_qty if session == "RTH" else exit_qty)
+            )
             if (
                 whole >= 1
                 and key not in skipped
                 and (
                     guard is None
                     or (
-                        resting_shares + (0 if residual_market_unverified else exit_qty) < whole
+                        resting_shares + creditable_exit_qty < whole
                         and not offhours_crossed_price_supervised
                     )
                     or (session != "CLOSED" and unprotected_shares > 0)
@@ -9136,6 +10613,7 @@ def reconcile_eod_regt_trims(
                 actions.append(f"{acct}:{sym}:REGT_TRIM_FULL_FLATTEN")
                 continue
 
+            guard._observe_open_orders_provenance(open_orders, exit_side=exit_side)
             cover = [order for order in working_exits if _is_resting_cover_stop(order)]
             effective_cover = [
                 order
@@ -9235,6 +10713,9 @@ def reconcile_eod_regt_trims(
                     )
                     if avail_whole >= Decimal("1"):
                         if (open_orders_after := _read_open_orders(broker)) is not None:
+                            guard._observe_open_orders_provenance(
+                                open_orders_after, exit_side=exit_side
+                            )
                             working_after = _exit_side_orders(open_orders_after, sym, exit_side)
                             cover = [o for o in working_after if _is_resting_cover_stop(o)]
                             effective_cover = [
@@ -10528,6 +12009,7 @@ def adopt_unmanaged_broker_positions(
                 # one attached. A refusal is counted and leaves the guard tick-supervised.
                 if lane_open_orders is None:
                     lane_open_orders = _read_open_orders(broker) or []
+                guard._observe_open_orders_provenance(lane_open_orders)
                 _ensure_guard_stop_coverage(
                     lane,
                     guard,
@@ -10540,6 +12022,7 @@ def adopt_unmanaged_broker_positions(
                     fault_counter="adoption_stop_attach_faults",
                 )
                 if guard.child is not None:
+                    guard._observe_order_provenance(guard.child)
                     parent_stub.legs = [guard.child]
     return adopted
 
@@ -10847,8 +12330,44 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard._promote_breach_candidate_if_matched(cur_child_id)
     # Data-plane and regime-flip state belongs to the lifecycle, not to one guard object.
     guard.last_trade_ts = prev.last_trade_ts
+    guard.last_price = prev.last_price
     guard.last_price_mono = prev.last_price_mono
     guard.last_price_source = prev.last_price_source
+    guard.elected_stop_order_ids = set(prev.elected_stop_order_ids)
+    guard.last_stop_classifications = list(prev.last_stop_classifications)
+    merged_corroborated = dict(prev.corroborated_working_stops)
+    for oid, rec in guard.corroborated_working_stops.items():
+        prev_rec = merged_corroborated.get(oid)
+        if prev_rec is None:
+            merged_corroborated[oid] = rec
+        elif prev_rec.terminal or rec.terminal:
+            merged_corroborated[oid] = replace(
+                rec,
+                filled_qty=max(prev_rec.filled_qty, rec.filled_qty),
+                remaining_qty=Decimal("0"),
+                replaced_by=rec.replaced_by or prev_rec.replaced_by,
+                terminal=True,
+            )
+        else:
+            eff_filled = max(prev_rec.filled_qty, rec.filled_qty)
+            eff_rem = max(Decimal("0"), min(prev_rec.qty, rec.qty) - eff_filled)
+            merged_corroborated[oid] = replace(
+                rec,
+                filled_qty=eff_filled,
+                remaining_qty=eff_rem,
+                replaced_by=rec.replaced_by or prev_rec.replaced_by,
+                terminal=eff_rem <= Decimal("0"),
+            )
+    guard.corroborated_working_stops = merged_corroborated
+    guard.terminal_stop_order_ids = set(prev.terminal_stop_order_ids) | set(
+        guard.terminal_stop_order_ids
+    )
+    guard.superseded_stop_order_ids = set(prev.superseded_stop_order_ids) | set(
+        guard.superseded_stop_order_ids
+    )
+    guard.seen_stop_fill_execution_ids = dict(prev.seen_stop_fill_execution_ids) | dict(
+        guard.seen_stop_fill_execution_ids
+    )
     guard.supervised_since_mono = prev.supervised_since_mono
     guard.last_heartbeat_mono = max(guard.last_heartbeat_mono, prev.last_heartbeat_mono)
     guard.regime_flip_generations = int(prev.regime_flip_generations)
@@ -10944,6 +12463,66 @@ def _close_flat_entry_decision(
             "WHERE client_order_id=?",
             [prev_stop_f, prev_cause, cid],
         )
+
+
+def _recover_guard_corrective_exit_state(
+    guard: Guard,
+    *,
+    open_orders: Iterable[Any],
+    whole_qty: Decimal,
+    current_price: Decimal | None,
+) -> None:
+    """Reconcile residual corrective-exit state from broker book truth on cold restore."""
+    if whole_qty < Decimal("1"):
+        return
+    exit_side = "sell" if guard.side == "LONG" else "buy"
+    market_obs: list[tuple[str, Any]] = []
+    if current_price is not None and current_price > Decimal("0"):
+        market_obs.append(("broker_position_current_price", current_price))
+    working_cover = _working_stop_cover_qty(
+        open_orders,
+        guard.symbol,
+        exit_side,
+        session="RTH",
+        market_prices=market_obs,
+        require_gtc=True,
+    )
+    open_corrective_exit = Decimal("0")
+    open_corrective_market_exit = Decimal("0")
+    for order in _exit_side_orders(open_orders, guard.symbol, exit_side):
+        if _enum_text(getattr(order, "status", "")) not in {"new", "accepted", "partially_filled"}:
+            continue
+        cid = str(getattr(order, "client_order_id", "") or "")
+        if not cid.startswith(_HARNESS_EXIT_PREFIX) or cid.startswith(_REGT_TRIM_EXIT_PREFIX):
+            continue
+        rem = _order_remaining_qty(order) or Decimal("0")
+        open_corrective_exit += rem
+        if _order_type_text(order) == "market":
+            open_corrective_market_exit += rem
+    if working_cover < whole_qty and (
+        guard.deferred_residual_exit
+        or (open_corrective_exit > Decimal("0") and working_cover > Decimal("0"))
+        or (open_corrective_market_exit > Decimal("0") and guard.triggered)
+    ):
+        if working_cover > Decimal("0") or guard.deferred_residual_exit:
+            guard.deferred_residual_exit = True
+        if guard.protection_fault_code is None:
+            guard._note_protection_fault(
+                "DEFERRED_STOP_FILLED_UNCOVERED",
+                f"cold recovery found {working_cover}/{whole_qty} working stop cover "
+                f"with {open_corrective_exit} corrective exit open",
+            )
+    elif (
+        guard.deferred_residual_exit
+        and working_cover >= whole_qty
+        and open_corrective_exit == Decimal("0")
+    ):
+        guard.triggered = False
+        guard.deferred_residual_exit = False
+        guard.crossed_stop_cover_shortfall = False
+        guard.protection_fault_code = None
+        guard.protection_fault_count = 0
+        guard.save()
 
 
 def restore_guards(
@@ -11062,7 +12641,15 @@ def restore_guards(
                     raise PermissionError("Overlapping managed paper orders")
                 # R9 P1-1: Merge warm runtime pending-fill/unresolved-successor identity BEFORE
                 # deciding whether a stop in the open-order list may tighten the guard's stop.
-                guard = _merge_guard_runtime_state(guard, prev_map.get(sym))
+                prev_adopted = prev_map.get(sym)
+                guard = _merge_guard_runtime_state(guard, prev_adopted)
+                if prev_adopted is None:
+                    _recover_guard_corrective_exit_state(
+                        guard,
+                        open_orders=lane_open_orders,
+                        whole_qty=whole_qty,
+                        current_price=curr_px,
+                    )
                 # Raise only to a stop clear of a price the broker states: one at or through
                 # the market would breach on the next off-hours print and exit the position.
                 # Only a stop for every whole share: one for part must not set the exit of all.
@@ -11298,7 +12885,23 @@ def restore_guards(
                 lane.broker_cancel(guard.parent.id)
             if sym in guards:
                 raise PermissionError("Overlapping managed paper orders")
-            guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
+            prev_managed = prev_map.get(sym)
+            guard = _merge_guard_runtime_state(guard, prev_managed)
+            if (
+                prev_managed is None
+                and held_parsed is not None
+                and held_parsed[1] == side
+                and (guard.triggered or guard.deferred_residual_exit)
+            ):
+                if lane_open_orders is None:
+                    lane_open_orders = _read_open_orders(lane.trading_client) or []
+                _recover_guard_corrective_exit_state(
+                    guard,
+                    open_orders=lane_open_orders,
+                    whole_qty=held_parsed[2].to_integral_value(rounding=ROUND_FLOOR),
+                    current_price=held_parsed[4],
+                )
+            guards[sym] = guard
     return guards
 
 
@@ -13622,6 +15225,59 @@ def run_execution(
         actions = read_tags + ensure_native_protective_stops(
             farm, guards, session=sess, now_utc=now_dt, snapshots=snapshots
         )
+        if sess == "RTH":
+            reconciled_any = False
+            for acct, (snap_positions, _snap_orders) in snapshots.items():
+                lane = farm.lanes.get(acct)
+                if lane is None:
+                    continue
+                for pos in snap_positions:
+                    parsed = _parse_position_for_adoption(pos)
+                    if parsed is None:
+                        continue
+                    sym, pos_side, _abs_qty, _entry_px, _curr_px = parsed
+                    guard = guards.get(sym)
+                    if (
+                        guard is None
+                        or guard.lane is not lane
+                        or guard.side != pos_side
+                        or guard.lifecycle_closed
+                        or guard.triggered
+                        or guard.deferred_breach_owner_pending
+                        or not guard._synthetic_parent
+                        or not guard.crossed_stop_cover_shortfall
+                    ):
+                        continue
+                    broker_px = runner._positive_decimal(getattr(pos, "current_price", None))
+                    if broker_px is None or not runner._at_or_through(
+                        broker_px, guard.stop, long=pos_side == "LONG"
+                    ):
+                        continue
+                    if not guard._reconcile_crossed_partial_stop_shortfall(
+                        price=broker_px, session=sess
+                    ):
+                        continue
+                    reconciled_any = True
+                    if time.monotonic() - guard.last_exit_check < 1:
+                        continue
+                    if not guard.lane.rate_budget.try_consume(time.time(), is_exit=True):
+                        continue
+                    guard.last_exit_check = time.monotonic()
+                    _, sched = engine.select_pooled_trailing_schedule(guard.natr)
+                    prof = engine.get_session_protection_profile(sess, sched)
+                    try:
+                        guard._run_exit_ladder(
+                            broker_px, sess, profile=prof, force_exit=False, now_utc=now_dt
+                        )
+                    except (APIError, OSError) as exc:
+                        status_code = getattr(exc, "status_code", None)
+                        guard._note_protection_fault(
+                            f"EXIT_BROKER_ERROR_{status_code or 'IO'}", exc
+                        )
+            if reconciled_any:
+                refreshed_snaps, _ = _read_broker_snapshots(farm, now_dt.timestamp())
+                if refreshed_snaps:
+                    audit_coverage(refreshed_snaps, now_dt, sess)
 
         def rebuild_keys(tags: list[str]) -> set[str]:
             return {
@@ -15568,6 +17224,31 @@ def run_execution(
                 and _record_replacement_edge(ev.account, ev.replaces, ev.order_id)
             ):
                 accounts_with_new_edges.add(ev.account)
+            if ev.order_id and ev.event in _STOP_LIFECYCLE_EVENTS:
+                for guard in guards.values():
+                    if guard.lifecycle_closed:
+                        continue
+                    if ev.account and ev.account != guard.lane.account:
+                        continue
+                    if ev.symbol and ev.symbol != guard.symbol:
+                        continue
+                    guard.record_stop_venue_event(
+                        event=ev.event,
+                        order_id=ev.order_id,
+                        symbol=ev.symbol,
+                        side=ev.side,
+                        order_type=ev.order_type,
+                        time_in_force=ev.time_in_force,
+                        order_qty=ev.order_qty,
+                        order_filled_qty=ev.order_filled_qty,
+                        stop_price=ev.stop_price,
+                        limit_price=ev.limit_price,
+                        trail_percent=ev.trail_percent,
+                        trail_price=ev.trail_price,
+                        replaces=ev.replaces,
+                        replaced_by=ev.replaced_by,
+                        execution_id=ev.execution_id,
+                    )
         fills = [ev for ev in batch if ev.event in ("fill", "partial_fill")]
         if not fills and not accounts_with_new_edges:
             return
@@ -15879,17 +17560,26 @@ def run_execution(
         replaced_by = str(getattr(order, "replaced_by", None) or "")
         is_fill = event in ("fill", "partial_fill")
         has_replacement_link = bool((order_id and replaced_by) or (order_id and replaces))
+        order_type = _order_type_text(order) if order is not None else ""
+        if (
+            not order_type
+            and order is not None
+            and runner._positive_decimal(getattr(order, "stop_price", None)) is not None
+        ):
+            order_type = "stop"
+        is_stop_lifecycle = bool(
+            order_id
+            and event in _STOP_LIFECYCLE_EVENTS
+            and (
+                order_type in _STOP_ORDER_TYPES
+                or order_type == _TRAILING_STOP_ORDER_TYPE
+                or has_replacement_link
+            )
+        )
         if is_fill:
             trade_update_fills += 1
             reconcile_requested.set()
-        if is_fill or has_replacement_link:
-            order_type = _order_type_text(order) if order is not None else ""
-            if (
-                not order_type
-                and order is not None
-                and runner._positive_decimal(getattr(order, "stop_price", None)) is not None
-            ):
-                order_type = "stop"
+        if is_fill or has_replacement_link or is_stop_lifecycle:
             raw_ts = (
                 getattr(update, "timestamp", None)
                 or getattr(order, "filled_at", None)
@@ -15911,6 +17601,12 @@ def run_execution(
                     position_qty=runner._finite_decimal(getattr(update, "position_qty", None)),
                     execution_id=str(getattr(update, "execution_id", None) or ""),
                     event_ts=_parse_trade_update_ts(raw_ts),
+                    time_in_force=_enum_text(getattr(order, "time_in_force", None)),
+                    stop_price=runner._positive_decimal(getattr(order, "stop_price", None)),
+                    limit_price=runner._positive_decimal(getattr(order, "limit_price", None)),
+                    trail_percent=runner._positive_decimal(getattr(order, "trail_percent", None)),
+                    trail_price=runner._positive_decimal(getattr(order, "trail_price", None)),
+                    order_status=_enum_text(getattr(order, "status", "")),
                 )
             )
 
