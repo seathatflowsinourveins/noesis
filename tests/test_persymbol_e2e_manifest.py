@@ -771,8 +771,8 @@ def test_caddy_sse_flush_compose_digests_and_systemd_ops_hardening() -> None:
     guard_text = (
         REPO_ROOT / "docker" / "systemd" / "tier0-workstation-sota-guard.service"
     ).read_text(encoding="utf-8")
-    assert "/usr/bin/bash /mnt/z/noesis/scripts/preflight_resume.sh" in guard_text
-    assert "/usr/bin/bash /mnt/z/noesis/scripts/preflight_resume.sh --reconcile" in guard_text
+    assert "/usr/bin/bash scripts/preflight_resume.sh" in guard_text
+    assert "/usr/bin/bash scripts/preflight_resume.sh --reconcile" in guard_text
 
     loop_text = (REPO_ROOT / "docker" / "systemd" / "tier0-compounding-loop.service").read_text(
         encoding="utf-8"
