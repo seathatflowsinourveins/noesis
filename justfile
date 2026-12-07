@@ -1321,7 +1321,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
     if printf '%s\n' "$changed" | grep -Eq '^docker/compose\.ibkr-paper\.yml$'; then
       ibkr_attempt=1
       while true; do
-        if docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" up -d --wait --wait-timeout 60; then
+        if TIER0_DATA_ROOT="$prod_data_root" docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" up -d --wait --wait-timeout 60; then
           break
         fi
         if [[ "$ibkr_attempt" -ge 3 ]]; then
@@ -1431,10 +1431,14 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       fi
     done
     if [[ "${#tracked_units[@]}" -gt 0 ]] && command -v systemctl >/dev/null 2>&1; then
-      repo_real="$(realpath -m "$repo")"
+      repo_real="$(realpath -m -- "$repo")"
+      canonical_native_repo=""
+      if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+        canonical_native_repo="$(realpath -m -- "${HOME}/noesis")"
+      fi
       origin_url="$(git -C "$repo" remote get-url origin 2>/dev/null || true)"
-      if [[ "$repo_real" != "/mnt/z/noesis" || ! "$origin_url" =~ ^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$ ]]; then
-        echo "prod-sync FAIL: refusing to sync /etc/systemd/system from non-canonical checkout (${repo_real}) or origin (${origin_url})" >&2
+      if [[ -z "$canonical_native_repo" || "$repo_real" != "$canonical_native_repo" || ! "$origin_url" =~ ^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$ ]]; then
+        echo "prod-sync FAIL: refusing to sync /etc/systemd/system from non-canonical checkout (${repo_real}; expected ${canonical_native_repo:-unset}) or origin (${origin_url})" >&2
         exit 1
       fi
       for unit in "${tracked_units[@]}"; do
