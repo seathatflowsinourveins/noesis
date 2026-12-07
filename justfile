@@ -2063,135 +2063,6 @@ sota-tracking-manifest *args:
     {{uv_run}} python scripts/build_sota_tracking_manifest.py @args
     exit $LASTEXITCODE
 
-# Launch a non-interactive oh-my-codex (OMX) worker pinned to canonical SOTA gpt-6.2-astra at normal speed (ADR-0033)
-[positional-arguments]
-[script("bash", "-euo", "pipefail")]
-[unix]
-omx-exec prompt effort="high" *args:
-    prompt="$1"
-    effort="$2"
-    shift 2
-    case "$effort" in
-      low|medium|high|xhigh) ;;
-      *)
-        echo "omx-exec FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh)" >&2
-        exit 2
-        ;;
-    esac
-    prev_flag=""
-    for arg in "$@"; do
-      case "$arg" in
-        --dangerously-bypass-approvals-and-sandbox|--madmax|--madmax-spark|--yolo|*danger-full-access*)
-          echo "omx-exec FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)" >&2
-          exit 2
-          ;;
-        -m|--model|--model=*)
-          echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
-          exit 2
-          ;;
-        -m*)
-          echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
-          exit 2
-          ;;
-      esac
-      if [[ "$prev_flag" == "-c" || "$prev_flag" == "--config" ]] && [[ "$arg" =~ ^model[[:space:]]*= ]]; then
-        echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
-        exit 2
-      fi
-      if [[ "$arg" =~ ^(-c|--config)=model[[:space:]]*= ]]; then
-        echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
-        exit 2
-      fi
-      prev_flag="$arg"
-    done
-    if ! command -v omx >/dev/null 2>&1; then
-      echo "omx-exec FAIL: omx CLI not found on PATH" >&2
-      exit 127
-    fi
-    if ! ss_out="$(ss -lntH 2>&1)"; then
-      echo "omx-exec FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
-      exit 1
-    fi
-    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
-      echo "omx-exec FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
-      exit 1
-    fi
-    if grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"; then
-      echo "omx-exec FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
-      exit 1
-    fi
-    export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
-    sandbox_args=()
-    has_sandbox=0
-    for arg in "$@"; do
-      case "$arg" in
-        --sandbox|-s|-s*|--sandbox=*) has_sandbox=1 ;;
-      esac
-    done
-    if [[ "$has_sandbox" -eq 0 ]]; then
-      sandbox_args=(--sandbox workspace-write)
-    fi
-    exec omx exec -c 'model="gpt-6.2-astra"' -c 'service_tier="default"' --disable fast_mode --disable ultrafast_mode -c "model_reasoning_effort=\"${effort}\"" ${sandbox_args[@]+"${sandbox_args[@]}"} "$@" -- "$prompt"
-
-# Launch a non-interactive oh-my-codex (OMX) worker pinned to canonical SOTA gpt-6.2-astra at normal speed (ADR-0033)
-[positional-arguments]
-[script("pwsh", "-NoProfile", "-File")]
-[extension(".ps1")]
-[windows]
-omx-exec prompt effort="high" *args:
-    $ErrorActionPreference = 'Stop'
-    $PSNativeCommandArgumentPassing = 'Standard'
-    if ($args.Count -lt 1) {
-        [Console]::Error.WriteLine('omx-exec FAIL: prompt is required')
-        exit 2
-    }
-    $prompt = [string]$args[0]
-    $effort = if ($args.Count -gt 1) { [string]$args[1] } else { 'high' }
-    if ($effort -notin @('low', 'medium', 'high', 'xhigh')) {
-        [Console]::Error.WriteLine("omx-exec FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh)")
-        exit 2
-    }
-    $extraArgs = if ($args.Count -gt 2) { @($args[2..($args.Count - 1)]) } else { @() }
-    $prevFlag = ''
-    foreach ($arg in $extraArgs) {
-        $s = [string]$arg
-        if ($s -in @('--dangerously-bypass-approvals-and-sandbox', '--madmax', '--madmax-spark', '--yolo') -or $s -like '*danger-full-access*') {
-            [Console]::Error.WriteLine("omx-exec FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)")
-            exit 2
-        }
-        if ($s -in @('-m', '--model') -or $s -like '--model=*' -or ($s.StartsWith('-m') -and $s.Length -gt 2)) {
-            [Console]::Error.WriteLine("omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'")
-            exit 2
-        }
-        if (($prevFlag -in @('-c', '--config') -and $s -match '^model\s*=') -or $s -match '^(-c|--config)=model\s*=') {
-            [Console]::Error.WriteLine("omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'")
-            exit 2
-        }
-        $prevFlag = $s
-    }
-    $cmdInfo = Get-Command omx.exe -ErrorAction SilentlyContinue
-    if (-not $cmdInfo) { $cmdInfo = Get-Command omx.ps1 -ErrorAction SilentlyContinue }
-    if (-not $cmdInfo) { $cmdInfo = Get-Command omx -ErrorAction SilentlyContinue }
-    $cmdExt = if ($cmdInfo -and $cmdInfo.Source) { [IO.Path]::GetExtension($cmdInfo.Source).ToLowerInvariant() } else { '' }
-    if (-not $cmdInfo -or $cmdExt -in @('.cmd', '.bat') -or $cmdInfo.CommandType -notin @('Application', 'ExternalScript')) {
-        [Console]::Error.WriteLine("omx-exec FAIL: Refusing missing or cmd.exe shim launcher: $($cmdInfo.Source)")
-        exit 127
-    }
-    $badPorts = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.State -eq 'Listen' -and $_.LocalPort -in @(4001, 7496, 8798, 8796, 9223) })
-    if ($badPorts.Count -gt 0) {
-        [Console]::Error.WriteLine('omx-exec FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)')
-        exit 1
-    }
-    if (-not $env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES = '4' }
-    $hasSandbox = $false
-    foreach ($arg in $extraArgs) {
-        $s = [string]$arg
-        if ($s -eq '--sandbox' -or $s -like '--sandbox=*' -or $s -like '-s*') { $hasSandbox = $true }
-    }
-    $sandboxArgs = if (-not $hasSandbox) { @('--sandbox', 'workspace-write') } else { @() }
-    & $cmdInfo.Source exec -c 'model="gpt-6.2-astra"' -c 'service_tier="default"' --disable fast_mode --disable ultrafast_mode -c "model_reasoning_effort=`"$effort`"" @sandboxArgs @extraArgs '--' $prompt
-    exit $LASTEXITCODE
-
 # Launch a non-interactive normal-speed OpenAI Codex worker (ADR-0033)
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
@@ -2291,212 +2162,6 @@ codex-worker prompt effort="medium" *args:
     }
     $sandboxArgs = if (-not $hasSandbox) { @('--sandbox', 'workspace-write') } else { @() }
     & $cmdInfo.Source exec -c 'service_tier="default"' --disable fast_mode --disable ultrafast_mode -c "model_reasoning_effort=`"$effort`"" @sandboxArgs @extraArgs '--' $prompt
-    exit $LASTEXITCODE
-
-# Launch an oh-my-codex (OMX) multi-worker team with ADR-0033 worker bounds
-[positional-arguments]
-[script("bash", "-euo", "pipefail")]
-[unix]
-omx-team spec task *args:
-    spec="$1"
-    task="$2"
-    shift 2
-    if [[ ! "$spec" =~ ^[1-9][0-9]*(:[A-Za-z][A-Za-z0-9-]*)?$ ]]; then
-      echo "omx-team FAIL: invalid spec '$spec' (expected N or N:agent-type)" >&2
-      exit 2
-    fi
-    for arg in "$@"; do
-      case "$arg" in
-        --dangerously-bypass-approvals-and-sandbox|--madmax|--madmax-spark|--yolo|*danger-full-access*)
-          echo "omx-team FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)" >&2
-          exit 2
-          ;;
-      esac
-    done
-    if [[ "${OMX_TEAM_WORKER_LAUNCH_ARGS:-}" =~ --dangerously-bypass-approvals-and-sandbox|--madmax|--yolo|danger-full-access|(^|[[:space:]])[\"\']?--[\"\']?([[:space:]]|$) ]]; then
-      echo "omx-team FAIL: refusing forbidden bypass/full-access/delimiter flag in OMX_TEAM_WORKER_LAUNCH_ARGS (ADR-0033)" >&2
-      exit 2
-    fi
-    if ! command -v omx >/dev/null 2>&1; then
-      echo "omx-team FAIL: omx CLI not found on PATH" >&2
-      exit 127
-    fi
-    if ! ss_out="$(ss -lntH 2>&1)"; then
-      echo "omx-team FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
-      exit 1
-    fi
-    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
-      echo "omx-team FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
-      exit 1
-    fi
-    if grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"; then
-      echo "omx-team FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
-      exit 1
-    fi
-    export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
-    launch_args="${OMX_TEAM_WORKER_LAUNCH_ARGS:-}"
-    if [[ ! "$launch_args" =~ (^|[[:space:]])[\"\']?(--sandbox|-s)[\"\']?([[:space:]]|=|$)|sandbox_mode[[:space:]]*= ]]; then
-      launch_args="${launch_args:+${launch_args} }--sandbox workspace-write"
-    fi
-    if [[ ! "$launch_args" =~ (^|[[:space:]])[\"\']?(--ask-for-approval|-a)[\"\']?([[:space:]]|=|$)|approval_policy[[:space:]]*= ]]; then
-      launch_args="${launch_args:+${launch_args} }--ask-for-approval on-request"
-    fi
-    export OMX_TEAM_WORKER_LAUNCH_ARGS="$launch_args"
-    exec omx team "$spec" "$task" "$@"
-
-# Launch an oh-my-codex (OMX) multi-worker team with ADR-0033 worker bounds
-[positional-arguments]
-[script("pwsh", "-NoProfile", "-File")]
-[extension(".ps1")]
-[windows]
-omx-team spec task *args:
-    $ErrorActionPreference = 'Stop'
-    $PSNativeCommandArgumentPassing = 'Standard'
-    if ($args.Count -lt 2) {
-        [Console]::Error.WriteLine('omx-team FAIL: spec and task are required')
-        exit 2
-    }
-    $spec = [string]$args[0]
-    if ($spec -notmatch '^[1-9][0-9]*(:[A-Za-z][A-Za-z0-9-]*)?$') {
-        [Console]::Error.WriteLine("omx-team FAIL: invalid spec '$spec' (expected N or N:agent-type)")
-        exit 2
-    }
-    $task = [string]$args[1]
-    $extraArgs = if ($args.Count -gt 2) { @($args[2..($args.Count - 1)]) } else { @() }
-    foreach ($arg in $extraArgs) {
-        $s = [string]$arg
-        if ($s -in @('--dangerously-bypass-approvals-and-sandbox', '--madmax', '--madmax-spark', '--yolo') -or $s -like '*danger-full-access*') {
-            [Console]::Error.WriteLine("omx-team FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)")
-            exit 2
-        }
-    }
-    if ($env:OMX_TEAM_WORKER_LAUNCH_ARGS -and $env:OMX_TEAM_WORKER_LAUNCH_ARGS -match '--dangerously-bypass-approvals-and-sandbox|--madmax|--yolo|danger-full-access|(?:^|\s)["'']?--["'']?(?:\s|$)') {
-        [Console]::Error.WriteLine('omx-team FAIL: refusing forbidden bypass/full-access/delimiter flag in OMX_TEAM_WORKER_LAUNCH_ARGS (ADR-0033)')
-        exit 2
-    }
-    $cmdInfo = Get-Command omx.exe -ErrorAction SilentlyContinue
-    if (-not $cmdInfo) { $cmdInfo = Get-Command omx.ps1 -ErrorAction SilentlyContinue }
-    if (-not $cmdInfo) { $cmdInfo = Get-Command omx -ErrorAction SilentlyContinue }
-    $cmdExt = if ($cmdInfo -and $cmdInfo.Source) { [IO.Path]::GetExtension($cmdInfo.Source).ToLowerInvariant() } else { '' }
-    if (-not $cmdInfo -or $cmdExt -in @('.cmd', '.bat') -or $cmdInfo.CommandType -notin @('Application', 'ExternalScript')) {
-        [Console]::Error.WriteLine("omx-team FAIL: Refusing missing or cmd.exe shim launcher: $($cmdInfo.Source)")
-        exit 127
-    }
-    $badPorts = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.State -eq 'Listen' -and $_.LocalPort -in @(4001, 7496, 8798, 8796, 9223) })
-    if ($badPorts.Count -gt 0) {
-        [Console]::Error.WriteLine('omx-team FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)')
-        exit 1
-    }
-    if (-not $env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES = '4' }
-    $launchArgs = [string]$env:OMX_TEAM_WORKER_LAUNCH_ARGS
-    if ($launchArgs -notmatch '(?:^|\s)["'']?(?:--sandbox|-s)["'']?(?:\s|=|$)|sandbox_mode\s*=') {
-        $launchArgs = if ($launchArgs) { "$launchArgs --sandbox workspace-write" } else { '--sandbox workspace-write' }
-    }
-    if ($launchArgs -notmatch '(?:^|\s)["'']?(?:--ask-for-approval|-a)["'']?(?:\s|=|$)|approval_policy\s*=') {
-        $launchArgs = if ($launchArgs) { "$launchArgs --ask-for-approval on-request" } else { '--ask-for-approval on-request' }
-    }
-    $env:OMX_TEAM_WORKER_LAUNCH_ARGS = $launchArgs
-    & $cmdInfo.Source team $spec $task @extraArgs
-    exit $LASTEXITCODE
-
-# Inspect oh-my-codex (OMX) active team status and team doctor diagnostics
-[positional-arguments]
-[script("bash", "-euo", "pipefail")]
-[unix]
-omx-status *args:
-    if ! command -v omx >/dev/null 2>&1; then
-      echo "omx-status FAIL: omx CLI not found on PATH" >&2
-      exit 127
-    fi
-    if [[ "$#" -gt 0 ]]; then
-      exec omx team status "$@"
-    else
-      rc=0
-      omx team status || rc=$?
-      omx doctor --team || { doc_rc=$?; if [[ "$rc" -eq 0 ]]; then rc="$doc_rc"; fi; }
-      exit "$rc"
-    fi
-
-# Inspect oh-my-codex (OMX) active team status and team doctor diagnostics
-[positional-arguments]
-[script("pwsh", "-NoProfile", "-File")]
-[extension(".ps1")]
-[windows]
-omx-status *args:
-    $ErrorActionPreference = 'Stop'
-    $PSNativeCommandArgumentPassing = 'Standard'
-    $cmdInfo = Get-Command omx.exe -ErrorAction SilentlyContinue
-    if (-not $cmdInfo) { $cmdInfo = Get-Command omx.ps1 -ErrorAction SilentlyContinue }
-    if (-not $cmdInfo) { $cmdInfo = Get-Command omx -ErrorAction SilentlyContinue }
-    $cmdExt = if ($cmdInfo -and $cmdInfo.Source) { [IO.Path]::GetExtension($cmdInfo.Source).ToLowerInvariant() } else { '' }
-    if (-not $cmdInfo -or $cmdExt -in @('.cmd', '.bat') -or $cmdInfo.CommandType -notin @('Application', 'ExternalScript')) {
-        [Console]::Error.WriteLine("omx-status FAIL: Refusing missing or cmd.exe shim launcher: $($cmdInfo.Source)")
-        exit 127
-    }
-    if ($args.Count -gt 0) {
-        & $cmdInfo.Source team status @args
-        exit $LASTEXITCODE
-    } else {
-        $rc = 0
-        & $cmdInfo.Source team status
-        if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
-        & $cmdInfo.Source doctor --team
-        if ($LASTEXITCODE -ne 0 -and $rc -eq 0) { $rc = $LASTEXITCODE }
-        exit $rc
-    }
-
-# Launch oh-my-claudecode (OMC) split-pane tmux interop with Claude Code + Codex (ADR-0033)
-[positional-arguments]
-[script("bash", "-euo", "pipefail")]
-[unix]
-omc-interop *args:
-    for cli in omc claude codex; do
-      if ! command -v "$cli" >/dev/null 2>&1; then
-        echo "omc-interop FAIL: $cli CLI not found on PATH" >&2
-        exit 127
-      fi
-    done
-    if ! ss_out="$(ss -lntH 2>&1)"; then
-      echo "omc-interop FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
-      exit 1
-    fi
-    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
-      echo "omc-interop FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
-      exit 1
-    fi
-    if grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"; then
-      echo "omc-interop FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
-      exit 1
-    fi
-    export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
-    exec omc interop "$@"
-
-# Launch oh-my-claudecode (OMC) split-pane tmux interop with Claude Code + Codex (ADR-0033)
-[positional-arguments]
-[script("pwsh", "-NoProfile", "-File")]
-[extension(".ps1")]
-[windows]
-omc-interop *args:
-    $ErrorActionPreference = 'Stop'
-    $PSNativeCommandArgumentPassing = 'Standard'
-    foreach ($cli in @('omc', 'claude', 'codex')) {
-        $probe = Get-Command "$cli.exe" -ErrorAction SilentlyContinue
-        if (-not $probe -and $cli -eq 'omc') { $probe = Get-Command "$cli.ps1" -ErrorAction SilentlyContinue }
-        if (-not $probe) { $probe = Get-Command $cli -ErrorAction SilentlyContinue }
-        $probeExt = if ($probe -and $probe.Source) { [IO.Path]::GetExtension($probe.Source).ToLowerInvariant() } else { '' }
-        if (-not $probe -or $probeExt -in @('.cmd', '.bat') -or $probe.CommandType -notin @('Application', 'ExternalScript') -or ($cli -ne 'omc' -and $probeExt -eq '.ps1')) {
-            [Console]::Error.WriteLine("omc-interop FAIL: Refusing missing or unsupported launcher for ${cli}: $($probe.Source)")
-            exit 127
-        }
-        if ($cli -eq 'omc') { $omcExe = $probe.Source }
-    }
-    $badPorts = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.State -eq 'Listen' -and $_.LocalPort -in @(4001, 7496, 8798, 8796, 9223) })
-    if ($badPorts.Count -gt 0) {
-        [Console]::Error.WriteLine('omc-interop FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)')
-        exit 1
-    }
-    if (-not $env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES = '4' }
-    & $omcExe interop @args
     exit $LASTEXITCODE
 
 # Run a read-only cross-family OpenAI Codex conformance review (`--sandbox read-only --strict-config`, disabling edgartools egress, ADR-0033)
@@ -3456,7 +3121,7 @@ agy-acp *args:
     fi
     exec agy acp --stdio --sandbox --process-per-session ${extra_args[@]+"${extra_args[@]}"}
 
-# Run local diagnostics across SOTA frameworks: Orca 1.4.288, Codex, OMX 0.22.29, OMC 5.8.9 & skill roots
+# Run local diagnostics across SOTA frameworks: Orca 1.4.288, Codex, AGY & skill roots
 [script("bash", "-euo", "pipefail")]
 [unix]
 sota-frameworks-audit:
@@ -3469,26 +3134,16 @@ sota-frameworks-audit:
     orca_status_json="$("$orca_bin" status --json)"
     codex_ver="$(codex --version)"
     codex_features="$(codex features list)"
-    omx_ver="$(omx --version)"
-    omx_list_json="$(omx list --json)"
-    set +e
-    omx_doc_out="$(omx doctor 2>&1)"
-    omx_doc_rc=$?
-    set -e
-    omc_ver="$(omc --version)"
-    omc_routing_json="$(omc doctor --team-routing --json)"
     set +e
     agy_ver="$(agy --version 2>/dev/null)"
     agy_ver_rc=$?
     agy_plugins_json="$(agy plugin list --json 2>/dev/null)"
     agy_plugins_rc=$?
     set -e
-    ORCA_STATUS_JSON="$orca_status_json" CODEX_VER="$codex_ver" CODEX_FEATURES="$codex_features" OMX_VER="$omx_ver" OMX_LIST_JSON="$omx_list_json" OMX_DOC_OUT="$omx_doc_out" OMX_DOC_RC="$omx_doc_rc" OMC_VER="$omc_ver" OMC_ROUTING_JSON="$omc_routing_json" AGY_VER="$agy_ver" AGY_VER_RC="$agy_ver_rc" AGY_PLUGINS_JSON="$agy_plugins_json" AGY_PLUGINS_RC="$agy_plugins_rc" {{uv_run}} python -c '
-    import json, os, pathlib, re, sys
+    ORCA_STATUS_JSON="$orca_status_json" CODEX_VER="$codex_ver" CODEX_FEATURES="$codex_features" AGY_VER="$agy_ver" AGY_VER_RC="$agy_ver_rc" AGY_PLUGINS_JSON="$agy_plugins_json" AGY_PLUGINS_RC="$agy_plugins_rc" {{uv_run}} python -c '
+    import json, os, pathlib, sys
     home = pathlib.Path.home()
     orca = json.loads(os.environ["ORCA_STATUS_JSON"]).get("result", {})
-    omx_list = json.loads(os.environ["OMX_LIST_JSON"])
-    omc_route = json.loads(os.environ["OMC_ROUTING_JSON"])
     feat_lines = os.environ["CODEX_FEATURES"].splitlines()
     feat_map = {}
     for line in feat_lines:
@@ -3504,8 +3159,6 @@ sota-frameworks-audit:
         ("user_codex_skills", home / ".codex/skills"),
     ):
         skill_counts[label] = len(list(root.glob("*/SKILL.md"))) if root.is_dir() else 0
-    omx_doc_rc = int(os.environ["OMX_DOC_RC"])
-    omx_doc_match = re.search(r"^Results: (\d+ passed, \d+ warnings?, (\d+) failed)$", os.environ["OMX_DOC_OUT"], re.MULTILINE)
     agy_ver_raw = os.environ.get("AGY_VER", "").strip()
     agy_ver_rc = int(os.environ["AGY_VER_RC"])
     agy_plugins_rc = int(os.environ["AGY_PLUGINS_RC"])
@@ -3581,15 +3234,6 @@ sota-frameworks-audit:
         errors.append("orca_runtime_not_ready")
     if drifted_features:
         errors.append(f"codex_feature_drift:{drifted_features}")
-    if omx_doc_rc != 0:
-        errors.append(f"omx_doctor_failed:exit={omx_doc_rc}")
-    elif not omx_doc_match:
-        errors.append("omx_doctor_missing_summary")
-    elif int(omx_doc_match[2]):
-        errors.append(f"omx_doctor_failed:{omx_doc_match[1]}")
-    if omc_route.get("missing"):
-        missing_cli = omc_route.get("missing")
-        errors.append(f"omc_team_routing_missing:{missing_cli}")
     if skill_counts["repo_claude_skills"] == 0:
         errors.append("repo_claude_skills_empty")
     if agy_ver_rc != 0 or not agy_ver_raw:
@@ -3619,14 +3263,6 @@ sota-frameworks-audit:
         "ok": not errors,
         "orca": {"appVersion": orca.get("runtime", {}).get("appVersion"), "state": orca.get("runtime", {}).get("state")},
         "codex": {"version": os.environ["CODEX_VER"].strip(), "features": {k: feat_map.get(k) for k in expected_features}},
-        "omx": {
-            "version": os.environ["OMX_VER"].splitlines()[0].strip(),
-            "doctor_rc": omx_doc_rc,
-            "doctor_results": omx_doc_match.group(1).strip() if omx_doc_match else "unknown",
-            "skills_total": len(omx_list.get("skills", [])),
-            "agents_total": len(omx_list.get("agents", [])),
-        },
-        "omc": {"version": os.environ["OMC_VER"].strip(), "routing_missing": omc_route.get("missing", [])},
         "agy": {
             "version": agy_ver_raw if agy_ver_rc == 0 else None,
             "plugin_list_rc": agy_plugins_rc,
@@ -3645,7 +3281,6 @@ sota-frameworks-audit:
             "repo_agents_skills_json_present": agy_repo_skills_ok,
         },
         "skills": skill_counts,
-        "omx_plugin_cache_present": (home / ".codex/plugins/cache/oh-my-codex-local").is_dir(),
         "errors": errors,
     }
     print(json.dumps(out, indent=2))
