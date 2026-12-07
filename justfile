@@ -836,7 +836,8 @@ ibkr-up:
       esac
     }
     repo_root="${TIER0_REPO_ROOT:-$PWD}"
-    data_root="$(realpath -m -- "${TIER0_DATA_ROOT:-$HOME/sota-data}")"
+    data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    data_root="$(realpath -m -- "$data_root")"
     validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
     validate_native_data_root "TIER0_REPO_ROOT/docker" "${repo_root}/docker"
     if [[ "$(realpath -m -- "$PWD")" != "$(realpath -m -- "$repo_root")" ]]; then
@@ -1187,7 +1188,8 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
           ;;
       esac
     }
-    prod_data_root="$(realpath -m -- "${TIER0_DATA_ROOT:-$HOME/sota-data}")"
+    prod_data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    prod_data_root="$(realpath -m -- "$prod_data_root")"
     state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
     validate_prod_sync_data_root "TIER0_REPO_ROOT" "$repo"
     validate_prod_sync_data_root "TIER0_REPO_ROOT/docker" "${repo}/docker"
