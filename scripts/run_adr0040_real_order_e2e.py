@@ -88,7 +88,7 @@ def _default_data_root() -> Path:
     raw = os.environ.get("TIER0_DATA_ROOT", "").strip()
     if raw:
         return Path(raw)
-    return Path(r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+    return Path(r"Z:\sota-data") if os.name == "nt" else Path.home() / "sota-data"
 
 
 DEFAULT_MANIFEST_DIR = _default_data_root() / "manifests"
