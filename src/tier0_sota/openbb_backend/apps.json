@@ -1,0 +1,281 @@
+[
+  {
+    "name": "Tier-0 SOTA Upstream-Native Cockpit",
+    "img": "",
+    "img_dark": "",
+    "img_light": "",
+    "description": "100% upstream-native institutional cockpit (29 widgets / 5 tabs): verbatim unmodified NautilusTrader v2 / skfolio CPCV / ml4t-diagnostic / SHAP tearsheets, real Valkey aggrid-livegrid WebSocket blotters, DuckDB/6-Gate/TCA tables, linked Symbol Focus Per-Symbol Performance Cockpit, ADR-0043 Catalyst Schedule & Event Intelligence tab (TradingView LWC v5 timeline + PIT schedule + L/S incentive factors + research RAG), and native FINOS iframe embeds for Optuna (:8080), Allure 3 (:8793), Dagster (:3000), Zensical (:8010), and Grafana (:3001). Zero hand-coded charts, zero React Flow/Mermaid diagrams, zero Markdown walls.",
+    "allowCustomization": true,
+    "prompts": [
+      "Live Tier-1 Lossless Audit (read-only, zero order actions): Inspect tier0_finos_live_tier1 and tier0_finos_live_positions. Verify unprotected_shares == 0 and Rule-612 <= 2.00% compliance.",
+      "Pre-Wall 6-Gate & Verbatim Tearsheets Review (<= 2026-10-15): Compare H109..H114 in tier0_prewall_trial_and_six_gate_scoreboard alongside verbatim Nautilus/skfolio/ml4t/SHAP tearsheets in tier0_tearsheets_and_mlflow_index.",
+      "Paper Farm TCA, Tickets & Alerts Triage (read-only): Combine tier0_paper_farm_status, tier0_tv_half_auto_tickets (verify semi_auto_confirmed=false), tier0_live_momentum_alerts, and tier0_sim_vs_paper_tca_reconciliation.",
+      "Upstream Portals & Per-Symbol Verbatim Fills Check (read-only): Audit tier0_official_portal_directory for any unreachable local/SaaS portals and inspect tier0_persymbol_e2e_strategy_matrix."
+    ],
+    "tabs": {
+      "native-upstream-backtest-tearsheets": {
+        "id": "native-upstream-backtest-tearsheets",
+        "name": "Native Upstream Backtest & Tearsheets",
+        "layout": [
+          {
+            "i": "tier0_upstream_native_tearsheet_plotly",
+            "x": 0,
+            "y": 0,
+            "w": 40,
+            "h": 26
+          },
+          {
+            "i": "tier0_iframe_optuna_dashboard",
+            "x": 0,
+            "y": 26,
+            "w": 20,
+            "h": 18
+          },
+          {
+            "i": "tier0_iframe_allure_test_report",
+            "x": 20,
+            "y": 26,
+            "w": 20,
+            "h": 18
+          },
+          {
+            "i": "tier0_tearsheets_and_mlflow_index",
+            "x": 0,
+            "y": 44,
+            "w": 40,
+            "h": 14
+          },
+          {
+            "i": "tier0_prewall_trial_and_six_gate_scoreboard",
+            "x": 0,
+            "y": 58,
+            "w": 40,
+            "h": 15
+          }
+        ]
+      },
+      "live-execution-valkey-blotters": {
+        "id": "live-execution-valkey-blotters",
+        "name": "Live 24/5 Execution & Valkey Blotters",
+        "layout": [
+          {
+            "i": "tier0_finos_live_tier1",
+            "x": 0,
+            "y": 0,
+            "w": 40,
+            "h": 12
+          },
+          {
+            "i": "tier0_finos_live_positions",
+            "x": 0,
+            "y": 12,
+            "w": 40,
+            "h": 13
+          },
+          {
+            "i": "tier0_finos_live_movers",
+            "x": 0,
+            "y": 25,
+            "w": 40,
+            "h": 14
+          },
+          {
+            "i": "tier0_paper_farm_status",
+            "x": 0,
+            "y": 39,
+            "w": 20,
+            "h": 11
+          },
+          {
+            "i": "tier0_tv_half_auto_tickets",
+            "x": 20,
+            "y": 39,
+            "w": 20,
+            "h": 11
+          },
+          {
+            "i": "tier0_live_momentum_alerts",
+            "x": 0,
+            "y": 50,
+            "w": 20,
+            "h": 12
+          },
+          {
+            "i": "tier0_sim_vs_paper_tca_reconciliation",
+            "x": 20,
+            "y": 50,
+            "w": 20,
+            "h": 12
+          },
+          {
+            "i": "tier0_rpm_and_multifeed_conviction",
+            "x": 0,
+            "y": 62,
+            "w": 40,
+            "h": 13
+          },
+          {
+            "i": "tier0_multi_interval_sota_decisions",
+            "x": 0,
+            "y": 75,
+            "w": 40,
+            "h": 13
+          },
+          {
+            "i": "tier0_first_hint_unusual_volume",
+            "x": 0,
+            "y": 88,
+            "w": 40,
+            "h": 13
+          }
+        ]
+      },
+      "live-pipeline-lineage-portals": {
+        "id": "live-pipeline-lineage-portals",
+        "name": "Live Pipeline Lineage & Official Portals",
+        "layout": [
+          {
+            "i": "tier0_iframe_dagster_lineage",
+            "x": 0,
+            "y": 0,
+            "w": 20,
+            "h": 20
+          },
+          {
+            "i": "tier0_iframe_zensical_adrs",
+            "x": 20,
+            "y": 0,
+            "w": 20,
+            "h": 20
+          },
+          {
+            "i": "tier0_official_portal_directory",
+            "x": 0,
+            "y": 20,
+            "w": 40,
+            "h": 14
+          },
+          {
+            "i": "tier0_tv_ecosystem_convergence",
+            "x": 0,
+            "y": 34,
+            "w": 40,
+            "h": 13
+          }
+        ]
+      },
+      "persymbol-performance-manifest-cockpit": {
+        "id": "persymbol-performance-manifest-cockpit",
+        "name": "Per-Symbol Performance Manifest Cockpit",
+        "layout": [
+          {
+            "i": "tier0_persymbol_unified_scorecard",
+            "x": 0,
+            "y": 0,
+            "w": 40,
+            "h": 14,
+            "groups": [
+              "Symbol Focus"
+            ]
+          },
+          {
+            "i": "tier0_persymbol_verbatim_nautilus_fills_plotly",
+            "x": 0,
+            "y": 14,
+            "w": 40,
+            "h": 20,
+            "groups": [
+              "Symbol Focus"
+            ]
+          },
+          {
+            "i": "tier0_persymbol_e2e_strategy_matrix",
+            "x": 0,
+            "y": 34,
+            "w": 40,
+            "h": 16,
+            "groups": [
+              "Symbol Focus"
+            ]
+          },
+          {
+            "i": "tier0_persymbol_tca_parity_strata",
+            "x": 0,
+            "y": 50,
+            "w": 20,
+            "h": 14,
+            "groups": [
+              "Symbol Focus"
+            ]
+          },
+          {
+            "i": "tier0_persymbol_trailing_live_protection",
+            "x": 20,
+            "y": 50,
+            "w": 20,
+            "h": 14,
+            "groups": [
+              "Symbol Focus"
+            ]
+          }
+        ]
+      },
+      "catalyst-schedule-intelligence": {
+        "id": "catalyst-schedule-intelligence",
+        "name": "Catalyst Schedule & Event Intelligence",
+        "layout": [
+          {
+            "i": "tier0_catalyst_timeline_lwc",
+            "x": 0,
+            "y": 0,
+            "w": 40,
+            "h": 18
+          },
+          {
+            "i": "tier0_catalyst_schedule",
+            "x": 0,
+            "y": 18,
+            "w": 40,
+            "h": 14
+          },
+          {
+            "i": "tier0_catalyst_incentive_factors",
+            "x": 0,
+            "y": 32,
+            "w": 20,
+            "h": 12
+          },
+          {
+            "i": "tier0_catalyst_research_insights",
+            "x": 20,
+            "y": 32,
+            "w": 20,
+            "h": 12
+          },
+          {
+            "i": "tier0_catalyst_grafana_iframe",
+            "x": 0,
+            "y": 44,
+            "w": 40,
+            "h": 16
+          }
+        ]
+      }
+    },
+    "groups": [
+      {
+        "name": "Symbol Focus",
+        "type": "endpointParam",
+        "paramName": "symbol",
+        "widgetIds": [
+          "tier0_persymbol_unified_scorecard",
+          "tier0_persymbol_verbatim_nautilus_fills_plotly",
+          "tier0_persymbol_e2e_strategy_matrix",
+          "tier0_persymbol_tca_parity_strata",
+          "tier0_persymbol_trailing_live_protection"
+        ],
+        "defaultValue": "NVDA"
+      }
+    ]
+  }
+]
